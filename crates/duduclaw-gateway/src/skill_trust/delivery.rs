@@ -152,7 +152,7 @@ pub(super) async fn process_outbox(home: &Path, broker: &ApprovalBroker, mut ent
         entry.save(home)?;
     }
     let names = entry.skills.iter().map(|(agent, name, _)| format!("{agent} 的 {name}")).collect::<Vec<_>>().join("、");
-    let body = format!("已依自家技能來源設定自動啟用 {} 個技能：{}；可在技能匯入頁停用", entry.skills.len(), names);
+    let body = format!("已依自家技能來源設定自動啟用 {} 個技能：{}；可在「AI 團隊」頁停用", entry.skills.len(), names);
     if !entry.activity_done {
         let activity = crate::task_store::ActivityRow {
             id: format!("skill-trust:{}", entry.approval_id), event_type: "skills_auto_approved".into(),

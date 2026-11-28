@@ -371,7 +371,7 @@ async fn pin_requires_current_mfa_and_server_session_and_socket_peer() {
 
 #[tokio::test]
 async fn raw_editor_refuses_skill_trust() {
-    let message = "請到技能匯入頁的自家技能來源變更自動放行清單。";
+    let message = "請到「AI 團隊」頁的「自家技能來源」變更自動放行清單。";
     let exact_refusal = |frame: WsFrame| match frame {
         WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error.as_str(), Some(message)),
         other => panic!("expected skill-import refusal: {other:?}"),

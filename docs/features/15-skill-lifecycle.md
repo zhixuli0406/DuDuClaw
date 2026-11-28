@@ -1,6 +1,6 @@
 # Skill Lifecycle Engine
 
-On **Skill import** (`/experts`), use **Own skill sources**: adding a source requires risk confirmation, password and authenticator code; removal can optionally disable its skills. **Approval lifetime** accepts 1–30 days.
+On the **AI Teams** page (`/experts`), use **Company skill sources**: adding a source requires risk confirmation, password and authenticator code; removal can optionally disable its skills. **Approval lifetime** accepts 1–30 days.
 
 > Six stages from raw conversation to refined, reusable skill.
 
