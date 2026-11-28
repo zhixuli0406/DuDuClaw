@@ -445,7 +445,7 @@ pub(crate) fn restore_raw_toml_ctx(submitted: &str, stored: &str, ctx: &mut Rest
     for s in HIDDEN_SECTIONS {
         if doc.get(s).is_some() {
             if *s == "skill_trust" {
-                return Err("請到技能匯入頁的自家技能來源變更自動放行清單。".into());
+                return Err("請到「AI 團隊」頁的「自家技能來源」變更自動放行清單。".into());
             }
             return Err(format!("[{s}] is managed on its own page and cannot be edited here"));
         }
