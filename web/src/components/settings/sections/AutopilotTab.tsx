@@ -153,16 +153,17 @@ export function AutopilotTab({ departmentMode }: { departmentMode?: DepartmentRu
         <div className="space-y-3">
           <p className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'companyTime.displayZone' }, { zone: zoneLabel(getCompanyTimeZone()) })}</p>
           {rules.map((rule) => (
-            <Card key={rule.id} className="gap-3 p-5">
-              <div className="flex items-start justify-between">
-                <div className="flex items-center gap-3">
+            <Card key={rule.id} className="gap-3 p-4 sm:p-5">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                <div className="flex min-w-0 items-start gap-3 sm:flex-1">
                   <Switch
                     checked={rule.enabled}
                     onCheckedChange={(v) => handleToggle(rule.id, Boolean(v))}
                     aria-label={rule.name}
+                    className="mt-1 shrink-0"
                   />
-                  <div>
-                    <h4 className="font-medium text-foreground">{rule.name}</h4>
+                  <div className="min-w-0 flex-1">
+                    <h4 className="break-words font-medium text-foreground">{rule.name}</h4>
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                       <Badge variant="secondary">
                         {triggerLabel(rule.trigger_event)}
@@ -188,7 +189,7 @@ export function AutopilotTab({ departmentMode }: { departmentMode?: DepartmentRu
                     )}
                   </div>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex shrink-0 items-center gap-1 self-end sm:self-auto">
                   <Button
                     variant="ghost"
                     size="icon-sm"
