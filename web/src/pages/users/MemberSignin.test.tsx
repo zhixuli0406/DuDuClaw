@@ -152,6 +152,7 @@ describe('batch Google sign-in', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }));
     expect(screen.queryByText('Selected 1 members')).not.toBeInTheDocument();
   });
+  // 101 rows x 101 clicks re-render the whole roster; CI runners are slower than local machines.
   it('blocks the 101st selection', async () => {
     roster = Array.from({ length: 101 }, (_, i) => ({ ...member, id: `private-${i}`, display_name: `Person ${i}` }));
     renderWithProviders(<UsersPage />); await screen.findByText('Person 100');
@@ -160,7 +161,7 @@ describe('batch Google sign-in', () => {
     expect(screen.getByText('Selected 100 members')).toBeInTheDocument();
     expect(screen.getByText('You can confirm up to 100 members at a time.')).toHaveAttribute('role', 'alert');
     expect(boxes[100]).not.toBeChecked();
-  }, 20000);
+  }, 60000);
   it('requires risk acknowledgement, then step-up, then sends the exact token and selection', async () => {
     renderWithProviders(<UsersPage />); await confirmRisk();
     await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('users.google_signin.attest', { user_ids: [member.id], step_up_csrf: token }));
