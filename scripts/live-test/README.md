@@ -5,6 +5,7 @@ production home (`~/.duduclaw`).
 
 | Script | What it does |
 |---|---|
+| `v186-acceptance.mjs [--port N] [--only a,b,c]` | Node 22+, macOS `sandbox-exec`, `sqlite3`, `lsof`, and an already-built `DUDUCLAW_BIN`. Seven selectable v1.86 RPC/embedded-SPA acceptance scenarios; fresh isolated homes, signed disposable Enterprise entitlement, loopback confinement, redacted evidence and PASS/FAIL/SKIP summary. `--test-helpers` needs no gateway, binary, subprocesses or listeners. See v1.86 acceptance below for limits. |
 | `v185-acceptance.mjs [--port N] [--only avatar,memory,identity,wiki,member-key,self-add,avatar-seat,avatar-admin-read,google-local]` | Requires Node 22+ (global `WebSocket`), macOS `sandbox-exec`, `sqlite3`, `lsof`, and `DUDUCLAW_BIN` pointing to an already-built phase-two executable. Creates a disposable Enterprise upgrade fixture with a signed OEM license (6 ordinary seats when `avatar-seat` is selected), isolated homes, local CLI shims, loopback TCP and private local IPC. Checks avatar migration/idempotence, remembered MCP results/pinned notes, Claude/Codex IPC identity (live unrelated-token-holder refusal and forged-server zero-byte check), wiki refusals, member-key revocation, Owner self-add plus inherited `run_id` approval cards, and avatar creation/unset/ordinary-create behavior at capacity. `avatar-admin-read` explicitly SKIPs because D4 needs native Linux protected isolation; RM-159/RM-062/RM-147/RM-182 each SKIP real Google acceptance. `google-local` checks source effect classes and hidden/refused tools without a connection; it does not prove provider behavior or ticket consumption. Existing fixture/evidence limits are below. `--test-helpers` runs without a gateway, subprocesses or listeners. |
 | `tui-control-room.sh [port]` | Requires Node 22+ and `DUDUCLAW_BIN` pointing to a built executable. Creates an isolated home with `make-home.sh`, starts a real loopback gateway (default port 18979), logs in with a local account JWT, checks `autonomy.pause` / `autonomy.resume` via the same `/ws` RPC shapes as the TUI and reads back `autonomy.status`. Runs the real `tui inbox --json`, checks freshness, stops its own gateway and retains artifacts. Run from an operator shell: AI-session markers are not removed. This implementation was not live-run in the restricted sandbox. |
 | `third-party-mcp.sh [port]` | Requires Node 22+, `lsof`, `DUDUCLAW_BIN` and `MCP_FIXTURE_BIN` (the Rust `third_party_mcp_fixture` example). Creates its own isolated home and loopback gateway (default 18983), installs a Rust stdio fixture, checks the install probe, then checks real chat and cron preparation with a local Claude shim. Both runs verify initialize/tools/list and the missing-token negative control. No model or external MCP service is used. Stops its own gateway and retains sanitised results and gateway logs. Not live-run during implementation. |
@@ -13,6 +14,58 @@ production home (`~/.duduclaw`).
 | `google-delegated-identity.mjs` (historical, paused) | Do not run during the narrowed EXT follow-up; use the ordinary baseline below. Retained for the original evidence. Creates its own temporary home, starts a real gateway and stdio MCP servers, and exchanges signed RSA assertions with a loopback fake Google. Requires a debug build with `--features live-test-mocks` and Node 22+. Credential protection uses an in-memory store; no real keychain, model or Google account is touched. Checks shared-account compatibility, two delegated subjects, same-process account changes, domain refusal, unsigned and unproven callers, provider rejection, explicit fallback, `none`, the master switch, audit redaction and offline gateway refusal. Artifacts remain in the printed temporary folder. |
 | `node google-personal-identity.mjs <guarded-binary-wrapper>` | Creates a fresh Enterprise home and a loopback OAuth/service mock. Requires Node 22+, a debug `live-test-mocks` binary and an OS sandbox wrapper that denies real credential/keychain access and all outbound traffic except loopback. Checks exact redirect/PKCE, same-session completion after JWT refresh, cross-session/user refusal, actual partial scopes, self-consent, primary Owner changes, per-call refresh/status checks, local disconnect before delayed revoke, grant coordination and encrypted/redacted storage. Reversible suspension is injected into the fresh fixture database because this base has no reversible status RPC; it verifies resolver revalidation, not a status-management API. Artifacts remain in the printed folder. This is isolated mock evidence, not real Google or OS-keychain acceptance. |
 | `python3 on-behalf-of.py <home> <binary>` | After booting and stopping the isolated gateway, calls the real `prod-shaped` stdio MCP server. Checks host identity stamping on tasks and queue rows, forged tool arguments, rejection auditing, enforce refusals and absent-principal behavior. Writes disposable test rows and temporarily changes the isolated delegation policy. It calls no model; runtime delivery, real channels and human acceptance require separate checks. |
+
+## v1.86 acceptance
+
+Run from the repository root in an operator shell with an already-built v1.86
+integration binary (the script never builds it):
+
+```bash
+node --check scripts/live-test/v186-acceptance.mjs
+node scripts/live-test/v186-acceptance.mjs --test-helpers
+DUDUCLAW_BIN="$PWD/target/debug/duduclaw" node scripts/live-test/v186-acceptance.mjs --port 18986
+DUDUCLAW_BIN="$PWD/target/debug/duduclaw" node scripts/live-test/v186-acceptance.mjs --port 18986 --only delegation-cas,main-access-cas
+```
+
+Named scenarios are `delegation-cas`, `member-key-policy`, `odoo-access`,
+`main-access-cas`, `approvals-decided`, `google-signin-cas`, and
+`dashboard-assets`. They check missing/current/stale hashes, unchanged files or
+stored grant rows on refusal, risk acknowledgement, content-free delegation
+warnings, member-key raw-editor closure and policy projection, Odoo local
+policy narrowing/widening, decided approval timestamps/display names, plain
+Google sign-in disable without step-up, and embedded HTML on SPA routes.
+Configuration-change audit assertions read the gateway's actual
+`<isolated-home>/security_audit.jsonl`. Main-access grants live in `users.db`.
+The approval fixture creates/submits a custom skill through dashboard RPCs,
+using a static local SKILL.md instead of a model authoring turn, then denies
+it through `approvals.decide`; it never installs the skill.
+
+Like v1.85, this is a disposable Enterprise **upgrade** fixture: a locally
+Ed25519-signed OEM license, `DUDUCLAW_EDITION=enterprise`, legacy pre-MFA
+identity store, and first-run claim/account JWT login. Google sign-in starts
+with synthetic enabled settings, then the RPC disables them. No real Google
+client or OAuth session is provisioned. HOME and DUDUCLAW_HOME are fresh temp
+paths; child environments omit operator credentials and use local failing CLI
+shims. macOS `sandbox-exec` confines the gateway and descendants to loopback
+and denies operator product/keychain paths. Other platforms fail closed.
+`DUDUCLAW_BIN` is mandatory. Evidence and sanitized logs remain in the printed
+private `ARTIFACTS` directory; owned children stop on completion or signals.
+The fixture itself contains disposable credentials: do not publish the whole
+home. `results.json` includes counts and whether a gateway actually booted.
+
+**Not covered:** real Google OAuth/sign-in or step-up ceremonies, Telegram
+message/button delivery, real Odoo authentication/requests/permission probes,
+native Linux protected mode or Windows acceptance, fresh Enterprise MFA
+onboarding, and browser execution/rendering. Odoo uses a dummy loopback URL
+with polling/webhooks off; only local settings RPCs are called. An ordinary
+member key is refused even with risk acknowledgement, but earlier role/key
+gates may cause that refusal: because Admin member keys are prohibited, the
+handler's DashboardSession-origin check is not independently isolated by that
+control (explicit SKIP). SPA GETs verify 200/text-html/index fallback, not
+JavaScript behavior or the embedded build's version: a stale SPA bundle can
+also serve those routes. These gaps are explicit SKIPs, not live evidence.
+Implementation validation is limited to `node --check` and `--test-helpers`;
+the gateway suite must be run separately against the built integration binary.
 
 ## v1.85 acceptance rerun
 
