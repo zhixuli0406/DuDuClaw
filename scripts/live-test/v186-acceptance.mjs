@@ -17,7 +17,7 @@ const scriptDir = dirname(file);
 const repo = resolve(scriptDir, '../..');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const children = new Set(), sockets = new Set(), secrets = new Set();
-let context, failures = 0;
+let context, lastRpcResponse, failures = 0;
 const checks = [];
 const scenarioNames = ['delegation-cas', 'member-key-policy', 'odoo-access', 'main-access-cas', 'approvals-decided', 'google-signin-cas', 'dashboard-assets'];
 function check(value, message) { assert(value, message); }
@@ -45,8 +45,12 @@ function report(status, id, what, evidence = '') {
   console.log(`${status} ${id} ${what}${evidence ? `: ${sanitise(evidence)}` : ''}`);
 }
 async function scenario(id, what, action) {
+  lastRpcResponse = undefined;
   try { await action(); report('PASS', id, what); }
-  catch (error) { report('FAIL', id, what, error.message); }
+  catch (error) {
+    const frame = lastRpcResponse && !error.message.includes('\nRPC response: ') ? responseEvidence(lastRpcResponse) : '';
+    report('FAIL', id, what, error.message + frame);
+  }
 }
 function minimalEnv(home, extra = {}) {
   return { TMPDIR: join(context.root, 'tmp'), LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', ...extra,
@@ -241,11 +245,13 @@ async function rpcClient(credential) {
   const raw = async (method, params = {}) => {
     const id = `acceptance-${++serial}`;
     socket.send({ type: 'req', id, method, params });
-    return socket.take(frame => frame.type === 'res' && frame.id === id);
+    const response = await socket.take(frame => frame.type === 'res' && frame.id === id);
+    lastRpcResponse = response;
+    return response;
   };
   const call = async (method, params = {}) => {
     const response = await raw(method, params);
-    check(response.ok, `${method} refused: ${sanitise(JSON.stringify(response.error))}`);
+    check(response.ok === true, `${method} refused: ${sanitise(rpcErrorMessage(response))}${responseEvidence(response)}`);
     return response.payload;
   };
   try { const hello = await call('connect', credential); check(hello.user && !hello.admin_fallback, 'account identity required'); }
@@ -333,9 +339,20 @@ function hashOf(value) {
   return value.hash;
 }
 function configHash() { return createHash('sha256').update(readFileSync(join(context.home, 'config.toml'))).digest('hex'); }
+function rpcErrorMessage(response) {
+  if (response?.ok !== false) return undefined;
+  // WsFrame::error_response uses a string; structured errors carry a message.
+  const message = typeof response.error === 'string' ? response.error : response.error?.message;
+  return typeof message === 'string' ? message.trim() : undefined;
+}
+function responseEvidence(response) {
+  return `\nRPC response: ${JSON.stringify(redactArtifact(response))}`;
+}
 function assertRefused(response, message) {
-  check(response.ok === false && response.error, 'RPC unexpectedly accepted');
-  if (message) assert.equal(response.error.message, message);
+  const evidence = responseEvidence(response);
+  const actual = rpcErrorMessage(response);
+  check(response?.ok === false && actual, `RPC unexpectedly accepted or missing error text${evidence}`);
+  if (message !== undefined) assert.equal(actual, message.trim(), `RPC refusal text mismatch${evidence}`);
 }
 async function refused(method, params, message, path = join(context.home, 'config.toml'), client = context.admin) {
   const before = readFileSync(path);
@@ -457,7 +474,8 @@ async function mainAccessScenario() {
   assertRefused(await context.admin.raw('agents.main_access.set', { user_ids: ['single'], acknowledged: true }), MISSING_HASH);
   assert.deepEqual(snapshot(), before);
   const noAck = await context.admin.raw('agents.main_access.set', { expected_hash: initial.hash, user_ids: ['single'] });
-  assertRefused(noAck); assert.equal(noAck.error.code, 'acknowledgement_required'); assert.deepEqual(snapshot(), before);
+  assertRefused(noAck, '請先閱讀風險說明並勾選「我了解」後再授權。');
+  assert.equal(noAck.error.code, 'acknowledgement_required'); assert.deepEqual(snapshot(), before);
   const second = await rpcClient({ jwt: context.jwt });
   let saved;
   try { saved = await second.call('agents.main_access.set', { expected_hash: initial.hash, user_ids: ['single'], acknowledged: true }); }
@@ -648,10 +666,43 @@ async function testHelpers() {
       assert.deepEqual(parseOptions(['--only', 'delegation-cas,odoo-access']).only, ['delegation-cas', 'odoo-access']);
     }],
     ['refusal contract', () => {
+      assertRefused({ type: 'res', id: '1', ok: false, error: ` ${MISSING_HASH}\n` }, MISSING_HASH);
       assertRefused({ ok: false, error: { message: MISSING_HASH } }, MISSING_HASH);
       assert.throws(() => assertRefused({ ok: true, error: { message: MISSING_HASH } }, MISSING_HASH));
       assert.throws(() => assertRefused({ ok: false, error: { message: STALE_HASH } }, MISSING_HASH));
       assert.throws(() => assertRefused({ ok: false }));
+    }],
+    ['RPC error-frame parser', () => {
+      const frame = { type: 'res', id: 'fixture-error', ok: false, error: MISSING_HASH };
+      assert.equal(rpcErrorMessage(frame), MISSING_HASH);
+      const structured = { ...frame, error: { code: 'acknowledgement_required', message: ' 請確認風險。\n' } };
+      assert.equal(rpcErrorMessage(structured), '請確認風險。');
+      assertRefused(structured, '請確認風險。');
+      assert.equal(structured.error.code, 'acknowledgement_required');
+      // Successful unreadable views report payload.message, never RPC errors.
+      const unreadable = { type: 'res', id: 'fixture-view', ok: true, payload: { readable: false, message: '無法讀取設定。' } };
+      assert.equal(rpcErrorMessage(unreadable), undefined);
+      assert.equal(unreadable.payload.readable, false);
+      assert.equal(unreadable.payload.message, '無法讀取設定。');
+      assert.throws(() => assertRefused(unreadable));
+      for (const response of [{ ok: true, error: MISSING_HASH }, { error: MISSING_HASH },
+        { ok: false, error: { code: 'missing-message' } }, { ok: false, error: { message: 42 } },
+        { ok: false, error: '' }]) assert.throws(() => assertRefused(response, MISSING_HASH));
+      // Exact sentences remain required: prefixes and suffixes must fail.
+      for (const error of [`prefix: ${MISSING_HASH}`, `${MISSING_HASH}suffix`]) {
+        assert.throws(() => assertRefused({ ...frame, error }, MISSING_HASH));
+      }
+      const secret = 'fixture-frame-secret'; secrets.add(secret);
+      try {
+        const sensitive = { ...frame, payload: { access_token: secret, nested: { secret } } };
+        assert.throws(() => assertRefused(sensitive, STALE_HASH), error => {
+          const evidence = error.message.split('\nRPC response: ')[1].split('\n')[0];
+          assert.deepEqual(JSON.parse(evidence), { ...frame,
+            payload: { access_token: '[REDACTED]', nested: { secret: '[REDACTED]' } } });
+          check(!error.message.includes(secret), 'response frame leaked a secret');
+          return true;
+        });
+      } finally { secrets.delete(secret); }
     }],
     ['hash contract', () => {
       assert.equal(hashOf({ hash: 'a'.repeat(64) }), 'a'.repeat(64));
