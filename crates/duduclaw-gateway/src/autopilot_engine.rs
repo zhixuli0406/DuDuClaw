@@ -4710,6 +4710,9 @@ json_fields = { secret = "/secret" }
         source: &str,
         count: usize,
     ) -> (AutopilotEngine, Arc<MessageQueue>, std::path::PathBuf) {
+        #[cfg(windows)]
+        let tmp_dir = crate::fs_safe::gateway_test_home().keep();
+        #[cfg(not(windows))]
         let tmp_dir =
             std::env::temp_dir().join(format!("duduclaw-autopilot-tick-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();

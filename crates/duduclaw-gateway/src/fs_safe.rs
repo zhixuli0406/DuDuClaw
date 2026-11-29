@@ -51,6 +51,15 @@ pub(crate) struct GatewayTestHome {
 #[cfg(test)]
 impl GatewayTestHome {
     pub(crate) fn path(&self) -> &std::path::Path { self.inner.path() }
+
+    #[cfg(windows)]
+    pub(crate) fn keep(self) -> std::path::PathBuf {
+        let path = self.path().to_path_buf();
+        // Keep the protected parent alive for the test's lifetime. Callers
+        // retain their existing remove_dir_all cleanup for the home itself.
+        std::mem::forget(self);
+        path
+    }
 }
 
 #[cfg(test)]
