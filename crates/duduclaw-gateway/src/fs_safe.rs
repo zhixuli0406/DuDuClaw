@@ -795,6 +795,11 @@ mod imp {
 
         pub(super) fn directory_file(&self) -> &File { &self.dir }
 
+        /// The pinned directory followed by its ancestors, nearest first.
+        pub(super) fn pinned_directories(&self) -> impl Iterator<Item = &File> {
+            std::iter::once(self.dir.as_ref()).chain(self.ancestors.iter().rev().map(Arc::as_ref))
+        }
+
         fn relative(&self, value: &str, access: u32, disposition: u32, options: u32) -> io::Result<File> {
             self.relative_secure(value, access, disposition, options, None)
         }

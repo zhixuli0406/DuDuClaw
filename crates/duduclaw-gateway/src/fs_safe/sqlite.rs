@@ -9,9 +9,11 @@ pub(crate) use rusqlite::Connection;
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Connection;
+#[cfg(all(test, windows))]
+pub(crate) use windows::tests::home as existing_test_home;
 
-// Windows databases and SQLite sidecars live below this protected DACL
-// boundary, so later changes to the home's inherited ACL cannot expose them.
+// Windows databases created by open() and their sidecars live below this
+// protected DACL boundary, so later home ACL inheritance cannot expose them.
 #[cfg(windows)]
 pub(super) const PRIVATE_DIRECTORY: &str = "secure-db";
 
@@ -38,9 +40,16 @@ pub(crate) fn open(home: &Path, name: &str) -> Result<Connection, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Access { ReadOnly, ReadWrite }
 
+/// Read-only Windows gateway startup diagnostic using the opener's pinned
+/// walk to an already DACL-protected directory. Never changes owners or ACLs.
+#[cfg(windows)]
+pub(crate) fn check_home_boundary(home: &Path) -> Result<(), String> {
+    windows::check_home_boundary(home)
+}
+
 /// Open an authority database that must already exist, e.g. `users.db` or
 /// `migration-confirmations.db` in the DuDuClaw home, or `apply.db` in
-/// `<home>/migration-authority`. Same checks as [`open`] (no-follow
+/// `<home>/migration-authority`. On Unix, the same checks as [`open`] (no-follow
 /// descriptor walk from `/` through `directory`, every ancestor owned by the
 /// effective uid or root and not group/other writable, `directory` itself
 /// owned by the effective uid; the database and any present `-journal`,
@@ -48,11 +57,27 @@ pub(crate) enum Access { ReadOnly, ReadWrite }
 /// uid without group/other write; dev/inode of the directory and database
 /// identical before and after the open; `SQLITE_OPEN_NOFOLLOW`), but it never
 /// creates the file and SQLite never gets `CREATE`: a missing or replaced
-/// store fails closed. Unix only; every other platform refuses.
-pub(crate) fn open_existing(directory: &Path, name: &str, access: Access) -> Result<rusqlite::Connection, String> {
+/// store fails closed. On Windows, opens exactly `directory/name` on a local
+/// drive, walking no-follow and pinning every ancestor and the database without
+/// delete sharing until SQLite closes. From the database directory through the
+/// nearest ancestor with a protected DACL (inclusive), every directory must
+/// have a trusted owner and only trusted allow ACEs (token user, SYSTEM,
+/// Administrators), with a file-inheritable grant. The boundary must already
+/// be DACL-protected from creation (normally the OS-created user profile);
+/// homes outside such a trusted chain fail closed. Ancestors above the boundary
+/// stay pinned but are not ACL-checked. The database
+/// and sidecars must also have trusted owners and allow ACEs, but may inherit
+/// their DACLs. No existing owner or ACL is ever repaired.
+/// Files must be regular, non-reparse and single-link; the reopened database's
+/// identity must match and sidecars are checked before and after SQLite opens
+/// with `SQLITE_OPEN_NOFOLLOW`.
+/// Other platforms refuse. No platform creates a missing database or directory.
+pub(crate) fn open_existing(directory: &Path, name: &str, access: Access) -> Result<Connection, String> {
     #[cfg(unix)]
     { open_unix(directory, name, Some(access), || {}) }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    { windows::open_existing(directory, name, access) }
+    #[cfg(not(any(unix, windows)))]
     { let _ = (directory, name, access); Err("secure database open unavailable".into()) }
 }
 

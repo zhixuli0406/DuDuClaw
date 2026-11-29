@@ -1,23 +1,25 @@
 use super::*;
 
-fn set_acl(file: &File, security: PSECURITY_DESCRIPTOR) {
-    let mut acl = null_mut();
-    let mut present = 0;
-    let mut defaulted = 0;
-    assert_ne!(unsafe { GetSecurityDescriptorDacl(security, &mut present, &mut acl, &mut defaulted) }, 0);
-    assert_ne!(present, 0);
-    check(unsafe { SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        null_mut(), null_mut(), acl, null_mut()) }).unwrap();
+pub(crate) struct TestHome {
+    _parent: tempfile::TempDir,
+    path: PathBuf,
 }
 
-fn home() -> tempfile::TempDir {
-    let home = crate::fs_safe::private_test_home().unwrap();
-    let file = OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(home.path()).unwrap();
+impl TestHome {
+    pub(crate) fn path(&self) -> &Path { &self.path }
+}
+
+pub(crate) fn home() -> TestHome {
+    let parent = crate::fs_safe::private_test_home().unwrap();
+    let directory = SafeDir::open_nofollow(parent.path(), false).unwrap();
     let user = token_information(TokenUser).unwrap();
-    set_acl(&file, descriptor(&user, true).unwrap().as_ptr());
-    home
+    let security = descriptor(&user, true).unwrap();
+    // The fresh child is protected atomically at creation; no TEMP/profile
+    // ACL is trusted and no previously exposed directory is promoted.
+    let home = directory.child_dir_secure("home", &security.descriptor).unwrap();
+    assert!(validate_security(home.directory_file(), &user, true).unwrap().protected);
+    let path = parent.path().join("home");
+    TestHome { _parent: parent, path }
 }
 
 fn dacl(file: &File) -> Vec<u8> {
@@ -282,3 +284,329 @@ fn private_sqlite_acl_policy_rejects_foreign_owner_and_unprotected_database() {
     assert!(!acl_allowed(user, user, true, true, [(0, b"foreign".as_slice())]));
 }
 
+
+fn plain_database(home: &Path) {
+    let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    db.execute_batch("CREATE TABLE example(value); INSERT INTO example VALUES(1)").unwrap();
+}
+
+fn existing_refused(home: &Path) {
+    for access in [super::super::Access::ReadOnly, super::super::Access::ReadWrite] {
+        assert_eq!(super::super::open_existing(home, "state.db", access).err().as_deref(),
+            Some("secure database open unavailable"));
+    }
+}
+
+fn add_allow_ace(file: &File, sid_kind: WELL_KNOWN_SID_TYPE) {
+    add_allow_ace_with_inheritance(file, sid_kind, 0);
+}
+
+fn add_allow_ace_with_inheritance(file: &File, sid_kind: WELL_KNOWN_SID_TYPE, inheritance: u32) {
+    let mut acl = null_mut();
+    let mut security = null_mut();
+    check(unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        null_mut(), null_mut(), &mut acl, null_mut(), &mut security) }).unwrap();
+    let _security = LocalAllocation(security);
+    let mut sid = [0u32; 17];
+    let mut size = std::mem::size_of_val(&sid) as u32;
+    assert_ne!(unsafe { CreateWellKnownSid(sid_kind, null_mut(), sid.as_mut_ptr().cast(), &mut size) }, 0);
+    let grant = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_GENERIC_READ, grfAccessMode: GRANT_ACCESS, grfInheritance: inheritance,
+        Trustee: TRUSTEE_W { pMultipleTrustee: null_mut(), MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID, TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstrName: sid.as_mut_ptr().cast() },
+    };
+    let mut expanded = null_mut();
+    check(unsafe { SetEntriesInAclW(1, &grant, acl, &mut expanded) }).unwrap();
+    let _expanded = LocalAllocation(expanded.cast());
+    check(unsafe { SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        null_mut(), null_mut(), expanded, null_mut()) }).unwrap();
+}
+
+fn ace_records(file: &File) -> Vec<Vec<u8>> {
+    let mut acl = null_mut();
+    let mut security = null_mut();
+    check(unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        null_mut(), null_mut(), &mut acl, null_mut(), &mut security) }).unwrap();
+    let _security = LocalAllocation(security);
+    assert!(!acl.is_null());
+    (0..unsafe { (*acl).AceCount }).map(|index| {
+        let mut raw = null_mut();
+        assert_ne!(unsafe { GetAce(acl, u32::from(index), &mut raw) }, 0);
+        let size = unsafe { (*raw.cast::<ACE_HEADER>()).AceSize } as usize;
+        unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), size).to_vec() }
+    }).collect()
+}
+
+fn has_everyone_allow(file: &File) -> bool {
+    // Binary S-1-1-0; these fixtures use only ordinary allow/deny ACEs.
+    const EVERYONE: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    ace_records(file).iter().any(|ace| {
+        ace[std::mem::offset_of!(ACE_HEADER, AceType)] == 0
+            && ace.get(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)..) == Some(EVERYONE)
+    })
+}
+
+#[test]
+fn existing_sqlite_refuses_untrusted_directory_between_database_and_boundary() {
+    use super::super::{Access, open_existing, check_home_boundary};
+    let root = home();
+    let ancestor = root.path().join("ancestor");
+    let path = ancestor.join("home");
+    std::fs::create_dir_all(&path).unwrap();
+    plain_database(&path);
+    let file = directory_acl_handle(&ancestor);
+    let user = token_information(TokenUser).unwrap();
+    assert!(!validate_security(&file, &user, false).unwrap().protected);
+    assert!(!validate_security(&directory_acl_handle(&path), &user, false).unwrap().protected);
+    assert_eq!(check_home_boundary(&path), Ok(()));
+    for access in [Access::ReadOnly, Access::ReadWrite] {
+        drop(open_existing(&path, "state.db", access).unwrap());
+    }
+    // Only the intermediate directory is untrusted; its non-inheritable ACE
+    // leaves the database directory and database themselves trusted.
+    add_allow_ace(&file, WinWorldSid);
+    validate_security(&directory_acl_handle(&path), &user, false).unwrap();
+    validate_security(&File::open(path.join("state.db")).unwrap(), &user, false).unwrap();
+    let before = dacl(&file);
+    existing_refused(&path);
+    assert!(check_home_boundary(&path).is_err());
+    assert_eq!(dacl(&file), before, "neither the opener nor diagnostic may repair ACLs");
+}
+
+#[test]
+fn check_home_boundary_is_read_only_and_refuses_untrusted_home_grants() {
+    use super::super::check_home_boundary;
+    for sid in [WinWorldSid, WinAuthenticatedUserSid] {
+        let home = home();
+        let file = directory_acl_handle(home.path());
+        let before = dacl(&file);
+        assert_eq!(check_home_boundary(home.path()), Ok(()));
+        assert_eq!(dacl(&file), before);
+        add_allow_ace(&file, sid);
+        let before = dacl(&file);
+        assert!(check_home_boundary(home.path()).is_err());
+        assert_eq!(dacl(&file), before);
+    }
+}
+
+#[test]
+fn existing_sqlite_nested_authority_validates_every_directory_through_boundary() {
+    use super::super::{Access, open_existing};
+    let home = home();
+    let authority = home.path().join("migration-authority");
+    std::fs::create_dir(&authority).unwrap();
+    plain_database(&authority);
+    std::fs::rename(authority.join("state.db"), authority.join("apply.db")).unwrap();
+    let file = directory_acl_handle(&authority);
+    let user = token_information(TokenUser).unwrap();
+    assert!(!validate_security(&file, &user, false).unwrap().protected);
+    for access in [Access::ReadOnly, Access::ReadWrite] {
+        drop(open_existing(&authority, "apply.db", access).unwrap());
+    }
+}
+
+#[test]
+fn existing_sqlite_nested_authority_refuses_untrusted_unprotected_subdirectory() {
+    use super::super::{Access, open_existing};
+    for sid in [WinWorldSid, WinAuthenticatedUserSid] {
+        let home = home();
+        let authority = home.path().join("migration-authority");
+        std::fs::create_dir(&authority).unwrap();
+        plain_database(&authority);
+        std::fs::rename(authority.join("state.db"), authority.join("apply.db")).unwrap();
+        let file = directory_acl_handle(&authority);
+        let user = token_information(TokenUser).unwrap();
+        assert!(!validate_security(&file, &user, false).unwrap().protected);
+        add_allow_ace(&file, sid);
+        let before = dacl(&file);
+        // Non-inheritable grant leaves the database itself trusted.
+        let database = File::open(authority.join("apply.db")).unwrap();
+        validate_security(&database, &user, false).unwrap();
+        for access in [Access::ReadOnly, Access::ReadWrite] {
+            assert!(open_existing(&authority, "apply.db", access).is_err());
+        }
+        assert_eq!(dacl(&file), before);
+    }
+}
+
+#[test]
+fn existing_sqlite_protected_home_blocks_late_ancestor_inheritance() {
+    use super::super::{Access, open_existing};
+    for wal in [false, true] {
+        let home = home();
+        let path = home.path();
+        let parent = home._parent.path();
+        plain_database(path);
+        let db = open_existing(path, "state.db", Access::ReadWrite).unwrap();
+        let home_acl = dacl(db._directory.directory_file());
+        let database_acl = dacl(&db._file);
+        // A sibling proves the ancestor's change actually propagates.
+        let control = parent.join("inheritance-control");
+        std::fs::create_dir(&control).unwrap();
+        plain_database(&control);
+        add_allow_ace_with_inheritance(&directory_acl_handle(parent), WinWorldSid,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
+        assert!(has_everyone_allow(&File::open(control.join("state.db")).unwrap()));
+        assert_eq!(dacl(db._directory.directory_file()), home_acl);
+        assert_eq!(dacl(&db._file), database_acl);
+        assert!(!has_everyone_allow(db._directory.directory_file()));
+        assert!(!has_everyone_allow(&db._file));
+        // Exercise journals opened lazily after the ancestor ACL change.
+        if wal { db.execute_batch("PRAGMA journal_mode=WAL").unwrap(); }
+        db.execute_batch("BEGIN IMMEDIATE; INSERT INTO example VALUES(2)").unwrap();
+        let user = token_information(TokenUser).unwrap();
+        for suffix in if wal { vec!["-wal", "-shm"] } else { vec!["-journal"] } {
+            let sidecar = db._directory.open_read_checked(&format!("state.db{suffix}"), true)
+                .unwrap().expect("write transaction must create sidecar");
+            assert!(!has_everyone_allow(&sidecar));
+            validate_security(&sidecar, &user, false).unwrap();
+        }
+        db.execute_batch("COMMIT").unwrap();
+        for access in [Access::ReadOnly, Access::ReadWrite] {
+            let fresh = open_existing(path, "state.db", access).unwrap();
+            assert_eq!(fresh.query_row("SELECT COUNT(*) FROM example", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        }
+    }
+}
+
+#[test]
+fn existing_sqlite_missing_database_and_directory_are_never_created() {
+    let home = home();
+    existing_refused(home.path());
+    assert!(!home.path().join("state.db").exists());
+    assert!(!home.path().join(super::super::PRIVATE_DIRECTORY).exists());
+    let missing = home.path().join("missing");
+    existing_refused(&missing);
+    assert!(!missing.exists());
+}
+
+#[test]
+fn existing_sqlite_accepts_plain_inherited_database_and_enforces_access() {
+    use super::super::{Access, open_existing};
+    let home = home();
+    plain_database(home.path());
+    let db = open_existing(home.path(), "state.db", Access::ReadOnly).unwrap();
+    let user = token_information(TokenUser).unwrap();
+    validate_security(&db._file, &user, false).unwrap();
+    // The fixture really has an inherited, unprotected DACL.
+    assert!(validate_security(&db._file, &user, true).is_err());
+    assert_eq!(db.query_row("SELECT value FROM example", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(db.execute("INSERT INTO example VALUES(2)", []).unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly));
+    drop(db);
+    let mut db = open_existing(home.path(), "state.db", Access::ReadWrite).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute("INSERT INTO example VALUES(2)", []).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM example", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    assert!(!home.path().join(super::super::PRIVATE_DIRECTORY).exists());
+}
+
+#[test]
+fn existing_sqlite_pins_database_directory_and_ancestors_until_close() {
+    use super::super::{Access, open_existing};
+    for access in [Access::ReadOnly, Access::ReadWrite] {
+        let root = home();
+        let ancestor = root.path().join("ancestor");
+        let home = ancestor.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        plain_database(&home);
+        let path = home.join("state.db");
+        let db = open_existing(&home, "state.db", access).unwrap();
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(std::fs::rename(&path, home.join("moved.db")).is_err());
+        assert!(std::fs::rename(&home, ancestor.join("moved-home")).is_err());
+        assert!(std::fs::rename(&ancestor, root.path().join("moved-ancestor")).is_err());
+        drop(db);
+        std::fs::rename(&path, home.join("moved.db")).unwrap();
+        std::fs::remove_file(home.join("moved.db")).unwrap();
+        std::fs::rename(&home, ancestor.join("moved-home")).unwrap();
+        std::fs::rename(&ancestor, root.path().join("moved-ancestor")).unwrap();
+    }
+}
+
+#[test]
+fn existing_sqlite_refuses_hardlinked_database() {
+    let home = home();
+    plain_database(home.path());
+    std::fs::hard_link(home.path().join("state.db"), home.path().join("alias.db")).unwrap();
+    existing_refused(home.path());
+}
+
+#[test]
+fn existing_sqlite_refuses_untrusted_database_and_sidecar_grants_without_repair() {
+    for sid in [WinWorldSid, WinAuthenticatedUserSid] {
+        for suffix in ["", "-wal", "-journal", "-shm"] {
+            let home = home();
+            plain_database(home.path());
+            let path = home.path().join(format!("state.db{suffix}"));
+            if !suffix.is_empty() { std::fs::write(&path, []).unwrap(); }
+            let file = OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&path).unwrap();
+            add_allow_ace(&file, sid);
+            let before = dacl(&file);
+            existing_refused(home.path());
+            assert_eq!(dacl(&file), before);
+        }
+    }
+}
+
+#[test]
+fn existing_sqlite_refuses_untrusted_directory_grants_without_repair() {
+    for sid in [WinWorldSid, WinAuthenticatedUserSid] {
+        let home = home();
+        plain_database(home.path());
+        let file = directory_acl_handle(home.path());
+        // Non-inheritable grant: only the parent, not the database, is unsafe.
+        add_allow_ace(&file, sid);
+        let before = dacl(&file);
+        existing_refused(home.path());
+        assert_eq!(dacl(&file), before);
+    }
+}
+
+#[test]
+fn existing_sqlite_refuses_directory_database_and_junction_ancestor() {
+    let home = home();
+    std::fs::create_dir(home.path().join("state.db")).unwrap();
+    existing_refused(home.path());
+    let outside = home.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    plain_database(&outside);
+    let alias = home.path().join("alias");
+    junction(&outside, &alias);
+    existing_refused(&alias);
+    std::fs::remove_dir(&alias).unwrap();
+}
+
+#[test]
+fn existing_sqlite_refuses_invalid_home_and_names() {
+    use super::super::{Access, open_existing};
+    for path in ["relative", "C:relative", "\\\\server\\share\\home", "\\\\?\\UNC\\server\\share",
+        "\\\\.\\C:\\home", "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1", "C:\\home\\..\\other", "C:\\home\\.\\other"] {
+        existing_refused(Path::new(path));
+    }
+    let home = home();
+    for name in ["../state.db", "state.db:stream", "NUL", "state.db."] {
+        for access in [Access::ReadOnly, Access::ReadWrite] {
+            assert_eq!(open_existing(home.path(), name, access).err().as_deref(),
+                Some("secure database open unavailable"));
+        }
+    }
+}
+
+#[test]
+fn existing_sqlite_confirmation_store_retains_connection_guard() {
+    use duduclaw_migration::confirmation::ConfirmationStore;
+    let home = home();
+    let path = home.path().join("state.db");
+    drop(ConfirmationStore::from_connection(rusqlite::Connection::open(&path).unwrap()).unwrap());
+    let db = super::super::open_existing(home.path(), "state.db", super::super::Access::ReadOnly).unwrap();
+    let store = ConfirmationStore::from_read_only_connection(db).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    assert!(std::fs::rename(&path, home.path().join("moved.db")).is_err());
+    assert!(std::fs::remove_file(&path).is_err());
+    drop(store);
+    std::fs::rename(&path, home.path().join("moved.db")).unwrap();
+}

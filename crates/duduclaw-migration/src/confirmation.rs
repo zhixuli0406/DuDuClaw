@@ -184,7 +184,7 @@ pub fn verify_item_binding(item: &ConfirmationItem) -> Result<()> {
 #[path = "confirmation_effects.rs"]
 mod effects;
 
-pub struct ConfirmationStore { conn: Connection }
+pub struct ConfirmationStore<C = Connection> { conn: C }
 impl ConfirmationStore {
     /// Opens only a store already initialized in a fresh gateway home.
     pub fn open_existing(path: &std::path::Path) -> Result<Self> {
@@ -204,14 +204,13 @@ impl ConfirmationStore {
         conn.query_row("SELECT COUNT(*) FROM migration_proposals", [], |r| r.get::<_, u64>(0))?;
         Ok(Self { conn })
     }
-    /// [`Self::open_read_only`] for a connection the caller already opened
-    /// read-only through its own hardened (no-follow, owner/mode/inode
-    /// checked) opener. Never creates or writes; a writable connection is
-    /// refused so this cannot become a schema-creating side door.
-    pub fn from_read_only_connection(conn: Connection) -> Result<Self> {
-        if !conn.is_readonly("main")? { return Err(ConfirmationError::Storage); }
-        conn.query_row("SELECT COUNT(*) FROM migration_proposals", [], |r| r.get::<_, u64>(0))?;
-        Ok(Self { conn })
+    /// [`Self::open_read_only`] for an owned connection or guard opened by the
+    /// caller's hardened opener. Retains the guard for the store's entire life.
+    /// Never creates or writes; a writable connection is refused.
+    pub fn from_read_only_connection<C: std::borrow::Borrow<Connection>>(conn: C) -> Result<ConfirmationStore<C>> {
+        if !conn.borrow().is_readonly("main")? { return Err(ConfirmationError::Storage); }
+        conn.borrow().query_row("SELECT COUNT(*) FROM migration_proposals", [], |r| r.get::<_, u64>(0))?;
+        Ok(ConfirmationStore { conn })
     }
     /// The caller supplies a freshly created gateway-owned database, never legacy
     /// input. File ownership and exclusive migration mode are installer obligations.
@@ -232,23 +231,6 @@ impl ConfirmationStore {
                 fingerprint BLOB NOT NULL, PRIMARY KEY(id, revision, field));")?;
         effects::schema(&conn)?;
         Ok(Self { conn })
-    }
-
-    pub fn list(&self) -> Result<Vec<ConfirmationItem>> {
-        let (count, bytes) = usage(&self.conn)?;
-        if count > MAX_CONFIRMATIONS || bytes > MAX_CONFIRMATION_STORE_BYTES {
-            return Err(ConfirmationError::Limit);
-        }
-        let mut query = self.conn.prepare("SELECT item FROM migration_proposals ORDER BY id, revision")?;
-        let rows = query.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| {
-            let item: ConfirmationItem = serde_json::from_str(&row?)?;
-            item.validate().map_err(|_| ConfirmationError::Invalid)?;
-            if digest(item.category, &item.fields)? != item.binding.proposal_digest {
-                return Err(ConfirmationError::Stale);
-            }
-            Ok(item)
-        }).collect()
     }
 
     pub fn stage_proposal(&mut self, operation_id: ProposalOperationId,
@@ -636,13 +618,47 @@ impl ConfirmationStore {
         Ok(false)
     }
 
+    pub fn apply_receipt(&self, binding: &ProposalBinding) -> Result<Option<ProposalApplyReceipt>> {
+        let item = required(&self.conn, binding)?;
+        let Some(value) = step(&self.conn, binding)? else { return Ok(None); };
+        let step = match value {
+            0 => ProposalApplyStep::Staged, 1 => ProposalApplyStep::Published,
+            2 => ProposalApplyStep::ReadBack, 3 => ProposalApplyStep::Disabled,
+            _ => return Err(ConfirmationError::Invalid),
+        };
+        Ok(Some(ProposalApplyReceipt { binding: *binding, category: item.category, step }))
+    }
+}
+
+// Read-only consumers can retain a platform-specific connection guard without
+// extracting SQLite and prematurely releasing its filesystem handles.
+impl<C: std::borrow::Borrow<Connection>> ConfirmationStore<C> {
+    pub fn list(&self) -> Result<Vec<ConfirmationItem>> {
+        let conn = self.conn.borrow();
+        let (count, bytes) = usage(conn)?;
+        if count > MAX_CONFIRMATIONS || bytes > MAX_CONFIRMATION_STORE_BYTES {
+            return Err(ConfirmationError::Limit);
+        }
+        let mut query = conn.prepare("SELECT item FROM migration_proposals ORDER BY id, revision")?;
+        let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| {
+            let item: ConfirmationItem = serde_json::from_str(&row?)?;
+            item.validate().map_err(|_| ConfirmationError::Invalid)?;
+            if digest(item.category, &item.fields)? != item.binding.proposal_digest {
+                return Err(ConfirmationError::Stale);
+            }
+            Ok(item)
+        }).collect()
+    }
+
     /// The approval record of this exact binding (F6 §3.12: the retire
     /// approver sent with `Action::Retire`): the actor of its latest
     /// `approved` audit event. `None` before approval; a stored actor that is
     /// not 16 bytes is `Invalid` (never treated as absent).
     pub fn approver(&self, binding: &ProposalBinding) -> Result<Option<RequestId>> {
-        required(&self.conn, binding)?;
-        let actor: Option<Option<Vec<u8>>> = self.conn.query_row(
+        let conn = self.conn.borrow();
+        required(conn, binding)?;
+        let actor: Option<Option<Vec<u8>>> = conn.query_row(
             "SELECT actor FROM migration_confirmation_audit WHERE proposal_id=?1 AND revision=?2 AND digest=?3
              AND event='approved' ORDER BY sequence DESC LIMIT 1",
             params![binding.operation_id.proposal_id.0.as_slice(), binding.operation_id.revision,
@@ -655,17 +671,6 @@ impl ConfirmationStore {
                 Ok(Some(RequestId(bytes)))
             }
         }
-    }
-
-    pub fn apply_receipt(&self, binding: &ProposalBinding) -> Result<Option<ProposalApplyReceipt>> {
-        let item = required(&self.conn, binding)?;
-        let Some(value) = step(&self.conn, binding)? else { return Ok(None); };
-        let step = match value {
-            0 => ProposalApplyStep::Staged, 1 => ProposalApplyStep::Published,
-            2 => ProposalApplyStep::ReadBack, 3 => ProposalApplyStep::Disabled,
-            _ => return Err(ConfirmationError::Invalid),
-        };
-        Ok(Some(ProposalApplyReceipt { binding: *binding, category: item.category, step }))
     }
 }
 

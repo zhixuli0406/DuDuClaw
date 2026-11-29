@@ -566,6 +566,13 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
     }
 
+    // Diagnose the effective, post-restore home before authority stores
+    // initialize or background readers start. Never change owners or ACLs.
+    #[cfg(windows)]
+    if let Err(error) = crate::fs_safe::sqlite::check_home_boundary(&home_dir) {
+        warn!(%error, "Features that read authority databases (users.db etc.) stay unavailable on Windows until the DuDuClaw home and its parent folders up to the nearest protected folder (normally the user profile) grant access only to the current user, SYSTEM and Administrators");
+    }
+
     if singleton_held {
         duduclaw_core::root_key::recovery::initialize(&home_dir);
     }
