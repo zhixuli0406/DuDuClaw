@@ -6,7 +6,7 @@ use duduclaw_core::EditionProfile;
 const GET: &str = "agents.main_access.get";
 const SET: &str = "agents.main_access.set";
 const RISK_NOTICE: &str = "被加入的人可以和主要 AI 員工對話、交辦工作，也可能問到它記得的內容（包含管理員和它的對話）。建立員工、改其他員工設定、排程仍只限管理員。";
-const INEFFECTIVE_REASON: &str = "目前沒有啟用受保護模式，名單暫時不會生效；只有管理員能使用主要 AI 員工。啟用受保護模式後，名單內的成員才能和主要 AI 員工對話、交辦工作。";
+const INEFFECTIVE_REASON: &str = "名單要在原生 Linux 員工隔離（每位 AI 員工使用自己的系統帳號）啟用後才會生效；這個隔離架構目前客戶主機還無法啟用，所以名單暫時不會生效，只有管理員能使用主要 AI 員工。";
 
 async fn remove_shell(f: &Fixture, agent: &str) {
     let path = f.home.join("agents").join(agent).join("agent.toml");

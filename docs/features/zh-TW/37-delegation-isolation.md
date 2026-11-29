@@ -173,7 +173,7 @@ allow = [
 
 **員工頁 → 總覽 → 委派範圍（v1.82.0）。** 唯讀卡片（`delegation.effective {agent_id}`，管理員與有權查看該員工的經理）顯示這位員工實際適用的政策、來自全公司設定還是員工自己的 `[permissions] can_send_cross_agent` 開關（`false` 會讓這位員工視為 `none`）、能否建立員工、和他有關的配對（不生效的另外列出），以及設定問題（`config_error`／政策值警告）。寫錯的配對設定所產生的警告會引用原始內容，可能出現任何員工的 id，所以卡片只收到數量（`allow_warning_count`，顯示「委派設定有 N 則警告，管理員可以到「設定」查看」）；原文只給管理員查看者（`allow_warnings`），`delegation.get`（僅管理員）照舊有完整警告。設定問題也一樣：`config_error` 只是一個類別，`unreadable`／`unparsable`（config.toml）、`permissions_unreadable`（這位員工的 `[permissions]`）或 `unknown`，卡片依類別顯示固定說明，因為詳細原因可能引用設定檔原文（TOML 解析錯誤的片段）。詳細原因只給管理員查看者（`config_error_detail`），卡片不顯示；管理員可在「設定 → 進階設定 → 委派權限」透過 `delegation.get` 看到。
 
-卡片也會顯示角色例外，以及單向配對的「可交辦給」與「可接收自」。這是資格提示；每次請求仍會檢查當下的帳號與工作來源。
+卡片也會顯示角色例外，以及單向配對的「可交辦給」與「可接受來自」。這是資格提示；每次請求仍會檢查當下的帳號與工作來源。
 
 ---
 

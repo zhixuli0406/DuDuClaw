@@ -11,7 +11,7 @@ const UNAVAILABLE: &str = "無法讀取主要 AI 員工開放名單，請稍後�
 const SAVE_FAILED: &str = "無法儲存主要 AI 員工開放名單，請稍後再試。";
 const INVALID_USERS: &str = "請提供成員編號陣列，每個編號都必須是非空白文字，最多 500 筆。";
 const MAX_USERS: usize = 500;
-const INEFFECTIVE_REASON: &str = "目前沒有啟用受保護模式，名單暫時不會生效；只有管理員能使用主要 AI 員工。啟用受保護模式後，名單內的成員才能和主要 AI 員工對話、交辦工作。";
+const INEFFECTIVE_REASON: &str = "名單要在原生 Linux 員工隔離（每位 AI 員工使用自己的系統帳號）啟用後才會生效；這個隔離架構目前客戶主機還無法啟用，所以名單暫時不會生效，只有管理員能使用主要 AI 員工。";
 
 fn list_payload(db: &duduclaw_auth::UserDb) -> Result<Value, &'static str> {
     let (entries, hash) = db.main_agent_users_display_with_hash().map_err(|_| UNAVAILABLE)?;
