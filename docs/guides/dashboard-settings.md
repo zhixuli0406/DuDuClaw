@@ -5,7 +5,7 @@
 | Location | Controls and current availability |
 |---|---|
 | Members (`/manage/users`) → Manager row → Department management grants | Choose schedules, automation rules, skills, usage and outbound-data review. Adding access requires confirmation; revocation leaves existing schedules running. |
-| Main AI employee edit page → Who may use | Admin maintains the initially empty list for conversations and ordinary work. It applies only in protected mode with isolated employee execution; otherwise these entry points remain Admin-only. |
+| Main AI employee edit page → Who may use | Admin maintains the initially empty list for conversations and ordinary work. It applies only in protected mode with isolated employee execution; otherwise these entry points remain Admin-only. Customer hosts cannot enable native Linux employee isolation yet, so in this release the list can be saved but does not take effect. |
 | Automation (`/routines`) | Granted Managers manage eligible routines, reminders and scheduled assignments by department; new routines are prompt-only. Department automation rules offers only task created, task updated and task status changed. Members have the read-only Rules affecting my AI employees tab. Schedules can show Creator no longer has access. Employees needing an Admin org sync are counted in a notice. |
 | Skills | Granted Managers can switch skills on or off, remove, restore and choose **Request installation** for an employee. Installation still requires Admin approval. |
 | Budget / billing → Department usage | Granted Managers can choose a department and 7, 30 or 90 days, then read per-employee usage, totals and recent records. They cannot change budgets through this grant. |
@@ -885,7 +885,7 @@ Off by default. Admin only. The section is written only through its own settings
 
 Any read or parse error, an unknown key or value turns the feature off; the screen then shows every T2 category as needing a second confirmation and refuses to save until the file is fixed. Every change is logged and audited as `approval_chat_admin_settings_changed`. The section also lists Admins who have not proven a chat account yet and whether the confirmation link is usable (it needs an external https address).
 
-**My Connections → Chat accounts (Admins).** Generate a code, paste it in a private chat with the listed bot or Chat app within 10 minutes, then come back and confirm "this is me". A binding filled in by an Admin shows "not self-confirmed" on the Members page. **Cancel chat approval eligibility** clears only the proof.
+**My Connections → Chat account links (administrators).** Generate a code, paste it in a private chat with the listed bot or Chat app within 10 minutes, then come back and confirm "this is me". A binding filled in by an Admin shows "not self-confirmed" on the Members page. **Cancel chat approval eligibility** clears only the proof.
 
 `approvals.list {status?, limit?, agent_id?, action_kind?}` accepts `status: "pending"` (default) or `"decided"`. Decided history requires a live Admin, defaults to 50 rows and is newest first. `limit` must be 1–100; pending requests have no limit unless supplied. `approvals.list` and `approvals.get {id}` include `decided_at` and nullable `execution_result` on visible rows. For `admin_ai_settings`, the latter is `{outcome, reason, completed, not_executed, message, items:[{seq,result,error}]}`; `outcome` is `complete`, `partial` or `voided`. Other categories return `null`; restricted card projections can also return `null`.
 
