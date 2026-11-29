@@ -212,11 +212,11 @@ function InventoryRow({ entry }: { entry: CredentialEntry }) {
   const intl = useIntl();
   const Icon = sourceIcon[entry.source] ?? HelpCircle;
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-surface-border bg-card px-3 py-2 text-sm">
-      <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+    <div className="flex flex-col gap-1.5 rounded-lg border border-surface-border bg-card px-3 py-2 text-sm sm:flex-row sm:items-center sm:justify-between sm:gap-2">
+      <code className="min-w-0 truncate font-mono text-xs text-foreground sm:flex-1">
         {entry.path}
       </code>
-      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:shrink-0 sm:justify-end">
         {entry.source_kind === 'config' && (
           <Badge variant="secondary">{intl.formatMessage({ id: 'security.credentialAudit.source.config' })}</Badge>
         )}
