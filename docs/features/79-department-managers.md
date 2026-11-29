@@ -72,7 +72,7 @@ Signed-in dashboard members can read company-wide and department rules that assi
 
 The Enterprise main AI employee access list is empty by default, leaving access with Admins. An Admin may add active members to chat with it and hand it ordinary, non-scheduled work. Adding people requires reading the risk note and ticking **I understand**; changes are audited. Inactive or deleted accounts are removed from the list.
 
-The list takes effect only in protected mode with isolated employee execution. Otherwise, only Admins can use the main AI employee through these entry points. The settings response explains why the saved list is inactive. Removing command tools does not activate it. Personal API keys can never use the main AI employee, even for a listed person or an Admin.
+The list takes effect only in protected mode with isolated employee execution. Customer hosts cannot enable native Linux employee isolation yet, so in this release the list can be saved but does not take effect. Otherwise, only Admins can use the main AI employee through these entry points. The settings response explains why the saved list is inactive. Removing command tools does not activate it. Personal API keys can never use the main AI employee, even for a listed person or an Admin.
 
 Listed people may be able to ask about what the main employee remembers, including its conversations with Admins. Consider this before adding anyone. Scheduling the main employee, creating employees and changing employee settings remain Admin-only. When the main employee works for a listed non-Admin person, administrator tools are unavailable; an attempt is refused with “This action requires the administrator to perform it personally.” (「這個動作需要管理員本人操作。」).
 
