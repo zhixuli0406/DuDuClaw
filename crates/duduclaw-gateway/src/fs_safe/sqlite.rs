@@ -10,7 +10,7 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Connection;
 #[cfg(all(test, windows))]
-pub(crate) use windows::tests::home as existing_test_home;
+pub(crate) use windows::tests::{home as existing_test_home, TestHome as ExistingTestHome};
 
 // Windows databases created by open() and their sidecars live below this
 // protected DACL boundary, so later home ACL inheritance cannot expose them.

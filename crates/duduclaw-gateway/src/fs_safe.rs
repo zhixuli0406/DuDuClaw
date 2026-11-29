@@ -39,6 +39,29 @@ pub(crate) fn private_test_home() -> io::Result<tempfile::TempDir> {
     builder.tempdir_in(std::env::temp_dir().canonicalize()?)
 }
 
+/// A gateway home with a protected Windows ACL and unchanged Unix tempdir semantics.
+#[cfg(test)]
+pub(crate) struct GatewayTestHome {
+    #[cfg(windows)]
+    inner: sqlite::ExistingTestHome,
+    #[cfg(not(windows))]
+    inner: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl GatewayTestHome {
+    pub(crate) fn path(&self) -> &std::path::Path { self.inner.path() }
+}
+
+#[cfg(test)]
+pub(crate) fn gateway_test_home() -> GatewayTestHome {
+    #[cfg(windows)]
+    let inner = sqlite::existing_test_home();
+    #[cfg(not(windows))]
+    let inner = tempfile::tempdir().unwrap();
+    GatewayTestHome { inner }
+}
+
 pub(crate) fn refused(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, msg.into())
 }

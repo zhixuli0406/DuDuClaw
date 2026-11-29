@@ -3052,8 +3052,8 @@ mod tests {
         json.as_object().cloned().unwrap_or_default()
     }
 
-    async fn params_engine() -> (tempfile::TempDir, AutopilotEngine, Arc<MessageQueue>) {
-        let home = tempfile::tempdir().unwrap();
+    async fn params_engine() -> (crate::fs_safe::GatewayTestHome, AutopilotEngine, Arc<MessageQueue>) {
+        let home = crate::fs_safe::gateway_test_home();
         let store = Arc::new(AutopilotStore::open(home.path()).unwrap());
         let tasks = Arc::new(TaskStore::open(home.path()).unwrap());
         let queue = Arc::new(MessageQueue::open(home.path()).unwrap());
