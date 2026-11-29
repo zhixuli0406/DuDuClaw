@@ -397,7 +397,12 @@ fn person_home(url: &str) -> tempfile::TempDir {
     std::fs::write(path, format!("[general]\ndefault_agent='bot'\n{raw}\n[odoo_access]\ncompany_key_agents=['bot']\npermission_mode='follow_odoo_account'\npermission_mode_ack={{by='owner',at='2026-11-01T00:00:00Z'}}\nalways_refuse=['unlink:*']\n")).unwrap();
     // Neither this file nor a synthetic employee's config is usable. Person
     // calls must still work without parsing them or the employee autonomy chain.
-    for name in ["bot", "person-key", "person:alice"] {
+    let mut names = vec!["bot", "person-key"];
+    // ':' is not valid in a Windows path component.
+    if cfg!(unix) {
+        names.push("person:alice");
+    }
+    for name in names {
         let dir = home.path().join("agents").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("agent.toml"), "not valid TOML [").unwrap();
