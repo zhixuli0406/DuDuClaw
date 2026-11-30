@@ -133,7 +133,11 @@ async fn native_mcp_team_manager_uses_host_authority() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     duduclaw_core::ensure_identity_key(&home).unwrap();
-    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+    };
     let registry =
         PublicKeyRegistry::new().with_key("obo-test", key.verifying_key().to_bytes().to_vec());
     duduclaw_license::storage::save_to(

@@ -99,7 +99,11 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     fn fixture() -> (SigningKey, PublicKeyRegistry, License) {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry = PublicKeyRegistry::new().with_key("test", key.verifying_key().to_bytes());
         let mut license = License::new("sub", "customer", crate::LicenseTier::SelfHostPro,
             "old", chrono::Duration::days(30), "test");

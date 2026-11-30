@@ -125,7 +125,11 @@ mod tests {
 
     #[test]
     fn signed_crl_verifies_with_registered_key() {
-        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let pubkey = signing_key.verifying_key();
         let crl = sign_with(
             &signing_key,
@@ -142,7 +146,11 @@ mod tests {
 
     #[test]
     fn signed_crl_rejects_unknown_public_key_id() {
-        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let pubkey = signing_key.verifying_key();
         let crl = sign_with(&signing_key, vec![], "v99");
         let registry = PublicKeyRegistry::new().with_key("v1", pubkey.to_bytes().to_vec());
@@ -153,7 +161,11 @@ mod tests {
 
     #[test]
     fn signed_crl_rejects_tampered_revoked_list() {
-        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let pubkey = signing_key.verifying_key();
         let mut crl = sign_with(&signing_key, vec!["sub_real".into()], "v1");
         let registry = PublicKeyRegistry::new().with_key("v1", pubkey.to_bytes().to_vec());
@@ -166,8 +178,16 @@ mod tests {
 
     #[test]
     fn signed_crl_rejects_wrong_signing_key() {
-        let real_key = SigningKey::generate(&mut rand::rngs::OsRng);
-        let attacker_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let real_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
+        let attacker_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let crl = sign_with(&attacker_key, vec!["sub_x".into()], "v1");
         let registry =
             PublicKeyRegistry::new().with_key("v1", real_key.verifying_key().to_bytes().to_vec());
@@ -178,7 +198,11 @@ mod tests {
 
     #[test]
     fn is_stale_after_ttl() {
-        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let mut crl = sign_with(&signing_key, vec![], "v1");
         crl.generated_at = Utc::now() - Duration::seconds(crl.ttl_seconds as i64 + 5);
         assert!(crl.is_stale());
@@ -186,7 +210,11 @@ mod tests {
 
     #[test]
     fn is_not_stale_when_fresh() {
-        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let crl = sign_with(&signing_key, vec![], "v1");
         assert!(!crl.is_stale());
     }

@@ -15,7 +15,7 @@ test-support = []
 
 [dependencies]
 # Crypto: verification only (signing key stays in commercial/duduclaw-license)
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
 sha2 = "0.10"
 
 # Serialization
@@ -54,5 +54,5 @@ libc = "0.2"
 winapi = { version = "0.3", features = ["iphlpapi", "iptypes", "ws2def", "winerror"] }
 
 [dev-dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
 rand = "0.8"

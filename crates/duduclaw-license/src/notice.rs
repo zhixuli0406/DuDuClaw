@@ -186,7 +186,11 @@ mod tests {
     }
 
     fn setup() -> (SigningKey, PublicKeyRegistry) {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry =
             PublicKeyRegistry::new().with_key("v1", key.verifying_key().to_bytes().to_vec());
         (key, registry)
