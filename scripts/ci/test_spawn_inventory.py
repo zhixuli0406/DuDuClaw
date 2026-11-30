@@ -226,10 +226,19 @@ class SpawnInventoryTests(unittest.TestCase):
         self.assertTrue(all("changed process effects" in error
                             for error in check(sites, self.registry(unbound))))
 
+    def test_model_bound_wrapper_keeps_caller_inventoried(self):
+        sites = self.scan('''async fn launch() {
+            crate::process_group::spawn_model_bound(cmd, EmployeeMain, binding).await;
+        }''')
+        self.assertEqual([(site.symbol, site.apis) for site in sites], [
+            (self.path + "::launch", {"backend_spawn_model_bound": 1}),
+        ])
+        self.assertTrue(any("unclassified" in error for error in check(sites, self.registry([]))))
+
     def test_bound_wrappers_and_collectors_are_inventoried(self):
         for api in ("spawn_bound", "spawn_pty_bound", "spawn_class_bound",
                     "output_for_model_bound", "collect_codex_output_bound",
-                    "spawn_and_handshake_bound", "spawn_with_binding"):
+                    "spawn_and_handshake_bound", "spawn_with_binding", "spawn_model_bound"):
             for prefix in ("", "Self::", "BackendChild::", "crate::process_group::"):
                 with self.subTest(api=api, prefix=prefix):
                     sites = self.scan(f'async fn launch() {{ {prefix}{api}(cmd, binding).await; }}')

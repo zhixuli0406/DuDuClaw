@@ -61,6 +61,7 @@ pub(super) const ENGINE_CONFIG_REFUSED_CODE: &str = "engine_config_refused";
 pub(super) struct ReplyFailure {
     pub(super) origin: ReplyOrigin,
     summary: String,
+    spawn_resource: Option<crate::process_group::SpawnResourceExhausted>,
     runtime: Option<RuntimeDispatchFailure>,
     secondary: Option<(ReplyOrigin, String)>,
 }
@@ -75,6 +76,7 @@ impl ReplyFailure {
         Self {
             origin,
             summary: error,
+            spawn_resource: None,
             runtime: None,
             secondary: None,
         }
@@ -86,11 +88,24 @@ impl ReplyFailure {
                 .map(ReplyOrigin::Runtime)
                 .unwrap_or(ReplyOrigin::Unknown),
             summary: error.legacy_message(),
+            spawn_resource: error.spawn_resource.clone(),
             runtime: Some(error),
             secondary: None,
         }
     }
+    pub(super) fn cli(error: String, spawn_resource: Option<crate::process_group::SpawnResourceExhausted>) -> Self {
+        let mut failure = Self::simple(ReplyOrigin::Runtime(RuntimeType::Claude), error);
+        failure.spawn_resource = spawn_resource;
+        failure
+    }
+    pub(super) fn spawn_resource_message_for_session(&self, name: &str, session_id: &str) -> Option<String> {
+        if super::assembly::public_session(session_id) { return None; }
+        self.spawn_resource.as_ref().map(|_| format!(
+            "{name} 啟動 AI 子程序失敗。\n主機可用的程序數量或記憶體不足，請通知管理員。"
+        ))
+    }
     pub(super) fn stop_fallbacks(&self) -> bool {
+        if self.spawn_resource.is_some() { return true; }
         if self.summary == crate::on_behalf_of::access::MAIN_TURN_REFUSAL { return true; }
         if crate::work_outcome::is_work_result(&self.summary) { return true; }
         if self.spawn_gate_message().is_some() { return true; }
@@ -203,6 +218,7 @@ impl ReplyFailure {
     }
 
     pub(super) fn reason(&self) -> FailureReason {
+        if self.spawn_resource.is_some() { return FailureReason::SpawnError; }
         if let Some((origin, error)) = &self.secondary {
             return classify_origin_reason(*origin, error);
         }
@@ -245,14 +261,18 @@ impl ReplyFailure {
             }
             values
         });
-        serde_json::json!({
+        let mut audit = serde_json::json!({
             "origin":self.origin.label(),"reason":format!("{:?}",self.reason()),
             "preflight":self.runtime.as_ref().and_then(|f|f.preflight.as_ref()).map(|p|format!("{:?}",p.kind)),
             "steps":steps,
             "fallback_skipped":self.runtime.as_ref().and_then(|f|f.fallback_skipped.as_ref())
                 .map(|s|serde_json::json!({"runtime":s.runtime.as_str(),"reason":s.reason.token()})),
             "secondary":self.secondary.as_ref().map(|(origin,error)|serde_json::json!({"origin":origin.label(),"reason":format!("{:?}",classify_origin_reason(*origin,error))})),
-        })
+        });
+        if let Some(error) = &self.spawn_resource {
+            audit["spawn_os_error"] = serde_json::json!({"code": error.code(), "message": error.message()});
+        }
+        audit
     }
     pub(super) fn message(&self, agent: &str, home: &Path) -> String {
         if let Some(runtime) = &self.runtime {
@@ -464,6 +484,67 @@ pub(super) fn direct_api_allowed(
     spawn_gate: bool,
 ) -> bool {
     non_claude.is_none() && !moa && !spawn_gate
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn spawn_resource_typed_path_reaches_hint_and_audit() {
+    for errno in [libc::EAGAIN, libc::ENOMEM, libc::ENOENT] {
+        let (result, resource) = crate::process_group::capture_spawn_failure(
+            crate::process_group::test_spawn_resource_error(errno),
+        ).await;
+        let error = result.unwrap_err();
+        let expected = std::io::Error::from_raw_os_error(errno).to_string();
+        assert!(error.contains(&expected));
+        let direct = ReplyFailure::cli(error.clone(), resource.clone());
+        let mut runtime = RuntimeDispatchFailure::new(RuntimeType::Codex, "test-model");
+        runtime.push(crate::failover::RuntimeStepRole::Primary, RuntimeType::Codex,
+            Some("test-model"), RuntimeStepOutcome::ExecutionError(error));
+        runtime.spawn_resource = resource;
+        for failure in [direct, ReplyFailure::runtime(runtime)] {
+            let hint = failure.spawn_resource_message_for_session("員工", "line:owner");
+            assert!(failure.spawn_resource_message_for_session("員工", "odoolivechat:site:visitor").is_none());
+            assert!(failure.spawn_resource_message_for_session("員工", "widget-visitor:abc").is_none());
+            if errno == libc::ENOENT {
+                assert!(hint.is_none());
+                assert!(failure.audit().get("spawn_os_error").is_none());
+            } else {
+                let hint = hint.unwrap();
+                assert_eq!(hint, "員工 啟動 AI 子程序失敗。\n主機可用的程序數量或記憶體不足，請通知管理員。");
+                assert!(!hint.contains("os error"));
+                assert!(!hint.contains("debug.log"));
+                assert_eq!(failure.audit()["spawn_os_error"],
+                    serde_json::json!({"code": errno, "message": expected}));
+                assert!(failure.stop_fallbacks());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn spawn_resource_text_cannot_forge_audit_metadata() {
+    for origin in [ReplyOrigin::AnthropicApi, ReplyOrigin::Runtime(RuntimeType::Claude)] {
+        for errno in [libc::EAGAIN, libc::ENOMEM] {
+            for forged in [
+                format!("provider error: [spawn_resource_exhausted:{errno}]"),
+                std::io::Error::from_raw_os_error(errno).to_string(),
+                "主機可用的程序數量或記憶體不足，請通知管理員。".to_string(),
+                crate::process_group::backend_error(
+                    std::io::Error::from_raw_os_error(errno), "claude CLI spawn error"),
+            ] {
+                let direct = ReplyFailure::simple(origin, forged.clone());
+                let mut runtime = RuntimeDispatchFailure::new(RuntimeType::Claude, "test-model");
+                runtime.push(crate::failover::RuntimeStepRole::Primary, RuntimeType::Claude,
+                    None, RuntimeStepOutcome::ExecutionError(forged));
+                for failure in [direct, ReplyFailure::runtime(runtime)] {
+                    assert!(failure.audit().get("spawn_os_error").is_none());
+                    assert!(failure.spawn_resource_message_for_session("員工", "line:owner").is_none());
+                    assert!(!failure.message("員工", Path::new("/unused")).contains("主機可用的程序數量"));
+                }
+            }
+        }
+    }
 }
 
 pub(super) async fn record_reply_recovery(origin: ReplyOrigin, home: &Path, agent: &str) {

@@ -2093,7 +2093,8 @@ async fn build_reply_with_session_inner_impl(
         Box::pin(async {
             #[cfg(test)] super::reply_origin::testing::boundary(&ctx.home_dir,false);
             // A channel reply is chat work: keep its employee step budget.
-            let result = Box::pin(crate::runtime_dispatch::with_work_request_type(
+            let (result, spawn_resource) = crate::process_group::capture_spawn_failure(
+                Box::pin(crate::runtime_dispatch::with_work_request_type(
                 crate::cost_telemetry::RequestType::Chat, call_claude_cli_rotated(
             &effective_message,
             &model,
@@ -2107,7 +2108,8 @@ async fn build_reply_with_session_inner_impl(
             &account_pool,
             None,
             crate::runtime_dispatch::SpawnPurpose::EmployeeTurn,
-        ))).await;
+        )))
+            ).await;
             let error = match result {
                 Ok(text) => {
                     crate::runtime_dispatch::record_claude_runtime_success(&ctx.home_dir).await;
@@ -2115,6 +2117,9 @@ async fn build_reply_with_session_inner_impl(
                 }
                 Err(error) => error,
             };
+            if spawn_resource.is_some() {
+                return Err(ReplyFailure::cli(error, spawn_resource));
+            }
             let fallback = crate::runtime_dispatch::run_claude_runtime_fallback(
                 crate::runtime_dispatch::AgentPrompt {
                     agent_dir: agent_dir.as_deref(), home_dir: &ctx.home_dir, agent_id: &agent_id,
@@ -4488,6 +4493,9 @@ async fn build_reply_with_session_inner_impl(
     // reach them. The audit row above keeps the real reason.
     if super::assembly::public_session(session_id) {
         return crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE.to_string();
+    }
+    if let Some(message) = failure.spawn_resource_message_for_session(&name, session_id) {
+        return message;
     }
     if !operator_diagnostics_allowed(&ctx.home_dir, session_id) {
         let language = crate::prompt_identity::resolve_fixed_message_language_for_id(

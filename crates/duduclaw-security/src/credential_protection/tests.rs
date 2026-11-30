@@ -399,7 +399,7 @@ fn state_messages_describe_the_actual_backend() {
 #[test]
 fn every_root_refusal_has_plain_chinese_text() {
     for code in ["inactive", "fd_contract", "fd_stat", "fd_type", "fd_owner", "fd_mode",
-        "fd_links", "fd_size", "fd_read", "not_pid_one", "user_ids", "group_ids", "proc_status",
+        "fd_links", "fd_size", "fd_read", "not_pid_one", "init_parent", "user_ids", "group_ids", "proc_status",
         "no_new_privs", "cap_inh", "cap_prm", "cap_eff", "cap_bnd", "cap_amb", "dumpable",
         "key_path_accessible", "docker_socket", "docker_host",
         "mode", "not_systemd_child", "cgroup_v1", "cgroup_unit", "exe_stat", "exe_type", "exe_owner", "exe_writable", "exe_ancestor_type", "exe_ancestor_owner", "exe_ancestor_writable", "supplementary_groups", "engine_socket_reachable", "engine_socket", "mount_scan_incomplete"] {

@@ -59,6 +59,7 @@ const ROOT_KEY_REFUSALS = new Set([
   'fd_size',
   'fd_read',
   'not_pid_one',
+  'init_parent',
   'user_ids',
   'group_ids',
   'proc_status',

@@ -3556,6 +3556,7 @@
   "security.credentialProtection.refusal.fd_size": "The key file has the wrong length.",
   "security.credentialProtection.refusal.fd_read": "The key handed over at startup could not be read completely.",
   "security.credentialProtection.refusal.not_pid_one": "DuDuClaw is not the container’s first process, so stopping it may leave AI employees running.",
+  "security.credentialProtection.refusal.init_parent": "The container’s main process is not DuDuClaw’s built-in init, or its privileges have not been fully dropped.",
   "security.credentialProtection.refusal.user_ids": "DuDuClaw has not fully dropped its user privileges to a regular account.",
   "security.credentialProtection.refusal.group_ids": "DuDuClaw has not fully dropped its group privileges to a regular group.",
   "security.credentialProtection.refusal.proc_status": "The process security state could not be verified.",

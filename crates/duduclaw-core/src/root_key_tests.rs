@@ -4,6 +4,7 @@ fn valid() -> AttestationInputs {
     AttestationInputs {
         mode: AttestationMode::Container, native: NativeInputs::default(),
         pid: 1, uids: Some([1000; 3]), gids: Some([1000; 3]),
+        ppid: 0, pid1_child: false, init_parent: None,
         no_new_privs: Some(1), capabilities: [Some(0); 5], dumpable: 0,
         key_path_denied: true, sockets_absent: true, docker_host_absent: true,
     }
@@ -11,6 +12,118 @@ fn valid() -> AttestationInputs {
 
 #[test]
 fn all_required_attestations_pass() { assert_eq!(attest(&valid()), Ok(())); }
+
+const INIT_STATUS: &str = "Name:\tduduclaw\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nNoNewPrivs:\t1\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\n";
+const INIT_STAT: &str = "1 (duduclaw) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 123 0 0\n";
+
+fn valid_init_child() -> AttestationInputs {
+    AttestationInputs {
+        pid: 2, ppid: 1, pid1_child: true,
+        init_parent: parse_init_parent_facts(INIT_STATUS, INIT_STAT), ..valid()
+    }
+}
+
+#[test]
+fn container_accepts_builtin_init_child_and_legacy_pid_one() {
+    assert_eq!(attest(&valid()), Ok(()));
+    assert_eq!(attest(&valid_init_child()), Ok(()));
+    // Parent facts never affect the legacy PID 1 path or native-systemd mode.
+    let mut inputs = valid_init_child();
+    inputs.pid = 1;
+    inputs.init_parent.as_mut().unwrap().uids = [0; 4];
+    assert_eq!(attest(&inputs), Ok(()));
+    assert_eq!(attest(&valid_native()), Ok(()));
+}
+
+#[test]
+fn container_init_child_fails_closed_with_specific_codes() {
+    let cases: &[(&str, fn(&mut AttestationInputs))] = &[
+        ("not_pid_one", |i| i.ppid = 7),
+        ("not_pid_one", |i| i.pid1_child = false),
+        ("init_parent", |i| i.init_parent = None),
+        ("init_parent", |i| i.init_parent.as_mut().unwrap().uids = [0; 4]),
+        ("init_parent", |i| i.init_parent.as_mut().unwrap().uids = [1001; 4]),
+        ("init_parent", |i| i.init_parent.as_mut().unwrap().gids = [0; 4]),
+        ("init_parent", |i| i.init_parent.as_mut().unwrap().gids = [1001; 4]),
+        ("init_parent", |i| i.init_parent.as_mut().unwrap().no_new_privs = 0),
+        ("init_parent", |i| i.init_parent.as_mut().unwrap().comm = "other".into()),
+        ("init_parent", |i| i.init_parent.as_mut().unwrap().comm = "duduclaw) fake".into()),
+    ];
+    for (reason, mutate) in cases {
+        let mut inputs = valid_init_child();
+        mutate(&mut inputs);
+        assert_eq!(attest(&inputs), Err(*reason));
+    }
+    for n in 0..4 {
+        for group in [false, true] {
+            let mut inputs = valid_init_child();
+            let parent = inputs.init_parent.as_mut().unwrap();
+            if group { parent.gids[n] = 1001; } else { parent.uids[n] = 1001; }
+            assert_eq!(attest(&inputs), Err("init_parent"));
+        }
+    }
+    for n in 0..5 {
+        for bit in 0..64 {
+            let mut inputs = valid_init_child();
+            inputs.init_parent.as_mut().unwrap().capabilities[n] = 1 << bit;
+            assert_eq!(attest(&inputs), Err("init_parent"));
+        }
+    }
+    for code in ["not_pid_one", "init_parent"] {
+        assert!(!recovery::recoverable(code));
+        assert_eq!(recovery::RevocationReason::from(code).as_str(), code);
+    }
+}
+
+#[test]
+fn init_parent_status_parser_requires_complete_unique_well_formed_fields() {
+    assert_eq!(parse_init_parent_facts(INIT_STATUS, INIT_STAT), Some(InitParentFacts {
+        uids: [1000; 4], gids: [1000; 4], no_new_privs: 1,
+        capabilities: [0; 5], comm: "duduclaw".into(),
+    }));
+    for line in INIT_STATUS.lines().skip(1) {
+        let missing = INIT_STATUS.replace(&format!("{line}\n"), "");
+        let duplicate = format!("{INIT_STATUS}{line}\n");
+        let (name, _) = line.split_once(':').unwrap();
+        for status in [missing, duplicate, INIT_STATUS.replace(line, &format!("{name}: invalid"))] {
+            let mut inputs = valid_init_child();
+            inputs.init_parent = parse_init_parent_facts(&status, INIT_STAT);
+            assert!(inputs.init_parent.is_none(), "{status}");
+            assert_eq!(attest(&inputs), Err("init_parent"));
+        }
+    }
+    for name in ["Uid", "Gid"] {
+        for ids in ["", "1000 1000 1000", "1000 1000 1000 1000 1000",
+            "1000 1000 1000 -1", "1000 1000 1000 +1000", "1000 1000 1000 4294967296"] {
+            let status = INIT_STATUS.replace(&format!("{name}:\t1000\t1000\t1000\t1000"),
+                &format!("{name}: {ids}"));
+            assert!(parse_init_parent_facts(&status, INIT_STAT).is_none());
+        }
+    }
+    for value in ["", "+0", "-0", "0x0", "0 0", "10000000000000000"] {
+        let status = INIT_STATUS.replace("CapEff:\t0000000000000000", &format!("CapEff: {value}"));
+        assert!(parse_init_parent_facts(&status, INIT_STAT).is_none());
+    }
+    let status = INIT_STATUS.replace("CapEff:\t0000000000000000", "CapEff: aF");
+    assert_eq!(parse_init_parent_facts(&status, INIT_STAT).unwrap().capabilities[2], 0xaf);
+}
+
+#[test]
+fn init_parent_stat_parser_uses_first_open_and_last_close_parenthesis() {
+    assert_eq!(parse_init_parent_stat_comm(INIT_STAT), Some("duduclaw"));
+    for comm in ["duduclaw) fake", "du(du)claw", "嘟嘟) claw"] {
+        let stat = format!("1 ({comm}) S 0 1 1\n");
+        assert_eq!(parse_init_parent_stat_comm(&stat), Some(comm));
+        let mut inputs = valid_init_child();
+        inputs.init_parent = parse_init_parent_facts(INIT_STATUS, &stat);
+        assert_eq!(attest(&inputs), Err("init_parent"));
+    }
+    for stat in ["", "1 duduclaw S 0", "1 (duduclaw", "1 duduclaw) S 0",
+        "1 () S 0", "2 (duduclaw) S 0", "1 (duduclaw)", "1 (duduclaw) ", "1 (duduclaw)S 0"] {
+        assert!(parse_init_parent_stat_comm(stat).is_none(), "{stat}");
+        assert!(parse_init_parent_facts(INIT_STATUS, stat).is_none());
+    }
+}
 
 #[test]
 fn each_attestation_failure_is_closed_and_specific() {

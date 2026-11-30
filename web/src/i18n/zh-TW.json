@@ -3556,6 +3556,7 @@
   "security.credentialProtection.refusal.fd_size": "金鑰檔案的長度不正確。",
   "security.credentialProtection.refusal.fd_read": "無法完整讀取啟動步驟交付的金鑰。",
   "security.credentialProtection.refusal.not_pid_one": "DuDuClaw 不是容器的第一個程序，無法確保停止時一併終止 AI 員工。",
+  "security.credentialProtection.refusal.init_parent": "容器的主程序不是 DuDuClaw 內建的收尾程序，或權限沒有完整降低。",
   "security.credentialProtection.refusal.user_ids": "DuDuClaw 的使用者權限未完整降為一般帳號。",
   "security.credentialProtection.refusal.group_ids": "DuDuClaw 的群組權限未完整降為一般群組。",
   "security.credentialProtection.refusal.proc_status": "無法確認程序的安全狀態。",

@@ -117,12 +117,73 @@ pub fn with_key<T>(f: impl FnOnce(&[u8; 32]) -> T) -> Option<T> {
     match locked_state().as_deref() { Some(State::Held(key)) => Some(f(key)), _ => None }
 }
 
+/// PID 1 facts readable even when the init is non-dumpable. Never inspect its exe link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitParentFacts {
+    /// Real, effective, saved and filesystem IDs, in that order.
+    pub uids: [u32; 4],
+    pub gids: [u32; 4],
+    pub no_new_privs: u64,
+    pub capabilities: [u64; 5],
+    pub comm: String,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_init_parent_stat_comm(stat: &str) -> Option<&str> {
+    let (pid, rest) = stat.split_once('(')?;
+    let (comm, fields) = rest.rsplit_once(')')?;
+    if pid.trim() != "1" || comm.is_empty() || !fields.starts_with(' ')
+        || fields.trim().is_empty() { return None; }
+    Some(comm)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_init_parent_facts(status: &str, stat: &str) -> Option<InitParentFacts> {
+    let field = |name: &str| -> Option<&str> {
+        let mut values = status.lines().filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key == name).then_some(value.trim())
+        });
+        let value = values.next()?;
+        if values.next().is_some() { return None; }
+        Some(value)
+    };
+    let ids = |name| -> Option<[u32; 4]> {
+        let mut values = field(name)?.split_ascii_whitespace();
+        let mut ids = [0; 4];
+        for id in &mut ids {
+            let value = values.next()?;
+            if !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            *id = value.parse().ok()?;
+        }
+        if values.next().is_some() { return None; }
+        Some(ids)
+    };
+    let number = |name, radix| -> Option<u64> {
+        let value = field(name)?;
+        if value.is_empty() || !value.chars().all(|c| c.is_digit(radix)) { return None; }
+        u64::from_str_radix(value, radix).ok()
+    };
+    Some(InitParentFacts {
+        uids: ids("Uid")?, gids: ids("Gid")?,
+        no_new_privs: number("NoNewPrivs", 10)?,
+        capabilities: [number("CapInh", 16)?, number("CapPrm", 16)?,
+            number("CapEff", 16)?, number("CapBnd", 16)?, number("CapAmb", 16)?],
+        comm: parse_init_parent_stat_comm(stat)?.to_owned(),
+    })
+}
+
 /// Facts gathered from the kernel, kept separate for cross-platform tests.
 #[derive(Debug, Clone)]
 pub struct AttestationInputs {
     pub mode: AttestationMode,
     pub native: NativeInputs,
     pub pid: u32,
+    pub ppid: u32,
+    /// True only for the exact environment value DUDUCLAW_PID1_CHILD=1.
+    pub pid1_child: bool,
+    /// None includes any read or parse failure in /proc/1/status or /proc/1/stat.
+    pub init_parent: Option<InitParentFacts>,
     pub uids: Option<[u32; 3]>,
     pub gids: Option<[u32; 3]>,
     pub no_new_privs: Option<u64>,
@@ -141,7 +202,16 @@ pub fn attest(i: &AttestationInputs) -> Result<(), &'static str> {
 
 pub fn attest_with_policy(i: &AttestationInputs, action: policy::EngineSocketAction) -> Result<(), &'static str> {
     match i.mode {
-        AttestationMode::Container if i.pid != 1 => return Err("not_pid_one"),
+        AttestationMode::Container if i.pid != 1 => {
+            if i.ppid != 1 || !i.pid1_child { return Err("not_pid_one"); }
+            let parent = i.init_parent.as_ref().ok_or("init_parent")?;
+            let same_nonroot_ids = |parent: [u32; 4], own: Option<[u32; 3]>| {
+                own.is_some_and(|own| own[0] != 0 && parent == [own[0]; 4])
+            };
+            if !same_nonroot_ids(parent.uids, i.uids) || !same_nonroot_ids(parent.gids, i.gids)
+                || parent.no_new_privs != 1 || parent.capabilities != [0; 5]
+                || parent.comm != "duduclaw" { return Err("init_parent"); }
+        }
         AttestationMode::NativeSystemd => {
             let mut native = i.native.clone();
             if action == policy::EngineSocketAction::Warn && native.engine_scan_complete {
@@ -416,9 +486,19 @@ mod linux {
         }
         let native = if mode == AttestationMode::NativeSystemd { native::gather(ruid) }
             else { NativeInputs::default() };
+        let pid = unsafe { libc::getpid() } as u32;
+        let ppid = unsafe { libc::getppid() } as u32;
+        let pid1_child = std::env::var_os("DUDUCLAW_PID1_CHILD").as_deref() == Some(OsStr::new("1"));
+        let init_parent = if mode == AttestationMode::Container && pid != 1 && ppid == 1 && pid1_child {
+            // Non-dumpable PID 1 denies /proc/1/exe; status and stat remain readable.
+            std::fs::read_to_string("/proc/1/status").ok().and_then(|status| {
+                let stat = std::fs::read_to_string("/proc/1/stat").ok()?;
+                parse_init_parent_facts(&status, &stat)
+            })
+        } else { None };
         Ok(AttestationInputs {
             mode, native,
-            pid: unsafe { libc::getpid() } as u32,
+            pid, ppid, pid1_child, init_parent,
             uids, gids,
             no_new_privs: field("NoNewPrivs", 10),
             capabilities: ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"].map(|name| field(name, 16)),

@@ -5,6 +5,8 @@ use crate::spawn_binding::SpawnBinding;
 use duduclaw_isolation::{bounded::Text, execution::*, ids::EmployeeId};
 use tokio::{io::{AsyncReadExt}, process::Command, sync::watch};
 
+pub mod spawn_failure;
+
 pub type ChildStdin = crate::io::AsyncWriter;
 pub type ChildStdout = crate::io::AsyncReader;
 pub type ChildStderr = crate::io::AsyncReader;

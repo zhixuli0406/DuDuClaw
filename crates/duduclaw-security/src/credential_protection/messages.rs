@@ -116,6 +116,7 @@ pub(super) fn refusal_text(reason: &str) -> Option<&'static str> {
         "fd_size" => "金鑰檔案長度不正確。",
         "fd_read" => "無法完整接收啟動步驟交來的金鑰。",
         "not_pid_one" => "DuDuClaw 不是容器的主程序，停止後仍可能留下其他程序。",
+        "init_parent" => "容器的主程序不是 DuDuClaw 內建的收尾程序，或權限沒有完整降低。",
         "user_ids" => "DuDuClaw 的使用者權限沒有完整降為一般帳號。",
         "group_ids" => "DuDuClaw 的群組權限沒有完整降為一般群組。",
         "proc_status" => "無法確認程序的安全設定。",

@@ -132,7 +132,7 @@ async fn spawn_plan(authorization: RuntimeAuthorization, plan: duduclaw_isolatio
     let admission = crate::autonomous_runtime::admit_current().await?;
     let mut child = duduclaw_execution::command::with_context(launch,
         duduclaw_execution::command::with_runtime(runtime,
-            crate::process_group::BackendChild::spawn_class(&mut marker, class))).await
+            crate::process_group::spawn_model_bound(&mut marker, class, None))).await
         .map_err(|_| refusal())?;
     crate::autonomous_runtime::mark_handoff();
     drop(admission);

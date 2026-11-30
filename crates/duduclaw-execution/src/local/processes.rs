@@ -84,7 +84,8 @@ pub(super) fn start_pipe(entry: &mut Entry, mut command: Command, prompt: Vec<u8
         command.creation_flags(crate::windows_job::WindowsJob::CREATION_FLAGS);
         job
     };
-    let mut child = command.spawn().map_err(|error| { entry.spawn_error = Some(error); BackendError::Io })?;
+    let mut child = crate::command::spawn_failure::native_spawn(command.spawn())
+        .map_err(|error| { entry.spawn_error = Some(error); BackendError::Io })?;
     #[cfg(windows)]
     {
         use std::os::windows::io::BorrowedHandle;

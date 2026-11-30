@@ -3556,6 +3556,7 @@
   "security.credentialProtection.refusal.fd_size": "鍵ファイルの長さが正しくありません。",
   "security.credentialProtection.refusal.fd_read": "起動時に渡された鍵を最後まで読み取れません。",
   "security.credentialProtection.refusal.not_pid_one": "DuDuClaw がコンテナーの最初のプロセスではないため、停止後も AI 社員が動き続ける可能性があります。",
+  "security.credentialProtection.refusal.init_parent": "コンテナーのメインプロセスが DuDuClaw 組み込みの init ではないか、権限が完全に削減されていません。",
   "security.credentialProtection.refusal.user_ids": "DuDuClaw のユーザー権限が一般アカウントに完全に切り替わっていません。",
   "security.credentialProtection.refusal.group_ids": "DuDuClaw のグループ権限が一般グループに完全に切り替わっていません。",
   "security.credentialProtection.refusal.proc_status": "プロセスの安全性を確認できません。",

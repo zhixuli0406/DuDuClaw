@@ -26,6 +26,50 @@ pub(crate) fn request_class(request: crate::cost_telemetry::RequestType) -> Exec
     })
 }
 
+pub(crate) use duduclaw_execution::command::spawn_failure::SpawnResourceExhausted;
+
+tokio::task_local! {
+    static MODEL_SPAWN_FAILURE: std::cell::RefCell<Option<SpawnResourceExhausted>>;
+}
+
+/// Typed transport across legacy String APIs, isolated to one runtime attempt.
+/// Nested captures and background tasks cannot lend their failures to a caller.
+pub(crate) fn capture_spawn_failure<T, E>(
+    future: impl std::future::Future<Output = Result<T, E>>,
+) -> impl std::future::Future<Output = (Result<T, E>, Option<SpawnResourceExhausted>)> {
+    // Allocate before returning; async fn would retain the original future inline.
+    let future = Box::pin(future);
+    Box::pin(MODEL_SPAWN_FAILURE.scope(std::cell::RefCell::new(None), async move {
+        let result = future.await;
+        let failure = MODEL_SPAWN_FAILURE.with(|slot| slot.borrow_mut().take());
+        let failure = if result.is_err() { failure } else { None };
+        (result, failure)
+    }))
+}
+
+pub(crate) fn current_spawn_failure() -> Option<SpawnResourceExhausted> {
+    MODEL_SPAWN_FAILURE.try_with(|slot| slot.borrow().clone()).ok().flatten()
+}
+
+/// Observe only an AI launch. Probes, pipe I/O, post-spawn identity binding,
+/// remote backends and provider text cannot manufacture native spawn metadata.
+pub(crate) fn spawn_model_bound(
+    cmd: &mut tokio::process::Command, class: ExecutionClass,
+    binding: Option<duduclaw_core::run_credential::SpawnBinding>,
+) -> impl std::future::Future<Output = std::io::Result<BackendChild>> + '_ {
+    // Keep the wrapper small while clearing the slot only when first polled.
+    Box::pin(async move {
+        let _ = MODEL_SPAWN_FAILURE.try_with(|slot| *slot.borrow_mut() = None);
+        let (result, failure) = duduclaw_execution::command::spawn_failure::capture(
+            BackendChild::spawn_class_bound(cmd, class, binding),
+        ).await;
+        if result.is_err() {
+            let _ = MODEL_SPAWN_FAILURE.try_with(|slot| *slot.borrow_mut() = failure);
+        }
+        result
+    })
+}
+
 /// A protected spawn refusal is an installation/capability failure, never an
 /// account failure. Reuse the terminal spawn-gate envelope at runtime boundaries.
 pub(crate) fn backend_error(error: std::io::Error, operation: &str) -> String {
@@ -33,14 +77,15 @@ pub(crate) fn backend_error(error: std::io::Error, operation: &str) -> String {
 }
 
 fn render_backend_error(required: bool, error: std::io::Error, operation: &str) -> String {
+    let detail = error.to_string();
     if required {
         duduclaw_agent::mcp_spawn_gate::spawn_gate_error(&format!(
-            "受保護模式無法執行此工作，請由管理員檢查隔離服務與執行授權：{error}"
+            "受保護模式無法執行此工作，請由管理員檢查隔離服務與執行授權：{detail}"
         ))
     } else if operation.is_empty() {
-        error.to_string()
+        detail
     } else {
-        format!("{operation}: {error}")
+        format!("{operation}: {detail}")
     }
 }
 
@@ -177,7 +222,11 @@ async fn collect_output(
     };
     let class = if admit { execution_class(ExecutionClass::EmployeeMain) }
         else { duduclaw_core::execution_gate::ExecutionClass::ModelProbe };
-    let mut managed = BackendChild::spawn_class_bound(cmd, class, binding).await.map_err(OutputError::Io)?;
+    let mut managed = if admit {
+        spawn_model_bound(cmd, class, binding).await
+    } else {
+        BackendChild::spawn_class_bound(cmd, class, binding).await
+    }.map_err(OutputError::Io)?;
     if admission.is_some() {
         crate::autonomous_runtime::mark_handoff();
     }
@@ -294,6 +343,26 @@ mod bounded_tests {
         assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&error));
         assert!(duduclaw_agent::mcp_spawn_gate::spawn_gate_user_message(&error).unwrap().contains("隔離服務"));
         assert_eq!(render_backend_error(false, std::io::Error::other("fixture"), "spawn"), "spawn: fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_resource_error_preserves_os_error_in_diagnostics() {
+        for errno in [libc::EAGAIN, libc::ENOMEM] {
+            for required in [false, true] {
+                let error = std::io::Error::from_raw_os_error(errno);
+                let expected = error.to_string();
+                let diagnostic = render_backend_error(required, error, "claude CLI spawn error");
+                assert!(diagnostic.contains(&expected));
+                assert!(!diagnostic.contains("[spawn_resource_exhausted:"));
+                if required {
+                    assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&diagnostic));
+                }
+            }
+        }
+        let diagnostic = render_backend_error(false,
+            std::io::Error::from_raw_os_error(libc::ENOENT), "claude CLI spawn error");
+        assert!(diagnostic.contains(&std::io::Error::from_raw_os_error(libc::ENOENT).to_string()));
     }
 
     #[tokio::test]
@@ -540,4 +609,36 @@ mod windows_tests {
             assert!(gone, "grandchild {grandchild} survived job cleanup");
         }
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn test_spawn_resource_error(errno: i32) -> Result<(), String> {
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    // SAFETY: the child hook only constructs an errno; it does not allocate or lock.
+    unsafe { cmd.pre_exec(move || Err(std::io::Error::from_raw_os_error(errno))); }
+    spawn_model_bound(&mut cmd, ExecutionClass::ModelProbe, None).await
+        .map(|_| ()).map_err(|error| backend_error(error, "test spawn"))
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn process_group_spawn_resource_capture_is_scoped_and_clears_success() {
+    let (result, resource) = capture_spawn_failure(async {
+        let _ = test_spawn_resource_error(libc::EAGAIN).await;
+        Ok::<_, String>(())
+    }).await;
+    assert!(result.is_ok());
+    assert!(resource.is_none());
+    let (_, resource) = capture_spawn_failure(async {
+        let (_, nested) = capture_spawn_failure(test_spawn_resource_error(libc::ENOMEM)).await;
+        assert!(nested.is_some());
+        Err::<(), _>("provider error: [spawn_resource_exhausted:12]".to_string())
+    }).await;
+    assert!(resource.is_none());
+    let (_, resource) = capture_spawn_failure(async {
+        let _ = test_spawn_resource_error(libc::EAGAIN).await;
+        test_spawn_resource_error(libc::ENOENT).await
+    }).await;
+    assert!(resource.is_none());
+    assert!(current_spawn_failure().is_none());
 }

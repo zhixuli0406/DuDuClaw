@@ -1341,7 +1341,7 @@ async fn collect_codex_output_bound(
     if let Some(root) = work_root { root.reverify()?; }
     let mut managed = duduclaw_core::execution_gate::with_runtime(
         duduclaw_core::execution_gate::RuntimeKind::Codex,
-        crate::process_group::BackendChild::spawn_class_bound(cmd, crate::process_group::execution_class(
+        crate::process_group::spawn_model_bound(cmd, crate::process_group::execution_class(
             duduclaw_core::execution_gate::ExecutionClass::EmployeeMain), binding),
     ).await
         .map_err(|e| crate::process_group::backend_error(e, "Failed to spawn codex"))?;

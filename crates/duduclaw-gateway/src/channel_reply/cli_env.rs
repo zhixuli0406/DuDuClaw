@@ -1,5 +1,12 @@
 use super::*;
 
+// Task-scoped fault injection: use a real executable and fail its native spawn.
+// No process-global environment changes and no shortcut around the spawn gates.
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    pub(super) static TEST_NATIVE_SPAWN_ERROR: i32;
+}
+
 /// Whether the current task is a channel reply turn: the guarded reply
 /// builder scopes `CHANNEL_REPLY_USER_ID` over the whole turn and the inner
 /// pipeline scopes `CHANNEL_REPLY_AGENT_ID` over its model call. Task-locals
@@ -91,7 +98,12 @@ pub(super) async fn spawn_claude_cli_with_env(
 
     // Find claude binary
     let claude_path = if protected { "root-selected-claude".to_string() } else {
-        duduclaw_core::which_claude().ok_or_else(|| "claude CLI not found in PATH".to_string())?
+        #[cfg(all(test, unix))]
+        let path = TEST_NATIVE_SPAWN_ERROR.try_with(|_| "/bin/sh".to_owned()).ok();
+        #[cfg(not(all(test, unix)))]
+        let path: Option<String> = None;
+        path.or_else(duduclaw_core::which_claude)
+            .ok_or_else(|| "claude CLI not found in PATH".to_string())?
     };
 
     // API key is optional — OAuth users authenticate via OS keychain.
@@ -113,6 +125,11 @@ pub(super) async fn spawn_claude_cli_with_env(
     let budget_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, max_turns);
     let system_prompt = budget_prompt.as_str();
     let mut cmd = duduclaw_core::platform::async_command_for(&claude_path);
+    #[cfg(all(test, unix))]
+    if let Ok(errno) = TEST_NATIVE_SPAWN_ERROR.try_with(|errno| *errno) {
+        // SAFETY: the child hook only constructs an errno; it does not allocate or lock.
+        unsafe { cmd.pre_exec(move || Err(std::io::Error::from_raw_os_error(errno))); }
+    }
     let hook_args = if protected { Vec::new() } else {
         crate::agent_hook_installer::claude_hook_args(home_dir, work_dir, false)?
     };
@@ -468,7 +485,7 @@ pub(super) async fn spawn_claude_cli_with_env(
         crate::on_behalf_of::access::check_final_main_spawn(home_dir, work_dir, Some(&cmd)).await?;
         let child = duduclaw_core::execution_gate::with_runtime(
         duduclaw_core::execution_gate::RuntimeKind::Claude,
-        crate::process_group::BackendChild::spawn_class_bound(&mut cmd, crate::process_group::execution_class(
+        crate::process_group::spawn_model_bound(&mut cmd, crate::process_group::execution_class(
             duduclaw_core::execution_gate::ExecutionClass::EmployeeMain), _run_identity.as_ref().map(|lease| lease.spawn_binding())),
     ).await
         .map_err(|e| crate::process_group::backend_error(e, "claude CLI spawn error"))?;

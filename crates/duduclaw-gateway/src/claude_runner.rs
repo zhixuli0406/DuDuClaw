@@ -4121,7 +4121,7 @@ async fn call_claude_streaming(
         ).await?;
         let child = duduclaw_core::execution_gate::with_runtime(
         duduclaw_core::execution_gate::RuntimeKind::Claude,
-        crate::process_group::BackendChild::spawn_class_bound(cmd, crate::process_group::execution_class(
+        crate::process_group::spawn_model_bound(cmd, crate::process_group::execution_class(
             duduclaw_core::execution_gate::ExecutionClass::EmployeeMain), binding),
     ).await
         .map_err(|e| crate::process_group::backend_error(e, "claude CLI spawn error"))?;

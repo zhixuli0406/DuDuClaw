@@ -53,6 +53,7 @@ impl FallbackSkip {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeDispatchFailure {
+    pub(crate) spawn_resource: Option<crate::process_group::SpawnResourceExhausted>,
     pub requested: Option<RuntimeType>,
     pub requested_model: String,
     pub preflight: Option<RuntimePreflightFailure>,
@@ -63,6 +64,7 @@ pub struct RuntimeDispatchFailure {
 impl RuntimeDispatchFailure {
     pub(crate) fn new(runtime: RuntimeType, model: &str) -> Self {
         Self {
+            spawn_resource: None,
             requested: Some(runtime),
             requested_model: model.into(),
             preflight: None,
@@ -86,6 +88,7 @@ impl RuntimeDispatchFailure {
         error: String,
     ) -> Self {
         Self {
+            spawn_resource: None,
             requested: runtime,
             requested_model: model.into(),
             preflight: Some(RuntimePreflightFailure { kind, error }),
