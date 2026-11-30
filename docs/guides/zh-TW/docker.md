@@ -34,6 +34,8 @@ DuDuClaw 的 Docker 映像建置於 `container/Dockerfile.server`，採三階段
 
 內建收尾程序也支援保護金鑰模式，不必停用回收功能。gateway 可以是 PID 1，或經過父程序身分與降權檢查的 DuDuClaw 內建收尾程序子程序。
 
+同容器內與 gateway 使用相同使用者身分的程序，可以對 gateway 傳送一般權限允許的任何訊號，例如 SIGKILL、SIGSTOP、SIGABRT，使它暫停或終止，造成容器重啟（有設定重啟策略時）或停滯；但仍讀不到金鑰。要隔離這類影響，AI 程序必須使用不同的 UID 或 PID 命名空間。
+
 ---
 
 ## 2. 前置需求

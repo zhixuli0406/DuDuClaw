@@ -14,6 +14,10 @@ fn main() {
     use std::time::{Duration, Instant};
     const HELPER: &str = "DUDUCLAW_TEST_PID1_REAPER";
     if let Some(mode) = std::env::var_os(HELPER) {
+        if mode == "early_signal" {
+            pid1_init::linux::prepare_signals().unwrap();
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        }
         // This harness-free executable has no libtest threads to consume blocked signals.
         use std::os::fd::IntoRawFd;
         let fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
@@ -23,6 +27,8 @@ fn main() {
         let mut cmd = Command::new("sh");
         let script = if mode == "signal" {
             "kill -TERM \"$PPID\"; exec sleep 5".to_string()
+        } else if mode == "early_signal" {
+            "exec sleep 5".to_string()
         } else {
             format!("test -r /proc/self/fd/{fd} || exit 98; \
                 grep -q '^SigBlk:[[:space:]]*0000000000000000$' /proc/$$/status || exit 99; \
@@ -34,7 +40,7 @@ fn main() {
             std::process::id());
         cmd.args(["-c", &script, "fixture"]).arg(&adopted).arg(orphan);
         let code = pid1_init::linux::run_reaper(cmd, Some(fd)).unwrap();
-        assert_eq!(code, if mode == "signal" { 143 } else { 7 });
+        assert_eq!(code, if mode == "orphans" { 7 } else { 143 });
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
         let me = std::process::id().to_string();
@@ -50,7 +56,7 @@ fn main() {
         drop(temp);
         std::process::exit(code);
     }
-    for (mode, expected) in [("orphans", 7), ("signal", 143)] {
+    for (mode, expected) in [("orphans", 7), ("signal", 143), ("early_signal", 143)] {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .env(HELPER, mode).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);

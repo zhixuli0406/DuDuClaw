@@ -3,8 +3,8 @@
 use std::ffi::OsStr;
 use std::os::unix::process::ExitStatusExt;
 
-fn should_run(pid: u32, child: Option<&OsStr>, disable: Option<&OsStr>) -> bool {
-    pid == 1 && child.is_none() && disable != Some(OsStr::new("1"))
+fn should_run(pid: u32, _child: Option<&OsStr>, disable: Option<&OsStr>) -> bool {
+    pid == 1 && disable != Some(OsStr::new("1"))
 }
 
 fn parse_key_fd(value: &OsStr) -> Option<i32> {
@@ -25,6 +25,10 @@ pub(super) fn maybe_run() {
     // Harden before inspecting the key descriptor or preparing the child.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == -1 {
         eprintln!("duduclaw PID 1 init hardening failed: {}", std::io::Error::last_os_error());
+        std::process::exit(1);
+    }
+    if let Err(error) = linux::prepare_signals() {
+        eprintln!("duduclaw PID 1 init signal setup failed: {error}");
         std::process::exit(1);
     }
     // No threads or logging may be started before this entry point.
@@ -61,13 +65,9 @@ pub(crate) mod linux {
         if result == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
-    // The caller owns the entire process and must exit when this returns.
-    // In production it runs on the original main thread, before any other thread.
-    pub(crate) fn run_reaper(mut cmd: Command, root_key_fd: Option<i32>) -> io::Result<i32> {
+    // Repeated setup preserves pending signals and leaves them blocked.
+    pub(crate) fn prepare_signals() -> io::Result<libc::sigset_t> {
         unsafe {
-            // Protect inherited credentials before doing any spawn work.
-            check(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0))?;
-            check(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0))?;
             let mut signals: libc::sigset_t = std::mem::zeroed();
             check(libc::sigemptyset(&mut signals))?;
             for signal in SIGNALS { check(libc::sigaddset(&mut signals, signal))?; }
@@ -80,6 +80,18 @@ pub(crate) mod linux {
             for signal in SIGNALS {
                 check(libc::sigaction(signal, &action, std::ptr::null_mut()))?;
             }
+            Ok(signals)
+        }
+    }
+
+    // The caller owns the entire process and must exit when this returns.
+    // In production it runs on the original main thread, before any other thread.
+    pub(crate) fn run_reaper(mut cmd: Command, root_key_fd: Option<i32>) -> io::Result<i32> {
+        unsafe {
+            // Protect inherited credentials before doing any spawn work.
+            check(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0))?;
+            check(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0))?;
+            let signals = prepare_signals()?;
             cmd.pre_exec(|| {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 libc::sigemptyset(&mut action.sa_mask);

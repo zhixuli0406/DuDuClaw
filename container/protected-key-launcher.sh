@@ -7,7 +7,7 @@ set -eu
 umask 077
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
-unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH DUDUCLAW_ROOT_KEY_FD
+unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH DUDUCLAW_ROOT_KEY_FD DUDUCLAW_PID1_CHILD
 # First-run preparation must never inherit a key descriptor.
 exec 3<&-
 

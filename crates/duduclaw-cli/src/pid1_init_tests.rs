@@ -7,7 +7,9 @@ fn pid1_decision() {
     assert!(should_run(1, None, None));
     assert!(!should_run(42, None, None));
     for child in ["", "0", "1"] {
-        assert!(!should_run(1, Some(OsStr::new(child)), None));
+        assert!(should_run(1, Some(OsStr::new(child)), None));
+        assert!(!should_run(42, Some(OsStr::new(child)), None));
+        assert!(!should_run(1, Some(OsStr::new(child)), Some(OsStr::new("1"))));
     }
     assert!(!should_run(1, None, Some(OsStr::new("1"))));
     for disable in ["", "0", "true"] {

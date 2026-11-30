@@ -33,11 +33,7 @@ pub(crate) fn backend_error(error: std::io::Error, operation: &str) -> String {
 }
 
 fn render_backend_error(required: bool, error: std::io::Error, operation: &str) -> String {
-    let detail = if spawn_resource_exhausted(&error) {
-        format!("[spawn_resource_exhausted:{}] {error}", error.raw_os_error().unwrap())
-    } else {
-        error.to_string()
-    };
+    let detail = error.to_string();
     if required {
         duduclaw_agent::mcp_spawn_gate::spawn_gate_error(&format!(
             "受保護模式無法執行此工作，請由管理員檢查隔離服務與執行授權：{detail}"
@@ -47,28 +43,6 @@ fn render_backend_error(required: bool, error: std::io::Error, operation: &str) 
     } else {
         format!("{operation}: {detail}")
     }
-}
-
-fn spawn_resource_exhausted(error: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    { matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::ENOMEM)) }
-    #[cfg(not(unix))]
-    { let _ = error; false }
-}
-
-/// The runtime error envelope preserves this marker and the OS error in debug.log.
-/// Only the fixed hint crosses the audience boundary; never echo raw diagnostics.
-pub(crate) fn spawn_resource_hint(error: &str) -> Option<&'static str> {
-    spawn_resource_os_error(error).is_some().then_some(
-        "主機可用的程序數量或記憶體不足，請通知管理員。"
-    )
-}
-
-pub(crate) fn spawn_resource_os_error(error: &str) -> Option<std::io::Error> {
-    let (_, tail) = error.split_once("[spawn_resource_exhausted:")?;
-    let (code, _) = tail.split_once(']')?;
-    let error = std::io::Error::from_raw_os_error(code.parse().ok()?);
-    spawn_resource_exhausted(&error).then_some(error)
 }
 
 /// A canonical result owns success or failure. The entire cleanup shares one
@@ -325,17 +299,14 @@ mod bounded_tests {
 
     #[cfg(unix)]
     #[test]
-    fn spawn_resource_hint_preserves_os_error_without_exposing_it() {
+    fn spawn_resource_error_preserves_os_error_in_diagnostics() {
         for errno in [libc::EAGAIN, libc::ENOMEM] {
             for required in [false, true] {
                 let error = std::io::Error::from_raw_os_error(errno);
                 let expected = error.to_string();
                 let diagnostic = render_backend_error(required, error, "claude CLI spawn error");
                 assert!(diagnostic.contains(&expected));
-                let hint = spawn_resource_hint(&diagnostic).unwrap();
-                assert!(hint.contains("請通知管理員"));
-                assert!(!hint.contains("os error"));
-                assert!(!hint.contains("debug.log"));
+                assert!(!diagnostic.contains("[spawn_resource_exhausted:"));
                 if required {
                     assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&diagnostic));
                 }
@@ -343,7 +314,7 @@ mod bounded_tests {
         }
         let diagnostic = render_backend_error(false,
             std::io::Error::from_raw_os_error(libc::ENOENT), "claude CLI spawn error");
-        assert!(spawn_resource_hint(&diagnostic).is_none());
+        assert!(diagnostic.contains(&std::io::Error::from_raw_os_error(libc::ENOENT).to_string()));
     }
 
     #[tokio::test]

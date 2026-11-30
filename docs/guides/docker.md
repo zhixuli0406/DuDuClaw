@@ -33,6 +33,8 @@ When `duduclaw` is PID 1 in a Linux container, its built-in init process forward
 
 The built-in reaper also works in protected-key mode; no opt-out is required. The gateway accepts PID 1 or a child of DuDuClaw’s built-in init after verifying the parent’s identity and dropped privileges.
 
+A same-user process inside the container can send the gateway any signal ordinary permissions allow, including SIGKILL, SIGSTOP and SIGABRT, stopping or terminating it and causing the container to restart (with a restart policy) or stall. It still cannot read the key. Isolating AI processes from this requires a different UID or PID namespace.
+
 ---
 
 ## 2. Prerequisites

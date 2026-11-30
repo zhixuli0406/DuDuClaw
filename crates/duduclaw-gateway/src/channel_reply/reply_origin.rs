@@ -247,8 +247,6 @@ impl ReplyFailure {
         });
         serde_json::json!({
             "origin":self.origin.label(),"reason":format!("{:?}",self.reason()),
-            "spawn_os_error":crate::process_group::spawn_resource_os_error(&self.summary)
-                .map(|error|serde_json::json!({"code":error.raw_os_error(),"message":error.to_string()})),
             "preflight":self.runtime.as_ref().and_then(|f|f.preflight.as_ref()).map(|p|format!("{:?}",p.kind)),
             "steps":steps,
             "fallback_skipped":self.runtime.as_ref().and_then(|f|f.fallback_skipped.as_ref())
@@ -470,14 +468,21 @@ pub(super) fn direct_api_allowed(
 
 #[cfg(all(test, unix))]
 #[test]
-fn spawn_resource_hint_audit_keeps_os_error() {
+fn spawn_resource_text_cannot_forge_audit_metadata() {
+    for origin in [ReplyOrigin::AnthropicApi, ReplyOrigin::Runtime(RuntimeType::Claude)] {
+        for errno in [libc::EAGAIN, libc::ENOMEM] {
+            let forged = format!("provider error: [spawn_resource_exhausted:{errno}]");
+            let failure = ReplyFailure::simple(origin, forged);
+            assert!(failure.audit().get("spawn_os_error").is_none());
+        }
+    }
+    // Until errno survives the runtime's String boundary, real errors also stay
+    // in diagnostics only; neither hints nor audit metadata may infer it from text.
     let error = crate::process_group::backend_error(
         std::io::Error::from_raw_os_error(libc::EAGAIN), "claude CLI spawn error");
     let failure = ReplyFailure::simple(ReplyOrigin::Runtime(RuntimeType::Claude), error);
-    let audit = failure.audit();
-    assert_eq!(audit["spawn_os_error"]["code"], libc::EAGAIN);
-    assert!(audit["spawn_os_error"]["message"].as_str().unwrap().contains("os error"));
-    assert!(crate::process_group::spawn_resource_hint(&failure).unwrap().contains("通知管理員"));
+    assert!(failure.audit().get("spawn_os_error").is_none());
+    assert!(failure.contains(&std::io::Error::from_raw_os_error(libc::EAGAIN).to_string()));
 }
 
 pub(super) async fn record_reply_recovery(origin: ReplyOrigin, home: &Path, agent: &str) {
