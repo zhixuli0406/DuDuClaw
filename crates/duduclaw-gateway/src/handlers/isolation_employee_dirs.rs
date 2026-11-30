@@ -196,7 +196,7 @@ pub(super) fn record_marker(home: &Path, agents_dir: &Path, label: &str, owner: 
 /// marker of this flow for the same owner whose digest still matches, and
 /// never while a live (not tombstoned) employee holds the label. Returns the
 /// matching snapshot (its agent.toml bytes are the proposal's settings).
-pub(crate) fn check_marker(db: &Connection, home: &Path, agents_dir: &Path, label: &str, owner: &str)
+pub(crate) fn check_marker(db: &rusqlite::Connection, home: &Path, agents_dir: &Path, label: &str, owner: &str)
     -> Result<Snapshot, &'static str> {
     let has_confirmed: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='confirmed_employees')",

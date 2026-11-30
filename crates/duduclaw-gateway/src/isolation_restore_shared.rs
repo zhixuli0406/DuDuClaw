@@ -330,7 +330,7 @@ impl RouteSource for Ticked<'_> {
 
 // ── Journal ─────────────────────────────────────────────────────────────
 
-fn open(home: &Path) -> Result<Connection, Refusal> {
+fn open(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, Refusal> {
     let db = engine::open_apply(home)?;
     db.execute_batch(SELECTION_SCHEMA).map_err(unavailable)?;
     Ok(db)

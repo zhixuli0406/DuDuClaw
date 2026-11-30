@@ -77,7 +77,7 @@ const APPROVALS: &str = "approvals.db";
 /// the private-SQLite openers (no-follow walk, owner/mode/link/inode checks
 /// on the database and its sidecars, `SQLITE_OPEN_NOFOLLOW`). `None` when the
 /// database does not exist; any other refusal is `Unavailable`.
-fn open_read_only(home: &Path, name: &str) -> Result<Option<Connection>, VerificationError> {
+fn open_read_only(home: &Path, name: &str) -> Result<Option<crate::fs_safe::sqlite::Connection>, VerificationError> {
     match std::fs::symlink_metadata(home.join(name)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(unavailable()),

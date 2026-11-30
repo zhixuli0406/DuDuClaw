@@ -59,7 +59,9 @@ use duduclaw_migration::confirmation::{ConfirmationError, ConfirmationStore, Pro
 use duduclaw_migration::contract::{ConfirmationCategory, ConfirmationItem, ConfirmationStatus, ProposalField,
     ProposalOperationId, ProposalValue, MAX_PROPOSAL_VALUE_BYTES};
 use duduclaw_migration::ids::RequestId;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::TransactionBehavior;
+#[cfg(all(test, unix))]
+use rusqlite::Connection;
 use crate::fs_safe::sqlite::Access;
 use super::isolation_connectors_rpc::authorize_step_up;
 use crate::isolation_lifecycle::{self as lifecycle, LifecycleError};
@@ -633,7 +635,7 @@ fn read_items(home: &Path) -> Result<Vec<ConfirmationItem>, &'static str> {
 /// The request index (display names) lives in the private apply.db next to
 /// the confirmed-employee index. It is presentation only: status and owner
 /// always come from the digest-bound proposal.
-fn open_requests(home: &Path) -> Result<Connection, &'static str> {
+fn open_requests(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, &'static str> {
     // Creates or validates the private migration-authority directory and apply.db.
     super::migration_authority::GatewayAuthority::new(home.to_path_buf()).map_err(|_| STORE_UNAVAILABLE)?;
     // SR2 7: then opened like every other authority store (no-follow walk,
@@ -657,7 +659,7 @@ fn open_requests(home: &Path) -> Result<Connection, &'static str> {
 /// [`crate::fs_safe::sqlite::open_existing`] (SR2 7): no-follow descriptor
 /// walk to the directory, owner/mode/single-link and dev+inode checks on the
 /// store and its sidecars, `SQLITE_OPEN_NOFOLLOW`, never created.
-fn open_apply(home: &Path, access: Access) -> Result<Connection, &'static str> {
+fn open_apply(home: &Path, access: Access) -> Result<crate::fs_safe::sqlite::Connection, &'static str> {
     let (directory, name) = APPLY_DB.rsplit_once('/').ok_or(STORE_UNAVAILABLE)?;
     let db = crate::fs_safe::sqlite::open_existing(&home.join(directory), name, access).map_err(|_| STORE_UNAVAILABLE)?;
     db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| STORE_UNAVAILABLE)?;
@@ -1040,7 +1042,10 @@ fn tombstone(home: &Path, proof: Option<&MigrationConfirmationSession>, user: &s
     // never from the request. An unknown label is not found.
     if lifecycle::confirmed_receipt(home, &input.label).map_err(refusal)?.is_none() { return Err(EMPLOYEE_NOT_FOUND); }
     // §3.5 mutual exclusion, read on the private apply.db (exists: a receipt was read).
-    crate::isolation_restore_rpc::refuse_while_restoring(&open_apply(home, Access::ReadOnly)?, &input.label)?;
+    {
+        let db = open_apply(home, Access::ReadOnly)?;
+        crate::isolation_restore_rpc::refuse_while_restoring(&db, &input.label)?;
+    }
     let env = lifecycle::TombstoneEnv { actor: user, runs: &crate::isolation_quarantine::SpawndRunStopper, now };
     let outcome = lifecycle::tombstone_employee(home, &input.label, employee, &env).map_err(refusal)?;
     Ok(json!({ "label": input.label, "tombstoned": true, "readback_required": true,
@@ -1137,9 +1142,8 @@ pub(crate) async fn invalidate_employee_approvals(home: &Path, label: &str, empl
     }
 }
 
-// The fixture records receipts and reads apply.db/users.db through the
-// hardened `fs_safe::sqlite::open_existing`, which is Unix-only (fails closed
-// elsewhere, like protected mode itself). Unix-only tests.
+// These protected-mode fixtures use Unix filesystem helpers. Windows
+// authority opens have separate coverage in fs_safe and personal_visibility.
 #[cfg(all(test, unix))]
 #[path = "isolation_employee_rpc_tests.rs"]
 mod tests;

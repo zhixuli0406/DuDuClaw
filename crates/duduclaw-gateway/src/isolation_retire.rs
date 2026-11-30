@@ -230,21 +230,21 @@ pub(crate) trait LabelStores {
 
 fn now_unix() -> i64 { chrono::Utc::now().timestamp() }
 
-fn open_apply(home: &Path, access: Access) -> Result<Connection, RetireError> {
+fn open_apply(home: &Path, access: Access) -> Result<crate::fs_safe::sqlite::Connection, RetireError> {
     let db = crate::fs_safe::sqlite::open_existing(&home.join(AUTHORITY_DIR), APPLY_DB, access)
         .map_err(|_| RetireError::Unavailable)?;
     db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| RetireError::Unavailable)?;
     Ok(db)
 }
 
-fn writable_apply(home: &Path) -> Result<Connection, RetireError> {
+fn writable_apply(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, RetireError> {
     let db = open_apply(home, Access::ReadWrite)?;
     crate::isolation_quarantine::ensure_employee_schema(&db).map_err(|_| RetireError::Unavailable)?;
     db.execute_batch(WAITS_SCHEMA).map_err(|_| RetireError::Unavailable)?;
     Ok(db)
 }
 
-fn readable_apply(home: &Path) -> Result<Connection, RetireError> {
+fn readable_apply(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, RetireError> {
     let db = open_apply(home, Access::ReadOnly)?;
     crate::isolation_quarantine::check_readable(&db).map_err(|_| RetireError::Unavailable)?;
     Ok(db)
@@ -414,7 +414,7 @@ pub(crate) struct RootCheck { pub(crate) class: RootClass, pub(crate) idle: Opti
 /// `ROOT_GONE` without asking the root; `allocated` asks for a schema-2
 /// ReadBack of the stored allocation.
 pub(crate) fn root_precheck(home: &Path, employee: EmployeeId, root: &dyn RetireRoot) -> Result<RootCheck, RetireError> {
-    let row = root_row(&readable_apply(home)?, employee)?.ok_or(RetireError::NotFound)?;
+    let row = { let db = readable_apply(home)?; root_row(&db, employee)? }.ok_or(RetireError::NotFound)?;
     let class = match row.state.as_str() {
         "retiring" | "retired" => return Ok(RootCheck { class: RootClass::Retired, idle: None }),
         "root_absent" => return Ok(RootCheck { class: RootClass::Gone, idle: None }),
@@ -466,7 +466,7 @@ pub(crate) fn employee_retire_propose(home: &Path, employee: EmployeeId, env: &P
     -> Result<ProposeOutcome, RetireError> {
     allocation::validate_actor_id(env.actor).map_err(|_| RetireError::Invalid)?;
     // Fail fast before asking the root (no lock held across the IPC).
-    let checked = check(&readable_apply(home)?, employee, Expect::Allocated)?;
+    let checked = { let db = readable_apply(home)?; check(&db, employee, Expect::Allocated)? };
     let (class, _) = classify_readback(&checked.root.receipt, env.root.exchange(&readback_request(&checked.root.item)));
     let hex = hex::encode(employee.0);
     match class {

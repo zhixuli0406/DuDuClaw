@@ -3052,8 +3052,8 @@ mod tests {
         json.as_object().cloned().unwrap_or_default()
     }
 
-    async fn params_engine() -> (tempfile::TempDir, AutopilotEngine, Arc<MessageQueue>) {
-        let home = tempfile::tempdir().unwrap();
+    async fn params_engine() -> (crate::fs_safe::GatewayTestHome, AutopilotEngine, Arc<MessageQueue>) {
+        let home = crate::fs_safe::gateway_test_home();
         let store = Arc::new(AutopilotStore::open(home.path()).unwrap());
         let tasks = Arc::new(TaskStore::open(home.path()).unwrap());
         let queue = Arc::new(MessageQueue::open(home.path()).unwrap());
@@ -4710,6 +4710,9 @@ json_fields = { secret = "/secret" }
         source: &str,
         count: usize,
     ) -> (AutopilotEngine, Arc<MessageQueue>, std::path::PathBuf) {
+        #[cfg(windows)]
+        let tmp_dir = crate::fs_safe::gateway_test_home().keep();
+        #[cfg(not(windows))]
         let tmp_dir =
             std::env::temp_dir().join(format!("duduclaw-autopilot-tick-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();

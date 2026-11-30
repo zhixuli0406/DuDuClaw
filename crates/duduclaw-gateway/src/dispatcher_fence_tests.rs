@@ -9,7 +9,7 @@ use crate::responsibility::test_hooks;
 use crate::task_store::{TaskRow, TaskStore};
 
 struct Rig {
-    dir: tempfile::TempDir,
+    dir: crate::fs_safe::GatewayTestHome,
     store: Arc<TaskStore>,
     queue: Arc<MessageQueue>,
     registry: Arc<RwLock<AgentRegistry>>,
@@ -17,7 +17,7 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         // These fixtures carry user:owner across real admission gates. Give
         // that identity a live account rather than relying on record mode to
         // accept an unresolvable principal.

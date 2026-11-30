@@ -123,7 +123,7 @@ pub(crate) struct LabelHold {
     pub(crate) closed: usize,
 }
 
-fn open_apply(home: &Path, access: Access) -> Result<Connection, StoreError> {
+fn open_apply(home: &Path, access: Access) -> Result<crate::fs_safe::sqlite::Connection, StoreError> {
     let db = crate::fs_safe::sqlite::open_existing(&home.join(APPLY_DIR), APPLY_DB, access)
         .map_err(|_| StoreError::Unavailable)?;
     db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| StoreError::Unavailable)?;
@@ -652,7 +652,7 @@ pub(crate) mod sqlite {
     fn quoted(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
 
     /// `None` when the store file does not exist (positive zero).
-    pub(super) fn open(home: &Path, file: &str, access: Access) -> Result<Option<Connection>, StoreError> {
+    pub(super) fn open(home: &Path, file: &str, access: Access) -> Result<Option<crate::fs_safe::sqlite::Connection>, StoreError> {
         match std::fs::symlink_metadata(home.join(file)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(StoreError::Unavailable),
@@ -1024,9 +1024,8 @@ fn live_channel_route(home: &Path, lifecycle: &crate::isolation_lifecycle::Emplo
     Ok(false)
 }
 
-// The protected-mode gates read apply.db and re-key/purge the label stores
-// through the hardened `fs_safe::sqlite::open_existing`, which is Unix-only
-// (fails closed elsewhere; protected mode itself is Linux-only).
+// These protected-mode fixtures exercise Unix filesystem permissions.
+// Windows authority opens have separate coverage in fs_safe.
 #[cfg(all(test, unix))]
 #[path = "isolation_label_stores_tests.rs"]
 mod tests;

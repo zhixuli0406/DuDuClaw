@@ -1068,7 +1068,7 @@ pub(crate) fn mirror_error(error: duduclaw_auth::db::PersonalAgentError) -> Life
 /// the store's directory, owner/mode/link-count/dev+inode checks on the
 /// store and its -journal/-wal/-shm sidecars before and after the open,
 /// `SQLITE_OPEN_NOFOLLOW`, never created. Any violation is `Unavailable`.
-pub(crate) fn open_store(home: &Path, store: &str, access: Access) -> Result<Connection, LifecycleError> {
+pub(crate) fn open_store(home: &Path, store: &str, access: Access) -> Result<crate::fs_safe::sqlite::Connection, LifecycleError> {
     let (directory, name) = match store.rsplit_once('/') {
         Some((subdirectory, name)) => (home.join(subdirectory), name),
         None => (home.to_path_buf(), store),
@@ -1078,9 +1078,8 @@ pub(crate) fn open_store(home: &Path, store: &str, access: Access) -> Result<Con
     Ok(db)
 }
 
-// The fixture is the real authority stores, opened through the hardened
-// `fs_safe::sqlite::open_existing`, which is Unix-only (fails closed
-// elsewhere, as does the whole protected lifecycle). Unix-only tests.
+// The fixture exercises Unix filesystem permissions and the protected
+// lifecycle. Windows authority opens have separate coverage in fs_safe.
 #[cfg(all(test, unix))]
 #[path = "isolation_lifecycle_tests.rs"]
 mod tests;
