@@ -1073,6 +1073,30 @@
       "rationale": "Operator-invoked local security scanner/Git history collection; not exposed as a native employee execution backend."
     },
     {
+      "symbol": "crates/duduclaw-cli/src/pid1_init.rs::maybe_run",
+      "apis": {
+        "command_constructor": 1
+      },
+      "effects": [
+        "process_spawn"
+      ],
+      "identity": "gateway",
+      "migration": "gateway_exception",
+      "rationale": "Linux container PID 1 init shim in the duduclaw binary: only when getpid()==1 (escape hatch DUDUCLAW_DISABLE_PID1_REAPER=1) it builds a Command for /proc/self/exe with the original argv so the gateway runs as its child. Same binary and identity as the gateway; no employee request, shell or external program is executed."
+    },
+    {
+      "symbol": "crates/duduclaw-cli/src/pid1_init.rs::linux::run_reaper",
+      "apis": {
+        "terminal_spawn": 1
+      },
+      "effects": [
+        "process_spawn"
+      ],
+      "identity": "gateway",
+      "migration": "gateway_exception",
+      "rationale": "Single-threaded PID 1 reaper: spawns the caller-built /proc/self/exe gateway child (signal dispositions and mask reset in pre_exec), closes the protected-key fd, scrubs environ, then only reaps orphans with waitpid(-1) and forwards signals. Exists so container zombies are reaped; never launches employee workloads."
+    },
+    {
       "symbol": "crates/duduclaw-cli/src/service/mod.rs::launchd::find_pids_on_port",
       "apis": {
         "command_constructor": 1,
