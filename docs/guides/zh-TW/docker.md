@@ -32,7 +32,7 @@ DuDuClaw 的 Docker 映像建置於 `container/Dockerfile.server`，採三階段
 在 Linux 容器中，`duduclaw` 作為 PID 1 時會自動轉送關閉訊號並回收孤兒程序，避免殭屍程序累積到容器的程序上限，不需要額外的 init。排查問題時，可在容器環境設定 `DUDUCLAW_DISABLE_PID1_REAPER=1` 暫停回收；停用後仍可能累積殭屍程序。使用個人憑證 overlay 時不能加 `init: true`，因為啟動程式必須是 PID 1。
 
 
-**保護金鑰模式尚待相容性修復：**目前根金鑰驗證要求 gateway 本身是 PID 1，會拒絕 shim 啟動的子程序。在安全驗證配合調整前，使用此模式必須設定 `DUDUCLAW_DISABLE_PID1_REAPER=1`；這些部署仍保留原本的孤兒程序累積問題。
+內建收尾程序也支援保護金鑰模式，不必停用回收功能。gateway 可以是 PID 1，或經過父程序身分與降權檢查的 DuDuClaw 內建收尾程序子程序。
 
 ---
 
@@ -441,7 +441,7 @@ docker compose -f docker-compose.yml -f docker-compose.person-credentials.yml up
 使用前請確認：
 
 - 映像裡要有啟動程式。用 `docker compose run --rm --no-deps --entrypoint ls duduclaw /usr/local/lib/duduclaw/` 檢查，清單裡要有 `protected-key-launcher.sh`。
-- 保留基本設定檔的 `cap_drop: ALL` 與 `no-new-privileges`。加上 `init: true` 或設定 `DOCKER_HOST`（即使是空值），啟動程式都會拒絕啟動。**絕對不要把容器引擎 socket 或含有這類 socket 的目錄掛載進 DuDuClaw 容器：控制容器的人就能控制主機的容器引擎。**額外掛載請限於資料目錄。設定了 `DOCKER_HOST`、掛載點本身是 Unix socket、掛載點的路徑或名稱符合引擎名稱，或 `/proc/self/mountinfo` 的 root、source 欄位顯示掛載來自已知引擎目錄（例如 `/run/docker`、`/run/containerd`、`/run/user/*/podman`、`/var/run/docker*`）時，gateway 都會拒收金鑰。gateway 也會檢查三個固定 socket 路徑（`/var/run/docker.sock`、`/run/docker.sock`、`/run/podman/podman.sock`）；mountinfo 無法讀取、格式錯誤，或掛載點無法檢查時，也會拒收金鑰。這些偵測只能盡力而為，無法看見其他掛載目錄內的 socket，也無法偵測抽象 Unix socket。Docker 管理的 volume 與容器設定檔來源前綴（`/var/lib/docker/volumes/`、`/var/lib/docker/containers/`）視為儲存路徑；目錄掛載仍會檢查前綴後的來源名稱。**絕對不要和 `pid: host` 一起用：**啟動程式會在 gateway 檢查自己是不是 PID 1 之前，先殺掉看得到的所有 `duduclaw` 使用者行程；共用主機的行程命名空間時，會殺到容器外同一個使用者的行程。
+- 保留基本設定檔的 `cap_drop: ALL` 與 `no-new-privileges`。加上 `init: true` 或設定 `DOCKER_HOST`（即使是空值），啟動程式都會拒絕啟動。**絕對不要把容器引擎 socket 或含有這類 socket 的目錄掛載進 DuDuClaw 容器：控制容器的人就能控制主機的容器引擎。**額外掛載請限於資料目錄。設定了 `DOCKER_HOST`、掛載點本身是 Unix socket、掛載點的路徑或名稱符合引擎名稱，或 `/proc/self/mountinfo` 的 root、source 欄位顯示掛載來自已知引擎目錄（例如 `/run/docker`、`/run/containerd`、`/run/user/*/podman`、`/var/run/docker*`）時，gateway 都會拒收金鑰。gateway 也會檢查三個固定 socket 路徑（`/var/run/docker.sock`、`/run/docker.sock`、`/run/podman/podman.sock`）；mountinfo 無法讀取、格式錯誤，或掛載點無法檢查時，也會拒收金鑰。這些偵測只能盡力而為，無法看見其他掛載目錄內的 socket，也無法偵測抽象 Unix socket。Docker 管理的 volume 與容器設定檔來源前綴（`/var/lib/docker/volumes/`、`/var/lib/docker/containers/`）視為儲存路徑；目錄掛載仍會檢查前綴後的來源名稱。**絕對不要和 `pid: host` 一起用：**啟動程式會在 gateway 檢查自己是不是 PID 1 或 DuDuClaw 內建收尾程序的子程序之前，先殺掉看得到的所有 `duduclaw` 使用者行程；共用主機的行程命名空間時，會殺到容器外同一個使用者的行程。
 - 持有金鑰期間，AI 隱私偵測（NER）去識別化、本機知識庫向量與 Kokoro 語音會關閉。這時 NER 去識別化規則不會遮蔽任何內容；需要去識別化的環境請用正規表示式規則。
 - `docker exec` 預設改為 root。執行 DuDuClaw 指令請用 `docker exec -u duduclaw …`，home 裡的檔案才會維持屬於 `duduclaw`。
 - `duduclaw-protected-key` 要和 `duduclaw-data` 分開備份。少了它，已保存的個人連線解不開，每個人都要重新連結。同時含兩個磁碟區的備份，就有解開憑證所需的一切，請照這個等級保管。

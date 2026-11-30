@@ -22,6 +22,11 @@ pub(super) fn maybe_run() {
     use std::os::unix::process::CommandExt;
     if !should_run(std::process::id(), std::env::var_os("DUDUCLAW_PID1_CHILD").as_deref(),
         std::env::var_os("DUDUCLAW_DISABLE_PID1_REAPER").as_deref()) { return; }
+    // Harden before inspecting the key descriptor or preparing the child.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == -1 {
+        eprintln!("duduclaw PID 1 init hardening failed: {}", std::io::Error::last_os_error());
+        std::process::exit(1);
+    }
     // No threads or logging may be started before this entry point.
     let fd = std::env::var_os("DUDUCLAW_ROOT_KEY_FD").as_deref().and_then(parse_key_fd);
     // Inherit environ directly: Command::env would copy all credentials into a

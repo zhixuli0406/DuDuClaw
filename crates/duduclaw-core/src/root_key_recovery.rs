@@ -64,6 +64,7 @@ diagnostic_enum! { RevocationReason {
     FdSize => "fd_size",
     FdRead => "fd_read",
     NotPidOne => "not_pid_one",
+    InitParent => "init_parent",
     UserIds => "user_ids",
     GroupIds => "group_ids",
     ProcStatus => "proc_status",

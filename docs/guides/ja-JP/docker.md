@@ -32,7 +32,7 @@ DuDuClawのDockerイメージは `container/Dockerfile.server` で構築され�
 Linux コンテナで `duduclaw` が PID 1 の場合、組み込みの init が終了シグナルを転送し、孤児プロセスを回収します。ゾンビプロセスの蓄積によるプロセス数の上限到達を防ぐため、外部 init は不要です。調査時はコンテナ環境に `DUDUCLAW_DISABLE_PID1_REAPER=1` を設定すると無効にできますが、ゾンビが再び蓄積する可能性があります。個人認証情報 overlay ではランチャーが PID 1 である必要があるため、`init: true` を追加しないでください。
 
 
-**保護キー方式の互換性修正は未完了です：**現在のルートキー検証は gateway 自体が PID 1 であることを要求するため、shim の子プロセスを拒否します。検証方式が更新されるまでは `DUDUCLAW_DISABLE_PID1_REAPER=1` が必要で、この構成では従来の孤児プロセス蓄積が続きます。
+組み込みの init は保護キー方式にも対応しており、回収機能を無効にする必要はありません。gateway は PID 1、または親の識別情報と権限削減を確認できた DuDuClaw 組み込み init の子プロセスである必要があります。
 
 ---
 
@@ -437,7 +437,7 @@ docker compose -f docker-compose.yml -f docker-compose.person-credentials.yml up
 使う前に確認すること：
 
 - イメージに起動スクリプトが含まれている必要があります。`docker compose run --rm --no-deps --entrypoint ls duduclaw /usr/local/lib/duduclaw/` で確認し、`protected-key-launcher.sh` が表示されることを確かめます。
-- 基本ファイルの `cap_drop: ALL` と `no-new-privileges` は残してください。`init: true` または `DOCKER_HOST` の設定（空の値でも）により、ランチャーは起動を拒否します。**コンテナエンジンのソケットや、それを含むディレクトリを DuDuClaw コンテナにマウントしないでください。コンテナを制御する人が、ホストのエンジンも制御できるようになります。**追加マウントはデータディレクトリに限定してください。`DOCKER_HOST` が設定されている場合、マウントポイント自体が Unix ソケットの場合、そのパスや名前がエンジン名に一致する場合、または `/proc/self/mountinfo` の root・source フィールドが既知のエンジンディレクトリ（`/run/docker`、`/run/containerd`、`/run/user/*/podman`、`/var/run/docker*` など）を示す場合、gateway はキーを拒否します。3 つの固定ソケットパス（`/var/run/docker.sock`、`/run/docker.sock`、`/run/podman/podman.sock`）も確認し、mountinfo が読み取れない、形式が不正、またはマウントポイントを確認できない場合もキーを拒否します。この検出はベストエフォートであり、他のマウントディレクトリ内のソケットや抽象 Unix ソケットは検出できません。Docker 管理の volume とコンテナ設定ファイルのソース接頭辞（`/var/lib/docker/volumes/`、`/var/lib/docker/containers/`）はストレージとして扱います。ディレクトリのマウントでは、接頭辞に続くソース名を引き続き確認します。**`pid: host` とは絶対に組み合わせないでください：**起動スクリプトは gateway が PID 1 か確認する前に、見えるすべての `duduclaw` ユーザーのプロセスを終了させるため、ホストのプロセス名前空間を共有するとコンテナ外の同じユーザーのプロセスまで終了させます。
+- 基本ファイルの `cap_drop: ALL` と `no-new-privileges` は残してください。`init: true` または `DOCKER_HOST` の設定（空の値でも）により、ランチャーは起動を拒否します。**コンテナエンジンのソケットや、それを含むディレクトリを DuDuClaw コンテナにマウントしないでください。コンテナを制御する人が、ホストのエンジンも制御できるようになります。**追加マウントはデータディレクトリに限定してください。`DOCKER_HOST` が設定されている場合、マウントポイント自体が Unix ソケットの場合、そのパスや名前がエンジン名に一致する場合、または `/proc/self/mountinfo` の root・source フィールドが既知のエンジンディレクトリ（`/run/docker`、`/run/containerd`、`/run/user/*/podman`、`/var/run/docker*` など）を示す場合、gateway はキーを拒否します。3 つの固定ソケットパス（`/var/run/docker.sock`、`/run/docker.sock`、`/run/podman/podman.sock`）も確認し、mountinfo が読み取れない、形式が不正、またはマウントポイントを確認できない場合もキーを拒否します。この検出はベストエフォートであり、他のマウントディレクトリ内のソケットや抽象 Unix ソケットは検出できません。Docker 管理の volume とコンテナ設定ファイルのソース接頭辞（`/var/lib/docker/volumes/`、`/var/lib/docker/containers/`）はストレージとして扱います。ディレクトリのマウントでは、接頭辞に続くソース名を引き続き確認します。**`pid: host` とは絶対に組み合わせないでください：**起動スクリプトは gateway が PID 1 または DuDuClaw 組み込み init の子プロセスか確認する前に、見えるすべての `duduclaw` ユーザーのプロセスを終了させるため、ホストのプロセス名前空間を共有するとコンテナ外の同じユーザーのプロセスまで終了させます。
 - キーを持っている間、AI プライバシー検出（NER）による匿名化、ローカルのナレッジベース埋め込み、Kokoro 音声は止まります。このとき NER の匿名化ルールは何も伏せません。匿名化が必要な環境では正規表現ルールを使ってください。
 - `docker exec` は既定で root になります。DuDuClaw のコマンドは `docker exec -u duduclaw …` で実行し、home のファイルの所有者を `duduclaw` のままにしてください。
 - `duduclaw-protected-key` は `duduclaw-data` と分けてバックアップします。これがないと保存済みの個人接続を開けず、全員が接続し直すことになります。両方のボリュームを含むバックアップには認証情報を開くのに必要なものがすべて入っているので、その前提で保管してください。
