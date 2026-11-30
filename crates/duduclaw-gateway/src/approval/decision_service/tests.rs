@@ -7,7 +7,7 @@ use crate::approval::chat_admin::receipts::{self, Receipt};
 use crate::knowledge::add_source_approval as sources;
 
 pub(crate) struct Fixture {
-    _home: tempfile::TempDir,
+    _home: crate::fs_safe::GatewayTestHome,
     pub(crate) env: DecisionEnv,
     pub(crate) user: String,
     pub(crate) ack: String,
@@ -15,7 +15,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new() -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::fs_safe::gateway_test_home();
         let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
         let user = db.create_user("admin@example.com", "Ada", "fixture-password-only", UserRole::Admin).unwrap();
         let ack = db.create_user("ack@example.com", "Owner", "fixture-password-only", UserRole::Admin).unwrap();

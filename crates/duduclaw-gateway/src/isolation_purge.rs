@@ -196,7 +196,7 @@ fn crash_at(point: PurgeHook) -> bool {
 
 // ── Rows, journal, preview ──────────────────────────────────────────────
 
-fn open(home: &Path) -> Result<Connection, PurgeError> {
+fn open(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, PurgeError> {
     let db = restore::open_apply(home)?;
     db.execute_batch(SCHEMA).map_err(unavailable)?;
     Ok(db)
@@ -538,7 +538,10 @@ fn refused(home: &Path, request: &RestoreRequest, error: PurgeError) -> PurgeErr
 /// The purge runs inside this call after the digest re-check.
 pub(crate) fn approve_early(home: &Path, env: &RestoreEnv<'_>, rule: &dyn PurgeRule, request_id: &str, approver: &str)
     -> Result<Purged, PurgeError> {
-    let read = || -> Result<RestoreRequest, PurgeError> { Ok(restore::read_request(&open(home)?, request_id)?.ok_or(Refusal::NotFound)?) };
+    let read = || -> Result<RestoreRequest, PurgeError> {
+        let db = open(home)?;
+        Ok(restore::read_request(&db, request_id)?.ok_or(Refusal::NotFound)?)
+    };
     let request = read()?;
     if request.kind != RequestKind::EarlyPurge { return Err(Refusal::NotSupported.into()); }
     restore::recover_label(home, env, &request.label)?;
@@ -550,7 +553,7 @@ pub(crate) fn approve_early(home: &Path, env: &RestoreEnv<'_>, rule: &dyn PurgeR
         _ => return Err(Refusal::NotFound.into()),
     }
     let q = read_row(home, request.employee, request.incarnation)?;
-    let (retire, _) = request_facts(&open(home)?, request_id)?;
+    let (retire, _) = { let db = open(home)?; request_facts(&db, request_id)? };
     let outside = (|| -> Result<Value, PurgeError> {
         adoption_settled(home, &q)?;
         inspect_tree(home, &q, &q.seal)?;
@@ -785,5 +788,6 @@ pub(crate) fn recover_purges_on_boot(home: &Path, now: i64) -> Result<(Vec<Strin
 
 #[cfg(test)]
 pub(crate) fn journal_of(home: &Path, employee: EmployeeId, incarnation: u32) -> Option<Journal> {
-    read_journal(&open(home).ok()?, employee, incarnation).ok().flatten()
+    let db = open(home).ok()?;
+    read_journal(&db, employee, incarnation).ok().flatten()
 }

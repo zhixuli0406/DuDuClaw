@@ -39,6 +39,38 @@ pub(crate) fn private_test_home() -> io::Result<tempfile::TempDir> {
     builder.tempdir_in(std::env::temp_dir().canonicalize()?)
 }
 
+/// A gateway home with a protected Windows ACL and unchanged Unix tempdir semantics.
+#[cfg(test)]
+pub(crate) struct GatewayTestHome {
+    #[cfg(windows)]
+    inner: sqlite::ExistingTestHome,
+    #[cfg(not(windows))]
+    inner: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl GatewayTestHome {
+    pub(crate) fn path(&self) -> &std::path::Path { self.inner.path() }
+
+    #[cfg(windows)]
+    pub(crate) fn keep(self) -> std::path::PathBuf {
+        let path = self.path().to_path_buf();
+        // Keep the protected parent alive for the test's lifetime. Callers
+        // retain their existing remove_dir_all cleanup for the home itself.
+        std::mem::forget(self);
+        path
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn gateway_test_home() -> GatewayTestHome {
+    #[cfg(windows)]
+    let inner = sqlite::existing_test_home();
+    #[cfg(not(windows))]
+    let inner = tempfile::tempdir().unwrap();
+    GatewayTestHome { inner }
+}
+
 pub(crate) fn refused(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, msg.into())
 }
@@ -794,6 +826,11 @@ mod imp {
         pub(crate) fn metadata(&self) -> io::Result<Metadata> { self.dir.metadata() }
 
         pub(super) fn directory_file(&self) -> &File { &self.dir }
+
+        /// The pinned directory followed by its ancestors, nearest first.
+        pub(super) fn pinned_directories(&self) -> impl Iterator<Item = &File> {
+            std::iter::once(self.dir.as_ref()).chain(self.ancestors.iter().rev().map(Arc::as_ref))
+        }
 
         fn relative(&self, value: &str, access: u32, disposition: u32, options: u32) -> io::Result<File> {
             self.relative_secure(value, access, disposition, options, None)

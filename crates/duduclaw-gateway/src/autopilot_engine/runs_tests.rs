@@ -8,7 +8,7 @@ use crate::autopilot_store::{
 use serde_json::json;
 
 struct Harness {
-    _dir: tempfile::TempDir,
+    _dir: crate::fs_safe::GatewayTestHome,
     home: PathBuf,
     store: Arc<AutopilotStore>,
     tasks: Arc<TaskStore>,
@@ -33,7 +33,7 @@ fn flow() -> Value {
 
 impl Harness {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         let home = dir.path().to_path_buf();
         for agent in ["plain", "other"] {
             let path = home.join("agents").join(agent);

@@ -383,7 +383,7 @@ pub(crate) mod runtime_tests {
 
     #[test]
     fn live_subject_and_step_checks_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         let home = dir.path();
         employee(home, "a1", "sales");
         employee(home, "a2", "sales");

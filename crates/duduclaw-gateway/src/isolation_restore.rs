@@ -212,7 +212,7 @@ pub(crate) fn ensure_restore_schema(db: &Connection) -> Result<(), Refusal> {
     Ok(())
 }
 
-pub(crate) fn open_apply(home: &Path) -> Result<Connection, Refusal> {
+pub(crate) fn open_apply(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, Refusal> {
     let db = lifecycle::open_store(home, APPLY_DB, Access::ReadWrite).map_err(from_lifecycle)?;
     ensure_restore_schema(&db)?;
     Ok(db)

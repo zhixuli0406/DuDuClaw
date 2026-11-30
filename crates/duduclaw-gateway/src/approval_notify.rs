@@ -1050,7 +1050,7 @@ mod tests {
 
     #[tokio::test]
     async fn synthetic_pilot_review_channel_decision_requires_verified_admin() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::fs_safe::gateway_test_home();
         let users = UserDb::new(&home.path().join("users.db")).unwrap();
         let manager = users
             .create_user(
@@ -1360,7 +1360,7 @@ mod tests {
 
     #[tokio::test]
     async fn press_from_delivered_destination_decides_the_broker_row() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         // Seed a row in the on-disk db the handler will open.
         let disk = ApprovalBroker::open(dir.path()).unwrap();
         let id = disk
@@ -1393,7 +1393,7 @@ mod tests {
 
     #[tokio::test]
     async fn press_from_an_unrelated_chat_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         let disk = ApprovalBroker::open(dir.path()).unwrap();
         let id = disk
             .request("sales-bot", "mcp_install", "安裝 skill", json!({}), 300)
@@ -1422,7 +1422,7 @@ mod tests {
 
     #[tokio::test]
     async fn deny_button_denies_and_second_press_is_a_no_op() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         let disk = ApprovalBroker::open(dir.path()).unwrap();
         let id = disk
             .request("a", "capability_grant", "取得 Bash 權限", json!({}), 300)
@@ -1455,7 +1455,7 @@ mod tests {
     async fn a_card_pushed_before_the_encoding_change_still_decides() {
         // Cards already sitting in a channel carry the pre-unification
         // encoding; they must keep working through the rotation.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         let disk = ApprovalBroker::open(dir.path()).unwrap();
         let id = disk
             .request("sales-bot", "mcp_install", "安裝 skill", json!({}), 300)
@@ -1475,7 +1475,7 @@ mod tests {
 
     #[tokio::test]
     async fn install_class_refusal_reads_softer_than_a_high_risk_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         let disk = ApprovalBroker::open(dir.path()).unwrap();
 
         let install = disk
@@ -1541,7 +1541,7 @@ mod tests {
 
     #[tokio::test]
     async fn knowledge_quarantine_cannot_be_decided_from_a_channel() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         let disk = ApprovalBroker::open(dir.path()).unwrap();
         let id = disk
             .request(
@@ -1582,7 +1582,7 @@ mod tests {
 
     #[tokio::test]
     async fn mail_requester_admin_notice_transport_contains_no_mail_details() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::fs_safe::gateway_test_home();
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         let dir = home.path().join("agents/sales-bot");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1631,7 +1631,7 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_records_get_only_dashboard_notices_and_refuse_channel_decisions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fs_safe::gateway_test_home();
         let broker = ApprovalBroker::open(dir.path()).unwrap();
         for (kind, payload) in [
             (crate::approval::cli_egress::KIND, json!({})),

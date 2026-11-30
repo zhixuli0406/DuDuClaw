@@ -15,11 +15,11 @@ pub(crate) struct Fixture {
     pub(crate) mgr_a: UserContext,
     pub(crate) mgr_b: UserContext,
     pub(crate) emp: UserContext,
-    _dir: tempfile::TempDir,
+    _dir: crate::fs_safe::GatewayTestHome,
 }
 
 pub(crate) async fn fixture() -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::fs_safe::gateway_test_home();
     let home = dir.path().canonicalize().unwrap();
     std::fs::write(home.join("config.toml"), "[general]\ndefault_agent = 'main'\n").unwrap();
     let mut org = String::from("schema = 1\n");

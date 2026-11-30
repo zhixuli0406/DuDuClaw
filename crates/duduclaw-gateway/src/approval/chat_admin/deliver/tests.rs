@@ -4,7 +4,7 @@ use crate::decision_card::PushedMessage;
 use duduclaw_auth::UserStatus;
 
 struct Fixture {
-    home: tempfile::TempDir,
+    home: crate::fs_safe::GatewayTestHome,
     db: UserDb,
     admin: String,
     ack: String,
@@ -12,7 +12,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::fs_safe::gateway_test_home();
         let db = UserDb::new(&home.path().join("users.db")).unwrap();
         let admin = db.create_user("admin@example.com", "Admin", "fixture-password-only", UserRole::Admin).unwrap().id;
         let ack = db.create_user("ack@example.com", "Ack", "fixture-password-only", UserRole::Admin).unwrap().id;

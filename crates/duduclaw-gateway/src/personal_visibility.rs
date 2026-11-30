@@ -372,7 +372,7 @@ pub const PERSONAL_DELEGATION_REFUSED: &str = "這位 AI 員工是某位同仁�
 pub const PERSONAL_DECISION_REFUSED: &str = "這張審核卡屬於某位同仁的個人專屬員工，只有它的擁有者能決定。 / This approval \
     belongs to a person's Personal employee; only its owner can decide it.";
 
-fn open(home: &Path) -> Result<rusqlite::Connection, Unavailable> {
+fn open(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, Unavailable> {
     #[cfg(test)]
     count_open(home);
     open_existing(home, USERS_DB, Access::ReadOnly).map_err(|_| Unavailable)
@@ -841,3 +841,32 @@ pub fn goal_hidden(creators: Option<&BTreeSet<String>>, hidden: &BTreeSet<String
 #[cfg(all(test, unix))]
 #[path = "personal_visibility_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn missing_owner_map_is_unavailable_without_creating_users_database() {
+        let home = crate::fs_safe::sqlite::existing_test_home();
+        assert!(matches!(open(home.path()), Err(Unavailable)));
+        assert_eq!(owner_map(home.path()), Err(Unavailable));
+        assert!(!home.path().join(USERS_DB).exists());
+    }
+
+    #[test]
+    fn personal_owner_reads_inherited_users_database_under_protected_home() {
+        let home = crate::fs_safe::sqlite::existing_test_home();
+        assert_eq!(crate::fs_safe::sqlite::check_home_boundary(home.path()), Ok(()));
+        let db = duduclaw_auth::UserDb::new(&home.path().join(USERS_DB)).unwrap();
+        let owner = db.create_user("alice@example.test", "Alice", "password1",
+            duduclaw_auth::UserRole::Employee).unwrap().id;
+        let mut conn = rusqlite::Connection::open(home.path().join(USERS_DB)).unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        assert!(duduclaw_auth::db::insert_personal_agent_in_transaction(&tx, "alice-personal", &owner).unwrap());
+        assert!(duduclaw_auth::db::bind_personal_owner_in_transaction(&tx, "alice-personal", &owner).unwrap());
+        tx.commit().unwrap();
+        drop(conn);
+        assert_eq!(personal_owner(home.path(), "alice-personal"), Ok(Some(owner)));
+    }
+}

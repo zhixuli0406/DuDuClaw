@@ -185,7 +185,7 @@ impl RetireBackend {
     /// the old allocation Ready (no root effect yet).
     pub(crate) fn compensate(&self, item: &ConfirmationItem) -> Result<(), RetireError> {
         let spec = allocation::retire_specification(item).map_err(|_| RetireError::Invalid)?;
-        let row = root_row(&readable_apply(&self.home)?, spec.employee)?.ok_or(RetireError::NotFound)?;
+        let row = { let db = readable_apply(&self.home)?; root_row(&db, spec.employee)? }.ok_or(RetireError::NotFound)?;
         if row.item.binding != spec.target { return Err(RetireError::Stale); }
         let (class, _) = classify_readback(&row.receipt, self.root.exchange(&readback_request(&row.item)));
         if class != RootClass::Ok { return Err(RetireError::ForwardOnly); }
