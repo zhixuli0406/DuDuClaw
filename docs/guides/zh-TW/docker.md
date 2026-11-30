@@ -29,6 +29,11 @@ DuDuClaw 的 Docker 映像建置於 `container/Dockerfile.server`，採三階段
 - `docker.io` CLI（掛載 socket 後面那個 Docker daemon 的用戶端；啟用任務沙箱時才會用到）
 - （選用）Python 3.12：僅 LLMLingua-2 提示壓縮器（需 `llmlingua`）才需要；Skill 安全掃描與通道回覆已是 Rust-native，不再依賴 Python
 
+在 Linux 容器中，`duduclaw` 作為 PID 1 時會自動轉送關閉訊號並回收孤兒程序，避免殭屍程序累積到容器的程序上限，不需要額外的 init。排查問題時，可在容器環境設定 `DUDUCLAW_DISABLE_PID1_REAPER=1` 暫停回收；停用後仍可能累積殭屍程序。使用個人憑證 overlay 時不能加 `init: true`，因為啟動程式必須是 PID 1。
+
+
+**保護金鑰模式尚待相容性修復：**目前根金鑰驗證要求 gateway 本身是 PID 1，會拒絕 shim 啟動的子程序。在安全驗證配合調整前，使用此模式必須設定 `DUDUCLAW_DISABLE_PID1_REAPER=1`；這些部署仍保留原本的孤兒程序累積問題。
+
 ---
 
 ## 2. 前置需求

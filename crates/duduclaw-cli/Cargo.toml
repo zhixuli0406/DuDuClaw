@@ -11,6 +11,11 @@ path = "src/lib.rs"
 name = "duduclaw"
 path = "src/bin/duduclaw.rs"
 
+[[test]]
+name = "pid1_reaper"
+path = "tests/pid1_reaper.rs"
+harness = false
+
 [dependencies]
 semver = "1"
 duduclaw-parse-worker = { workspace = true }

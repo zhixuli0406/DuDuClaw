@@ -29,6 +29,11 @@ DuDuClawのDockerイメージは `container/Dockerfile.server` で構築され�
 - `docker.io` CLI（マウントしたソケットの先にある Docker daemon のクライアント。タスクサンドボックスを有効にした場合に使用）
 - （任意）Python 3.12：LLMLingua-2 のプロンプト圧縮（`llmlingua` が必要）にのみ必要。Skillのセキュリティスキャンとchannel返信はすでにRustネイティブ実装で、Pythonには依存しません
 
+Linux コンテナで `duduclaw` が PID 1 の場合、組み込みの init が終了シグナルを転送し、孤児プロセスを回収します。ゾンビプロセスの蓄積によるプロセス数の上限到達を防ぐため、外部 init は不要です。調査時はコンテナ環境に `DUDUCLAW_DISABLE_PID1_REAPER=1` を設定すると無効にできますが、ゾンビが再び蓄積する可能性があります。個人認証情報 overlay ではランチャーが PID 1 である必要があるため、`init: true` を追加しないでください。
+
+
+**保護キー方式の互換性修正は未完了です：**現在のルートキー検証は gateway 自体が PID 1 であることを要求するため、shim の子プロセスを拒否します。検証方式が更新されるまでは `DUDUCLAW_DISABLE_PID1_REAPER=1` が必要で、この構成では従来の孤児プロセス蓄積が続きます。
+
 ---
 
 ## 2. 前提条件

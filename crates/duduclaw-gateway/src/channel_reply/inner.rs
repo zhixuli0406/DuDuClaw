@@ -4489,6 +4489,9 @@ async fn build_reply_with_session_inner_impl(
     if super::assembly::public_session(session_id) {
         return crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE.to_string();
     }
+    if let Some(hint) = crate::process_group::spawn_resource_hint(&failure) {
+        return format!("{name} 啟動 AI 子程序失敗。\n{hint}");
+    }
     if !operator_diagnostics_allowed(&ctx.home_dir, session_id) {
         let language = crate::prompt_identity::resolve_fixed_message_language_for_id(
             &ctx.home_dir, &agent_id,
