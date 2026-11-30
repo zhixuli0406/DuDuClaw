@@ -34,15 +34,17 @@ tokio::task_local! {
 
 /// Typed transport across legacy String APIs, isolated to one runtime attempt.
 /// Nested captures and background tasks cannot lend their failures to a caller.
-pub(crate) async fn capture_spawn_failure<T, E>(
+pub(crate) fn capture_spawn_failure<T, E>(
     future: impl std::future::Future<Output = Result<T, E>>,
-) -> (Result<T, E>, Option<SpawnResourceExhausted>) {
-    MODEL_SPAWN_FAILURE.scope(std::cell::RefCell::new(None), async {
+) -> impl std::future::Future<Output = (Result<T, E>, Option<SpawnResourceExhausted>)> {
+    // Allocate before returning; async fn would retain the original future inline.
+    let future = Box::pin(future);
+    Box::pin(MODEL_SPAWN_FAILURE.scope(std::cell::RefCell::new(None), async move {
         let result = future.await;
         let failure = MODEL_SPAWN_FAILURE.with(|slot| slot.borrow_mut().take());
         let failure = if result.is_err() { failure } else { None };
         (result, failure)
-    }).await
+    }))
 }
 
 pub(crate) fn current_spawn_failure() -> Option<SpawnResourceExhausted> {
@@ -51,18 +53,21 @@ pub(crate) fn current_spawn_failure() -> Option<SpawnResourceExhausted> {
 
 /// Observe only an AI launch. Probes, pipe I/O, post-spawn identity binding,
 /// remote backends and provider text cannot manufacture native spawn metadata.
-pub(crate) async fn spawn_model_bound(
+pub(crate) fn spawn_model_bound(
     cmd: &mut tokio::process::Command, class: ExecutionClass,
     binding: Option<duduclaw_core::run_credential::SpawnBinding>,
-) -> std::io::Result<BackendChild> {
-    let _ = MODEL_SPAWN_FAILURE.try_with(|slot| *slot.borrow_mut() = None);
-    let (result, failure) = duduclaw_execution::command::spawn_failure::capture(
-        BackendChild::spawn_class_bound(cmd, class, binding),
-    ).await;
-    if result.is_err() {
-        let _ = MODEL_SPAWN_FAILURE.try_with(|slot| *slot.borrow_mut() = failure);
-    }
-    result
+) -> impl std::future::Future<Output = std::io::Result<BackendChild>> + '_ {
+    // Keep the wrapper small while clearing the slot only when first polled.
+    Box::pin(async move {
+        let _ = MODEL_SPAWN_FAILURE.try_with(|slot| *slot.borrow_mut() = None);
+        let (result, failure) = duduclaw_execution::command::spawn_failure::capture(
+            BackendChild::spawn_class_bound(cmd, class, binding),
+        ).await;
+        if result.is_err() {
+            let _ = MODEL_SPAWN_FAILURE.try_with(|slot| *slot.borrow_mut() = failure);
+        }
+        result
+    })
 }
 
 /// A protected spawn refusal is an installation/capability failure, never an

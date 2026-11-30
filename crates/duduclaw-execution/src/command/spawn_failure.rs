@@ -17,12 +17,16 @@ tokio::task_local! {
 }
 
 /// Scope only the native backend launch, not output collection or provider I/O.
-pub async fn capture<F: Future>(future: F) -> (F::Output, Option<SpawnResourceExhausted>) {
-    SPAWN_FAILURE.scope(RefCell::new(None), async {
+pub fn capture<F: Future>(future: F)
+    -> impl Future<Output = (F::Output, Option<SpawnResourceExhausted>)>
+{
+    // Box before returning so even the unpolled capture never embeds F inline.
+    let future = Box::pin(future);
+    Box::pin(SPAWN_FAILURE.scope(RefCell::new(None), async move {
         let result = future.await;
         let failure = SPAWN_FAILURE.with(|slot| slot.borrow_mut().take());
         (result, failure)
-    }).await
+    }))
 }
 
 /// Called only with the result of our own Command::spawn, before any binding
