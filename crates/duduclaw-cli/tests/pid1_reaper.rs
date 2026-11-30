@@ -6,7 +6,20 @@
 mod pid1_init;
 
 #[cfg(not(target_os = "linux"))]
-fn main() {}
+fn main() {
+    // Implement nextest's custom-harness discovery and test-filter protocol.
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--list") {
+        if !args.iter().any(|arg| arg == "--ignored") {
+            println!("pid1_reaper: test");
+        }
+        return;
+    }
+    if args.iter().any(|arg| !arg.starts_with('-') && !"pid1_reaper".contains(arg)) {
+        return;
+    }
+    println!("pid1_reaper test skipped: Linux only");
+}
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -55,6 +68,17 @@ fn main() {
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
         drop(temp);
         std::process::exit(code);
+    }
+    // Implement nextest's custom-harness discovery and test-filter protocol.
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--list") {
+        if !args.iter().any(|arg| arg == "--ignored") {
+            println!("pid1_reaper: test");
+        }
+        return;
+    }
+    if args.iter().any(|arg| !arg.starts_with('-') && !"pid1_reaper".contains(arg)) {
+        return;
     }
     for (mode, expected) in [("orphans", 7), ("signal", 143), ("early_signal", 143)] {
         let mut child = Command::new(std::env::current_exe().unwrap())
