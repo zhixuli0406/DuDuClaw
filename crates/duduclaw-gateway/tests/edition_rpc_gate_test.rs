@@ -76,7 +76,11 @@ async fn handler_with_edition(
         use duduclaw_gateway::license_runtime::{self, LicenseRuntime};
         use ed25519_dalek::Signer;
         let license_home = tempfile::tempdir().unwrap();
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+        };
         let registry = PublicKeyRegistry::new().with_key("edition-fixture", key.verifying_key().to_bytes().to_vec());
         let tier = if license_runtime::is_self_host_deployment() { LicenseTier::Oem } else { LicenseTier::Business };
         let mut license = License::new("sub_edition_fixture", "fixture", tier,

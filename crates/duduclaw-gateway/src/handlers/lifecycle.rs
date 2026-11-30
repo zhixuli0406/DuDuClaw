@@ -149,7 +149,11 @@ impl MethodHandler {
             use duduclaw_license::{License, LicenseTier, PublicKeyRegistry};
             use ed25519_dalek::Signer;
             let home = tempfile::tempdir().unwrap();
-            let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+            let key = {
+                let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+                ed25519_dalek::SigningKey::from_bytes(&seed)
+            };
             let registry = PublicKeyRegistry::new().with_key("edition-fixture", key.verifying_key().to_bytes().to_vec());
             let tier = if crate::license_runtime::is_self_host_deployment() { LicenseTier::Oem } else { LicenseTier::Business };
             let mut license = License::new("sub_edition_fixture", "fixture", tier,

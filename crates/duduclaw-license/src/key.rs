@@ -124,7 +124,11 @@ mod tests {
 
     #[test]
     fn verify_succeeds_for_genuine_signature() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let public_key = signing_key.verifying_key();
         let mut license = make_test_license();
 
@@ -135,7 +139,11 @@ mod tests {
 
     #[test]
     fn verify_rejects_tampered_customer() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let public_key = signing_key.verifying_key();
         let mut license = make_test_license();
         license.signature = sign_for_test(&license, &signing_key);
@@ -148,7 +156,11 @@ mod tests {
 
     #[test]
     fn verify_rejects_tampered_last_phone_home() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let public_key = signing_key.verifying_key();
         let mut license = make_test_license();
         license.signature = sign_for_test(&license, &signing_key);
@@ -164,7 +176,11 @@ mod tests {
     #[test]
     fn verify_accepts_signed_max_agents_quota() {
         // A P-License quota that was signed must verify (round-trip).
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let public_key = signing_key.verifying_key();
         let mut license = make_test_license();
         license.max_agents = Some(3);
@@ -177,7 +193,11 @@ mod tests {
         // THE tamper test: sign a "sell 3 agents" license, then locally raise the
         // quota to 8 by editing license.json. The recomputed canonical no longer
         // matches the signature → rejected → downgrade to OpenSource (fail-closed).
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let public_key = signing_key.verifying_key();
         let mut license = make_test_license();
         license.max_agents = Some(3);
@@ -194,7 +214,11 @@ mod tests {
     fn verify_rejects_stripped_max_agents() {
         // Removing the signed quota entirely (None) is also tampering — it must
         // not silently fall back to the tier default.
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let public_key = signing_key.verifying_key();
         let mut license = make_test_license();
         license.max_agents = Some(2);
@@ -253,8 +277,16 @@ mod tests {
 
     #[test]
     fn verify_rejects_wrong_key() {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let other_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
+        let other_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let mut license = make_test_license();
         license.signature = sign_for_test(&license, &signing_key);
 
@@ -272,8 +304,16 @@ mod tests {
 
     #[test]
     fn registry_lookup_by_id() {
-        let signing_key_v1 = SigningKey::generate(&mut OsRng);
-        let signing_key_v2 = SigningKey::generate(&mut OsRng);
+        let signing_key_v1 = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
+        let signing_key_v2 = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
 
         let registry = PublicKeyRegistry::new()
             .with_key("v1", signing_key_v1.verifying_key().to_bytes().to_vec())
@@ -292,7 +332,11 @@ mod tests {
 
     #[test]
     fn registry_rejects_unknown_key_id() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = {
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry = PublicKeyRegistry::new()
             .with_key("v1", signing_key.verifying_key().to_bytes().to_vec());
 

@@ -100,7 +100,11 @@ impl RelayDeviceIdentity {
 /// Generate a fresh key, persist it with `0600` perms, return the identity.
 fn generate_and_persist(path: &Path) -> Result<RelayDeviceIdentity, String> {
     use rand::rngs::OsRng;
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+        SigningKey::from_bytes(&seed)
+    };
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)

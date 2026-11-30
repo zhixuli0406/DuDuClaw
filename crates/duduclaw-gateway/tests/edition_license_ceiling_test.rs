@@ -30,7 +30,11 @@ async fn edition_overrides_cannot_elevate_personal_license_rpc() {
     };
     let (kind, setting) = case.split_once(':').unwrap();
     let home = tempfile::tempdir().unwrap();
-    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+    };
     let registry = PublicKeyRegistry::new().with_key("edition-test", key.verifying_key().to_bytes().to_vec());
     let tier = if matches!(kind, "business" | "invalid") { LicenseTier::Business } else { LicenseTier::PersonalProSelfHost };
     if kind != "missing" {
