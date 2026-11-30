@@ -29,7 +29,7 @@ DuDuClaw 的 Docker 映像建置於 `container/Dockerfile.server`，採三階段
 - `docker.io` CLI（掛載 socket 後面那個 Docker daemon 的用戶端；啟用任務沙箱時才會用到）
 - （選用）Python 3.12：僅 LLMLingua-2 提示壓縮器（需 `llmlingua`）才需要；Skill 安全掃描與通道回覆已是 Rust-native，不再依賴 Python
 
-在 Linux 容器中，`duduclaw` 作為 PID 1 時會自動轉送關閉訊號並回收孤兒程序，避免殭屍程序累積到容器的程序上限，不需要額外的 init。排查問題時，可在容器環境設定 `DUDUCLAW_DISABLE_PID1_REAPER=1` 暫停回收；停用後仍可能累積殭屍程序。使用個人憑證 overlay 時不能加 `init: true`，因為啟動程式必須是 PID 1。
+在 Linux 容器中，`duduclaw` 作為 PID 1 時會自動轉送關閉訊號並回收孤兒程序，避免殭屍程序累積到容器的程序上限，不需要額外的 init。排查問題時，可在容器環境設定 `DUDUCLAW_DISABLE_PID1_REAPER=1` 暫停回收；停用後仍可能累積殭屍程序。使用個人憑證 overlay 時不能加 `init: true`，因為啟動程式必須是 PID 1。 主機可用的程序數量或記憶體不足、無法啟動 AI 子程序時，非公開訪客的聊天會顯示「主機可用的程序數量或記憶體不足，請通知管理員」。
 
 
 內建收尾程序也支援保護金鑰模式，不必停用回收功能。gateway 可以是 PID 1，或經過父程序身分與降權檢查的 DuDuClaw 內建收尾程序子程序。

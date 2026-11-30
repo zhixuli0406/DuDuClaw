@@ -215,7 +215,9 @@ impl FailoverManager {
             crate::on_behalf_of::access::check_main_runtime_attempt(*primary, context).await
                 .map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                     RuntimePreflightKind::Config, error))?;
-            let (result,recorded)=failure_kind::capture(runtime.execute(prompt,context)).await;
+            let ((result, spawn_resource), recorded) = failure_kind::capture(
+                crate::process_group::capture_spawn_failure(runtime.execute(prompt, context)),
+            ).await;
             let result=match result {
                 Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,context).await,
                 Err(error) => Err(error),
@@ -245,6 +247,10 @@ impl FailoverManager {
                         kind:failure_kind::kind_for(recorded.as_ref(),&error),
                     });
                     failure.push(Primary,*primary,Some(&context.model),Outcome::ExecutionError(error));
+                    if spawn_resource.is_some() {
+                        failure.spawn_resource = spawn_resource;
+                        return Err(failure);
+                    }
                     // Only a provider failure counts against the primary's health:
                     // a refusal (autonomy pause, work result, gate) never cools it
                     // down, nor does an engine-local configuration refusal or a
@@ -366,9 +372,12 @@ impl FailoverManager {
         crate::on_behalf_of::access::check_main_runtime_attempt(*fb, &fb_context).await
             .map_err(|error| RuntimeDispatchFailure::preflight(Some(*fb), &fb_context.model,
                 RuntimePreflightKind::Config, error))?;
+        #[cfg(test)] crate::model_call_probe::record("failover_execute");
+        let (result, spawn_resource) = crate::process_group::capture_spawn_failure(
+            runtime.execute(prompt, &fb_context),
+        ).await;
         match {
-            #[cfg(test)] crate::model_call_probe::record("failover_execute");
-            match runtime.execute(prompt,&fb_context).await {
+            match result {
                 Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,&fb_context).await,
                 Err(error) => Err(error),
             }
@@ -390,6 +399,11 @@ impl FailoverManager {
                 if let Some(message) = crate::budget::budget_refusal_message(&error) {
                     return Err(RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                         RuntimePreflightKind::Budget, message.to_owned()));
+                }
+                if spawn_resource.is_some() {
+                    failure.spawn_resource = spawn_resource;
+                    failure.push(Fallback,*fb,Some(&fb_context.model),Outcome::ExecutionError(error));
+                    return Err(failure);
                 }
                 if crate::work_outcome::WorkOutcome::decode(&error).is_none()
                     && !crate::autonomous_runtime::was_denied() && !error.starts_with("AUTONOMY_PAUSED:") {

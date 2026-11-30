@@ -44,6 +44,75 @@ mod rotation_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_resource_failure_never_rotates_or_penalizes_accounts() {
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        rotator.push_account_for_test(fake_oauth_account("first", 1)).await;
+        rotator.push_account_for_test(fake_oauth_account("second", 2)).await;
+        let calls = AtomicUsize::new(0);
+        let (result, resource) = crate::process_group::capture_spawn_failure(
+            rotate_cli_spawn(&rotator, &[], |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    crate::process_group::test_spawn_resource_error(libc::ENOMEM).await?;
+                    Ok(String::new())
+                }
+            }, 1),
+        ).await;
+        assert!(result.is_err());
+        assert_eq!(resource.unwrap().code(), libc::ENOMEM);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let selected = rotator.select_with_pool_excluding(&[], &[]).await.unwrap();
+        assert_eq!(selected.id, "first");
+    }
+
+    /// Exercise the actual Claude command builder and native spawn, not a
+    /// replacement closure that calls the model-spawn wrapper directly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_resource_real_claude_rotation_reaches_reply_failure() {
+        for errno in [libc::EAGAIN, libc::ENOMEM] {
+            let home = tempfile::tempdir().unwrap();
+            let agent_dir = home.path().join("agents/alice");
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(agent_dir.join("agent.toml"),
+                "[agent]\nname = \"alice\"\n").unwrap();
+            let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+            rotator.push_account_for_test(fake_oauth_account("first", 1)).await;
+            rotator.push_account_for_test(fake_oauth_account("second", 2)).await;
+            let before = serde_json::to_value(rotator.status().await).unwrap();
+            let calls = AtomicUsize::new(0);
+            let (result, resource) = crate::channel_reply::cli_env::TEST_NATIVE_SPAWN_ERROR.scope(errno,
+                crate::process_group::capture_spawn_failure(
+                    rotate_cli_spawn(&rotator, &[], |env, _| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let home = home.path();
+                        let agent_dir = &agent_dir;
+                        async move {
+                            spawn_claude_cli_with_env("hi", "claude-sonnet-4-5", "system",
+                                home, Some(agent_dir), None, None, &env, None, None,
+                                crate::runtime_dispatch::SpawnPurpose::EmployeeTurn).await
+                        }
+                    }, 1),
+                ),
+            ).await;
+            let error = result.expect_err("native spawn must fail");
+            assert_eq!(resource.as_ref().map(|value| value.code()), Some(errno), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "no second account attempted");
+            assert_eq!(serde_json::to_value(rotator.status().await).unwrap(), before,
+                "spawn exhaustion must leave account health and counters unchanged");
+            let failure = crate::channel_reply::reply_origin::ReplyFailure::cli(error, resource);
+            assert!(failure.stop_fallbacks(), "no API or runtime fallback allowed");
+            assert!(!failure.retryable_empty(), "no empty-response retry allowed");
+            assert_eq!(failure.spawn_resource_message_for_session("員工", "line:owner").as_deref(),
+                Some("員工 啟動 AI 子程序失敗。\n主機可用的程序數量或記憶體不足，請通知管理員。"));
+            assert_eq!(failure.audit()["spawn_os_error"], serde_json::json!({
+                "code": errno, "message": std::io::Error::from_raw_os_error(errno).to_string(),
+            }));
+        }
+    }
+
     #[tokio::test]
     async fn work_limits_never_rotate_or_penalize_accounts() {
         use crate::work_outcome::WorkOutcome;

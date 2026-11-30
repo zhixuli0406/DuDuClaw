@@ -28,7 +28,7 @@ The final image ships with:
 - The `docker.io` CLI (a client for the Docker daemon behind the mounted socket; used by the task sandbox when it is enabled)
 - (Optional) Python 3.12: only needed for the LLMLingua-2 prompt compressor (requires `llmlingua`); skill security scanning and channel replies are already Rust-native and no longer depend on Python
 
-When `duduclaw` is PID 1 in a Linux container, its built-in init process forwards shutdown signals and reaps orphaned children so zombies cannot exhaust the container process limit. No external init is needed. For troubleshooting, set `DUDUCLAW_DISABLE_PID1_REAPER=1` in the container environment to disable the reaper; orphaned zombies can then accumulate again. Do not add `init: true` to the person-credentials overlay: its launcher requires PID 1.
+When `duduclaw` is PID 1 in a Linux container, its built-in init process forwards shutdown signals and reaps orphaned children so zombies cannot exhaust the container process limit. No external init is needed. For troubleshooting, set `DUDUCLAW_DISABLE_PID1_REAPER=1` in the container environment to disable the reaper; orphaned zombies can then accumulate again. Do not add `init: true` to the person-credentials overlay: its launcher requires PID 1. If the host cannot start an AI subprocess because it has run out of process slots or memory, non-visitor chats now explain the shortage and ask the user to notify an administrator.
 
 
 The built-in reaper also works in protected-key mode; no opt-out is required. The gateway accepts PID 1 or a child of DuDuClaw’s built-in init after verifying the parent’s identity and dropped privileges.

@@ -684,3 +684,33 @@ async fn prompt_too_large_falls_back_only_to_an_engine_without_the_argument_limi
         assert_eq!(grok_health.consecutive_failures, 0);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
+    struct NativeSpawnFailure;
+    #[async_trait::async_trait]
+    impl crate::runtime::AgentRuntime for NativeSpawnFailure {
+        fn name(&self) -> &str { "codex" }
+        async fn execute(&self, _: &str, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
+            crate::process_group::test_spawn_resource_error(libc::EAGAIN).await?;
+            unreachable!("fixture always fails to spawn")
+        }
+        async fn is_available(&self) -> bool { true }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
+    map.insert(RuntimeType::Codex, Box::new(NativeSpawnFailure));
+    map.insert(RuntimeType::Claude, Box::new(Counted {
+        id: RuntimeType::Claude, result: Ok("must not run"), calls: fallback_calls.clone(),
+    }));
+    let manager = FailoverManager::new(60);
+    let failure = manager.execute_with_failover_detailed(
+        &RuntimeRegistry::with_runtimes(map), &RuntimeType::Codex, Some(&RuntimeType::Claude),
+        "hi", &ctx(home.path()), &[],
+    ).await.unwrap_err();
+    assert_eq!(failure.spawn_resource.unwrap().code(), libc::EAGAIN);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    assert!(manager.health_summary().await.iter().all(|health| health.consecutive_failures == 0));
+}

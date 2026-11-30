@@ -587,6 +587,8 @@ where
                 return Ok(text);
             }
             Err(e) => {
+                // Host exhaustion cannot be repaired by rotating accounts.
+                if crate::process_group::current_spawn_failure().is_some() { return Err(e); }
                 if crate::work_outcome::is_work_result(&e) { return Err(e); }
                 // `.mcp.json` spawn gate: the employee's MCP configuration
                 // could not be confirmed. That is not this account's fault —
