@@ -445,7 +445,11 @@ mod tests {
     fn owner_refresh_active_v2_verifies_and_preserves_binding() {
         use duduclaw_license::{License, LicenseTier, refresh::validate_response};
         use ed25519_dalek::Signer;
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry = PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes());
         let mut license = License::new("sub-owner", "customer", LicenseTier::Oem,
             "original", chrono::Duration::days(30), "v2");
@@ -479,7 +483,11 @@ mod tests {
     #[test]
     fn owner_refresh_revoked_v2_verifies_and_rejects_tampering() {
         use duduclaw_license::refresh::validate_status_response;
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry = PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes());
         let request = RefreshRequest { subscription_id: "sub-owner",
             original_fingerprint: "original", proposed_fingerprint: "proposed", nonce: "nonce-1" };
@@ -524,7 +532,11 @@ mod tests {
 
     #[test]
     fn signed_crl_verifies_with_matching_key() {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
         let registry =
             PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes().to_vec());
@@ -549,7 +561,11 @@ mod tests {
 
     #[test]
     fn signed_crl_rejects_tampered_list() {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let seed: [u8; 32] = signing.to_bytes();
         let registry =
             PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes().to_vec());
@@ -597,7 +613,11 @@ mod tests {
         let store = DistributorStore::new(&path);
         let rec = rec_with("active", "fp-a", Utc::now() + chrono::Duration::days(30));
         store.add_license(&rec).unwrap();
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry = PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes());
         let request = RefreshRequest { subscription_id: &rec.subscription_id,
             original_fingerprint: "fp-a", proposed_fingerprint: "fp-a", nonce: "nonce-race" };
@@ -636,7 +656,11 @@ mod tests {
         let other_store = DistributorStore::new(&path);
         other_store.revoke_license(&rec.id).unwrap();
 
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+            SigningKey::from_bytes(&seed)
+        };
         let registry = PublicKeyRegistry::new().with_key("v2", signing.verifying_key().to_bytes());
         let request = RefreshRequest { subscription_id: &rec.subscription_id,
             original_fingerprint: "fp-a", proposed_fingerprint: "fp-a", nonce: "nonce-revoked" };

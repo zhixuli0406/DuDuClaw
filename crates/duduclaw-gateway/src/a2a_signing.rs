@@ -8,7 +8,7 @@
 //! from the card itself.
 //!
 //! Design mirrors the project's existing Ed25519 conventions:
-//! - `duduclaw-license` uses `ed25519-dalek` v2 (`SigningKey`/`VerifyingKey`).
+//! - `duduclaw-license` uses `ed25519-dalek` v3 (`SigningKey`/`VerifyingKey`).
 //! - `updater.rs` pins a minisign public key for release verification.
 //!
 //! Key material lives at `<duduclaw_home>/keys/a2a-signing.ed25519` (32 raw
@@ -154,7 +154,11 @@ fn validate_unix_key_permissions(owner: u32, mode: u32) -> Result<(), String> {
 /// Generate a fresh key, persist it with `0600` perms, return the signer.
 fn generate_and_persist(path: &Path) -> Result<A2aSigner, String> {
     use rand::rngs::OsRng;
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed[..]);
+        SigningKey::from_bytes(&seed)
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("建立 A2A 金鑰目錄失敗（{}）：{e}", dir.display()))?;
