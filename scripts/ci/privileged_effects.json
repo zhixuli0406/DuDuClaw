@@ -2451,7 +2451,7 @@
     {
       "symbol": "crates/duduclaw-gateway/src/channel_reply/cli_env.rs::spawn_claude_cli_with_env",
       "apis": {
-        "backend_spawn_class_bound": 1,
+        "backend_spawn_model_bound": 1,
         "platform_command_factory": 1
       },
       "effects": [
@@ -2459,7 +2459,7 @@
       ],
       "identity": "employee",
       "migration": "backend",
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Launch goes through process_group::spawn_model_bound, which only adds typed EAGAIN/ENOMEM spawn-failure capture."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/channel_reply/cli_env_thinking_tests.rs::l1_stub_claude_thinking_flows_by_policy",
@@ -2513,14 +2513,14 @@
     {
       "symbol": "crates/duduclaw-gateway/src/claude_runner.rs::call_claude_streaming",
       "apis": {
-        "backend_spawn_class_bound": 1
+        "backend_spawn_model_bound": 1
       },
       "identity": "employee",
       "migration": "backend",
       "effects": [
         "process_spawn"
       ],
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Launch goes through process_group::spawn_model_bound, which only adds typed EAGAIN/ENOMEM spawn-failure capture."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/claude_runner.rs::prepare_claude_cmd",
@@ -4051,14 +4051,15 @@
     {
       "symbol": "crates/duduclaw-gateway/src/process_group.rs::collect_output",
       "apis": {
-        "backend_spawn_class_bound": 1
+        "backend_spawn_class_bound": 1,
+        "backend_spawn_model_bound": 1
       },
       "identity": "employee",
       "migration": "backend",
       "effects": [
         "process_spawn"
       ],
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Launch goes through process_group::spawn_model_bound, which only adds typed EAGAIN/ENOMEM spawn-failure capture."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/process_group.rs::tests::a_disarmed_guard_signals_nothing",
@@ -4209,7 +4210,7 @@
     {
       "symbol": "crates/duduclaw-gateway/src/runtime/codex.rs::collect_codex_output_bound",
       "apis": {
-        "backend_spawn_class_bound": 1,
+        "backend_spawn_model_bound": 1,
         "command_constructor": 1
       },
       "identity": "employee",
@@ -4217,7 +4218,7 @@
       "effects": [
         "process_spawn"
       ],
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Launch goes through process_group::spawn_model_bound, which only adds typed EAGAIN/ENOMEM spawn-failure capture."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/runtime/codex.rs::probe_codex_version_output",
@@ -6407,7 +6408,7 @@
     {
       "symbol": "crates/duduclaw-gateway/src/isolation_mcp/runtime.rs::spawn_plan",
       "apis": {
-        "backend_spawn_class": 1,
+        "backend_spawn_model_bound": 1,
         "command_constructor": 1
       },
       "identity": "employee",
@@ -6415,7 +6416,7 @@
       "effects": [
         "process_spawn"
       ],
-      "rationale": "One-shot host authorization and fresh root publication prepare an isolated main run; SpawndBackend owns execution and teardown. The native marker has no authority and cannot run on the gateway uid."
+      "rationale": "One-shot host authorization and fresh root publication prepare an isolated main run; SpawndBackend owns execution and teardown. The native marker has no authority and cannot run on the gateway uid. Launch goes through process_group::spawn_model_bound, which only adds typed EAGAIN/ENOMEM spawn-failure capture."
     },
     {
       "symbol": "crates/duduclaw-spawnd/src/bin/d8-fixture.rs::main",
@@ -7767,6 +7768,31 @@
         "process_spawn"
       ],
       "rationale": "Shared backend implementation/control adapter. Native process/PTY creation is confined to LocalBackend for non-protected execution; protected employee calls require Spawnd and trusted policy/capability lifecycle. Thread/task spawns are control actors, not employee subprocess bypasses."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/process_group.rs::spawn_model_bound",
+      "apis": {
+        "backend_spawn_class_bound": 1
+      },
+      "effects": [
+        "process_spawn"
+      ],
+      "identity": "employee",
+      "migration": "backend",
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Launch goes through process_group::spawn_model_bound, which only adds typed EAGAIN/ENOMEM spawn-failure capture."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/process_group.rs::test_spawn_resource_error",
+      "apis": {
+        "backend_spawn_model_bound": 1,
+        "command_constructor": 1
+      },
+      "effects": [
+        "process_spawn"
+      ],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only helper: /bin/sh command whose pre_exec returns a fixed errno to exercise typed spawn-failure capture; never executes."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/process_group.rs::output_for_model",
