@@ -84,6 +84,7 @@ pub(crate) fn session_history(
         .skip(checked.after.min(floor))
         .filter(|message| message.role != "system")
         .map(|message| crate::runtime::ConversationTurn {
+            trusted_notice: message.trusted_notice,
             role: message.role.clone(), content: message.content.clone(),
         }).collect();
     if history.len() > 20 {
@@ -476,6 +477,7 @@ mod tests {
 
     fn visible_messages(count: usize) -> Vec<crate::session::SessionMessage> {
         (0..count).map(|i| crate::session::SessionMessage {
+            trusted_notice: false,
             role: if i % 2 == 0 || i + 1 == count { "user" } else { "assistant" }.into(),
             content: format!("recent raw row {i}"), tokens: 1, timestamp: String::new(),
         }).collect()

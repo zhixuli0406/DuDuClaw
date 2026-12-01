@@ -110,7 +110,7 @@ mod tests {
     }
 
     fn turn(role: &str, content: &str) -> ConversationTurn {
-        ConversationTurn { role: role.into(), content: content.into() }
+        ConversationTurn { trusted_notice: false, role: role.into(), content: content.into() }
     }
 
     fn pairs(turns: &[ConversationTurn]) -> Vec<(String, String)> {

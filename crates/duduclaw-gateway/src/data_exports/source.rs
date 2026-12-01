@@ -237,6 +237,7 @@ pub fn collect(
                         return Ok(());
                     }
                     normalize_time(&mut cells[4])?;
+                    cells[3] = Cell::from(crate::session_notice::display_envelope(text(&cells[3])));
                     let agent = text(&cells[1]);
                     if selected(request, agent)
                         && in_range(request, text(&cells[4]))?

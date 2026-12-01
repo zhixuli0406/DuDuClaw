@@ -3,6 +3,7 @@ import { Link } from 'react-router';
 import { useIntl } from 'react-intl';
 import { AlertTriangle } from 'lucide-react';
 import { useChatStore, type ChatMessage } from '@/stores/chat-store';
+import { noticeLabelId, noticeName } from '@/lib/session-notice';
 import { cn } from '@/lib/utils';
 import { AttachmentChip } from './AttachmentChip';
 import { HistoryAttachmentCard } from './HistoryAttachmentCard';
@@ -31,6 +32,7 @@ export function MessageBubble({
 }) {
   const intl = useIntl();
   const cancel = useChatStore(s => s.cancel);
+  const noticeId = noticeLabelId(message.noticeKind);
   const isUser = message.role === 'user';
   const isSystem = message.role === 'system';
   const citations = !isUser && !isSystem ? message.citations : undefined;
@@ -50,6 +52,7 @@ export function MessageBubble({
               : 'bg-surface text-surface-foreground ring-1 ring-surface-border',
         )}
       >
+        {noticeId && <div className="mb-1 text-xs font-medium text-muted-foreground">{intl.formatMessage({ id: noticeId })}{noticeName(message.noticeKind, message.content) && <>：{noticeName(message.noticeKind, message.content)}</>}</div>}
         {label && !isUser && <div className="mb-1 text-xs font-medium text-muted-foreground">{label}</div>}
         {message.attachments && message.attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-1.5">

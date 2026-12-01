@@ -503,6 +503,18 @@ A channel attachment needs no `db_sources` grant and no connection string — th
 
 ---
 
+## Outbound notices saved in conversation history
+
+| Source key | Default | Protection |
+|---|---|---|
+| `[redaction.sources] outbound_notice` | `"on"` | Selects re-redaction for delivered notice text before it enters conversation history. |
+
+This setting defines how delivered notice text should be handled when it is written to conversation history. The text sent to a chat app may already have been restored for the user; when re-redaction is applied, it uses the landing conversation owner's rules and stores token mappings under that owner and conversation. The sending AI employee is the source for the redaction audit.
+
+With `on`, the intended failure behavior is to save only `[通知內容未載入：去識別化處理失敗，原文已依安全設定擋下]`, never use plaintext as a fallback. When redaction is disabled, the original text is retained, as with ordinary channel replies. `off`, `inherit`, and `selective` pass notice text through unchanged (`selective` only filters system prompts); unknown modes are rejected by the existing config parser. Category filters use the existing source-setting format.
+
+Change this source in the raw configuration editor. `[channels] record_outbound_notices = false` disables new notice records without deleting existing records or their quote mappings. See [Dashboard settings](../guides/dashboard-settings.md#outbound-notice-recording).
+
 ## Boundaries
 
 - **Three gaps remain, honestly enumerated.** HTTP/SSE MCP servers (no child process to wrap; a warning is logged). The codex runtimes — their own MCP registration doesn't route through the proxy at all. And the local-inference tool loop (`local_llm.rs`) — a locally-hosted model's tool calls reach neither the proxy nor the `ToolInterceptor`. Channel replies (fresh spawn and one-shot PTY) and dispatch / cron / heartbeat / goal-loop turns are covered; these three are not. (A fourth gap, the PTY session pool, disappeared when that pool was removed in 2026-09.)

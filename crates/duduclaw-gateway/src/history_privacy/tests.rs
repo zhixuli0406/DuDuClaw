@@ -190,7 +190,7 @@ async fn opaque_history_cursor_hides_raw_ids_and_is_a_separate_ephemeral_route()
 fn bound_own_projection_preserves_whole_text_and_attachment_lines_without_ner() {
     let home=tempfile::tempdir().unwrap();
     let original=format!("Own phone 0912-345-678 📎DELIVER:/own/customer-name.txt {}","字".repeat(40_000));
-    let rows=vec![crate::session::SessionMessage{role:"assistant".into(),content:original.clone(),timestamp:"2026-10-24T00:00:00Z".into(),tokens:1}];
+    let rows=vec![crate::session::SessionMessage{trusted_notice:false,role:"assistant".into(),content:original.clone(),timestamp:"2026-10-24T00:00:00Z".into(),tokens:1}];
     let transcript=projection::project_sync(home.path(),rows,false,"sales").unwrap();
     assert_eq!(plain_parts(&transcript.messages[0].parts),original);
     assert!(!transcript.ner);

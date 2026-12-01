@@ -513,6 +513,12 @@ impl MethodHandler {
                 );
             }
         };
+        if transcript.messages.len() != session.notice_kinds.len() {
+            return error("history_unavailable", "history unavailable", None);
+        }
+        for (message, kind) in transcript.messages.iter_mut().zip(session.notice_kinds) {
+            message.notice_kind = kind;
+        }
         if self.history_recheck(&db, ctx, &scope).is_err() {
             return self.history_denied(
                 ctx,

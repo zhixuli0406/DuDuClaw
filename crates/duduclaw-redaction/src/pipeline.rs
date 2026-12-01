@@ -116,6 +116,7 @@ impl RedactionPipeline {
             Source::SystemPrompt { .. } => &self.source_policy.system_prompt,
             Source::SubAgentReply { .. } => &self.source_policy.sub_agent,
             Source::CronContext => &self.source_policy.cron_context,
+            Source::OutboundNotice { .. } => &self.source_policy.outbound_notice,
         }
     }
 
@@ -677,6 +678,7 @@ fn source_meta(source: &Source) -> (&'static str, Option<String>) {
         Source::SystemPrompt { component } => ("system_prompt", Some(component.clone())),
         Source::SubAgentReply { agent_id } => ("sub_agent_reply", Some(agent_id.clone())),
         Source::CronContext => ("cron_context", None),
+        Source::OutboundNotice { agent_id } => ("outbound_notice", Some(agent_id.clone())),
     }
 }
 

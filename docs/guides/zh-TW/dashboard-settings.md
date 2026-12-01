@@ -1166,3 +1166,19 @@ await rpc('odoo.access_set', { attachment_max_mb: 5, expected_hash: snapshot.has
 `me.member_keys.list {limit?, cursor?}` 另回傳 `policy:{allow_conversation_content,allow_mcp_scopes}`。對話內容開關只管建立金鑰時的授權；工具權限則每次呼叫都取金鑰原有範圍與目前 `allow_mcp_scopes` 的交集。重新開放某範圍後，建立時已有該範圍的舊金鑰也會恢復使用。
 
 `odoo.access_get {}` 在權限設定讀不到或格式有誤時，回傳 `{readable:false, message}`；此時 `odoo.access_set` 仍拒絕儲存。正常讀取與儲存的回應增加 `readable:true` 及 `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}`。兩個數字分別計算：已有分身且存有本人 Odoo 憑證的啟用中成員（包含待重新驗證的憑證），以及設定成代交辦人操作的 AI 員工。 這些數字僅供提示；計算失敗時，`follow_mode_impact` 為 `null`，讀取與儲存仍可成功，有效的設定變更仍會正常儲存。
+
+## 通知紀錄設定
+
+以下設定只在原始設定編輯器修改，沒有獨立設定卡片。
+
+```toml
+[channels]
+record_outbound_notices = true
+
+[redaction.sources]
+outbound_notice = "on"
+```
+
+- `record_outbound_notices` 預設 `true`。只有布林值 `false` 會停止新增送出通知的紀錄。設定缺少、讀不到或格式錯誤時維持 `true`，因為這是紀錄偏好，不是授權閘。既有引用對照仍可使用。
+- `outbound_notice` 預設 `"on"`。這項設定指定記錄已送出文字時，依落點對話擁有者的規則重新遮蔽。預期的失敗處理是只存固定的內容未載入句子，不存原文。未啟用去識別化時保留原文。
+- 來源模式接受 `on`、`off`、`selective`、`inherit`，以及既有的類別篩選設定表格式。只有 `on` 會重新遮蔽通知，其餘三種模式都讓原文通過。不認得的值由既有去識別化設定解析器拒絕。

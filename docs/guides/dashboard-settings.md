@@ -233,6 +233,8 @@ If npm is missing or installation fails, the banner provides the exact manual co
 
 Enterprise setting (v1.76.0, Manage → Advanced → Members, **Organisation settings** card; the Members page exists only in the Enterprise edition): `users.org_settings.get/update` controls `[people] manager_team_history` (default on for valid config). Inform staff before enabling it. The switch takes effect immediately, advances the activation boundary when re-enabled, and is protected/audited in the raw editor too. See [Read-only team conversations](../features/68-manager-team-history.md).
 
+Attribution requires an active viewer with no required password change and a current verified binding for a Telegram, LINE, Slack or Google Chat one-to-one conversation. The cutoff is the binding's verification time (creation time only for legacy bindings without a verification timestamp); Google Chat also requires a verified DM space and uses the later of its verification time and the identity's. Groups and Discord DMs are never attributed. Transcript integration must query only messages at or after the cutoff, reload bindings for every request, recheck before returning and audit each read. Member API keys and manager team view retain their existing scope.
+
 Conversation storage (v1.81.0, Enterprise edition, Manage → Advanced → Members, **Organisation settings** card, Admin): the same RPC also reads/writes `[sessions] archive_after_days` (default 30; 0 = never archive; max 3650) and `[sessions] purge_after_days` (default 0 = never delete; counted from when a conversation was archived; max 3650). No restart: the 6-hour maintenance task re-reads both on every run, and an unreadable or invalid config archives with the default and never deletes. Both keys are protected/audited in the raw editor, which also refuses values outside 0–3650. Archived conversations leave the normal list but any new message brings one back; staff restore their own from the WebChat history menu (**Archived conversations**, `chat.sessions.restore`), managers from Team conversations (`users.team_history.restore`). **Team conversations start date** (`team_history_since`, between 2020-01-01 and now) sets from when managers can read; moving it earlier exposes older conversations and requires the admin's current password (plus MFA code when enabled), and every change is audited as `team_history_since_changed`. Upgrade note: the previous fixed rule was archive after 3 days and delete 90 days later.
 
 - System settings (`config.toml`) are written through `system.update_config`, which is admin-only. A page sends only the fields you changed; with no change nothing is sent and the page says "Nothing changed, so there is nothing to save."
@@ -1244,3 +1246,19 @@ Enabling conversation content or adding a scope requires `acknowledge_risk:true`
 `me.member_keys.list {limit?, cursor?}` also returns `policy:{allow_conversation_content,allow_mcp_scopes}`. Conversation permission controls creation only. MCP permissions are checked on every call as the intersection of stored key scopes and current `allow_mcp_scopes`; re-adding a scope restores it for existing keys that were created with that scope.
 
 `odoo.access_get {}` returns `{readable:false, message}` if access settings cannot be read or parsed; `odoo.access_set` still refuses to write in that state. Normal get/set responses add `readable:true` and `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}`. These are counts: active members with an assigned avatar and stored personal Odoo credentials (including credentials needing verification), and employees configured to act as the requester. These counts are advisory: if counting fails, `follow_mode_impact` is `null`; get/set still succeed and a valid set is committed normally.
+
+## Outbound notice recording
+
+These settings are edited in the raw configuration editor; there is no separate settings card.
+
+```toml
+[channels]
+record_outbound_notices = true
+
+[redaction.sources]
+outbound_notice = "on"
+```
+
+- `record_outbound_notices` defaults to `true`. Only boolean `false` stops new outbound notice records. Missing, unreadable or malformed config keeps `true`, because this is a recording preference, not an authorization gate. Existing quote mappings remain usable.
+- `outbound_notice` defaults to `"on"`. This setting selects re-redaction under the landing conversation owner's rules when delivered text is recorded. Its intended failure handling is to store a fixed withheld-content sentence, never the plaintext. With no redaction manager, text passes through unchanged.
+- The source accepts `on`, `off`, `selective`, and `inherit`, plus the existing category-filter table form. Only `on` re-redacts notices; the other three modes pass them through. Unknown values are rejected by the existing redaction parser.

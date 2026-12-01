@@ -506,8 +506,8 @@ async fn dispatch_claude_fallback_receives_the_conversation_history() {
     map.insert(RuntimeType::Claude, Box::new(Recorder { id: RuntimeType::Claude, result: Ok("答案"), seen: seen.clone() }));
     let _owned = crate::runtime_dispatch::testing::RegistryGuard::install(home.path(), RuntimeRegistry::with_runtimes(map)).await;
     let history = vec![
-        crate::runtime::ConversationTurn { role: "user".into(), content: "第一輪".into() },
-        crate::runtime::ConversationTurn { role: "assistant".into(), content: "第一輪回答".into() },
+        crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: "第一輪".into() },
+        crate::runtime::ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "第一輪回答".into() },
     ];
     let response = crate::runtime_dispatch::run_agent_prompt_detailed(crate::runtime_dispatch::AgentPrompt {
         agent_dir: Some(&agent),

@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::claude_runner::call_claude_for_agent_with_type;
+use crate::conversation_ledger::landing::{candidate_session_ids, with_agent_buckets};
 use duduclaw_agent::registry::AgentRegistry;
 
 use duduclaw_core::{
@@ -3341,75 +3342,6 @@ pub(crate) async fn forward_delegation_response(
     }
 }
 
-/// Candidate session_id forms to try for a given channel context.
-///
-/// Different channels use different session_id grammars (see `channel_reply.rs`
-/// and each channel handler). Unfortunately, the delegation_callbacks row
-/// stores `(channel_type, channel_id, thread_id)` as flat columns, and for
-/// Discord the `discord:thread:<id>` prefix is collapsed to `channel_id=<id>,
-/// thread_id=None` (see `mcp.rs::send_to_agent`). That loses information, so
-/// we return ALL plausible session_ids and the caller tries them in order —
-/// appending to whichever session already exists (we never want to create a
-/// brand-new session from the forward path).
-///
-/// Order matters: we return the more-specific (thread-scoped) form first.
-fn candidate_session_ids(
-    channel_type: &str,
-    channel_id: &str,
-    thread_id: Option<&str>,
-) -> Vec<String> {
-    match channel_type {
-        "discord" => {
-            // Could be either `discord:<id>` or `discord:thread:<id>` —
-            // try thread form first since the information was lost on insert.
-            vec![
-                format!("discord:thread:{channel_id}"),
-                format!("discord:{channel_id}"),
-            ]
-        }
-        "telegram" => {
-            if let Some(tid) = thread_id {
-                vec![format!("telegram:{channel_id}:{tid}")]
-            } else {
-                vec![format!("telegram:{channel_id}")]
-            }
-        }
-        "slack" => {
-            if let Some(ts) = thread_id {
-                vec![format!("slack:{channel_id}:{ts}")]
-            } else {
-                vec![format!("slack:{channel_id}")]
-            }
-        }
-        // Generic `<channel>:<id>[:<thread_id>]`
-        _ => {
-            if let Some(tid) = thread_id {
-                vec![
-                    format!("{channel_type}:{channel_id}:{tid}"),
-                    format!("{channel_type}:{channel_id}"),
-                ]
-            } else {
-                vec![format!("{channel_type}:{channel_id}")]
-            }
-        }
-    }
-}
-
-/// `candidates` with each agent's bucket (`<sid>#agent:<id>`) tried first.
-fn with_agent_buckets<'a>(
-    candidates: Vec<String>,
-    agents: impl Iterator<Item = &'a str> + Clone,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for sid in candidates {
-        for agent in agents.clone().filter(|a| duduclaw_core::is_valid_agent_id(a)) {
-            out.push(crate::trigger_route::called_session(&sid, agent));
-        }
-        out.push(sid);
-    }
-    out
-}
-
 /// Sanitize an agent name for inclusion in the XML `<subagent_reply>` tag.
 /// Agent names are already constrained to `[A-Za-z0-9_-]` by the registry,
 /// but belt-and-suspenders prevents XML-tag injection via a crafted name.
@@ -5755,25 +5687,6 @@ mod tests {
             "third-agent's session must stay untouched (cross-agent bleed guard)"
         );
         assert_eq!(msgs[0].role, "user");
-    }
-
-    #[test]
-    fn candidate_session_ids_discord_returns_both_forms() {
-        let ids = candidate_session_ids("discord", "9876", None);
-        assert_eq!(ids[0], "discord:thread:9876");
-        assert_eq!(ids[1], "discord:9876");
-    }
-
-    #[test]
-    fn candidate_session_ids_telegram_with_thread() {
-        let ids = candidate_session_ids("telegram", "42", Some("7"));
-        assert_eq!(ids, vec!["telegram:42:7".to_string()]);
-    }
-
-    #[test]
-    fn candidate_session_ids_slack_with_ts() {
-        let ids = candidate_session_ids("slack", "C123", Some("1700000.0001"));
-        assert_eq!(ids, vec!["slack:C123:1700000.0001".to_string()]);
     }
 
     #[test]

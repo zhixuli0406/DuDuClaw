@@ -328,6 +328,7 @@ mod tests {
 
     fn make_msg(role: &str, content: &str) -> SessionMessage {
         SessionMessage {
+            trusted_notice: false,
             role: role.to_string(),
             content: content.to_string(),
             tokens: 10,

@@ -2896,7 +2896,7 @@ export interface TeamHistoryTranscript {
   read_only: true;
   ner: boolean;
   since: string;
-  messages: Array<{ role: string; sender_label: string; parts: TeamHistoryPart[]; timestamp: string }>;
+  messages: Array<{ role: string; sender_label: string; parts: TeamHistoryPart[]; timestamp: string; notice_kind?: string | null }>;
   masked_counts: Record<string, number>;
   archived?: boolean;
 }

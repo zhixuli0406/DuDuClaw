@@ -1562,8 +1562,7 @@ async fn deliver_cron_result_webchat(
             let response = crate::office_docs::process_history_deliverables(
                 response, &home_dir.join("agents").join(&task.agent_id), home_dir,
             ).await;
-            let body = crate::scheduled_webchat::format_body(&task.name, &response);
-            crate::scheduled_webchat::deliver(home_dir, &task.agent_id, session, &body).await
+            crate::scheduled_webchat::deliver_scheduled(home_dir, &task.agent_id, session, &task.name, &response).await
                 .map_err(CronDeliveryError::Failed)
         }
     };
@@ -2270,16 +2269,20 @@ mod tests {
         let f = crate::scheduled_webchat::tests::fixture("agnes").await;
         let task = webchat_task("agnes", &f);
         deliver_cron_result(f.home.path(), &task, "今天沒有待辦").await.unwrap();
-        assert_eq!(
-            crate::scheduled_webchat::tests::messages(&f).await,
-            vec!["⏰ [每日摘要] 今天沒有待辦".to_string()]
-        );
+        let stored = crate::scheduled_webchat::tests::messages(&f).await;
+        assert_eq!(stored.len(), 1);
+        let notice = &stored[0];
+        assert!(notice.starts_with("<channel_notice kind=\"scheduled_result\" source=\"cron\" name=\"每日摘要\" from=\"agnes\" sent_at=\""));
+        assert!(notice.contains("sent_at=\""));
+        assert_eq!(crate::session_notice::display_envelope(notice), "每日摘要\n\n今天沒有待辦");
         // Bounded like the other channel deliveries.
         let long = "x".repeat(crate::scheduled_webchat::MAX_RESULT_CHARS * 2);
         deliver_cron_result(f.home.path(), &task, &long).await.unwrap();
         let last = crate::scheduled_webchat::tests::messages(&f).await.pop().unwrap();
-        assert!(last.ends_with("[…truncated]"));
-        assert!(last.chars().count() < crate::scheduled_webchat::MAX_RESULT_CHARS + 64);
+        assert!(last.ends_with("\n</channel_notice>"));
+        let payload = crate::session_notice::strip_envelope(&last);
+        assert!(payload.ends_with("[…truncated]"));
+        assert!(payload.chars().count() < crate::scheduled_webchat::MAX_RESULT_CHARS + 64);
         // Never a REPLY_CHANNEL push target.
         assert_eq!(cron_reply_channel_string(&task), None);
     }
@@ -2336,10 +2339,11 @@ mod tests {
         ).unwrap();
         deliver_cron_result(f.home.path(), &webchat_task("agnes", &f), "今天沒有待辦")
             .await.unwrap();
-        assert_eq!(
-            crate::scheduled_webchat::tests::messages(&f).await,
-            vec!["⏰ [每日摘要] 今天沒有待辦".to_string()]
-        );
+        let stored = crate::scheduled_webchat::tests::messages(&f).await;
+        assert_eq!(stored.len(), 1);
+        let notice = &stored[0];
+        assert!(notice.starts_with("<channel_notice kind=\"scheduled_result\" source=\"cron\" name=\"每日摘要\" from=\"agnes\" sent_at=\""));
+        assert_eq!(crate::session_notice::display_envelope(notice), "每日摘要\n\n今天沒有待辦");
         let conn = manager.acquire().await;
         let archived_at: Option<String> = conn.query_row(
             "SELECT archived_at FROM sessions WHERE id=?1",

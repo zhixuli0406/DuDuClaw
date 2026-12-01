@@ -102,3 +102,42 @@ pub(crate) async fn member_route_under(
     usable.then_some((sender, primary))
 }
 
+/// Ledger-only verified-member lookup, independent of a live ReplyContext.
+/// Inbound routing retains `for_channel_sender` and its edition-fenced cache.
+/// Absence is distinct from a failed read so outbound routing never guesses
+/// a base conversation after an identity-store failure.
+pub(crate) fn member_identity_in(
+    home: &std::path::Path, channel: &str, user_id: &str,
+) -> Result<Option<(SenderAccess, String)>, String> {
+    if user_id.is_empty() || !matches!(channel, "telegram" | "googlechat") {
+        return Ok(None);
+    }
+    if channel == "googlechat"
+        && crate::googlechat_identity::normalize_user_id(user_id).as_deref() != Some(user_id)
+    {
+        return Ok(None);
+    }
+    let Some(db) = crate::decision_notify::open_user_db_read_only(home)? else {
+        return Ok(None);
+    };
+    let Some(account) = db.find_verified_user_id_by_channel(channel, user_id)? else {
+        return Ok(None);
+    };
+    let Some(access) = crate::trigger_route::access::load_account(home, &db, &account)? else {
+        return Ok(None);
+    };
+    let Some(primary) = db.member_avatar_or_primary(&account)? else {
+        return Ok(None);
+    };
+    Ok(Some((SenderAccess::from_effective(access), primary)))
+}
+
+/// The exact primary/avatar admission used by incoming shared-app turns.
+pub(crate) fn member_candidate_under(
+    registry: &duduclaw_agent::registry::AgentRegistry,
+    sender: &SenderAccess, primary: &str,
+    restriction: Option<&dyn duduclaw_auth::acl::PersonalRestriction>,
+) -> bool {
+    registry.get(primary).is_some_and(|agent|
+        crate::webchat::access::primary_candidate_under(sender, agent, restriction))
+}

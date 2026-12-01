@@ -755,8 +755,8 @@ mod tests {
         let reg = RuntimeRegistry::with_runtimes(map);
         let ctx = RuntimeContext {
             conversation_history: vec![
-                crate::runtime::ConversationTurn { role: "user".into(), content: "請記住代號是藍鯨".into() },
-                crate::runtime::ConversationTurn { role: "assistant".into(), content: "好的。".into() },
+                crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: "請記住代號是藍鯨".into() },
+                crate::runtime::ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "好的。".into() },
             ],
             ..stub_context()
         };
