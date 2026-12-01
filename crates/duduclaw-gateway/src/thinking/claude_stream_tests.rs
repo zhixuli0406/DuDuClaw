@@ -150,8 +150,8 @@ fn an_unterminated_streamed_block_is_closed_at_the_end() {
     assert!(got.iter().all(|e| e.phase != ThinkingPhase::Update));
 }
 
-#[test]
-fn extra_args_policy_version_table() {
+#[tokio::test]
+async fn extra_args_policy_version_table() {
     use crate::thinking::policy::SinkLevel;
     for level in [SinkLevel::Off, SinkLevel::Signal, SinkLevel::Status, SinkLevel::Summary] {
         let policy = ThinkingPolicy { level, ..ThinkingPolicy::INACTIVE };
@@ -170,7 +170,7 @@ fn extra_args_policy_version_table() {
             }
         }
     }
-    assert!(extra_args(&ThinkingPolicy::INACTIVE, "/nonexistent/claude").is_empty());
+    assert!(extra_args(&ThinkingPolicy::INACTIVE, "/nonexistent/claude").await.is_empty());
 }
 
 #[test]

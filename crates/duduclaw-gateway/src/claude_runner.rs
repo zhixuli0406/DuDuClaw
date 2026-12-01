@@ -4783,7 +4783,7 @@ fn prepare_claude_cmd(
     cmd.args(crate::thinking::claude_stream::extra_args(
         &crate::thinking::policy(),
         claude_path,
-    ));
+    ).await);
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
     // verified on Claude Code 2.1.258 (`--help`), per-invocation only (the CLI

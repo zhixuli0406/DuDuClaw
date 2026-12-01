@@ -796,7 +796,8 @@ fn pick_newest_version(all: &[String]) -> Option<String> {
     let mut best: Option<(u64, u64, u64)> = None;
     let mut best_path: Option<&String> = None;
     for path in all {
-        if let Some(v) = claude_cli_version(path)
+        // Selection retains its legacy probe even when thinking probes are disabled.
+        if let Some(v) = probe_binary_version(path)
             && best.is_none_or(|b| v > b)
         {
             best = Some(v);
@@ -1512,6 +1513,40 @@ mod version_pick_tests {
         assert_eq!(claude_cli_version(path), None);
         assert_eq!(claude_cli_version(path), None);
         assert_eq!(std::fs::read_to_string(&count).unwrap(), "xxx");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_selection_still_picks_newest_and_preserves_ties() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let old = binary("old", "2.1.100");
+        let newest = binary("newest", "2.1.317");
+        let tied = binary("tied", "2.1.317");
+        let unknown = binary("unknown", "unknown");
+        let root = dir.path().join("isolation");
+        std::fs::create_dir_all(root.join("var/lib/duduclaw-spawnd")).unwrap();
+        let marker = dir.path().join("protected");
+        std::fs::write(&marker, "").unwrap();
+        let sources = protected_mode::Sources {
+            env: None,
+            marker,
+            service_home: dir.path().join("service"),
+        };
+        protected_mode::with_thread_sources(sources, || {
+            isolation_install::with_thread_root(root, || {
+                assert!(execution_gate::isolation_required());
+                assert_eq!(claude_cli_version(&newest), None);
+                assert_eq!(pick_newest_version(&[unknown.clone(), old, newest.clone(), tied]), Some(newest));
+                assert_eq!(pick_newest_version(&[unknown.clone(), "/nonexistent/claude".into()]), Some(unknown));
+            });
+        });
     }
 
     #[test]

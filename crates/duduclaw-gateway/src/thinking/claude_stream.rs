@@ -65,13 +65,21 @@ pub(crate) fn unknown_thinking_display_option(stderr: &str) -> bool {
 /// Extra argv for one spawn. No sink, channel signal and status-only viewers
 /// keep their original argv. Unknown versions optimistically try summaries;
 /// the channel spawn retries locally if the CLI rejects the option.
-pub fn extra_args(policy: &ThinkingPolicy, claude_path: &str) -> Vec<&'static str> {
+pub async fn extra_args(policy: &ThinkingPolicy, claude_path: &str) -> Vec<&'static str> {
     if !policy.wants_live() && !policy.wants_text() {
         return Vec::new();
     }
     let unsupported = unsupported_paths().lock()
         .map(|paths| paths.contains(claude_path)).unwrap_or(true);
-    let version = if unsupported { None } else { duduclaw_core::claude_cli_version(claude_path) };
+    let version = if unsupported || duduclaw_core::execution_gate::isolation_required() {
+        None
+    } else {
+        // A cold cache can poll --version for two seconds; keep that work off
+        // the async worker while preserving the path/mtime cache in core.
+        let path = claude_path.to_owned();
+        tokio::task::spawn_blocking(move || duduclaw_core::claude_cli_version(&path))
+            .await.unwrap_or(None)
+    };
     extra_args_for_version(policy, version, unsupported)
 }
 

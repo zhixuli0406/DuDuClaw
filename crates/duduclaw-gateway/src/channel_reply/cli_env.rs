@@ -209,7 +209,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     // Request live summaries only for text viewers and compatible CLIs.
     // No sink, channel signals and status-only viewers keep the same argv.
     let thinking_policy = crate::thinking::policy();
-    let mut thinking_args = crate::thinking::claude_stream::extra_args(&thinking_policy, &claude_path);
+    let mut thinking_args = crate::thinking::claude_stream::extra_args(&thinking_policy, &claude_path).await;
     if thinking_display_retried {
         thinking_args.retain(|arg| !matches!(*arg, "--thinking-display" | "summarized"));
     }
@@ -478,6 +478,8 @@ pub(super) async fn spawn_claude_cli_with_env(
     }
     #[cfg(target_os = "linux")]
     let mut prompt_writer = None;
+    // Linux protected mode ignores cmd and uses the root-owned spawn plan.
+    // This version does not request thinking summaries through that plan.
     let mut child = if protected {
         #[cfg(target_os = "linux")]
         {

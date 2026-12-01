@@ -314,3 +314,24 @@ fn l1_stub_claude_thinking_flows_by_policy() {
     assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "12");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn thinking_version_probe_keeps_async_worker_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("claude");
+    let released = dir.path().join("released");
+    crate::test_exec::write_executable(&binary, format!(
+        "#!/bin/sh\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 20 ]; do /bin/sleep 0.05; i=$((i+1)); done\nprintf '2.1.316\\n'\n",
+        released.display(),
+    ), 0o755);
+    let release_path = released.clone();
+    let heartbeat = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        std::fs::write(release_path, "ready").unwrap();
+    });
+    let policy = ThinkingPolicy { level: SinkLevel::Summary, ..ThinkingPolicy::INACTIVE };
+    let args = crate::thinking::claude_stream::extra_args(&policy, binary.to_str().unwrap()).await;
+    assert!(released.exists(), "the async worker must run while the cold version probe waits");
+    assert_eq!(args, [crate::thinking::claude_stream::PARTIAL_MESSAGES_FLAG]);
+    heartbeat.await.unwrap();
+}
