@@ -505,10 +505,17 @@ mod tests {
         let record = super::super::verify(h, "sales", &f.target, Some(&proof)).unwrap();
         assert_eq!((record.user_id.as_str(), record.session.as_str()), (f.user.as_str(), f.session.as_str()));
         crate::cron_scheduler::deliver_cron_result_for_test(h, &row, "今天沒有待辦").await.unwrap();
-        let stored = reminder(h, "r-legacy");
-        assert!(stored.notify_origin_proof.is_some() && stored.notify_origin.is_none());
-        crate::reminder_scheduler::deliver_for_test(h, &stored).await.unwrap();
-        assert_eq!(messages(&f).await, vec!["⏰ [每日摘要] 今天沒有待辦".to_string(), "⏰ 記得開會".to_string()]);
+        let stored_reminder = reminder(h, "r-legacy");
+        assert!(stored_reminder.notify_origin_proof.is_some() && stored_reminder.notify_origin.is_none());
+        crate::reminder_scheduler::deliver_for_test(h, &stored_reminder).await.unwrap();
+        let stored = messages(&f).await;
+        assert_eq!(stored.len(), 2);
+        let schedule_notice = &stored[0];
+        assert!(schedule_notice.starts_with("<channel_notice kind=\"scheduled_result\" source=\"cron\" name=\"每日摘要\" from=\"sales\" sent_at=\""));
+        assert_eq!(crate::session_notice::display_envelope(schedule_notice), "每日摘要\n\n今天沒有待辦");
+        let reminder_notice = &stored[1];
+        assert!(reminder_notice.starts_with("<channel_notice kind=\"reminder\" source=\"reminder\" name=\"\" from=\"sales\" sent_at=\""));
+        assert_eq!(crate::session_notice::display_envelope(reminder_notice), "記得開會");
         assert_eq!(cron(h, "proven").await.notify_origin_proof.as_deref(), Some(f.proof.as_str()));
 
         // Idempotent: a second start mints nothing and changes no id.
@@ -516,7 +523,7 @@ mod tests {
         assert_eq!(run(h).unwrap(), Summary { minted: 0, skipped: 3, refused: 0 });
         assert_eq!(proof_count(h), before);
         assert_eq!(cron(h, "legacy").await.notify_origin_proof, Some(proof));
-        assert_eq!(reminder(h, "r-legacy").notify_origin_proof, stored.notify_origin_proof);
+        assert_eq!(reminder(h, "r-legacy").notify_origin_proof, stored_reminder.notify_origin_proof);
     }
 
     #[tokio::test]
