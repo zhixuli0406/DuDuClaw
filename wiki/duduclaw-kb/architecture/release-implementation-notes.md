@@ -11,6 +11,18 @@
 > some statements describe the state on the day they were written; check the code
 > before relying on them. Newest first.
 
+
+## Unreleased — member self-create policy (216-P2)
+
+- `crates/duduclaw-gateway/src/member_self_create/policy.rs` 提供無 I/O 的 `assess`、`apply`、`verify_final`。`assess` 接收 `CompanyTemplate` 與開放紀錄的 `kept_permissions`，同時檢查付費／團隊來源、非空工具清單與設定格式；需要預覽管理員設定的月上限時使用 `assess_with_monthly_limit`。錯誤只含固定代碼，不含範本原文。
+- `PolicyContext` 的範本、保留權限、分身與帳號池必須由伺服器提供。`apply` 接收尚未覆寫的投影 TOML table，要求它與該範本一致，再寫入名稱、顯示名稱、`@顯示名稱` 觸發詞、specialist、分身上級與空部門。未知保留權限、格式錯誤與會被寬鬆解析丟棄的值一律拒絕；缺省的一般權限明確寫成 false。
+- `FORCED_OFF` 是強制關閉旗標的共用來源。Admin 工具由 core 的 `mcp_tool_defs::tools()`（CLI tools_def 的共用定義）逐項呼叫 CLI 的 `tool_requires_scope` 計算；關閉權限對應工具使用同一份公開的 `mcp_dispatch::PERMISSION_GATED_TOOLS`。新增拒絕項目使用完整 `mcp__duduclaw__<tool>` 名稱，保留範本原有拒絕項目；`allow` 不會移除拒絕。
+- 月上限取範本與管理員設定較小的非零值；設定缺省由呼叫端傳入 `DEFAULT_MONTHLY_LIMIT_CENTS = 1000`，0 代表不另加上限。範本既有 `hard_stop`、警告門檻與每日上限保留；整段預算缺省時補 `hard_stop = true` 與 80% 警告門檻。帳號池仍是既有 rotator 的偏好，不是嚴格隔離。
+- **後續建立流程接法**：先 `apply(template.agent_toml.parse()?, &ctx)`，序列化後把即將寫入 staging 的同一份字串傳給 `verify_final(&text, &ctx)`。它重新解析並比對完整預期設定，拒絕 `[channels]`／`[odoo]`／`[google]`／`[isolation]`、組織位置竄改、擴大工具／預算或刪除原有規則；驗證後不可再覆寫設定。需要 runtime 對齊時，必須先明確設計受信任的對齊輸入，不可在驗證後改檔。
+- 本包沒有接入 RPC 或建立流程。後續包仍須處理登入來源、企業版、功能開關、revision、名稱安全掃描、目前分身的交易內重驗、名額鎖、速率與稽核。純函式的範本 metadata 也必須來自已驗證的公司範本儲存層。
+- 測試在 `member_self_create/policy/tests.rs`：餐廳範本投影、強制關閉、保留權限交集、Admin 全工具涵蓋與逐項刪除拒絕測試、格式錯誤、最終檔竄改、預算、帳號池、Unicode 與純函式穩定性。
+- **未驗證**：依交辦限制，本包未編譯或執行 gateway／cli 測試，也未做活體建立。由整合者執行：`cargo test -p duduclaw-gateway member_self_create::policy`；共用 CLI 清單回歸：`cargo test -p duduclaw-cli permission_mapping_is_exact`、`cargo test -p duduclaw-cli every_tool_is_classified_for_the_permission_gate`。安全審查由交辦者安排。
+
 ## v1.84.0 (unreleased): engine fallback rule, memory language and scope, Google Chat decisions, input-guard trust, licence sync, ONNX source
 
 Written from the feature branches before merge (branch heads read 2026-11-21, second pass: engines `a4b5c0a8f`, Google Chat `732a93847`, input guard `d35ed63b1` plus the integration wiring on `integ/v184-20261121` `9ea9d5fd9`, memory language `39c75eaf8`, memory scope `1ba6f9428`, licence sync `ba6d0e0f2`, container notes `33433b03f`, ONNX `e6279a3c4`). Check the merged code before relying on line-level details.

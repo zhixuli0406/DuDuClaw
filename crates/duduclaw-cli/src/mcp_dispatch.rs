@@ -316,24 +316,7 @@ pub(crate) fn action_rule_verdict_for_call(
     rules.resolve_for_call(tool_name, duduclaw_core::tool_effect::effect_of_call(tool_name, args), args)
 }
 
-/// Tools always governed by a `[permissions]` flag (v1.68), by exact name.
-pub(crate) const PERMISSION_GATED_TOOLS: &[(&str, &str)] = &[
-    ("create_agent", "can_create_agents"),
-    ("spawn_ephemeral", "can_create_agents"),
-    ("send_to_agent", "can_send_cross_agent"),
-    ("spawn_agent", "can_send_cross_agent"),
-    ("team_handoff", "can_send_cross_agent"),
-    ("create_reminder", "can_schedule_tasks"),
-    ("update_cron_task", "can_schedule_tasks"),
-    ("run_cron_task", "can_schedule_tasks"),
-    ("skill_hub_install", "can_modify_own_skills"),
-    ("shared_skill_adopt", "can_modify_own_skills"),
-    ("skill_graduate", "can_modify_own_skills"),
-    ("skill_from_recording", "can_modify_own_skills"),
-    ("skill_extract", "can_modify_own_skills"),
-    ("skill_synthesis_run", "can_modify_own_skills"),
-    ("shared_skill_share", "can_modify_own_skills"),
-];
+pub(crate) use duduclaw_core::mcp_tool_scope::PERMISSION_GATED_TOOLS;
 
 /// Tools gated only for some arguments (see [`permissions_for_call`]);
 /// listed for the classification test.
