@@ -428,7 +428,13 @@ async fn employee_link_grants_no_rm143_authority() {
 #[tokio::test]
 async fn chat_link_policy_security_audit_failure_prevents_enable() {
     let (home, db, handler, admin) = fixture().await;
-    std::fs::create_dir(home.path().join("security_audit.jsonl")).unwrap();
+    let audit_path = home.path().join("security_audit.jsonl");
+    if audit_path.is_dir() {
+        std::fs::remove_dir(&audit_path).unwrap();
+    } else if audit_path.exists() {
+        std::fs::remove_file(&audit_path).unwrap();
+    }
+    std::fs::create_dir(&audit_path).unwrap();
     assert!(!ok(&call(&handler, &admin, SESSION_A, "me.chat_link.settings.set",
         json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true})).await));
     assert!(!chat_link::member_policy(&db).unwrap().enabled);
