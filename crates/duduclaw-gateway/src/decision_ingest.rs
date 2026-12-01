@@ -65,10 +65,7 @@ pub struct ImportedSupportPilot {
 
 /// Version of the ticket timestamp to day-bucket SLA label calculation.
 pub fn ticket_sla_label_engine_sha256() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_str!("decision_ingest.rs").as_bytes())
-    )
+    crate::source_fingerprints::INGEST_SHA256.to_owned()
 }
 
 /// Derive complete daily SLA resolution counts from validated ticket events.

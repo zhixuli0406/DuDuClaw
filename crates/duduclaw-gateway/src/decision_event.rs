@@ -20,10 +20,7 @@ const EVENT_ENGINE_SCHEMA: &str = "support-event-queue-v1";
 /// both the replay hash and any "was this row produced by today's code?"
 /// check, so the two can never drift apart.
 pub fn event_engine_sha256() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_str!("decision_event.rs").as_bytes())
-    )
+    crate::source_fingerprints::EVENT_SHA256.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

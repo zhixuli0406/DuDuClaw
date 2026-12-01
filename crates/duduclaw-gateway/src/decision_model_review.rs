@@ -72,10 +72,7 @@ pub struct OutcomeModelReviewStatus {
 }
 
 fn review_engine_sha256() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_str!("decision_model_review.rs").as_bytes())
-    )
+    crate::source_fingerprints::MODEL_REVIEW_SHA256.to_owned()
 }
 
 fn screen_hash(screen: &OutcomeModelReviewScreen) -> Result<String, DecisionStoreError> {
