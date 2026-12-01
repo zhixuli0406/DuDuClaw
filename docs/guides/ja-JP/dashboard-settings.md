@@ -1172,19 +1172,3 @@ v1.85.x に戻す前に `[member_api_keys]` の `allow_conversation_content`、`
 `me.member_keys.list {limit?, cursor?}` は `policy:{allow_conversation_content,allow_mcp_scopes}` も返します。会話内容の許可は作成時のみ適用します。MCP は保存済みキースコープと現在の `allow_mcp_scopes` の共通部分を毎回適用し、スコープを再追加すると作成時にそのスコープがあった既存キーも再び利用できます。
 
 `odoo.access_get {}` は権限設定が読み取れない、または形式不正の場合に `{readable:false, message}` を返し、その状態では `odoo.access_set` は保存を拒否します。正常な get/set は `readable:true` と `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}` を返します。値はそれぞれ、アバターが割り当てられ個人 Odoo 認証情報を保存している有効なメンバー数（再検証が必要なものも含む）、依頼者として操作する設定の AI 社員数です。 この件数は参考情報です。集計に失敗した場合は `follow_mode_impact` が `null` となり、get/set は引き続き成功し、有効な設定変更は通常どおり保存されます。
-
-## メール継続承認の設定：未提供
-
-メール継続承認の保存基盤は追加済みですが、設定サービスと管理画面のスイッチはまだ接続されていません。既存のメール確認手順は変わらず、次のキーを手動で追加しても有効になりません。
-
-`[approval.standing_send]` の予約済み設定仕様：
-
-| キー | 初期値／範囲 | 用途 |
-|---|---|---|
-| `enabled` | `false` | 管理者がリスクを確認した後に有効化するスイッチ |
-| `max_daily_per_grant` | `20`／1～200 | 許可ごとの日次送信上限の最大値 |
-| `max_grants_per_user` | `10`／1～50 | 本人ごとの有効な許可数の上限 |
-| `max_valid_days` | `90`／1～365 | 有効日数の初期値と上限 |
-| `enabled_ack` | なし | 有効化した管理者のユーザー ID（`by`）と RFC3339 時刻（`at`）。設定 RPC のみが書き込みます |
-
-設定サービスでは、設定の読み込み失敗・形式不正・有効な管理者でない有効化者を無効として扱い、許可を削除せず停止する必要があります。有効化とリスク確認は管理者専用フローで行い、設定ファイルの直接編集ではこれらのキーを拒否します。これらの設定チェックは今回の保存基盤には含まれません。

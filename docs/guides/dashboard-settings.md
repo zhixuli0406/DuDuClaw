@@ -1244,19 +1244,3 @@ Enabling conversation content or adding a scope requires `acknowledge_risk:true`
 `me.member_keys.list {limit?, cursor?}` also returns `policy:{allow_conversation_content,allow_mcp_scopes}`. Conversation permission controls creation only. MCP permissions are checked on every call as the intersection of stored key scopes and current `allow_mcp_scopes`; re-adding a scope restores it for existing keys that were created with that scope.
 
 `odoo.access_get {}` returns `{readable:false, message}` if access settings cannot be read or parsed; `odoo.access_set` still refuses to write in that state. Normal get/set responses add `readable:true` and `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}`. These are counts: active members with an assigned avatar and stored personal Odoo credentials (including credentials needing verification), and employees configured to act as the requester. These counts are advisory: if counting fails, `follow_mode_impact` is `null`; get/set still succeed and a valid set is committed normally.
-
-## Standing mail authorization settings: not yet available
-
-The standing-mail authorization ledger is present, but the settings service and dashboard controls are not yet connected. Existing mail confirmation remains in effect. Adding the following keys manually does not enable this feature.
-
-The reserved `[approval.standing_send]` settings contract is:
-
-| Key | Default / range | Purpose |
-|---|---|---|
-| `enabled` | `false` | Administrator-controlled switch, enabled only after risk acknowledgment |
-| `max_daily_per_grant` | `20` / 1–200 | Ceiling for each grant's daily send cap |
-| `max_grants_per_user` | `10` / 1–50 | Maximum live grants per person |
-| `max_valid_days` | `90` / 1–365 | Default grant lifetime and maximum allowed lifetime |
-| `enabled_ack` | No default | Enabling administrator's user ID (`by`) and RFC3339 time (`at`), written only through the settings RPC |
-
-The completed settings service must treat unreadable or invalid settings, or an acknowledgment not belonging to an active administrator, as disabled and suspend grants without deleting them. Enabling and risk acknowledgment must use the dedicated administrator flow; raw configuration editing must refuse these keys. These settings checks are not delivered by the storage-only change.
