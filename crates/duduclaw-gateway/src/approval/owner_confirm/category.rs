@@ -20,7 +20,10 @@ pub(crate) fn category(rec: &ApprovalRecord) -> Option<Category> {
     if !matches!(rec.action_kind.as_str(), "bound_action" | "mcp_call") {
         return None;
     }
-    let tool = rec.payload.get("name")?.as_str()?;
+    category_for_tool(rec.payload.get("name")?.as_str()?)
+}
+
+pub(super) fn category_for_tool(tool: &str) -> Option<Category> {
     Some(match tool {
         "mail_send" | "gmail_send_draft" => Category::MailExternal,
         "google_chat_send" => Category::ChatOnBehalf,

@@ -91,6 +91,12 @@ fn owner_policy(home: &Path, category: Category, tool: &str) -> Option<()> {
     }
 }
 
+/// Creation preflight; final record eligibility is checked before insertion.
+pub(crate) fn owner_tool_enabled(home: &Path, tool: &str) -> bool {
+    super::category::category_for_tool(tool)
+        .and_then(|category| owner_policy(home, category, tool)).is_some()
+}
+
 /// RM-143 receipts cannot acquire owner authority. Read only: never create or
 /// migrate an approval database while checking eligibility. Missing/corrupt
 /// receipt storage cannot prove that the card is outside RM-143.

@@ -1,4 +1,4 @@
-//! Host-attested requester binding for the native mail send approval only.
+//! Host-attested owner bindings, retaining the legacy native-mail route.
 use super::*;
 use crate::approval::{ApprovalBroker, ApprovalId, ExecutionBinding};
 use duduclaw_knowledge::requester::RequesterIdentity;
@@ -6,12 +6,12 @@ use serde_json::{json, Value};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MailRequest {
-    turn_id: String,
-    summary: String,
-    payload: Value,
-    ttl_seconds: i64,
-    simulation: Option<Value>,
+pub(crate) struct OwnerRequest {
+    pub(crate) turn_id: String,
+    pub(crate) summary: String,
+    pub(crate) payload: Value,
+    pub(crate) ttl_seconds: i64,
+    pub(crate) simulation: Option<Value>,
 }
 
 pub(super) async fn request(
@@ -35,7 +35,7 @@ async fn handle(state: &RouteState, peer: SocketAddr, headers: &HeaderMap, body:
     if !state.rate.allow(&caller.agent_id, now) || !state.replay.record(&caller.nonce, now) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    let Ok(request) = serde_json::from_slice::<MailRequest>(body) else {
+    let Ok(request) = serde_json::from_slice::<OwnerRequest>(body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Some(identity) = duduclaw_core::load_identity_key(&state.home) else {
@@ -50,7 +50,7 @@ async fn handle(state: &RouteState, peer: SocketAddr, headers: &HeaderMap, body:
         duduclaw_core::verify_internal_request_signature(key.as_bytes(), &caller.agent_id, &token,
             timestamp, &caller.nonce, body, signature)
     }) else { return StatusCode::UNAUTHORIZED.into_response(); };
-    let value = match create(&state.home, &caller.agent_id, request).await {
+    let value = match create_owner_bound(&state.home, &caller.agent_id, request).await {
         Ok(id) => json!({"approval_id": id.map(|id| id.to_string())}),
         Err(error) => json!({"error": error}),
     };
@@ -61,20 +61,27 @@ async fn handle(state: &RouteState, peer: SocketAddr, headers: &HeaderMap, body:
         (duduclaw_core::egress_guard::RESPONSE_SIGNATURE_HEADER, signature.as_str())], bytes).into_response()
 }
 
-async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option<ApprovalId>, String> {
+pub(crate) async fn create_owner_bound(home: &Path, agent: &str, request: OwnerRequest) -> Result<Option<ApprovalId>, String> {
     if !crate::turn_context::valid_turn_id(&request.turn_id)
-        || request.payload["name"] != "mail_send"
+        || !request.payload["name"].is_string()
         || !request.payload["arguments"].is_object()
-        || !request.payload["egress_guard"].is_object()
+        || (request.payload["name"] == "mail_send" && !request.payload["egress_guard"].is_object())
+        || request.payload.get("egress_guard").is_some_and(|value| !value.is_object())
         || !(1..=crate::approval::DEFAULT_TTL_SECONDS).contains(&request.ttl_seconds)
     {
-        return Err("invalid mail approval request".into());
+        return Err("invalid owner confirmation request".into());
     }
-    let grant = crate::approval::action_grant::ActionGrant::build(agent, "mail_send", &request.payload);
+    let tool = request.payload["name"].as_str().ok_or("invalid owner confirmation tool")?;
+    let legacy_mail = tool == "mail_send";
+    let grant = crate::approval::action_grant::ActionGrant::build(agent, tool, &request.payload);
     if !grant.matches_stored(&request.payload[crate::approval::action_grant::ACTION_GRANT_KEY]) {
-        return Err("mail approval requires the exact single-use action grant".into());
+        return Err("owner confirmation requires the exact single-use action grant".into());
     }
-    if !crate::approval::mail_requester::enabled(home) { return Ok(None); }
+    if legacy_mail {
+        if !crate::approval::mail_requester::enabled(home) { return Ok(None); }
+    } else if !crate::approval::owner_confirm::owner_tool_enabled(home, tool) {
+        return Ok(None);
+    }
     let source = crate::turn_context::execution_source_for(agent, &request.turn_id);
     let (context, user, audience, run_origin_kind) = if let Some(source) = source.as_ref() {
         // A scheduled owner comes only from the live host registration. This
@@ -116,6 +123,12 @@ async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option
         };
         (context, user, audience, "ingress")
     };
+    // Legacy mail retains its existing group/Admin binding. New owner routes
+    // require a private ingress conversation or a host-attested schedule.
+    if !legacy_mail && run_origin_kind == "ingress"
+        && audience != crate::approval::ConversationAudience::Private {
+        return Ok(None);
+    }
     let Some(session) = crate::turn_context::session_for(agent, &request.turn_id) else {
         return Ok(None);
     };
@@ -126,6 +139,9 @@ async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option
     // sources already observed by another MCP process and add current taint.
     let taint = query_turn(agent, Some(&request.turn_id));
     if taint.tainted {
+        if payload.get("egress_guard").is_none() {
+            payload["egress_guard"] = json!({"reason":"private_data", "sources":[]});
+        }
         let mut sources = payload["egress_guard"]["sources"].as_array().cloned().unwrap_or_default();
         for source in taint.sources {
             let source = Value::String(source);
@@ -169,14 +185,12 @@ async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option
     let broker = ApprovalBroker::open(home)?;
     let id = crate::on_behalf_of::ON_BEHALF_OF.scope(Some(principal),
         crate::approval::scope_turn(&session, &request.turn_id,
-            broker.request_bound_mail(agent, &request.summary, payload, binding, request.simulation)),
+            broker.request_bound_owner(agent, &request.summary, payload, binding, request.simulation, source.as_ref())),
     ).await?;
+    let Some(id) = id else { return Ok(None); };
     // Preserve the exact row before notifying. Notification never changes who
     // may decide, and a transport outage never grants authority.
     let record = broker.get(&id).await?.ok_or("mail approval disappeared")?;
-    if let Some(source) = &source {
-        crate::execution_source::record_approval(home, &record, source).await;
-    }
     tokio::spawn(async move { broker.push_new_request(&record).await; });
     Ok(Some(id))
 }
@@ -185,13 +199,13 @@ async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option
 mod tests {
     use super::*;
 
-    fn request_for(agent: &str, turn: &str) -> MailRequest {
+    fn request_for(agent: &str, turn: &str) -> OwnerRequest {
         let mut payload = json!({"name":"mail_send", "arguments":{
             "to":"recipient@example.com", "subject":"Status", "body":"Approved report"},
             "egress_guard":{"reason":"recipient_guard","sources":[],
                 "recipient_guard":{"reason":"outside_allowed_recipients"}}});
         payload["action_grant"] = crate::approval::action_grant::ActionGrant::build(agent, "mail_send", &payload).to_json();
-        MailRequest { turn_id:turn.into(), summary:"Mail confirmation".into(), payload,
+        OwnerRequest { turn_id:turn.into(), summary:"Mail confirmation".into(), payload,
             ttl_seconds:300, simulation:None }
     }
 
@@ -218,6 +232,182 @@ mod tests {
         ).await
     }
 
+    fn owner_request_for(agent: &str, turn: &str, tool: &str) -> OwnerRequest {
+        let mut request = request_for(agent, turn);
+        request.payload = json!({"name":tool, "arguments":{"message":"確認這則訊息🙂"}});
+        request.payload["action_grant"] = crate::approval::action_grant::ActionGrant::build(
+            agent, tool, &request.payload).to_json();
+        request
+    }
+
+    #[tokio::test]
+    async fn owner_bound_card_for_google_chat_and_odoo_message() {
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "owner-tools", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "owner-tools",
+            RequesterIdentity::DashboardUser { user_id:user.clone() }).unwrap();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        for tool in ["google_chat_send", "odoo_message_send", "gmail_send_draft"] {
+            let request = owner_request_for(&agent, "owner-tools", tool);
+            let expected = request.payload["arguments"].clone();
+            let id = create_owner_bound(home.path(), &agent, request).await.unwrap().unwrap();
+            let rec = broker.get(&id).await.unwrap().unwrap();
+            assert_eq!(rec.action_kind, "bound_action");
+            assert_eq!(rec.payload["name"], tool);
+            assert_eq!(rec.payload["arguments"], expected);
+            assert_eq!(rec.on_behalf_of, Some(format!("user:{user}")));
+            assert!(rec.binding.as_ref().unwrap().validate(&rec.payload).is_ok());
+            assert!(crate::approval::owner_confirm::eligible(home.path(), &rec).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_not_live_returns_none() {
+        let (home, agent, user) = fixture();
+        let turn = register(&agent, "ended-owner", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "ended-owner",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        drop(turn);
+        for tool in ["mail_send", "gmail_send_draft", "google_chat_send", "odoo_message_send"] {
+            let request = if tool == "mail_send" { request_for(&agent, "ended-owner") }
+                else { owner_request_for(&agent, "ended-owner", tool) };
+            assert!(create_owner_bound(home.path(), &agent, request).await.unwrap().is_none());
+        }
+        assert!(!home.path().join("approvals.db").exists());
+    }
+
+    #[tokio::test]
+    async fn grant_mismatch_rejected() {
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "grant-owner", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "grant-owner",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        for tool in ["gmail_send_draft", "google_chat_send", "odoo_message_send"] {
+            for mutation in ["arguments", "tool", "agent", "missing"] {
+                let mut request = owner_request_for(&agent, "grant-owner", tool);
+                match mutation {
+                    "arguments" => request.payload["arguments"]["message"] = json!("changed"),
+                    "tool" => request.payload["name"] = json!(if tool == "google_chat_send" { "gmail_send_draft" } else { "google_chat_send" }),
+                    "agent" => request.payload["action_grant"] = crate::approval::action_grant::ActionGrant::build(
+                        "different-agent", tool, &request.payload).to_json(),
+                    _ => request.payload["action_grant"] = Value::Null,
+                }
+                assert!(create_owner_bound(home.path(), &agent, request).await.is_err(), "{tool}: {mutation}");
+            }
+        }
+        assert!(!home.path().join("approvals.db").exists());
+    }
+
+    #[tokio::test]
+    async fn ttl_bounds_enforced() {
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "ttl-owner", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "ttl-owner",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        for ttl in [i64::MIN, -1, 0, crate::approval::DEFAULT_TTL_SECONDS + 1, i64::MAX] {
+            let mut request = owner_request_for(&agent, "ttl-owner", "google_chat_send");
+            request.ttl_seconds = ttl;
+            assert!(create_owner_bound(home.path(), &agent, request).await.is_err());
+        }
+        for ttl in [1, 300, crate::approval::DEFAULT_TTL_SECONDS] {
+            let mut request = owner_request_for(&agent, "ttl-owner", "google_chat_send");
+            request.ttl_seconds = ttl;
+            let before = chrono::Utc::now();
+            let id = create_owner_bound(home.path(), &agent, request).await.unwrap().unwrap();
+            let rec = ApprovalBroker::open(home.path()).unwrap().get(&id).await.unwrap().unwrap();
+            let expiry = chrono::DateTime::parse_from_rfc3339(&rec.binding.unwrap().expires_at).unwrap();
+            assert!(expiry >= before + chrono::Duration::seconds(ttl));
+            assert!(expiry <= chrono::Utc::now() + chrono::Duration::seconds(ttl));
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_policy_and_unknown_tools_fall_back_without_cards() {
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "policy-owner", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "policy-owner",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        for tool in ["unknown_send", "xgoogle_chat_send", "google_chat_send_extra", "calendar_delete_event", "drive_create_file"] {
+            assert!(create_owner_bound(home.path(), &agent,
+                owner_request_for(&agent, "policy-owner", tool)).await.unwrap().is_none());
+        }
+        for config in ["[approval]\nforbid_self_approval=true", "[approval]\nconfirm_policy={}", "[approval", "[security]\nmail_requester_approval=false"] {
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            assert!(create_owner_bound(home.path(), &agent,
+                owner_request_for(&agent, "policy-owner", "gmail_send_draft")).await.unwrap().is_none());
+        }
+        assert!(!home.path().join("approvals.db").exists());
+    }
+
+    #[tokio::test]
+    async fn owner_bound_drive_tools_keep_rm131_policy() {
+        use crate::google_workspace::drive_write_policy::{self as policy, ApprovalMode, DriveWritePolicy};
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "drive-owner", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "drive-owner",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        for mode in [ApprovalMode::Member, ApprovalMode::MemberAndAdmin, ApprovalMode::None] {
+            let mut drive = DriveWritePolicy::all_off();
+            drive.create = true;
+            drive.modify = true;
+            drive.move_ = true;
+            drive.trash = true;
+            drive.approval.create = mode;
+            drive.approval.modify = mode;
+            drive.approval.move_ = mode;
+            drive.approval.trash = mode;
+            let ack = policy::sign(&drive, "admin-id", "admin@example.com", chrono::Utc::now());
+            let mut config: toml::Table = "[integrations]\ngoogle_workspace=true\n[google]\n".parse().unwrap();
+            config.get_mut("google").unwrap().as_table_mut().unwrap().insert("drive_write".into(), policy::render_section(&drive, &ack));
+            std::fs::write(home.path().join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+            for tool in policy::DRIVE_WRITE_TOOLS {
+                let id = create_owner_bound(home.path(), &agent,
+                    owner_request_for(&agent, "drive-owner", tool)).await.unwrap();
+                assert_eq!(id.is_some(), mode == ApprovalMode::Member, "{tool}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_gmail_owner_card_requires_persisted_source_receipt() {
+        let (home, agent, user) = fixture();
+        let mut row = crate::cron_store::CronTaskRow::new("gmail-schedule".into(), "Report".into(),
+            agent.clone(), "0 9 * * 1".into(), "Send report".into());
+        row.on_behalf_of = Some(format!("user:{user}"));
+        row.created_by_user_id = Some(user);
+        let source = crate::execution_source::cron(&row).unwrap();
+        let turn = crate::execution_source::scope(&agent, Some(source.clone()),
+            duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("gmail-scheduled-session".into()), async {
+                crate::turn_context::register(&agent, "scheduled-gmail", "runtime:cron").unwrap()
+            }),
+        ).await;
+        let id = create_owner_bound(home.path(), &agent,
+            owner_request_for(&agent, "scheduled-gmail", "gmail_send_draft")).await.unwrap().unwrap();
+        let rec = ApprovalBroker::open(home.path()).unwrap().get(&id).await.unwrap().unwrap();
+        assert_eq!(rec.binding.as_ref().unwrap().run_origin_kind, "scheduled");
+        assert_eq!(crate::execution_source::source_for_approval(home.path(), &rec), Some(source));
+        assert!(crate::approval::owner_confirm::eligible(home.path(), &rec).is_some());
+        drop(turn);
+        assert!(crate::approval::owner_confirm::eligible(home.path(), &rec).is_none());
+    }
+
+    #[tokio::test]
+    async fn mail_send_v186_requester_decision_and_single_use_regression() {
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "legacy-mail", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "legacy-mail",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        let request = request_for(&agent, "legacy-mail");
+        let grant = crate::approval::action_grant::ActionGrant::build(&agent, "mail_send", &request.payload);
+        let id = create_owner_bound(home.path(), &agent, request).await.unwrap().unwrap();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        assert!(crate::approval::mail_requester::eligible(home.path(), &rec));
+        broker.decide_bound(&id, &rec.binding.unwrap().decision_context, true).await.unwrap();
+        crate::approval::action_grant::verify_and_consume(&broker, &id, &grant).await.unwrap();
+        assert!(crate::approval::action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
+    }
+
     #[tokio::test]
     async fn execution_source_scheduled_binding_comes_only_from_registered_source() {
         let (home, agent, user) = fixture();
@@ -231,7 +421,7 @@ mod tests {
                 crate::turn_context::register(&agent, "scheduled-mail", "runtime:cron").unwrap()
             }),
         ).await;
-        let id = create(home.path(), &agent, request_for(&agent, "scheduled-mail")).await.unwrap().unwrap();
+        let id = create_owner_bound(home.path(), &agent, request_for(&agent, "scheduled-mail")).await.unwrap().unwrap();
         let broker = ApprovalBroker::open(home.path()).unwrap();
         let record = broker.get(&id).await.unwrap().unwrap();
         let binding = record.binding.as_ref().unwrap();
@@ -257,7 +447,7 @@ mod tests {
                 crate::claude_runner::execution_source_prepared_cli_test(home, agent, |turn| async move {
                     assert_eq!(crate::turn_context::execution_source_for(agent, &turn), Some(self.source.clone()));
                     // This is the route's real consumer, including persisted card creation.
-                    let id = create(home, agent, request_for(agent, &turn)).await?.unwrap();
+                    let id = create_owner_bound(home, agent, request_for(agent, &turn)).await?.unwrap();
                     let record = ApprovalBroker::open(home)?.get(&id).await?.unwrap();
                     let binding = record.binding.as_ref().unwrap();
                     assert_eq!(binding.run_origin_kind, "scheduled");
@@ -322,7 +512,7 @@ mod tests {
                         assert!(crate::turn_context::decision_context_for(&agent, &turn).is_none());
                         assert!(crate::turn_context::target_for(&agent, &turn).is_none());
                         assert!(crate::turn_context::reply_channel_for(&agent, &turn).is_none());
-                        assert!(create(home.path(), &agent, request_for(&agent, &turn)).await?.is_none());
+                        assert!(create_owner_bound(home.path(), &agent, request_for(&agent, &turn)).await?.is_none());
                         Ok(String::new())
                     }),
             ),
@@ -338,7 +528,7 @@ mod tests {
         duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("unchanged-ingress".into()),
             crate::claude_runner::invoke_recorded(home.path(), &agent, "work",
                 crate::cost_telemetry::RequestType::Chat, async {
-                    let id = create(home.path(), &agent, request_for(&agent, "unchanged-ingress")).await?.unwrap();
+                    let id = create_owner_bound(home.path(), &agent, request_for(&agent, "unchanged-ingress")).await?.unwrap();
                     let record = ApprovalBroker::open(home.path())?.get(&id).await?.unwrap();
                     assert_eq!(record.binding.as_ref().unwrap().run_origin_kind, "ingress");
                     assert!(crate::approval::mail_requester::eligible(home.path(), &record));
@@ -360,14 +550,14 @@ mod tests {
             request.payload["arguments"]["run_origin_kind"] = json!("scheduled");
             request.payload["action_grant"] = crate::approval::action_grant::ActionGrant::build(
                 &agent, "mail_send", &request.payload).to_json();
-            let result = create(home.path(), &agent, request).await.unwrap();
+            let result = create_owner_bound(home.path(), &agent, request).await.unwrap();
             if turn == "source-forgery" {
                 let record = ApprovalBroker::open(home.path()).unwrap().get(&result.unwrap()).await.unwrap().unwrap();
                 assert_eq!(record.binding.unwrap().run_origin_kind, "ingress");
             } else { assert!(result.is_none()); }
             assert!(crate::turn_context::execution_source_for(&agent, turn).is_none());
         }
-        assert!(serde_json::from_value::<MailRequest>(json!({"turn_id":"source-forgery",
+        assert!(serde_json::from_value::<OwnerRequest>(json!({"turn_id":"source-forgery",
             "summary":"forged", "payload":{}, "ttl_seconds":300,
             "execution_source":{"kind":"cron"}})).is_err());
     }
@@ -380,7 +570,7 @@ mod tests {
             RequesterIdentity::DashboardUser { user_id:user.clone() }).unwrap();
         let request = request_for(&agent, "live");
         let expected = request.payload["arguments"].clone();
-        let id = create(home.path(), &agent, request).await.unwrap().unwrap();
+        let id = create_owner_bound(home.path(), &agent, request).await.unwrap().unwrap();
         let broker = ApprovalBroker::open(home.path()).unwrap();
         let record = broker.get(&id).await.unwrap().unwrap();
         assert_eq!(record.payload["arguments"], expected);
@@ -388,11 +578,11 @@ mod tests {
         assert_eq!(record.binding.as_ref().unwrap().run_id, "live");
         assert_eq!(record.binding.as_ref().unwrap().decision_context.principal_id, user);
         assert!(crate::approval::mail_requester::eligible(home.path(), &record));
-        assert!(create(home.path(), "different-agent", request_for("different-agent", "live")).await.unwrap().is_none());
-        assert!(create(home.path(), &agent, request_for(&agent, "invented-turn")).await.unwrap().is_none());
+        assert!(create_owner_bound(home.path(), "different-agent", request_for("different-agent", "live")).await.unwrap().is_none());
+        assert!(create_owner_bound(home.path(), &agent, request_for(&agent, "invented-turn")).await.unwrap().is_none());
         let mut changed = request_for(&agent, "live");
         changed.payload["arguments"]["to"] = json!("other@example.com");
-        assert!(create(home.path(), &agent, changed).await.is_err());
+        assert!(create_owner_bound(home.path(), &agent, changed).await.is_err());
     }
 
     #[tokio::test]
@@ -408,7 +598,7 @@ mod tests {
         let mut request = request_for(&agent, "task-turn");
         request.payload["task_id"] = json!("mail-task");
         request.simulation = Some(json!({"world_state_change":"The report is delivered", "risk_points":["External recipient"]}));
-        let id = create(home.path(), &agent, request).await.unwrap().unwrap();
+        let id = create_owner_bound(home.path(), &agent, request).await.unwrap().unwrap();
         let broker = ApprovalBroker::open(home.path()).unwrap();
         let row = broker.get(&id).await.unwrap().unwrap();
         assert_eq!(row.simulation.unwrap()["world_state_change"], "The report is delivered");
@@ -433,7 +623,7 @@ mod tests {
         let mut request = request_for(&agent, "dispatch-turn");
         request.payload["task_id"] = json!("dispatch-task");
         let grant = ActionGrant::build(&agent, "mail_send", &request.payload);
-        let id = create(home.path(), &agent, request).await.unwrap().unwrap();
+        let id = create_owner_bound(home.path(), &agent, request).await.unwrap().unwrap();
         let broker = ApprovalBroker::open(home.path()).unwrap();
         let binding = broker.get(&id).await.unwrap().unwrap().binding.unwrap();
         broker.decide_bound(&id, &binding.decision_context, true).await.unwrap();
@@ -461,7 +651,7 @@ mod tests {
             RequesterIdentity::ChannelUser { channel:"line".into(), chat:"line-human".into(),
                 sender:"line-human".into(), user_id:Some(user.clone()), attested_private:false }).unwrap();
         assert_eq!(crate::turn_context::target_for(&agent, "line-turn").unwrap().context, context);
-        let id = create(home.path(), &agent, request_for(&agent, "line-turn")).await.unwrap().unwrap();
+        let id = create_owner_bound(home.path(), &agent, request_for(&agent, "line-turn")).await.unwrap().unwrap();
         // End the registered transport before yielding to the detached notifier:
         // this current-thread test exercises authority without contacting LINE.
         drop(turn);
@@ -490,13 +680,13 @@ mod tests {
             RequesterIdentity::DashboardUser { user_id:"another-user".into() },
         ] {
             let _requester = crate::knowledge::turn_requesters::register(&agent, "live", identity).unwrap();
-            assert!(create(home.path(), &agent, request_for(&agent, "live")).await.unwrap().is_none());
+            assert!(create_owner_bound(home.path(), &agent, request_for(&agent, "live")).await.unwrap().is_none());
         }
         let _requester = crate::knowledge::turn_requesters::register(&agent, "live",
             RequesterIdentity::DashboardUser { user_id:user }).unwrap();
         for config in ["[security]\nmail_requester_approval=false", "[security", "[security]\nmail_requester_approval='true'"] {
             std::fs::write(home.path().join("config.toml"), config).unwrap();
-            assert!(create(home.path(), &agent, request_for(&agent, "live")).await.unwrap().is_none());
+            assert!(create_owner_bound(home.path(), &agent, request_for(&agent, "live")).await.unwrap().is_none());
         }
         assert!(!home.path().join("approvals.db").exists());
     }
@@ -508,7 +698,7 @@ mod tests {
         let _requester = crate::knowledge::turn_requesters::register(&agent, "public",
             RequesterIdentity::ChannelUser { channel:"webchat".into(), chat:"visitor".into(),
                 sender:user.clone(), user_id:Some(user), attested_private:false }).unwrap();
-        assert!(create(home.path(), &agent, request_for(&agent, "public")).await.unwrap().is_none());
+        assert!(create_owner_bound(home.path(), &agent, request_for(&agent, "public")).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -529,7 +719,7 @@ mod tests {
             ).await;
             let _requester = crate::knowledge::turn_requesters::register(&agent, "group-turn",
                 RequesterIdentity::ChannelUser { channel:channel.into(), chat:"group".into(), sender:"human".into(), user_id:Some(user), attested_private:false }).unwrap();
-            let id = create(home.path(), &agent, request_for(&agent, "group-turn")).await.unwrap().unwrap();
+            let id = create_owner_bound(home.path(), &agent, request_for(&agent, "group-turn")).await.unwrap().unwrap();
             let broker = ApprovalBroker::open(home.path()).unwrap();
             let row = broker.get(&id).await.unwrap().unwrap();
             assert!(!crate::approval::mail_requester::eligible(home.path(), &row));
@@ -545,7 +735,7 @@ mod tests {
         let mut value = json!({"turn_id":request.turn_id, "summary":request.summary,
             "payload":request.payload, "ttl_seconds":300, "simulation":null});
         value["conversation_audience"] = json!("private");
-        assert!(serde_json::from_value::<MailRequest>(value).is_err());
+        assert!(serde_json::from_value::<OwnerRequest>(value).is_err());
     }
 
     #[tokio::test]

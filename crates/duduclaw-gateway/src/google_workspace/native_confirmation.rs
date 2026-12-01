@@ -131,7 +131,7 @@ impl HostContext {
         let recipient_policy = duduclaw_core::recipient_policy::load(&self.home, Some(&dir));
         if !recipient_policy.valid { return Err("無法讀取收件人政策，已拒絕。".into()); }
         // These are provider-derived addresses, never tool arguments. An
-        // unlisted address is included in this same mandatory Admin card.
+        // unlisted address is included in this same mandatory confirmation card.
         let recipient_decision = recipient_policy.evaluate(recipients, None, &[]);
         let mut payload = json!({"name":tool,"arguments":snapshot,"native_google_confirmation":true});
         if recipient_decision == duduclaw_core::recipient_policy::Decision::Ask {
@@ -152,7 +152,7 @@ impl HostContext {
         // Include policy/grant metadata and any repeated recipient guard facts.
         ensure_approval_size(&payload, &summary)?;
         let broker = ApprovalBroker::open(&self.home)?;
-        let id = broker.request(&self.agent, "mcp_call", &summary, payload, 90).await?;
+        let id = request_confirmation(&broker, &self.agent, tool, &summary, payload).await?;
         if broker.await_decision(&id, std::time::Duration::from_millis(500)).await? != ApprovalStatus::Approved {
             return Err("這次 Google 操作未獲核准，未執行變更。".into());
         }
@@ -160,6 +160,20 @@ impl HostContext {
         action_grant::verify_and_consume(&broker, &id, &grant).await
             .map_err(|_| "核准已失效或已使用，請重新確認。".to_owned())
     }
+}
+
+async fn request_confirmation(
+    broker: &ApprovalBroker, agent: &str, tool: &str, summary: &str, payload: Value,
+) -> Result<crate::approval::ApprovalId, String> {
+    if tool == "gmail_send_draft" {
+        match broker.request_owner_confirmation(agent, summary, &payload, 300, None).await {
+            Ok(Some(id)) => return Ok(id),
+            Ok(None) => (),
+            Err(error) => tracing::warn!(%error, "owner confirmation unavailable; retaining approver route"),
+        }
+    }
+    // A missing eligible/live owner retains the v1.86 approver card and TTL.
+    broker.request(agent, "mcp_call", summary, payload, 90).await
 }
 
 pub(crate) fn escaped(value: &Value) -> String {
@@ -428,6 +442,107 @@ mod tests {
         users.ensure_google_employee_nonce("alice").unwrap();
         home
     }
+    fn gmail_owner_fixture() -> (tempfile::TempDir, String, String) {
+        let home = fixture();
+        let agent = format!("gmail-owner-{}", uuid::Uuid::new_v4().simple());
+        let dir = home.path().join("agents").join(&agent);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), format!("[agent]\nid='{agent}'\n")).unwrap();
+        let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = db.create_user("owner@example.com", "Owner", "fixture-password", duduclaw_auth::UserRole::Employee).unwrap();
+        db.bind_agent(&user.id, &agent, duduclaw_auth::AccessLevel::Operator).unwrap();
+        (home, agent, user.id)
+    }
+
+    fn gmail_payload(agent: &str) -> Value {
+        let mut payload = json!({"name":"gmail_send_draft", "native_google_confirmation":true,
+            "arguments":{"account":"sender@example.com", "draft_id":"draft-1", "content_hash":"a".repeat(64)}});
+        payload[action_grant::ACTION_GRANT_KEY] = ActionGrant::build(agent, "gmail_send_draft", &payload).to_json();
+        payload
+    }
+
+    #[tokio::test]
+    async fn gmail_send_draft_owner_card_when_live_private_turn() {
+        use duduclaw_knowledge::requester::RequesterIdentity;
+        let (home, agent, user) = gmail_owner_fixture();
+        let _turn = crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.scope(user.clone(),
+            crate::knowledge::turn_requesters::CURRENT_REQUESTER.scope(
+                RequesterIdentity::DashboardUser { user_id:user.clone() },
+                duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("gmail-owner-session".into()), async {
+                    crate::turn_context::register(&agent, "gmail-owner-turn", "webchat:gmail-owner-session").unwrap()
+                }),
+            ),
+        ).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "gmail-owner-turn",
+            RequesterIdentity::DashboardUser { user_id:user.clone() }).unwrap();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        let before = chrono::Utc::now();
+        let id = duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("gmail-owner-turn".into()),
+            request_confirmation(&broker, &agent, "gmail_send_draft", "Confirm Gmail", gmail_payload(&agent)),
+        ).await.unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        assert_eq!(rec.action_kind, "bound_action");
+        assert_eq!(rec.on_behalf_of, Some(format!("user:{user}")));
+        assert!(crate::approval::owner_confirm::eligible(home.path(), &rec).is_some());
+        assert_eq!(rec.payload["arguments"], gmail_payload(&agent)["arguments"]);
+        let binding = rec.binding.as_ref().unwrap();
+        let expiry = chrono::DateTime::parse_from_rfc3339(&binding.expires_at).unwrap();
+        assert!(expiry >= before + chrono::Duration::seconds(300));
+        assert!(expiry <= chrono::Utc::now() + chrono::Duration::seconds(300));
+        assert_eq!(binding.run_id, "gmail-owner-turn");
+        assert_eq!(broker.list_pending(None).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gmail_send_draft_falls_back_to_admin_card() {
+        let (home, agent, user) = gmail_owner_fixture();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        for config in ["[security]\nrecipient_guard='ask'", "[approval]\nforbid_self_approval=true"] {
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            let payload = gmail_payload(&agent);
+            // A task-local id alone cannot attest a live registered owner.
+            let id = duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("missing-gmail-turn".into()),
+                request_confirmation(&broker, &agent, "gmail_send_draft", "Confirm Gmail", payload.clone()),
+            ).await.unwrap();
+            let rec = broker.get(&id).await.unwrap().unwrap();
+            assert_eq!(rec.action_kind, "mcp_call");
+            assert!(rec.binding.is_none());
+            assert_eq!(rec.ttl_seconds, 90);
+            assert_eq!(rec.payload, payload);
+            assert!(crate::approval::owner_confirm::eligible(home.path(), &rec).is_none());
+            let actor = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap()
+                .live_user_context(&user).unwrap().unwrap();
+            assert!(broker.decide_egress_dashboard(&id, &actor, true).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn gmail_owner_route_error_retains_approver_card() {
+        let (home, agent, _) = gmail_owner_fixture();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        let mut payload = gmail_payload(&agent);
+        payload["arguments"]["draft_id"] = json!("changed-after-grant");
+        let id = duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("gmail-invalid-grant".into()),
+            request_confirmation(&broker, &agent, "gmail_send_draft", "Confirm Gmail", payload),
+        ).await.unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        assert!(rec.binding.is_none());
+        assert_eq!(rec.action_kind, "mcp_call");
+        assert_eq!(rec.ttl_seconds, 90);
+    }
+
+    #[tokio::test]
+    async fn gmail_block_rule_still_wins_before_owner_route() {
+        let home = fixture();
+        let path = home.path().join("agents/alice/agent.toml");
+        let mut config = std::fs::read_to_string(&path).unwrap();
+        config.push_str("[[capabilities.action_rules]]\ntool='gmail_send_draft'\nverdict='block'\n");
+        std::fs::write(path, config).unwrap();
+        let context = HostContext::new(home.path(), "alice", "sender@example.com".into()).unwrap();
+        assert!(context.confirm("gmail_send_draft", &json!({}), &[]).await.is_err());
+        assert!(!home.path().join("approvals.db").exists());
+    }
+
     #[test]
     fn card_escapes_provider_content_and_contains_explicit_fields() {
         let text = card("gmail_send_draft", &json!({"to":"<script>alert(1)</script>\naccount: forged",
