@@ -1428,20 +1428,20 @@ async fn deliver_cron_result_with_registry(
         let http = reqwest::Client::new();
         crate::channel_sender::create_sender_for_home(home_dir, &target, http)
     };
-    let sender_agent = crate::conversation_ledger::delivery::sender_agent(
+    let sender_agent = Box::pin(crate::conversation_ledger::delivery::sender_agent(
         home_dir, channel, &effective_chat_id,
         if channel == "googlechat" { task.notify_sender.as_deref() } else { None },
         Some(&task.agent_id),
-    ).await;
+    )).await;
     let landing = {
         let registry = match registry { Some(registry) => Some(registry.read().await), None => None };
-        crate::conversation_ledger::resolve_landing(home_dir, channel, &effective_chat_id,
+        Box::pin(crate::conversation_ledger::resolve_landing(home_dir, channel, &effective_chat_id,
             if channel == "telegram" { task.notify_thread_id.as_deref() } else { None },
             sender_agent.as_deref(), &task.agent_id,
-            registry.as_deref()).await.ok()
+            registry.as_deref())).await.ok()
     };
     let body = prepare_cron_message(home_dir, task, response, sender.as_ref()).await;
-    crate::conversation_ledger::delivery::record_delivery(home_dir, landing.as_ref(), channel,
+    Box::pin(crate::conversation_ledger::delivery::record_delivery(home_dir, landing.as_ref(), channel,
         crate::session_notice::NoticeKind::ScheduledResult, "cron", &task.name, async {
             if channel == "telegram" {
                 crate::product_policy::require_channel(home_dir, channel).map_err(CronDeliveryError::Failed)?;
@@ -1458,7 +1458,7 @@ async fn deliver_cron_result_with_registry(
                     crate::prompt_identity::read_default_language(home_dir).await.as_deref()).await
                     .map_err(|e| CronDeliveryError::Failed(format!("send_text failed: {e}")))
             }
-        }).await
+        })).await
 }
 
 /// Why a cron result was not delivered: a closed fire-time refusal of the
@@ -1589,7 +1589,7 @@ async fn deliver_cron_result_webchat(
             let response = crate::office_docs::process_history_deliverables(
                 response, &home_dir.join("agents").join(&task.agent_id), home_dir,
             ).await;
-            crate::scheduled_webchat::deliver_scheduled(home_dir, &task.agent_id, session, &task.name, &response).await
+            Box::pin(crate::scheduled_webchat::deliver_scheduled(home_dir, &task.agent_id, session, &task.name, &response)).await
                 .map_err(CronDeliveryError::Failed)
         }
     };

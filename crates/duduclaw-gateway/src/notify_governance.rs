@@ -812,10 +812,10 @@ impl DeferredNotifyDrainer {
             let mut ok = false;
             for token in tokens {
                 let sent = if !batch.agent_id.is_empty() {
-                    crate::goal_notify::send_employee_notice(&self.home_dir, &http, &batch.agent_id,
+                    Box::pin(crate::goal_notify::send_employee_notice(&self.home_dir, &http, &batch.agent_id,
                         &batch.channel, &token, &batch.chat_id, &batch.text,
                         batch.notify_types.iter().all(|(kind, _)|
-                            crate::conversation_ledger::delivery::employee_notice_allowed(kind))).await
+                            crate::conversation_ledger::delivery::employee_notice_allowed(kind)))).await
                 } else { crate::channel_sender::send_plain_text(
                     &self.home_dir,
                     &http,

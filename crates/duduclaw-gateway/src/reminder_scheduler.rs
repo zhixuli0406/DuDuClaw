@@ -351,17 +351,17 @@ async fn send_reminder_result(
     prepared_reply: &mut Option<String>,
     registry: &Arc<RwLock<AgentRegistry>>,
 ) -> Result<(), String> {
-    let sender = crate::conversation_ledger::delivery::sender_agent(home_dir, &reminder.channel,
-        &reminder.chat_id, sender_agent, None).await;
+    let sender = Box::pin(crate::conversation_ledger::delivery::sender_agent(home_dir, &reminder.channel,
+        &reminder.chat_id, sender_agent, None)).await;
     let landing = {
         let registry = registry.read().await;
-        crate::conversation_ledger::resolve_landing(home_dir, &reminder.channel, &reminder.chat_id,
-            None, sender.as_deref(), &reminder.agent_id, Some(&registry)).await.ok()
+        Box::pin(crate::conversation_ledger::resolve_landing(home_dir, &reminder.channel, &reminder.chat_id,
+            None, sender.as_deref(), &reminder.agent_id, Some(&registry))).await.ok()
     };
-    crate::conversation_ledger::delivery::record_delivery(home_dir, landing.as_ref(), &reminder.channel,
+    Box::pin(crate::conversation_ledger::delivery::record_delivery(home_dir, landing.as_ref(), &reminder.channel,
         crate::session_notice::NoticeKind::Reminder, "reminder", "", async {
             send_reminder_result_text(home_dir, http, reminder, text, sender_agent, prepared_reply).await
-        }).await
+        })).await
 }
 
 async fn send_reminder_result_text(
@@ -1264,9 +1264,9 @@ where
                 let text = crate::office_docs::process_history_deliverables(
                     &text, &home_dir.join("agents").join(&reminder.agent_id), home_dir,
                 ).await;
-                crate::scheduled_webchat::deliver_reminder(
+                Box::pin(crate::scheduled_webchat::deliver_reminder(
                     home_dir, &reminder.agent_id, &reminder.chat_id, &text,
-                ).await
+                )).await
             },
             Err(crate::recipient_guard::ScheduledRefusal::Origin(denial)) => {
                 crate::recipient_guard::origin::audit_refusal(home_dir, &reminder.agent_id, "reminder", &reminder.id, denial);

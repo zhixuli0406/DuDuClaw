@@ -3110,19 +3110,19 @@ where
     if crate::takeover::is_target_paused(home, &send.channel, chat) { return Ok(false); }
     let cascade = matches!(send.channel.as_str(), "telegram" | "line" | "discord" | "slack")
         .then_some(send.agent_id.as_str());
-    let sender = crate::conversation_ledger::delivery::sender_agent(home, &send.channel, chat,
-        send.sender_agent.as_deref(), cascade).await;
+    let sender = Box::pin(crate::conversation_ledger::delivery::sender_agent(home, &send.channel, chat,
+        send.sender_agent.as_deref(), cascade)).await;
     let landing = {
         let registry = registry.read().await;
         let thread = if matches!(send.channel.as_str(), "telegram" | "slack") { send.thread_id.as_deref() } else { None };
-        crate::conversation_ledger::resolve_landing(home, &send.channel, chat, thread,
-            sender.as_deref(), &send.agent_id, Some(&registry)).await.ok()
+        Box::pin(crate::conversation_ledger::resolve_landing(home, &send.channel, chat, thread,
+            sender.as_deref(), &send.agent_id, Some(&registry))).await.ok()
     };
-    crate::conversation_ledger::delivery::record_delivery(home, landing.as_ref(), &send.channel,
+    Box::pin(crate::conversation_ledger::delivery::record_delivery(home, landing.as_ref(), &send.channel,
         crate::session_notice::NoticeKind::Proactive, "heartbeat", "", async {
             deliver().await?;
             Ok::<_, String>(prepare_channel_text(&send.message))
-        }).await?;
+        })).await?;
     Ok(true)
 }
 

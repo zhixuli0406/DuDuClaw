@@ -219,8 +219,8 @@ pub async fn notify_agent_plain(
         return NotifyOutcome::NoTarget;
     };
     let http = reqwest::Client::new();
-    if send_employee_notice(home_dir, &http, agent_id, &channel, &token, &chat_id, text,
-        crate::conversation_ledger::delivery::employee_notice_allowed(notify_type)).await {
+    if Box::pin(send_employee_notice(home_dir, &http, agent_id, &channel, &token, &chat_id, text,
+        crate::conversation_ledger::delivery::employee_notice_allowed(notify_type))).await {
         crate::notify_stats::record_push(home_dir, notify_type, level, None);
         NotifyOutcome::Sent
     } else {
@@ -3845,14 +3845,14 @@ pub(crate) async fn send_employee_notice(
     text: &str, record: bool,
 ) -> bool {
     if !record { return send_goal_text(home, http, agent, channel, token, chat, text).await; }
-    let sender = crate::conversation_ledger::delivery::sender_agent(home, channel, chat,
-        if channel == "googlechat" { Some(agent) } else { None }, Some(agent)).await;
-    let landing = crate::conversation_ledger::resolve_landing(home, channel, chat, None,
-        sender.as_deref(), agent, None).await.ok();
-    crate::conversation_ledger::delivery::record_delivery(home, landing.as_ref(), channel,
+    let sender = Box::pin(crate::conversation_ledger::delivery::sender_agent(home, channel, chat,
+        if channel == "googlechat" { Some(agent) } else { None }, Some(agent))).await;
+    let landing = Box::pin(crate::conversation_ledger::resolve_landing(home, channel, chat, None,
+        sender.as_deref(), agent, None)).await.ok();
+    Box::pin(crate::conversation_ledger::delivery::record_delivery(home, landing.as_ref(), channel,
         crate::session_notice::NoticeKind::EmployeeNotice, "employee", "", async {
             if send_goal_text(home, http, agent, channel, token, chat, text).await {
                 Ok(text.to_owned())
             } else { Err(()) }
-        }).await.is_ok()
+        })).await.is_ok()
 }

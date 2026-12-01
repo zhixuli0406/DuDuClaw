@@ -51,11 +51,12 @@ async fn employee_bot_uses_only_its_bucket_and_stamps_predicted_owner() {
     let landing = resolve_landing(tmp.path(), "telegram", "42", None, Some("avatar"), "sender", Some(&registry)).await.unwrap();
     assert_eq!(landing.session, "telegram:42#agent:avatar");
     assert_eq!(landing.owner, "avatar");
+    assert_eq!(count(tmp.path(), "sessions"), 1, "resolution does not create the bucket");
+    let id = record_outbound(tmp.path(), &landing, &notice()).await.unwrap().unwrap();
     let row: (String, Option<String>) = db(tmp.path()).query_row(
         "SELECT origin_kind, owner_user_id FROM sessions WHERE id=?1", [&landing.session],
         |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(row, ("channel".into(), None));
-    let id = record_outbound(tmp.path(), &landing, &notice()).await.unwrap().unwrap();
     let (sid, body): (String, String) = db(tmp.path()).query_row(
         "SELECT session_id, content FROM session_messages WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(sid, landing.session);
@@ -193,6 +194,7 @@ async fn late_write_after_clear_purge_or_generation_change_never_revives_history
         "UPDATE sessions SET archived_at='2000-01-01', archive_reason='user'"]
     {
         let (tmp, registry) = fixture().await;
+        seed(tmp.path(), "telegram:42", "main").await;
         let landing = resolve_landing(tmp.path(), "telegram", "42", None, None, "sender", Some(&registry)).await.unwrap();
         db(tmp.path()).execute(action, []).unwrap();
         assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(), OutboundSkip::Cleared);
@@ -207,13 +209,14 @@ async fn disabled_before_resolution_or_after_delivery_never_writes() {
     std::fs::write(tmp.path().join("config.toml"), "[channels]\nrecord_outbound_notices=false\n").unwrap();
     assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(), OutboundSkip::Disabled);
     assert_eq!(resolve_landing(tmp.path(), "telegram", "99", None, None, "sender", Some(&registry)).await.unwrap_err(), OutboundSkip::Disabled);
-    assert_eq!(count(tmp.path(), "sessions"), 1);
+    assert_eq!(count(tmp.path(), "sessions"), 0);
     assert_eq!(count(tmp.path(), "session_messages"), 0);
 }
 
 #[tokio::test]
 async fn notice_activity_receipts_and_unarchive_commit_together() {
     let (tmp, registry) = fixture().await;
+    seed(tmp.path(), "telegram:42", "main").await;
     let landing = resolve_landing(tmp.path(), "telegram", "42", None, None, "sender", Some(&registry)).await.unwrap();
     db(tmp.path()).execute("UPDATE sessions SET last_active='old', total_tokens=7, archived_at='old', archive_reason='retention'", []).unwrap();
     let mut sent = notice();
@@ -233,6 +236,7 @@ async fn notice_activity_receipts_and_unarchive_commit_together() {
 async fn update_or_receipt_failure_rolls_back_message_and_activity() {
     for receipt_failure in [false, true] {
         let (tmp, registry) = fixture().await;
+        seed(tmp.path(), "telegram:42", "main").await;
         let landing = resolve_landing(tmp.path(), "telegram", "42", None, None, "sender", Some(&registry)).await.unwrap();
         let conn = db(tmp.path());
         conn.execute("UPDATE sessions SET last_active='old', total_tokens=0", []).unwrap();
@@ -369,5 +373,52 @@ async fn new_ambiguity_after_resolution_refuses_the_late_append() {
     let landing = resolve_landing(tmp.path(), "discord", "123", None, None, "sender", None).await.unwrap();
     seed(tmp.path(), "discord:thread:123", "main").await;
     assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(), OutboundSkip::NoLanding);
+    assert_eq!(count(tmp.path(), "session_messages"), 0);
+}
+
+#[tokio::test]
+async fn failed_send_does_not_create_or_stamp_channel_session() {
+    let (tmp, registry) = fixture().await;
+    for existing in [false, true] {
+        if existing {
+            seed(tmp.path(), "telegram:42", "main").await;
+            db(tmp.path()).execute("UPDATE sessions SET origin_kind=NULL, origin_at=NULL", []).unwrap();
+        }
+        let landing = Box::pin(resolve_landing(tmp.path(), "telegram", "42", None, None,
+            "sender", Some(&registry))).await.unwrap();
+        assert_eq!(count(tmp.path(), "sessions"), i64::from(existing));
+        let result = Box::pin(delivery::record_delivery(tmp.path(), Some(&landing), "telegram",
+            NoticeKind::ScheduledResult, "cron", "daily",
+            async { Err::<String, _>("send failed") })).await;
+        assert_eq!(result, Err("send failed"));
+        assert_eq!(count(tmp.path(), "sessions"), i64::from(existing));
+        assert_eq!(count(tmp.path(), "session_messages"), 0);
+        if existing {
+            let origin: Option<String> = db(tmp.path()).query_row(
+                "SELECT origin_kind FROM sessions WHERE id='telegram:42'", [], |r| r.get(0)).unwrap();
+            assert_eq!(origin, None, "failed send must not stamp legacy rows");
+        }
+    }
+}
+
+#[tokio::test]
+async fn newly_created_session_after_resolution_refuses_late_append() {
+    let (tmp, registry) = fixture().await;
+    let landing = Box::pin(resolve_landing(tmp.path(), "telegram", "42", None, None,
+        "sender", Some(&registry))).await.unwrap();
+    seed(tmp.path(), "telegram:42", "main").await;
+    assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(), OutboundSkip::Cleared);
+    assert_eq!(count(tmp.path(), "session_messages"), 0);
+}
+
+#[tokio::test]
+async fn failed_append_rolls_back_lazy_channel_session_creation() {
+    let (tmp, registry) = fixture().await;
+    let landing = Box::pin(resolve_landing(tmp.path(), "telegram", "42", None, None,
+        "sender", Some(&registry))).await.unwrap();
+    db(tmp.path()).execute_batch("CREATE TRIGGER reject_notice BEFORE INSERT ON session_messages
+        BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(), OutboundSkip::Db);
+    assert_eq!(count(tmp.path(), "sessions"), 0);
     assert_eq!(count(tmp.path(), "session_messages"), 0);
 }

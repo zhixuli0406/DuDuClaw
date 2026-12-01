@@ -503,24 +503,26 @@ pub fn format_body(name: &str, result: &str, agent: &str) -> String {
 }
 
 pub async fn deliver_scheduled(home: &Path, agent: &str, target: &str, name: &str, result: &str) -> Result<(), String> {
-    if !crate::conversation_ledger::config::record_outbound_notices(home) { return Ok(()); }
     verify_delivery(home, agent, target)?;
-    let (name, result) = redact_notice(agent, target, name, result);
-    let body = format_body(&name, &result, agent);
-    deliver_record(home, agent, target, &body, Some("scheduled_result"), || {}).await
+    let body = {
+        let (name, result) = redact_notice(agent, target, name, result);
+        format_body(&name, &result, agent)
+    };
+    Box::pin(deliver_record(home, agent, target, &body, Some("scheduled_result"), || {})).await
 }
 
 /// Reminders have no schedule name; bound and escape their payload with the
 /// same envelope and persistence path as scheduled results.
 pub async fn deliver_reminder(home: &Path, agent: &str, target: &str, result: &str) -> Result<(), String> {
-    if !crate::conversation_ledger::config::record_outbound_notices(home) { return Ok(()); }
     verify_delivery(home, agent, target)?;
-    let (_, result) = redact_notice(agent, target, "", result);
-    let body = crate::session_notice::format_notice(
-        crate::session_notice::NoticeKind::Reminder, "reminder", "", agent,
-        &chrono::Utc::now().to_rfc3339(), &bound(&result),
-    );
-    deliver_record(home, agent, target, &body, Some("reminder"), || {}).await
+    let body = {
+        let (_, result) = redact_notice(agent, target, "", result);
+        crate::session_notice::format_notice(
+            crate::session_notice::NoticeKind::Reminder, "reminder", "", agent,
+            &chrono::Utc::now().to_rfc3339(), &bound(&result),
+        )
+    };
+    Box::pin(deliver_record(home, agent, target, &body, Some("reminder"), || {})).await
 }
 
 // The existing WebChat admission proves that `agent` owns `target`.
@@ -587,7 +589,7 @@ async fn deliver_with_hook(
     body: &str,
     after_append: impl FnOnce(),
 ) -> Result<(), String> {
-    deliver_record(home, agent, target, body, None, after_append).await
+    Box::pin(deliver_record(home, agent, target, body, None, after_append)).await
 }
 
 async fn deliver_record(
@@ -769,12 +771,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn deliver_notices_respect_recording_switch() {
+    async fn deliver_notices_with_recording_disabled_still_deliver_and_verify() {
         let f = fixture("sales").await;
         std::fs::write(f.home.path().join("config.toml"), "[channels]\nrecord_outbound_notices=false\n").unwrap();
         deliver_scheduled(f.home.path(), "sales", &f.target, "daily", "result").await.unwrap();
         deliver_reminder(f.home.path(), "sales", &f.target, "reminder").await.unwrap();
-        assert!(messages(&f).await.is_empty());
+        let stored = messages(&f).await;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(crate::session_notice::strip_envelope(&stored[0]), "result");
+        assert_eq!(crate::session_notice::notice_name(&stored[0]).as_deref(), Some("daily"));
+        assert_eq!(crate::session_notice::strip_envelope(&stored[1]), "reminder");
+        let manager = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
+        let kinds: Vec<String> = manager.acquire().await.prepare(
+            "SELECT notice_kind FROM session_messages WHERE session_id=?1 ORDER BY id").unwrap()
+            .query_map([&f.session], |r| r.get(0)).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert_eq!(kinds, vec!["scheduled_result", "reminder"]);
+        let db = UserDb::new(&f.home.path().join("users.db")).unwrap();
+        db.unbind_agent(&f.user, "sales").unwrap();
+        assert!(deliver_scheduled(f.home.path(), "sales", &f.target, "daily", "denied").await.is_err());
+        assert!(deliver_reminder(f.home.path(), "sales", &f.target, "denied").await.is_err());
+        assert_eq!(messages(&f).await.len(), 2);
     }
 
     #[tokio::test]

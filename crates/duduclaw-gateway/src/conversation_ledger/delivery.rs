@@ -44,7 +44,7 @@ pub(crate) async fn record_delivery<E>(
     if let Some(landing) = landing.filter(|_| !text.is_empty()) {
         let notice = OutboundNotice { kind, source: source.to_owned(), name: name.to_owned(), text,
             sent_at: chrono::Utc::now().to_rfc3339(), platform_ids: vec![] };
-        let _ = super::record_outbound(home, landing, &notice).await;
+        let _ = Box::pin(super::record_outbound(home, landing, &notice)).await;
     }
     result.map(|_| ())
 }
@@ -101,14 +101,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn delivery_error_and_disabled_recording_leave_no_notice() {
         let home = tempfile::tempdir().unwrap();
-        seed(home.path(), "agnes", "telegram:42").await;
-        let landing = super::super::resolve_landing(home.path(), "telegram", "42", None, None, "agnes", None).await.unwrap();
+        seed(home.path(), "agnes", "line:U42").await;
+        let landing = super::super::resolve_landing(home.path(), "line", "U42", None, None, "agnes", None).await.unwrap();
         let result = record_delivery(home.path(), Some(&landing), "line", NoticeKind::Reminder, "reminder", "",
             async { Err::<String, _>("send failed") }).await;
         assert_eq!(result, Err("send failed"));
         std::fs::write(home.path().join("config.toml"), "[channels]\nrecord_outbound_notices=false\n").unwrap();
+        let sent = std::cell::Cell::new(false);
         record_delivery(home.path(), Some(&landing), "line", NoticeKind::Reminder, "reminder", "",
-            async { Ok::<_, ()>("delivered".to_owned()) }).await.unwrap();
+            async { sent.set(true); Ok::<_, ()>("delivered".to_owned()) }).await.unwrap();
+        assert!(sent.get(), "disabling history must not skip channel delivery");
         assert!(notices(home.path()).is_empty());
     }
 }

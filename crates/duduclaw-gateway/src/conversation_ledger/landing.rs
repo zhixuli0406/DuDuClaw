@@ -74,7 +74,7 @@ pub(crate) struct Landing {
     pub(super) conversation: String,
     pub(super) session: String,
     pub(super) owner: String,
-    pub(super) generation: String,
+    pub(super) generation: Option<String>,
     pub(super) sending_agent: String,
     pub(super) alternatives: Vec<String>,
 }
@@ -173,8 +173,8 @@ fn outbound_candidates(channel: &str, chat: &str, thread: Option<&str>) -> Resul
     Ok(candidate_session_ids(channel, chat, thread))
 }
 
-/// Capture before sending, including creation of a channel-origin row when
-/// its next responder is known. A later clear/purge invalidates this handle.
+/// Capture before sending without creating or stamping a conversation row.
+/// A later clear/purge or a newly created row invalidates this handle.
 /// Identity/config/DB read errors never select another person's bucket.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_landing(
@@ -263,7 +263,7 @@ async fn resolve_inner(
     if !duduclaw_core::is_valid_agent_id(&owner) { return Err(OutboundSkip::NoLanding); }
     let landing = Landing { home, channel: channel.into(), chat_id: chat_id.into(),
         conversation: bases[index].clone(), session: ids[index].clone(), owner,
-        generation: String::new(), sending_agent: sending_agent.into(),
+        generation: None, sending_agent: sending_agent.into(),
         alternatives: ids.iter().filter(|sid| *sid != &ids[index]).cloned().collect() };
     tokio::task::spawn_blocking(move || finish_landing(landing, observed))
         .await.map_err(|_| OutboundSkip::Db)?
@@ -289,13 +289,9 @@ fn finish_landing(mut landing: Landing, observed: Option<SessionState>) -> Resul
         if state(&tx, alternative)?.is_some() { return Err(OutboundSkip::NoLanding); }
     }
     crate::isolation_label_stores::check_label_writable_at(&tx, &landing.owner).map_err(|_| OutboundSkip::NoLanding)?;
-    let now = chrono::Utc::now().to_rfc3339();
-    crate::session_origin::store::insert_or_stamp(&tx, &landing.session, &landing.owner,
-        &crate::session_origin::SessionOrigin::of_kind(crate::session_origin::OriginKind::Channel), true, &now)
-        .map_err(|_| OutboundSkip::Db)?;
-    let current = state(&tx, &landing.session)?.ok_or(OutboundSkip::Db)?;
-    if current.cleared || current.owner != landing.owner { return Err(OutboundSkip::Cleared); }
-    landing.generation = current.generation;
+    // Keep absence distinct from an existing generation. Creation/stamping is
+    // atomic with the notice append after delivery, never a pre-send side effect.
+    landing.generation = observed.map(|s| s.generation);
     tx.commit().map_err(|_| OutboundSkip::Db)?;
     Ok(landing)
 }
