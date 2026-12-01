@@ -319,12 +319,12 @@ pub fn match_code(
         }
     }
     let outcome = if let Some((id, user)) = found {
-        require_eligible_member(&tx, &user)?;
         if !is_private {
             tx.execute("UPDATE chat_link_handshakes SET status='rejected' WHERE id=?1", [&id])
                 .map_err(|e| e.to_string())?;
             MatchOutcome::MustUsePrivateChat
         } else {
+            require_eligible_member(&tx, &user)?;
             let conflict: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_identities
                 WHERE channel=?1 AND channel_user_id=?2 AND user_id != ?3 AND verified != 0)",
                 params![channel, principal, user], |r| r.get(0)).map_err(|e| e.to_string())?;

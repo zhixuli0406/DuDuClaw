@@ -269,6 +269,30 @@ fn group_paste_voids_code() {
 }
 
 #[test]
+fn group_paste_voids_code_for_ineligible_member() {
+    for invalidation in ["suspended", "offboarded", "policy_ack_revoked"] {
+        let (db, _home, actor) = fixture();
+        enable_members(&db, &actor);
+        let member = db.create_user("employee@example.com", "Employee", "test-password", UserRole::Employee).unwrap();
+        let h = begin(&db, &member.id);
+        if invalidation == "policy_ack_revoked" {
+            db.conn().execute("UPDATE users SET role='manager' WHERE id=?1", [&actor]).unwrap();
+        } else {
+            db.conn().execute("UPDATE users SET status=?1 WHERE id=?2", params![invalidation, member.id]).unwrap();
+        }
+        assert!(require_eligible_member(&db.conn(), &member.id).is_err());
+        assert_eq!(receive(&db, &h.code, PRINCIPAL, false), MatchOutcome::MustUsePrivateChat);
+        // Restore eligibility and verify the committed rejection still prevents reuse.
+        db.conn().execute("UPDATE users SET status='active' WHERE id=?1", [&member.id]).unwrap();
+        db.conn().execute("UPDATE users SET role='admin' WHERE id=?1", [&actor]).unwrap();
+        assert_eq!(status(&db, &member.id, &h.handshake_id).unwrap().unwrap().status, HandshakeStatus::Rejected);
+        assert_eq!(receive(&db, &h.code, PRINCIPAL, true), MatchOutcome::InvalidOrExpired);
+        assert!(confirm(&db, &member.id, &h.handshake_id, SESSION).is_err());
+        assert!(db.approval_proofs(&member.id).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn handshake_attempts_throttled_per_sender_and_globally() {
     let (db, _home, uid) = fixture();
     let h = begin(&db, &uid);

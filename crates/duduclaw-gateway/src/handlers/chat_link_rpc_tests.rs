@@ -86,6 +86,69 @@ async fn chat_link_dispatch_routes_known_and_refuses_unknown_methods() {
 }
 
 #[tokio::test]
+async fn chat_link_dispatch_preserves_role_minimums_and_member_policy() {
+    for role in [UserRole::Admin, UserRole::Manager, UserRole::Employee] {
+        let (_home, db, handler, admin) = fixture().await;
+        let ctx = if role == UserRole::Admin {
+            admin.clone()
+        } else {
+            let member = db.create_user("member@example.test", "Member", "test-password", role).unwrap();
+            db.live_user_context(&member.id).unwrap().unwrap()
+        };
+        crate::google_personal::DASHBOARD_SESSION.scope(
+            Some((ctx.user_id.clone(), SESSION_A.into())), async {
+                let list = payload(handler.handle("me.chat_link.list", json!({}), &ctx).await);
+                assert_eq!(list["can_link"], role == UserRole::Admin);
+                assert_eq!(list["member_self_linking"]["enabled"], false);
+                if role != UserRole::Admin {
+                    let refused = handler.handle("me.chat_link.start", json!({"channel":"telegram"}), &ctx).await;
+                    match refused {
+                        WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error, json!(MEMBER_LINK_OFF)),
+                        _ => panic!("expected member-self-link-disabled refusal"),
+                    }
+                    assert!(chat_link::pending_ids(&db, &ctx.user_id).unwrap().is_empty());
+                    assert!(!ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &ctx).await));
+                    assert!(!chat_link::member_policy(&db).unwrap().enabled);
+                }
+            },
+        ).await;
+        if role != UserRole::Admin {
+            crate::google_personal::DASHBOARD_SESSION.scope(
+                Some((admin.user_id.clone(), SESSION_A.into())), async {
+                    assert!(ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &admin).await));
+                },
+            ).await;
+        }
+        crate::google_personal::DASHBOARD_SESSION.scope(
+            Some((ctx.user_id.clone(), SESSION_A.into())), async {
+                for method in ["me.chat_link.cancel", "me.chat_link.reject", "me.chat_link.confirm"] {
+                    let started = payload(handler.handle("me.chat_link.start", json!({"channel":"telegram"}), &ctx).await);
+                    let params = json!({"handshake_id":started["handshake_id"]});
+                    let status = payload(handler.handle("me.chat_link.status", params.clone(), &ctx).await);
+                    assert_eq!(status["status"], "waiting");
+                    if method != "me.chat_link.cancel" { receive(&db, &started); }
+                    assert!(ok(&handler.handle(method, params, &ctx).await), "{role:?} {method}");
+                }
+                let list = payload(handler.handle("me.chat_link.list", json!({}), &ctx).await);
+                assert_eq!(list["can_link"], true);
+                assert!(list["identities"].as_array().unwrap().iter()
+                    .any(|row| row["channel"] == "telegram" && row["proof_status"] == "self_confirmed"));
+                assert!(ok(&handler.handle("me.chat_link.remove",
+                    json!({"channel":"telegram","channel_user_id":PRINCIPAL}), &ctx).await));
+                assert!(db.approval_proofs(&ctx.user_id).unwrap().is_empty());
+                if role == UserRole::Admin {
+                    assert!(!chat_link::member_policy(&db).unwrap().enabled);
+                    assert!(ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &ctx).await));
+                }
+            },
+        ).await;
+    }
+}
+
+#[tokio::test]
 async fn chat_link_rpc_refuses_stale_role_context() {
     let (_home, db, handler, ctx) = fixture().await;
     for role in [UserRole::Manager, UserRole::Employee] {
