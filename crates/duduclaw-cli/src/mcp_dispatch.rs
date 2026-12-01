@@ -317,7 +317,7 @@ pub(crate) fn action_rule_verdict_for_call(
 }
 
 /// Tools always governed by a `[permissions]` flag (v1.68), by exact name.
-pub(crate) const PERMISSION_GATED_TOOLS: &[(&str, &str)] = &[
+pub const PERMISSION_GATED_TOOLS: &[(&str, &str)] = &[
     ("create_agent", "can_create_agents"),
     ("spawn_ephemeral", "can_create_agents"),
     ("send_to_agent", "can_send_cross_agent"),
