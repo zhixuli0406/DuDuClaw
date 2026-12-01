@@ -11,6 +11,30 @@
 > some statements describe the state on the day they were written; check the code
 > before relying on them. Newest first.
 
+
+## Unreleased — member self-create persistence (216-P1 / M87-U1)
+
+- `crates/duduclaw-auth/src/self_create.rs` 新增 `member_template_openings`、`member_self_created_agents`、`member_self_create_attempts` 與兩個索引。具名 `migrate` 使用 IMMEDIATE 交易、`IF NOT EXISTS`，在 `db.rs` 既有遷移區塊末尾呼叫（位於 department grants 之後）；不改既有欄位、不重建表。
+- `UserDb::open_template(actor, key, revision, kept_permissions)` 以不含 `company:` 的公司範本 key 保存開放 revision；`close_template` 關閉開放。讀取 `openings()`／`openings_in(conn)` 時，未知權限、非字串陣列或無法解析的 JSON 讓整列無效；SQL 讀取錯誤直接回錯。revision 與目前磁碟版本的比對由 P3／P4 呼叫端負責，讀取不會自行改寫開放紀錄。
+- `record_attempt(user, now)` 每次先清理所有使用者嚴格早於 24 小時前的嘗試，再插入並回傳本人最近一小時的次數（含整點邊界與本次，未來時間紀錄也計入以保守處理時鐘回撥）。必須在建立前獨立提交，失敗的建立不可退還速率額度。負 Unix 秒拒絕。
+- `self_created_for(owner)`／`self_created_for_in(conn, owner)` 包含已刪除紀錄供歷史查詢；計數時由 P4 排除 `deleted_at` 非空列並在名額鎖內與 live 名稱集合相交。封存仍計數，分身不寫入這張表。
+- `record_self_created_in(tx, record, reports_to)` 供 P4 在同一筆 IMMEDIATE 交易內完成 Personal、Owner、自建紀錄與名額重算。此函式不自行提交，錯誤時呼叫端必須回滾整筆交易。`mark_deleted(owner, agent)` 只改指定擁有者本人尚未刪除的列，重複刪除不覆寫時間；P6 的管理員刪除已實作，並驗證登入來源、Personal／Owner、分身排除與確認欄位，同步自建紀錄。
+- 開放、關閉、建立與刪除在同一交易內寫 `auth_audit_log` 並增加 ACL generation；嘗試只寫入嘗試表，避免每次呼叫都增長稽核表或使 ACL 快取失效。拒絕原因事件 `self_create.refused` 留給知道失敗原因的 handler。稽核失敗會使相關操作整筆回滾。儲存 API 不代替 actor 授權、範本來源／付費／團隊檢查、revision 重驗、policy 驗證或名額鎖；P3 須補齊開放事件的強制關閉清單與風險確認資訊。
+- **設定整合契約（P3）**：`[member_self_create] enabled = false`、`per_member_limit = 1`、`hourly_create_limit = 3`、`account_pool = []`（全公司帳號池偏好）。兩個數值只允許 1～20，讀取失敗或格式錯誤須關閉功能。此包未新增設定解析或 RPC。
+- 升級三張表為空；降回 v1.86 時舊版忽略新表，自建 AI 保留既有 Personal／Owner 關係，成員自建入口與刪除功能消失。
+- 目標測試：`cargo test -p duduclaw-auth self_create_`，2026-12-02 實跑 7 passed、0 failed。涵蓋遷移重跑與舊 users 全欄保留、未知權限整列無效、revision 更新、計數與清理邊界、擁有者限定刪除、稽核失敗回滾、缺表拒絕。gateway／CLI 編譯、整合與活體驗證由交辦者執行；本包沒有 gateway 程式變更，既有 policy 回歸指令為 `cargo test -p duduclaw-gateway member_self_create::policy`。
+
+## Unreleased — member self-create policy (216-P2)
+
+- `crates/duduclaw-gateway/src/member_self_create/policy.rs` 提供無 I/O 的 `assess`、`apply`、`verify_final`。`assess` 接收 `CompanyTemplate` 與開放紀錄的 `kept_permissions`，同時檢查付費／團隊來源、非空工具清單與設定格式；需要預覽管理員設定的月上限時使用 `assess_with_monthly_limit`。錯誤只含固定代碼，不含範本原文。
+- `PolicyContext` 的範本、保留權限、分身與帳號池必須由伺服器提供。`apply` 接收尚未覆寫的投影 TOML table，要求它與該範本一致，再寫入名稱、顯示名稱、`@顯示名稱` 觸發詞、specialist、分身上級與空部門。未知保留權限、格式錯誤與會被寬鬆解析丟棄的值一律拒絕；缺省的一般權限明確寫成 false。
+- `FORCED_OFF` 是強制關閉旗標的共用來源。Admin 工具由 core 的 `mcp_tool_defs::tools()`（CLI tools_def 的共用定義）逐項呼叫 CLI 的 `tool_requires_scope` 計算；關閉權限對應工具使用同一份公開的 `mcp_dispatch::PERMISSION_GATED_TOOLS`。新增拒絕項目使用完整 `mcp__duduclaw__<tool>` 名稱，保留範本原有拒絕項目；`allow` 不會移除拒絕。
+- 月上限取範本與管理員設定較小的非零值；設定缺省由呼叫端傳入 `DEFAULT_MONTHLY_LIMIT_CENTS = 1000`，0 代表不另加上限。範本既有 `hard_stop`、警告門檻與每日上限保留；整段預算缺省時補 `hard_stop = true` 與 80% 警告門檻。帳號池仍是既有 rotator 的偏好，不是嚴格隔離。
+- **後續建立流程接法**：先 `apply(template.agent_toml.parse()?, &ctx)`，序列化後把即將寫入 staging 的同一份字串傳給 `verify_final(&text, &ctx)`。它重新解析並比對完整預期設定，拒絕 `[channels]`／`[odoo]`／`[google]`／`[isolation]`、組織位置竄改、擴大工具／預算或刪除原有規則；驗證後不可再覆寫設定。需要 runtime 對齊時，必須先明確設計受信任的對齊輸入，不可在驗證後改檔。
+- 本包沒有接入 RPC 或建立流程。後續包仍須處理登入來源、企業版、功能開關、revision、名稱安全掃描、目前分身的交易內重驗、名額鎖、速率與稽核。純函式的範本 metadata 也必須來自已驗證的公司範本儲存層。
+- 測試在 `member_self_create/policy/tests.rs`：餐廳範本投影、強制關閉、保留權限交集、Admin 全工具涵蓋與逐項刪除拒絕測試、格式錯誤、最終檔竄改、預算、帳號池、Unicode 與純函式穩定性。
+- **未驗證**：依交辦限制，本包未編譯或執行 gateway／cli 測試，也未做活體建立。由整合者執行：`cargo test -p duduclaw-gateway member_self_create::policy`；共用 CLI 清單回歸：`cargo test -p duduclaw-cli permission_mapping_is_exact`、`cargo test -p duduclaw-cli every_tool_is_classified_for_the_permission_gate`。安全審查由交辦者安排。
+
 ## v1.84.0 (unreleased): engine fallback rule, memory language and scope, Google Chat decisions, input-guard trust, licence sync, ONNX source
 
 Written from the feature branches before merge (branch heads read 2026-11-21, second pass: engines `a4b5c0a8f`, Google Chat `732a93847`, input guard `d35ed63b1` plus the integration wiring on `integ/v184-20261121` `9ea9d5fd9`, memory language `39c75eaf8`, memory scope `1ba6f9428`, licence sync `ba6d0e0f2`, container notes `33433b03f`, ONNX `e6279a3c4`). Check the merged code before relying on line-level details.

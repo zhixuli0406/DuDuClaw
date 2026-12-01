@@ -1,24 +1,7 @@
-//! Canonical MCP scope wire-string list — the single source of truth shared
-//! by `duduclaw-cli::mcp_auth::Scope` (the enum + `parse_scopes`) and
-//! `duduclaw-gateway::handlers` (the dashboard `mcp_keys.create` validator).
-//!
-//! Before this module existed, the gateway kept its own hand-copied 10-scope
-//! list next to a comment reading "mirrors `duduclaw-cli::mcp_auth::parse_scopes`
-//! ... keep in sync" — nobody did, so `mcp_keys.create` rejected 12 of the 22
-//! real scopes with "Unknown scope" and dashboard operators had to hand-edit
-//! `config.toml` to grant them (2026-08 audit finding).
-//!
-//! `duduclaw-gateway` cannot depend on `duduclaw-cli` (the workspace
-//! dependency runs the other way: `duduclaw-cli` depends on
-//! `duduclaw-gateway`), so the canonical *string* list — not the `Scope` enum
-//! itself, which stays in `duduclaw-cli` — lives here, in the one crate both
-//! already depend on.
-//!
-//! Order and membership MUST stay byte-identical to `Scope`'s `Display` impl
-//! in `crates/duduclaw-cli/src/mcp_auth.rs`. That file's own test suite
-//! (`scope_enum_matches_canonical_list`) locks the alignment bidirectionally:
-//! every enum variant's string must appear here, and every string here must
-//! parse back to its variant.
+//! Canonical MCP scope wire strings and grantable subsets shared by CLI and gateway.
+//! The scope enum and tool table live in [`crate::mcp_tool_scope`]; CLI's
+//! `scope_enum_matches_canonical_list` test pins the enum, Display and parser
+//! bidirectionally against this list.
 
 /// All valid MCP scope wire strings, in the same order as the `Scope` enum
 /// variants they mirror.
@@ -136,7 +119,7 @@ mod tests {
     }
 
     /// Pinned count. A deliberate scope addition/removal must update this
-    /// alongside the bidirectional test in `duduclaw-cli/src/mcp_auth.rs` —
+    /// alongside the bidirectional test in `duduclaw-cli/src/mcp_auth/tests/scope_table.rs` —
     /// two independent trip-wires on the same drift.
     #[test]
     fn scope_list_has_31_entries() {

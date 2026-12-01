@@ -52,6 +52,7 @@ pub mod match_utils;
 pub mod net_addr;
 pub mod mcp_person_tools;
 pub mod mcp_scopes;
+pub mod mcp_tool_scope;
 pub mod org;
 pub mod org_change;
 pub mod org_field_guard;

@@ -17,7 +17,7 @@
 // [`strategy`], where it stays testable and stays next to the code that
 // actually authenticates.
 //
-// - [`scope`]   — the `Scope` vocabulary + the tool → minimum-scope table.
+// - [`scope`]   — core scope re-exports, parsing and argument-aware selection.
 // - [`grants`]  — what an EXTERNAL principal may reach (WP3.2 C4).
 // - [`strategy`]— request context, the API-key entry point, key rotation.
 // - this file   — `Principal` / `AuthError`, the `[mcp_keys]` registry, its

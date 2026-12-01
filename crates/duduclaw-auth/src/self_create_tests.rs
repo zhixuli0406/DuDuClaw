@@ -1,0 +1,180 @@
+use super::*;
+use crate::test_support::test_db;
+use crate::UserRole;
+
+#[test]
+fn self_create_legacy_upgrade_preserves_all_user_columns() {
+    let (db, path) = test_db();
+    let user = db.create_user("legacy@example.com", "舊成員", "password123", UserRole::Employee).unwrap();
+    let before: Vec<rusqlite::types::Value> = {
+        let conn = db.conn();
+        let mut stmt = conn.prepare("SELECT * FROM users WHERE id=?1").unwrap();
+        let columns = stmt.column_count();
+        stmt.query_row([&user.id], |row| (0..columns).map(|i| row.get(i)).collect()).unwrap()
+    };
+    // v1.86 shape: all legacy tables/columns, none of the three new tables.
+    db.conn().execute_batch("DROP TABLE member_template_openings;
+        DROP TABLE member_self_created_agents; DROP TABLE member_self_create_attempts;").unwrap();
+    drop(db);
+    let db = UserDb::new(path.path()).unwrap();
+    {
+        let conn = db.conn();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM users WHERE id=?1").unwrap();
+        let columns = stmt.column_count();
+        let after: Vec<rusqlite::types::Value> = stmt.query_row([&user.id],
+            |row| (0..columns).map(|i| row.get(i)).collect()).unwrap();
+        assert_eq!(before, after);
+        for table in ["member_template_openings", "member_self_created_agents", "member_self_create_attempts"] {
+            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+    db.open_template(&user.id, "範本", 1, &[]).unwrap();
+    migrate(&db.conn()).unwrap();
+    assert_eq!(db.openings().unwrap().len(), 1);
+    // Downgrade is additive: legacy code ignores these tables; no data is removed.
+}
+
+#[test]
+fn self_create_migration_idempotent_preserves_records() {
+    let (db, _path) = test_db();
+    db.open_template("admin", "範本", 2, &["can_schedule_tasks".into()]).unwrap();
+    db.record_attempt("alice", 100000).unwrap();
+    {
+        let mut conn = db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        record_self_created_in(&tx, &record("AI", "alice"), "").unwrap();
+        tx.commit().unwrap();
+    }
+    let openings = db.openings().unwrap();
+    let agents = db.self_created_for("alice").unwrap();
+    let generation = db.acl_generation().unwrap();
+    migrate(&db.conn()).unwrap();
+    migrate(&db.conn()).unwrap();
+    assert_eq!(db.openings().unwrap(), openings);
+    assert_eq!(db.self_created_for("alice").unwrap(), agents);
+    assert_eq!(db.acl_generation().unwrap(), generation);
+    let count: i64 = db.conn().query_row("SELECT COUNT(*) FROM member_self_create_attempts", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn self_create_openings_revision_and_invalid_permissions() {
+    let (db, _path) = test_db();
+    let generation = db.acl_generation().unwrap();
+    db.open_template("admin", "範本", 1, &["can_schedule_tasks".into()]).unwrap();
+    assert!(db.acl_generation().unwrap() > generation);
+    db.open_template("admin", "範本", 2, &[]).unwrap();
+    assert_eq!(db.openings().unwrap()[0].revision, 2);
+    assert!(db.open_template("admin", "bad", 0, &[]).is_err());
+    assert!(db.open_template("admin", "bad", 1, &["can_create_agents".into()]).is_err());
+    for raw in [r#"["can_schedule_tasks","future_permission"]"#, "{}", "null", "[1]", "broken"] {
+        db.conn().execute("UPDATE member_template_openings SET kept_permissions=?1", [raw]).unwrap();
+        assert!(db.openings().unwrap().is_empty(), "{raw}");
+    }
+    db.open_template("admin", "範本", 3, &[]).unwrap();
+    assert!(db.close_template("admin", "範本").unwrap());
+    let generation = db.acl_generation().unwrap();
+    assert!(!db.close_template("admin", "範本").unwrap());
+    assert_eq!(db.acl_generation().unwrap(), generation);
+    assert!(db.openings().unwrap().is_empty());
+    assert_eq!(db.query_audit_log(None, Some("self_create.template_opened"), 10).unwrap().len(), 3);
+    assert_eq!(db.query_audit_log(None, Some("self_create.template_closed"), 10).unwrap().len(), 1);
+}
+
+#[test]
+fn self_create_attempt_count_and_cleanup() {
+    let (db, _path) = test_db();
+    let now = 100000;
+    let generation = db.acl_generation().unwrap();
+    for (user, at) in [("other", now - 86401), ("other", now - 86400),
+        ("member", now - 3601), ("member", now - 3600)] {
+        db.conn().execute("INSERT INTO member_self_create_attempts VALUES(?1, ?2)", params![user, at]).unwrap();
+    }
+    assert_eq!(db.record_attempt("member", now).unwrap(), 2);
+    assert_eq!(db.record_attempt("member", now).unwrap(), 3);
+    assert_eq!(db.record_attempt("other", now).unwrap(), 1);
+    assert_eq!(db.acl_generation().unwrap(), generation, "attempts do not invalidate ACL caches");
+    let remaining: i64 = db.conn().query_row("SELECT COUNT(*) FROM member_self_create_attempts
+        WHERE user_id='other' AND attempted_at < ?1", [now], |r| r.get(0)).unwrap();
+    assert_eq!(remaining, 1, "exact 24-hour boundary retained, older row removed globally");
+    assert!(db.record_attempt("member", -1).is_err());
+    assert!(db.query_audit_log(None, Some("self_create.attempt_recorded"), 10).unwrap().is_empty());
+}
+
+fn record(agent: &str, owner: &str) -> SelfCreatedAgent {
+    SelfCreatedAgent { agent_name: agent.into(), owner_user_id: owner.into(), template_key: "範本".into(),
+        template_revision: 2, created_at: Utc::now().to_rfc3339(), deleted_at: None }
+}
+
+#[test]
+fn self_create_records_and_owner_scoped_deletion() {
+    let (db, _path) = test_db();
+    let generation = db.acl_generation().unwrap();
+    {
+        let mut conn = db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        record_self_created_in(&tx, &record("AI甲", "alice"), "分身").unwrap();
+        record_self_created_in(&tx, &record("AI乙", "bob"), "").unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(db.acl_generation().unwrap() > generation);
+    assert_eq!(db.self_created_for("alice").unwrap().len(), 1);
+    let generation = db.acl_generation().unwrap();
+    assert!(!db.mark_deleted("bob", "AI甲").unwrap());
+    assert_eq!(db.acl_generation().unwrap(), generation);
+    assert!(db.mark_deleted("alice", "AI甲").unwrap());
+    let deleted_at = db.self_created_for("alice").unwrap()[0].deleted_at.clone();
+    assert!(deleted_at.is_some());
+    assert!(!db.mark_deleted("alice", "AI甲").unwrap());
+    assert_eq!(db.self_created_for("alice").unwrap()[0].deleted_at, deleted_at);
+    assert!(db.self_created_for("bob").unwrap()[0].deleted_at.is_none());
+    assert_eq!(db.query_audit_log(None, Some("self_create.agent_created"), 10).unwrap().len(), 2);
+    assert_eq!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+}
+
+#[test]
+fn self_create_audit_failure_rolls_back_all_writes() {
+    let (db, _path) = test_db();
+    db.open_template("admin", "範本", 1, &[]).unwrap();
+    {
+        let mut conn = db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        record_self_created_in(&tx, &record("AI", "alice"), "").unwrap();
+        tx.commit().unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_self_create_audit BEFORE INSERT ON auth_audit_log
+            WHEN NEW.action LIKE 'self_create.%' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;").unwrap();
+    }
+    let generation = db.acl_generation().unwrap();
+    assert!(db.open_template("admin", "範本", 2, &[]).is_err());
+    assert_eq!(db.openings().unwrap()[0].revision, 1);
+    assert!(db.close_template("admin", "範本").is_err());
+    assert_eq!(db.openings().unwrap().len(), 1);
+    assert_eq!(db.record_attempt("alice", 100000).unwrap(), 1,
+        "attempt recording is independent of auth audit availability");
+    let count: i64 = db.conn().query_row("SELECT COUNT(*) FROM member_self_create_attempts", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    assert!(db.mark_deleted("alice", "AI").is_err());
+    assert!(db.self_created_for("alice").unwrap()[0].deleted_at.is_none());
+    {
+        let mut conn = db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        assert!(record_self_created_in(&tx, &record("other", "alice"), "").is_err());
+        tx.rollback().unwrap();
+    }
+    assert_eq!(db.self_created_for("alice").unwrap().len(), 1);
+    assert_eq!(db.acl_generation().unwrap(), generation);
+}
+
+#[test]
+fn self_create_missing_tables_fail_closed() {
+    let (db, _path) = test_db();
+    db.conn().execute_batch("DROP TABLE member_template_openings;
+        DROP TABLE member_self_created_agents; DROP TABLE member_self_create_attempts;").unwrap();
+    assert!(db.openings().is_err());
+    assert!(db.self_created_for("alice").is_err());
+    assert!(db.record_attempt("alice", 100000).is_err());
+    assert!(db.mark_deleted("alice", "AI").is_err());
+}
