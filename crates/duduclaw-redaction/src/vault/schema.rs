@@ -1,8 +1,8 @@
 //! Vault SQLite schema + migration.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use crate::error::Result;
+use crate::error::{RedactionError, Result};
 
 /// Current schema version. Bump and add a migration branch in
 /// [`migrate`] whenever the table layout changes.
@@ -13,7 +13,9 @@ use crate::error::Result;
 /// hash. `session_id` is `NOT NULL DEFAULT ''` because SQLite treats NULLs
 /// as distinct in a PRIMARY KEY (which would allow duplicate cross-session
 /// rows); the store normalises `None` ↔ `''` at its boundary.
-pub const SCHEMA_VERSION: i32 = 2;
+/// v3: additive key-generation and token-scope columns, user-supplied
+/// provenance, and a rotation journal. Existing ciphertext is not rewritten.
+pub const SCHEMA_VERSION: i32 = 3;
 
 const INIT_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS redaction_mappings (
@@ -30,6 +32,8 @@ CREATE TABLE IF NOT EXISTS redaction_mappings (
     reveal_count     INTEGER NOT NULL DEFAULT 0,
     last_reveal_at   INTEGER,
     expired_marker   INTEGER NOT NULL DEFAULT 0,
+    key_gen          INTEGER NOT NULL DEFAULT 0,
+    token_scope      TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (token, agent_id, session_id)
 );
 
@@ -42,9 +46,19 @@ CREATE TABLE IF NOT EXISTS vault_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS user_supplied (
+    token TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    PRIMARY KEY (token, agent_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS key_rotation (
+    subject TEXT PRIMARY KEY, next_gen INTEGER NOT NULL, started_at INTEGER NOT NULL
+);
 "#;
 
-/// Initialise (or upgrade) a vault connection.
+/// Initialise a fresh vault. Existing vaults must go through [`migrate`].
 pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(INIT_SQL)?;
     let now = chrono::Utc::now().timestamp().to_string();
@@ -69,7 +83,7 @@ pub fn current_version(conn: &Connection) -> Result<i32> {
         |row| row.get(0),
     );
     match v {
-        Ok(s) => Ok(s.parse().unwrap_or(0)),
+        Ok(s) => s.parse().map_err(|_| RedactionError::vault("invalid schema version")),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
         Err(e) => Err(e.into()),
     }
@@ -86,21 +100,44 @@ pub fn current_version(conn: &Connection) -> Result<i32> {
 /// ephemeral, TTL-bounded token↔PII mappings, so dropping and recreating the
 /// table (losing in-flight mappings, which would simply be re-created on the
 /// next redaction) is the safe, simple choice.
+/// v2 to v3 only appends columns and creates auxiliary tables in one
+/// transaction; mapping rows, ciphertext, counters and indexes are retained.
 pub fn migrate(conn: &Connection) -> Result<()> {
-    let existing = table_exists(conn, "redaction_mappings")?;
-    let version = if existing { current_version(conn)? } else { 0 };
+    // Serialize concurrent gateway/MCP opens before reading the version.
+    // Any failed DDL or validation rolls back both schema and version.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let existing = table_exists(&tx, "redaction_mappings")?;
+    let version = if existing { current_version(&tx)? } else { 0 };
+    if existing && !(1..=SCHEMA_VERSION).contains(&version) {
+        return Err(RedactionError::vault("unsupported schema version"));
+    }
 
     // Pre-v2 table with the legacy single-column primary key: rebuild it.
     if existing && version < 2 {
-        conn.execute_batch(
+        tx.execute_batch(
             "DROP TABLE IF EXISTS redaction_mappings;
              DELETE FROM vault_meta WHERE key = 'schema_version';",
         )?;
     }
 
-    init_schema(conn)?;
-    let _ = current_version(conn)?;
-    // Future migrations: branch on current version.
+    init_schema(&tx)?;
+    if existing && version == 2 {
+        tx.execute_batch(
+            "ALTER TABLE redaction_mappings ADD COLUMN key_gen INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE redaction_mappings ADD COLUMN token_scope TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    // Refuse incomplete schemas instead of opening a partially usable vault.
+    tx.prepare("SELECT token, original_enc, category, rule_id, agent_id, session_id,
+        restore_scope, cross_session, created_at, expires_at, reveal_count,
+        last_reveal_at, expired_marker, key_gen, token_scope FROM redaction_mappings LIMIT 0")?;
+    tx.prepare("SELECT token, agent_id, session_id, created_at, expires_at FROM user_supplied LIMIT 0")?;
+    tx.prepare("SELECT subject, next_gen, started_at FROM key_rotation LIMIT 0")?;
+    tx.execute(
+        "UPDATE vault_meta SET value = ?1 WHERE key = 'schema_version'",
+        [SCHEMA_VERSION.to_string()],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -125,12 +162,12 @@ mod tests {
 
         let cnt: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('redaction_mappings','vault_meta')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('redaction_mappings','vault_meta','user_supplied','key_rotation')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(cnt, 2);
+        assert_eq!(cnt, 4);
     }
 
     #[test]
@@ -177,8 +214,8 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        // Version is now v2 and the primary key is the composite form.
-        assert_eq!(current_version(&conn).unwrap(), 2);
+        // The primary key is the composite form and all migrations ran.
+        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
         let pk_cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('redaction_mappings') WHERE pk > 0",

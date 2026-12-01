@@ -22,6 +22,13 @@ fn session_key(session_id: Option<&str>) -> &str {
     session_id.unwrap_or("")
 }
 
+fn validate_token_scope(scope: &str) -> Result<()> {
+    match scope {
+        "" | "employee" | "organization" => Ok(()),
+        _ => Err(RedactionError::vault("unsupported token scope")),
+    }
+}
+
 /// One row in the vault, decrypted.
 #[derive(Debug, Clone)]
 pub struct VaultEntry {
@@ -65,7 +72,7 @@ pub struct VaultStats {
 pub struct VaultStore {
     conn: Mutex<Connection>,
     key_dir: PathBuf,
-    engines: Mutex<HashMap<String, CryptoEngine>>,
+    engines: Mutex<HashMap<(String, i64), CryptoEngine>>,
 }
 
 impl VaultStore {
@@ -104,20 +111,32 @@ impl VaultStore {
         })
     }
 
-    fn with_engine<R>(&self, agent_id: &str, f: impl FnOnce(&CryptoEngine) -> Result<R>) -> Result<R> {
+    fn with_engine<R>(
+        &self,
+        agent_id: &str,
+        key_gen: i64,
+        generate: bool,
+        f: impl FnOnce(&CryptoEngine) -> Result<R>,
+    ) -> Result<R> {
+        let cache_key = (agent_id.to_string(), key_gen);
         // Hot path: try to read existing engine.
         {
             let engines = self.engines.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-            if let Some(eng) = engines.get(agent_id) {
+            if let Some(eng) = engines.get(&cache_key) {
                 return f(eng);
             }
         }
         // Slow path: load key, create engine, insert.
-        let key_bytes = key::load_or_generate(agent_id, &self.key_dir)?;
+        let root = if generate {
+            key::load_or_generate(agent_id, &self.key_dir)?
+        } else {
+            key::load(agent_id, &self.key_dir)?
+        };
+        let key_bytes = key::encryption_key(&root, key_gen)?;
         let engine = CryptoEngine::new(&key_bytes)
             .map_err(|e| RedactionError::crypto(format!("CryptoEngine init failed: {e}")))?;
         let mut engines = self.engines.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-        let entry = engines.entry(agent_id.to_string()).or_insert(engine);
+        let entry = engines.entry(cache_key).or_insert(engine);
         f(entry)
     }
 
@@ -136,7 +155,35 @@ impl VaultStore {
         cross_session: bool,
         ttl_hours: i64,
     ) -> Result<()> {
-        let encrypted = self.with_engine(agent_id, |eng| {
+        self.insert_mapping_with_scope(
+            token, original, agent_id, session_id, category, rule_id,
+            restore_scope, cross_session, ttl_hours,
+            if cross_session { "employee" } else { "" },
+        )
+    }
+
+    /// Insert with an explicit token scope: `""`, `employee`, or `organization`.
+    /// The pipeline is responsible for authorizing organization scope before
+    /// using this API. The encryption key always belongs to `agent_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_mapping_with_scope(
+        &self,
+        token: &str,
+        original: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        category: &str,
+        rule_id: &str,
+        restore_scope: &RestoreScope,
+        cross_session: bool,
+        ttl_hours: i64,
+        token_scope: &str,
+    ) -> Result<()> {
+        validate_token_scope(token_scope)?;
+        if !token_scope.is_empty() && !cross_session {
+            return Err(RedactionError::vault("stable token scope requires cross_session"));
+        }
+        let encrypted = self.with_engine(agent_id, key::CURRENT_KEY_GEN, true, |eng| {
             eng.encrypt(original.as_bytes())
                 .map_err(|e| RedactionError::crypto(format!("encrypt failed: {e}")))
         })?;
@@ -154,9 +201,9 @@ impl VaultStore {
             "INSERT OR REPLACE INTO redaction_mappings
                 (token, original_enc, category, rule_id, agent_id, session_id,
                  restore_scope, cross_session, created_at, expires_at,
-                 reveal_count, last_reveal_at, expired_marker)
+                 reveal_count, last_reveal_at, expired_marker, key_gen, token_scope)
              VALUES
-                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, NULL, 0)",
+                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, NULL, 0, ?11, ?12)",
             params![
                 token,
                 encrypted,
@@ -168,6 +215,8 @@ impl VaultStore {
                 cross_session as i64,
                 now,
                 expires_at,
+                key::CURRENT_KEY_GEN,
+                token_scope,
             ],
         )?;
         Ok(())
@@ -175,7 +224,7 @@ impl VaultStore {
 
     /// Look up a token. Returns `None` if not found OR if the token exists
     /// but the `(agent_id, session_id)` doesn't match (unless the entry
-    /// is `cross_session`).
+    /// is `cross_session` for that agent, or has `organization` token scope).
     ///
     /// On expired entries, returns `Some(VaultEntry { original: None, expired_marker: true, .. })`
     /// — the caller can render a "[expired PII]" placeholder.
@@ -185,20 +234,20 @@ impl VaultStore {
         agent_id: &str,
         session_id: Option<&str>,
     ) -> Result<Option<VaultEntry>> {
-        // Scope the lookup to the exact `(token, agent_id, session_id)` so a
-        // token-hash collision belonging to a *different* (agent, session)
-        // can never be returned. A `cross_session` entry is stored with
-        // `session_id = ''` and matches regardless of the caller's session.
+        // Only explicitly organization-scoped rows may cross agent boundaries.
+        // Decrypt with the selected row's owner, never the requesting agent.
         let session_key = session_key(session_id);
         let row_opt = {
             let conn = self.conn.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
             let mut stmt = conn.prepare(
                 "SELECT token, original_enc, category, rule_id, agent_id, session_id,
                         restore_scope, cross_session, created_at, expires_at,
-                        reveal_count, last_reveal_at, expired_marker
+                        reveal_count, last_reveal_at, expired_marker, key_gen, token_scope
                  FROM redaction_mappings
-                 WHERE token = ?1 AND agent_id = ?2
-                   AND (session_id = ?3 OR cross_session = 1)
+                 WHERE token = ?1 AND ((agent_id = ?2
+                   AND (session_id = ?3 OR cross_session = 1)) OR token_scope = 'organization')
+                 ORDER BY (agent_id = ?2 AND session_id = ?3) DESC, created_at DESC,
+                          agent_id, session_id
                  LIMIT 1",
             )?;
 
@@ -217,6 +266,8 @@ impl VaultStore {
                     reveal_count: row.get(10)?,
                     last_reveal_at: row.get(11)?,
                     expired_marker: row.get::<_, i64>(12)? != 0,
+                    key_gen: row.get(13)?,
+                    token_scope: row.get(14)?,
                 })
             })
             .optional()?
@@ -225,6 +276,7 @@ impl VaultStore {
         let Some(row) = row_opt else { return Ok(None) };
 
         let restore_scope: RestoreScope = serde_json::from_str(&row.restore_scope)?;
+        validate_token_scope(&row.token_scope)?;
 
         // Expired entries are returned with `original = None`.
         let now = Utc::now().timestamp();
@@ -232,7 +284,7 @@ impl VaultStore {
         let original = if is_expired {
             None
         } else {
-            let decrypted = self.with_engine(agent_id, |eng| {
+            let decrypted = self.with_engine(&row.agent_id, row.key_gen, false, |eng| {
                 eng.decrypt(&row.original_enc)
                     .map_err(|e| RedactionError::crypto(format!("decrypt failed: {e}")))
             })?;
@@ -281,8 +333,8 @@ impl VaultStore {
             .lock()
             .map_err(|_| RedactionError::vault("mapping receipt unavailable"))?;
         let mut stmt=conn.prepare("SELECT CASE WHEN length(original_enc)<=65536 THEN original_enc ELSE NULL END,
-            category,rule_id,agent_id,session_id,restore_scope,cross_session,created_at,expires_at,expired_marker
-            FROM redaction_mappings WHERE token=?1 AND agent_id=?2 AND (session_id=?3 OR cross_session=1) LIMIT 2")?;
+            category,rule_id,agent_id,session_id,restore_scope,cross_session,created_at,expires_at,expired_marker,key_gen,token_scope
+            FROM redaction_mappings WHERE token=?1 AND ((agent_id=?2 AND (session_id=?3 OR cross_session=1)) OR token_scope='organization') LIMIT 2")?;
         for token in tokens {
             let mut rows =
                 stmt.query(params![token.as_str(), agent_id, session_key(session_id)])?;
@@ -299,6 +351,12 @@ impl VaultStore {
             let created: i64 = row.get(7)?;
             let expires: i64 = row.get(8)?;
             let expired: i64 = row.get(9)?;
+            let key_gen: i64 = row.get(10)?;
+            let token_scope: String = row.get(11)?;
+            validate_token_scope(&token_scope)?;
+            if !(0..=key::CURRENT_KEY_GEN).contains(&key_gen) {
+                return Err(RedactionError::vault("unsupported encryption key generation"));
+            }
             if encrypted.is_none()
                 || expires <= Utc::now().timestamp()
                 || expired != 0
@@ -323,6 +381,8 @@ impl VaultStore {
                 created,
                 expires,
                 expired,
+                key_gen,
+                token_scope,
             ))?;
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(&bytes);
@@ -333,11 +393,8 @@ impl VaultStore {
         Ok(MappingReceipt(result))
     }
 
-    /// Bump the reveal counter — called after a successful restore. Scoped to
-    /// the exact `(token, agent_id, session_id)` row so a token-hash collision
-    /// in another (agent, session) is never touched. A `cross_session` entry
-    /// is matched regardless of the caller's session (it is stored with an
-    /// empty `session_id`).
+    /// Bump the reveal counter for the same row selected by lookup, including
+    /// a shared organization mapping owned by another agent.
     pub fn record_reveal(
         &self,
         token: &str,
@@ -350,24 +407,33 @@ impl VaultStore {
         conn.execute(
             "UPDATE redaction_mappings
                 SET reveal_count = reveal_count + 1, last_reveal_at = ?1
-              WHERE token = ?2 AND agent_id = ?3
-                AND (session_id = ?4 OR cross_session = 1)",
+              WHERE rowid = (
+                SELECT rowid FROM redaction_mappings
+                 WHERE token = ?2 AND ((agent_id = ?3 AND (session_id = ?4 OR cross_session = 1))
+                   OR token_scope = 'organization')
+                 ORDER BY (agent_id = ?3 AND session_id = ?4) DESC, created_at DESC,
+                          agent_id, session_id LIMIT 1
+              )",
             params![now, token, agent_id, session_key],
         )?;
         Ok(())
     }
 
     /// Mark all entries whose TTL has passed as `expired_marker = 1`.
-    /// Returns the number of rows updated. Idempotent.
+    /// Also delete expired user-supplied provenance. Returns the number of
+    /// mapping rows updated (provenance is not counted). Idempotent.
     pub fn mark_expired(&self) -> Result<usize> {
         let now = Utc::now().timestamp();
         let conn = self.conn.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-        let n = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE redaction_mappings
                 SET expired_marker = 1
               WHERE expired_marker = 0 AND expires_at <= ?1",
             params![now],
         )?;
+        tx.execute("DELETE FROM user_supplied WHERE expires_at <= ?1", params![now])?;
+        tx.commit()?;
         Ok(n)
     }
 
@@ -376,10 +442,16 @@ impl VaultStore {
     pub fn purge_expired(&self, after_days: u32) -> Result<usize> {
         let cutoff = Utc::now().timestamp() - (after_days as i64) * 86_400;
         let conn = self.conn.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-        let n = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let n = tx.execute(
             "DELETE FROM redaction_mappings WHERE expired_marker = 1 AND expires_at <= ?1",
             params![cutoff],
         )?;
+        tx.execute(
+            "DELETE FROM user_supplied WHERE expires_at <= ?1",
+            params![Utc::now().timestamp()],
+        )?;
+        tx.commit()?;
         Ok(n)
     }
 
@@ -425,7 +497,13 @@ struct RawRow {
     reveal_count: i64,
     last_reveal_at: Option<i64>,
     expired_marker: bool,
+    key_gen: i64,
+    token_scope: String,
 }
+
+#[cfg(test)]
+#[path = "v3_tests.rs"]
+mod v3_tests;
 
 #[cfg(test)]
 mod tests {
