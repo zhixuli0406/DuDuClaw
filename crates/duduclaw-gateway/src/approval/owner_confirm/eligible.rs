@@ -47,56 +47,6 @@ pub(crate) fn requester_user(home: &Path, context: &DecisionContext, agent: &str
     Some(uid)
 }
 
-/// Only a genuinely absent file uses the owner-selected factory defaults.
-/// Dangling symlinks, unreadable files and malformed sections deny.
-fn config(home: &Path) -> Option<toml::Table> {
-    let path = home.join("config.toml");
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            && std::fs::symlink_metadata(&path)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Some(toml::Table::new()),
-        Err(_) => return None,
-    };
-    raw.parse().ok()
-}
-
-/// P1 uses fixed defaults. P12 replaces this adapter with the validated policy
-/// table. A present table must not silently fall back to wider factory values.
-fn owner_policy(home: &Path, category: Category, tool: &str) -> Option<()> {
-    let config = config(home)?;
-    if let Some(approval) = config.get("approval") {
-        let approval = approval.as_table()?;
-        if approval.get("forbid_self_approval").map(|v| v.as_bool()).unwrap_or(Some(false))?
-            || approval.contains_key("confirm_policy") {
-            return None;
-        }
-    }
-    let mail_enabled = match config.get("security") {
-        None => true,
-        Some(security) => security.as_table()?.get("mail_requester_approval")
-            .map(|v| v.as_bool()).unwrap_or(Some(true))?,
-    };
-    match category {
-        Category::MailExternal | Category::MailInternal => mail_enabled.then_some(()),
-        Category::ChatOnBehalf | Category::OdooMessage => Some(()),
-        Category::DriveWrite => {
-            let action = drive_write_policy::action_for_tool(tool)?;
-            let policy = drive_write_policy::load(home);
-            // Do not turn the existing two-person workflow into one-person approval.
-            (policy.action_enabled(action) && policy.approval_for(action) == ApprovalMode::Member)
-                .then_some(())
-        }
-        Category::ExternalApi | Category::Delete | Category::Purchase => None,
-    }
-}
-
-/// Creation preflight; final record eligibility is checked before insertion.
-pub(crate) fn owner_tool_enabled(home: &Path, tool: &str) -> bool {
-    super::category::category_for_tool(tool)
-        .and_then(|category| owner_policy(home, category, tool)).is_some()
-}
-
 /// RM-143 receipts cannot acquire owner authority. Read only: never create or
 /// migrate an approval database while checking eligibility. Missing/corrupt
 /// receipt storage cannot prove that the card is outside RM-143.
@@ -118,7 +68,18 @@ pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> Option<OwnerProof> 
     }
     let category = category(rec)?;
     let tool = rec.payload["name"].as_str()?;
-    owner_policy(home, category, tool)?;
+    let policy = super::super::confirm_policy::load(home);
+    if policy.forbid_self_approval { return None; }
+    if category == Category::DriveWrite {
+        let action = drive_write_policy::action_for_tool(tool)?;
+        let drive = drive_write_policy::load(home);
+        // Preserve RM-131's independent member/two-person workflow.
+        if !drive.action_enabled(action) || drive.approval_for(action) != ApprovalMode::Member {
+            return None;
+        }
+    } else if policy.mode(&rec.agent_id, category) != super::super::confirm_policy::ConfirmMode::Owner {
+        return None;
+    }
     let binding = rec.binding.as_ref()?;
     if !matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled")
         || binding.actor_principal != rec.agent_id || binding.resume_handler != "live_only_v1"

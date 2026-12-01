@@ -14,6 +14,13 @@ fn record(tool: &str) -> ApprovalRecord {
     })).unwrap()
 }
 
+// A readable config without the new table uses the company factory values.
+fn fixture() -> Fixture {
+    let f = Fixture::new();
+    std::fs::write(f.home.path().join("config.toml"), "").unwrap();
+    f
+}
+
 async fn bound(f: &Fixture, tool: &str) -> ApprovalRecord {
     let (id, _) = f.request(tool).await;
     f.broker.get(&id).await.unwrap().unwrap()
@@ -63,15 +70,15 @@ fn category_table_exact_action_and_tool_pairs() {
 }
 
 #[tokio::test]
-async fn factory_defaults_allow_mail_chat_and_odoo_message() {
-    let f = Fixture::new();
-    for tool in ["mail_send", "gmail_send_draft", "google_chat_send", "odoo_message_send"] {
+async fn factory_defaults_allow_mail_chat_but_not_odoo_message() {
+    let f = fixture();
+    for tool in ["mail_send", "gmail_send_draft", "google_chat_send"] {
         let rec = bound(&f, tool).await;
         let proof = eligible(f.home.path(), &rec).unwrap();
         assert_eq!(proof.user_id(), f.uid);
         assert_eq!(Some(proof.category()), category(&rec));
     }
-    for tool in ["odoo_write", "odoo_sale_confirm", "calendar_delete_event",
+    for tool in ["odoo_message_send", "odoo_write", "odoo_sale_confirm", "calendar_delete_event",
         "mcp__external__send", "drive_create_file", "drive_copy_file", "drive_update_file",
         "docs_insert_text", "docs_format", "sheets_add_sheet", "sheets_add_note",
         "drive_move_file", "drive_trash_file"] {
@@ -81,8 +88,8 @@ async fn factory_defaults_allow_mail_chat_and_odoo_message() {
 
 #[tokio::test]
 async fn forbid_self_approval_routes_to_approver() {
-    let f = Fixture::new();
-    for tool in ["mail_send", "gmail_send_draft", "google_chat_send", "odoo_message_send"] {
+    let f = fixture();
+    for tool in ["mail_send", "gmail_send_draft", "google_chat_send"] {
         let mut rec = bound(&f, tool).await;
         for enabled in [false, true] {
             std::fs::write(f.home.path().join("config.toml"),
@@ -101,7 +108,7 @@ async fn forbid_self_approval_routes_to_approver() {
 
 #[tokio::test]
 async fn widget_session_never_private() {
-    let f = Fixture::new();
+    let f = fixture();
     let mut rec = bound(&f, "gmail_send_draft").await;
     let binding = rec.binding.as_mut().unwrap();
     binding.run_id = uuid::Uuid::new_v4().to_string();
@@ -128,7 +135,7 @@ async fn widget_session_never_private() {
 
 #[tokio::test]
 async fn on_behalf_mismatch_refused() {
-    let f = Fixture::new();
+    let f = fixture();
     let original = bound(&f, "mail_send").await;
     for principal in [None, Some("user:someone-else".into()), Some(f.uid.clone()), Some("system".into())] {
         let mut rec = original.clone();
@@ -139,7 +146,7 @@ async fn on_behalf_mismatch_refused() {
 
 #[tokio::test]
 async fn dashboard_only_kind_never_owner() {
-    let f = Fixture::new();
+    let f = fixture();
     let original = bound(&f, "mail_send").await;
     let kinds = ["db_source_grant", crate::wiki_ingest::ACTION_KIND_KNOWLEDGE_QUARANTINE,
         crate::knowledge::add_source_approval::ACTION_KIND, super::super::WORKFLOW_ACTIVATION_KIND,
@@ -157,7 +164,7 @@ async fn dashboard_only_kind_never_owner() {
 #[tokio::test]
 async fn rm143_receipt_never_owner() {
     use super::super::chat_admin::receipts::{self, Receipt};
-    let f = Fixture::new();
+    let f = fixture();
     let rec = bound(&f, "gmail_send_draft").await;
     assert!(eligible(f.home.path(), &rec).is_some());
     receipts::insert(&f.broker.store, &Receipt {
@@ -173,7 +180,7 @@ async fn rm143_receipt_never_owner() {
 
 #[tokio::test]
 async fn unreadable_users_db_refused() {
-    let f = Fixture::new();
+    let f = fixture();
     let rec = bound(&f, "gmail_send_draft").await;
     assert!(eligible(f.home.path(), &rec).is_some());
     drop(f.db);
@@ -190,7 +197,7 @@ async fn unreadable_users_db_refused() {
 
 #[tokio::test]
 async fn live_identity_and_access_are_required() {
-    let f = Fixture::new();
+    let f = fixture();
     let rec = bound(&f, "gmail_send_draft").await;
     f.db.bind_channel_identity(&f.uid, "line", "human", false).unwrap();
     assert!(eligible(f.home.path(), &rec).is_none());
@@ -205,7 +212,7 @@ async fn live_identity_and_access_are_required() {
 
 #[tokio::test]
 async fn binding_and_grant_must_match() {
-    let f = Fixture::new();
+    let f = fixture();
     let original = bound(&f, "gmail_send_draft").await;
     for case in 0..12 {
         let mut rec = original.clone();
@@ -259,7 +266,7 @@ async fn scheduled(f: &Fixture) -> (ApprovalRecord, crate::turn_context::TurnGua
 
 #[tokio::test]
 async fn scheduled_with_attestation_is_owner_eligible() {
-    let f = Fixture::new();
+    let f = fixture();
     let (rec, _guard, _) = scheduled(&f).await;
     let proof = eligible(f.home.path(), &rec).unwrap();
     assert_eq!(proof.user_id(), f.uid);
@@ -268,7 +275,7 @@ async fn scheduled_with_attestation_is_owner_eligible() {
 
 #[tokio::test]
 async fn scheduled_attestation_refuses_mismatched_employee_and_payload() {
-    let f = Fixture::new();
+    let f = fixture();
     let (rec, _guard, source) = scheduled(&f).await;
     let mut changed = rec.clone();
     changed.payload["arguments"]["body"] = json!("Different report 🐾");
@@ -294,7 +301,7 @@ async fn scheduled_attestation_refuses_mismatched_employee_and_payload() {
 
 #[tokio::test]
 async fn scheduled_attestation_refuses_replaced_or_ended_run() {
-    let f = Fixture::new();
+    let f = fixture();
     let (rec, guard, mut source) = scheduled(&f).await;
     source.revision_hash = crate::execution_source::skill_hash(b"changed definition");
     let turn = rec.binding.as_ref().unwrap().run_id.clone();
@@ -310,7 +317,7 @@ async fn scheduled_attestation_refuses_replaced_or_ended_run() {
 
 #[tokio::test]
 async fn scheduled_attestation_refuses_expired_or_unreadable_receipt() {
-    let f = Fixture::new();
+    let f = fixture();
     let (rec, _guard, _) = scheduled(&f).await;
     let conn = crate::fs_safe::sqlite::open(f.home.path(), "execution_sources.db").unwrap();
     conn.execute("UPDATE execution_sources SET recorded_at=0", []).unwrap();
@@ -326,7 +333,7 @@ async fn scheduled_attestation_refuses_expired_or_unreadable_receipt() {
 
 #[tokio::test]
 async fn unreadable_config_and_unsupported_policy_refused() {
-    let f = Fixture::new();
+    let f = fixture();
     let rec = bound(&f, "gmail_send_draft").await;
     let path = f.home.path().join("config.toml");
     for config in ["[broken", "approval=false", "[approval]\nforbid_self_approval='false'",
@@ -344,8 +351,9 @@ async fn unreadable_config_and_unsupported_policy_refused() {
 #[cfg(unix)]
 #[tokio::test]
 async fn dangling_config_symlink_is_not_a_default() {
-    let f = Fixture::new();
+    let f = fixture();
     let rec = bound(&f, "google_chat_send").await;
+    std::fs::remove_file(f.home.path().join("config.toml")).unwrap();
     std::os::unix::fs::symlink(f.home.path().join("missing.toml"), f.home.path().join("config.toml")).unwrap();
     assert!(eligible(f.home.path(), &rec).is_none());
 }
@@ -353,7 +361,7 @@ async fn dangling_config_symlink_is_not_a_default() {
 #[tokio::test]
 async fn drive_write_keeps_existing_policy() {
     use crate::google_workspace::drive_write_policy::{self as policy, ApprovalMode, DriveWritePolicy};
-    let f = Fixture::new();
+    let f = fixture();
     let mut rec = bound(&f, "drive_create_file").await;
     for mode in [ApprovalMode::Member, ApprovalMode::MemberAndAdmin, ApprovalMode::None] {
         let mut drive = DriveWritePolicy::all_off();
@@ -366,4 +374,35 @@ async fn drive_write_keeps_existing_policy() {
         rebind(&f, &mut rec);
         assert_eq!(eligible(f.home.path(), &rec).is_some(), mode == ApprovalMode::Member);
     }
+}
+
+#[tokio::test]
+async fn company_and_agent_confirm_policy_revalidated() {
+    let f = fixture();
+    let mut rec = bound(&f, "gmail_send_draft").await;
+    for (config, expected) in [
+        ("[approval.confirm_policy]\nmail_external='approver'", false),
+        ("[approval.confirm_policy]\nmail_external='approver'\n[approval.confirm_policy.agents.alice]\nmail_external='owner'", true),
+        ("[approval.confirm_policy]\n[approval.confirm_policy.agents.bob]\nmail_external='approver'", true),
+        ("[security]\nmail_requester_approval=false\n[approval.confirm_policy.agents.alice]\nmail_external='owner'", false),
+        ("[approval.confirm_policy]\n[approval.confirm_policy.agents.bob]\nunknown='owner'", false),
+    ] {
+        std::fs::write(f.home.path().join("config.toml"), config).unwrap();
+        rebind(&f, &mut rec);
+        assert_eq!(eligible(f.home.path(), &rec).is_some(), expected, "{config}");
+    }
+    std::fs::remove_file(f.home.path().join("config.toml")).unwrap();
+    rebind(&f, &mut rec);
+    assert!(eligible(f.home.path(), &rec).is_none());
+}
+
+#[tokio::test]
+async fn odoo_message_requires_explicit_owner_policy() {
+    let f = fixture();
+    let mut rec = bound(&f, "odoo_message_send").await;
+    assert!(eligible(f.home.path(), &rec).is_none());
+    std::fs::write(f.home.path().join("config.toml"),
+        "[approval.confirm_policy]\nodoo_message='owner'").unwrap();
+    rebind(&f, &mut rec);
+    assert!(eligible(f.home.path(), &rec).is_some());
 }
