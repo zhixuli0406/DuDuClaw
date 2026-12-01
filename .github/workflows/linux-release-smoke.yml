@@ -12,6 +12,7 @@ on:
       - 'crates/*/Cargo.toml'
       - 'scripts/check_glibc.py'
       - 'scripts/package-linux-release.py'
+      - 'scripts/linux/duduclaw-exports.map'
       - 'crates/duduclaw-cli/assets/native-protected-launcher.sh'
       - 'crates/duduclaw-cli/src/service/**'
       - 'crates/duduclaw-core/src/root_key*.rs'
@@ -75,6 +76,22 @@ jobs:
         env:
           PKG_CONFIG_ALLOW_CROSS: 1
 
+      # TEMP RM-230 diagnostics: remove after the cross image cause is confirmed.
+      - name: Diagnose Linux dynamic exports
+        continue-on-error: true
+        env:
+          CROSS_DEBUG: 1
+          PKG_CONFIG_ALLOW_CROSS: 1
+        run: |
+          set -euo pipefail
+          cross --version
+          cross rustc --locked --release --target ${{ matrix.target }} -p duduclaw-cli --bin duduclaw --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl -- --print link-args 2>&1 | tee "$RUNNER_TEMP/rm230-link-args.log"
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}'
+          grep -E -- '-rdynamic|-Wl,-E|--export-dynamic|--dynamic-list' "$RUNNER_TEMP/rm230-link-args.log" || true
+          readelf --dyn-syms -W target/${{ matrix.target }}/release/duduclaw > "$RUNNER_TEMP/rm230-dynsyms.txt"
+          # Include the visibility header and a sample of defined global/weak exports.
+          awk 'NR <= 4 || ($7 != "UND" && ($5 == "GLOBAL" || $5 == "WEAK") && ++n <= 30)' "$RUNNER_TEMP/rm230-dynsyms.txt"
+
       - name: Package Linux binaries and check glibc baseline
         if: runner.os == 'Linux'
         # Unprivileged: no signing key is passed (the packager refuses one under
@@ -85,6 +102,14 @@ jobs:
       - name: Start x86_64 binary on Ubuntu 22.04 (glibc 2.35)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: docker run --rm -v "$PWD/target/x86_64-unknown-linux-gnu/release:/b:ro" ubuntu:22.04 /b/duduclaw --version
+
+      - name: Guard x86_64 dynamic symbol count
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          set -euo pipefail
+          count=$(readelf --dyn-syms -W target/x86_64-unknown-linux-gnu/release/duduclaw | wc -l)
+          echo "x86_64 dynamic symbol table lines: $count (must be < 2000)"
+          test "$count" -lt 2000
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:

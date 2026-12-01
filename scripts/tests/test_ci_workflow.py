@@ -53,6 +53,7 @@ class CiWorkflowTests(unittest.TestCase):
             ".github/workflows/release.yml", ".github/workflows/linux-release-smoke.yml",
             "Cross.toml", ".cargo/**", "Cargo.lock", "Cargo.toml", "crates/*/Cargo.toml",
             "scripts/check_glibc.py", "scripts/package-linux-release.py",
+            "scripts/linux/duduclaw-exports.map",
             "crates/duduclaw-cli/assets/native-protected-launcher.sh",
             "crates/duduclaw-cli/src/service/**", "crates/duduclaw-core/src/root_key*.rs",
         ]})
@@ -77,6 +78,45 @@ class CiWorkflowTests(unittest.TestCase):
         start = next(s for s in job["steps"] if s.get("name", "").startswith("Start x86_64"))
         self.assertEqual(start["if"], "matrix.target == 'x86_64-unknown-linux-gnu'")
         self.assertEqual(start["run"], 'docker run --rm -v "$PWD/target/x86_64-unknown-linux-gnu/release:/b:ro" ubuntu:22.04 /b/duduclaw --version')
+
+    def test_linux_release_dynamic_export_diagnostics_and_x64_guard(self):
+        text = (ROOT / ".github/workflows/linux-release-smoke.yml").read_text()
+        steps = yaml.load(text, Loader=yaml.BaseLoader)["jobs"]["build"]["steps"]
+        self.assertIn("# TEMP RM-230 diagnostics", text)
+        diagnostics = next(s for s in steps if s.get("name") == "Diagnose Linux dynamic exports")
+        self.assertNotIn("if", diagnostics)  # Both targets in the matrix.
+        self.assertEqual(diagnostics["continue-on-error"], "true")
+        for needle in ("cross --version", "cross rustc --locked --release --target ${{ matrix.target }}",
+                       "-- --print link-args", "docker image ls", "readelf --dyn-syms -W",
+                       "-rdynamic", "-Wl,-E", "--export-dynamic", "--dynamic-list"):
+            self.assertIn(needle, diagnostics["run"])
+        rustc_line = next(line for line in diagnostics["run"].splitlines()
+                          if line.strip().startswith("cross rustc "))
+        command = shlex.split(rustc_line.replace("${{ matrix.target }}", "TARGET"))
+        self.assertEqual(command[:command.index("2>&1")], [
+            "cross", "rustc", "--locked", "--release", "--target", "TARGET",
+            "-p", "duduclaw-cli", "--bin", "duduclaw", "--no-default-features", "--features",
+            "duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl",
+            "--", "--print", "link-args",
+        ])
+        self.assertEqual(command.count("-p"), 1)
+        self.assertEqual(diagnostics["env"]["CROSS_DEBUG"], "1")
+        self.assertNotIn("--version-script", diagnostics["run"])
+        guard = next(s for s in steps if s.get("name") == "Guard x86_64 dynamic symbol count")
+        self.assertNotIn("continue-on-error", guard)
+        self.assertEqual(guard["if"], "matrix.target == 'x86_64-unknown-linux-gnu'")
+        self.assertIn("set -euo pipefail", guard["run"])
+        self.assertIn("readelf --dyn-syms -W target/x86_64-unknown-linux-gnu/release/duduclaw | wc -l", guard["run"])
+        self.assertIn('test "$count" -lt 2000', guard["run"])
+        build = next(s for s in steps if "--build-only" in s.get("run", ""))
+        self.assertGreater(steps.index(diagnostics), steps.index(build))
+        self.assertGreater(steps.index(guard), steps.index(build))
+
+    def test_cross_forwards_x64_target_rustflags_with_default_images(self):
+        config = tomllib.loads((ROOT / "Cross.toml").read_text())
+        self.assertEqual(config, {"build": {"env": {"passthrough": [
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+        ]}}})
 
     def test_linux_release_smoke_matches_release_build_steps(self):
         def build_job(name):
@@ -114,7 +154,10 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(cache["with"]["save-if"], "false")
         # An exact step allowlist also prevents publishing/signing or hidden
         # cache writers from being introduced into this unprivileged PR build.
-        self.assertEqual(smoke["steps"][1:-2], expected)
+        extra_names = {"Diagnose Linux dynamic exports", "Guard x86_64 dynamic symbol count",
+                       "Start x86_64 binary on Ubuntu 22.04 (glibc 2.35)"}
+        self.assertEqual([s for s in smoke["steps"][1:-1]
+                          if s.get("name") not in extra_names], expected)
         for prefix in ("actions/checkout@", "actions/upload-artifact@"):
             def action(job):
                 return next(s["uses"] for s in job["steps"]
