@@ -32,6 +32,10 @@ pub enum Source {
     /// conversation). Default policy: **redact** — same risk as a tool
     /// result.
     CronContext,
+
+    /// A delivered notice being saved into conversation history. The channel
+    /// copy may already be restored plaintext, so the default is **redact**.
+    OutboundNotice { agent_id: String },
 }
 
 impl Source {
@@ -43,6 +47,7 @@ impl Source {
             Source::SystemPrompt { .. } => "system_prompt",
             Source::SubAgentReply { .. } => "sub_agent_reply",
             Source::CronContext => "cron_context",
+            Source::OutboundNotice { .. } => "outbound_notice",
         }
     }
 }

@@ -115,6 +115,7 @@ pub struct SourcePolicy {
     pub system_prompt: SourceSetting,
     pub sub_agent: SourceSetting,
     pub cron_context: SourceSetting,
+    pub outbound_notice: SourceSetting,
 }
 
 impl Default for SourcePolicy {
@@ -125,6 +126,7 @@ impl Default for SourcePolicy {
             system_prompt: SourceMode::Selective.into(),
             sub_agent: SourceMode::Inherit.into(),
             cron_context: SourceMode::On.into(),
+            outbound_notice: SourceMode::On.into(),
         }
     }
 }
@@ -444,7 +446,36 @@ mod tests {
         assert_eq!(p.user_input.mode, SourceMode::Off);
         assert_eq!(p.tool_results.mode, SourceMode::On);
         assert_eq!(p.system_prompt.mode, SourceMode::Selective);
+        assert_eq!(p.outbound_notice.mode, SourceMode::On);
         assert!(p.tool_results.is_mode_only());
+    }
+
+    #[test]
+    fn outbound_notice_config_defaults_and_modes() {
+        let cfg: RedactionConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.sources.outbound_notice.mode, SourceMode::On);
+        for (name, mode) in [
+            ("on", SourceMode::On), ("off", SourceMode::Off),
+            ("selective", SourceMode::Selective), ("inherit", SourceMode::Inherit),
+        ] {
+            let cfg: RedactionConfig = toml::from_str(&format!(
+                "[sources]\noutbound_notice = \"{name}\""
+            )).unwrap();
+            assert_eq!(cfg.sources.outbound_notice.mode, mode);
+            let encoded = toml::to_string(&cfg).unwrap();
+            let decoded: RedactionConfig = toml::from_str(&encoded).unwrap();
+            assert_eq!(decoded.sources.outbound_notice.mode, mode);
+        }
+        for value in ["\"unknown\"", "true", "{ mode = \"unknown\" }"] {
+            assert!(toml::from_str::<RedactionConfig>(&format!(
+                "[sources]\noutbound_notice = {value}"
+            )).is_err());
+        }
+        let cfg: RedactionConfig = toml::from_str(
+            "[sources.outbound_notice]\nmode = \"on\"\nonly_categories = [\"EMAIL\"]"
+        ).unwrap();
+        assert!(cfg.sources.outbound_notice.allows_category("EMAIL"));
+        assert!(!cfg.sources.outbound_notice.allows_category("TW_ID"));
     }
 
     #[test]

@@ -453,6 +453,33 @@ impl SessionManager {
         Self::repair_summary_bookmarks(conn)?;
         Self::sweep_webchat_cancellations(conn, WEBCHAT_CANCEL_RETENTION_DAYS)?;
 
+        // M87-S1 / 165-P2: nullable receipt metadata, appended after existing
+        // migrations. Old binaries can still read/write the original columns;
+        // their rows have NULL metadata and cannot resolve quoted content.
+        let receipt_migration = rusqlite::Transaction::new_unchecked(
+            conn, rusqlite::TransactionBehavior::Immediate,
+        ).map_err(|e| DuDuClawError::Gateway(format!("M87-S1 begin: {e}")))?;
+        let receipt_columns = {
+            let mut stmt = receipt_migration.prepare("PRAGMA table_info(message_session_map)")
+                .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 columns: {e}")))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 columns: {e}")))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 columns: {e}")))?
+        };
+        for (name, sql) in [
+            ("session_message_id", "ALTER TABLE message_session_map ADD COLUMN session_message_id INTEGER"),
+            ("direction", "ALTER TABLE message_session_map ADD COLUMN direction TEXT"),
+            ("conversation", "ALTER TABLE message_session_map ADD COLUMN conversation TEXT"),
+        ] {
+            if !receipt_columns.iter().any(|column| column == name) {
+                receipt_migration.execute(sql, [])
+                    .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 add {name}: {e}")))?;
+            }
+        }
+        receipt_migration.commit()
+            .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 commit: {e}")))?;
+
         Ok(())
     }
 
@@ -2636,6 +2663,57 @@ fn test_users_home() -> tempfile::TempDir {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn migration_m87_s1_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        SessionManager::init_tables(&conn).unwrap();
+        conn.execute("INSERT INTO message_session_map
+            (channel, message_id, session_id, created_at, session_message_id, direction, conversation)
+            VALUES ('line', 'sent-1', 'line:U1', '2026-12-02', 42, 'out', 'line:U1')", []).unwrap();
+        SessionManager::init_tables(&conn).unwrap();
+        SessionManager::init_tables(&conn).unwrap();
+        let columns: Vec<(String, String, bool)> = conn.prepare("PRAGMA table_info(message_session_map)")
+            .unwrap().query_map([], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap().collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(columns.len(), 7);
+        for (name, kind) in [("session_message_id", "INTEGER"), ("direction", "TEXT"), ("conversation", "TEXT")] {
+            assert_eq!(columns.iter().filter(|(n, _, _)| n == name).count(), 1);
+            assert!(columns.iter().any(|(n, ty, not_null)| n == name && ty == kind && !not_null));
+        }
+        let receipt: (i64, String, String) = conn.query_row(
+            "SELECT session_message_id, direction, conversation FROM message_session_map WHERE message_id='sent-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(receipt, (42, "out".into(), "line:U1".into()));
+    }
+
+    #[test]
+    fn migration_m87_s1_preserves_v186_message_session_map() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Exact v1.86 receipt-table shape, with every old column populated.
+        conn.execute_batch("CREATE TABLE message_session_map (
+            channel TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (channel, message_id)
+        );
+        INSERT INTO message_session_map VALUES ('line', 'old-1', 'line:U1', '2026-12-01');").unwrap();
+        SessionManager::init_tables(&conn).unwrap();
+        let legacy: (String, String, String, String, Option<i64>, Option<String>, Option<String>) = conn.query_row(
+            "SELECT channel, message_id, session_id, created_at, session_message_id, direction, conversation
+             FROM message_session_map", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+        ).unwrap();
+        assert_eq!(legacy, ("line".into(), "old-1".into(), "line:U1".into(), "2026-12-01".into(), None, None, None));
+        // Downgrade compatibility: old named-column INSERTs still work.
+        conn.execute("INSERT INTO message_session_map (channel, message_id, session_id, created_at)
+            VALUES ('line', 'old-2', 'line:U1', '2026-12-02')", []).unwrap();
+        let all_null: bool = conn.query_row("SELECT session_message_id IS NULL AND direction IS NULL
+            AND conversation IS NULL FROM message_session_map WHERE message_id='old-2'", [], |row| row.get(0)).unwrap();
+        assert!(all_null);
+    }
 
     #[tokio::test]
     async fn boot_repair_resets_only_invalid_bookmarks_and_is_idempotent() {
