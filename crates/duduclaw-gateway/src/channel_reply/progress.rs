@@ -49,6 +49,19 @@ pub enum ProgressEvent {
     /// channel's thinking presenter (`thinking::channel_presenter`) renders
     /// it in its own status message or footer.
     Thinking(crate::thinking::ThinkingEvent),
+    /// Between-tool text, already masked, contract-checked and truncated by the sink.
+    /// Dashboard-only; never forwarded as channel text.
+    Narration(NarrationEvent),
+}
+
+/// One gated, dashboard-only explanation between tool calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrationEvent {
+    pub id: String,
+    pub text: Option<String>,
+    pub withheld: bool,
+    pub source: &'static str,
+    pub ts_ms: u64,
 }
 
 /// Phase of a tool step in the agentic task tree.
@@ -427,7 +440,7 @@ impl ProgressEvent {
             Self::ModelInfo { .. } => String::new(),
             Self::Interim { text } => text.clone(),
             // Dashboard-only — same contract as `Step`.
-            Self::Thinking(_) => String::new(),
+            Self::Thinking(_) | Self::Narration(_) => String::new(),
         }
     }
 
@@ -440,7 +453,7 @@ impl ProgressEvent {
             Self::Keepalive | Self::ToolUse { .. } | Self::TodoUpdate { .. } | Self::Interim { .. } => {
                 true
             }
-            Self::Step(_) | Self::ModelInfo { .. } | Self::Thinking(_) => false,
+            Self::Step(_) | Self::ModelInfo { .. } | Self::Thinking(_) | Self::Narration(_) => false,
         }
     }
 }

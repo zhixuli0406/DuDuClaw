@@ -191,7 +191,9 @@ fn is_redaction(value: &serde_json::Value) -> bool {
 }
 
 fn is_progress(value: &serde_json::Value) -> bool {
-    !is_redaction(value) && matches!(value.get("type").and_then(serde_json::Value::as_str),
+    // Sequenced timeline frames use the bounded control FIFO. Sending them
+    // through Latest would undo the inbox's ordering and preservation.
+    !is_redaction(value) && !value.get("seq").is_some_and(serde_json::Value::is_u64) && matches!(value.get("type").and_then(serde_json::Value::as_str),
         Some("progress" | "thinking" | "step"))
 }
 
