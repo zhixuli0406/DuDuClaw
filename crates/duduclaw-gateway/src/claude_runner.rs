@@ -4783,7 +4783,7 @@ fn prepare_claude_cmd(
     cmd.args(crate::thinking::claude_stream::extra_args(
         &crate::thinking::policy(),
         claude_path,
-    ).await);
+    ));
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
     // verified on Claude Code 2.1.258 (`--help`), per-invocation only (the CLI
@@ -5264,6 +5264,7 @@ async fn call_claude_with_env(
         return call_claude_streaming(&mut marker, None, Some((agent_dir, prompt, &system_prompt, model)), hard_max_timeout_secs, crate::runtime_config::idle_timeout_secs(&home, identity.config_dir.or(work_dir)), 50, Some((&home, &observer_agent)), None).await;
     }
     let claude = duduclaw_core::which_claude().ok_or("Claude CLI not found")?;
+    crate::thinking::claude_stream::warm_version_cache(&crate::thinking::policy(), &claude).await;
     // `_cmd_guards` holds the `--system-prompt-file` and (RFC-23 §13.6)
     // `--mcp-config` temp files; both must outlive the child below.
     let (mut cmd, _cmd_guards) = prepare_claude_cmd(

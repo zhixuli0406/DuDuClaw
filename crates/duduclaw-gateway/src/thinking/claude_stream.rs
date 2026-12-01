@@ -65,7 +65,7 @@ pub(crate) fn unknown_thinking_display_option(stderr: &str) -> bool {
 /// Extra argv for one spawn. No sink, channel signal and status-only viewers
 /// keep their original argv. Unknown versions optimistically try summaries;
 /// the channel spawn retries locally if the CLI rejects the option.
-pub async fn extra_args(policy: &ThinkingPolicy, claude_path: &str) -> Vec<&'static str> {
+pub fn extra_args(policy: &ThinkingPolicy, claude_path: &str) -> Vec<&'static str> {
     if !policy.wants_live() && !policy.wants_text() {
         return Vec::new();
     }
@@ -74,13 +74,22 @@ pub async fn extra_args(policy: &ThinkingPolicy, claude_path: &str) -> Vec<&'sta
     let version = if unsupported || duduclaw_core::execution_gate::isolation_required() {
         None
     } else {
-        // A cold cache can poll --version for two seconds; keep that work off
-        // the async worker while preserving the path/mtime cache in core.
-        let path = claude_path.to_owned();
-        tokio::task::spawn_blocking(move || duduclaw_core::claude_cli_version(&path))
-            .await.unwrap_or(None)
+        duduclaw_core::cached_claude_cli_version(claude_path)
     };
     extra_args_for_version(policy, version, unsupported)
+}
+
+/// Warm the path/mtime cache before synchronous argv assembly. A cold probe
+/// can poll for two seconds, so it must stay off the async worker.
+pub(crate) async fn warm_version_cache(policy: &ThinkingPolicy, claude_path: &str) {
+    if !policy.wants_text() || duduclaw_core::execution_gate::isolation_required() {
+        return;
+    }
+    if unsupported_paths().lock().map(|paths| paths.contains(claude_path)).unwrap_or(true) {
+        return;
+    }
+    let path = claude_path.to_owned();
+    let _ = tokio::task::spawn_blocking(move || duduclaw_core::claude_cli_version(&path)).await;
 }
 
 fn extra_args_for_version(

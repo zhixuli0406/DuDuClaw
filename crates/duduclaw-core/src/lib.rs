@@ -730,26 +730,44 @@ fn parse_semver_triple(s: &str) -> Option<(u64, u64, u64)> {
     None
 }
 
+type ClaudeCliVersionCache = std::sync::Mutex<std::collections::HashMap<
+    String, (std::time::SystemTime, Option<(u64, u64, u64)>),
+>>;
+
+fn claude_cli_version_cache() -> &'static ClaudeCliVersionCache {
+    static CACHE: std::sync::OnceLock<ClaudeCliVersionCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Read a current cached version without probing or waiting for an in-flight probe.
+pub fn cached_claude_cli_version(path: &str) -> Option<(u64, u64, u64)> {
+    if execution_gate::isolation_required() {
+        return None;
+    }
+    // Copy the entry under a short lock; probes never hold this mutex.
+    let (cached_mtime, version) = *claude_cli_version_cache().lock().ok()?.get(path)?;
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    (cached_mtime == mtime).then_some(version).flatten()
+}
+
 /// Cached Claude CLI version, keyed by executable path and modification time.
+/// May block on a cold cache; async callers must use `spawn_blocking`.
 /// Protected-mode binaries are root-selected and must never be probed here.
 pub fn claude_cli_version(path: &str) -> Option<(u64, u64, u64)> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Version = Option<(u64, u64, u64)>;
-    type Entry = (std::time::SystemTime, Version);
-    static CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
     if execution_gate::isolation_required() {
         return None;
     }
     let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
-    let mut cache = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().ok()?;
-    if let Some((cached_mtime, version)) = cache.get(path)
-        && *cached_mtime == mtime
     {
-        return *version;
+        let cache = claude_cli_version_cache().lock().ok()?;
+        if let Some((cached_mtime, version)) = cache.get(path)
+            && *cached_mtime == mtime
+        {
+            return *version;
+        }
     }
     let version = probe_binary_version(path);
-    cache.insert(path.to_owned(), (mtime, version));
+    claude_cli_version_cache().lock().ok()?.insert(path.to_owned(), (mtime, version));
     version
 }
 
@@ -1497,14 +1515,20 @@ mod version_pick_tests {
         };
         write("2.1.317 (Claude Code)");
         let path = binary.to_str().unwrap();
+        assert_eq!(cached_claude_cli_version(path), None);
+        assert!(!count.exists(), "a cache read must never probe the binary");
         assert_eq!(claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(cached_claude_cli_version(path), Some((2, 1, 317)));
         assert_eq!(claude_cli_version(path), Some((2, 1, 317)));
         assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
         write("3.0.0");
         std::fs::File::options().write(true).open(&binary).unwrap().set_times(std::fs::FileTimes::new().set_modified(
             std::time::SystemTime::now() + std::time::Duration::from_secs(10),
         )).unwrap();
+        assert_eq!(cached_claude_cli_version(path), None);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
         assert_eq!(claude_cli_version(path), Some((3, 0, 0)));
+        assert_eq!(cached_claude_cli_version(path), Some((3, 0, 0)));
         assert_eq!(std::fs::read_to_string(&count).unwrap(), "xx");
         write("unknown");
         std::fs::File::options().write(true).open(&binary).unwrap().set_times(std::fs::FileTimes::new().set_modified(

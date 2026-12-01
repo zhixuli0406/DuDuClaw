@@ -330,7 +330,11 @@ async fn thinking_version_probe_keeps_async_worker_available() {
         std::fs::write(release_path, "ready").unwrap();
     });
     let policy = ThinkingPolicy { level: SinkLevel::Summary, ..ThinkingPolicy::INACTIVE };
-    let args = crate::thinking::claude_stream::extra_args(&policy, binary.to_str().unwrap()).await;
+    let cold_args = crate::thinking::claude_stream::extra_args(&policy, binary.to_str().unwrap());
+    assert!(cold_args.contains(&crate::thinking::claude_stream::THINKING_DISPLAY_FLAG));
+    assert!(!released.exists(), "synchronous argv assembly must not probe the binary");
+    crate::thinking::claude_stream::warm_version_cache(&policy, binary.to_str().unwrap()).await;
+    let args = crate::thinking::claude_stream::extra_args(&policy, binary.to_str().unwrap());
     assert!(released.exists(), "the async worker must run while the cold version probe waits");
     assert_eq!(args, [crate::thinking::claude_stream::PARTIAL_MESSAGES_FLAG]);
     heartbeat.await.unwrap();
