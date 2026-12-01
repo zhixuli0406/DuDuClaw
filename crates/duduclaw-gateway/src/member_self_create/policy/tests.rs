@@ -67,7 +67,8 @@ fn forced_flags_are_off_and_identity_is_system_generated() {
     for (section, key) in FORCED_OFF { assert_eq!(out[*section][*key].as_bool(), Some(false)); }
     for key in KEEPABLE_PERMISSIONS { assert_eq!(out["permissions"][*key].as_bool(), Some(false)); }
     assert!(out["capabilities"].get("auto_approve_install").is_none());
-    for key in ["scoped_tools", "db_sources", "recipients"] {
+    assert_eq!(out["capabilities"]["scoped_tools"], strings(vec!["Read".into()]));
+    for key in ["db_sources", "recipients"] {
         assert_eq!(out["capabilities"][key], Value::Array(vec![]));
     }
     assert_eq!(out["capabilities"]["recipient_guard"].as_str(), Some("ask"));
@@ -77,6 +78,68 @@ fn forced_flags_are_off_and_identity_is_system_generated() {
         ("name", "sc-01234567"), ("display_name", "小明的助理🦀"), ("trigger", "@小明的助理🦀"),
     ] { assert_eq!(out["agent"][key].as_str(), Some(expected)); }
     assert_eq!(verify(&out, &ctx), Ok(()));
+}
+
+#[test]
+fn native_sandbox_is_preserved_and_cannot_be_disabled_or_removed() {
+    for native_sandbox in [None, Some(false), Some(true)] {
+        let mut t = template();
+        edit(&mut t, |table| {
+            let caps = section_mut(table, "capabilities").unwrap();
+            caps.remove("native_sandbox");
+            if let Some(enabled) = native_sandbox {
+                caps.insert("native_sandbox".into(), enabled.into());
+            }
+        });
+        let assessment = assess(&t, &[]);
+        assert!(assessment.eligible);
+        assert!(!assessment.forced_off.iter().any(|key| key == "capabilities.native_sandbox"));
+        let ctx = context(&t, &[]);
+        let out = applied(&ctx);
+        assert_eq!(out["capabilities"].get("native_sandbox").and_then(Value::as_bool), native_sandbox);
+        assert_eq!(verify(&out, &ctx), Ok(()));
+        if native_sandbox == Some(true) {
+            for replacement in [None, Some(false)] {
+                let mut tampered = out.clone();
+                let caps = section_mut(&mut tampered, "capabilities").unwrap();
+                caps.remove("native_sandbox");
+                if let Some(enabled) = replacement {
+                    caps.insert("native_sandbox".into(), enabled.into());
+                }
+                assert_eq!(verify(&tampered, &ctx), Err(PolicyViolation::InvalidPolicy));
+            }
+        }
+    }
+}
+
+#[test]
+fn scoped_tool_restrictions_are_preserved_and_cannot_be_cleared_or_removed() {
+    for scoped_tools in [None, Some(vec![]), Some(vec!["Read".into(), "mcp__duduclaw__*".into()])] {
+        let mut t = template();
+        let expected = scoped_tools.map(strings);
+        edit(&mut t, |table| {
+            let caps = section_mut(table, "capabilities").unwrap();
+            caps.remove("scoped_tools");
+            if let Some(value) = &expected {
+                caps.insert("scoped_tools".into(), value.clone());
+            }
+        });
+        let ctx = context(&t, &[]);
+        let out = applied(&ctx);
+        assert_eq!(out["capabilities"].get("scoped_tools"), expected.as_ref());
+        assert_eq!(verify(&out, &ctx), Ok(()));
+        if expected.as_ref().and_then(Value::as_array).is_some_and(|tools| !tools.is_empty()) {
+            for replacement in [None, Some(strings(vec![])), Some(strings(vec!["Read".into()]))] {
+                let mut tampered = out.clone();
+                let caps = section_mut(&mut tampered, "capabilities").unwrap();
+                caps.remove("scoped_tools");
+                if let Some(value) = replacement {
+                    caps.insert("scoped_tools".into(), value);
+                }
+                assert_eq!(verify(&tampered, &ctx), Err(PolicyViolation::InvalidPolicy));
+            }
+        }
+    }
 }
 
 #[test]

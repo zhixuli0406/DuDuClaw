@@ -8,13 +8,13 @@
 
 use std::collections::BTreeSet;
 
-use duduclaw_cli::mcp_auth::{tool_requires_scope, Scope};
-use duduclaw_cli::mcp_dispatch::PERMISSION_GATED_TOOLS;
+use duduclaw_core::mcp_tool_scope::{tool_requires_scope, Scope, PERMISSION_GATED_TOOLS};
 use toml::{Table, Value};
 
 use crate::company_templates::CompanyTemplate;
 
-/// G2/G4: the single forced-off list used by assessment, application and verification.
+/// G2/G4: authority grants forced off in assessment, application and verification.
+/// Restrictions such as native_sandbox and scoped_tools must survive unchanged.
 pub const FORCED_OFF: &[(&str, &str)] = &[
     ("permissions", "can_create_agents"),
     ("capabilities", "system_operator"),
@@ -23,7 +23,6 @@ pub const FORCED_OFF: &[(&str, &str)] = &[
     ("capabilities", "recording"),
     ("capabilities", "computer_use"),
     ("capabilities", "browser_via_bash"),
-    ("capabilities", "native_sandbox"),
     ("capabilities", "git_credentials"),
 ];
 
@@ -177,7 +176,9 @@ fn narrow(mut table: Table, ctx: &PolicyContext<'_>) -> Result<Table> {
     agent.insert("trigger".into(), format!("@{display_name}").into());
     let caps = section_mut(&mut table, "capabilities")?;
     caps.remove("auto_approve_install");
-    for key in ["scoped_tools", "db_sources", "recipients"] {
+    // native_sandbox and scoped_tools restrict execution; clearing either widens it.
+    // Preserve them for the exact-artifact comparison in verify_final.
+    for key in ["db_sources", "recipients"] {
         caps.insert(key.into(), Value::Array(vec![]));
     }
     caps.insert("recipient_guard".into(), "ask".into());
