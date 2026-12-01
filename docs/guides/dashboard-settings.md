@@ -1244,3 +1244,19 @@ Enabling conversation content or adding a scope requires `acknowledge_risk:true`
 `me.member_keys.list {limit?, cursor?}` also returns `policy:{allow_conversation_content,allow_mcp_scopes}`. Conversation permission controls creation only. MCP permissions are checked on every call as the intersection of stored key scopes and current `allow_mcp_scopes`; re-adding a scope restores it for existing keys that were created with that scope.
 
 `odoo.access_get {}` returns `{readable:false, message}` if access settings cannot be read or parsed; `odoo.access_set` still refuses to write in that state. Normal get/set responses add `readable:true` and `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}`. These are counts: active members with an assigned avatar and stored personal Odoo credentials (including credentials needing verification), and employees configured to act as the requester. These counts are advisory: if counting fails, `follow_mode_impact` is `null`; get/set still succeed and a valid set is committed normally.
+
+## Outbound notice recording
+
+These settings are edited in the raw configuration editor; there is no separate settings card.
+
+```toml
+[channels]
+record_outbound_notices = true
+
+[redaction.sources]
+outbound_notice = "on"
+```
+
+- `record_outbound_notices` defaults to `true`. Only boolean `false` stops new outbound notice records. Missing, unreadable or malformed config keeps `true`, because this is a recording preference, not an authorization gate. Existing quote mappings remain usable.
+- `outbound_notice` defaults to `"on"`. With redaction enabled, delivered text is re-redacted under the landing conversation owner before persistence. Failure stores a fixed withheld-content sentence, never the plaintext. With no redaction manager, text passes through unchanged.
+- The source accepts `on`, `off`, `selective`, and `inherit`, plus the existing category-filter table form. Only `on` re-redacts notices; the other three modes pass them through. Unknown values are rejected by the existing redaction parser.

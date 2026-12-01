@@ -503,6 +503,18 @@ A channel attachment needs no `db_sources` grant and no connection string — th
 
 ---
 
+## Outbound notices saved in conversation history
+
+| Source key | Default | Protection |
+|---|---|---|
+| `[redaction.sources] outbound_notice` | `"on"` | Re-redacts delivered notice text before it enters conversation history. |
+
+The text sent to a chat app may already have been restored for the user. Before saving it, DuDuClaw applies the landing conversation owner's redaction rules and stores token mappings under that owner and conversation, so later replies can restore them for the user. The sending AI employee is recorded as the source in the redaction audit.
+
+If re-redaction fails, only `[通知內容未載入：去識別化處理失敗，原文已依安全設定擋下]` is saved as the notice body; the plaintext is never used as a fallback. When redaction is disabled, the original text is retained, as with ordinary channel replies. `off`, `inherit`, and `selective` pass notice text through unchanged (`selective` only filters system prompts); unknown modes are rejected by the existing config parser. Category filters use the existing source-setting format.
+
+Change this source in the raw configuration editor. `[channels] record_outbound_notices = false` disables new notice records without deleting existing records or their quote mappings. See [Dashboard settings](../guides/dashboard-settings.md#outbound-notice-recording).
+
 ## Boundaries
 
 - **Three gaps remain, honestly enumerated.** HTTP/SSE MCP servers (no child process to wrap; a warning is logged). The codex runtimes — their own MCP registration doesn't route through the proxy at all. And the local-inference tool loop (`local_llm.rs`) — a locally-hosted model's tool calls reach neither the proxy nor the `ToolInterceptor`. Channel replies (fresh spawn and one-shot PTY) and dispatch / cron / heartbeat / goal-loop turns are covered; these three are not. (A fourth gap, the PTY session pool, disappeared when that pool was removed in 2026-09.)

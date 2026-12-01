@@ -1172,3 +1172,19 @@ v1.85.x に戻す前に `[member_api_keys]` の `allow_conversation_content`、`
 `me.member_keys.list {limit?, cursor?}` は `policy:{allow_conversation_content,allow_mcp_scopes}` も返します。会話内容の許可は作成時のみ適用します。MCP は保存済みキースコープと現在の `allow_mcp_scopes` の共通部分を毎回適用し、スコープを再追加すると作成時にそのスコープがあった既存キーも再び利用できます。
 
 `odoo.access_get {}` は権限設定が読み取れない、または形式不正の場合に `{readable:false, message}` を返し、その状態では `odoo.access_set` は保存を拒否します。正常な get/set は `readable:true` と `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}` を返します。値はそれぞれ、アバターが割り当てられ個人 Odoo 認証情報を保存している有効なメンバー数（再検証が必要なものも含む）、依頼者として操作する設定の AI 社員数です。 この件数は参考情報です。集計に失敗した場合は `follow_mode_impact` が `null` となり、get/set は引き続き成功し、有効な設定変更は通常どおり保存されます。
+
+## 通知記録の設定
+
+以下は生の設定エディターで変更します。専用の設定カードはありません。
+
+```toml
+[channels]
+record_outbound_notices = true
+
+[redaction.sources]
+outbound_notice = "on"
+```
+
+- `record_outbound_notices` の既定値は `true` です。ブール値の `false` のみが新しい送信通知の記録を停止します。設定がない、読み取れない、または形式が不正な場合も `true` を維持します。これは記録の設定であり、認可ゲートではありません。既存の引用対応は引き続き利用できます。
+- `outbound_notice` の既定値は `"on"` です。匿名化が有効な場合、配信済みの本文を保存先の会話所有者として再マスキングしてから保存します。失敗時は固定の非表示メッセージだけを保存し、原文は保存しません。匿名化が無効な場合は原文をそのまま保存します。
+- ソースは `on`、`off`、`selective`、`inherit` と既存のカテゴリーフィルターのテーブル形式を受け付けます。通知を再マスキングするのは `on` のみで、ほかの三つは原文を通します。不明な値は既存の匿名化設定パーサーが拒否します。
