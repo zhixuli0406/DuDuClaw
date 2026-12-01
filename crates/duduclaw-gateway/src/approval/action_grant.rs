@@ -253,7 +253,7 @@ pub async fn verify_and_consume(
     // single-use claim, including current requester authority after approval.
     if rec.payload["name"] == "mail_send" && rec.payload.get("egress_guard").is_some() {
         if let Some(binding) = rec.binding.as_ref().filter(|binding|
-            binding.run_origin_kind == "ingress" && binding.resume_handler == "live_only_v1") {
+            matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled") && binding.resume_handler == "live_only_v1") {
             let home = broker.home_dir().ok_or_else(|| GrantRefusal::Store("missing policy home".into()))?;
             binding.validate(&rec.payload).map_err(GrantRefusal::Store)?;
             binding.validate_host_files().map_err(GrantRefusal::Store)?;
@@ -269,7 +269,7 @@ pub async fn verify_and_consume(
     let mut conn = broker.store.conn.lock().await;
     let mail_binding = (rec.payload["name"] == "mail_send" && rec.payload.get("egress_guard").is_some())
         .then_some(rec.binding.as_ref()).flatten().filter(|binding|
-            binding.run_origin_kind == "ingress" && binding.resume_handler == "live_only_v1");
+            matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled") && binding.resume_handler == "live_only_v1");
     if let Some(binding) = mail_binding {
         broker.attach_tasks(&conn, binding).map_err(GrantRefusal::Store)?;
     }

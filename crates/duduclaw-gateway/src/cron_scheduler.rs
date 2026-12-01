@@ -766,7 +766,7 @@ async fn dispatch_cron_task_with_slot(
 ) {
     dispatch_cron_task_checked(home_dir, store, registry, task, invoker, slot, None).await;
 }
-async fn dispatch_cron_task_checked(
+pub(crate) async fn dispatch_cron_task_checked(
     home_dir:&std::path::Path,store:&Arc<CronStore>,registry:&Arc<RwLock<AgentRegistry>>,
     task:&CronTaskRow,invoker:&dyn AgentInvoker,slot:Option<String>, scoped_principal:Option<&str>,
 ) {
@@ -823,12 +823,14 @@ async fn dispatch_cron_task_checked(
         }
     }
     let material = crate::isolation_background::material::cron(&task);
+    let execution_source = crate::execution_source::cron(&effective_task);
+    crate::execution_source::scope(&effective_task.agent_id, execution_source,
     crate::on_behalf_of::scope_first(principal, crate::isolation_background::scope_record(
         home_dir, "cron", &effective_task.id, &effective_task.agent_id,
         effective_task.on_behalf_of.as_deref(), &material, crate::autonomous_runtime::scope(
         home_dir, &effective_task.agent_id, &[],
         dispatch_effective_cron_task(home_dir, store, registry, &effective_task, invoker, slot),
-    ))).await;
+    )))).await;
 }
 
 async fn dispatch_effective_cron_task(

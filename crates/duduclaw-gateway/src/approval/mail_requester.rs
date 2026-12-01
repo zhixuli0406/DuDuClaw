@@ -1,6 +1,5 @@
 //! Narrow, live account authority for the human requesting a single mail send.
 use std::path::Path;
-use duduclaw_auth::{AccessLevel, UserRole, UserStatus};
 use super::{ApprovalRecord, DecisionContext, RequestKind, action_grant::ActionGrant};
 
 /// Only adapters with an exact trusted transport currently attest an audience.
@@ -52,34 +51,15 @@ pub(crate) fn environment_hash(home: &Path, agent: &str, turn: &str) -> Result<S
 /// Resolve the adapter-attested principal again, never a display name, model
 /// claim, destination-only match, or an unverified channel link.
 pub(crate) fn requester_user(home: &Path, context: &DecisionContext, agent: &str) -> Option<String> {
-    context.validate().ok()?;
-    if !matches!(context.channel.as_str(), "telegram" | "line" | "discord" | "slack"
-        | "whatsapp" | "feishu" | "googlechat" | "teams" | "wecom" | "dingtalk" | "webchat") {
-        return None;
-    }
-    let db = crate::decision_notify::open_user_db(home).ok()??;
-    let uid = if context.channel == "webchat" {
-        context.principal_id.clone()
-    } else {
-        crate::googlechat_identity::verified_user_id(home, &db, &context.channel, &context.principal_id).ok()??
-    };
-    let user = db.get_user(&uid).ok()??;
-    if user.status != UserStatus::Active
-        || (crate::machine_employee::requires_admin_for_id(home, agent) && user.role != UserRole::Admin) {
-        return None;
-    }
-    if user.role != UserRole::Admin
-        && !db.check_agent_access(&uid, agent).ok()?.is_some_and(|level| level.at_least(AccessLevel::Operator)) {
-        return None;
-    }
-    Some(uid)
+    super::owner_confirm::requester_user(home, context, agent)
 }
 
 /// One predicate for notification, channel decisions and dispatch revalidation.
 /// Only the gateway's mail route creates this binding and stamps on_behalf_of
 /// from the live turn registry. Legacy/unattributed requests remain Admin-only.
 pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> bool {
-    if !enabled(home) || rec.request_kind != RequestKind::Approval
+    if !enabled(home) || crate::on_behalf_of::self_approval::enabled(home)
+        || rec.request_kind != RequestKind::Approval
         || !matches!(rec.action_kind.as_str(), "bound_action" | "mcp_call")
         || rec.payload["name"] != "mail_send" || !rec.payload["egress_guard"].is_object() {
         return false;
@@ -121,6 +101,7 @@ pub(crate) fn card_body(rec: &ApprovalRecord) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use duduclaw_auth::{AccessLevel, UserRole, UserStatus};
     use super::super::{ApprovalBroker, ApprovalId, ExecutionBinding, payload_hash, policy_revision,
         action_grant::verify_and_consume};
     use serde_json::json;

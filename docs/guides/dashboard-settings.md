@@ -1244,3 +1244,7 @@ Enabling conversation content or adding a scope requires `acknowledge_risk:true`
 `me.member_keys.list {limit?, cursor?}` also returns `policy:{allow_conversation_content,allow_mcp_scopes}`. Conversation permission controls creation only. MCP permissions are checked on every call as the intersection of stored key scopes and current `allow_mcp_scopes`; re-adding a scope restores it for existing keys that were created with that scope.
 
 `odoo.access_get {}` returns `{readable:false, message}` if access settings cannot be read or parsed; `odoo.access_set` still refuses to write in that state. Normal get/set responses add `readable:true` and `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}`. These are counts: active members with an assigned avatar and stored personal Odoo credentials (including credentials needing verification), and employees configured to act as the requester. These counts are advisory: if counting fails, `follow_mode_impact` is `null`; get/set still succeed and a valid set is committed normally.
+
+## Scheduled-source verification (v1.87.0 foundation)
+
+Execution-source stamping has no dashboard switch or employee-supplied setting. The gateway derives it from the actual scheduled work. Legacy work without an identifiable owner or a private source receipt remains ineligible for standing-send authority. The standing-send settings and “send like this from now on” action are separate work; this foundation does not enable them.

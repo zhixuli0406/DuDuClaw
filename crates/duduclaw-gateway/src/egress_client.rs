@@ -550,7 +550,9 @@ pub async fn request_mail_approval(
     home: &Path, agent: &str, summary: &str, payload: &serde_json::Value,
     ttl_seconds: i64, simulation: Option<&serde_json::Value>,
 ) -> Result<Option<crate::approval::ApprovalId>, String> {
-    let turn = match checked_turn_id() {
+    // Mail authority is registered under the conversation turn. The egress
+    // alias identifies taint only and cannot resolve the host's source/owner.
+    let turn = match checked_conversation_turn_id() {
         Ok(turn) => turn,
         Err(_) => return Ok(None),
     };
@@ -791,8 +793,9 @@ mod tests {
 
     /// Live-test regression: an MCP process inherits both `DUDUCLAW_TURN_ID`
     /// and `DUDUCLAW_EGRESS_TURN_ID`. The schedule-origin request must carry
-    /// the conversation turn (the key of the gateway's turn registry) and an
-    /// egress request the alias; with only the alias, no origin is requested.
+    /// the conversation turn (the key of the gateway's turn registry). A
+    /// mail confirmation must also carry the conversation turn; an egress
+    /// request keeps the alias. With only the alias, no authority is requested.
     #[tokio::test]
     async fn schedule_origin_request_carries_conversation_turn_and_egress_keeps_alias() {
         // Process isolation keeps credential/turn env changes out of parallel tests.
@@ -801,7 +804,7 @@ mod tests {
         const ALIAS: &str = "runtime-execution-alias";
         if std::env::var_os(CHILD).is_none() {
             for conversation in [Some(CONVERSATION), None] {
-                let expected = if conversation.is_some() { 2 } else { 1 };
+                let expected = if conversation.is_some() { 3 } else { 1 };
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -832,10 +835,12 @@ mod tests {
                 let requests: Vec<_> = rx.try_iter().map(Option::unwrap).collect();
                 let routes: Vec<_> = requests.iter().map(|(route, _)| route.as_str()).collect();
                 if conversation.is_some() {
-                    assert_eq!(routes, [crate::egress_guard::RECIPIENTS_ROUTE, crate::egress_guard::MARK_ROUTE]);
+                    assert_eq!(routes, [crate::egress_guard::RECIPIENTS_ROUTE,
+                        crate::egress_guard::MAIL_APPROVAL_ROUTE, crate::egress_guard::MARK_ROUTE]);
                     assert_eq!(requests[0].1["turn_id"], CONVERSATION);
                     assert_eq!(requests[0].1["payload"], true);
-                    assert_eq!(requests[1].1["turn_id"], ALIAS);
+                    assert_eq!(requests[1].1["turn_id"], CONVERSATION);
+                    assert_eq!(requests[2].1["turn_id"], ALIAS);
                 } else {
                     // No origin requested at all; the egress ledger is unchanged.
                     assert_eq!(routes, [crate::egress_guard::MARK_ROUTE]);
@@ -848,8 +853,12 @@ mod tests {
         let origin = schedule_context(home.path(), "bot").await.err().unwrap();
         if std::env::var_os(duduclaw_core::ENV_TRUST_TURN_ID).is_some() {
             assert_eq!(origin, "gateway refused taint request");
+            assert_eq!(request_mail_approval(home.path(), "bot", "Report", &serde_json::json!({}),
+                300, None).await.unwrap_err(), "gateway refused taint request");
         } else {
             assert_eq!(origin, crate::egress_guard::UNTRACKED_TURN);
+            assert!(request_mail_approval(home.path(), "bot", "Report", &serde_json::json!({}),
+                300, None).await.unwrap().is_none());
         }
         assert_eq!(mark(home.path(), "bot", "memory_search").await.unwrap_err(), "gateway refused taint request");
     }
