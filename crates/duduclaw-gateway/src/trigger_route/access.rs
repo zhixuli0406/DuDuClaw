@@ -657,6 +657,9 @@ mod edition_cache_tests {
     #[tokio::test]
     async fn inbound_telegram_member_route_honors_team_edition_snapshot_and_cache() {
         let home = tempfile::tempdir().unwrap();
+        // Member routing also applies the WebChat scope: an unreadable
+        // gateway config refuses even an otherwise valid primary binding.
+        std::fs::write(home.path().join("config.toml"), "[general]\ndefault_agent = \"\"\n").unwrap();
         let agents = home.path().join("agents");
         crate::trigger_route::tests::write_agent(&agents, "avatar", "Avatar", "@avatar", "specialist", "");
         let mut registry = duduclaw_agent::AgentRegistry::new(agents);
@@ -674,26 +677,57 @@ mod edition_cache_tests {
         db.bind_agent(&report.id, "finance", duduclaw_auth::AccessLevel::Owner).unwrap();
         db.bind_agent(&manager.id, "avatar", duduclaw_auth::AccessLevel::Owner).unwrap();
         db.set_primary_agent(&manager.id, Some("avatar")).unwrap();
+        db.bind_channel_identity(&manager.id, "telegram", "42", false).unwrap();
+        assert!(crate::shared_app_route::member_route_under(&ctx, "telegram", "42", None).await.is_none(),
+            "an unverified Telegram binding must not resolve a member route");
         db.bind_channel_identity(&manager.id, "telegram", "42", true).unwrap();
+        assert_eq!(db.find_verified_user_id_by_channel("telegram", "42").unwrap().as_deref(), Some(manager.id.as_str()));
+        // No recorded edition refuses team access, not a directly bound
+        // primary. This also warms the cache with the unresolved edition.
+        assert!(!crate::team_edition::team_grants_enabled(home.path()));
+        let (unresolved, primary) = crate::shared_app_route::member_route_under(&ctx, "telegram", "42", None)
+            .await.expect("a verified direct primary needs a readable gateway config");
+        assert_eq!(primary, "avatar");
+        let Sender::Account { access, .. } = unresolved.sender else { panic!("expected manager"); };
+        assert!(access.team.is_empty());
+        assert!(!access.may_call("finance"), "an absent edition must refuse team access");
+        let key = (home.path().to_path_buf(), "telegram".to_owned(), "42".to_owned());
+        let unresolved_edition = lookup_cache().get(&key).expect("unresolved edition cache must be warm").3.clone();
+        let generation = db.acl_generation().unwrap();
         crate::team_edition::record(home.path(), duduclaw_core::EditionProfile::Enterprise);
-        let (before, primary) = crate::shared_app_route::member_route_under(&ctx, "telegram", "42", None).await.unwrap();
+        assert!(!unresolved_edition.is_current());
+        assert_eq!(db.acl_generation().unwrap(), generation);
+        assert!(crate::team_edition::snapshot(home.path()).unwrap().is_current());
+        let (before, primary) = crate::shared_app_route::member_route_under(&ctx, "telegram", "42", None)
+            .await.expect("current Enterprise edition and verified binding must resolve the primary");
         assert_eq!(primary, "avatar");
         let Sender::Account { access, .. } = before.sender else { panic!("expected manager"); };
         assert!(access.may_call("finance"));
-        let key = (home.path().to_path_buf(), "telegram".to_owned(), "42".to_owned());
-        let cached_edition = lookup_cache().get(&key)
-            .expect("the production inbound route must populate the channel lookup cache").3.clone();
+        let (cached_sender, cached_at, cached_generation, cached_edition) = lookup_cache().get(&key)
+            .expect("the production inbound route must populate the channel lookup cache").clone();
+        assert_eq!(cached_generation, generation);
         assert!(cached_edition.is_current());
-        let generation = db.acl_generation().unwrap();
+        let (warm, primary) = crate::shared_app_route::member_route_under(&ctx, "telegram", "42", None)
+            .await.expect("a warm current cache must preserve the member route");
+        assert_eq!(primary, "avatar");
+        assert_eq!(warm, cached_sender);
+        assert_eq!(lookup_cache().get(&key).unwrap().1, cached_at,
+            "a cache hit must reuse the entry rather than refresh its insertion time");
         crate::team_edition::record(home.path(), duduclaw_core::EditionProfile::Personal);
         assert!(!cached_edition.is_current());
+        assert!(cached_edition.with_current(|| panic!("stale snapshot must refuse delivery")).is_err());
         assert_eq!(db.acl_generation().unwrap(), generation);
         let (after, primary) = crate::shared_app_route::member_route_under(&ctx, "telegram", "42", None).await.unwrap();
         assert_eq!(primary, "avatar", "the direct primary binding survives the downgrade");
         let Sender::Account { access, .. } = after.sender else { panic!("expected manager"); };
         assert!(access.team.is_empty());
         assert!(!access.may_call("finance"), "a stale Enterprise snapshot cannot restore team access");
-        assert!(lookup_cache().get(&key).unwrap().3.is_current());
+        let (cached, _, cached_generation, edition) = lookup_cache().get(&key).unwrap().clone();
+        assert_eq!(cached_generation, generation);
+        assert!(edition.is_current());
+        let Sender::Account { access, .. } = cached.sender else { panic!("expected cached manager"); };
+        assert!(access.team.is_empty());
+        assert!(!access.may_call("finance"), "the replacement cache must not retain Enterprise grants");
     }
 
     #[tokio::test]
