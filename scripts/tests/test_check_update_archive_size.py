@@ -185,17 +185,43 @@ class UpdateArchiveSizeTests(unittest.TestCase):
                     self.assertNotIn("Traceback", result.stderr)
 
     def test_release_profiles_and_archive_gates(self):
+        import tomllib
+
         for path in ("Cargo.toml", "src-tauri/Cargo.toml"):
-            import tomllib
             manifest = tomllib.loads((ROOT / path).read_text())
             self.assertEqual(manifest["profile"]["release"]["strip"], "symbols")
             self.assertEqual(manifest["profile"]["release"]["opt-level"], "s")
             self.assertEqual(manifest["profile"]["release"]["codegen-units"], 16)
-        for path in ("release.yml", "desktop-release.yml", "release-cache-warm.yml"):
-            workflow = (ROOT / ".github/workflows" / path).read_text()
-            for var in ("CARGO_PROFILE_RELEASE_OPT_LEVEL",
-                        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS"):
-                self.assertNotIn(var, workflow, f"{path} overrides {var}")
+        root_release = tomllib.loads((ROOT / "Cargo.toml").read_text())["profile"]["release"]
+        self.assertEqual(root_release["lto"], "thin")
+
+        # Windows alone builds with fat LTO and 1 codegen unit to stay under the 200 MiB updater limit (v1.86.0 exe: 210,582,016 bytes); other targets keep the [profile.release] values.
+        workflow_paths = ("release.yml", "desktop-release.yml", "release-cache-warm.yml")
+        workflows = {
+            path: (ROOT / ".github/workflows" / path).read_text()
+            for path in workflow_paths
+        }
+        for path, workflow in workflows.items():
+            self.assertNotIn("CARGO_PROFILE_RELEASE_OPT_LEVEL", workflow,
+                             f"{path} overrides CARGO_PROFILE_RELEASE_OPT_LEVEL")
+
+        for var in ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_PROFILE_RELEASE_LTO"):
+            self.assertNotIn(var, workflows["desktop-release.yml"],
+                             f"desktop-release.yml overrides {var}")
+
+        expected_profiles = {
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS":
+                "CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ startsWith(matrix.os, 'windows') && '1' || '16' }}",
+            "CARGO_PROFILE_RELEASE_LTO":
+                "CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(matrix.os, 'windows') && 'fat' || 'thin' }}",
+        }
+        for path in ("release.yml", "release-cache-warm.yml"):
+            lines = workflows[path].splitlines()
+            for var, expected in expected_profiles.items():
+                mentions = [line.strip() for line in lines if var in line]
+                self.assertEqual(mentions, [expected],
+                                 f"{path} must set {var} exactly once to the Windows-only profile")
+
         self.assertNotIn("CARGO_PROFILE_RELEASE_OPT_LEVEL",
                          (ROOT / "scripts/release.sh").read_text())
         self.assertNotIn("CARGO_PROFILE_RELEASE_CODEGEN_UNITS",

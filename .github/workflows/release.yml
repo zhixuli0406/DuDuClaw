@@ -28,9 +28,12 @@ jobs:
     env:
       # MSVC symbols live in separate PDBs; retain the existing Windows output.
       CARGO_PROFILE_RELEASE_STRIP: ${{ startsWith(matrix.os, 'windows') && 'none' || 'symbols' }}
-      # opt-level / codegen-units come from [profile.release] ("s" / 16) on every
-      # platform; do not override via CARGO_PROFILE_RELEASE_* (<=1.79.2 updaters reject
-      # a binary >= 200 MiB; Linux opt-level 3 measured ~226 MB).
+      CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(matrix.os, 'windows') && 'fat' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ startsWith(matrix.os, 'windows') && '1' || '16' }}
+      # Keep opt-level from [profile.release] at "s" on every platform; do not
+      # override it (<=1.79.2 updaters reject >=200 MiB; Linux opt-level 3 was ~226 MB).
+      # Windows alone uses fat LTO and 1 codegen unit: thin LTO / 16 units produced
+      # a 210,582,016-byte v1.86.0 exe, over the 209,715,200-byte archive-size limit.
     permissions:
       contents: write
     strategy:

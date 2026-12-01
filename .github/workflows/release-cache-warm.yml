@@ -50,8 +50,9 @@ jobs:
     env:
       # MSVC symbols live in separate PDBs; retain the existing Windows output.
       CARGO_PROFILE_RELEASE_STRIP: ${{ startsWith(matrix.os, 'windows') && 'none' || 'symbols' }}
-      # Keep in sync with release.yml (CARGO_* env is part of the rust-cache key):
-      # opt-level / codegen-units come from [profile.release], no env override.
+      # Mirror release.yml so the Windows cache matches the fat-LTO build.
+      CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(matrix.os, 'windows') && 'fat' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ startsWith(matrix.os, 'windows') && '1' || '16' }}
     strategy:
       fail-fast: false
       matrix:
