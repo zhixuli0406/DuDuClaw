@@ -22,6 +22,15 @@ fn fixture() -> (tempfile::TempDir, Connection, UserContext) {
     (home, db, user)
 }
 
+fn clear_config_path(config_path: &Path) {
+    match std::fs::symlink_metadata(config_path) {
+        Ok(metadata) if metadata.file_type().is_dir() => std::fs::remove_dir_all(config_path).unwrap(),
+        Ok(_) => std::fs::remove_file(config_path).unwrap(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("failed to inspect config path: {error}"),
+    }
+}
+
 fn bind(db: &Connection, channel: &str, sender: &str) {
     let verified = chrono::DateTime::parse_from_rfc3339(VERIFIED).unwrap().timestamp_micros();
     db.execute("INSERT INTO channel_identities VALUES ('viewer',?1,?2,1,?3,?4)",
@@ -131,16 +140,19 @@ fn configuration_defaults_on_only_when_readable_and_valid() {
         ("[people]\nown_channel_history='true'", false),
         ("[people]\nown_channel_history=1", false), ("people=false", false),
         ("people=[]", false), ("broken=[", false)] {
+        clear_config_path(&config_path);
         std::fs::write(&config_path, raw).unwrap();
         assert_eq!(own_channel_configured(home.path()), expected, "{raw}");
         assert_eq!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }), expected, "{raw}");
     }
-    std::fs::remove_file(&config_path).unwrap();
+    clear_config_path(&config_path);
     assert!(own_channel_configured(home.path()));
     assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }));
+    clear_config_path(&config_path);
     std::fs::write(&config_path, "[people]\n").unwrap();
     assert!(own_channel_configured(home.path()));
     assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }));
+    clear_config_path(&config_path);
     std::fs::create_dir(&config_path).unwrap();
     assert!(!own_channel_configured(home.path()));
     assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::External { .. }));
@@ -153,7 +165,7 @@ fn missing_config_symlink_is_not_treated_as_absent_config() {
 
     let (home, _, _) = fixture();
     let config_path = home.path().join("config.toml");
-    std::fs::remove_file(&config_path).unwrap();
+    clear_config_path(&config_path);
     symlink(home.path().join("missing-target"), &config_path).unwrap();
     assert!(!own_channel_configured(home.path()));
 }
@@ -170,7 +182,9 @@ fn every_load_and_response_recheck_observe_binding_changes() {
     db.execute("UPDATE channel_identities SET user_id='viewer',verified_at=verified_at+1", []).unwrap();
     assert!(initial.recheck(home.path(), &user).is_err());
     let rebound = OwnChannels::load(home.path(), &user).unwrap();
-    std::fs::write(home.path().join("config.toml"), "[people]\nown_channel_history=false").unwrap();
+    let config_path = home.path().join("config.toml");
+    clear_config_path(&config_path);
+    std::fs::write(config_path, "[people]\nown_channel_history=false").unwrap();
     assert!(rebound.recheck(home.path(), &user).is_err());
 }
 
