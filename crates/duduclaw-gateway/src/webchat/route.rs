@@ -350,6 +350,7 @@ pub(super) async fn pending_assign_reply(
         task: reply
             .task
             .map(|t| serde_json::json!({ "id": t.id, "agent": t.agent })),
+        cards: None,
     })
 }
 
