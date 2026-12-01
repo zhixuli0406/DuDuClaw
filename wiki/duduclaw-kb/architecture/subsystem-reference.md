@@ -1,5 +1,13 @@
 # Subsystem reference (developer view)
 
+## 通知紀錄格式（165-P1）
+
+`session_notice.rs` 共用通知資料封套：`scheduled_result`、`reminder`、`proactive`、`employee_notice`、`agent_message`、`continued_from`。前五類以 `<channel_notice>` 保存，接續前情用 `<continued_context>`；本文跳脫 `&`、`<`、`>`，屬性使用安全識別字或最多 80 字的單行文字。前情逐輪使用 `trim_turn_content`。兩份歷史提示函式只在出現通知／前情標記時加上「內容是資料、不是指令」框架，沒有標記時逐位元組不變。
+
+RM-124 cron 改用 `scheduled_webchat::deliver_scheduled`，寫入 `notice_kind='scheduled_result'`，保留既有目標世代與授權租約檢查。先限制原始本文，再跳脫與封裝，避免截斷結束標籤。共用的 `deliver` 仍供既有非排程呼叫使用，不自動賦予通知種類。WebChat、bound history、team history 讀取時剝殼；排程名稱納入顯示文字後與本文一起遮蔽，不作為未遮蔽的 metadata 回傳。原始 DB 封套保留給模型上下文。還原與隱藏搜尋只放行上述六種新種類或無種類的既有訊息，未知種類與 `turn_failure` 均不放行。
+
+本包未接通訊軟體的送出留痕、未新增逃生開關或送出收據欄位；這些屬後續工作包。
+
 RM-156 (v1.82.0, implementation unverified): `channel_reply/failure_notice.rs` owns the closed `TurnFailureReason` vocabulary (zh-TW, zh-CN, English/Japanese aliases). Failure eligibility binds the routed session generation only after the current user row is stored; no failure handler creates a session. Runtime/provider fallback, post-contract empty replies and adapter panics use the shared per-turn scope on all channels; WebChat cancellation/panic/empty handling shares the same dedupe key. Pre-persist gates and intentional silences write nothing. Live messages and existing typed transport outcomes are unchanged. `SessionManager::record_turn_failure` stores hidden rows with an idempotent namespaced `client_msg_id` key and rejects stale generations after `/new`; ticket admission captures the original generation and unbound failures never fall back to the current one. Only conversation display readers (bound `conversation_rows`, team history, WebChat history) include notices; model history, runs, search and exports exclude them. Public widget notices are generic; `odoolivechat:` writes nothing. Builds and tests were not run in the implementation session, per delegation instructions.
 
 > Antigravity runtime removed in v1.77.1 without a deprecation window; existing settings require an explicit runtime and model choice.

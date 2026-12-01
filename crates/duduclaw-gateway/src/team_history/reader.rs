@@ -22,6 +22,7 @@ pub struct ReadSession {
     pub class: HistoryClass,
     pub last_active: String,
     pub rows: Vec<SessionMessage>,
+    pub notice_kinds: Vec<Option<String>>,
     pub turns: usize,
     /// RM-173: archived (收起) conversations stay readable here, flagged.
     pub archived: bool,
@@ -61,26 +62,24 @@ fn messages(
     conn: &Connection,
     session: &str,
     since: DateTime<Utc>,
-) -> Result<Vec<SessionMessage>, String> {
+) -> Result<(Vec<SessionMessage>, Vec<Option<String>>), String> {
     let broad = (since - chrono::Duration::seconds(1)).to_rfc3339();
     let mut stmt = conn
         .prepare(
-            "SELECT CASE WHEN notice_kind='turn_failure' THEN 'turn_failure' ELSE role END,content,tokens,timestamp FROM session_messages
+            "SELECT CASE WHEN notice_kind='turn_failure' THEN 'turn_failure' ELSE role END,content,tokens,timestamp,notice_kind FROM session_messages
         WHERE session_id=?1 AND (hidden=0 OR notice_kind='turn_failure') AND undone_at IS NULL AND role IN ('user','assistant')
           AND julianday(timestamp)>=julianday(?2) ORDER BY id LIMIT 20001",
         )
         .map_err(|e| e.to_string())?;
     let mapped = stmt
         .query_map(params![session, broad], |r| {
-            Ok(SessionMessage {
-                role: r.get(0)?,
-                content: r.get(1)?,
-                tokens: r.get(2)?,
-                timestamp: r.get(3)?,
-            })
+            Ok((SessionMessage {
+                role: r.get(0)?, content: r.get(1)?, tokens: r.get(2)?, timestamp: r.get(3)?,
+            }, r.get::<_, Option<String>>(4)?))
         })
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
+    let mut notice_kinds = Vec::new();
     let mut bytes = 0usize;
     let mut scanned = 0;
     for row in mapped {
@@ -88,7 +87,7 @@ fn messages(
         if scanned > 20_000 {
             return Err("history window too large".into());
         }
-        let row = row.map_err(|e| e.to_string())?;
+        let (mut row, notice_kind) = row.map_err(|e| e.to_string())?;
         let Ok(time) = DateTime::parse_from_rfc3339(&row.timestamp) else {
             continue;
         };
@@ -99,9 +98,11 @@ fn messages(
         if bytes > 8 * 1024 * 1024 {
             return Err("history window too large".into());
         }
+        row.content = crate::session_notice::display_text(&row.content, notice_kind.as_deref());
         out.push(row);
+        notice_kinds.push(notice_kind);
     }
-    Ok(out)
+    Ok((out, notice_kinds))
 }
 
 pub async fn get(
@@ -131,13 +132,14 @@ pub async fn get(
     if class == HistoryClass::Hidden {
         return Ok(None);
     }
-    let rows = messages(&conn, id, scope.since)?;
+    let (rows, notice_kinds) = messages(&conn, id, scope.since)?;
     let turns = rows.len();
     Ok((!rows.is_empty()).then(|| ReadSession {
         id: id.into(),
         class,
         last_active,
         rows,
+        notice_kinds,
         turns,
         archived,
     }))
@@ -264,7 +266,7 @@ pub async fn list(
         if class == HistoryClass::Hidden {
             continue;
         }
-        let visible = messages(&conn, &id, scope.since)?;
+        let (visible, _) = messages(&conn, &id, scope.since)?;
         if visible.is_empty() {
             continue;
         }
@@ -283,6 +285,7 @@ pub async fn list(
             class,
             last_active,
             rows: title,
+            notice_kinds: vec![],
             turns,
             archived,
         });

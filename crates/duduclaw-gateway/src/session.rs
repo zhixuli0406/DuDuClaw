@@ -2418,7 +2418,7 @@ impl SessionManager {
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let rows = tx
             .execute(
-                "UPDATE session_messages SET hidden = 0 WHERE id = ?1 AND session_id = ?2 AND notice_kind IS NULL",
+                "UPDATE session_messages SET hidden = 0 WHERE id = ?1 AND session_id = ?2 AND (notice_kind IS NULL OR notice_kind IN ('scheduled_result','reminder','proactive','employee_notice','agent_message','continued_from'))",
                 params![message_id, session_id],
             )
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
@@ -2449,7 +2449,7 @@ impl SessionManager {
             .prepare(
                 "SELECT id, role, content, tokens, timestamp
                  FROM session_messages
-                 WHERE session_id = ?1 AND hidden = 1 AND undone_at IS NULL AND notice_kind IS NULL
+                 WHERE session_id = ?1 AND hidden = 1 AND undone_at IS NULL AND (notice_kind IS NULL OR notice_kind IN ('scheduled_result','reminder','proactive','employee_notice','agent_message','continued_from'))
                    AND content LIKE ?2 ESCAPE '\\'
                  ORDER BY id DESC
                  LIMIT ?3",

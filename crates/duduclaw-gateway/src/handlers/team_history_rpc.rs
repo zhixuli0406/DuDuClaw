@@ -324,6 +324,12 @@ impl MethodHandler {
             };
             sessions.push(json!({"session_id":handle,"class":class,"channel":ch,"report":report,"title":title,"title_masked":external,"last_active":session.last_active,"turns":session.turns,"archived":session.archived}));
         }
+        if transcript.messages.len() != session.notice_kinds.len() {
+            return error("history_unavailable", "history unavailable", None);
+        }
+        for (message, kind) in transcript.messages.iter_mut().zip(session.notice_kinds) {
+            message.notice_kind = kind;
+        }
         if self.history_recheck(&db, ctx, &scope).is_err() {
             return self.history_denied(
                 ctx,

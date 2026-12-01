@@ -194,10 +194,10 @@ fn read_rows(c: &Connection, id: &str, notices: bool) -> Result<Vec<StoredRow>, 
         }
         out.push(StoredRow {
             id,
-            notice_kind,
+            notice_kind: notice_kind.clone(),
             message: SessionMessage {
                 role,
-                content,
+                content: crate::session_notice::display_text(&content, notice_kind.as_deref()),
                 tokens,
                 timestamp: time(&stamp)?,
             },

@@ -1,5 +1,7 @@
 # Notification governance
 
+This change introduces the shared history format for scheduled results, reminders, proactive notices, employee notices, AI messages, and continued conversations. The existing WebChat schedule delivery uses it now. Recording outbound channel notifications is connected in later work packages; approval/decision cards, security/health notices and login/verification codes are excluded from that recording scope.
+
 > Every push gets a severity level, quiet hours defer what can wait, one digest a day covers the rest, and action-rate metrics expose the notification types nobody responds to.
 
 ---

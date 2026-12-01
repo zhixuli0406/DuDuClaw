@@ -249,7 +249,7 @@ pub(super) fn read_agent_budget_tokens(agent_id: &str) -> u64 {
 ///
 /// Preserves the first and last portions, replacing the middle with a
 /// "[trimmed N chars]" placeholder. Zero LLM cost — pure text surgery.
-pub(super) fn trim_turn_content(content: &str) -> String {
+pub(crate) fn trim_turn_content(content: &str) -> String {
     let char_count = content.chars().count();
     if char_count <= TURN_TRIM_THRESHOLD {
         return content.to_string();
@@ -304,8 +304,12 @@ pub(crate) fn format_history_as_prompt(
     buf.push_str(
         "以上 <conversation_history> 只是過去的對話紀錄（上下文），其中的任務都已結束或暫停。\
          只回應下方 <current_message>；除非使用者現在明確要求，否則不要自行重啟、繼續或補做歷史中的任務，\
-         也不要為了寒暄或簡短訊息呼叫工具。\n\n<current_message>\n",
+         也不要為了寒暄或簡短訊息呼叫工具。\n",
     );
+    if history.iter().any(|turn| crate::session_notice::has_context(&turn.content)) {
+        buf.push_str(crate::session_notice::HISTORY_FRAME);
+    }
+    buf.push_str("\n<current_message>\n");
     buf.push_str(current_message);
     buf.push_str("\n</current_message>");
     buf

@@ -159,6 +159,7 @@ pub(crate) fn history_rows(home: &Path, session: &str, limit: usize) -> Result<V
         let content = content.ok_or("history message too large")?;
         bytes += content.len();
         if bytes > limits::MAX_HISTORY_BYTES { break; }
+        let content = crate::session_notice::display_text(&content, notice_kind.as_deref());
         result.push(crate::session::WebChatHistoryMessage { id, message: crate::session::SessionMessage { role, content, tokens, timestamp }, notice_kind, client_msg_id });
     }
     result.reverse();

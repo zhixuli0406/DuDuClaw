@@ -1562,8 +1562,7 @@ async fn deliver_cron_result_webchat(
             let response = crate::office_docs::process_history_deliverables(
                 response, &home_dir.join("agents").join(&task.agent_id), home_dir,
             ).await;
-            let body = crate::scheduled_webchat::format_body(&task.name, &response);
-            crate::scheduled_webchat::deliver(home_dir, &task.agent_id, session, &body).await
+            crate::scheduled_webchat::deliver_scheduled(home_dir, &task.agent_id, session, &task.name, &response).await
                 .map_err(CronDeliveryError::Failed)
         }
     };

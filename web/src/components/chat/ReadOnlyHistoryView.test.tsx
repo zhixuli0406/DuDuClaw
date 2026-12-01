@@ -54,3 +54,10 @@ it('renders failure notices as plain system status instead of staff replies', ()
   expect(container.querySelector('strong')).toBeNull();
   expect(screen.getByText('System notice').closest('li')).toHaveClass('text-destructive');
 });
+
+it('labels a stored schedule result without treating it as a failure', () => {
+  useConversationsStore.setState({readOnlyView:{...data,messages:[{...data.messages[0],role:'assistant',notice_kind:'scheduled_result',parts:[{t:'text',v:'daily\n\nDelivered report'}]}]}} as never);
+  renderWithProviders(<ReadOnlyHistoryView/>);
+  expect(screen.getByText('Scheduled result')).toBeInTheDocument();
+  expect(screen.queryByText('System notice')).not.toBeInTheDocument();
+});

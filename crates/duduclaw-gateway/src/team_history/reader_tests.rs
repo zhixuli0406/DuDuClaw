@@ -224,3 +224,20 @@ async fn manager_team_history_keeps_failure_notices_without_other_hidden_rows() 
     assert!(notices[0].content.starts_with(crate::channel_reply::TurnFailureReason::Timeout.text(None)));
     assert!(session.rows.iter().all(|row| row.content != "PRIVATE HIDDEN"));
 }
+
+#[tokio::test]
+async fn session_notice_team_reader_strips_before_projection_and_retains_kind() {
+    let (_home, sm, scope) = seeded().await;
+    let body = crate::session_notice::format_notice(crate::session_notice::NoticeKind::ScheduledResult,
+        "cron", "daily", "sales", "now", "notice payload");
+    sm.acquire().await.execute(
+        "INSERT INTO session_messages(session_id,role,content,timestamp,notice_kind) VALUES ('line:Ccustomer','assistant',?1,'1970-01-01T00:02:01Z','scheduled_result')",
+        [&body],
+    ).unwrap();
+    let session = get(&sm, &scope, "line:Ccustomer").await.unwrap().unwrap();
+    assert_eq!(session.rows.last().unwrap().content, "daily\n\nnotice payload");
+    assert_eq!(session.notice_kinds.last().unwrap().as_deref(), Some("scheduled_result"));
+    assert_eq!(session.rows.len(), session.notice_kinds.len());
+    let transcript = crate::team_history::mask::full_transcript(&session.rows, "user", "sales").unwrap();
+    assert!(!serde_json::to_string(&transcript).unwrap().contains("channel_notice"));
+}

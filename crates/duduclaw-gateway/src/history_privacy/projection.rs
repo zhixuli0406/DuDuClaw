@@ -53,6 +53,7 @@ pub fn own(rows: Vec<SessionMessage>, agent: &str) -> mask::Transcript {
                 prefix.to_owned()
             };
             mask::Message {
+                notice_kind: None,
                 sender_label: if m.role == "assistant" {
                     agent.into()
                 } else {

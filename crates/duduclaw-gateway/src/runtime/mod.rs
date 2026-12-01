@@ -931,6 +931,10 @@ pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], cu
         buf.push_str(">\n");
     }
     buf.push_str("</conversation_history>\n\n");
+    if history.iter().any(|turn| crate::session_notice::has_context(&turn.content)) {
+        buf.push_str(crate::session_notice::HISTORY_FRAME);
+        buf.push('\n');
+    }
     buf.push_str(current_message);
     buf
 }
