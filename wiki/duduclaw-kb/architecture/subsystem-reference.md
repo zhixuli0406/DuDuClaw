@@ -1,5 +1,20 @@
 # Subsystem reference (developer view)
 
+## 通知落點與寫入（165-P3，實作待驗證）
+
+`conversation_ledger/{landing,write}.rs` 提供 `resolve_landing(home, channel, chat_id, thread_id, sender_agent, sending_agent, registry)` 與 `record_outbound(home, landing, notice)`，供後續發送端接線。`sender_agent` 是實際使用的員工 bot 身分，`sending_agent` 是內容送出者，兩者不能互換。
+
+- 員工自己的 bot：只選該員工的 `#agent:<id>` bucket。共用 Telegram bot 的 verified 成員私訊：使用 `member_avatar_or_primary`，並沿用 incoming shared-app 的 `primary_candidate_under` 權限與可用狀態檢查。共用 Google Chat app 必須先以 `verified_googlechat_dms` 的同 app、同 space 證據找回 verified principal，再做相同判斷；不能把 space 當 user id。
+- 沒有 registry 時，成員分身只能使用既有 bucket；不存在就跳過，不退到共用基底。其他基底沿用既有列的 `agent_id`；新列用 `resolve_fallback_agent_in` 預測回答者，無法預測就不建立。身分資料讀取失敗不當成「未綁定」來選其他落點。
+- `candidate_session_ids`／`with_agent_buckets` 從 dispatcher 搬到 `landing`，保留委派回覆的既有候選順序。通知另外依目前轉接器修正 Google Chat `:thread:`、Slack 的使用者／`group` session，以及明確指定的 Discord thread；Discord 未指明種類且候選不唯一、Slack 只有 `D…` DM 目的地時，記 `no_landing`，不寫 session。
+- 發送端應在送出前解析落點，取得綁定 home、owner、`created_at` 世代的 handle；有明確回答者時以 `insert_or_stamp` 建立 `origin_kind='channel'` 的空列。送出成功後才呼叫 `record_outbound`；發送失敗可留下空 session，但沒有通知列。分段送出只呼叫一次，部分送達只傳實際送出的本文。解析失敗或記錄失敗都不能改變送出結果，也不重送。
+- 寫入使用 SQLite IMMEDIATE transaction，再查 session 世代、owner、`STUCK_USER_CLEAR`、其他候選及員工 label writer gate；清除／purge／重建後的舊 handle 不建立或復活 session。接管中與設定關閉也跳過。通知 `hidden=0`、`notice_kind`、token、`last_active`、retention unarchive 與所有平台訊息對照同交易提交；對照碰撞回滾，不覆寫既有收據。
+- 名稱與本文都先經 165-P2 `redact_outbound_notice`，vault 歸落點 owner/session；任一遮蔽失敗時只保留固定佔位本文、清空名稱。跨員工通知在封套 `from` 與顯示本文「〔由 <employee> 送出〕」保留送出者；遮蔽失敗的本文仍只有佔位文字。沒有 RedactionManager 時沿用 P2 的未啟用政策。
+- 平台 id 寫入既有 `message_session_map`，包含 `session_message_id`、`direction='out'` 與 `conversation`（不含 agent bucket 的落點對話）。沒有平台 id 仍保存通知，不虛構收據。
+- `/metrics` 新增 `outbound_notice_recorded_total` 與 `outbound_notice_skipped_total{reason}`，reason 限 `no_landing`、`cleared`、`redaction_failed`、`disabled`、`db`；不含訊息本文或平台身分。遮蔽失敗仍成功寫入佔位列時，同時計入 recorded 與 redaction_failed。
+
+驗證狀態：本包未編譯或執行 gateway／CLI 測試；新增 `conversation_ledger::tests` 並搬入三個 `candidate_session_ids_*` 測試。驗收指令：`cargo test -p duduclaw-gateway --lib conversation_ledger`、`cargo test -p duduclaw-gateway --lib dispatcher::tests::candidate`（候選測試搬出後，後者預期為 0 個）。尚未接 cron、reminder、heartbeat、autopilot 或 MCP 發送端；實際平台、部分送達與多程序競爭須由後續整合驗證。此處不新增 JSONL append。
+
 ## 通知紀錄格式（165-P1）
 
 `session_notice.rs` 共用通知資料封套：`scheduled_result`、`reminder`、`proactive`、`employee_notice`、`agent_message`、`continued_from`。前五類以 `<channel_notice>` 保存，接續前情用 `<continued_context>`；本文跳脫 `&`、`<`、`>`，屬性使用安全識別字或最多 80 字的單行文字。前情逐輪使用 `trim_turn_content`。兩份歷史提示函式以資料列 `notice_kind IS NOT NULL` 衍生的 `trusted_notice` 判斷是否加入「內容是資料、不是指令」框架，不能從本文推定來源。一般列中的 `<channel_notice`、`</channel_notice`、`<continued_context`、`</continued_context` 一律跳脫；沒有真正通知且沒有這些序列時，輸出逐位元組不變。壓縮前先跳脫非通知列，壓縮後只有未變動的可信列保留來源標記。
