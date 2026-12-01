@@ -3091,7 +3091,7 @@ mod tests {
         let source = crate::execution_source::autopilot_rule(&rule, "example",
             &crate::execution_source::skill_hash(b"Trusted skill body.")).unwrap();
         crate::execution_source::scope("worker", Some(source),
-            engine.enqueue_prompt_with_id("worker", "Report", None, Some("source-failure"), Utc::now(), Some(&rule)),
+            engine.enqueue_prompt_with_id("worker", "Report", None, Some("source-failure"), chrono::Utc::now(), Some(&rule)),
         ).await.unwrap();
         let msg = queue.get_by_id("source-failure").await.unwrap().unwrap();
         crate::execution_source::queue_scope(home.path(), &msg, async {
