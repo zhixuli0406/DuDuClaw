@@ -1166,3 +1166,19 @@ await rpc('odoo.access_set', { attachment_max_mb: 5, expected_hash: snapshot.has
 `me.member_keys.list {limit?, cursor?}` 另回傳 `policy:{allow_conversation_content,allow_mcp_scopes}`。對話內容開關只管建立金鑰時的授權；工具權限則每次呼叫都取金鑰原有範圍與目前 `allow_mcp_scopes` 的交集。重新開放某範圍後，建立時已有該範圍的舊金鑰也會恢復使用。
 
 `odoo.access_get {}` 在權限設定讀不到或格式有誤時，回傳 `{readable:false, message}`；此時 `odoo.access_set` 仍拒絕儲存。正常讀取與儲存的回應增加 `readable:true` 及 `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}`。兩個數字分別計算：已有分身且存有本人 Odoo 憑證的啟用中成員（包含待重新驗證的憑證），以及設定成代交辦人操作的 AI 員工。 這些數字僅供提示；計算失敗時，`follow_mode_impact` 為 `null`，讀取與儲存仍可成功，有效的設定變更仍會正常儲存。
+
+## 常設寄信授權設定：尚未開放
+
+目前已加入常設寄信授權的資料保存，設定服務與儀表板開關尚未接通，寄信仍沿用既有確認流程。手動加入下列設定不會啟用功能。
+
+`[approval.standing_send]` 預留設定契約如下：
+
+| 鍵 | 預設值／範圍 | 用途 |
+|---|---|---|
+| `enabled` | `false` | 管理員看過風險說明後才能開啟的總開關 |
+| `max_daily_per_grant` | `20`／1～200 | 每張授權的每日寄送上限不得超過此值 |
+| `max_grants_per_user` | `10`／1～50 | 每人的有效授權數上限 |
+| `max_valid_days` | `90`／1～365 | 授權有效天數的預設值與上限 |
+| `enabled_ack` | 無 | 開啟者的使用者 ID（`by`）與 RFC3339 時間（`at`），只由設定 RPC 寫入 |
+
+完整設定服務必須在設定讀不到、格式錯誤或開啟者不是啟用中的管理員時視為關閉，暫停授權但不刪除。開啟及風險確認須走管理員專用流程，原始設定編輯器須拒絕這些鍵。這些設定檢查尚未隨本次資料保存變更交付。

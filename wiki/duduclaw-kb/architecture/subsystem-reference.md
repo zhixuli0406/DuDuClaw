@@ -12,6 +12,15 @@ RM-156 (v1.82.0, implementation unverified): `channel_reply/failure_notice.rs` o
 > directory.
 
 
+## Unreleased (v1.87.0): standing-mail persistence (028-P21, M87-A1)
+
+- `crates/duduclaw-gateway/src/approval/standing_send/{mod,store}.rs`: typed grant/use records and transaction-scoped create, lookup/list, suspend, revoke (logical delete), expire, use insertion and write-once provider receipt. Mutations accept the caller's approval transaction and never commit independently; errors must propagate and abort that transaction. No stored row alone grants permission to send.
+- `approval/store.rs::migrate_standing_send`: M87-A1 appended after the existing schema initializers, in the same IMMEDIATE transaction. Adds `standing_send_grants` and `standing_send_uses` with idempotent DDL, no new schema version and no changes to old columns. Active/suspended grants share a partial unique owner/employee/tool/source-kind/source-ID key; each approval has at most one use. The use index supports company-timezone daily counts (the caller supplies the date).
+- Source bindings are immutable; terminal grants and usage evidence are retained. Suspension preserves the epoch and uniqueness slot; revocation increments the epoch once; expiration checks the deadline. Revoked/expired rows cannot return to active. Generic CRUD has no reactivation method: a future sample-confirmation flow can revoke the suspended grant and create a new grant in one transaction, retaining the old evidence. Any such flow must verify the new sample before calling storage.
+- `insert_use` enforces an existing approval, matching grant epoch, and, for authorized uses, active state, validity interval and stored daily cap. Refusals do not consume the cap. It does not implement payload/source matching or verify the actor; callers must perform those checks in the same transaction. Reads reject invalid stored values rather than skipping rows.
+- Tests are under `approval::standing_send::store`: migration repetition, v1.86 fixture upgrade preserving every old approval column, old SQL reads after upgrade, partial uniqueness, terminal states, revoke epoch, audit retention, atomic rollback, cap/expiry/stale evidence, invalid input and corrupt-row rejection. Written but not run in this package session: gateway/CLI build and tests are delegated to the owner. Downgrade is a SQL compatibility test only, not an old-binary run.
+- Integration still pending: execution-source attestation, matcher/accepts, settings and Active Admin risk acknowledgment, owner confirmation/RPC/UI, policy/identity suspension, per-send notification. This package adds no direct-send bypass and does not enable standing authorization.
+
 ## Unreleased (v1.86.0): shared employee entry gate (RM-210, 2026-11-27)
 
 Branch `fix/v186-entry-gate-20261127`. Plan: `.v186/recon-entry-gate.md` (git-ignored). Public description: `docs/features/05-security-defense.md` "A misconfigured employee is refused at every entry (v1.86)".

@@ -1084,3 +1084,9 @@ Personal Odoo credentials are sealed with the gateway's machine encryption key a
 | F3 | Mutations of `res.users.apikeys` and its dot descendants. |
 | F4 | Mutations of `mail` and every `mail.*` descendant; generic calls to `message_post`, `message_notify`, `message_subscribe`, `send_mail`, or `action_send_mail`. Use the dedicated note/message tools. |
 | F5 | Methods starting with `_`, plus `init` and `uninstall_hook`. |
+
+## Standing mail authorization: storage foundation
+
+Standing mail authorization now has durable grant and usage records. Each grant binds an owner, employee, mail tool, sender account, specific schedule or automation rule and its revision, optional skill and its revision, separate fixed To/Cc/Bcc lists, a subject constraint, daily cap, expiry and policy revision. Attachments are not allowed. Revocation increments the grant epoch; revoked and expired grants cannot be reactivated. Records remain available as evidence rather than being deleted.
+
+This change adds storage only. It does not enable standing sends, add a settings screen or change the existing mail confirmation flow. The complete feature must default to off, require an administrator to acknowledge the risk before enabling it, validate every send against the grant and notify the owner after every send. There is no unrestricted direct-send mode. Source matching, permission checks, notifications and the sample-confirmation/revocation interface are separate integration work.
