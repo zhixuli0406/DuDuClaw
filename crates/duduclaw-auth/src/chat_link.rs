@@ -63,6 +63,14 @@ pub enum MatchOutcome {
     Throttled,
 }
 
+/// Effective policy, not merely the stored enable bit. An acknowledgement by
+/// a suspended/demoted administrator cannot keep member self-linking enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemberLinkPolicy {
+    pub enabled: bool,
+    pub revision: i64,
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS chat_link_handshakes (
         id TEXT PRIMARY KEY,
@@ -79,7 +87,14 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS chat_link_attempts (
         sender_key BLOB NOT NULL, window_start INTEGER NOT NULL,
         failures INTEGER NOT NULL CHECK(failures > 0), blocked_until INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY(sender_key,window_start));")
+        PRIMARY KEY(sender_key,window_start));
+        CREATE TABLE IF NOT EXISTS chat_link_policy (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+        revision INTEGER NOT NULL CHECK(revision >= 0),
+        enabled_by TEXT, enabled_at INTEGER,
+        CHECK(enabled=0 OR (enabled_by IS NOT NULL AND enabled_at > 0)));
+        INSERT OR IGNORE INTO chat_link_policy(id,enabled,revision) VALUES(1,0,0);")
         .map_err(|e| e.to_string())
 }
 
@@ -126,12 +141,71 @@ fn global_key(db: &UserDb) -> Vec<u8> {
     hmac::sign(&db.remember_key, b"chat_link_global\0").as_ref().to_vec()
 }
 
-fn require_admin(conn: &Connection, user_id: &str) -> Result<()> {
-    let admin: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND role='admin' AND status='active')",
+fn read_member_policy(conn: &Connection) -> Result<MemberLinkPolicy> {
+    let (enabled, revision, by, at): (i64, i64, Option<String>, Option<i64>) = conn.query_row(
+        "SELECT enabled,revision,enabled_by,enabled_at FROM chat_link_policy WHERE id=1",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).map_err(|e| e.to_string())?;
+    if ![0, 1].contains(&enabled) || revision < 0 { return Err(DENIED.into()); }
+    let acknowledged = if enabled == 1 {
+        let by = by.filter(|by| !by.is_empty() && by != "system").ok_or(DENIED)?;
+        if at.is_none_or(|at| at <= 0) { return Err(DENIED.into()); }
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1
+            AND role='admin' AND status='active' AND must_change_password=0)",
+            [by], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())?
+    } else { false };
+    Ok(MemberLinkPolicy { enabled: enabled == 1 && acknowledged, revision })
+}
+
+pub fn member_policy(db: &UserDb) -> Result<MemberLinkPolicy> {
+    read_member_policy(&db.conn())
+}
+
+/// Only a gateway-authenticated Admin JWT may call this. Recheck the actor and
+/// credential epoch in the transaction; persist the policy and activity together.
+pub fn set_member_policy(db: &UserDb, actor: &str, credential_epoch: u64,
+    expected_revision: i64, enabled: bool, acknowledge_risk: bool) -> Result<MemberLinkPolicy> {
+    if actor.is_empty() || actor == "system" { return Err(DENIED.into()); }
+    let mut conn = db.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    crate::signin_members::live_admin(&tx, actor, credential_epoch)?;
+    require_eligible_member(&tx, actor)?;
+    let before = read_member_policy(&tx)?;
+    if before.revision != expected_revision { return Err("chat link policy changed".into()); }
+    if enabled && !before.enabled && !acknowledge_risk { return Err("chat link risk acknowledgement required".into()); }
+    let revision = before.revision.checked_add(1).ok_or(DENIED)?;
+    let now = Utc::now().timestamp();
+    tx.execute("UPDATE chat_link_policy SET enabled=?1,revision=?2,enabled_by=?3,enabled_at=?4 WHERE id=1",
+        params![enabled, revision, if enabled { Some(actor) } else { None },
+            if enabled { Some(now) } else { None }]).map_err(|e| e.to_string())?;
+    if !enabled {
+        // Re-enabling must not resurrect a code issued under the old permission.
+        tx.execute("UPDATE chat_link_handshakes SET status='rejected'
+            WHERE status IN ('waiting','matched') AND user_id NOT IN
+            (SELECT id FROM users WHERE role='admin' AND status='active')", [])
+            .map_err(|e| e.to_string())?;
+    }
+    let after = read_member_policy(&tx)?;
+    if after.enabled != enabled || after.revision != revision { return Err(DENIED.into()); }
+    crate::signin_members::audit(&tx, actor, "chat_link.member_policy_changed", "chat_link",
+        &serde_json::json!({"before": before, "after": after, "acknowledge_risk": acknowledge_risk}), now)?;
+    bump_acl_generation(&tx).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(after)
+}
+
+fn require_eligible_member(conn: &Connection, user_id: &str) -> Result<()> {
+    if user_id.is_empty() || user_id == "system" { return Err(DENIED.into()); }
+    let role: String = conn.query_row(
+        "SELECT role FROM users WHERE id=?1 AND status='active' AND must_change_password=0",
         [user_id], |r| r.get(0),
     ).map_err(|e| e.to_string())?;
-    if !admin { return Err(DENIED.into()); }
+    let policy = read_member_policy(conn)?;
+    match role.as_str() {
+        "admin" => {},
+        "manager" | "employee" if policy.enabled => {},
+        _ => return Err(DENIED.into()),
+    }
     let enforced = crate::mfa::read_enforcement(conn)?;
     if enforced && !crate::mfa::any_factor(conn, user_id)? { return Err(DENIED.into()); }
     Ok(())
@@ -144,14 +218,14 @@ fn expire(conn: &Connection, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Start only for a live Active Admin meeting the current MFA policy. The caller
+/// Start only for an eligible Active member meeting the current MFA policy. The caller
 /// supplies the authenticated dashboard session hash, not a request-body value.
 pub fn start(db: &UserDb, user_id: &str, channel: &str, session_hash: &str) -> Result<StartedHandshake> {
     if !CHANNELS.contains(&channel) || session_hash.is_empty() { return Err(DENIED.into()); }
     let mut conn = db.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let now = Utc::now().timestamp();
-    require_admin(&tx, user_id)?;
+    require_eligible_member(&tx, user_id)?;
     expire(&tx, now)?;
     let (waiting, starts): (i64, i64) = tx.query_row(
         "SELECT COUNT(CASE WHEN status='waiting' THEN 1 END),
@@ -245,6 +319,7 @@ pub fn match_code(
         }
     }
     let outcome = if let Some((id, user)) = found {
+        require_eligible_member(&tx, &user)?;
         if !is_private {
             tx.execute("UPDATE chat_link_handshakes SET status='rejected' WHERE id=?1", [&id])
                 .map_err(|e| e.to_string())?;
@@ -313,7 +388,7 @@ pub fn pending_ids(db: &UserDb, user_id: &str) -> Result<Vec<String>> {
 }
 
 /// Confirm using the same authenticated user/session as start. Rechecks live
-/// Admin/MFA eligibility and identity ownership inside the binding transaction.
+/// Member policy/MFA eligibility and identity ownership inside the binding transaction.
 /// The gateway must audit successful confirmation (`channel_identity_proven`).
 pub fn confirm(db: &UserDb, user_id: &str, handshake_id: &str, session_hash: &str) -> Result<ChatApprovalProof> {
     let mut conn = db.conn();
@@ -334,7 +409,7 @@ pub fn confirm(db: &UserDb, user_id: &str, handshake_id: &str, session_hash: &st
         || !CHANNELS.contains(&channel.as_str()) || principal.is_empty() || account.is_empty() || dm.is_empty() {
         return Err(DENIED.into());
     }
-    require_admin(&tx, user_id)?;
+    require_eligible_member(&tx, user_id)?;
     let conflict: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_identities
         WHERE channel=?1 AND channel_user_id=?2 AND user_id != ?3 AND verified != 0)",
         params![channel, principal, user_id], |r| r.get(0)).map_err(|e| e.to_string())?;

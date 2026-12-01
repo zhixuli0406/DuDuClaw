@@ -1,6 +1,8 @@
 # Approvals and answers in chat channels
 
-Use **Security settings → Approve in chat apps** for Telegram and Google Chat. All step-up categories start checked; unchecking one requires risk confirmation. Card lifetime is 1–720 hours. Personal edition shows this card read-only. Admins prove their identity under **My connections → Chat app links (administrator)** using the one-time-code handshake; **Cancel chat approval eligibility** clears only that proof. **Members** labels chat identities **Self-confirmed / Entered by administrator**. Chat links open `/approvals/confirm`: sign in if needed, then enter password + authenticator code to approve; rejection needs no password. Processed Inbox cards show **Decision maker** and the decision time.
+Member self-linking is off by default. An administrator can enable it under **My Connections → Chat account links** after acknowledging the risk; changes are audited. Employees and Managers with proofs still cannot decide the administrator approvals described here.
+
+Use **Security settings → Approve in chat apps** for Telegram and Google Chat. All step-up categories start checked; unchecking one requires risk confirmation. Card lifetime is 1–720 hours. Personal edition shows this card read-only. Admins prove their identity under **My connections → Chat account links** using the one-time-code handshake; **Revoke identity proof** clears only that proof. **Members** labels chat identities **Self-confirmed / Entered by administrator**. Chat links open `/approvals/confirm`: sign in if needed, then enter password + authenticator code to approve; rejection needs no password. Processed Inbox cards show **Decision maker** and the decision time.
 
 When an AI employee wants to take a high-risk action (today: a high-risk computer-use step), it can ask for a decision in the chat it is answering. The request has a full ID. Reply in the same bot account and the same conversation or thread with that ID:
 

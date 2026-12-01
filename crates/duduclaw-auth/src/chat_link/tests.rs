@@ -476,3 +476,119 @@ fn missing_mfa_or_throttle_store_denies() {
     db.conn().execute("DROP TABLE chat_link_attempts", []).unwrap();
     assert!(match_code(&db, "telegram", &parse_code(&h.code).unwrap(), PRINCIPAL, "bot", PRINCIPAL, "display", true).is_err());
 }
+
+fn enable_members(db: &UserDb, actor: &str) {
+    let epoch = db.live_user_context(actor).unwrap().unwrap().credential_epoch;
+    let revision = member_policy(db).unwrap().revision;
+    set_member_policy(db, actor, epoch, revision, true, true).unwrap();
+}
+
+#[test]
+fn employee_can_link_own_chat() {
+    let (db, _home, actor) = fixture();
+    enable_members(&db, &actor);
+    for (role, channel, principal, dm) in [
+        (UserRole::Employee, "telegram", PRINCIPAL, PRINCIPAL),
+        (UserRole::Manager, "googlechat", "users/42", "spaces/private"),
+    ] {
+        let uid = db.create_user(&format!("{role}@example.com"), "Same display name", "test-password", role).unwrap().id;
+        let h = start(&db, &uid, channel, SESSION).unwrap();
+        assert_eq!(match_code(&db, channel, &parse_code(&h.code).unwrap(), principal,
+            "bot", dm, "Admin", true).unwrap(), MatchOutcome::Matched);
+        assert!(db.approval_proofs(&uid).unwrap().is_empty());
+        assert!(confirm(&db, &actor, &h.handshake_id, SESSION).is_err());
+        assert!(confirm(&db, &uid, &h.handshake_id, "other-session").is_err());
+        let proof = confirm(&db, &uid, &h.handshake_id, SESSION).unwrap();
+        assert_eq!(proof.channel_user_id, principal);
+        assert_eq!(proof.proof_dm, dm);
+        assert_eq!(db.approval_proof(&uid, channel).unwrap(), Some(proof));
+        assert_eq!(db.live_user_context(&uid).unwrap().unwrap().role, role);
+    }
+}
+
+#[test]
+fn member_policy_default_off_requires_live_admin_ack_and_revision() {
+    let (db, _home, actor) = fixture();
+    let member = db.create_user("employee@example.com", "Employee", "test-password", UserRole::Employee).unwrap();
+    let epoch = db.live_user_context(&actor).unwrap().unwrap().credential_epoch;
+    assert_eq!(member_policy(&db).unwrap(), MemberLinkPolicy { enabled: false, revision: 0 });
+    assert!(start(&db, &member.id, "telegram", SESSION).is_err());
+    assert!(set_member_policy(&db, &member.id, member.credential_epoch, 0, true, true).is_err());
+    assert!(set_member_policy(&db, "system", epoch, 0, true, true).is_err());
+    assert!(set_member_policy(&db, &actor, epoch + 1, 0, true, true).is_err());
+    assert!(set_member_policy(&db, &actor, epoch, 1, true, true).is_err());
+    assert!(set_member_policy(&db, &actor, epoch, 0, true, false).is_err());
+    assert!(!member_policy(&db).unwrap().enabled);
+    enable_members(&db, &actor);
+    assert!(member_policy(&db).unwrap().enabled);
+    assert!(set_member_policy(&db, &actor, epoch, 0, false, false).is_err());
+    assert_eq!(db.query_audit_log(Some(&actor), Some("chat_link.member_policy_changed"), 10).unwrap().len(), 1);
+}
+
+#[test]
+fn mfa_enforced_member_without_factor_refused() {
+    let (db, _home, actor) = fixture();
+    enable_members(&db, &actor);
+    let member = db.create_user("employee@example.com", "Employee", "test-password", UserRole::Employee).unwrap();
+    let h = begin(&db, &member.id);
+    receive(&db, &h.code, PRINCIPAL, true);
+    db.conn().execute("UPDATE mfa_policy_state SET enforced=1 WHERE id=1", []).unwrap();
+    assert!(start(&db, &member.id, "telegram", SESSION).is_err());
+    assert!(confirm(&db, &member.id, &h.handshake_id, SESSION).is_err());
+    assert!(db.approval_proofs(&member.id).unwrap().is_empty());
+}
+
+#[test]
+fn member_policy_off_invalidates_pending_but_preserves_revocation() {
+    let (db, _home, actor) = fixture();
+    enable_members(&db, &actor);
+    let member = db.create_user("employee@example.com", "Employee", "test-password", UserRole::Employee).unwrap();
+    prove(&db, &member.id);
+    let h = begin(&db, &member.id);
+    receive(&db, &h.code, "22222", true);
+    let epoch = db.live_user_context(&actor).unwrap().unwrap().credential_epoch;
+    set_member_policy(&db, &actor, epoch, 1, false, false).unwrap();
+    assert!(start(&db, &member.id, "telegram", SESSION).is_err());
+    assert!(confirm(&db, &member.id, &h.handshake_id, SESSION).is_err());
+    assert!(db.clear_approval_proof(&member.id, "telegram", PRINCIPAL).unwrap());
+    enable_members(&db, &actor);
+    assert!(confirm(&db, &member.id, &h.handshake_id, SESSION).is_err());
+    assert_eq!(status(&db, &member.id, &h.handshake_id).unwrap().unwrap().status, HandshakeStatus::Rejected);
+}
+
+#[test]
+fn member_policy_rechecks_ack_and_live_member_on_match_and_confirm() {
+    let (db, _home, actor) = fixture();
+    enable_members(&db, &actor);
+    let member = db.create_user("employee@example.com", "Employee", "test-password", UserRole::Employee).unwrap();
+    let h = begin(&db, &member.id);
+    db.conn().execute("UPDATE users SET role='manager' WHERE id=?1", [&actor]).unwrap();
+    assert!(!member_policy(&db).unwrap().enabled);
+    assert!(start(&db, &member.id, "telegram", SESSION).is_err());
+    assert!(match_code(&db, "telegram", &parse_code(&h.code).unwrap(), PRINCIPAL,
+        "bot", PRINCIPAL, "Admin", true).is_err());
+    db.conn().execute("UPDATE users SET role='admin' WHERE id=?1", [&actor]).unwrap();
+    receive(&db, &h.code, PRINCIPAL, true);
+    for state in ["suspended", "offboarded"] {
+        db.conn().execute("UPDATE users SET status=?1 WHERE id=?2", params![state, member.id]).unwrap();
+        assert!(confirm(&db, &member.id, &h.handshake_id, SESSION).is_err());
+    }
+    assert!(db.approval_proofs(&member.id).unwrap().is_empty());
+}
+
+#[test]
+fn member_policy_unreadable_and_audit_failure_fail_closed() {
+    let (db, _home, actor) = fixture();
+    let epoch = db.live_user_context(&actor).unwrap().unwrap().credential_epoch;
+    db.conn().execute_batch("CREATE TRIGGER fail_policy_audit BEFORE INSERT ON auth_audit_log
+        BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
+    assert!(set_member_policy(&db, &actor, epoch, 0, true, true).is_err());
+    assert_eq!(member_policy(&db).unwrap(), MemberLinkPolicy { enabled: false, revision: 0 });
+    let h = begin(&db, &actor);
+    receive(&db, &h.code, PRINCIPAL, true);
+    db.conn().execute("DELETE FROM chat_link_policy", []).unwrap();
+    assert!(member_policy(&db).is_err());
+    assert!(start(&db, &actor, "telegram", SESSION).is_err());
+    assert!(confirm(&db, &actor, &h.handshake_id, SESSION).is_err());
+    assert!(db.approval_proofs(&actor).unwrap().is_empty());
+}
