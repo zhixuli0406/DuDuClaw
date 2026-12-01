@@ -459,6 +459,8 @@ impl UserDb {
         // RM-135: first-Admin setup codes; its triggers read users and every
         // MFA factor table, so it runs after all of them exist.
         crate::mfa::bootstrap::migrate(&conn)?;
+        // M87-U1 / 216-P1: additive member self-create tables (after department grants).
+        crate::self_create::migrate(&conn)?;
         Ok(())
     }
 

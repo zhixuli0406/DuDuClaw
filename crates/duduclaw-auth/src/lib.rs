@@ -10,6 +10,7 @@ pub mod credential_changes;
 pub mod chat_link;
 pub mod db;
 pub mod dept_grants;
+pub mod self_create;
 pub mod jwt;
 pub mod google_delegate_attestation;
 pub mod google_identity;
