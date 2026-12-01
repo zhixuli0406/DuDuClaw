@@ -34,6 +34,22 @@ const MAX_SOCKET_NEW_SESSIONS: usize = 256;
 static WEBCHAT_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_TOTAL_WEBCHAT_CONNECTIONS));
 
+/// Closed set of host-issued conversation card kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardKind {
+    Approval,
+    Task,
+}
+
+/// Reference metadata only. Readers must fetch content through an authorized RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardRef {
+    pub kind: CardKind,
+    pub id: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
 /// WebSocket message envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -193,6 +209,9 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conv: Option<String>,
     },
+    /// Server → Client: a host-issued card for the originating conversation.
+    #[serde(rename = "card")]
+    Card { conv: String, card: CardRef },
     /// Server → Client: assistant finished responding.
     #[serde(rename = "assistant_done")]
     AssistantDone {
@@ -242,6 +261,10 @@ pub enum ChatMessage {
         /// dashboard can show a card that links to it. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<serde_json::Value>,
+        /// All references issued this turn, including cards already decided.
+        /// No card content or state is carried on this wire surface.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cards: Option<Vec<CardRef>>,
     },
     /// Server → Client: error occurred.
     #[serde(rename = "error")]
@@ -2378,6 +2401,62 @@ mod tests {
     }
 
     #[test]
+    fn card_frame_carries_only_kind_and_id() {
+        for kind in [CardKind::Approval, CardKind::Task] {
+            let card = CardRef {
+                kind,
+                id: "card-1".into(),
+                at: "2026-12-02T08:00:00Z".parse().unwrap(),
+            };
+            let frame = ChatMessage::Card { conv: "c-42".into(), card: card.clone() };
+            let value = serde_json::to_value(&frame).unwrap();
+            // The timestamp is reference metadata, never a content snapshot.
+            assert_eq!(value, serde_json::json!({
+                "type": "card", "conv": "c-42",
+                "card": { "kind": card.kind, "id": "card-1", "at": "2026-12-02T08:00:00Z" },
+            }));
+            let decoded: ChatMessage = serde_json::from_value(value).unwrap();
+            assert!(matches!(decoded, ChatMessage::Card { conv, card: actual }
+                if conv == "c-42" && actual == card));
+        }
+        assert!(serde_json::from_value::<CardRef>(serde_json::json!({
+            "kind": "unknown", "id": "card-1", "at": "2026-12-02T08:00:00Z",
+        })).is_err());
+    }
+
+    #[test]
+    fn assistant_done_cards_optional() {
+        // Older servers omit cards, and older readers ignore the new field.
+        let legacy = serde_json::json!({
+            "type": "assistant_done", "content": "done", "tokens_used": 0,
+            "task": { "id": "task-1", "agent": "finance" },
+        });
+        let mut done: ChatMessage = serde_json::from_value(legacy.clone()).unwrap();
+        let without = serde_json::to_value(&done).unwrap();
+        assert!(without.get("cards").is_none());
+        assert_eq!(without["task"], legacy["task"]);
+        if let ChatMessage::AssistantDone { cards, .. } = &mut done {
+            *cards = Some(vec![CardRef {
+                kind: CardKind::Task,
+                id: "task-1".into(),
+                at: "2026-12-02T08:00:00Z".parse().unwrap(),
+            }]);
+        } else {
+            panic!("expected assistant_done");
+        }
+        let value = serde_json::to_value(&done).unwrap();
+        assert_eq!(value["cards"], serde_json::json!([
+            { "kind": "task", "id": "task-1", "at": "2026-12-02T08:00:00Z" },
+        ]));
+        #[derive(Deserialize)]
+        struct LegacyDone { content: String, tokens_used: u32, task: Option<serde_json::Value> }
+        let old: LegacyDone = serde_json::from_value(value).unwrap();
+        assert_eq!(old.content, "done");
+        assert_eq!(old.tokens_used, 0);
+        assert_eq!(old.task, Some(legacy["task"].clone()));
+    }
+
+    #[test]
     fn assistant_done_echoes_conv_and_skips_when_absent() {
         // With a nonce, the wire carries `conv` so the browser can attribute the
         // reply to the originating conversation.
@@ -2396,6 +2475,7 @@ mod tests {
                 kinds: vec!["summary".into()],
             }),
             task: None,
+            cards: None,
         };
         let json = serde_json::to_string(&with).expect("serialize");
         assert!(
@@ -2427,6 +2507,7 @@ mod tests {
             citations: None,
             thinking: None,
             task: None,
+            cards: None,
         };
         let json = serde_json::to_string(&without).expect("serialize");
         assert!(
@@ -2471,6 +2552,7 @@ mod tests {
             }]),
             thinking: None,
             task: None,
+            cards: None,
         };
         let v: serde_json::Value = serde_json::to_value(&done).expect("serialize");
         assert_eq!(v["type"], "assistant_done");
@@ -2500,6 +2582,7 @@ mod tests {
             citations: None,
             thinking: None,
             task: None,
+            cards: None,
         };
         let json = serde_json::to_string(&done).expect("serialize");
         assert!(

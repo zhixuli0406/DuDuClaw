@@ -21,7 +21,7 @@ import {
   type TurnThinking,
 } from './chat-thinking';
 
-import { IN_TURN_FRAME_TYPES, parseChatArtifact, parseComputerWatch, shouldRenderFrame, type ComputerWatchRef } from './chat-frames';
+import { IN_TURN_FRAME_TYPES, parseChatArtifact, parseComputerWatch, parseCardRef, parseCardRefs, shouldRenderFrame, type CardRef, type ComputerWatchRef } from './chat-frames';
 
 export * from './chat-thinking';
 export * from './chat-frames';
@@ -101,6 +101,8 @@ export interface ChatMessage {
   readonly agentName?: string;
   /** A task this reply created (`/交辦`, from `assistant_done.task`). */
   readonly task?: AssignedTaskRef;
+  /** References from host card frames; contents are fetched separately. */
+  readonly cards?: readonly CardRef[];
   readonly computerWatch?: ComputerWatchRef;
   /** The turn's thinking (wall time, tokens, masked blocks) — in memory only,
    *  never part of the stored history. */
@@ -120,6 +122,17 @@ export function parseAssignedTask(raw: unknown): AssignedTaskRef | undefined {
   const { id, agent } = raw as { id?: unknown; agent?: unknown };
   if (typeof id !== 'string' || !id || typeof agent !== 'string' || !agent) return undefined;
   return { id, agent };
+}
+
+/** A turn may repeat its live references in assistant_done; keep one per kind/id. */
+function mergeCardRefs(current: readonly CardRef[] = [], incoming: readonly CardRef[]): CardRef[] {
+  const cards = [...current];
+  for (const card of incoming) {
+    const index = cards.findIndex(value => value.kind === card.kind && value.id === card.id);
+    if (index < 0) cards.push(card);
+    else cards[index] = card;
+  }
+  return cards;
 }
 
 /** A file selected for upload, already read into base64. */
@@ -946,6 +959,24 @@ export const useChatStore = create<ChatStore>((set, get) => {
             break;
           }
 
+          case 'card': {
+            const card = parseCardRef(data.card);
+            if (!card || !get().isStreaming || data.conv !== get().convId) break;
+            set((state) => {
+              const messages = [...state.messages];
+              const slot = replySlot(messages, targetTurnId);
+              const last = messages[slot];
+              if (last?.role === 'assistant') {
+                messages[slot] = { ...last, cards: mergeCardRefs(last.cards, [card]) };
+              } else {
+                messages.splice(slot, 0, { id: nextId(), turnId: targetTurnId ?? undefined,
+                  role: 'assistant', content: '', timestamp: Date.now(), cards: [card] });
+              }
+              return { messages };
+            });
+            break;
+          }
+
           case 'computer_watch': {
             const computerWatch = parseComputerWatch(data);
             if (!computerWatch || !get().isStreaming || data.conv !== get().convId) break;
@@ -975,12 +1006,15 @@ export const useChatStore = create<ChatStore>((set, get) => {
               ...(typeof data.agent_name === 'string' && data.agent_name ? { agentName: data.agent_name } : {}),
             };
             const thinkingMeta = parseThinkingDoneMeta(data.thinking);
+            const cards = parseCardRefs(data.cards);
             const assignedTask = parseAssignedTask(data.task);
             const taskField = assignedTask ? { task: assignedTask } : {};
             set((state) => {
               const msgs = finishMessage(state.messages, targetTurnId, 'done');
               const slot = replySlot(msgs, targetTurnId);
               const last = msgs[slot];
+              const mergedCards = mergeCardRefs(last?.role === 'assistant' ? last.cards : undefined, cards);
+              const cardsField = mergedCards.length ? { cards: mergedCards } : {};
               // The turn's thinking moves onto its reply; the wall time ends now.
               const thinking = state.thinking
                 ? { thinking: finishTurnThinking(state.thinking, Date.now(), thinkingMeta) }
@@ -996,6 +1030,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                   ...answeredBy,
                   ...thinking,
                   ...taskField,
+                  ...cardsField,
                 };
               } else {
                 msgs.splice(slot, 0, {
@@ -1010,6 +1045,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                   ...answeredBy,
                   ...thinking,
                   ...taskField,
+                  ...cardsField,
                 });
               }
               return {
