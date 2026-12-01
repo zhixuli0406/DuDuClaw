@@ -162,6 +162,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 citations: None,
                 thinking: None,
                 task: None,
+                cards: None,
             };
             if let Ok(json) = serde_json::to_string(&done) {
                 let _ = sink.send(Message::Text(json.into())).await;
@@ -258,6 +259,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 citations: None,
                 thinking: None,
                 task: task.map(|t| serde_json::json!({ "id": t.id, "agent": t.agent })),
+                cards: None,
             };
             if let Ok(json) = serde_json::to_string(&done) {
                 let _ = sink.send(Message::Text(json.into())).await;
@@ -612,6 +614,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         citations,
         thinking: thinking_meta.build(),
         task: None,
+        cards: None,
     };
     if let Ok(json) = serde_json::to_string(&done) {
         if !guarded.still_valid().await {
