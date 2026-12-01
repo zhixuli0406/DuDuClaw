@@ -501,8 +501,10 @@ mod tests {
             std::fs::write(home.path().join("config.toml"), config).unwrap();
             let payload = gmail_payload(&agent);
             // A task-local id alone cannot attest a live registered owner.
-            let id = duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("missing-gmail-turn".into()),
-                request_confirmation(&broker, &agent, "gmail_send_draft", "Confirm Gmail", payload.clone()),
+            // Legacy approver cards require a complete origin when either id is present.
+            let id = duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("gmail-fallback-session".into()),
+                duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("missing-gmail-turn".into()),
+                    request_confirmation(&broker, &agent, "gmail_send_draft", "Confirm Gmail", payload.clone())),
             ).await.unwrap();
             let rec = broker.get(&id).await.unwrap().unwrap();
             assert_eq!(rec.action_kind, "mcp_call");
@@ -522,8 +524,9 @@ mod tests {
         let broker = ApprovalBroker::open(home.path()).unwrap();
         let mut payload = gmail_payload(&agent);
         payload["arguments"]["draft_id"] = json!("changed-after-grant");
-        let id = duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("gmail-invalid-grant".into()),
-            request_confirmation(&broker, &agent, "gmail_send_draft", "Confirm Gmail", payload),
+        let id = duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("gmail-error-session".into()),
+            duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("gmail-invalid-grant".into()),
+                request_confirmation(&broker, &agent, "gmail_send_draft", "Confirm Gmail", payload)),
         ).await.unwrap();
         let rec = broker.get(&id).await.unwrap().unwrap();
         assert!(rec.binding.is_none());

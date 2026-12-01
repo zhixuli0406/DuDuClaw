@@ -54,7 +54,7 @@ pub(crate) struct ConfirmPolicy {
     pub(crate) agents: BTreeMap<String, CategoryPolicy>,
     pub(crate) internal_domains: Vec<String>,
     pub(crate) loosened_ack: Option<LoosenedAck>,
-    mail_enabled: bool,
+    pub(crate) mail_enabled: bool,
     pub(crate) forbid_self_approval: bool,
 }
 
@@ -145,8 +145,15 @@ fn boolean(table: Option<&toml::Table>, key: &str, default: bool) -> Result<bool
 }
 
 fn read(home: &Path) -> Result<ConfirmPolicy, ConfigError> {
-    let raw = std::fs::read_to_string(home.join("config.toml"))
-        .map_err(|_| ConfigError("cannot read config.toml"))?;
+    let path = home.join("config.toml");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        // Only a truly absent file uses factory values, never a dangling link.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => return parse(None),
+        Err(_) => return Err(ConfigError("cannot read config.toml")),
+    };
     let root: toml::Table = raw.parse().map_err(|_| ConfigError("cannot parse config.toml"))?;
     let approval = section(&root, "approval")?;
     let mut cfg = parse(approval.and_then(|table| table.get("confirm_policy")))?;
@@ -155,8 +162,8 @@ fn read(home: &Path) -> Result<ConfirmPolicy, ConfigError> {
     Ok(cfg)
 }
 
-/// Every read/parse/validation error closes the complete new policy. Legacy
-/// mail_requester eligibility remains independent for v1.86 compatibility.
+/// Absence uses factory defaults. Every read/parse/validation error closes the
+/// complete policy, including legacy mail_requester owner eligibility.
 pub(crate) fn load(home: &Path) -> ConfirmPolicy {
     read(home).unwrap_or_else(|_| ConfirmPolicy::closed())
 }
@@ -296,7 +303,6 @@ mod tests {
     fn unreadable_or_malformed_is_all_approver() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("config.toml");
-        all_approver(&load(home.path()));
         for raw in ["[broken", "approval=false", "security=false",
             "[approval]\nforbid_self_approval='false'",
             "[security]\nmail_requester_approval='true'",
@@ -313,14 +319,22 @@ mod tests {
     }
 
     #[test]
-    fn readable_config_without_table_uses_factory_defaults() {
+    fn absent_file_or_table_uses_factory_defaults() {
         let home = tempfile::tempdir().unwrap();
-        std::fs::write(home.path().join("config.toml"), "").unwrap();
-        let cfg = load(home.path());
-        assert_eq!(cfg.mode("alice", MailExternal), ConfirmMode::Owner);
-        assert_eq!(cfg.mode("alice", MailInternal), ConfirmMode::Owner);
-        assert_eq!(cfg.mode("alice", ChatOnBehalf), ConfirmMode::Owner);
-        assert_eq!(cfg.mode("alice", OdooMessage), ConfirmMode::Approver);
+        for raw in [None, Some(""), Some("[approval]\nconfirm_policy={}")] {
+            if let Some(raw) = raw {
+                std::fs::write(home.path().join("config.toml"), raw).unwrap();
+            }
+            let cfg = load(home.path());
+            assert!(cfg.mail_enabled);
+            assert!(!cfg.forbid_self_approval);
+            for category in CATEGORIES {
+                let expected = if matches!(category, MailExternal | MailInternal | ChatOnBehalf) {
+                    ConfirmMode::Owner
+                } else { ConfirmMode::Approver };
+                assert_eq!(cfg.mode("alice", category), expected, "{raw:?}/{category:?}");
+            }
+        }
     }
 
     #[cfg(unix)]

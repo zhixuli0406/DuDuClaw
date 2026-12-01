@@ -393,7 +393,7 @@ async fn company_and_agent_confirm_policy_revalidated() {
     }
     std::fs::remove_file(f.home.path().join("config.toml")).unwrap();
     rebind(&f, &mut rec);
-    assert!(eligible(f.home.path(), &rec).is_none());
+    assert!(eligible(f.home.path(), &rec).is_some());
 }
 
 #[tokio::test]

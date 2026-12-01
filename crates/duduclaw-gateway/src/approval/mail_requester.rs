@@ -14,22 +14,10 @@ pub(crate) fn adapter_audience(channel: &str, chat_type: Option<&str>) -> super:
     }
 }
 
-/// Owner-selected default-on. Only absence defaults; unreadable or malformed
-/// configuration (including a non-boolean value) never grants chat authority.
+/// Legacy mail switch, read through the shared fail-closed policy loader.
+/// Eligibility also checks the effective category policy for this employee.
 pub(crate) fn enabled(home: &Path) -> bool {
-    let raw = match std::fs::read_to_string(home.join("config.toml")) {
-        Ok(raw) => raw,
-        Err(e) => return e.kind() == std::io::ErrorKind::NotFound
-            && std::fs::symlink_metadata(home.join("config.toml"))
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-    };
-    let Ok(table) = raw.parse::<toml::Table>() else { return false; };
-    let Some(security) = table.get("security") else { return true; };
-    let Some(security) = security.as_table() else { return false; };
-    match security.get("mail_requester_approval") {
-        None => true,
-        Some(value) => value.as_bool().unwrap_or(false),
-    }
+    super::confirm_policy::load(home).mail_enabled
 }
 
 /// Mail-specific authority snapshot, in addition to the standard policy
@@ -58,7 +46,9 @@ pub(crate) fn requester_user(home: &Path, context: &DecisionContext, agent: &str
 /// Only the gateway's mail route creates this binding and stamps on_behalf_of
 /// from the live turn registry. Legacy/unattributed requests remain Admin-only.
 pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> bool {
-    if !enabled(home) || crate::on_behalf_of::self_approval::enabled(home)
+    // Until domain classification is wired, the shared tool category treats
+    // all mail as external, even when internal_domains is configured.
+    if !super::owner_confirm::owner_tool_enabled(home, &rec.agent_id, "mail_send")
         || rec.request_kind != RequestKind::Approval
         || !matches!(rec.action_kind.as_str(), "bound_action" | "mcp_call")
         || rec.payload["name"] != "mail_send" || !rec.payload["egress_guard"].is_object() {
@@ -252,13 +242,57 @@ pub(crate) mod tests {
             ("[security]\nmail_requester_approval=true",true),
             ("[security]\nmail_requester_approval=false",false),
             ("[security]\nmail_requester_approval='true'",false),
-            ("[security",false), ("security=false",false)] {
+            ("[security",false), ("security=false",false),
+            ("[approval.confirm_policy]\nunknown='owner'",false)] {
             std::fs::write(home.path().join("config.toml"), raw).unwrap();
             assert_eq!(enabled(home.path()), expected, "{raw}");
         }
         std::fs::remove_file(home.path().join("config.toml")).unwrap();
         std::fs::create_dir(home.path().join("config.toml")).unwrap();
         assert!(!enabled(home.path()));
+    }
+
+    async fn assert_confirm_policy_denies_owner(config: &str) {
+        let f = Fixture::new();
+        let (pending, _) = f.request("mail_send").await;
+        let (approved, grant) = f.request("mail_send").await;
+        let rec = f.broker.get(&pending).await.unwrap().unwrap();
+        assert!(eligible(f.home.path(), &rec));
+        f.broker.decide_bound(&approved, &f.context, true).await.unwrap();
+        std::fs::write(f.home.path().join("config.toml"), config).unwrap();
+        // Tightening applies to pending decisions and already-approved dispatch.
+        assert!(!eligible(f.home.path(), &rec));
+        assert!(f.broker.decide_bound(&pending, &f.context, true).await.is_err());
+        assert!(verify_and_consume(&f.broker, &approved, &grant).await.is_err());
+        let (fresh, _) = f.request("mail_send").await;
+        assert!(!eligible(f.home.path(), &f.broker.get(&fresh).await.unwrap().unwrap()));
+        assert!(f.broker.decide_bound(&fresh, &f.context, true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mail_requester_company_approver_denies_owner() {
+        // P13 is not wired: even a matching configured domain remains external.
+        assert_confirm_policy_denies_owner("[approval.confirm_policy]\nmail_external='approver'\ninternal_domains=['example.com']").await;
+    }
+
+    #[tokio::test]
+    async fn mail_requester_employee_approver_denies_owner() {
+        assert_confirm_policy_denies_owner("[approval.confirm_policy]\nmail_external='owner'\n[approval.confirm_policy.agents.alice]\nmail_external='approver'").await;
+    }
+
+    #[tokio::test]
+    async fn mail_requester_owner_default_allows_decision() {
+        let f = Fixture::new();
+        for config in [None, Some(""), Some("[approval]\nconfirm_policy={}"),
+            Some("[approval.confirm_policy.agents.bob]\nmail_external='approver'")] {
+            if let Some(config) = config {
+                std::fs::write(f.home.path().join("config.toml"), config).unwrap();
+            }
+            let (id, grant) = f.request("mail_send").await;
+            assert!(eligible(f.home.path(), &f.broker.get(&id).await.unwrap().unwrap()));
+            f.broker.decide_bound(&id, &f.context, true).await.unwrap();
+            verify_and_consume(&f.broker, &id, &grant).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -321,7 +355,9 @@ pub(crate) mod tests {
             let (id, _) = f.request(tool).await;
             assert!(f.broker.decide_bound(&id, &f.context, true).await.is_err());
         }
-        for raw in ["[security]\nmail_requester_approval=false", "[broken", "[security]\nmail_requester_approval=1"] {
+        for raw in ["[security]\nmail_requester_approval=false", "[broken", "[security]\nmail_requester_approval=1",
+            "[approval.confirm_policy]\nunknown='owner'",
+            "[approval.confirm_policy.agents.alice]\nmail_external='invalid'"] {
             std::fs::write(f.home.path().join("config.toml"), raw).unwrap();
             let (id, _) = f.request("mail_send").await;
             assert!(f.broker.decide_bound(&id, &f.context, true).await.is_err());

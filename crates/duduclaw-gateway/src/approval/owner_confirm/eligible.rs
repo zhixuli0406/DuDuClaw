@@ -7,6 +7,7 @@ use super::{category, Category};
 use super::super::{ApprovalRecord, ConversationAudience, DecisionContext, RequestKind,
     action_grant::ActionGrant};
 use crate::google_workspace::drive_write_policy::{self, ApprovalMode};
+use super::super::confirm_policy::{self, ConfirmMode};
 
 /// Produced only after live identity and binding checks. This is not a stored
 /// grant: decision and consumption must re-run eligibility.
@@ -19,6 +20,21 @@ pub(crate) struct OwnerProof {
 impl OwnerProof {
     pub(crate) fn user_id(&self) -> &str { &self.user_id }
     pub(crate) fn category(&self) -> Category { self.category }
+}
+
+/// Creation preflight; final record eligibility uses the same live policy.
+pub(crate) fn owner_tool_enabled(home: &Path, agent: &str, tool: &str) -> bool {
+    let Some(category) = super::category::category_for_tool(tool) else { return false; };
+    let policy = confirm_policy::load(home);
+    if policy.forbid_self_approval { return false; }
+    if category == Category::DriveWrite {
+        let Some(action) = drive_write_policy::action_for_tool(tool) else { return false; };
+        let drive = drive_write_policy::load(home);
+        // Preserve RM-131's independent member/two-person workflow and scope.
+        drive.action_enabled(action) && drive.approval_for(action) == ApprovalMode::Member
+    } else {
+        policy.mode(agent, category) == ConfirmMode::Owner
+    }
 }
 
 /// Shared with the legacy requester-mail route. Never resolve display names,
@@ -68,18 +84,7 @@ pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> Option<OwnerProof> 
     }
     let category = category(rec)?;
     let tool = rec.payload["name"].as_str()?;
-    let policy = super::super::confirm_policy::load(home);
-    if policy.forbid_self_approval { return None; }
-    if category == Category::DriveWrite {
-        let action = drive_write_policy::action_for_tool(tool)?;
-        let drive = drive_write_policy::load(home);
-        // Preserve RM-131's independent member/two-person workflow.
-        if !drive.action_enabled(action) || drive.approval_for(action) != ApprovalMode::Member {
-            return None;
-        }
-    } else if policy.mode(&rec.agent_id, category) != super::super::confirm_policy::ConfirmMode::Owner {
-        return None;
-    }
+    if !owner_tool_enabled(home, &rec.agent_id, tool) { return None; }
     let binding = rec.binding.as_ref()?;
     if !matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled")
         || binding.actor_principal != rec.agent_id || binding.resume_handler != "live_only_v1"

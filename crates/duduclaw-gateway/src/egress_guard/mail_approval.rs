@@ -79,7 +79,8 @@ pub(crate) async fn create_owner_bound(home: &Path, agent: &str, request: OwnerR
     }
     if legacy_mail {
         if !crate::approval::mail_requester::enabled(home) { return Ok(None); }
-    } else if !crate::approval::owner_confirm::owner_tool_enabled(home, tool) {
+    }
+    if !crate::approval::owner_confirm::owner_tool_enabled(home, agent, tool) {
         return Ok(None);
     }
     let source = crate::turn_context::execution_source_for(agent, &request.turn_id);
@@ -211,6 +212,8 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, String, String) {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[approval.confirm_policy]\nodoo_message='owner'\n").unwrap();
         let agent = format!("mail-{}", uuid::Uuid::new_v4().simple());
         let dir = home.path().join("agents").join(&agent);
         std::fs::create_dir_all(&dir).unwrap();
@@ -331,12 +334,24 @@ mod tests {
             assert!(create_owner_bound(home.path(), &agent,
                 owner_request_for(&agent, "policy-owner", tool)).await.unwrap().is_none());
         }
-        for config in ["[approval]\nforbid_self_approval=true", "[approval]\nconfirm_policy={}", "[approval", "[security]\nmail_requester_approval=false"] {
-            std::fs::write(home.path().join("config.toml"), config).unwrap();
+        for config in ["[approval]\nforbid_self_approval=true".to_owned(),
+            "[approval.confirm_policy]\nmail_external='approver'".into(),
+            format!("[approval.confirm_policy.agents.{agent}]\nmail_external='approver'"),
+            "[approval".into(), "[security]\nmail_requester_approval=false".into()] {
+            std::fs::write(home.path().join("config.toml"), &config).unwrap();
+            assert!(create_owner_bound(home.path(), &agent,
+                request_for(&agent, "policy-owner")).await.unwrap().is_none());
             assert!(create_owner_bound(home.path(), &agent,
                 owner_request_for(&agent, "policy-owner", "gmail_send_draft")).await.unwrap().is_none());
         }
         assert!(!home.path().join("approvals.db").exists());
+        // An empty P12 table uses factory defaults, including Odoo approver.
+        std::fs::write(home.path().join("config.toml"), "[approval]\nconfirm_policy={}").unwrap();
+        for tool in ["gmail_send_draft", "google_chat_send", "odoo_message_send"] {
+            let id = create_owner_bound(home.path(), &agent,
+                owner_request_for(&agent, "policy-owner", tool)).await.unwrap();
+            assert_eq!(id.is_some(), tool != "odoo_message_send", "{tool}");
+        }
     }
 
     #[tokio::test]
@@ -346,12 +361,19 @@ mod tests {
         let _turn = register(&agent, "drive-owner", &user).await;
         let _requester = crate::knowledge::turn_requesters::register(&agent, "drive-owner",
             RequesterIdentity::DashboardUser { user_id:user }).unwrap();
-        for mode in [ApprovalMode::Member, ApprovalMode::MemberAndAdmin, ApprovalMode::None] {
+        for (mode, scoped) in [(ApprovalMode::Member, false), (ApprovalMode::Member, true),
+            (ApprovalMode::MemberAndAdmin, true), (ApprovalMode::None, true)] {
             let mut drive = DriveWritePolicy::all_off();
             drive.create = true;
             drive.modify = true;
             drive.move_ = true;
             drive.trash = true;
+            if scoped {
+                drive.folders.push(policy::FolderEntry {
+                    id: "OwnerFolder_012345".into(), name: "Owner folder".into(),
+                    kind: policy::FolderKind::Folder,
+                });
+            }
             drive.approval.create = mode;
             drive.approval.modify = mode;
             drive.approval.move_ = mode;
@@ -363,7 +385,9 @@ mod tests {
             for tool in policy::DRIVE_WRITE_TOOLS {
                 let id = create_owner_bound(home.path(), &agent,
                     owner_request_for(&agent, "drive-owner", tool)).await.unwrap();
-                assert_eq!(id.is_some(), mode == ApprovalMode::Member, "{tool}");
+                let needs_scope = matches!(*tool, "drive_move_file" | "drive_trash_file");
+                assert_eq!(id.is_some(), mode == ApprovalMode::Member && (scoped || !needs_scope),
+                    "{tool}/{mode:?}/scoped={scoped}");
             }
         }
     }
