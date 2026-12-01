@@ -23,6 +23,7 @@
 //! ## Crate layout
 //!
 //! - [`token`]  — token type + per-session HMAC hash
+//! - [`normalize`] — category-specific canonical values for token derivation
 //! - [`source`] — `Source`, `Caller`, `RestoreTarget`
 //! - [`rules`]  — `Rule` trait + matchers (regex, identity, ...)
 //! - [`engine`] — rule set + conflict resolution
@@ -49,6 +50,7 @@ pub mod gc;
 pub mod locate;
 pub mod manager;
 pub mod ner;
+pub mod normalize;
 pub mod pipeline;
 pub mod profiles;
 pub mod rules;
@@ -78,6 +80,7 @@ pub use manager::{
     ManagerPaths, RedactionManager, build_engine, resolve_data_sources, resolve_rule_specs,
 };
 pub use ner::{InstallDirs, NerConfig};
+pub use normalize::normalize;
 pub use pipeline::{RedactionOutput, RedactionPipeline, ToolContext};
 pub use rules::{IdentityRule, JsonPathRule, Match, RestoreScope, Rule, RuleKind, RuleSpec};
 pub use source::{Caller, RestoreTarget, Source};
