@@ -1,0 +1,209 @@
+name: Binary size report
+
+# Manual measurements only; never build these variants on PRs, pushes or tags.
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: 'Comma-separated variants (also supports linux-x64-release)'
+        type: string
+        required: true
+        default: win-fat1,win-thin16,win-fat1-z,win-thin16-z,linux-x64-bloat
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.variants.outputs.matrix }}
+    steps:
+      - name: Select variants
+        id: variants
+        shell: python {0}
+        env:
+          VARIANTS: ${{ inputs.variants }}
+        run: |
+          import json
+          import os
+          variants = {
+              "win-fat1": ("windows-latest", "x86_64-pc-windows-msvc", "fat", "1"),
+              "win-thin16": ("windows-latest", "x86_64-pc-windows-msvc", "thin", "16"),
+              "win-fat1-z": ("windows-latest", "x86_64-pc-windows-msvc", "fat", "1"),
+              "win-thin16-z": ("windows-latest", "x86_64-pc-windows-msvc", "thin", "16"),
+              "linux-x64-bloat": ("ubuntu-latest", "x86_64-unknown-linux-gnu", "thin", "16"),
+              "linux-x64-release": ("ubuntu-latest", "x86_64-unknown-linux-gnu", "thin", "16"),
+          }
+          requested = [value.strip() for value in os.environ["VARIANTS"].split(",")]
+          if not requested or any(value not in variants for value in requested):
+              raise SystemExit("Expected a non-empty comma-separated list of supported variants")
+          include = [dict(zip(("variant", "os", "target", "lto", "codegen_units"),
+                              (value, *variants[value]))) for value in dict.fromkeys(requested)]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("matrix=" + json.dumps({"include": include}) + "\n")
+
+  measure:
+    needs: setup
+    name: Size ${{ matrix.variant }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VARIANT: ${{ matrix.variant }}
+      TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_RELEASE_STRIP: ${{ matrix.variant == 'linux-x64-release' && 'symbols' || 'none' }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.codegen_units }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: Add swap (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /mnt/duduclaw-swap || sudo dd if=/dev/zero of=/mnt/duduclaw-swap bs=1M count=16384
+          sudo chmod 600 /mnt/duduclaw-swap && sudo mkswap /mnt/duduclaw-swap && sudo swapon /mnt/duduclaw-swap
+          free -h
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        with:
+          shared-key: release-cross-glibc231-${{ matrix.target }}
+          workspaces: . -> target
+          save-if: false
+
+      - name: Install Linux system deps
+        if: matrix.variant == 'linux-x64-bloat'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxcb1-dev libxcb-randr0-dev \
+            libxrandr-dev libdbus-1-dev libgbm-dev libpipewire-0.3-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libdrm-dev \
+            libxdo-dev libopus-dev
+
+      - name: Install cargo-bloat
+        if: matrix.variant != 'linux-x64-release'
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2
+        with:
+          tool: cargo-bloat@0.12.1
+
+      - name: Install cross (Linux)
+        if: matrix.variant == 'linux-x64-release'
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2
+        with:
+          tool: cross
+
+      - name: Build frontend
+        run: cd web && npm ci --legacy-peer-deps && npm run build
+
+      - name: Append opt-level overrides for this run only
+        if: matrix.variant == 'win-fat1-z' || matrix.variant == 'win-thin16-z'
+        shell: python {0}
+        run: |
+          from pathlib import Path
+          with Path("Cargo.toml").open("a", encoding="utf-8") as manifest:
+              manifest.write('\n[profile.release.package.duduclaw-gateway]\nopt-level = "z"\n'
+                             '\n[profile.release.package.duduclaw-cli]\nopt-level = "z"\n')
+
+      - name: Build and analyze native binary
+        if: matrix.variant != 'linux-x64-release'
+        shell: python {0}
+        env:
+          WINDOWS_FEATURES: duduclaw-gateway/dashboard,duduclaw-gateway/desktop,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl
+          LINUX_FEATURES: duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-parse-worker/engine,duduclaw-api-worker/native-tls
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          windows = os.environ["RUNNER_OS"] == "Windows"
+          args = ["--release", "--target", os.environ["TARGET"], "--bin", "duduclaw"]
+          if windows:
+              args += ["-p", "duduclaw-cli", "--features", os.environ["WINDOWS_FEATURES"]]
+          else:
+              args += ["--no-default-features", "--features", os.environ["LINUX_FEATURES"]]
+          report = Path("size-report")
+          report.mkdir()
+          statuses = {}
+          for name, flags in (("crates", ["--crates", "-n", "80"]), ("fns", ["-n", "200"])):
+              with (report / f"bloat-{name}.txt").open("w", encoding="utf-8") as output:
+                  result = subprocess.run(["cargo", "bloat", *args, *flags], stdout=output,
+                                          stderr=subprocess.STDOUT)
+              statuses[name] = result.returncode
+          if any(statuses.values()):
+              if not windows:
+                  raise SystemExit("Linux cargo-bloat failed; see bloat reports")
+              # Distinguish unsupported PE/PDB analysis from a genuine build failure.
+              subprocess.run(["cargo", "build", *args], check=True)
+              print("::warning::Windows bloat analysis unavailable; size-only fallback (see Linux crate report)")
+          (report / "bloat-status.json").write_text(json.dumps(statuses), encoding="utf-8")
+
+      - name: Build Linux release with cross
+        if: matrix.variant == 'linux-x64-release'
+        run: python3 scripts/package-linux-release.py --target ${{ matrix.target }} --build-only
+        env:
+          PKG_CONFIG_ALLOW_CROSS: 1
+
+      - name: Measure stripped Linux release symbols
+        if: matrix.variant == 'linux-x64-release'
+        run: |
+          mkdir -p size-report
+          strip --strip-all "target/$TARGET/release/duduclaw"
+          readelf --dyn-syms -W "target/$TARGET/release/duduclaw" | wc -l > size-report/dyn-syms-lines.txt
+          echo 'Not run: cross release size measurement; use linux-x64-bloat for crate attribution.' > size-report/bloat-crates.txt
+          echo 'Not run: cross release size measurement; use linux-x64-bloat for function attribution.' > size-report/bloat-fns.txt
+
+      - name: Write size and full report summary
+        shell: python {0}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          variant = os.environ["VARIANT"]
+          binary = Path("target") / os.environ["TARGET"] / "release" / (
+              "duduclaw.exe" if os.environ["RUNNER_OS"] == "Windows" else "duduclaw")
+          size = binary.stat().st_size
+          limit = 200 * 1024 * 1024
+          report = Path("size-report")
+          data = {"variant": variant, "commit": os.environ["GITHUB_SHA"], "bytes": size,
+                  "MiB": size / 1024 / 1024, "limit_bytes": limit,
+                  "distance_to_200_MiB_bytes": limit - size,
+                  "distance_to_200_MiB": (limit - size) / 1024 / 1024}
+          # Positive distance means remaining headroom; negative means over budget.
+          (report / "size.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## {variant}\n\nDistance is positive below the 200 MiB limit.\n\n")
+              for path in sorted(report.iterdir()):
+                  summary.write(f"### {path.name}\n\n```text\n{path.read_text(encoding='utf-8')}\n```\n\n")
+
+      - name: Upload size report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: size-report-${{ matrix.variant }}
+          path: size-report/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows executable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: duduclaw-exe-${{ matrix.variant }}
+          path: target/${{ matrix.target }}/release/duduclaw.exe
+          if-no-files-found: error
+          retention-days: 3
