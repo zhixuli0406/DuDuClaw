@@ -343,6 +343,10 @@ mod channel_allowlist_tests {
                 depth: 0,
                 ts_ms: 1,
             }),
+            ProgressEvent::Narration(NarrationEvent {
+                id: "n0".into(), text: Some("masked explanation".into()),
+                withheld: false, source: "claude_cli", ts_ms: 1,
+            }),
             ProgressEvent::ModelInfo { model: "m".into() },
             ProgressEvent::Interim {
                 text: "⏳ 已收到".into(),
@@ -368,6 +372,7 @@ mod channel_allowlist_tests {
             ProgressEvent::ModelInfo { .. } => "model_info",
             ProgressEvent::Interim { .. } => "interim",
             ProgressEvent::Thinking(_) => "thinking",
+            ProgressEvent::Narration(_) => "narration",
         }
     }
 
@@ -384,6 +389,7 @@ mod channel_allowlist_tests {
                 ("tool_use", true),
                 ("todo", true),
                 ("step", false),
+                ("narration", false),
                 ("model_info", false),
                 ("interim", true),
                 ("thinking", false),
@@ -412,7 +418,7 @@ mod channel_allowlist_tests {
     }
 
     #[test]
-    fn every_channel_drops_thinking_step_and_model_info() {
+    fn every_channel_drops_narration_thinking_step_and_model_info() {
         let filters = channel_filters();
         // One filter per external channel the footer/interim logic knows.
         assert_eq!(filters.len(), super::super::super::guarded::FOOTER_CHANNELS.len());

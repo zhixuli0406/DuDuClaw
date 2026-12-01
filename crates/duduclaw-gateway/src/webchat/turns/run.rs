@@ -152,6 +152,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 return;
             }
             let done = ChatMessage::AssistantDone {
+                process: None,
                 content: gate_reply,
                 tokens_used: 0,
                 conv: conv_nonce.clone(),
@@ -246,6 +247,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 ),
             };
             let done = ChatMessage::AssistantDone {
+                process: None,
                 content: reply,
                 tokens_used: 0,
                 conv: conv_nonce.clone(),
@@ -365,63 +367,17 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                     let _ = sink.send(Message::Text(json.into())).await;
                 }
             }
-            ev = progress.recv() => {
-                use crate::channel_reply::ProgressEvent;
-                let content = ev.to_display();
-                let msg = match ev {
-                    ProgressEvent::ModelInfo { .. } => continue,
-                    ProgressEvent::ToolUse { tool, detail } => ChatMessage::Progress {
-                        content, kind: Some("tool".into()), tool: Some(tool), detail,
-                        conv: conv_nonce.clone(),
-                    },
-                    ProgressEvent::TodoUpdate { .. } => ChatMessage::Progress {
-                        content, kind: Some("todo".into()), tool: None, detail: None,
-                        conv: conv_nonce.clone(),
-                    },
-                    ProgressEvent::Keepalive => ChatMessage::Progress {
-                        content, kind: Some("keepalive".into()), tool: None, detail: None,
-                        conv: conv_nonce.clone(),
-                    },
-                    ProgressEvent::Interim { .. } => ChatMessage::Progress {
-                        content, kind: Some("status".into()), tool: None, detail: None,
-                        conv: conv_nonce.clone(),
-                    },
-                    // Already gated (masked / truncated) by the
-                    // turn's thinking sink; widget visitors get
-                    // nothing at all.
-                    ProgressEvent::Thinking(t) => {
-                        let widget = is_widget_visitor(&auth_user);
-                        if widget { continue; }
-                        if !thinking_visibility.admit(&progress, &t.block_id) {
-                            sink.progress_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            continue;
-                        }
-                        thinking_meta.observe(&t);
-                        match thinking_frame(t, conv_nonce.clone(), widget) {
-                            Some(frame) => frame,
-                            None => continue,
-                        }
-                    }
-                    // C-P1: structured step boundary → dedicated `step` frame.
-                    ProgressEvent::Step(step) => ChatMessage::Step {
-                        phase: step.phase.as_str().to_string(),
-                        tool: step.tool,
-                        summary: step.summary,
-                        depth: step.depth,
-                        ts: step.ts_ms,
-                        conv: conv_nonce.clone(),
-                    },
-                };
-                if let Ok(json) = serde_json::to_string(&msg) {
-                    let _ = sink.send(Message::Text(json.into())).await;
-                }
+            (seq, ev) = progress.recv() => {
+                super::progress::forward(
+                    seq, ev, &progress, &mut thinking_visibility, &mut thinking_meta,
+                    &mut sink, conv_nonce.clone(), is_widget_visitor(&auth_user),
+                ).await;
             }
         }
     };
     if let Ok((stored_sid, id)) = accepted_rx.try_recv() {
         sink.value(serde_json::json!({"type":"turn_accepted", "user_row_id":id, "session_id":stored_sid})).await;
     }
-    let actual_model = progress.finish(&sink.progress_dropped);
     let guarded = reply;
     // Runs before GuardedReply::drop even when cancellation drops an awaited
     // credential/commit future after begin_delivery has fenced ordinary cancel.
@@ -449,6 +405,13 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         guarded.refuse_delivery();
         return;
     }
+    // Drain events accepted before the producer completed, after the delivery
+    // fence and credential check. Never await between completion and the fence.
+    super::progress::drain(
+        &progress, &mut thinking_visibility, &mut thinking_meta,
+        &mut sink, conv_nonce.clone(), is_widget_visitor(&auth_user),
+    ).await;
+    let actual_model = progress.finish(&sink.progress_dropped);
     thinking_visibility.flush_redaction(&progress, &mut sink).await;
     for notice in crate::computer_watch_links::delivery::take_pending(&mut watch_rx) {
         let msg = ChatMessage::ComputerWatch {
@@ -604,6 +567,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
 
     let tokens = crate::cost_telemetry::estimate_tokens(&reply) as u32;
     let done = ChatMessage::AssistantDone {
+        process: None,
         content: reply,
         tokens_used: tokens,
         conv: conv_nonce.clone(),

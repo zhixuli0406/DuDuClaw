@@ -4,13 +4,13 @@ How each runtime reports an AI employee's thinking to the [thinking display](64-
 
 A runtime only changes its request when the person reading the turn may see thinking text (a signed-in WebChat user with display `summary`). Cron jobs, task dispatch, heartbeats and turns whose viewer only sees the timer send exactly the same command line or request body as before.
 
-| Runtime | What is shown | When the request changes |
-|---|---|---|
-| Claude CLI | Live thinking text (when the CLI returns it), a running token estimate, redacted blocks, and the turn's thinking-token total | `--include-partial-messages` is added only for a viewer who may read the text; `--thinking-display summarized` requests summaries on Claude Code ≥ 2.1.317 (provisional minimum) or an unknown version; Linux protected mode does not request thinking summaries in this version |
-| Codex CLI | Reasoning summaries (`reasoning` items) and reasoning tokens, after the run | `-c model_reasoning_summary=auto` only for a viewer who may read the text |
-| OpenAI-compatible APIs (DeepSeek, Qwen, vLLM, OpenRouter, …) | Raw reasoning (`reasoning_content`, `reasoning`, or a leading `<think>…</think>` block); shown only with redaction on | Never for the plain and tool-loop calls without a text viewer; with one, the tool loop streams so reasoning appears as it is written |
-| Anthropic Direct API | Thinking summaries, omitted and redacted blocks, after the call | A summarized `thinking` display is requested only for a text viewer and only on models that think on every request anyway (Opus 5 / 5.5, Sonnet 5 / 5.5, Haiku 5.5, Fable, Mythos), so the cost does not change |
-| Grok CLI | Nothing (timer only) | Never |
+| Runtime | What is shown | When the request changes | Between-tool narration |
+|---|---|---|---|
+| Claude CLI | Live thinking text (when the CLI returns it), a running token estimate, redacted blocks, and the turn's thinking-token total | `--include-partial-messages` is added only for a viewer who may read the text; `--thinking-display summarized` requests summaries on Claude Code ≥ 2.1.317 (provisional minimum) or an unknown version; Linux protected mode does not request thinking summaries in this version | Transport reserved; producer not connected |
+| Codex CLI | Reasoning summaries (`reasoning` items) and reasoning tokens, after the run | `-c model_reasoning_summary=auto` only for a viewer who may read the text | Transport reserved; producer not connected |
+| OpenAI-compatible APIs (DeepSeek, Qwen, vLLM, OpenRouter, …) | Raw reasoning (`reasoning_content`, `reasoning`, or a leading `<think>…</think>` block); shown only with redaction on | Never for the plain and tool-loop calls without a text viewer; with one, the tool loop streams so reasoning appears as it is written | Transport reserved; producer not connected |
+| Anthropic Direct API | Thinking summaries, omitted and redacted blocks, after the call | A summarized `thinking` display is requested only for a text viewer and only on models that think on every request anyway (Opus 5 / 5.5, Sonnet 5 / 5.5, Haiku 5.5, Fable, Mythos), so the cost does not change | Transport reserved; producer not connected |
+| Grok CLI | Nothing (timer only) | Never | No narration source |
 
 ## Details
 
