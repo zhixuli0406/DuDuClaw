@@ -46,14 +46,17 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
+      # v1.86.0 arm64 ran out of memory compiling duduclaw_gateway (ResourceExhausted); cap cargo jobs at 2 and add swap.
       matrix:
         include:
           - platform: linux/amd64
             runner: ubuntu-latest
             arch: amd64
+            cargo_jobs: ""
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
             arch: arm64
+            cargo_jobs: "2"
     steps:
       - name: Validate publish tag family
         shell: bash
@@ -113,6 +116,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Add swap for the arm64 Rust build
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 8G /mnt/duduclaw-swapfile || sudo dd if=/dev/zero of=/mnt/duduclaw-swapfile bs=1M count=8192
+          sudo chmod 600 /mnt/duduclaw-swapfile
+          sudo mkswap /mnt/duduclaw-swapfile
+          sudo swapon /mnt/duduclaw-swapfile
+          free -h
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
 
@@ -131,6 +145,8 @@ jobs:
         with:
           context: .
           file: ${{ steps.recipe.outputs.file }}
+          build-args: |
+            CARGO_JOBS=${{ matrix.cargo_jobs }}
           labels: |
             org.opencontainers.image.revision=${{ needs.delivery-gate.outputs.commit }}
             org.duduclaw.build-recipe-revision=${{ steps.recipe.outputs.commit }}
