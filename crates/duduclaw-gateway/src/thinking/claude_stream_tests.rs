@@ -151,16 +151,36 @@ fn an_unterminated_streamed_block_is_closed_at_the_end() {
 }
 
 #[test]
-fn extra_args_only_when_text_is_read_live() {
-    let at = |level| ThinkingPolicy {
-        level,
-        ..ThinkingPolicy::INACTIVE
-    };
-    assert_eq!(extra_args(&at(SinkLevel::Summary)), [PARTIAL_MESSAGES_FLAG]);
-    for level in [SinkLevel::Off, SinkLevel::Signal, SinkLevel::Status] {
-        assert!(extra_args(&at(level)).is_empty(), "{level:?}");
+fn extra_args_policy_version_table() {
+    use crate::thinking::policy::SinkLevel;
+    for level in [SinkLevel::Off, SinkLevel::Signal, SinkLevel::Status, SinkLevel::Summary] {
+        let policy = ThinkingPolicy { level, ..ThinkingPolicy::INACTIVE };
+        for version in [None, Some((2, 1, 316)), Some(THINKING_DISPLAY_MIN_CLI), Some((3, 0, 0))] {
+            for unsupported in [false, true] {
+                let args = extra_args_for_version(&policy, version, unsupported);
+                if level != SinkLevel::Summary {
+                    assert!(args.is_empty(), "{level:?} {version:?} {unsupported}");
+                } else {
+                    let mut expected = vec![PARTIAL_MESSAGES_FLAG];
+                    if !unsupported && version.is_none_or(|v| v >= THINKING_DISPLAY_MIN_CLI) {
+                        expected.extend([THINKING_DISPLAY_FLAG, "summarized"]);
+                    }
+                    assert_eq!(args, expected);
+                }
+            }
+        }
     }
-    assert!(extra_args(&ThinkingPolicy::INACTIVE).is_empty());
+    assert!(extra_args(&ThinkingPolicy::INACTIVE, "/nonexistent/claude").is_empty());
+}
+
+#[test]
+fn unknown_thinking_option_matches_only_the_rejected_option() {
+    for error in ["error: unknown option '--thinking-display'", "ERROR: Unknown Option `--thinking-display`", "error: unknown option: --thinking-display\n"] {
+        assert!(unknown_thinking_display_option(error), "{error}");
+    }
+    for error in ["unknown option '--model'\ntry --thinking-display", "unknown option '--thinking-display-extra'", "unknown option '--thinking-display=full'", "unknown option --model; --thinking-display", "--thinking-display failed", "model said unknown option", ""] {
+        assert!(!unknown_thinking_display_option(error), "{error}");
+    }
 }
 
 #[test]

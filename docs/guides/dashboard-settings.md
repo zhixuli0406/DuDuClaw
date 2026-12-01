@@ -771,6 +771,8 @@ No dedicated control yet; set these in the Advanced config editor (below). Both 
 
 A `config.toml` that cannot be read or parsed, or an unknown `display` value, counts as `status`. Thinking text is shown to signed-in dashboard users in WebChat and, in messaging apps, only to senders allowed by `[thinking] channel_audience` (see the Channels section). Details: [Thinking display](../features/64-thinking-display.md).
 
+For Claude CLI summary viewers, DuDuClaw requests `--thinking-display summarized` on Claude Code ≥ 2.1.317 (provisional) or an unknown version; older versions skip it, and an unknown-option rejection before stream-json output retries once without it on the same account, without cooldown or rotation. Linux protected mode uses a separate root-owned spawn plan; this change does not add summary requests to that plan.
+
 ## Advanced config editor
 
 Location: Settings → Advanced → Advanced config editor. Admins only; RPCs `config.raw.get` / `config.raw.set`.

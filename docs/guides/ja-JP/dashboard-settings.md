@@ -736,6 +736,8 @@ macOS の gateway は署名済みのアプリ「DuDuClaw Gateway.app」（識別
 
 読めない・解析できない `config.toml`、または解釈できない `display` の値は `status` として扱います。思考の文章が見えるのは、ダッシュボードにサインインした WebChat 利用者と、メッセージアプリでは `[thinking] channel_audience` が許可する送信者だけです（「チャネル管理」の項を参照）。詳細は[思考の表示](../../features/ja-JP/64-thinking-display.md)。
 
+Claude CLI で要約を読める利用者には、Claude Code ≥ 2.1.317（暫定）またはバージョン不明時に `--thinking-display summarized` で要約を要求します。既知の旧バージョンでは省略し、stream-json の出力前に不明なオプションとして拒否された場合は、同じアカウントでこのオプションを外して一度だけ再試行します。クールダウンやアカウントの切り替えは行いません。Linux の保護モードは別の root-owned 起動プランを使うため、今回の変更ではそのプラン経由で要約を要求しません。
+
 ## 設定ファイルの詳細編集
 
 場所：システム設定 → 詳細設定 → 設定ファイルの詳細編集。管理者だけに表示され、RPC は `config.raw.get` / `config.raw.set` です。

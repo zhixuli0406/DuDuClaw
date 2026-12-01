@@ -158,6 +158,8 @@ pub enum ChatMessage {
     /// - `ts`: unix epoch milliseconds.
     #[serde(rename = "step")]
     Step {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
         phase: String,
         tool: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +191,8 @@ pub enum ChatMessage {
     ///   for that block (later blocks of the turn arrive as `redacted` too).
     #[serde(rename = "thinking")]
     Thinking {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
         phase: String,
         block: String,
         kind: String,
@@ -209,12 +213,28 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conv: Option<String>,
     },
+    /// Server → Client: gated between-tool explanation. Dashboard-only.
+    #[serde(rename = "narration")]
+    Narration {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        withheld: bool,
+        ts: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv: Option<String>,
+    },
     /// Server → Client: a host-issued card for the originating conversation.
     #[serde(rename = "card")]
     Card { conv: String, card: CardRef },
     /// Server → Client: assistant finished responding.
     #[serde(rename = "assistant_done")]
     AssistantDone {
+        /// Reserved for the viewer-filtered timeline reconciliation (174-P7).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process: Option<serde_json::Value>,
         content: String,
         tokens_used: u32,
         /// Conversation nonce this reply belongs to (echoed from the originating
@@ -465,6 +485,7 @@ pub(crate) fn thinking_frame(
         return None;
     }
     Some(ChatMessage::Thinking {
+        seq: None,
         phase: ev.phase.as_str().to_string(),
         block: ev.block_id,
         kind: ev.kind.as_str().to_string(),
@@ -476,6 +497,20 @@ pub(crate) fn thinking_frame(
         truncated: ev.truncated,
         raw_needs_redaction: ev.raw_needs_redaction,
         conv,
+    })
+}
+
+/// Like thinking, narration is never sent to public-widget visitors.
+pub(crate) fn narration_frame(
+    ev: crate::channel_reply::NarrationEvent,
+    seq: Option<u64>,
+    conv: Option<String>,
+    widget_visitor: bool,
+) -> Option<ChatMessage> {
+    if widget_visitor { return None; }
+    Some(ChatMessage::Narration {
+        seq, id: ev.id, text: if ev.withheld { None } else { ev.text },
+        withheld: ev.withheld, ts: ev.ts_ms, conv,
     })
 }
 
@@ -2358,6 +2393,51 @@ mod tests {
     }
 
     #[test]
+    fn narration_frame_shape_widget_filter_and_optional_timeline_fields() {
+        use crate::channel_reply::NarrationEvent;
+        let mut event = NarrationEvent {
+            id: "n2".into(), text: Some("我先列出資料夾裡的檔案。".into()),
+            withheld: false, source: "claude_cli", ts_ms: 1_764_660_000_123,
+        };
+        let frame = narration_frame(event.clone(), Some(7), Some("c1".into()), false).unwrap();
+        let json = serde_json::to_value(frame).unwrap();
+        assert_eq!(json, serde_json::json!({
+            "type":"narration", "seq":7, "id":"n2", "text":"我先列出資料夾裡的檔案。",
+            "withheld":false, "ts":1_764_660_000_123u64, "conv":"c1",
+        }));
+        assert!(narration_frame(event.clone(), Some(7), None, true).is_none());
+        event.withheld = true;
+        let withheld = serde_json::to_value(narration_frame(event, None, None, false).unwrap()).unwrap();
+        assert_eq!(withheld, serde_json::json!({
+            "type":"narration", "id":"n2", "withheld":true, "ts":1_764_660_000_123u64,
+        }));
+        for wire in [
+            serde_json::json!({"type":"step", "phase":"start", "tool":"Read", "depth":0, "ts":1}),
+            serde_json::json!({"type":"thinking", "phase":"start", "block":"t0", "kind":"summary"}),
+            serde_json::json!({"type":"assistant_done", "content":"done", "tokens_used":0}),
+        ] {
+            let legacy: ChatMessage = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
+        }
+        let step = ChatMessage::Step {
+            seq: Some(8), phase: "start".into(), tool: "Bash".into(),
+            summary: Some("ls -la".into()), depth: 0, ts: 1_764_660_000_140,
+            conv: Some("c1".into()),
+        };
+        assert_eq!(serde_json::to_value(step).unwrap(), serde_json::json!({
+            "type":"step", "seq":8, "phase":"start", "tool":"Bash", "summary":"ls -la",
+            "depth":0, "ts":1_764_660_000_140u64, "conv":"c1",
+        }));
+        let mut thinking = thinking_frame(crate::thinking::ThinkingEvent::new(
+            "t3", crate::thinking::ThinkingPhase::Start, crate::thinking::ThinkingKind::Summary, "test",
+        ), None, false).unwrap();
+        if let ChatMessage::Thinking { seq, .. } = &mut thinking { *seq = Some(9); }
+        assert_eq!(serde_json::to_value(thinking).unwrap(), serde_json::json!({
+            "type":"thinking", "seq":9, "phase":"start", "block":"t3", "kind":"summary",
+        }));
+    }
+
+    #[test]
     fn thinking_frame_shape_and_widget_visitors_get_nothing() {
         use crate::thinking::{ThinkingEvent, ThinkingKind, ThinkingPhase};
         let ev = ThinkingEvent {
@@ -2461,6 +2541,7 @@ mod tests {
         // With a nonce, the wire carries `conv` so the browser can attribute the
         // reply to the originating conversation.
         let with = ChatMessage::AssistantDone {
+            process: None,
             content: "done".into(),
             tokens_used: 3,
             conv: Some("c-42".into()),
@@ -2497,6 +2578,7 @@ mod tests {
 
         // Without a nonce, `conv` is omitted entirely (old-client compatible).
         let without = ChatMessage::AssistantDone {
+            process: None,
             content: "done".into(),
             tokens_used: 3,
             conv: None,
@@ -2535,6 +2617,7 @@ mod tests {
     #[test]
     fn assistant_done_carries_knowledge_citations() {
         let done = ChatMessage::AssistantDone {
+            process: None,
             content: "滿一年給七日[1]".into(),
             tokens_used: 3,
             conv: None,
@@ -2571,6 +2654,7 @@ mod tests {
             "payload": { "action": "restart" },
         });
         let done = ChatMessage::AssistantDone {
+            process: None,
             content: "「電源操作（重開機／關機）」會變更這台機器的狀態，請先確認：要執行嗎？"
                 .into(),
             tokens_used: 12,

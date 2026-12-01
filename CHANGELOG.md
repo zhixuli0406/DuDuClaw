@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 修正 Claude CLI 版本非同步探測造成的 gateway 編譯錯誤；同步命令組裝只讀取版本快取，探測由非同步呼叫端交給背景執行緒。
+- 網頁對話中，Claude 的 AI 員工現在會在 Claude Code 支援時要求並顯示模型的思考摘要。舊版 Claude Code 會自動略過摘要要求，對話照常回覆。
 ### Added
 
 ### Changed

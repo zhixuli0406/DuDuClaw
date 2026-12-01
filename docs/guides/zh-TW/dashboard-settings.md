@@ -736,6 +736,8 @@ macOS 上的 gateway 改為已簽章的 App「DuDuClaw Gateway.app」（識別�
 
 `config.toml` 讀不到、解析失敗，或 `display` 值看不懂，都當成 `status`。思考文字只給登入 dashboard 的 WebChat 使用者，以及通訊軟體上 `[thinking] channel_audience` 允許的發話者（見「通道管理」段）。細節見[思考過程顯示](../../features/zh-TW/64-thinking-display.md)。
 
+對於能看摘要的 Claude CLI 使用者，Claude Code ≥ 2.1.317（暫定門檻）或版本未知時，DuDuClaw 會加上 `--thinking-display summarized` 要求摘要；已知較舊的版本會略過。若 CLI 在輸出 stream-json 前因不認得這個選項而拒絕執行，會使用同一帳號、移除選項重試一次，不會觸發冷卻或輪替。Linux 受保護模式使用獨立的 root-owned 啟動計畫；本次變更不會透過該計畫要求摘要。
+
 ## 設定檔進階編輯
 
 位置：系統設定 → 進階設定 → 設定檔進階編輯。只有管理員看得到，RPC 是 `config.raw.get` / `config.raw.set`。

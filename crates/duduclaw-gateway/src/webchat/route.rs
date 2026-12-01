@@ -338,6 +338,7 @@ pub(super) async fn pending_assign_reply(
         Box::pin(crate::trigger_route::assign::run_pending(&state.ctx, &claimed, text, &caller)),
     ).await;
     Some(ChatMessage::AssistantDone {
+        process: None,
         content: reply.text,
         tokens_used: 0,
         conv,
