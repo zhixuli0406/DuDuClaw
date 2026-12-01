@@ -136,18 +136,18 @@ fn require_admin_in(conn: &Connection, actor: &str) -> Result<(), String> {
 impl UserDb {
     pub fn open_template(&self, actor: &str, key: &str, revision: i64,
         kept_permissions: &[String]) -> Result<(), String> {
-        self.open_template_inner(actor, key, revision, kept_permissions, false)
+        self.open_template_inner(actor, key, revision, kept_permissions, &[], false)
     }
 
     /// Admin RPC entry: recheck the active role and record explicit risk consent
     /// in the same IMMEDIATE transaction as the opening and ACL generation.
     pub fn open_template_acknowledged(&self, actor: &str, key: &str, revision: i64,
-        kept_permissions: &[String]) -> Result<(), String> {
-        self.open_template_inner(actor, key, revision, kept_permissions, true)
+        kept_permissions: &[String], forced_off: &[String]) -> Result<(), String> {
+        self.open_template_inner(actor, key, revision, kept_permissions, forced_off, true)
     }
 
     fn open_template_inner(&self, actor: &str, key: &str, revision: i64,
-        kept_permissions: &[String], acknowledged: bool) -> Result<(), String> {
+        kept_permissions: &[String], forced_off: &[String], acknowledged: bool) -> Result<(), String> {
         validate_template(key, revision)?;
         if !valid_permissions(kept_permissions) { return Err("invalid kept permissions".into()); }
         let mut permissions = kept_permissions.to_vec();
@@ -163,7 +163,7 @@ impl UserDb {
             revision=excluded.revision, kept_permissions=excluded.kept_permissions,
             opened_by=excluded.opened_by, opened_at=excluded.opened_at",
             params![key, revision, raw, actor, now]).map_err(store_error)?;
-        let mut detail = serde_json::json!({"template_key": key, "revision": revision, "kept_permissions": permissions});
+        let mut detail = serde_json::json!({"template_key": key, "revision": revision, "kept_permissions": permissions, "forced_off": forced_off});
         if acknowledged {
             detail["acknowledged_by"] = serde_json::json!(actor);
             detail["acknowledged_at"] = serde_json::json!(now);

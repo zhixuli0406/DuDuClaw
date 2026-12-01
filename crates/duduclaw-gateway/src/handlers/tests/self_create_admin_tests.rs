@@ -8,6 +8,7 @@ const METHODS: &[&str] = &["templates.self_create.get", "templates.self_create.s
 async fn fixture() -> (tempfile::TempDir, MethodHandler, Arc<UserDb>, UserContext) {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.toml"), "[general]\nlog_level='info'\n").unwrap();
+    std::fs::create_dir_all(home.path().join("agents")).unwrap();
     let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
     let user = db.create_user("admin@test.invalid", "Admin", "test-password-123", UserRole::Admin).unwrap();
     let handler = MethodHandler::new(home.path().into()).await;
@@ -91,6 +92,10 @@ async fn self_create_admin_open_assesses_revision_lapses_and_closes() {
     denied(h.handle(METHODS[3], stale, &ctx).await);
     payload(h.handle(METHODS[3], open.clone(), &ctx).await);
     assert_eq!(db.openings().unwrap()[0].revision, 1);
+    let audit = db.query_audit_log(Some(&ctx.user_id), Some("self_create.template_opened"), 10).unwrap();
+    let detail: Value = serde_json::from_str(audit[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["forced_off"], preview["forced_off"]);
+    assert_eq!(detail["acknowledged_by"], ctx.user_id);
     assert_eq!(payload(h.handle(METHODS[0], json!({}), &ctx).await)["openings"][0]["status"], "open");
     let mut next = t.clone(); next.revision = 2;
     std::fs::write(home.path().join("company_templates").join(format!("{}.json", t.id)), serde_json::to_vec(&next).unwrap()).unwrap();
@@ -156,7 +161,7 @@ async fn self_create_admin_pool_validation_and_limit_increases_need_consent() {
 async fn self_create_admin_corrupt_opening_is_invalid_and_closable() {
     let (home, h, db, ctx) = fixture().await;
     let t = template(home.path());
-    db.open_template_acknowledged(&ctx.user_id, &t.id, 1, &[]).unwrap();
+    db.open_template_acknowledged(&ctx.user_id, &t.id, 1, &[], &crate::member_self_create::policy::assess(&t, &[]).forced_off).unwrap();
     let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
     conn.execute("UPDATE member_template_openings SET kept_permissions='[\"future_permission\"]'", []).unwrap();
     assert!(db.openings().unwrap().is_empty());
@@ -164,4 +169,46 @@ async fn self_create_admin_corrupt_opening_is_invalid_and_closable() {
     assert_eq!(result["openings"][0]["status"], "invalid");
     payload(h.handle(METHODS[4], json!({"template_id": format!("company:{}", t.id)}), &ctx).await);
     assert!(db.opening_keys().unwrap().is_empty());
+}
+
+fn settings_only_refusal(frame: WsFrame) {
+    match frame {
+        WsFrame::Response { ok: false, error: Some(error), .. } =>
+            assert_eq!(error.as_str(), Some(super::super::self_create_admin_rpc::SETTINGS_ONLY)),
+        other => panic!("expected dedicated-settings refusal: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn self_create_admin_system_update_refuses_nested_flat_and_null_settings() {
+    let (home, h, _db, ctx) = fixture().await;
+    let path = home.path().join("config.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    for params in [json!({"member_self_create": {"enabled": true}}),
+        json!({"member_self_create.per_member_limit": 20}),
+        json!({"member_self_create": null}),
+        json!({"member_self_create": {"enabled": false}, "acknowledge_risk": true})] {
+        settings_only_refusal(h.handle("system.update_config", params, &ctx).await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+    assert!(!home.path().join("security_audit.jsonl").exists());
+}
+
+#[tokio::test]
+async fn self_create_admin_raw_editor_refuses_settings_add_change_and_delete() {
+    let (home, h, _db, ctx) = fixture().await;
+    let path = home.path().join("config.toml");
+    let absent = "[general]\nlog_level='info'\n";
+    let off = "[general]\nlog_level='info'\n[member_self_create]\nenabled=false\nper_member_limit=1\n";
+    let on = "[general]\nlog_level='info'\n[member_self_create]\nenabled=true\nper_member_limit=20\n";
+    let higher_cap = "[general]\nlog_level='info'\n[member_self_create]\nenabled=false\nper_member_limit=20\n";
+    let faster = "[general]\nlog_level='info'\n[member_self_create]\nenabled=false\nper_member_limit=1\nhourly_create_limit=20\n";
+    for (before, after) in [(absent, on), (off, on), (off, higher_cap), (off, faster), (on, off), (on, absent)] {
+        std::fs::write(&path, before).unwrap();
+        let got = payload(h.handle("config.raw.get", json!({"file": "config"}), &ctx).await);
+        settings_only_refusal(h.handle("config.raw.set", json!({"file": "config", "content": after,
+            "base_hash": got["hash"], "acknowledge_risk": true}), &ctx).await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+    assert!(!home.path().join("security_audit.jsonl").exists());
 }

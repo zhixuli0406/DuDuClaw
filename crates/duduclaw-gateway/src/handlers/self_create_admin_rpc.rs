@@ -4,6 +4,15 @@ use crate::company_templates as company;
 use crate::member_self_create::{policy, settings::{Settings, widens}};
 use super::config_commit::{content_hash, render_preserving};
 
+pub(super) const SETTINGS_ONLY: &str = "請使用成員自建 AI 的專用設定操作確認風險。";
+
+pub(super) fn refuse_settings_change(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    if before.get("member_self_create") != after.get("member_self_create") {
+        return Err(SETTINGS_ONLY.into());
+    }
+    Ok(())
+}
+
 const METHODS: &[&str] = &[
     "templates.self_create.get", "templates.self_create.set_settings",
     "templates.self_create.preview", "templates.self_create.open", "templates.self_create.close",
@@ -69,23 +78,28 @@ impl MethodHandler {
             }
             "templates.self_create.open" => {
                 require_ack(&params)?;
-                let key = template_key(&params)?;
+                let key = template_key(&params)?.to_owned();
                 let revision = params.get("revision").and_then(Value::as_i64)
                     .filter(|r| *r > 0).ok_or("self_create_template_changed")?;
                 let kept = kept_permissions(&params, true)?;
-                company::with_current(&self.home_dir, key, |template| {
+                let home = self.home_dir.clone();
+                let actor = ctx.user_id.clone();
+                tokio::task::spawn_blocking(move || company::with_current(&home, &key, |template| {
                     if template.revision != revision as u64 { return Err("self_create_template_changed".into()); }
                     let assessment = policy::assess(&template, &kept);
                     if !assessment.eligible {
                         return Err(assessment.refusals.first().map(ToString::to_string)
                             .unwrap_or_else(|| "self_create_policy_violation".into()));
                     }
-                    db.open_template_acknowledged(&ctx.user_id, key, revision, &assessment.kept_permissions)?;
+                    db.open_template_acknowledged(&actor, &key, revision, &assessment.kept_permissions, &assessment.forced_off)?;
                     Ok(json!({"template_key": key, "revision": revision}))
-                })
+                })).await.map_err(|_| "無法開放範本，請稍後再試。".to_owned())?
             }
             "templates.self_create.close" => {
-                db.close_template_as_admin(&ctx.user_id, template_key(&params)?)?;
+                let key = template_key(&params)?.to_owned();
+                let actor = ctx.user_id.clone();
+                tokio::task::spawn_blocking(move || db.close_template_as_admin(&actor, &key))
+                    .await.map_err(|_| "無法關閉範本，請稍後再試。".to_owned())??;
                 Ok(json!({"closed": true}))
             }
             _ => Err("不允許此操作。".into()),
@@ -154,7 +168,7 @@ impl MethodHandler {
         // held, and hash the exact preserved text that will take effect.
         let rendered = render_preserving(&text, &table)?;
         let hash = content_hash(&rendered);
-        super::config_commit::commit_table_locked_with_guard(&path, expected.to_owned(), &table,
+        super::config_commit::commit_member_self_create_table(&self.home_dir, expected.to_owned(), &table,
             move || crate::mfa::require_admin(&db, &actor)).await?;
         let mut details = json!({"actor_user_id": ctx.user_id, "before": before, "after": after});
         if widening {

@@ -2145,6 +2145,114 @@ paths:
                 type: object
                 description: Full config.toml as JSON
 
+  /rpc/templates.self_create.get:
+    post:
+      tags: [templates]
+      summary: Read member self-create settings and openings (Enterprise Admin)
+      description: >
+        Dashboard WebSocket RPC; personal API keys are refused. Requires a current
+        active Admin. Returns settings (enabled, per_member_limit, hourly_create_limit,
+        account_pool, valid), nullable config hash, openings, usage and risk_notice.
+        Unreadable or invalid settings disable the feature. Openings include template_key,
+        revision, current_revision, status (open, lapsed or invalid), kept_permissions,
+        opened_by and opened_at. Usage entries contain user_id and count.
+        This package provides Admin policy RPCs; member creation is delivered separately.
+      responses:
+        '200': {description: RPC result or refusal; success contains settings, hash, openings, usage and risk_notice}
+  /rpc/templates.self_create.set_settings:
+    post:
+      tags: [templates]
+      summary: Change member self-create policy (Enterprise Admin)
+      description: >
+        Dashboard-only current active Admin; personal API keys are refused. Partial
+        update with config-file SHA-256 CAS under a file lock. A stale hash refuses
+        the write. Enabling, raising either limit or widening the account pool requires
+        acknowledge_risk=true. Disabling and narrowing do not. Pool IDs must be configured
+        company accounts; an empty pool means the company-wide pool. It is a preference,
+        not an isolation boundary. Invalid or unreadable settings fail closed.
+        Successful changes emit member_self_create_settings_changed; widening includes
+        acknowledged_by and acknowledged_at. Generic writers refuse any section change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_hash]
+              properties:
+                expected_hash: {type: string}
+                enabled: {type: boolean, default: false}
+                per_member_limit: {type: integer, minimum: 1, maximum: 20, default: 1}
+                hourly_create_limit: {type: integer, minimum: 1, maximum: 20, default: 3}
+                account_pool: {type: array, items: {type: string}, default: []}
+                acknowledge_risk: {type: boolean}
+      responses:
+        '200': {description: RPC result or refusal; success contains hash}
+  /rpc/templates.self_create.preview:
+    post:
+      tags: [templates]
+      summary: Assess a company template for member creation (Enterprise Admin)
+      description: >
+        Dashboard-only current active Admin; personal API keys are refused. No write.
+        Rejects unbounded tools, team and premium templates. Returns eligible, refusals,
+        forced_off, forced_denied_tools_count, kept_permissions, budget_monthly_limit_cents,
+        revision and risk_notice. Review these before opening the exact revision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id]
+              properties:
+                template_id: {type: string, description: 'company:<key>'}
+                kept_permissions: {type: array, items: {type: string}}
+      responses:
+        '200': {description: RPC assessment or refusal}
+  /rpc/templates.self_create.open:
+    post:
+      tags: [templates]
+      summary: Open a reviewed company template revision (Enterprise Admin)
+      description: >
+        Dashboard-only current active Admin; personal API keys are refused. Reassesses
+        the current template while holding its file lock and refuses a revision mismatch.
+        Pins the opening to that revision. Later edits lapse the opening until reviewed
+        again. The SQLite transaction rechecks Admin status and records the opening,
+        ACL generation and self_create.template_opened audit together. Audit includes
+        kept_permissions, forced_off, acknowledged_by and acknowledged_at.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id, revision, kept_permissions, acknowledge_risk]
+              properties:
+                template_id: {type: string, description: 'company:<key>'}
+                revision: {type: integer, minimum: 1}
+                kept_permissions: {type: array, items: {type: string}}
+                acknowledge_risk: {type: boolean, const: true}
+      responses:
+        '200': {description: RPC result or refusal; success contains template_key and revision}
+  /rpc/templates.self_create.close:
+    post:
+      tags: [templates]
+      summary: Close a company template opening (Enterprise Admin)
+      description: >
+        Dashboard-only current active Admin; personal API keys are refused. No risk
+        acknowledgement required. Rechecks Admin status inside the SQLite transaction;
+        closing and its self_create.template_closed audit commit together.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id]
+              properties:
+                template_id: {type: string, description: 'company:<key>'}
+      responses:
+        '200': {description: RPC result or refusal; success contains closed=true}
   /rpc/system.update_config:
     post:
       tags: [system]
