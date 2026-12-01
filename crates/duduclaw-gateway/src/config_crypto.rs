@@ -647,6 +647,14 @@ pub async fn resolve_agent_channel_token_via_reports_to(
     agent_id: &str,
     channel: &str,
 ) -> Option<Secret> {
+    resolve_agent_channel_token_owner_via_reports_to(home_dir, agent_id, channel)
+        .await.map(|(_, token)| token)
+}
+
+/// Keep the transport owner alongside the credential for outbound history routing.
+pub(crate) async fn resolve_agent_channel_token_owner_via_reports_to(
+    home_dir: &Path, agent_id: &str, channel: &str,
+) -> Option<(String, Secret)> {
     let sm_cfg = SecretManagerConfig::load_from_home(home_dir).await;
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut current = agent_id.to_string();
@@ -661,7 +669,7 @@ pub async fn resolve_agent_channel_token_via_reports_to(
             return None;
         }
         if let Some(tok) = read_agent_channel_token(home_dir, &current, channel, &sm_cfg).await {
-            return Some(tok);
+            return Some((current, tok));
         }
         match read_reports_to(home_dir, &current) {
             Some(parent) => current = parent,

@@ -213,6 +213,16 @@ pub(crate) async fn track_partial<T>(future: impl std::future::Future<Output = T
     }).await
 }
 
+// Capture accepted body chunks without changing retry/partial-delivery semantics.
+// This scope is separate from PARTIAL so existing callers retain their API.
+tokio::task_local! { static DELIVERED: std::cell::RefCell<String>; }
+pub(crate) async fn track_delivered<T>(future: impl std::future::Future<Output = T>) -> (T, String) {
+    DELIVERED.scope(std::cell::RefCell::new(String::new()), async {
+        let result = future.await;
+        (result, DELIVERED.with(|text| text.take()))
+    }).await
+}
+
 pub(crate) fn delivery_notice(language: Option<&str>, incomplete: bool) -> &'static str {
     let primary = language.unwrap_or("zh-TW").split(['-', '_']).next().unwrap_or("zh").to_ascii_lowercase();
     match (primary.as_str(), incomplete) {
@@ -228,7 +238,7 @@ pub(crate) fn delivery_notice(language: Option<&str>, incomplete: bool) -> &'sta
 #[allow(clippy::too_many_arguments)]
 async fn post(client: &reqwest::Client, api_base: &str, chat_id: &str, text: &str,
     mode: Option<&str>, options: &Options<'_>, reply: Option<Value>, markup: Option<Value>,
-    deadline: Instant, accepted_chunks: Option<&mut usize>) -> Result<(), Failure> {
+    deadline: Instant, accepted_chunks: Option<&mut usize>, accepted_text: Option<&str>) -> Result<(), Failure> {
     let mut body = json!({"chat_id":chat_id, "text":text});
     if let Some(mode) = mode { body["parse_mode"] = json!(mode); }
     if let Some(thread) = options.thread { body["message_thread_id"] = json!(thread); }
@@ -248,6 +258,11 @@ async fn post(client: &reqwest::Client, api_base: &str, chat_id: &str, text: &st
         } else { "Telegram request timeout" }))??;
         if (200..300).contains(&status) && data["ok"] == true {
             if let Some(count) = accepted_chunks { *count += 1; }
+            if options.kind != "cron_notice" {
+                if let Some(text) = accepted_text {
+                    let _ = DELIVERED.try_with(|accepted| accepted.borrow_mut().push_str(text));
+                }
+            }
             let id = data["result"]["message_id"].as_i64().map(|v| v.to_string());
             let text = data["result"]["text"].as_str().unwrap_or(if mode.is_none() { text } else { "[文字回覆]" });
             crate::channel_reply::group_buffer::delivered(text, id.as_deref()).await;
@@ -302,7 +317,7 @@ async fn send_until(client: &reqwest::Client, api_base: &str, chat_id: &str,
             let mut plain = false;
             loop {
                 let result = post(client, api_base, chat_id, if plain { &chunk.plain } else { &chunk.text },
-                    if plain { None } else { chunk.mode }, &options, reply.clone(), markup.clone(), deadline, Some(&mut delivered)).await;
+                    if plain { None } else { chunk.mode }, &options, reply.clone(), markup.clone(), deadline, Some(&mut delivered), Some(&chunk.plain)).await;
                 match &result {
                     Err(error) if reply.is_some() && error.http_status == Some(400)
                         && matches!(error.description.as_str(), "message to be replied not found" | "replied message not found" | "message not found") => { reply = None; }
@@ -331,7 +346,7 @@ async fn send_until(client: &reqwest::Client, api_base: &str, chat_id: &str,
             && !is_public_visitor(chat_id) {
             // This notice shares the delivery budget and never retries the body.
             let _ = post(client, api_base, chat_id, delivery_notice(language.as_deref(), true), None,
-                &options, None, None, deadline, None).await;
+                &options, None, None, deadline, None, None).await;
         }
         return Err(error);
     }
@@ -351,21 +366,30 @@ fn cron_notice(name: &str, language: Option<&str>) -> String {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_cron(client: &reqwest::Client, api_base: &str, chat_id: &str,
     text: &str, name: &str, id: &str, home: &Path) -> Result<(), Failure> {
+    send_cron_in_thread(client, api_base, chat_id, text, name, id, home, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_cron_in_thread(client: &reqwest::Client, api_base: &str, chat_id: &str,
+    text: &str, name: &str, id: &str, home: &Path, thread: Option<i64>) -> Result<(), Failure> {
     let deadline = Instant::now() + Duration::from_secs(120);
     let prefix = format!("⏰ [{name}] ");
     let mut options = Options::new(home, "cron", id);
     options.literal_prefix = Some(&prefix);
+    options.thread = thread;
     let result = send_until(client, api_base, chat_id, text, Format::MarkdownHtml, options, deadline).await;
     if result.as_ref().err().is_some_and(|e| e.content) && !is_public_visitor(chat_id) {
         let name = duduclaw_core::plain_line(name, 120);
         let language = tokio::time::timeout_at(deadline, crate::prompt_identity::read_default_language(home))
             .await.unwrap_or(None);
         let notice = cron_notice(&name, language.as_deref());
-        let _ = send_until(client, api_base, chat_id, &notice, Format::Plain,
-            Options::new(home, "cron_notice", id), deadline).await;
+        let mut options = Options::new(home, "cron_notice", id);
+        options.thread = thread;
+        let _ = send_until(client, api_base, chat_id, &notice, Format::Plain, options, deadline).await;
     }
     result
 }

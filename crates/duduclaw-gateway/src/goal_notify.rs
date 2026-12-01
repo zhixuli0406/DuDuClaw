@@ -219,7 +219,8 @@ pub async fn notify_agent_plain(
         return NotifyOutcome::NoTarget;
     };
     let http = reqwest::Client::new();
-    if send_goal_text(home_dir, &http, agent_id, &channel, &token, &chat_id, text).await {
+    if send_employee_notice(home_dir, &http, agent_id, &channel, &token, &chat_id, text,
+        crate::conversation_ledger::delivery::employee_notice_allowed(notify_type)).await {
         crate::notify_stats::record_push(home_dir, notify_type, level, None);
         NotifyOutcome::Sent
     } else {
@@ -3199,6 +3200,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn employee_plain_delivery_records_success_only_and_excludes_health() {
+        use crate::conversation_ledger::delivery::tests::{seed, notices};
+        for (kind, fail) in [("responsibility.notice", false), ("responsibility.notice", true), ("computer_use.injection", false)] {
+            let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+            let home = tempfile::tempdir().unwrap();
+            seed_quiet_target(home.path(), "kiki", "");
+            std::fs::write(home.path().join("config.toml"), format!("[channels]\ntelegram_bot_token = {:?}\n", provider.token)).unwrap();
+            seed(home.path(), "kiki", "telegram:555").await;
+            if fail {
+                provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
+            }
+            let outcome = notify_agent_plain(home.path(), "kiki", NotifyLevel::Fyi, kind, "完成工作🙂").await;
+            assert_eq!(outcome, if fail { NotifyOutcome::SendFailed } else { NotifyOutcome::Sent });
+            let rows = notices(home.path());
+            assert_eq!(rows.len(), usize::from(!fail && kind == "responsibility.notice"));
+            if !rows.is_empty() { assert_eq!(rows[0].1, "employee_notice"); }
+        }
+    }
+
+    #[tokio::test]
     async fn a_suppressible_push_inside_quiet_hours_is_queued_not_sent() {
         let dir = tempfile::tempdir().unwrap();
         let window = crate::notify_governance::tests::window_covering_now();
@@ -3814,4 +3835,24 @@ async fn send_goal_text(
         return crate::googlechat::send_text_to_space_as(home, Some(agent), chat, text).await.is_ok();
     }
     crate::channel_sender::send_plain_text(home, http, channel, token, chat, text).await
+}
+
+/// Shared by immediate plain notifications and the actual deferred send point.
+/// Approval/health callers keep using `send_goal_text` without recording.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_employee_notice(
+    home: &Path, http: &reqwest::Client, agent: &str, channel: &str, token: &str, chat: &str,
+    text: &str, record: bool,
+) -> bool {
+    if !record { return send_goal_text(home, http, agent, channel, token, chat, text).await; }
+    let sender = crate::conversation_ledger::delivery::sender_agent(home, channel, chat,
+        if channel == "googlechat" { Some(agent) } else { None }, Some(agent)).await;
+    let landing = crate::conversation_ledger::resolve_landing(home, channel, chat, None,
+        sender.as_deref(), agent, None).await.ok();
+    crate::conversation_ledger::delivery::record_delivery(home, landing.as_ref(), channel,
+        crate::session_notice::NoticeKind::EmployeeNotice, "employee", "", async {
+            if send_goal_text(home, http, agent, channel, token, chat, text).await {
+                Ok(text.to_owned())
+            } else { Err(()) }
+        }).await.is_ok()
 }

@@ -5,6 +5,7 @@
 pub mod config;
 pub(crate) mod landing;
 mod write;
+pub(crate) mod delivery;
 
 pub(crate) use landing::{Landing, resolve_landing};
 pub(crate) use write::{OutboundNotice, record_outbound};

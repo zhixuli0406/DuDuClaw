@@ -3104,7 +3104,25 @@ where
         append_line(queue, original).await?;
         return Ok(false);
     }
-    deliver().await?;
+    let chat = if send.channel == "discord" {
+        send.thread_id.as_deref().unwrap_or(&send.channel_id)
+    } else { &send.channel_id };
+    if crate::takeover::is_target_paused(home, &send.channel, chat) { return Ok(false); }
+    let cascade = matches!(send.channel.as_str(), "telegram" | "line" | "discord" | "slack")
+        .then_some(send.agent_id.as_str());
+    let sender = crate::conversation_ledger::delivery::sender_agent(home, &send.channel, chat,
+        send.sender_agent.as_deref(), cascade).await;
+    let landing = {
+        let registry = registry.read().await;
+        let thread = if matches!(send.channel.as_str(), "telegram" | "slack") { send.thread_id.as_deref() } else { None };
+        crate::conversation_ledger::resolve_landing(home, &send.channel, chat, thread,
+            sender.as_deref(), &send.agent_id, Some(&registry)).await.ok()
+    };
+    crate::conversation_ledger::delivery::record_delivery(home, landing.as_ref(), &send.channel,
+        crate::session_notice::NoticeKind::Proactive, "heartbeat", "", async {
+            deliver().await?;
+            Ok::<_, String>(prepare_channel_text(&send.message))
+        }).await?;
     Ok(true)
 }
 
@@ -6416,6 +6434,35 @@ bot_token = "{token}"
             err.contains("Cannot determine where to forward"),
             "got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn proactive_notice_records_success_only_and_skips_takeover() {
+        use crate::conversation_ledger::delivery::tests::{seed, notices};
+        let home = tempfile::tempdir().unwrap();
+        crate::trigger_route::tests::write_agent(&home.path().join("agents"), "main", "Main", "@main", "main", "");
+        let mut registry = AgentRegistry::new(home.path().join("agents"));
+        registry.scan().await.unwrap();
+        let registry = Arc::new(RwLock::new(registry));
+        seed(home.path(), "main", "line:member").await;
+        let send = ProactiveSend { agent_id: "main".into(), channel: "line".into(), channel_id: "member".into(),
+            thread_id: None, message: "主動檢查結果".into(), sender_agent: None };
+        let queue = home.path().join("bus_queue.jsonl");
+        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { Err("failed".into()) }).await.is_err());
+        assert!(notices(home.path()).is_empty());
+        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { Ok(()) }).await.unwrap());
+        let rows = notices(home.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "proactive");
+        duduclaw_core::takeover_state::begin(home.path(), &duduclaw_core::takeover_state::BeginRequest {
+            conversation: "line:member".into(), agent_id: "main".into(), holder_user_id: "owner".into(),
+            holder_display: "Owner".into(),
+        }, &duduclaw_core::takeover_state::TakeoverConfig::default(), chrono::Utc::now()).unwrap();
+        assert!(!deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { panic!("takeover must skip the send") }).await.unwrap());
+        assert_eq!(notices(home.path()).len(), 1);
     }
 
     // ── WP-OS: proactive_notification consumption ──
