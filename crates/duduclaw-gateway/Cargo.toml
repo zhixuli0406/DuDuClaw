@@ -86,7 +86,7 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 url = "2"
 # web_extract L2 CSS-selector extraction (same version as duduclaw-cli)
 scraper = "0.22"
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["functions"] }
 hmac = "0.12"
 sha2 = "0.10"
 csv = "1.3"

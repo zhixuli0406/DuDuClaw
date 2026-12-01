@@ -1,6 +1,6 @@
 //! Request-local proof of the viewer's verified one-to-one channel bindings.
 //! Transcript readers must enforce `since` in their query, audit the read and
-//! recheck before returning. P1 deliberately does not wire this into readers.
+//! recheck before returning. Conversation RPCs opt in; other readers stay masked.
 use super::{Class, classify, own_channel_configured};
 use crate::session_origin::{OriginKind, SessionOrigin};
 use duduclaw_auth::{UserContext, UserDb, otp::VerifiedHistoryChannel};
