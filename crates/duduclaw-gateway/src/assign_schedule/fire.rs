@@ -226,7 +226,8 @@ async fn fire_one(
             )
             .await
             .map(|_| ()),
-        _ => match create_run(
+        _ => match crate::execution_source::scope(&row.agent_id,
+            crate::execution_source::assign_schedule(row), create_run(
             home,
             store,
             row,
@@ -239,7 +240,7 @@ async fn fire_one(
                 next: next.as_deref(),
                 now,
             },
-        )
+        ))
         .await
         {
             // Lost a race with another writer of the same run: it exists.

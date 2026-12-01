@@ -75,29 +75,46 @@ async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option
         return Err("mail approval requires the exact single-use action grant".into());
     }
     if !crate::approval::mail_requester::enabled(home) { return Ok(None); }
-    let Some(context) = crate::turn_context::decision_context_for(agent, &request.turn_id) else {
-        return Ok(None);
-    };
-    let Some(user) = crate::approval::mail_requester::requester_user(home, &context, agent) else {
-        return Ok(None);
-    };
-    let requester = crate::knowledge::turn_requesters::lookup(agent, &request.turn_id);
-    let registered_user = match requester.clone() {
-        Some(RequesterIdentity::DashboardUser { user_id }) if context.channel == "webchat" => Some(user_id),
-        Some(RequesterIdentity::ChannelUser { user_id, channel, sender, .. })
-            if channel == context.channel && sender == context.principal_id => user_id,
-        _ => None,
-    };
-    if registered_user.as_deref() != Some(user.as_str()) { return Ok(None); }
-    // WebChat authority comes only from the authenticated dashboard identity.
-    // Public widget ChannelUser identities never qualify, even if linked.
-    let audience = if context.channel == "webchat" {
-        if !matches!(requester, Some(RequesterIdentity::DashboardUser { .. })) { return Ok(None); }
-        crate::approval::ConversationAudience::Private
+    let source = crate::turn_context::execution_source_for(agent, &request.turn_id);
+    let (context, user, audience, run_origin_kind) = if let Some(source) = source {
+        // A scheduled owner comes only from the live host registration. This
+        // synthetic decision context attests no inbound/private conversation.
+        let context = crate::approval::DecisionContext {
+            channel: "webchat".into(), account_id: "gateway".into(),
+            conversation_id: format!("scheduled:{}:{}", source.kind, source.id),
+            principal_id: source.owner_user_id.clone(),
+        };
+        let Some(user) = crate::approval::mail_requester::requester_user(home, &context, agent) else {
+            return Ok(None);
+        };
+        if user != source.owner_user_id { return Ok(None); }
+        (context, user, crate::approval::ConversationAudience::MultiParty, "scheduled")
     } else {
-        let Some(target) = crate::turn_context::target_for(agent, &request.turn_id) else { return Ok(None); };
-        if target.context != context { return Ok(None); }
-        target.conversation_audience
+        let Some(context) = crate::turn_context::decision_context_for(agent, &request.turn_id) else {
+            return Ok(None);
+        };
+        let Some(user) = crate::approval::mail_requester::requester_user(home, &context, agent) else {
+            return Ok(None);
+        };
+        let requester = crate::knowledge::turn_requesters::lookup(agent, &request.turn_id);
+        let registered_user = match requester.clone() {
+            Some(RequesterIdentity::DashboardUser { user_id }) if context.channel == "webchat" => Some(user_id),
+            Some(RequesterIdentity::ChannelUser { user_id, channel, sender, .. })
+                if channel == context.channel && sender == context.principal_id => user_id,
+            _ => None,
+        };
+        if registered_user.as_deref() != Some(user.as_str()) { return Ok(None); }
+        // WebChat authority comes only from the authenticated dashboard identity.
+        // Public widget ChannelUser identities never qualify, even if linked.
+        let audience = if context.channel == "webchat" {
+            if !matches!(requester, Some(RequesterIdentity::DashboardUser { .. })) { return Ok(None); }
+            crate::approval::ConversationAudience::Private
+        } else {
+            let Some(target) = crate::turn_context::target_for(agent, &request.turn_id) else { return Ok(None); };
+            if target.context != context { return Ok(None); }
+            target.conversation_audience
+        };
+        (context, user, audience, "ingress")
     };
     let Some(session) = crate::turn_context::session_for(agent, &request.turn_id) else {
         return Ok(None);
@@ -135,7 +152,7 @@ async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option
         conversation_audience: audience,
         schema_version: 1,
         run_id: request.turn_id.clone(),
-        run_origin_kind: "ingress".into(),
+        run_origin_kind: run_origin_kind.into(),
         actor_principal: agent.into(),
         decision_context: context,
         task_id: task.as_ref().map(|task| task.id.clone()),
@@ -196,6 +213,152 @@ mod tests {
                 }),
             ),
         ).await
+    }
+
+    #[tokio::test]
+    async fn execution_source_scheduled_binding_comes_only_from_registered_source() {
+        let (home, agent, user) = fixture();
+        let mut row = crate::cron_store::CronTaskRow::new("mail-schedule".into(), "Report".into(),
+            agent.clone(), "0 9 * * 1".into(), "Send report".into());
+        row.on_behalf_of = Some(format!("user:{user}"));
+        row.created_by_user_id = Some(user.clone());
+        let source = crate::execution_source::cron(&row).unwrap();
+        let _turn = crate::execution_source::scope(&agent, Some(source),
+            duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("scheduled-session".into()), async {
+                crate::turn_context::register(&agent, "scheduled-mail", "runtime:cron").unwrap()
+            }),
+        ).await;
+        let id = create(home.path(), &agent, request_for(&agent, "scheduled-mail")).await.unwrap().unwrap();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        let record = broker.get(&id).await.unwrap().unwrap();
+        let binding = record.binding.as_ref().unwrap();
+        assert_eq!(binding.run_origin_kind, "scheduled");
+        assert_eq!(binding.decision_context.principal_id, user);
+        assert!(binding.validate(&record.payload).is_ok());
+        // P22 does not turn on standing sends or legacy ingress self-approval.
+        assert!(!crate::approval::mail_requester::eligible(home.path(), &record));
+    }
+
+    struct SourceMailInvoker {
+        seen: std::sync::Mutex<Vec<String>>,
+        source: crate::execution_source::ExecutionSource,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::cron_scheduler::AgentInvoker for SourceMailInvoker {
+        async fn invoke(&self, home: &Path,
+            _registry: &Arc<tokio::sync::RwLock<duduclaw_agent::registry::AgentRegistry>>,
+            agent: &str, prompt: &str) -> Result<String, String> {
+            crate::claude_runner::invoke_recorded(home, agent, prompt,
+                crate::cost_telemetry::RequestType::Cron,
+                crate::claude_runner::execution_source_prepared_cli_test(home, agent, |turn| async move {
+                    assert_eq!(crate::turn_context::execution_source_for(agent, &turn), Some(self.source.clone()));
+                    // This is the route's real consumer, including persisted card creation.
+                    let id = create(home, agent, request_for(agent, &turn)).await?.unwrap();
+                    let record = ApprovalBroker::open(home)?.get(&id).await?.unwrap();
+                    let binding = record.binding.as_ref().unwrap();
+                    assert_eq!(binding.run_origin_kind, "scheduled");
+                    assert_eq!(binding.decision_context.principal_id, self.source.owner_user_id);
+                    assert_eq!(record.on_behalf_of.as_deref(),
+                        Some(format!("user:{}", binding.decision_context.principal_id).as_str()));
+                    assert!(binding.validate(&record.payload).is_ok());
+                    assert!(!crate::approval::mail_requester::eligible(home, &record));
+                    self.seen.lock().unwrap().push(turn);
+                    // Empty reply avoids unrelated background memory extraction.
+                    Ok(String::new())
+                }),
+            ).await
+        }
+    }
+
+    #[tokio::test]
+    async fn execution_source_real_cron_dispatch_reaches_mail_card() {
+        let (home, agent, user) = fixture();
+        crate::trigger_route::tests::write_agent(&home.path().join("agents"),
+            &agent, "Scheduled mail", "", "worker", "");
+        let mut registry = duduclaw_agent::registry::AgentRegistry::new(home.path().join("agents"));
+        registry.scan().await.unwrap();
+        let registry = Arc::new(tokio::sync::RwLock::new(registry));
+        let store = Arc::new(crate::cron_store::CronStore::open(home.path()).unwrap());
+        let mut row = crate::cron_store::CronTaskRow::new("source-mail-cron".into(), "Report".into(),
+            agent.clone(), "0 9 * * 1".into(), "Send report".into());
+        row.on_behalf_of = Some(format!("user:{user}"));
+        row.created_by_user_id = Some(user);
+        row.scoped_by_user_id = row.created_by_user_id.clone();
+        row.cron_timezone = Some("Asia/Taipei".into());
+        store.insert(&row).await.unwrap();
+        let invoker = SourceMailInvoker { seen: Default::default(), source: crate::execution_source::cron(&row).unwrap() };
+        crate::cron_scheduler::dispatch_cron_task_checked(home.path(), &store, &registry,
+            &row, &invoker, None, None).await;
+        let seen = invoker.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "cron must reach the actual mail consumer");
+        assert!(crate::turn_context::execution_source_for(&agent, &seen[0]).is_none());
+        assert_eq!(store.get(&row.id).await.unwrap().unwrap().last_status.as_deref(), Some("success"));
+    }
+
+    #[tokio::test]
+    async fn execution_source_unregistered_runtime_has_no_decision_context_or_mail_card() {
+        let (home, agent, user) = fixture();
+        let context = crate::approval::DecisionContext { channel:"webchat".into(),
+            account_id:"gateway".into(), conversation_id:"unregistered-session".into(), principal_id:user.clone() };
+        crate::approval::CURRENT_DECISION_CONTEXT.scope(Some(context),
+            crate::knowledge::turn_requesters::CURRENT_REQUESTER.scope(
+                RequesterIdentity::DashboardUser { user_id:user },
+                crate::claude_runner::invoke_recorded(home.path(), &agent, "work",
+                    crate::cost_telemetry::RequestType::Chat, async {
+                        let turn = duduclaw_memory::feedback::CURRENT_TURN_ID.with(Clone::clone).unwrap();
+                        let _requester = crate::knowledge::turn_requesters::register_current_turn(&agent).unwrap();
+                        assert!(crate::turn_context::decision_context_for(&agent, &turn).is_none());
+                        assert!(crate::turn_context::target_for(&agent, &turn).is_none());
+                        assert!(crate::turn_context::reply_channel_for(&agent, &turn).is_none());
+                        assert!(create(home.path(), &agent, request_for(&agent, &turn)).await?.is_none());
+                        Ok(String::new())
+                    }),
+            ),
+        ).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn execution_source_ingress_card_eligibility_survives_recorded_invocation() {
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "unchanged-ingress", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "unchanged-ingress",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("unchanged-ingress".into()),
+            crate::claude_runner::invoke_recorded(home.path(), &agent, "work",
+                crate::cost_telemetry::RequestType::Chat, async {
+                    let id = create(home.path(), &agent, request_for(&agent, "unchanged-ingress")).await?.unwrap();
+                    let record = ApprovalBroker::open(home.path())?.get(&id).await?.unwrap();
+                    assert_eq!(record.binding.as_ref().unwrap().run_origin_kind, "ingress");
+                    assert!(crate::approval::mail_requester::eligible(home.path(), &record));
+                    Ok(String::new())
+                }),
+        ).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn execution_source_tool_arguments_cannot_stamp_interactive_or_unknown_turns() {
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "source-forgery", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "source-forgery",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        for turn in ["source-forgery", "invented-source"] {
+            let mut request = request_for(&agent, turn);
+            request.payload["execution_source"] = json!({"kind":"cron", "id":"forged"});
+            request.payload["arguments"]["source_kind"] = json!("cron");
+            request.payload["arguments"]["run_origin_kind"] = json!("scheduled");
+            request.payload["action_grant"] = crate::approval::action_grant::ActionGrant::build(
+                &agent, "mail_send", &request.payload).to_json();
+            let result = create(home.path(), &agent, request).await.unwrap();
+            if turn == "source-forgery" {
+                let record = ApprovalBroker::open(home.path()).unwrap().get(&result.unwrap()).await.unwrap().unwrap();
+                assert_eq!(record.binding.unwrap().run_origin_kind, "ingress");
+            } else { assert!(result.is_none()); }
+            assert!(crate::turn_context::execution_source_for(&agent, turn).is_none());
+        }
+        assert!(serde_json::from_value::<MailRequest>(json!({"turn_id":"source-forgery",
+            "summary":"forged", "payload":{}, "ttl_seconds":300,
+            "execution_source":{"kind":"cron"}})).is_err());
     }
 
     #[tokio::test]
