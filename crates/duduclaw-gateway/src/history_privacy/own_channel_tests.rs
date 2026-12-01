@@ -124,21 +124,26 @@ fn disabled_accounts_password_changes_and_member_keys_never_upgrade() {
 fn configuration_defaults_on_only_when_readable_and_valid() {
     let (home, db, user) = fixture();
     bind(&db, "telegram", "123");
+    let config_path = home.path().join("config.toml");
     for (raw, expected) in [("", true), ("[people]", true),
         ("[people]\nown_channel_history=true", true),
         ("[people]\nown_channel_history=false", false),
         ("[people]\nown_channel_history='true'", false),
         ("[people]\nown_channel_history=1", false), ("people=false", false),
         ("people=[]", false), ("broken=[", false)] {
-        std::fs::write(home.path().join("config.toml"), raw).unwrap();
+        std::fs::write(&config_path, raw).unwrap();
         assert_eq!(own_channel_configured(home.path()), expected, "{raw}");
-        assert_eq!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }), expected);
+        assert_eq!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }), expected, "{raw}");
     }
-    std::fs::remove_file(home.path().join("config.toml")).unwrap();
+    std::fs::remove_file(&config_path).unwrap();
     assert!(own_channel_configured(home.path()));
-    assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::External { .. }));
-    std::fs::create_dir(home.path().join("config.toml")).unwrap();
+    assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }));
+    std::fs::write(&config_path, "[people]\n").unwrap();
+    assert!(own_channel_configured(home.path()));
+    assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }));
+    std::fs::create_dir(&config_path).unwrap();
     assert!(!own_channel_configured(home.path()));
+    assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::External { .. }));
 }
 
 #[cfg(unix)]
@@ -147,7 +152,9 @@ fn missing_config_symlink_is_not_treated_as_absent_config() {
     use std::os::unix::fs::symlink;
 
     let (home, _, _) = fixture();
-    symlink(home.path().join("missing-target"), home.path().join("config.toml")).unwrap();
+    let config_path = home.path().join("config.toml");
+    std::fs::remove_file(&config_path).unwrap();
+    symlink(home.path().join("missing-target"), &config_path).unwrap();
     assert!(!own_channel_configured(home.path()));
 }
 
