@@ -12,6 +12,18 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — member self-create persistence (216-P1 / M87-U1)
+
+- `crates/duduclaw-auth/src/self_create.rs` 新增 `member_template_openings`、`member_self_created_agents`、`member_self_create_attempts` 與兩個索引。具名 `migrate` 使用 IMMEDIATE 交易、`IF NOT EXISTS`，在 `db.rs` 既有遷移區塊末尾呼叫（位於 department grants 之後）；不改既有欄位、不重建表。
+- `UserDb::open_template(actor, key, revision, kept_permissions)` 以不含 `company:` 的公司範本 key 保存開放 revision；`close_template` 關閉開放。讀取 `openings()`／`openings_in(conn)` 時，未知權限、非字串陣列或無法解析的 JSON 讓整列無效；SQL 讀取錯誤直接回錯。revision 與目前磁碟版本的比對由 P3／P4 呼叫端負責，讀取不會自行改寫開放紀錄。
+- `record_attempt(user, now)` 每次先清理所有使用者嚴格早於 24 小時前的嘗試，再插入並回傳本人最近一小時的次數（含整點邊界與本次，未來時間紀錄也計入以保守處理時鐘回撥）。必須在建立前獨立提交，失敗的建立不可退還速率額度。負 Unix 秒拒絕。
+- `self_created_for(owner)`／`self_created_for_in(conn, owner)` 包含已刪除紀錄供歷史查詢；計數時由 P4 排除 `deleted_at` 非空列並在名額鎖內與 live 名稱集合相交。封存仍計數，分身不寫入這張表。
+- `record_self_created_in(tx, record, reports_to)` 供 P4 在同一筆 IMMEDIATE 交易內完成 Personal、Owner、自建紀錄與名額重算。此函式不自行提交，錯誤時呼叫端必須回滾整筆交易。`mark_deleted(owner, agent)` 只改指定擁有者本人尚未刪除的列，重複刪除不覆寫時間；P6 的管理員刪除已實作，並驗證登入來源、Personal／Owner、分身排除與確認欄位，同步自建紀錄。
+- 開放、關閉、建立與刪除在同一交易內寫 `auth_audit_log` 並增加 ACL generation；嘗試只寫入嘗試表，避免每次呼叫都增長稽核表或使 ACL 快取失效。拒絕原因事件 `self_create.refused` 留給知道失敗原因的 handler。稽核失敗會使相關操作整筆回滾。儲存 API 不代替 actor 授權、範本來源／付費／團隊檢查、revision 重驗、policy 驗證或名額鎖；P3 須補齊開放事件的強制關閉清單與風險確認資訊。
+- **設定整合契約（P3）**：`[member_self_create] enabled = false`、`per_member_limit = 1`、`hourly_create_limit = 3`、`account_pool = []`（全公司帳號池偏好）。兩個數值只允許 1～20，讀取失敗或格式錯誤須關閉功能。此包未新增設定解析或 RPC。
+- 升級三張表為空；降回 v1.86 時舊版忽略新表，自建 AI 保留既有 Personal／Owner 關係，成員自建入口與刪除功能消失。
+- 目標測試：`cargo test -p duduclaw-auth self_create_`，2026-12-02 實跑 7 passed、0 failed。涵蓋遷移重跑與舊 users 全欄保留、未知權限整列無效、revision 更新、計數與清理邊界、擁有者限定刪除、稽核失敗回滾、缺表拒絕。gateway／CLI 編譯、整合與活體驗證由交辦者執行；本包沒有 gateway 程式變更，既有 policy 回歸指令為 `cargo test -p duduclaw-gateway member_self_create::policy`。
+
 ## Unreleased — member self-create policy (216-P2)
 
 - `crates/duduclaw-gateway/src/member_self_create/policy.rs` 提供無 I/O 的 `assess`、`apply`、`verify_final`。`assess` 接收 `CompanyTemplate` 與開放紀錄的 `kept_permissions`，同時檢查付費／團隊來源、非空工具清單與設定格式；需要預覽管理員設定的月上限時使用 `assess_with_monthly_limit`。錯誤只含固定代碼，不含範本原文。
