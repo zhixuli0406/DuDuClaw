@@ -571,7 +571,7 @@ What it does in this release:
 
 In enforce mode the separate MCP process asks the running gateway to check human rights. It sends a host-minted opaque reference bound to its employee and home; the gateway uses its live user directory for rights. Team grants require both a verified Enterprise license and that home’s gateway-resolved Enterprise edition; Personal or unknown in either check denies team grants. It never accepts a principal in the request body or an Enterprise environment override as proof. A genuine background call also needs an explicit host-owned None context: a missing, foreign, expired or dropped reference is refused, as is disagreement between the host record and the MCP identity stamp. Contexts expire after 24 hours or when the runtime returns, with at most 4096 live registrations. Record mode does not need the route. This context is separate from knowledge-base requesters and does not grant access to documents.
 
-- `[approval] forbid_self_approval = true` (default off): a request raised while an employee worked for someone cannot be approved by that same person, in the dashboard or from a channel button (denying still works). Bound requests are unchanged: they are decided only by the person they are bound to.
+- `[approval] forbid_self_approval = true` (default off): a request raised while an employee worked for someone cannot be approved by that same person, in the dashboard or from a channel button (denying still works). Owner-confirmable requests, including the legacy mail-requester exception, instead return to the existing approver route when this setting is enabled. Other bound requests retain their existing decision rules.
 
 Computer-use start/action approvals recover the person from the host's live turn registration, keyed by the authenticated employee and `turn_id`. Body parameters cannot name a person or borrow another employee's turn. Missing or unregistered turns carry no principal, so self-approval prevention cannot identify the requester there; workspace, screenshot and stop requests without a turn also carry no principal.
 
@@ -725,6 +725,31 @@ The card shows every full recipient address, the subject, a body summary and whe
 `config.toml [security] mail_requester_approval` is a boolean, default `true` by owner decision. A missing file or key uses that default; unreadable or malformed configuration, an invalid value, or `false` keeps the request dashboard-Admin-only. Admins can turn it off in Security settings. This exception applies only to `mail_send`; messages, calendar operations, third-party MCP, CLI outgoing operations and workflow activation retain their existing Admin-only outgoing approvals. Only an adapter-attested one-to-one conversation or authenticated dashboard WebChat is eligible. Group chats and unknown chat types still need a dashboard Admin; public WebChat widget visitors are never eligible. Channel notices for ineligible requests contain no recipients, subject or body; full content stays in the dashboard.
 
 The audience check accepts authenticated dashboard WebChat, but the current non-Admin WebChat confirmation UI/decision entry point is not yet wired; those users still need an Admin to complete the approval.
+
+## Owner confirmation eligibility (v1.87, staged integration)
+
+The shared eligibility check distinguishes confirmation by the person who requested an action from managerial approval. It does not change `approvals.decide`: that method remains Manager-or-higher, with its existing per-record checks. This stage adds classification and eligibility; the new owner decision endpoints, decision ledger, card delivery and downstream consumption are not wired yet. The existing mail-requester route shares the live identity resolver and now also refuses requester confirmation when `forbid_self_approval` is enabled.
+
+| Category | Exact tools | Factory eligibility policy |
+|---|---|---|
+| External / internal mail | `mail_send`, `gmail_send_draft` | Owner; the existing `[security] mail_requester_approval = false` overrides both |
+| Chat on behalf of a member | `google_chat_send` | Owner |
+| Drive writes | `drive_create_file`, `drive_copy_file`, `drive_update_file`, `docs_insert_text`, `docs_format`, `sheets_add_sheet`, `sheets_add_note`, `drive_move_file`, `drive_trash_file` | Reuse the existing Google Drive write settings; no second configuration table |
+| Odoo messages | `odoo_message_send` | Approver |
+| Delete / purchase | Built-in tools classified as Delete / Purchase (Drive trash follows the Drive row) | Approver |
+| External API / unknown tools | No owner allowlist entry | Never owner |
+
+Gmail draft sending has an owner-confirmation factory default, explicitly widening the former Manager/Admin-only eligibility. Administrative per-category overrides will be connected with the confirmation-policy work; the existing mail-requester switch can already disable eligibility for both mail tools. Odoo ordinary writes keep their existing rules. The temporary policy uses an empty internal-domain list, so all mail classifies as external. A present `[approval.confirm_policy]` is conservatively refused until its validated parser is connected, rather than ignoring a possible administrative restriction. The current tool-effect catalog has no External API effect; unknown and third-party tool names remain unclassified and cannot obtain owner authority.
+
+Eligibility requires all of the following:
+
+- An exact supported action kind and tool, an owner policy, and `forbid_self_approval` off. A genuinely absent configuration file/key uses the defaults; unreadable or malformed configuration, malformed relevant values and dangling symlinks refuse eligibility.
+- A valid execution binding and matching single-use ActionGrant for the final arguments and employee, with a current policy revision. Only ingress or scheduled origins are candidates; scheduled bindings remain refused until the host execution-source work enables and attests them.
+- A newly resolved Active account in `users.db`, verified channel identity (or authenticated WebChat identity), and Operator-or-higher employee access unless the user is an Admin. Unknown machine-employee restrictions refuse even Admins. The resolved user's principal must exactly match `on_behalf_of`.
+- A private ingress conversation. WebChat additionally requires a live gateway registration for the same authenticated dashboard user; a linked widget visitor, missing registration or group audience never qualifies.
+- No dashboard-only kind, personal-employee delegation or RM-143 receipt. Receipt storage is read-only and must be readable. Existing Google member cards also retain their account and snapshot checks.
+
+Drive operations remain disabled by default. Owner eligibility requires the action to be enabled under the existing Drive policy and its confirmation mode to be `member`. A two-person `member_and_admin` workflow stays on its existing path, so an owner proof cannot replace the administrator's second confirmation; `none` does not create owner-confirmation authority. All eligibility failures fall back to the existing approver path, whose own authorization checks still apply. A proof is not a durable grant: later decision and consumption code must revalidate it.
 
 ## Admin approval in chat apps (v1.86)
 
