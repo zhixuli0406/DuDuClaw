@@ -730,6 +730,47 @@ fn parse_semver_triple(s: &str) -> Option<(u64, u64, u64)> {
     None
 }
 
+type ClaudeCliVersionCache = std::sync::Mutex<std::collections::HashMap<
+    String, (std::time::SystemTime, Option<(u64, u64, u64)>),
+>>;
+
+fn claude_cli_version_cache() -> &'static ClaudeCliVersionCache {
+    static CACHE: std::sync::OnceLock<ClaudeCliVersionCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Read a current cached version without probing or waiting for an in-flight probe.
+pub fn cached_claude_cli_version(path: &str) -> Option<(u64, u64, u64)> {
+    if execution_gate::isolation_required() {
+        return None;
+    }
+    // Copy the entry under a short lock; probes never hold this mutex.
+    let (cached_mtime, version) = *claude_cli_version_cache().lock().ok()?.get(path)?;
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    (cached_mtime == mtime).then_some(version).flatten()
+}
+
+/// Cached Claude CLI version, keyed by executable path and modification time.
+/// May block on a cold cache; async callers must use `spawn_blocking`.
+/// Protected-mode binaries are root-selected and must never be probed here.
+pub fn claude_cli_version(path: &str) -> Option<(u64, u64, u64)> {
+    if execution_gate::isolation_required() {
+        return None;
+    }
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    {
+        let cache = claude_cli_version_cache().lock().ok()?;
+        if let Some((cached_mtime, version)) = cache.get(path)
+            && *cached_mtime == mtime
+        {
+            return *version;
+        }
+    }
+    let version = probe_binary_version(path);
+    claude_cli_version_cache().lock().ok()?.insert(path.to_owned(), (mtime, version));
+    version
+}
+
 /// Run `<path> --version` with a 2s poll-timeout; a wedged binary is killed
 /// and treated as unversioned rather than hanging gateway startup.
 fn probe_binary_version(path: &str) -> Option<(u64, u64, u64)> {
@@ -773,6 +814,7 @@ fn pick_newest_version(all: &[String]) -> Option<String> {
     let mut best: Option<(u64, u64, u64)> = None;
     let mut best_path: Option<&String> = None;
     for path in all {
+        // Selection retains its legacy probe even when thinking probes are disabled.
         if let Some(v) = probe_binary_version(path)
             && best.is_none_or(|b| v > b)
         {
@@ -1451,6 +1493,85 @@ mod which_claude_tests {
 #[cfg(test)]
 mod version_pick_tests {
     use super::*;
+
+    #[test]
+    fn claude_cli_version_missing_is_unknown() {
+        assert_eq!(claude_cli_version("/nonexistent/claude-version-test"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_cli_version_caches_by_path_and_mtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let count = dir.path().join("probes");
+        let write = |version: &str| {
+            std::fs::write(&binary, format!(
+                "#!/bin/sh\nprintf x >> '{}'\nprintf '%s\\n' '{}'\n",
+                count.display(), version,
+            )).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write("2.1.317 (Claude Code)");
+        let path = binary.to_str().unwrap();
+        assert_eq!(cached_claude_cli_version(path), None);
+        assert!(!count.exists(), "a cache read must never probe the binary");
+        assert_eq!(claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(cached_claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+        write("3.0.0");
+        std::fs::File::options().write(true).open(&binary).unwrap().set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+        )).unwrap();
+        assert_eq!(cached_claude_cli_version(path), None);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+        assert_eq!(claude_cli_version(path), Some((3, 0, 0)));
+        assert_eq!(cached_claude_cli_version(path), Some((3, 0, 0)));
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "xx");
+        write("unknown");
+        std::fs::File::options().write(true).open(&binary).unwrap().set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(20),
+        )).unwrap();
+        assert_eq!(claude_cli_version(path), None);
+        assert_eq!(claude_cli_version(path), None);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "xxx");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_selection_still_picks_newest_and_preserves_ties() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let old = binary("old", "2.1.100");
+        let newest = binary("newest", "2.1.317");
+        let tied = binary("tied", "2.1.317");
+        let unknown = binary("unknown", "unknown");
+        let root = dir.path().join("isolation");
+        std::fs::create_dir_all(root.join("var/lib/duduclaw-spawnd")).unwrap();
+        let marker = dir.path().join("protected");
+        std::fs::write(&marker, "").unwrap();
+        let sources = protected_mode::Sources {
+            env: None,
+            marker,
+            service_home: dir.path().join("service"),
+        };
+        protected_mode::with_thread_sources(sources, || {
+            isolation_install::with_thread_root(root, || {
+                assert!(execution_gate::isolation_required());
+                assert_eq!(claude_cli_version(&newest), None);
+                assert_eq!(pick_newest_version(&[unknown.clone(), old, newest.clone(), tied]), Some(newest));
+                assert_eq!(pick_newest_version(&[unknown.clone(), "/nonexistent/claude".into()]), Some(unknown));
+            });
+        });
+    }
 
     #[test]
     fn semver_parse_from_claude_version_line() {

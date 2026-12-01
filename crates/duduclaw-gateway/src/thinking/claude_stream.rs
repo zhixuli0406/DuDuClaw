@@ -32,15 +32,79 @@ use super::recorder::Recorder;
 /// The CLI flag that turns on `stream_event` lines.
 pub const PARTIAL_MESSAGES_FLAG: &str = "--include-partial-messages";
 
-/// Extra argv for one `claude -p` spawn. Empty unless the turn's viewer reads
-/// thinking text live, so a spawn outside a reply turn (cron, dispatch) or
-/// for a channel / status-only viewer is byte-identical to before.
-pub fn extra_args(policy: &ThinkingPolicy) -> &'static [&'static str] {
-    if policy.wants_live() {
-        &[PARTIAL_MESSAGES_FLAG]
-    } else {
-        &[]
+/// Provisional minimum; adjust after the coordinator's live CLI measurement.
+pub const THINKING_DISPLAY_MIN_CLI: (u64, u64, u64) = (2, 1, 317);
+pub const THINKING_DISPLAY_FLAG: &str = "--thinking-display";
+
+fn unsupported_paths() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    PATHS.get_or_init(Default::default)
+}
+
+pub(crate) fn mark_thinking_display_unsupported(path: &str) {
+    if let Ok(mut paths) = unsupported_paths().lock() {
+        paths.insert(path.to_owned());
     }
+}
+
+/// Only match an option-rejection diagnostic naming this exact option.
+/// Keep this matcher small so live stderr samples can refine it independently.
+pub(crate) fn unknown_thinking_display_option(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        let diagnostic = lower.strip_prefix("error:").unwrap_or(&lower).trim_start();
+        let Some(option) = diagnostic.strip_prefix("unknown option") else { return false; };
+        let option = option.trim_start_matches(':').trim();
+        option == THINKING_DISPLAY_FLAG
+            || ["'", "\"", "`"].iter().any(|quote| {
+                option == format!("{quote}{THINKING_DISPLAY_FLAG}{quote}")
+            })
+    })
+}
+
+/// Extra argv for one spawn. No sink, channel signal and status-only viewers
+/// keep their original argv. Unknown versions optimistically try summaries;
+/// the channel spawn retries locally if the CLI rejects the option.
+pub fn extra_args(policy: &ThinkingPolicy, claude_path: &str) -> Vec<&'static str> {
+    if !policy.wants_live() && !policy.wants_text() {
+        return Vec::new();
+    }
+    let unsupported = unsupported_paths().lock()
+        .map(|paths| paths.contains(claude_path)).unwrap_or(true);
+    let version = if unsupported || duduclaw_core::execution_gate::isolation_required() {
+        None
+    } else {
+        duduclaw_core::cached_claude_cli_version(claude_path)
+    };
+    extra_args_for_version(policy, version, unsupported)
+}
+
+/// Warm the path/mtime cache before synchronous argv assembly. A cold probe
+/// can poll for two seconds, so it must stay off the async worker.
+pub(crate) async fn warm_version_cache(policy: &ThinkingPolicy, claude_path: &str) {
+    if !policy.wants_text() || duduclaw_core::execution_gate::isolation_required() {
+        return;
+    }
+    if unsupported_paths().lock().map(|paths| paths.contains(claude_path)).unwrap_or(true) {
+        return;
+    }
+    let path = claude_path.to_owned();
+    let _ = tokio::task::spawn_blocking(move || duduclaw_core::claude_cli_version(&path)).await;
+}
+
+fn extra_args_for_version(
+    policy: &ThinkingPolicy,
+    version: Option<(u64, u64, u64)>,
+    unsupported: bool,
+) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if policy.wants_live() {
+        args.push(PARTIAL_MESSAGES_FLAG);
+    }
+    if policy.wants_text() && !unsupported && version.is_none_or(|v| v >= THINKING_DISPLAY_MIN_CLI) {
+        args.extend([THINKING_DISPLAY_FLAG, "summarized"]);
+    }
+    args
 }
 
 /// What the caller does with the line after [`ClaudeStreamThinking::observe`].
