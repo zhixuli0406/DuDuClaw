@@ -165,18 +165,19 @@ pub fn conversation_rows(c: &Connection, id: &str) -> Result<Vec<StoredRow>, Str
 
 /// Compare instants inside SQLite, before content loading and row/byte caps.
 /// SQLite's date functions round fractional seconds; bindings have microsecond
-/// precision. Invalid/NULL timestamps fail the query rather than bypassing it.
+/// precision. Invalid/NULL row timestamps are treated as before the cutoff.
 fn install_cutoff(c: &Connection) -> Result<(), String> {
     use rusqlite::functions::FunctionFlags;
     c.create_scalar_function("history_at_or_after", 2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-            let parse = |raw: String| -> rusqlite::Result<chrono::DateTime<chrono::FixedOffset>> {
-                let normalized = time(&raw).map_err(|error| rusqlite::Error::UserFunctionError(
-                    Box::new(std::io::Error::other(error))))?;
-                chrono::DateTime::parse_from_rfc3339(&normalized)
-                    .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+            let parse = |raw: Option<String>| -> Option<chrono::DateTime<chrono::FixedOffset>> {
+                let raw = raw?;
+                let normalized = time(&raw).ok()?;
+                chrono::DateTime::parse_from_rfc3339(&normalized).ok()
             };
-            Ok(parse(ctx.get::<String>(0)?)? >= parse(ctx.get::<String>(1)?)?)
+            let Some(timestamp) = parse(ctx.get::<Option<String>>(0)?) else { return Ok(false); };
+            let Some(cutoff) = parse(ctx.get::<Option<String>>(1)?) else { return Ok(false); };
+            Ok(timestamp >= cutoff)
         }).map_err(|_| "history unavailable".into())
 }
 
