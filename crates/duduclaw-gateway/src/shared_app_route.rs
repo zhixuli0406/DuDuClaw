@@ -51,44 +51,18 @@ pub(crate) async fn member_route_under(
     ctx: &Arc<ReplyContext>, channel: &'static str, user_id: &str,
     restriction: Option<&dyn duduclaw_auth::acl::PersonalRestriction>,
 ) -> Option<(SenderAccess, String)> {
-    if user_id.is_empty() {
-        return None;
-    }
     let home = ctx.home_dir.clone();
     let sender_id = user_id.to_string();
     let (sender, primary) = tokio::task::spawn_blocking(move || {
-        // Verified identity → active account, the same resolution `@` routing
-        // and the "who is asking" checks use; unverified rows stay unmapped.
-        let sender = if channel == "googlechat" {
-            manual_googlechat_sender(&home, &sender_id)
-        } else {
-            crate::trigger_route::access::for_channel_sender(&home, channel, &sender_id)
-        };
-        let account = match &sender.sender {
-            crate::trigger_route::Sender::Admin { user_id: Some(id) }
-            | crate::trigger_route::Sender::Account { user_id: id, .. } => id.clone(),
-            _ => return None,
-        };
-        let db = if channel == "googlechat" {
-            crate::decision_notify::open_user_db_read_only(&home).ok().flatten()?
-        } else {
-            crate::decision_notify::open_user_db(&home).ok().flatten()?
-        };
-        let primary = db.member_avatar_or_primary(&account).ok().flatten()?;
-        Some((sender, primary))
-    })
-    .await
-    .ok()
-    .flatten()?;
+        member_identity_in(&home, channel, &sender_id)
+    }).await.ok()?.ok()??;
     // Never the raw platform id in logs: a mapped sender is labelled by
     // dashboard account (an unmapped one would be a per-home keyed digest).
     let who = sender.audit_label(&ctx.home_dir, channel, user_id);
-    let avatar_access =
-        sender.clone().for_webchat_converse(&ctx.home_dir).await;
+    let avatar_access = sender.clone().for_webchat_converse(&ctx.home_dir).await;
     let usable = {
         let reg = ctx.registry.read().await;
-        reg.get(&primary)
-            .is_some_and(|agent| crate::webchat::access::primary_candidate_under(&avatar_access, agent, restriction))
+        member_candidate_under(&reg, &avatar_access, &primary, restriction)
     };
     if usable {
         tracing::debug!(
@@ -102,3 +76,41 @@ pub(crate) async fn member_route_under(
     usable.then_some((sender, primary))
 }
 
+/// Shared verified-member lookup, independent of a live ReplyContext.
+/// Absence is distinct from a failed read so outbound routing never guesses
+/// a base conversation after an identity-store failure.
+pub(crate) fn member_identity_in(
+    home: &std::path::Path, channel: &str, user_id: &str,
+) -> Result<Option<(SenderAccess, String)>, String> {
+    if user_id.is_empty() || !matches!(channel, "telegram" | "googlechat") {
+        return Ok(None);
+    }
+    if channel == "googlechat"
+        && crate::googlechat_identity::normalize_user_id(user_id).as_deref() != Some(user_id)
+    {
+        return Ok(None);
+    }
+    let Some(db) = crate::decision_notify::open_user_db_read_only(home)? else {
+        return Ok(None);
+    };
+    let Some(account) = db.find_verified_user_id_by_channel(channel, user_id)? else {
+        return Ok(None);
+    };
+    let Some(access) = crate::trigger_route::access::load_account(home, &db, &account)? else {
+        return Ok(None);
+    };
+    let Some(primary) = db.member_avatar_or_primary(&account)? else {
+        return Ok(None);
+    };
+    Ok(Some((SenderAccess::from_effective(access), primary)))
+}
+
+/// The exact primary/avatar admission used by incoming shared-app turns.
+pub(crate) fn member_candidate_under(
+    registry: &duduclaw_agent::registry::AgentRegistry,
+    sender: &SenderAccess, primary: &str,
+    restriction: Option<&dyn duduclaw_auth::acl::PersonalRestriction>,
+) -> bool {
+    registry.get(primary).is_some_and(|agent|
+        crate::webchat::access::primary_candidate_under(sender, agent, restriction))
+}

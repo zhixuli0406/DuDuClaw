@@ -669,6 +669,7 @@ impl MetricsRegistry {
             }
         }
 
+        out.push_str(&crate::conversation_ledger::render_metrics());
         out
     }
 }

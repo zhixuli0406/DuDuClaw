@@ -1,0 +1,106 @@
+//! Transactional notice append. Delivery remains the caller's responsibility.
+
+use std::{path::Path, sync::Arc};
+use duduclaw_redaction::RedactionManager;
+use rusqlite::{Connection, params};
+use super::{Landing, OutboundSkip};
+use crate::session_notice::NoticeKind;
+
+/// Only the successfully sent text, never an attempted or unsent remainder.
+#[derive(Clone)]
+pub(crate) struct OutboundNotice {
+    pub kind: NoticeKind,
+    pub source: String,
+    pub name: String,
+    pub text: String,
+    pub sent_at: String,
+    pub platform_ids: Vec<String>,
+}
+
+/// Call once after successful delivery. Errors are history-only diagnostics:
+/// never retry a delivery or change its outcome because recording failed.
+pub(crate) async fn record_outbound(
+    home: &Path, landing: &Landing, notice: &OutboundNotice,
+) -> Result<Option<i64>, OutboundSkip> {
+    record_with(home, landing, notice, crate::redaction_sources::current()).await
+}
+
+pub(super) async fn record_with(
+    home: &Path, landing: &Landing, notice: &OutboundNotice,
+    redaction: Option<Arc<RedactionManager>>,
+) -> Result<Option<i64>, OutboundSkip> {
+    let home = home.to_owned();
+    let landing = landing.clone();
+    let notice = notice.clone();
+    let result = tokio::task::spawn_blocking(move || append(&home, &landing, &notice, redaction.as_ref()))
+        .await.unwrap_or(Err(OutboundSkip::Db));
+    match result {
+        Ok(id) => {
+            super::RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!("Outbound notice recorded");
+            Ok(Some(id))
+        }
+        Err(reason) => Err(reason.observed()),
+    }
+}
+
+fn append(
+    home: &Path, landing: &Landing, notice: &OutboundNotice,
+    redaction: Option<&Arc<RedactionManager>>,
+) -> Result<i64, OutboundSkip> {
+    if !super::config::record_outbound_notices(home) { return Err(OutboundSkip::Disabled); }
+    if home.canonicalize().map_err(|_| OutboundSkip::Db)? != landing.home
+        || crate::takeover::is_target_paused(home, &landing.channel, &landing.chat_id)
+        || matches!(notice.kind, NoticeKind::ContinuedFrom)
+    { return Err(OutboundSkip::NoLanding); }
+    // No CREATE: a deleted database/session must never be revived by a late send.
+    let mut conn = Connection::open_with_flags(home.join("sessions.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|_| OutboundSkip::Db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| OutboundSkip::Db)?;
+    for alternative in &landing.alternatives {
+        if super::landing::state(&tx, alternative)?.is_some() { return Err(OutboundSkip::NoLanding); }
+    }
+    let current = super::landing::state(&tx, &landing.session)?.ok_or(OutboundSkip::Cleared)?;
+    if current.cleared || current.owner != landing.owner || current.generation != landing.generation {
+        return Err(OutboundSkip::Cleared);
+    }
+    crate::isolation_label_stores::check_label_writable_at(&tx, &landing.owner).map_err(|_| OutboundSkip::NoLanding)?;
+    let redact = |text: &str| crate::redaction_sources::redact_outbound_notice(
+        redaction, &landing.owner, &landing.session, &landing.sending_agent, text);
+    let mut body = redact(&notice.text);
+    let mut name = redact(&notice.name);
+    let withheld = crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD;
+    if body == withheld || name == withheld {
+        body = withheld.to_owned();
+        name.clear();
+        OutboundSkip::RedactionFailed.observed();
+    } else if landing.owner != landing.sending_agent {
+        // Readers strip the envelope, so preserve sender attribution in the
+        // visible payload as well as the trusted `from` attribute.
+        body = format!("〔由 {} 送出〕\n{body}", landing.sending_agent);
+    }
+    let sent_at = chrono::DateTime::parse_from_rfc3339(&notice.sent_at)
+        .map_err(|_| OutboundSkip::NoLanding)?.to_rfc3339();
+    let content = crate::session_notice::format_notice(notice.kind, &notice.source, &name,
+        &landing.sending_agent, &sent_at, &body);
+    let tokens = (content.chars().count() as i64 / 3).max(1);
+    let now = chrono::Utc::now().to_rfc3339();
+    tx.execute("INSERT INTO session_messages
+        (session_id, role, content, tokens, timestamp, hidden, notice_kind)
+        VALUES (?1, 'assistant', ?2, ?3, ?4, 0, ?5)",
+        params![landing.session, content, tokens, now, notice.kind.as_str()]).map_err(|_| OutboundSkip::Db)?;
+    let id = tx.last_insert_rowid();
+    tx.execute(&format!("UPDATE sessions SET total_tokens=total_tokens+?1, last_active=?2, {} WHERE id=?3",
+        crate::session::UNARCHIVE_ON_ACTIVITY), params![tokens, now, landing.session]).map_err(|_| OutboundSkip::Db)?;
+    for platform_id in &notice.platform_ids {
+        // No replacement: a collision cannot redirect another conversation's
+        // receipt. Roll back the entire append instead.
+        tx.execute("INSERT INTO message_session_map
+            (channel, message_id, session_id, created_at, session_message_id, direction, conversation)
+            VALUES (?1, ?2, ?3, ?4, ?5, 'out', ?6)",
+            params![landing.channel, platform_id, landing.session, now, id, landing.conversation])
+            .map_err(|_| OutboundSkip::Db)?;
+    }
+    tx.commit().map_err(|_| OutboundSkip::Db)?;
+    Ok(id)
+}
