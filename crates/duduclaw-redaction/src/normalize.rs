@@ -44,13 +44,24 @@ pub fn normalize(category: &str, original: &str) -> String {
             valid.then_some(id)
         }
         "CREDIT_CARD" | "TW_NHI" | "TW_BIZ_ID" => {
-            let digits: String = trimmed.chars().filter_map(ascii_digit).collect();
+            let mut conforming = true;
+            let digits: String = trimmed.chars().filter_map(|c| {
+                if matches!(c, ' ' | '-' | '\u{3000}' | '\u{FF0D}') {
+                    None
+                } else if let Some(digit) = ascii_digit(c) {
+                    Some(digit)
+                } else {
+                    conforming = false;
+                    Some(c)
+                }
+            }).collect();
             let length = match category {
                 "CREDIT_CARD" => 16,
                 "TW_NHI" => 12,
                 _ => 8,
             };
-            (digits.len() == length).then_some(digits)
+            (conforming && digits.len() == length && digits.chars().all(|c| c.is_ascii_digit()))
+                .then_some(digits)
         }
         _ => None,
     };
@@ -106,12 +117,41 @@ mod tests {
     #[test]
     fn normalize_digit_categories() {
         for (category, value, expected) in [
-            ("CREDIT_CARD", "４１１１-１１１１ １１１１.１１１１", "4111111111111111"),
+            ("CREDIT_CARD", "４１１１-１１１１ １１１１-１１１１", "4111111111111111"),
             ("TW_NHI", "１２３４ ５６７８-９０１２", "123456789012"),
             ("TW_BIZ_ID", "１２３４-５６７８", "12345678"),
         ] {
             assert_eq!(normalize(category, value), expected);
             assert_eq!(normalize(category, expected), expected);
+        }
+    }
+
+    #[test]
+    fn normalize_digit_categories_preserves_nonconforming_values() {
+        for category in ["CREDIT_CARD", "TW_NHI", "TW_BIZ_ID"] {
+            let digits = match category {
+                "CREDIT_CARD" => "1234567890123456",
+                "TW_NHI" => "123456789012",
+                _ => "12345678",
+            };
+            let with_letters = match category {
+                "CREDIT_CARD" => "1234AB567890123456",
+                "TW_NHI" => "1234AB56789012",
+                _ => "1234AB5678",
+            };
+            assert_eq!(normalize(category, with_letters), with_letters);
+            assert_ne!(normalize(category, with_letters), normalize(category, digits));
+        }
+    }
+
+    #[test]
+    fn normalize_digit_categories_strips_only_specified_separators() {
+        for (category, value, expected) in [
+            ("CREDIT_CARD", "１２３４-５６７８ ９０１２－３４５６", "1234567890123456"),
+            ("TW_NHI", "１２３４　５６７８-９０１２", "123456789012"),
+            ("TW_BIZ_ID", "１２３４－５６７８", "12345678"),
+        ] {
+            assert_eq!(normalize(category, value), expected);
         }
     }
 
