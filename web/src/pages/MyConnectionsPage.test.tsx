@@ -11,7 +11,7 @@ const status: PersonalGoogleStatus = {
   drive_write: { connected: false, status: null, account_email: null, granted_scopes: [] }, enabled_by_admin: false, connection: { owner_id: 'alice', account_email: 'other@gmail.com', granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'], local_purposes: ['base'], status: 'connected', connected_at: '2026-10-23T00:00:00Z' }, login_email: 'alice@example.com', client_configured: true, integration_enabled: false, requires_login: false,
   requests: [{ agent_id: 'helper', allowed: null, requesters: 'bound_people', bound_people: [{ user_id:'bob', name:'Bob', email:'bob@example.com' }], channels: ['line'], public_visitors_allowed:false }], delegated: [], recent_usage: [] };
 
-beforeEach(() => { useAuthStore.setState({ user: null }); vi.restoreAllMocks(); vi.spyOn(api.myOdoo, 'status').mockResolvedValue({ member_credentials_enabled: false, connected: false, state: null, login: null, odoo_name: null, server: null, database: null, verified_at: null, last_used_at: null }); vi.spyOn(api.personalGoogle,'status').mockResolvedValue(status); vi.spyOn(api.personalGoogle, 'writeConfirmations').mockResolvedValue({ requests: [] }); });
+beforeEach(() => { useAuthStore.setState({ user: null }); vi.restoreAllMocks(); vi.spyOn(api.chatLink, 'list').mockResolvedValue({ can_link: false, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [] }); vi.spyOn(api.myOdoo, 'status').mockResolvedValue({ member_credentials_enabled: false, connected: false, state: null, login: null, odoo_name: null, server: null, database: null, verified_at: null, last_used_at: null }); vi.spyOn(api.personalGoogle,'status').mockResolvedValue(status); vi.spyOn(api.personalGoogle, 'writeConfirmations').mockResolvedValue({ requests: [] }); });
 
 describe('MyConnectionsPage', () => {
   it('renders only the escaped Chat confirmation display text', async () => {
@@ -147,7 +147,8 @@ describe('MyConnectionsPage', () => {
     renderWithProviders(<MyConnectionsPage />);
     await screen.findByText('other@gmail.com');
     expect(screen.getByText(/different from your sign-in email/i)).toBeInTheDocument();
-    expect(screen.getByText(/administrator has not enabled/i)).toBeInTheDocument();
+    expect(screen.getByText(/administrator has not enabled Google integration/i)).toBeInTheDocument();
+    expect(screen.getByText(/An administrator has not enabled member self-linking/i)).toBeInTheDocument();
     expect(screen.getByText(/Bob/)).toBeInTheDocument();
     expect(consent).not.toHaveBeenCalled();
     const user = userEvent.setup();
@@ -165,22 +166,25 @@ it('shows Chat reconnect guidance after the administrator opts in', async () => 
 
 it('keeps the admin chat link card visible when Google fails and retries Google', async () => {
   useAuthStore.setState({ user: { id: 'admin', email: 'a@example.com', display_name: 'Admin', role: 'admin', status: 'active' } });
-  vi.spyOn(api.chatLink, 'list').mockResolvedValue({ identities: [], handshakes: [] });
+  vi.spyOn(api.chatLink, 'list').mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [] });
   vi.mocked(api.personalGoogle.status).mockRejectedValueOnce(new Error('Google unavailable'));
   renderWithProviders(<MyConnectionsPage />);
-  expect(await screen.findByText('Chat account links (administrators)')).toBeInTheDocument();
+  expect(await screen.findByText('Chat account links')).toBeInTheDocument();
   expect(await screen.findByRole('alert')).toBeInTheDocument();
   await userEvent.setup().click(screen.getByRole('button', { name: 'Try again' }));
   expect(await screen.findByText('other@gmail.com')).toBeInTheDocument();
   expect(api.personalGoogle.status).toHaveBeenCalledTimes(2);
 });
-it('hides chat link management for non-admins', async () => {
+it('shows member chat links with self-linking disabled by default', async () => {
   useAuthStore.setState({ user: { id: 'member', email: 'm@example.com', display_name: 'Member', role: 'employee', status: 'active' } });
-  const list = vi.spyOn(api.chatLink, 'list');
+  const list = vi.mocked(api.chatLink.list);
   renderWithProviders(<MyConnectionsPage />);
   await screen.findByText('other@gmail.com');
-  expect(screen.queryByText('Chat account links (administrators)')).not.toBeInTheDocument();
-  expect(list).not.toHaveBeenCalled();
+  expect(screen.getByText('Chat account links')).toBeInTheDocument();
+  expect(await screen.findByText(/An administrator has not enabled member self-linking/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Generate code' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Enable member self-linking' })).not.toBeInTheDocument();
+  expect(list).toHaveBeenCalled();
 });
 
 

@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
-import { api, type ChatLinkChannel, type ChatLinkIdentity, type ChatLinkStatus, type ChatLinkTarget } from '@/lib/api';
+import { api, type ChatLinkChannel, type ChatLinkIdentity, type ChatLinkList, type ChatLinkStatus, type ChatLinkTarget } from '@/lib/api';
 import { Button, Card, CardContent, CardHeader, CardTitle, Skeleton } from '@/components/mds';
 import { ConfirmDialog } from '@/components/settings/controls';
 
 const channels: ChatLinkChannel[] = ['telegram', 'googlechat'];
 const channelName = (channel: ChatLinkChannel) => channel === 'telegram' ? 'Telegram' : 'Google Chat';
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+// Auth returns Unix seconds; accept ISO strings from older dashboard adapters.
+const expiryTime = (value: number | string) => typeof value === 'number' ? value * 1000 : Date.parse(value);
 
-export function ChatLinkCard() {
+export function ChatLinkCard({ canManage = false }: { canManage?: boolean }) {
   const intl = useIntl();
   const t = (key: string, values?: Record<string, string | number>) => intl.formatMessage({ id: `chatLink.${key}` }, values);
   const [identities, setIdentities] = useState<ChatLinkIdentity[]>([]);
@@ -24,13 +26,20 @@ export function ChatLinkCard() {
   const [remove, setRemove] = useState<ChatLinkIdentity | null>(null);
   const [now, setNow] = useState(Date.now());
   const [reload, setReload] = useState(0);
+  const [canLink, setCanLink] = useState(false);
+  const [policy, setPolicy] = useState<ChatLinkList['member_self_linking'] | null>(null);
+  const [enablePolicy, setEnablePolicy] = useState(false);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setCanLink(false);
+    setPolicy(null);
     void api.chatLink.list().then(result => {
       if (!active) return;
       setIdentities(result.identities);
+      setCanLink(result.can_link === true);
+      setPolicy(result.member_self_linking ?? null);
       setHandshake(result.handshakes.find(row => row.status === 'waiting' || row.status === 'matched') ?? null);
       setError('');
     }).catch(e => { if (active) setError(errorText(e)); })
@@ -62,7 +71,7 @@ export function ChatLinkCard() {
     const tick = () => {
       const time = Date.now();
       setNow(time);
-      if (time >= Date.parse(handshake.expires_at)) {
+      if (time >= expiryTime(handshake.expires_at)) {
         setHandshake(row => row ? { ...row, status: 'expired' } : null);
         setCode(null);
       }
@@ -88,6 +97,7 @@ export function ChatLinkCard() {
     try { await action(); } catch (e) { setError(errorText(e)); } finally { setBusy(false); }
   };
   const start = (value: ChatLinkChannel) => run(async () => {
+    if (!canLink) return;
     const result = await api.chatLink.start(value);
     setCode(result.code);
     setTargets(result.targets);
@@ -96,7 +106,7 @@ export function ChatLinkCard() {
     setChoosing(false);
   });
   const decide = (approve: boolean) => {
-    if (!handshake) return;
+    if (!handshake || (approve && !canLink)) return;
     void run(async () => {
       if (approve) await api.chatLink.confirm(handshake.handshake_id);
       else await api.chatLink.reject(handshake.handshake_id);
@@ -104,9 +114,15 @@ export function ChatLinkCard() {
       setCode(null);
     });
   };
-  const seconds = Math.max(0, Math.ceil(((handshake ? Date.parse(handshake.expires_at) : now) - now) / 1000));
+  const seconds = Math.max(0, Math.ceil(((handshake ? expiryTime(handshake.expires_at) : now) - now) / 1000));
   const countdown = `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}`;
   const proven = identities.some(row => row.proof_status === 'self_confirmed');
+  const savePolicy = (enabled: boolean) => run(async () => {
+    if (!canManage || !policy) return;
+    await api.chatLink.setMemberPolicy(enabled, policy.revision, enabled);
+    setEnablePolicy(false);
+    setReload(value => value + 1);
+  });
 
   return <Card>
     <CardHeader><CardTitle>{t('title')}</CardTitle></CardHeader>
@@ -114,6 +130,12 @@ export function ChatLinkCard() {
       <p className="text-sm text-muted-foreground">{t('intro')}</p>
       {error && !remove && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {loading ? <Skeleton className="h-24 w-full" /> : <>
+        {canManage && policy && <section className="space-y-2 rounded-lg border border-border p-4">
+          <p className="font-medium">{t('memberPolicy')}</p>
+          <p className="text-sm text-muted-foreground">{t(policy.enabled ? 'memberEnabled' : 'memberDisabled')}</p>
+          <Button variant="outline" disabled={busy} onClick={() => policy.enabled ? void savePolicy(false) : setEnablePolicy(true)}>{t(policy.enabled ? 'disableMembers' : 'enableMembers')}</Button>
+        </section>}
+        {!canLink && !error && <p className="text-sm text-muted-foreground">{t('memberDisabled')}</p>}
         {identities.map((identity, index) => <section key={index} className="space-y-3 rounded-lg border border-border p-4">
           <p className="font-medium">{channelName(identity.channel)} · {t('lastFour', { digits: Array.from(identity.channel_user_id).slice(-4).join('') })}</p>
           <span className="inline-block rounded-full border border-border px-2 py-1 text-xs">{t(identity.proof_status === 'self_confirmed' ? 'confirmed' : 'unconfirmed')}</span>
@@ -123,7 +145,7 @@ export function ChatLinkCard() {
           </> : <>
             <p className="text-sm text-muted-foreground">{t('prefilled')}</p>
             <p className="text-sm">{t('prefilledHelp')}</p>
-            {!pending && <Button disabled={busy} onClick={() => void start(identity.channel)}>{t('finishProof')}</Button>}
+            {!pending && canLink && <Button disabled={busy} onClick={() => void start(identity.channel)}>{t('finishProof')}</Button>}
           </>}
         </section>)}
         {handshake?.status === 'waiting' && <div className="space-y-3">
@@ -138,17 +160,20 @@ export function ChatLinkCard() {
         </div>}
         {handshake?.status === 'matched' && <div className="space-y-3">
           <p>{t('match', { channel: channelName(handshake.channel), name: handshake.display_name ?? '', target: Array.from(handshake.masked_target ?? '').slice(-4).join('') })}</p>
-          <div className="flex gap-2"><Button disabled={busy} onClick={() => decide(true)}>{t('yes')}</Button><Button variant="outline" disabled={busy} onClick={() => decide(false)}>{t('no')}</Button></div>
+          <div className="flex gap-2"><Button disabled={busy || !canLink} onClick={() => decide(true)}>{t('yes')}</Button><Button variant="outline" disabled={busy} onClick={() => decide(false)}>{t('no')}</Button></div>
           <p className="text-sm text-muted-foreground">{t('sameBrowser')}</p>
         </div>}
         {handshake?.status === 'expired' && <p role="status">{t('expired')}</p>}
         {handshake?.status === 'rejected' && <p role="status">{t('rejected')}</p>}
-        {!pending && available.length > 0 && (choosing || !proven || handshake?.status === 'expired' || handshake?.status === 'rejected' ? <div className="space-y-3">
+        {canLink && !pending && available.length > 0 && (choosing || !proven || handshake?.status === 'expired' || handshake?.status === 'rejected' ? <div className="space-y-3">
           <fieldset className="flex flex-wrap gap-4"><legend className="mb-2 text-sm">{t('choose')}</legend>{available.map(value => <label key={value} className="flex items-center gap-2 text-sm"><input type="radio" name="chat-link-channel" checked={selected === value} onChange={() => setChannel(value)} />{channelName(value)}</label>)}</fieldset>
           <Button disabled={busy || !selected} onClick={() => { if (selected) void start(selected); }}>{t('generate')}</Button>
         </div> : <Button variant="outline" disabled={busy} onClick={() => setChoosing(true)}>{t('another')}</Button>)}
         {error && !identities.length && !handshake && <Button variant="outline" disabled={busy} onClick={() => setReload(value => value + 1)}>{t('retry')}</Button>}
       </>}
+      <ConfirmDialog open={enablePolicy} onClose={() => { if (!busy) setEnablePolicy(false); }} title={t('enableMembers')} message={t('memberRisk')} confirmLabel={t('acknowledgeEnable')} cancelLabel={t('cancel')} busy={busy} onConfirm={() => void savePolicy(true)}>
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      </ConfirmDialog>
       <ConfirmDialog open={remove !== null} onClose={() => { if (!busy) setRemove(null); }} title={t('removeQuestion')} message={t('removeNote')} confirmLabel={t('remove')} cancelLabel={t('cancel')} busy={busy} onConfirm={() => {
         if (!remove) return;
         void run(async () => { await api.chatLink.remove(remove.channel, remove.channel_user_id); setRemove(null); setIdentities((await api.chatLink.list()).identities); });
