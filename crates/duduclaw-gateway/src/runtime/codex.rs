@@ -2593,8 +2593,8 @@ pub(crate) mod tests {
         context.system_prompt = format!("{}{tail}", "基本提示 ".repeat(12_000));
         assert!(context.system_prompt.len() > 128 * 1024);
         context.conversation_history = vec![
-            crate::runtime::ConversationTurn { role: "user".into(), content: "第一輪 TURN1-USER".into() },
-            crate::runtime::ConversationTurn { role: "assistant".into(), content: "TURN1-REPLY".into() },
+            crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: "第一輪 TURN1-USER".into() },
+            crate::runtime::ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "TURN1-REPLY".into() },
         ];
         let message = format!("-starts-with-dash {}", "長訊息".repeat(50_000));
         let (args, input) = capture_conversation(&context, &message).await;

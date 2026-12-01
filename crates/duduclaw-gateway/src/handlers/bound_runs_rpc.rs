@@ -113,6 +113,7 @@ impl MethodHandler {
         let source: Vec<_> = tail[..end]
             .iter()
             .map(|r| crate::session::SessionMessage {
+                trusted_notice: false,
                 role: r.message.role.clone(),
                 content: r.message.content.clone(),
                 tokens: r.message.tokens,

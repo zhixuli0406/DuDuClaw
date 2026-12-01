@@ -36,6 +36,7 @@ fn finds_attachment_references() {
 fn recent_attachments_are_the_same_senders_and_recent() {
     let now = chrono::Utc::now();
     let msg = |role: &str, body: &str, mins: i64| crate::session::SessionMessage {
+        trusted_notice: false,
         role: role.into(),
         content: body.into(),
         tokens: 0,

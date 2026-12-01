@@ -1146,8 +1146,8 @@ mod tests {
         let mut context = ctx(dir.path());
         context.system_prompt = prompt;
         context.conversation_history = vec![
-            super::super::ConversationTurn { role: "user".into(), content: "TURN-ONE-USER".into() },
-            super::super::ConversationTurn { role: "assistant".into(), content: "TURN-ONE-REPLY".into() },
+            super::super::ConversationTurn { trusted_notice: false, role: "user".into(), content: "TURN-ONE-USER".into() },
+            super::super::ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "TURN-ONE-REPLY".into() },
         ];
         let resp = with_layout(layout, rt.execute("TURN-TWO", &context)).await.unwrap();
         assert_eq!(resp.content, "answer");

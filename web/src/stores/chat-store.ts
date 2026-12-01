@@ -59,6 +59,7 @@ export interface ChatAttachmentMeta {
 }
 
 export interface ChatMessage {
+  readonly noticeKind?: string;
   readonly id: string;
   readonly role: 'user' | 'assistant' | 'system';
   readonly content: string;
@@ -534,6 +535,7 @@ export function historyToMessages(raw: readonly HistoryMessageWire[]): ChatMessa
       id: nextId(),
       role,
       content: m.content ?? '',
+      ...(typeof m.notice_kind === 'string' ? { noticeKind: m.notice_kind } : {}),
       timestamp: Number.isFinite(ts) ? ts : Date.now(),
       ...(typeof m.tokens === 'number' ? { tokens: m.tokens } : {}),
       ...(artifact ? { artifact } : {}),

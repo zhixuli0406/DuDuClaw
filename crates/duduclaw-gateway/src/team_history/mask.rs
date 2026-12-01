@@ -36,6 +36,8 @@ pub enum Part {
 
 #[derive(Debug, Serialize)]
 pub struct Message {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_kind: Option<String>,
     pub role: String,
     pub sender_label: String,
     pub parts: Vec<Part>,
@@ -477,6 +479,7 @@ fn render(
             true
         });
         out.messages.push(Message {
+            notice_kind: None,
             role: if row.role == "turn_failure" { "system".into() } else { row.role.clone() },
             sender_label,
             parts,

@@ -1602,6 +1602,7 @@ mod tests {
     fn build_prompt_includes_history() {
         let mut c = ctx("sys", "");
         c.conversation_history = vec![ConversationTurn {
+            trusted_notice: false,
             role: "user".to_string(),
             content: "prior".to_string(),
         }];
@@ -1631,6 +1632,7 @@ mod tests {
         let (prompt, layout) = layered_prompt(90_000, 30_000);
         let mut c = ctx(&prompt, "grok-4");
         c.conversation_history = (0..30).map(|i| super::super::ConversationTurn {
+            trusted_notice: false,
             role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
             content: format!("GROK-TURN-{i}:{}", "內容".repeat(400)),
         }).collect();

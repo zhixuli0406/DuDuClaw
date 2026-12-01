@@ -53,6 +53,7 @@ pub fn own(rows: Vec<SessionMessage>, agent: &str) -> mask::Transcript {
                 prefix.to_owned()
             };
             mask::Message {
+                notice_kind: None,
                 sender_label: if m.role == "assistant" {
                     agent.into()
                 } else {
@@ -124,6 +125,7 @@ pub fn project_sync(
 pub fn clone_rows(rows: &[read::StoredRow]) -> Vec<SessionMessage> {
     rows.iter()
         .map(|r| SessionMessage {
+            trusted_notice: false,
             role: r.message.role.clone(),
             content: r.message.content.clone(),
             timestamp: r.message.timestamp.clone(),

@@ -305,14 +305,14 @@ pub(crate) fn query_run_msg_rows(
     cap: usize,
 ) -> rusqlite::Result<Vec<RunMsgRow>> {
     const WITH_TOMBSTONES: &str =
-        "SELECT m.id, m.session_id, s.agent_id, m.role, substr(m.content, 1, 400), m.timestamp
+        "SELECT m.id, m.session_id, s.agent_id, m.role, m.content, m.timestamp
          FROM session_messages m JOIN sessions s ON s.id = m.session_id
          WHERE m.role IN ('user','assistant')
            AND (?1 = '' OR s.agent_id = ?1)
            AND COALESCE(m.hidden, 0) = 0 AND m.undone_at IS NULL
          ORDER BY m.id DESC LIMIT ?2";
     const PLAIN: &str =
-        "SELECT m.id, m.session_id, s.agent_id, m.role, substr(m.content, 1, 400), m.timestamp
+        "SELECT m.id, m.session_id, s.agent_id, m.role, m.content, m.timestamp
          FROM session_messages m JOIN sessions s ON s.id = m.session_id
          WHERE m.role IN ('user','assistant')
            AND (?1 = '' OR s.agent_id = ?1) AND COALESCE(m.hidden, 0) = 0
@@ -330,11 +330,27 @@ pub(crate) fn query_run_msg_rows(
             agent_id: row.get(2)?,
             role: row.get(3)?,
             preview: duduclaw_core::truncate_chars(
-                &row.get::<_, String>(4)?,
+                &crate::session_notice::display_envelope(&row.get::<_, String>(4)?),
                 RUN_LIST_PREVIEW_CHARS,
             ),
             ts: row.get(5)?,
         })
     })?;
     rows.collect()
+}
+
+
+#[cfg(test)]
+mod session_notice_tests {
+    #[test]
+    fn session_notice_run_preview_strips_complete_envelope_before_capping() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sessions(id TEXT,agent_id TEXT); CREATE TABLE session_messages(id INTEGER,session_id TEXT,role TEXT,content TEXT,timestamp TEXT,hidden INTEGER,undone_at TEXT); INSERT INTO sessions VALUES ('s','bot');").unwrap();
+        let raw = crate::session_notice::format_notice(crate::session_notice::NoticeKind::ScheduledResult,
+            "cron", "daily", "bot", "now", &"字".repeat(600));
+        conn.execute("INSERT INTO session_messages VALUES (1,'s','assistant',?1,'now',0,NULL)", [&raw]).unwrap();
+        let rows = super::query_run_msg_rows(&conn, "", 10).unwrap();
+        assert_eq!(rows[0].preview, duduclaw_core::truncate_chars(&format!("daily\n\n{}", "字".repeat(600)), super::RUN_LIST_PREVIEW_CHARS));
+        assert!(!rows[0].preview.contains("channel_notice"));
+    }
 }

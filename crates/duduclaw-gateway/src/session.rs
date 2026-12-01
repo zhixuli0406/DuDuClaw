@@ -48,6 +48,8 @@ pub struct Session {
 
 /// A single message within a session.
 pub struct SessionMessage {
+    /// Provenance from the database row, never inferred from message content.
+    pub trusted_notice: bool,
     pub role: String,
     pub content: String,
     pub tokens: u32,
@@ -1174,7 +1176,8 @@ impl SessionManager {
         let rows = stmt.query_map([session_id], |row| Ok(WebChatHistoryMessage {
             id: row.get(0)?,
             message: SessionMessage {
-                role: row.get(1)?, content: row.get(2)?, tokens: row.get(3)?, timestamp: row.get(4)?,
+                trusted_notice: false,
+                role: row.get(1)?, content: crate::session_notice::display_text(&row.get::<_, String>(2)?, row.get::<_, Option<String>>(5)?.as_deref()), tokens: row.get(3)?, timestamp: row.get(4)?,
             },
             notice_kind: row.get(5)?,
             client_msg_id: row.get(6)?,
@@ -1198,10 +1201,11 @@ impl SessionManager {
         let mut message_ids = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT id, role, content, tokens, timestamp FROM session_messages
+                "SELECT id, role, content, tokens, timestamp, notice_kind FROM session_messages
                  WHERE session_id=?1 AND hidden=0 AND undone_at IS NULL ORDER BY id ASC",
             ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
             let rows = stmt.query_map([session_id], |row| Ok((row.get::<_, i64>(0)?, SessionMessage {
+                trusted_notice: row.get::<_, Option<String>>(5)?.is_some(),
                 role: row.get(1)?, content: row.get(2)?, tokens: row.get(3)?, timestamp: row.get(4)?,
             }))).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
             for row in rows {
@@ -1223,7 +1227,7 @@ impl SessionManager {
 
         let mut stmt = conn
             .prepare(
-                "SELECT role, content, tokens, timestamp
+                "SELECT role, content, tokens, timestamp, notice_kind
                  FROM session_messages
                  WHERE session_id = ?1 AND hidden = 0 AND undone_at IS NULL
                  ORDER BY id ASC",
@@ -1233,6 +1237,7 @@ impl SessionManager {
         let rows = stmt
             .query_map(params![session_id], |row| {
                 Ok(SessionMessage {
+                    trusted_notice: row.get::<_, Option<String>>(4)?.is_some(),
                     role: row.get(0)?,
                     content: row.get(1)?,
                     tokens: row.get(2)?,
@@ -2418,7 +2423,7 @@ impl SessionManager {
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let rows = tx
             .execute(
-                "UPDATE session_messages SET hidden = 0 WHERE id = ?1 AND session_id = ?2 AND notice_kind IS NULL",
+                "UPDATE session_messages SET hidden = 0 WHERE id = ?1 AND session_id = ?2 AND (notice_kind IS NULL OR notice_kind IN ('scheduled_result','reminder','proactive','employee_notice','agent_message','continued_from'))",
                 params![message_id, session_id],
             )
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
@@ -2449,7 +2454,7 @@ impl SessionManager {
             .prepare(
                 "SELECT id, role, content, tokens, timestamp
                  FROM session_messages
-                 WHERE session_id = ?1 AND hidden = 1 AND undone_at IS NULL AND notice_kind IS NULL
+                 WHERE session_id = ?1 AND hidden = 1 AND undone_at IS NULL AND (notice_kind IS NULL OR notice_kind IN ('scheduled_result','reminder','proactive','employee_notice','agent_message','continued_from'))
                    AND content LIKE ?2 ESCAPE '\\'
                  ORDER BY id DESC
                  LIMIT ?3",
@@ -2461,8 +2466,9 @@ impl SessionManager {
                 Ok((
                     row.get::<_, i64>(0)?,
                     SessionMessage {
+                        trusted_notice: false,
                         role: row.get(1)?,
-                        content: row.get(2)?,
+                        content: crate::session_notice::display_envelope(&row.get::<_, String>(2)?),
                         tokens: row.get(3)?,
                         timestamp: row.get(4)?,
                     },

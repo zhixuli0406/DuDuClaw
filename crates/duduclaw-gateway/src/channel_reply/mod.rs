@@ -309,7 +309,7 @@ mod failure;
 pub(crate) mod failure_notice;
 mod failure_message;
 mod guarded;
-mod history;
+pub(crate) mod history;
 mod health;
 mod inner;
 mod input_guard_gate;

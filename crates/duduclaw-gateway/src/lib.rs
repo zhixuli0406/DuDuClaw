@@ -553,6 +553,7 @@ mod mfa_email;
 pub mod installation_identity;
 pub mod memory_reference;
 pub mod session;
+pub(crate) mod session_notice;
 pub mod session_tool_refs;
 pub mod session_origin;
 pub mod session_portability;

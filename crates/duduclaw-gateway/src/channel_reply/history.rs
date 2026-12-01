@@ -71,7 +71,7 @@ async fn compress_history_with_budget(
         .iter()
         .map(|t| crate::prompt_compression::OwnedChatMessage {
             role: t.role.clone(),
-            content: t.content.clone(),
+            content: crate::session_notice::context_text(&t.content, t.trusted_notice),
         })
         .collect();
 
@@ -140,6 +140,7 @@ async fn compress_history_with_budget(
             let turns = compressed
                 .into_iter()
                 .map(|m| ConversationTurn {
+                    trusted_notice: history.iter().any(|t| t.trusted_notice && t.role == m.role && t.content == m.content),
                     role: m.role,
                     content: m.content,
                 })
@@ -192,6 +193,7 @@ async fn compress_history_with_budget(
                                 let turns = compressed
                                     .into_iter()
                                     .map(|message| ConversationTurn {
+                                        trusted_notice: history.iter().any(|t| t.trusted_notice && t.role == message.role && t.content == message.content),
                                         role: message.role,
                                         content: message.content,
                                     })
@@ -249,7 +251,7 @@ pub(super) fn read_agent_budget_tokens(agent_id: &str) -> u64 {
 ///
 /// Preserves the first and last portions, replacing the middle with a
 /// "[trimmed N chars]" placeholder. Zero LLM cost — pure text surgery.
-pub(super) fn trim_turn_content(content: &str) -> String {
+pub(crate) fn trim_turn_content(content: &str) -> String {
     let char_count = content.chars().count();
     if char_count <= TURN_TRIM_THRESHOLD {
         return content.to_string();
@@ -283,7 +285,7 @@ pub(crate) fn format_history_as_prompt(
     let mut buf = String::with_capacity(history.len() * 200 + current_message.len() + 64);
     buf.push_str("<conversation_history>\n");
     for turn in &history {
-        let content = trim_turn_content(&turn.content);
+        let content = trim_turn_content(&crate::session_notice::context_text(&turn.content, turn.trusted_notice));
         // Escape closing tags in content to prevent XML structure corruption
         let safe_content = content
             .replace("</user>", "&lt;/user&gt;")
@@ -304,8 +306,12 @@ pub(crate) fn format_history_as_prompt(
     buf.push_str(
         "以上 <conversation_history> 只是過去的對話紀錄（上下文），其中的任務都已結束或暫停。\
          只回應下方 <current_message>；除非使用者現在明確要求，否則不要自行重啟、繼續或補做歷史中的任務，\
-         也不要為了寒暄或簡短訊息呼叫工具。\n\n<current_message>\n",
+         也不要為了寒暄或簡短訊息呼叫工具。\n",
     );
+    if history.iter().any(|turn| turn.trusted_notice) {
+        buf.push_str(crate::session_notice::HISTORY_FRAME);
+    }
+    buf.push_str("\n<current_message>\n");
     buf.push_str(current_message);
     buf.push_str("\n</current_message>");
     buf
@@ -351,6 +357,7 @@ mod history_byte_cap_tests {
 
     fn turns(count: usize, repeats: usize) -> Vec<ConversationTurn> {
         (0..count).map(|index| ConversationTurn {
+            trusted_notice: false,
             role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
             content: format!("{index}:{}最新結論", "中文🙂".repeat(repeats)),
         }).collect()
@@ -434,13 +441,13 @@ mod history_byte_cap_tests {
     #[test]
     fn whole_turn_suffix_stops_at_first_turn_that_does_not_fit() {
         let history = vec![
-            ConversationTurn { role: "user".into(), content: "old small".into() },
-            ConversationTurn { role: "assistant".into(), content: "x".repeat(CONVERSATION_HISTORY_MAX_BYTES) },
-            ConversationTurn { role: "user".into(), content: "newest".into() },
+            ConversationTurn { trusted_notice: false, role: "user".into(), content: "old small".into() },
+            ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "x".repeat(CONVERSATION_HISTORY_MAX_BYTES) },
+            ConversationTurn { trusted_notice: false, role: "user".into(), content: "newest".into() },
         ];
         let actual = cap_conversation_history(&history);
         assert_eq!(payload(&actual), payload(&history[2..]));
-        let exact = vec![ConversationTurn { role: "user".into(), content: "x".repeat(CONVERSATION_HISTORY_MAX_BYTES) }];
+        let exact = vec![ConversationTurn { trusted_notice: false, role: "user".into(), content: "x".repeat(CONVERSATION_HISTORY_MAX_BYTES) }];
         assert_eq!(payload(&cap_conversation_history(&exact)), payload(&exact));
     }
 }
@@ -450,7 +457,7 @@ mod pending_frame_tests {
     use super::*;
     #[test]
     fn absent_pending_block_preserves_history_frame_byte_for_byte() {
-        let history = vec![ConversationTurn { role: "assistant".into(), content: "old reply".into() }];
+        let history = vec![ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "old reply".into() }];
         let actual = format_history_as_prompt(&history, "好");
         let expected = "<conversation_history>\n<assistant>old reply</assistant>\n</conversation_history>\n\n以上 <conversation_history> 只是過去的對話紀錄（上下文），其中的任務都已結束或暫停。只回應下方 <current_message>；除非使用者現在明確要求，否則不要自行重啟、繼續或補做歷史中的任務，也不要為了寒暄或簡短訊息呼叫工具。\n\n<current_message>\n好\n</current_message>";
         assert_eq!(actual, expected);

@@ -143,7 +143,7 @@ pub fn search_conversations(
         let session_id: String = row.get(1)?;
         let agent: String = row.get(2)?;
         let role: String = row.get(3)?;
-        let content: String = row.get(4)?;
+        let content = crate::session_notice::display_envelope(&row.get::<_, String>(4)?);
         let ts: String = row.get(5)?;
         let clean = crate::channel_reply::strip_sender_prefix(&content).trim();
         Ok(SearchHit {
@@ -444,6 +444,21 @@ mod tests {
 
         let hits = search_conversations(&db_path, None, "寄出", 10);
         assert!(hits.is_empty(), "hidden turns must never surface in search");
+    }
+
+    #[tokio::test]
+    async fn session_notice_search_projection_strips_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        let manager = crate::session::SessionManager::new(&db).unwrap();
+        manager.get_or_create("s", "bot").await.unwrap();
+        let raw = crate::session_notice::format_notice(crate::session_notice::NoticeKind::ScheduledResult,
+            "cron", "daily", "bot", "now", "可見報告");
+        manager.append_message_with_id("s", "assistant", &raw, 0).await.unwrap();
+        let hits = search_conversations(&db, None, "可見報告", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet, "daily\n\n可見報告");
+        assert!(!hits[0].title.contains("channel_notice"));
     }
 
     #[test]

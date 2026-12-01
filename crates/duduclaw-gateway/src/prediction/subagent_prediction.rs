@@ -84,12 +84,14 @@ pub fn build_synthetic_messages(payload: &str, response: &str) -> Vec<SessionMes
     let now = chrono::Utc::now().to_rfc3339();
     vec![
         SessionMessage {
+            trusted_notice: false,
             role: "user".to_string(),
             content: payload.to_string(),
             tokens: estimate_tokens(payload),
             timestamp: now.clone(),
         },
         SessionMessage {
+            trusted_notice: false,
             role: "assistant".to_string(),
             content: response.to_string(),
             tokens: estimate_tokens(response),
