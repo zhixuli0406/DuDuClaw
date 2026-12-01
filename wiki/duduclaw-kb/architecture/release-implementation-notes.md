@@ -27,12 +27,13 @@
 ## Unreleased — member self-create policy (216-P2)
 
 - `crates/duduclaw-gateway/src/member_self_create/policy.rs` 提供無 I/O 的 `assess`、`apply`、`verify_final`。`assess` 接收 `CompanyTemplate` 與開放紀錄的 `kept_permissions`，同時檢查付費／團隊來源、非空工具清單與設定格式；需要預覽管理員設定的月上限時使用 `assess_with_monthly_limit`。錯誤只含固定代碼，不含範本原文。
-- `PolicyContext` 的範本、保留權限、分身與帳號池必須由伺服器提供。`apply` 接收尚未覆寫的投影 TOML table，要求它與該範本一致，再寫入名稱、顯示名稱、`@顯示名稱` 觸發詞、specialist、分身上級與空部門。未知保留權限、格式錯誤與會被寬鬆解析丟棄的值一律拒絕；缺省的一般權限明確寫成 false。
-- `FORCED_OFF` 是強制關閉旗標的共用來源。Admin 工具由 core 的 `mcp_tool_defs::tools()`（CLI tools_def 的共用定義）逐項呼叫 CLI 的 `tool_requires_scope` 計算；關閉權限對應工具使用同一份公開的 `mcp_dispatch::PERMISSION_GATED_TOOLS`。新增拒絕項目使用完整 `mcp__duduclaw__<tool>` 名稱，保留範本原有拒絕項目；`allow` 不會移除拒絕。
+- `PolicyContext` 的範本、正數 `opening_revision`、保留權限、分身與帳號池必須由伺服器在交易內提供。`apply` 接收尚未覆寫的投影 TOML table，要求它與該範本一致，再寫入名稱、顯示名稱、`@顯示名稱` 觸發詞、specialist、分身上級與空部門。未知保留權限、格式錯誤與會被寬鬆解析丟棄的值一律拒絕；缺省的一般權限明確寫成 false。
+- Admin-only／組織權限欄位直接遍歷 core `org_field_guard::AGENT_SECURITY_KEYS` 與 `AGENT_ORG_FIELDS`，逐項強制安全值或拒絕；未明確處理的欄位只要出現就拒絕，包括 `prompt.reply_language`、`memory.language`。`prompt.cli_bare_mode` 強制為 false，並列在 assessment 的 `forced_off`；這份清單由共用欄位規則加上既有 `BASELINE_FORCED_OFF` 產生。Admin 工具由 core 的 `mcp_tool_defs::tools()`（CLI tools_def 的共用定義）逐項呼叫 CLI 的 `tool_requires_scope` 計算；關閉權限對應工具使用同一份公開的 `mcp_dispatch::PERMISSION_GATED_TOOLS`。新增拒絕項目使用完整 `mcp__duduclaw__<tool>` 名稱，保留範本原有拒絕項目；`allow` 不會移除拒絕。
+- 規格確認：`native_sandbox = true` 與 `scoped_tools` 屬於縮限，繼續保留範本值；此次不改既有縮限邏輯。
 - 月上限取範本與管理員設定較小的非零值；設定缺省由呼叫端傳入 `DEFAULT_MONTHLY_LIMIT_CENTS = 1000`，0 代表不另加上限。範本既有 `hard_stop`、警告門檻與每日上限保留；整段預算缺省時補 `hard_stop = true` 與 80% 警告門檻。帳號池仍是既有 rotator 的偏好，不是嚴格隔離。
-- **後續建立流程接法**：先 `apply(template.agent_toml.parse()?, &ctx)`，序列化後把即將寫入 staging 的同一份字串傳給 `verify_final(&text, &ctx)`。它重新解析並比對完整預期設定，拒絕 `[channels]`／`[odoo]`／`[google]`／`[isolation]`、組織位置竄改、擴大工具／預算或刪除原有規則；驗證後不可再覆寫設定。需要 runtime 對齊時，必須先明確設計受信任的對齊輸入，不可在驗證後改檔。
+- **後續建立流程接法**：先 `apply(template.agent_toml.parse()?, &ctx)`，序列化後把 owned String 傳給 `verify_final(text, &ctx)`。它在解析前套用公司範本同一個 `MAX_TEXT = 100_000` 位元組上限，重新解析並比對完整預期設定，拒絕 `[channels]`／`[odoo]`／`[google]`／`[isolation]`、組織位置竄改、擴大工具／預算或刪除原有規則。成功回傳 `VerifiedAgentToml`，私有欄位持有原文字串、原文 SHA-256、範本 id／revision、opening revision，以及全部受信任 context 的 SHA-256；僅提供唯讀 accessor，不提供一般建構或反序列化入口。後續 staging writer 必須只接收此型別，在驗證時持有的同一個版本鎖下原樣寫入 `content()`，再以 atomic rename 生效；不得在驗證後套用 overlay 或重新序列化。摘要不取代授權或版本鎖。需要 runtime 對齊時，必須先明確設計受信任的對齊輸入，不可在驗證後改檔。
 - 本包沒有接入 RPC 或建立流程。後續包仍須處理登入來源、企業版、功能開關、revision、名稱安全掃描、目前分身的交易內重驗、名額鎖、速率與稽核。純函式的範本 metadata 也必須來自已驗證的公司範本儲存層。
-- 測試在 `member_self_create/policy/tests.rs`：餐廳範本投影、強制關閉、保留權限交集、Admin 全工具涵蓋與逐項刪除拒絕測試、格式錯誤、最終檔竄改、預算、帳號池、Unicode 與純函式穩定性。
+- 測試在 `member_self_create/policy/tests.rs`：餐廳範本投影、強制關閉、保留權限交集、Admin 全工具涵蓋與逐項刪除拒絕測試、格式錯誤、最終檔竄改、預算、帳號池、Unicode 與純函式穩定性。216-P2sec 新增 bare mode 投影／重新啟用拒絕、共用 Admin-only／組織欄位逐項覆蓋、原文字節與摘要、範本／opening revision 與所有 context 輸入綁定，以及 100 KB 邊界／UTF-8 位元組計數測試。
 - **未驗證**：依交辦限制，本包未編譯或執行 gateway／cli 測試，也未做活體建立。由整合者執行：`cargo test -p duduclaw-gateway member_self_create::policy`；共用 CLI 清單回歸：`cargo test -p duduclaw-cli permission_mapping_is_exact`、`cargo test -p duduclaw-cli every_tool_is_classified_for_the_permission_gate`。安全審查由交辦者安排。
 
 ## v1.84.0 (unreleased): engine fallback rule, memory language and scope, Google Chat decisions, input-guard trust, licence sync, ONNX source

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
-const MAX_TEXT: usize = 100_000;
+pub(crate) const MAX_TEXT: usize = 100_000;
 const MAX_SKILLS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
