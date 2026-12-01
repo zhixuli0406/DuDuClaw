@@ -121,8 +121,6 @@ pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> Option<OwnerProof> 
             .matches_stored(&rec.payload["action_grant"]) {
         return None;
     }
-    // `scheduled` remains refused until P22 adds the host execution-source
-    // attestation and permits that value in ExecutionBinding::validate.
     binding.validate(&rec.payload).ok()?;
     if super::super::policy_revision(home, &rec.agent_id).ok().as_deref()
         != Some(binding.policy_revision.as_str()) {
@@ -131,6 +129,10 @@ pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> Option<OwnerProof> 
     let user_id = requester_user(home, &binding.decision_context, &rec.agent_id)?;
     let principal = duduclaw_core::HumanPrincipal::user(&user_id)?;
     if rec.on_behalf_of.as_deref() != Some(principal.to_string().as_str()) { return None; }
+    if binding.run_origin_kind == "scheduled" {
+        let source = crate::execution_source::source_for_approval(home, rec)?;
+        if source.owner_user_id != user_id { return None; }
+    }
     if binding.run_origin_kind == "ingress" {
         if binding.conversation_audience != ConversationAudience::Private { return None; }
         if binding.decision_context.channel == "webchat" {

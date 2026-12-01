@@ -173,6 +173,50 @@ pub(crate) async fn record_task(home: &Path, task: &crate::task_store::TaskRow) 
         crate::isolation_background::material::task(task), current_for(&task.assigned_to)).await;
 }
 
+fn approval_material(rec: &crate::approval::ApprovalRecord) -> Value {
+    json!({"binding":rec.binding, "payload":rec.payload,
+        "kind":rec.request_kind, "action":rec.action_kind, "owner":rec.on_behalf_of})
+}
+
+/// Only a live gateway turn may attest a scheduled card. In particular, an
+/// ingress-shaped binding relabelled by a caller is not a scheduled context.
+fn live_approval_source(rec: &crate::approval::ApprovalRecord) -> Option<ExecutionSource> {
+    let binding = rec.binding.as_ref()?;
+    if binding.run_origin_kind != "scheduled" || binding.actor_principal != rec.agent_id {
+        return None;
+    }
+    binding.validate(&rec.payload).ok()?;
+    let source = crate::turn_context::execution_source_for(&rec.agent_id, &binding.run_id)?;
+    let context = &binding.decision_context;
+    if context.channel != "webchat" || context.account_id != "gateway"
+        || context.conversation_id != format!("scheduled:{}:{}", source.kind, source.id)
+        || context.principal_id != source.owner_user_id
+        || rec.on_behalf_of.as_deref() != Some(format!("user:{}", source.owner_user_id).as_str()) {
+        return None;
+    }
+    Some(source)
+}
+
+/// Reuse P22's immutable private receipts for the final card, after the host
+/// has added taint and built the binding. Multiple cards in one run have
+/// separate receipts; neither a payload edit nor a new run can reuse one.
+pub(crate) async fn record_approval(home: &Path, rec: &crate::approval::ApprovalRecord,
+    source: &ExecutionSource) {
+    // Keep the source captured before card creation; a replacement registration
+    // during the insert must not attest the old card as a newer scheduled run.
+    if live_approval_source(rec).as_ref() != Some(source) { return; }
+    record(home, "approval", rec.id.as_str(), &rec.agent_id, approval_material(rec),
+        Some(source.clone())).await;
+}
+
+/// Read only, with no schema creation or refresh of receipt age. Ended runs,
+/// replaced registrations and missing/stale/unreadable receipts all deny.
+pub(crate) fn source_for_approval(home: &Path, rec: &crate::approval::ApprovalRecord) -> Option<ExecutionSource> {
+    let stored = load(home, "approval", rec.id.as_str(), &rec.agent_id, &approval_material(rec))?;
+    let live = live_approval_source(rec)?;
+    (stored == live).then_some(stored)
+}
+
 async fn load_receipt(home: &Path, kind: &'static str, id: &str, agent: &str, material: Value) -> Option<ExecutionSource> {
     let home = home.to_owned();
     let id = id.to_owned();

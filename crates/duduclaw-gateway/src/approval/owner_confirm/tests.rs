@@ -230,6 +230,100 @@ async fn binding_and_grant_must_match() {
     }
 }
 
+async fn scheduled(f: &Fixture) -> (ApprovalRecord, crate::turn_context::TurnGuard,
+    crate::execution_source::ExecutionSource) {
+    let mut rec = bound(f, "mail_send").await;
+    let mut row = crate::cron_store::CronTaskRow::new("owner-mail-cron".into(), "Report".into(),
+        rec.agent_id.clone(), "0 9 * * 1".into(), "Send report".into());
+    row.on_behalf_of = rec.on_behalf_of.clone();
+    row.created_by_user_id = Some(f.uid.clone());
+    let source = crate::execution_source::cron(&row).unwrap();
+    let binding = rec.binding.as_mut().unwrap();
+    binding.run_id = uuid::Uuid::new_v4().to_string();
+    binding.run_origin_kind = "scheduled".into();
+    binding.conversation_audience = ConversationAudience::MultiParty;
+    binding.decision_context = super::super::DecisionContext {
+        channel:"webchat".into(), account_id:"gateway".into(),
+        conversation_id:format!("scheduled:{}:{}", source.kind, source.id), principal_id:f.uid.clone(),
+    };
+    let turn = binding.run_id.clone();
+    let guard = crate::execution_source::scope(&rec.agent_id, Some(source.clone()), async {
+        crate::turn_context::register(&rec.agent_id, &turn, "runtime:cron").unwrap()
+    }).await;
+    // Even a live source is insufficient without the gateway's exact receipt.
+    assert!(eligible(f.home.path(), &rec).is_none());
+    crate::execution_source::record_approval(f.home.path(), &rec, &source).await;
+    assert!(eligible(f.home.path(), &rec).is_some());
+    (rec, guard, source)
+}
+
+#[tokio::test]
+async fn scheduled_with_attestation_is_owner_eligible() {
+    let f = Fixture::new();
+    let (rec, _guard, _) = scheduled(&f).await;
+    let proof = eligible(f.home.path(), &rec).unwrap();
+    assert_eq!(proof.user_id(), f.uid);
+    assert_eq!(proof.category(), Category::MailExternal);
+}
+
+#[tokio::test]
+async fn scheduled_attestation_refuses_mismatched_employee_and_payload() {
+    let f = Fixture::new();
+    let (rec, _guard, source) = scheduled(&f).await;
+    let mut changed = rec.clone();
+    changed.payload["arguments"]["body"] = json!("Different report 🐾");
+    rebind(&f, &mut changed);
+    assert!(changed.binding.as_ref().unwrap().validate(&changed.payload).is_ok());
+    assert!(eligible(f.home.path(), &changed).is_none(), "even a newly hashed payload needs its own receipt");
+
+    std::fs::create_dir_all(f.home.path().join("agents/other")).unwrap();
+    std::fs::write(f.home.path().join("agents/other/agent.toml"), "[capabilities]\n").unwrap();
+    f.db.bind_agent(&f.uid, "other", AccessLevel::Operator).unwrap();
+    let mut changed = rec.clone();
+    changed.agent_id = "other".into();
+    changed.binding.as_mut().unwrap().actor_principal = "other".into();
+    rebind(&f, &mut changed);
+    let turn = changed.binding.as_ref().unwrap().run_id.clone();
+    let _other = crate::execution_source::scope("other", Some(source), async {
+        crate::turn_context::register("other", &turn, "runtime:cron").unwrap()
+    }).await;
+    assert!(changed.binding.as_ref().unwrap().validate(&changed.payload).is_ok());
+    assert!(eligible(f.home.path(), &changed).is_none(), "another live employee cannot borrow the receipt");
+    assert!(eligible(f.home.path(), &rec).is_some());
+}
+
+#[tokio::test]
+async fn scheduled_attestation_refuses_replaced_or_ended_run() {
+    let f = Fixture::new();
+    let (rec, guard, mut source) = scheduled(&f).await;
+    source.revision_hash = crate::execution_source::skill_hash(b"changed definition");
+    let turn = rec.binding.as_ref().unwrap().run_id.clone();
+    let replacement = crate::execution_source::scope(&rec.agent_id, Some(source), async {
+        crate::turn_context::register(&rec.agent_id, &turn, "runtime:cron").unwrap()
+    }).await;
+    assert!(eligible(f.home.path(), &rec).is_none(), "source revision must still match");
+    drop(replacement);
+    assert!(eligible(f.home.path(), &rec).is_some());
+    drop(guard);
+    assert!(eligible(f.home.path(), &rec).is_none(), "receipt cannot revive an ended run");
+}
+
+#[tokio::test]
+async fn scheduled_attestation_refuses_expired_or_unreadable_receipt() {
+    let f = Fixture::new();
+    let (rec, _guard, _) = scheduled(&f).await;
+    let conn = crate::fs_safe::sqlite::open(f.home.path(), "execution_sources.db").unwrap();
+    conn.execute("UPDATE execution_sources SET recorded_at=0", []).unwrap();
+    assert!(eligible(f.home.path(), &rec).is_none());
+    drop(conn);
+    let path = crate::fs_safe::sqlite::database_path(f.home.path(), "execution_sources.db");
+    std::fs::remove_file(&path).unwrap();
+    assert!(eligible(f.home.path(), &rec).is_none());
+    assert!(!path.exists(), "eligibility never recreates receipt storage");
+    std::fs::write(&path, "unreadable receipt").unwrap();
+    assert!(eligible(f.home.path(), &rec).is_none());
+}
+
 #[tokio::test]
 async fn unreadable_config_and_unsupported_policy_refused() {
     let f = Fixture::new();

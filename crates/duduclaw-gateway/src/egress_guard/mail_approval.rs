@@ -76,7 +76,7 @@ async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option
     }
     if !crate::approval::mail_requester::enabled(home) { return Ok(None); }
     let source = crate::turn_context::execution_source_for(agent, &request.turn_id);
-    let (context, user, audience, run_origin_kind) = if let Some(source) = source {
+    let (context, user, audience, run_origin_kind) = if let Some(source) = source.as_ref() {
         // A scheduled owner comes only from the live host registration. This
         // synthetic decision context attests no inbound/private conversation.
         let context = crate::approval::DecisionContext {
@@ -174,6 +174,9 @@ async fn create(home: &Path, agent: &str, request: MailRequest) -> Result<Option
     // Preserve the exact row before notifying. Notification never changes who
     // may decide, and a transport outage never grants authority.
     let record = broker.get(&id).await?.ok_or("mail approval disappeared")?;
+    if let Some(source) = &source {
+        crate::execution_source::record_approval(home, &record, source).await;
+    }
     tokio::spawn(async move { broker.push_new_request(&record).await; });
     Ok(Some(id))
 }
@@ -263,6 +266,8 @@ mod tests {
                         Some(format!("user:{}", binding.decision_context.principal_id).as_str()));
                     assert!(binding.validate(&record.payload).is_ok());
                     assert!(!crate::approval::mail_requester::eligible(home, &record));
+                    assert_eq!(crate::execution_source::source_for_approval(home, &record), Some(self.source.clone()));
+                    assert!(crate::approval::owner_confirm::eligible(home, &record).is_some());
                     self.seen.lock().unwrap().push(turn);
                     // Empty reply avoids unrelated background memory extraction.
                     Ok(String::new())
@@ -274,10 +279,14 @@ mod tests {
     #[tokio::test]
     async fn execution_source_real_cron_dispatch_reaches_mail_card() {
         let (home, agent, user) = fixture();
+        // The non-admin cron gate must be able to read the configured default
+        // before it can establish that this worker is not the main employee.
+        std::fs::write(home.path().join("config.toml"), "[general]\ndefault_agent='main'\n").unwrap();
         crate::trigger_route::tests::write_agent(&home.path().join("agents"),
             &agent, "Scheduled mail", "", "worker", "");
         let mut registry = duduclaw_agent::registry::AgentRegistry::new(home.path().join("agents"));
         registry.scan().await.unwrap();
+        assert!(registry.get(&agent).is_some(), "scheduled worker must load");
         let registry = Arc::new(tokio::sync::RwLock::new(registry));
         let store = Arc::new(crate::cron_store::CronStore::open(home.path()).unwrap());
         let mut row = crate::cron_store::CronTaskRow::new("source-mail-cron".into(), "Report".into(),
@@ -291,9 +300,11 @@ mod tests {
         crate::cron_scheduler::dispatch_cron_task_checked(home.path(), &store, &registry,
             &row, &invoker, None, None).await;
         let seen = invoker.seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 1, "cron must reach the actual mail consumer");
+        let stored = store.get(&row.id).await.unwrap().unwrap();
+        assert_eq!(seen.len(), 1, "cron must reach the actual mail consumer: status={:?}, error={:?}",
+            stored.last_status, stored.last_error);
         assert!(crate::turn_context::execution_source_for(&agent, &seen[0]).is_none());
-        assert_eq!(store.get(&row.id).await.unwrap().unwrap().last_status.as_deref(), Some("success"));
+        assert_eq!(stored.last_status.as_deref(), Some("success"));
     }
 
     #[tokio::test]
