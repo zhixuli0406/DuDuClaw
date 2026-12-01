@@ -63,15 +63,15 @@ fn category_table_exact_action_and_tool_pairs() {
 }
 
 #[tokio::test]
-async fn factory_defaults_only_allow_mail_and_chat() {
+async fn factory_defaults_allow_mail_chat_and_odoo_message() {
     let f = Fixture::new();
-    for tool in ["mail_send", "gmail_send_draft", "google_chat_send"] {
+    for tool in ["mail_send", "gmail_send_draft", "google_chat_send", "odoo_message_send"] {
         let rec = bound(&f, tool).await;
         let proof = eligible(f.home.path(), &rec).unwrap();
         assert_eq!(proof.user_id(), f.uid);
         assert_eq!(Some(proof.category()), category(&rec));
     }
-    for tool in ["odoo_message_send", "odoo_write", "odoo_sale_confirm", "calendar_delete_event",
+    for tool in ["odoo_write", "odoo_sale_confirm", "calendar_delete_event",
         "mcp__external__send", "drive_create_file", "drive_copy_file", "drive_update_file",
         "docs_insert_text", "docs_format", "sheets_add_sheet", "sheets_add_note",
         "drive_move_file", "drive_trash_file"] {
@@ -82,7 +82,7 @@ async fn factory_defaults_only_allow_mail_and_chat() {
 #[tokio::test]
 async fn forbid_self_approval_routes_to_approver() {
     let f = Fixture::new();
-    for tool in ["mail_send", "gmail_send_draft", "google_chat_send"] {
+    for tool in ["mail_send", "gmail_send_draft", "google_chat_send", "odoo_message_send"] {
         let mut rec = bound(&f, tool).await;
         for enabled in [false, true] {
             std::fs::write(f.home.path().join("config.toml"),

@@ -79,7 +79,7 @@ fn owner_policy(home: &Path, category: Category, tool: &str) -> Option<()> {
     };
     match category {
         Category::MailExternal | Category::MailInternal => mail_enabled.then_some(()),
-        Category::ChatOnBehalf => Some(()),
+        Category::ChatOnBehalf | Category::OdooMessage => Some(()),
         Category::DriveWrite => {
             let action = drive_write_policy::action_for_tool(tool)?;
             let policy = drive_write_policy::load(home);
@@ -87,7 +87,7 @@ fn owner_policy(home: &Path, category: Category, tool: &str) -> Option<()> {
             (policy.action_enabled(action) && policy.approval_for(action) == ApprovalMode::Member)
                 .then_some(())
         }
-        Category::OdooMessage | Category::ExternalApi | Category::Delete | Category::Purchase => None,
+        Category::ExternalApi | Category::Delete | Category::Purchase => None,
     }
 }
 
