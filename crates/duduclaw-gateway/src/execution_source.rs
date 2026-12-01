@@ -34,7 +34,7 @@ impl ExecutionSource {
             && valid_hash(&self.revision_hash)
             && duduclaw_core::HumanPrincipal::user(&self.owner_user_id).is_some()
             && self.skill.as_ref().is_none_or(|(name, hash)|
-                duduclaw_core::is_valid_agent_id(name) && valid_hash(hash))
+                duduclaw_agent::skill_state::validate_skill_name(name).is_ok() && valid_hash(hash))
             && (self.kind != "autopilot_rule" || self.skill.is_some())
     }
 }
@@ -91,51 +91,99 @@ pub(crate) fn autopilot_rule(row: &crate::autopilot_store::AutopilotRuleRow,
 }
 
 const STORE: &str = "execution_sources.db";
+// Old handoffs lose only scheduled-mail qualification, never the work itself.
+const RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
+
+fn open_store(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, String> {
+    // Revalidate the private path on every open. Persist the migration version
+    // in SQLite instead of caching a pathname that might have been replaced.
+    let mut conn = crate::fs_safe::sqlite::open(home, STORE)?;
+    conn.busy_timeout(std::time::Duration::from_millis(500)).map_err(|e| e.to_string())?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if version == 1 { return Ok(conn); }
+    if version != 0 { return Err("unknown execution source schema".into()); }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if version == 0 {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS execution_sources (
+            kind TEXT NOT NULL, record_id TEXT NOT NULL, agent TEXT NOT NULL,
+            material_hash TEXT NOT NULL, source TEXT NOT NULL,
+            PRIMARY KEY(kind, record_id));
+            ALTER TABLE execution_sources ADD COLUMN recorded_at INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX execution_sources_age ON execution_sources(recorded_at);
+            PRAGMA user_version=1;").map_err(|e| e.to_string())?;
+    } else if version != 1 {
+        return Err("unknown execution source schema".into());
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(conn)
+}
 
 fn save(home: &Path, kind: &str, id: &str, agent: &str, material: &Value,
     source: &ExecutionSource) -> Result<(), String> {
     if !source.valid() || !duduclaw_core::is_valid_agent_id(agent) {
         return Err("invalid execution source".into());
     }
-    let conn = crate::fs_safe::sqlite::open(home, STORE)?;
-    conn.busy_timeout(std::time::Duration::from_millis(500)).map_err(|e| e.to_string())?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS execution_sources (
-        kind TEXT NOT NULL, record_id TEXT NOT NULL, agent TEXT NOT NULL,
-        material_hash TEXT NOT NULL, source TEXT NOT NULL,
-        PRIMARY KEY(kind, record_id));").map_err(|e| e.to_string())?;
+    let mut conn = open_store(home)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now().timestamp();
+    tx.execute("DELETE FROM execution_sources WHERE recorded_at<=?1", [now - RETENTION_SECONDS])
+        .map_err(|e| e.to_string())?;
     let hash = crate::approval::payload_hash(material);
     let encoded = serde_json::to_string(source).map_err(|e| e.to_string())?;
-    conn.execute("INSERT OR IGNORE INTO execution_sources VALUES (?1,?2,?3,?4,?5)",
-        params![kind, id, agent, hash, encoded]).map_err(|e| e.to_string())?;
-    let exact: bool = conn.query_row("SELECT agent=?3 AND material_hash=?4 AND source=?5
+    tx.execute("INSERT OR IGNORE INTO execution_sources
+        (kind,record_id,agent,material_hash,source,recorded_at) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![kind, id, agent, hash, encoded, now]).map_err(|e| e.to_string())?;
+    let exact: bool = tx.query_row("SELECT agent=?3 AND material_hash=?4 AND source=?5
         FROM execution_sources WHERE kind=?1 AND record_id=?2",
         params![kind, id, agent, hash, encoded], |r| r.get(0)).map_err(|e| e.to_string())?;
     if !exact { return Err("execution source receipt mismatch".into()); }
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn load(home: &Path, kind: &str, id: &str, agent: &str, material: &Value) -> Option<ExecutionSource> {
     let conn = crate::fs_safe::sqlite::open_existing(home, STORE,
         crate::fs_safe::sqlite::Access::ReadOnly).ok()?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).ok()?;
+    if version != 1 { return None; }
     let encoded: Option<String> = conn.query_row("SELECT source FROM execution_sources
-        WHERE kind=?1 AND record_id=?2 AND agent=?3 AND material_hash=?4 AND length(source)<=4096",
-        params![kind, id, agent, crate::approval::payload_hash(material)], |r| r.get(0)).optional().ok()?;
+        WHERE kind=?1 AND record_id=?2 AND agent=?3 AND material_hash=?4 AND length(source)<=4096
+        AND recorded_at>?5 AND recorded_at<=?6",
+        params![kind, id, agent, crate::approval::payload_hash(material),
+            chrono::Utc::now().timestamp() - RETENTION_SECONDS, chrono::Utc::now().timestamp()], |r| r.get(0)).optional().ok()?;
     let source: ExecutionSource = serde_json::from_str(&encoded?).ok()?;
     source.valid().then_some(source)
 }
 
-pub(crate) fn record_task(home: &Path, task: &crate::task_store::TaskRow) -> Result<(), String> {
-    if let Some(source) = current_for(&task.assigned_to) {
-        save(home, "task", &task.id, &task.assigned_to,
-            &crate::isolation_background::material::task(task), &source)?;
+async fn record(home: &Path, kind: &'static str, id: &str, agent: &str, material: Value,
+    source: Option<ExecutionSource>) {
+    let Some(source) = source else { return; };
+    let home = home.to_owned();
+    let id = id.to_owned();
+    let agent = agent.to_owned();
+    let result = tokio::task::spawn_blocking(move || save(&home, kind, &id, &agent, &material, &source))
+        .await.map_err(|e| e.to_string()).and_then(|result| result);
+    if let Err(error) = result {
+        tracing::warn!(%error, kind, "execution source receipt unavailable; work continues without scheduled qualification");
     }
-    Ok(())
 }
 
-pub(crate) fn source_for_task(home: &Path, task: &crate::task_store::TaskRow) -> Option<ExecutionSource> {
+pub(crate) async fn record_task(home: &Path, task: &crate::task_store::TaskRow) {
+    record(home, "task", &task.id, &task.assigned_to,
+        crate::isolation_background::material::task(task), current_for(&task.assigned_to)).await;
+}
+
+async fn load_receipt(home: &Path, kind: &'static str, id: &str, agent: &str, material: Value) -> Option<ExecutionSource> {
+    let home = home.to_owned();
+    let id = id.to_owned();
+    let agent = agent.to_owned();
+    tokio::task::spawn_blocking(move || load(&home, kind, &id, &agent, &material)).await.ok().flatten()
+}
+
+pub(crate) async fn source_for_task(home: &Path, task: &crate::task_store::TaskRow) -> Option<ExecutionSource> {
     if !task.approval_eligible() { return None; }
-    load(home, "task", &task.id, &task.assigned_to,
-        &crate::isolation_background::material::task(task))
+    load_receipt(home, "task", &task.id, &task.assigned_to,
+        crate::isolation_background::material::task(task)).await
 }
 
 fn queue_material(msg: &crate::message_queue::QueueMessage) -> Value {
@@ -148,19 +196,29 @@ fn queue_material(msg: &crate::message_queue::QueueMessage) -> Value {
         "rule":msg.autopilot_rule_id})
 }
 
-pub(crate) fn record_queue(home: &Path, msg: &crate::message_queue::QueueMessage,
-    source: Option<ExecutionSource>) -> Result<(), String> {
-    if let Some(source) = source {
+pub(crate) async fn record_queue(home: &Path, msg: &crate::message_queue::QueueMessage,
+    source: Option<ExecutionSource>) {
+    if source.is_some() {
         let mut stored = msg.clone();
         stored.payload = duduclaw_security::credential_detect::mask(&stored.payload);
-        save(home, "queue", &stored.id, &stored.target, &queue_material(&stored), &source)?;
+        record(home, "queue", &stored.id, &stored.target, queue_material(&stored), source).await;
     }
-    Ok(())
 }
 
 /// Re-read the actual definition, not a source name in a prompt. Any mismatch
 /// removes provenance; it never substitutes a newer revision for this run.
 async fn still_current(home: &Path, agent: &str, source: &ExecutionSource) -> bool {
+    let home = home.to_owned();
+    let agent = agent.to_owned();
+    let source = source.clone();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(still_current_blocking(&home, &agent, &source)))
+        .await.unwrap_or(false)
+}
+
+// User/definition stores have synchronous SQLite opens and filesystem reads.
+// Keep the entire revalidation off the async worker, including those opens.
+async fn still_current_blocking(home: &Path, agent: &str, source: &ExecutionSource) -> bool {
     let context = crate::approval::DecisionContext { channel:"webchat".into(), account_id:"gateway".into(),
         conversation_id:format!("scheduled:{}:{}", source.kind, source.id),
         principal_id:source.owner_user_id.clone() };
@@ -184,6 +242,11 @@ async fn still_current(home: &Path, agent: &str, source: &ExecutionSource) -> bo
                 Err(_) => None,
             }
         }
+        // Cron authority belongs to its original live invocation only. A task
+        // or queue handoff (including one from that invocation) cannot prove
+        // it is still the same fire or manual run, so it deliberately loses
+        // scheduled qualification rather than borrowing the cron definition.
+        "cron" => None,
         _ => None,
     };
     current.as_ref() == Some(source)
@@ -191,7 +254,7 @@ async fn still_current(home: &Path, agent: &str, source: &ExecutionSource) -> bo
 
 pub(crate) async fn task_scope<F: Future>(home: &Path, task: &crate::task_store::TaskRow,
     future: F) -> F::Output {
-    let mut source = source_for_task(home, task);
+    let mut source = source_for_task(home, task).await;
     if let Some(candidate) = &source {
         if !still_current(home, &task.assigned_to, candidate).await { source = None; }
     }
@@ -200,7 +263,7 @@ pub(crate) async fn task_scope<F: Future>(home: &Path, task: &crate::task_store:
 
 pub(crate) async fn queue_scope<F: Future>(home: &Path, msg: &crate::message_queue::QueueMessage,
     future: F) -> F::Output {
-    let mut source = load(home, "queue", &msg.id, &msg.target, &queue_material(msg));
+    let mut source = load_receipt(home, "queue", &msg.id, &msg.target, queue_material(msg)).await;
     // The heartbeat lives in the agent crate and writes directly to SQLite.
     // A marker alone is not proof: compare its entire host-rendered wake-up
     // against the receipted task before accepting a scheduled assignment.
@@ -208,13 +271,17 @@ pub(crate) async fn queue_scope<F: Future>(home: &Path, msg: &crate::message_que
         && msg.sender_agent.as_deref() == Some("heartbeat")
         && msg.origin_agent.as_deref() == Some("heartbeat") && msg.delegation_depth == 0 {
         if let Some(id) = crate::dispatcher::extract_heartbeat_task_id(&msg.payload) {
-            if let Ok(store) = crate::task_store::TaskStore::open(home) {
-                if let Ok(Some(task)) = store.get_task(id).await {
-                    if task.assigned_to == msg.target && task.on_behalf_of == msg.on_behalf_of
-                        && (msg.payload == duduclaw_agent::heartbeat::task_pull_prompt(&task.id, &task.title, &task.priority)
-                            || msg.payload == duduclaw_agent::heartbeat::task_stall_prompt(&task.id, &task.title)) {
-                        source = source_for_task(home, &task);
-                    }
+            let task_home = home.to_owned();
+            let id = id.to_owned();
+            let runtime = tokio::runtime::Handle::current();
+            let task = tokio::task::spawn_blocking(move || runtime.block_on(async {
+                crate::task_store::TaskStore::open(&task_home).ok()?.get_task(&id).await.ok().flatten()
+            })).await.ok().flatten();
+            if let Some(task) = task {
+                if task.assigned_to == msg.target && task.on_behalf_of == msg.on_behalf_of
+                    && (msg.payload == duduclaw_agent::heartbeat::task_pull_prompt(&task.id, &task.title, &task.priority)
+                        || msg.payload == duduclaw_agent::heartbeat::task_stall_prompt(&task.id, &task.title)) {
+                    source = source_for_task(home, &task).await;
                 }
             }
         }

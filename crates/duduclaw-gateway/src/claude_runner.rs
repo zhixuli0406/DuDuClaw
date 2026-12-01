@@ -473,7 +473,7 @@ pub async fn call_claude_for_agent_with_type(
 /// Chat/Evolution invocations pass through untouched (channel runs and
 /// evolution events already have their own surfaces — no double-recording).
 /// Recording is strictly fail-open: a store failure never affects the reply.
-async fn invoke_recorded<F>(
+pub(crate) async fn invoke_recorded<F>(
     home_dir: &Path,
     agent_id: &str,
     prompt: &str,
@@ -493,7 +493,6 @@ where
     let connector_snapshot = std::sync::Arc::new(std::sync::Mutex::new(crate::egress_guard::ConnectorSnapshot::unknown()));
     let snapshot_after_run = connector_snapshot.clone();
     let fut = crate::runtime_turn::scope(agent_id, async move {
-        let _execution_turn = crate::turn_context::register_current_turn(agent_id);
         let result = fut.await;
         let turn = crate::runtime_turn::current();
         let refs = crate::egress_guard::query_turn(agent_id, turn.as_deref()).connector_snapshot();
@@ -5006,6 +5005,20 @@ fn prepare_claude_cmd(
             principal_context,
         },
     ))
+}
+
+/// Exercise the actual CLI preparation/registration boundary without starting
+/// a model process. The guards live across the simulated MCP request.
+#[cfg(test)]
+pub(crate) async fn execution_source_prepared_cli_test<F, Fut>(home: &Path, agent: &str, request: F) -> Fut::Output
+where F: FnOnce(String) -> Fut, Fut: std::future::Future {
+    let dir = home.join("agents").join(agent);
+    let (command, _guards) = prepare_claude_cmd("claude-fixture", "report", "fixture-model", "",
+        None, Some(&dir), home, None, SpawnIdentity::default()).unwrap();
+    let turn = command.as_std().get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new(duduclaw_core::ENV_TRUST_TURN_ID))
+        .and_then(|(_, value)| value).and_then(|value| value.to_str()).unwrap().to_owned();
+    request(turn).await
 }
 
 #[cfg(test)]

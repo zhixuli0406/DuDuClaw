@@ -766,7 +766,7 @@ async fn dispatch_cron_task_with_slot(
 ) {
     dispatch_cron_task_checked(home_dir, store, registry, task, invoker, slot, None).await;
 }
-async fn dispatch_cron_task_checked(
+pub(crate) async fn dispatch_cron_task_checked(
     home_dir:&std::path::Path,store:&Arc<CronStore>,registry:&Arc<RwLock<AgentRegistry>>,
     task:&CronTaskRow,invoker:&dyn AgentInvoker,slot:Option<String>, scoped_principal:Option<&str>,
 ) {

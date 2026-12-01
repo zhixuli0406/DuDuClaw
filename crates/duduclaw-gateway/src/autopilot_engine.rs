@@ -2638,7 +2638,7 @@ impl AutopilotEngine {
         };
         let msg = Self::prompt_queue_message(target, prompt, lane, queue_id, now, rule);
         crate::execution_source::record_queue(&self.home_dir, &msg,
-            crate::execution_source::current_for(target))?;
+            crate::execution_source::current_for(target)).await;
         if queue_id.is_some() {
             mq.enqueue_or_verify_exact(&msg).await.map(|_| ())
         } else {
@@ -3079,6 +3079,24 @@ mod tests {
         }
         let engine = AutopilotEngine::new(home.path().to_path_buf(), store, tasks, Some(queue.clone()), rx);
         (home, engine, queue)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execution_source_failure_does_not_fail_autopilot_enqueue() {
+        let (home, engine, queue) = params_engine().await;
+        std::fs::create_dir(home.path().join("execution_sources.db")).unwrap();
+        let mut rule = screened_rule(None);
+        rule.created_by_user_id = Some("source-owner".into());
+        let source = crate::execution_source::autopilot_rule(&rule, "example",
+            &crate::execution_source::skill_hash(b"Trusted skill body.")).unwrap();
+        crate::execution_source::scope("worker", Some(source),
+            engine.enqueue_prompt_with_id("worker", "Report", None, Some("source-failure"), Utc::now(), Some(&rule)),
+        ).await.unwrap();
+        let msg = queue.get_by_id("source-failure").await.unwrap().unwrap();
+        crate::execution_source::queue_scope(home.path(), &msg, async {
+            assert!(crate::execution_source::current_for("worker").is_none());
+        }).await;
     }
 
     fn params_action() -> Value {

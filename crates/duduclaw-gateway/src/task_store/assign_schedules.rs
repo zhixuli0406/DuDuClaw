@@ -150,29 +150,32 @@ impl TaskStore {
         row: &TaskRow,
         slot: &AssignScheduleSlot<'_>,
     ) -> Result<(), String> {
-        let mut conn = self.conn.lock().await;
-        verify_live_io()?;
-        let tx = begin_live_write(&mut conn)?;
-        let changed = tx
-            .execute(
-                "UPDATE assign_schedules SET next_fire_at = ?3, \
-               status = CASE WHEN ?3 IS NULL THEN 'done' ELSE status END, \
-               last_fire_at = ?4, last_task_id = ?5, last_outcome = 'created', \
-               fire_count = fire_count + 1, consecutive_failures = 0, updated_at = ?4 \
-             WHERE id = ?1 AND status = 'active' AND next_fire_at = ?2",
-                params![slot.id, slot.slot, slot.next, slot.now.to_rfc3339(), row.id],
-            )
-            .map_err(|e| format!("schedule insert: claim: {e}"))?;
-        if changed != 1 {
-            return Err("scheduled assignment slot no longer active".into());
+        {
+            let mut conn = self.conn.lock().await;
+            verify_live_io()?;
+            let tx = begin_live_write(&mut conn)?;
+            let changed = tx
+                .execute(
+                    "UPDATE assign_schedules SET next_fire_at = ?3, \
+                   status = CASE WHEN ?3 IS NULL THEN 'done' ELSE status END, \
+                   last_fire_at = ?4, last_task_id = ?5, last_outcome = 'created', \
+                   fire_count = fire_count + 1, consecutive_failures = 0, updated_at = ?4 \
+                 WHERE id = ?1 AND status = 'active' AND next_fire_at = ?2",
+                    params![slot.id, slot.slot, slot.next, slot.now.to_rfc3339(), row.id],
+                )
+                .map_err(|e| format!("schedule insert: claim: {e}"))?;
+            if changed != 1 {
+                return Err("scheduled assignment slot no longer active".into());
+            }
+            super::tasks::insert_task_tx(&tx, row)?;
+            commit_live_write(tx)?;
         }
-        super::tasks::insert_task_tx(&tx, row)?;
-        // The private receipt binds the actual inserted task. A rolled-back
-        // slot can leave only an unusable receipt, never an unbound source.
+        // Provenance is best-effort and must never roll back scheduled work
+        // or hold the task-store lock while another database is written.
         if let Some(home) = self.home_dir() {
-            crate::execution_source::record_task(home, row)?;
+            crate::execution_source::record_task(home, row).await;
         }
-        commit_live_write(tx)
+        Ok(())
     }
 
     pub(super) fn init_assign_schedule_schema(conn: &Connection) -> Result<(), String> {

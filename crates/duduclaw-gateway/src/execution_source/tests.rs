@@ -179,6 +179,12 @@ async fn autopilot_skill_turn_binds_frozen_bytes_and_requires_owner() {
     })).unwrap();
     let hash = skill_hash("技能內容 🐾".as_bytes());
     let source = autopilot_rule(&rule, "weekly", &hash).unwrap();
+    for name in ["每週報表", "Weekly report", "report.v2"] {
+        assert!(autopilot_rule(&rule, name, &hash).is_some(), "{name}");
+    }
+    for name in ["../weekly", "weekly/report", " weekly", ".hidden"] {
+        assert!(autopilot_rule(&rule, name, &hash).is_none(), "{name}");
+    }
     scope("source-bot", Some(source.clone()), async {
         let _turn = register("source-bot", "skill-turn", "runtime:skill").unwrap();
         assert_eq!(execution_source_for("source-bot", "skill-turn"), Some(source.clone()));
@@ -209,8 +215,105 @@ async fn assignment_task_receipt_crosses_slot_insert_and_refuses_changed_work() 
         slot:row.next_fire_at.as_deref().unwrap(), next:None, now:chrono::Utc::now() };
     scope("source-bot", Some(source.clone()), store.insert_assign_schedule_task(&task, &slot)).await.unwrap();
     let stored = store.get_task(&task.id).await.unwrap().unwrap();
-    assert_eq!(source_for_task(home.path(), &stored), Some(source));
+    assert_eq!(source_for_task(home.path(), &stored).await, Some(source));
     let mut changed = stored;
     changed.description.push_str(" with a forged recipient");
-    assert!(source_for_task(home.path(), &changed).is_none());
+    assert!(source_for_task(home.path(), &changed).await.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn receipts_expire_without_reads_extending_retention_and_writes_clean_them() {
+    let home = tempfile::tempdir().unwrap();
+    let source = cron(&cron_row()).unwrap();
+    let work = json!({"prompt":"report"});
+    save(home.path(), "queue", "old", "source-bot", &work, &source).unwrap();
+    let conn = crate::fs_safe::sqlite::open(home.path(), STORE).unwrap();
+    conn.execute("UPDATE execution_sources SET recorded_at=?1",
+        [chrono::Utc::now().timestamp() - RETENTION_SECONDS - 1]).unwrap();
+    assert!(load(home.path(), "queue", "old", "source-bot", &work).is_none());
+    save(home.path(), "queue", "new", "source-bot", &work, &source).unwrap();
+    let ids: Vec<String> = conn.prepare("SELECT record_id FROM execution_sources").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(ids, ["new"]);
+    assert_eq!(load(home.path(), "queue", "new", "source-bot", &work), Some(source));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn locked_receipt_store_does_not_block_async_worker_or_fail_goal_round() {
+    use std::sync::Arc;
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::task_store::TaskStore::open(home.path()).unwrap());
+    let row = assignment_row();
+    store.insert_assign_schedule(&row, 20).await.unwrap();
+    let task = crate::task_store::TaskRow::new("locked-receipt".into(), "Report".into(),
+        "Prepare report".into(), "medium".into(), "source-bot".into(), "source-owner".into());
+    let slot = crate::task_store::AssignScheduleSlot { id:&row.id,
+        slot:row.next_fire_at.as_deref().unwrap(), next:None, now:chrono::Utc::now() };
+    scope("source-bot", assign_schedule(&row), store.insert_assign_schedule_task(&task, &slot)).await.unwrap();
+    let queue = Arc::new(crate::message_queue::MessageQueue::open(home.path()).unwrap());
+    let lock = crate::fs_safe::sqlite::open(home.path(), STORE).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // Readers still see the task receipt, but the queue receipt write fails.
+    assert!(source_for_task(home.path(), &task).await.is_some());
+    let progressed = std::sync::atomic::AtomicBool::new(false);
+    let work = async {
+        let id = crate::goal_loop::enqueue_goal_work(&queue, &store, &task, 1, "ready").await.unwrap();
+        assert!(progressed.load(std::sync::atomic::Ordering::SeqCst), "SQLite wait blocked the only async worker");
+        id
+    };
+    let tick = async {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        progressed.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let (id, ()) = tokio::join!(work, tick);
+    lock.execute_batch("ROLLBACK").unwrap();
+    let msg = queue.get_by_id(&id).await.unwrap().unwrap();
+    queue_scope(home.path(), &msg, async { assert!(current_for("source-bot").is_none()); }).await;
+}
+
+#[cfg(unix)]
+#[test]
+fn receipt_migration_expires_legacy_rows_with_unknown_age() {
+    let home = tempfile::tempdir().unwrap();
+    let conn = crate::fs_safe::sqlite::open(home.path(), STORE).unwrap();
+    conn.execute_batch("CREATE TABLE execution_sources (
+        kind TEXT NOT NULL, record_id TEXT NOT NULL, agent TEXT NOT NULL,
+        material_hash TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(kind, record_id));
+        INSERT INTO execution_sources VALUES ('queue','legacy','source-bot','','{}');").unwrap();
+    let source = cron(&cron_row()).unwrap();
+    save(home.path(), "queue", "new", "source-bot", &json!({}), &source).unwrap();
+    let count: i64 = conn.query_row("SELECT count(*) FROM execution_sources WHERE record_id='legacy'",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_receipts_do_not_fail_assignment_or_goal_enqueue() {
+    use std::sync::Arc;
+    let home = tempfile::tempdir().unwrap();
+    // The private opener must reject a directory where the database belongs.
+    std::fs::create_dir(home.path().join(STORE)).unwrap();
+    let store = Arc::new(crate::task_store::TaskStore::open(home.path()).unwrap());
+    let row = assignment_row();
+    store.insert_assign_schedule(&row, 20).await.unwrap();
+    let task = crate::task_store::TaskRow::new("receipt-failure".into(), "Report".into(),
+        "Prepare report".into(), "medium".into(), "source-bot".into(), "source-owner".into());
+    let slot = crate::task_store::AssignScheduleSlot { id:&row.id,
+        slot:row.next_fire_at.as_deref().unwrap(), next:None, now:chrono::Utc::now() };
+    scope("source-bot", assign_schedule(&row), store.insert_assign_schedule_task(&task, &slot)).await.unwrap();
+    assert!(store.get_task(&task.id).await.unwrap().is_some());
+    assert_eq!(store.get_assign_schedule(&row.id).await.unwrap().unwrap().fire_count, 1);
+    assert!(source_for_task(home.path(), &task).await.is_none());
+    let queue = Arc::new(crate::message_queue::MessageQueue::open(home.path()).unwrap());
+    let id = crate::goal_loop::enqueue_goal_work(&queue, &store, &task, 1, "ready").await.unwrap();
+    let msg = queue.get_by_id(&id).await.unwrap().unwrap();
+    // Exercise the automation writer with a real source and an unavailable DB too.
+    record_queue(home.path(), &msg, assign_schedule(&row)).await;
+    queue_scope(home.path(), &msg, async {
+        assert!(current_for("source-bot").is_none());
+    }).await;
 }

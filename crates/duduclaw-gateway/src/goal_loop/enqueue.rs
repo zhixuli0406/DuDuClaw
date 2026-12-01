@@ -336,7 +336,7 @@ pub(crate) async fn enqueue_goal_work(
     let msg = goal_queue_message(uuid::Uuid::new_v4().to_string(), task, payload);
     if let Some(home) = store.home_dir() {
         crate::execution_source::record_queue(home, &msg,
-            crate::execution_source::source_for_task(home, task))?;
+            crate::execution_source::source_for_task(home, task).await).await;
     }
     let result = queue.enqueue(&msg).await.map(|()| msg.id.clone());
     // I-1c: the plan has now been injected into this round's payload —

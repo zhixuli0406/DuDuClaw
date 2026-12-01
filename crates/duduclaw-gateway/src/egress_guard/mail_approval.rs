@@ -239,6 +239,103 @@ mod tests {
         assert!(!crate::approval::mail_requester::eligible(home.path(), &record));
     }
 
+    struct SourceMailInvoker {
+        seen: std::sync::Mutex<Vec<String>>,
+        source: crate::execution_source::ExecutionSource,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::cron_scheduler::AgentInvoker for SourceMailInvoker {
+        async fn invoke(&self, home: &Path,
+            _registry: &Arc<tokio::sync::RwLock<duduclaw_agent::registry::AgentRegistry>>,
+            agent: &str, prompt: &str) -> Result<String, String> {
+            crate::claude_runner::invoke_recorded(home, agent, prompt,
+                crate::cost_telemetry::RequestType::Cron,
+                crate::claude_runner::execution_source_prepared_cli_test(home, agent, |turn| async move {
+                    assert_eq!(crate::turn_context::execution_source_for(agent, &turn), Some(self.source.clone()));
+                    // This is the route's real consumer, including persisted card creation.
+                    let id = create(home, agent, request_for(agent, &turn)).await?.unwrap();
+                    let record = ApprovalBroker::open(home)?.get(&id).await?.unwrap();
+                    let binding = record.binding.as_ref().unwrap();
+                    assert_eq!(binding.run_origin_kind, "scheduled");
+                    assert_eq!(binding.decision_context.principal_id, self.source.owner_user_id);
+                    assert_eq!(record.on_behalf_of.as_deref(),
+                        Some(format!("user:{}", binding.decision_context.principal_id).as_str()));
+                    assert!(binding.validate(&record.payload).is_ok());
+                    assert!(!crate::approval::mail_requester::eligible(home, &record));
+                    self.seen.lock().unwrap().push(turn);
+                    // Empty reply avoids unrelated background memory extraction.
+                    Ok(String::new())
+                }),
+            ).await
+        }
+    }
+
+    #[tokio::test]
+    async fn execution_source_real_cron_dispatch_reaches_mail_card() {
+        let (home, agent, user) = fixture();
+        crate::trigger_route::tests::write_agent(&home.path().join("agents"),
+            &agent, "Scheduled mail", "", "worker", "");
+        let mut registry = duduclaw_agent::registry::AgentRegistry::new(home.path().join("agents"));
+        registry.scan().await.unwrap();
+        let registry = Arc::new(tokio::sync::RwLock::new(registry));
+        let store = Arc::new(crate::cron_store::CronStore::open(home.path()).unwrap());
+        let mut row = crate::cron_store::CronTaskRow::new("source-mail-cron".into(), "Report".into(),
+            agent.clone(), "0 9 * * 1".into(), "Send report".into());
+        row.on_behalf_of = Some(format!("user:{user}"));
+        row.created_by_user_id = Some(user);
+        row.scoped_by_user_id = row.created_by_user_id.clone();
+        row.cron_timezone = Some("Asia/Taipei".into());
+        store.insert(&row).await.unwrap();
+        let invoker = SourceMailInvoker { seen: Default::default(), source: crate::execution_source::cron(&row).unwrap() };
+        crate::cron_scheduler::dispatch_cron_task_checked(home.path(), &store, &registry,
+            &row, &invoker, None, None).await;
+        let seen = invoker.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "cron must reach the actual mail consumer");
+        assert!(crate::turn_context::execution_source_for(&agent, &seen[0]).is_none());
+        assert_eq!(store.get(&row.id).await.unwrap().unwrap().last_status.as_deref(), Some("success"));
+    }
+
+    #[tokio::test]
+    async fn execution_source_unregistered_runtime_has_no_decision_context_or_mail_card() {
+        let (home, agent, user) = fixture();
+        let context = crate::approval::DecisionContext { channel:"webchat".into(),
+            account_id:"gateway".into(), conversation_id:"unregistered-session".into(), principal_id:user.clone() };
+        crate::approval::CURRENT_DECISION_CONTEXT.scope(Some(context),
+            crate::knowledge::turn_requesters::CURRENT_REQUESTER.scope(
+                RequesterIdentity::DashboardUser { user_id:user },
+                crate::claude_runner::invoke_recorded(home.path(), &agent, "work",
+                    crate::cost_telemetry::RequestType::Chat, async {
+                        let turn = duduclaw_memory::feedback::CURRENT_TURN_ID.with(Clone::clone).unwrap();
+                        let _requester = crate::knowledge::turn_requesters::register_current_turn(&agent).unwrap();
+                        assert!(crate::turn_context::decision_context_for(&agent, &turn).is_none());
+                        assert!(crate::turn_context::target_for(&agent, &turn).is_none());
+                        assert!(crate::turn_context::reply_channel_for(&agent, &turn).is_none());
+                        assert!(create(home.path(), &agent, request_for(&agent, &turn)).await?.is_none());
+                        Ok(String::new())
+                    }),
+            ),
+        ).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn execution_source_ingress_card_eligibility_survives_recorded_invocation() {
+        let (home, agent, user) = fixture();
+        let _turn = register(&agent, "unchanged-ingress", &user).await;
+        let _requester = crate::knowledge::turn_requesters::register(&agent, "unchanged-ingress",
+            RequesterIdentity::DashboardUser { user_id:user }).unwrap();
+        duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("unchanged-ingress".into()),
+            crate::claude_runner::invoke_recorded(home.path(), &agent, "work",
+                crate::cost_telemetry::RequestType::Chat, async {
+                    let id = create(home.path(), &agent, request_for(&agent, "unchanged-ingress")).await?.unwrap();
+                    let record = ApprovalBroker::open(home.path())?.get(&id).await?.unwrap();
+                    assert_eq!(record.binding.as_ref().unwrap().run_origin_kind, "ingress");
+                    assert!(crate::approval::mail_requester::eligible(home.path(), &record));
+                    Ok(String::new())
+                }),
+        ).await.unwrap();
+    }
+
     #[tokio::test]
     async fn execution_source_tool_arguments_cannot_stamp_interactive_or_unknown_turns() {
         let (home, agent, user) = fixture();
