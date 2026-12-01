@@ -188,6 +188,8 @@ fn a_ner_rule_produces_matches_for_its_own_label_only() {
         cross_session_stable: false,
         apply_to_system_prompt: false,
         enabled: true,
+        boundary: Default::default(),
+        checksum: Default::default(),
         kind: RuleKind::Ner {
             labels: vec!["private_person".into(), "private_phone".into()],
             min_chars: Some(8),
@@ -232,6 +234,8 @@ fn min_chars_keeps_short_strings_away_from_the_model() {
         cross_session_stable: false,
         apply_to_system_prompt: false,
         enabled: true,
+        boundary: Default::default(),
+        checksum: Default::default(),
         kind: RuleKind::Ner {
             labels: vec!["private_person".into()],
             min_chars: Some(40),

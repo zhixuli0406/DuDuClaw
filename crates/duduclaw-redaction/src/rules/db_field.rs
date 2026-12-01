@@ -149,6 +149,8 @@ pub fn expand(spec: &RuleSpec, registry: &HashMap<String, DataSource>) -> Result
                 cross_session_stable: spec.cross_session_stable,
                 apply_to_system_prompt: spec.apply_to_system_prompt,
                 enabled: spec.enabled,
+                boundary: Default::default(),
+                checksum: Default::default(),
                 kind: RuleKind::JsonPath {
                     paths,
                     match_tool: Some(binding.tool.clone()),
@@ -370,6 +372,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: source.map(str::to_string),
                 connector: connector.map(str::to_string),

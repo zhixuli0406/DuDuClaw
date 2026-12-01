@@ -566,6 +566,8 @@ fn build_engine(people_dir: Option<PathBuf>) -> Result<RuleEngine, String> {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Identity { source: "wiki".into() },
         });
     }

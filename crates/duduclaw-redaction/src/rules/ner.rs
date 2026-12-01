@@ -183,6 +183,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Ner {
                 labels,
                 min_chars: None,

@@ -203,6 +203,8 @@ mod tests {
             cross_session_stable: true,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Keyword {
                 values: values.iter().map(|s| s.to_string()).collect(),
                 case_sensitive,

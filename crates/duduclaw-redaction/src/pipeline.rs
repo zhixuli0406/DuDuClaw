@@ -724,6 +724,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex {
                 pattern: r"[\w.+-]+@[\w-]+\.[\w.-]+".into(),
             },
@@ -739,6 +741,8 @@ mod tests {
             cross_session_stable: true,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex { pattern: r"Project Falcon".into() },
         }
     }
@@ -903,6 +907,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex { pattern: r"09\d{8}".into() },
         };
         let text = "mail alice@acme.com phone 0912345678";
@@ -1083,6 +1089,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: vec!["$[*].name".into(), "$.name".into()],
                 match_tool: Some("odoo_search".into()),
@@ -1104,6 +1112,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: paths.iter().map(|s| s.to_string()).collect(),
                 match_tool: tool.map(|s| s.to_string()),
@@ -1295,6 +1305,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: Some("odoo".into()),
                 connector: None,
@@ -1474,6 +1486,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: vec![column_path.to_string()],
                 match_tool: Some("csv_read".into()),
@@ -1623,6 +1637,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex { pattern: r"\d{8}".into() },
         };
         let (p, _t) = build_pipeline(vec![biz_id], Some("s1"));
