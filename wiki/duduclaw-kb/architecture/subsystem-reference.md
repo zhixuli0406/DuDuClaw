@@ -12,6 +12,15 @@ RM-156 (v1.82.0, implementation unverified): `channel_reply/failure_notice.rs` o
 > directory.
 
 
+## Unreleased (v1.87.0): conversation card references (S-P1, 2026-12-02)
+
+- `crates/duduclaw-gateway/src/webchat.rs`: closed `CardKind::{Approval, Task}` and `CardRef { kind, id, at }` (`at` is a UTC RFC3339 timestamp); new `ChatMessage::Card { conv, card }` and optional `AssistantDone.cards`. References contain no content or decision state. `cards: None` is omitted from JSON; legacy `task` remains for one minor version. Existing constructors in `webchat/turns/run.rs`, `webchat/route.rs` and the socket-test fixture explicitly leave `cards` absent until producers are wired.
+- `web/src/stores/chat-frames.ts`: `parseCardRef` projects only known kinds, nonblank string IDs (maximum 128 UTF-16 code units), and RFC3339 timestamps; unknown/malformed entries are discarded. `parseCardRefs` reads optional lists. `chat-store.ts` stores live and final references on the assistant message, deduplicates by exact `(kind, id)`, and preserves `parseAssignedTask`. Live `card` frames require the current conversation nonce and an active turn; no references are derived from model text. Card content must later be read through RPCs that recheck the reader's permissions.
+- Scope/known gaps: this package adds the wire and client-state foundation only. History reconstruction (S-P2), card rendering and authorized reads (S-P3), approval producers (028-P7) and task writeback remain separate packages. No database schema or authorization policy changes here.
+- Spec path correction: `gw/webchat.rs` and `web/stores/` in the design refer to `crates/duduclaw-gateway/src/webchat.rs` and `web/src/stores/`. `web/src/stores/chat-frames.test.ts` is newly added. `card_frame_carries_only_kind_and_id` also asserts the required `at` metadata and exact frame keys. `assistant_done_cards_optional` checks omission and legacy-reader compatibility. The design's `webchat::tests::card` filter selects only the first test; run `webchat::tests::assistant_done_cards_optional` separately.
+- Verification: front-end target `cd web && npx vitest run src/stores/chat-frames.test.ts` was attempted, but this worktree has no `web/node_modules` and Vitest did not start. Gateway/CLI compilation and tests were not run per delegation; gateway target commands are `cargo test -p duduclaw-gateway --lib webchat::tests::card` and `cargo test -p duduclaw-gateway --lib webchat::tests::assistant_done_cards_optional`. Runtime behavior and Rust compilation remain unverified.
+
+
 ## Unreleased (v1.86.0): shared employee entry gate (RM-210, 2026-11-27)
 
 Branch `fix/v186-entry-gate-20261127`. Plan: `.v186/recon-entry-gate.md` (git-ignored). Public description: `docs/features/05-security-defense.md` "A misconfigured employee is refused at every entry (v1.86)".
