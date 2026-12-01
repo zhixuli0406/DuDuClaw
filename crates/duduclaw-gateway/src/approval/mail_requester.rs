@@ -396,14 +396,22 @@ pub(crate) mod tests {
 }
 
 impl super::ApprovalBroker {
-    /// Ask the live gateway to bind native mail approval to its attested human.
-    /// In-memory/legacy callers retain dashboard-only approval.
+    /// Compatibility entry point for the v1.86 mail requester route.
     pub async fn request_mail_requester(
         &self, agent_id: &str, summary: &str, payload: &serde_json::Value,
         ttl_seconds: i64, simulation: Option<&serde_json::Value>,
     ) -> Result<Option<super::ApprovalId>, String> {
+        self.request_owner_confirmation(agent_id, summary, payload, ttl_seconds, simulation).await
+    }
+
+    /// Ask the live gateway to bind an owner confirmation to its attested human.
+    /// In-memory/legacy callers retain dashboard-only approval.
+    pub async fn request_owner_confirmation(
+        &self, agent_id: &str, summary: &str, payload: &serde_json::Value,
+        ttl_seconds: i64, simulation: Option<&serde_json::Value>,
+    ) -> Result<Option<super::ApprovalId>, String> {
         let Some(home) = self.home_dir() else { return Ok(None); };
-        crate::egress_client::request_mail_approval(
+        crate::egress_client::request_owner_confirmation(
             &home, agent_id, summary, payload, ttl_seconds, simulation,
         ).await
     }
@@ -411,16 +419,27 @@ impl super::ApprovalBroker {
 
 impl super::ApprovalBroker {
     /// Persist the existing simulation as display data in the same insert as
-    /// the host-bound mail approval. It never supplies decision authority.
-    pub(crate) async fn request_bound_mail(
+    /// the host-bound owner approval. It never supplies decision authority.
+    pub(crate) async fn request_bound_owner(
         &self, agent_id: &str, summary: &str, payload: serde_json::Value,
         binding: super::ExecutionBinding, simulation: Option<serde_json::Value>,
-    ) -> Result<super::ApprovalId, String> {
+        source: Option<&crate::execution_source::ExecutionSource>,
+    ) -> Result<Option<super::ApprovalId>, String> {
         let mut record = self.bound_record(super::ApprovalId::new(), RequestKind::Approval,
             agent_id, summary, payload, binding).await?;
         record.simulation = simulation.map(|value| super::SimulationNarrative::from_json(&value))
             .filter(|narrative| !narrative.is_empty()).map(|narrative| narrative.to_json());
+        let home = self.home_dir().ok_or("owner confirmation requires durable storage")?;
+        // P1 validates scheduled eligibility against a receipt for this exact
+        // final record. A receipt alone never creates a pending approval.
+        if let Some(source) = source {
+            crate::execution_source::record_approval(&home, &record, source).await;
+        }
+        if record.payload["name"] != "mail_send"
+            && super::owner_confirm::eligible(&home, &record).is_none() {
+            return Ok(None);
+        }
         self.store.insert(&record).await?;
-        Ok(record.id)
+        Ok(Some(record.id))
     }
 }

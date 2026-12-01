@@ -526,7 +526,7 @@ async fn exchange_connector_value(
             source, reservation, payload, own_read, connector_ref, remote_server);
     }
     // The gateway key / employee token identity check now lives in
-    // `exchange_signed_body`, shared with `request_mail_approval`.
+    // `exchange_signed_body`, shared with `request_owner_confirmation`.
     let route = match op {
         "recipients" => crate::egress_guard::RECIPIENTS_ROUTE,
         "mark" => crate::egress_guard::MARK_ROUTE,
@@ -544,13 +544,31 @@ async fn exchange_connector_value(
     exchange_signed_body(home, agent, route, body).await
 }
 
-/// A mail confirmation is filed by the gateway from its live turn registry.
-/// No requester, decision context or reply destination is supplied by the caller.
+/// Compatibility alias for existing native-mail callers.
 pub async fn request_mail_approval(
     home: &Path, agent: &str, summary: &str, payload: &serde_json::Value,
     ttl_seconds: i64, simulation: Option<&serde_json::Value>,
 ) -> Result<Option<crate::approval::ApprovalId>, String> {
-    // Mail authority is registered under the conversation turn. The egress
+    request_owner_confirmation(home, agent, summary, payload, ttl_seconds, simulation).await
+}
+
+/// An owner confirmation is filed by the gateway from its live turn registry.
+/// No requester, decision context or reply destination is supplied by the caller.
+pub async fn request_owner_confirmation(
+    home: &Path, agent: &str, summary: &str, payload: &serde_json::Value,
+    ttl_seconds: i64, simulation: Option<&serde_json::Value>,
+) -> Result<Option<crate::approval::ApprovalId>, String> {
+    // In-process native tools use the host task-local turn, without requiring
+    // the credentials exported only to child MCP processes. The same creation
+    // function re-reads all authority from the live gateway registry.
+    if let Some(turn) = duduclaw_memory::feedback::CURRENT_TURN_ID.try_with(Clone::clone).ok().flatten() {
+        return crate::egress_guard::mail_approval::create_owner_bound(home, agent,
+            crate::egress_guard::mail_approval::OwnerRequest {
+                turn_id: turn, summary: summary.into(), payload: payload.clone(),
+                ttl_seconds, simulation: simulation.cloned(),
+            }).await;
+    }
+    // Owner authority is registered under the conversation turn. The egress
     // alias identifies taint only and cannot resolve the host's source/owner.
     let turn = match checked_conversation_turn_id() {
         Ok(turn) => turn,
@@ -559,13 +577,13 @@ pub async fn request_mail_approval(
     let body = serde_json::to_vec(&serde_json::json!({
         "turn_id": turn, "summary": summary, "payload": payload,
         "ttl_seconds": ttl_seconds, "simulation": simulation,
-    })).map_err(|_| "invalid mail approval request")?;
+    })).map_err(|_| "invalid owner confirmation request")?;
     let response = exchange_signed_body(home, agent, crate::egress_guard::MAIL_APPROVAL_ROUTE, body).await?;
     match response.get("approval_id") {
         Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(id)) if uuid::Uuid::parse_str(id).is_ok() =>
             Ok(Some(crate::approval::ApprovalId::from(id.clone()))),
-        _ => Err("invalid mail approval response".into()),
+        _ => Err("invalid owner confirmation response".into()),
     }
 }
 

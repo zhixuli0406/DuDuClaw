@@ -3,7 +3,7 @@
 mod lease_store;
 pub mod recovery;
 mod hook;
-mod mail_approval;
+pub(crate) mod mail_approval;
 mod connectors;
 
 pub const MAIL_APPROVAL_ROUTE: &str = "/api/internal/egress-guard/mail-approval";
