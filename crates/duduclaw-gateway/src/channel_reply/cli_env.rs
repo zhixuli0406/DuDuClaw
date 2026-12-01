@@ -124,6 +124,10 @@ pub(super) async fn spawn_claude_cli_with_env(
     };
     let budget_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, max_turns);
     let system_prompt = budget_prompt.as_str();
+    // Each attempt rebuilds the same gated command and keeps the credentials.
+    // The only retry is an unsupported summary option before any JSON output.
+    let mut thinking_display_retried = false;
+    loop {
     let mut cmd = duduclaw_core::platform::async_command_for(&claude_path);
     #[cfg(all(test, unix))]
     if let Ok(errno) = TEST_NATIVE_SPAWN_ERROR.try_with(|errno| *errno) {
@@ -202,12 +206,17 @@ pub(super) async fn spawn_claude_cli_with_env(
     if !model.trim().is_empty() {
         cmd.args(["--model", model]);
     }
-    // Thinking display: `--include-partial-messages` only when this turn's
-    // viewer reads thinking text live (`crate::thinking::policy`). Outside a
-    // reply turn, or for a channel / status-only viewer, nothing is added
-    // and the argv is byte-identical to before.
+    // Request live summaries only for text viewers and compatible CLIs.
+    // No sink, channel signals and status-only viewers keep the same argv.
     let thinking_policy = crate::thinking::policy();
-    cmd.args(crate::thinking::claude_stream::extra_args(&thinking_policy));
+    let mut thinking_args = crate::thinking::claude_stream::extra_args(&thinking_policy, &claude_path);
+    if thinking_display_retried {
+        thinking_args.retain(|arg| !matches!(*arg, "--thinking-display" | "summarized"));
+    }
+    // Protected mode executes a root-owned plan, not this command's argv.
+    let requested_thinking_display = !protected
+        && thinking_args.contains(&crate::thinking::claude_stream::THINKING_DISPLAY_FLAG);
+    cmd.args(thinking_args);
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
     // verified on Claude Code 2.1.258 (`--help`); it is per-invocation only and
@@ -463,7 +472,7 @@ pub(super) async fn spawn_claude_cli_with_env(
         crate::on_behalf_of::access::check_final_main_spawn(home_dir, work_dir, Some(&cmd)).await?;
     }
     #[cfg(all(test, unix))]
-    if let Ok(capture) = thinking_tests::COMMAND_CAPTURE.try_with(Arc::clone) {
+    if let Ok(capture) = cli_env_thinking_tests::COMMAND_CAPTURE.try_with(Arc::clone) {
         *capture.lock().unwrap() = Some(cmd);
         return Err("channel command captured before backend execution".into());
     }
@@ -500,9 +509,9 @@ pub(super) async fn spawn_claude_cli_with_env(
     // Without draining, claude CLI may block if stderr pipe fills up (>64 KiB).
     let stderr_pipe = child.child().stderr.take();
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    if let Some(pipe) = stderr_pipe {
+    let stderr_task = if let Some(pipe) = stderr_pipe {
         let buf = stderr_buf.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut reader = tokio::io::BufReader::new(pipe);
             let mut chunk = [0u8; 4096];
@@ -519,8 +528,8 @@ pub(super) async fn spawn_claude_cli_with_env(
                     }
                 }
             }
-        });
-    }
+        }))
+    } else { None };
 
     // Optional raw-stream logging for deep debugging. Enable with
     // `DUDUCLAW_STREAM_DEBUG=1` in the gateway process environment — every
@@ -1119,6 +1128,27 @@ pub(super) async fn spawn_claude_cli_with_env(
     };
     if !terminal_received { child.disarm(); }
 
+    // Reap stderr before matching: a fast option rejection can close stdout
+    // before the concurrent stderr reader has observed the diagnostic.
+    if let Some(mut task) = stderr_task {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    if requested_thinking_display && !thinking_display_retried && events_parsed == 0
+        && status.as_ref().is_some_and(|s| !s.success())
+        && stderr_buf.lock().ok().is_some_and(|tail| {
+            crate::thinking::claude_stream::unknown_thinking_display_option(&tail)
+        })
+    {
+        crate::thinking::claude_stream::mark_thinking_display_unsupported(&claude_path);
+        thinking_display_retried = true;
+        // Keep this compatibility failure inside the spawn call: the account
+        // rotator must never see it or cool down an otherwise healthy account.
+        continue;
+    }
+
     // Snapshot stderr tail for error diagnostics.
     let stderr_tail: String = stderr_buf
         .lock()
@@ -1233,12 +1263,13 @@ pub(super) async fn spawn_claude_cli_with_env(
     if result_text.is_empty() && !super::assembly::current_session_retries_empty() {
         return Err(format!("Empty response from claude CLI ({diag})"));
     }
-    Ok(result_text)
+    return Ok(result_text);
+    }
 }
 
 #[cfg(all(test, unix))]
 #[path = "cli_env_thinking_tests.rs"]
-mod thinking_tests;
+mod cli_env_thinking_tests;
 
 fn resolve_minimal_context(work_dir: Option<&Path>) -> bool {
     let env = std::env::var(duduclaw_core::agent_toml::ENV_MINIMAL_CONTEXT).ok();

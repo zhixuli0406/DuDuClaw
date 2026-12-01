@@ -4782,6 +4782,7 @@ fn prepare_claude_cmd(
     // no sink in scope, so their argv is byte-identical to before.
     cmd.args(crate::thinking::claude_stream::extra_args(
         &crate::thinking::policy(),
+        claude_path,
     ));
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
@@ -6825,6 +6826,7 @@ mod turn_budget_tests {
             let (cmd, guards) = prepare_claude_cmd("claude", "hi", "m", "stable", None, Some(&dir),
                 home.path(), None, SpawnIdentity::default()).unwrap();
             let args = duduclaw_core::execution_gate::command_snapshot(&cmd).argv;
+            assert!(!args.iter().any(|a| a == "--thinking-display" || a == "--include-partial-messages"));
             assert!(args.windows(2).any(|w| w[0] == "--max-turns" && w[1] == applied.to_string().as_str()));
             let text = std::fs::read_to_string(guards.prompt.as_ref().unwrap()).unwrap();
             assert!(text.contains(&format!("Step budget for this turn: {applied}")));
@@ -6840,6 +6842,7 @@ mod turn_budget_tests {
             let (cmd, guards) = prepare_claude_cmd("claude", "hi", "m", "stable", None, None,
                 home.path(), None, SpawnIdentity { work_turn: true, config_dir: Some(&dir), mcp_config: None }).unwrap();
             let args = duduclaw_core::execution_gate::command_snapshot(&cmd).argv;
+            assert!(!args.iter().any(|a| a == "--thinking-display" || a == "--include-partial-messages"));
             assert!(args.windows(2).any(|w| w[0] == "--max-turns" && w[1] == "88"));
             assert!(args.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].to_string_lossy().split(',').any(|t| t == "AskUserQuestion")));
             let text = std::fs::read_to_string(guards.prompt.as_ref().unwrap()).unwrap();

@@ -730,6 +730,29 @@ fn parse_semver_triple(s: &str) -> Option<(u64, u64, u64)> {
     None
 }
 
+/// Cached Claude CLI version, keyed by executable path and modification time.
+/// Protected-mode binaries are root-selected and must never be probed here.
+pub fn claude_cli_version(path: &str) -> Option<(u64, u64, u64)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Version = Option<(u64, u64, u64)>;
+    type Entry = (std::time::SystemTime, Version);
+    static CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
+    if execution_gate::isolation_required() {
+        return None;
+    }
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    let mut cache = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().ok()?;
+    if let Some((cached_mtime, version)) = cache.get(path)
+        && *cached_mtime == mtime
+    {
+        return *version;
+    }
+    let version = probe_binary_version(path);
+    cache.insert(path.to_owned(), (mtime, version));
+    version
+}
+
 /// Run `<path> --version` with a 2s poll-timeout; a wedged binary is killed
 /// and treated as unversioned rather than hanging gateway startup.
 fn probe_binary_version(path: &str) -> Option<(u64, u64, u64)> {
@@ -773,7 +796,7 @@ fn pick_newest_version(all: &[String]) -> Option<String> {
     let mut best: Option<(u64, u64, u64)> = None;
     let mut best_path: Option<&String> = None;
     for path in all {
-        if let Some(v) = probe_binary_version(path)
+        if let Some(v) = claude_cli_version(path)
             && best.is_none_or(|b| v > b)
         {
             best = Some(v);
@@ -1451,6 +1474,45 @@ mod which_claude_tests {
 #[cfg(test)]
 mod version_pick_tests {
     use super::*;
+
+    #[test]
+    fn claude_cli_version_missing_is_unknown() {
+        assert_eq!(claude_cli_version("/nonexistent/claude-version-test"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_cli_version_caches_by_path_and_mtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let count = dir.path().join("probes");
+        let write = |version: &str| {
+            std::fs::write(&binary, format!(
+                "#!/bin/sh\nprintf x >> '{}'\nprintf '%s\\n' '{}'\n",
+                count.display(), version,
+            )).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write("2.1.317 (Claude Code)");
+        let path = binary.to_str().unwrap();
+        assert_eq!(claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(claude_cli_version(path), Some((2, 1, 317)));
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+        write("3.0.0");
+        std::fs::File::options().write(true).open(&binary).unwrap().set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+        )).unwrap();
+        assert_eq!(claude_cli_version(path), Some((3, 0, 0)));
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "xx");
+        write("unknown");
+        std::fs::File::options().write(true).open(&binary).unwrap().set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(20),
+        )).unwrap();
+        assert_eq!(claude_cli_version(path), None);
+        assert_eq!(claude_cli_version(path), None);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "xxx");
+    }
 
     #[test]
     fn semver_parse_from_claude_version_line() {
