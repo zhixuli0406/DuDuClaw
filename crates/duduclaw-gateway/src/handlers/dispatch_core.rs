@@ -209,6 +209,11 @@ impl MethodHandler {
             }
 
             // ── Premium team templates (dashboard onboarding staging flow) ──
+            "templates.self_create.get" | "templates.self_create.set_settings"
+            | "templates.self_create.preview" | "templates.self_create.open" | "templates.self_create.close" => {
+                require_admin!();
+                boxed_frame(|| self.handle_self_create_admin(method, params, ctx)).await
+            }
             "templates.catalog" | "templates.get" | "templates.copy" | "templates.save" | "templates.apply" => {
                 require_admin!();
                 boxed_frame(|| self.handle_template_library(method, params, ctx)).await

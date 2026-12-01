@@ -178,3 +178,31 @@ fn self_create_missing_tables_fail_closed() {
     assert!(db.record_attempt("alice", 100000).is_err());
     assert!(db.mark_deleted("alice", "AI").is_err());
 }
+
+#[test]
+fn self_create_admin_open_consent_and_current_role_are_transactional() {
+    let (db, _path) = test_db();
+    let admin = db.create_user("opening-admin@example.com", "Admin", "password123", UserRole::Admin).unwrap();
+    db.open_template_acknowledged(&admin.id, "company-test", 1, &["can_schedule_tasks".into()]).unwrap();
+    let entries = db.query_audit_log(Some(&admin.id), Some("self_create.template_opened"), 10).unwrap();
+    let detail: serde_json::Value = serde_json::from_str(entries[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["acknowledged_by"], admin.id);
+    assert!(detail["acknowledged_at"].is_string());
+    db.update_user(&admin.id, None, Some(UserRole::Employee), None).unwrap();
+    assert!(db.open_template_acknowledged(&admin.id, "company-test", 2, &[]).is_err());
+    assert!(db.close_template_as_admin(&admin.id, "company-test").is_err());
+    assert_eq!(db.openings().unwrap()[0].revision, 1);
+    db.update_user(&admin.id, None, Some(UserRole::Admin), None).unwrap();
+    assert!(db.close_template_as_admin(&admin.id, "company-test").unwrap());
+    assert!(db.openings().unwrap().is_empty());
+}
+
+#[test]
+fn self_create_admin_open_audit_failure_rolls_back() {
+    let (db, _path) = test_db();
+    let admin = db.create_user("audit-admin@example.com", "Admin", "password123", UserRole::Admin).unwrap();
+    db.conn().execute_batch("CREATE TRIGGER fail_open_audit BEFORE INSERT ON auth_audit_log
+        BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END;").unwrap();
+    assert!(db.open_template_acknowledged(&admin.id, "company-test", 1, &[]).is_err());
+    assert!(db.openings().unwrap().is_empty());
+}

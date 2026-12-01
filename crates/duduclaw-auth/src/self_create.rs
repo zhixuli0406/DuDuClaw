@@ -125,9 +125,29 @@ pub fn record_self_created_in(tx: &Transaction<'_>, record: &SelfCreatedAgent,
             "revision": record.template_revision, "reports_to": reports_to}), &record.created_at)
 }
 
+fn require_admin_in(conn: &Connection, actor: &str) -> Result<(), String> {
+    let active_admin: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND role='admin' AND status='active')",
+        [actor], |row| row.get(0)).map_err(store_error)?;
+    if !active_admin { return Err("current administrator required".into()); }
+    Ok(())
+}
+
 impl UserDb {
     pub fn open_template(&self, actor: &str, key: &str, revision: i64,
         kept_permissions: &[String]) -> Result<(), String> {
+        self.open_template_inner(actor, key, revision, kept_permissions, false)
+    }
+
+    /// Admin RPC entry: recheck the active role and record explicit risk consent
+    /// in the same IMMEDIATE transaction as the opening and ACL generation.
+    pub fn open_template_acknowledged(&self, actor: &str, key: &str, revision: i64,
+        kept_permissions: &[String]) -> Result<(), String> {
+        self.open_template_inner(actor, key, revision, kept_permissions, true)
+    }
+
+    fn open_template_inner(&self, actor: &str, key: &str, revision: i64,
+        kept_permissions: &[String], acknowledged: bool) -> Result<(), String> {
         validate_template(key, revision)?;
         if !valid_permissions(kept_permissions) { return Err("invalid kept permissions".into()); }
         let mut permissions = kept_permissions.to_vec();
@@ -135,6 +155,7 @@ impl UserDb {
         permissions.dedup();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
+        if acknowledged { require_admin_in(&tx, actor)?; }
         let now = Utc::now().to_rfc3339();
         let raw = serde_json::to_string(&permissions).map_err(|e| e.to_string())?;
         tx.execute("INSERT INTO member_template_openings(template_key, revision, kept_permissions, opened_by, opened_at)
@@ -142,14 +163,27 @@ impl UserDb {
             revision=excluded.revision, kept_permissions=excluded.kept_permissions,
             opened_by=excluded.opened_by, opened_at=excluded.opened_at",
             params![key, revision, raw, actor, now]).map_err(store_error)?;
-        audit(&tx, actor, "self_create.template_opened", key,
-            serde_json::json!({"template_key": key, "revision": revision, "kept_permissions": permissions}), &now)?;
+        let mut detail = serde_json::json!({"template_key": key, "revision": revision, "kept_permissions": permissions});
+        if acknowledged {
+            detail["acknowledged_by"] = serde_json::json!(actor);
+            detail["acknowledged_at"] = serde_json::json!(now);
+        }
+        audit(&tx, actor, "self_create.template_opened", key, detail, &now)?;
         tx.commit().map_err(store_error)
     }
 
     pub fn close_template(&self, actor: &str, key: &str) -> Result<bool, String> {
+        self.close_template_inner(actor, key, false)
+    }
+
+    pub fn close_template_as_admin(&self, actor: &str, key: &str) -> Result<bool, String> {
+        self.close_template_inner(actor, key, true)
+    }
+
+    fn close_template_inner(&self, actor: &str, key: &str, admin: bool) -> Result<bool, String> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
+        if admin { require_admin_in(&tx, actor)?; }
         let changed = tx.execute("DELETE FROM member_template_openings WHERE template_key=?1", [key])
             .map_err(store_error)? != 0;
         if changed {
@@ -158,6 +192,16 @@ impl UserDb {
         }
         tx.commit().map_err(store_error)?;
         Ok(changed)
+    }
+
+    /// Includes invalid rows' identities for the Admin diagnostic projection.
+    /// This never grants member access; use `openings` for authorization.
+    pub fn opening_keys(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT template_key FROM member_template_openings ORDER BY template_key")
+            .map_err(store_error)?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(store_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(store_error)
     }
 
     pub fn openings(&self) -> Result<Vec<TemplateOpening>, String> {

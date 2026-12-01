@@ -364,6 +364,18 @@ pub fn get(home: &Path, id: &str) -> Result<CompanyTemplate, String> {
     Ok(template)
 }
 
+/// Pin a live revision while an authorization record is committed. Template
+/// writers use this same per-document advisory lock.
+pub(crate) fn with_current<T>(home: &Path, id: &str,
+    use_template: impl FnOnce(CompanyTemplate) -> Result<T, String>) -> Result<T, String> {
+    if !identifier(id) { return Err("Invalid company template id".into()); }
+    let dir = root(home, false)?;
+    check_lock(&dir, id)?;
+    duduclaw_core::with_file_lock(&dir.join(format!("{id}.json")), || {
+        Ok(get(home, id).and_then(use_template))
+    }).map_err(|_| "Cannot lock company template".to_string())?
+}
+
 pub fn list(home: &Path) -> Result<Vec<CompanyTemplate>, String> {
     let entries = match fs::read_dir(root(home, false)?) {
         Ok(entries) => entries,

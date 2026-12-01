@@ -127,3 +127,5 @@ mod dept_grant_matrix_tests;
 mod dept_grants_rpc_tests;
 mod main_access_rpc_tests;
 mod google_drive_write_rpc_tests;
+
+mod self_create_admin_tests;

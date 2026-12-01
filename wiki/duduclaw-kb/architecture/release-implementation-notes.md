@@ -12,6 +12,16 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — member self-create Admin RPCs (216-P3)
+
+- `handlers/self_create_admin_rpc.rs` 實作 `templates.self_create.{get,set_settings,preview,open,close}`，全部只限企業版、目前在職 Admin，且必須能讀取 users.db。`dispatch_core.rs` 明列五個方法並要求 Admin；`gates.rs` 明列企業版限制；`dashboard_scope.rs` 將整個 `templates.self_create` 命名空間的角色下限設為 Admin，未知方法不放行。
+- `member_self_create/settings.rs` 每次讀取磁碟設定：`[member_self_create] enabled=false`、`per_member_limit=1`、`hourly_create_limit=3`、`account_pool=[]`。兩個上限只接受 1～20；帳號 id 必須存在於 `[[accounts]]`。缺少整份檔案、無法解析、錯誤型別、未知設定鍵或無效帳號一律 `valid=false, enabled=false`。空帳號池代表全公司帳號；沿用 rotator 的優先使用語意，不是隔離邊界。
+- `set_settings` 以 `expected_hash` 與共用 `commit_table_locked_with_guard` 做 CAS／檔案鎖及保留原設定格式的寫入，鎖內重驗 Admin。開啟、調高人數／速率、擴大帳號池需要 `acknowledge_risk:true`；關閉及收窄免確認。回傳實際序列化內容的 hash，經 `security_autopilot::audit_and_emit` 記錄 `member_self_create_settings_changed`，放寬含 `acknowledged_by`／`acknowledged_at`。`get`／`preview` 與未確認錯誤提供風險說明。
+- `preview`／`open` 共用 P2 `assess`，拒絕付費、團隊、空工具清單與無效保留權限。`company_templates::with_current` 與範本更新共用逐檔 advisory lock；`open` 在鎖內讀取範本、比對正整數 revision、評估後寫開放紀錄。Auth 的 `open_template_acknowledged`／`close_template_as_admin` 在 IMMEDIATE 交易重驗在職 Admin，開放／關閉、auth 稽核與 ACL generation 同筆提交；開放稽核含確認者與時間。
+- `get` 顯示目前 revision 與 `open`／`lapsed`／`invalid`；無法讀取範本或無效開放列絕不回 `open`。`opening_keys` 只供 Admin 診斷無效列，授權仍須使用會過濾未知權限的 `openings`。用量只計未刪除的自建紀錄與 live registry 名稱交集，封存仍在 registry 中；registry 掃描採 500 ms 逾時，錯誤回拒絕。
+- Auth 實測：`cargo test -p duduclaw-auth self_create`，9 passed、0 failed（含新增 2 項交易測試）。Gateway 交整合者執行：`cargo test -p duduclaw-gateway self_create_admin`，涵蓋設定確認／收窄／CAS／稽核、失敗關閉、帳號池與上限、開放評估／改版失效／關閉、無效開放紀錄及企業版／目前角色限制。
+- **未驗證**：依交辦未編譯或測試 gateway／cli，未執行活體 RPC、跨程序競態或安全審查。P4～P6 的建立及成員入口不屬本包；設定清單發布留待發版流程，不在本包執行。
+
 ## Unreleased — member self-create persistence (216-P1 / M87-U1)
 
 - `crates/duduclaw-auth/src/self_create.rs` 新增 `member_template_openings`、`member_self_created_agents`、`member_self_create_attempts` 與兩個索引。具名 `migrate` 使用 IMMEDIATE 交易、`IF NOT EXISTS`，在 `db.rs` 既有遷移區塊末尾呼叫（位於 department grants 之後）；不改既有欄位、不重建表。
