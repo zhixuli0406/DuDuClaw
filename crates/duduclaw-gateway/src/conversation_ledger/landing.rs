@@ -105,19 +105,33 @@ fn read_states(home: &Path, ids: &[String]) -> Result<Vec<Option<SessionState>>,
 }
 
 /// Google Chat delivery names a space, whereas member routing names a user.
-/// Only the receiving shared app's authenticated DM observation bridges them.
+/// Authenticated DM observations bridge them. Account ids are service-account
+/// emails; without a configured app id, require one principal across all apps.
 fn googlechat_member(home: &Path, space: &str) -> Result<Option<String>, OutboundSkip> {
     if crate::decision_notify::open_user_db_read_only(home).map_err(|_| OutboundSkip::NoLanding)?.is_none() {
         return Ok(None);
     }
     let conn = Connection::open_with_flags(home.join("users.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| OutboundSkip::NoLanding)?;
-    conn.query_row("SELECT d.principal_id FROM verified_googlechat_dms d
-        JOIN channel_identities i ON i.user_id=d.user_id AND i.channel='googlechat'
+    // Check all observations before filtering inactive/unverified bindings:
+    // a conflicting principal must never silently become a base-session write.
+    let mut stmt = conn.prepare("SELECT d.principal_id,
+            MAX(i.user_id IS NOT NULL AND u.id IS NOT NULL)
+        FROM verified_googlechat_dms d
+        LEFT JOIN channel_identities i ON i.user_id=d.user_id AND i.channel='googlechat'
             AND i.channel_user_id=d.principal_id AND i.verified=1
-        JOIN users u ON u.id=d.user_id AND u.status='active'
-        WHERE d.account_id='googlechat' AND d.space_id=?1", [space], |r| r.get(0))
-        .optional().map_err(|_| OutboundSkip::NoLanding)
+        LEFT JOIN users u ON u.id=d.user_id AND u.status='active'
+        WHERE d.space_id=?1 GROUP BY d.principal_id LIMIT 2")
+        .map_err(|_| OutboundSkip::NoLanding)?;
+    let principals = stmt.query_map([space], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+        .map_err(|_| OutboundSkip::NoLanding)?
+        .collect::<Result<Vec<_>, _>>().map_err(|_| OutboundSkip::NoLanding)?;
+    match principals.as_slice() {
+        [] => Ok(None),
+        [(principal, true)] => Ok(Some(principal.clone())),
+        [(_, false)] => Ok(None),
+        _ => Err(OutboundSkip::NoLanding),
+    }
 }
 
 /// Unlike forwarding's historical candidate list, a notice must have exactly
@@ -188,7 +202,7 @@ async fn resolve_inner(
     let chat = chat_id.to_owned();
     let shared_private = sender_agent.is_none() && match channel {
         "telegram" => bases.iter().all(|sid| duduclaw_core::sensitivity::is_private_session(sid, chat_id)),
-        "googlechat" => true, // Requires the app-scoped verified DM lookup below.
+        "googlechat" => true, // Requires the unambiguous verified DM lookup below.
         _ => false,
     };
     let member = tokio::task::spawn_blocking(move || {

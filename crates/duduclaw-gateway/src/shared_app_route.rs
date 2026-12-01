@@ -51,18 +51,44 @@ pub(crate) async fn member_route_under(
     ctx: &Arc<ReplyContext>, channel: &'static str, user_id: &str,
     restriction: Option<&dyn duduclaw_auth::acl::PersonalRestriction>,
 ) -> Option<(SenderAccess, String)> {
+    if user_id.is_empty() {
+        return None;
+    }
     let home = ctx.home_dir.clone();
     let sender_id = user_id.to_string();
     let (sender, primary) = tokio::task::spawn_blocking(move || {
-        member_identity_in(&home, channel, &sender_id)
-    }).await.ok()?.ok()??;
+        // Verified identity → active account, the same resolution `@` routing
+        // and the "who is asking" checks use; unverified rows stay unmapped.
+        let sender = if channel == "googlechat" {
+            manual_googlechat_sender(&home, &sender_id)
+        } else {
+            crate::trigger_route::access::for_channel_sender(&home, channel, &sender_id)
+        };
+        let account = match &sender.sender {
+            crate::trigger_route::Sender::Admin { user_id: Some(id) }
+            | crate::trigger_route::Sender::Account { user_id: id, .. } => id.clone(),
+            _ => return None,
+        };
+        let db = if channel == "googlechat" {
+            crate::decision_notify::open_user_db_read_only(&home).ok().flatten()?
+        } else {
+            crate::decision_notify::open_user_db(&home).ok().flatten()?
+        };
+        let primary = db.member_avatar_or_primary(&account).ok().flatten()?;
+        Some((sender, primary))
+    })
+    .await
+    .ok()
+    .flatten()?;
     // Never the raw platform id in logs: a mapped sender is labelled by
     // dashboard account (an unmapped one would be a per-home keyed digest).
     let who = sender.audit_label(&ctx.home_dir, channel, user_id);
-    let avatar_access = sender.clone().for_webchat_converse(&ctx.home_dir).await;
+    let avatar_access =
+        sender.clone().for_webchat_converse(&ctx.home_dir).await;
     let usable = {
         let reg = ctx.registry.read().await;
-        member_candidate_under(&reg, &avatar_access, &primary, restriction)
+        reg.get(&primary)
+            .is_some_and(|agent| crate::webchat::access::primary_candidate_under(&avatar_access, agent, restriction))
     };
     if usable {
         tracing::debug!(
@@ -76,7 +102,8 @@ pub(crate) async fn member_route_under(
     usable.then_some((sender, primary))
 }
 
-/// Shared verified-member lookup, independent of a live ReplyContext.
+/// Ledger-only verified-member lookup, independent of a live ReplyContext.
+/// Inbound routing retains `for_channel_sender` and its edition-fenced cache.
 /// Absence is distinct from a failed read so outbound routing never guesses
 /// a base conversation after an identity-store failure.
 pub(crate) fn member_identity_in(

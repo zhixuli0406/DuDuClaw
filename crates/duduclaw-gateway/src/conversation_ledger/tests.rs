@@ -134,13 +134,15 @@ async fn unreadable_identity_or_bucket_owner_mismatch_refuses() {
 }
 
 #[tokio::test]
-async fn googlechat_requires_shared_app_dm_evidence_and_preserves_thread_key() {
+async fn googlechat_requires_unique_dm_principal_and_preserves_thread_key() {
     let (tmp, registry) = fixture().await;
     let users = bind_member(tmp.path(), "googlechat", "users/42", true);
-    users.record_googlechat_dm("googlechat:other", "spaces/A", "users/42").unwrap();
     let base = resolve_landing(tmp.path(), "googlechat", "spaces/A", None, None, "sender", Some(&registry)).await.unwrap();
     assert_eq!(base.session, "googlechat:spaces/A");
-    users.record_googlechat_dm("googlechat", "spaces/A", "users/42").unwrap();
+    // Production keys DM observations by the receiving service-account email.
+    for account in ["shared@ledger-test.iam.gserviceaccount.com", "other@ledger-test.iam.gserviceaccount.com"] {
+        users.record_googlechat_dm(account, "spaces/A", "users/42").unwrap();
+    }
     for thread in [None, Some("spaces/A/threads/one")] {
         let landing = resolve_landing(tmp.path(), "googlechat", "spaces/A", thread, None, "sender", Some(&registry)).await.unwrap();
         let expected = if thread.is_some() { "googlechat:spaces/A:thread:spaces/A/threads/one#agent:avatar" }
@@ -149,6 +151,30 @@ async fn googlechat_requires_shared_app_dm_evidence_and_preserves_thread_key() {
         assert_eq!(landing.owner, "avatar");
     }
     assert_eq!(resolve_landing(tmp.path(), "googlechat", "spaces/A", Some("spaces/B/threads/one"), None, "sender", Some(&registry)).await.unwrap_err(), OutboundSkip::NoLanding);
+}
+
+#[tokio::test]
+async fn googlechat_ambiguous_space_never_creates_or_writes_a_session() {
+    let (tmp, registry) = fixture().await;
+    let users = bind_member(tmp.path(), "googlechat", "users/42", true);
+    let other = users.create_user("other@ledger.test", "Other", "OtherPass-12345",
+        duduclaw_auth::UserRole::Employee).unwrap();
+    users.bind_channel_identity(&other.id, "googlechat", "users/99", true).unwrap();
+    users.record_googlechat_dm("shared@ledger-test.iam.gserviceaccount.com", "spaces/A", "users/42").unwrap();
+    users.record_googlechat_dm("other@ledger-test.iam.gserviceaccount.com", "spaces/A", "users/99").unwrap();
+    for existing_base in [false, true] {
+        if existing_base { seed(tmp.path(), "googlechat:spaces/A", "main").await; }
+        for thread in [None, Some("spaces/A/threads/one")] {
+            assert_eq!(resolve_landing(tmp.path(), "googlechat", "spaces/A", thread, None, "sender", Some(&registry))
+                .await.unwrap_err(), OutboundSkip::NoLanding);
+        }
+        assert_eq!(count(tmp.path(), "sessions"), if existing_base { 1 } else { 0 });
+        assert_eq!(count(tmp.path(), "session_messages"), 0);
+    }
+    // Invalidating one binding cannot conceal conflicting authenticated evidence.
+    users.bind_channel_identity(&other.id, "googlechat", "users/99", false).unwrap();
+    assert_eq!(resolve_landing(tmp.path(), "googlechat", "spaces/A", None, None, "sender", Some(&registry))
+        .await.unwrap_err(), OutboundSkip::NoLanding);
 }
 
 #[tokio::test]

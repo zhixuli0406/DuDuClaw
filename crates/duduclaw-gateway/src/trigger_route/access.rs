@@ -655,6 +655,48 @@ mod edition_cache_tests {
     use super::*;
 
     #[tokio::test]
+    async fn inbound_telegram_member_route_honors_team_edition_snapshot_and_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("agents");
+        crate::trigger_route::tests::write_agent(&agents, "avatar", "Avatar", "@avatar", "specialist", "");
+        let mut registry = duduclaw_agent::AgentRegistry::new(agents);
+        registry.scan().await.unwrap();
+        let sessions = Arc::new(crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap());
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+        let ctx = Arc::new(crate::channel_reply::ReplyContext::new(
+            Arc::new(tokio::sync::RwLock::new(registry)), home.path().to_path_buf(), sessions,
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())), tx,
+        ));
+        let db = UserDb::new(&home.path().join("users.db")).unwrap();
+        let manager = db.create_user("manager@telegram.test", "Manager", "Manager-Test-12345", UserRole::Manager).unwrap();
+        let report = db.create_user("report@telegram.test", "Report", "Report-Test-12345", UserRole::Employee).unwrap();
+        db.set_manager(&report.id, Some(&manager.id)).unwrap();
+        db.bind_agent(&report.id, "finance", duduclaw_auth::AccessLevel::Owner).unwrap();
+        db.bind_agent(&manager.id, "avatar", duduclaw_auth::AccessLevel::Owner).unwrap();
+        db.set_primary_agent(&manager.id, Some("avatar")).unwrap();
+        db.bind_channel_identity(&manager.id, "telegram", "42", true).unwrap();
+        crate::team_edition::record(home.path(), duduclaw_core::EditionProfile::Enterprise);
+        let (before, primary) = crate::shared_app_route::member_route_under(&ctx, "telegram", "42", None).await.unwrap();
+        assert_eq!(primary, "avatar");
+        let Sender::Account { access, .. } = before.sender else { panic!("expected manager"); };
+        assert!(access.may_call("finance"));
+        let key = (home.path().to_path_buf(), "telegram".to_owned(), "42".to_owned());
+        let cached_edition = lookup_cache().get(&key)
+            .expect("the production inbound route must populate the channel lookup cache").3.clone();
+        assert!(cached_edition.is_current());
+        let generation = db.acl_generation().unwrap();
+        crate::team_edition::record(home.path(), duduclaw_core::EditionProfile::Personal);
+        assert!(!cached_edition.is_current());
+        assert_eq!(db.acl_generation().unwrap(), generation);
+        let (after, primary) = crate::shared_app_route::member_route_under(&ctx, "telegram", "42", None).await.unwrap();
+        assert_eq!(primary, "avatar", "the direct primary binding survives the downgrade");
+        let Sender::Account { access, .. } = after.sender else { panic!("expected manager"); };
+        assert!(access.team.is_empty());
+        assert!(!access.may_call("finance"), "a stale Enterprise snapshot cannot restore team access");
+        assert!(lookup_cache().get(&key).unwrap().3.is_current());
+    }
+
+    #[tokio::test]
     async fn edition_downgrade_invalidates_channel_acl_cache_without_generation_change() {
         tokio::time::timeout(Duration::from_secs(30), async {
             let home = tempfile::tempdir().unwrap();

@@ -35,9 +35,14 @@ pub(super) async fn record_with(
     let result = tokio::task::spawn_blocking(move || append(&home, &landing, &notice, redaction.as_ref()))
         .await.unwrap_or(Err(OutboundSkip::Db));
     match result {
-        Ok(id) => {
-            super::RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!("Outbound notice recorded");
+        Ok((id, redaction_failed)) => {
+            if redaction_failed {
+                // A committed placeholder counts only as redaction_failed.
+                OutboundSkip::RedactionFailed.observed();
+            } else {
+                super::RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!("Outbound notice recorded");
+            }
             Ok(Some(id))
         }
         Err(reason) => Err(reason.observed()),
@@ -47,12 +52,32 @@ pub(super) async fn record_with(
 fn append(
     home: &Path, landing: &Landing, notice: &OutboundNotice,
     redaction: Option<&Arc<RedactionManager>>,
-) -> Result<i64, OutboundSkip> {
+) -> Result<(i64, bool), OutboundSkip> {
     if !super::config::record_outbound_notices(home) { return Err(OutboundSkip::Disabled); }
     if home.canonicalize().map_err(|_| OutboundSkip::Db)? != landing.home
         || crate::takeover::is_target_paused(home, &landing.channel, &landing.chat_id)
         || matches!(notice.kind, NoticeKind::ContinuedFrom)
     { return Err(OutboundSkip::NoLanding); }
+    let redact = |text: &str| crate::redaction_sources::redact_outbound_notice(
+        redaction, &landing.owner, &landing.session, &landing.sending_agent, text);
+    let mut body = redact(&notice.text);
+    let mut name = redact(&notice.name);
+    let withheld = crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD;
+    let redaction_failed = body == withheld || name == withheld;
+    if redaction_failed {
+        body = withheld.to_owned();
+        name.clear();
+    } else if landing.owner != landing.sending_agent {
+        // Readers strip the envelope, so preserve sender attribution in the
+        // visible payload as well as the trusted `from` attribute.
+        body = format!("〔由 {} 送出〕\n{body}", landing.sending_agent);
+    }
+    let sent_at = chrono::DateTime::parse_from_rfc3339(&notice.sent_at)
+        .map_err(|_| OutboundSkip::NoLanding)?.to_rfc3339();
+    let content = crate::session_notice::format_notice(notice.kind, &notice.source, &name,
+        &landing.sending_agent, &sent_at, &body);
+    let tokens = (content.chars().count() as i64 / 3).max(1);
+    // Vault I/O and notice formatting finish before taking the sessions write lock.
     // No CREATE: a deleted database/session must never be revived by a late send.
     let mut conn = Connection::open_with_flags(home.join("sessions.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|_| OutboundSkip::Db)?;
@@ -65,25 +90,10 @@ fn append(
         return Err(OutboundSkip::Cleared);
     }
     crate::isolation_label_stores::check_label_writable_at(&tx, &landing.owner).map_err(|_| OutboundSkip::NoLanding)?;
-    let redact = |text: &str| crate::redaction_sources::redact_outbound_notice(
-        redaction, &landing.owner, &landing.session, &landing.sending_agent, text);
-    let mut body = redact(&notice.text);
-    let mut name = redact(&notice.name);
-    let withheld = crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD;
-    if body == withheld || name == withheld {
-        body = withheld.to_owned();
-        name.clear();
-        OutboundSkip::RedactionFailed.observed();
-    } else if landing.owner != landing.sending_agent {
-        // Readers strip the envelope, so preserve sender attribution in the
-        // visible payload as well as the trusted `from` attribute.
-        body = format!("〔由 {} 送出〕\n{body}", landing.sending_agent);
+    if !super::config::record_outbound_notices(home) { return Err(OutboundSkip::Disabled); }
+    if crate::takeover::is_target_paused(home, &landing.channel, &landing.chat_id) {
+        return Err(OutboundSkip::NoLanding);
     }
-    let sent_at = chrono::DateTime::parse_from_rfc3339(&notice.sent_at)
-        .map_err(|_| OutboundSkip::NoLanding)?.to_rfc3339();
-    let content = crate::session_notice::format_notice(notice.kind, &notice.source, &name,
-        &landing.sending_agent, &sent_at, &body);
-    let tokens = (content.chars().count() as i64 / 3).max(1);
     let now = chrono::Utc::now().to_rfc3339();
     tx.execute("INSERT INTO session_messages
         (session_id, role, content, tokens, timestamp, hidden, notice_kind)
@@ -102,5 +112,5 @@ fn append(
             .map_err(|_| OutboundSkip::Db)?;
     }
     tx.commit().map_err(|_| OutboundSkip::Db)?;
-    Ok(id)
+    Ok((id, redaction_failed))
 }
