@@ -88,6 +88,7 @@ fn self_create_openings_revision_and_invalid_permissions() {
 fn self_create_attempt_count_and_cleanup() {
     let (db, _path) = test_db();
     let now = 100000;
+    let generation = db.acl_generation().unwrap();
     for (user, at) in [("other", now - 86401), ("other", now - 86400),
         ("member", now - 3601), ("member", now - 3600)] {
         db.conn().execute("INSERT INTO member_self_create_attempts VALUES(?1, ?2)", params![user, at]).unwrap();
@@ -95,11 +96,12 @@ fn self_create_attempt_count_and_cleanup() {
     assert_eq!(db.record_attempt("member", now).unwrap(), 2);
     assert_eq!(db.record_attempt("member", now).unwrap(), 3);
     assert_eq!(db.record_attempt("other", now).unwrap(), 1);
+    assert_eq!(db.acl_generation().unwrap(), generation, "attempts do not invalidate ACL caches");
     let remaining: i64 = db.conn().query_row("SELECT COUNT(*) FROM member_self_create_attempts
         WHERE user_id='other' AND attempted_at < ?1", [now], |r| r.get(0)).unwrap();
     assert_eq!(remaining, 1, "exact 24-hour boundary retained, older row removed globally");
     assert!(db.record_attempt("member", -1).is_err());
-    assert_eq!(db.query_audit_log(None, Some("self_create.attempt_recorded"), 10).unwrap().len(), 3);
+    assert!(db.query_audit_log(None, Some("self_create.attempt_recorded"), 10).unwrap().is_empty());
 }
 
 fn record(agent: &str, owner: &str) -> SelfCreatedAgent {
@@ -150,9 +152,10 @@ fn self_create_audit_failure_rolls_back_all_writes() {
     assert_eq!(db.openings().unwrap()[0].revision, 1);
     assert!(db.close_template("admin", "範本").is_err());
     assert_eq!(db.openings().unwrap().len(), 1);
-    assert!(db.record_attempt("alice", 100000).is_err());
+    assert_eq!(db.record_attempt("alice", 100000).unwrap(), 1,
+        "attempt recording is independent of auth audit availability");
     let count: i64 = db.conn().query_row("SELECT COUNT(*) FROM member_self_create_attempts", [], |r| r.get(0)).unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
     assert!(db.mark_deleted("alice", "AI").is_err());
     assert!(db.self_created_for("alice").unwrap()[0].deleted_at.is_none());
     {

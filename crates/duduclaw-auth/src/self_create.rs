@@ -177,8 +177,6 @@ impl UserDb {
         let count = tx.query_row("SELECT COUNT(*) FROM member_self_create_attempts
             WHERE user_id=?1 AND attempted_at >= ?2", params![user, now.saturating_sub(3600)], |row| row.get(0))
             .map_err(store_error)?;
-        audit(&tx, user, "self_create.attempt_recorded", user,
-            serde_json::json!({"attempted_at": now}), &Utc::now().to_rfc3339())?;
         tx.commit().map_err(store_error)?;
         Ok(count)
     }
