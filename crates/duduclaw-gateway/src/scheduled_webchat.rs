@@ -71,7 +71,7 @@ pub const MAX_RESULT_CHARS: usize = 3500;
 pub const MAX_NAME_CHARS: usize = 80;
 
 /// Hard cap (chars) for legacy untyped deliveries, including the truncation
-/// marker. Typed schedule envelopes bound the payload before serialization.
+/// marker. Typed notice envelopes bound the payload before serialization.
 pub const MAX_BODY_CHARS: usize = MAX_RESULT_CHARS + MAX_NAME_CHARS + 16;
 
 const TRUNCATED_MARKER: &str = "\n[…truncated]";
@@ -507,6 +507,16 @@ pub async fn deliver_scheduled(home: &Path, agent: &str, target: &str, name: &st
     deliver_record(home, agent, target, &body, Some("scheduled_result"), || {}).await
 }
 
+/// Reminders have no schedule name; bound and escape their payload with the
+/// same envelope and persistence path as scheduled results.
+pub async fn deliver_reminder(home: &Path, agent: &str, target: &str, result: &str) -> Result<(), String> {
+    let body = crate::session_notice::format_notice(
+        crate::session_notice::NoticeKind::Reminder, "reminder", "", agent,
+        &chrono::Utc::now().to_rfc3339(), &bound(result),
+    );
+    deliver_record(home, agent, target, &body, Some("reminder"), || {}).await
+}
+
 /// Record a dropped WebChat delivery (warn + tool-call audit row).
 pub fn audit_drop(home: &Path, agent: &str, source: &str, id: &str, reason: &str) {
     tracing::warn!(agent, source, id, reason, "scheduled WebChat delivery dropped");
@@ -931,5 +941,18 @@ pub(crate) mod tests {
         let body = format_body("n", &long, "sales");
         assert!(crate::session_notice::strip_envelope(&body).ends_with("[…truncated]"));
         assert_eq!(body.chars().filter(|c| *c == '字').count(), MAX_RESULT_CHARS);
+    }
+
+    #[tokio::test]
+    async fn webchat_reminder_bounds_payload_before_escaping() {
+        let f = fixture("sales").await;
+        let long = "<字&🙂>".repeat(MAX_RESULT_CHARS);
+        deliver_reminder(f.home.path(), "sales", &f.target, &long).await.unwrap();
+        let stored = messages(&f).await;
+        let notice = &stored[0];
+        assert!(notice.starts_with("<channel_notice kind=\"reminder\""));
+        assert!(notice.ends_with("\n</channel_notice>"));
+        assert_eq!(crate::session_notice::strip_envelope(notice), bound(&long));
+        assert!(notice.contains("&lt;字&amp;🙂&gt;"));
     }
 }
