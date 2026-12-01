@@ -543,6 +543,14 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
+        if path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            let unchanged = (|| {
+                let before: toml::Table = current.parse().map_err(|_| "invalid current config.toml".to_string())?;
+                let after: toml::Table = new_content.parse().map_err(|_| "invalid new config.toml".to_string())?;
+                crate::approval::confirm_policy::refuse_subtable_change(&before, &after)
+            })();
+            if let Err(error) = unchanged { return Ok(Err(error)); }
+        }
         if !drive_write_consent && path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
             if let Err(error) = refuse_drive_write_text_edit(&current, &new_content) {
                 return Ok(Err(error));
@@ -1251,6 +1259,25 @@ pub(crate) fn prune_backups(dir: &Path, name: &str, keep: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generic_commit_cannot_write_confirm_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let before = "[approval.confirm_policy]\nmail_external='approver'\n";
+        std::fs::write(&path, before).unwrap();
+        for after in ["", "[approval.confirm_policy]\nmail_external='owner'\n",
+            "[approval.confirm_policy.agents.alice]\nmail_external='owner'\n"] {
+            assert!(commit_text_locked(&path, &content_hash(before), after).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        let after = format!("log_level='debug'\n{before}");
+        commit_text_locked(&path, &content_hash(before), &after).unwrap();
+        let empty = "log_level='debug'\n";
+        std::fs::write(&path, empty).unwrap();
+        assert!(commit_text_locked(&path, &content_hash(empty), before).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), empty);
+    }
+
     #[test]
     fn isolation_policy_replacement_fences_all_authority_targets_before_publish() {
         let home = tempfile::tempdir().unwrap();
