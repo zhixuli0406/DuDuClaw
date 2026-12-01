@@ -613,6 +613,7 @@ mod credential_sink_tests {
     #[test]
     fn metrics_mask_before_extracting_keywords_and_learning_bigrams() {
         let messages = vec![SessionMessage {
+            trusted_notice: false,
             role: "user".into(), content: "password: uniquepassword".into(),
             tokens: 10, timestamp: String::new(),
         }];

@@ -10,3 +10,24 @@ export function noticeLabelId(kind: string | null | undefined): string | undefin
     default: return undefined;
   }
 }
+
+/** Extract the projected schedule name, retaining mask parts as masks. */
+export function noticeNameParts<T extends { t: string; v?: string }>(kind: string | null | undefined, parts: readonly T[]): T[] {
+  if (kind !== 'scheduled_result') return [];
+  const name: T[] = [];
+  for (const part of parts) {
+    if (part.t === 'text' && typeof part.v === 'string') {
+      const separator = part.v.indexOf('\n\n');
+      if (separator >= 0) {
+        if (separator > 0) name.push({ ...part, v: part.v.slice(0, separator) });
+        return name;
+      }
+    }
+    name.push(part);
+  }
+  return [];
+}
+
+export function noticeName(kind: string | null | undefined, content: string): string {
+  return noticeNameParts(kind, [{ t: 'text', v: content }]).map(part => part.v).join('');
+}

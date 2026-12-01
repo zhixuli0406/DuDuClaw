@@ -52,6 +52,8 @@ impl RuntimeResponse {
 /// A single turn in conversation history.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConversationTurn {
+    #[serde(skip)]
+    pub trusted_notice: bool,
     pub role: String, // "user" | "assistant"
     pub content: String,
 }
@@ -886,6 +888,7 @@ pub(crate) fn cap_conversation_history(history: &[ConversationTurn]) -> Vec<Conv
                         .chars().next().unwrap().len_utf8()
                 } else { boundary };
                 return vec![ConversationTurn {
+                    trusted_notice: turn.trusted_notice,
                     role: turn.role.clone(),
                     content: turn.content.get(tail_start..).expect("UTF-8 tail boundary").to_owned(),
                 }];
@@ -918,8 +921,7 @@ pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], cu
     buf.push_str("<conversation_history>\n");
     for turn in history {
         // Escape closing tags in content to prevent XML structure corruption
-        let safe_content = turn
-            .content
+        let safe_content = crate::session_notice::context_text(&turn.content, turn.trusted_notice)
             .replace("</user>", "&lt;/user&gt;")
             .replace("</assistant>", "&lt;/assistant&gt;");
         buf.push('<');
@@ -931,7 +933,7 @@ pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], cu
         buf.push_str(">\n");
     }
     buf.push_str("</conversation_history>\n\n");
-    if history.iter().any(|turn| crate::session_notice::has_context(&turn.content)) {
+    if history.iter().any(|turn| turn.trusted_notice) {
         buf.push_str(crate::session_notice::HISTORY_FRAME);
         buf.push('\n');
     }

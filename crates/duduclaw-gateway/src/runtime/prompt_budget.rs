@@ -426,6 +426,7 @@ pub(crate) mod tests {
 
     fn turns(count: usize, size: usize) -> Vec<ConversationTurn> {
         (0..count).map(|index| ConversationTurn {
+            trusted_notice: false,
             role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
             content: format!("TURN-{index}:{}", "對話".repeat(size)),
         }).collect()

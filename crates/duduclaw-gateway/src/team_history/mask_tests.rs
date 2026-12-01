@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 fn row(role: &str, content: &str) -> SessionMessage {
     SessionMessage {
+        trusted_notice: false,
         role: role.into(),
         content: content.into(),
         tokens: 0,

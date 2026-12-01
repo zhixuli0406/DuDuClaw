@@ -196,6 +196,7 @@ fn read_rows(c: &Connection, id: &str, notices: bool) -> Result<Vec<StoredRow>, 
             id,
             notice_kind: notice_kind.clone(),
             message: SessionMessage {
+                trusted_notice: false,
                 role,
                 content: crate::session_notice::display_text(&content, notice_kind.as_deref()),
                 tokens,

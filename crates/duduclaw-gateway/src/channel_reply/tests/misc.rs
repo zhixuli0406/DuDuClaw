@@ -405,6 +405,7 @@ mod multi_turn_tests {
     #[test]
     fn format_history_single_turn() {
         let history = vec![ConversationTurn {
+            trusted_notice: false,
             role: "user".to_string(),
             content: "hi".to_string(),
         }];
@@ -423,6 +424,7 @@ mod multi_turn_tests {
     #[test]
     fn format_history_xml_escaping() {
         let history = vec![ConversationTurn {
+            trusted_notice: false,
             role: "assistant".to_string(),
             content: "Use </assistant> tag carefully".to_string(),
         }];

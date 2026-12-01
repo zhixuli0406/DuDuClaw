@@ -299,6 +299,7 @@ async fn call_direct_api_inner(
 ) -> Result<DirectApiResponse, String> {
     let capped = crate::runtime::cap_conversation_history(&conversation_history.iter()
         .map(|(role, content)| crate::runtime::ConversationTurn {
+            trusted_notice: false,
             role: role.clone(), content: content.clone(),
         }).collect::<Vec<_>>());
     let conversation_history: Vec<_> = capped.into_iter()
@@ -764,6 +765,7 @@ fn build_moa_messages(
 ) -> Vec<duduclaw_llm::ChatMessage> {
     let capped = crate::runtime::cap_conversation_history(&conversation_history.iter()
         .map(|(role, content)| crate::runtime::ConversationTurn {
+            trusted_notice: false,
             role: role.clone(), content: content.clone(),
         }).collect::<Vec<_>>());
     let conversation_history: Vec<_> = capped.into_iter()

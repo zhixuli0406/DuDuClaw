@@ -74,6 +74,7 @@ fn messages(
     let mapped = stmt
         .query_map(params![session, broad], |r| {
             Ok((SessionMessage {
+                trusted_notice: false,
                 role: r.get(0)?, content: r.get(1)?, tokens: r.get(2)?, timestamp: r.get(3)?,
             }, r.get::<_, Option<String>>(4)?))
         })

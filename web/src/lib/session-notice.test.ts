@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { noticeLabelId } from './session-notice';
+import { noticeLabelId, noticeName, noticeNameParts } from './session-notice';
 import { historyToMessages } from '@/stores/chat-store';
 
 describe('stored notification labels', () => {
@@ -15,5 +15,17 @@ describe('stored notification labels', () => {
     expect(noticeLabelId('unknown')).toBeUndefined();
     expect(noticeLabelId(null)).toBeUndefined();
     expect(historyToMessages([{role: 'assistant', content: 'failed', timestamp: '', notice_kind: 'turn_failure'}])[0].role).toBe('system');
+  });
+});
+
+
+describe('projected schedule names', () => {
+  it('uses only the projected text', () => {
+    expect(noticeName('scheduled_result', 'daily\n\nreport')).toBe('daily');
+    expect(noticeName('reminder', 'daily\n\nreport')).toBe('');
+    expect(noticeName('scheduled_result', 'legacy result')).toBe('');
+    const mask = { t: 'mask', cat: 'person', n: 1 };
+    expect(noticeNameParts('scheduled_result', [mask, { t: 'text', v: ' report\n\nbody' }]))
+      .toEqual([mask, { t: 'text', v: ' report' }]);
   });
 });

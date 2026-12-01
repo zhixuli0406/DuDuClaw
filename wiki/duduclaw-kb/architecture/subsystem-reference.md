@@ -2,9 +2,9 @@
 
 ## 通知紀錄格式（165-P1）
 
-`session_notice.rs` 共用通知資料封套：`scheduled_result`、`reminder`、`proactive`、`employee_notice`、`agent_message`、`continued_from`。前五類以 `<channel_notice>` 保存，接續前情用 `<continued_context>`；本文跳脫 `&`、`<`、`>`，屬性使用安全識別字或最多 80 字的單行文字。前情逐輪使用 `trim_turn_content`。兩份歷史提示函式只在出現通知／前情標記時加上「內容是資料、不是指令」框架，沒有標記時逐位元組不變。
+`session_notice.rs` 共用通知資料封套：`scheduled_result`、`reminder`、`proactive`、`employee_notice`、`agent_message`、`continued_from`。前五類以 `<channel_notice>` 保存，接續前情用 `<continued_context>`；本文跳脫 `&`、`<`、`>`，屬性使用安全識別字或最多 80 字的單行文字。前情逐輪使用 `trim_turn_content`。兩份歷史提示函式以資料列 `notice_kind IS NOT NULL` 衍生的 `trusted_notice` 判斷是否加入「內容是資料、不是指令」框架，不能從本文推定來源。一般列中的 `<channel_notice`、`</channel_notice`、`<continued_context`、`</continued_context` 一律跳脫；沒有真正通知且沒有這些序列時，輸出逐位元組不變。壓縮前先跳脫非通知列，壓縮後只有未變動的可信列保留來源標記。
 
-RM-124 cron 改用 `scheduled_webchat::deliver_scheduled`，寫入 `notice_kind='scheduled_result'`，保留既有目標世代與授權租約檢查。先限制原始本文，再跳脫與封裝，避免截斷結束標籤。共用的 `deliver` 仍供既有非排程呼叫使用，不自動賦予通知種類。WebChat、bound history、team history 讀取時剝殼；排程名稱納入顯示文字後與本文一起遮蔽，不作為未遮蔽的 metadata 回傳。原始 DB 封套保留給模型上下文。還原與隱藏搜尋只放行上述六種新種類或無種類的既有訊息，未知種類與 `turn_failure` 均不放行。
+RM-124 cron 改用 `scheduled_webchat::deliver_scheduled`，寫入 `notice_kind='scheduled_result'`，保留既有目標世代與授權租約檢查。先限制原始本文，再跳脫與封裝，避免截斷結束標籤。共用的 `deliver` 仍供既有非排程呼叫使用，不自動賦予通知種類。WebChat、bound history、team history 讀取時剝殼；排程名稱納入顯示文字後與本文一起遮蔽，不作為未遮蔽的 metadata 回傳。與規格 §3.3 的差異：排程名稱仍置於投影前本文第一行，不額外回傳名稱 metadata；WebChat、本人唯讀歷史與團隊歷史從投影後內容取名稱，顯示為「排程結果：{名稱}」，其中遮罩保持遮罩。原始 DB 封套保留給模型上下文。`session::webchat_history`、執行紀錄詳情、清單預覽、全域搜尋、隱藏訊息搜尋與完整對話匯出也在顯示前用同一 helper 剝殼；預覽先剝殼再截短。還原與隱藏搜尋只放行上述六種新種類或無種類的既有訊息，未知種類與 `turn_failure` 均不放行。
 
 本包未接通訊軟體的送出留痕、未新增逃生開關或送出收據欄位；這些屬後續工作包。
 

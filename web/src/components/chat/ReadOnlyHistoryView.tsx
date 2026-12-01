@@ -3,7 +3,7 @@ import { AlertTriangle, Eye, Loader2, Plus, RefreshCw, ShieldCheck } from 'lucid
 import { Button } from '@/components/mds';
 import { useConversationsStore } from '@/stores/conversations-store';
 import { useAgentsStore } from '@/stores/agents-store';
-import { noticeLabelId } from '@/lib/session-notice';
+import { noticeLabelId, noticeNameParts } from '@/lib/session-notice';
 import { channelLabel } from '@/lib/session-channel';
 import { MarkdownContent } from './MarkdownContent';
 import { HistoryPart } from './HistoryPart';
@@ -29,7 +29,7 @@ export function ReadOnlyHistoryView() {
         <ol className="flex flex-col gap-4">{data.messages.map((message, index) => <li key={index} className={message.notice_kind === 'turn_failure' ? 'rounded-xl border border-destructive/20 bg-destructive/10 p-4 text-destructive' : 'rounded-xl border border-border/60 p-4'}>
           {message.notice_kind === 'turn_failure' ? <><div className="mb-2 flex flex-wrap justify-between gap-2 text-xs text-muted-foreground"><span>{msg('systemNotice')}</span></div><div className="flex items-start gap-1.5 whitespace-pre-wrap break-words text-sm"><AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" /><span>{message.parts?.map((part, n) => <HistoryPart key={n} part={part} showAttachmentNames={false} />)}</span></div></> : <>
           <div className="mb-2 flex flex-wrap justify-between gap-2 text-xs text-muted-foreground"><span>{(message.role==='assistant' && staff?.display_name) || message.sender_label || intl.formatMessage({ id: message.role === 'assistant' ? 'boundHistory.staff' : 'boundHistory.customer' })}</span><time>{Number.isFinite(Date.parse(message.timestamp)) ? intl.formatDate(new Date(message.timestamp), { dateStyle: 'medium', timeStyle: 'short' }) : ''}</time></div>
-          {noticeLabelId(message.notice_kind) && <div className="mb-1 text-xs font-medium text-muted-foreground">{intl.formatMessage({ id: noticeLabelId(message.notice_kind)! })}</div>}
+          {noticeLabelId(message.notice_kind) && <div className="mb-1 text-xs font-medium text-muted-foreground">{intl.formatMessage({ id: noticeLabelId(message.notice_kind)! })}{noticeNameParts(message.notice_kind, message.parts ?? []).length > 0 && <>：{noticeNameParts(message.notice_kind, message.parts ?? []).map((part, n) => <HistoryPart key={n} part={part} showAttachmentNames={false} />)}</>}</div>}
           {message.role === 'assistant' ? (
             <div className="min-w-0 text-sm leading-relaxed">{message.parts?.map((part, n) => part.t === 'text'
               ? <MarkdownContent key={n} text={part.v} />

@@ -1449,15 +1449,18 @@ mod tests {
         let mut ctx = tool_ctx("You are helpful.", "deepseek-chat");
         ctx.conversation_history = vec![
             crate::runtime::ConversationTurn {
+                trusted_notice: false,
                 role: "user".into(),
                 content: "first".into(),
             },
             // Empty assistant turn must be dropped (session-breakage guard).
             crate::runtime::ConversationTurn {
+                trusted_notice: false,
                 role: "assistant".into(),
                 content: "   ".into(),
             },
             crate::runtime::ConversationTurn {
+                trusted_notice: false,
                 role: "assistant".into(),
                 content: "reply".into(),
             },
@@ -1484,6 +1487,7 @@ mod tests {
     fn native_tool_request_caps_history_and_preserves_current_message() {
         let mut ctx = tool_ctx("system", "deepseek-chat");
         ctx.conversation_history = (0..20).map(|index| crate::runtime::ConversationTurn {
+            trusted_notice: false,
             role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
             content: format!("{index}:{}最新內容", "中文🙂".repeat(1200)),
         }).collect();

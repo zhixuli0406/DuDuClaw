@@ -125,6 +125,7 @@ pub fn project_sync(
 pub fn clone_rows(rows: &[read::StoredRow]) -> Vec<SessionMessage> {
     rows.iter()
         .map(|r| SessionMessage {
+            trusted_notice: false,
             role: r.message.role.clone(),
             content: r.message.content.clone(),
             timestamp: r.message.timestamp.clone(),

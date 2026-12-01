@@ -4955,8 +4955,8 @@ mod direct_api_fallback_input_tests {
     #[test]
     fn carries_history_and_the_task_recap_only_when_there_is_history() {
         let history = vec![
-            ConversationTurn { role: "user".into(), content: "第一輪".into() },
-            ConversationTurn { role: "assistant".into(), content: "第一輪回答".into() },
+            ConversationTurn { trusted_notice: false, role: "user".into(), content: "第一輪".into() },
+            ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "第一輪回答".into() },
         ];
         let (message, turns) = direct_api_fallback_input("- 請使用台灣繁體中文回覆", true, "第二輪", &history);
         assert_eq!(message, format!("{}\n\n第二輪", crate::memory_reference::pinned_task_context("- 請使用台灣繁體中文回覆")));

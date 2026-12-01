@@ -337,7 +337,7 @@ impl MethodHandler {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                crate::session_notice::display_envelope(&row.get::<_, String>(2)?),
                 row.get::<_, String>(3)?,
             ))
         };
@@ -406,7 +406,7 @@ impl MethodHandler {
                    AND COALESCE(hidden, 0) = 0 AND undone_at IS NULL
                  ORDER BY id LIMIT 1",
                 params![session_id, rowid, bound_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| Ok((crate::session_notice::display_envelope(&row.get::<_, String>(0)?), row.get::<_, String>(1)?)),
             )
             .or_else(|e| match e {
                 rusqlite::Error::SqliteFailure(..) => conn.query_row(
@@ -414,7 +414,7 @@ impl MethodHandler {
                      WHERE session_id = ?1 AND id > ?2 AND id < ?3 AND role = 'assistant' AND COALESCE(hidden, 0) = 0
                      ORDER BY id LIMIT 1",
                     params![session_id, rowid, bound_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    |row| Ok((crate::session_notice::display_envelope(&row.get::<_, String>(0)?), row.get::<_, String>(1)?)),
                 ),
                 other => Err(other),
             })
