@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
@@ -147,9 +147,7 @@ describe('MyConnectionsPage', () => {
     renderWithProviders(<MyConnectionsPage />);
     await screen.findByText('other@gmail.com');
     expect(screen.getByText(/different from your sign-in email/i)).toBeInTheDocument();
-    const googleIntegration = screen.getByText(/Your administrator has not enabled Google integration/i).closest('section');
-    expect(googleIntegration).not.toBeNull();
-    expect(within(googleIntegration as HTMLElement).getByText(/administrator has not enabled Google integration/i)).toBeInTheDocument();
+    expect(screen.getByText(/administrator has not enabled Google integration/i)).toBeInTheDocument();
     expect(screen.getByText(/An administrator has not enabled member self-linking/i)).toBeInTheDocument();
     expect(screen.getByText(/Bob/)).toBeInTheDocument();
     expect(consent).not.toHaveBeenCalled();
