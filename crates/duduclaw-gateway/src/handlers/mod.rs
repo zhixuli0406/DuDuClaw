@@ -709,8 +709,8 @@ impl MethodHandler {
             let Some(role) = chat_link_rpc::minimum_role(method) else {
                 return WsFrame::error_response("", "不支援此聊天連結操作。");
             };
-            if ctx.role != role {
-                return WsFrame::error_response("", "只有管理員可以連結聊天帳號。");
+            if let Err(e) = acl::require_role(ctx, role) {
+                return WsFrame::error_response("", &e);
             }
             return boxed_frame(|| self.handle_chat_link_rpc(method, params, ctx)).await;
         }

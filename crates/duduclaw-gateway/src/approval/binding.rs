@@ -114,7 +114,7 @@ impl ExecutionBinding {
             || self.run_id.is_empty()
             || !matches!(
                 self.run_origin_kind.as_str(),
-                "ingress" | "computer_session" | "workflow"
+                "ingress" | "computer_session" | "workflow" | "scheduled"
             )
             || self.actor_principal.is_empty()
             || self.policy_revision.is_empty()

@@ -139,6 +139,7 @@ pub(crate) mod chat_admin;
 pub(crate) mod decision_service;
 mod autopilot_consume;
 pub(crate) mod mail_requester;
+pub(crate) mod owner_confirm;
 pub(crate) mod standing_send;
 pub(crate) mod cli_egress;
 pub(crate) mod outbound;

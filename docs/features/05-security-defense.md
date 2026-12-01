@@ -571,7 +571,7 @@ What it does in this release:
 
 In enforce mode the separate MCP process asks the running gateway to check human rights. It sends a host-minted opaque reference bound to its employee and home; the gateway uses its live user directory for rights. Team grants require both a verified Enterprise license and that home’s gateway-resolved Enterprise edition; Personal or unknown in either check denies team grants. It never accepts a principal in the request body or an Enterprise environment override as proof. A genuine background call also needs an explicit host-owned None context: a missing, foreign, expired or dropped reference is refused, as is disagreement between the host record and the MCP identity stamp. Contexts expire after 24 hours or when the runtime returns, with at most 4096 live registrations. Record mode does not need the route. This context is separate from knowledge-base requesters and does not grant access to documents.
 
-- `[approval] forbid_self_approval = true` (default off): a request raised while an employee worked for someone cannot be approved by that same person, in the dashboard or from a channel button (denying still works). Bound requests are unchanged: they are decided only by the person they are bound to.
+- `[approval] forbid_self_approval = true` (default off): a request raised while an employee worked for someone cannot be approved by that same person, in the dashboard or from a channel button (denying still works). Owner-confirmable requests, including the legacy mail-requester exception, instead return to the existing approver route when this setting is enabled. Other bound requests retain their existing decision rules.
 
 Computer-use start/action approvals recover the person from the host's live turn registration, keyed by the authenticated employee and `turn_id`. Body parameters cannot name a person or borrow another employee's turn. Missing or unregistered turns carry no principal, so self-approval prevention cannot identify the requester there; workspace, screenshot and stop requests without a turn also carry no principal.
 
@@ -726,9 +726,41 @@ The card shows every full recipient address, the subject, a body summary and whe
 
 The audience check accepts authenticated dashboard WebChat, but the current non-Admin WebChat confirmation UI/decision entry point is not yet wired; those users still need an Admin to complete the approval.
 
+## Member chat account ownership
+
+Members can link their own Telegram or Google Chat in **My Connections → Chat account links**. **Member self-linking is off by default.** An administrator must enable it in that card after acknowledging the account-takeover risk; changes are audited. Administrators can still link their own accounts with the switch off. Linking requires a one-time code, an authenticated private chat event and confirmation in the original dashboard login session. Display names and administrator-entered bindings are not proof of ownership. Enforced MFA requires an enrolled factor at both start and confirmation.
+
+Turning the switch off invalidates pending member codes. Re-enabling requires fresh codes. Members can still view and revoke existing proofs. Linking grants no administrator privileges: Employees and Managers with proofs cannot decide RM-143 administrator approvals. Delivery and handling of owner confirmation cards are separate work.
+
+The policy lives in `users.db` (`chat_link_policy`), with no `config.toml` or raw-editor override. `me.chat_link.list` returns `can_link` and `member_self_linking { enabled, revision }`. Only an administrator dashboard JWT session may call `me.chat_link.settings.set { enabled, expected_revision, acknowledge_risk }`. Enabling requires risk acknowledgement. The transaction rechecks the administrator, policy revision and MFA, and commits the activity audit with the policy. Unreadable policy or identity denies linking; an acknowledgement by an inactive or demoted administrator cannot enable members. API keys, `system` and unauthenticated calls cannot enter the linking flow.
+## Owner confirmation eligibility (v1.87, staged integration)
+
+The shared eligibility check distinguishes confirmation by the person who requested an action from managerial approval. It does not change `approvals.decide`: that method remains Manager-or-higher, with its existing per-record checks. This stage adds classification and eligibility; the new owner decision endpoints, decision ledger, card delivery and downstream consumption are not wired yet. The existing mail-requester route shares the live identity resolver and now also refuses requester confirmation when `forbid_self_approval` is enabled.
+
+| Category | Exact tools | Factory eligibility policy |
+|---|---|---|
+| External / internal mail | `mail_send`, `gmail_send_draft` | Owner; the existing `[security] mail_requester_approval = false` overrides both |
+| Chat on behalf of a member | `google_chat_send` | Owner |
+| Drive writes | `drive_create_file`, `drive_copy_file`, `drive_update_file`, `docs_insert_text`, `docs_format`, `sheets_add_sheet`, `sheets_add_note`, `drive_move_file`, `drive_trash_file` | Reuse the existing Google Drive write settings; no second configuration table |
+| Odoo messages | `odoo_message_send` | Approver |
+| Delete / purchase | Built-in tools classified as Delete / Purchase (Drive trash follows the Drive row) | Approver |
+| External API / unknown tools | No owner allowlist entry | Never owner |
+
+Gmail draft sending has an owner-confirmation factory default, explicitly widening the former Manager/Admin-only eligibility. Administrative per-category overrides will be connected with the confirmation-policy work; the existing mail-requester switch can already disable eligibility for both mail tools. Odoo ordinary writes keep their existing rules. The temporary policy uses an empty internal-domain list, so all mail classifies as external. A present `[approval.confirm_policy]` is conservatively refused until its validated parser is connected, rather than ignoring a possible administrative restriction. The current tool-effect catalog has no External API effect; unknown and third-party tool names remain unclassified and cannot obtain owner authority.
+
+Eligibility requires all of the following:
+
+- An exact supported action kind and tool, an owner policy, and `forbid_self_approval` off. A genuinely absent configuration file/key uses the defaults; unreadable or malformed configuration, malformed relevant values and dangling symlinks refuse eligibility.
+- A valid execution binding and matching single-use ActionGrant for the final arguments and employee, with a current policy revision. Only ingress or scheduled origins are candidates; scheduled bindings remain refused until the host execution-source work enables and attests them.
+- A newly resolved Active account in `users.db`, verified channel identity (or authenticated WebChat identity), and Operator-or-higher employee access unless the user is an Admin. Unknown machine-employee restrictions refuse even Admins. The resolved user's principal must exactly match `on_behalf_of`.
+- A private ingress conversation. WebChat additionally requires a live gateway registration for the same authenticated dashboard user; a linked widget visitor, missing registration or group audience never qualifies.
+- No dashboard-only kind, personal-employee delegation or RM-143 receipt. Receipt storage is read-only and must be readable. Existing Google member cards also retain their account and snapshot checks.
+
+Drive operations remain disabled by default. Owner eligibility requires the action to be enabled under the existing Drive policy and its confirmation mode to be `member`. A two-person `member_and_admin` workflow stays on its existing path, so an owner proof cannot replace the administrator's second confirmation; `none` does not create owner-confirmation authority. All eligibility failures fall back to the existing approver path, whose own authorization checks still apply. A proof is not a durable grant: later decision and consumption code must revalidate it.
+
 ## Admin approval in chat apps (v1.86)
 
-Use **Security settings → Approve in chat apps** for Telegram and Google Chat. All step-up categories start checked; unchecking one requires risk confirmation. Card lifetime is 1–720 hours. Personal edition shows this card read-only. Admins prove their identity under **My connections → Chat app links (administrator)** using the one-time-code handshake; **Cancel chat approval eligibility** clears only that proof. **Members** labels chat identities **Self-confirmed / Entered by administrator**. Chat links open `/approvals/confirm`: sign in if needed, then enter password + authenticator code to approve; rejection needs no password. Processed Inbox cards show **Decision maker** and the decision time.
+Use **Security settings → Approve in chat apps** for Telegram and Google Chat. All step-up categories start checked; unchecking one requires risk confirmation. Card lifetime is 1–720 hours. Personal edition shows this card read-only. Admins prove their identity under **My Connections → Chat account links** using the one-time-code handshake; **Revoke identity proof** clears only that proof. **Members** labels chat identities **Self-confirmed / Entered by administrator**. Chat links open `/approvals/confirm`: sign in if needed, then enter password + authenticator code to approve; rejection needs no password. Processed Inbox cards show **Decision maker** and the decision time.
 
 Dashboard-only approvals stay in the dashboard unless a customer Admin turns on **Approve in chat apps** under Security settings. With it on, an Admin who has proven their own chat account can decide some of these requests from a card in a private Telegram or Google Chat conversation with the bot or Chat app. The feature is off by default.
 
@@ -740,7 +772,7 @@ Dashboard-only approvals stay in the dashboard unless a customer Admin turns on 
 
 The requester-confirms-own-mail path above is unchanged, and a Personal employee's cards always go to the dashboard.
 
-**Who can decide.** Only a user who is an Active Admin at the moment of the press. Managers, solo mode and the `system` identity never decide through this path. The chat account must be proven by the Admin personally: the dashboard (My Connections) shows a one-time code `DUDU-XXXX-XXXX` valid for 10 minutes, the Admin pastes it in a private chat with the bot or app, then confirms "this is me" on the dashboard in the same login session. If the dashboard shows an account that is not theirs, "not me" voids the code and writes `channel_link_rejected`. A code pasted in a group is voided. Codes are consumed by the gateway and never reach an AI employee; wrong codes are throttled per sender and globally. A binding that an Admin filled in for someone else keeps working for notifications and login codes but is labelled "not self-confirmed" and cannot approve. **Cancel chat approval eligibility** clears only the proof; notifications and login codes keep working.
+**Who can decide.** Only a user who is an Active Admin at the moment of the press. Managers, solo mode and the `system` identity never decide through this path. The chat account must be proven by the Admin personally: the dashboard (My Connections) shows a one-time code `DUDU-XXXX-XXXX` valid for 10 minutes, the Admin pastes it in a private chat with the bot or app, then confirms "this is me" on the dashboard in the same login session. If the dashboard shows an account that is not theirs, "not me" voids the code and writes `channel_link_rejected`. A code pasted in a group is voided. Codes are consumed by the gateway and never reach an AI employee; wrong codes are throttled per sender and globally. A binding that an Admin filled in for someone else keeps working for notifications and login codes but is labelled "not self-confirmed" and cannot approve. **Revoke identity proof** clears only the proof; notifications and login codes keep working.
 
 **How a press is checked.**
 
@@ -1084,3 +1116,9 @@ Personal Odoo credentials are sealed with the gateway's machine encryption key a
 | F3 | Mutations of `res.users.apikeys` and its dot descendants. |
 | F4 | Mutations of `mail` and every `mail.*` descendant; generic calls to `message_post`, `message_notify`, `message_subscribe`, `send_mail`, or `action_send_mail`. Use the dedicated note/message tools. |
 | F5 | Methods starting with `_`, plus `init` and `uninstall_hook`. |
+
+## Scheduled execution provenance (v1.87.0 foundation)
+
+The gateway stamps cron jobs, scheduled assignments and automation run-skill actions with their actual source, definition revision and owner. Run-skill stamps also bind the skill bytes used to prepare the work. Interactive conversations have no scheduled source. Environment variables, tool arguments and prompt text cannot create one. Missing identity, missing receipts or changed work means no scheduled-source authority.
+
+Queued runs retain gateway-private receipts across restarts; the live turn registry supplies provenance to mail approval creation. The receipt binds the employee and actual queued content. Scheduled mail retains the existing policy, task and single-use checks. This foundation does not enable standing sends or add approval rights.

@@ -22,7 +22,7 @@ type Key = (String, String);
 
 /// One registration: `(registration id, reply channel, decision context,
 /// trusted reply target, attended-input proof, host session id, reply
-/// sender, WebChat origin session)`. Every value is captured from gateway
+/// sender, WebChat origin session, execution source)`. Every value is captured from gateway
 /// task-locals at [`register`]; none comes from an MCP process.
 type Entry = (
     u64,
@@ -33,6 +33,7 @@ type Entry = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<crate::execution_source::ExecutionSource>,
 );
 
 /// `(agent, turn) → [registration]`, newest last. Leaf lock, never held
@@ -111,6 +112,7 @@ pub fn register(agent_id: &str, turn_id: &str, reply_channel: &str) -> Option<Tu
             // Replaces the `DUDUCLAW_ORIGIN_SESSION` value an MCP process
             // could forge: schedule tools obtain it only from here.
             crate::scheduled_webchat::current_origin(),
+            crate::execution_source::current_for(agent_id),
         ));
     Some(TurnGuard { key, id,
         _watch_socket: crate::computer_watch_links::delivery::register_socket(agent_id, turn_id),
@@ -155,7 +157,7 @@ pub fn reply_sender_for(agent: &str, turn: &str) -> Option<String> {
     if !valid_turn_id(turn) { return None; }
     registry().lock().unwrap_or_else(|p| p.into_inner())
         .get(&(agent.into(), turn.into())).and_then(|entries| entries.last())
-        .and_then(|(_, _, _, _, _, _, sender, _)| sender.clone())
+        .and_then(|(_, _, _, _, _, _, sender, _, _)| sender.clone())
 }
 
 /// The signed-in WebChat session `agent`'s live turn `turn` answers, as
@@ -165,7 +167,7 @@ pub fn webchat_origin_for(agent: &str, turn: &str) -> Option<String> {
     if !valid_turn_id(turn) { return None; }
     registry().lock().unwrap_or_else(|p| p.into_inner())
         .get(&(agent.into(), turn.into())).and_then(|entries| entries.last())
-        .and_then(|(_, _, _, _, _, _, _, origin)| origin.clone())
+        .and_then(|(_, _, _, _, _, _, _, origin, _)| origin.clone())
         .filter(|origin| !origin.is_empty())
 }
 
@@ -295,7 +297,7 @@ pub fn decision_context_for(
         .unwrap_or_else(|p| p.into_inner())
         .get(&(agent_id.into(), turn_id.into()))
         .and_then(|v| v.last())
-        .and_then(|(_, _, c, _, _, _, _, _)| c.clone())
+        .and_then(|(_, _, c, _, _, _, _, _, _)| c.clone())
 }
 
 /// Never reconstruct a transport from a chat id or an employee-supplied token.
@@ -311,7 +313,7 @@ pub(crate) fn target_for(
         .unwrap_or_else(|p| p.into_inner())
         .get(&(agent_id.into(), turn_id.into()))
         .and_then(|v| v.last())
-        .and_then(|(_, _, _, t, _, _, _, _)| t.clone())
+        .and_then(|(_, _, _, t, _, _, _, _, _)| t.clone())
 }
 
 /// A verified inbound human message is still live for this exact employee and
@@ -320,7 +322,7 @@ pub(crate) fn attended_live_for(agent_id:&str,turn_id:&str)->bool {
     if !valid_turn_id(turn_id) {return false;}
     registry().lock().unwrap_or_else(|p|p.into_inner())
         .get(&(agent_id.into(),turn_id.into())).and_then(|list|list.last())
-        .and_then(|(_,_,_,_,proof,_,_,_)|proof.as_ref())
+        .and_then(|(_,_,_,_,proof,_,_,_,_)|proof.as_ref())
         .is_some_and(|proof|proof.valid_for(agent_id,turn_id))
 }
 
@@ -400,7 +402,7 @@ pub(crate) fn session_for(agent_id: &str, turn_id: &str) -> Option<String> {
     registry().lock().unwrap_or_else(|p| p.into_inner())
         .get(&(agent_id.into(), turn_id.into()))
         .and_then(|list| list.last())
-        .and_then(|(_, _, _, _, _, session, _, _)| session.clone())
+        .and_then(|(_, _, _, _, _, session, _, _, _)| session.clone())
 }
 
 #[cfg(test)]
@@ -434,4 +436,11 @@ mod schedule_sender_tests {
         let _plain = register("origin-bot", "plain-turn", "line:abc").unwrap();
         assert!(webchat_origin_for("origin-bot", "plain-turn").is_none());
     }
+}
+
+/// Execution provenance belongs to the exact live gateway registration only.
+/// Unknown, ended, malformed and other-employee turns carry no authority.
+pub fn execution_source_for(agent: &str, turn: &str) -> Option<crate::execution_source::ExecutionSource> {
+    if !duduclaw_core::is_valid_agent_id(agent) || !valid_turn_id(turn) { return None; }
+    registry().lock().ok()?.get(&(agent.into(), turn.into()))?.last()?.8.clone()
 }

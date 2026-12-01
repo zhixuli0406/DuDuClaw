@@ -226,6 +226,10 @@ pub enum FrozenAction {
     RunSkill {
         target_agent: String,
         skill_name: String,
+        /// Digest of the exact skill bytes rendered into this frozen prompt.
+        /// Legacy frozen actions remain executable but have no source stamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill_hash: Option<String>,
         prompt: String,
         #[serde(default)]
         lane: Option<String>,

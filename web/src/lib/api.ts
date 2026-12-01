@@ -51,7 +51,7 @@ export interface ChatLinkStatus {
   handshake_id: string;
   status: 'waiting' | 'matched' | 'confirmed' | 'rejected' | 'expired';
   channel: ChatLinkChannel;
-  expires_at: string;
+  expires_at: number | string;
   display_name: string | null;
   masked_target: string | null;
 }
@@ -67,7 +67,7 @@ export interface ChatLinkTarget {
 export interface ChatLinkStart {
   handshake_id: string;
   code: string;
-  expires_at: string;
+  expires_at: number | string;
   targets: ChatLinkTarget[];
 }
 export interface ChatLinkIdentity {
@@ -79,6 +79,8 @@ export interface ChatLinkIdentity {
 export interface ChatLinkList {
   identities: ChatLinkIdentity[];
   handshakes: ChatLinkStatus[];
+  can_link: boolean;
+  member_self_linking: { enabled: boolean; revision: number };
 }
 
 // Type definitions matching Rust types
@@ -9323,6 +9325,9 @@ export const api = {
       }>,
   },
   chatLink: {
+    setMemberPolicy: (enabled: boolean, expectedRevision: number, acknowledgeRisk: boolean) => client.call('me.chat_link.settings.set', {
+      enabled, expected_revision: expectedRevision, acknowledge_risk: acknowledgeRisk,
+    }) as Promise<ChatLinkList['member_self_linking']>,
     start: (channel: ChatLinkChannel) => client.call('me.chat_link.start', { channel }) as Promise<ChatLinkStart>,
     status: (handshakeId: string) => client.call('me.chat_link.status', { handshake_id: handshakeId }) as Promise<ChatLinkStatus>,
     confirm: (handshakeId: string) => client.call('me.chat_link.confirm', { handshake_id: handshakeId }) as Promise<{ confirmed: true }>,

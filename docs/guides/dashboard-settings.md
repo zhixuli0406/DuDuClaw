@@ -35,7 +35,7 @@ Managers with Automation access can call `autopilot.template_fields {trigger_eve
 | Settings → Advanced → Delegation permissions → Administrator AI (bottom card) | Enable with I understand; disabling takes effect immediately. |
 | Inbox | Administrator AI settings change confirmation shows a ten-minute countdown; processing results distinguish done / partial / voided. Processed cards show Decision maker and decision time when available. |
 | Security settings → Approve in chat apps | Telegram and Google Chat; all step-up kinds checked by default, risk confirmation to uncheck; card lifetime 1–720 hours. Read-only in Personal edition. |
-| My connections → Chat app links (administrator) | One-time-code handshake. Cancel chat approval eligibility clears only proof. |
+| My connections → Chat account links | One-time-code handshake. Revoke identity proof clears only proof. |
 | `/approvals/confirm` | Opened from a chat card. Sign in first if needed; approval needs password + authenticator code. Rejection needs no password. |
 | Integrations → Google → Drive writing | Four actions, approval mode per action and folder list. Readiness shows delegated scopes, a per-employee test and company-account consent. |
 | Integrations → Google → Company Google account sign-in | Domains, Admin approval or direct creation, daily cap, avatar template, MFA pre-authorisation on approval, redirect URI and checklist. Every save except disabling requires password + code. |
@@ -887,7 +887,7 @@ Off by default. Admin only. The section is written only through its own settings
 
 Any read or parse error, an unknown key or value turns the feature off; the screen then shows every T2 category as needing a second confirmation and refuses to save until the file is fixed. Every change is logged and audited as `approval_chat_admin_settings_changed`. The section also lists Admins who have not proven a chat account yet and whether the confirmation link is usable (it needs an external https address).
 
-**My Connections → Chat account links (administrators).** Generate a code, paste it in a private chat with the listed bot or Chat app within 10 minutes, then come back and confirm "this is me". A binding filled in by an Admin shows "not self-confirmed" on the Members page. **Cancel chat approval eligibility** clears only the proof.
+**My Connections → Chat account links.** Administrators can link their own accounts. Member self-linking is off by default; an administrator can enable it in this card after acknowledging the account-takeover risk. Changes are audited. Generate a code, paste it in a private chat with the listed bot or Chat app within 10 minutes, then come back and confirm "this is me" in the same login session. Enforced MFA requires an enrolled factor. A binding filled in by an Admin is not proof of ownership. **Revoke identity proof** clears only the proof. Turning member self-linking off invalidates pending member codes while preserving access to revoke existing proofs. Linking never grants administrator approval authority.
 
 `approvals.list {status?, limit?, agent_id?, action_kind?}` accepts `status: "pending"` (default) or `"decided"`. Decided history requires a live Admin, defaults to 50 rows and is newest first. `limit` must be 1–100; pending requests have no limit unless supplied. `approvals.list` and `approvals.get {id}` include `decided_at` and nullable `execution_result` on visible rows. For `admin_ai_settings`, the latter is `{outcome, reason, completed, not_executed, message, items:[{seq,result,error}]}`; `outcome` is `complete`, `partial` or `voided`. Other categories return `null`; restricted card projections can also return `null`.
 
@@ -1247,6 +1247,9 @@ Enabling conversation content or adding a scope requires `acknowledge_risk:true`
 
 `odoo.access_get {}` returns `{readable:false, message}` if access settings cannot be read or parsed; `odoo.access_set` still refuses to write in that state. Normal get/set responses add `readable:true` and `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}`. These are counts: active members with an assigned avatar and stored personal Odoo credentials (including credentials needing verification), and employees configured to act as the requester. These counts are advisory: if counting fails, `follow_mode_impact` is `null`; get/set still succeed and a valid set is committed normally.
 
+## Scheduled-source verification (v1.87.0 foundation)
+
+Execution-source stamping has no dashboard switch or employee-supplied setting. The gateway derives it from the actual scheduled work. Legacy work without an identifiable owner or a private source receipt remains ineligible for standing-send authority. The standing-send settings and “send like this from now on” action are separate work; this foundation does not enable them.
 ## Outbound notice recording
 
 These settings are edited in the raw configuration editor; there is no separate settings card.

@@ -21,7 +21,7 @@ async function startWithTimers() {
   return view;
 }
 beforeEach(() => {
-  vi.spyOn(api.chatLink, 'list').mockResolvedValue({ identities: [], handshakes: [] });
+  vi.spyOn(api.chatLink, 'list').mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [] });
   vi.spyOn(api.chatLink, 'start').mockResolvedValue({ ...waiting, code: 'DUDU-7K3P-Q9MX', targets: [{ channel: 'telegram', account: 'secret-account', agent_id: 'secret-agent', display_name: 'Office', bot_username: 'office_bot' }] });
   vi.spyOn(api.chatLink, 'status').mockResolvedValue(waiting);
   vi.spyOn(api.chatLink, 'confirm').mockResolvedValue({ confirmed: true });
@@ -48,13 +48,13 @@ it('polls to matched, renders the display name as text and stops on unmount', as
   expect(api.chatLink.status).toHaveBeenCalledTimes(calls);
 });
 it('confirms the matched account and reloads the proof', async () => {
-  vi.mocked(api.chatLink.list).mockResolvedValueOnce({ identities: [], handshakes: [matched] }).mockResolvedValue({ identities: [identity], handshakes: [] });
+  vi.mocked(api.chatLink.list).mockResolvedValueOnce({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [matched] }).mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [identity], handshakes: [] });
   mount(); fireEvent.click(await screen.findByRole('button', { name: '是我' }));
   expect(await screen.findByText('本人確認')).toBeInTheDocument();
   expect(api.chatLink.confirm).toHaveBeenCalledWith('h1');
 });
 it('rejects the match and invalidates the code', async () => {
-  vi.mocked(api.chatLink.list).mockResolvedValue({ identities: [], handshakes: [matched] });
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [matched] });
   mount(); fireEvent.click(await screen.findByRole('button', { name: '不是我' }));
   expect(await screen.findByText('有人用了你的代碼，請重新產生。這組代碼已作廢。')).toBeInTheDocument();
   expect(api.chatLink.reject).toHaveBeenCalledWith('h1');
@@ -73,26 +73,26 @@ it('shows the server start refusal verbatim', async () => {
   expect(await screen.findByText('產生次數已達上限，請稍後再試。')).toBeInTheDocument();
 });
 it('masks identities, excludes proven channels and confirms proof removal', async () => {
-  vi.mocked(api.chatLink.list).mockResolvedValue({ identities: [identity], handshakes: [] });
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [identity], handshakes: [] });
   mount(); expect(await screen.findByText(/編號末四碼 4821/)).toBeInTheDocument();
   expect(document.body.textContent).not.toContain(identity.channel_user_id);
-  fireEvent.click(screen.getByRole('button', { name: '取消聊天核准資格' }));
+  fireEvent.click(screen.getByRole('button', { name: '撤銷本人證明' }));
   expect(api.chatLink.remove).not.toHaveBeenCalled();
-  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '取消聊天核准資格' }));
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '撤銷本人證明' }));
   await act(async () => {});
   expect(api.chatLink.remove).toHaveBeenCalledWith('telegram', identity.channel_user_id);
   fireEvent.click(screen.getByRole('button', { name: '連結另一個通道' }));
   expect(screen.queryByRole('radio', { name: 'Telegram' })).not.toBeInTheDocument();
 });
 it('resumes waiting without showing a code', async () => {
-  vi.mocked(api.chatLink.list).mockResolvedValue({ identities: [], handshakes: [waiting] });
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [waiting] });
   mount(); expect(await screen.findByText('代碼已產生，請到聊天軟體貼上；如果找不到代碼，請取消後重新產生。')).toBeInTheDocument();
   expect(screen.queryByText(/DUDU-/)).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: '取消' }));
   await act(async () => {}); expect(api.chatLink.cancel).toHaveBeenCalledWith('h1');
 });
 it('explains prefilled identities', async () => {
-  vi.mocked(api.chatLink.list).mockResolvedValue({ identities: [{ ...identity, proof_status: 'admin_prefilled' }], handshakes: [] });
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [{ ...identity, proof_status: 'admin_prefilled' }], handshakes: [] });
   mount(); expect(await screen.findByText('尚未本人確認')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: '產生代碼完成本人確認' })).toBeInTheDocument();
 });
@@ -126,7 +126,7 @@ it('uses the Google Chat app name from targets', async () => {
   expect(document.body.textContent).not.toContain('12345678');
 });
 it('shows confirm refusals and keeps the match available', async () => {
-  vi.mocked(api.chatLink.list).mockResolvedValue({ identities: [], handshakes: [matched] });
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [matched] });
   vi.mocked(api.chatLink.confirm).mockRejectedValue(new Error('請在產生代碼的登入工作階段確認。'));
   mount(); fireEvent.click(await screen.findByRole('button', { name: '是我' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('請在產生代碼的登入工作階段確認。');
@@ -134,7 +134,7 @@ it('shows confirm refusals and keeps the match available', async () => {
 });
 it('expires locally when the countdown reaches zero', async () => {
   vi.useFakeTimers();
-  vi.mocked(api.chatLink.list).mockResolvedValue({ identities: [], handshakes: [{ ...waiting, expires_at: new Date(Date.now() + 1000).toISOString() }] });
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [{ ...waiting, expires_at: new Date(Date.now() + 1000).toISOString() }] });
   mount(); await act(async () => {});
   expect(screen.getByRole('timer')).toHaveTextContent('00:01');
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
@@ -144,9 +144,55 @@ it('expires locally when the countdown reaches zero', async () => {
 
 it('limits a server-provided matched target to its last four Unicode characters', async () => {
   const masked_target = 'PRIVATE-LONG-TARGET-甲😀乙🚀';
-  vi.mocked(api.chatLink.list).mockResolvedValue({ identities: [], handshakes: [{ ...matched, masked_target }] });
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: true, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [{ ...matched, masked_target }] });
   mount();
   expect(await screen.findByText(/甲😀乙🚀/)).toBeInTheDocument();
   expect(document.body.textContent).not.toContain('PRIVATE-LONG-TARGET');
   expect(document.body.textContent).not.toContain(masked_target);
+});
+
+it('denies linking when policy is off but keeps proof revocation available', async () => {
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: false, member_self_linking: { enabled: false, revision: 2 }, identities: [identity], handshakes: [matched] });
+  mount();
+  expect(await screen.findByRole('button', { name: '撤銷本人證明' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '是我' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '不是我' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '產生代碼' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '允許成員自助連結' })).not.toBeInTheDocument();
+  expect(api.chatLink.start).not.toHaveBeenCalled();
+});
+
+it('does not enable linking after a failed policy read', async () => {
+  vi.mocked(api.chatLink.list).mockRejectedValue(new Error('無法讀取設定'));
+  mount();
+  expect(await screen.findByRole('alert')).toHaveTextContent('無法讀取設定');
+  expect(screen.queryByRole('button', { name: '產生代碼' })).not.toBeInTheDocument();
+});
+
+it('requires the administrator risk dialog before enabling member self-linking', async () => {
+  const save = vi.spyOn(api.chatLink, 'setMemberPolicy').mockResolvedValue({ enabled: true, revision: 1 });
+  render(<IntlProvider locale="zh-TW" messages={messages}><ChatLinkCard canManage /></IntlProvider>);
+  fireEvent.click(await screen.findByRole('button', { name: '允許成員自助連結' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog).toHaveTextContent('聊天帳號遭接管');
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole('button', { name: '我了解風險，開啟' }));
+  await act(async () => {});
+  expect(save).toHaveBeenCalledWith(true, 0, true);
+});
+
+it('passes only the member policy fields to the settings RPC', async () => {
+  const call = vi.spyOn(client, 'call').mockResolvedValue({ enabled: true, revision: 1 });
+  await api.chatLink.setMemberPolicy(true, 0, true);
+  expect(call).toHaveBeenCalledWith('me.chat_link.settings.set', { enabled: true, expected_revision: 0, acknowledge_risk: true });
+});
+
+it('uses the gateway Unix-seconds expiry for the member countdown', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-02T00:00:00Z'));
+  vi.mocked(api.chatLink.list).mockResolvedValue({ can_link: true, member_self_linking: { enabled: true, revision: 1 }, identities: [], handshakes: [{ ...waiting, expires_at: Date.now() / 1000 + 1 }] });
+  mount(); await act(async () => {});
+  expect(screen.getByRole('timer')).toHaveTextContent('00:01');
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(screen.getByText('代碼已失效，請重新產生。')).toBeInTheDocument();
 });

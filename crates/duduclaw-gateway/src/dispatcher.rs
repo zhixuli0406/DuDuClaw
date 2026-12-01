@@ -741,6 +741,7 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         // task row and the record verification frames beside the inner
         // dispatch future; inline they dominate this poll frame.
         let dispatch_fut = Box::pin(isolated_queue_scope(home_dir, &msg, dispatch_fut));
+        let dispatch_fut = Box::pin(crate::execution_source::queue_scope(home_dir, &msg, dispatch_fut));
 
         // WP-A4/A5/T10: only goal-loop dispatches get a native-tool
         // collector scoped — the design's A3 forward model only observes
