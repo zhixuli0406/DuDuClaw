@@ -1084,3 +1084,9 @@ Personal Odoo credentials are sealed with the gateway's machine encryption key a
 | F3 | Mutations of `res.users.apikeys` and its dot descendants. |
 | F4 | Mutations of `mail` and every `mail.*` descendant; generic calls to `message_post`, `message_notify`, `message_subscribe`, `send_mail`, or `action_send_mail`. Use the dedicated note/message tools. |
 | F5 | Methods starting with `_`, plus `init` and `uninstall_hook`. |
+
+## Scheduled execution provenance (v1.87.0 foundation)
+
+The gateway stamps cron jobs, scheduled assignments and automation run-skill actions with their actual source, definition revision and owner. Run-skill stamps also bind the skill bytes used to prepare the work. Interactive conversations have no scheduled source. Environment variables, tool arguments and prompt text cannot create one. Missing identity, missing receipts or changed work means no scheduled-source authority.
+
+Queued runs retain gateway-private receipts across restarts; the live turn registry supplies provenance to mail approval creation. The receipt binds the employee and actual queued content. Scheduled mail retains the existing policy, task and single-use checks. This foundation does not enable standing sends or add approval rights.

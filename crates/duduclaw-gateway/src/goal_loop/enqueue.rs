@@ -220,7 +220,8 @@ impl GoalLoopDriver {
         tokio::spawn(async move {
             let _round_guard = round_guard;
             let live_round = super::LiveRuntimeRound::start(&home_dir, &task.assigned_to, &task.id);
-            let outcome = super::TEAM_LIVE_ROUND.scope(true, crate::runtime::GOAL_ROUND_ATTRIBUTION
+            let outcome = crate::execution_source::task_scope(&home_dir, &task,
+                super::TEAM_LIVE_ROUND.scope(true, crate::runtime::GOAL_ROUND_ATTRIBUTION
                 .scope(
                     goal_attr,
                     crate::team_composer::run_team_round(crate::team_composer::TeamRoundContext {
@@ -232,7 +233,7 @@ impl GoalLoopDriver {
                         spawns_used,
                         grey_band,
                     }),
-                )).await;
+                ))).await;
             drop(live_round);
             if let Err(pause) = duduclaw_core::autonomy_gate::check(
                 &home_dir, &task.assigned_to,
@@ -333,6 +334,10 @@ pub(crate) async fn enqueue_goal_work(
     let assigner = store.home_dir().and_then(|home| assigner_label(home, task));
     let payload = build_goal_payload(task, iter, state_text, assigner.as_deref());
     let msg = goal_queue_message(uuid::Uuid::new_v4().to_string(), task, payload);
+    if let Some(home) = store.home_dir() {
+        crate::execution_source::record_queue(home, &msg,
+            crate::execution_source::source_for_task(home, task))?;
+    }
     let result = queue.enqueue(&msg).await.map(|()| msg.id.clone());
     // I-1c: the plan has now been injected into this round's payload —
     // consume it so it is not re-injected on every later round. Cleared

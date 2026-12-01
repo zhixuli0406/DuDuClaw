@@ -1948,9 +1948,10 @@ impl AutopilotEngine {
         use crate::autopilot_approval::FrozenAction;
         match prepared {
             FrozenAction::Delegate { target_agent, prompt, lane } => {
-                self.enqueue_prompt_with_id(target_agent, prompt, lane.clone(), queue_id, now, rule).await
+                crate::execution_source::scope(target_agent, None,
+                    self.enqueue_prompt_with_id(target_agent, prompt, lane.clone(), queue_id, now, rule)).await
             }
-            FrozenAction::RunSkill { target_agent, skill_name, prompt, lane } => {
+            FrozenAction::RunSkill { target_agent, skill_name, skill_hash, prompt, lane } => {
                 // Narrowing re-check at perform time: a skill switched off
                 // since the prompt was rendered (e.g. while an approval was
                 // pending) is not run.
@@ -1962,7 +1963,10 @@ impl AutopilotEngine {
                 {
                     return Err(format!("skill '{skill_name}' is switched off for {target_agent}"));
                 }
-                self.enqueue_prompt_with_id(target_agent, prompt, lane.clone(), queue_id, now, rule).await
+                let source = rule.zip(skill_hash.as_deref()).and_then(|(rule, hash)|
+                    crate::execution_source::autopilot_rule(rule, skill_name, hash));
+                crate::execution_source::scope(target_agent, source,
+                    self.enqueue_prompt_with_id(target_agent, prompt, lane.clone(), queue_id, now, rule)).await
             }
             FrozenAction::Notify { channel, chat_id, text }
             | FrozenAction::ProactiveNotify { channel, chat_id, text } => {
@@ -2609,6 +2613,7 @@ impl AutopilotEngine {
         Ok(crate::autopilot_approval::FrozenAction::RunSkill {
             target_agent: target.to_string(),
             skill_name: skill.to_string(),
+            skill_hash: Some(crate::execution_source::skill_hash(skill_body.as_bytes())),
             prompt,
             lane: lane_for_event(fields),
         })
@@ -2632,6 +2637,8 @@ impl AutopilotEngine {
             None => return Err("message queue not available".into()),
         };
         let msg = Self::prompt_queue_message(target, prompt, lane, queue_id, now, rule);
+        crate::execution_source::record_queue(&self.home_dir, &msg,
+            crate::execution_source::current_for(target))?;
         if queue_id.is_some() {
             mq.enqueue_or_verify_exact(&msg).await.map(|_| ())
         } else {

@@ -167,6 +167,11 @@ impl TaskStore {
             return Err("scheduled assignment slot no longer active".into());
         }
         super::tasks::insert_task_tx(&tx, row)?;
+        // The private receipt binds the actual inserted task. A rolled-back
+        // slot can leave only an unusable receipt, never an unbound source.
+        if let Some(home) = self.home_dir() {
+            crate::execution_source::record_task(home, row)?;
+        }
         commit_live_write(tx)
     }
 

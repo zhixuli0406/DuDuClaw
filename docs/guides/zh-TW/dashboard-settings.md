@@ -1166,3 +1166,7 @@ await rpc('odoo.access_set', { attachment_max_mb: 5, expected_hash: snapshot.has
 `me.member_keys.list {limit?, cursor?}` 另回傳 `policy:{allow_conversation_content,allow_mcp_scopes}`。對話內容開關只管建立金鑰時的授權；工具權限則每次呼叫都取金鑰原有範圍與目前 `allow_mcp_scopes` 的交集。重新開放某範圍後，建立時已有該範圍的舊金鑰也會恢復使用。
 
 `odoo.access_get {}` 在權限設定讀不到或格式有誤時，回傳 `{readable:false, message}`；此時 `odoo.access_set` 仍拒絕儲存。正常讀取與儲存的回應增加 `readable:true` 及 `follow_mode_impact:{avatars_with_personal_credentials,agents_acting_as_requester}`。兩個數字分別計算：已有分身且存有本人 Odoo 憑證的啟用中成員（包含待重新驗證的憑證），以及設定成代交辦人操作的 AI 員工。 這些數字僅供提示；計算失敗時，`follow_mode_impact` 為 `null`，讀取與儲存仍可成功，有效的設定變更仍會正常儲存。
+
+## 排程來源驗證（v1.87.0 基礎）
+
+執行來源蓋章沒有儀表板開關，也不能由 AI 員工填設定指定。系統會從實際排程工作取得來源；舊工作若無法確認擁有者或缺少私有來源收據，就不具備常設寄信授權資格。常設寄信設定與「以後照此寄」屬後續功能，本次基礎不會開啟它們。

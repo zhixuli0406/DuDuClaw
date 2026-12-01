@@ -493,6 +493,7 @@ where
     let connector_snapshot = std::sync::Arc::new(std::sync::Mutex::new(crate::egress_guard::ConnectorSnapshot::unknown()));
     let snapshot_after_run = connector_snapshot.clone();
     let fut = crate::runtime_turn::scope(agent_id, async move {
+        let _execution_turn = crate::turn_context::register_current_turn(agent_id);
         let result = fut.await;
         let turn = crate::runtime_turn::current();
         let refs = crate::egress_guard::query_turn(agent_id, turn.as_deref()).connector_snapshot();

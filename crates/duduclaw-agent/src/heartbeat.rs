@@ -993,16 +993,7 @@ async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), Stri
             if already == 0 {
                 let id = uuid::Uuid::new_v4().to_string();
                 let now = chrono::Utc::now().to_rfc3339();
-                let payload = format!(
-                    "{marker} 任務看板有一筆指派給你的待辦任務尚未開始：\n\
-                     • Task ID: {task_id}\n\
-                     • 標題: {title}\n\
-                     • 優先級: {priority}\n\n\
-                     請使用 MCP 工具 `tasks_claim` 接手這項任務並開始執行；\
-                     若無法立即處理，使用 `tasks_block` 並說明阻塞原因。\n\
-                     接手後若任務需要較長時間，請每隔幾分鐘呼叫 `tasks_renew` 續約，\
-                     否則租約到期任務會被回收並重新派工。"
-                );
+                let payload = task_pull_prompt(&task_id, &title, &priority);
                 qdb.execute(
                     "INSERT INTO message_queue \
                      (id, sender, target, payload, status, retry_count, delegation_depth, \
@@ -1034,14 +1025,7 @@ async fn poll_assigned_tasks(home_dir: &Path, agent_id: &str) -> Result<(), Stri
             if already == 0 {
                 let id = uuid::Uuid::new_v4().to_string();
                 let now = chrono::Utc::now().to_rfc3339();
-                let payload = format!(
-                    "{marker} 你 claim 的任務已停滯超過 30 分鐘無進度：\n\
-                     • Task ID: {task_id}\n\
-                     • 標題: {title}\n\n\
-                     請使用 MCP 工具 `activity_post` 回報目前進度，或在受阻時 \
-                     `tasks_block` 標記並說明原因；若仍在處理中，記得呼叫 \
-                     `tasks_renew` 續約以免任務被回收。"
-                );
+                let payload = task_stall_prompt(&task_id, &title);
                 qdb.execute(
                     "INSERT INTO message_queue \
                      (id, sender, target, payload, status, retry_count, delegation_depth, \
@@ -2536,4 +2520,32 @@ mod execution_backend_equivalence_tests {
         assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(),
             duduclaw_core::execution_gate::command_snapshot(&legacy));
     }
+}
+
+/// Host-rendered task wake-up; shared with gateway provenance validation.
+pub fn task_pull_prompt(task_id: &str, title: &str, priority: &str) -> String {
+    let marker = format!("[heartbeat-pull task_id={task_id}]");
+    format!(
+                    "{marker} 任務看板有一筆指派給你的待辦任務尚未開始：\n\
+                     • Task ID: {task_id}\n\
+                     • 標題: {title}\n\
+                     • 優先級: {priority}\n\n\
+                     請使用 MCP 工具 `tasks_claim` 接手這項任務並開始執行；\
+                     若無法立即處理，使用 `tasks_block` 並說明阻塞原因。\n\
+                     接手後若任務需要較長時間，請每隔幾分鐘呼叫 `tasks_renew` 續約，\
+                     否則租約到期任務會被回收並重新派工。"
+                )
+}
+
+/// Host-rendered task wake-up; shared with gateway provenance validation.
+pub fn task_stall_prompt(task_id: &str, title: &str) -> String {
+    let marker = format!("[heartbeat-stall task_id={task_id}]");
+    format!(
+                    "{marker} 你 claim 的任務已停滯超過 30 分鐘無進度：\n\
+                     • Task ID: {task_id}\n\
+                     • 標題: {title}\n\n\
+                     請使用 MCP 工具 `activity_post` 回報目前進度，或在受阻時 \
+                     `tasks_block` 標記並說明原因；若仍在處理中，記得呼叫 \
+                     `tasks_renew` 續約以免任務被回收。"
+                )
 }
