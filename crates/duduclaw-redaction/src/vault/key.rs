@@ -1,4 +1,4 @@
-//! Per-agent vault encryption key — generated on first use, persisted to
+//! Per-agent root key — generated on first use, persisted to
 //! `<key_dir>/<agent_id>.key` with mode `0o600`.
 
 use std::fs;
@@ -6,18 +6,54 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ring::rand::{SecureRandom, SystemRandom};
+use ring::hkdf;
 
 use crate::error::{RedactionError, Result};
 
 /// Raw key length (32 bytes for AES-256-GCM).
 pub const KEY_LEN: usize = 32;
 
+/// Generation written by this version. Rotation will manage later roots.
+pub const CURRENT_KEY_GEN: i64 = 1;
+
+/// Derive the encryption-only sub-key without changing token HMAC salts.
+pub fn encryption_key(root: &[u8; KEY_LEN], key_gen: i64) -> Result<[u8; KEY_LEN]> {
+    match key_gen {
+        0 => Ok(*root),
+        CURRENT_KEY_GEN => {
+            let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"duduclaw-redaction-v3");
+            let prk = salt.extract(root);
+            let okm = prk.expand(&[b"enc"], hkdf::HKDF_SHA256)
+                .map_err(|_| RedactionError::crypto("HKDF expansion failed"))?;
+            let mut derived = [0u8; KEY_LEN];
+            okm.fill(&mut derived)
+                .map_err(|_| RedactionError::crypto("HKDF output failed"))?;
+            Ok(derived)
+        }
+        _ => Err(RedactionError::crypto("unsupported encryption key generation")),
+    }
+}
+
+/// Load an existing root. Reads must never create a replacement for a lost key.
+pub fn load(agent_id: &str, key_dir: &Path) -> Result<[u8; KEY_LEN]> {
+    if !is_safe_agent_id(agent_id) {
+        return Err(RedactionError::crypto("unsafe agent id"));
+    }
+    let bytes = fs::read(key_path(agent_id, key_dir))?;
+    let mut key = [0u8; KEY_LEN];
+    if bytes.len() != KEY_LEN {
+        return Err(RedactionError::crypto("invalid root key length"));
+    }
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
 /// Load (or generate-on-miss) the redaction key for a given agent.
 ///
 /// - On first call: generates a fresh 32-byte key, writes it to
 ///   `<key_dir>/<agent_id>.key` with `0o600` permissions (Unix).
 /// - On subsequent calls: reads the existing key.
-/// - Treats file shorter than 32 bytes as corrupt.
+/// - Treats any file length other than 32 bytes as corrupt.
 pub fn load_or_generate(agent_id: &str, key_dir: &Path) -> Result<[u8; KEY_LEN]> {
     if !is_safe_agent_id(agent_id) {
         return Err(RedactionError::crypto(format!(
@@ -29,17 +65,7 @@ pub fn load_or_generate(agent_id: &str, key_dir: &Path) -> Result<[u8; KEY_LEN]>
     let path = key_path(agent_id, key_dir);
 
     if path.exists() {
-        let bytes = fs::read(&path)?;
-        if bytes.len() != KEY_LEN {
-            return Err(RedactionError::crypto(format!(
-                "key file {} has invalid length {}",
-                path.display(),
-                bytes.len()
-            )));
-        }
-        let mut key = [0u8; KEY_LEN];
-        key.copy_from_slice(&bytes);
-        return Ok(key);
+        return load(agent_id, key_dir);
     }
 
     // Generate fresh key.

@@ -4,6 +4,8 @@
 //!
 //! - **mark_expired** — sets `expired_marker = 1` on TTL-expired rows (cheap UPDATE)
 //! - **purge_expired** — deletes rows that have been expired for `purge_after_expire_days`
+//! Both operations also delete TTL-expired `user_supplied` provenance in the
+//! same transaction; audit counts continue to count mapping rows only.
 //!
 //! The task emits a single [`AuditEvent::VaultGc`] per tick summarising
 //! the counts. Failures are logged via `tracing::error!` and do NOT crash
