@@ -27,9 +27,14 @@ pub enum Class {
 /// Missing keys in a readable, valid config default ON (owner decision D7).
 /// Unreadable config, malformed sections and non-boolean values default OFF.
 pub fn own_channel_configured(home: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(home.join("config.toml")) else {
-        return false;
-    };
+    let path = home.join("config.toml");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => return false,
+        Ok(_) => {}
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else { return false; };
     let Ok(table) = raw.parse::<toml::Table>() else {
         return false;
     };
