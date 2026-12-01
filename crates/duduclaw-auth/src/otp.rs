@@ -80,6 +80,15 @@ pub struct ChannelIdentity {
     pub created_at: String,
 }
 
+/// Verified sender (or Google Chat DM space) and the earliest readable time.
+/// This is authority input, not an authorization to read a transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHistoryChannel {
+    pub channel: String,
+    pub destination: String,
+    pub since: DateTime<Utc>,
+}
+
 /// Self-confirmed chat identity and delivery destination. Times are Unix seconds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatApprovalProof {
@@ -478,6 +487,52 @@ impl UserDb {
             .map_err(|e| format!("row map failed: {e}"))
     }
 
+    /// Read history bindings and account eligibility in one SQLite snapshot.
+    /// Does not migrate or write, so it also works on `open_read_only` handles.
+    /// Google Chat requires a verified principal AND a verified DM destination;
+    /// its cutoff is the later of the two. Invalid times never fall back.
+    pub fn verified_history_channels_with_since(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<VerifiedHistoryChannel>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("WITH identities AS (
+            SELECT i.channel, i.channel_user_id, i.verified_at, i.created_at
+            FROM channel_identities i JOIN users u ON u.id=i.user_id
+            WHERE i.user_id=?1 AND i.verified=1 AND u.status='active'
+              AND u.must_change_password=0
+        )
+        SELECT channel, channel_user_id, verified_at, created_at, NULL
+        FROM identities WHERE channel IN ('telegram','line','slack')
+        UNION ALL
+        SELECT i.channel, d.space_id, i.verified_at, i.created_at, d.verified_at
+        FROM identities i JOIN verified_googlechat_dms d
+          ON i.channel='googlechat' AND d.principal_id=i.channel_user_id
+        WHERE d.user_id=?1
+        ORDER BY 1,2,3,4,5").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([user_id], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, Option<i64>>(2)?, row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))).map_err(|e| e.to_string())?;
+        rows.map(|row| {
+            let (channel, destination, verified_at, created_at, dm_at) =
+                row.map_err(|e| e.to_string())?;
+            let parse = |raw: &str| DateTime::parse_from_rfc3339(raw)
+                .map(|time| time.with_timezone(&Utc))
+                .map_err(|_| "invalid history binding timestamp".to_owned());
+            let mut since = match verified_at {
+                Some(epoch) => DateTime::<Utc>::from_timestamp_micros(epoch)
+                    .ok_or("invalid history binding timestamp")?,
+                None => parse(&created_at)?,
+            };
+            if channel == "googlechat" {
+                since = since.max(parse(dm_at.as_deref().ok_or("missing DM timestamp")?)?);
+            }
+            Ok(VerifiedHistoryChannel { channel, destination, since })
+        }).collect()
+    }
+
     /// The verified identities of `user_id` that a proactive notification /
     /// DM may be addressed to ([`is_dm_destination_channel`]). Every outbound
     /// delivery list uses this; [`Self::verified_channels_for_user`] stays the
@@ -851,6 +906,60 @@ mod tests {
     fn make_user(db: &UserDb) -> User {
         db.create_user("boss@example.com", "Boss", "pw-unused-123456", UserRole::Admin)
             .unwrap()
+    }
+
+    #[test]
+    fn history_channels_use_verified_times_and_read_only_snapshot() {
+        let (db, path) = db();
+        let user = make_user(&db);
+        for (channel, sender, verified) in [("telegram", "123", true),
+            ("line", "U123", true), ("slack", "U456", false),
+            ("discord", "123", true), ("googlechat", "users/123", true)] {
+            db.bind_channel_identity(&user.id, channel, sender, verified).unwrap();
+        }
+        let created = "2026-12-01T01:00:00+00:00";
+        let verified = DateTime::parse_from_rfc3339("2026-12-02T01:00:00.123456Z").unwrap().with_timezone(&Utc);
+        db.conn().execute("UPDATE channel_identities SET created_at=?1,verified_at=?2",
+            params![created, verified.timestamp_micros()]).unwrap();
+        db.conn().execute("UPDATE channel_identities SET verified_at=NULL WHERE channel='line'", []).unwrap();
+        db.record_googlechat_dm("bot", "spaces/AAA", "users/123").unwrap();
+        let dm = DateTime::parse_from_rfc3339("2026-12-02T02:00:00Z").unwrap().with_timezone(&Utc);
+        db.conn().execute("UPDATE verified_googlechat_dms SET verified_at=?1", [dm.to_rfc3339()]).unwrap();
+        let ro = UserDb::open_read_only(path.path()).unwrap();
+        let rows = ro.verified_history_channels_with_since(&user.id).unwrap();
+        assert_eq!(rows, vec![
+            VerifiedHistoryChannel { channel: "googlechat".into(), destination: "spaces/AAA".into(), since: dm },
+            VerifiedHistoryChannel { channel: "line".into(), destination: "U123".into(),
+                since: DateTime::parse_from_rfc3339(created).unwrap().with_timezone(&Utc) },
+            VerifiedHistoryChannel { channel: "telegram".into(), destination: "123".into(), since: verified },
+        ]);
+        db.conn().execute("UPDATE verified_googlechat_dms SET verified_at=?1", [created]).unwrap();
+        assert_eq!(ro.verified_history_channels_with_since(&user.id).unwrap()[0].since, verified);
+        db.unbind_channel_identity("googlechat", "users/123").unwrap();
+        assert_eq!(ro.verified_history_channels_with_since(&user.id).unwrap().len(), 2);
+        db.conn().execute("UPDATE users SET must_change_password=1 WHERE id=?1", [&user.id]).unwrap();
+        assert!(ro.verified_history_channels_with_since(&user.id).unwrap().is_empty());
+        db.conn().execute("UPDATE users SET must_change_password=0,status='suspended' WHERE id=?1", [&user.id]).unwrap();
+        assert!(ro.verified_history_channels_with_since(&user.id).unwrap().is_empty());
+        assert!(ro.verified_history_channels_with_since("missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_channels_reject_corrupt_times_and_missing_schema() {
+        let (db, _path) = db();
+        let user = make_user(&db);
+        db.bind_channel_identity(&user.id, "telegram", "123", true).unwrap();
+        db.conn().execute("UPDATE channel_identities SET verified_at=9223372036854775807", []).unwrap();
+        assert!(db.verified_history_channels_with_since(&user.id).is_err());
+        db.conn().execute("UPDATE channel_identities SET verified_at=NULL,created_at='invalid'", []).unwrap();
+        assert!(db.verified_history_channels_with_since(&user.id).is_err());
+        db.conn().execute("UPDATE channel_identities SET created_at='2026-12-01T00:00:00Z'", []).unwrap();
+        db.bind_channel_identity(&user.id, "googlechat", "users/123", true).unwrap();
+        db.record_googlechat_dm("bot", "spaces/AAA", "users/123").unwrap();
+        db.conn().execute("UPDATE verified_googlechat_dms SET verified_at='invalid'", []).unwrap();
+        assert!(db.verified_history_channels_with_since(&user.id).is_err());
+        db.conn().execute("DROP TABLE verified_googlechat_dms", []).unwrap();
+        assert!(db.verified_history_channels_with_since(&user.id).is_err());
     }
 
     #[test]

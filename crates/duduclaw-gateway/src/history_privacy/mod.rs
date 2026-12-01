@@ -1,6 +1,7 @@
 //! Shared classification for directly bound Viewer/Operator history reads.
 //! This never widens ordinary ACLs or changes who may chat/call an employee.
 pub mod handles;
+pub mod own_channel;
 pub mod projection;
 pub mod read;
 use crate::{
@@ -18,8 +19,28 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class {
     Own,
+    OwnChannel { channel: String, since: String },
     External { channel: String },
     Hidden,
+}
+
+/// Missing keys in a readable, valid config default ON (owner decision D7).
+/// Unreadable config, malformed sections and non-boolean values default OFF.
+pub fn own_channel_configured(home: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(home.join("config.toml")) else {
+        return false;
+    };
+    let Ok(table) = raw.parse::<toml::Table>() else {
+        return false;
+    };
+    match table.get("people") {
+        None => true,
+        Some(toml::Value::Table(people)) => match people.get("own_channel_history") {
+            None => true,
+            Some(value) => value.as_bool().unwrap_or(false),
+        },
+        Some(_) => false,
+    }
 }
 
 /// Explicit false is a migration escape hatch. Missing, unreadable or
