@@ -111,6 +111,16 @@ impl OutboundSender {
         }
     }
 
+    // Timeline traffic keeps FIFO order when capacity is available, but must
+    // never stall model work or the final answer behind capacity/ack waits.
+    fn try_timeline(&self, frame: Outbound, owner: Arc<AtomicU64>) -> Result<(), ()> {
+        let permit = self.control_slots.clone().try_acquire_owned().map_err(|_| ())?;
+        let slot = self.control.try_reserve().map_err(|_| ())?;
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        slot.send(QueuedFrame { frame, owner: Some(owner), sequence, _permit: Some(permit) });
+        Ok(())
+    }
+
     fn progress(&self, message: Message, dropped: Arc<AtomicU64>) -> Result<(), ()> {
         if self.control.is_closed() { return Err(()); }
         if let Some(previous) = self.progress.replace(ProgressFrame { message, dropped }) {
@@ -188,6 +198,12 @@ impl SocketSender {
 fn is_redaction(value: &serde_json::Value) -> bool {
     value.get("type").and_then(serde_json::Value::as_str) == Some("thinking")
         && value.get("kind").and_then(serde_json::Value::as_str) == Some("redacted")
+}
+
+fn is_timeline(value: &serde_json::Value) -> bool {
+    matches!(value.get("type").and_then(serde_json::Value::as_str),
+        Some("step" | "thinking" | "narration"))
+        && (value.get("seq").is_some_and(serde_json::Value::is_u64) || value["type"] == "narration")
 }
 
 fn is_progress(value: &serde_json::Value) -> bool {
@@ -300,6 +316,12 @@ impl TurnSink {
             if is_redaction(&value) { self.tx.finish_progress(&self.progress_dropped); }
             if is_progress(&value) {
                 return self.tx.progress(self.envelope(value), self.progress_dropped.clone());
+            }
+            if is_timeline(&value) && !is_redaction(&value) {
+                return self.tx.try_timeline(Outbound { route: self.route.clone(), identity_notice: None,
+                    message: self.envelope(value), ack: None,
+                    deadline: Some(tokio::time::Instant::now() + SEND_TIMEOUT),
+                }, self.progress_dropped.clone());
             }
             let terminal = is_terminal(&value);
             if !self.wait_ack || is_redaction(&value) {

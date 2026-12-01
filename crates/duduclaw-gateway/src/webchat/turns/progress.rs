@@ -21,7 +21,6 @@ pub(super) struct ProgressInbox {
     pending: Mutex<PendingProgress>,
     ready: tokio::sync::Notify,
     redacted: AtomicBool,
-    overflowed: AtomicBool,
     model: Mutex<Option<String>>,
 }
 
@@ -65,10 +64,6 @@ impl ProgressInbox {
             self.redacted.store(true, Ordering::Release);
         }
         let mut pending = self.pending.lock().unwrap();
-        if self.overflowed.load(Ordering::Acquire) {
-            dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
         let seq = if timeline(&event) {
             pending.next_seq += 1;
             Some(pending.next_seq)
@@ -83,18 +78,14 @@ impl ProgressInbox {
             let evict = pending.events.iter().position(|(_, old)| update(old))
                 .or_else(|| pending.events.iter().position(|(_, old)|
                     matches!(old, ProgressEvent::Step(s) if s.phase == StepPhase::End)))
-                .or_else(|| pending.events.iter().position(|(_, old)| !protected(old)));
+                .or_else(|| pending.events.iter().position(|(_, old)| !protected(old)))
+                .or_else(|| pending.events.iter().position(|(_, old)| matches!(old, ProgressEvent::Narration(_))))
+                // With only redactions left, the atomic barrier still clears
+                // every visible block even if an older marker is evicted.
+                .or_else(|| matches!(&event, ProgressEvent::Thinking(t) if t.kind == ThinkingKind::Redacted).then_some(0));
             if let Some(index) = evict {
                 pending.events.remove(index);
                 dropped.fetch_add(1, Ordering::Relaxed);
-            } else if protected(&event) {
-                // A synchronous callback cannot await capacity (the consumer
-                // can be polling the producer itself). Fail the turn explicitly
-                // rather than silently lose protected events or grow unbounded.
-                self.overflowed.store(true, Ordering::Release);
-                dropped.fetch_add(1, Ordering::Relaxed);
-                self.ready.notify_one();
-                return;
             } else {
                 dropped.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -103,8 +94,6 @@ impl ProgressInbox {
         pending.events.push_back((seq, event));
         self.ready.notify_one();
     }
-
-    pub(super) fn overflowed(&self) -> bool { self.overflowed.load(Ordering::Acquire) }
 
     pub(super) fn try_recv(&self) -> Option<SequencedProgress> {
         self.pending.lock().unwrap().events.pop_front()
@@ -151,7 +140,9 @@ impl ThinkingVisibility {
             let frame = serde_json::json!({
                 "type":"thinking", "phase":"end", "kind":"redacted", "block":block,
             });
-            let _ = sink.send(Message::Text(frame.to_string().into())).await;
+            if sink.send(Message::Text(frame.to_string().into())).await.is_err() {
+                sink.progress_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -202,7 +193,6 @@ mod tests {
         let seq: Vec<u64> = got.iter().filter_map(|(seq, _)| *seq).collect();
         assert!(seq.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(dropped.load(Ordering::Relaxed), 1998);
-        assert!(!inbox.overflowed());
     }
 
     #[test]
@@ -237,43 +227,126 @@ mod tests {
         assert_eq!(pending.events.len(), PROGRESS_CAPACITY);
         assert!(pending.events.iter().all(|(_, event)| protected(event)));
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
-        assert!(!inbox.overflowed());
     }
 
     #[test]
-    fn protected_only_saturation_fails_explicitly_without_unbounded_growth() {
+    fn protected_only_saturation_evicts_oldest_narration_without_unbounded_growth() {
         let inbox = ProgressInbox::default();
         let dropped = AtomicU64::new(0);
         for id in 0..=PROGRESS_CAPACITY { inbox.push(narration(id), &dropped); }
-        assert!(inbox.overflowed());
         assert_eq!(inbox.pending.lock().unwrap().events.len(), PROGRESS_CAPACITY);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
-        for id in 0..PROGRESS_CAPACITY {
+        for id in 1..=PROGRESS_CAPACITY {
             assert!(matches!(inbox.try_recv().unwrap().1, ProgressEvent::Narration(n) if n.id == format!("n{id}")));
         }
     }
 
     #[tokio::test]
+    async fn redaction_only_saturation_keeps_barrier_and_counts_drops() {
+        let inbox = ProgressInbox::default();
+        let dropped = AtomicU64::new(0);
+        let mut visible = ThinkingVisibility::default();
+        assert!(visible.admit(&inbox, "visible"));
+        for id in 0..=PROGRESS_CAPACITY {
+            inbox.push(ProgressEvent::Thinking(ThinkingEvent::new(
+                &format!("r{id}"), ThinkingPhase::End, ThinkingKind::Redacted, "test",
+            )), &dropped);
+        }
+        inbox.push(narration(0), &dropped);
+        assert_eq!(inbox.pending.lock().unwrap().events.len(), PROGRESS_CAPACITY);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(inbox.pending.lock().unwrap().events.front().unwrap().0, Some(2));
+        let (tx, mut rx) = outbound_channel();
+        let mut sink = TurnSink::new(tx, "s", None, "m").acknowledged();
+        // Even clearing all queued markers cannot erase the revocation signal.
+        inbox.finish(&dropped);
+        visible.flush_redaction(&inbox, &mut sink).await;
+        assert!(!visible.admit(&inbox, "later"));
+        let frame = rx.recv().await.unwrap();
+        assert!(frame.ack.is_none());
+        let Message::Text(text) = frame.message else { panic!("text"); };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["kind"], "redacted");
+        assert_eq!(value["block"], "visible");
+    }
+
+    #[tokio::test]
     async fn sequenced_frames_survive_the_socket_progress_slot_and_widget_is_filtered() {
         let (tx, mut rx) = outbound_channel();
-        let mut sink = TurnSink::new(tx, "s", Some("c".into()), "m");
+        let mut sink = TurnSink::new(tx, "s", Some("c".into()), "m").acknowledged();
         let inbox = ProgressInbox::default();
         let mut visible = ThinkingVisibility::default();
         let mut meta = crate::thinking::DoneMetaBuilder::default();
-        for (seq, event) in [(1, narration(0)), (2, step(StepPhase::Start)), (3, narration(1))] {
+        for (seq, event) in [(1, narration(0)), (2, step(StepPhase::Start)),
+            (3, thinking("t0", ThinkingPhase::Start)), (4, narration(1))] {
             forward(Some(seq), event, &inbox, &mut visible, &mut meta,
-                &mut sink, Some("c".into()), false).await.unwrap();
+                &mut sink, Some("c".into()), false).await;
         }
-        forward(Some(4), narration(2), &inbox, &mut visible, &mut meta,
-            &mut sink, Some("c".into()), true).await.unwrap();
+        forward(Some(5), narration(2), &inbox, &mut visible, &mut meta,
+            &mut sink, Some("c".into()), true).await;
         sink.frame(ChatMessage::error_coded("test terminal", "test")).await;
-        for expected in 1..=3 {
-            let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
+        for expected in 1..=4 {
+            let frame = rx.recv().await.unwrap();
+            assert!(frame.ack.is_none());
+            let Message::Text(text) = frame.message else { panic!("text"); };
             let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(frame["seq"], expected);
         }
         let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
         assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["type"], "error");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_timeline_drain_delivers_answer_without_ack_waits() {
+        let (tx, mut rx) = outbound_channel();
+        let mut sink = TurnSink::new(tx, "s", None, "m").acknowledged();
+        let inbox = ProgressInbox::default();
+        let mut visible = ThinkingVisibility::default();
+        let mut meta = crate::thinking::DoneMetaBuilder::default();
+        for id in 0..=PROGRESS_CAPACITY { inbox.push(narration(id), &sink.progress_dropped); }
+        let started = tokio::time::Instant::now();
+        drain(&inbox, &mut visible, &mut meta, &mut sink, None, false).await;
+        assert_eq!(tokio::time::Instant::now(), started);
+        // One inbox eviction, then all frames beyond the socket lane capacity.
+        let expected = 1 + PROGRESS_CAPACITY - super::super::outbound::CONTROL_CAPACITY;
+        assert_eq!(sink.progress_dropped.load(Ordering::Relaxed), expected as u64);
+        let answer = tokio::spawn(async move {
+            sink.send(Message::Text(r#"{"type":"assistant_done","content":"answer"}"#.into())).await
+        });
+        for expected_seq in 2..=super::super::outbound::CONTROL_CAPACITY + 1 {
+            let frame = rx.recv().await.unwrap();
+            assert!(frame.ack.is_none());
+            let Message::Text(text) = frame.message else { panic!("text"); };
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["seq"], expected_seq);
+        }
+        let frame = rx.recv().await.unwrap();
+        let Message::Text(text) = &frame.message else { panic!("text"); };
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(value["type"], "assistant_done");
+        assert_eq!(value["content"], "answer");
+        assert_eq!(value["progress_dropped"], expected);
+        assert!(frame.ack.is_some());
+        assert!(!answer.is_finished());
+        let accepting = futures_util::sink::unfold((), |(), _: Message| async { Ok::<_, ()>(()) });
+        frame.deliver(&mut BoundedSocketSink(Box::pin(accepting))).await.unwrap();
+        answer.await.unwrap().unwrap();
+        assert_eq!(tokio::time::Instant::now(), started);
+    }
+
+    #[tokio::test]
+    async fn closed_timeline_sink_counts_drops_and_drain_continues() {
+        let (tx, rx) = outbound_channel();
+        drop(rx);
+        let mut sink = TurnSink::new(tx, "s", None, "m").acknowledged();
+        let inbox = ProgressInbox::default();
+        let mut visible = ThinkingVisibility::default();
+        let mut meta = crate::thinking::DoneMetaBuilder::default();
+        inbox.push(narration(0), &sink.progress_dropped);
+        inbox.push(step(StepPhase::Start), &sink.progress_dropped);
+        inbox.push(thinking("t0", ThinkingPhase::Start), &sink.progress_dropped);
+        drain(&inbox, &mut visible, &mut meta, &mut sink, None, false).await;
+        assert!(inbox.try_recv().is_none());
+        assert_eq!(sink.progress_dropped.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
@@ -319,7 +392,7 @@ mod tests {
     }
 }
 
-/// Drain accepted events before a terminal, including an explicit overflow.
+/// Drain accepted events best-effort without delaying the answer for socket acks.
 pub(super) async fn drain(
     progress: &ProgressInbox,
     visibility: &mut ThinkingVisibility,
@@ -327,12 +400,11 @@ pub(super) async fn drain(
     sink: &mut TurnSink,
     conv: Option<String>,
     widget: bool,
-) -> Result<(), ()> {
+) {
     while let Some((seq, event)) = progress.try_recv() {
         visibility.flush_redaction(progress, sink).await;
-        forward(seq, event, progress, visibility, meta, sink, conv.clone(), widget).await?;
+        forward(seq, event, progress, visibility, meta, sink, conv.clone(), widget).await;
     }
-    Ok(())
 }
 
 /// Forward one sequenced event without allowing widget narration or bypassing
@@ -346,11 +418,11 @@ pub(super) async fn forward(
     sink: &mut TurnSink,
     conv_nonce: Option<String>,
     widget_visitor: bool,
-) -> Result<(), ()> {
+) {
     use crate::channel_reply::ProgressEvent;
     let content = ev.to_display();
     let msg = match ev {
-        ProgressEvent::ModelInfo { .. } => return Ok(()),
+        ProgressEvent::ModelInfo { .. } => return,
         ProgressEvent::ToolUse { tool, detail } => ChatMessage::Progress {
             content, kind: Some("tool".into()), tool: Some(tool), detail,
             conv: conv_nonce.clone(),
@@ -372,10 +444,10 @@ pub(super) async fn forward(
         // nothing at all.
         ProgressEvent::Thinking(t) => {
             let widget = widget_visitor;
-            if widget { return Ok(()); }
+            if widget { return; }
             if !thinking_visibility.admit(progress, &t.block_id) {
                 sink.progress_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(());
+                return;
             }
             thinking_meta.observe(&t);
             match thinking_frame(t, conv_nonce.clone(), widget) {
@@ -385,14 +457,14 @@ pub(super) async fn forward(
                     }
                     frame
                 },
-                None => return Ok(()),
+                None => return,
             }
         }
         ProgressEvent::Narration(event) => match narration_frame(
             event, seq, conv_nonce.clone(), widget_visitor,
         ) {
             Some(frame) => frame,
-            None => return Ok(()),
+            None => return,
         },
         // C-P1: structured step boundary → dedicated `step` frame.
         ProgressEvent::Step(step) => ChatMessage::Step {
@@ -405,6 +477,9 @@ pub(super) async fn forward(
             conv: conv_nonce.clone(),
         },
     };
-    let json = serde_json::to_string(&msg).map_err(|_| ())?;
-    sink.send(Message::Text(json.into())).await
+    let sent = match serde_json::to_string(&msg) {
+        Ok(json) => sink.send(Message::Text(json.into())).await,
+        Err(_) => Err(()),
+    };
+    if sent.is_err() { sink.progress_dropped.fetch_add(1, Ordering::Relaxed); }
 }

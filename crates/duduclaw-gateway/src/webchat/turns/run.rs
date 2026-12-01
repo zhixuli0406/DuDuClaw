@@ -353,16 +353,6 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     let mut thinking_visibility = super::progress::ThinkingVisibility::default();
     let (reply, deliberate_silence) = loop {
         thinking_visibility.flush_redaction(&progress, &mut sink).await;
-        if progress.overflowed() {
-            if super::progress::drain(
-                &progress, &mut thinking_visibility, &mut thinking_meta,
-                &mut sink, conv_nonce.clone(), is_widget_visitor(&auth_user),
-            ).await.is_err() { return; }
-            sink.frame(ChatMessage::error_coded(
-                "工作過程事件過多，請重試此回合。", "progress_overflow",
-            )).await;
-            return;
-        }
         tokio::select! {
             r = &mut work => break r,
             Some((stored_sid, id)) = accepted_rx.recv() => {
@@ -378,10 +368,10 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 }
             }
             (seq, ev) = progress.recv() => {
-                if super::progress::forward(
+                super::progress::forward(
                     seq, ev, &progress, &mut thinking_visibility, &mut thinking_meta,
                     &mut sink, conv_nonce.clone(), is_widget_visitor(&auth_user),
-                ).await.is_err() { return; }
+                ).await;
             }
         }
     };
@@ -417,25 +407,10 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     }
     // Drain events accepted before the producer completed, after the delivery
     // fence and credential check. Never await between completion and the fence.
-    if progress.overflowed() {
-        guarded.refuse_delivery();
-        thinking_visibility.flush_redaction(&progress, &mut sink).await;
-        if super::progress::drain(
-            &progress, &mut thinking_visibility, &mut thinking_meta,
-            &mut sink, conv_nonce.clone(), is_widget_visitor(&auth_user),
-        ).await.is_err() { return; }
-        sink.frame(ChatMessage::error_coded(
-            "工作過程事件過多，請重試此回合。", "progress_overflow",
-        )).await;
-        return;
-    }
-    if super::progress::drain(
+    super::progress::drain(
         &progress, &mut thinking_visibility, &mut thinking_meta,
         &mut sink, conv_nonce.clone(), is_widget_visitor(&auth_user),
-    ).await.is_err() {
-        guarded.refuse_delivery();
-        return;
-    }
+    ).await;
     let actual_model = progress.finish(&sink.progress_dropped);
     thinking_visibility.flush_redaction(&progress, &mut sink).await;
     for notice in crate::computer_watch_links::delivery::take_pending(&mut watch_rx) {

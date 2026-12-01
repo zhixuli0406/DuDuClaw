@@ -68,11 +68,3 @@ Showing thinking does not change cost. Thinking tokens are billed by the provide
 
 - Runtimes start reporting thinking in a later release. Until then WebChat shows the timer for every reply, and the "Thought for" line has no tokens and nothing to expand.
 - `assistant_done` carries `thinking: {tokens, blocks, kinds}` only when thinking frames were sent in that turn.
-
-## Work process protocol (transport stage)
-
-WebChat now reserves a separate `narration` frame for explanations between tool calls. It does not append these explanations to the answer. Narration, tool steps and thinking events carry a per-turn increasing `seq`; older clients can ignore the new frame and fields. Narration and thinking are not sent to public-widget visitors. Messaging channels do not forward narration.
-
-The callback queue holds at most 256 pending events in arrival order. Thinking updates coalesce by block; keepalive, task-board and interim updates keep only the newest snapshot of each kind. Under pressure, the queue evicts the oldest thinking update first, then a step end, then another unprotected event. Accepted narration and redaction events are protected. If the queue fills entirely with protected events and another protected event arrives, the turn fails explicitly with `progress_overflow`, rather than growing without a bound. Coalesced or refused events count toward `progress_dropped`. Sequenced frames use the socket's bounded ordered control lane; redaction still clears previously visible thinking blocks.
-
-This stage only supplies types and transport. Runtime narration producers, outbound narration checks, display-level filtering, timeline UI and persistence follow separately. Narration producers must supply text only after masking, CONTRACT checks and truncation; withheld narration carries no text. Claude CLI, Codex and OpenAI-compatible/direct-API tool loops are the planned sources. `assistant_done.process` is optional and remains absent at this stage; it does not yet reconcile or save a timeline.
