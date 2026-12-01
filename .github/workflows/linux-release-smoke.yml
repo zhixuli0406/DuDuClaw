@@ -76,32 +76,12 @@ jobs:
         env:
           PKG_CONFIG_ALLOW_CROSS: 1
 
-      # TEMP RM-230 diagnostics: remove after the cross image cause is confirmed.
-      - name: Diagnose Linux dynamic exports
-        continue-on-error: true
-        env:
-          CROSS_DEBUG: 1
-          PKG_CONFIG_ALLOW_CROSS: 1
-        run: |
-          set -euo pipefail
-          cross --version
-          cross rustc --locked --release --target ${{ matrix.target }} -p duduclaw-cli --bin duduclaw --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl -- --print link-args 2>&1 | tee "$RUNNER_TEMP/rm230-link-args.log"
-          docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}'
-          grep -E -- '-rdynamic|-Wl,-E|--export-dynamic|--dynamic-list' "$RUNNER_TEMP/rm230-link-args.log" || true
-          readelf --dyn-syms -W target/${{ matrix.target }}/release/duduclaw > "$RUNNER_TEMP/rm230-dynsyms.txt"
-          # Include the visibility header and a sample of defined global/weak exports.
-          awk 'NR <= 4 || ($7 != "UND" && ($5 == "GLOBAL" || $5 == "WEAK") && ++n <= 30)' "$RUNNER_TEMP/rm230-dynsyms.txt"
-
       - name: Package Linux binaries and check glibc baseline
         if: runner.os == 'Linux'
         # Unprivileged: no signing key is passed (the packager refuses one under
         # CI), so F metadata signing is skipped; only the unsigned tarball and
         # the glibc baseline check run.
         run: python3 scripts/package-linux-release.py --target ${{ matrix.target }} --skip-build --output-dir .
-
-      - name: Start x86_64 binary on Ubuntu 22.04 (glibc 2.35)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: docker run --rm -v "$PWD/target/x86_64-unknown-linux-gnu/release:/b:ro" ubuntu:22.04 /b/duduclaw --version
 
       - name: Guard x86_64 dynamic symbol count
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -111,9 +91,33 @@ jobs:
           echo "x86_64 dynamic symbol table lines: $count (must be < 2000)"
           test "$count" -lt 2000
 
+      - name: Start x86_64 binary on Ubuntu 22.04 (glibc 2.35)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: docker run --rm -v "$PWD/target/x86_64-unknown-linux-gnu/release:/b:ro" ubuntu:22.04 /b/duduclaw --version
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: duduclaw-${{ matrix.target }}-smoke
           path: target/${{ matrix.target }}/release/duduclaw
           if-no-files-found: error
           retention-days: 3
+
+      # TEMP RM-230 diagnostics: remove after the cross image cause is confirmed.
+      - name: Diagnose Linux dynamic exports
+        continue-on-error: true
+        env:
+          CROSS_DEBUG: 1
+          PKG_CONFIG_ALLOW_CROSS: 1
+        run: |
+          set -euo pipefail
+          cross --version
+          cross rustc --locked --release --target ${{ matrix.target }} -p duduclaw-cli --bin duduclaw --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl -- --print link-args 2>&1 | tee "$RUNNER_TEMP/rm230-link-args-default.log"
+          grep -E -- '-rdynamic|-Wl,-E|--export-dynamic|--dynamic-list|--version-script' "$RUNNER_TEMP/rm230-link-args-default.log" || true
+          readelf --dyn-syms -W target/${{ matrix.target }}/release/duduclaw | wc -l
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map" cross rustc --locked --release --target x86_64-unknown-linux-gnu -p duduclaw-cli --bin duduclaw --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl -- --print link-args 2>&1 | tee "$RUNNER_TEMP/rm230-link-args-version-script.log"
+          grep -E -- '--version-script' "$RUNNER_TEMP/rm230-link-args-version-script.log" || true
+          readelf --dyn-syms -W target/x86_64-unknown-linux-gnu/release/duduclaw | wc -l
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}'
+          # Include the visibility header and a sample of defined global/weak exports.
+          readelf --dyn-syms -W target/${{ matrix.target }}/release/duduclaw > "$RUNNER_TEMP/rm230-dynsyms.txt"
+          awk 'NR <= 4 || ($7 != "UND" && ($5 == "GLOBAL" || $5 == "WEAK") && ++n <= 30)' "$RUNNER_TEMP/rm230-dynsyms.txt"

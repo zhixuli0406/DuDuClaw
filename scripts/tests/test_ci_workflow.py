@@ -90,8 +90,10 @@ class CiWorkflowTests(unittest.TestCase):
                        "-- --print link-args", "docker image ls", "readelf --dyn-syms -W",
                        "-rdynamic", "-Wl,-E", "--export-dynamic", "--dynamic-list"):
             self.assertIn(needle, diagnostics["run"])
-        rustc_line = next(line for line in diagnostics["run"].splitlines()
-                          if line.strip().startswith("cross rustc "))
+        rustc_lines = [line.strip() for line in diagnostics["run"].splitlines()
+                       if "cross rustc " in line and "--print link-args" in line]
+        self.assertEqual(len(rustc_lines), 2)
+        rustc_line = rustc_lines[0]
         command = shlex.split(rustc_line.replace("${{ matrix.target }}", "TARGET"))
         self.assertEqual(command[:command.index("2>&1")], [
             "cross", "rustc", "--locked", "--release", "--target", "TARGET",
@@ -100,8 +102,13 @@ class CiWorkflowTests(unittest.TestCase):
             "--", "--print", "link-args",
         ])
         self.assertEqual(command.count("-p"), 1)
+        version_script_line = rustc_lines[1]
+        self.assertIn('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map"',
+                      version_script_line)
+        self.assertIn("--target x86_64-unknown-linux-gnu", version_script_line)
+        self.assertIn("grep -E -- '--version-script'", diagnostics["run"])
+        self.assertEqual(diagnostics["run"].count("readelf --dyn-syms -W"), 3)
         self.assertEqual(diagnostics["env"]["CROSS_DEBUG"], "1")
-        self.assertNotIn("--version-script", diagnostics["run"])
         guard = next(s for s in steps if s.get("name") == "Guard x86_64 dynamic symbol count")
         self.assertNotIn("continue-on-error", guard)
         self.assertEqual(guard["if"], "matrix.target == 'x86_64-unknown-linux-gnu'")
@@ -109,8 +116,12 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("readelf --dyn-syms -W target/x86_64-unknown-linux-gnu/release/duduclaw | wc -l", guard["run"])
         self.assertIn('test "$count" -lt 2000', guard["run"])
         build = next(s for s in steps if "--build-only" in s.get("run", ""))
-        self.assertGreater(steps.index(diagnostics), steps.index(build))
-        self.assertGreater(steps.index(guard), steps.index(build))
+        start = next(s for s in steps if s.get("name", "").startswith("Start x86_64"))
+        upload = next(s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertLess(steps.index(build), steps.index(guard))
+        self.assertLess(steps.index(guard), steps.index(start))
+        self.assertLess(steps.index(start), steps.index(upload))
+        self.assertLess(steps.index(upload), steps.index(diagnostics))
 
     def test_cross_forwards_x64_target_rustflags_with_default_images(self):
         config = tomllib.loads((ROOT / "Cross.toml").read_text())
@@ -156,7 +167,7 @@ class CiWorkflowTests(unittest.TestCase):
         # cache writers from being introduced into this unprivileged PR build.
         extra_names = {"Diagnose Linux dynamic exports", "Guard x86_64 dynamic symbol count",
                        "Start x86_64 binary on Ubuntu 22.04 (glibc 2.35)"}
-        self.assertEqual([s for s in smoke["steps"][1:-1]
+        self.assertEqual([s for s in smoke["steps"][1:-2]
                           if s.get("name") not in extra_names], expected)
         for prefix in ("actions/checkout@", "actions/upload-artifact@"):
             def action(job):
