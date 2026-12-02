@@ -1,5 +1,11 @@
 # Dashboard settings map (v1.86.0)
 
+## Standing mail settings (v1.87.0 matcher foundation)
+
+`[approval.standing_send]` is disabled by default. The matcher reads `enabled` (default `false`), `max_daily_per_grant` (20; range 1–200), `max_grants_per_user` (10; 1–50), `max_valid_days` (90; 1–365), and `enabled_ack = { by, at }`. Enabling requires an active Admin's risk acknowledgement through the dedicated RPC, supplied by the separate management package; do not enable by hand-editing TOML. Missing, malformed, disabled or unacknowledged settings cannot authorize a send. Consumption rechecks these conditions, including whether the acknowledging Admin remains active.
+
+The daily bucket uses `[general].company_timezone`; unset means UTC, while an invalid timezone sends the request back to individual confirmation. These checks do not create grants or enable the future settings UI. See [conditional standing mail](../features/05-security-defense.md#conditional-standing-mail-authorization-v1870-foundation) for transport limits.
+
 ## Member self-create settings (Enterprise, v1.87.0 foundation)
 
 This package provides Admin settings and company-template opening RPCs. The member creation flow and its dashboard controls are delivered in later packages; enabling this policy alone does not make that flow available.

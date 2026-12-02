@@ -199,6 +199,22 @@ pub(crate) async fn push_guarded(
     receipt
 }
 
+/// Provider-confirmed standing mail uses the same owner-only notice path.
+pub(crate) async fn push_standing_send_notice(
+    home: &Path, user_id: &str, agent: &str,
+    recipients: &crate::approval::standing_send::Recipients,
+    subject: &serde_json::Value, at: chrono::DateTime<chrono::Utc>,
+) {
+    let facts = serde_json::json!({"員工":agent,"收件人":recipients,"主旨":subject,"時間":at.to_rfc3339()});
+    let facts = crate::google_workspace::native_confirmation::escaped(&facts);
+    let link = crate::deep_link::public_dashboard_base_url(home)
+        .map(|base| format!("管理或撤銷授權：{}/my-connections", base.trim_end_matches('/')))
+        .unwrap_or_else(|| "請開啟管理介面的「我的連線」（/my-connections）管理或撤銷授權。".into());
+    push_person_notice(home, user_id, &format!(
+        "已依常設寄信授權寄出一封郵件。\n{facts}\n{link}"
+    )).await;
+}
+
 /// A personal connection status is a notice, not a decision: do not invent
 /// approval buttons. Destinations come from this active user's verified
 /// links; token lookup and plain sending reuse the established DM path.

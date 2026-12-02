@@ -399,15 +399,19 @@ impl ApprovalStore {
     }
 
     pub(super) async fn insert(&self, rec: &ApprovalRecord) -> Result<(), String> {
-        self.insert_row(rec, false).await.map(|_| ())
+        self.insert_row(rec, false, false).await.map(|_| ())
+    }
+
+    pub(super) async fn insert_owner(&self, rec: &ApprovalRecord) -> Result<(), String> {
+        self.insert_row(rec, false, true).await.map(|_| ())
     }
 
     /// Insert unless a row with the same id exists. Returns true when inserted.
     pub(super) async fn insert_if_absent(&self, rec: &ApprovalRecord) -> Result<bool, String> {
-        self.insert_row(rec, true).await
+        self.insert_row(rec, true, false).await
     }
 
-    async fn insert_row(&self, rec: &ApprovalRecord, if_absent: bool) -> Result<bool, String> {
+    async fn insert_row(&self, rec: &ApprovalRecord, if_absent: bool, owner: bool) -> Result<bool, String> {
         require_credential_free_payload(&rec.payload)?;
         if let Some(answer) = &rec.answer {
             require_credential_free_payload(answer)?;
@@ -537,6 +541,11 @@ impl ApprovalStore {
             if inserted && quarantine_bus.is_some() {
                 Self::insert_quarantine_creation_event(&tx, rec)?;
             }
+            if inserted && owner {
+                let home = self.db_path.as_deref().and_then(Path::parent)
+                    .ok_or("standing matching requires durable owner storage")?;
+                super::standing_send::matcher::decide_in_transaction(&tx, home, rec)?;
+            }
             duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
             commit_live_write(tx)?;
             Ok::<_, String>(inserted)
@@ -547,9 +556,12 @@ impl ApprovalStore {
                 .map_err(|e| format!("detach quarantine event store: {e}"))?;
         }
         let inserted = result?;
+        let emitted = if inserted && owner {
+            record_in_connection(&conn, &rec.id)?.ok_or("owner approval disappeared")?
+        } else { rec.clone() };
         drop(conn);
         if inserted && quarantine_bus.is_none() {
-            self.emit_lifecycle("approval.created", rec, rec.status).await;
+            self.emit_lifecycle("approval.created", &emitted, emitted.status).await;
         }
         Ok(inserted)
     }

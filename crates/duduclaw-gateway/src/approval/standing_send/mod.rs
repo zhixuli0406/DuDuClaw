@@ -6,6 +6,11 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod store;
+pub(crate) mod matcher;
+pub(crate) use matcher::accepts;
+
+#[cfg(test)]
+mod tests;
 
 macro_rules! stored_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {

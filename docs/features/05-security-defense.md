@@ -1,5 +1,13 @@
 # Security Defense
 
+## Conditional standing mail authorization (v1.87.0 foundation)
+
+Standing mail is off by default. After an active Admin acknowledges the risk and enables it through the dedicated settings flow, a scheduled owner confirmation can supply a conditional grant. The matcher requires the same employee, tool, sending account, named schedule/rule and revision, skill name/hash when present, exact normalized To/Cc/Bcc groups and approved subject pattern. Attachments are excluded. A subject prefix is anchored at the start and limited to 200 characters.
+
+Each matching request still creates a fresh payload-bound approval. The approval decision and daily allowance reservation commit in one SQLite writer transaction, using the company timezone (UTC when unset; an invalid zone refuses authorization). Before single-use consumption, the feature, active Admin acknowledgement, owner access, source receipt, policy, grant state/epoch and expiry are checked again. Gmail also rechecks after refreshing the account and MIME, immediately before sending. A mismatch retains the normal confirmation card with an explanation. Each confirmed Gmail send records its message ID and sends an owner notice with employee, recipients, subject, time and the authorization management link.
+
+This package provides matching/consumption; grant-management RPCs and UI are delivered separately. Legacy `mail_send` only queues an outbox draft and supplies no attested sending account, so it retains individual confirmation even if arguments claim an account. Ambiguous recipient syntax also retains individual confirmation. Notification delivery follows the existing personal-notice transport; a send receipt is not proof that a channel delivered its notice.
+
 ## Department grants and main employee access (Enterprise, v1.86.0)
 
 Department authority comes from an Admin's explicit grant to an active Manager and the official org chart department, which must agree with the employee's own settings. A member's department label or an employee's self-edited settings cannot expand it. The main AI employee and all personal employees are excluded from department grants; owners retain their existing personal-employee access. Missing or unreadable authority grants no access.

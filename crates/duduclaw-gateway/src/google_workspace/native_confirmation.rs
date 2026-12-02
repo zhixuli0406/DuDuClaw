@@ -77,6 +77,7 @@ pub(crate) struct HostContext {
     incarnation: String,
     recipient_policy: String,
     owner_snapshot: Option<crate::google_identity::owner_snapshot::OwnerSnapshot>,
+    consumed_approval: tokio::sync::Mutex<Option<crate::approval::ApprovalId>>,
 }
 impl HostContext {
     pub(crate) fn new(home: &Path, agent: &str, account: String) -> Result<Self, String> {
@@ -89,7 +90,8 @@ impl HostContext {
         if owner_snapshot.as_ref().is_some_and(|owner| owner.email != account) {
             return Err("Google 負責人帳號已變更，請重新確認。".into());
         }
-        Ok(Self { home: home.to_owned(), agent: agent.into(), account, policy, incarnation, recipient_policy, owner_snapshot })
+        Ok(Self { home: home.to_owned(), agent: agent.into(), account, policy, incarnation, recipient_policy, owner_snapshot,
+            consumed_approval:tokio::sync::Mutex::new(None) })
     }
     fn incarnation(home: &Path, agent: &str) -> Result<String, String> {
         crate::decision_notify::open_user_db_read_only(home)?
@@ -117,10 +119,12 @@ impl HostContext {
         Ok(())
     }
     pub(crate) async fn confirm(&self, tool: &str, snapshot: &Value, recipients: &[String]) -> Result<(), String> {
+        let mut consumed = self.consumed_approval.lock().await;
+        if consumed.is_some() { return Err("此操作已消耗確認，不可重複執行。".into()); }
         validate_snapshot(snapshot, recipients)?;
         self.current()?;
-        // A block still wins. No allow, Admin scope or workflow standing grant
-        // can bypass the fresh request below.
+        // A block still wins. Conditional standing mail still creates a fresh
+        // payload-bound card and consumes it through the same action gate.
         let dir = crate::ephemeral::resolve_agent_dir(&self.home, &self.agent)
             .unwrap_or_else(|| self.home.join("agents").join(&self.agent));
         let rules = duduclaw_core::agent_toml::load_action_rules(&dir);
@@ -158,7 +162,24 @@ impl HostContext {
         }
         self.current()?;
         action_grant::verify_and_consume(&broker, &id, &grant).await
-            .map_err(|_| "核准已失效或已使用，請重新確認。".to_owned())
+            .map_err(|_| "核准已失效或已使用，請重新確認。".to_owned())?;
+        if tool == "gmail_send_draft" { *consumed = Some(id); }
+        Ok(())
+    }
+
+    pub(crate) async fn recheck_mail(&self) -> Result<(), String> {
+        self.current()?;
+        let consumed = self.consumed_approval.lock().await;
+        let id = consumed.as_ref().ok_or("缺少本次寄信確認。")?;
+        let broker = ApprovalBroker::open(&self.home)?;
+        crate::approval::standing_send::matcher::recheck_consumed(&broker, id).await
+    }
+
+    pub(crate) async fn mail_sent(&self, message: &str) -> Result<(), String> {
+        let consumed = self.consumed_approval.lock().await;
+        let id = consumed.as_ref().ok_or("缺少本次寄信確認。")?;
+        let broker = ApprovalBroker::open(&self.home)?;
+        crate::approval::standing_send::matcher::sent(&broker, id, message).await
     }
 }
 

@@ -498,7 +498,9 @@ impl super::ApprovalBroker {
             && super::owner_confirm::eligible(&home, &record).is_none() {
             return Ok(None);
         }
-        self.store.insert(&record).await?;
+        // Card, conditional standing decision and daily use share one writer
+        // transaction. The gateway's exact source receipt was saved above.
+        self.store.insert_owner(&record).await?;
         Ok(Some(record.id))
     }
 }
