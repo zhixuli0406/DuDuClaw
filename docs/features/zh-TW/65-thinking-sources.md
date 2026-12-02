@@ -6,7 +6,7 @@
 
 | Runtime | 顯示什麼 | 請求什麼時候會改 | 工具間說明 |
 |---|---|---|---|
-| Claude CLI | 即時思考文字（CLI 有給時）、持續更新的 token 估計、被加密的區塊、整輪思考 token 總數 | 只有讀者能看文字時才加 `--include-partial-messages`；Claude Code ≥ 2.1.317（暫定門檻）或版本未知時，另加 `--thinking-display summarized` 要求摘要；本版本在 Linux 受保護模式不要求思考摘要 | 出站閘已建立，來源尚未接上 |
+| Claude CLI | 即時思考文字（CLI 有給時）、持續更新的 token 估計、被加密的區塊、整輪思考 token 總數 | 只有讀者能看文字時才加 `--include-partial-messages`；Claude Code ≥ 2.1.317（暫定門檻）或版本未知時，另加 `--thinking-display summarized` 要求摘要；本版本在 Linux 受保護模式不要求思考摘要 | 主執行緒的 assistant 文字移除思考標籤後暫存，工具呼叫時先經出站閘送出再送步驟；result 丟棄待送的答案。summarized thinking 中的長說明沿用既有思考來源 |
 | Codex CLI | 每個完成的 `reasoning` JSONL 項目到達即送推理摘要；執行後補推理 token | 只有讀者能看文字時才加 `-c model_reasoning_summary=auto` | 已完成且標記 `phase=commentary` 或 `channel=analysis` 的 `agent_message`，經說明出站閘送出 |
 | OpenAI 相容 API（DeepSeek、Qwen、vLLM、OpenRouter 等） | 模型原文推理（`reasoning_content`、`reasoning`，或答案開頭的 `<think>…</think>`）；去識別化開啟時才顯示文字 | 沒有文字讀者時一律不改；有的話工具迴圈改用串流，推理邊寫邊出現 | 出站閘已建立，來源尚未接上 |
 | Anthropic Direct API | 思考摘要、未提供摘要與被加密的區塊，呼叫結束後出現 | 只有讀者能看文字、而且模型本來每次都會思考（Opus 5／5.5、Sonnet 5／5.5、Haiku 5.5、Fable、Mythos）時，才要求摘要顯示，費用不變 | 出站閘已建立，來源尚未接上 |

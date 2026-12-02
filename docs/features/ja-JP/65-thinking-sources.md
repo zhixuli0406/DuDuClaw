@@ -6,7 +6,7 @@ runtime がリクエストを変えるのは、そのターンを読む人が思
 
 | Runtime | 表示されるもの | リクエストが変わる条件 | ツール間の説明 |
 |---|---|---|---|
-| Claude CLI | リアルタイムの思考テキスト（CLI が返す場合）、随時更新されるトークン推定、暗号化されたブロック、ターン全体の思考トークン数 | テキストを読める読者のときだけ `--include-partial-messages` を追加。Claude Code ≥ 2.1.317（暫定の最低バージョン）またはバージョン不明時は `--thinking-display summarized` で要約を要求。このバージョンでは Linux の保護モードで思考の要約を要求しません | 出力ゲート追加済み。生成元は未接続 |
+| Claude CLI | リアルタイムの思考テキスト（CLI が返す場合）、随時更新されるトークン推定、暗号化されたブロック、ターン全体の思考トークン数 | テキストを読める読者のときだけ `--include-partial-messages` を追加。Claude Code ≥ 2.1.317（暫定の最低バージョン）またはバージョン不明時は `--thinking-display summarized` で要約を要求。このバージョンでは Linux の保護モードで思考の要約を要求しません | メインスレッドの assistant テキストから思考タグを除いて保留し、ツール呼び出し時に出力ゲート経由でステップの前に送信。result では保留中の回答を破棄。summarized thinking 内の長い進捗説明は既存の思考ストリームで処理 |
 | Codex CLI | 完了した `reasoning` JSONL アイテムの到着時に要約を送信し、実行後に推論トークンを補完 | テキストを読める読者のときだけ `-c model_reasoning_summary=auto` を追加 | `phase=commentary` または `channel=analysis` の完了済み `agent_message` を説明の送信前チェック経由で送信 |
 | OpenAI 互換 API（DeepSeek、Qwen、vLLM、OpenRouter など） | モデル自身の推論（`reasoning_content`、`reasoning`、または回答冒頭の `<think>…</think>`）。匿名化が有効なときだけテキストを表示 | テキストの読者がいなければ変更なし。いる場合はツールループがストリーミングに切り替わり、推論が書かれるそばから表示される | 出力ゲート追加済み。生成元は未接続 |
 | Anthropic Direct API | 思考の要約、要約なし・暗号化されたブロック（呼び出し後） | テキストを読める読者がいて、かつ毎回思考するモデル（Opus 5／5.5、Sonnet 5／5.5、Haiku 5.5、Fable、Mythos）のときだけ要約表示を要求。費用は変わらない | 出力ゲート追加済み。生成元は未接続 |
