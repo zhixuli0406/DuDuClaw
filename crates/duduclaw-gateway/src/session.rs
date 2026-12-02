@@ -410,6 +410,22 @@ impl SessionManager {
         // when the title was last generated so the titler can refresh it after
         // the conversation moves on.
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN continued_from TEXT", []);
+        // A channel clear rekeys its old conversation; a later conversation
+        // may reuse that raw id. Keep backlinks on the original row and drop
+        // them on hard deletion, including bulk erasure paths.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_continued_from
+                 ON sessions(continued_from) WHERE continued_from IS NOT NULL;
+             CREATE TRIGGER IF NOT EXISTS sessions_continued_from_rekey
+                 AFTER UPDATE OF id ON sessions WHEN OLD.id != NEW.id BEGIN
+                 UPDATE sessions SET continued_from=NEW.id WHERE continued_from=OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS sessions_continued_from_delete
+                 AFTER DELETE ON sessions BEGIN
+                 UPDATE sessions SET continued_from=NULL WHERE continued_from=OLD.id;
+             END;"
+        ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN titled_through_turn INTEGER NOT NULL DEFAULT 0",
             [],
@@ -830,6 +846,46 @@ impl SessionManager {
             false,
         )
         .await
+    }
+
+    /// Create a continuation and its first notice atomically. The caller's
+    /// final authority/source fence and mandatory audit run before commit;
+    /// every failure rolls back both rows. Never writes the source session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_continued_session(
+        &self, session_id: &str, agent: &str, user: &str, source: &str, content: &str,
+        users: &duduclaw_auth::UserDb, generation: u64,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> std::result::Result<(), String> + Send,
+    ) -> std::result::Result<(), String> {
+        let mut conn = self.acquire().await;
+        let deadline = std::time::Instant::now() + duduclaw_auth::ACL_DELIVERY_WAIT;
+        let result = users.with_acl_generation(generation, || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { return Err("history authority changed; refresh".into()); }
+            conn.busy_timeout(duduclaw_auth::busy_timeout_at_least(remaining))
+                .map_err(|_| "session not found")?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| "session not found")?;
+            crate::isolation_label_stores::check_label_writable_at(&tx, agent)?;
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [session_id], |r| r.get(0)).map_err(|_| "session not found")?;
+            if exists { return Err("session not found".into()); }
+            let now = chrono::Utc::now().to_rfc3339();
+            crate::session_origin::store::insert_or_stamp(&tx, session_id, agent,
+                &crate::session_origin::SessionOrigin::webchat_user(user), false, &now)
+                .map_err(|_| "session not found")?;
+            let tokens = content.chars().count().div_ceil(4) as u32;
+            tx.execute("UPDATE sessions SET continued_from=?2,total_tokens=?3 WHERE id=?1",
+                params![session_id, source, tokens]).map_err(|_| "session not found")?;
+            tx.execute("INSERT INTO session_messages(session_id,role,content,tokens,timestamp,hidden,notice_kind) VALUES (?1,'assistant',?2,?3,?4,0,?5)",
+                params![session_id, content, tokens, now, crate::session_notice::NoticeKind::ContinuedFrom.as_str()])
+                .map_err(|_| "session not found")?;
+            commit(tx)
+        }).map_err(|_| "history authority changed; refresh");
+        if let Err(error) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+            tracing::warn!(%error, "Session timeout restore failed after continuation");
+        }
+        result?
     }
 
     /// Append a message to the session and update token count.

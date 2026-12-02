@@ -1,3 +1,12 @@
+## 本人通道接續（158-P4；實作待驗證）
+
+- `chat.sessions.continue {session_id}` 經 `history_session_access_in`（含 personal gate），再獨立驗證 `OwnChannels`；Full 的 `Class::Own` 不當成通道擁有權證明。沿用 WebChat resume 的共用目標授權與最終 `TargetPolicy`，成員 API key 不加入合約並統一拒絕。未加入 avatar read 例外。
+- `webchat::continued_session_id` 共用 owner tag／compose helper，建立 `webchat:webchat:<tag>:cont-<uuid>#agent:<agent>`。`sessions.continued_from TEXT` 僅在伺服器保存原始來源；session 與首則 `hidden=0, notice_kind='continued_from'` assistant 通知同交易寫入，origin 使用既有 `insert_or_stamp` 寫為 `webchat_user`／呼叫者。
+- 前情沿用 OwnChannel SQL 截止與顯示列（含失敗通知），取最後 20 則；所有角色本文使用既有 outbound-notice 重遮蔽政策，在目標 agent/session 的 vault 產生對照，失敗只留佔位。共用 `format_continued_context` 截短與跳脫，from/to 為時間，不放原始來源 ID。原通道 session 不寫入。
+- 共用 `team_history::limits` 的 `bound:<user>` 讀取額度（每分鐘 20／每小時 120）。寫入前重查綁定與權限，持 users.db ACL generation lease 再開始 sessions.db IMMEDIATE transaction，重比對來源世代及 20 則原文快照；在 WebChat 最終政策鎖內寫 digest-only `own_channel_continued` 稽核後提交。任一失敗回滾；不在 users.db lease 內呼叫該 UserDb 的讀寫方法。回應前再次檢查綁定。
+- 新網頁 history 由現有讀取閘門控制；仍可證明本人來源才簽發 `continued_from: {session_id: <handle>, channel}`。來源已撤回／失去綁定時省略連結，金鑰不取得來源 handle。`continued_from` 有 partial index 與 rekey/delete triggers：來源清除改 id 時連結跟著原列移動，hard delete（含批次刪除）時清空，避免原 id 重用後指向另一段對話。
+- 未執行 cargo fmt、gateway／CLI build 或測試；未做自審或安全審查。交 Claude 執行的精確 filters：`cargo test -p duduclaw-gateway --lib handlers::chat_sessions_rpc::continue_tests`、`cargo test -p duduclaw-gateway --lib webchat::tests::owner`。原規格 `handlers::chat_sessions::continue` 與實際模組名稱不符。S2 high、真實 socket resume／跨程序競爭與平台驗收尚未執行。三語 feature 80 與 docs 索引同步；沒有 CHANGELOG、前端、commit 或 release。
+
 # Subsystem reference (developer view)
 
 ## v1.87 MCP owner-confirmation routing（028-P3，待編譯與測試）

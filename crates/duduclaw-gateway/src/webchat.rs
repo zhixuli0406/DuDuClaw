@@ -1983,6 +1983,14 @@ fn compose_session_id(base: &str, agent: Option<&str>, conv_nonce: Option<&str>)
     composed
 }
 
+/// A fresh dashboard conversation, owned by the same identity as socket sessions.
+pub(crate) fn continued_session_id(user: &str, agent: &str) -> String {
+    compose_session_id(
+        &format!("webchat:webchat:{}:cont-{}", webchat_owner_tag(user), uuid::Uuid::new_v4()),
+        Some(agent), None,
+    )
+}
+
 /// Validate the complete batch before creating any file. Save failures roll back
 /// only files created by this batch; the durable quota reservation stays charged.
 async fn save_webchat_attachments(
@@ -2020,6 +2028,19 @@ mod resume_ownership_tests {
         assert_eq!(webchat_owner_tag("user-abc"), webchat_owner_tag("user-abc"));
         assert_ne!(webchat_owner_tag("user-abc"), webchat_owner_tag("user-xyz"));
         assert_eq!(webchat_owner_tag("user-abc").len(), 12);
+    }
+
+    #[test]
+    fn owner_continued_session_is_resumable_unique_and_agent_scoped() {
+        let first = continued_session_id("同仁🐾", "sales");
+        let second = continued_session_id("同仁🐾", "sales");
+        assert_ne!(first, second);
+        assert!(owns_webchat_session(&first, &webchat_owner_tag("同仁🐾")));
+        assert!(!owns_webchat_session(&first, &webchat_owner_tag("別人")));
+        assert!(first.ends_with("#agent:sales"));
+        let base = first.strip_suffix("#agent:sales").unwrap();
+        let nonce = base.strip_prefix(&format!("webchat:webchat:{}:cont-", webchat_owner_tag("同仁🐾"))).unwrap();
+        assert!(uuid::Uuid::parse_str(nonce).is_ok());
     }
 
     /// The tag must not carry the account identifier: session ids reach the

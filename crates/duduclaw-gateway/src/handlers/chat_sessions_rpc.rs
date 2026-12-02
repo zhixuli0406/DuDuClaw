@@ -56,6 +56,36 @@ async fn full_channel_metadata(
     }).await.map_err(|_| "history unavailable".to_string())?
 }
 
+/// A bounded copy of exactly the reader-visible source rows. Equality is the
+/// final write fence against a clear, hide, edit or source incarnation change.
+#[derive(PartialEq, Eq)]
+struct ContinuedSource {
+    channel: String,
+    since: String,
+    generation: String,
+    rows: Vec<(i64, String, String, String, Option<String>)>,
+}
+
+fn continued_source(
+    conn: &rusqlite::Connection, user: &str, id: &str, agent: &str,
+    channels: &privacy::own_channel::OwnChannels,
+) -> Result<ContinuedSource, String> {
+    let mut metadata = read::metadata(conn, user, id)?.ok_or("session not found")?;
+    read::upgrade_own_channel(conn, &mut metadata, channels)?;
+    if metadata.agent != agent { return Err("session not found".into()); }
+    let Class::OwnChannel { channel, since } = metadata.class else {
+        return Err("session not found".into());
+    };
+    let generation = conn.query_row("SELECT created_at FROM sessions WHERE id=?1", [id], |r| r.get(0))
+        .map_err(|_| "session not found")?;
+    let rows = read::conversation_rows_since(conn, id, &since)?;
+    let start = rows.len().saturating_sub(20);
+    let rows = rows.into_iter().skip(start).map(|row| (
+        row.id, row.message.role, row.message.content, row.message.timestamp, row.notice_kind,
+    )).collect();
+    Ok(ContinuedSource { channel, since, generation, rows })
+}
+
 impl MethodHandler {
     // ── WebChat session history + resume handlers (WP3) ─────────
     //
@@ -213,6 +243,113 @@ impl MethodHandler {
         Ok((live, id, owner, mode, class))
     }
 
+    /// Q3 B: copy only the verified owner's visible context into a NEW WebChat.
+    pub(crate) async fn handle_chat_sessions_continue(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        match self.continue_channel_session(&params, ctx).await {
+            Ok(response) => WsFrame::ok_response("", response),
+            Err(error) => WsFrame::error_response("", match error.as_str() {
+                "history authority changed; refresh" | "history rate limited" => &error,
+                _ => "session not found",
+            }),
+        }
+    }
+
+    async fn continue_channel_session(&self, params: &Value, ctx: &UserContext) -> Result<Value, String> {
+        let requested = params.get("session_id").and_then(Value::as_str).ok_or("session not found")?;
+        if requested.is_empty() || requested.len() > 1024 || ctx.member_key_id.is_some() {
+            return Err("session not found".into());
+        }
+        let (live, source_id, agent, mode, _) = self.history_session_access_in(
+            ctx, requested, false, "chat.sessions.continue", None,
+        ).await.map_err(|_| "session not found")?;
+        let rc = self.reply_ctx.read().await.clone().ok_or("session not found")?;
+        let db = self.user_db.read().await.clone().ok_or("session not found")?;
+        // Capture before resolving WebChat access; any identity/ACL writer
+        // since that read prevents the final users.db generation lease.
+        let generation = db.acl_generation().map_err(|_| "session not found")?;
+        let policy = crate::webchat::access::authorize_resume_target(&rc, db.clone(), &live.user_id, &agent)
+            .await.map_err(|_| "session not found")?;
+        crate::team_history::limits::take(&self.home_dir, &format!("bound:{}", live.user_id), true)
+            .map_err(|_| "history rate limited")?;
+        let (home, reader, raw, employee) = (self.home_dir.clone(), live.clone(), source_id.clone(), agent.clone());
+        let permit = read::permit()?;
+        let (source, channels) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let channels = privacy::own_channel::OwnChannels::load(&home, &reader)?;
+            let conn = read::open(&home)?;
+            let source = continued_source(&conn, &reader.user_id, &raw, &employee, &channels)?;
+            Ok::<_, String>((source, channels))
+        }).await.map_err(|_| "session not found")?.map_err(|_| "session not found")?;
+        let target = crate::webchat::continued_session_id(&live.user_id, &agent);
+        let handle = handles::issue(&self.home_dir, &live.user_id, &source_id)?;
+        let state = crate::redaction_sources::current(&self.home_dir);
+        let turns: Vec<_> = source.rows.iter().map(|(_, role, content, _, _)| crate::runtime::ConversationTurn {
+            trusted_notice: false, role: role.clone(),
+            content: crate::redaction_sources::redact_outbound_notice(&state, &agent, &target, &agent, content),
+        }).collect();
+        // Envelope attributes are time bounds, never raw platform/session ids.
+        let from = source.rows.first().map(|row| row.3.as_str()).unwrap_or(&source.since);
+        let to = source.rows.last().map(|row| row.3.as_str()).unwrap_or(&source.since);
+        let content = crate::session_notice::format_continued_context(&source.channel, from, to, &turns);
+        let response = json!({"session_id":target,"agent_id":agent,
+            "continued_from":{"session_id":handle,"channel":source.channel}});
+        let source_digest = crate::team_history::audit::session_digest(&self.home_dir, &source_id)?;
+        let target_digest = crate::team_history::audit::session_digest(&self.home_dir, &target)?;
+        self.bound_history_recheck(&live, &agent, mode)?;
+        channels.recheck(&self.home_dir, &self.bound_history_live(&live)?)?;
+        // Personal ownership is mandatory even for Admins. The ACL generation
+        // lease below fences changes after this final fresh ownership read.
+        if crate::personal_visibility::acl_denies(&self.home_dir,
+            crate::runtime_readiness::isolation_active(), &live.user_id, &agent) {
+            return Err("session not found".into());
+        }
+        rc.session_manager.create_continued_session(&target, &agent, &live.user_id, &source_id, &content, &db, generation, |tx| {
+            if continued_source(&tx, &live.user_id, &source_id, &agent, &channels)? != source {
+                return Err("history authority changed; refresh".into());
+            }
+            policy.with_current(|| {
+                if !privacy::own_channel_configured(&self.home_dir) {
+                    return Err("history authority changed; refresh".into());
+                }
+                crate::team_history::audit::write(&self.home_dir, "own_channel_continued", &live.user_id, &agent,
+                    json!({"viewer":live.user_id,"agent":agent,"source_session":source_digest,"session":target_digest}), None)?;
+                if !privacy::own_channel_configured(&self.home_dir) {
+                    return Err("history authority changed; refresh".into());
+                }
+                tx.commit().map_err(|_| "session not found".to_owned())
+            }).map_err(|_| "history authority changed; refresh")?
+        }).await?;
+        self.bound_history_recheck(&live, &agent, mode)?;
+        channels.recheck(&self.home_dir, &self.bound_history_live(&live)?)?;
+        Ok(response)
+    }
+
+    /// Reissue the source handle only for its still-verified owner. A lost
+    /// binding hides the link without expanding the copied WebChat's authority.
+    async fn continued_history_link(&self, live: &UserContext, id: &str, agent: &str) -> Result<Option<Value>, String> {
+        if live.member_key_id.is_some() { return Ok(None); }
+        let (home, reader, id, agent) = (self.home_dir.clone(), live.clone(), id.to_owned(), agent.to_owned());
+        let permit = read::permit()?;
+        tokio::task::spawn_blocking(move || {
+            use rusqlite::OptionalExtension;
+            let _permit = permit;
+            let conn = read::open(&home)?;
+            let source: Option<String> = conn.query_row(
+                "SELECT continued_from FROM sessions WHERE id=?1 AND agent_id=?2 AND origin_kind='webchat_user' AND owner_user_id=?3",
+                rusqlite::params![id, agent, reader.user_id], |r| r.get::<_, Option<String>>(0))
+                .optional().map_err(|_| "history unavailable")?.flatten();
+            let Some(source) = source else { return Ok(None); };
+            let channels = privacy::own_channel::OwnChannels::load(&home, &reader)?;
+            let Some(mut metadata) = read::metadata(&conn, &reader.user_id, &source)? else { return Ok(None); };
+            read::upgrade_own_channel(&conn, &mut metadata, &channels)?;
+            let Class::OwnChannel { channel, .. } = metadata.class else { return Ok(None); };
+            if metadata.agent != agent { return Ok(None); }
+            let handle = handles::issue(&home, &reader.user_id, &source)?;
+            channels.recheck(&home, &super::bound_history_rpc::live_bound_reader(&home, &reader)?)?;
+            Ok(Some(json!({"session_id":handle,"channel":channel})))
+        }).await.map_err(|_| "history unavailable")?
+    }
+
     pub(crate) async fn handle_chat_sessions_history(&self, params: Value, ctx: &UserContext) -> WsFrame {
         let session_id = params
             .get("session_id")
@@ -305,10 +442,14 @@ impl MethodHandler {
                         Err(e) => return WsFrame::error_response("", &e),
                     }
                 } else { Default::default() };
+                let continued_from = match self.continued_history_link(&live, &session_id, &owner).await {
+                    Ok(link) => link, Err(e) => return WsFrame::error_response("", &e),
+                };
                 if let Err(e) = self.bound_history_recheck(&live, &owner, initial) {
                     return WsFrame::error_response("", &e);
                 }
                 let mut response=json!({"session_id":session_id,"agent_id":owner,"messages":messages});
+                if let Some(link) = continued_from { response["continued_from"] = link; }
                 if initial==Mode::Filtered {response["privacy_mode"]=json!("own");response["channel"]=json!("webchat");}
                 if let Some(channel) = channels.get(&session_id) {
                     channel.apply(&mut response);
@@ -477,3 +618,7 @@ impl MethodHandler {
 #[cfg(test)]
 #[path = "chat_sessions_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chat_sessions_continue_tests.rs"]
+mod continue_tests;

@@ -1,10 +1,10 @@
 # 本人のメッセージアプリの会話
 
-会話履歴 RPC は、Filtered モードでは直接バインドされた Viewer／Operator に本人の検証済みメッセージ履歴を、Full モードでは Admin と直接バインドされた Owner にチャネル情報を提供します。本ページは両方のバックエンド読み取り契約を統合しています。ダッシュボードの出典表示、継続ボタン、会話由来のメモリ画面は別途提供されます。
+会話履歴 RPC は、Filtered モードでは直接バインドされた Viewer／Operator に本人の検証済みメッセージ履歴を、Full モードでは Admin と直接バインドされた Owner にチャネル情報を提供します。本ページは読み取りと継続 RPC の契約を統合しています。ダッシュボードの出典表示、継続ボタン、会話由来のメモリ画面は別途提供されます。
 
 ## Full モードの権限と情報
 
-Admin と直接バインドされた Owner の会話一覧と全文アクセス範囲は変わりません。保存された送信元がメッセージアプリの会話は、他人の DM やグループを含め読み取り専用と表示するための情報を返します。Full 読み取りにはアカウント連携前のメッセージも含まれ、元のタイトルも保持します。WebChat の応答形式は変わりません。
+Admin と直接バインドされた Owner の会話一覧と全文アクセス範囲は変わりません。保存された送信元がメッセージアプリの会話は、他人の DM やグループを含め読み取り専用と表示するための情報を返します。Full 読み取りにはアカウント連携前のメッセージも含まれ、元のタイトルも保持します。WebChat の一覧形式は変わりません。継続先の履歴には、後述の参照リンクが追加されます。
 
 ## Full モードの API 項目
 
@@ -15,7 +15,7 @@ Admin と直接バインドされた Owner の会話一覧と全文アクセス�
 | `channel` | `telegram` などのプラットフォーム名。保存されたチャネル行の ID が不整合なら `null`。DM 相手の ID は追加しません。 |
 | `read_only` | チャネル会話では常に `true`。 |
 | `own_channel` | 現在のアカウント情報と設定から、有効な閲覧者の検証済み DM 連携を証明できるか。 |
-| `continue_available` | `own_channel` と同じ。別途実装する継続操作用の情報であり、元のチャネル会話への書き込み権限ではありません。 |
+| `continue_available` | `own_channel` と同じ。継続操作用の情報であり、元のチャネル会話への書き込み権限ではありません。 |
 
 `chat.sessions.history` は同じ項目と `privacy_mode: "full_channel"` を返します。既存の Full 全文・添付アクセス権限を維持し、アーカイブの復元権限も変更しません。送信元不明、内部、未記録、WebChat の会話を、ID の形だけで本人のチャネル会話に分類することはありません。
 
@@ -32,7 +32,7 @@ Admin と直接バインドされた Owner の会話一覧と全文アクセス�
 ## Filtered モードの RPC 契約
 
 - `chat.sessions.list`：本人チャネルは不透明な `session_id` と `channel`、`own_channel: true`、`read_only: true`、`continue_available: true`、`history_from`（RFC 3339）を返します。他の制限付き一覧行の `own_channel` と `continue_available` は `false` です。
-- `chat.sessions.history`：`privacy_mode: "own_channel"`、`read_only: true`、`channel`、`history_from`、`continue_available: true` と、期間内のマスクされていない本文を返します。通知は `notice_kind` と表示テキストを保持します。継続フラグは資格を示し、継続 RPC と画面操作は別の変更です。
+- `chat.sessions.history`：`privacy_mode: "own_channel"`、`read_only: true`、`channel`、`history_from`、`continue_available: true` と、期間内のマスクされていない本文を返します。通知は `notice_kind` と表示テキストを保持します。継続フラグは資格を示し、継続 RPC は下記を参照してください。画面操作は別途提供されます。
 - 全文を返す前に毎回 `own_channel_history_viewed` を永続化します。閲覧者、スタッフ、チャネル、セッションダイジェストを記録し、本文は記録しません。監査失敗時は本文を拒否し、重複閲覧も省略しません。
 - `chat.sessions.restore` は本人チャネルに `session not found` を返します。添付ダウンロード権限は追加しません。
 
@@ -41,3 +41,13 @@ Admin と直接バインドされた Owner の会話一覧と全文アクセス�
 `[people] own_channel_history` はファイルまたはキーがない場合 `true` です。読み取り不能、不正な TOML、非 boolean 値では本人チャネルへの昇格を無効にします。`false` では従来のマスク済み外部表示を使い、保存済みメッセージは変えません。
 
 メンバー API キーは本人チャネルを一覧表示・閲覧できません。上司のチーム閲覧は既存のマスクと期間を維持します。今回のバックエンド変更では Full モード、検索、実行履歴、エクスポートの権限は変わりません。[直接バインドの履歴保護](68-manager-team-history.md)と[アイデンティティ解決](25-identity-resolution.md)を参照してください。
+
+## 新しい WebChat で会話を続ける
+
+`chat.sessions.continue` は `{session_id}` を受け取り、元の会話のハンドルまたは生 ID を指定できます。検証済み DM 連携を持つ有効な本人だけが利用でき、Admin／Owner も同じ条件です。対象従業員の WebChat resume 権限と Personal 従業員の所有者確認も必要です。グループ、他人の会話、メンバー API キー、設定無効、確認できない権限は `session not found`、処理中の連携変更は `history authority changed; refresh` を返します。
+
+応答は `{session_id, agent_id, continued_from: {session_id, channel}}` です。外側の ID は socket resume 可能な新しい WebChat、内側は元の会話の不透明なハンドルです。元のチャネルの生 ID は返しません。呼び出すたびに別の会話を作り、本人履歴の読み取りと共通で毎分 20 回、毎時 120 回に制限します。超過時は `history rate limited` です。
+
+新しい会話は呼び出し元に属し、最初に表示可能な `continued_from` 通知を保存します。連携時刻以降の表示可能なユーザー／AI メッセージを最後の 20 件まで取得し、Full モードにも同じ時刻制限を適用します。各行を新しい会話の通知マスキング方針で処理した後、共通エンコーダーで短縮・エスケープし、`<continued_context>` のデータとして格納します。マスキング失敗時は本文の代わりに固定メッセージを保存します。非表示・取り消し済み・ツール行と連携前の内容は対象外です。履歴に表示される失敗通知もデータとして扱います。元のチャネルには書き込まず、WebChat の続きは Telegram などには届きません。
+
+新規 session、サーバー専用の `continued_from` 生 ID、最初の通知を一つのトランザクションで保存します。元の会話の変更、権限失効、必須の `own_channel_continued` 監査失敗ではコミットしません。監査には閲覧者・従業員・元と新規会話のダイジェストだけを記録し、本文は記録しません。新しい会話の履歴では、本人の検証済み連携が続く場合に参照ハンドルを再発行します。連携が失効しても元の会話への権限は増えません。ダッシュボードの操作ボタンとリンク表示は別途提供します。
