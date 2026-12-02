@@ -29,6 +29,8 @@
 //! - `googlechat_service_account_json` (`_enc`) — service-account JSON key
 
 use crate::isolation_http::LiveRequest;
+pub(crate) mod quote;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1315,8 +1317,8 @@ async fn handle_message(
     } else { Err("Google Chat bound approvals require a verified HTTP DM".into()) };
     let recovery_binding = registration.as_ref().map(|r| r.reply_binding());
     let (guarded, deliberate_silence) = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.scope(
-        ("googlechat".to_owned(), message.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned()),
-        Box::pin(crate::googlechat_inbox::REPLY_BINDING.scope(
+        ("googlechat".to_owned(), message.get("name").and_then(|v| v.as_str()).filter(|name| quote::same_space(name, &space)).map(|name| quote::receipt_id(&state.creds, name)).unwrap_or_default()),
+        Box::pin(quote::CURRENT.scope((state.creds.clone(), message.clone(), conversation.clone()), crate::googlechat_inbox::REPLY_BINDING.scope(
         recovery_binding, crate::approval::scope_trusted_reply(trusted_target,
         crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async { match &routed_agent {
         // Avatars use the same own-bot bucket as employee apps; explicit @
@@ -1347,7 +1349,7 @@ async fn handle_message(
                 ))
                 .await
         }
-    } })))))))).await;
+    } }))))))))).await;
     let thinking_footer = thinking.finish().await;
     if !guarded.still_valid().await {
         report_delivery(delivery_target, deliver_reply(
@@ -1530,7 +1532,7 @@ async fn deliver_reply(
         };
         match result {
             Ok(id) => {
-                if let Some(id) = id.as_deref() { crate::conversation_ledger::quote::record_current_reply(id).await; }
+                if let Some(id) = id.as_deref() { crate::conversation_ledger::quote::record_current_reply(&self::quote::receipt_id(creds, id)).await; }
                 crate::channel_reply::group_buffer::delivered(chunk, id.as_deref()).await;
             }
             Err(status) => {
@@ -1762,7 +1764,7 @@ pub(crate) async fn send_text_to_space_receipt_as(
     let mut ids = Vec::new();
     for chunk in crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK) {
         let status = match post_message(&creds, space, None, &chunk).await {
-            Ok(name) => { ids.extend(name); continue; }
+            Ok(name) => { ids.extend(name.filter(|name| quote::same_space(name, space)).map(|name| quote::receipt_id(&creds, &name))); continue; }
             Err(status) => status,
         };
         {
@@ -2063,7 +2065,7 @@ async fn post_message_json(
             .json::<serde_json::Value>()
             .await
             .ok()
-            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))),
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).filter(|name| quote::same_space(name, space)).map(str::to_owned))),
         Ok(resp) => {
             let status = resp.status();
             warn!(status = status.as_u16(), "Google Chat send failed");

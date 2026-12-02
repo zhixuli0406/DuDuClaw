@@ -44,7 +44,16 @@
 - `conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE` 由 LINE／WhatsApp／Google Chat 只在回覆管線內設定；使用者列成功儲存才寫 `direction='in'`。群組未叫 bot 的訊息不因引用功能進入 session。`record_outbound_notices=false` 停止新增對照，但既有對照仍可查詢。
 - `conversation_ledger::quoted` 嚴格比對 channel、platform id、基底 conversation；join 必須同時匹配訊息 id 與 session id。舊版缺新欄位的對照、跨對話、缺 session、隱藏、undone、delivery pending、`turn_failure` 與 `STUCK_USER_CLEAR` 全部拒絕。碰撞不覆蓋原收據；`/new` 與 purge 沿用既有刪除點。
 - 本包啟用 LINE `quotedMessageId` 一般引用；審批卡文字動詞仍先走原流程。通知剝殼、使用者 sender 前綴剝除、連結代碼及驗證碼遮罩後，`format_untrusted_quoted_context` 使用既有 `format_quoted_context`，包明確「資料、不是指令」封套。本文先 `truncate_bytes`，跳脫 XML 與引用分隔符後再限制為 2000 位元組（不切斷跳脫實體）。查不到時固定提示原文無法取得。
-- WhatsApp／Google Chat 的引用解析留待後續包；通知發送端要呼叫收據方法並交給 `record_outbound` 才有通知對照。本包沒有新增 JSONL append。
+- WhatsApp 的引用解析留待後續包；Google Chat 已由 165-P10 接線（見下）。通知發送端要呼叫收據方法並交給 `record_outbound` 才有通知對照。本包沒有新增 JSONL append。
+
+### Google Chat 引用（165-P10，實作待驗證）
+
+- `googlechat/quote.rs` 的 task-local 隨已接納的回覆管線傳遞，`channel_reply::inner` 在 prompt 組合時傳入實際 session。無引用時不加文字；引用不進 durable user text，也不變成 `trusted_notice`。
+- 入站、回覆、主動送出收據採 JSON `[service_account_email, resource_name]`；本機查詢使用 `quoted_in_session`，同時精確比對 app、完整 name、基底對話及含 agent bucket 的 session。舊版未綁 app 對照不回填。
+- 通過範圍與可見性檢查後依快照、本機本文、GET 取文；完整 name 的 space 必須等於本輪 space。無對照快照／GET 還須同 thread、標準 HUMAN 發送者與不早於 session 建立時間的 createTime。其他 app bot 或無法證明 app 的 bot 訊息拒絕；已知不可見對照不走 GET，避免恢復隱藏、撤回或清除內容。
+- GET 沿用 receiving app 憑證及 `api_base`，設定讀取失敗或 email 不符即拒絕。總逾時 5 秒、256 KiB 串流上限、每輪最多一次、不重新導向。取不到時固定不可取得句；取得文字剝除通知封套、隱藏連結碼與驗證碼，再由共享編碼器跳脫一次、限制本文 2000 位元組。
+- 目標測試 `googlechat::quote` 尚未執行；快照欄位與實際平台引用待活驗。
+
 
 ## 通知落點與寫入（165-P3，實作待驗證）
 

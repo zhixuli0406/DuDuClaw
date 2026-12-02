@@ -53,3 +53,13 @@ The response is `{session_id, agent_id, continued_from: {session_id, channel}}`.
 The new conversation belongs to the caller and starts with one visible `continued_from` notice. It contains the last 20 visible user/AI rows at or after the binding cutoff, even for Full readers. Each row passes through the outbound-notice redaction policy in the new conversation's scope, then the shared encoder trims and frames it as `<continued_context>` data. Redaction failure stores a fixed withheld-content notice instead of the original text. Hidden/deleted conversation rows, tools and earlier content are excluded; the display reader's failure notices remain data. No message is written to the messaging conversation, and subsequent WebChat replies do not appear there.
 
 Creating the session, recording its server-only `continued_from` source ID and inserting the first notice are one transaction. Source changes, revoked authority or a failed mandatory `own_channel_continued` audit prevent commit. Audit records contain viewer, employee and source/new-session digests, without transcript text. Reading the new WebChat reissues its source handle while the reader still owns the verified source; revoked or unavailable source ownership does not grant source access. The dashboard button and link rendering are delivered separately.
+
+## Google Chat quoted messages
+
+| Source | Resolution and limits |
+|---|---|
+| `message.quotedMessageMetadata.name` | Validated snapshot → local receipt → one `spaces.messages.get` with the receiving app's credentials. The full `spaces/<id>/messages/<id>` name, space, thread and routed session must match. |
+
+Local receipts bind the exact service-account email and resource name to a visible, delivered session row. Hidden, undone, pending, cleared and legacy unscoped receipts do not expose content through the API fallback. Snapshots and API responses without a local receipt require an exact message name and thread, a canonical human sender, and `createTime` at or after the current session's creation. Bot messages require a local receipt proving the sending app; another app's bot message is unavailable. A missing configuration or changed service-account identity blocks remote lookup.
+
+Quotes are prompt-only data, passed once through the shared untrusted quote encoder (2,000-byte escaped body cap), with notice envelopes removed and linking codes and verification codes hidden. They never become trusted notices or extra stored user messages. Lookup failure uses `〔使用者引用了一則較早的訊息，內容無法取得〕`. Requests have a five-second total timeout, a 256 KiB response cap and no redirects. Snapshot field availability and real Google Chat quoting remain unverified.
