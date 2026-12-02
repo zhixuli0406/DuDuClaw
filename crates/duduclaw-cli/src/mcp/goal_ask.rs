@@ -65,7 +65,7 @@ pub(crate) async fn handle(args: &Value, home: &Path, actor: RecordActor<'_>) ->
         Err(_) => return tool_error("task store unavailable"),
     };
     match store.ask_goal_question(&task, agent, question, &options, ttl, chrono::Utc::now()).await {
-        Ok(pending) => tool_text(&json!({"status":"needs_human", "pause_reason":"awaiting_reply",
+        Ok(pending) => tool_text(&serde_json::json!({"status":"needs_human", "pause_reason":"awaiting_reply",
             "expires_at":pending.expires_at, "end_round":true,
             "message":"問題已記錄，請立即結束本輪，不要等待或繼續執行；回答會在下一輪以資料帶入。"}).to_string()),
         Err(reason) => tool_error(&reason),
