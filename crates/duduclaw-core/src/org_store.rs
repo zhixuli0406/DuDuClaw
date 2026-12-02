@@ -1137,8 +1137,8 @@ impl StagedAgentDir {
             ));
         }
         match users {
-            Some(conn) => crate::employee_incarnation::retire(conn, &self.agent_id).map_err(io::Error::other)?,
-            None => crate::employee_incarnation::deleted(org.home(), &self.agent_id)?,
+            Some(conn) => crate::employee_incarnation::begin_creation(conn, &self.agent_id).map_err(io::Error::other)?,
+            None => crate::employee_incarnation::replacing(org.home(), &self.agent_id)?,
         }
         let prior = load(org.home()).get(&self.agent_id).cloned();
         upsert(org, &self.agent_id, entry)?;

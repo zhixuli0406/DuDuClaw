@@ -186,13 +186,17 @@ fn record_inner(
 pub(crate) fn finalize(
     home: &Path, agent_id: &str, key: &FileKey, version_id: &str, keep: usize,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if FAIL_FINALIZE.lock().unwrap().remove(&file_dir(home, agent_id, key)) {
+        return Err("injected history finalize failure".into());
+    }
     let dir = file_dir(home, agent_id, key);
     let index = dir.join("index.jsonl");
     duduclaw_core::with_file_lock(&index, || {
         duduclaw_mcp_boundary::io_authority::verify_before_io()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
         let mut rows = read_index(&dir);
-        let entry = rows.iter_mut().find(|row| row.version_id == version_id && row.provisional)
+        let entry = rows.iter_mut().find(|row| row.version_id == version_id)
             .ok_or_else(|| std::io::Error::other("provisional version missing"))?;
         entry.provisional = false;
         let keep = keep.max(1);
@@ -207,6 +211,48 @@ pub(crate) fn finalize(
         }
         Ok(())
     }).map_err(|e| format!("cannot finalize the version: {e}"))
+}
+
+#[cfg(test)]
+static FAIL_FINALIZE: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+pub(crate) fn fail_next_finalize(home: &Path, agent_id: &str, key: &FileKey) {
+    FAIL_FINALIZE.lock().unwrap().insert(file_dir(home, agent_id, key));
+}
+
+/// Caller holds the profile lock, so no publication is in flight. An abandoned
+/// provisional entry is never evidence of a commit: discard it on the next
+/// write or retirement, preserving all finalized versions and the live file.
+pub(crate) fn discard_provisional(home: &Path, agent_id: &str, key: &FileKey) -> Result<(), String> {
+    let dir = file_dir(home, agent_id, key);
+    let index = dir.join("index.jsonl");
+    if !dir.exists() { return Ok(()); }
+    duduclaw_core::with_file_lock(&index, || {
+        duduclaw_mcp_boundary::io_authority::verify_before_io()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        let text = match std::fs::read_to_string(&index) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let rows: Vec<VersionEntry> = text.lines().map(serde_json::from_str)
+            .collect::<Result<_, _>>().map_err(std::io::Error::other)?;
+        if !rows.iter().any(|row| row.provisional) { return Ok(()); }
+        let kept = rows.iter().filter(|row| !row.provisional)
+            .map(|row| serde_json::to_string(row).map(|line| line + "\n"))
+            .collect::<Result<Vec<_>, _>>().map_err(std::io::Error::other)?.concat();
+        crate::handlers::config_commit::replace_owner_only(&index, &kept)?;
+        for row in rows.iter().filter(|row| row.provisional) {
+            duduclaw_mcp_boundary::io_authority::verify_before_io()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+            if is_valid_version_id(&row.version_id) {
+                let _ = std::fs::remove_file(dir.join(format!("{}.{}", row.version_id, key.ext())));
+            }
+        }
+        Ok(())
+    }).map_err(|e| format!("cannot reconcile provisional versions: {e}"))
 }
 
 /// Before the first recorded change, keep what the file contained as an
@@ -224,6 +270,14 @@ pub(crate) fn ensure_initial(home: &Path, agent_id: &str, key: &FileKey, before:
 /// kept; a new employee that later gets the same id starts with no history).
 /// `Ok(None)` when there was nothing to move.
 pub(crate) fn retire(home: &Path, agent_id: &str) -> Result<Option<PathBuf>, String> {
+    let anchor = home.join("agents").join(agent_id).join("agent.toml");
+    duduclaw_core::with_file_lock(&anchor, || {
+        discard_provisional(home, agent_id, &FileKey::AgentToml).map_err(std::io::Error::other)?;
+        retire_locked(home, agent_id).map_err(std::io::Error::other)
+    }).map_err(|e| format!("cannot retire version history: {e}"))
+}
+
+fn retire_locked(home: &Path, agent_id: &str) -> Result<Option<PathBuf>, String> {
     let root = home.join("agent_file_history");
     let dir = root.join(agent_id);
     if !dir.is_dir() {

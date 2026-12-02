@@ -39,13 +39,20 @@ impl MethodHandler {
             Ok(lock) => lock,
             Err(_) => return WsFrame::error_response("", "self_create_retry"),
         };
+        let actor = if admin { SelfCreateDeleteActor::Admin(ctx) } else { SelfCreateDeleteActor::Member(ctx) };
+        let committed = match db.authorize_self_created_delete(actor, agent) {
+            Ok(committed) => committed,
+            Err(_) => return WsFrame::error_response("", "self_create_ineligible"),
+        };
         let commit = crate::agent_files::writer::Commit {
             home: &self.home_dir, agent_id: agent, key: crate::agent_files::FileKey::AgentToml,
             expected_hash: None,
             meta: crate::agent_files::writer::CommitMeta::new(&ctx.user_id, "self_create.delete"),
             baseline: crate::agent_files::writer::Baseline::Accept,
         };
-        let result = crate::agent_files::writer::run_blocking(|| {
+        // A durable deletion is a cleanup retry, even if history IO is broken.
+        // Identity and ownership above are revalidated after taking the org lock.
+        let result = if committed { Ok(None) } else { crate::agent_files::writer::run_blocking(|| {
             crate::agent_files::writer::commit_locked_transactional(&commit, |current| {
                 let mut table: toml::Table = current.parse().map_err(|_| "self_create_ineligible".to_owned())?;
                 let section = table.get("agent").and_then(toml::Value::as_table).ok_or("self_create_ineligible")?;
@@ -58,7 +65,7 @@ impl MethodHandler {
                 }
                 // Crash recovery: the file may have landed before users.db committed.
                 // The callback below revalidates Personal/Owner/identity in SQL even
-                // when these bytes are unchanged; completed DB records still refuse.
+                // when these bytes are unchanged.
                 if section.get("status").and_then(toml::Value::as_str) == Some("deleted") {
                     return Ok(current.to_owned());
                 }
@@ -76,21 +83,32 @@ impl MethodHandler {
                 db.delete_self_created_under(actor, agent, admission,
                     || super::config_commit::replace_owner_only(path, after).map_err(|e| e.to_string()),
                     || super::config_commit::replace_owner_only(path, before).map_err(|e| e.to_string()))
-            }, crate::org_change_approval::mirror_lock_wait(&self.home_dir))
-        });
-        drop(org);
-        if let Err(error) = result {
-            warn!(agent, error = %error.message(), "self-created employee deletion refused");
-            return WsFrame::error_response("", "self_create_retry");
-        }
+            }, crate::org_change_approval::mirror_lock_wait(&self.home_dir)).map(Some)
+        }) };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(agent, error = %error.message(), "self-created employee deletion refused");
+                return WsFrame::error_response("", "self_create_retry");
+            }
+        };
+        let mut pending = outcome.is_some_and(|outcome| outcome.history_warning.is_some());
         let reloaded = crate::agent_files::writer::rescan_registry_reliably(&self.registry, agent).await;
         self.kb_own_offboard(agent).await;
         if let Err(error) = crate::computer_use_sessions::workspace_admin::admin_sessions(&self.home_dir)
             .forget_login(agent, "agent_removed").await {
             warn!(agent, %error, "browser login cleanup pending after deletion");
+            pending = true;
         }
         let cleanup = self.finish_agent_removal(agent.to_owned()).await;
-        if !reloaded { return WsFrame::error_response("", "Employee deleted; registry reload pending"); }
+        // Re-creation uses this same org lock. Keep the incarnation check and
+        // every name-targeted cleanup in one uninterrupted lifecycle operation.
+        drop(org);
+        pending |= !reloaded || !matches!(cleanup, WsFrame::Response { ok: true, .. });
+        if pending {
+            return WsFrame::ok_response("", json!({"success": true, "agent_id": agent,
+                "status": "deleted", "warning": "self_create_cleanup_pending"}));
+        }
         cleanup
     }
 
@@ -156,6 +174,7 @@ impl MethodHandler {
     }
 
     async fn finish_agent_removal(&self, agent_id: String) -> WsFrame {
+        let mut cleanup_error = None;
         crate::mcp_start::clear(&self.home_dir, &agent_id, None);
         // RM-134 fourth review (Medium 1): in the same operation, every MCP
         // key bound to this employee is permanently revoked (tombstoned,
@@ -174,28 +193,27 @@ impl MethodHandler {
             Ok(Ok(count)) => count,
             Ok(Err(error)) => {
                 warn!(agent = %agent_id, %error, "MCP keys of the deleted employee not revoked yet");
-                return WsFrame::error_response(
-                    "",
-                    "Employee deleted, but its MCP keys could not be revoked yet; they are refused meanwhile and the gateway revokes them on its next key sweep",
-                );
+                cleanup_error = Some("Employee deleted, but its MCP keys could not be revoked yet");
+                0
             }
             Err(_) => {
                 warn!(agent = %agent_id, "MCP key revocation for the deleted employee did not finish");
-                return WsFrame::error_response(
-                    "",
-                    "Employee deleted, but its MCP keys could not be revoked yet; they are refused meanwhile and the gateway revokes them on its next key sweep",
-                );
+                cleanup_error = Some("Employee deleted, but its MCP keys could not be revoked yet");
+                0
             }
         };
         if let Err(e) = duduclaw_security::mcp_secret_store::remove_agent(&self.home_dir, &agent_id) {
             warn!(agent = %agent_id, error = %e, "MCP credential cleanup failed after soft-delete");
-            return WsFrame::error_response("", "Employee deleted, but encrypted MCP credential cleanup failed");
+            cleanup_error = Some("Employee deleted, but encrypted MCP credential cleanup failed");
         }
         // The profile file history goes to `agent_file_history/_trash/`
         // (kept, like the rest of the folder; archive keeps it in place).
         if let Err(e) = crate::agent_files::history::retire(&self.home_dir, &agent_id) {
             warn!(agent = %agent_id, error = %e, "profile file history not moved to _trash");
+            cleanup_error = Some("Employee deleted, but profile history cleanup is pending");
         }
+
+        if let Some(error) = cleanup_error { return WsFrame::error_response("", error); }
 
         crate::security_autopilot::audit_and_emit(
             &self.home_dir,
