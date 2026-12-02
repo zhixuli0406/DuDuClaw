@@ -129,6 +129,10 @@ impl MethodHandler {
             }
             return WsFrame::ok_response("", response);
         }
+        if matches!(&result, WsFrame::Response { error: Some(error), .. }
+            if error.as_str() == Some("self_create_ineligible")) {
+            return refusal("self_create_ineligible");
+        }
         // Never forward internal cleanup errors or another member's metadata.
         let deleted = db.self_created_for(&ctx.user_id).is_ok_and(|records|
             records.iter().any(|record| record.agent_name == agent && record.deleted_at.is_some()));

@@ -85,7 +85,6 @@ impl MethodHandler {
                     || super::config_commit::replace_owner_only(path, before).map_err(|e| e.to_string()))
             }, crate::org_change_approval::mirror_lock_wait(&self.home_dir)).map(Some)
         }) };
-        drop(org);
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -102,6 +101,9 @@ impl MethodHandler {
             pending = true;
         }
         let cleanup = self.finish_agent_removal(agent.to_owned()).await;
+        // Re-creation uses this same org lock. Keep the incarnation check and
+        // every name-targeted cleanup in one uninterrupted lifecycle operation.
+        drop(org);
         pending |= !reloaded || !matches!(cleanup, WsFrame::Response { ok: true, .. });
         if pending {
             return WsFrame::ok_response("", json!({"success": true, "agent_id": agent,

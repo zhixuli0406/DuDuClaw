@@ -540,3 +540,54 @@ async fn self_create_delete_key_failure_does_not_skip_credentials_and_retry_revo
     assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_some());
     assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn self_create_delete_committed_retry_refuses_recreated_incarnation_without_cleanup() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let params = json!({"agent_name":agent,"confirm":true});
+    payload(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await);
+    // Reproduce MCP agent_remove's org-locked move and authority removal.
+    {
+        let org = duduclaw_core::org_store::lock_org_mutations(f.home.path()).unwrap();
+        let trash = f.home.path().join("agents/_trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::rename(f.home.path().join("agents").join(&agent), trash.join(&agent)).unwrap();
+        duduclaw_core::org_store::remove(&org, &agent).unwrap();
+    }
+    payload(f.h.handle_agents_create(json!({"name":agent,"role":"specialist"})).await);
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    let old_nonce: String = conn.query_row("SELECT employee_nonce FROM member_self_created_agents WHERE agent_name=?1",
+        [&agent], |row| row.get(0)).unwrap();
+    assert_ne!(duduclaw_core::employee_incarnation::read(&conn, &agent).unwrap().as_deref(), Some(old_nonce.as_str()));
+    let (key, credentials) = deletion_credentials(&f, &agent);
+    let credentials_before = std::fs::read(&credentials).unwrap();
+    let history = f.home.path().join("agent_file_history").join(&agent);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("new-incarnation"), "new history").unwrap();
+    let mut kb = duduclaw_knowledge::schema::open_home(f.home.path()).unwrap();
+    duduclaw_knowledge::agent_own::create(&mut kb, &duduclaw_knowledge::agent_own::NewOwn {
+        agent_id: &agent, display_name: "Replacement", sensitivity: None, share_chat_users: false,
+        created_by: &f.ctx.user_id, readers: vec![],
+    }, &duduclaw_knowledge::limits::KnowledgeConfig::from_home(f.home.path())).unwrap();
+    let own_before = duduclaw_knowledge::agent_own::get(&kb, &agent).unwrap().unwrap();
+    assert!(own_before.archived_at.is_none());
+    let profile = f.home.path().join("agents").join(&agent).join("agent.toml");
+    let profile_before = std::fs::read(&profile).unwrap();
+    let old_audits = f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len();
+    let refused = error(f.h.handle("me.self_create.delete", params, &f.ctx).await);
+    assert_eq!(refused["code"], "self_create_ineligible");
+    assert_eq!(refused, error(f.h.handle("me.self_create.delete",
+        json!({"agent_name":"sc-unknown","confirm":true}), &f.ctx).await));
+    // Admin cleanup retries are bound to the same incarnation too.
+    let admin = f.db.create_user("incarnation-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+    let ctx = f.db.live_user_context(&admin.id).unwrap().unwrap();
+    assert_eq!(error(f.h.handle_agents_remove_as(json!({"agent_id":agent,"confirm":true}), &ctx).await),
+        json!("self_create_ineligible"));
+    assert_eq!(std::fs::read(&credentials).unwrap(), credentials_before);
+    assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_none());
+    assert_eq!(std::fs::read_to_string(history.join("new-incarnation")).unwrap(), "new history");
+    assert_eq!(duduclaw_knowledge::agent_own::get(&kb, &agent).unwrap().unwrap(), own_before);
+    assert_eq!(std::fs::read(&profile).unwrap(), profile_before);
+    assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), old_audits);
+}

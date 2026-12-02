@@ -5,13 +5,43 @@ use crate::private_sqlite::{self, Access};
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS google_employee_incarnations (
-        agent_id TEXT PRIMARY KEY NOT NULL, nonce TEXT NOT NULL);")
+        agent_id TEXT PRIMARY KEY NOT NULL, nonce TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS employee_incarnation_heads (
+            agent_id TEXT PRIMARY KEY NOT NULL, nonce TEXT);
+        INSERT OR IGNORE INTO employee_incarnation_heads(agent_id,nonce)
+            SELECT agent_id,nonce FROM google_employee_incarnations;
+        CREATE TRIGGER IF NOT EXISTS employee_incarnation_head_insert
+        AFTER INSERT ON google_employee_incarnations BEGIN
+            INSERT INTO employee_incarnation_heads(agent_id,nonce) VALUES(NEW.agent_id,NEW.nonce)
+            ON CONFLICT(agent_id) DO UPDATE SET nonce=excluded.nonce;
+        END;
+        CREATE TRIGGER IF NOT EXISTS employee_incarnation_head_update
+        AFTER UPDATE OF nonce ON google_employee_incarnations BEGIN
+            INSERT INTO employee_incarnation_heads(agent_id,nonce) VALUES(NEW.agent_id,NEW.nonce)
+            ON CONFLICT(agent_id) DO UPDATE SET nonce=excluded.nonce;
+        END;")
 }
 
 pub fn read(conn: &Connection, agent: &str) -> rusqlite::Result<Option<String>> {
     if revoked(conn, agent)? { return Ok(None); }
     conn.query_row("SELECT nonce FROM google_employee_incarnations WHERE agent_id=?1",
         [agent], |r| r.get(0)).optional()
+}
+
+/// Last issued identity, retained after retirement. A pending/failed replacement
+/// leaves NULL, so a previous deletion can never target its name-based resources.
+pub fn last_issued(conn: &Connection, agent: &str) -> rusqlite::Result<Option<String>> {
+    if revoked(conn, agent)? { return Ok(None); }
+    conn.query_row("SELECT nonce FROM employee_incarnation_heads WHERE agent_id=?1",
+        [agent], |r| r.get::<_, Option<String>>(0)).optional().map(Option::flatten)
+}
+
+/// Called under the org lock BEFORE publishing a replacement directory.
+pub fn begin_creation(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
+    migrate(conn)?;
+    conn.execute("INSERT INTO employee_incarnation_heads(agent_id,nonce) VALUES(?1,NULL)
+        ON CONFLICT(agent_id) DO UPDATE SET nonce=NULL", [agent])?;
+    retire(conn, agent)
 }
 
 /// Only employee creation or an authorized first attestation may call this.
@@ -89,7 +119,7 @@ fn invalidate(home: &Path, agent: Option<&str>) -> io::Result<std::path::PathBuf
     Ok(path)
 }
 
-fn update(home: &Path, agent: &str, create: bool) -> io::Result<()> {
+fn update(home: &Path, agent: &str, create: bool, replacing: bool) -> io::Result<()> {
     // Never manufacture an incomplete auth database in a CLI-only home.
     match std::fs::symlink_metadata(home.join("users.db")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -104,7 +134,8 @@ fn update(home: &Path, agent: &str, create: bool) -> io::Result<()> {
         migrate(&conn).map_err(io::Error::other)?;
         // Commit retirement separately: a failed insertion cannot roll back
         // to the previous employee's nonce.
-        retire(&conn, agent).map_err(io::Error::other)?;
+        if replacing { begin_creation(&conn, agent).map_err(io::Error::other)?; }
+        else { retire(&conn, agent).map_err(io::Error::other)?; }
         retired = true;
         if create {
             let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -139,11 +170,16 @@ fn update(home: &Path, agent: &str, create: bool) -> io::Result<()> {
 /// Best-effort rotation; no auth database is created. Database failures leave
 /// a durable tombstone, so neither attestation nor use can reuse the old nonce.
 pub fn created(home: &Path, agent: &str) -> io::Result<()> {
-    update(home, agent, true)
+    update(home, agent, true, true)
+}
+
+/// Invalidate the previous incarnation before a directory can be replaced.
+pub fn replacing(home: &Path, agent: &str) -> io::Result<()> {
+    update(home, agent, false, true)
 }
 
 pub fn deleted(home: &Path, agent: &str) -> io::Result<()> {
-    update(home, agent, false)
+    update(home, agent, false, false)
 }
 
 /// Scan persisted labels without making registry availability depend on SQLite.

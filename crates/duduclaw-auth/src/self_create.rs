@@ -50,15 +50,26 @@ fn deletion_owner_in(conn: &Connection, actor: &SelfCreateDeleteActor<'_>, agent
         AND ((?3 AND role='admin') OR (NOT ?3 AND role IN ('employee','manager'))))",
         params![ctx.user_id, ctx.credential_epoch, admin], |row| row.get(0)).map_err(store_error)?;
     if !eligible { return Err("self_create_ineligible".into()); }
-    let owner: Option<(String, bool)> = conn.query_row("SELECT s.owner_user_id, s.deleted_at IS NOT NULL
+    let owner: Option<(String, bool, Option<String>)> = conn.query_row("SELECT s.owner_user_id, s.deleted_at IS NOT NULL, s.employee_nonce
         FROM member_self_created_agents s JOIN isolation_personal_agents p
             ON p.agent_name=s.agent_name AND p.owner_user_id=s.owner_user_id
         WHERE s.agent_name=?1
         AND NOT EXISTS(SELECT 1 FROM users WHERE avatar_agent_id=s.agent_name)
         AND (?3 OR (s.owner_user_id=?2 AND EXISTS(SELECT 1 FROM user_agent_bindings b
             WHERE b.agent_name=s.agent_name AND b.user_id=?2 AND b.access_level='owner')))",
-        params![agent, ctx.user_id, admin], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(store_error)?;
-    owner.ok_or_else(|| "self_create_ineligible".into())
+        params![agent, ctx.user_id, admin], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional().map_err(store_error)?;
+    let (owner, committed, nonce) = owner.ok_or("self_create_ineligible")?;
+    let nonce = nonce.filter(|value| !value.is_empty()).ok_or("self_create_ineligible")?;
+    let last = duduclaw_core::employee_incarnation::last_issued(conn, agent)
+        .map_err(|_| "self_create_ineligible")?;
+    let live = duduclaw_core::employee_incarnation::read(conn, agent)
+        .map_err(|_| "self_create_ineligible")?;
+    if last.as_deref() != Some(nonce.as_str())
+        || live.as_ref().is_some_and(|value| value != &nonce)
+        || (!committed && live.is_none()) {
+        return Err("self_create_ineligible".into());
+    }
+    Ok((owner, committed))
 }
 
 fn mark_deleted_in(tx: &Transaction<'_>, actor: &str, owner: &str, agent: &str) -> Result<bool, String> {
@@ -94,6 +105,24 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
         user_id TEXT NOT NULL, attempted_at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_self_create_attempts ON member_self_create_attempts(user_id, attempted_at);")
         .map_err(store_error)?;
+    duduclaw_core::employee_incarnation::migrate(&tx).map_err(store_error)?;
+    if !crate::user_row::has_column(&tx, "member_self_created_agents", "employee_nonce")? {
+        tx.execute_batch("ALTER TABLE member_self_created_agents ADD COLUMN employee_nonce TEXT;")
+            .map_err(store_error)?;
+        // One-shot backfill requires an immutable creation receipt matching the
+        // current org_store-issued nonce. Legacy name/Personal ownership alone
+        // cannot distinguish a replacement; unprovable rows remain NULL forever.
+        tx.execute_batch("UPDATE member_self_created_agents AS s SET employee_nonce=(
+            SELECT i.nonce FROM google_employee_incarnations i
+            JOIN employee_incarnation_heads h ON h.agent_id=i.agent_id AND h.nonce=i.nonce
+            WHERE i.agent_id=s.agent_name AND s.deleted_at IS NULL
+            AND EXISTS(SELECT 1 FROM isolation_personal_agents p
+                WHERE p.agent_name=s.agent_name AND p.owner_user_id=s.owner_user_id)
+            AND EXISTS(SELECT 1 FROM auth_audit_log a WHERE a.action='self_create.agent_created'
+                AND a.target=s.agent_name AND a.user_id=s.owner_user_id AND a.timestamp=s.created_at
+                AND CASE WHEN json_valid(a.detail) THEN json_extract(a.detail,'$.employee_nonce') END=i.nonce)
+        );").map_err(store_error)?;
+    }
     tx.commit().map_err(store_error)
 }
 
@@ -159,13 +188,15 @@ pub fn record_self_created_in(tx: &Transaction<'_>, record: &SelfCreatedAgent,
     if record.agent_name.trim().is_empty() || record.deleted_at.is_some() {
         return Err("invalid self created agent record".into());
     }
+    let nonce = duduclaw_core::employee_incarnation::read(tx, &record.agent_name)
+        .map_err(store_error)?.ok_or("self_create_retry")?;
     tx.execute("INSERT INTO member_self_created_agents
-        (agent_name, owner_user_id, template_key, template_revision, created_at, deleted_at)
-        VALUES(?1, ?2, ?3, ?4, ?5, NULL)", params![record.agent_name, record.owner_user_id,
-        record.template_key, record.template_revision, record.created_at]).map_err(store_error)?;
+        (agent_name, owner_user_id, template_key, template_revision, created_at, deleted_at, employee_nonce)
+        VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)", params![record.agent_name, record.owner_user_id,
+        record.template_key, record.template_revision, record.created_at, nonce]).map_err(store_error)?;
     audit(tx, &record.owner_user_id, "self_create.agent_created", &record.agent_name,
         serde_json::json!({"owner_user_id": record.owner_user_id, "template_key": record.template_key,
-            "revision": record.template_revision, "reports_to": reports_to}), &record.created_at)
+            "revision": record.template_revision, "reports_to": reports_to, "employee_nonce": nonce}), &record.created_at)
 }
 
 fn require_admin_in(conn: &Connection, actor: &str) -> Result<(), String> {
@@ -179,6 +210,7 @@ fn require_admin_in(conn: &Connection, actor: &str) -> Result<(), String> {
 impl UserDb {
     /// Revalidate identity and Personal ownership in one snapshot. True means
     /// deletion already committed: resume cleanup without publishing/history IO.
+    /// Caller holds the org lock from this check through ALL name-based cleanup.
     pub fn authorize_self_created_delete(&self, actor: SelfCreateDeleteActor<'_>, agent: &str) -> Result<bool, String> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
@@ -194,8 +226,8 @@ impl UserDb {
     /// Caller holds seat -> org -> authority -> profile/lifecycle locks. Both
     /// callbacks run under those locks. Restore the exact prior file if the
     /// publication, recount or SQLite commit fails; never restore credentials.
-    /// Retries, including committed deletions, recheck live Personal ownership
-    /// and actor identity. The deletion audit is only emitted on the first commit.
+    /// Retries, including committed deletions, recheck the employee incarnation,
+    /// live Personal ownership and actor identity. The deletion audit is only emitted on the first commit.
     pub fn delete_self_created_under(
         &self, actor: SelfCreateDeleteActor<'_>, agent: &str,
         admission: &duduclaw_core::agent_seats::SeatAdmission,
