@@ -65,12 +65,28 @@ pub(crate) struct SessionHistorySnapshot {
     pub message_ids: Vec<i64>,
 }
 
+/// Gateway-written reference only. Content is always resolved under current ACLs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredCardRef {
+    pub kind: crate::webchat::CardKind,
+    pub id: String,
+}
+
+impl StoredCardRef {
+    pub(crate) fn valid(&self) -> bool {
+        !self.id.trim().is_empty() && self.id.len() <= 128 && !self.id.chars().any(char::is_control)
+    }
+}
+
 /// Display-only WebChat row. Never use this type to build model context.
 pub(crate) struct WebChatHistoryMessage {
     pub id: i64,
     pub message: SessionMessage,
     pub notice_kind: Option<String>,
     pub client_msg_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub card_ref: Option<StoredCardRef>,
 }
 
 /// One row of `list_title_candidates` — a session the background auto-titler
@@ -394,6 +410,8 @@ impl SessionManager {
         // final delivery fence may publish them; ordinary restore cannot.
         let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN delivery_pending INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN client_msg_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN turn_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN card_ref TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN lineage INTEGER NOT NULL DEFAULT 1",
             [],
@@ -845,6 +863,14 @@ impl SessionManager {
             .map(|_| ())
     }
 
+    /// Gateway notification path; never accepts card metadata from model output.
+    pub(crate) async fn append_message_with_card_ref(
+        &self, session_id: &str, content: &str, tokens: u32, card_ref: Option<&StoredCardRef>,
+    ) -> Result<()> {
+        self.append_delivery_message_with_card_ref(session_id, "assistant", content, tokens, None, false, None, card_ref)
+            .await.map(|_| ())
+    }
+
     /// Append a message and return its stable row ID for turn-bound artifacts.
     pub async fn append_message_with_id(
         &self,
@@ -877,6 +903,20 @@ impl SessionManager {
         &self, session_id: &str, role: &str, content: &str, tokens: u32,
         client_msg_id: Option<&str>, pending: bool, generation: Option<&str>,
     ) -> Result<i64> {
+        self.append_delivery_message_with_card_ref(session_id, role, content, tokens, client_msg_id, pending, generation, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn append_delivery_message_with_card_ref(
+        &self, session_id: &str, role: &str, content: &str, tokens: u32,
+        client_msg_id: Option<&str>, pending: bool, generation: Option<&str>, card_ref: Option<&StoredCardRef>,
+    ) -> Result<i64> {
+        if card_ref.is_some_and(|card| role != "assistant" || !card.valid()) {
+            return Err(DuDuClawError::Gateway("invalid chat card reference".into()));
+        }
+        let card_json = card_ref.map(serde_json::to_string).transpose()
+            .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+        let turn_id = crate::webchat::current_turn_id();
         let mut guard = self.acquire().await;
         // F6h writer gate (protected mode only): the session's agent must be
         // live. Checked before anything is written — including RM-173's
@@ -924,10 +964,10 @@ impl SessionManager {
 
         conn.execute(
             "INSERT INTO session_messages (session_id, role, content, tokens, timestamp,
-                                          client_msg_id, delivery_pending, undone_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                          client_msg_id, delivery_pending, undone_at, turn_id, card_ref)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![session_id, role, content, tokens, now, client_msg_id, pending,
-                pending.then_some(&now)],
+                pending.then_some(&now), turn_id, card_json],
         )
         .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let message_id = conn.last_insert_rowid();
@@ -1196,7 +1236,7 @@ impl SessionManager {
     pub(crate) async fn webchat_history(&self, session_id: &str) -> Result<Vec<WebChatHistoryMessage>> {
         let conn = self.acquire().await;
         let mut stmt = conn.prepare(
-            "SELECT id, role, content, tokens, timestamp, notice_kind, client_msg_id FROM session_messages
+            "SELECT id, role, content, tokens, timestamp, notice_kind, client_msg_id, turn_id, card_ref FROM session_messages
              WHERE session_id = ?1 AND undone_at IS NULL
                AND (hidden = 0 OR notice_kind = 'turn_failure') ORDER BY id ASC",
         ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
@@ -1208,6 +1248,8 @@ impl SessionManager {
             },
             notice_kind: row.get(5)?,
             client_msg_id: row.get(6)?,
+            turn_id: row.get(7)?,
+            card_ref: row.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str::<StoredCardRef>(&s).ok()).filter(StoredCardRef::valid),
         })).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))
@@ -3398,6 +3440,31 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].1.content.contains("search result"));
+    }
+
+    #[tokio::test]
+    async fn session_card_ref_column_migration_idempotent() {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = Connection::open(tmp.path()).unwrap();
+        conn.execute_batch("CREATE TABLE session_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL, tokens INTEGER DEFAULT 0,
+            timestamp TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, undone_at TEXT);
+            INSERT INTO session_messages(session_id,role,content,timestamp)
+            VALUES ('cards','user','legacy','2026-12-01T00:00:00Z');").unwrap();
+        drop(conn);
+        let mgr = SessionManager::new(tmp.path()).unwrap();
+        mgr.get_or_create("cards", "agent").await.unwrap();
+        let card = StoredCardRef { kind: crate::webchat::CardKind::Task, id: "task-id".into() };
+        mgr.append_message_with_card_ref("cards", "結果", 1, Some(&card)).await.unwrap();
+        drop(mgr);
+        let mgr = SessionManager::new(tmp.path()).unwrap();
+        let rows = mgr.webchat_history("cards").await.unwrap();
+        assert!(rows[0].card_ref.is_none());
+        assert_eq!(rows[1].card_ref.as_ref().unwrap().id, "task-id");
+        let conn = mgr.acquire().await;
+        let raw: String = conn.query_row("SELECT card_ref FROM session_messages WHERE session_id='cards' AND role='assistant'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), serde_json::json!({"kind":"task", "id":"task-id"}));
     }
 
     #[tokio::test]

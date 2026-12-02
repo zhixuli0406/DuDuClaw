@@ -12,6 +12,16 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — 對話卡片歷史參照（S-P2）
+
+- `session.rs`：`session_messages.turn_id` 保存 gateway turn，`card_ref` 僅保存 `{kind,id}`；`append_message_with_card_ref` 提供 gateway 助理訊息寫回入口。一般 `append_message` 呼叫維持相容，卡片不進模型 context。
+- `approval/turn_origin.rs::records_for_session` 只查 host origin 索引，排除取消回合，上限 256。`task_store/{schema,tasks}.rs` 新增內部 `source_turn_id`，由執行身分／turn context 在建立時保存；只查 `source_channel=webchat`、相同 source session，上限 100，不把這個欄位開放為 TaskRow 輸入。
+- `chat_attachments.rs` 及 `handlers/chat_sessions_rpc.rs` 帶出 display-only metadata；`chat_history_util.rs` 從相同 turn 或獨立儲存欄位建立候選，每次讀取重新載入身分，以既有 `ApprovalVisibility::may_read` 或 `task_content_visible`（另含 Personal 隱藏閘）過濾。無法讀取任何必要身分、來源或權限資料即省略卡片。沒有從模型文字生成 approval/task 參照；既有 operator-pending artifact 邏輯保留。
+- `web/src/stores/chat-store.ts::historyToMessages` 僅接受 assistant 的合法 `cards`，沿用 S-P1 parser，未知種類丟棄。
+- 舊訊息／舊任務沒有可靠 turn 關聯時不猜測；獨立儲存的 gateway task 寫回參照仍可在來源 session 與權限驗證後還原。`owner_confirm` 尚未存在於本分支，沒有新增替代授權；後續該模組落地時需接上主人可讀判斷。S-P3 卡片元件與 060 寫回呼叫端不屬本包。
+- 未驗證：依交辦不執行 cargo／cargo fmt；`web/node_modules` 不存在，未安裝依賴或執行 Vitest；編譯、實際重載及 B2 安全審查待整合端進行。
+- 目標測試：`cargo test -p duduclaw-gateway --lib chat_history`、`cargo test -p duduclaw-gateway --lib approval::turn_origin`、`cargo test -p duduclaw-gateway --lib session_card_ref_column_migration_idempotent`、`cargo test -p duduclaw-gateway --lib other_users_session_never_returns_cards`；前端在 `web/`：`npx vitest run src/stores/chat-store.test.ts -t historyToMessages`。
+
 ## Unreleased — MCP／autopilot 通知留痕（165-P5）
 
 接續 P4 已有的心跳、三種員工通知及延後送達接線。補上 autopilot 的 notify／proactive_notify／核准後 frozen action，並依本次交辦將規格另列 P6 的 MCP send_message 一併接入。MCP 由簽章 loopback 交給 gateway 發送及記錄，身分與本輪對話均由 host 驗證，不接受 caller 指定 session。核准在 gateway 實際送出前比對完整參數並單次消耗；原有 egress fence 保留。autopilot 候選 bot 保留 owner，部分送達停止嘗試下一候選。產品文件三語與既有 CHANGELOG 同步擴大涵蓋範圍。

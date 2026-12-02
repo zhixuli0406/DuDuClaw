@@ -917,5 +917,36 @@ pub(super) fn insert_task_tx(conn: &Connection, row: &TaskRow) -> Result<(), Str
         ],
     )
     .map_err(|e| format!("insert task: {e}"))?;
+    // Correlation comes from the gateway execution context, never TaskRow input.
+    if row.source_channel.as_deref() == Some("webchat") {
+        if let Some((session, turn)) = crate::approval::current_origin()? {
+            if row.source_chat_id.as_deref() == Some(session.as_str()) {
+                conn.execute("UPDATE tasks SET source_turn_id=?2 WHERE id=?1", params![row.id, turn])
+                    .map_err(|e| format!("record task turn: {e}"))?;
+            }
+        }
+    }
     Ok(())
+}
+
+impl TaskStore {
+    /// Bounded host-stamped WebChat origins; legacy rows without a turn stay unlinked.
+    pub(crate) async fn cards_for_session(&self, session: &str) -> Result<Vec<(Option<String>, TaskRow)>, String> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT source_turn_id, id FROM tasks WHERE source_channel='webchat'
+             AND source_chat_id=?1 ORDER BY created_at, id LIMIT 100"
+        ).map_err(|e| format!("prepare session tasks: {e}"))?;
+        // Keep row_to_task's canonical offsets by reading the turn separately.
+        let ids = stmt.query_map([session], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("query session tasks: {e}"))?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| format!("read session tasks: {e}"))?;
+        let mut out = Vec::new();
+        for (turn, id) in ids {
+            let row = conn.query_row(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id=?1"), [id], row_to_task)
+                .map_err(|e| format!("read session task: {e}"))?;
+            out.push((turn, row));
+        }
+        Ok(out)
+    }
 }

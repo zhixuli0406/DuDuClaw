@@ -507,6 +507,7 @@ export function admissionText(admission: unknown): string {
 
 /** The wire shape of one message returned by `chat.sessions.history`. */
 export interface HistoryMessageWire {
+  readonly cards?: unknown;
   readonly attachments?: unknown;
   readonly notice_kind?: string | null;
   readonly role: string;
@@ -544,6 +545,7 @@ export function historyToMessages(raw: readonly HistoryMessageWire[]): ChatMessa
     const ts = Date.parse(m.timestamp);
     const artifact = role === 'assistant' ? parseChatArtifact(m.artifact) : undefined;
     const attachments = parseHistoryAttachments(m.attachments);
+    const cards = role === 'assistant' ? parseCardRefs(m.cards) : [];
     return {
       id: nextId(),
       role,
@@ -552,6 +554,7 @@ export function historyToMessages(raw: readonly HistoryMessageWire[]): ChatMessa
       timestamp: Number.isFinite(ts) ? ts : Date.now(),
       ...(typeof m.tokens === 'number' ? { tokens: m.tokens } : {}),
       ...(artifact ? { artifact } : {}),
+      ...(cards.length ? { cards } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(typeof m.id === 'number' && Number.isFinite(m.id) ? { historyId: m.id } : {}),
       ...(m.role === 'user' && typeof m.client_msg_id === 'string' && m.client_msg_id

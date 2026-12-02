@@ -157,7 +157,7 @@ mod admin_ai;
 mod ag_ui;
 pub(crate) use ag_ui::same_ag_ui_request;
 mod turn_origin;
-pub(crate) use turn_origin::scope_turn;
+pub(crate) use turn_origin::{scope_turn, current_origin};
 pub(crate) use binding::require_current_dashboard_role_in_home;
 mod operations;
 mod workflow_grants;

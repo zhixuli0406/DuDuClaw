@@ -231,3 +231,18 @@ async fn empty_and_malformed_timestamps_are_excluded_from_own_channel_history() 
     assert_eq!(result["messages"][0]["content"], TEXT);
     assert!(!result.to_string().contains("TIMESTAMP SECRET"));
 }
+
+#[tokio::test]
+async fn other_users_session_never_returns_cards() {
+    let f = fixture().await;
+    let id = "webchat:other-user-cards";
+    f.sessions.get_or_create(id, "sales").await.unwrap();
+    {
+        let conn = f.sessions.acquire().await;
+        conn.execute("UPDATE sessions SET origin_kind='webchat_user', owner_user_id='another-user', origin_at=?2 WHERE id=?1", params![id, SINCE]).unwrap();
+    }
+    let card = crate::session::StoredCardRef { kind: crate::webchat::CardKind::Task, id: "secret-task".into() };
+    f.sessions.append_message_with_card_ref(id, "secret", 1, Some(&card)).await.unwrap();
+    let error = denied(f.handler.handle_chat_sessions_history(json!({"session_id":id}), &f.reader).await);
+    assert!(!error.to_string().contains("secret-task"));
+}

@@ -83,7 +83,7 @@ fn origin_from_pair(
     }
 }
 
-pub(super) fn current_origin() -> Result<Option<(String, String)>, String> {
+pub(crate) fn current_origin() -> Result<Option<(String, String)>, String> {
     if let Some(origin) = crate::isolation_egress::approval_origin() {
         return origin.map(Some);
     }
@@ -194,6 +194,25 @@ impl ApprovalBroker {
         }).await.map_err(|e| format!("turn approval read task: {e}"))?
     }
 
+    /// Host correlation only; cancellation fences apply to decided cards too.
+    pub(crate) async fn records_for_session(&self, session: &str) -> Result<Vec<(String, ApprovalId)>, String> {
+        let (session, _) = checked_origin(session.into(), "history".into())?;
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = store.conn.blocking_lock();
+            let mut stmt = conn.prepare(
+                "SELECT o.turn_id, a.id FROM approval_turn_origins o JOIN approvals a ON a.id=o.approval_id
+                 WHERE o.session_id=?1 AND NOT EXISTS (
+                     SELECT 1 FROM cancelled_approval_turns c
+                     WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id)
+                 ORDER BY o.turn_id, a.id LIMIT 256",
+            ).map_err(|e| format!("prepare session approval read: {e}"))?;
+            let rows = stmt.query_map([session], |r| Ok((r.get::<_, String>(0)?, ApprovalId::from(r.get::<_, String>(1)?))))
+                .map_err(|e| format!("query session approvals: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("read session approvals: {e}"))
+        }).await.map_err(|e| format!("session approval read task: {e}"))?
+    }
+
     /// Gateway maintenance owns the schedule; dashboard polling does not sweep.
     pub(crate) async fn sweep_cancelled_turns(&self) -> Result<(), String> {
         let store = self.store.clone();
@@ -298,6 +317,25 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn history_cards_from_turn_origins_only() {
+        let broker = ApprovalBroker::new(std::sync::Arc::new(ApprovalStore::open_in_memory().unwrap()));
+        let id = request(&broker, "session", "turn").await;
+        request(&broker, "other", "turn").await;
+        let rows = broker.records_for_session("session").await.unwrap();
+        assert_eq!(rows, vec![("turn".to_string(), id)]);
+        assert!(broker.records_for_session("unknown").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_cards_excluded() {
+        let broker = ApprovalBroker::new(std::sync::Arc::new(ApprovalStore::open_in_memory().unwrap()));
+        request(&broker, "session", "cancelled").await;
+        let live = request(&broker, "session", "live").await;
+        broker.withdraw_turn("session", "cancelled").await.unwrap();
+        assert_eq!(broker.records_for_session("session").await.unwrap(), vec![("live".to_string(), live)]);
     }
 
     #[tokio::test]
