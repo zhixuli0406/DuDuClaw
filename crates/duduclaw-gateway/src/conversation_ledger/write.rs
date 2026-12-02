@@ -53,6 +53,18 @@ fn append(
     home: &Path, landing: &Landing, notice: &OutboundNotice,
     redaction: &RedactionState,
 ) -> Result<(i64, bool), OutboundSkip> {
+    append_inner(home, landing, notice, redaction,
+        #[cfg(test)] || {},
+        #[cfg(test)] || {},
+    )
+}
+
+pub(super) fn append_inner(
+    home: &Path, landing: &Landing, notice: &OutboundNotice,
+    redaction: &RedactionState,
+    #[cfg(test)] after_revalidation: impl FnOnce(),
+    #[cfg(test)] before_commit: impl FnOnce(),
+) -> Result<(i64, bool), OutboundSkip> {
     if !super::config::record_outbound_notices(home) { return Err(OutboundSkip::Disabled); }
     if home.canonicalize().map_err(|_| OutboundSkip::Db)? != landing.home
         || crate::takeover::is_target_paused(home, &landing.channel, &landing.chat_id)
@@ -77,8 +89,13 @@ fn append(
     let content = crate::session_notice::format_notice(notice.kind, &notice.source, &name,
         &landing.sending_agent, &sent_at, &body);
     let tokens = (content.chars().count() as i64 / 3).max(1);
-    // Vault I/O and notice formatting finish before taking the sessions write lock.
-    // No database CREATE: deleted databases must never be revived by a late send.
+    // Lock order matches auth: users.db reservation (or its creation lock)
+    // BEFORE sessions.db. Keep the guard alive through tx.commit(), including
+    // when resolve observed no users.db. Vault I/O finishes before either lock.
+    let _binding_guard = super::landing::revalidate_member_route(landing)?;
+    #[cfg(test)]
+    after_revalidation();
+    // No sessions.db CREATE: deleted databases must never be revived by a late send.
     // Session creation below requires an absent pre-send snapshot and absent row.
     let mut conn = Connection::open_with_flags(home.join("sessions.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|_| OutboundSkip::Db)?;
@@ -98,7 +115,6 @@ fn append(
     if crate::takeover::is_target_paused(home, &landing.channel, &landing.chat_id) {
         return Err(OutboundSkip::NoLanding);
     }
-    let _binding_guard = super::landing::revalidate_member_route(landing)?;
     let now = chrono::Utc::now().to_rfc3339();
     crate::session_origin::store::insert_or_stamp(&tx, &landing.session, &landing.owner,
         &crate::session_origin::SessionOrigin::of_kind(crate::session_origin::OriginKind::Channel), true, &now)
@@ -119,6 +135,8 @@ fn append(
             params![landing.channel, platform_id, landing.session, now, id, landing.conversation])
             .map_err(|_| OutboundSkip::Db)?;
     }
+    #[cfg(test)]
+    before_commit();
     tx.commit().map_err(|_| OutboundSkip::Db)?;
     Ok((id, redaction_failed))
 }

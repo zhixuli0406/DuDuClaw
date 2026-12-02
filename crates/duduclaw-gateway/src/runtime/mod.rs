@@ -921,10 +921,7 @@ pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], cu
     let mut buf = String::with_capacity(history.len() * 200 + current_message.len() + 64);
     buf.push_str("<conversation_history>\n");
     for turn in history {
-        // Escape closing tags in content to prevent XML structure corruption
-        let safe_content = crate::session_notice::context_text(&turn.content, turn.trusted_notice)
-            .replace("</user>", "&lt;/user&gt;")
-            .replace("</assistant>", "&lt;/assistant&gt;");
+        let safe_content = crate::session_notice::context_text(&turn.content, turn.trusted_notice);
         buf.push('<');
         buf.push_str(&turn.role);
         buf.push('>');

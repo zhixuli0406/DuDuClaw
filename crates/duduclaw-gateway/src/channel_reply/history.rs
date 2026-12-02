@@ -279,9 +279,7 @@ pub(crate) fn format_history_as_prompt(
     history: &[ConversationTurn],
     current_message: &str,
 ) -> String {
-    let current_message = crate::session_notice::context_text(current_message, false)
-        .replace("<current_message", "&lt;current_message")
-        .replace("</current_message", "&lt;/current_message");
+    let current_message = crate::session_notice::context_text(current_message, false);
     let history = crate::runtime::cap_conversation_history(history);
     if history.is_empty() {
         return current_message.to_string();
@@ -292,14 +290,10 @@ pub(crate) fn format_history_as_prompt(
         let trimmed = trim_turn_content(&turn.content);
         let content = crate::session_notice::context_text(&trimmed,
             turn.trusted_notice && turn.content.chars().count() <= TURN_TRIM_THRESHOLD);
-        // Escape closing tags in content to prevent XML structure corruption
-        let safe_content = content
-            .replace("</user>", "&lt;/user&gt;")
-            .replace("</assistant>", "&lt;/assistant&gt;");
         buf.push('<');
         buf.push_str(&turn.role);
         buf.push('>');
-        buf.push_str(&safe_content);
+        buf.push_str(&content);
         buf.push_str("</");
         buf.push_str(&turn.role);
         buf.push_str(">\n");

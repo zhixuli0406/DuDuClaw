@@ -483,6 +483,87 @@ async fn n1sec_binding_changed_during_successful_send_keeps_send_result() {
 }
 
 #[tokio::test]
+async fn n1sec_round2_member_fence_precedes_sessions_transaction_and_survives_until_commit() {
+    for existing_users in [false, true] {
+        let (tmp, registry) = fixture().await;
+        if existing_users { duduclaw_auth::UserDb::new(&tmp.path().join("users.db")).unwrap(); }
+        let landing = resolve_landing(tmp.path(), "telegram", "42", None, None,
+            "sender", Some(&registry)).await.unwrap();
+        let assert_fenced = || {
+            if existing_users {
+                let users = Connection::open(tmp.path().join("users.db")).unwrap();
+                users.busy_timeout(std::time::Duration::ZERO).unwrap();
+                assert_eq!(users.execute_batch("BEGIN IMMEDIATE").unwrap_err().sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy));
+            } else {
+                assert!(duduclaw_core::agent_seats::SeatAdmission::try_acquire(tmp.path())
+                    .unwrap().is_none(), "auth's database-creation lock must be held");
+                assert!(!tmp.path().join("users.db").exists());
+            }
+        };
+        super::write::append_inner(tmp.path(), &landing, &notice(),
+            &crate::redaction_sources::current(tmp.path()), || {
+                assert_fenced();
+                // At the final route check the auth fence is already held,
+                // but sessions.db is still writable: users -> sessions order.
+                let sessions = db(tmp.path());
+                sessions.busy_timeout(std::time::Duration::ZERO).unwrap();
+                sessions.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+            }, || {
+                assert_fenced();
+                let sessions = db(tmp.path());
+                sessions.busy_timeout(std::time::Duration::ZERO).unwrap();
+                assert_eq!(sessions.execute_batch("BEGIN IMMEDIATE").unwrap_err().sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy));
+                assert_eq!(count(tmp.path(), "session_messages"), 0, "not committed yet");
+            }).unwrap();
+        assert_eq!(count(tmp.path(), "session_messages"), 1);
+        // Both fences are released after commit, not leaked by the append.
+        if existing_users {
+            Connection::open(tmp.path().join("users.db")).unwrap()
+                .execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+        } else {
+            assert!(duduclaw_core::agent_seats::SeatAdmission::try_acquire(tmp.path()).unwrap().is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn n1sec_round2_missing_users_db_binding_cannot_overtake_session_commit() {
+    let (tmp, registry) = fixture().await;
+    let landing = resolve_landing(tmp.path(), "telegram", "42", None, None,
+        "sender", Some(&registry)).await.unwrap();
+    assert!(!tmp.path().join("users.db").exists(), "resolve captured the absent store");
+    let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+    let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+    let worker = std::cell::RefCell::new(None);
+    super::write::append_inner(tmp.path(), &landing, &notice(),
+        &crate::redaction_sources::current(tmp.path()), || {
+            // Start a real auth creator AFTER the last member_route check.
+            let home = tmp.path().to_owned();
+            *worker.borrow_mut() = Some(std::thread::spawn(move || {
+                assert!(duduclaw_core::agent_seats::SeatAdmission::try_acquire(&home).unwrap().is_none());
+                blocked_tx.send(()).unwrap();
+                let _users = bind_member(&home, "telegram", "42", true);
+                assert_eq!(count(&home, "session_messages"), 1,
+                    "the binding may only be published after the session commit");
+                bound_tx.send(()).unwrap();
+            }));
+            blocked_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        }, || {
+            assert!(!tmp.path().join("users.db").exists(), "creation raced the session commit");
+            assert_eq!(count(tmp.path(), "session_messages"), 0);
+            assert_eq!(bound_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        }).unwrap();
+    worker.into_inner().unwrap().join().unwrap();
+    bound_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    // Once the binding exists the old base route is stale and receives no
+    // further record. The one earlier row linearized BEFORE the binding.
+    assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(), OutboundSkip::NoLanding);
+    assert_eq!(count(tmp.path(), "session_messages"), 1);
+}
+
+#[tokio::test]
 async fn n1sec_new_member_binding_invalidates_pre_send_base_route() {
     let (tmp, registry) = fixture().await;
     let landing = resolve_landing(tmp.path(), "telegram", "42", None, None, "sender", Some(&registry)).await.unwrap();

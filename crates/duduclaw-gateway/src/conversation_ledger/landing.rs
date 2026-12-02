@@ -119,22 +119,34 @@ fn member_route(home: &Path, channel: &str, chat: &str) -> Result<MemberRoute, O
     Ok(MemberRoute { principal, account, avatar, acl_generation: generation, access })
 }
 
-/// Hold the binding database's write reservation until the session commit so
-/// revocations cannot slip between the post-send check and persistence.
-/// Dropping the connection rolls back this read-only reservation.
-pub(super) fn revalidate_member_route(landing: &Landing) -> Result<Option<Connection>, OutboundSkip> {
+/// Fence both an existing binding store and its absence until session commit.
+pub(super) struct MemberRouteGuard {
+    _reservation: Option<Connection>,
+    _creation_lock: Option<duduclaw_core::agent_seats::SeatAdmission>,
+}
+
+/// Acquire BEFORE any sessions.db transaction (the auth layer's lock order).
+/// Dropping the connection rolls back its read-only BEGIN IMMEDIATE. When
+/// users.db was absent, hold the same creation lock that UserDb::new takes
+/// before opening/migrating it, so a new binding cannot race persistence.
+pub(super) fn revalidate_member_route(landing: &Landing) -> Result<Option<MemberRouteGuard>, OutboundSkip> {
     let Some(expected) = &landing.member_route else { return Ok(None) };
     let guard = if expected.acl_generation.is_some() {
         let conn = Connection::open_with_flags(landing.home.join("users.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|_| OutboundSkip::NoLanding)?;
         conn.busy_timeout(duduclaw_auth::db::ACL_DELIVERY_WAIT).map_err(|_| OutboundSkip::NoLanding)?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| OutboundSkip::NoLanding)?;
-        Some(conn)
-    } else { None };
+        MemberRouteGuard { _reservation: Some(conn), _creation_lock: None }
+    } else {
+        let lock = duduclaw_core::agent_seats::SeatAdmission::acquire_within(
+            &landing.home, duduclaw_auth::db::ACL_DELIVERY_WAIT)
+            .map_err(|_| OutboundSkip::NoLanding)?;
+        MemberRouteGuard { _reservation: None, _creation_lock: Some(lock) }
+    };
     if member_route(&landing.home, &landing.channel, &landing.chat_id)? != *expected {
         return Err(OutboundSkip::NoLanding);
     }
-    Ok(guard)
+    Ok(Some(guard))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
