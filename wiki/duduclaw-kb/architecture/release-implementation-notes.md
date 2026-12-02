@@ -52,6 +52,24 @@ set 要求 `expected_hash`，經共用設定提交流程保留註解與其他鍵
 - 舊訊息／舊任務沒有可靠 turn 關聯時不猜測；獨立儲存的 gateway task 寫回參照仍可在來源 session 與權限驗證後還原。`owner_confirm` 尚未存在於本分支，沒有新增替代授權；後續該模組落地時需接上主人可讀判斷。S-P3 卡片元件與 060 寫回呼叫端不屬本包。
 - 未驗證：依交辦不執行 cargo／cargo fmt；`web/node_modules` 不存在，未安裝依賴或執行 Vitest；編譯、實際重載及 B2 安全審查待整合端進行。
 - 目標測試：`cargo test -p duduclaw-gateway --lib chat_history`、`cargo test -p duduclaw-gateway --lib approval::turn_origin`、`cargo test -p duduclaw-gateway --lib session_card_ref_column_migration_idempotent`、`cargo test -p duduclaw-gateway --lib other_users_session_never_returns_cards`；前端在 `web/`：`npx vitest run src/stores/chat-store.test.ts -t historyToMessages`。
+## v1.87 work package 174-P7 — 時間軸紀錄器與完成框對帳（未發版）
+
+- `webchat/turns/timeline.rs`：只從已安裝 sink 的回呼接收出站閘後的事件；說明依 id、思考依 block id 更新，步驟以工具名與深度配對最後一個未結束項目，待辦只留最後一份渲染快照。步驟摘要再次通過 `mask_secretish` 與 `sanitize::mask_text`。不接觸模型原始輸出。
+- `ProgressInbox` 同一把鎖內先記錄、指派 seq，再做佇列合併／丟棄；`finish` 清空佇列但保留對帳資料。Widget 建構時直接停用紀錄。Todo 的首次位置參與 seq，但維持原有 progress frame，不新增 todo frame 欄位。
+- `assistant_done.process` 格式為 `{version:1, agent, items, truncated}`；項目含 `seq/kind/id/started_ts` 與各類選填欄位。共用 `filter_for`：summary 保留閘後內容，status 的思考不帶文字／phase／kind_detail，off 只留 step／todo，Signal 不回。完成時依實際回答員工重新解析顯示上限；非 WebChat 或 widget 不回 process。028-P7 卡片事件及完成框 cards 接線維持。
+- 收到 Redacted 後，沿用既有即時全回合 barrier：清掉所有已記錄思考文字，之後也不再記錄思考文字。上限 200 項、完成框 process JSON 32 KB（項目預留 1 KB 給 envelope）；先移除思考文字，再移除最舊步驟摘要，最後丟最舊完整項目，保留合法 UTF-8 與 JSON，標記 truncated。
+- `timeline_tests.rs` 涵蓋 upsert、step 秒數與摘要遮罩、撤回後更新與淘汰、200 項／32 KB 丟棄順序、各顯示等級、待辦快照、widget 停用、佇列丟失後對帳、實際 frame seq 與完成框形狀。
+
+範圍：本包不新增資料庫欄位或歷史讀取。D3／D7 的預設保存遮蔽摘要與 `[thinking] persist` 由 174-P8 接線：設定可讀且未填時開啟；讀不到、解析失敗、非布林值時關閉，歷史依讀取當下等級與授權過濾。不得把本包的回合記憶體紀錄誤報為已完成歷史保存。
+
+依交辦未執行 gateway／cli cargo、cargo fmt、編譯或測試；未提交。整合者的精確目標命令：
+
+```sh
+cargo test -p duduclaw-gateway webchat::turns::timeline
+```
+
+未驗證：上述 Rust 測試與編譯、真實 WebSocket／CLI 的對帳、widget 隔離與卡片共存、安全審查 B2。P8 的持久化／歷史授權與前端還原尚未在本包實作。
+
 ## v1.87 work package 174-P6 — tool loop producer（未發版）
 
 - `thinking/llm_tap.rs`：`ReasoningTap` 在非串流回應、live `complete()` 的 `Done` 及直接 `stream()` 的 `Done`，只針對 `stop == ToolUse` 的 Text parts 呼叫 `thinking::emit_narration(..., "tool_loop")`；最終答案及尚未確定 stop reason 的串流 delta 不產生說明。

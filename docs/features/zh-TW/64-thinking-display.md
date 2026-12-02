@@ -6,7 +6,7 @@
 
 ## 工作過程
 
-Claude CLI 與 Codex 已把工具呼叫之間的說明文字接上共用出站閘。Claude 先暫存移除思考標籤後的 assistant 文字，直到主執行緒的下一個工具呼叫才在該步驟前送出；最終 result 會丟棄待送的答案文字。子代理文字不轉送，逾時部分回覆維持原樣。新版 Claude 模型的長說明與推理摘要混在 summarized thinking 區塊中，沿用既有思考來源依串流順序處理，不重複轉成 narration。Codex 的命令步驟透過回合的 sink 送出。OpenAI 相容與 Direct-API 工具迴圈的說明來源尚未接上；這次不新增可見時間軸，也不保存過程文字。
+Claude CLI 與 Codex 已把工具呼叫之間的說明文字接上共用出站閘。Claude 先暫存移除思考標籤後的 assistant 文字，直到主執行緒的下一個工具呼叫才在該步驟前送出；最終 result 會丟棄待送的答案文字。子代理文字不轉送，逾時部分回覆維持原樣。新版 Claude 模型的長說明與推理摘要混在 summarized thinking 區塊中，沿用既有思考來源依串流順序處理，不重複轉成 narration。Codex 的命令步驟透過回合的 sink 送出。OpenAI 相容與 Direct-API 工具迴圈也透過相同 sink 送出工具間說明與步驟。時間軸畫面與歷史保存由後續工作包接上。
 
 只有已登入儀表板的網頁對話可收到說明。`summary`、`status` 都允許，`off` 隱藏；實際回答員工的 `show_thinking` 只能縮小範圍，包含用 `@` 呼叫的員工。Widget 訪客、公開客服訪客、通訊軟體（即使發話者可看思考摘要）、ACP 與內部 session 都不收 narration。
 
@@ -15,6 +15,8 @@ Claude CLI 與 Codex 已把工具呼叫之間的說明文字接上共用出站�
 每段最多 1,000 個 Unicode 字元，每回合合計最多 6,000 個。段落超過回合剩餘額度時不含文字，標記 `truncated = true`、`withheld = false`。閘門要求 `config.toml`、實際回答員工的 `agent.toml` 與 `CONTRACT.toml` 可讀且有效；顯示設定未填時採預設值，檔案遺失、顯示或規則型別錯誤、閘門錯誤都不放行文字。閘門錯誤會隱藏內容，有可辨識員工時以固定錯誤代碼寫 audit。Frame 分別保留截短與安全隱藏的標記。
 
 已完成的 Codex 推理摘要在每行 JSONL 到達時立即送出，執行後只補用量，不重播摘要。命令步驟的傳送不受思考文字顯示等級影響。沒有回合 sink 時，這些過程事件不產生效果。依序呈現的時間軸畫面由另一工作包實作。
+
+WebChat 在佇列合併或丟棄事件前，只記錄已通過出站閘的說明、步驟、思考快照與最後一份待辦看板。完成框的 `assistant_done.process` 提供對帳資料（`version`、回答員工 `agent`、`items`、`truncated`），上限 200 項、序列化 JSON 32 KB。項目保留第一次出現的序號，思考更新與步驟結束會更新原項目。收到撤回事件時，清除本回合所有已記錄的思考文字，也不再收錄之後的思考文字。超過上限時依序移除思考文字、最舊的步驟摘要、最舊的完整項目，並標記 `truncated`。`status` 的思考項只留計時與 token 等資料；`off` 只留步驟與待辦。Widget 訪客不收 process。本包只接上完成框對帳；預設保存遮蔽摘要與讀取失敗即關閉的 `[thinking] persist` 設定，由歷史保存工作包實作。
 
 ## WebChat 上看到什麼
 

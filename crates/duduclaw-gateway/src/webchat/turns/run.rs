@@ -288,7 +288,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     // Build AI reply, interleaving progress events
     // (tool activity / TODO board) onto the socket
     // while the task runs.
-    let progress = Arc::new(super::progress::ProgressInbox::default());
+    let progress = Arc::new(super::progress::ProgressInbox::new(!is_widget_visitor(&auth_user)));
     let ptx = progress.clone();
     let dropped = sink.progress_dropped.clone();
     let (watch_tx, mut watch_rx) =
@@ -600,8 +600,15 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     // rather than retaining a reference whose reader access was revoked.
     let cards = turn_cards.read(&state.ctx.home_dir, state.approvals.as_ref(),
         sid, &ticket.id, &ticket.delivery_cancel).await;
+    let process_agent = answering_agent.map(|id| state.ctx.home_dir.join("agents").join(id));
+    let process_level = crate::thinking::policy::resolve(
+        &state.ctx.home_dir, process_agent.as_deref(), sid, is_widget_visitor(&auth_user),
+    ).map_or(crate::thinking::SinkLevel::Off, |policy| policy.level);
+    let process = crate::thinking::policy::is_webchat_session(sid).then(||
+        progress.process(process_level, answering_agent, is_widget_visitor(&auth_user)),
+    ).flatten();
     let done = ChatMessage::AssistantDone {
-        process: None,
+        process,
         content: reply,
         tokens_used: tokens,
         conv: conv_nonce.clone(),
