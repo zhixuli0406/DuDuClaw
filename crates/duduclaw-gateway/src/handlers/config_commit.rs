@@ -592,6 +592,10 @@ pub(super) fn commit_redaction_consistency_table(
                 != super::redaction_consistency_rpc::without_consistency(table.clone())? {
                 return Err("只能變更跨對話一致代碼設定。".into());
             }
+            let config: duduclaw_redaction::RedactionConfig = table.get("redaction")
+                .ok_or("缺少去識別化設定。")?.clone().try_into()
+                .map_err(|_| "去識別化設定格式錯誤。")?;
+            config.validate().map_err(|e| e.to_string())?;
             guard()?;
             render_preserving(current, table)
         }, true, Some(source), None, None, false, false, false, false, false, true, false)

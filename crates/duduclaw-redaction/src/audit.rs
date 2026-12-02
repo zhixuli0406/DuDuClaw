@@ -17,6 +17,8 @@ use crate::error::{RedactionError, Result};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEvent {
+    /// Authorized policy transition, recorded before config publication.
+    ConsistencyChanged { by: String, before: Value, after: Value },
     /// Organization scope without valid consent was narrowed to employee.
     ConsistencyScopeUnacknowledged,
     /// A token was created from a redacted span.

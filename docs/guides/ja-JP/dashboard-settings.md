@@ -1218,3 +1218,10 @@ outbound_notice = "on"
 ## WebChat タスクの書き戻し（v1.87.0 バックエンド）
 
 `[dashboard] task_webchat_writeback` は設定が読めてキーがない場合、有効です。設定が読めない、不正、または値が真偽値でない場合は停止します。管理者だけが `system.update_config` で変更でき、フラット形式とネスト形式に対応します。変更は監査に記録され、次の配信から適用されます。`system.status.task_webchat_writeback` は実効値を返します。切り替え UI は本パッケージに含みません。[タスクの依頼](../../features/ja-JP/67-assigning-tasks.md#webchat-タスクの書き戻し設定)を参照してください。
+
+## 匿名化設定 RPC（v1.87）
+
+一貫トークン設定は管理者専用の `redaction.consistency.get/set` を使用します。既定値は `scope = "employee"`、`categories = []` です。現在の `hash` と `risk_notice` を取得し、`expected_hash`、`scope`、`categories` を送信します。全社範囲の保存には通知全文と一致する `acknowledge_risk` も必要です。サーバーが管理者と時刻を記録し、設定ロック内でハッシュを比較して保存後、直ちに適用します。不明な値や、身分・設定・キー・監査の読み書き失敗は変更を拒否します。
+
+`redaction.update` の `tool_egress.<tool>.restore_args = "user_supplied"` は固定の読み取り専用ツールだけを受け付け、既定では無効です。`restore_form` は `original`（既定）か `normalized` です。入力の出所を記録するには `user_input` 保護を有効にします。生の設定エディターは一貫性設定とユーザー入力値の復元設定の変更を拒否し、`redaction.update` も一貫性設定の変更を拒否します。専用 UI は別パッケージで実装します。六つの実行時条件と制限は[データソース](../../features/ja-JP/55-data-sources.md)を参照してください。
+

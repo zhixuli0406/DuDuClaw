@@ -388,6 +388,7 @@ impl<'de> serde::Deserialize<'de> for ToolEgressRule {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Raw {
             #[serde(default)]
             restore_args: Option<RawRestoreArgs>,

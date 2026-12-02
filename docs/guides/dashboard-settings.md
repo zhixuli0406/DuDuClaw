@@ -1290,3 +1290,10 @@ Scheduled results, reminders, heartbeat checks and eligible employee work notice
 ## WebChat task write-back (v1.87.0 backend)
 
 `[dashboard] task_webchat_writeback` defaults to on for a readable configuration without the key. Unreadable or malformed configuration and non-boolean values disable delivery. Admin-only `system.update_config` accepts the boolean key (flat or nested); changes are audited and take effect on the next delivery. `system.status.task_webchat_writeback` exposes the effective value. The toggle UI is not included yet. See [assigning tasks](../features/67-assigning-tasks.md#webchat-task-write-back-setting).
+
+## Redaction policy RPCs (v1.87)
+
+Consistency settings use Admin-only `redaction.consistency.get/set`. Defaults are `scope = "employee"` and `categories = []`. Fetch the current `hash` and `risk_notice`, then send `expected_hash`, `scope` and `categories`; organization-scoped saves also require `acknowledge_risk` containing the exact notice. The server records the administrator and time. Saving uses a locked hash comparison and applies the new manager immediately; unknown values or unavailable identity, config, key or audit storage refuse the change.
+
+`redaction.update` accepts `tool_egress.<tool>.restore_args = "user_supplied"` only for the fixed read-only tool allowlist. It is off by default; `restore_form` is `original` by default or `normalized`. `user_input` protection must be on to create user-input provenance. The raw editor refuses consistency changes and changes to user-supplied restoration settings; `redaction.update` also refuses consistency changes. The dedicated controls are scheduled separately. See [Data sources](../features/55-data-sources.md#user-supplied-query-values) for all six runtime checks and the limits of this mode.
+

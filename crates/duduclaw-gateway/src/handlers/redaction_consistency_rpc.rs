@@ -3,7 +3,7 @@ use super::*;
 use duduclaw_redaction::config::{ConsistencyConfig, ConsistencyScope, OrganizationAck};
 
 pub(super) const DEDICATED: &str = "請使用跨對話一致代碼的專用設定操作確認風險。";
-pub(super) const RISK_NOTICE: &str = "全公司一致代碼會讓不同 AI 員工辨識同一筆資料，也能在既有還原權限允許時還原其他員工遮蔽的資料。這會增加跨員工、跨對話連結個資的風險。";
+pub(super) const RISK_NOTICE: &str = "全公司一致代碼會讓不同 AI 員工辨識同一筆資料，也能在既有還原權限允許時還原其他員工遮蔽的資料。AI 服務商能把這些對話連起來，金鑰外洩影響全公司。這會增加跨員工、跨對話連結個資的風險。";
 
 /// Check path segments, including mixed nested/dotted patches and null deletes.
 pub(super) fn refuse_generic_change(params: &Value) -> Result<(), String> {
@@ -38,6 +38,29 @@ pub(super) fn refuse_subtable_change(before: &toml::Table, after: &toml::Table) 
     Ok(())
 }
 
+/// The raw editor may preserve, but never configure, user-supplied restoration.
+pub(super) fn refuse_raw_change(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    refuse_subtable_change(before, after)?;
+    fn protected(root: &toml::Table) -> Result<toml::Table, String> {
+        let mut out = toml::Table::new();
+        if let Some(egress) = super::config_commit::toml_at(root, "redaction.tool_egress") {
+            let egress = egress.as_table().ok_or("無法讀取工具還原設定。")?;
+            for (tool, rule) in egress {
+                let rule = rule.as_table().ok_or("無法讀取工具還原設定。")?;
+                if rule.get("restore_args").and_then(|v| v.as_str()) == Some("user_supplied")
+                    || rule.contains_key("restore_form") {
+                    out.insert(tool.clone(), toml::Value::Table(rule.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+    if protected(before)? != protected(after)? {
+        return Err("請使用去識別化專用設定操作變更使用者提供值的還原設定。".into());
+    }
+    Ok(())
+}
+
 pub(super) fn refuse_text_change(before: &str, after: &str) -> Result<(), String> {
     let parse = |s: &str| s.parse::<toml::Table>().map_err(|_| DEDICATED.to_string());
     refuse_subtable_change(&parse(before)?, &parse(after)?)
@@ -68,13 +91,14 @@ impl MethodHandler {
         let text = std::fs::read_to_string(&path).map_err(|_| "設定讀不到，這次沒有變更。")?;
         let mut table: toml::Table = text.parse().map_err(|_| "設定格式錯誤，這次沒有變更。")?;
         let hash = super::config_commit::content_hash(&text);
+        let before = super::config_commit::toml_at_json(&table, "redaction.consistency");
+        let previous: ConsistencyConfig = match section(&table)? {
+            Some(value) => value.clone().try_into().map_err(|_| "一致代碼設定格式錯誤。")?,
+            None => ConsistencyConfig::default(),
+        };
+        previous.validate().map_err(|e| e.to_string())?;
         if method == "redaction.consistency.get" {
-            let config: ConsistencyConfig = match section(&table)? {
-                Some(value) => value.clone().try_into().map_err(|_| "一致代碼設定格式錯誤。")?,
-                None => ConsistencyConfig::default(),
-            };
-            config.validate().map_err(|e| e.to_string())?;
-            return Ok(json!({"consistency": config, "effective_scope": config.effective_scope(),
+            return Ok(json!({"consistency": previous, "effective_scope": previous.effective_scope(),
                 "hash": hash, "risk_notice": RISK_NOTICE}));
         }
         if method != "redaction.consistency.set" { return Err("不允許此操作。".into()); }
@@ -85,18 +109,16 @@ impl MethodHandler {
             scope: ConsistencyScope,
             categories: Vec<String>,
             #[serde(default)]
-            acknowledge_risk: bool,
+            acknowledge_risk: String,
         }
         let request: Request = serde_json::from_value(params).map_err(|_| "一致代碼設定格式錯誤。")?;
         if request.expected_hash != hash { return Err("設定已變更，請重新讀取。".into()); }
-        if request.scope == ConsistencyScope::Organization && !request.acknowledge_risk {
+        if request.scope == ConsistencyScope::Organization && request.acknowledge_risk != RISK_NOTICE {
             return Err(format!("請先確認風險：{RISK_NOTICE}"));
         }
         // An already-confirmed deployment must never silently replace a lost
         // root while saving an unrelated category change.
-        let previously_confirmed = section(&table)?.and_then(|value|
-            value.clone().try_into::<ConsistencyConfig>().ok())
-            .is_some_and(|config| config.effective_scope() == ConsistencyScope::Organization);
+        let previously_confirmed = previous.effective_scope() == ConsistencyScope::Organization;
         let config = ConsistencyConfig {
             categories: request.categories,
             scope: request.scope,
@@ -118,6 +140,10 @@ impl MethodHandler {
         let home = self.home_dir.clone();
         let actor = ctx.clone();
         let organization = config.scope == ConsistencyScope::Organization;
+        let after = serde_json::to_value(&config).map_err(|_| "無法記錄一致代碼設定。")?;
+        let details = json!({"by": ctx.user_id, "before": before, "after": after,
+            "stage": "authorized_before_commit"});
+        let db = self.user_db.read().await.clone().ok_or("無法讀取管理員資料。")?;
         // Build the exact runtime before publishing. A failed build must not
         // leave a newly narrowed config with the old, wider live manager.
         let manager = tokio::task::spawn_blocking(move || {
@@ -137,6 +163,15 @@ impl MethodHandler {
                     manager = Some(crate::redaction_integration::build_manager_from_home(&home, rcfg)
                         .map_err(|_| "無法套用去識別化設定，這次沒有變更。")?);
                 }
+                // Audit failure must prevent publication. This records authorization;
+                // the success event below confirms actual publication.
+                db.log_action(Some(&actor.user_id), "consistency_changed", Some("redaction.consistency"),
+                    Some(&details.to_string()), None).map_err(|_| "無法記錄設定變更，這次沒有變更。")?;
+                let sink = duduclaw_redaction::audit::JsonlAuditSink::new(home.join("redaction/audit.jsonl"));
+                duduclaw_redaction::audit::AuditSink::emit_required(&sink,
+                    duduclaw_redaction::audit::AuditEvent::ConsistencyChanged {
+                        by: actor.user_id.clone(), before: details["before"].clone(), after: details["after"].clone(),
+                    }).map_err(|_| "無法記錄設定變更，這次沒有變更。")?;
                 Ok(())
             })?;
             Ok::<_, String>(manager)
@@ -145,7 +180,7 @@ impl MethodHandler {
         self.set_redaction_poison(None).await;
         crate::security_autopilot::audit_and_emit(&self.home_dir,
             &duduclaw_security::audit::AuditEvent::new("redaction_consistency_changed", "dashboard",
-                duduclaw_security::audit::Severity::Warning, json!({"actor_user_id": ctx.user_id, "consistency": config})));
+                duduclaw_security::audit::Severity::Warning, json!({"actor_user_id": ctx.user_id, "before": before, "after": after})));
         Ok(json!({"success": true, "applied": true, "hash": new_hash, "consistency": config}))
     }
 }

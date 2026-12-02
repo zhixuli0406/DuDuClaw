@@ -59,7 +59,8 @@ impl MethodHandler {
     /// Params (all optional, partial update): `{ enabled, vault_ttl_hours,
     /// purge_after_expire_days, profiles[], sources{user_input|tool_results|
     /// system_prompt|sub_agent|cron_context = on|off|selective|inherit},
-    /// tool_egress{<tool>: {restore_args: restore|passthrough|deny, audit_reveal}
+    /// tool_egress{<tool>: {restore_args: restore|passthrough|deny|user_supplied,
+    /// restore_form: original|normalized, audit_reveal}
     /// | null}, field_rules{<id>: <db_field|json_path rule> | null},
     /// data_file_guard: on|read_only|off }`.
     /// Response: `{ success, changes[], applied, warning }`.

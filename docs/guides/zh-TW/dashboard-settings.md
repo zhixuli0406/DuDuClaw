@@ -1210,3 +1210,10 @@ outbound_notice = "on"
 ## 網頁對話任務寫回（v1.87.0 後端）
 
 `[dashboard] task_webchat_writeback` 在設定可讀且缺少此鍵時預設開啟。設定無法讀取、格式錯誤或值非布林時停止寫回。僅管理員可透過 `system.update_config` 寫入此布林鍵（支援平面或巢狀參數）；變更會留下稽核，下一次送達時生效。`system.status.task_webchat_writeback` 提供生效值，切換介面尚未包含在本包。詳見[交辦任務](../../features/zh-TW/67-assigning-tasks.md#網頁對話任務寫回設定)。
+
+## 去識別化設定 RPC（v1.87）
+
+一致代碼設定使用僅限管理員的 `redaction.consistency.get/set`，預設為 `scope = "employee"`、`categories = []`。先取得目前的 `hash` 與 `risk_notice`，再傳入 `expected_hash`、`scope`、`categories`；儲存全公司範圍時，`acknowledge_risk` 必須包含完整風險文字。伺服器記下管理員與時間，在設定鎖內比對雜湊後寫入，並立即套用新的管理器。未知值，或身分、設定、金鑰、稽核儲存無法讀寫時，都拒絕變更。
+
+`redaction.update` 的 `tool_egress.<tool>.restore_args = "user_supplied"` 只接受固定唯讀工具清單，預設關閉；`restore_form` 預設 `original`，也可設為 `normalized`。必須開啟 `user_input` 保護才會產生使用者輸入來源紀錄。原始編輯器拒絕修改一致代碼與使用者提供值的還原設定；`redaction.update` 也拒絕修改一致代碼設定。專用操作畫面另包實作。完整六項執行期檢查與限制見[資料來源](../../features/zh-TW/55-data-sources.md#使用者提供的查詢值)。
+

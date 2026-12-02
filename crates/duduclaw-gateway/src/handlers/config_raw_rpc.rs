@@ -654,7 +654,7 @@ fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Ta
         RawFile::Config => {
             super::org_chart_settings_rpc::refuse_scope_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
-            super::redaction_consistency_rpc::refuse_subtable_change(
+            super::redaction_consistency_rpc::refuse_raw_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
             crate::approval::confirm_policy::refuse_subtable_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
@@ -1986,6 +1986,23 @@ OPENAI_API_KEY = "sk-env-secret"
         assert!(err.contains("line 2"), "{err}");
         let err = validate_raw(&RawFile::Config, "a = 1\nb = \n").unwrap_err();
         assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn config_raw_refuses_user_supplied_settings_changes() {
+        let empty = toml::Table::new();
+        let text = "[redaction.tool_egress.db_select]\nrestore_args='user_supplied'\nrestore_form='original'\n";
+        let stored: toml::Table = text.parse().unwrap();
+        assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config, "", Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &text.replace("original", "normalized"), Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &text.replace("user_supplied", "restore"), Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &format!("log_level='debug'\n{text}"), Some(&stored)).is_ok());
+        let invalid = "[redaction.tool_egress.third_party]\nrestore_args='user_supplied'\n";
+        assert!(validate_raw_with_stored(&RawFile::Config, invalid, Some(&empty)).is_err());
     }
 
     #[test]
