@@ -36,13 +36,17 @@
 //! the `plan.updated` pattern — whenever new rows land. Open viewers refetch
 //! on that event; a 30s client poll is the fallback when the WS is down.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
+
+use crate::canvas_css::{self, CssDropReason};
 
 /// Hard cap on a single canvas push (raw bytes, pre-sanitization). Also
 /// enforced post-sanitization: entity-escaping can only grow the document, and
@@ -78,10 +82,30 @@ pub struct CanvasVersionMeta {
     pub bytes: usize,
 }
 
+/// Write-time feedback only; stored rows and historical reads are unchanged.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SanitizeReport {
+    pub css_rules_kept: usize,
+    pub css_rules_dropped: BTreeMap<CssDropReason, usize>,
+    pub css_declarations_dropped: BTreeMap<CssDropReason, usize>,
+    /// Includes rejected SVG fill/stroke values (one value = one declaration).
+    pub inline_declarations_dropped: BTreeMap<CssDropReason, usize>,
+    pub removed_elements: BTreeMap<String, usize>,
+    pub unstyled_classes: Vec<String>,
+}
+
+impl SanitizeReport {
+    pub fn has_warnings(&self) -> bool {
+        !self.css_rules_dropped.is_empty() || !self.css_declarations_dropped.is_empty()
+            || !self.inline_declarations_dropped.is_empty() || !self.removed_elements.is_empty()
+            || !self.unstyled_classes.is_empty()
+    }
+}
+
 // ─── Sanitizer ───────────────────────────────────────────────────
 
 /// Sanitize agent-supplied canvas HTML with a conservative `ammonia`
-/// allowlist. Returns the cleaned HTML or an error (fail-closed: any error
+/// allowlist. Returns cleaned HTML and feedback, or an error (fail-closed: any error
 /// here must reject the push — callers never store the raw input).
 ///
 /// Profile:
@@ -96,14 +120,13 @@ pub struct CanvasVersionMeta {
 /// - **URLs**: `a[href]` must be absolute http(s) (rel is force-stamped
 ///   `noopener noreferrer nofollow`); `img[src]` must be absolute https or a
 ///   `data:image/*` payload; relative URLs are denied outright.
-/// - **Stripped with content**: `<script>` and `<style>` elements (ammonia
-///   `clean_content_tags` default). `<style>` was considered and rejected:
-///   ammonia HTML-escapes text content (breaking CSS like `a > b`), and
-///   stylesheet selectors add exfiltration surface — inline `style`
-///   attributes cover the styling need instead.
+/// - **Styles**: extract document styles before ammonia removes them and their
+///   content; rebuild only token-sanitized CSS, scoped under `.ddc-canvas`.
+///   Inline declarations share that policy. SVG paint permits colors/none and
+///   local fragment URLs only. Scripts are removed with their content.
 /// - **Never allowed**: `iframe` / `object` / `embed` / `form` family /
 ///   `link` / `meta` / `base` — not in the allowlist, so removed.
-pub fn sanitize_canvas_html(raw: &str) -> Result<String, String> {
+pub fn sanitize_canvas_html(raw: &str) -> Result<(String, SanitizeReport), String> {
     if raw.len() > MAX_CANVAS_BYTES {
         return Err(format!(
             "canvas HTML too large: {} bytes (max {} KB)",
@@ -115,17 +138,67 @@ pub fn sanitize_canvas_html(raw: &str) -> Result<String, String> {
         return Err("canvas HTML is empty".to_string());
     }
 
-    let cleaned = canvas_builder().clean(raw).to_string();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        // e.g. the input was a single <script> block. Storing "" would be
-        // indistinguishable from a deliberate clear — reject instead so the
-        // agent gets an actionable error.
+    let inline_drops = Arc::new(Mutex::new(BTreeMap::new()));
+    let builder = canvas_builder(Arc::clone(&inline_drops));
+    let allowed_tags = builder.clone_tags();
+    let fragment = scraper::Html::parse_fragment(raw);
+    let mut source_css = String::new();
+    let mut removed_elements = BTreeMap::new();
+    // This scan supplies feedback only. Ammonia's output is the body authority.
+    // Skip the synthetic fragment root, which is not an input element.
+    for node in fragment.root_element().descendants().skip(1) {
+        let Some(element) = scraper::ElementRef::wrap(node) else { continue };
+        let name = element.value().name();
+        if name == "style" {
+            for text in element.text() {
+                if source_css.len() + text.len() + 1 > canvas_css::MAX_CSS_INPUT_BYTES {
+                    return Err("canvas CSS too large before sanitization".to_owned());
+                }
+                source_css.push_str(text);
+            }
+            source_css.push('\n');
+        } else if !allowed_tags.contains(name) {
+            *removed_elements.entry(name.to_owned()).or_default() += 1;
+        }
+    }
+    let (css, css_report) = canvas_css::sanitize_stylesheet(&source_css);
+    let cleaned = builder.clean(raw).to_string();
+    let body = cleaned.trim();
+    if body.is_empty() {
+        // CSS alone is not a usable canvas; never store a clear-like version.
         return Err(
-            "canvas HTML is empty after sanitization (only disallowed markup was supplied)"
+            "canvas HTML is empty after sanitization; add visible HTML body content (CSS alone is not a canvas)"
                 .to_string(),
         );
     }
+    let defined_classes = canvas_css::stylesheet_classes(&css);
+    let clean_fragment = scraper::Html::parse_fragment(body);
+    let mut unstyled_classes = Vec::new();
+    for node in clean_fragment.tree.nodes() {
+        let Some(element) = node.value().as_element() else { continue };
+        for class in element.classes() {
+            if unstyled_classes.len() < 10 && class != "ddc-canvas"
+                && !defined_classes.contains(class) && !unstyled_classes.iter().any(|name| name == class)
+            {
+                unstyled_classes.push(class.to_owned());
+            }
+        }
+    }
+    // Only our wrapper and sanitized, reserialized CSS bypass ammonia.
+    // The '<' guard is defense in depth against raw-text </style> injection.
+    if css.contains('<') {
+        return Err("canvas CSS could not be safely serialized".to_owned());
+    }
+    let mut html = String::new();
+    if !css.is_empty() {
+        html.push_str("<style data-ddc-canvas>");
+        html.push_str(&css);
+        html.push_str("</style>");
+    }
+    html.push_str("<div class=\"ddc-canvas\">");
+    html.push_str(body);
+    html.push_str("</div>");
+    let trimmed = html.as_str();
     if trimmed.len() > MAX_CANVAS_BYTES {
         // Entity escaping can grow the document past the raw-size gate.
         return Err(format!(
@@ -134,11 +207,20 @@ pub fn sanitize_canvas_html(raw: &str) -> Result<String, String> {
             MAX_CANVAS_BYTES / 1024
         ));
     }
-    Ok(trimmed.to_string())
+    let report = SanitizeReport {
+        css_rules_kept: css_report.rules_kept,
+        css_rules_dropped: css_report.rules_dropped,
+        css_declarations_dropped: css_report.declarations_dropped,
+        inline_declarations_dropped: inline_drops.lock()
+            .map_err(|_| "canvas inline sanitization report unavailable".to_owned())?.clone(),
+        removed_elements,
+        unstyled_classes,
+    };
+    Ok((html, report))
 }
 
 /// Build the canvas `ammonia` profile (see [`sanitize_canvas_html`] docs).
-fn canvas_builder() -> ammonia::Builder<'static> {
+fn canvas_builder(inline_drops: Arc<Mutex<BTreeMap<CssDropReason, usize>>>) -> ammonia::Builder<'static> {
     use std::collections::{HashMap, HashSet};
 
     const TAGS: &[&str] = &[
@@ -325,7 +407,22 @@ fn canvas_builder() -> ammonia::Builder<'static> {
         .strip_comments(true)
         // Per-attribute URL policy that scheme allowlisting alone can't
         // express. Returning None drops the attribute (tag survives).
-        .attribute_filter(|element, attribute, value| match (element, attribute) {
+        .attribute_filter(move |element, attribute, value| match (element, attribute) {
+            (_, "style") => {
+                let (css, report) = canvas_css::sanitize_declarations(value);
+                let mut drops = inline_drops.lock().ok()?;
+                for (reason, count) in report.declarations_dropped {
+                    *drops.entry(reason).or_default() += count;
+                }
+                if css.is_empty() { None } else { Some(std::borrow::Cow::Owned(css)) }
+            }
+            (_, "fill" | "stroke") => match canvas_css::sanitize_paint(value) {
+                Ok(paint) => Some(std::borrow::Cow::Owned(paint)),
+                Err(reason) => {
+                    *inline_drops.lock().ok()?.entry(reason).or_default() += 1;
+                    None
+                }
+            },
             ("a", "href") => {
                 let lower = value.to_ascii_lowercase();
                 if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -409,17 +506,18 @@ impl CanvasStore {
 
     /// Sanitize + store a new canvas version for `agent_id`, trimming history
     /// beyond [`HISTORY_KEEP`]. Fail-closed: a sanitizer rejection stores
-    /// nothing. Returns the stored row (sanitized HTML, assigned seq).
+    /// nothing. Returns the stored row and write-time sanitization feedback.
     pub async fn push(
         &self,
         agent_id: &str,
         title: &str,
         raw_html: &str,
-    ) -> Result<CanvasRow, String> {
+    ) -> Result<(CanvasRow, SanitizeReport), String> {
         // WRITE-time sanitization — the only path by which HTML enters the DB.
-        let html = sanitize_canvas_html(raw_html)?;
+        let (html, report) = sanitize_canvas_html(raw_html)?;
         let title = duduclaw_core::truncate_chars(title.trim(), MAX_TITLE_CHARS);
-        self.insert_version(agent_id, &title, &html).await
+        let row = self.insert_version(agent_id, &title, &html).await?;
+        Ok((row, report))
     }
 
     /// Clear the agent's canvas by appending an empty tombstone version.
@@ -655,7 +753,7 @@ mod tests {
 
     #[test]
     fn sanitizer_strips_script_but_keeps_benign_markup() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             "<h1>報表</h1><script>alert(1)</script><p>本週營收 <strong>NT$12,000</strong></p>",
         )
         .unwrap();
@@ -670,7 +768,7 @@ mod tests {
 
     #[test]
     fn sanitizer_strips_img_onerror_but_keeps_https_img() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             r#"<img src="https://example.com/a.png" onerror="alert(1)" alt="chart">"#,
         )
         .unwrap();
@@ -684,7 +782,7 @@ mod tests {
 
     #[test]
     fn sanitizer_drops_javascript_href_and_stamps_rel() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             r#"<a href="javascript:alert(1)">bad</a><a href="https://example.com">ok</a>"#,
         )
         .unwrap();
@@ -695,7 +793,7 @@ mod tests {
 
     #[test]
     fn sanitizer_removes_iframe_object_embed_and_forms() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             r#"<p>before</p><iframe src="https://evil"></iframe><object data="x"></object>
                <embed src="x"><form action="https://evil.example/post"><input name="q"></form><p>after</p>"#,
         )
@@ -714,7 +812,7 @@ mod tests {
 
     #[test]
     fn sanitizer_strips_event_handlers_everywhere() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             r#"<div onclick="x()" onmouseover="y()" style="color:red" class="k">hi</div>"#,
         )
         .unwrap();
@@ -723,7 +821,7 @@ mod tests {
             "got: {out}"
         );
         assert!(
-            out.contains(r#"style="color:red""#),
+            out.contains(r#"style="color:red;""#),
             "style attr allowed, got: {out}"
         );
         assert!(out.contains(r#"class="k""#), "got: {out}");
@@ -731,7 +829,7 @@ mod tests {
 
     #[test]
     fn sanitizer_keeps_inline_svg_and_tables() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             r##"<table><tr><th colspan="2">Q1</th></tr><tr><td>營收</td><td>100</td></tr></table>
                <svg viewBox="0 0 10 10" width="100"><rect x="1" y="1" width="8" height="8" fill="#f59e0b"/></svg>"##,
         )
@@ -746,7 +844,7 @@ mod tests {
 
     #[test]
     fn sanitizer_svg_use_and_foreignobject_are_removed() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             r#"<svg><use href="https://evil/x.svg#p"/><foreignObject><body onload="x()"></body></foreignObject><circle cx="5" cy="5" r="4"/></svg>"#,
         )
         .unwrap();
@@ -760,7 +858,7 @@ mod tests {
 
     #[test]
     fn sanitizer_allows_data_image_and_drops_http_image() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             r#"<img src="data:image/png;base64,iVBORw0KGgo="><img src="http://insecure.example/x.png" alt="keepme">"#,
         )
         .unwrap();
@@ -772,7 +870,7 @@ mod tests {
 
     #[test]
     fn sanitizer_drops_data_url_on_links_and_relative_urls() {
-        let out = sanitize_canvas_html(
+        let (out, _) = sanitize_canvas_html(
             r#"<a href="data:text/html,<script>x</script>">l</a><img src="/relative.png" alt="r">"#,
         )
         .unwrap();
@@ -786,8 +884,8 @@ mod tests {
     #[test]
     fn sanitizer_preserves_cjk_content() {
         let input = "<p>本週任務完成率 87%，剩餘 3 件待辦。繁體中文與 emoji 🐾 應原樣保留。</p>";
-        let out = sanitize_canvas_html(input).unwrap();
-        assert_eq!(out, input);
+        let (out, _) = sanitize_canvas_html(input).unwrap();
+        assert_eq!(out, format!("<div class=\"ddc-canvas\">{input}</div>"));
     }
 
     #[test]
@@ -805,15 +903,128 @@ mod tests {
     }
 
     #[test]
-    fn sanitizer_strips_style_element_with_content() {
-        let out =
-            sanitize_canvas_html("<style>body{background:url(https://evil/x)}</style><p>ok</p>")
-                .unwrap();
-        assert!(
-            !out.contains("<style") && !out.contains("background:url"),
-            "got: {out}"
-        );
-        assert!(out.contains("<p>ok</p>"), "got: {out}");
+    fn sanitizer_preserves_scoped_styles_and_removes_external_css() {
+        let (out, report) = sanitize_canvas_html(
+            r#"<html><head><style>@import 'https://evil/x'; body{color:red} .kpi{display:grid;background:url(https://evil/x)}</style></head>
+               <body><p class="kpi">ok</p></body></html>"#,
+        ).unwrap();
+        assert!(out.starts_with("<style data-ddc-canvas>"), "{out}");
+        assert!(out.contains(".ddc-canvas{color:red;}"), "{out}");
+        assert!(out.contains(".ddc-canvas .kpi{display:grid;}"), "{out}");
+        assert!(out.contains("<div class=\"ddc-canvas\"><p class=\"kpi\">ok</p></div>"), "{out}");
+        assert!(!out.contains("https://evil") && !out.contains("@import"));
+        assert_eq!(report.css_rules_kept, 2);
+        assert_eq!(report.css_rules_dropped.get(&CssDropReason::Import), Some(&1));
+        assert_eq!(report.css_declarations_dropped.get(&CssDropReason::Url), Some(&1));
+        assert!(report.unstyled_classes.is_empty());
+        assert!(!report.removed_elements.contains_key("style"));
+    }
+
+    #[test]
+    fn sanitizer_filters_inline_and_svg_paint_with_shared_rules() {
+        let (out, report) = sanitize_canvas_html(
+            r##"<p style="color:red;background:URL(https://evil/x);position:fixed;--x:1">ok</p>
+                <svg><defs><linearGradient id="g1"><stop stop-color="red"/></linearGradient></defs>
+                <rect fill="url(#g1)" stroke="url('https://evil/x')"/>
+                <circle fill="url(https://evil/y)" stroke="rgb(1,2,3)"/>
+                <path fill="none" stroke="#fff"/></svg>"##,
+        ).unwrap();
+        assert!(out.contains("style=\"color:red;\""), "{out}");
+        assert!(out.contains("fill=\"url(#g1)\""), "{out}");
+        assert!(out.contains("stroke=\"rgb(1 , 2 , 3)\""), "{out}");
+        assert!(out.contains("fill=\"none\"") && out.contains("stroke=\"#fff\""));
+        assert!(!out.contains("https://evil") && !out.contains("position:"));
+        assert_eq!(report.inline_declarations_dropped.get(&CssDropReason::Url), Some(&3));
+        assert_eq!(report.inline_declarations_dropped.get(&CssDropReason::Value), Some(&1));
+        assert_eq!(report.inline_declarations_dropped.get(&CssDropReason::Property), Some(&1));
+    }
+
+    #[test]
+    fn sanitizer_rejects_obfuscated_paint_and_inline_urls() {
+        for value in [
+            r"u\72l(https://evil/x)", "u/**/rl(https://evil/x)",
+            "URL(https://evil/x)", "url(//evil/x)", "url(/x)", "url(data:image/png,x)",
+            "url('#g1') red", "url(#g1);color:red", "var(--x)", "expression(1)",
+            "image-set(url(https://evil/x))", "url('unterminated)",
+        ] {
+            let raw = format!("<p style=\"background:{value}\">ok</p><svg><rect fill=\"{value}\" stroke=\"{value}\"/></svg>");
+            let (out, report) = sanitize_canvas_html(&raw).unwrap();
+            assert!(!out.contains("background:") && !out.contains("fill=") && !out.contains("stroke="), "{value}: {out}");
+            assert!(report.inline_declarations_dropped.values().sum::<usize>() >= 3);
+        }
+        let (out, _) = sanitize_canvas_html(
+            "<svg><rect fill=\"url(&#35;g1)\" stroke=\"url(&quot;#g1&quot;)\"/></svg>",
+        ).unwrap();
+        assert_eq!(out.matches("url(#g1)").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn sanitizer_reports_removed_tags_and_only_undefined_classes() {
+        let (out, report) = sanitize_canvas_html(
+            r#"<style>.known{color:red} @media print{.print{display:block}} .dropped{background:url(x)}
+               p{font-family:'.fake'} p:not(.excluded){color:blue}</style>
+               <link rel="stylesheet" href="https://evil/x"><script>x</script><script>y</script>
+               <iframe></iframe><form><input></form>
+               <p class="known print excluded dropped fake a b c d e f g h i j k">ok</p>"#,
+        ).unwrap();
+        assert!(out.contains("<p class="));
+        assert_eq!(report.removed_elements.get("script"), Some(&2));
+        for tag in ["link", "iframe", "form", "input"] {
+            assert_eq!(report.removed_elements.get(tag), Some(&1), "{tag}");
+        }
+        assert!(!report.removed_elements.contains_key("html"));
+        assert_eq!(report.unstyled_classes.len(), 10);
+        for class in ["known", "print", "excluded"] {
+            assert!(!report.unstyled_classes.iter().any(|name| name == class));
+        }
+        for class in ["dropped", "fake"] {
+            assert!(report.unstyled_classes.iter().any(|name| name == class));
+        }
+    }
+
+    #[test]
+    fn sanitizer_keeps_style_with_body_but_rejects_css_only() {
+        assert!(sanitize_canvas_html("<style>p{color:red}</style><p>ok</p>").is_ok());
+        for raw in ["<style>p{color:red}</style>", "<style>p{color:red}</style><script>x</script>"] {
+            let err = sanitize_canvas_html(raw).unwrap_err();
+            assert!(err.contains("add visible HTML body content"), "{err}");
+        }
+    }
+
+    #[test]
+    fn sanitizer_bounds_combined_styles_and_final_html() {
+        let styles = "<style>p{color:red}</style>".repeat(501);
+        let (out, report) = sanitize_canvas_html(&format!("{styles}<p>ok</p>")).unwrap();
+        assert_eq!(report.css_rules_kept, 500);
+        assert_eq!(report.css_rules_dropped.get(&CssDropReason::OverLimit), Some(&1));
+        assert_eq!(out.matches("<style ").count(), 1);
+        let rule = format!("<style>p{{font-family:'{}'}}</style>", "字".repeat(100));
+        let (out, report) = sanitize_canvas_html(&format!("{}<p>ok</p>", rule.repeat(200))).unwrap();
+        let css = out.strip_prefix("<style data-ddc-canvas>").unwrap().split_once("</style>").unwrap().0;
+        assert!(css.len() <= canvas_css::MAX_CSS_BYTES);
+        assert!(report.css_declarations_dropped.contains_key(&CssDropReason::OverLimit)
+            || report.css_rules_dropped.contains_key(&CssDropReason::OverLimit));
+        let big = format!("<style>p{{color:red}}</style><p>{}</p>", "字".repeat(MAX_CANVAS_BYTES / 3));
+        assert!(sanitize_canvas_html(&big).unwrap_err().contains("too large"));
+        // Raw fits, but adding the trusted wrapper and scoped CSS exceeds 256 KiB.
+        let prefix = "<style>p{color:red}</style><p>";
+        let raw = format!("{prefix}{}</p>", "x".repeat(MAX_CANVAS_BYTES - prefix.len() - 4));
+        assert_eq!(raw.len(), MAX_CANVAS_BYTES);
+        assert!(sanitize_canvas_html(&raw).unwrap_err().contains("too large after sanitization"));
+        let expanded = format!("<p>{}</p>", "&".repeat(MAX_CANVAS_BYTES / 2));
+        assert!(sanitize_canvas_html(&expanded).unwrap_err().contains("too large after sanitization"));
+    }
+
+    #[test]
+    fn sanitizer_cannot_break_out_of_style_or_canvas_wrapper() {
+        let (out, _) = sanitize_canvas_html(
+            r#"</div><style>p{font-family:"</style><script>alert(1)</script><style>";color:red}</style><p>安全🐾</p>"#,
+        ).unwrap();
+        assert!(!out.contains("<script") && !out.contains("alert(1)"), "{out}");
+        assert!(out.contains("<div class=\"ddc-canvas\"><p>安全🐾</p></div>"), "{out}");
+        let (out, report) = sanitize_canvas_html("<style>p{color:red}</style><p>安全🐾</p>").unwrap();
+        assert!(!report.has_warnings(), "{report:?}");
+        assert!(out.contains("安全🐾"));
     }
 
     // ── Store: roundtrip / history trim / clear / scoping ──
@@ -822,7 +1033,7 @@ mod tests {
     async fn store_push_current_roundtrip() {
         let home = tmp_home();
         let store = CanvasStore::open(home.path()).unwrap();
-        let pushed = store
+        let (pushed, _) = store
             .push("agnes", "週報", "<h1>週報</h1><p>進度 <em>80%</em></p>")
             .await
             .unwrap();
@@ -839,7 +1050,7 @@ mod tests {
     async fn store_push_sanitizes_at_write_time() {
         let home = tmp_home();
         let store = CanvasStore::open(home.path()).unwrap();
-        let row = store
+        let (row, report) = store
             .push(
                 "agnes",
                 "t",
@@ -852,7 +1063,9 @@ mod tests {
             "stored html must be sanitized: {}",
             row.html
         );
+        assert_eq!(report.removed_elements.get("script"), Some(&1));
         let cur = store.current("agnes").await.unwrap().unwrap();
+        assert_eq!(cur.html, row.html);
         assert!(
             !cur.html.contains("script"),
             "read-back must be sanitized: {}",
@@ -866,6 +1079,9 @@ mod tests {
         let store = CanvasStore::open(home.path()).unwrap();
         let big = format!("<p>{}</p>", "x".repeat(MAX_CANVAS_BYTES + 1));
         assert!(store.push("agnes", "t", &big).await.is_err());
+        let expanded = format!("<p>{}</p>", "&".repeat(MAX_CANVAS_BYTES / 2));
+        assert!(store.push("agnes", "t", &expanded).await.is_err());
+        assert!(store.push("agnes", "t", "<style>p{color:red}</style>").await.is_err());
         assert!(
             store.current("agnes").await.unwrap().is_none(),
             "fail-closed: no row stored"
@@ -918,7 +1134,7 @@ mod tests {
     async fn store_get_version_is_agent_scoped() {
         let home = tmp_home();
         let store = CanvasStore::open(home.path()).unwrap();
-        let a = store.push("alpha", "a", "<p>alpha</p>").await.unwrap();
+        let (a, _) = store.push("alpha", "a", "<p>alpha</p>").await.unwrap();
         store.push("beta", "b", "<p>beta</p>").await.unwrap();
         // beta cannot fetch alpha's version by guessing its seq.
         assert!(store.get_version("beta", a.seq).await.unwrap().is_none());

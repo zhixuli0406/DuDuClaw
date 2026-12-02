@@ -1,11 +1,10 @@
 //! Pure, fail-closed CSS sanitization for Live Canvas (189-P1).
 //!
-//! P2 must use `sanitize_declarations` for inline styles as well as extracting
-//! stylesheets, and separately validate SVG paint attributes (local fragments
-//! only). Nothing in this module changes the existing canvas storage path yet.
+//! Canvas writes share this policy for stylesheets, inline declarations and
+//! SVG paint attributes (whose URL exception permits local fragments only).
 //! Output is rebuilt from allowed tokens, never copied from input source ranges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cssparser::{Parser, ParserInput, Token, ToCss};
 
@@ -16,7 +15,8 @@ const MAX_DEPTH: usize = 16;
 const SCOPE: &str = ".ddc-canvas";
 
 /// Fixed categories only: reports never echo attacker-supplied CSS.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CssDropReason {
     Url,
     Import,
@@ -64,7 +64,7 @@ pub fn sanitize_stylesheet(css: &str) -> (String, CssReport) {
     (output, report)
 }
 
-/// Shared declaration policy for stylesheet blocks and future inline callers.
+/// Shared declaration policy for stylesheet blocks and inline callers.
 /// URL tokens (including local fragment URLs) are forbidden here. SVG paint's
 /// local-fragment exception belongs to the separate P2 attribute validator.
 pub fn sanitize_declarations(decls: &str) -> (String, CssReport) {
@@ -78,6 +78,88 @@ pub fn sanitize_declarations(decls: &str) -> (String, CssReport) {
     };
     let output = declarations(&nodes, MAX_CSS_BYTES, &mut report);
     (output, report)
+}
+
+/// SVG paint is a single color/none or a local fragment URL, never a list of
+/// declarations. Use the same tokenizer, escape checks and value serializer.
+pub(crate) fn sanitize_paint(value: &str) -> Result<String, CssDropReason> {
+    let nodes = tokenize(value)?;
+    let parts = significant(&nodes);
+    let [node] = parts.as_slice() else { return Err(CssDropReason::Value) };
+    if node.escaped { return Err(CssDropReason::Value) }
+    let fragment = match &node.token {
+        Token::UnquotedUrl(url) => Some(url.as_ref()),
+        Token::Function(name) if name.eq_ignore_ascii_case("url") => {
+            let children = significant(&node.children);
+            match children.as_slice() {
+                [child] if !child.escaped => match &child.token {
+                    Token::QuotedString(url) => Some(url.as_ref()),
+                    _ => return Err(CssDropReason::Url),
+                },
+                _ => return Err(CssDropReason::Url),
+            }
+        }
+        _ => None,
+    };
+    if let Some(url) = fragment {
+        let id = url.strip_prefix('#').ok_or(CssDropReason::Url)?;
+        if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')) {
+            return Err(CssDropReason::Url);
+        }
+        return Ok(format!("url(#{id})"));
+    }
+    let allowed = match &node.token {
+        Token::Ident(name) => matches!(name.to_ascii_lowercase().as_str(), "none" | "transparent" | "currentcolor")
+            || cssparser::color::parse_named_color(name).is_ok(),
+        Token::Hash(_) | Token::IDHash(_) => true,
+        Token::Function(name) => matches!(name.to_ascii_lowercase().as_str(),
+            "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color" | "color-mix"),
+        _ => false,
+    };
+    if !allowed { return Err(CssDropReason::Value) }
+    value_tokens(&parts, true)
+}
+
+/// Reporting only: class selectors present in retained rules, including media
+/// children and :not(). Declaration strings must never count as selectors.
+pub(crate) fn stylesheet_classes(css: &str) -> BTreeSet<String> {
+    fn selector_classes(nodes: &[Node<'_>], classes: &mut BTreeSet<String>) {
+        for pair in nodes.windows(2) {
+            if matches!(pair[0].token, Token::Delim('.')) {
+                if let Some(name) = pair[1].ident() { classes.insert(name.to_owned()); }
+            }
+        }
+        for node in nodes {
+            if matches!(node.token, Token::Function(_)) {
+                selector_classes(&node.children, classes);
+            }
+        }
+    }
+    fn visit_rules(nodes: &[Node<'_>], classes: &mut BTreeSet<String>) {
+        let mut head = Vec::new();
+        for node in nodes {
+            if matches!(node.token, Token::CurlyBracketBlock) {
+                if head.iter().any(|item: &&Node<'_>| matches!(item.token, Token::AtKeyword(_))) {
+                    visit_rules(&node.children, classes);
+                } else {
+                    // The head is contiguous in `nodes`; collect classes without
+                    // interpreting declarations or reparsing attacker text.
+                    for pair in head.windows(2) {
+                        if matches!(pair[0].token, Token::Delim('.')) {
+                            if let Some(name) = pair[1].ident() { classes.insert(name.to_owned()); }
+                        }
+                    }
+                    for item in &head { selector_classes(&item.children, classes); }
+                }
+                head.clear();
+            } else {
+                head.push(node);
+            }
+        }
+    }
+    let mut classes = BTreeSet::new();
+    if let Ok(nodes) = tokenize(css) { visit_rules(&nodes, &mut classes); }
+    classes
 }
 
 #[derive(Debug)]

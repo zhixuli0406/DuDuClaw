@@ -370,11 +370,20 @@ pub(crate) async fn handle_canvas_push(args: &Value, home_dir: &Path, caller_age
         Err(e) => return tool_error(&format!("Canvas store unavailable: {e}")),
     };
     match store.push(caller_agent, title, html).await {
-        Ok(row) => tool_text(&format!(
-            "Canvas updated (version {}, {} bytes after sanitization). The user can view it on the dashboard Canvas page.",
-            row.seq,
-            row.html.len()
-        )),
+        Ok((row, report)) => {
+            let mut text = format!(
+                "Canvas updated (version {}, {} bytes after sanitization). The user can view it on the dashboard Canvas page.",
+                row.seq,
+                row.html.len()
+            );
+            if report.has_warnings() {
+                // P2 exposes the typed feedback; P3 supplies the prose formatter.
+                text.push_str(" Sanitization report (removed counts by reason): ");
+                text.push_str(&serde_json::json!(report).to_string());
+                text.push_str(". Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles");
+            }
+            tool_text(&text)
+        }
         // Fail-closed: oversize / empty-after-sanitization pushes are
         // rejected with the sanitizer's reason so the agent can fix and retry.
         Err(e) => tool_error(&format!("Canvas push rejected: {e}")),
@@ -505,4 +514,39 @@ pub(crate) fn is_agent_id_shape(s: &str) -> bool {
     s.chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod canvas_report_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn canvas_push_reports_removals_and_undefined_classes() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<style>.known{color:red;background:url(https://evil/x)}</style><p class=\"known missing\" style=\"background:url(https://evil/y)\">ok</p><script>x</script>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let report_text = text.split_once("Sanitization report (removed counts by reason): ").unwrap().1
+            .strip_suffix(". Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles").unwrap();
+        let report: Value = serde_json::from_str(report_text).unwrap();
+        assert_eq!(report["css_rules_kept"], 1);
+        assert_eq!(report["css_declarations_dropped"]["url"], 1);
+        assert_eq!(report["inline_declarations_dropped"]["url"], 1);
+        assert_eq!(report["removed_elements"]["script"], 1);
+        assert_eq!(report["unstyled_classes"], serde_json::json!(["missing"]));
+        assert!(!text.contains("https://evil"));
+    }
+
+    #[tokio::test]
+    async fn canvas_push_without_warnings_keeps_original_result_line() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<style>.known{color:red}</style><p class=\"known\">ok</p>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Canvas updated (version "));
+        assert!(text.ends_with("The user can view it on the dashboard Canvas page."));
+        assert!(!text.contains("Sanitization report"));
+    }
 }

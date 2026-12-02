@@ -644,3 +644,19 @@ ID 也可使用支援的 Google 檔案或資料夾網址。建立時省略 `pare
 `send_message` 需要由 gateway 啟動的員工身分，且 gateway 必須正在執行。gateway 驗證員工、檢查工具與收件人權限，消耗符合這次訊息的核准後才發送。成功傳到其他對話的內容會記為 `agent_message`；傳回本輪對話不新增重複的通知列。本輪對話與 bot 身分由 gateway 的執行中回合決定。
 
 紀錄遵守 `[channels] record_outbound_notices` 與通知重新去識別化設定。記錄失敗不會將已送達的訊息改報為發送失敗。gateway 無法連線或回應無法驗證時，工具回報錯誤，不自動重試或直接改由 MCP 發送。送達結果不明時，請先查看目的地再決定是否重試。
+
+## Live Canvas styles
+
+`canvas_push` 接受靜態 HTML、文件中的 `<style>` 與 inline `style` 屬性。除了 CSS，也要提供可顯示的 HTML 內容；只有 CSS 時會拒絕並提示補上 body。原始輸入與最後存檔（含 CSS、程式產生的容器）各自不得超過 **256 KiB**。
+
+伺服器會合併各個樣式表，經 token 清理後，替選擇器加上 `.ddc-canvas` 範圍；清理後的 body 放進 `<div class="ddc-canvas">`。`html`、`body` 與 `:root` 選擇器改為指向這個容器。所有樣式表合計最多保留 **32 KiB、500 條規則**，超出的規則移除並計數。每個 inline style 也限制在 32 KiB，套用同一份宣告規則。
+
+- 支援字型、顏色、間距、框線、表格、flex／grid 版面與漸層；`position` 只接受 `static`、`relative`。
+- 支援簡單的元素、class、ID 選擇器、組合子與部分結構偽類。屬性選擇器、偽元素、`:has()`、`:visited`、跳脫選擇器與巢狀 CSS 都會移除。
+- at-rule 只支援 `@media`，條件限 `screen`、`print`、`prefers-color-scheme`、以 px／em 表示的 `min-width`／`max-width`；不接受巢狀 media。
+- 移除 CSS 外部資源（`url()`、`@import`、`@font-face`、`image-set()`）、自訂屬性與 `var()`、腳本運算式、動畫、變形、濾鏡、fixed／absolute 定位，以及不支援的屬性與函式。inline style 裡的本地 `url(#id)` 也會移除。
+- SVG `fill`、`stroke` 接受顏色、`none` 與本地 `url(#id)`；ID 限 ASCII 英文字母、數字、`_`、`-`。外部網址會移除。
+
+有內容被移除，或 class 沒有對應的保留選擇器時，工具結果會附上清理報告：保留的 CSS 規則數、依原因分組的移除規則與宣告、inline 宣告與 SVG 顏色移除數、移除的標籤名稱與次數，以及最多十個沒有定義的 class。class 提示僅供參考，元素選擇器或 inline style 仍可能影響它們。請依報告修改 HTML；沒有警告時維持原本的成功訊息。
+
+外部顯示端只能以 `<iframe sandbox="" srcdoc>` 顯示取得的 HTML，不得加入 `allow-scripts` 或 `allow-same-origin`，並須維持儀表板的限制性 CSP。HTML 清理器仍接受 HTTPS `<img>`，儀表板 CSP 會阻擋這些圖片。CSS 清理不能取代 sandbox 或 CSP。
