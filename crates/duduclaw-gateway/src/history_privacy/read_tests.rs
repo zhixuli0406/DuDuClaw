@@ -151,3 +151,50 @@ fn restricted_history_includes_failure_notice_but_not_other_hidden_or_revoked_ro
     assert_eq!(stored[0].notice_kind.as_deref(), Some("turn_failure"));
     assert_eq!(stored[0].message.content, text);
 }
+
+#[test]
+fn own_channel_sql_cutoff_preserves_microseconds_offsets_and_legacy_timestamps() {
+    let c = db();
+    let since = "2026-12-02T01:00:00.123456Z";
+    for (id, stamp) in [
+        (1, "2026-12-02T01:00:00.123455Z"),
+        (2, "2026-12-02T09:00:00.123456+08:00"),
+        (3, "2026-12-02T01:00:00.123457Z"),
+        (4, "2026-12-02 01:00:00"),
+        (5, "2026-12-02 01:00:01"),
+        (6, "2026-12-02T00:59:59.999999-01:00"),
+    ] {
+        c.execute("INSERT INTO session_messages(id,session_id,role,content,tokens,timestamp) VALUES (?1,'telegram:123','user','text',0,?2)", params![id,stamp]).unwrap();
+    }
+    let rows = conversation_rows_since(&c, "telegram:123", since).unwrap();
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [2,3,5,6]);
+    assert_eq!(conversation_turns(&c, "telegram:123", Some(since)).unwrap(), 4);
+    assert_eq!(conversation_turns(&c, "telegram:123", None).unwrap(), 6);
+    assert!(conversation_rows_since(&c, "telegram:123", "invalid").is_err());
+    c.execute("UPDATE session_messages SET timestamp='invalid' WHERE id=1", []).unwrap();
+    assert!(conversation_rows_since(&c, "telegram:123", since).is_err());
+    assert!(conversation_turns(&c, "telegram:123", Some(since)).is_err());
+    c.execute("UPDATE session_messages SET timestamp=NULL WHERE id=1", []).unwrap();
+    assert!(conversation_rows_since(&c, "telegram:123", since).is_err());
+}
+
+#[test]
+fn own_channel_sql_cutoff_precedes_row_and_content_caps_and_filters_notices() {
+    let c = db();
+    c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20001)
+        INSERT INTO session_messages(session_id,role,content,tokens,timestamp)
+        SELECT 'telegram:123','user','old',0,'2026-12-01 00:00:00' FROM n;").unwrap();
+    c.execute("UPDATE session_messages SET content=?1 WHERE id=1", ["x".repeat(MAX_BYTES+1)]).unwrap();
+    let since = "2026-12-02T00:00:00Z";
+    for (notice, hidden, undone) in [(None, 0, None), (Some("reminder"), 0, None),
+        (Some("turn_failure"), 1, None), (Some("private"), 1, None), (None, 0, Some("revoked"))] {
+        c.execute("INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind,hidden,undone_at) VALUES ('telegram:123','assistant','新內容',0,?1,?2,?3,?4)",
+            params![since,notice,hidden,undone]).unwrap();
+    }
+    let rows = conversation_rows_since(&c, "telegram:123", since).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].notice_kind.as_deref(), Some("reminder"));
+    assert_eq!(rows[2].notice_kind.as_deref(), Some("turn_failure"));
+    assert_eq!(conversation_turns(&c, "telegram:123", Some(since)).unwrap(), 3);
+    assert!(conversation_rows(&c, "telegram:123").is_err());
+}

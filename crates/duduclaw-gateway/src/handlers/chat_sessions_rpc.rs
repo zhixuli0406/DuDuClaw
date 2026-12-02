@@ -131,12 +131,18 @@ impl MethodHandler {
         let mode = privacy::mode(&self.home_dir, &live, &owner)?;
         let class = if mode == Mode::Filtered {
             let home = self.home_dir.clone();
-            let user = live.user_id.clone();
+            let reader = live.clone();
             let raw = id.clone();
             let permit = read::permit()?;
             let metadata = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                read::metadata_in(&read::open(&home)?, &user, &raw, archived)
+                let c = read::open(&home)?;
+                let mut metadata = read::metadata_in(&c, &reader.user_id, &raw, archived)?;
+                if let (Some(metadata), Ok(channels)) = (&mut metadata,
+                    privacy::own_channel::OwnChannels::load(&home, &reader)) {
+                    read::upgrade_own_channel(&c, metadata, &channels)?;
+                }
+                Ok::<_, String>(metadata)
             }).await.map_err(|_| "session not found")??.ok_or("session not found")?;
             if metadata.agent != owner || metadata.class == Class::Hidden
                 || !privacy::key_class_allowed(&live, &metadata.class)
@@ -170,8 +176,13 @@ impl MethodHandler {
         let (live, session_id, owner, initial, class) = match self.history_session_access(ctx, &session_id, step_up).await {
             Ok(access) => access, Err(e) => return WsFrame::error_response("", &e),
         };
-        if let Class::External { channel } = class {
-            return match self.bound_external_history(&live, &session_id, &owner, &channel, limit).await {
+        if let Class::External { channel } = &class {
+            return match self.bound_external_history(&live, &session_id, &owner, channel, limit).await {
+                Ok(value) => WsFrame::ok_response("", value), Err(e) => WsFrame::error_response("", &e),
+            };
+        }
+        if let Class::OwnChannel { channel, since } = &class {
+            return match self.bound_own_channel_history(&live, &session_id, &owner, channel, since, limit).await {
                 Ok(value) => WsFrame::ok_response("", value), Err(e) => WsFrame::error_response("", &e),
             };
         }
@@ -270,6 +281,9 @@ impl MethodHandler {
             Ok(access) => access,
             Err(e) => return WsFrame::error_response("", &e),
         };
+        if matches!(class, Class::OwnChannel { .. }) {
+            return WsFrame::error_response("", "session not found");
+        }
         if class != Class::Own {
             return WsFrame::error_response("", "permission denied");
         }
@@ -331,7 +345,7 @@ impl MethodHandler {
     /// are issued here and no per-reference ledger scans are performed.
     async fn history_contains_attachment(&self, ctx: &UserContext, reference: &crate::chat_attachments::Reference, index: std::sync::Arc<crate::artifacts::HistoryIndex>) -> Result<(), String> {
         let (live, session, agent, mode, class) = self.history_session_access(ctx, &reference.session, None).await?;
-        if matches!(class, Class::External { .. } | Class::Hidden) || agent != reference.agent { return Err("attachment unavailable".into()); }
+        if class != Class::Own || agent != reference.agent { return Err("attachment unavailable".into()); }
         let home = self.home_dir.clone();
         let message = reference.message;
         let path = reference.path.clone();
@@ -360,7 +374,7 @@ impl MethodHandler {
         let reference: crate::chat_attachments::Reference = serde_json::from_str(&raw).map_err(|_| "attachment unavailable")?;
         // Check conversation authority before any attachment disk I/O.
         let (_, _, agent, _, class) = self.history_session_access(&live, &reference.session, None).await?;
-        if agent != reference.agent || matches!(class, Class::External { .. } | Class::Hidden) { return Err("attachment unavailable".into()); }
+        if agent != reference.agent || class != Class::Own { return Err("attachment unavailable".into()); }
         let home = self.home_dir.clone();
         let path = reference.path.clone();
         let worker_admission = admission.clone();
