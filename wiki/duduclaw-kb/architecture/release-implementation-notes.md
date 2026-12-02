@@ -12,6 +12,17 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — canvas CSS sanitizer module (189-P1)
+
+- `crates/duduclaw-gateway/src/canvas_css.rs` 提供純函式 `sanitize_stylesheet(css) -> (String, CssReport)` 與 `sanitize_declarations(decls) -> (String, CssReport)`。gateway 直接依賴 lockfile 既有的 `cssparser 0.37.0`；沒有新增 crate 或更新其他版本。
+- 先檢查輸入最多 256 KiB、括號深度最多 16 層、字串／註解／區塊完整閉合，再以 cssparser 逐 token 解析。來源切片只用於偵測跳脫，輸出全部重新序列化；註解不輸出，值 token 之間加入空白以免重新黏成函式或識別字。語法錯誤、未知 token、反斜線與可能結束 HTML style 元素的 `<` 不會進入輸出。整份輸入的詞法錯誤回傳空字串；合法結構中的不支援規則／宣告則單獨移除。
+- 屬性採明列白名單，包含文字、盒模型、flex／grid、清單及表格；不以名稱前綴放行未列出的屬性。`position` 只收 `static`／`relative`，`display` 只收列出的顯示方式。函式只收明列的漸層與顏色函式；`url()`（包含 `url(#id)`）、`var()`、`expression()`、`attr()`、`env()`、`image-set()` 與其他函式均移除，`list-style` 不收任何函式。依這份函式白名單，`calc()`、`repeat()`、`minmax()` 也不保留。一般屬性值驗證的是安全 token 子集，不代替瀏覽器的完整逐屬性語意驗證。
+- 選擇器逐項限制，所有輸出以 `.ddc-canvas` 為範圍；`html`／`body`／`:root` 改寫為容器，已有前綴不重複加入。容器本身的 `+`／`~` 兄弟選擇器拒絕，避免前綴後仍選到宿主元素。拒絕屬性選擇器、偽元素、未列出的偽類與 CSS nesting；`:not()` 只收一個非函式簡單選擇器，nth 係數絕對值上限 1,000,000。
+- 唯一允許的 at-rule 是一層 `@media`，條件限 screen／print、prefers-color-scheme 的 light／dark、min-width／max-width 的非負 px／em；支援逗號及 `and`。輸出最多 32 KiB、500 條規則（含 media 包裝）；超額內容以完整宣告／規則為單位移除，不截斷 token，仍保留後續放得下的內容。
+- `CssReport` 提供 `rules_kept`、按 `CssDropReason` 分組的 `rules_dropped`／`declarations_dropped`。固定原因為 Url、Import、FontFace、OtherAtRule、Property、Selector、OverLimit、Syntax、Value；不回顯輸入。拒絕整個包裝規則只計一次，不另算未走訪的子項；輸入整體拒絕也計一次；清空的規則以 Syntax 計數。P2 可將同一份宣告報告分別彙整到 stylesheet 與 inline 欄位。
+- **尚未接線**：本包不改 `canvas.rs`，現有 inline style／SVG 外連缺口尚未由此包關閉。P2 須接入 style 抽取、共用宣告清理、SVG fill／stroke 專用顏色及本地片段驗證、HTML 組合與 `SanitizeReport`；SVG 的 `url(#id)` 例外不可套用到一般 CSS。P3 才將移除結果寫入工具文字。本包不宣告使用者可見行為已改變，也不更新 CHANGELOG。
+- 測試寫在 `canvas_css::tests`：全部屬性／display 白名單、允許函式與選擇器、每種拒絕項、作用範圍、media、移除原因、32 KiB／500 條／輸入與深度上限、Unicode、截斷語料與 512 組固定種子混合 token，並檢查輸出重餵冪等。**未執行編譯／Rust 測試**（交辦禁止）；交辦者驗收指令為 `cargo test -p duduclaw-gateway canvas_css`，`cargo deny`／`cargo audit` 與安全審查亦待交辦者執行。
+
 ## Unreleased — member self-create persistence (216-P1 / M87-U1)
 
 - `crates/duduclaw-auth/src/self_create.rs` 新增 `member_template_openings`、`member_self_created_agents`、`member_self_create_attempts` 與兩個索引。具名 `migrate` 使用 IMMEDIATE 交易、`IF NOT EXISTS`，在 `db.rs` 既有遷移區塊末尾呼叫（位於 department grants 之後）；不改既有欄位、不重建表。
