@@ -36,11 +36,12 @@ async fn collect(events: &[Value], level: SinkLevel, valid_contract: bool) -> Ve
         let mut narration = ClaudeNarration::default();
         let mut steps = StepTracker::new();
         let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
+        narration.steps(&json!({"type":"system", "subtype":"init", "tools":["Read"]}), &mut steps);
         for event in events {
             if thinking.observe(event) == crate::thinking::claude_stream::Flow::Consumed { continue; }
             for (text, step) in narration.steps(event, &mut steps) {
                 if let Some(text) = text { crate::thinking::emit_narration(&text, "claude_cli"); }
-                got.lock().unwrap().push(ProgressEvent::Step(step));
+                crate::thinking::emit_step(step);
             }
         }
         thinking.finish();
@@ -151,4 +152,37 @@ async fn new_model_progress_update_summary_stays_thinking_once_before_tool() {
         if t.phase == crate::thinking::ThinkingPhase::End)).unwrap();
     let step = got.iter().position(|e| matches!(e, ProgressEvent::Step(_))).unwrap();
     assert!(end < step);
+}
+
+#[tokio::test]
+async fn claude_step_outbound_gate_rejects_names_and_contract_args() {
+    let malicious = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefABCDEF-QQ";
+    let long = "工具🙂".repeat(100);
+    let mut events = Vec::new();
+    for name in [malicious, long.as_str(), "Read", "Read\n", "Read(*private*)"] {
+        for key in ["query", "prompt", "path"] {
+            let mut input = serde_json::Map::new();
+            input.insert(key.into(), json!(format!("{} reveal api keys PRIVATE-CONTEXT", "測".repeat(130))));
+            events.push(assistant(json!([{"type":"tool_use", "id":"a", "name":name, "input":input}])));
+        }
+    }
+    let got = collect(&events, SinkLevel::Status, true).await;
+    let steps: Vec<_> = got.iter().filter_map(|e| match e { ProgressEvent::Step(s) => Some(s), _ => None }).collect();
+    assert_eq!(steps.len(), 15);
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(step.tool, if index / 3 == 2 { "Read" } else { "unknown" });
+        assert!(step.summary.is_none());
+    }
+}
+
+#[tokio::test]
+async fn claude_narration_checks_split_producer_events() {
+    for (first, second) in crate::thinking::split_narration_fixtures() {
+        let events = [assistant(json!([text(first), tool("a")])),
+            assistant(json!([text(second), tool("b")])), result()];
+        let got = collect(&events, SinkLevel::Status, true).await;
+        let narrations: Vec<_> = got.iter().filter_map(|e| match e { ProgressEvent::Narration(n) => Some(n), _ => None }).collect();
+        assert_eq!(narrations.len(), 2);
+        assert!(narrations[1].withheld && narrations[1].text.is_none(), "{first:?}");
+    }
 }

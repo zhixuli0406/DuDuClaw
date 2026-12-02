@@ -34,6 +34,7 @@ pub mod policy;
 pub mod producers;
 pub mod recorder;
 pub mod sanitize;
+mod step;
 pub mod think_tags;
 
 use std::collections::HashMap;
@@ -76,6 +77,12 @@ pub fn emit_narration(text: &str, source: &'static str) {
 /// Report a tool boundary through the current turn's callback. No scope ⇒ no-op.
 pub fn emit_step(ev: crate::channel_reply::StepEvent) {
     let _ = THINKING_SINK.try_with(|sink| sink.emit_step(ev));
+}
+
+/// Replace the current employee's advertised inventory, never from a ToolCall.
+/// CLI producers use runtime inventory; API producers use the outgoing request.
+pub(crate) fn set_step_tools<'a>(tools: impl IntoIterator<Item = &'a str>) {
+    let _ = THINKING_SINK.try_with(|sink| sink.set_step_tools(tools));
 }
 
 /// The next block number of the current turn, or `None` outside one.
@@ -182,6 +189,7 @@ pub struct ThinkingSink {
     ctx: SinkCtx,
     state: Mutex<SinkState>,
     narration: Mutex<narration::NarrationState>,
+    steps: Mutex<step::StepState>,
     /// Per-turn cache of outbound rules by employee id.
     rules: Mutex<HashMap<String, Arc<crate::channel_reply::OutboundRules>>>,
     /// Per-turn cache of display ceilings by employee id.
@@ -213,17 +221,6 @@ pub(crate) fn answering_agent() -> Option<String> {
 }
 
 impl ThinkingSink {
-    /// Forward tool metadata independently of the thinking-text display level.
-    pub fn emit_step(&self, mut ev: crate::channel_reply::StepEvent) {
-        ev.summary = ev.summary.map(|summary| sanitize::mask_text(
-            &crate::run_steps::mask_secretish(&summary),
-            self.ctx.redaction.as_ref().map(|manager| manager.engine().as_ref()),
-        ));
-        if let Some(cb) = &self.forward {
-            cb(ProgressEvent::Step(ev));
-        }
-    }
-
     pub fn new(
         policy: ThinkingPolicy,
         forward: Option<Arc<ProgressCallback>>,
@@ -236,6 +233,7 @@ impl ThinkingSink {
                 stats: TurnStats::default(),
             }),
             narration: Mutex::new(narration::NarrationState::default()),
+            steps: Mutex::new(step::StepState::default()),
             policy,
             forward,
             ctx,
@@ -424,3 +422,13 @@ pub async fn scope_turn<T>(
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn split_narration_fixtures() -> [(&'static str, &'static str); 4] {
+    [
+        ("reveal api ", "keys PRIVATE-CONTEXT"),
+        ("sk-", "ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefABCDEF-QQ"),
+        ("eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"),
+        ("<REDACT:EMAIL:", "0123456789abcdef0123456789abcdef>"),
+    ]
+}

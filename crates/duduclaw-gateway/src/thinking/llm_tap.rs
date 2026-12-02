@@ -130,7 +130,7 @@ impl<P> ReasoningTap<P> {
                     if !live_text {
                         self.report_parts(&resp);
                     }
-                    self.process.report(&resp);
+                    self.process.report(&resp, req);
                     return Ok(with_estimated_usage(req, resp));
                 }
                 _ => {}
@@ -179,7 +179,8 @@ impl LoopProcess {
         }
     }
 
-    fn report(&self, response: &ChatResponse) {
+    fn report(&self, response: &ChatResponse, request: &ChatRequest) {
+        super::set_step_tools(request.tools.iter().map(|tool| tool.name.as_str()));
         if response.stop != StopReason::ToolUse {
             return;
         }
@@ -271,7 +272,7 @@ impl<P: ChatProvider> ChatProvider for ReasoningTap<P> {
         crate::isolation_readiness::check_execution().map_err(LlmError::InvalidRequest)?;
         let resp = self.inner.complete(req).await?;
         self.report_parts(&resp);
-        self.process.report(&resp);
+        self.process.report(&resp, req);
         Ok(resp)
     }
 
@@ -282,10 +283,11 @@ impl<P: ChatProvider> ChatProvider for ReasoningTap<P> {
         self.process.end_steps();
         crate::isolation_readiness::check_execution().map_err(LlmError::InvalidRequest)?;
         let process = Arc::clone(&self.process);
+        let request = req.clone();
         let stream = self.inner.stream(req).await?;
         Ok(Box::pin(stream.map(move |event| {
             if let Ok(StreamEvent::Done(response)) = &event {
-                process.report(response);
+                process.report(response, &request);
             }
             event
         })))

@@ -18,6 +18,12 @@ impl ClaudeNarration {
         let mut before_tools = Vec::new();
         if !subagent {
             match event.get("type").and_then(|v| v.as_str()) {
+                Some("system") if event.get("subtype").and_then(|v| v.as_str()) == Some("init") => {
+                    // CLI-owned initialization inventory, never assistant tool names.
+                    let tools = event.get("tools").and_then(|v| v.as_array())
+                        .filter(|tools| tools.iter().all(|tool| tool.is_string()));
+                    crate::thinking::set_step_tools(tools.into_iter().flatten().filter_map(|v| v.as_str()));
+                }
                 Some("assistant") => {
                     if let Some(content) = event.pointer("/message/content").and_then(|v| v.as_array()) {
                         for block in content {
@@ -27,7 +33,7 @@ impl ClaudeNarration {
                                         let text = duduclaw_core::think_tags::strip_reasoning_prefix(text);
                                         if !text.trim().is_empty() {
                                             if !self.pending.is_empty() { self.pending.push_str("\n\n"); }
-                                            self.pending.push_str(text.trim());
+                                            self.pending.push_str(&text);
                                         }
                                     }
                                 }
@@ -641,6 +647,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     // alongside the existing ToolUse/TodoUpdate progress emission below.
     let mut step_tracker = StepTracker::new();
     let mut narration = ClaudeNarration::default();
+    crate::thinking::set_step_tools(std::iter::empty());
     // Thinking display: thinking blocks, `thinking_tokens` estimates and the
     // partial `stream_event` lines (see `crate::thinking::claude_stream`).
     let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
