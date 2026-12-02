@@ -354,7 +354,16 @@ pub(crate) fn seat_count_unavailable_error() -> Value {
     })
 }
 
-/// The error frame carrying a structured seat refusal.
+/// Member creation must never forward an Admin seat report or its message.
+/// Unknown/unreadable admission errors remain refusals without claiming fullness.
+pub(crate) fn member_seat_refusal_code(error: &Value) -> &'static str {
+    match error.get("code").and_then(Value::as_str) {
+        Some(duduclaw_core::agent_seats::SEAT_LIMIT_ERROR_CODE) => "self_create_company_full",
+        _ => "self_create_retry",
+    }
+}
+
+/// The error frame carrying an Admin-only structured seat refusal.
 pub(crate) fn seat_refusal_frame(error: Value) -> WsFrame {
     WsFrame::Response { id: String::new(), ok: false, payload: None, error: Some(error) }
 }

@@ -2264,7 +2264,7 @@ paths:
         Unreadable or invalid settings disable the feature. Openings include template_key,
         revision, current_revision, status (open, lapsed or invalid), kept_permissions,
         opened_by and opened_at. Usage entries contain user_id and count.
-        This package provides Admin policy RPCs; member creation is delivered separately.
+        Members use the separate me.self_create methods through a dashboard JWT session.
       responses:
         '200': {description: RPC result or refusal; success contains settings, hash, openings, usage and risk_notice}
   /rpc/templates.self_create.set_settings:
@@ -2361,6 +2361,99 @@ paths:
                 template_id: {type: string, description: 'company:<key>'}
       responses:
         '200': {description: RPC result or refusal; success contains closed=true}
+  /rpc/me.self_create.status:
+    post:
+      tags: [templates]
+      summary: Read my self-create availability and quotas (Enterprise member)
+      description: >
+        Dashboard JWT session only; member API keys, Admin tokens, system and AI
+        identities are refused. Requires a current active Employee or Manager with
+        the initial password changed. Returns available, optional reason/alternative,
+        limit, used, remaining and company_seats_full. Quotas count archived and
+        unreadable employees consistently with creation. No seat holders or other
+        members' names are returned. A full quota leaves available=true so the
+        member can still reach their existing employee list; remaining and
+        company_seats_full disable creation. Invalid/unreadable or disabled settings
+        return available=false and reason=self_create_disabled. In protected mode,
+        available=false, reason=self_create_protected_mode and
+        alternative=me.isolation.request_personal_employee; ordinary-mode quotas
+        are not evaluated (limit/used/remaining=0, company_seats_full=false).
+      responses:
+        '200': {description: RPC status or structured refusal}
+  /rpc/me.self_create.templates:
+    post:
+      tags: [templates]
+      summary: List and preview company templates opened to me (Enterprise member)
+      description: >
+        Same dashboard JWT and current member checks as me.self_create.status.
+        Requires valid enabled settings. Returns an array of template_id, revision,
+        name, description, skills (names only), tools_summary (allowed_count and
+        denied_count after narrowing) and disabled (forced-off policy keys).
+        The existing policy assessment is used; only valid, eligible openings whose
+        pinned revision matches the current company template appear. Closed, lapsed,
+        unreadable, invalid, premium, team and unbounded-tool templates are omitted.
+        No agent.toml, SOUL.md, skill content, tool names or opening actors are exposed.
+        Protected mode refuses with code=self_create_protected_mode and
+        alternative=me.isolation.request_personal_employee.
+      responses:
+        '200': {description: RPC summary array or structured refusal}
+  /rpc/me.self_create.create:
+    post:
+      tags: [templates]
+      summary: Create my AI employee from an opened revision (Enterprise member)
+      description: >
+        Dashboard JWT session only; member API keys and all other authentication
+        origins are refused. Requires a current active Employee or Manager who has
+        changed the initial password. Uses the single verified staging creation path,
+        rechecking enabled settings, opening revision, member identity, avatar,
+        per-member and company quotas during publication. The server generates a
+        fresh sc- identifier with eight lowercase hexadecimal digits and atomically
+        records Personal ownership, Owner binding and self_create.agent_created audit.
+        After the browser/edition/protected-mode/member/settings gates, each creation
+        attempt is committed before name/template validation. Failures count too;
+        exceeding hourly_create_limit returns self_create_rate_limited and retains
+        the attempt. Refusals from name validation onward emit self_create.refused;
+        browser, protected-mode and rate-limit failures do not emit refusal audits.
+        display_name is trimmed, 1-64 Unicode characters, free of control characters
+        and must pass the input guard. Protected mode returns
+        self_create_protected_mode with alternative=me.isolation.request_personal_employee.
+        Other errors include self_create_browser_only, self_create_ineligible,
+        self_create_disabled, self_create_name_invalid, self_create_template_unavailable,
+        self_create_template_changed, self_create_tools_unbounded,
+        self_create_policy_violation, self_create_member_limit, self_create_company_full
+        and self_create_retry. Errors have fixed code/message fields and never include
+        seat_holders, other employees' names or source documents. Returns only
+        agent_name and display_name on success. Member-supplied owner, agent name,
+        permissions and configuration overrides are never used.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id, revision, display_name]
+              properties:
+                template_id: {type: string, description: 'company:<key>'}
+                revision: {type: integer, minimum: 1}
+                display_name: {type: string, minLength: 1, maxLength: 64}
+      responses:
+        '200': {description: RPC result containing agent_name and display_name or structured refusal}
+  /rpc/me.self_create.list:
+    post:
+      tags: [templates]
+      summary: List my self-created AI employees (Enterprise member)
+      description: >
+        Same dashboard JWT and current member checks as me.self_create.status.
+        Ownership comes exclusively from the authenticated user, never request params.
+        Returns an array of agent_name, display_name, template_name, created_at and
+        status. Remains readable when self-create settings are disabled or unreadable.
+        Deleted records have status=deleted; a missing employee has status=unavailable.
+        If a template no longer exists or cannot be read, template_name is its key.
+        Protected mode refuses with code=self_create_protected_mode and
+        alternative=me.isolation.request_personal_employee. Unknown me.self_create
+        methods fail closed; member deletion is not implemented by this package.
+      responses:
+        '200': {description: RPC member-owned array or structured refusal}
   /rpc/system.update_config:
     post:
       tags: [system]

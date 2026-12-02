@@ -1,0 +1,246 @@
+use super::*;
+use crate::{company_templates as company, member_self_create::policy};
+use duduclaw_auth::{acl::ContextOrigin, UserStatus};
+use super::super::self_create_member_rpc::{METHODS, protected_mode_response};
+use std::collections::BTreeMap;
+
+struct Fixture {
+    home: tempfile::TempDir, h: MethodHandler, db: Arc<UserDb>, ctx: UserContext,
+    template: company::CompanyTemplate,
+}
+
+async fn fixture() -> Fixture {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[member_self_create]\nenabled=true\n").unwrap();
+    std::fs::create_dir(home.path().join("agents")).unwrap();
+    let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
+    let user = db.create_user("member@test.invalid", "Member", "password123", UserRole::Employee).unwrap();
+    let mut ctx = db.live_user_context(&user.id).unwrap().unwrap();
+    ctx.origin = ContextOrigin::DashboardSession;
+    let mut table: toml::Table = include_str!("../../../../../templates/evaluator/agent.toml").parse().unwrap();
+    table.entry("capabilities").or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut().unwrap().insert("allowed_tools".into(), toml::Value::Array(vec!["Read".into()]));
+    let template = company::create(home.path(), "自建範本", "範本摘要", &toml::to_string(&table).unwrap(),
+        "# Private role text", "", BTreeMap::from([("note".into(), "# Private skill text".into())]), false, vec![]).unwrap();
+    db.open_template("admin", &template.id, template.revision as i64, &[]).unwrap();
+    let h = MethodHandler::new(home.path().into()).await;
+    h.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"self-create-member-secret-12345678"))).await;
+    h.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
+    h.set_agent_cap_fixture(Some(0)).await;
+    Fixture { home, h, db, ctx, template }
+}
+
+fn request(f: &Fixture) -> Value {
+    json!({"template_id": format!("company:{}", f.template.id),
+        "revision": f.template.revision, "display_name": "  我的助理🦀  "})
+}
+fn payload(frame: WsFrame) -> Value {
+    match frame {
+        WsFrame::Response { ok: true, payload: Some(value), .. } => value,
+        other => panic!("expected success: {other:?}"),
+    }
+}
+fn error(frame: WsFrame) -> Value {
+    match frame {
+        WsFrame::Response { ok: false, error: Some(value), .. } => value,
+        other => panic!("expected refusal: {other:?}"),
+    }
+}
+fn count(f: &Fixture, table: &str) -> i64 {
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    let sql = match table {
+        "attempts" => "SELECT COUNT(*) FROM member_self_create_attempts",
+        "refused" => "SELECT COUNT(*) FROM auth_audit_log WHERE action='self_create.refused'",
+        "created" => "SELECT COUNT(*) FROM auth_audit_log WHERE action='self_create.agent_created'",
+        _ => panic!("unknown test count"),
+    };
+    conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn self_create_member_browser_only_and_explicit_authorization() {
+    let f = fixture().await;
+    for method in METHODS {
+        assert!(super::super::member_contract::member_key_method(method).is_none());
+        assert_eq!(super::super::dashboard_scope::minimum_role(method), Some(UserRole::Employee));
+        assert!(super::super::gates::is_enterprise_only_method(method));
+        for origin in [ContextOrigin::MemberKey, ContextOrigin::AdminToken, ContextOrigin::Other] {
+            let mut ctx = f.ctx.clone(); ctx.origin = origin;
+            assert_eq!(error(f.h.handle_self_create_member(method, request(&f), &ctx).await)["code"],
+                "self_create_browser_only");
+        }
+        let mut ctx = f.ctx.clone(); ctx.member_key_id = Some("forged-provenance".into());
+        assert_eq!(error(f.h.handle_self_create_member(method, request(&f), &ctx).await)["code"],
+            "self_create_browser_only");
+        ctx.origin = ContextOrigin::MemberKey;
+        error(f.h.handle(method, request(&f), &ctx).await);
+        for id in ["", "system", "agent:main", "ai:main", "system:main"] {
+            let mut ctx = f.ctx.clone(); ctx.user_id = id.into();
+            assert_eq!(error(f.h.handle_self_create_member(method, request(&f), &ctx).await)["code"],
+                "self_create_browser_only");
+        }
+    }
+    for method in ["me.self_create", "me.self_create.future", "me.self_create.create.future"] {
+        assert_eq!(super::super::dashboard_scope::minimum_role(method), Some(UserRole::Admin));
+        error(f.h.handle(method, request(&f), &f.ctx).await);
+    }
+    // The fifth method's role is reserved by the contract, but P6 owns its implementation.
+    assert_eq!(super::super::dashboard_scope::minimum_role("me.self_create.delete"), Some(UserRole::Employee));
+    assert!(super::super::gates::is_enterprise_only_method("me.self_create.delete"));
+    assert!(super::super::member_contract::member_key_method("me.self_create.delete").is_none());
+    error(f.h.handle("me.self_create.delete", json!({"confirm": true}), &f.ctx).await);
+    assert_eq!(count(&f, "attempts"), 0);
+    assert_eq!(count(&f, "refused"), 0);
+}
+
+#[test]
+fn self_create_member_protected_mode_has_shared_alternative() {
+    for method in METHODS {
+        assert!(protected_mode_response(method, false).is_none());
+        let frame = protected_mode_response(method, true).unwrap();
+        let value = if *method == "me.self_create.status" { payload(frame) } else { error(frame) };
+        assert_eq!(value["alternative"], "me.isolation.request_personal_employee");
+        if *method == "me.self_create.status" {
+            assert_eq!(value["available"], false);
+            assert_eq!(value["reason"], "self_create_protected_mode");
+        } else {
+            assert_eq!(value["code"], "self_create_protected_mode");
+            assert_eq!(value["message"], super::super::isolation_employee_rpc::DIRECT_CREATE_REFUSED);
+        }
+    }
+}
+
+#[tokio::test]
+async fn self_create_member_fourth_attempt_retained_and_control_name_audited() {
+    let f = fixture().await;
+    let mut params = request(&f); params["display_name"] = json!("助理\n名字");
+    for attempt in 1..=4 {
+        let value = error(f.h.handle("me.self_create.create", params.clone(), &f.ctx).await);
+        assert_eq!(value["code"], if attempt <= 3 { "self_create_name_invalid" } else { "self_create_rate_limited" });
+        assert_eq!(count(&f, "attempts"), attempt);
+        assert_eq!(count(&f, "refused"), attempt.min(3));
+    }
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(f.home.path().join("agents")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn self_create_member_templates_only_open_and_summaries_only() {
+    let f = fixture().await;
+    let values = payload(f.h.handle("me.self_create.templates", json!({}), &f.ctx).await);
+    assert_eq!(values.as_array().unwrap().len(), 1);
+    assert_eq!(values[0]["skills"], json!(["note"]));
+    assert_eq!(values[0]["disabled"], json!(policy::assess(&f.template, &[]).forced_off));
+    assert_eq!(values[0]["tools_summary"]["allowed_count"], 1);
+    assert!(values[0]["tools_summary"]["denied_count"].as_u64().unwrap() > 0);
+    for secret in ["agent_toml", "soul_md", "Private role", "Private skill", "opened_by", "kept_permissions"] {
+        assert!(!values.to_string().contains(secret), "{secret}");
+    }
+    let mut lapsed = f.template.clone(); lapsed.revision += 1;
+    let path = f.home.path().join("company_templates").join(format!("{}.json", lapsed.id));
+    std::fs::write(&path, serde_json::to_vec(&lapsed).unwrap()).unwrap();
+    assert_eq!(payload(f.h.handle("me.self_create.templates", json!({}), &f.ctx).await), json!([]));
+    assert_eq!(error(f.h.handle("me.self_create.create", request(&f), &f.ctx).await)["code"], "self_create_template_changed");
+    std::fs::write(&path, serde_json::to_vec(&f.template).unwrap()).unwrap();
+    f.db.close_template("admin", &f.template.id).unwrap();
+    assert_eq!(payload(f.h.handle("me.self_create.templates", json!({}), &f.ctx).await), json!([]));
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    f.db.open_template("admin", &f.template.id, f.template.revision as i64, &[]).unwrap();
+    conn.execute("UPDATE member_template_openings SET kept_permissions='[\"unknown\"]'", []).unwrap();
+    assert_eq!(payload(f.h.handle("me.self_create.templates", json!({}), &f.ctx).await), json!([]));
+}
+
+#[tokio::test]
+async fn self_create_member_creation_list_status_and_company_privacy() {
+    let f = fixture().await;
+    let before = payload(f.h.handle("me.self_create.status", json!({}), &f.ctx).await);
+    assert_eq!(before, json!({"available": true, "limit": 1, "used": 0, "remaining": 1, "company_seats_full": false}));
+    let mut params = request(&f);
+    params["agent_name"] = json!("chosen-name");
+    params["owner_user_id"] = json!("someone-else");
+    params["permissions"] = json!({"can_create_agents": true});
+    let created = payload(f.h.handle("me.self_create.create", params, &f.ctx).await);
+    assert_eq!(created["display_name"], "我的助理🦀");
+    let name = created["agent_name"].as_str().unwrap();
+    let suffix = name.strip_prefix("sc-").unwrap();
+    assert_eq!(suffix.len(), 8);
+    assert!(suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert_eq!(count(&f, "created"), 1);
+    assert_eq!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].agent_name, name);
+    assert!(!f.home.path().join("agents/chosen-name").exists());
+    let config: toml::Table = std::fs::read_to_string(f.home.path().join("agents").join(name).join("agent.toml"))
+        .unwrap().parse().unwrap();
+    assert_eq!(config["permissions"]["can_create_agents"].as_bool(), Some(false));
+    let list = payload(f.h.handle("me.self_create.list", json!({"owner_user_id": "other"}), &f.ctx).await);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["agent_name"], name);
+    assert_eq!(list[0]["template_name"], f.template.name);
+    assert_eq!(list[0]["status"], "active");
+    f.h.set_agent_cap_fixture(Some(1)).await;
+    let full = error(f.h.handle("me.self_create.create", request(&f), &f.ctx).await);
+    assert_eq!(full["code"], "self_create_company_full");
+    assert!(!full.to_string().contains(name));
+    assert!(!full.to_string().contains("seat_holders"));
+    let status = payload(f.h.handle("me.self_create.status", json!({}), &f.ctx).await);
+    assert_eq!(status["used"], 1);
+    assert_eq!(status["remaining"], 0);
+    assert_eq!(status["company_seats_full"], true);
+    let other = f.db.create_user("other@test.invalid", "Other", "password123", UserRole::Manager).unwrap();
+    let mut ctx = f.db.live_user_context(&other.id).unwrap().unwrap(); ctx.origin = ContextOrigin::DashboardSession;
+    assert_eq!(payload(f.h.handle("me.self_create.list", json!({"owner_user_id": f.ctx.user_id}), &ctx).await), json!([]));
+    let other_full = error(f.h.handle("me.self_create.create", request(&f), &ctx).await);
+    assert_eq!(other_full["code"], "self_create_company_full");
+    for private in [name, "我的助理", f.ctx.user_id.as_str(), "seat_holders"] {
+        assert!(!other_full.to_string().contains(private), "{private}");
+    }
+    std::fs::write(f.home.path().join("config.toml"), "[member_self_create]\nenabled=false\n").unwrap();
+    assert_eq!(payload(f.h.handle("me.self_create.list", json!({}), &f.ctx).await), list);
+    assert_eq!(payload(f.h.handle("me.self_create.status", json!({}), &f.ctx).await)["reason"], "self_create_disabled");
+    assert_eq!(error(f.h.handle("me.self_create.templates", json!({}), &f.ctx).await)["code"], "self_create_disabled");
+}
+
+#[tokio::test]
+async fn self_create_member_fresh_identity_edition_and_config_fail_closed() {
+    let f = fixture().await;
+    f.db.set_user_status(&f.ctx.user_id, UserStatus::Suspended).unwrap();
+    for method in METHODS {
+        assert_eq!(error(f.h.handle_self_create_member(method, request(&f), &f.ctx).await)["code"], "self_create_ineligible");
+        error(f.h.handle(method, request(&f), &f.ctx).await);
+    }
+    f.db.set_user_status(&f.ctx.user_id, UserStatus::Active).unwrap();
+    f.h.set_test_edition(Some(duduclaw_core::EditionProfile::Personal)).await;
+    for method in METHODS {
+        assert_eq!(error(f.h.handle(method, request(&f), &f.ctx).await)["code"], "enterprise_edition_required");
+    }
+    f.h.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
+    std::fs::write(f.home.path().join("config.toml"), "invalid [").unwrap();
+    assert_eq!(error(f.h.handle("me.self_create.create", request(&f), &f.ctx).await)["code"], "self_create_disabled");
+    assert_eq!(count(&f, "attempts"), 0);
+}
+
+#[tokio::test]
+async fn self_create_member_admin_password_and_missing_identity_refused() {
+    let f = fixture().await;
+    let admin = f.db.create_user("admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+    let mut admin_ctx = f.db.live_user_context(&admin.id).unwrap().unwrap();
+    admin_ctx.origin = ContextOrigin::DashboardSession;
+    let mut missing = f.ctx.clone(); missing.user_id = "missing-member".into();
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    conn.execute("UPDATE users SET must_change_password=1 WHERE id=?1", [&f.ctx.user_id]).unwrap();
+    for ctx in [&f.ctx, &admin_ctx, &missing] {
+        for method in METHODS {
+            assert_eq!(error(f.h.handle_self_create_member(method, request(&f), ctx).await)["code"],
+                "self_create_ineligible");
+        }
+    }
+    assert_eq!(count(&f, "attempts"), 0);
+    assert_eq!(count(&f, "refused"), 0);
+}
+
+#[test]
+fn self_create_member_seat_error_conversion_discards_private_fields() {
+    let refusal = json!({"code": duduclaw_core::agent_seats::SEAT_LIMIT_ERROR_CODE,
+        "seat_holders": [{"id": "private-agent"}], "message": "private-agent"});
+    assert_eq!(super::super::agents_basic::member_seat_refusal_code(&refusal), "self_create_company_full");
+    assert_eq!(super::super::agents_basic::member_seat_refusal_code(&json!({"message": "private-agent"})), "self_create_retry");
+}

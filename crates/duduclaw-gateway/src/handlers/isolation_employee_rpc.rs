@@ -66,7 +66,8 @@ use crate::fs_safe::sqlite::Access;
 use super::isolation_connectors_rpc::authorize_step_up;
 use crate::isolation_lifecycle::{self as lifecycle, LifecycleError};
 
-const REQUEST: &str = "me.isolation.request_personal_employee";
+pub(super) const PERSONAL_EMPLOYEE_REQUEST: &str = "me.isolation.request_personal_employee";
+const REQUEST: &str = PERSONAL_EMPLOYEE_REQUEST;
 const MY_REQUESTS: &str = "me.isolation.list_personal_employee_requests";
 const LIST: &str = "isolation.employee_list";
 const PROPOSE: &str = "isolation.employee_propose";
