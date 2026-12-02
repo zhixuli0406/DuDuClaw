@@ -204,7 +204,9 @@ no_success_hours = 6    # 1..168
 
 任務看板（`/tasks`）、目標任務（`/goals`）與交辦任務（`/assign`）入口對所有角色隱藏，包含管理員與個人版。側欄主要按鈕和手機底部中央的 ＋ 都會開啟新對話；原本帶入的文字成為尚未送出的草稿。`/assign` 轉到 `/chat`。仍可透過原有連結開啟 `/tasks`、`/tasks/:id` 與 `/goals`，通知和任務卡片的連結保留，權限照舊。任務資料、排程與後端 API 沒有移除。「責任」（`/responsibilities`）與「預見」（`/foresight`）維持原有可見性與權限。
 
-`config.toml [dashboard] task_entries` 是所有角色、兩種版本共用的任務入口設定，預設 `false`。只有布林值 `true` 才啟用；設定讀不到或格式錯誤時回傳 `false`。管理員可透過 `system.update_config` 寫入 `dashboard.task_entries`（平面或巢狀參數），寫入會留下稽核紀錄，下次讀取 `system.status` 即反映新值，不必重啟。前端入口接線與專用開關畫面另行提供，本工作包仍維持上述入口隱藏行為。此設定不授予權限，也不改動任務資料。
+`config.toml [dashboard] task_entries` 是所有角色、兩種版本共用的任務入口設定，預設 `false`。只有布林值 `true` 才啟用；設定讀不到或格式錯誤時回傳 `false`。管理員可在「設定 → 一般設定 → 任務功能」操作，也可透過 `system.update_config` 寫入 `dashboard.task_entries`（平面或巢狀參數）；寫入會留下稽核紀錄，下次讀取 `system.status` 即反映新值，不必重啟。開啟後所有人都會看到任務看板、目標任務、我的任務與交辦任務入口；此設定不授予權限，也不改動任務資料。若舊的 `[dashboard] employee_tasks` 為 true，一般設定會顯示提示，請改用新開關；舊值不控制任務入口。
+
+一般設定也提供管理員專用的 `[people] own_channel_history`（預設 `true`）與 `[thinking] persist`（預設 `true`）開關。前者控制同仁能否在對話紀錄查看自己已連結通訊帳號的私訊；後者控制網頁對話工作過程是否保存，供重新開啟時查看。在 v1.87 wave-6 整合分支上，只有 `dashboard.task_entries` 已有後端支援；另外兩個設定鍵由畫面寫入，但其執行效果尚未驗證，需搭配對應後端工作包。任務寫回網頁對話目前隨任務功能運作，沒有獨立設定鍵。
 
 `employee_tasks` 自 v1.87.0 起棄用，保留至 v1.88.x，預計 v1.89.0 移除。未設定 `task_entries` 時，舊鍵對一般同仁「責任」「預見」的影響照舊；設定新鍵後以新鍵為準，相容欄位 `system.status.employee_tasks` 也跟隨新值。讀到 `employee_tasks = true` 時每個行程警告一次；透過原始編輯器變更舊鍵時記錄 `config_value_deprecated`。新設定請使用 `task_entries`，相容期間 `system.status` 同時回傳兩個欄位。
 

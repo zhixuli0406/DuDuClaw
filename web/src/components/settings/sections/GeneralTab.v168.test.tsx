@@ -78,6 +78,35 @@ describe('<GeneralTab> v1.68', () => {
   });
 });
 
+describe('<GeneralTab> v1.87 controls', () => {
+  beforeEach(() => useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never));
+
+  it('loads and saves task, own-history and process switches; warns for the deprecated value', async () => {
+    configMock.mockResolvedValue({ config: '[dashboard]\ntask_entries = false\nemployee_tasks = true\n\n[people]\nown_channel_history = true\n\n[thinking]\npersist = true\n' });
+    renderWithProviders(<GeneralTab />);
+    const tasks = await screen.findByRole('switch', { name: 'Task features' });
+    expect(screen.getByText(/old employee task-entry setting is deprecated/i))
+      .toHaveAttribute('role', 'status');
+    fireEvent.click(tasks);
+    fireEvent.click(screen.getByRole('switch', { name: 'Show my messaging conversations' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Save WebChat work process' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateConfigMock).toHaveBeenCalledWith({
+      dashboard: { task_entries: true }, people: { own_channel_history: false }, thinking: { persist: false },
+    }));
+  });
+
+  it('keeps all policy switches out of non-admin settings', async () => {
+    useAuthStore.setState({ user: { id: 'employee', role: 'employee' } } as never);
+    configMock.mockResolvedValue({ config: '' });
+    renderWithProviders(<GeneralTab />);
+    await waitFor(() => expect(configMock).toHaveBeenCalled());
+    expect(screen.queryByRole('switch', { name: 'Task features' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Show my messaging conversations' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Save WebChat work process' })).not.toBeInTheDocument();
+  });
+});
+
 describe('<GeneralTab> memory language (RM-178)', () => {
   it('loads the memory language and saves only the changed memory key', async () => {
     const user = userEvent.setup();
