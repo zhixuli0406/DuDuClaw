@@ -5029,7 +5029,7 @@ mod released_repro_source_tests {
             let (fallback, _) = super::direct_api_fallback_input(&malicious, true, "current message", &[]);
             let expected = pinned_task_context(&malicious);
             assert!(!expected.is_empty(), "{malicious:?}");
-            for (path, output) in [("system tail", system), ("user recap", recap), ("minimal", minimal), ("fallback", fallback)] {
+            for (path, output) in [("system tail", system), ("user recap", recap.as_str().to_owned()), ("minimal", minimal), ("fallback", fallback)] {
                 assert!(output.contains(&expected), "{path}: {output}");
                 assert_single_line_data(&output, "pinned_task_data");
                 assert_eq!(output.matches("<pinned_task_data>").count(), 1, "{path}");
