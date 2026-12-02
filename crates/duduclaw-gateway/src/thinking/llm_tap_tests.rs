@@ -136,6 +136,7 @@ fn sink_at(
 ) -> (Arc<crate::thinking::ThinkingSink>, Arc<Mutex<Vec<ProgressEvent>>>) {
     let (cb, got) = capture();
     let policy = ThinkingPolicy {
+        narration_allowed: true,
         level,
         max_chars: crate::thinking::policy::DEFAULT_MAX_CHARS,
         ..ThinkingPolicy::INACTIVE
@@ -393,4 +394,116 @@ mod l2 {
         assert_eq!(seen[0], seen[1], "byte-identical request bodies");
         assert_ne!(seen[0].get("stream"), Some(&serde_json::json!(true)));
     }
+}
+
+fn process_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("agents/agnes")).unwrap();
+    std::fs::write(home.path().join("config.toml"), "[thinking]\ndisplay = 'summary'\n").unwrap();
+    std::fs::write(home.path().join("agents/agnes/agent.toml"), "[model]\nshow_thinking = 'summary'\n").unwrap();
+    home
+}
+
+fn tool_response() -> ChatResponse {
+    let mut response = resp(vec![
+        ContentPart::Reasoning { text: "私有推理".into(), signature: Some("signed-reasoning".into()) },
+        ContentPart::Text("先查資料，再讀檔。".into()),
+        ContentPart::ToolCall { id: "call-1".into(), name: "search".into(), args: serde_json::json!({"query": "token=private-step-token 查詢📁"}) },
+        ContentPart::ToolCall { id: "call-2".into(), name: "read".into(), args: serde_json::json!({"path": "資料📁.txt"}) },
+    ]);
+    response.stop = StopReason::ToolUse;
+    response.usage.input_tokens = 3;
+    response.usage.output_tokens = 4;
+    response
+}
+
+fn process_events(events: &[ProgressEvent]) -> Vec<String> {
+    events.iter().filter_map(|event| match event {
+        ProgressEvent::Narration(event) => Some(format!("narration:{}", event.text.as_deref().unwrap_or("withheld"))),
+        ProgressEvent::Step(event) => Some(format!("{}:{}", event.phase.as_str(), event.tool)),
+        _ => None,
+    }).collect()
+}
+
+#[tokio::test]
+async fn tool_loop_process_complete_stream_and_drop() {
+    // Exercise plain complete, complete draining a live stream, and stream directly.
+    for mode in 0..3 {
+        let home = process_home();
+        let (sink, got) = sink_at(SinkLevel::Summary, home.path());
+        let tool = tool_response();
+        scope_turn(Some(sink), async {
+            let tap = ReasoningTap::new(FullResponse(tool.clone()), "openai_compat", ThinkingKind::Summary, mode == 1);
+            let request = ChatRequest::new("m");
+            let out = if mode == 2 {
+                let mut stream = tap.stream(&request).await.unwrap();
+                assert!(matches!(stream.next().await.unwrap().unwrap(), StreamEvent::TextDelta(text) if text == "預覽文字"));
+                assert!(process_events(&got.lock().unwrap()).is_empty(), "wait for ToolUse before narrating");
+                match stream.next().await.unwrap().unwrap() {
+                    StreamEvent::Done(response) => response,
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            } else {
+                tap.complete(&request).await.unwrap()
+            };
+            assert_eq!(out, tool);
+            assert_eq!(process_events(&got.lock().unwrap()), ["narration:先查資料，再讀檔。", "start:search", "start:read"]);
+            for event in got.lock().unwrap().iter() {
+                if let ProgressEvent::Step(event) = event {
+                    assert_eq!(event.depth, 0);
+                    let summary = event.summary.as_deref().unwrap();
+                    assert!(!summary.contains("private-step-token"));
+                    assert!(summary.contains(if event.tool == "search" { "查詢📁" } else { "資料📁.txt" }));
+                }
+            }
+            // Next round closes both tools before the provider responds.
+            tap.complete(&request).await.unwrap();
+            assert_eq!(&process_events(&got.lock().unwrap())[3..5], ["end:search", "end:read"]);
+            drop(tap);
+            assert_eq!(&process_events(&got.lock().unwrap())[8..], ["end:search", "end:read"]);
+        }).await;
+    }
+}
+
+struct FullResponse(ChatResponse);
+
+#[async_trait]
+impl ChatProvider for FullResponse {
+    fn id(&self) -> &str { "fixture" }
+    async fn complete(&self, _req: &ChatRequest) -> Result<ChatResponse, LlmError> { Ok(self.0.clone()) }
+    async fn stream(&self, _req: &ChatRequest) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
+        Ok(Box::pin(futures_util::stream::iter(vec![Ok(StreamEvent::TextDelta("預覽文字".into())), Ok(StreamEvent::Done(self.0.clone()))])))
+    }
+}
+
+#[tokio::test]
+async fn final_answers_and_no_sink_never_produce_process_events() {
+    let home = process_home();
+    for mode in 0..3 {
+        let (sink, got) = sink_at(SinkLevel::Summary, home.path());
+        scope_turn(Some(sink), async {
+            let answer = resp(vec![ContentPart::Text("最終答案".into())]);
+            let tap = ReasoningTap::new(FullResponse(answer.clone()), "anthropic_api", ThinkingKind::Summary, mode == 1);
+            let request = ChatRequest::new("m");
+            if mode == 2 {
+                let mut stream = tap.stream(&request).await.unwrap();
+                assert!(matches!(stream.next().await.unwrap().unwrap(), StreamEvent::TextDelta(_)));
+                assert!(matches!(stream.next().await.unwrap().unwrap(), StreamEvent::Done(response) if response == answer));
+            } else {
+                let response = tap.complete(&request).await.unwrap();
+                assert_eq!(response.parts, answer.parts);
+            }
+            drop(tap);
+        }).await;
+        assert!(process_events(&got.lock().unwrap()).is_empty());
+    }
+    // Public widget visitors have no sink: process production is a no-op.
+    let (cb, got) = capture();
+    let (_, sink) = install(None, Some(cb), SinkCtx { home: home.path().into(), agent_id: "agnes".into(), redaction: None });
+    scope_turn(sink, async {
+        let tap = ReasoningTap::new(FullResponse(tool_response()), "openai_compat", ThinkingKind::Raw, false);
+        tap.complete(&ChatRequest::new("m")).await.unwrap();
+        drop(tap);
+    }).await;
+    assert!(got.lock().unwrap().is_empty());
 }

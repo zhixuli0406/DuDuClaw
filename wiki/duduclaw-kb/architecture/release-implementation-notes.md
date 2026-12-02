@@ -12,6 +12,22 @@
 > before relying on them. Newest first.
 
 
+## v1.87 work package 174-P6 — tool loop producer（未發版）
+
+- `thinking/llm_tap.rs`：`ReasoningTap` 在非串流回應、live `complete()` 的 `Done` 及直接 `stream()` 的 `Done`，只針對 `stop == ToolUse` 的 Text parts 呼叫 `thinking::emit_narration(..., "tool_loop")`；最終答案及尚未確定 stop reason 的串流 delta 不產生說明。
+- 同一回應的 ToolCall 各送一個深度 0 的 Step start，參數摘要重用 `summarize_tool_input`，經 sink 的 `mask_secretish`／`sanitize::mask_text` 後轉送。下一次 complete／stream 開始或 tap drop 時送 Step end。無 sink 時不送事件；widget 訪客沿用既有無 sink／WebChat frame 過濾。
+- `runtime/openai_compat.rs` 與 `channel_reply/direct_api.rs` 原已建構此 tap，無須新增建構參數。producer 只讀回應，不改 parts、Reasoning signature、工具參數或 stop reason；原有 live stream 缺 usage 時的估算行為維持。
+- `thinking/llm_tap_tests.rs` 新增假 provider 測試：一段說明＋兩個 start、下一輪兩個 end、drop 收尾、摘要遮罩與 CJK／emoji、完整回應保留（含簽章）、三種呼叫方式的最終答案不產生說明、無 sink 不產生步驟。既有測試保留。
+
+本 worktree 依交辦不執行 gateway／cli cargo、不跑 cargo fmt、不提交；未修改 `duduclaw-llm`。新增及既有 Rust 測試均未執行，未聲稱編譯通過。交整合者執行的精確命令：
+
+```sh
+cargo test -p duduclaw-gateway thinking::llm_tap
+```
+
+尚未驗證：上述測試與編譯、實際 OpenAI 相容／Direct-API 工具回合、widget WebSocket 實際隔離。時間軸紀錄與保存屬 P7／P8；待網頁時間軸交付才更新 CHANGELOG。
+
+
 ## Unreleased — MCP／autopilot 通知留痕（165-P5）
 
 接續 P4 已有的心跳、三種員工通知及延後送達接線。補上 autopilot 的 notify／proactive_notify／核准後 frozen action，並依本次交辦將規格另列 P6 的 MCP send_message 一併接入。MCP 由簽章 loopback 交給 gateway 發送及記錄，身分與本輪對話均由 host 驗證，不接受 caller 指定 session。核准在 gateway 實際送出前比對完整參數並單次消耗；原有 egress fence 保留。autopilot 候選 bot 保留 owner，部分送達停止嘗試下一候選。產品文件三語與既有 CHANGELOG 同步擴大涵蓋範圍。
