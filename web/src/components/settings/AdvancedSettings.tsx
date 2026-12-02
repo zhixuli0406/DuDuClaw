@@ -1,3 +1,5 @@
+import { useSystemStore } from '@/stores/system-store';
+import { SelfCreateSettingsPanel } from '@/components/self-create/SelfCreateSettingsPanel';
 import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Link, useLocation } from 'react-router';
@@ -24,6 +26,7 @@ import { ADVANCED_GROUPS, ADVANCED_SETTINGS, filterAdvancedSettings } from './ad
 function SettingPanel({ id }: { id: string }) {
   const intl = useIntl();
   switch (id) {
+    case 'memberSelfCreate': return <SelfCreateSettingsPanel />;
     case 'system': return <SystemTab section="system" />;
     case 'security': return <SystemTab section="security" />;
     case 'utility': return <SystemTab section="models" />;
@@ -50,6 +53,7 @@ function SettingPanel({ id }: { id: string }) {
 export function AdvancedSettings() {
   const intl = useIntl();
   const { hash } = useLocation();
+  const enterprise = useSystemStore(s => s.status?.edition_profile === 'enterprise');
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const [query, setQuery] = useState('');
   const [opened, setOpened] = useState<Set<string>>(() => new Set());
@@ -66,7 +70,7 @@ export function AdvancedSettings() {
 
   // Keep direct component use fail-closed as well as the router's Admin guard.
   if (!isAdmin) return null;
-  const results = filterAdvancedSettings(query, intl.messages);
+  const results = filterAdvancedSettings(query, intl.messages).filter(entry => entry.id !== 'memberSelfCreate' || enterprise);
   const visible = new Set(results.map((entry) => entry.id));
   return (
     <div className="space-y-8">

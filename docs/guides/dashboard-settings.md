@@ -1339,3 +1339,13 @@ Consistency settings use Admin-only `redaction.consistency.get/set`. Defaults ar
 
 `redaction.update` accepts `tool_egress.<tool>.restore_args = "user_supplied"` only for the fixed read-only tool allowlist. It is off by default; `restore_form` is `original` by default or `normalized`. `user_input` protection must be on to create user-input provenance. The raw editor refuses consistency changes and changes to user-supplied restoration settings; `redaction.update` also refuses consistency changes. The dedicated controls are scheduled separately. See [Data sources](../features/55-data-sources.md#user-supplied-query-values) for all six runtime checks and the limits of this mode.
 
+
+## Member-created AI (enterprise, Admin only)
+
+Open **Settings → Advanced → Member-created AI** to configure creation. The master switch is off by default. Set the per-member limit (1–20, default 1), creation attempts per member per hour (1–20, default 3), and preferred company accounts. Failed attempts count toward the hourly limit. Selecting no accounts uses the company pool; unavailable preferred accounts can fall back to other company accounts. The company license seat limit also applies; the card shows the authoritative company seat usage when available.
+
+Enabling creation, raising limits, or widening the account pool requires reading the risk explanation and checking **I understand**. Narrowing or disabling saves directly. Existing AI employees keep running after creation is disabled. Unreadable settings are treated as disabled; a conflicting save requires reloading and reviewing the current settings.
+
+On **Templates**, select a company template and enable **Open for member creation**. Built-in, paid, team and unbounded-tool templates cannot be opened. Review the disabled capabilities, denied tool count, monthly cap and four optional permissions before acknowledging. A changed template pauses opening until an Admin reviews and reopens its current revision. Closing an opening needs no confirmation. In protected mode, members request a personal employee instead.
+
+The Members page shows each person's creation count while the feature is enabled. The current backend fixes the default monthly spending cap at 1000 cents, further narrowed by a lower template cap; it does not expose an editable company default. The admin list of self-created AI employees and their owners, including cleanup of departed members' AI employees, is not yet available in this dashboard: the integrated backend has no authoritative admin listing API. Member bindings are not used to infer ownership or creation provenance.

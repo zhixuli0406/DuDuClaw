@@ -7378,7 +7378,43 @@ export interface MyOdooStatus {
 
 const odooStatus = () => client.call('me.odoo.status', {}) as Promise<MyOdooStatus>;
 
+export interface SelfCreateSettings {
+  enabled: boolean;
+  per_member_limit: number;
+  hourly_create_limit: number;
+  account_pool: string[];
+  valid: boolean;
+}
+export type SelfCreatePermission = 'can_send_cross_agent' | 'can_schedule_tasks' | 'can_modify_own_skills' | 'can_modify_own_soul';
+export interface SelfCreateAdminSnapshot {
+  settings: SelfCreateSettings;
+  hash: string | null;
+  openings: Array<{ template_key: string; revision: number | null; current_revision: number | null;
+    status: 'open' | 'lapsed' | 'invalid'; kept_permissions: SelfCreatePermission[] | null;
+    opened_by: string | null; opened_at: string | null }>;
+  usage: Array<{ user_id: string; count: number }>;
+}
+export interface SelfCreatePreview {
+  eligible: boolean;
+  refusals: string[];
+  forced_off: string[];
+  forced_denied_tools_count: number;
+  kept_permissions: SelfCreatePermission[];
+  budget_monthly_limit_cents: number | null;
+  revision: number;
+}
+
 export const api = {
+  selfCreate: {
+    get: () => client.call('templates.self_create.get', {}) as Promise<SelfCreateAdminSnapshot>,
+    setSettings: (params: Omit<SelfCreateSettings, 'valid'> & { expected_hash: string; acknowledge_risk?: true }) =>
+      client.call('templates.self_create.set_settings', params) as Promise<{ hash: string }>,
+    preview: (templateId: string, keptPermissions: SelfCreatePermission[] = []) =>
+      client.call('templates.self_create.preview', { template_id: templateId, kept_permissions: keptPermissions }) as Promise<SelfCreatePreview>,
+    open: (templateId: string, revision: number, keptPermissions: SelfCreatePermission[]) =>
+      client.call('templates.self_create.open', { template_id: templateId, revision, kept_permissions: keptPermissions, acknowledge_risk: true }) as Promise<{ template_key: string; revision: number }>,
+    close: (templateId: string) => client.call('templates.self_create.close', { template_id: templateId }) as Promise<{ closed: true }>,
+  },
   skillTrust: {
     get: () => client.call('skill_trust.get', {}) as Promise<SkillTrustSettings>,
     pin: (params: { publisher: string; public_key: string; acknowledge_risk: true; password: string; code: string }) =>

@@ -9,6 +9,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useAgentsStore } from '@/stores/agents-store';
 import { useSystemStore } from '@/stores/system-store';
 import { navGroups, personalPrimaryItems } from '@/components/layout/nav-model';
+import { SelfCreateSettingsPanel } from '@/components/self-create/SelfCreateSettingsPanel';
 import { TemplatesPage } from './TemplatesPage';
 
 const builtin = { id: 'builtin:assistant', name: 'Office assistant', description: 'Prepare quotations', kind: 'agent', source: 'builtin' };
@@ -31,6 +32,13 @@ beforeEach(() => {
   useAgentsStore.setState({ agents: [{ name: 'existing', display_name: 'Existing assistant' }], fetchAgents } as never);
   mockWsClient.call.mockImplementation(async (method: string, params?: { id?: string; preview?: boolean }) => {
     switch (method) {
+      case 'templates.self_create.get': return selfCreateSnapshot();
+      case 'templates.self_create.preview': return selfCreatePreview();
+      case 'templates.self_create.open': return { template_key: '123', revision: 4 };
+      case 'templates.self_create.close': return { closed: true };
+      case 'templates.self_create.set_settings': return { hash: 'saved-hash' };
+      case 'accounts.list': return { accounts: [] };
+      case 'license.status': return {};
       case 'templates.catalog': return { templates: [builtin, company, team] };
       case 'templates.get': return params?.id === company.id ? { ...detail, ...company, revision: 4 }
         : params?.id === team.id ? { ...detail, ...team, members: [{ ...detail, id: 'member-0', name: 'Office assistant', description: '' }] } : detail;
@@ -298,5 +306,239 @@ describe('TemplatesPage', () => {
     const personal = personalPrimaryItems.find((item) => item.to === '/templates');
     expect(enterprise).toMatchObject({ minRole: 'admin', newIn: '1.80.0' });
     expect(personal).toMatchObject({ minRole: 'admin', newIn: '1.80.0' });
+  });
+});
+
+
+function selfCreateSnapshot(enabled = false) {
+  return { settings: { enabled, valid: true, per_member_limit: 1, hourly_create_limit: 3, account_pool: [] }, hash: 'current-hash', openings: [], usage: [{ user_id: 'user-1', count: 1 }] };
+}
+function selfCreatePreview() {
+  return { eligible: true, refusals: [], forced_off: ['permissions.can_create_agents'], forced_denied_tools_count: 23, kept_permissions: [], budget_monthly_limit_cents: 1000, revision: 4 };
+}
+function overrideRpc(method: string, result: unknown) {
+  const implementation = mockWsClient.call.getMockImplementation()!;
+  mockWsClient.call.mockImplementation((name, params) => name === method ? Promise.resolve(result) : implementation(name, params));
+}
+function renderSettings() {
+  return render(<IntlProvider locale="en" messages={en}><MemoryRouter><SelfCreateSettingsPanel /></MemoryRouter></IntlProvider>);
+}
+
+describe('216-P7 member creation administration', () => {
+  it('explains ineligible built-in and team templates without an opening switch', async () => {
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Office assistant/ }));
+    expect(await screen.findByText(en['selfCreate.reason.builtin'])).toBeInTheDocument();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Office team/ }));
+    expect(await screen.findByText(en['selfCreate.reason.builtin'])).toBeInTheDocument();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [{ allowed_tools: [] }, 'unbounded'],
+    [{ locked: true }, 'paid'],
+    [{ kind: 'team' }, 'team'],
+  ])('explains ineligible company templates: %s', async (fields, reason) => {
+    const implementation = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation((method, params) => method === 'templates.get'
+      ? Promise.resolve({ ...detail, ...company, revision: 4, ...fields }) : implementation(method, params));
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    expect(await screen.findByText(en[`selfCreate.reason.${reason}` as keyof typeof en])).toBeInTheDocument();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+  });
+
+  it('requires acknowledgement and sends the reviewed revision and permissions', async () => {
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    await user.click(await screen.findByRole('switch', { name: en['selfCreate.templateTitle'] }));
+    const dialog = screen.getByRole('dialog');
+    const submit = within(dialog).getByRole('button', { name: en['selfCreate.confirmOpen'] });
+    expect(submit).toBeDisabled();
+    await within(dialog).findByRole('list', { name: en['selfCreate.forcedTitle'] });
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('templates.self_create.open', expect.anything());
+    await user.click(within(dialog).getByRole('checkbox', { name: en['selfCreate.ack'] }));
+    await user.click(submit);
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('templates.self_create.open', {
+      template_id: company.id, revision: 4, kept_permissions: [], acknowledge_risk: true,
+    }));
+  });
+
+  it('re-previews changed permissions and clears acknowledgement', async () => {
+    const implementation = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation((method, params) => method === 'templates.self_create.preview'
+      ? Promise.resolve({ ...selfCreatePreview(), kept_permissions: (params as { kept_permissions: string[] }).kept_permissions }) : implementation(method, params));
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    await user.click(await screen.findByRole('switch'));
+    const dialog = screen.getByRole('dialog');
+    await user.click(await within(dialog).findByRole('checkbox', { name: en['selfCreate.ack'] }));
+    await user.click(within(dialog).getByRole('checkbox', { name: en['selfCreate.permission.can_send_cross_agent'] }));
+    await waitFor(() => expect(within(dialog).getByRole('checkbox', { name: en['selfCreate.ack'] })).not.toBeChecked());
+    expect(within(dialog).getByRole('button', { name: en['selfCreate.confirmOpen'] })).toBeDisabled();
+    await user.click(within(dialog).getByRole('checkbox', { name: en['selfCreate.ack'] }));
+    await user.click(within(dialog).getByRole('button', { name: en['selfCreate.confirmOpen'] }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('templates.self_create.open', expect.objectContaining({ kept_permissions: ['can_send_cross_agent'] })));
+  });
+
+  it('offers review and reopening for lapsed revisions', async () => {
+    overrideRpc('templates.self_create.get', { ...selfCreateSnapshot(true), openings: [{ template_key: '123', revision: 3, current_revision: 4, status: 'lapsed', kept_permissions: [] }] });
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    expect(await screen.findByText(en['selfCreate.lapsed'])).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: en['selfCreate.reopen'] }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: en['selfCreate.confirmOpen'] })).toBeDisabled();
+  });
+
+  it('closes an open template without a risk dialog', async () => {
+    overrideRpc('templates.self_create.get', { ...selfCreateSnapshot(true), openings: [{ template_key: '123', revision: 4, current_revision: 4, status: 'open', kept_permissions: [] }] });
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    await user.click(await screen.findByRole('switch'));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('templates.self_create.close', { template_id: company.id }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('blocks confirmation when the preview fails', async () => {
+    const implementation = mockWsClient.call.getMockImplementation()!;
+    let calls = 0;
+    mockWsClient.call.mockImplementation((method, params) => method === 'templates.self_create.preview'
+      ? ++calls === 1 ? Promise.resolve(selfCreatePreview()) : Promise.reject(new Error('preview failed')) : implementation(method, params));
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    await user.click(await screen.findByRole('switch'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(en['selfCreate.previewError']);
+    expect(screen.getByRole('button', { name: en['selfCreate.confirmOpen'] })).toBeDisabled();
+  });
+
+  it('hides member creation in personal edition', async () => {
+    useSystemStore.setState({ status: { edition_profile: 'personal' } } as never);
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    await screen.findByText('Patient and precise');
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('templates.self_create.get', expect.anything());
+  });
+
+  it('keeps defaults off and asks for risk acknowledgement before enabling', async () => {
+    const user = userEvent.setup(); renderSettings();
+    const toggle = await screen.findByRole('switch', { name: en['selfCreate.title'] });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await user.click(screen.getByRole('button', { name: en['selfCreate.save'] }));
+    const dialog = screen.getByRole('dialog');
+    const submit = within(dialog).getByRole('button', { name: en['riskConfirm.confirm'] });
+    expect(submit).toBeDisabled();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('templates.self_create.set_settings', expect.anything());
+    await user.click(within(dialog).getByRole('checkbox', { name: en['selfCreate.ack'] }));
+    await user.click(submit);
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('templates.self_create.set_settings', {
+      expected_hash: 'current-hash', enabled: true, per_member_limit: 1, hourly_create_limit: 3, account_pool: [], acknowledge_risk: true,
+    }));
+  });
+
+  it('saves a narrower limit without acknowledgement and validates the range', async () => {
+    overrideRpc('templates.self_create.get', { ...selfCreateSnapshot(true), settings: { ...selfCreateSnapshot(true).settings, per_member_limit: 3 } });
+    const user = userEvent.setup(); renderSettings();
+    const input = await screen.findByRole('spinbutton', { name: en['selfCreate.per_member_limit'] });
+    await user.clear(input); await user.type(input, '21');
+    expect(screen.getByRole('button', { name: en['selfCreate.save'] })).toBeDisabled();
+    await user.clear(input); await user.type(input, '2');
+    await user.click(screen.getByRole('button', { name: en['selfCreate.save'] }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('templates.self_create.set_settings', expect.objectContaining({ per_member_limit: 2 })));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('treats invalid settings as off and prevents saving', async () => {
+    overrideRpc('templates.self_create.get', { ...selfCreateSnapshot(true), settings: { ...selfCreateSnapshot(true).settings, valid: false } });
+    renderSettings();
+    expect(await screen.findByRole('alert')).toHaveTextContent(en['selfCreate.readError']);
+    expect(screen.getByRole('switch')).not.toBeChecked();
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('button', { name: en['selfCreate.save'] })).toBeDisabled();
+  });
+
+  it('treats unreadable settings as off until a successful reload', async () => {
+    const implementation = mockWsClient.call.getMockImplementation()!;
+    let reads = 0;
+    mockWsClient.call.mockImplementation((method, params) => method === 'templates.self_create.get'
+      ? ++reads === 1 ? Promise.reject(new Error('unreadable settings')) : Promise.resolve(selfCreateSnapshot())
+      : implementation(method, params));
+    const user = userEvent.setup(); renderSettings();
+    expect(await screen.findByRole('alert')).toHaveTextContent(en['selfCreate.readError']);
+    const toggle = screen.getByRole('switch');
+    expect(toggle).not.toBeChecked();
+    expect(toggle).toHaveAttribute('aria-disabled', 'true');
+    await user.click(toggle);
+    await user.click(screen.getByRole('button', { name: en['selfCreate.save'] }));
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByRole('button', { name: en['selfCreate.save'] })).toBeDisabled();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('templates.self_create.set_settings', expect.anything());
+    await user.click(screen.getByRole('button', { name: en['selfCreate.reload'] }));
+    await waitFor(() => expect(screen.getByRole('switch')).not.toHaveAttribute('aria-disabled', 'true'));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
+
+describe('216-P7 stale previews and unavailable administration', () => {
+  it('refuses a preview for a revision different from the displayed template', async () => {
+    const implementation = mockWsClient.call.getMockImplementation()!;
+    let calls = 0;
+    mockWsClient.call.mockImplementation((method, params) => method === 'templates.self_create.preview'
+      ? Promise.resolve({ ...selfCreatePreview(), revision: ++calls === 1 ? 4 : 5 }) : implementation(method, params));
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    await user.click(await screen.findByRole('switch'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(en['selfCreate.changed']);
+    expect(screen.getByRole('button', { name: en['selfCreate.confirmOpen'] })).toBeDisabled();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('templates.self_create.open', expect.anything());
+  });
+
+  it('fails closed when the backend refuses a company template', async () => {
+    overrideRpc('templates.self_create.preview', { ...selfCreatePreview(), eligible: false, refusals: ['self_create_policy_violation'] });
+    const user = userEvent.setup(); renderPage();
+    await user.click(await screen.findByRole('button', { name: /Company assistant/ }));
+    expect(await screen.findByText(en['selfCreate.reason.unavailable'])).toBeInTheDocument();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+  });
+
+  it('requires acknowledgement for a higher quota', async () => {
+    const user = userEvent.setup(); renderSettings();
+    const input = await screen.findByRole('spinbutton', { name: en['selfCreate.per_member_limit'] });
+    await user.clear(input); await user.type(input, '2');
+    await user.click(screen.getByRole('button', { name: en['selfCreate.save'] }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: en['riskConfirm.confirm'] })).toBeDisabled();
+  });
+
+  it('requires a reload after a failed settings save', async () => {
+    overrideRpc('templates.self_create.get', selfCreateSnapshot(true));
+    const implementation = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation((method, params) => method === 'templates.self_create.set_settings'
+      ? Promise.reject(new Error('stale hash')) : implementation(method, params));
+    const user = userEvent.setup(); renderSettings();
+    await user.click(await screen.findByRole('switch'));
+    await user.click(screen.getByRole('button', { name: en['selfCreate.save'] }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(en['selfCreate.saveError']);
+    expect(screen.getByRole('button', { name: en['selfCreate.save'] })).toBeDisabled();
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-disabled', 'true');
+    await user.click(screen.getByRole('switch'));
+    await user.click(screen.getByRole('button', { name: en['selfCreate.save'] }));
+    expect(mockWsClient.call.mock.calls.filter(([method]) => method === 'templates.self_create.set_settings')).toHaveLength(1);
+    await user.click(screen.getByRole('button', { name: en['selfCreate.reload'] }));
+    await waitFor(() => expect(screen.getByRole('switch')).not.toHaveAttribute('aria-disabled', 'true'));
+    expect(screen.getByRole('switch')).toBeChecked();
+    await user.click(screen.getByRole('switch'));
+    expect(screen.getByRole('button', { name: en['selfCreate.save'] })).toBeEnabled();
+  });
+
+  it('does not request admin data as a member', async () => {
+    useAuthStore.setState({ user: { id: 'member', role: 'employee' } } as never);
+    renderSettings();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('templates.self_create.get', expect.anything());
   });
 });
