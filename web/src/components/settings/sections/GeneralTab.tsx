@@ -18,7 +18,7 @@ import {
 import { type SelectOption } from '@/components/settings/controls';
 import { RowSelect, RowSwitch, RowText } from '@/pages/agent-form/form-rows';
 import { SettingRow } from './shared';
-import { changedPayload, parseTomlSubset, tomlStr, type FlatValues } from '@/lib/config-toml';
+import { changedPayload, parseTomlSubset, tomlBool, tomlStr, type FlatValues } from '@/lib/config-toml';
 import { isValidPublicUrl } from '@/lib/dashboard-base';
 import { supportedTimeZones, useCompanyTimeStore } from '@/lib/company-time';
 import { useRestartRequiredStore } from '@/stores/restart-required-store';
@@ -50,6 +50,10 @@ export function GeneralTab() {
   // RM-129: `[dashboard] public_url` — the externally reachable dashboard
   // address (sub-path included) used for OAuth callbacks and return links.
   const [publicUrl, setPublicUrl] = useState('');
+  const [taskEntries, setTaskEntries] = useState(false);
+  const [ownChannelHistory, setOwnChannelHistory] = useState(true);
+  const [persistProcess, setPersistProcess] = useState(true);
+  const [legacyEmployeeTasks, setLegacyEmployeeTasks] = useState(false);
   const publicUrlValid = isValidPublicUrl(publicUrl);
   // Login/boot autostart — applied immediately via system.autostart.set (it is
   // an OS-level registration, not a config.toml field, so it bypasses Save).
@@ -83,11 +87,23 @@ export function GeneralTab() {
         setStoredCompanyTimezone(timezone);
         setCompanyTimezoneSource(tomlStr(tables, 'general', 'company_timezone_source', ''));
         const publicUrlValue = tomlStr(tables, 'dashboard', 'public_url', '');
+        const taskEntriesValue = tomlBool(tables, 'dashboard', 'task_entries', false);
+        const legacyEmployeeTasksValue = tomlBool(tables, 'dashboard', 'employee_tasks', false);
+        const ownChannelHistoryValue = tomlBool(tables, 'people', 'own_channel_history', true);
+        const persistProcessValue = tomlBool(tables, 'thinking', 'persist', true);
+        setTaskEntries(taskEntriesValue);
+        setLegacyEmployeeTasks(legacyEmployeeTasksValue);
+        setOwnChannelHistory(ownChannelHistoryValue);
+        setPersistProcess(persistProcessValue);
         const memoryLanguageValue = tomlStr(tables, 'memory', 'language', 'auto');
         setMemoryLanguage(memoryLanguageValue);
         setDefaultLanguage(language);
         setPublicUrl(publicUrlValue);
-        initialRef.current = { company_timezone: timezone, 'memory.language': memoryLanguageValue, default_language: language, 'dashboard.public_url': publicUrlValue };
+        initialRef.current = {
+          company_timezone: timezone, 'memory.language': memoryLanguageValue, default_language: language,
+          'dashboard.public_url': publicUrlValue, 'dashboard.task_entries': taskEntriesValue,
+          'people.own_channel_history': ownChannelHistoryValue, 'thinking.persist': persistProcessValue,
+        };
       }
     }).catch((e) => {
       console.warn("[api]", e);
@@ -127,6 +143,11 @@ export function GeneralTab() {
       default_language: defaultLanguage,
       'memory.language': memoryLanguage,
       ...(isAdmin ? { 'dashboard.public_url': publicUrl.trim(), company_timezone: companyTimezoneValue } : {}),
+      ...(isAdmin ? {
+        'dashboard.task_entries': taskEntries,
+        'people.own_channel_history': ownChannelHistory,
+        'thinking.persist': persistProcess,
+      } : {}),
     };
     if (isAdmin && !publicUrlValid) {
       toast.error(intl.formatMessage({ id: 'settings.general.publicUrl.invalid' }));
@@ -189,7 +210,7 @@ export function GeneralTab() {
       )}
 
       <SettingsSection>
-        <SettingsCard>
+          <SettingsCard>
           <SettingRow
             label={intl.formatMessage({ id: 'settings.general.gatewayAddress' })}
             value={status?.gateway_address ?? '0.0.0.0:3100'}
@@ -272,6 +293,36 @@ export function GeneralTab() {
             }))}
           />
           {/* RM-129: dashboard public URL (admin only; validated again by the gateway) */}
+          {isAdmin && (
+            <>
+              <RowSwitch
+                label={intl.formatMessage({ id: 'settings.general.taskEntries' })}
+                description={intl.formatMessage({ id: 'settings.general.taskEntries.help' })}
+                checked={taskEntries}
+                onChange={setTaskEntries}
+              />
+              {legacyEmployeeTasks && (
+                <div className="px-4 py-3 text-sm text-amber-800 dark:text-amber-200" role="status">
+                  {intl.formatMessage({ id: 'settings.general.taskEntries.deprecated' })}
+                </div>
+              )}
+              <RowSwitch
+                label={intl.formatMessage({ id: 'settings.general.ownChannelHistory' })}
+                description={intl.formatMessage({ id: 'settings.general.ownChannelHistory.help' })}
+                checked={ownChannelHistory}
+                onChange={setOwnChannelHistory}
+              />
+              <RowSwitch
+                label={intl.formatMessage({ id: 'settings.general.persistProcess' })}
+                description={intl.formatMessage({ id: 'settings.general.persistProcess.help' })}
+                checked={persistProcess}
+                onChange={setPersistProcess}
+              />
+              <div className="px-4 py-3 text-sm text-muted-foreground" role="status">
+                {intl.formatMessage({ id: 'settings.general.taskWriteback' })}
+              </div>
+            </>
+          )}
           {isAdmin && (
             <RowText
               label={intl.formatMessage({ id: 'settings.general.publicUrl' })}
