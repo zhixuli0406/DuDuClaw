@@ -234,7 +234,7 @@ pub enum ChatMessage {
     /// Server → Client: assistant finished responding.
     #[serde(rename = "assistant_done")]
     AssistantDone {
-        /// Reserved for the viewer-filtered timeline reconciliation (174-P7).
+        /// Viewer-filtered timeline reconciliation, recorded before progress queue loss.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         process: Option<serde_json::Value>,
         content: String,

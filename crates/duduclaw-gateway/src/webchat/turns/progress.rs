@@ -13,19 +13,15 @@ type SequencedProgress = (Option<u64>, ProgressEvent);
 #[derive(Default)]
 struct PendingProgress {
     events: VecDeque<SequencedProgress>,
-    next_seq: u64,
+    timeline: super::timeline::Timeline,
 }
 
-#[derive(Default)]
 pub(super) struct ProgressInbox {
+    record_timeline: bool,
     pending: Mutex<PendingProgress>,
     ready: tokio::sync::Notify,
     redacted: AtomicBool,
     model: Mutex<Option<String>>,
-}
-
-fn timeline(event: &ProgressEvent) -> bool {
-    matches!(event, ProgressEvent::Narration(_) | ProgressEvent::Step(_) | ProgressEvent::Thinking(_))
 }
 
 fn protected(event: &ProgressEvent) -> bool {
@@ -52,7 +48,20 @@ fn coalesces(a: &ProgressEvent, b: &ProgressEvent) -> bool {
     }
 }
 
+impl Default for ProgressInbox {
+    fn default() -> Self { Self::new(true) }
+}
+
 impl ProgressInbox {
+    pub(super) fn new(record_timeline: bool) -> Self {
+        Self { record_timeline, pending: Mutex::default(), ready: tokio::sync::Notify::new(),
+            redacted: AtomicBool::new(false), model: Mutex::new(None) }
+    }
+
+    pub(super) fn process(&self, level: crate::thinking::SinkLevel, agent: Option<&str>, widget: bool) -> Option<serde_json::Value> {
+        self.pending.lock().ok()?.timeline.process(level, agent, widget)
+    }
+
     /// Called synchronously by on_progress. Sequence assignment and insertion
     /// share a lock so concurrent callbacks cannot reverse the wire order.
     pub(super) fn push(&self, event: ProgressEvent, dropped: &AtomicU64) {
@@ -64,10 +73,7 @@ impl ProgressInbox {
             self.redacted.store(true, Ordering::Release);
         }
         let mut pending = self.pending.lock().unwrap();
-        let seq = if timeline(&event) {
-            pending.next_seq += 1;
-            Some(pending.next_seq)
-        } else { None };
+        let seq = if self.record_timeline { pending.timeline.record(&event) } else { None };
         // Updates are snapshots. Move the replacement to its actual arrival
         // position; retaining the old position would reverse seq order.
         if let Some(index) = pending.events.iter().position(|(_, old)| coalesces(old, &event)) {

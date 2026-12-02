@@ -10,6 +10,7 @@ mod run;
 #[cfg(test)]
 pub(crate) mod entry_gate_all_helpers;
 mod progress;
+pub(crate) mod timeline;
 mod subscriptions;
 mod writer;
 pub(super) use writer::{GuardedSocket, SocketGate};
