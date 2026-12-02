@@ -1220,7 +1220,7 @@ async fn execute_cron_task(
                     Some(&redaction_session),
                     response.clone(),
                 );
-                let delivery = deliver_cron_result(home_dir, task, &delivered).await;
+                let delivery = deliver_cron_result_with_registry(home_dir, task, &delivered, Some(registry)).await;
                 delivery_outcome = Some(match &delivery {
                     Ok(()) => crate::cron_store::DeliveryOutcome::Delivered,
                     // H2: a refused turn origin is recorded with its closed
@@ -1313,10 +1313,14 @@ async fn execute_cron_task(
 ///
 /// External results are chunked within the channel limit without truncation.
 /// WebChat keeps its separate bounded history delivery policy.
-async fn deliver_cron_result(
-    home_dir: &Path,
-    task: &CronTaskRow,
-    response: &str,
+#[cfg(test)]
+async fn deliver_cron_result(home_dir: &Path, task: &CronTaskRow, response: &str) -> Result<(), CronDeliveryError> {
+    deliver_cron_result_with_registry(home_dir, task, response, None).await
+}
+
+async fn deliver_cron_result_with_registry(
+    home_dir: &Path, task: &CronTaskRow, response: &str,
+    registry: Option<&Arc<RwLock<AgentRegistry>>>,
 ) -> Result<(), CronDeliveryError> {
     let channel = task
         .notify_channel
@@ -1424,18 +1428,37 @@ async fn deliver_cron_result(
         let http = reqwest::Client::new();
         crate::channel_sender::create_sender_for_home(home_dir, &target, http)
     };
+    let sender_agent = Box::pin(crate::conversation_ledger::delivery::sender_agent(
+        home_dir, channel, &effective_chat_id,
+        if channel == "googlechat" { task.notify_sender.as_deref() } else { None },
+        Some(&task.agent_id),
+    )).await;
+    let landing = {
+        let registry = match registry { Some(registry) => Some(registry.read().await), None => None };
+        Box::pin(crate::conversation_ledger::resolve_landing(home_dir, channel, &effective_chat_id,
+            if channel == "telegram" { task.notify_thread_id.as_deref() } else { None },
+            sender_agent.as_deref(), &task.agent_id,
+            registry.as_deref())).await.ok()
+    };
     let body = prepare_cron_message(home_dir, task, response, sender.as_ref()).await;
-    if channel == "telegram" {
-        crate::product_policy::require_channel(home_dir, channel).map_err(CronDeliveryError::Failed)?;
-        let prefix = format!("⏰ [{}] ", task.name);
-        return crate::telegram_send::send_cron(&reqwest::Client::new(),
-            &crate::telegram::telegram_poll_api_base(&token), &effective_chat_id,
-            body.strip_prefix(&prefix).unwrap_or(&body), &task.name, &task.id, home_dir)
-            .await.map_err(|e| CronDeliveryError::Failed(e.to_string()));
-    }
-    send_cron_chunks(sender.as_ref(), channel, &body, &task.id,
-        crate::prompt_identity::read_default_language(home_dir).await.as_deref()).await
-        .map_err(|e| CronDeliveryError::Failed(format!("send_text failed: {e}")))
+    Box::pin(crate::conversation_ledger::delivery::record_delivery(home_dir, landing.as_ref(), channel,
+        crate::session_notice::NoticeKind::ScheduledResult, "cron", &task.name, async {
+            if channel == "telegram" {
+                crate::product_policy::require_channel(home_dir, channel).map_err(CronDeliveryError::Failed)?;
+                let prefix = format!("⏰ [{}] ", task.name);
+                crate::telegram_send::send_cron_in_thread(&reqwest::Client::new(),
+                    &crate::telegram::telegram_poll_api_base(&token), &effective_chat_id,
+                    body.strip_prefix(&prefix).unwrap_or(&body), &task.name, &task.id, home_dir,
+                    task.notify_thread_id.as_deref().map(str::parse).transpose()
+                        .map_err(|_| CronDeliveryError::Failed("invalid Telegram thread id".into()))?)
+                    .await.map_err(|e| CronDeliveryError::Failed(e.to_string()))?;
+                Ok(body.clone())
+            } else {
+                send_cron_chunks(sender.as_ref(), channel, &body, &task.id,
+                    crate::prompt_identity::read_default_language(home_dir).await.as_deref()).await
+                    .map_err(|e| CronDeliveryError::Failed(format!("send_text failed: {e}")))
+            }
+        })).await
 }
 
 /// Why a cron result was not delivered: a closed fire-time refusal of the
@@ -1493,7 +1516,7 @@ async fn prepare_cron_message(
 
 /// Channel limits are byte budgets here, conservatively below provider character limits.
 async fn send_cron_chunks(sender: &dyn crate::channel_sender::ChannelSender, channel: &str,
-    body: &str, id: &str, language: Option<&str>) -> Result<(), crate::channel_sender::ChannelSendError> {
+    body: &str, id: &str, language: Option<&str>) -> Result<String, crate::channel_sender::ChannelSendError> {
     use crate::channel_format::limits;
     let limit = match channel {
         "discord" => limits::DISCORD_MESSAGE,
@@ -1507,6 +1530,7 @@ async fn send_cron_chunks(sender: &dyn crate::channel_sender::ChannelSender, cha
         _ => limits::TELEGRAM_MESSAGE,
     };
     let delivery = async {
+        let mut accepted = String::new();
         let mut chars = body.chars().peekable();
         for index in 0..limits::DELIVERY_CHUNKS {
             let mut chunk = String::new();
@@ -1521,10 +1545,11 @@ async fn send_cron_chunks(sender: &dyn crate::channel_sender::ChannelSender, cha
             if !chunk.is_empty() {
                 tokio::time::timeout(std::time::Duration::from_secs(45), sender.send_text_context(&chunk, "cron", id))
                     .await.map_err(|_| crate::channel_sender::ChannelSendError("Delivery request timeout".into()))??;
+                accepted.push_str(&chunk);
             }
             if chars.peek().is_none() { break; }
         }
-        Ok(())
+        Ok(accepted)
     };
     tokio::time::timeout(std::time::Duration::from_secs(120), delivery).await
         .map_err(|_| crate::channel_sender::ChannelSendError("Delivery budget exhausted".into()))?
@@ -1564,7 +1589,7 @@ async fn deliver_cron_result_webchat(
             let response = crate::office_docs::process_history_deliverables(
                 response, &home_dir.join("agents").join(&task.agent_id), home_dir,
             ).await;
-            crate::scheduled_webchat::deliver_scheduled(home_dir, &task.agent_id, session, &task.name, &response).await
+            Box::pin(crate::scheduled_webchat::deliver_scheduled(home_dir, &task.agent_id, session, &task.name, &response)).await
                 .map_err(CronDeliveryError::Failed)
         }
     };
@@ -2131,6 +2156,51 @@ mod tests {
         row.notify_chat_id = chat.map(str::to_string);
         row.notify_thread_id = thread.map(str::to_string);
         row
+    }
+
+    #[tokio::test]
+    async fn deliver_telegram_records_only_accepted_chunks_once() {
+        use crate::conversation_ledger::delivery::tests::{seed, notices};
+        for mode in ["success", "failure", "partial", "disabled", "refused", "capped"] {
+            let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+            let home = tempfile::tempdir().unwrap();
+            active_agent(home.path(), "agnes");
+            std::fs::write(home.path().join("config.toml"), format!(
+                "[channels]\ntelegram_bot_token = {:?}\nrecord_outbound_notices = {}\n[security]\nrecipient_guard = 'off'\n",
+                provider.token, mode != "disabled")).unwrap();
+            seed(home.path(), "agnes", "telegram:42:7").await;
+            let mut task = task_with_notify(Some("telegram"), Some("42"), Some("7"));
+            task.name = "每天摘要".into();
+            if mode == "refused" {
+                task.notify_origin = Some("telegram:42".into());
+                task.notify_origin_proof = Some("invalid-proof".into());
+            }
+            if mode == "partial" {
+                provider.enqueue_response("sendMessage", serde_json::json!({"ok":true,"result":{}}));
+            }
+            if matches!(mode, "failure" | "partial") {
+                provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
+            }
+            let text = format!("{}未送出的尾端", "貓🙂".repeat(if mode == "capped" { 15000 } else { 1200 }));
+            let result = deliver_cron_result(home.path(), &task, &text).await;
+            assert_eq!(result.is_ok(), matches!(mode, "success" | "disabled" | "capped"), "{mode}");
+            let rows = notices(home.path());
+            if matches!(mode, "failure" | "disabled" | "refused") {
+                assert!(rows.is_empty(), "{mode}");
+            } else {
+                assert_eq!(rows.len(), 1, "{mode}");
+                assert_eq!(rows[0].0, "telegram:42:7");
+                assert_eq!(rows[0].1, "scheduled_result");
+                assert_eq!(crate::session_notice::notice_name(&rows[0].2).as_deref(), Some("每天摘要"));
+                let requests = provider.requests();
+                assert!(requests.iter().all(|r| r.body["message_thread_id"] == 7));
+                let sent: String = requests.iter().take(if mode == "partial" { 1 } else { requests.len() })
+                    .map(|r| r.body["text"].as_str().unwrap()).collect();
+                assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), sent);
+                if matches!(mode, "partial" | "capped") { assert!(!rows[0].2.contains("未送出的尾端")); }
+            }
+            if mode == "refused" { assert!(provider.requests().is_empty()); }
+        }
     }
 
     #[test]

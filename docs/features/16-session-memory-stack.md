@@ -250,3 +250,11 @@ History sent to any runtime is also capped at 48 KiB of turn content, independen
 Mail drafts and pending tool approvals are remembered separately for each conversation and sender, up to ten items for 24 hours. In WebChat the sender is the signed-in account and the conversation is the stored conversation with its AI employee, so the items are still there after a page refresh or reconnect that resumes the same conversation. Each sender keeps them for at most 16 conversations; a newer conversation replaces only that sender's own oldest one, never another person's. Conversation trimming and summaries do not erase these identifiers. A follow-up confirmation can refer to an existing item; it must still satisfy the tool’s approval rules. Public live-chat visitors do not use this feature. Gmail drafts must still be reviewed and sent in Gmail.
 
 On Google Chat and other channels without in-chat approvals, an administrator must approve in the dashboard. Replying “confirm” in the chat does not approve or send mail. Channels that accept text decisions show the full request identifier.
+
+## Notifications in conversation history
+
+Scheduled results, reminders, heartbeat proactive checks and employee work notifications sent successfully through chat apps are kept in the conversation that will receive your next reply. They carry source labels, so the AI can understand which notification you are answering. A split message becomes one history entry; for a partially delivered Telegram message, only accepted body chunks are kept. Failed sends and destinations that cannot be resolved unambiguously create no notification entry.
+
+WebChat scheduled results and reminders retain their existing labels. Their names and text, like channel notices, are re-redacted before storage using the conversation owner’s session. A redaction failure stores a fixed withheld-content message instead of plaintext.
+
+Set `[channels] record_outbound_notices = false` to stop keeping conversation copies of notices sent through chat apps. Web conversation delivery, including scheduled results and reminders, is unaffected. Existing history remains available.

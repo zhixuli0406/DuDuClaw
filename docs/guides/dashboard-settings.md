@@ -1264,6 +1264,8 @@ record_outbound_notices = true
 outbound_notice = "on"
 ```
 
-- `record_outbound_notices` defaults to `true`. Only boolean `false` stops new outbound notice records. Missing, unreadable or malformed config keeps `true`, because this is a recording preference, not an authorization gate. Existing quote mappings remain usable.
-- `outbound_notice` defaults to `"on"`. This setting selects re-redaction under the landing conversation owner's rules when delivered text is recorded. Its intended failure handling is to store a fixed withheld-content sentence, never the plaintext. With no redaction manager, text passes through unchanged.
+- `record_outbound_notices` defaults to `true`. Only boolean `false` stops keeping conversation copies of notices sent through chat apps. Web conversation delivery, including scheduled results and reminders, is unaffected. Missing, unreadable or malformed config keeps `true`, because this is a recording preference, not an authorization gate. Existing quote mappings remain usable.
+- `outbound_notice` defaults to `"on"`. This setting selects re-redaction under the landing conversation owner's rules when delivered text is recorded. A failure stores a fixed withheld-content sentence, never the plaintext. With no redaction manager, text passes through unchanged.
 - The source accepts `on`, `off`, `selective`, and `inherit`, plus the existing category-filter table form. Only `on` re-redacts notices; the other three modes pass them through. Unknown values are rejected by the existing redaction parser.
+
+Scheduled results, reminders, heartbeat checks and eligible employee work notices now use these settings. Deferred notices are recorded at delivery time. WebChat scheduled results and reminders also re-redact names and text before writing; turning recording off skips those new history entries as well. A redaction failure stores the fixed withheld-content message.

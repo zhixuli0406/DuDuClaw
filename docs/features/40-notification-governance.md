@@ -270,3 +270,9 @@ Telegram cron results, reminder callbacks and formatted notifications render Mar
 Final Telegram text failures are recorded in `channel_failures.jsonl` with the operation kind, reference id, HTTP status and a sanitized Telegram error description; message bodies are excluded. If a cron result still fails for a content reason, the same chat receives one short plain-text notice directing the user to the dashboard. Authentication failures and blocked bots (401/403) do not trigger that notice, and public website visitors never receive it. The notice follows `[general] default_language` for English/Japanese, otherwise Traditional Chinese.
 
 External cron results are chunked to the channel limit (including Discord's 2000-character limit) rather than truncated to 3500 characters. WebChat retains its bounded conversation-history policy. The dashboard's Automations list shows the last delivery status and a short failure reason separately from execution status.
+
+## Which notifications enter history
+
+Successful scheduled results, reminders, heartbeat checks and employee work notices are recorded after delivery. Deferred work notices are recorded only when actually sent, and are batched separately from notices excluded from history. Approval and decision cards, security and health alerts, login codes and verification codes are excluded. Employee work types currently eligible are responsibility notices, skill-gap digests and evolution-stagnation notices; unknown types are excluded. Autopilot actions and MCP sends are not connected to this recording path yet.
+
+Recording is best effort: an unresolved landing, cleared conversation or storage failure does not change delivery status or retry the send. Telegram partial delivery records only accepted body chunks. The recording switch and re-redaction settings are described in [Dashboard settings](../guides/dashboard-settings.md#outbound-notice-recording).

@@ -349,9 +349,28 @@ async fn send_reminder_result(
     text: &str,
     sender_agent: Option<&str>,
     prepared_reply: &mut Option<String>,
+    registry: &Arc<RwLock<AgentRegistry>>,
 ) -> Result<(), String> {
+    let sender = Box::pin(crate::conversation_ledger::delivery::sender_agent(home_dir, &reminder.channel,
+        &reminder.chat_id, sender_agent, None)).await;
+    let landing = {
+        let registry = registry.read().await;
+        Box::pin(crate::conversation_ledger::resolve_landing(home_dir, &reminder.channel, &reminder.chat_id,
+            None, sender.as_deref(), &reminder.agent_id, Some(&registry))).await.ok()
+    };
+    Box::pin(crate::conversation_ledger::delivery::record_delivery(home_dir, landing.as_ref(), &reminder.channel,
+        crate::session_notice::NoticeKind::Reminder, "reminder", "", async {
+            send_reminder_result_text(home_dir, http, reminder, text, sender_agent, prepared_reply).await
+        })).await
+}
+
+async fn send_reminder_result_text(
+    home_dir: &Path, http: &reqwest::Client, reminder: &Reminder, text: &str,
+    sender_agent: Option<&str>, prepared_reply: &mut Option<String>,
+) -> Result<String, String> {
     if !text.contains(crate::office_docs::DELIVER_MARKER) {
-        return send_channel_message_as(home_dir, http, &reminder.channel, &reminder.chat_id, text, sender_agent).await;
+        send_channel_message_as(home_dir, http, &reminder.channel, &reminder.chat_id, text, sender_agent).await?;
+        return Ok(text.to_owned());
     }
     let channel = reminder.channel.as_str();
     let own = sender_agent.filter(|a| duduclaw_core::is_valid_agent_id(a));
@@ -387,8 +406,9 @@ async fn send_reminder_result(
             text
         }
     };
-    if text.trim().is_empty() { return Ok(()); }
-    sender.send_text_context(&text, "reminder", &reminder.id).await.map_err(|e| e.to_string())
+    if text.trim().is_empty() { return Ok(String::new()); }
+    sender.send_text_context(&text, "reminder", &reminder.id).await.map_err(|e| e.to_string())?;
+    Ok(text)
 }
 
 async fn prepare_reminder_reply(
@@ -1244,9 +1264,9 @@ where
                 let text = crate::office_docs::process_history_deliverables(
                     &text, &home_dir.join("agents").join(&reminder.agent_id), home_dir,
                 ).await;
-                crate::scheduled_webchat::deliver_reminder(
+                Box::pin(crate::scheduled_webchat::deliver_reminder(
                     home_dir, &reminder.agent_id, &reminder.chat_id, &text,
-                ).await
+                )).await
             },
             Err(crate::recipient_guard::ScheduledRefusal::Origin(denial)) => {
                 crate::recipient_guard::origin::audit_refusal(home_dir, &reminder.agent_id, "reminder", &reminder.id, denial);
@@ -1289,7 +1309,7 @@ where
     let (result, partial) = crate::telegram_send::track_partial(async {
         let _permit = sem.acquire().await.map_err(|_| "Semaphore closed".to_string())?;
         duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
-        send_reminder_result(home_dir, http, reminder, &text, sender, &mut prepared_reply).await
+        send_reminder_result(home_dir, http, reminder, &text, sender, &mut prepared_reply, registry).await
     }).await;
     if let Err(first_err) = result {
         if partial { return Err(first_err); }
@@ -1298,7 +1318,7 @@ where
         let _permit = sem.acquire().await.map_err(|_| "Semaphore closed".to_string())?;
         duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
         crate::telegram_send::track_partial(
-            send_reminder_result(home_dir, http, reminder, &text, sender, &mut prepared_reply))
+            send_reminder_result(home_dir, http, reminder, &text, sender, &mut prepared_reply, registry))
             .await.0
             .map_err(|e| format!("Delivery failed after retry (first: {first_err}): {e}"))?;
     }
@@ -1571,7 +1591,36 @@ mod tests {
 
 
     #[tokio::test]
-    async fn partial_reminder_is_not_retried_and_notifies_once() {
+    async fn deliver_reminder_success_failure_and_disabled_history() {
+        use crate::conversation_ledger::delivery::tests::{seed, notices};
+        for mode in ["success", "failure", "disabled"] {
+            let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+            let (home, registry, _, _) = principal_fixture().await;
+            std::fs::write(home.path().join("config.toml"), format!(
+                "[channels]\ntelegram_bot_token = {:?}\nrecord_outbound_notices = {}\n", provider.token, mode != "disabled")).unwrap();
+            seed(home.path(), "worker", "telegram:42").await;
+            if mode == "failure" {
+                provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
+            }
+            let mut reminder = callback_reminder("worker", None);
+            reminder.channel = "telegram".into();
+            reminder.chat_id = "42".into();
+            let mut prepared = None;
+            let result = send_reminder_result(home.path(), &reqwest::Client::new(), &reminder,
+                "記得開會🙂", None, &mut prepared, &registry).await;
+            assert_eq!(result.is_ok(), mode != "failure");
+            let rows = notices(home.path());
+            assert_eq!(rows.len(), usize::from(mode == "success"));
+            if mode == "success" {
+                assert_eq!(rows[0].0, "telegram:42");
+                assert_eq!(rows[0].1, "reminder");
+                assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), "記得開會🙂");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deliver_partial_reminder_is_not_retried_and_records_only_accepted_text() {
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         provider.enqueue_response("sendMessage", serde_json::json!({"ok":true,"result":{}}));
         provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
@@ -1583,12 +1632,17 @@ mod tests {
         reminder.channel = "telegram".into();
         reminder.chat_id = "12345".into();
         reminder.message = Some("a".repeat(6000));
+        crate::conversation_ledger::delivery::tests::seed(home.path(), "worker", "telegram:12345").await;
         let error = deliver_reminder_with(home.path(), &reqwest::Client::new(), &registry,
             &Arc::new(tokio::sync::Semaphore::new(1)), &reminder,
             |_, _| async { panic!("direct reminder must not call a model"); }).await.unwrap_err();
         assert!(!error.contains("after retry"), "{error}");
         let requests = provider.requests();
         assert_eq!(requests.len(), 3);
+        let rows = crate::conversation_ledger::delivery::tests::notices(home.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "reminder");
+        assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), requests[0].body["text"].as_str().unwrap());
         assert_eq!(requests.iter().filter(|r| r.body["text"] == crate::telegram_send::delivery_notice(None, true)).count(), 1);
         assert!(requests[2].body.get("parse_mode").is_none());
         let record = std::fs::read_to_string(home.path().join("channel_failures.jsonl")).unwrap();

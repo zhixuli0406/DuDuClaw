@@ -78,16 +78,20 @@ fn append(
         &landing.sending_agent, &sent_at, &body);
     let tokens = (content.chars().count() as i64 / 3).max(1);
     // Vault I/O and notice formatting finish before taking the sessions write lock.
-    // No CREATE: a deleted database/session must never be revived by a late send.
+    // No database CREATE: deleted databases must never be revived by a late send.
+    // Session creation below requires an absent pre-send snapshot and absent row.
     let mut conn = Connection::open_with_flags(home.join("sessions.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|_| OutboundSkip::Db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| OutboundSkip::Db)?;
     for alternative in &landing.alternatives {
         if super::landing::state(&tx, alternative)?.is_some() { return Err(OutboundSkip::NoLanding); }
     }
-    let current = super::landing::state(&tx, &landing.session)?.ok_or(OutboundSkip::Cleared)?;
-    if current.cleared || current.owner != landing.owner || current.generation != landing.generation {
-        return Err(OutboundSkip::Cleared);
+    let current = super::landing::state(&tx, &landing.session)?;
+    match (&landing.generation, current) {
+        (Some(expected), Some(current)) if !current.cleared
+            && current.owner == landing.owner && current.generation == *expected => {},
+        (None, None) => {},
+        _ => return Err(OutboundSkip::Cleared),
     }
     crate::isolation_label_stores::check_label_writable_at(&tx, &landing.owner).map_err(|_| OutboundSkip::NoLanding)?;
     if !super::config::record_outbound_notices(home) { return Err(OutboundSkip::Disabled); }
@@ -95,6 +99,9 @@ fn append(
         return Err(OutboundSkip::NoLanding);
     }
     let now = chrono::Utc::now().to_rfc3339();
+    crate::session_origin::store::insert_or_stamp(&tx, &landing.session, &landing.owner,
+        &crate::session_origin::SessionOrigin::of_kind(crate::session_origin::OriginKind::Channel), true, &now)
+        .map_err(|_| OutboundSkip::Db)?;
     tx.execute("INSERT INTO session_messages
         (session_id, role, content, tokens, timestamp, hidden, notice_kind)
         VALUES (?1, 'assistant', ?2, ?3, ?4, 0, ?5)",

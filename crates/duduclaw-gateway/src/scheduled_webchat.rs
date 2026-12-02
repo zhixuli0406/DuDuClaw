@@ -503,18 +503,46 @@ pub fn format_body(name: &str, result: &str, agent: &str) -> String {
 }
 
 pub async fn deliver_scheduled(home: &Path, agent: &str, target: &str, name: &str, result: &str) -> Result<(), String> {
-    let body = format_body(name, result, agent);
-    deliver_record(home, agent, target, &body, Some("scheduled_result"), || {}).await
+    verify_delivery(home, agent, target)?;
+    let body = {
+        let (name, result) = redact_notice(agent, target, name, result);
+        format_body(&name, &result, agent)
+    };
+    Box::pin(deliver_record(home, agent, target, &body, Some("scheduled_result"), || {})).await
 }
 
 /// Reminders have no schedule name; bound and escape their payload with the
 /// same envelope and persistence path as scheduled results.
 pub async fn deliver_reminder(home: &Path, agent: &str, target: &str, result: &str) -> Result<(), String> {
-    let body = crate::session_notice::format_notice(
-        crate::session_notice::NoticeKind::Reminder, "reminder", "", agent,
-        &chrono::Utc::now().to_rfc3339(), &bound(result),
-    );
-    deliver_record(home, agent, target, &body, Some("reminder"), || {}).await
+    verify_delivery(home, agent, target)?;
+    let body = {
+        let (_, result) = redact_notice(agent, target, "", result);
+        crate::session_notice::format_notice(
+            crate::session_notice::NoticeKind::Reminder, "reminder", "", agent,
+            &chrono::Utc::now().to_rfc3339(), &bound(&result),
+        )
+    };
+    Box::pin(deliver_record(home, agent, target, &body, Some("reminder"), || {})).await
+}
+
+// The existing WebChat admission proves that `agent` owns `target`.
+fn redact_notice(agent: &str, target: &str, name: &str, result: &str) -> (String, String) {
+    let manager = crate::redaction_sources::current();
+    redact_notice_with(manager.as_ref(), agent, target, name, result)
+}
+
+fn redact_notice_with(
+    manager: Option<&std::sync::Arc<duduclaw_redaction::RedactionManager>>,
+    agent: &str, target: &str, name: &str, result: &str,
+) -> (String, String) {
+    let (session, _) = split_target(target);
+    let redact = |text: &str| crate::redaction_sources::redact_outbound_notice(
+        manager, agent, session, agent, text);
+    let name = redact(name);
+    let result = redact(result);
+    let withheld = crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD;
+    if name == withheld || result == withheld { (String::new(), withheld.to_owned()) }
+    else { (name, result) }
 }
 
 /// Record a dropped WebChat delivery (warn + tool-call audit row).
@@ -561,7 +589,7 @@ async fn deliver_with_hook(
     body: &str,
     after_append: impl FnOnce(),
 ) -> Result<(), String> {
-    deliver_record(home, agent, target, body, None, after_append).await
+    Box::pin(deliver_record(home, agent, target, body, None, after_append)).await
 }
 
 async fn deliver_record(
@@ -722,6 +750,48 @@ pub(crate) mod tests {
         manager.get_or_create_with_origin(&forged, "sales", &crate::session_origin::SessionOrigin::webchat_user(&f.user))
             .await.unwrap();
         assert_eq!(bind_origin(h, Some(&forged), "sales"), None);
+    }
+
+    #[tokio::test]
+    async fn deliver_notice_redaction_uses_unstamped_session_for_name_and_body() {
+        let f = fixture("sales").await;
+        let config: duduclaw_redaction::RedactionConfig = toml::from_str(
+            "enabled = true\nprofiles = ['general']\n[sources]\noutbound_notice = 'on'\n").unwrap();
+        let manager = std::sync::Arc::new(duduclaw_redaction::RedactionManager::open(config,
+            duduclaw_redaction::ManagerPaths::under_home(f.home.path())).unwrap());
+        let (name, result) = redact_notice_with(Some(&manager), "sales", &f.target,
+            "alice@example.com", "請寄給 alice@example.com");
+        assert!(!name.contains("alice@example.com"));
+        assert!(!result.contains("alice@example.com"));
+        assert_eq!(crate::redaction_sources::restore_for_user(Some(&manager), "sales", Some(&f.session), result.clone()),
+            "請寄給 alice@example.com");
+        let body = format_body(&name, &result, "sales");
+        deliver_record(f.home.path(), "sales", &f.target, &body, Some("scheduled_result"), || {}).await.unwrap();
+        assert!(!messages(&f).await[0].contains("alice@example.com"));
+    }
+
+    #[tokio::test]
+    async fn deliver_notices_with_recording_disabled_still_deliver_and_verify() {
+        let f = fixture("sales").await;
+        std::fs::write(f.home.path().join("config.toml"), "[channels]\nrecord_outbound_notices=false\n").unwrap();
+        deliver_scheduled(f.home.path(), "sales", &f.target, "daily", "result").await.unwrap();
+        deliver_reminder(f.home.path(), "sales", &f.target, "reminder").await.unwrap();
+        let stored = messages(&f).await;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(crate::session_notice::strip_envelope(&stored[0]), "result");
+        assert_eq!(crate::session_notice::notice_name(&stored[0]).as_deref(), Some("daily"));
+        assert_eq!(crate::session_notice::strip_envelope(&stored[1]), "reminder");
+        let manager = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
+        let kinds: Vec<String> = manager.acquire().await.prepare(
+            "SELECT notice_kind FROM session_messages WHERE session_id=?1 ORDER BY id").unwrap()
+            .query_map([&f.session], |r| r.get(0)).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert_eq!(kinds, vec!["scheduled_result", "reminder"]);
+        let db = UserDb::new(&f.home.path().join("users.db")).unwrap();
+        db.unbind_agent(&f.user, "sales").unwrap();
+        assert!(deliver_scheduled(f.home.path(), "sales", &f.target, "daily", "denied").await.is_err());
+        assert!(deliver_reminder(f.home.path(), "sales", &f.target, "denied").await.is_err());
+        assert_eq!(messages(&f).await.len(), 2);
     }
 
     #[tokio::test]

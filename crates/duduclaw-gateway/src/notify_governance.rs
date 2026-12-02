@@ -684,17 +684,18 @@ pub struct MergedBatch {
 /// A single queued notice is rendered as itself with a short quiet-hours
 /// preface, not as a one-item numbered list.
 pub fn merge_plain(notices: &[DeferredNotice]) -> Vec<MergedBatch> {
-    let mut groups: BTreeMap<(String, String, String), Vec<&DeferredNotice>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String, String, bool), Vec<&DeferredNotice>> = BTreeMap::new();
     for n in notices.iter().filter(|n| n.kind == NoticeKind::Plain) {
         groups
-            .entry((n.agent_id.clone(), n.channel.clone(), n.chat_id.clone()))
+            .entry((n.agent_id.clone(), n.channel.clone(), n.chat_id.clone(),
+                crate::conversation_ledger::delivery::employee_notice_allowed(&n.notify_type)))
             .or_default()
             .push(n);
     }
 
     groups
         .into_iter()
-        .map(|((agent_id, channel, chat_id), items)| {
+        .map(|((agent_id, channel, chat_id, _record), items)| {
             let text = render_merged(&items);
             let notify_types = items
                 .iter()
@@ -810,9 +811,11 @@ impl DeferredNotifyDrainer {
             }
             let mut ok = false;
             for token in tokens {
-                let sent = if batch.channel == "googlechat" && !batch.agent_id.is_empty() {
-                    crate::product_policy::require_channel(&self.home_dir, &batch.channel).is_ok()
-                        && crate::googlechat::send_text_to_space_as(&self.home_dir, Some(&batch.agent_id), &batch.chat_id, &batch.text).await.is_ok()
+                let sent = if !batch.agent_id.is_empty() {
+                    Box::pin(crate::goal_notify::send_employee_notice(&self.home_dir, &http, &batch.agent_id,
+                        &batch.channel, &token, &batch.chat_id, &batch.text,
+                        batch.notify_types.iter().all(|(kind, _)|
+                            crate::conversation_ledger::delivery::employee_notice_allowed(kind)))).await
                 } else { crate::channel_sender::send_plain_text(
                     &self.home_dir,
                     &http,
@@ -1367,6 +1370,28 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn deferred_employee_notice_records_only_on_actual_delivery() {
+        use crate::conversation_ledger::delivery::tests::{seed, notices};
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), format!("[channels]\ntelegram_bot_token = {:?}\n", provider.token)).unwrap();
+        seed(home.path(), "kiki", "telegram:555").await;
+        let now = Utc::now();
+        assert!(enqueue(home.path(), notice("work", now, now - chrono::Duration::minutes(1), "工作進度")));
+        let mut health = notice("health", now, now - chrono::Duration::minutes(1), "不應存入的健康告警");
+        health.notify_type = "auth.outage".into();
+        assert!(enqueue(home.path(), health));
+        assert!(notices(home.path()).is_empty());
+        assert_eq!(DeferredNotifyDrainer::new(home.path().to_owned()).tick().await, 2);
+        let rows = notices(home.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "employee_notice");
+        assert!(rows[0].2.contains("工作進度"));
+        assert!(!rows[0].2.contains("健康告警"));
+        assert_eq!(provider.requests().len(), 2);
+    }
+
     #[test]
     fn enqueue_then_take_due_returns_only_ripe_notices() {
         let dir = tempfile::tempdir().unwrap();
@@ -1507,7 +1532,8 @@ pub(crate) mod tests {
         junk.level = "L9".into();
 
         let batches = merge_plain(&[notice("a", now, now, "週知的"), confirm, junk]);
-        let types = &batches[0].notify_types;
+        assert_eq!(batches.len(), 2, "approval notices must not enter the work-notice batch");
+        let types: Vec<_> = batches.iter().flat_map(|batch| batch.notify_types.iter().cloned()).collect();
         assert_eq!(types.len(), 3);
         assert!(types.contains(&("evolution.stagnation".to_string(), NotifyLevel::Fyi)));
         assert!(
