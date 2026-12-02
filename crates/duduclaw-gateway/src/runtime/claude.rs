@@ -24,9 +24,9 @@ impl AgentRuntime for ClaudeRuntime {
         "claude"
     }
 
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        prompt: &str,
+        prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         if crate::runtime_dispatch::in_utility_call() {

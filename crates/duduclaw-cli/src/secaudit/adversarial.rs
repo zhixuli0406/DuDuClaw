@@ -742,6 +742,10 @@ mod tests {
     #[async_trait::async_trait]
     impl LlmCaller for StubCaller {
         async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             let mut guard = self.0.lock().unwrap();
             match guard.take() {
                 Some(Ok(s)) => Ok(s),
@@ -756,6 +760,10 @@ mod tests {
     #[async_trait::async_trait]
     impl LlmCaller for PanicCaller {
         async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             panic!("must not be called when the file can't be re-read");
         }
     }

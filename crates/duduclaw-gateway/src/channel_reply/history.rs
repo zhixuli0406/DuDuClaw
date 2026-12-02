@@ -278,7 +278,7 @@ pub(crate) const PENDING_HISTORY_EXCEPTION: &str =
 
 pub(crate) fn format_history_as_prompt(
     history: &[ConversationTurn],
-    current_message: &str,
+    current_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
 ) -> String {
     let current_message = crate::session_notice::current_message_text(current_message);
     let history = crate::runtime::cap_conversation_history(history);

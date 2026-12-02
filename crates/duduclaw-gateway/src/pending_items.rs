@@ -255,6 +255,12 @@ pub(crate) fn with_reminder(message: String, block: Option<String>) -> String {
     match block { Some(block) => format!("{message}{block}"), None => message }
 }
 
+/// The ledger summary is untrusted data; preserve only the typed current message.
+pub(crate) fn with_prepared_reminder(mut message: crate::session_notice::PreparedPrompt, block: Option<String>) -> crate::session_notice::PreparedPrompt {
+    if let Some(block) = block { message.push_data(&block); }
+    message
+}
+
 /// The current sender's pending items as a prompt block. Unix: lock-free —
 /// writers replace the ledger by atomic rename, so a reader sees one whole
 /// version. Windows: read under the ledger lock with the turn bound, because

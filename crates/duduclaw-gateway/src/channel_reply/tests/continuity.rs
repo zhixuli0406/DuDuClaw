@@ -42,7 +42,7 @@ struct Recorder {
 impl AgentRuntime for Recorder {
     fn name(&self) -> &str { self.id.as_str() }
     async fn is_available(&self) -> bool { true }
-    async fn execute(&self, prompt: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+    async fn execute_prepared(&self, prompt: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
         // Background work in the same process is not a conversation turn.
         if crate::runtime_dispatch::in_utility_call() {
             return Err("utility disabled in continuity fixture".into());

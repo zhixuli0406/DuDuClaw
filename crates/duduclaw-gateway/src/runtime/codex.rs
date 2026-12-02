@@ -1763,9 +1763,9 @@ impl AgentRuntime for CodexRuntime {
         "codex"
     }
 
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        prompt: &str,
+        prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         // Check unmanaged layers before preparing files or collecting output.

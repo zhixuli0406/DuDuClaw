@@ -106,9 +106,9 @@ pub(crate) fn with_context(user_text: &str, block: &str) -> String {
         (!block.is_empty()).then_some(block))
 }
 
-pub(super) async fn prompt(ctx: &ReplyContext) -> String {
-    let Ok(turn) = CURRENT.try_with(Clone::clone) else { return String::new(); };
-    if !turn.enabled { return String::new(); }
+pub(super) async fn prompt(ctx: &ReplyContext) -> crate::session_notice::PreparedPrompt {
+    let Ok(turn) = CURRENT.try_with(Clone::clone) else { return crate::session_notice::PreparedPrompt::default(); };
+    if !turn.enabled { return crate::session_notice::PreparedPrompt::default(); }
     crate::group_context::prompt_context_before(ctx, &turn.channel, &turn.group, turn.thread.as_deref(), &turn.message_id).await
 }
 

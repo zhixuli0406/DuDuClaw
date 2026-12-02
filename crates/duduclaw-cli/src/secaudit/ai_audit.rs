@@ -918,6 +918,10 @@ mod tests {
     #[async_trait::async_trait]
     impl LlmCaller for StubCaller {
         async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             let mut replies = self.replies.lock().unwrap();
             if replies.is_empty() {
                 return Err(duduclaw_fork::ForkError::Executor(
@@ -949,6 +953,10 @@ mod tests {
         #[async_trait::async_trait]
         impl LlmCaller for PanicCaller {
             async fn complete(&self, _p: &str) -> duduclaw_fork::Result<String> {
+                self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_p)).await
+            }
+
+            async fn complete_prepared(&self, _p: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
                 panic!("must not be called when there are no modules");
             }
         }

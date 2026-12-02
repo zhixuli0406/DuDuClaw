@@ -333,14 +333,14 @@ fn resolve_grok_path() -> String {
 /// note and the knowledge rules are never dropped). Byte-identical to the
 /// v1.83.0 framing below the budget. Spawns use [`checked_payload`].
 #[cfg(test)]
-fn build_prompt(context: &RuntimeContext, user_prompt: &str) -> String {
+fn build_prompt(context: &RuntimeContext, user_prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> String {
     super::prompt_budget::single_argument_payload(context, user_prompt, "grok")
 }
 
 /// The `-p` payload for a spawn: refused with the plain-language
 /// prompt-too-large error when the conversation's required context does not
 /// fit one argument (instead of an opaque `execve` failure).
-fn checked_payload(context: &RuntimeContext, user_prompt: &str) -> Result<String, String> {
+fn checked_payload(context: &RuntimeContext, user_prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> Result<String, String> {
     super::prompt_budget::try_single_argument_payload(context, user_prompt, "grok")
         .map_err(|_| super::prompt_budget::prompt_too_large_error("grok"))
 }
@@ -353,9 +353,9 @@ impl AgentRuntime for GrokRuntime {
         "grok"
     }
 
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        prompt: &str,
+        prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         #[cfg(not(target_os = "linux"))]
@@ -925,10 +925,10 @@ impl GrokRuntime {
     /// normal execution into a single `Done` chunk (mirrors the other CLI backends).
     pub async fn execute_streaming(
         &self,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &super::RuntimeContext,
     ) -> Result<Vec<super::RuntimeChunk>, String> {
-        let response = self.execute(prompt, context).await?;
+        let response = self.execute_prepared(&prompt.prompt_fragment(), context).await?;
         Ok(vec![super::RuntimeChunk::Done(response)])
     }
 }

@@ -711,42 +711,40 @@ impl DispatchEngine {
                                 )
                             })
                             .unwrap_or_default();
-                        let transcript = crate::session_notice::with_prepared_prompt(
-                            artifact_receipts_block.as_ref().unwrap_or(&crate::session_notice::PreparedPrompt::default()), async {
-                                build_evaluator_transcript(&[
-                                ("workspace", workspace_item.as_str()),
-                                ("worker_result", result.as_str()),
-                                ("tool_activity", tool_activity_body.as_deref().unwrap_or("")),
-                                // Live round 8: the evaluator's single failure mode
-                                // is trusting a confident narrator, and the round it
-                                // wrongly rejected had real files on disk. This item
-                                // is the wrapped block (tag included) because it
-                                // stands on its own as a distinct evidence source,
-                                // and `build_evaluator_transcript` drops an empty
-                                // item entirely.
-                                (
-                                    "artifact_receipts",
-                                    artifact_receipts_block.as_deref().unwrap_or(""),
-                                ),
-                                (
-                                    "previous_round_feedback",
-                                    task.judge_feedback.as_deref().unwrap_or(""),
-                                ),
-                                // H5 follow-up: `build_evaluator_transcript`
-                                // already truncates each item to
-                                // `EVALUATOR_ITEM_MAX_BYTES` via
-                                // `duduclaw_core::truncate_bytes` and drops empty
-                                // items entirely, so an absent hint contributes
-                                // nothing to the transcript.
-                                ("bail_hint", bail_hint_note.as_deref().unwrap_or("")),
-                            ])
-                        }).await;
+                        let transcript = build_evaluator_transcript(&[
+                            ("workspace", crate::session_notice::PromptPart::Untrusted(workspace_item.as_str())),
+                            ("worker_result", crate::session_notice::PromptPart::Untrusted(result.as_str())),
+                            ("tool_activity", crate::session_notice::PromptPart::Untrusted(tool_activity_body.as_deref().unwrap_or(""))),
+                            // Live round 8: the evaluator's single failure mode
+                            // is trusting a confident narrator, and the round it
+                            // wrongly rejected had real files on disk. This item
+                            // is the wrapped block (tag included) because it
+                            // stands on its own as a distinct evidence source,
+                            // and `build_evaluator_transcript` drops an empty
+                            // item entirely.
+                            (
+                                "artifact_receipts",
+                                artifact_receipts_block.as_ref().map(crate::session_notice::PromptPart::Prepared)
+                                    .unwrap_or(crate::session_notice::PromptPart::Untrusted("")),
+                            ),
+                            (
+                                "previous_round_feedback",
+                                crate::session_notice::PromptPart::Untrusted(task.judge_feedback.as_deref().unwrap_or("")),
+                            ),
+                            // H5 follow-up: `build_evaluator_transcript`
+                            // already truncates each item to
+                            // `EVALUATOR_ITEM_MAX_BYTES` via
+                            // `duduclaw_core::truncate_bytes` and drops empty
+                            // items entirely, so an absent hint contributes
+                            // nothing to the transcript.
+                            ("bail_hint", crate::session_notice::PromptPart::Untrusted(bail_hint_note.as_deref().unwrap_or(""))),
+                        ]);
+
                         match self.admit_review_model(&task).await? {
                             ReviewAdmission::Allowed => (),
                             ReviewAdmission::Paused => return Ok::<(), String>(()),
                         };
-                        let eval_fut = crate::session_notice::with_prepared_prompt(&transcript,
-                            evaluator.evaluate(&criteria, &task_text, &transcript));
+                        let eval_fut = evaluator.evaluate(&criteria, &task_text, &transcript);
                         let eval_result =
                             time::timeout(Duration::from_secs(EVALUATOR_TIMEOUT_SECS), eval_fut)
                                 .await;
@@ -1222,13 +1220,11 @@ async fn call_mav(
     handles: &[String],
 ) -> Result<AcceptanceVerdict, String> {
     // task_desc was composed here from encoded fields and host evidence blocks.
-    crate::session_notice::with_prepared_prompt(task_desc, async {
-        if handles.is_empty() {
-            judge.judge(criteria, task_desc, result).await
-        } else {
-            judge.judge_with_criteria(criteria, task_desc, result, handles).await
-        }
-    }).await
+    if handles.is_empty() {
+        judge.judge(criteria, task_desc, result).await
+    } else {
+        judge.judge_with_criteria(criteria, task_desc, result, handles).await
+    }
 }
 
 impl DispatchEngine {
@@ -1350,7 +1346,7 @@ mod survival_snapshot_tests {
     struct Accept;
     #[async_trait]
     impl AcceptanceJudge for Accept {
-        async fn judge(&self, _: &str, _: &str, _: &str) -> Result<AcceptanceVerdict, String> {
+        async fn judge(&self, _: &str, _: &crate::session_notice::PreparedPrompt, _: &str) -> Result<AcceptanceVerdict, String> {
             Ok(AcceptanceVerdict { passed: true, feedback: "PASS".into(), aspects: None })
         }
     }

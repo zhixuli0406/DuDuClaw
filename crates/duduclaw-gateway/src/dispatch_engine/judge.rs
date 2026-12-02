@@ -27,7 +27,7 @@ pub trait AcceptanceJudge: Send + Sync {
     async fn judge(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
     ) -> Result<AcceptanceVerdict, String>;
 
@@ -40,7 +40,7 @@ pub trait AcceptanceJudge: Send + Sync {
     async fn judge_with_criteria(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
         handles: &[String],
     ) -> Result<AcceptanceVerdict, String> {
@@ -83,7 +83,7 @@ impl<C: duduclaw_fork::judge::LlmCaller> AcceptanceJudge for LlmAcceptanceJudge<
     async fn judge(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
     ) -> Result<AcceptanceVerdict, String> {
         self.judge_panel(criteria, task, result, &[]).await
@@ -92,7 +92,7 @@ impl<C: duduclaw_fork::judge::LlmCaller> AcceptanceJudge for LlmAcceptanceJudge<
     async fn judge_with_criteria(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
         handles: &[String],
     ) -> Result<AcceptanceVerdict, String> {
@@ -106,7 +106,7 @@ impl<C: duduclaw_fork::judge::LlmCaller> LlmAcceptanceJudge<C> {
     async fn judge_panel(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
         handles: &[String],
     ) -> Result<AcceptanceVerdict, String> {
@@ -609,7 +609,7 @@ pub fn worker_working_directory_block(agent_dir: Option<&std::path::Path>) -> Op
 
 /// Build the acceptance prompt for the default (full three-aspect) panel.
 /// Backward-compatible wrapper over [`build_acceptance_prompt_for`].
-pub fn build_acceptance_prompt(criteria: &str, task: &str, result: &str) -> crate::session_notice::PreparedPrompt {
+pub fn build_acceptance_prompt(criteria: &str, task: &(impl duduclaw_core::prepared_prompt::PromptFragment + ?Sized), result: &str) -> crate::session_notice::PreparedPrompt {
     build_acceptance_prompt_for(criteria, task, result, Difficulty::Complex)
 }
 
@@ -627,11 +627,11 @@ pub fn build_acceptance_prompt(criteria: &str, task: &str, result: &str) -> crat
 /// `PASS`/`FAIL` shape for compatibility.
 pub fn build_acceptance_prompt_for(
     criteria: &str,
-    task: &str,
+    task: &(impl duduclaw_core::prepared_prompt::PromptFragment + ?Sized),
     result: &str,
     difficulty: Difficulty,
 ) -> crate::session_notice::PreparedPrompt {
-    build_acceptance_prompt_with_criteria(criteria, task, result, difficulty, &[])
+    build_acceptance_prompt_with_criteria(criteria, &task.prompt_fragment(), result, difficulty, &[])
 }
 
 /// WP-G2: [`build_acceptance_prompt_for`] with the `enforce` per-criterion
@@ -640,12 +640,11 @@ pub fn build_acceptance_prompt_for(
 /// `"criteria"` array in the reply shape.
 pub fn build_acceptance_prompt_with_criteria(
     criteria: &str,
-    task: &str,
+    task: &crate::session_notice::PreparedPrompt,
     result: &str,
     difficulty: Difficulty,
     handles: &[String],
 ) -> crate::session_notice::PreparedPrompt {
-    let task = crate::session_notice::current_prompt_fragment(task);
     let aspects = panel_aspects(difficulty);
     let mut aspect_lines = crate::session_notice::PreparedPrompt::default();
     for (index, aspect) in aspects.iter().enumerate() {
@@ -1274,7 +1273,7 @@ mod removed_runtime_tests {
     impl crate::runtime::AgentRuntime for RefusedCodex {
         fn name(&self) -> &str { "codex" }
         async fn is_available(&self) -> bool { panic!("fixture must not probe host binaries") }
-        async fn execute(&self, _: &str, _: &crate::runtime::RuntimeContext)
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &crate::runtime::RuntimeContext)
             -> Result<crate::runtime::RuntimeResponse, String> {
             Err(duduclaw_agent::mcp_spawn_gate::spawn_gate_error(
                 "/etc/codex/config.toml defines native mcp_servers"))
@@ -1286,7 +1285,7 @@ mod removed_runtime_tests {
     impl crate::runtime::AgentRuntime for ForbiddenDefault {
         fn name(&self) -> &str { "openai_compat" }
         async fn is_available(&self) -> bool { panic!("fixture must not probe host binaries") }
-        async fn execute(&self, _: &str, _: &crate::runtime::RuntimeContext)
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &crate::runtime::RuntimeContext)
             -> Result<crate::runtime::RuntimeResponse, String> {
             panic!("refused explicit Codex judge must not retry the default judge")
         }

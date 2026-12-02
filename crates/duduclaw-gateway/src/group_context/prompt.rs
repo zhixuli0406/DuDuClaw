@@ -1,7 +1,7 @@
 use super::*;
 
 pub const PROMPT_BUDGET: usize = 6_000;
-use duduclaw_security::group_context::{OPEN, CLOSE, envelope, is_safe, row_is_safe, ScanRow};
+use duduclaw_security::group_context::{OPEN, CLOSE, is_safe, row_is_safe, ScanRow};
 
 // Normalize line boundaries without replacing XML metacharacters: the shared
 // encoder handles them once, after the input guard has seen the original text.
@@ -14,9 +14,9 @@ fn one_line(value: &str) -> String {
 
 /// Messages arrive newest first. Only lines after the newest bot reply are
 /// candidates. Keep the newest safe lines within the complete block's budget.
-pub fn format_context(messages: &[BufferedMessage], budget: usize) -> String {
+pub fn format_context(messages: &[BufferedMessage], budget: usize) -> crate::session_notice::PreparedPrompt {
     let overhead = OPEN.chars().count() + CLOSE.chars().count();
-    if budget <= overhead { return String::new(); }
+    if budget <= overhead { return crate::session_notice::PreparedPrompt::default(); }
     let mut remaining = budget - overhead;
     let mut lines = Vec::new();
     let mut fields = Vec::new();
@@ -31,27 +31,33 @@ pub fn format_context(messages: &[BufferedMessage], budget: usize) -> String {
             tracing::warn!("group context prompt line omitted by input guard");
             continue;
         }
-        let line = crate::session_notice::encode_prompt_text(&line);
+        let line = crate::session_notice::PreparedPrompt::data(&line);
         let size = line.chars().count() + 1;
         if size > remaining { break; }
         remaining -= size;
         lines.push(line);
         fields.push((name, text));
     }
-    if lines.is_empty() { return String::new(); }
+    if lines.is_empty() { return crate::session_notice::PreparedPrompt::default(); }
     lines.reverse();
     fields.reverse();
-    let block = envelope(&lines.join("\n"));
+    let mut block = crate::session_notice::PreparedPrompt::literal(OPEN);
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 { block.push_literal("\n"); }
+        block.push_prompt(line);
+    }
+    block.push_literal("\n");
+    block.push_literal(CLOSE);
     let rows: Vec<_> = fields.iter().zip(&lines).map(|((name, text), line)|
         ScanRow { rendered: line, sender_name: name, text, metadata: &[] }).collect();
     if !is_safe(&rows, &block) {
         tracing::warn!("group context block omitted by input guard");
-        return String::new();
+        return crate::session_notice::PreparedPrompt::default();
     }
     block
 }
 
-pub async fn prompt_context(ctx: &ReplyContext, channel: &str, group: &str, thread: Option<&str>) -> String {
+pub async fn prompt_context(ctx: &ReplyContext, channel: &str, group: &str, thread: Option<&str>) -> crate::session_notice::PreparedPrompt {
     let home=ctx.home_dir.clone();
     let channel=channel.to_owned(); let group=group.to_owned(); let thread=thread.map(str::to_owned);
     blocking(move || read(&home,&channel,&group,thread.as_deref(),100,None)
@@ -60,7 +66,7 @@ pub async fn prompt_context(ctx: &ReplyContext, channel: &str, group: &str, thre
 
 /// Bind prompt history to the triggering inbound row, excluding that row and
 /// anything received later while this reply waited in the conversation queue.
-pub async fn prompt_context_before(ctx: &ReplyContext, channel: &str, group: &str, thread: Option<&str>, message_id: &str) -> String {
+pub async fn prompt_context_before(ctx: &ReplyContext, channel: &str, group: &str, thread: Option<&str>, message_id: &str) -> crate::session_notice::PreparedPrompt {
     let home=ctx.home_dir.clone();
     let channel=channel.to_owned(); let group=group.to_owned(); let thread=thread.map(str::to_owned);
     let message_id=message_id.to_owned();

@@ -243,8 +243,8 @@ struct UtilityRuntime;
 impl crate::runtime::AgentRuntime for UtilityRuntime {
     fn name(&self) -> &str { "openai_compat" }
     async fn is_available(&self) -> bool { panic!("fixture must not probe a CLI") }
-    async fn execute(
-        &self, _: &str, ctx: &crate::runtime::RuntimeContext,
+    async fn execute_prepared(
+        &self, _: &crate::session_notice::PreparedPrompt, ctx: &crate::runtime::RuntimeContext,
     ) -> Result<crate::runtime::RuntimeResponse, String> {
         assert!(ctx.agent_dir.is_none());
         assert!(crate::runtime_dispatch::in_utility_call(), "restricted utility lane");

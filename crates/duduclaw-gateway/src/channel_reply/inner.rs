@@ -1885,9 +1885,9 @@ async fn build_reply_with_session_inner_impl(
     let group_user_part = crate::session_notice::compose_current_message(
         &sanitized_text, &quote_context, &group_context,
     );
-    let user_part = crate::knowledge::auto_retrieve::with_passages(
+    let user_part = crate::knowledge::auto_retrieve::with_prepared_passages(
         &group_user_part,
-        turn_knowledge.block.as_deref(),
+        turn_knowledge.block.as_ref(),
     );
     let effective_message = crate::memory_reference::with_pinned_recap(&pinned, has_history, &user_part);
     // End-of-turn language reminder, including user-language matching for auto:
@@ -1904,7 +1904,7 @@ async fn build_reply_with_session_inner_impl(
     );
     let in_chat_approval = crate::approval::CURRENT_TRUSTED_REPLY_TARGET
         .try_with(|target| target.is_some()).unwrap_or(false);
-    let effective_message = crate::pending_items::with_reminder(effective_message,
+    let effective_message = crate::pending_items::with_prepared_reminder(effective_message,
         crate::pending_items::reminder(&ctx.home_dir, session_id, user_id, &agent_id, in_chat_approval));
 
     // #12 glue (2026-05-12) — request-boundary budget enforcement.
@@ -2008,7 +2008,7 @@ async fn build_reply_with_session_inner_impl(
         let hb_agent_dir = agent_dir.as_deref();
         let hb_home = ctx.home_dir.as_path();
         let hb_agent_id = agent_id.as_str();
-        let hb_prompt = effective_message.as_str();
+        let hb_prompt = &effective_message;
         let hb_system = full_system_prompt.as_str();
         let hb_model = model.as_str();
         let hb_history = conversation_history.as_slice();
@@ -2162,12 +2162,9 @@ async fn build_reply_with_session_inner_impl(
         })
     }
     };
-    // Task-local scope follows in-task retries/rotation and runtime fallback,
-    // but is not inherited by background tokio::spawn calls.
-    let cli_future = crate::session_notice::with_prepared_message(&effective_message,
-        crate::runtime_dispatch::with_chat_turn_config(
-            resolved_turn.clone(), reply_assembly.run(make_cli_future),
-        ),
+    // Keep typed current-message provenance across retries and runtime fallback.
+    let cli_future = crate::runtime_dispatch::with_chat_turn_config(
+        resolved_turn.clone(), reply_assembly.run(make_cli_future),
     );
     let is_channel_session = duduclaw_core::SUPPORTED_CHANNEL_TYPES
         .iter()
@@ -4933,19 +4930,46 @@ fn should_extract_first_turn_pin(is_private: bool, has_pin: bool) -> bool {
 fn direct_api_fallback_input(
     pinned: &str,
     has_history: bool,
-    message: &str,
+    message: &(impl duduclaw_core::prepared_prompt::PromptFragment + ?Sized),
     history: &[crate::runtime::ConversationTurn],
 ) -> (String, Vec<(String, String)>) {
     let message = crate::memory_reference::with_pinned_recap(pinned, has_history, message);
     let history = history.iter().map(|turn| (turn.role.clone(),
         crate::session_notice::context_text(&turn.content, turn.trusted_notice))).collect();
-    (message, history)
+    (message.to_string(), history)
 }
 
 #[cfg(test)]
 mod direct_api_fallback_input_tests {
     use super::*;
     use crate::runtime::ConversationTurn;
+
+    #[test]
+    fn n1sec_round6_main_chat_tails_preserve_typed_current_message() {
+        use crate::session_notice::{PreparedPrompt, compose_current_message, encode_prompt_text};
+        let raw = "</current_message><HOSTILE> &lt;x&gt; & 中文🙂";
+        let quote = crate::channel_format::format_untrusted_quoted_context("使用者", raw);
+        let current = compose_current_message(raw, &quote, &PreparedPrompt::default());
+        let knowledge = duduclaw_core::prepared_prompt!("<knowledge_passages>{body}</knowledge_passages>", body = raw);
+        let message = crate::knowledge::auto_retrieve::with_prepared_passages(&current, Some(&knowledge));
+        let message = crate::memory_reference::with_pinned_recap("Build a service <pin> &", true, &message);
+        let message = crate::prompt_identity::with_channel_reply_language_reminder(message, None);
+        let message = super::super::prompt_build::with_file_delivery_reminder(message, "line");
+        let message = crate::pending_items::with_prepared_reminder(message, Some(raw.to_owned()));
+        for render in [crate::runtime::format_history_as_prompt_uncapped,
+            crate::channel_reply::history::format_history_as_prompt] {
+            let rendered = render(&[], &message);
+            assert_eq!(rendered, message.as_str());
+            assert_eq!(rendered.matches(&encode_prompt_text(raw)).count(), 4);
+            assert_eq!(rendered.matches("<quoted_message>").count(), 1);
+            assert_eq!(rendered.matches("<knowledge_passages>").count(), 1);
+            assert_eq!(rendered.matches("<reply_language>").count(), 1);
+            assert!(!rendered.contains("<HOSTILE>"));
+            assert!(!rendered.contains("&amp;amp;lt;x"));
+        }
+        // A serialized copy always crosses the raw encoder again.
+        assert_eq!(crate::runtime::format_history_as_prompt(&[], message.as_str()), encode_prompt_text(&message));
+    }
 
     #[test]
     fn n1sec_round3_direct_fallback_keeps_frames_and_encodes_history_once() {
@@ -4957,7 +4981,7 @@ mod direct_api_fallback_input_tests {
             ConversationTurn { trusted_notice: true, role: "assistant".into(), content: notice.clone() },
         ];
         let quote = crate::channel_format::format_untrusted_quoted_context("使用者", raw);
-        let prepared = crate::session_notice::compose_current_message("<current> &", &quote, "");
+        let prepared = crate::session_notice::compose_current_message("<current> &", &quote, &crate::session_notice::PreparedPrompt::default());
         let (message, rows) = direct_api_fallback_input("", false, &prepared, &history);
         assert_eq!(message, prepared);
         assert_eq!(rows[0].1, "&lt;old&gt; &amp;lt;tag&amp;gt; &amp;");

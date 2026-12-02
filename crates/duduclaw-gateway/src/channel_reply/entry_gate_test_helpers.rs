@@ -11,9 +11,9 @@ impl crate::runtime::AgentRuntime for PrimaryFailure {
     fn name(&self) -> &str {
         self.id.as_str()
     }
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        _: &str,
+        _: &crate::session_notice::PreparedPrompt,
         _: &crate::runtime::RuntimeContext,
     ) -> Result<crate::runtime::RuntimeResponse, String> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

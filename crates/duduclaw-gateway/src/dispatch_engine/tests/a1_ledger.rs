@@ -152,6 +152,10 @@ struct ReviewUsageCaller {
 #[async_trait]
 impl duduclaw_fork::judge::LlmCaller for ReviewUsageCaller {
     async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+        self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+    }
+
+    async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
         // Cross an await boundary just as the production utility caller does.
         tokio::task::yield_now().await;
         self.telemetry.record(

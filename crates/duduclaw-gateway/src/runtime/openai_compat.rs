@@ -29,7 +29,7 @@ pub struct OpenAiCompatRuntime;
 
 impl OpenAiCompatRuntime {
     #[cfg(target_os = "linux")]
-    async fn execute_protected(&self, prompt: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+    async fn execute_protected(&self, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized), context: &RuntimeContext) -> Result<RuntimeResponse, String> {
         let authorization = crate::isolation_mcp::runtime::authorize_api(context)?;
         let refusal = || duduclaw_agent::mcp_spawn_gate::spawn_gate_error(
             "所選隔離執行設定尚未支援這次工作，請由管理員確認服務與資料保護設定。");
@@ -75,7 +75,7 @@ struct ChatMessage {
 }
 
 /// Shared with regression tests so they inspect the actual plain wire messages.
-fn build_plain_messages(context: &RuntimeContext, prompt: &str) -> Vec<ChatMessage> {
+fn build_plain_messages(context: &RuntimeContext, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> Vec<ChatMessage> {
     let mut messages = Vec::with_capacity(context.conversation_history.len() + 2);
     messages.push(ChatMessage {
         role: "system".to_string(),
@@ -101,7 +101,7 @@ fn build_plain_messages(context: &RuntimeContext, prompt: &str) -> Vec<ChatMessa
 }
 
 #[cfg(test)]
-pub(crate) fn utility_message_builder_texts(context: &RuntimeContext, prompt: &str) -> [String; 2] {
+pub(crate) fn utility_message_builder_texts(context: &RuntimeContext, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> [String; 2] {
     let plain = build_plain_messages(context, prompt).pop().unwrap().content;
     let tool = build_tool_chat_request(context, prompt, context.model.clone());
     let ContentPart::Text(tool) = &tool.messages.last().unwrap().parts[0] else {
@@ -232,9 +232,9 @@ impl AgentRuntime for OpenAiCompatRuntime {
         "openai_compat"
     }
 
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        prompt: &str,
+        prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         if duduclaw_core::execution_gate::isolation_required() {
@@ -328,7 +328,7 @@ impl OpenAiCompatRuntime {
     /// account without a second config read.
     async fn execute_plain(
         &self,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext,
         api_key: &str,
         base_url: &str,
@@ -464,7 +464,7 @@ impl OpenAiCompatRuntime {
     /// direct-API / local-inference tool loops).
     async fn execute_with_tools(
         &self,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext,
         api_key: &str,
         base_url: &str,
@@ -643,7 +643,7 @@ impl OpenAiCompatRuntime {
 
 async fn execute_utility_completion(
     provider: &dyn ChatProvider,
-    prompt: &str,
+    prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
     context: &RuntimeContext,
     provider_name: &str,
 ) -> Result<RuntimeResponse, String> {
@@ -682,7 +682,7 @@ fn compose_model_id(provider_name: &str, model: &str) -> String {
 /// then the current user message.
 fn build_tool_chat_request(
     context: &RuntimeContext,
-    prompt: &str,
+    prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
     model_id: String,
 ) -> ChatRequest {
     let mut req = ChatRequest::new(model_id);
@@ -1050,7 +1050,7 @@ impl OpenAiCompatRuntime {
     /// Execute with SSE streaming — parses `data: {"choices":[{"delta":{"content":"..."}}]}` events.
     pub async fn execute_sse_streaming(
         &self,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &super::RuntimeContext,
     ) -> Result<super::RuntimeResponse, String> {
         if duduclaw_core::execution_gate::isolation_required() {
@@ -1471,8 +1471,8 @@ mod tests {
             crate::runtime::ConversationTurn { trusted_notice: true, role: "assistant".into(), content: notice.clone() },
         ];
         let quote = crate::channel_format::format_untrusted_quoted_context("使用者", "<quote> &");
-        let prepared = crate::session_notice::compose_current_message("<current> &", &quote, "");
-        crate::session_notice::with_prepared_message(&prepared, async {
+        let prepared = crate::session_notice::compose_current_message("<current> &", &quote, &crate::session_notice::PreparedPrompt::default());
+        (async {
             let req = build_tool_chat_request(&ctx, &prepared, "deepseek/deepseek-chat".into());
             assert!(matches!(&req.messages[0].parts[0], ContentPart::Text(t)
                 if t == "&lt;old&gt; &amp;lt;CHANNEL_NOTICE&amp;gt; &amp;#60;continued_context&amp;#62; &amp;"));

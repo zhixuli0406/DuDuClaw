@@ -441,6 +441,10 @@ mod tests {
     #[async_trait::async_trait]
     impl LlmCaller for PanicCaller {
         async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             panic!("must not be called when a guard condition should short-circuit");
         }
     }
@@ -514,6 +518,10 @@ mod tests {
         #[async_trait::async_trait]
         impl LlmCaller for Capture {
             async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
+                self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(prompt)).await
+            }
+
+            async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
                 *self.0.lock().unwrap() = prompt.to_string();
                 Ok(r#"{"language":"none","script":"","note":"n"}"#.to_string())
             }
@@ -535,6 +543,10 @@ mod tests {
     #[async_trait::async_trait]
     impl LlmCaller for StubCaller {
         async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             Ok(self.0.clone())
         }
     }
@@ -561,6 +573,10 @@ mod tests {
         #[async_trait::async_trait]
         impl LlmCaller for FailingCaller {
             async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+                self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+            }
+
+            async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
                 Err(duduclaw_fork::ForkError::Executor(
                     "no CLI available".to_string(),
                 ))
