@@ -703,7 +703,7 @@ pub fn extract_local_facts_with_language(user_text: &str, _assistant_reply: &str
 ///
 /// Used when `IngestTier::Cloud` — the caller sends this through the utility
 /// dispatch and parses the response with [`parse_cloud_ingest_response`].
-pub fn build_cloud_ingest_prompt(user_text: &str, assistant_reply: &str) -> String {
+pub fn build_cloud_ingest_prompt(user_text: &str, assistant_reply: &str) -> crate::session_notice::PreparedPrompt {
     build_cloud_ingest_prompt_with_privacy(user_text, assistant_reply, None)
 }
 
@@ -715,7 +715,7 @@ pub fn build_cloud_ingest_prompt_with_privacy(
     user_text: &str,
     assistant_reply: &str,
     privacy_line: Option<&str>,
-) -> String {
+) -> crate::session_notice::PreparedPrompt {
     build_cloud_ingest_prompt_with_privacy_and_language(user_text, assistant_reply, privacy_line, None)
 }
 
@@ -724,18 +724,17 @@ pub fn build_cloud_ingest_prompt_with_privacy_and_language(
     assistant_reply: &str,
     privacy_line: Option<&str>,
     language: Option<&str>,
-) -> String {
+) -> crate::session_notice::PreparedPrompt {
     let input = format!("{user_text}\n{assistant_reply}");
     let language_rule = json_memory_language_instruction(language, &input);
     // Encode raw fields once before adding the host-owned data frames.
-    use crate::session_notice::encode_prompt_text;
-    let safe_user = encode_prompt_text(user_text);
-    let safe_assistant = encode_prompt_text(assistant_reply);
+    let safe_user = (user_text).to_string();
+    let safe_assistant = (assistant_reply).to_string();
     let privacy = privacy_line
         .map(|l| format!("{l}\n\n"))
         .unwrap_or_default();
 
-    format!(
+    duduclaw_core::prepared_prompt!(
         "You are a fact extraction engine. Analyze this conversation and extract \
          durable facts worth remembering long-term.\n\n\
          ## Conversation\n<user>\n{safe_user}\n</user>\n<assistant>\n{safe_assistant}\n</assistant>\n\
@@ -766,7 +765,11 @@ pub fn build_cloud_ingest_prompt_with_privacy_and_language(
            ]\n\
          }}\n\
          ```\n\
-         If nothing is worth extracting, return: {{\"facts\": []}}"
+         If nothing is worth extracting, return: {{\"facts\": []}}",
+        safe_user = safe_user,
+        safe_assistant = safe_assistant,
+        language_rule = language_rule,
+        privacy = privacy
     )
 }
 
@@ -909,7 +912,7 @@ impl KnowledgeFields {
 /// Deliberately a separate builder rather than an edit to
 /// [`build_cloud_ingest_prompt`]: the plain prompt stays byte-identical for
 /// the ordinary tier so its prompt cache and its tests are untouched.
-pub fn build_cloud_ingest_prompt_with_knowledge(user_text: &str, assistant_reply: &str) -> String {
+pub fn build_cloud_ingest_prompt_with_knowledge(user_text: &str, assistant_reply: &str) -> crate::session_notice::PreparedPrompt {
     build_cloud_ingest_prompt_with_knowledge_and_privacy(user_text, assistant_reply, None)
 }
 
@@ -919,7 +922,7 @@ pub fn build_cloud_ingest_prompt_with_knowledge_and_privacy(
     user_text: &str,
     assistant_reply: &str,
     privacy_line: Option<&str>,
-) -> String {
+) -> crate::session_notice::PreparedPrompt {
     build_cloud_ingest_prompt_with_knowledge_and_privacy_and_language(user_text, assistant_reply, privacy_line, None)
 }
 
@@ -928,17 +931,16 @@ pub fn build_cloud_ingest_prompt_with_knowledge_and_privacy_and_language(
     assistant_reply: &str,
     privacy_line: Option<&str>,
     language: Option<&str>,
-) -> String {
+) -> crate::session_notice::PreparedPrompt {
     let input = format!("{user_text}\n{assistant_reply}");
     let language_rule = json_memory_language_instruction(language, &input);
-    use crate::session_notice::encode_prompt_text;
-    let safe_user = encode_prompt_text(user_text);
-    let safe_assistant = encode_prompt_text(assistant_reply);
+    let safe_user = (user_text).to_string();
+    let safe_assistant = (assistant_reply).to_string();
     let privacy = privacy_line
         .map(|l| format!("{l}\n"))
         .unwrap_or_default();
 
-    format!(
+    duduclaw_core::prepared_prompt!(
         "You are a fact extraction and document classification engine. \
          Analyze this conversation and do TWO independent jobs.\n\n\
          ## Conversation\n<user>\n{safe_user}\n</user>\n<assistant>\n{safe_assistant}\n</assistant>\n\
@@ -990,7 +992,11 @@ pub fn build_cloud_ingest_prompt_with_knowledge_and_privacy_and_language(
          ```\n\
          If nothing is worth extracting, return an empty `facts` array. \
          If the message is not a reference document, set \
-         `\"knowledge_grade\": false` and omit the other three fields."
+         `\"knowledge_grade\": false` and omit the other three fields.",
+        safe_user = safe_user,
+        safe_assistant = safe_assistant,
+        language_rule = language_rule,
+        privacy = privacy
     )
 }
 

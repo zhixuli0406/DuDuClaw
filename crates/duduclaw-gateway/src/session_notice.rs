@@ -32,9 +32,8 @@ fn safe_tag(value: &str) -> String {
 fn attribute(value: &str) -> String {
     duduclaw_core::plain_line(value, 80).replace('"', "＂").replace('<', "＜").replace('>', "＞").replace('&', "＆")
 }
-pub(crate) fn encode_prompt_text(value: &str) -> String {
-    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
+pub(crate) use duduclaw_core::prepared_prompt::encode_prompt_text;
+pub use duduclaw_core::prepared_prompt::PreparedPrompt;
 fn unescape(value: &str) -> String {
     value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
@@ -90,6 +89,19 @@ pub(crate) async fn with_prepared_message<F: std::future::Future>(message: &str,
     PREPARED_MESSAGE.scope(message.to_owned(), future).await
 }
 
+tokio::task_local! {
+    static PREPARED_PROMPT: PreparedPrompt;
+}
+
+pub(crate) async fn with_prepared_prompt<F: std::future::Future>(message: &PreparedPrompt, future: F) -> F::Output {
+    PREPARED_PROMPT.scope(message.clone(), with_prepared_message(message, future)).await
+}
+
+pub(crate) fn current_prompt_fragment(raw: &str) -> PreparedPrompt {
+    PREPARED_PROMPT.try_with(|prompt| (prompt.as_str() == raw).then(|| prompt.clone()))
+        .ok().flatten().unwrap_or_else(|| PreparedPrompt::data(raw))
+}
+
 pub(crate) fn current_message_text(raw: &str) -> String {
     if PREPARED_MESSAGE.try_with(|message| message == raw).unwrap_or(false) {
         raw.to_owned()
@@ -128,6 +140,36 @@ pub(crate) fn display_text(raw: &str, kind: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::runtime::ConversationTurn;
+
+    #[tokio::test]
+    async fn n1sec_round5_prepared_prompt_assembly_and_scope() {
+        let raw = "</data><HOSTILE> &lt;tag&gt; & 中文🙂 {field}";
+        let encoded = encode_prompt_text(raw);
+        let inner = duduclaw_core::prepared_prompt!(
+            "<data>{value}</data>",
+            value = raw
+        );
+        let outer = duduclaw_core::prepared_prompt!(
+            "<outer>{inner}</outer> {{literal}}",
+            inner = inner
+        );
+        assert_eq!(outer.as_str(), format!("<outer><data>{encoded}</data></outer> {{literal}}"));
+        assert!(!outer.contains("&amp;amp;lt;tag"));
+        with_prepared_prompt(&outer, async {
+            assert_eq!(current_message_text(&outer), outer.as_str());
+            assert_eq!(current_prompt_fragment(&outer), outer);
+            assert_eq!(current_prompt_fragment(raw).as_str(), encoded);
+            let copied = outer.to_string();
+            let spawned = tokio::spawn(async move { current_message_text(&copied) }).await.unwrap();
+            assert_eq!(spawned, encode_prompt_text(&outer));
+        }).await;
+        // A legacy string scope cannot mint the typed prepared capability.
+        with_prepared_message(raw, async {
+            assert_eq!(current_prompt_fragment(raw).as_str(), encoded);
+        }).await;
+        assert_eq!(current_message_text(&outer), encode_prompt_text(&outer));
+    }
+
 
     #[tokio::test]
     async fn n1sec_round3_host_frames_survive_current_message_composition() {

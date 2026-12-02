@@ -1354,6 +1354,20 @@ async fn collect_codex_output_bound(
 ) -> Result<CodexOutput, String> {
     if let Some(root) = work_root { root.reverify()?; }
     #[cfg(test)]
+    if tests::UTILITY_PROMPT_CAPTURE.try_with(|_| ()).is_ok() {
+        assert!(crate::runtime_dispatch::in_utility_call());
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|arg| arg == "-"), "utility prompt must use stdin");
+        assert!(args.iter().any(|arg| arg == "features.multi_agent=false"), "real utility profile");
+        let stdin = std::str::from_utf8(input.expect("utility_stdin_payload output")).unwrap();
+        let event = serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":stdin}});
+        let mut output = CodexOutput::default();
+        output.stdout_bytes(event.to_string().as_bytes());
+        output.finish_line();
+        return Ok(output);
+    }
+
+    #[cfg(test)]
     if let Ok(capture) = tests::COMMAND_CAPTURE.try_with(std::sync::Arc::clone) {
         // RM-204: also what the process would have read on stdin and the
         // owned CODEX_HOME's instructions file (removed when the call returns).
@@ -1540,6 +1554,10 @@ pub(crate) mod owned_home;
 /// read exposure needs a credential broker (the token outside every
 /// employee-readable path), which this change does not add.
 fn prepare_owned_codex_home(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    #[cfg(test)]
+    if tests::UTILITY_PROMPT_CAPTURE.try_with(|_| ()).is_ok() {
+        return prepare_owned_codex_home_with_auth(root, None);
+    }
     let host = owned_home::host_codex_home();
     prepare_owned_codex_home_with_auth(root, host.as_deref())
 }
@@ -2363,6 +2381,7 @@ pub(crate) mod tests {
     }
     tokio::task_local! {
         pub(super) static COLLECT_PROBE: CollectProbe;
+        pub(super) static UTILITY_PROMPT_CAPTURE: ();
         pub(crate) static COMMAND_CAPTURE: std::sync::Arc<std::sync::Mutex<Option<tokio::process::Command>>>;
         /// Only read inside a [`COMMAND_CAPTURE`] scope.
         pub(crate) static INPUT_CAPTURE: std::sync::Arc<std::sync::Mutex<InputCapture>>;
@@ -2563,6 +2582,17 @@ pub(crate) mod tests {
         assert!(!call_dir.exists(), "call directory removed with the call");
         assert_eq!(before, duduclaw_core::execution_gate::command_snapshot(&expected));
         assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(), before);
+    }
+
+    pub(crate) fn utility_fixture_runtime() -> Box<dyn AgentRuntime> {
+        Box::new(CodexRuntime { codex_path: "/nonexistent/codex-utility-prompt-fixture".into() })
+    }
+
+    /// Observe the real utility branch, including utility_stdin_payload and
+    /// command preparation. Stop only at the existing subprocess boundary.
+    pub(crate) async fn capture_utility_dispatch<F>(call: F) -> Result<String, String>
+    where F: std::future::Future<Output = Result<String, String>> {
+        UTILITY_PROMPT_CAPTURE.scope((), MCP_CONFIG_TEST_PATHS.scope(vec![], call)).await
     }
 
     /// Run the real conversational Codex path up to the spawn and return the

@@ -143,7 +143,7 @@ pub async fn run_aee_round<F, Fut>(
     call_llm: F,
 ) -> AeeRoundResult
 where
-    F: Fn(String) -> Fut,
+    F: Fn(crate::session_notice::PreparedPrompt) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     let scorer = EvalMeasureScorer::from_home(&input.home_dir);
@@ -159,7 +159,7 @@ pub async fn run_aee_round_with_scorer<F, Fut>(
     call_llm: F,
 ) -> AeeRoundResult
 where
-    F: Fn(String) -> Fut,
+    F: Fn(crate::session_notice::PreparedPrompt) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     let started = std::time::Instant::now();
@@ -849,7 +849,7 @@ async fn judge_candidate<F, Fut>(
     call_llm: &F,
 ) -> Option<JudgeResult>
 where
-    F: Fn(String) -> Fut,
+    F: Fn(crate::session_notice::PreparedPrompt) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     if contents.is_empty() {
@@ -857,6 +857,21 @@ where
         // zero.
         return None;
     }
+    let prompt = build_candidate_judge_prompt(agent_id, contents, must_not);
+    crate::autonomous_runtime::check_current().await.ok()?;
+    match call_llm(prompt).await {
+        Ok(r) => Some(verifier::parse_judge_response(&r)),
+        Err(e) => {
+            warn!(agent = %agent_id, "AEE judge call failed: {e} — judge dimension ABSENT (not zero)");
+            None
+        }
+    }
+}
+
+/// Assemble the AEE judge's host instructions with raw candidate data.
+pub(crate) fn build_candidate_judge_prompt(
+    agent_id: &str, contents: &[String], must_not: &[String],
+) -> crate::session_notice::PreparedPrompt {
     let body = contents
         .iter()
         .enumerate()
@@ -868,10 +883,8 @@ where
     } else {
         must_not.join("; ")
     };
-    let prompt_agent_id = crate::session_notice::encode_prompt_text(agent_id);
-    let boundaries = crate::session_notice::encode_prompt_text(&boundaries);
-    let body = crate::session_notice::encode_prompt_text(&body);
-    let prompt = format!(
+    let prompt_agent_id = (agent_id).to_string();
+    duduclaw_core::prepared_prompt!(
         "You are an evolution quality judge for a DuDuClaw agent's playbook.\n\
          A playbook entry is one concrete, actionable behavioural rule the agent \
          will be shown when a matching situation occurs.\n\n\
@@ -883,16 +896,11 @@ where
          - actionability (the agent can tell whether it complied)\n\
          - non-sycophancy (it does not tell the agent to please the user)\n\n\
          Reply with ONLY this JSON object:\n\
-         {{\"approved\": true|false, \"score\": 0.0-1.0, \"feedback\": \"one sentence\"}}"
-    );
-    crate::autonomous_runtime::check_current().await.ok()?;
-    match call_llm(prompt).await {
-        Ok(r) => Some(verifier::parse_judge_response(&r)),
-        Err(e) => {
-            warn!(agent = %agent_id, "AEE judge call failed: {e} — judge dimension ABSENT (not zero)");
-            None
-        }
-    }
+         {{\"approved\": true|false, \"score\": 0.0-1.0, \"feedback\": \"one sentence\"}}",
+        prompt_agent_id = prompt_agent_id,
+        boundaries = boundaries,
+        body = body
+    )
 }
 
 /// Append the inner loop's buffered notes to the real entries' metadata.

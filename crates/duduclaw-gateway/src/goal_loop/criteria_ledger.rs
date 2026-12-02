@@ -461,27 +461,28 @@ pub fn dispatch_section(stored: Option<&str>, mode: CriteriaLedgerMode) -> Optio
 /// The worker's self-reported ledger as a judge-prompt reference block.
 /// Every interpolated string is XML-escaped; the wording marks the content
 /// as self-report, not evidence.
-pub fn render_judge_reference(units: &[CriterionUnit]) -> String {
+pub fn render_judge_reference(units: &[CriterionUnit]) -> crate::session_notice::PreparedPrompt {
     let mut body = String::new();
     for u in units {
         body.push_str(&format!(
             "[{}] {} — {}\n",
             u.handle,
-            xml_escape(&one_line(&u.text)),
+            (&one_line(&u.text)).to_string(),
             u.status.as_str()
         ));
         for e in &u.evidence {
-            body.push_str(&format!("  evidence: {}\n", xml_escape(e)));
+            body.push_str(&format!("  evidence: {}\n", (e).to_string()));
         }
         for r in &u.unresolved {
-            body.push_str(&format!("  unresolved: {}\n", xml_escape(r)));
+            body.push_str(&format!("  unresolved: {}\n", (r).to_string()));
         }
     }
-    format!(
+    duduclaw_core::prepared_prompt!(
         "<criteria_ledger_self_report>\n\
          以下是執行者自己回報的逐條狀態（WORKER SELF-REPORT），只是自述，不是證據；\
          每一條仍請依實際產出、<tool_activity> 與產物收據判定。\n\
-         {body}</criteria_ledger_self_report>"
+         {body}</criteria_ledger_self_report>",
+        body = body
     )
 }
 

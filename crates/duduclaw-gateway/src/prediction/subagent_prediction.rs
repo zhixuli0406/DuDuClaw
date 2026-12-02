@@ -194,7 +194,7 @@ pub async fn record_subagent_prediction(
         // LLM caller via utility dispatch (RFC-25 N2): this agent's runtime
         // provider + utility model, falling back to global config then Claude,
         // so the GVU loop has a working Generator/Judge backend.
-        let call_llm = move |prompt: String| {
+        let call_llm = move |prompt: crate::session_notice::PreparedPrompt| {
             let h = home_for_llm.clone();
             let ad = agent_dir_for_llm.clone();
             let aid = agent_id_for_llm.clone();

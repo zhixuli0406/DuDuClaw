@@ -31,6 +31,14 @@ pub(crate) async fn call_claude_cli_public(
     call_claude_cli_lightweight(&prompt, model, home_dir).await
 }
 
+#[cfg(test)]
+tokio::task_local! { static CAPTURE_UTILITY_INPUT: (); }
+
+#[cfg(test)]
+pub(crate) async fn capture_claude_utility_prompt<F: std::future::Future>(call: F) -> F::Output {
+    CAPTURE_UTILITY_INPUT.scope((), call).await
+}
+
 /// Call the `claude` CLI (Claude Code SDK) with streaming output.
 ///
 /// Uses `--output-format stream-json --verbose` to read incremental events.
@@ -71,7 +79,7 @@ pub(super) async fn call_claude_cli(
 /// Background metadata calls follow the agent's runtime and utility model.
 /// Keep Claude's tool-free, single-turn, fixed-effort lane unchanged.
 pub(super) async fn call_background_utility(
-    prompt: &str,
+    prompt: &crate::session_notice::PreparedPrompt,
     home_dir: &Path,
     agent_dir: Option<&Path>,
     agent_id: &str,
@@ -79,6 +87,17 @@ pub(super) async fn call_background_utility(
 ) -> Result<String, String> {
     crate::runtime_dispatch::run_prepared_utility_prompt(
         home_dir, agent_dir, agent_id, "", prompt, max_tokens,
+    ).await
+}
+
+/// Channel-triggered GVU uses exactly the typed utility lane used by the
+/// background reflection triggers; it must not re-enter a raw agent prompt.
+pub(crate) async fn call_gvu_utility(
+    home: &Path, agent_dir: Option<&Path>, agent_id: &str,
+    prompt: &crate::session_notice::PreparedPrompt,
+) -> Result<String, String> {
+    crate::runtime_dispatch::run_prepared_utility_prompt(
+        home, agent_dir, agent_id, "", prompt, 4096,
     ).await
 }
 
@@ -118,6 +137,10 @@ pub(super) async fn call_claude_cli_lightweight(
     home_dir: &Path,
 ) -> Result<String, String> {
     crate::autonomous_runtime::require_utility_context(home_dir).await?;
+    #[cfg(test)]
+    if CAPTURE_UTILITY_INPUT.try_with(|_| ()).is_ok() {
+        return Ok(String::from_utf8(claude_utility_input(prompt).unwrap().to_vec()).unwrap());
+    }
     let claude_path =
         duduclaw_core::which_claude().ok_or_else(|| "claude CLI not found in PATH".to_string())?;
 
@@ -443,11 +466,9 @@ pub(crate) async fn call_claude_cli_rotated(
             let system_prompt = system_prompt.to_string();
             let home_dir = home_dir.to_path_buf();
             let work_dir = work_dir.map(|p| p.to_path_buf());
-            let on_progress = on_progress;
             let capabilities = capabilities.cloned();
             let history = history_clone.clone();
             let user_message_owned = user_message.to_string();
-            let effort = effort;
             async move {
                 let mut effective_prompt = format_history_as_prompt(&history, &user_message_owned);
                 // Summarized-failure retry: one-line hint appended to the user

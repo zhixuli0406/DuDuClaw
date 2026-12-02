@@ -118,18 +118,19 @@ pub struct PromptContext {
 }
 
 /// Assemble the full three-block prompt.
-pub fn assemble(snapshot: &PlaybookSnapshot, ctx: &PromptContext) -> String {
-    format!(
-        "{}\n{CACHE_SPLIT_MARKER}\n{}\n{CACHE_SPLIT_MARKER}\n{}",
-        block1(),
-        crate::session_notice::encode_prompt_text(&block2(snapshot, ctx)),
-        crate::session_notice::encode_prompt_text(&block3(ctx)),
+pub fn assemble(snapshot: &PlaybookSnapshot, ctx: &PromptContext) -> crate::session_notice::PreparedPrompt {
+    duduclaw_core::prepared_prompt!(
+        "{arg0}\n{CACHE_SPLIT_MARKER}\n{arg1}\n{CACHE_SPLIT_MARKER}\n{arg2}",
+        arg0 = block1(),
+        CACHE_SPLIT_MARKER = crate::session_notice::PreparedPrompt::literal(CACHE_SPLIT_MARKER),
+        arg1 = (&block2(snapshot, ctx)).to_string(),
+        arg2 = (&block3(ctx)).to_string()
     )
 }
 
 /// Block 1 — invariant across every agent and every round.
-fn block1() -> String {
-    format!(
+fn block1() -> crate::session_notice::PreparedPrompt {
+    duduclaw_core::prepared_prompt!(
         "You are the playbook editor for a DuDuClaw agent.\n\
          Your entire output is a JSON array of playbook deltas. No prose, no \
          markdown fences, no commentary.\n\n\
@@ -137,7 +138,8 @@ fn block1() -> String {
          ## Output contract\n\
          Return `[]` when you have nothing worth changing. An empty array is a \
          valid, respectable answer — fabricating a change to look productive is \
-         not.\n"
+         not.\n",
+        PLAYBOOK_EDITING_GUIDE = crate::session_notice::PreparedPrompt::literal(PLAYBOOK_EDITING_GUIDE)
     )
 }
 

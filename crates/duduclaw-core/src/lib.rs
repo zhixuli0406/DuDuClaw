@@ -1684,3 +1684,5 @@ pub mod authority_coordinator;
 
 #[cfg(unix)]
 pub mod trusted_home;
+
+pub mod prepared_prompt;

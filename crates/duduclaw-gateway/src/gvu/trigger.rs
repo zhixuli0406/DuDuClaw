@@ -181,7 +181,7 @@ pub async fn maybe_run_gvu<F, Fut>(
     call_llm: F,
 ) -> TriggerDecision
 where
-    F: Fn(String) -> Fut,
+    F: Fn(crate::session_notice::PreparedPrompt) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     let Some(gvu) = gvu_loop else {

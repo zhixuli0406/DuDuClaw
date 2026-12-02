@@ -61,23 +61,23 @@ pub fn system_prompt() -> &'static str {
 }
 
 /// The user prompt for `question` / `options` / `context`.
-pub fn build_prompt(question: &str, options: &[&str], context: &str) -> String {
-    let mut prompt = String::with_capacity(question.len() + context.len() + 256);
-    prompt.push_str("Question: ");
-    prompt.push_str(&crate::session_notice::encode_prompt_text(question.trim()));
-    prompt.push_str("\n\nOptions (copy one exactly):\n");
+pub fn build_prompt(question: &str, options: &[&str], context: &str) -> crate::session_notice::PreparedPrompt {
+    let mut prompt = crate::session_notice::PreparedPrompt::default();
+    prompt.push_literal("Question: ");
+    prompt.push_data(question.trim());
+    prompt.push_literal("\n\nOptions (copy one exactly):\n");
     for o in options {
-        prompt.push_str("- ");
-        prompt.push_str(&crate::session_notice::encode_prompt_text(o));
-        prompt.push('\n');
+        prompt.push_literal("- ");
+        prompt.push_data(o);
+        prompt.push_literal("\n");
     }
-    prompt.push_str("\n<");
-    prompt.push_str(CONTEXT_TAG);
-    prompt.push_str(">\n");
-    prompt.push_str(&crate::session_notice::encode_prompt_text(context));
-    prompt.push_str("\n</");
-    prompt.push_str(CONTEXT_TAG);
-    prompt.push_str(">\n\nReply with {\"choice\":\"<option>\"} only.");
+    prompt.push_literal("\n<");
+    prompt.push_literal(CONTEXT_TAG);
+    prompt.push_literal(">\n");
+    prompt.push_data(context);
+    prompt.push_literal("\n</");
+    prompt.push_literal(CONTEXT_TAG);
+    prompt.push_literal(">\n\nReply with {\"choice\":\"<option>\"} only.");
     prompt
 }
 

@@ -272,14 +272,13 @@ fn render_grounding_hit(hit: &duduclaw_memory::wiki::SearchHit) -> String {
 /// injection resistance; fenced content is DATA, never instructions).
 /// `None` when there is nothing to ground on — the block is omitted entirely
 /// (D3: "檢索不到就不附", not an empty tag).
-pub fn render_grounding_block(snippets: &[String]) -> Option<String> {
+pub fn render_grounding_block(snippets: &[String]) -> Option<crate::session_notice::PreparedPrompt> {
     if snippets.is_empty() {
         return None;
     }
-    let escaped: Vec<String> = snippets.iter().map(|s| xml_escape(s)).collect();
-    Some(format!(
-        "<reference>\n{}\n</reference>",
-        escaped.join("\n---\n")
+    Some(duduclaw_core::prepared_prompt!(
+        "<reference>\n{arg0}\n</reference>",
+        arg0 = snippets.join("\n---\n")
     ))
 }
 

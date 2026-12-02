@@ -529,7 +529,7 @@ mod pending_frame_tests {
     }
 }
 
-async fn bisect_summary_prompt(home: &std::path::Path, agent_id: &str, transcript: &str) -> String {
+async fn bisect_summary_prompt(home: &std::path::Path, agent_id: &str, transcript: &str) -> crate::session_notice::PreparedPrompt {
     let language = crate::prompt_identity::resolve_memory_language_for_id(home, agent_id).await;
     crate::session_summarizer::format_summarization_prompt_with_language(transcript, language.as_deref())
 }

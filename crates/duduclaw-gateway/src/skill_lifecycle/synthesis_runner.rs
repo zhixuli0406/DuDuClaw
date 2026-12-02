@@ -94,7 +94,7 @@ pub async fn follow_through_with<F, Fut>(
     generate: F,
 ) -> FollowThrough
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::session_notice::PreparedPrompt) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
     if !settings.enabled {

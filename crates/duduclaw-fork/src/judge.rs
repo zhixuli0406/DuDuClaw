@@ -135,6 +135,10 @@ fn consistency_of(output: &str) -> f64 {
 #[async_trait]
 pub trait LlmCaller: Send + Sync {
     async fn complete(&self, prompt: &str) -> Result<String>;
+
+    async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> Result<String> {
+        self.complete(prompt.as_str()).await
+    }
 }
 
 /// Strategy for picking the winning branch + scoring it.

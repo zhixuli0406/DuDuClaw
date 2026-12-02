@@ -93,7 +93,7 @@ pub(crate) struct ReviewInput<'a> {
 /// department, boundaries, the diff, the text) is stripped of hidden content
 /// and wrapped in tags carrying a random nonce, so text inside cannot fake a
 /// closing tag or pose as an instruction.
-pub(crate) fn build_prompt(input: &ReviewInput<'_>, nonce: &str) -> (String, bool) {
+pub(crate) fn build_prompt(input: &ReviewInput<'_>, nonce: &str) -> (crate::session_notice::PreparedPrompt, bool) {
     let clean = |s: &str| duduclaw_security::soul_scanner::strip_hidden_content(s);
     let full_diff = super::diff::unified(&clean(input.old), &clean(input.new), 3, usize::MAX);
     let diff_cut = full_diff.len() > MAX_DIFF_BYTES;
@@ -114,23 +114,23 @@ pub(crate) fn build_prompt(input: &ReviewInput<'_>, nonce: &str) -> (String, boo
         list(input.must_not),
         list(input.must_always),
     );
-    let profile = crate::session_notice::encode_prompt_text(&profile);
-    let diff = crate::session_notice::encode_prompt_text(&diff);
-    let after = crate::session_notice::encode_prompt_text(&after);
-    let nonce = crate::session_notice::encode_prompt_text(nonce).replace('"', "&quot;");
-    let prompt = format!(
+    let nonce = crate::session_notice::PreparedPrompt::attribute(nonce);
+    let mut prompt = duduclaw_core::prepared_prompt!(
         "檔案：{file}\n固定規則已標記：{flags}\n\n\
          <employee nonce=\"{nonce}\">\n{profile}\n</employee nonce=\"{nonce}\">\n\n\
          <change nonce=\"{nonce}\">\n{diff}</change nonce=\"{nonce}\">\n\n\
          <file_after nonce=\"{nonce}\">\n{after}\n</file_after nonce=\"{nonce}\">\n\n\
          只回覆 JSON。",
-        // A skill's path comes from a file name on disk: kept out of the
-        // untagged header.
         file = if input.key.is_skill() { "技能檔（skill file: steps the employee follows）" } else { input.key.file_name() },
-        flags = if input.flagged.is_empty() { "（無）".to_string() } else { crate::session_notice::encode_prompt_text(&input.flagged.join(", ")) },
+        flags = if input.flagged.is_empty() { "（無）".to_string() } else { (&input.flagged.join(", ")).to_string() },
+        nonce = nonce,
+        profile = profile,
+        diff = diff,
+        after = after
     );
     let total_cut = prompt.len() > MAX_TOTAL_BYTES;
-    (duduclaw_core::truncate_bytes(&prompt, MAX_TOTAL_BYTES).to_string(), diff_cut || after_cut || total_cut)
+    prompt.truncate_bytes(MAX_TOTAL_BYTES);
+    (prompt, diff_cut || after_cut || total_cut)
 }
 
 /// Parse the reply strictly (see the module doc).
@@ -213,7 +213,7 @@ async fn hint(home: &Path, cfg: &AgentFilesConfig) -> Result<crate::runtime_disp
     Ok(h)
 }
 
-async fn call_model(home: &Path, prompt: &str, cfg: &AgentFilesConfig) -> Result<String, String> {
+async fn call_model(home: &Path, prompt: &crate::session_notice::PreparedPrompt, cfg: &AgentFilesConfig) -> Result<String, String> {
     ensure_active_review_provider(cfg)?;
     #[cfg(test)]
     {
