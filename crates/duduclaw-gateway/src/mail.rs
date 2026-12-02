@@ -947,6 +947,16 @@ pub fn record_outbox_draft_checked(
 }
 
 
+/// Persist an immediate rejection and report a ledger write failure.
+pub(crate) fn record_outbox_rejected_checked(
+    home_dir: &Path, mail_id: &str, agent_id: &str, note: &str,
+) -> Result<(), String> {
+    let mut row = MailRow::new("rejected", mail_id);
+    row.agent_id = truncate_bytes(agent_id, FIELD_MAX_BYTES).to_string();
+    row.note = Some(truncate_chars(note, 400));
+    append_row_checked(home_dir, &row).map_err(|e| e.to_string())
+}
+
 /// Terminal row for an outbound draft.
 pub fn record_outbox_settled(
     home_dir: &Path,
