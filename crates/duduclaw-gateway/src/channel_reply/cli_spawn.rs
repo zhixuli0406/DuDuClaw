@@ -456,7 +456,7 @@ pub(crate) async fn call_claude_cli_rotated(
     // history-in-prompt. We skip `--resume` entirely and always fold the
     // conversation history into the prompt when there is any — one spawn per
     // turn, no log noise, no cost duplication.
-    let input_len = user_message.len();
+    let input_len = user_message.as_ref().len();
     let history_clone = conversation_history.to_vec();
     rotate_cli_spawn(
         &rotator,

@@ -77,7 +77,7 @@ impl AcceptanceJudge for CapturingJudge {
     async fn judge(
         &self,
         _criteria: &str,
-        task: &str,
+        task: &duduclaw_core::prepared_prompt::PreparedPrompt,
         _result: &str,
     ) -> Result<AcceptanceVerdict, String> {
         self.captured_tasks.lock().unwrap().push(task.to_string());
