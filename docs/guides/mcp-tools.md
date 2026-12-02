@@ -1196,3 +1196,43 @@ and use the existing human-decision workflow.
 
 This backend does not add the dashboard question card, option buttons or a
 channel answer collector; those UI and channel integrations are separate work.
+## Live Canvas styles
+
+`canvas_push` accepts static HTML with document-level `<style>` blocks and inline
+`style` attributes. Write visible body content as well as CSS: CSS alone is
+rejected with an error asking for HTML body content. The raw input and the final
+stored HTML, including CSS and the generated wrapper, must each fit **256 KiB**.
+
+The server combines and token-sanitizes the stylesheets, prefixes selectors with
+`.ddc-canvas`, and stores the result beside a `<div class="ddc-canvas">` containing
+the cleaned body. `html`, `body` and `:root` selectors target that container.
+Retained stylesheet CSS is limited to **32 KiB and 500 rules** across all blocks;
+excess rules are dropped and counted. Each inline style is capped at 32 KiB and
+uses the same declaration rules.
+
+- Supported styling includes typography, colors, spacing, borders, tables,
+  flex/grid layouts and gradients. `position` permits only `static` or `relative`.
+- Simple type, class and ID selectors, combinators and a limited set of structural
+  pseudo-classes are supported. Attribute selectors, pseudo-elements, `:has()`,
+  `:visited`, escaped selectors and CSS nesting are removed.
+- Only `@media` is supported, for `screen`, `print`, `prefers-color-scheme`, or
+  `min-width`/`max-width` in px/em. Nested media rules are removed.
+- External CSS resources (`url()`, `@import`, `@font-face`, `image-set()`), custom
+  properties and `var()`, scripting expressions, animations, transforms, filters,
+  fixed/absolute positioning and unsupported properties/functions are removed.
+  The inline `style` policy also rejects local-fragment `url()` values.
+- SVG `fill` and `stroke` accept colors, `none`, and local `url(#id)` references
+  (fragment IDs use ASCII letters, digits, `_` or `-`). External URLs are removed.
+
+When something is removed or a class has no retained class selector, the tool
+result includes a sanitization report: retained CSS rule count, dropped rules and
+declarations by reason, rejected inline declarations/SVG paint values, removed
+element names and counts, and up to ten undefined class names. Class warnings are
+advisory: element selectors and inline styles may still style those elements.
+Use the report to revise the HTML; do not rely on removed rules. A push with no
+warnings keeps the ordinary success line.
+
+Render retrieved HTML only in an `<iframe sandbox="" srcdoc>` without
+`allow-scripts` or `allow-same-origin`, and retain the dashboard's restrictive
+CSP. HTTPS `<img>` sources remain accepted by the HTML sanitizer; the dashboard
+CSP blocks them. CSS sanitization does not replace sandboxing or CSP.

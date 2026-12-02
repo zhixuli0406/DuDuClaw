@@ -79,12 +79,12 @@ async fn canvas_get_returns_sanitized_current_and_history() {
     let ctx = viewer_ctx("alpha");
 
     let store = crate::canvas::CanvasStore::open(home.path()).unwrap();
-    let v1 = store.push("alpha", "v1", "<p>第一版</p>").await.unwrap();
+    let (v1, _) = store.push("alpha", "v1", "<p>第一版</p>").await.unwrap();
     store
         .push(
             "alpha",
             "儀表板",
-            "<h1>KPI</h1><script>alert(1)</script><p>營收 100</p>",
+            r#"<style>h1{color:red;background:url(https://evil/x)}</style><h1>KPI</h1><script>alert(1)</script><p style="color:blue;background:url(https://evil/y)">營收 100</p><svg><rect fill="url(https://evil/z)" stroke="url(#g1)"/></svg>"#,
         )
         .await
         .unwrap();
@@ -106,6 +106,10 @@ async fn canvas_get_returns_sanitized_current_and_history() {
         "stored html must be sanitized: {html}"
     );
     assert!(html.contains("<h1>KPI</h1>") && html.contains("營收 100"));
+    assert!(html.contains("<style data-ddc-canvas>.ddc-canvas h1{color:red;}</style>"), "{html}");
+    assert!(html.contains("style=\"color:blue;\""), "{html}");
+    assert!(html.contains("stroke=\"url(#g1)\""), "{html}");
+    assert!(!html.contains("https://evil"), "{html}");
     assert_eq!(payload["canvas"]["title"].as_str(), Some("儀表板"));
     assert_eq!(payload["history"].as_array().map(Vec::len), Some(2));
 

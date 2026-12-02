@@ -1126,3 +1126,9 @@ Personal Odoo credentials are sealed with the gateway's machine encryption key a
 The gateway stamps cron jobs, scheduled assignments and automation run-skill actions with their actual source, definition revision and owner. Run-skill stamps also bind the skill bytes used to prepare the work. Interactive conversations have no scheduled source. Environment variables, tool arguments and prompt text cannot create one. Missing identity, missing receipts or changed work means no scheduled-source authority.
 
 Queued runs retain gateway-private receipts across restarts; the live turn registry supplies provenance to mail approval creation. The receipt binds the employee and actual queued content. Scheduled mail retains the existing policy, task and single-use checks. This foundation does not enable standing sends or add approval rights.
+
+## Live Canvas
+
+Canvas writes pass through an HTML allowlist and token-level CSS sanitization before storage. Document styles are scoped to `.ddc-canvas`; inline styles share the declaration allowlist. External CSS resources, unsupported selectors/properties, animations and fixed/absolute positioning are removed. SVG `fill`/`stroke` permit only colors, `none` and local fragment references. Raw and stored HTML are capped at 256 KiB; retained stylesheet CSS is capped at 32 KiB and 500 rules. A sanitization error rejects the write.
+
+The dashboard adds a second defense with its restrictive CSP and an opaque-origin `<iframe sandbox="">`. External viewers must preserve both protections and must not add `allow-scripts` or `allow-same-origin`. HTTPS image sources are still accepted by the HTML sanitizer and blocked by the dashboard CSP. Existing stored versions are not rewritten. See [Live Canvas styles](../guides/mcp-tools.md#live-canvas-styles) for authoring rules and removal feedback.
