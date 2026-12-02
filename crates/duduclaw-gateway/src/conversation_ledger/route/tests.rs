@@ -31,6 +31,27 @@ fn request_rejects_caller_identity_session_and_delivery_assertions() {
     }
 }
 
+#[test]
+fn route_future_sizes() {
+    let home = tempfile::tempdir().unwrap();
+    let state = Arc::new(RouteState { home: home.path().into(),
+        registry: Arc::new(RwLock::new(AgentRegistry::new(home.path().join("agents")))),
+        replay: ReplayGuard::default(), rate: RateLimiter::default(), http: reqwest::Client::new() });
+    let req = request();
+    let message: Message = serde_json::from_value(req.arguments.clone()).unwrap();
+    // Measure the unboxed entry points, without polling or sending anything.
+    let sizes = [
+        ("route.handle", std::mem::size_of_val(&handle(State(state.clone()),
+            ConnectInfo("127.0.0.1:1234".parse().unwrap()), HeaderMap::new(), Bytes::new())),
+        ("route.execute", std::mem::size_of_val(&execute(&state, "bot", &req))),
+        ("route.admit", std::mem::size_of_val(&admit(&state, "bot", &req, &message))),
+    ];
+    for (name, size) in sizes {
+        eprintln!("{name}: {size} bytes");
+        assert!(size <= 8 * 1024, "{name}: {size} > 8192; box large sub-futures at call sites");
+    }
+}
+
 #[tokio::test]
 async fn authenticates_employee_body_peer_and_replay_before_delivery() {
     let (home, state, provider) = fixture().await;
@@ -108,7 +129,7 @@ fn current_conversation_uses_exact_agent_chat_and_thread() {
 
 #[tokio::test]
 async fn approved_recipient_is_payload_bound_and_consumed_once() {
-    use crate::approval::{ApprovalBroker, action_grant::{ActionGrant, ACTION_GRANT_KEY}};
+    use crate::approval::{ApprovalBroker, ApprovalStatus, action_grant::{ActionGrant, ACTION_GRANT_KEY, CONSUMED_PREFIX}};
     let (_home, state, provider) = fixture().await;
     let mut req = request();
     req.arguments["chat_id"] = json!("43");
@@ -118,13 +139,23 @@ async fn approved_recipient_is_payload_bound_and_consumed_once() {
     payload[ACTION_GRANT_KEY] = grant.to_json();
     let broker = ApprovalBroker::open(&state.home).unwrap();
     let id = broker.request("bot", "mcp_call", "send", payload, 300).await.unwrap();
-    broker.decide(&id, true, "dashboard:test").await.unwrap();
+    assert!(broker.decide(&id, true, "dashboard:test").await.is_err());
+    broker.decide_egress_dashboard(&id, &duduclaw_auth::UserContext::admin_fallback(), true).await.unwrap();
     req.approval_id = Some(id.as_str().into());
     req.arguments["text"] = json!("changed");
     assert!(execute(&state, "bot", &req).await.is_err());
     assert!(provider.requests().is_empty());
+    assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Approved);
     req.arguments["text"] = json!("通知🙂");
+    req.arguments["chat_id"] = json!("44");
+    assert!(execute(&state, "bot", &req).await.is_err());
+    assert!(provider.requests().is_empty());
+    assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Approved);
+    req.arguments["chat_id"] = json!("43");
     assert!(execute(&state, "bot", &req).await.is_ok());
+    let consumed = broker.get(&id).await.unwrap().unwrap();
+    assert_eq!(consumed.status, ApprovalStatus::Invalidated);
+    assert!(consumed.invalidated_reason.as_deref().unwrap().starts_with(CONSUMED_PREFIX));
     assert!(execute(&state, "bot", &req).await.is_err());
     assert_eq!(provider.requests().len(), 1);
 }

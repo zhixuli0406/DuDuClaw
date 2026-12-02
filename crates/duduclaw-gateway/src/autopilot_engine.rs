@@ -2186,8 +2186,9 @@ impl AutopilotEngine {
 
     async fn deliver_notify(&self, target: &crate::channel_sender::ChannelTarget, owner: Option<&str>, text: &str) -> Result<(), String> {
         let registry = match &self.registry { Some(registry) => Some(registry.read().await), None => None };
+        // The selected employee bot is the sender; autopilot remains the notice source.
         let landing = crate::conversation_ledger::resolve_landing(&self.home_dir,
-            &target.channel_type, &target.chat_id, None, owner, "autopilot", registry.as_deref()).await.ok();
+            &target.channel_type, &target.chat_id, None, owner, owner.unwrap_or("autopilot"), registry.as_deref()).await.ok();
         drop(registry);
         if crate::takeover::is_target_paused(&self.home_dir, &target.channel_type, &target.chat_id) {
             return Err("notification target is paused".into());
