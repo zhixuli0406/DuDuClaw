@@ -88,6 +88,25 @@ impl AccountRotator {
         pool: &[String],
         exclude: &[String],
     ) -> Option<AccountEnv> {
+        self.select_pool_candidates(provider, pool, exclude, false).await
+    }
+
+    /// Explicit host-credential opt-out also applies to utility fallback.
+    pub fn allows_host_credentials(&self) -> bool {
+        self.inherit_host_credentials.load(Ordering::Relaxed)
+    }
+
+    /// Utility jobs must never widen a configured pool, including after a
+    /// failed attempt enters cooldown. Ambient fallback belongs to the caller.
+    pub async fn select_with_strict_pool_excluding(
+        &self, pool: &[String], exclude: &[String],
+    ) -> Option<AccountEnv> {
+        self.select_pool_candidates("anthropic", pool, exclude, true).await
+    }
+
+    async fn select_pool_candidates(
+        &self, provider: &str, pool: &[String], exclude: &[String], strict: bool,
+    ) -> Option<AccountEnv> {
         let accounts = self.accounts.read().await;
         let has_any_for_provider = accounts.iter().any(|a| a.provider == provider);
         let mut available: Vec<&Account> = accounts
@@ -99,6 +118,7 @@ impl AccountRotator {
         match narrow_by_pool(&available, pool) {
             PoolNarrowing::NotRequested => {}
             PoolNarrowing::Applied(filtered) => available = filtered,
+            PoolNarrowing::FailedOpen if strict => return None,
             PoolNarrowing::FailedOpen => {
                 // Distinguish "the pool names accounts that do not exist" from
                 // "they exist but are all cooling down" — the operator fix is
@@ -127,7 +147,7 @@ impl AccountRotator {
         }
 
         if available.is_empty() {
-            if !has_any_for_provider && self.inherit_host_credentials.load(Ordering::Relaxed) {
+            if !strict && !has_any_for_provider && self.inherit_host_credentials.load(Ordering::Relaxed) {
                 // Hold the accounts read lock through synchronous env lookup
                 // so a reload cannot publish a different inheritance policy
                 // between checking it and synthesizing an ambient account.

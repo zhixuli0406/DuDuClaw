@@ -800,6 +800,45 @@ pub fn load_agent_account_pool(agent_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Utility pools are restrictions: unreadable/invalid employee configuration
+/// must not silently turn a restricted pool into the unrestricted default.
+pub(crate) fn load_utility_account_pool(agent_dir: Option<&Path>) -> Result<Vec<String>, String> {
+    let Some(dir) = agent_dir else { return Ok(Vec::new()); };
+    let text = std::fs::read_to_string(dir.join("agent.toml"))
+        .map_err(|_| "account_config_unavailable: employee configuration unavailable".to_owned())?;
+    let parsed = text.parse::<toml::Value>()
+        .map_err(|_| "account_config_unavailable: invalid employee configuration".to_owned())?;
+    if parsed.get("model").is_some_and(|model| !model.is_table()) {
+        return Err("account_config_unavailable: invalid model configuration".into());
+    }
+    if let Some(pool) = parsed.get("model").and_then(|m| m.get("account_pool")) {
+        if !pool.as_array().is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))) {
+            return Err("account_config_unavailable: invalid account pool".into());
+        }
+    }
+    Ok(parsed.get("model").and_then(|m| m.get("account_pool")).and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod utility_account_pool_tests {
+    use super::load_utility_account_pool;
+
+    #[test]
+    fn utility_pool_load_is_strict_for_employee_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_utility_account_pool(Some(dir.path())).is_err());
+        for text in ["invalid [", "model = 42", "[model]\naccount_pool = 'one'",
+            "[model]\naccount_pool = ['one', 2]", "[model]\naccount_pool = [' ']"] {
+            std::fs::write(dir.path().join("agent.toml"), text).unwrap();
+            assert!(load_utility_account_pool(Some(dir.path())).is_err());
+        }
+        std::fs::write(dir.path().join("agent.toml"), "[model]\naccount_pool = ['one', '工作']").unwrap();
+        assert_eq!(load_utility_account_pool(Some(dir.path())).unwrap(), vec!["one", "工作"]);
+        assert!(load_utility_account_pool(None).unwrap().is_empty());
+    }
+}
+
 /// Build the `duduclaw` MCP server definition for a non-Claude CLI's native
 /// MCP config (Codex and Grok `config.toml [mcp_servers]`). Mirrors
 /// `duduclaw_agent::mcp_template::ensure_duduclaw_absolute_path` for Claude:

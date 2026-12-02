@@ -3131,14 +3131,17 @@ pub(crate) async fn get_inference_mode(home_dir: &Path) -> String {
 /// that case from "up to 5 minutes stale" to "stale until the gateway is
 /// restarted". The backstop keeps the eventual-consistency property for
 /// out-of-band writes while every write this process CAN see stays instant.
-static ROTATOR_CACHE: std::sync::OnceLock<
-    tokio::sync::RwLock<
-        Option<(
-            std::time::Instant,
-            std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>,
-        )>,
-    >,
-> = std::sync::OnceLock::new();
+/// RM-233 also checks config modification time on reads, so external account
+/// edits become visible on the next call. The cache is scoped to its home.
+struct CachedRotator {
+    created: std::time::Instant,
+    home: PathBuf,
+    config_modified: Option<std::time::SystemTime>,
+    rotator: std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>,
+}
+
+static ROTATOR_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<CachedRotator>>>
+    = std::sync::OnceLock::new();
 
 /// Backstop-only TTL for [`ROTATOR_CACHE`] — long enough that it is never the
 /// mechanism a same-process credential edit relies on (those go through
@@ -3517,7 +3520,9 @@ pub async fn get_rotator_cached(
 /// very next call, not up to [`ROTATOR_CACHE_BACKSTOP_TTL`] later.
 pub async fn invalidate_rotator_cache() {
     if let Some(cache) = ROTATOR_CACHE.get() {
-        *cache.write().await = None;
+        if let Some(cached) = cache.write().await.take() {
+            crate::session_summarizer::accounts_changed(&cached.home);
+        }
     }
 }
 
@@ -3533,16 +3538,19 @@ async fn get_rotator(
     #[cfg(test)]
     if let Ok(rotator) = TEST_WORK_ROTATOR.try_with(Arc::clone) { return Ok(rotator); }
     let cache = ROTATOR_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
+    let config_modified = tokio::fs::metadata(home_dir.join("config.toml")).await.ok()
+        .and_then(|metadata| metadata.modified().ok());
 
     // Fast path: valid until invalidated, or until the backstop TTL elapses
     // (out-of-band `config.toml` edits this process has no invalidate hook
     // for — see the static's doc comment).
     {
         let guard = cache.read().await;
-        if let Some((created, rotator)) = guard.as_ref()
-            && created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        if let Some(cached) = guard.as_ref()
+            && cached.home == home_dir && cached.config_modified == config_modified
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
-            return Ok(rotator.clone());
+            return Ok(cached.rotator.clone());
         }
     }
 
@@ -3555,10 +3563,11 @@ async fn get_rotator(
     // Double-check after acquiring lock (another task may have rebuilt)
     {
         let guard = cache.read().await;
-        if let Some((created, rotator)) = guard.as_ref()
-            && created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        if let Some(cached) = guard.as_ref()
+            && cached.home == home_dir && cached.config_modified == config_modified
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
-            return Ok(rotator.clone());
+            return Ok(cached.rotator.clone());
         }
     }
 
@@ -3569,8 +3578,11 @@ async fn get_rotator(
     let config_table: toml::Table = config_content.parse().unwrap_or_default();
     let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
     rotator.load_from_config(home_dir).await?;
+    crate::session_summarizer::accounts_changed(home_dir);
     let arc = std::sync::Arc::new(rotator);
-    *cache.write().await = Some((std::time::Instant::now(), arc.clone()));
+    *cache.write().await = Some(CachedRotator {
+        created: std::time::Instant::now(), home: home_dir.to_owned(), config_modified, rotator: arc.clone(),
+    });
     Ok(arc)
 }
 

@@ -1,3 +1,4 @@
+import { BackgroundJobFailures } from '@/components/settings/BackgroundJobFailures';
 import { useCallback, useEffect, useState, useRef } from 'react';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
@@ -179,6 +180,7 @@ export function GeneralTab() {
 
   return (
     <div className="space-y-8">
+      {isAdmin && <BackgroundJobFailures />}
       {loadError != null && (
         <ErrorState
           variant="inline"

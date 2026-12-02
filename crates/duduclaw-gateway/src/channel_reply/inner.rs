@@ -4230,13 +4230,13 @@ async fn build_reply_with_session_inner_impl(
             }
             if sm.should_compress(&sid).await
                 && crate::session_summarizer::summary_retry_ready_async(&home_for_compress, &sid, "compression").await {
-                use crate::session_summarizer::{SummaryFailure, summary_attempt_finished_async};
+                use crate::session_summarizer::{SummaryFailure, summary_attempt_finished_for_agent_async};
                 // Read summaries, text and ids together; the final transaction
                 // refuses intervening turns or visibility changes.
                 let snapshot = match sm.history_snapshot(&sid).await {
                     Ok(snapshot) => snapshot,
                     Err(_) => {
-                        summary_attempt_finished_async(&home_for_compress, &sid, "compression", Some(SummaryFailure::ReadState)).await;
+                        summary_attempt_finished_for_agent_async(&home_for_compress, &sid, "compression", &agent_for_compress, Some(SummaryFailure::ReadState)).await;
                         return;
                     }
                 };
@@ -4263,7 +4263,7 @@ async fn build_reply_with_session_inner_impl(
                 .await;
                 let summary = match result {
                     _ if denied => {
-                        summary_attempt_finished_async(&home_for_compress, &sid, "compression", Some(SummaryFailure::Utility)).await;
+                        summary_attempt_finished_for_agent_async(&home_for_compress, &sid, "compression", &agent_for_compress, Some(SummaryFailure::Utility)).await;
                         return;
                     }
                     Ok(s) => s,
@@ -4271,11 +4271,12 @@ async fn build_reply_with_session_inner_impl(
                     // stays intact (history is still capped by the 48 KB rule);
                     // backs off quietly instead of retrying every turn.
                     Err(e) if crate::runtime_config::is_utility_unavailable(&e) => {
-                        summary_attempt_finished_async(&home_for_compress, &sid, "compression", Some(SummaryFailure::Unavailable)).await;
+                        summary_attempt_finished_for_agent_async(&home_for_compress, &sid, "compression", &agent_for_compress, Some(SummaryFailure::Unavailable)).await;
                         return;
                     }
-                    Err(_) => {
-                        summary_attempt_finished_async(&home_for_compress, &sid, "compression", Some(SummaryFailure::Utility)).await;
+                    Err(error) => {
+                        summary_attempt_finished_for_agent_async(&home_for_compress, &sid, "compression", &agent_for_compress,
+                            Some(SummaryFailure::UtilityReason(crate::session_summarizer::UtilityFailure::from_error(&error)))).await;
                         return;
                     }
                 };
@@ -4283,7 +4284,7 @@ async fn build_reply_with_session_inner_impl(
                 let summary = crate::prompt_identity::align_memory_script(&summary, memory_language.as_deref(), &transcript);
                 if has_unprotected {
                     if let Err(reason) = crate::session_summarizer::validate_summary_output(&summary) {
-                        summary_attempt_finished_async(&home_for_compress, &sid, "compression", Some(reason)).await;
+                        summary_attempt_finished_for_agent_async(&home_for_compress, &sid, "compression", &agent_for_compress, Some(reason)).await;
                         return;
                     }
                 }
@@ -4293,7 +4294,7 @@ async fn build_reply_with_session_inner_impl(
                 };
                 let failure = sm.compress_if_unchanged(&sid, &summary, &expected_ids).await
                     .err().map(|_| SummaryFailure::Store);
-                summary_attempt_finished_async(&home_for_compress, &sid, "compression", failure).await;
+                summary_attempt_finished_for_agent_async(&home_for_compress, &sid, "compression", &agent_for_compress, failure).await;
 
             }
         });

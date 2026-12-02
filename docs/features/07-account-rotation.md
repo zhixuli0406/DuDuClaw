@@ -335,3 +335,13 @@ This ensures launchd/systemd-launched gateways discover the CLI binary without d
 ## The Takeaway
 
 API credentials are a limited resource — and in a multi-provider world, they're a *fleet* of limited resources. Multi-account rotation treats them like a managed fleet — automatically selecting the best available option across providers, cooling down overloaded accounts, enforcing budgets, and shifting to local inference when cloud usage is inefficient.
+
+## Claude background jobs and account pools
+
+Claude conversation summaries, compression, automatic titles, fact and instruction extraction, and wiki processing use the employee’s `[model] account_pool`. They reuse the chat rotation loop, skip cooled-down accounts, and exclude each failed account from retries. A configured utility pool never widens to another configured account outside the pool. If the pool has no usable account, or there are no accounts, the utility tries the existing default login/API-key lane. Without a valid login or key it reports `not_logged_in` or `no_usable_account`. Unreadable account settings fail closed. `[account_loading] inherit_host_credentials = false` also disables this host fallback.
+
+Claude utilities retain the tool-free, single-turn profile and fixed medium effort. Night jobs with an employee use that employee’s pool; only genuinely employee-less calls have no employee pool. Other providers keep their existing dispatch behavior.
+
+Account changes and rotator reloads make deferred summaries eligible again. Login/account-configuration failures wait at most one minute before becoming eligible, so a keychain login fix is retried on the next normal ten-minute scheduler pass. Other failures keep the existing escalating backoff. Diagnostics retain a category and canonical, sanitized message; provider text and credentials are never stored in the status view.
+
+Administrators can open **Settings → General → Background job failures** to view each failed summary, compression, history summary or title job, its employee, latest reason, consecutive count and last failure time. The view refreshes every minute and successful retries clear the record. The read-only `system.background_failures` RPC requires a live Admin identity; missing identity data or unreadable status is an error, not an empty healthy result.

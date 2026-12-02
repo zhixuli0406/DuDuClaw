@@ -1290,3 +1290,9 @@ Scheduled results, reminders, heartbeat checks and eligible employee work notice
 ## WebChat task write-back (v1.87.0 backend)
 
 `[dashboard] task_webchat_writeback` defaults to on for a readable configuration without the key. Unreadable or malformed configuration and non-boolean values disable delivery. Admin-only `system.update_config` accepts the boolean key (flat or nested); changes are audited and take effect on the next delivery. `system.status.task_webchat_writeback` exposes the effective value. The toggle UI is not included yet. See [assigning tasks](../features/67-assigning-tasks.md#webchat-task-write-back-setting).
+
+## Claude background jobs and account pools
+
+Account changes and rotator reloads make deferred summaries eligible again. Login/account-configuration failures wait at most one minute before becoming eligible, so a keychain login fix is retried on the next normal ten-minute scheduler pass. Other failures keep the existing escalating backoff. Diagnostics retain a category and canonical, sanitized message; provider text and credentials are never stored in the status view.
+
+Administrators can open **Settings → General → Background job failures** to view each failed summary, compression, history summary or title job, its employee, latest reason, consecutive count and last failure time. The view refreshes every minute and successful retries clear the record. The read-only `system.background_failures` RPC requires a live Admin identity; missing identity data or unreadable status is an error, not an empty healthy result.

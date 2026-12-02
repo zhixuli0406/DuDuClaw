@@ -125,7 +125,7 @@ pub(crate) async fn tick_once(
                 debug!(session_id, "summarizer: current snapshot no longer needs summarization");
             }
             Ok(Some(bytes)) => {
-                crate::session_summarizer::summary_attempt_finished_async(home_dir, &session_id, "async", None).await;
+                crate::session_summarizer::summary_attempt_finished_for_agent_async(home_dir, &session_id, "async", &candidate.agent_id, None).await;
                 info!(
                 session_id = %session_id,
                 through_turn,
@@ -136,7 +136,7 @@ pub(crate) async fn tick_once(
             Err(e) => {
                 // Unavailable backs off like a failure (no tight loop) but is
                 // not reported as one (RM-205).
-                crate::session_summarizer::summary_attempt_finished_async(home_dir, &session_id, "async", Some(e)).await;
+                crate::session_summarizer::summary_attempt_finished_for_agent_async(home_dir, &session_id, "async", &candidate.agent_id, Some(e)).await;
                 if e == crate::session_summarizer::SummaryFailure::Unavailable {
                     debug!(session_id = %session_id, "summarizer: background work unavailable for this employee; skipped");
                     continue;
@@ -211,7 +211,7 @@ async fn summarize_one(
         .map_err(|error| if crate::runtime_config::is_utility_unavailable(&error) {
             // RM-205: no service may run this employee's background work.
             SummaryFailure::Unavailable
-        } else { SummaryFailure::Utility })?
+        } else { SummaryFailure::UtilityReason(crate::session_summarizer::UtilityFailure::from_error(&error)) })?
     } else {
         String::new()
     };

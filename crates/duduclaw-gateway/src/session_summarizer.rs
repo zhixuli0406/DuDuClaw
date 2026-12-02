@@ -230,6 +230,67 @@ fn decide_one(
 pub const SUMMARY_INPUT_MAX_BYTES: usize = 48 * 1024;
 pub const SUMMARY_OUTPUT_MAX_BYTES: usize = 8 * 1024;
 
+/// Only canonical, secret-free diagnostics leave the CLI boundary. Raw
+/// provider errors may echo arbitrary credential values or prompt contents.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UtilityFailure {
+    NotLoggedIn, OrgDisabled, NoUsableAccount, RateLimited, Billing,
+    Timeout, EmptyResponse, BinaryMissing, Configuration, Execution,
+}
+
+impl UtilityFailure {
+    pub fn from_error(error: &str) -> Self {
+        use crate::channel_reply::{classify_cli_failure, FailureReason};
+        if error.starts_with("account_config_unavailable:") { return Self::Configuration; }
+        if error.starts_with("no_usable_account:") { return Self::NoUsableAccount; }
+        if crate::channel_reply::auth_failure_kind_hint(error) == Some("org_disabled") {
+            return Self::OrgDisabled;
+        }
+        match classify_cli_failure(error) {
+            FailureReason::AuthFailed => Self::NotLoggedIn,
+            FailureReason::NoAccounts | FailureReason::AccountsCoolingDownLong
+                | FailureReason::AccountsCoolingDownShort | FailureReason::AccountsCoolingDownUnknown => Self::NoUsableAccount,
+            FailureReason::RateLimited => Self::RateLimited,
+            FailureReason::Billing => Self::Billing,
+            FailureReason::Timeout | FailureReason::TimeoutTotal | FailureReason::TimeoutNoProgress => Self::Timeout,
+            FailureReason::EmptyResponse => Self::EmptyResponse,
+            FailureReason::BinaryMissing => Self::BinaryMissing,
+            _ => Self::Execution,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "not_logged_in", Self::OrgDisabled => "org_disabled",
+            Self::NoUsableAccount => "no_usable_account", Self::RateLimited => "rate_limited",
+            Self::Billing => "billing", Self::Timeout => "timeout", Self::EmptyResponse => "empty_output",
+            Self::BinaryMissing => "binary_missing", Self::Configuration => "account_config_unavailable",
+            Self::Execution => "execution_failed",
+        }
+    }
+
+    // Keep classifier-recognizable phrases for the shared rotation loop.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "not_logged_in: Not logged in or authentication_failed",
+            Self::OrgDisabled => "org_disabled: oauth_org_not_allowed",
+            Self::NoUsableAccount => "no_usable_account: no accounts available",
+            Self::RateLimited => "rate_limited: rate limit exceeded",
+            Self::Billing => "billing: insufficient credits",
+            Self::Timeout => "timeout: Claude CLI hard timeout",
+            Self::EmptyResponse => "empty_output: Empty response from utility call",
+            Self::BinaryMissing => "binary_missing: claude CLI not found",
+            Self::Configuration => "account_config_unavailable: account configuration could not be loaded",
+            Self::Execution => "execution_failed: utility process failed",
+        }
+    }
+
+    fn credential_related(self) -> bool {
+        matches!(self, Self::NotLoggedIn | Self::OrgDisabled | Self::NoUsableAccount | Self::Configuration)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryFailure {
@@ -240,6 +301,7 @@ pub enum SummaryFailure {
     EmptyInput,
     ReadState,
     Utility,
+    UtilityReason(UtilityFailure),
     Store,
     Budget,
     /// RM-205: no service may run this employee's background work. A clean
@@ -259,6 +321,7 @@ impl SummaryFailure {
             Self::EmptyInput => "empty_input",
             Self::ReadState => "read_state",
             Self::Utility => "utility",
+            Self::UtilityReason(reason) => reason.as_str(),
             Self::Store => "store",
             Self::Budget => "budget",
         }
@@ -324,7 +387,48 @@ pub fn rolling_summary_input(previous: &str, transcript: &str) -> String {
 /// migration. Reads fail closed. Atomic replacement and the sidecar lock keep
 /// concurrent background lanes from corrupting each other's state.
 #[derive(Default, Serialize, Deserialize)]
-struct RetryState { failures: u32, next_retry_at: i64 }
+#[serde(default)]
+struct RetryState {
+    failures: u32,
+    next_retry_at: i64,
+    agent_id: String,
+    last_failure: Option<SummaryFailure>,
+    last_attempt_at: i64,
+    credential_revision: u64,
+}
+
+static CREDENTIAL_REVISIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>>
+    = std::sync::OnceLock::new();
+
+/// Called on account writes/cache reload. Revisions are scoped to the home,
+/// so another instance's account changes cannot reset this instance's retries.
+pub(crate) fn accounts_changed(home: &std::path::Path) {
+    let now = (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(1);
+    if let Ok(mut revisions) = CREDENTIAL_REVISIONS.get_or_init(Default::default).lock() {
+        let revision = revisions.entry(home.to_owned()).or_default();
+        *revision = now.max(revision.saturating_add(1));
+    }
+}
+
+fn credential_revision(home: &std::path::Path) -> u64 {
+    let mut paths = vec![home.join("config.toml")];
+    if let Some(host) = dirs::home_dir() {
+        paths.push(host.join(".claude.json"));
+        paths.push(host.join(".claude/.credentials.json"));
+    }
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        paths.push(std::path::PathBuf::from(dir).join(".credentials.json"));
+    }
+    let revision = CREDENTIAL_REVISIONS.get_or_init(Default::default).lock().ok()
+        .and_then(|revisions| revisions.get(home).copied()).unwrap_or(0);
+    paths.into_iter().filter_map(|path| std::fs::metadata(path).ok()?.modified().ok()?
+        .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64))
+        .fold(revision, u64::max)
+}
+
+fn retry_ready(state: &RetryState, now: i64, revision: u64) -> bool {
+    state.next_retry_at <= now || revision > state.credential_revision
+}
 
 type RetryMap = std::collections::BTreeMap<String, RetryState>;
 
@@ -387,7 +491,9 @@ fn summary_retry_ready_now(home: &std::path::Path, session: &str, lane: &str) ->
 
 fn summary_retry_ready_with_wait(home: &std::path::Path, session: &str, lane: &str, wait: std::time::Duration) -> bool {
     let key = format!("{lane}:{session}");
-    match retry_state_with_wait(home, false, wait, |states| states.get(&key).is_none_or(|s| s.next_retry_at <= chrono::Utc::now().timestamp())) {
+    let revision = credential_revision(home);
+    match retry_state_with_wait(home, false, wait, |states| states.get(&key)
+        .is_none_or(|s| retry_ready(s, chrono::Utc::now().timestamp(), revision))) {
         Ok(ready) => ready,
         Err(error) => {
             tracing::warn!(session_id = session, lane, reason = "read_state", %error, "summary retry state unavailable");
@@ -406,33 +512,83 @@ pub async fn summary_retry_ready_async(home: &std::path::Path, session: &str, la
 
 /// Persistence may wait up to 250 ms, but never on an async runtime worker.
 pub async fn summary_attempt_finished_async(home: &std::path::Path, session: &str, lane: &str, failure: Option<SummaryFailure>) {
-    let (home, session, lane) = (home.to_owned(), session.to_owned(), lane.to_owned());
+    summary_attempt_finished_for_agent_async(home, session, lane, "", failure).await;
+}
+
+pub async fn summary_attempt_finished_for_agent_async(
+    home: &std::path::Path, session: &str, lane: &str, agent: &str, failure: Option<SummaryFailure>,
+) {
+    let (home, session, lane, agent) = (home.to_owned(), session.to_owned(), lane.to_owned(), agent.to_owned());
     if let Err(error) = tokio::task::spawn_blocking(move || {
-        summary_attempt_finished(&home, &session, &lane, failure);
+        summary_attempt_finished_for_agent(&home, &session, &lane, &agent, failure);
     }).await {
         tracing::warn!(%error, reason = "store", "summary retry state task failed");
     }
 }
 
 pub fn summary_attempt_finished(home: &std::path::Path, session: &str, lane: &str, failure: Option<SummaryFailure>) {
+    summary_attempt_finished_for_agent(home, session, lane, "", failure);
+}
+
+fn summary_attempt_finished_for_agent(home: &std::path::Path, session: &str, lane: &str, agent: &str, failure: Option<SummaryFailure>) {
+    let revision = credential_revision(home);
     let key = format!("{lane}:{session}");
     let result = retry_state(home, true, |states| {
         if let Some(reason) = failure {
             let state = states.entry(key).or_default();
+            if revision > state.credential_revision { state.failures = 0; }
             state.failures = state.failures.saturating_add(1);
-            state.next_retry_at = chrono::Utc::now().timestamp() + summary_retry_delay(state.failures);
+            state.credential_revision = revision;
+            state.last_attempt_at = chrono::Utc::now().timestamp();
+            state.agent_id = agent.to_owned();
+            state.last_failure = Some(reason);
+            // Keychain login changes need not touch a credential file. Retry
+            // auth failures by the next ten-minute scheduler pass regardless.
+            let delay = match reason {
+                SummaryFailure::UtilityReason(r) if r.credential_related() => 60,
+                _ => summary_retry_delay(state.failures),
+            };
+            state.next_retry_at = state.last_attempt_at + delay;
             if reason == SummaryFailure::Unavailable {
                 tracing::debug!(session_id = session, lane, next_retry_at = state.next_retry_at,
                     "conversation summary skipped: background work unavailable for this employee; history retained");
             } else {
                 tracing::warn!(session_id = session, lane, reason = reason.as_str(),
-                    failures = state.failures, next_retry_at = state.next_retry_at, "conversation summary failed; history retained");
+                    failures = state.failures, next_retry_at = state.next_retry_at,
+                    message = match reason { SummaryFailure::UtilityReason(r) => r.message(), _ => reason.as_str() },
+                    "conversation summary failed; history retained");
             }
         } else { states.remove(&key); }
     });
     if let Err(error) = result {
         tracing::warn!(session_id = session, lane, reason = "store", %error, "summary retry state write failed");
     }
+}
+
+/// Admin-only projection. No session ids, raw provider output or paths are
+/// exposed. Missing state is empty; unreadable/corrupt state is an error.
+pub(crate) fn background_failures(home: &std::path::Path) -> Result<serde_json::Value, String> {
+    let path = home.join("session_summary_retry.json");
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({"failures": []})),
+        Err(_) => return Err("Background job status unavailable".into()),
+    };
+    let states: RetryMap = serde_json::from_slice(&bytes)
+        .map_err(|_| "Background job status unavailable".to_owned())?;
+    let mut rows = Vec::new();
+    for (key, state) in states {
+        if state.failures == 0 || state.last_failure == Some(SummaryFailure::Unavailable) { continue; }
+        let job = match key.split_once(':').map(|(lane, _)| lane) {
+            Some("async") => "summary", Some("compression") => "compression",
+            Some("bisect") => "history_summary", Some("title") => "title", _ => continue,
+        };
+        let reason = state.last_failure.map(SummaryFailure::as_str).unwrap_or("utility");
+        rows.push(serde_json::json!({"job": job, "agent_id": state.agent_id,
+            "reason": reason, "count": state.failures, "last_time": state.last_attempt_at}));
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse(row["last_time"].as_i64().unwrap_or(0)));
+    Ok(serde_json::json!({"failures": rows}))
 }
 
 /// Build the prompt sent to Haiku for one summarization. Pinned in
@@ -483,6 +639,56 @@ mod tests {
             role: if i % 2 == 0 || i + 1 == count { "user" } else { "assistant" }.into(),
             content: format!("recent raw row {i}"), tokens: 1, timestamp: String::new(),
         }).collect()
+    }
+
+    #[test]
+    fn account_changes_release_persisted_backoff_and_restart_failure_count() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for _ in 0..4 {
+            summary_attempt_finished_for_agent(home.path(), "session", "async", "worker",
+                Some(SummaryFailure::UtilityReason(UtilityFailure::Execution)));
+        }
+        assert!(!summary_retry_ready(home.path(), "session", "async"));
+        accounts_changed(other.path());
+        assert!(!summary_retry_ready(home.path(), "session", "async"));
+        accounts_changed(home.path());
+        assert!(summary_retry_ready(home.path(), "session", "async"));
+        summary_attempt_finished_for_agent(home.path(), "session", "async", "worker",
+            Some(SummaryFailure::UtilityReason(UtilityFailure::NotLoggedIn)));
+        let rows = background_failures(home.path()).unwrap();
+        assert_eq!(rows["failures"][0]["count"], 1);
+        let states: RetryMap = serde_json::from_slice(&std::fs::read(home.path().join("session_summary_retry.json")).unwrap()).unwrap();
+        assert_eq!(states["async:session"].next_retry_at - states["async:session"].last_attempt_at, 60);
+    }
+
+    #[test]
+    fn utility_reason_survives_persistence_without_provider_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        let raw = "authentication_failed: credential=private-fixture-credential prompt=private-conversation";
+        let reason = UtilityFailure::from_error(raw);
+        assert_eq!(reason, UtilityFailure::NotLoggedIn);
+        summary_attempt_finished_for_agent(home.path(), "private-session", "compression", "worker",
+            Some(SummaryFailure::UtilityReason(reason)));
+        let raw_state = std::fs::read_to_string(home.path().join("session_summary_retry.json")).unwrap();
+        assert!(!raw_state.contains("private-fixture-credential"));
+        assert!(!raw_state.contains("private-conversation"));
+        let status = background_failures(home.path()).unwrap();
+        let row = &status["failures"][0];
+        assert_eq!(row["reason"], "not_logged_in");
+        assert_eq!(row["agent_id"], "worker");
+        assert_eq!(row["job"], "compression");
+        assert!(row["last_time"].as_i64().unwrap() > 0);
+        assert!(!status.to_string().contains("private-session"));
+        summary_attempt_finished_for_agent(home.path(), "private-session", "compression", "worker", None);
+        assert_eq!(background_failures(home.path()).unwrap()["failures"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn background_status_refuses_corrupt_state() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("session_summary_retry.json"), "not JSON").unwrap();
+        assert!(background_failures(home.path()).is_err());
     }
 
     #[test]
@@ -678,8 +884,8 @@ mod tests {
         let path = home.path().join("session_summary_retry.json");
         let now = chrono::Utc::now().timestamp();
         let mut states = RetryMap::new();
-        states.insert("stale:session".into(), RetryState { failures: 1, next_retry_at: now - RETRY_STATE_MAX_AGE_SECONDS - 1 });
-        states.insert("recent:session".into(), RetryState { failures: 2, next_retry_at: now - 10 });
+        states.insert("stale:session".into(), RetryState { failures: 1, next_retry_at: now - RETRY_STATE_MAX_AGE_SECONDS - 1, ..Default::default() });
+        states.insert("recent:session".into(), RetryState { failures: 2, next_retry_at: now - 10, ..Default::default() });
         std::fs::write(&path, serde_json::to_vec(&states).unwrap()).unwrap();
         summary_attempt_finished(home.path(), "write", "async", None);
         let states: RetryMap = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -693,7 +899,7 @@ mod tests {
         let path = home.path().join("session_summary_retry.json");
         let now = chrono::Utc::now().timestamp();
         let states: RetryMap = (0..=RETRY_STATE_MAX_ENTRIES)
-            .map(|i| (format!("session:{i}"), RetryState { failures: 1, next_retry_at: now + i as i64 }))
+            .map(|i| (format!("session:{i}"), RetryState { failures: 1, next_retry_at: now + i as i64, ..Default::default() }))
             .collect();
         std::fs::write(&path, serde_json::to_vec(&states).unwrap()).unwrap();
         summary_attempt_finished(home.path(), "write", "async", None);

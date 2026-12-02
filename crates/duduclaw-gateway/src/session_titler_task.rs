@@ -7,8 +7,9 @@
 //! re-titles a session again after enough new turns accumulate.
 //!
 //! Mirrors [`crate::session_summarizer_task`]'s shape: 10-min tick, per-tick
-//! cap, per-session error isolation, `run_utility_prompt` dispatch (account
-//! rotator + provider config handled there). Existing session owners use their
+//! cap, per-session error isolation, `run_prepared_utility_prompt` dispatch (account
+//! selection handled there; Claude uses strict employee pools, then default
+//! login/API-key fallback, with tool-free utility arguments). Session owners use their
 //! own utility runtime; absent owners use global settings, invalid owners are refused.
 //!
 //! Cost guards:
@@ -217,6 +218,8 @@ pub(crate) async fn tick_once(
             home_dir, &c.agent_id, &[], title_one(session_manager, home_dir, c),
         ).await {
             Ok(title) => {
+                crate::session_summarizer::summary_attempt_finished_for_agent_async(
+                    home_dir, &c.session_id, "title", &c.agent_id, None).await;
                 info!(session_id = %c.session_id, title = %title, "titler: persisted title")
             }
             // RM-205: no service for this employee's background work.
@@ -224,11 +227,14 @@ pub(crate) async fn tick_once(
                 session_id = %c.session_id,
                 "titler: background work unavailable for this employee; skipped"
             ),
-            Err(e) => warn!(
-                session_id = %c.session_id,
-                error = %e,
-                "titler: session-level failure (continuing with next)"
-            ),
+            Err(e) => {
+                let reason = crate::session_summarizer::UtilityFailure::from_error(&e);
+                crate::session_summarizer::summary_attempt_finished_for_agent_async(
+                    home_dir, &c.session_id, "title", &c.agent_id,
+                    Some(crate::session_summarizer::SummaryFailure::UtilityReason(reason))).await;
+                warn!(session_id = %c.session_id, reason = reason.as_str(), message = reason.message(),
+                    "titler: session-level failure (continuing with next)");
+            }
         }
     }
 }

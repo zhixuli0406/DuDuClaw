@@ -199,6 +199,10 @@ impl NightLlm for RotatedNightLlm {
         let agent_dir = crate::budget::agent_dir_for_id(&self.home_dir, &self.agent_id);
         crate::budget::gate_before_spawn(&self.home_dir, Some(&agent_dir), &self.agent_id, "night")
             .await.map_err(|e| e.to_string())?;
+        // An empty employee id is genuinely agent-less. A named employee's
+        // missing configuration is refused rather than broadening its pool.
+        let account_pool = crate::runtime::load_utility_account_pool(
+            (!self.agent_id.is_empty()).then_some(agent_dir.as_path()))?;
         let caps = night_capabilities();
         // ── 1) Rotated Claude CLI (subscription quota first) ──
         let cli_err = match crate::channel_reply::call_claude_cli_rotated(
@@ -211,7 +215,7 @@ impl NightLlm for RotatedNightLlm {
             Some(&caps), // capabilities — locked down: night needs NO tools
             None,        // session_id — single-shot, no multi-turn session
             &[],         // conversation_history — prompts are self-contained
-            &[],         // account_pool — system-level utility call, no agent pool
+            &account_pool, // employee pool, or empty only for an agent-less call
             None,        // P1/WP-3 effort: resolved from the agent dir in the callee
             crate::runtime_dispatch::SpawnPurpose::Utility, // zero-tool allowlist above
         )
