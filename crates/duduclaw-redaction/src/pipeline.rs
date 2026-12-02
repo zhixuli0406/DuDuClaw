@@ -212,7 +212,10 @@ impl RedactionPipeline {
         } else {
             &self.session_salt[..]
         };
-        let hash = token::session_hash(salt, original.as_bytes());
+        // Canonicalise only the HMAC input. Keep the existing salt derivation
+        // and unprefixed HMAC so already-canonical values retain their tokens.
+        let normalized = crate::normalize::normalize(rule.category(), original);
+        let hash = token::session_hash(salt, normalized.as_bytes());
         let tok = Token::new(rule.category(), &hash)?;
 
         let session_for_vault = if rule.cross_session_stable() {
@@ -767,6 +770,118 @@ mod tests {
             24,
         );
         (pipeline, tmp)
+    }
+
+    #[test]
+    fn normalize_text_and_structured_tokens_match_legacy_goldens() {
+        // Independent pre-normalisation HMAC vectors: root [7; 32], labels
+        // "session:s1" / "stable", no version prefix or encryption sub-key.
+        let cases = [
+            ("TW_MOBILE", "0912345678", "+８８６（０）９１２-３４５-６７８",
+                "04d26fa74ed191a58e7f37505255d68b", "51761e6f18d299a4acf62b6f4068d261"),
+            ("TW_LANDLINE", "0223456789", "(02)2345-6789",
+                "15ffa24a5ca3be65e7750ebb4d000e6a", "79b138b6d060fca511d796d8f43053a1"),
+            ("EMAIL", "alice@acme.com", " Alice@Acme.COM ",
+                "3c21a887a0dee82d126449d02eb6fbf4", "22851681091702f6aa0bb5858d8149c6"),
+            ("TW_ID", "A123456789", " a 123456789 ",
+                "0db231905a6053a968aa4cf3b21e90ce", "3780a4ad8dac393dcea79e9ab3809609"),
+            ("CREDIT_CARD", "4111111111111111", "４１１１-１１１１-１１１１-１１１１",
+                "d754d0d992833a69c9334bc1d5a58ab2", "5ce92866703341e3fd2052a302f5feba"),
+            ("TW_NHI", "123456789012", "１２３４ ５６７８ ９０１２",
+                "6f50eafbe6a931f442dfed1ea05b2b8a", "122216e37c522970d2c1c0251c2eeca6"),
+            ("TW_BIZ_ID", "12345678", "１２３４-５６７８",
+                "5a0eeec7c33c689d4339a152eb7430a7", "ed921aad3aa2104ed2980a4afffd8c50"),
+            ("PERSON", "王小明", "\u{3000}王小明\u{3000}",
+                "ad40504133d6e122cc052e3e88eaba83", "299580b0583565c0ebd8a47a5366bb96"),
+        ];
+        let source = Source::ToolResult { tool_name: "x".into() };
+        for (category, canonical, formatted, session_hash, stable_hash) in cases {
+            for stable in [false, true] {
+                let mut text_rule = email_rule(50);
+                text_rule.category = category.into();
+                text_rule.cross_session_stable = stable;
+                // Match the complete synthetic value independently of P1/P2
+                // detection rules; this test exercises the shared mint path.
+                text_rule.kind = RuleKind::Regex { pattern: r"(?s)^.+$".into() };
+                let mut field_rule = json_path_rule("field", &["$.value"], Some("x"), &[]);
+                field_rule.category = category.into();
+                field_rule.cross_session_stable = stable;
+                let (p, tmp) = build_pipeline(vec![text_rule, field_rule], Some("s1"));
+                std::fs::write(tmp.path().join("agnes.key"), [7u8; 32]).unwrap();
+                let expected = format!("<REDACT:{category}:{}>", if stable { stable_hash } else { session_hash });
+                let canonical_out = p.redact(canonical, &source).unwrap();
+                assert_eq!(canonical_out.redacted_text, expected);
+                let formatted_out = p.redact(formatted, &source).unwrap();
+                assert_eq!(formatted_out.redacted_text, expected);
+                assert_eq!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), formatted);
+
+                let mut value = serde_json::json!({"value": canonical});
+                let tokens = p.redact_value(&mut value, &ToolContext::new("x")).unwrap();
+                assert_eq!(tokens, canonical_out.tokens_written);
+                assert_eq!(value["value"], expected);
+                // INSERT OR REPLACE retains the latest original formatting.
+                assert_eq!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), canonical);
+                let mut value = serde_json::json!({"value": formatted});
+                assert_eq!(p.redact_value(&mut value, &ToolContext::new("x")).unwrap(), tokens);
+                assert_eq!(value["value"], expected);
+                assert_eq!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), formatted);
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_invalid_values_stay_distinct_and_old_tokens_restore() {
+        let mut rule = email_rule(50);
+        rule.category = "TW_MOBILE".into();
+        rule.kind = RuleKind::Regex { pattern: r"(?s)^.+$".into() };
+        let (p, _tmp) = build_pipeline(vec![rule], Some("s1"));
+        let source = Source::ToolResult { tool_name: "x".into() };
+        let old_original = "0912-345-678";
+        let old_hash = token::session_hash(&p.session_salt, old_original.as_bytes());
+        let old_token = Token::new("TW_MOBILE", &old_hash).unwrap();
+        p.vault.insert_mapping(old_token.as_str(), old_original, "agnes", Some("s1"),
+            "TW_MOBILE", "legacy", &RestoreScope::Owner, false, 24).unwrap();
+        let new = p.redact(old_original, &source).unwrap();
+        assert_ne!(old_token, new.tokens_written[0]);
+        assert_eq!(p.restore(old_token.as_str(), &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), old_original);
+        let a = p.redact("0912/345678", &source).unwrap();
+        let b = p.redact("0912😀345678", &source).unwrap();
+        assert_ne!(a.tokens_written[0], b.tokens_written[0]);
+        assert_ne!(a.tokens_written[0], new.tokens_written[0]);
+        assert_ne!(b.tokens_written[0], new.tokens_written[0]);
+    }
+
+    #[test]
+    fn cross_session_normalized_tokens_keep_employee_isolation() {
+        let mut rule = email_rule(50);
+        rule.cross_session_stable = true;
+        let (p1, _tmp) = build_pipeline(vec![rule], Some("s1"));
+        let p2 = RedactionPipeline::new(p1.engine.clone(), p1.vault.clone(), p1.audit.clone(),
+            "agnes", Some("s2".into()), &[7u8; 32], SourcePolicy::default(), 24);
+        let p3 = RedactionPipeline::new(p1.engine.clone(), p1.vault.clone(), p1.audit.clone(),
+            "bob", Some("s2".into()), &[8u8; 32], SourcePolicy::default(), 24);
+        let source = Source::ToolResult { tool_name: "x".into() };
+        let a = p1.redact("Alice@Acme.COM", &source).unwrap();
+        let b = p2.redact("alice@acme.com", &source).unwrap();
+        let c = p3.redact("alice@acme.com", &source).unwrap();
+        assert_eq!(a.tokens_written, b.tokens_written);
+        assert_ne!(a.tokens_written, c.tokens_written);
+        assert_eq!(p2.restore(&a.redacted_text, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), "alice@acme.com");
+        assert!(p3.vault.lookup_mapping(a.tokens_written[0].as_str(), "bob", Some("s2")).unwrap().is_none());
+    }
+
+    #[test]
+    fn normalize_vault_failure_returns_error_without_redact_audit() {
+        let (mut p, tmp) = build_pipeline(vec![email_rule(50)], Some("s1"));
+        let audit = Arc::new(RecordingAuditSink::default());
+        p.audit = audit.clone();
+        // A corrupt root must not fall back to returning plaintext or tokens.
+        std::fs::write(tmp.path().join("agnes.key"), [0u8; 1]).unwrap();
+        let source = Source::ToolResult { tool_name: "x".into() };
+        assert!(p.redact("Alice@Acme.COM", &source).is_err());
+        let mut value = serde_json::json!({"value": "Alice@Acme.COM"});
+        assert!(p.redact_value(&mut value, &ToolContext::new("x")).is_err());
+        assert!(audit.events.lock().unwrap().is_empty());
     }
 
     #[test]
