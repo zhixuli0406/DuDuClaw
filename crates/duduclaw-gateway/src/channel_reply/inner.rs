@@ -1881,7 +1881,8 @@ async fn build_reply_with_session_inner_impl(
     // Group history follows the same user-side reference path as retrieved
     // passages, outside the system prompt and durable conversation history.
     let group_context = super::group_buffer::prompt(ctx).await;
-    let quote_context = crate::conversation_ledger::quote::current_context_in_session(&ctx.home_dir, session_id).await;
+    let mut quote_context = crate::conversation_ledger::quote::current_context_in_session(&ctx.home_dir, session_id).await;
+    quote_context.push_prompt(&crate::conversation_ledger::quote::thread_context(&ctx.home_dir, session_id).await);
     let group_user_part = crate::session_notice::compose_current_message(
         &sanitized_text, &quote_context, &group_context,
     );

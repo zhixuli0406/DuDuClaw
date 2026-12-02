@@ -68,6 +68,7 @@ async fn route(
         payload,
         &provider.token,
         "UBOT",
+        "T1",
         &fixture.ctx,
         &http,
         None,

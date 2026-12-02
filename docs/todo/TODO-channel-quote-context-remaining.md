@@ -22,6 +22,10 @@
 | Feishu | `message.parent_id` / `root_id` / `thread_id` | 只收 `content`，未宣告 | `GET /im/v1/messages/{id}` 拉原文；注意租戶權限 scope |
 | Google Chat | `message.quotedMessageMetadata` | 165-P10 已接驗證快照、本機 app 收據與受限 `spaces.messages.get`；實作待驗證 | 同 space／thread／session／app，5 秒、256 KiB、每輪一次；失敗固定占位。bot 無本機收據不取原文；快照欄位與真機待驗證。 |
 | Slack（thread 深度） | `conversations.replies` | thread_ts 只當 session key；thread 內歷史靠 session 記憶 | 使用者在 bot 未參與過的舊 thread 中 @bot 時看不到前文——評估首次進入 thread 時抓 N 則歷史 |
+| LINE | `message.quotedMessageId` | 已接本機 `message_session_map`；只取同通道、同基底對話的可見且未撤回訊息 | 165-P8 實作待驗證：一般回覆與入站訊息記錄平台 id；已有通知收據也可引用。查不到（包括 `/new` 後）固定標示「使用者引用了一則較早的訊息，內容無法取得」。未叫 bot 的群組訊息不新增 session 紀錄。 |
+| Feishu | `message.parent_id` / `root_id` / `thread_id` | 165-P11 已接父訊息 API 與具範圍收據，待測試／活驗 | 核對租戶、聊天、根訊息與討論串；非文字占位，錯誤使用固定無法取得提示。 |
+| Google Chat | `message.quotedMessageMetadata` | 只用 `thread.name` 掛回覆 | `spaces.messages.get` 拉原文；同時評估 thread 歷史（`spaces.messages.list`）要不要抓 |
+| Slack（thread 父訊息） | `conversations.replies` | 165-P11 已接一則父訊息，待測試／活驗 | workspace、channel、thread 與目前員工 session 限定；API 失敗不加區塊。N 則歷史不在本包範圍。 |
 
 ### 平台不提供引用資訊（記錄在案，無法修）
 
