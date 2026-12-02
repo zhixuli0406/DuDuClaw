@@ -1,0 +1,191 @@
+//! Full-mode channel annotations must not change transcript authority or scope.
+use super::*;
+use crate::session::SessionManager;
+use duduclaw_auth::{AccessLevel, UserRole};
+use rusqlite::params;
+
+const OWN: &str = "telegram:123#agent:sales";
+const OTHER: &str = "telegram:1234";
+const WEB: &str = "webchat:webchat:owner:conversation";
+const BEFORE: &str = "2026-01-01T00:00:00+00:00";
+const AFTER: &str = "2026-12-02T02:00:00+00:00";
+
+struct Fixture {
+    home: tempfile::TempDir,
+    handler: MethodHandler,
+    db: Arc<UserDb>,
+    sessions: Arc<SessionManager>,
+    user: UserContext,
+}
+
+async fn fixture(admin: bool) -> Fixture {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[people]\n").unwrap();
+    let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
+    let user = db.create_user("reader@test.invalid", "Reader", "Test-Password-12345",
+        if admin { UserRole::Admin } else { UserRole::Employee }).unwrap();
+    db.bind_agent(&user.id, "sales", AccessLevel::Owner).unwrap();
+    db.bind_channel_identity(&user.id, "telegram", "123", true).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+    let verified = chrono::DateTime::parse_from_rfc3339("2026-12-02T01:00:00+00:00").unwrap().timestamp_micros();
+    conn.execute("UPDATE channel_identities SET verified_at=?1", [verified]).unwrap();
+    let user = db.live_user_context(&user.id).unwrap().unwrap();
+    let handler = MethodHandler::new(home.path().into()).await;
+    handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
+    handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"full-channel-test-secret-32-bytes!!"))).await;
+    let sessions = Arc::new(SessionManager::new(&home.path().join("sessions.db")).unwrap());
+    let registry = Arc::new(RwLock::new(duduclaw_agent::AgentRegistry::new(home.path().join("agents"))));
+    let (tx, _) = tokio::sync::broadcast::channel(16);
+    handler.set_reply_ctx(Arc::new(crate::channel_reply::ReplyContext::new(
+        registry, home.path().into(), sessions.clone(), Arc::new(RwLock::new(HashMap::new())), tx,
+    ))).await;
+    {
+        let conn = sessions.acquire().await;
+        for (id, kind) in [
+            (OWN, Some("channel")), (OTHER, Some("channel")),
+            ("telegram:-100123", Some("channel")), ("discord:123", Some("channel")),
+            ("unrecognised:123", Some("channel")), (WEB, Some("webchat_user")),
+            ("telegram:123", Some("unknown")), ("telegram:999", None),
+            ("cron:sales", Some("internal")),
+        ] {
+            conn.execute("INSERT INTO sessions(id,agent_id,last_active,created_at,origin_kind,owner_user_id,title) VALUES (?1,'sales',?2,?2,?3,?4,'保留原始標題')",
+                params![id, AFTER, kind, user.user_id]).unwrap();
+            for (stamp, content) in [(BEFORE, "綁定前的全文"), (AFTER, "綁定後的全文")] {
+                conn.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES (?1,'user',?2,?3)",
+                    params![id, content, stamp]).unwrap();
+            }
+        }
+    }
+    Fixture { home, handler, db, sessions, user }
+}
+
+fn payload(frame: WsFrame) -> Value {
+    match frame {
+        WsFrame::Response { ok: true, payload: Some(body), .. } => body,
+        other => panic!("expected success: {other:?}"),
+    }
+}
+
+fn assert_denied(frame: WsFrame) {
+    assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+}
+
+fn row<'a>(body: &'a Value, id: &str) -> &'a Value {
+    body["sessions"].as_array().unwrap().iter().find(|row| row["session_id"] == id).unwrap()
+}
+
+async fn list(f: &Fixture, archived: bool) -> Value {
+    payload(f.handler.handle_chat_sessions_list(json!({"agent_id":"sales", "archived":archived}), &f.user).await)
+}
+
+async fn history(f: &Fixture, id: &str) -> Value {
+    payload(f.handler.handle_chat_sessions_history(json!({"session_id":id}), &f.user).await)
+}
+
+#[tokio::test]
+async fn full_channel_admin_and_owner_lists_preserve_rows_and_webchat() {
+    for admin in [true, false] {
+        let f = fixture(admin).await;
+        for archived in [false, true] {
+            if archived {
+                f.sessions.acquire().await.execute("UPDATE sessions SET archived_at=?1,archive_reason='retention'", [AFTER]).unwrap();
+            }
+            let expected = f.sessions.list_sessions_in(Some("sales"), 100, archived).await.unwrap();
+            let body = list(&f, archived).await;
+            let rows = body["sessions"].as_array().unwrap();
+            assert_eq!(rows.len(), expected.len());
+            for (actual, expected) in rows.iter().zip(expected) {
+                assert_eq!(actual["session_id"], expected.id);
+                assert_eq!(actual["title"], expected.title);
+                assert_eq!(actual["turns"], expected.turn_count);
+                assert_eq!(actual["archived"], archived);
+                if archived { assert_eq!(actual["archive_reason"], "retention"); }
+            }
+            for id in [OWN, OTHER, "telegram:-100123", "discord:123", "unrecognised:123"] {
+                let channel = row(&body, id);
+                assert_eq!(channel["read_only"], true);
+                assert_eq!(channel["own_channel"], id == OWN);
+                assert_eq!(channel["continue_available"], id == OWN);
+            }
+            assert_eq!(row(&body, OWN)["channel"], "telegram");
+            assert_eq!(row(&body, "discord:123")["channel"], "discord");
+            assert!(row(&body, "unrecognised:123")["channel"].is_null());
+            for id in [WEB, "telegram:123", "telegram:999", "cron:sales"] {
+                for key in ["channel", "read_only", "own_channel", "continue_available"] {
+                    assert!(row(&body, id).get(key).is_none(), "{id}: {key}");
+                }
+            }
+            // Added metadata carries only a channel name and booleans, not a
+            // binding, verification timestamp or private recipient identifier.
+            assert_eq!(row(&body, OWN).as_object().unwrap().len(), if archived { 13 } else { 12 });
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_channel_history_is_read_only_without_a_binding_cutoff() {
+    for admin in [true, false] {
+        let f = fixture(admin).await;
+        for id in [OWN, OTHER, "telegram:-100123", "discord:123", "unrecognised:123"] {
+            let body = history(&f, id).await;
+            assert_eq!(body["privacy_mode"], "full_channel");
+            assert_eq!(body["read_only"], true);
+            assert_eq!(body["own_channel"], id == OWN);
+            assert_eq!(body["continue_available"], id == OWN);
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+            assert_eq!(body["messages"][0]["content"], "綁定前的全文");
+            assert_eq!(body["messages"][1]["content"], "綁定後的全文");
+        }
+        let web = history(&f, WEB).await;
+        assert_eq!(web.as_object().unwrap().len(), 3);
+        assert_eq!(web["session_id"], WEB);
+        assert_eq!(web["messages"].as_array().unwrap().len(), 2);
+        if admin {
+            let unscoped = payload(f.handler.handle_chat_sessions_list(json!({}), &f.user).await);
+            assert_eq!(unscoped["sessions"].as_array().unwrap().len(), 9);
+            assert_eq!(row(&unscoped, OWN)["read_only"], true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_channel_ownership_fails_closed_without_hiding_full_history() {
+    let f = fixture(false).await;
+    for config in ["[people]\nown_channel_history=false", "[people]\nown_channel_history='bad'", "[people"] {
+        std::fs::write(f.home.path().join("config.toml"), config).unwrap();
+        let body = list(&f, false).await;
+        assert_eq!(body["sessions"].as_array().unwrap().len(), 9);
+        assert_eq!(row(&body, OWN)["own_channel"], false);
+        let body = history(&f, OWN).await;
+        assert_eq!(body["privacy_mode"], "full_channel");
+        assert_eq!(body["continue_available"], false);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    }
+    std::fs::write(f.home.path().join("config.toml"), "[people]\n").unwrap();
+    assert_eq!(row(&list(&f, false).await, OWN)["own_channel"], true);
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    conn.execute("UPDATE channel_identities SET verified_at=9223372036854775807", []).unwrap();
+    assert_eq!(row(&list(&f, false).await, OWN)["own_channel"], false);
+    conn.execute("ALTER TABLE channel_identities RENAME TO unavailable_bindings", []).unwrap();
+    assert_eq!(history(&f, OWN).await["own_channel"], false);
+}
+
+#[tokio::test]
+async fn full_channel_reassignment_and_revoked_authority_take_effect() {
+    let f = fixture(false).await;
+    let other = f.db.create_user("other@test.invalid", "Other", "Test-Password-12345", UserRole::Employee).unwrap();
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    conn.execute("UPDATE channel_identities SET user_id=?1", [&other.id]).unwrap();
+    assert_eq!(history(&f, OWN).await["own_channel"], false);
+    f.db.set_user_status(&f.user.user_id, duduclaw_auth::UserStatus::Suspended).unwrap();
+    assert_denied(f.handler.handle_chat_sessions_list(json!({"agent_id":"sales"}), &f.user).await);
+    assert_denied(f.handler.handle_chat_sessions_history(json!({"session_id":OWN}), &f.user).await);
+}
+
+#[tokio::test]
+async fn full_channel_origin_read_error_denies_transcript() {
+    let f = fixture(true).await;
+    f.sessions.acquire().await.execute("ALTER TABLE sessions RENAME COLUMN origin_kind TO unavailable_origin", []).unwrap();
+    assert_denied(f.handler.handle_chat_sessions_list(json!({"agent_id":"sales"}), &f.user).await);
+    assert_denied(f.handler.handle_chat_sessions_history(json!({"session_id":OWN}), &f.user).await);
+}

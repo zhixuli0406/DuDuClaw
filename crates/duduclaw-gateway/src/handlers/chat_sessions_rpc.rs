@@ -4,6 +4,58 @@
 use super::*;
 use crate::history_privacy::{self as privacy, Class, Mode, handles, read};
 
+/// Presentation metadata only: Full-mode authority remains in the shared
+/// read gate. Never use an OwnChannel cutoff to restrict an existing Full read.
+struct FullChannel {
+    channel: Option<String>,
+    own_channel: bool,
+}
+
+impl FullChannel {
+    fn apply(&self, row: &mut Value) {
+        row["channel"] = json!(self.channel);
+        row["read_only"] = json!(true);
+        row["own_channel"] = json!(self.own_channel);
+        row["continue_available"] = json!(self.own_channel);
+    }
+}
+
+async fn full_channel_metadata(
+    home: std::path::PathBuf,
+    user: UserContext,
+    ids: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, FullChannel>, String> {
+    let permit = read::permit()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let conn = read::open(&home)?;
+        // An unavailable binding proof removes only the ownership annotation;
+        // it never grants access or hides a row from an existing Full reader.
+        let own = privacy::own_channel::OwnChannels::load(&home, &user).ok();
+        let mut channels = std::collections::BTreeMap::new();
+        for id in ids {
+            let origin = crate::session_origin::store::read_origin(&conn, &id)
+                .map_err(|_| "history unavailable")?;
+            if origin.as_ref().map(crate::session_origin::SessionOrigin::kind)
+                != Some(crate::session_origin::OriginKind::Channel)
+            { continue; }
+            let channel = match privacy::classify(&id, origin.as_ref(), &user.user_id) {
+                Class::External { channel } => Some(channel),
+                _ => None,
+            };
+            let own_channel = own.as_ref().is_some_and(|proof| {
+                matches!(proof.classify(&id, origin.as_ref()), Class::OwnChannel { .. })
+            });
+            // Even an inconsistent channel id must never become writable.
+            channels.insert(id, FullChannel { channel, own_channel });
+        }
+        if own.as_ref().is_some_and(|proof| proof.recheck(&home, &user).is_err()) {
+            for metadata in channels.values_mut() { metadata.own_channel = false; }
+        }
+        Ok(channels)
+    }).await.map_err(|_| "history unavailable".to_string())?
+}
+
 impl MethodHandler {
     // ── WebChat session history + resume handlers (WP3) ─────────
     //
@@ -67,6 +119,13 @@ impl MethodHandler {
         } else { Default::default() };
         match rc.session_manager.list_sessions_in(agent_filter, limit, archived).await {
             Ok(list) => {
+                let channels = match full_channel_metadata(
+                    self.home_dir.clone(), live.clone(),
+                    list.iter().filter(|s| !hidden.contains(&s.agent_id)).map(|s| s.id.clone()).collect(),
+                ).await {
+                    Ok(channels) => channels,
+                    Err(e) => return WsFrame::error_response("", &e),
+                };
                 let valid = if let Some(agent) = agent_filter {
                     self.bound_history_recheck(&live, agent, initial).is_ok()
                 } else { self.bound_history_live(&live).is_ok_and(|c|c.is_admin()) };
@@ -85,6 +144,7 @@ impl MethodHandler {
                             "lineage": s.lineage,
                             "archived": archived,
                         });
+                        if let Some(channel) = channels.get(&s.id) { channel.apply(&mut row); }
                         if archived {
                             // RM-173: `user` (cleared by its user: `/new`, a
                             // channel reset) or `retention` (inactivity).
@@ -186,6 +246,9 @@ impl MethodHandler {
                 Ok(value) => WsFrame::ok_response("", value), Err(e) => WsFrame::error_response("", &e),
             };
         }
+        // P2 supplies the cutoff-aware OwnChannel reader. Until that wiring
+        // lands, no other restricted class may fall through to Full history.
+        if class != Class::Own { return WsFrame::error_response("", "session not found"); }
 
         let admission = match crate::chat_attachments::limits::history(&self.home_dir, &live.user_id) {
             Ok(p) => std::sync::Arc::new(p), Err(e) => return WsFrame::error_response("", &e),
@@ -236,11 +299,21 @@ impl MethodHandler {
                     if let Some(kind) = &entry.notice_kind { row["notice_kind"] = json!(kind); }
                     messages.push(row);
                 }
+                let channels = if initial == Mode::Full {
+                    match full_channel_metadata(self.home_dir.clone(), live.clone(), vec![session_id.clone()]).await {
+                        Ok(channels) => channels,
+                        Err(e) => return WsFrame::error_response("", &e),
+                    }
+                } else { Default::default() };
                 if let Err(e) = self.bound_history_recheck(&live, &owner, initial) {
                     return WsFrame::error_response("", &e);
                 }
                 let mut response=json!({"session_id":session_id,"agent_id":owner,"messages":messages});
                 if initial==Mode::Filtered {response["privacy_mode"]=json!("own");response["channel"]=json!("webchat");}
+                if let Some(channel) = channels.get(&session_id) {
+                    channel.apply(&mut response);
+                    response["privacy_mode"] = json!("full_channel");
+                }
                 WsFrame::ok_response("",response)
             }
             Err(e) => WsFrame::error_response("", &format!("session history: {e}")),
@@ -400,3 +473,7 @@ impl MethodHandler {
         Ok((std::io::Cursor::new(bytes), name))
     }
 }
+
+#[cfg(test)]
+#[path = "chat_sessions_tests.rs"]
+mod tests;
