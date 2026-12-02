@@ -42,7 +42,7 @@ export function BackgroundJobFailures() {
         <CardDescription>{t('description')}</CardDescription>
       </CardHeader>
       <CardContent>
-        {failed ? <p role="alert">{t('unavailable')}</p> : rows === null ? (
+        {failed ? <p role="status">{t('unavailable')}</p> : rows === null ? (
           <p role="status">{t('loading')}</p>
         ) : rows.length === 0 ? <p>{t('empty')}</p> : (
           <ul className="space-y-4" aria-label={t('title')}>

@@ -34,7 +34,7 @@ describe('BackgroundJobFailures', () => {
   it('distinguishes unavailable status from no recorded failures', async () => {
     vi.spyOn(api.system, 'backgroundFailures').mockRejectedValue(new Error('private backend detail'));
     renderWithProviders(<BackgroundJobFailures />);
-    expect(await screen.findByRole('alert')).toHaveTextContent('Unable to load background job status.');
+    expect(await screen.findByRole('status')).toHaveTextContent('Unable to load background job status.');
     expect(screen.queryByText(/No recorded/)).not.toBeInTheDocument();
     expect(screen.queryByText(/private backend/)).not.toBeInTheDocument();
   });
