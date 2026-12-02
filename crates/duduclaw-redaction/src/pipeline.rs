@@ -248,7 +248,7 @@ impl RedactionPipeline {
         };
 
         // Persist mapping (fail-closed: the caller must drop the payload).
-        self.vault.insert_mapping_with_scope(
+        self.vault.insert_mapping_with_provenance(
             tok.as_str(),
             original,
             &self.agent_id,
@@ -259,6 +259,13 @@ impl RedactionPipeline {
             stable,
             self.vault_ttl_hours,
             token_scope,
+            if matches!(source, Source::UserChannelInput { .. })
+                && crate::egress::is_real_conversation(self.session_id.as_deref())
+            {
+                self.session_id.as_deref()
+            } else {
+                None
+            },
         )?;
 
         let (source_category, source_detail) = source_meta(source);

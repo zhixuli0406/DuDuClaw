@@ -282,6 +282,7 @@ fn alias_layer(home: &Path) -> Arc<crate::mcp_redaction::McpRedactionLayer> {
         "gmail_read".into(),
         duduclaw_redaction::ToolEgressRule {
             restore_args: duduclaw_redaction::RestoreArgsMode::Restore,
+            restore_form: Default::default(),
             audit_reveal: false,
         },
     );

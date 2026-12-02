@@ -83,6 +83,15 @@ pub enum AuditEvent {
         tool: String,
         tokens_restored: usize,
     },
+    /// Query restoration of a value supplied by this conversation's user.
+    UserSuppliedRestore {
+        agent_id: String,
+        session_id: String,
+        tool: String,
+        category: String,
+        token: String,
+        form: crate::config::RestoreForm,
+    },
     /// Vault GC tick.
     VaultGc {
         expired_marked: usize,
@@ -117,6 +126,11 @@ impl AuditEvent {
 /// Implementor of the audit sink.
 pub trait AuditSink: Send + Sync {
     fn emit(&self, event: AuditEvent);
+
+    /// Required audit: sinks without durable acknowledgment fail closed.
+    fn emit_required(&self, _event: AuditEvent) -> Result<()> {
+        Err(RedactionError::vault("required audit sink unavailable"))
+    }
 }
 
 /// JSONL file sink. Each call appends one line; the file is opened in
@@ -182,6 +196,12 @@ impl JsonlAuditSink {
 }
 
 impl AuditSink for JsonlAuditSink {
+    fn emit_required(&self, event: AuditEvent) -> Result<()> {
+        let mut record = serde_json::to_value(event)?;
+        record["ts"] = Value::String(Utc::now().to_rfc3339());
+        self.append_line(&serde_json::to_string(&record)?)
+    }
+
     fn emit(&self, event: AuditEvent) {
         let record = event.to_record();
         let line = match serde_json::to_string(&record) {

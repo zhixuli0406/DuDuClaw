@@ -145,6 +145,7 @@ impl McpRedactionLayer {
             args,
             &self.agent_id,
             &self.session_id,
+            duduclaw_redaction::egress::is_real_conversation(Some(&self.session_id)),
         )
     }
 
@@ -198,20 +199,21 @@ pub(crate) fn redaction_scopes_snapshot() -> Vec<String> {
 /// Fail-closed (I5): a redaction error resolves to `Deny`, never a silent
 /// passthrough.
 ///
-/// C3: the caller is always modelled as the *agent*, never the channel
-/// end-user (`owner`), so Owner-scoped PII is never exfiltrated to external
-/// tools. Operators widen this via `DUDUCLAW_REDACTION_SCOPES`.
+/// The caller stays an agent. Only UserSupplied permits Owner-scoped tokens,
+/// after all native-tool, conversation, provenance and audit checks.
+/// `session_is_real` must be false for proxy transports and external callers.
 pub fn decide_tool_args_with(
     manager: &RedactionManager,
     tool_name: &str,
     args: &Value,
     agent_id: &str,
     session_id: &str,
+    session_is_real: bool,
 ) -> EgressDecision {
     let caller =
         duduclaw_redaction::Caller::agent(agent_id.to_string(), redaction_scopes_from_env());
     manager
-        .decide_tool_call(tool_name, args, agent_id, Some(session_id), &caller)
+        .decide_tool_call_with_context(tool_name, args, agent_id, Some(session_id), &caller, session_is_real)
         .unwrap_or_else(|e| {
             tracing::error!(
                 target: "duduclaw_cli::mcp_redaction",
@@ -348,6 +350,40 @@ fn _scope_marker(_s: &RestoreScope) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_supplied_requires_native_real_session_and_user_input() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.profiles = vec!["general".into()];
+        cfg.sources.user_input.mode = duduclaw_redaction::SourceMode::On;
+        cfg.tool_egress.insert("db_select".into(), duduclaw_redaction::ToolEgressRule {
+            restore_args: duduclaw_redaction::RestoreArgsMode::UserSupplied,
+            restore_form: Default::default(), audit_reveal: false,
+        });
+        let manager = RedactionManager::open(cfg, duduclaw_redaction::ManagerPaths::under_home(tmp.path())).unwrap();
+        let pipe = manager.pipeline("agnes", Some("s1".into())).unwrap();
+        let user_token = pipe.redact("alice@acme.com", &duduclaw_redaction::Source::UserChannelInput {
+            channel_id: "webchat".into(),
+        }).unwrap().redacted_text;
+        let args = serde_json::json!({"q": user_token});
+        assert!(matches!(decide_tool_args_with(&manager, "db_select", &args, "agnes", "s1", true),
+            EgressDecision::Allow { .. }));
+        for (tool, session, real) in [
+            ("db_select", "s1", false), ("db_select", "mcp-session", true),
+            ("db_select", "", true), ("db_select", "s2", true),
+            ("third_party.db_select", "s1", true),
+        ] {
+            assert!(matches!(decide_tool_args_with(&manager, tool, &args, "agnes", session, real),
+                EgressDecision::Deny { .. }), "{tool} {session} {real}");
+        }
+        let db_token = pipe.redact("bob@acme.com", &duduclaw_redaction::Source::ToolResult {
+            tool_name: "db_select".into(),
+        }).unwrap().redacted_text;
+        assert!(matches!(decide_tool_args_with(&manager, "db_select", &serde_json::json!({"q":db_token}),
+            "agnes", "s1", true), EgressDecision::Deny { .. }));
+    }
 
     /// Build a manager with one `db_field` rule over `res.partner.name`.
     fn db_field_manager(home: &std::path::Path) -> RedactionManager {

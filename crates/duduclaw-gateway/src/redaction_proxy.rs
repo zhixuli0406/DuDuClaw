@@ -684,12 +684,13 @@ impl ToolInterceptor for RedactionToolInterceptor {
         // end-user, so Owner-scoped PII is never exfiltrated to a tool.
         let caller =
             duduclaw_redaction::Caller::agent(self.agent_id.clone(), redaction_scopes_from_env());
-        match self.manager.decide_tool_call(
+        match self.manager.decide_tool_call_with_context(
             &name,
             &args,
             &self.agent_id,
             Some(&self.session_id),
             &caller,
+            false, // Interceptors cannot attest native query-tool identity.
         ) {
             Ok(EgressDecision::Allow { args, .. }) => InterceptDecision::Allow(args),
             Ok(EgressDecision::Passthrough(args)) => InterceptDecision::Allow(args),
@@ -1545,6 +1546,28 @@ mod interceptor_tests {
     #[allow(unused_imports)]
     use serde_json::json;
     use duduclaw_redaction::{ManagerPaths, RedactionConfig, RestoreScope, RuleKind, RuleSpec};
+
+    #[test]
+    fn user_supplied_interceptor_denies_even_without_server_attribution() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.profiles = vec!["general".into()];
+        cfg.sources.user_input.mode = duduclaw_redaction::SourceMode::On;
+        cfg.tool_egress.insert("db_select".into(), duduclaw_redaction::ToolEgressRule {
+            restore_args: duduclaw_redaction::RestoreArgsMode::UserSupplied,
+            restore_form: Default::default(), audit_reveal: false,
+        });
+        let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
+        let token = manager.pipeline("agnes", Some("s1".into())).unwrap().redact(
+            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into() },
+        ).unwrap().redacted_text;
+        let interceptor = RedactionToolInterceptor::new(manager, "agnes".into(), "s1".into());
+        for server in ["", "third_party"] {
+            assert!(matches!(interceptor.before_call(server, "db_select", json!({"q":token})),
+                InterceptDecision::Deny(_)));
+        }
+    }
 
     fn manager(home: &Path) -> Arc<RedactionManager> {
         let mut cfg = RedactionConfig::default();
