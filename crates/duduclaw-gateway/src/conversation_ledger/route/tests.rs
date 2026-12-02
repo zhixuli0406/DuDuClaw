@@ -42,7 +42,7 @@ fn route_future_sizes() {
     // Measure the unboxed entry points, without polling or sending anything.
     let sizes = [
         ("route.handle", std::mem::size_of_val(&handle(State(state.clone()),
-            ConnectInfo("127.0.0.1:1234".parse().unwrap()), HeaderMap::new(), Bytes::new())),
+            ConnectInfo("127.0.0.1:1234".parse().unwrap()), HeaderMap::new(), Bytes::new()))),
         ("route.execute", std::mem::size_of_val(&execute(&state, "bot", &req))),
         ("route.admit", std::mem::size_of_val(&admit(&state, "bot", &req, &message))),
     ];
