@@ -65,6 +65,7 @@ pub(crate) fn manager_change_digest_on(
     user_id: &str,
     manager: Option<Option<&str>>,
     department: Option<Option<&str>>,
+    history_enabled: bool,
 ) -> Result<String, OrgError> {
     if manager.is_none() && department.is_none() {
         return Err(OrgError::Db("a manager or department change is required".into()));
@@ -79,6 +80,7 @@ pub(crate) fn manager_change_digest_on(
         "department": department.map(clean_department).unwrap_or(user.department.as_deref()),
         "updated_at": user.updated_at,
         "acl_generation": generation,
+        "history_oversight_enabled": history_enabled,
     })).map_err(|e| OrgError::Db(e.to_string()))?;
     Ok(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter()
         .map(|byte| format!("{byte:02x}")).collect())
@@ -156,7 +158,7 @@ impl UserDb {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         let user = load_user(&tx, user_id)?.ok_or(OrgError::UserNotFound)?;
-        let digest = manager_change_digest_on(&tx, user_id, manager, department)?;
+        let digest = manager_change_digest_on(&tx, user_id, manager, department, history_enabled)?;
         if let Some(Some(manager)) = manager { validate_manager(&tx, Some(user_id), manager)?; }
         let mut viewers = BTreeSet::new();
         add_ancestors(&tx, user.manager_user_id.as_deref(), &mut viewers)?;

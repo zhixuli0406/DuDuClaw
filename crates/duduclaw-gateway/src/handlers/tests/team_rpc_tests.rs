@@ -181,6 +181,29 @@ async fn users_update_preview_roundtrip_and_binding_race() {
 }
 
 #[tokio::test]
+async fn users_update_preview_refuses_changed_history_switch() {
+    let f = fixture(duduclaw_core::EditionProfile::Enterprise).await;
+    let config = f._home.path().join("config.toml");
+    std::fs::write(&config, "[people]\nmanager_team_history=true\n").unwrap();
+    let ctx = jwt_ctx(&f.admin, UserRole::Admin);
+    let params = json!({"user_id":f.emp1,"manager_user_id":null});
+    let preview = ok_payload(&f.handler.handle("users.manager_change_preview", params.clone(), &ctx).await);
+    let before = f.db.get_user(&f.emp1).unwrap().unwrap();
+    let generation = f.db.acl_generation().unwrap();
+    std::fs::write(&config, "[people]\nmanager_team_history=false\n").unwrap();
+    let mut submit = params.clone();
+    submit["preview_digest"] = preview["digest"].clone();
+    submit["display_name"] = json!("must-not-land");
+    assert_eq!(preview_error(f.handler.handle("users.update", submit.clone(), &ctx).await)["code"], "manager_preview_stale");
+    assert_eq!(f.db.get_user(&f.emp1).unwrap().unwrap(), before);
+    assert_eq!(f.db.acl_generation().unwrap(), generation);
+    let fresh = ok_payload(&f.handler.handle("users.manager_change_preview", params, &ctx).await);
+    assert_ne!(preview["digest"], fresh["digest"]);
+    submit["preview_digest"] = fresh["digest"].clone();
+    assert_eq!(ok_payload(&f.handler.handle("users.update", submit, &ctx).await)["status"], "updated");
+}
+
+#[tokio::test]
 async fn users_update_preview_admin_enterprise_and_member_key_gates() {
     assert_eq!(super::super::dashboard_scope::minimum_role("users.manager_change_preview"), Some(UserRole::Admin));
     assert!(super::super::gates::is_enterprise_only_method("users.manager_change_preview"));

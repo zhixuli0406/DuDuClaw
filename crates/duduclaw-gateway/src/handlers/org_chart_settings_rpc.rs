@@ -2,6 +2,21 @@
 use super::*;
 use super::config_commit::{content_hash, render_preserving};
 
+pub(super) const SETTINGS_ONLY: &str = "請到組織圖設定變更成員可見範圍，並確認風險。";
+
+pub(super) fn refuse_scope_change(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    // A malformed section must not become a default or permissive scope.
+    let value = |table: &toml::Table| -> Result<Option<toml::Value>, String> {
+        match table.get("org_chart") {
+            None => Ok(None),
+            Some(toml::Value::Table(section)) => Ok(section.get("member_scope").cloned()),
+            Some(_) => Err(SETTINGS_ONLY.into()),
+        }
+    };
+    if value(before)? != value(after)? { return Err(SETTINGS_ONLY.into()); }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     Own,
@@ -79,7 +94,7 @@ async fn set_settings(home: &Path, db: Arc<UserDb>, ctx: &UserContext, params: &
     section.insert("member_scope".into(), toml::Value::String(scope.as_str().into()));
     let hash = content_hash(&render_preserving(&original, &table)?);
     let actor = ctx.user_id.clone();
-    super::config_commit::commit_table_locked_with_guard(&path, expected.to_owned(), &table,
+    super::config_commit::commit_org_chart_scope_table(home, expected.to_owned(), &table,
         move || crate::mfa::require_admin(&db, &actor)).await?;
     let mut details = json!({"actor_user_id": ctx.user_id,
         "before": {"member_scope": before.as_str(), "valid": before_valid},
@@ -164,6 +179,21 @@ mod tests {
         match frame {
             WsFrame::Response { ok: true, payload: Some(value), .. } => value,
             other => panic!("expected success: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn system_update_config_refuses_org_chart_scope_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let original = "[org_chart]\nmember_scope='department'\n";
+        std::fs::write(home.path().join("config.toml"), original).unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        for params in [json!({"org_chart":{"member_scope":"company"}}),
+            json!({"org_chart.member_scope":"company"}), json!({"member_scope":"company"}),
+            json!({"org_chart":null}), json!({"org_chart.member_scope":null})] {
+            let frame = handler.handle_system_update_config(params, &UserContext::admin_fallback()).await;
+            assert!(matches!(frame, WsFrame::Response { ok: false, .. }));
+            assert_eq!(std::fs::read_to_string(home.path().join("config.toml")).unwrap(), original);
         }
     }
 

@@ -652,6 +652,8 @@ fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Ta
     })?;
     match file {
         RawFile::Config => {
+            super::org_chart_settings_rpc::refuse_scope_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
             super::redaction_consistency_rpc::refuse_subtable_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
             crate::approval::confirm_policy::refuse_subtable_change(
@@ -1999,6 +2001,19 @@ OPENAI_API_KEY = "sk-env-secret"
         }
         assert!(validate_raw_with_stored(&RawFile::Config,
             "log_level='debug'\n[redaction.consistency]\nscope='employee'", Some(&stored)).is_ok());
+    }
+
+    #[test]
+    fn raw_editor_cannot_change_org_chart_member_scope() {
+        for before in ["", "[org_chart]\nmember_scope='own'", "[org_chart]\nmember_scope='company'"] {
+            let stored: toml::Table = before.parse().unwrap();
+            for after in ["", "[org_chart]\nmember_scope='own'", "[org_chart]\nmember_scope='company'"] {
+                if before == after { continue; }
+                assert!(validate_raw_with_stored(&RawFile::Config, after, Some(&stored)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config,
+                &format!("log_level='debug'\n{before}"), Some(&stored)).is_ok());
+        }
     }
 
     #[test]

@@ -43,7 +43,7 @@ fn manager_change_preview_rolls_back_and_matches_committed_grants() {
     assert_eq!(preview.department.after.as_deref(), Some("研發"));
     db.apply_user_update_as(Some(&next), &o.lead, &crate::UserUpdate {
         manager: Some(Some(&next)), department: Some(Some("研發")),
-        preview_digest: Some(&preview.digest), ..Default::default()
+        preview_digest: Some(&preview.digest), preview_history_enabled: Some(preview.history_oversight.enabled), ..Default::default()
     }).unwrap();
     let actual = db.effective_access(&next).unwrap().unwrap();
     assert_eq!(actual.team.len(), preview.call_access.gained.len());
@@ -67,7 +67,7 @@ fn manager_change_preview_binding_race_refuses_entire_update_and_legacy_still_wo
     let before_generation = generation(&db);
     let update = crate::UserUpdate {
         manager: Some(None), display_name: Some("must-not-land"),
-        preview_digest: Some(&preview.digest), ..Default::default()
+        preview_digest: Some(&preview.digest), preview_history_enabled: Some(preview.history_oversight.enabled), ..Default::default()
     };
     assert_eq!(db.apply_user_update(&o.emp1, &update), Err(crate::UserWriteError::Org(OrgError::PreviewStale)));
     assert_eq!(db.get_user(&o.emp1).unwrap().unwrap(), before);
@@ -91,20 +91,40 @@ fn manager_change_preview_binds_target_fields_user_and_timestamp() {
         (o.emp2.as_str(), None, Some(Some("sales"))),
     ] {
         assert_eq!(db.apply_user_update(user, &crate::UserUpdate {
-            manager, department, preview_digest: Some(&preview.digest), ..Default::default()
+            manager, department, preview_digest: Some(&preview.digest), preview_history_enabled: Some(preview.history_oversight.enabled), ..Default::default()
         }), Err(crate::UserWriteError::Org(OrgError::PreviewStale)));
     }
     db.update_user(&o.emp1, Some("new name"), None, None).unwrap();
     assert_eq!(db.apply_user_update(&o.emp1, &crate::UserUpdate {
-        department: Some(Some("sales")), preview_digest: Some(&preview.digest), ..Default::default()
+        department: Some(Some("sales")), preview_digest: Some(&preview.digest), preview_history_enabled: Some(preview.history_oversight.enabled), ..Default::default()
     }), Err(crate::UserWriteError::Org(OrgError::PreviewStale)));
     let preview = db.manager_change_preview(&o.emp1, None, Some(Some("sales")), false).unwrap();
     db.apply_user_update(&o.emp1, &crate::UserUpdate {
-        department: Some(Some(" sales ")), preview_digest: Some(&preview.digest), ..Default::default()
+        department: Some(Some(" sales ")), preview_digest: Some(&preview.digest), preview_history_enabled: Some(preview.history_oversight.enabled), ..Default::default()
     }).unwrap();
     let clear = db.manager_change_preview(&o.emp1, None, Some(None), false).unwrap();
     assert_eq!(clear.department.before.as_deref(), Some("sales"));
     assert_eq!(clear.department.after, None);
+}
+
+#[test]
+fn manager_change_preview_binds_live_history_switch() {
+    let (db, _t) = test_db();
+    let o = org(&db);
+    let on = db.manager_change_preview(&o.emp1, Some(None), None, true).unwrap();
+    let off = db.manager_change_preview(&o.emp1, Some(None), None, false).unwrap();
+    assert_ne!(on.digest, off.digest);
+    let before = db.get_user(&o.emp1).unwrap().unwrap();
+    for live in [Some(false), None] {
+        let update = crate::UserUpdate { manager: Some(None), display_name: Some("must-not-land"),
+            preview_digest: Some(&on.digest), preview_history_enabled: Some(true), ..Default::default() };
+        assert_eq!(db.apply_user_update_as_with_history(None, &o.emp1, &update, || Ok(live)),
+            Err(crate::UserWriteError::Org(OrgError::PreviewStale)));
+        assert_eq!(db.get_user(&o.emp1).unwrap().unwrap(), before);
+    }
+    db.apply_user_update_as_with_history(None, &o.emp1, &crate::UserUpdate {
+        manager: Some(None), preview_digest: Some(&off.digest), ..Default::default()
+    }, || Ok(Some(false))).unwrap();
 }
 
 #[test]
@@ -134,13 +154,13 @@ fn manager_change_preview_unreadable_state_and_failed_audit_deny() {
     let preview = db.manager_change_preview(&o.emp1, Some(None), None, true).unwrap();
     db.conn().execute_batch("CREATE TRIGGER refuse_preview_audit BEFORE INSERT ON auth_audit_log BEGIN SELECT RAISE(ABORT, 'unwritable audit'); END;").unwrap();
     assert!(db.apply_user_update(&o.emp1, &crate::UserUpdate {
-        manager: Some(None), preview_digest: Some(&preview.digest), ..Default::default()
+        manager: Some(None), preview_digest: Some(&preview.digest), preview_history_enabled: Some(preview.history_oversight.enabled), ..Default::default()
     }).is_err());
     assert_eq!(db.get_user(&o.emp1).unwrap().unwrap(), before);
     db.conn().execute("DELETE FROM auth_meta WHERE key='acl_generation'", []).unwrap();
     assert!(db.manager_change_preview(&o.emp1, Some(None), None, true).is_err());
     assert!(db.apply_user_update(&o.emp1, &crate::UserUpdate {
-        manager: Some(None), preview_digest: Some(&preview.digest), ..Default::default()
+        manager: Some(None), preview_digest: Some(&preview.digest), preview_history_enabled: Some(preview.history_oversight.enabled), ..Default::default()
     }).is_err());
     assert_eq!(db.get_user(&o.emp1).unwrap().unwrap(), before);
 }

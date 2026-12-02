@@ -698,8 +698,9 @@ fn pending_question_text(task: &TaskRow) -> Option<String> {
 /// line since those actions are still reachable via a second row/overflow
 /// menu there.
 fn needs_human_body(task: &TaskRow, trajectory: Option<&str>, channel: &str) -> String {
-    if let Some(question) = pending_question_text(task) {
-        return format!("❓ 等你回答\n任務：{}\n問題：{question}\n編號：{}", task.title, task.id);
+    if task.status == "needs_human" && task.pause_reason.as_deref() == Some("awaiting_reply") {
+        let question = pending_question_text(task).unwrap_or_else(|| "問題內容目前無法顯示".into());
+        return format!("❓ 等你回答\n任務：{}\n問題：{question}\n請至儀表板的任務頁回答；目前無法在此通道回答。\n編號：{}", task.title, task.id);
     }
     let reason = task
         .judge_feedback
@@ -1011,6 +1012,17 @@ pub async fn notify_goal_needs_human_detailed(home_dir: &Path, task: &TaskRow) -
             .await;
         return NeedsHumanNotice { outcome, destination, buttons: false };
     }
+    // Questions are answered on the task page until channel answers exist.
+    // Use the plain-notice path so deferred delivery cannot recreate buttons.
+    if task.pause_reason.as_deref() == Some("awaiting_reply") {
+        let mut text = needs_human_body(task, None, &channel);
+        if let Some(link) = crate::deep_link::public_deep_link(
+            home_dir, crate::deep_link::DeepLinkKind::Task, &task.id,
+        ) { text.push_str(&format!("\n{link}")); }
+        let outcome = send_private_notice(home_dir, task, &channel, &chat_id,
+            "goal.question", &text, proof.as_deref()).await;
+        return NeedsHumanNotice { outcome, destination, buttons: false };
+    }
     // Whether this destination shows the card's buttons (Google Chat: only
     // when the sending app takes clicks over HTTP). The same decision the
     // delivery path makes, so the hint and the mirror line stay truthful.
@@ -1108,7 +1120,7 @@ pub async fn notify_goal_needs_human_detailed(home_dir: &Path, task: &TaskRow) -
     delivered(outcome)
 }
 
-/// A content-free plain notice (V-M-10), with the same takeover deferral as
+/// A plain question or content-free private notice, with the same takeover deferral as
 /// the other goal pushes. `proof` is the verified origin proof of the
 /// destination (if any), carried onto a deferred copy.
 async fn send_private_notice(
@@ -2122,7 +2134,19 @@ mod tests {
         let bounded = crate::chat_attachments::history_rows(f.home.path(), &f.session, 20).unwrap();
         assert_eq!(serde_json::to_value(&bounded[0].card_ref).unwrap(),
             serde_json::to_value(&rows[0].card_ref).unwrap());
+        // Feed the real 060-P6 row through S-P2's only card projection path.
+        crate::trigger_route::tests::write_agent(&f.home.path().join("agents"),
+            "sales", "Sales", "@sales", "specialist", "");
+        let db = duduclaw_auth::UserDb::new(&f.home.path().join("users.db")).unwrap();
+        let reader = db.live_user_context(&f.user).unwrap().unwrap();
+        let handler = crate::handlers::MethodHandler::new(f.home.path().to_path_buf()).await;
+        handler.set_task_store(std::sync::Arc::new(crate::task_store::TaskStore::open(f.home.path()).unwrap())).await;
+        let cards = handler.chat_history_cards(&reader, &f.session, &[&rows[0]]).await;
+        assert_eq!(cards[&rows[0].id][0].id, task.id);
         assert_eq!(super::goal_card_target(f.home.path(), &task), notice.destination);
+        db.unbind_agent(&f.user, "sales").unwrap();
+        assert!(handler.chat_history_cards(&reader, &f.session, &[&rows[0]]).await.is_empty(),
+            "stored refs must recheck live access, even for a cached reader");
     }
 
     #[tokio::test]
@@ -3748,6 +3772,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn awaiting_reply_channel_notice_is_deferred_without_decision_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let agent_dir = home.join("agents/alice");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("agent.toml"),
+            "[proactive]\nnotify_channel='telegram'\nnotify_chat_id='12345'\n").unwrap();
+        begin_takeover(home, "telegram", "12345");
+        let mut task = goal_task_from("12345");
+        task.status = "needs_human".into();
+        task.pause_reason = Some("awaiting_reply".into());
+        task.pending_question_json = Some(serde_json::json!({"question":"選哪個？", "options":["甲"],
+            "asked_at":"2026-12-02T00:00:00Z", "expires_at":"2026-12-03T00:00:00Z"}).to_string());
+        let notice = notify_goal_needs_human_detailed(home, &task).await;
+        assert_eq!(notice.outcome, NotifyOutcome::Deferred);
+        assert!(!notice.buttons);
+        let due = crate::notify_governance::take_due(home, chrono::Utc::now() + chrono::Duration::days(1));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].kind, crate::notify_governance::NoticeKind::Plain);
+        assert!(due[0].decision_id.is_none() && due[0].decision_source.is_none());
+        assert!(due[0].text.contains("儀表板的任務頁回答"));
+        assert!(!due[0].text.contains("重試"));
+    }
+
+    #[tokio::test]
     async fn needs_human_card_is_deferred_with_its_buttons_intact() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -4051,8 +4100,17 @@ mod goal_question_notice_tests {
             "asked_at":"2026-12-02T00:00:00Z", "expires_at":"2026-12-03T00:00:00Z"}).to_string());
         let body = needs_human_body(&task, Some("unrelated trajectory"), "telegram");
         assert!(body.contains("等你回答"));
+        assert!(body.contains("儀表板的任務頁回答"));
+        assert!(!body.contains("重試") && !body.contains("請選擇"));
         assert!(body.contains("使用哪個版本？") && body.contains("1. 甲") && body.contains("2. 乙"));
         assert!(!body.contains("stale judge") && !body.contains("unrelated trajectory"));
+        let private = crate::goal_notify_private::private_decision_notice(&task, None);
+        assert!(private.contains("儀表板的任務頁回答"));
+        assert!(!private.contains("使用哪個版本") && !private.contains("title"));
+        task.pending_question_json = Some("malformed".into());
+        let malformed = needs_human_body(&task, None, "telegram");
+        assert!(malformed.contains("儀表板的任務頁回答"));
+        assert!(!malformed.contains("重試") && !malformed.contains("請選擇"));
         task.pause_reason = Some("blocked_needs_decision".into());
         assert!(pending_question_text(&task).is_none());
     }

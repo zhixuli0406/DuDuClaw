@@ -2,7 +2,9 @@
 use super::*;
 
 fn context(home: &Path, agent: &str) -> Option<String> {
-    let call = crate::mcp_isolation::current()?;
+    let Some(call) = crate::mcp_isolation::current() else {
+        return duduclaw_core::host_task_id();
+    };
     if call.home != home || call.agent != agent
         || !duduclaw_mcp_boundary::tool_policy::eligible(&call.context, "goal_ask") { return None; }
     call.context.record().task.as_ref().map(|task| task.as_str().to_owned())
@@ -11,11 +13,16 @@ fn context(home: &Path, agent: &str) -> Option<String> {
 /// After asking, this run cannot execute another tool while waiting for a reply.
 /// An unreadable run task also closes the gate.
 pub(crate) async fn round_paused(home: &Path) -> bool {
-    let Some(call) = crate::mcp_isolation::current() else { return false; };
-    let Some(id) = call.context.record().task.as_ref() else { return false; };
-    if call.home != home { return true; }
+    let id = match crate::mcp_isolation::current() {
+        Some(call) => {
+            if call.home != home { return true; }
+            call.context.record().task.as_ref().map(|id| id.as_str().to_owned())
+        }
+        None => duduclaw_core::host_task_id(),
+    };
+    let Some(id) = id else { return false; };
     let Ok(store) = duduclaw_gateway::task_store::TaskStore::open(home) else { return true; };
-    match store.get_task(id.as_str()).await {
+    match store.get_task(&id).await {
         Ok(Some(task)) => task.pending_question_json.is_some()
             || (task.goal_mode && task.status == "needs_human"),
         _ => true,

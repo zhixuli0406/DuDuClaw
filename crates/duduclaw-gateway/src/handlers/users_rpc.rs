@@ -398,6 +398,7 @@ impl MethodHandler {
             let password = password.map(str::to_string);
             let manager_change = manager_change.clone();
             let preview_digest = preview_digest.map(str::to_owned);
+            let home = self.home_dir.clone();
             let actor = ctx.user_id.clone();
             tokio::task::spawn_blocking(move || {
                 let manager = match &manager_change {
@@ -405,7 +406,7 @@ impl MethodHandler {
                     ManagerChange::Clear => Some(None),
                     ManagerChange::Set(m) => Some(Some(m.as_str())),
                 };
-                db.apply_user_update_as(
+                db.apply_user_update_as_with_history(
                     Some(actor.as_str()),
                     &user_id,
                     &duduclaw_auth::UserUpdate {
@@ -415,7 +416,9 @@ impl MethodHandler {
                         department: department_change.as_ref().map(|d| d.as_deref()),
                         manager,
                         preview_digest: preview_digest.as_deref(),
+                        preview_history_enabled: None,
                     },
+                    || crate::team_oversight::configured_checked(&home).map(Some),
                 )
             })
             .await

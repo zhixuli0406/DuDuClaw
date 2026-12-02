@@ -301,3 +301,18 @@ fn missing_contract_allows_narration_without_audit_noise_but_read_errors_deny() 
     sink.accept_narration("must not escape", "codex");
     assert!(got.lock().unwrap()[0].withheld);
 }
+
+#[tokio::test]
+async fn narration_accepts_claude_cli_and_refuses_claude_alias() {
+    let home = home();
+    let (sink, got) = rig(home.path(), at(SinkLevel::Summary), None);
+    scope_turn(Some(sink), async {
+        emit_narration("正在整理", "claude_cli");
+        emit_narration("正在整理", "claude");
+    }).await;
+    let events = got.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].source, "claude_cli");
+    assert!(!events[0].withheld);
+    assert!(events[1].withheld && events[1].text.is_none());
+}

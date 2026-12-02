@@ -123,7 +123,7 @@ impl ThinkingSink {
             if !matches!(self.policy.level.min(rules.ceiling).min(prior_cap), SinkLevel::Status | SinkLevel::Summary) {
                 return Ok(None);
             }
-            if !matches!(source, "claude" | "claude_cli" | "codex" | "tool_loop") { return Err(()); }
+            if !matches!(source, "claude_cli" | "codex" | "tool_loop") { return Err(()); }
             let ctx = sanitize::SanitizeCtx {
                 rules: Arc::clone(&rules.outbound),
                 engine: self.ctx.redaction.as_ref().map(|manager| manager.engine().as_ref()),

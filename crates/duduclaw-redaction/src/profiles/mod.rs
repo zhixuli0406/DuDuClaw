@@ -182,6 +182,21 @@ labels = ["private_person"]
     }
 
     #[test]
+    fn taiwan_card_rejected_prefix_and_fullwidth_golden() {
+        for name in ["taiwan_strict", "taiwan_minimal"] {
+            let profile = load_builtin(name).unwrap().unwrap();
+            let engine = crate::engine::RuleEngine::from_specs(profile.into_specs()).unwrap();
+            for (input, card, masked) in [
+                ("2026 4111 1111 1111 1111", "4111 1111 1111 1111", "2026 [CREDIT_CARD]"),
+                ("🙂2026 ４１１１ １１１１ １１１１ １１１１。", "４１１１ １１１１ １１１１ １１１１", "🙂2026 [CREDIT_CARD]。"),
+                ("卡４１１１１１１１１１１１１１１１。", "４１１１１１１１１１１１１１１１", "卡[CREDIT_CARD]。"),
+            ] {
+                assert_taiwan_golden(&engine, input, &[("CREDIT_CARD", card)], masked);
+            }
+        }
+    }
+
+    #[test]
     fn taiwan_strict_wave0_golden_spans_and_categories() {
         let profile = load_builtin("taiwan_strict").unwrap().unwrap();
         assert_eq!(profile.meta.version, "1.1.0");

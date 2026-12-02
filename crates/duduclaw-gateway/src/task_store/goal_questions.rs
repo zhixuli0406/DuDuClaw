@@ -11,6 +11,18 @@ pub struct PendingQuestion {
 }
 
 impl TaskStore {
+    pub(super) fn audit_goal_question(
+        &self, event: &str, id: &str, agent: &str, answered_by: Option<&str>, surface: &str,
+    ) {
+        let Some(home) = self.db_path.parent() else { return; };
+        // Only transition metadata: questions and answers never enter the audit.
+        duduclaw_security::audit::append_audit_event(home,
+            &duduclaw_security::audit::AuditEvent::new(event, agent,
+                duduclaw_security::audit::Severity::Info,
+                serde_json::json!({"task_id": id, "agent": agent, "asked_by": agent,
+                    "answered_by": answered_by, "surface": surface})));
+    }
+
     /// Listing and dispatch share this predicate; the write repeats it under lock.
     pub async fn goal_ask_allowed(&self, id: &str, agent: &str) -> Result<bool, String> {
         let Some(task) = self.get_task(id).await? else { return Ok(false); };
@@ -59,6 +71,7 @@ impl TaskStore {
             pending_question_json = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, raw, now.to_rfc3339()]).map_err(|e| e.to_string())?;
         commit_live_write(tx)?;
+        self.audit_goal_question("goal_question_asked", id, agent, None, "mcp");
         Ok(pending)
     }
 
@@ -68,26 +81,29 @@ impl TaskStore {
         verify_live_io()?;
         let tx = begin_live_write(&mut connection)?;
         let expired = {
-            let mut stmt = tx.prepare("SELECT id, pending_question_json FROM tasks
+            let mut stmt = tx.prepare("SELECT id, pending_question_json, assigned_to FROM tasks
                 WHERE goal_mode = 1 AND kind IN ('task','goal') AND status = 'needs_human'
                 AND pause_reason = 'awaiting_reply'").map_err(|e| e.to_string())?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))
                 .map_err(|e| e.to_string())?;
             let mut expired = Vec::new();
             for row in rows {
-                let (id, raw) = row.map_err(|e| e.to_string())?;
+                let (id, raw, agent) = row.map_err(|e| e.to_string())?;
                 if raw.as_deref().and_then(|s| serde_json::from_str::<PendingQuestion>(s).ok())
-                    .is_none_or(|q| q.expires_at <= now) { expired.push(id); }
+                    .is_none_or(|q| q.expires_at <= now) { expired.push((id, agent)); }
             }
             expired
         };
-        for id in &expired {
+        for (id, _) in &expired {
             tx.execute("UPDATE tasks SET pause_reason = 'blocked_needs_decision',
                 pending_question_json = NULL, updated_at = ?2 WHERE id = ?1",
                 params![id, now.to_rfc3339()]).map_err(|e| e.to_string())?;
         }
         commit_live_write(tx)?;
-        Ok(expired)
+        for (id, agent) in &expired {
+            self.audit_goal_question("goal_question_expired", id, agent, None, "gateway");
+        }
+        Ok(expired.into_iter().map(|(id, _)| id).collect())
     }
 }
 

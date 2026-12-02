@@ -679,7 +679,7 @@ impl MethodHandler {
             let Some(answer) = params.get("answer").and_then(Value::as_str) else {
                 return WsFrame::error_response("", "answer is required");
             };
-            return match store.resolve_needs_human_checked(task_id, "answer", answer, expected_updated_at).await {
+            return match store.answer_goal_question_checked(task_id, answer, expected_updated_at, &ctx.user_id).await {
                 Ok(true) => {
                     let _ = store.append_activity(&crate::task_store::ActivityRow {
                         id: uuid::Uuid::new_v4().to_string(), event_type: "goal_answered".into(),

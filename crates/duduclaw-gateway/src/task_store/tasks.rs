@@ -936,7 +936,7 @@ impl TaskStore {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT source_turn_id, id FROM tasks WHERE source_channel='webchat'
-             AND source_chat_id=?1 ORDER BY created_at, id LIMIT 100"
+             AND source_chat_id=?1 ORDER BY created_at DESC, id DESC LIMIT 100"
         ).map_err(|e| format!("prepare session tasks: {e}"))?;
         // Keep row_to_task's canonical offsets by reading the turn separately.
         let ids = stmt.query_map([session], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))

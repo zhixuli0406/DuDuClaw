@@ -39,7 +39,7 @@ async fn collect(events: &[Value], level: SinkLevel, valid_contract: bool) -> Ve
         for event in events {
             if thinking.observe(event) == crate::thinking::claude_stream::Flow::Consumed { continue; }
             for (text, step) in narration.steps(event, &mut steps) {
-                if let Some(text) = text { crate::thinking::emit_narration(&text, "claude"); }
+                if let Some(text) = text { crate::thinking::emit_narration(&text, "claude_cli"); }
                 got.lock().unwrap().push(ProgressEvent::Step(step));
             }
         }
@@ -51,7 +51,7 @@ async fn collect(events: &[Value], level: SinkLevel, valid_contract: bool) -> Ve
 fn shape(events: &[ProgressEvent]) -> Vec<String> {
     events.iter().filter_map(|event| match event {
         ProgressEvent::Narration(n) => {
-            assert_eq!(n.source, "claude");
+            assert_eq!(n.source, "claude_cli");
             Some(format!("n:{}", n.text.as_deref().unwrap_or("<withheld>")))
         }
         ProgressEvent::Step(s) => Some(format!("step:{:?}", s.phase)),

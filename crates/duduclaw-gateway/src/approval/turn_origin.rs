@@ -205,7 +205,7 @@ impl ApprovalBroker {
                  WHERE o.session_id=?1 AND NOT EXISTS (
                      SELECT 1 FROM cancelled_approval_turns c
                      WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id)
-                 ORDER BY o.turn_id, a.id LIMIT 256",
+                 ORDER BY a.created_at DESC, a.id DESC LIMIT 256",
             ).map_err(|e| format!("prepare session approval read: {e}"))?;
             let rows = stmt.query_map([session], |r| Ok((r.get::<_, String>(0)?, ApprovalId::from(r.get::<_, String>(1)?))))
                 .map_err(|e| format!("query session approvals: {e}"))?;
@@ -317,6 +317,25 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn history_approval_cards_keep_newest_by_time_not_turn_id() {
+        let broker = ApprovalBroker::new(std::sync::Arc::new(ApprovalStore::open_in_memory().unwrap()));
+        let mut ids = Vec::new();
+        for n in 0..258 {
+            let id = request(&broker, "session", &format!("turn-{:03}", 257 - n)).await;
+            let at = (chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap()
+                + chrono::Duration::seconds(n)).to_rfc3339();
+            broker.store.conn.lock().await.execute("UPDATE approvals SET created_at=?2 WHERE id=?1",
+                params![id.to_string(), at]).unwrap();
+            ids.push(id);
+        }
+        let rows = broker.records_for_session("session").await.unwrap();
+        assert_eq!(rows.len(), 256);
+        assert_eq!(rows.first().unwrap(), &("turn-000".into(), ids[257].clone()));
+        assert_eq!(rows.last().unwrap(), &("turn-255".into(), ids[2].clone()));
+        assert!(!rows.iter().any(|(_, id)| id == &ids[0] || id == &ids[1]));
     }
 
     #[tokio::test]

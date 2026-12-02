@@ -59,10 +59,11 @@ fn passes_luhn(value: &str) -> bool {
         if ch == '-' || ch.is_whitespace() {
             continue;
         }
-        if !ch.is_ascii_digit() {
-            return false;
-        }
-        let mut digit = ch as u32 - '0' as u32;
+        let mut digit = match ch {
+            '0'..='9' => ch as u32 - '0' as u32,
+            '０'..='９' => ch as u32 - '０' as u32,
+            _ => return false,
+        };
         if count % 2 == 1 {
             digit *= 2;
             if digit > 9 {
@@ -78,8 +79,8 @@ fn passes_luhn(value: &str) -> bool {
 fn blocks_boundary(boundary: Boundary, ch: char) -> bool {
     match boundary {
         Boundary::None => false,
-        Boundary::Digit => ch.is_ascii_digit(),
-        Boundary::Alnum => ch.is_ascii_alphanumeric(),
+        Boundary::Digit => ch.is_numeric(),
+        Boundary::Alnum => ch.is_ascii_alphabetic() || ch.is_numeric(),
     }
 }
 
@@ -109,32 +110,32 @@ impl Rule for RegexRule {
     }
 
     fn match_text(&self, text: &str) -> Vec<Match> {
-        self.compiled
-            .captures_iter(text)
-            .filter_map(|captures| {
-                // A declared but unmatched value group must never fall back to
-                // the full match: that would store context as the original.
-                let m = if self.has_value_capture { captures.name("v") } else { captures.get(0) }?;
-                if self.has_value_capture && m.is_empty() {
-                    return None;
+        let mut matches = Vec::new();
+        let mut offset = 0;
+        while let Some(captures) = self.compiled.captures_at(text, offset) {
+            let whole = captures.get(0).expect("regex captures include the whole match");
+            // A missing/empty named value never falls back to captured context.
+            let value = if self.has_value_capture { captures.name("v") } else { Some(whole) };
+            let accepted = value.filter(|m| {
+                if self.has_value_capture && m.is_empty() { return false; }
+                let before = text.get(..m.start()).and_then(|s| s.chars().next_back());
+                let after = text.get(m.end()..).and_then(|s| s.chars().next());
+                !before.into_iter().chain(after).any(|ch| blocks_boundary(self.spec.boundary, ch))
+                    && (self.spec.checksum != Checksum::Luhn || passes_luhn(m.as_str()))
+            });
+            if let Some(m) = accepted {
+                matches.push(Match { start: m.start(), end: m.end(), original: m.as_str().to_owned() });
+                if !whole.is_empty() {
+                    offset = whole.end();
+                    continue;
                 }
-                // Regex offsets are UTF-8 boundaries; checked access keeps
-                // neighbor inspection safe even if that invariant changes.
-                let before = text.get(..m.start())?.chars().next_back();
-                let after = text.get(m.end()..)?.chars().next();
-                if before.into_iter().chain(after).any(|ch| blocks_boundary(self.spec.boundary, ch)) {
-                    return None;
-                }
-                if self.spec.checksum == Checksum::Luhn && !passes_luhn(m.as_str()) {
-                    return None;
-                }
-                Some(Match {
-                    start: m.start(),
-                    end: m.end(),
-                    original: m.as_str().to_string(),
-                })
-            })
-            .collect()
+            }
+            // Rejected candidates may overlap a real value. Advance exactly
+            // one Unicode scalar from the candidate start, never into UTF-8.
+            let Some(ch) = text.get(whole.start()..).and_then(|s| s.chars().next()) else { break; };
+            offset = whole.start() + ch.len_utf8();
+        }
+        matches
     }
 }
 
@@ -249,9 +250,24 @@ mod tests {
         let labeled = configured(r"卡號(?P<v>[0-9-]+)。", "checksum = 'luhn'\nboundary = 'digit'");
         assert_value(&labeled, "卡號4111-1111-1111-1111。", "4111-1111-1111-1111");
         let rule = configured(r".+", "checksum = \"luhn\"");
-        for value in ["0", "---", "4111111111111111x", "４１１１１１１１１１１１１１１１"] {
+        for value in ["0", "---", "4111111111111111x"] {
             assert!(rule.match_text(value).is_empty(), "{value}");
         }
+    }
+
+    #[test]
+    fn rejected_candidates_rescan_at_unicode_boundaries() {
+        let rule = configured(r"(?P<v>\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4})",
+            "checksum = 'luhn'\nboundary = 'digit'");
+        assert_value(&rule, "🙂2026 4111 1111 1111 1111", "4111 1111 1111 1111");
+        assert_value(&rule, "２０２６ ４１１１ １１１１ １１１１ １１１１", "４１１１ １１１１ １１１１ １１１１");
+        for text in ["１4111111111111111", "4111111111111111１", "١4111111111111111"] {
+            assert!(rule.match_text(text).is_empty(), "{text}");
+        }
+        // A rejected boundary match must not consume the next bounded value.
+        let bounded = configured(r"\d{2} ?\d{2}", "boundary = 'digit'");
+        assert_value(&bounded, "123 45 67", "45 67");
+        assert!(configured(r"(?P<v>)", "").match_text("🙂").is_empty());
     }
 
     #[test]

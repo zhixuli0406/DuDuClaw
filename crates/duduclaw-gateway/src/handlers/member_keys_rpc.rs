@@ -128,10 +128,6 @@ impl MethodHandler {
 
     pub(super) async fn member_key_memory_gate(&self, ctx: &UserContext, agent: &str) -> Result<(), WsFrame> {
         if ctx.member_key_id.is_none() { return Ok(()); }
-        // Continuation is browser-owner-only and never enters the key contract.
-        if method == "chat.sessions.continue" {
-            return Err(WsFrame::error_response("", "session not found"));
-        }
         let denied = || coded("member_key_memory_scope", "這位 AI 員工的記憶包含其他人的對話，本人金鑰不能讀取。");
         let db = self.user_db.read().await.clone().ok_or_else(denied)?;
         let home = self.home_dir.clone();

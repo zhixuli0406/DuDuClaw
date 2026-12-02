@@ -52,6 +52,8 @@ pub struct UserUpdate<'a> {
     pub department: Option<Option<&'a str>>,
     pub manager: Option<Option<&'a str>>,
     pub preview_digest: Option<&'a str>,
+    /// Live host setting, never a client-supplied preview value.
+    pub preview_history_enabled: Option<bool>,
 }
 
 /// A new account (`users.create`).
@@ -82,7 +84,8 @@ fn apply_update(
     if let Some(expected) = update.preview_digest {
         // A role change has authority effects not described by this preview.
         if update.role.is_some() { return Err(other("preview cannot include a role change")); }
-        let actual = crate::org::manager_change_digest_on(tx, user_id, update.manager, update.department)?;
+        let history = update.preview_history_enabled.ok_or(OrgError::PreviewStale)?;
+        let actual = crate::org::manager_change_digest_on(tx, user_id, update.manager, update.department, history)?;
         if expected != actual { return Err(OrgError::PreviewStale.into()); }
     }
     // Check the stored credential before any field changes, including a
@@ -151,7 +154,21 @@ impl UserDb {
     /// admin eligibility log, in the same transaction (F6 S1/S2: a role
     /// change records who promoted or demoted the account).
     pub fn apply_user_update_as(&self, actor: Option<&str>, user_id: &str, update: &UserUpdate<'_>) -> Result<(), UserWriteError> {
+        self.apply_user_update_as_with_history(actor, user_id, update, || Ok(update.preview_history_enabled))
+    }
+
+    /// Read the live config under the same authority lease as the commit.
+    /// The gateway supplies this reader, not a value from the request.
+    pub fn apply_user_update_as_with_history(
+        &self, actor: Option<&str>, user_id: &str, update: &UserUpdate<'_>,
+        history: impl FnOnce() -> Result<Option<bool>, String>,
+    ) -> Result<(), UserWriteError> {
         let _authority = self.google_authority_write().map_err(UserWriteError::Other)?;
+        let mut checked = update.clone();
+        if checked.preview_digest.is_some() {
+            checked.preview_history_enabled = history().map_err(UserWriteError::Other)?;
+        }
+        let update = &checked;
         // Hash before taking the write lock: argon2 is slow on purpose.
         let password_hash = update.password.map(hash_password).transpose().map_err(UserWriteError::Other)?;
         let mut conn = self.conn();

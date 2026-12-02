@@ -822,7 +822,7 @@ pub(super) async fn spawn_claude_cli_with_env(
                             // (runs even when no on_progress callback is attached).
                             for (text, step) in narration.steps(&event, &mut step_tracker) {
                                 if let Some(text) = text {
-                                    crate::thinking::emit_narration(&text, "claude");
+                                    crate::thinking::emit_narration(&text, "claude_cli");
                                 }
                                 // G12: persist the Start boundary (tool name +
                                 // the same CJK-capped args summary the live

@@ -88,3 +88,26 @@ fn history_cards_require_assistant_role_and_host_turn() {
     assert!(chat_history_card_candidates(&row, &turns).is_empty());
     assert!(serde_json::from_value::<StoredCardRef>(json!({"kind":"task", "id":"id", "payload":"secret"})).is_err());
 }
+
+#[tokio::test]
+async fn history_task_cards_keep_newest_hundred_by_time() {
+    let f = task_privacy_tests::fixture().await;
+    let store = f.handler.task_store().await.unwrap();
+    let conn = rusqlite::Connection::open(f.home.join("tasks.db")).unwrap();
+    for n in 0..102 {
+        let mut task = TaskRow::new(format!("task-{:03}", 101 - n), "title".into(), "work".into(),
+            "normal".into(), "sales".into(), "system".into());
+        task.source_channel = Some("webchat".into());
+        task.source_chat_id = Some("history".into());
+        crate::approval::scope_turn("history", &format!("turn-{n}"), store.insert_task(&task)).await.unwrap();
+        let at = (chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap()
+            + chrono::Duration::seconds(n)).to_rfc3339();
+        conn.execute("UPDATE tasks SET created_at=?2 WHERE id=?1", rusqlite::params![task.id, at]).unwrap();
+    }
+    let rows = store.cards_for_session("history").await.unwrap();
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows.first().unwrap().1.id, "task-000");
+    assert_eq!(rows.last().unwrap().1.id, "task-099");
+    assert!(!rows.iter().any(|(_, task)| task.id == "task-100" || task.id == "task-101"));
+    assert!(store.cards_for_session("other").await.unwrap().is_empty());
+}

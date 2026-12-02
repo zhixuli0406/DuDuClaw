@@ -344,3 +344,70 @@ mod part6;
 mod part7;
 mod part8;
 mod part_delegation_none;
+
+#[tokio::test]
+async fn goal_ask_non_protected_host_task_listing_matches_dispatch() {
+    // Host task env is process-global; never affect concurrently running tests.
+    const CHILD: &str = "DUDUCLAW_TEST_GOAL_ASK_NON_PROTECTED";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mcp::tests::goal_ask_non_protected_host_task_listing_matches_dispatch", "--nocapture"])
+            .env(CHILD, "1").env_remove(duduclaw_core::ENV_AGENT_ID)
+            .env_remove(duduclaw_core::ENV_AGENT_TOKEN).env_remove(duduclaw_core::ENV_TASK_ID)
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap();
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var(duduclaw_core::ENV_TASK_ID, value),
+                    None => std::env::remove_var(duduclaw_core::ENV_TASK_ID),
+                }
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os(duduclaw_core::ENV_TASK_ID));
+    let home = tools_list::tmp_home_with_all_capabilities();
+    fs::write(home.path().join("agents/test/agent.toml"),
+        "[agent]\nname='test'\nstatus='active'\nrole='specialist'\n[capabilities]\nallowed_tools=['mcp__duduclaw__*']\n").unwrap();
+    fs::write(home.path().join("config.toml"), "").unwrap();
+    let store = duduclaw_gateway::task_store::TaskStore::open(home.path()).unwrap();
+    let mut task = duduclaw_gateway::task_store::TaskRow::new("host-goal".into(), "title".into(), "work".into(),
+        "medium".into(), "test".into(), "owner".into());
+    task.goal_mode = true;
+    task.status = "in_progress".into();
+    task.claimed_by = Some("test".into());
+    store.insert_task(&task).await.unwrap();
+    assert!(crate::mcp_isolation::current().is_none());
+    unsafe { std::env::set_var(duduclaw_core::ENV_TASK_ID, "host-goal"); }
+    let principal = tools_list::test_principal(false);
+    let listed = tools_list::visible_tools_for_principal(&principal, home.path(), "test", true,
+        &duduclaw_core::ProcessLane::Explore, None).await;
+    assert!(listed.iter().any(|tool| tool.name == "goal_ask"));
+    assert!(goal_ask::allowed(home.path(), "test").await);
+    let conn = rusqlite::Connection::open(home.path().join("tasks.db")).unwrap();
+    for (status, assigned, claimed) in [("pending", "test", "test"),
+        ("in_progress", "other", "test"), ("in_progress", "test", "other")] {
+        conn.execute("UPDATE tasks SET status=?1, assigned_to=?2, claimed_by=?3 WHERE id='host-goal'",
+            rusqlite::params![status, assigned, claimed]).unwrap();
+        assert!(!goal_ask::allowed(home.path(), "test").await);
+        assert!(!tools_list::visible_tools_for_principal(&principal, home.path(), "test", true,
+        &duduclaw_core::ProcessLane::Explore, None).await
+            .iter().any(|tool| tool.name == "goal_ask"));
+        let denied = goal_ask::handle(&json!({"question":"選哪個？"}), home.path(), RecordActor::Agent("test")).await;
+        assert_eq!(denied["isError"], true);
+    }
+    conn.execute("UPDATE tasks SET status='in_progress', assigned_to='test', claimed_by='test' WHERE id='host-goal'", []).unwrap();
+    let result = goal_ask::handle(&json!({"question":"選哪個？"}), home.path(), RecordActor::Agent("test")).await;
+    assert_ne!(result["isError"], true);
+    assert!(goal_ask::round_paused(home.path()).await);
+    assert!(tools_list::visible_tools_for_principal(&principal, home.path(), "test", true,
+        &duduclaw_core::ProcessLane::Explore, None).await.is_empty());
+    assert_eq!(goal_ask::handle(&json!({"question":"再問一次"}), home.path(), RecordActor::Agent("test")).await["isError"], true);
+    unsafe { std::env::remove_var(duduclaw_core::ENV_TASK_ID); }
+    assert!(!goal_ask::allowed(home.path(), "test").await);
+}
