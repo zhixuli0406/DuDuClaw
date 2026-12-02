@@ -585,12 +585,40 @@ pub fn moa_member_providers(spec: &duduclaw_llm::MoaSpec) -> Vec<String> {
     out
 }
 
+/// Resolve provider credentials only after account configuration is validated.
+/// A missing pool key never grants permission to read ambient credentials.
+pub(crate) async fn resolve_provider_api_key(
+    home: &std::path::Path, provider: &str, pool: &[String],
+) -> Result<Option<String>, String> {
+    provider_api_key_with_host_lookup(
+        crate::claude_runner::get_rotator_cached(home).await,
+        provider, pool, || duduclaw_core::provider_env::resolve_env_key(provider),
+    ).await
+}
+
+async fn provider_api_key_with_host_lookup(
+    rotator: Result<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String>,
+    provider: &str, pool: &[String], host_key: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, String> {
+    let rotator = rotator
+        .map_err(|_| crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned())?;
+    if let Some(key) = rotator.select_for_provider_with_pool(provider, pool).await
+        .and_then(|account| account.raw_key).filter(|key| !key.trim().is_empty()) {
+        return Ok(Some(key));
+    }
+    if !rotator.allows_host_credentials() {
+        return Err("no_usable_account: host credential fallback is disabled".into());
+    }
+    Ok(host_key())
+}
+
 /// Execute a `moa:<name>` virtual model through the duduclaw-llm MoA
 /// executor (API mode only — MoA has no CLI equivalent).
 ///
 /// Provider clients for every member provider are pre-resolved here (the
 /// executor's lookup closure is sync): API key from the account rotator's
-/// pool for that provider first, then the provider's standard env var.
+/// pool for that provider first, then the provider's standard env var only
+/// when host inheritance is allowed. Invalid account settings deny execution.
 /// Providers with no key are simply absent from the map — the executor
 /// fails closed per member with an explicit error.
 ///
@@ -635,24 +663,11 @@ pub async fn call_moa_model(
         )
     })?;
 
-    // Pre-resolve one client per member provider (rotator pool → env var).
-    let rotator = crate::claude_runner::get_rotator_cached(home_dir)
-        .await
-        .ok();
+    // Resolve every member through the same fail-closed credential gate.
     let mut providers: std::collections::HashMap<String, Arc<dyn duduclaw_llm::ChatProvider>> =
         std::collections::HashMap::new();
     for provider_id in moa_member_providers(spec) {
-        let key = match &rotator {
-            Some(r) => match r
-                .select_for_provider(&provider_id)
-                .await
-                .and_then(|env| env.raw_key)
-            {
-                Some(k) => Some(k),
-                None => duduclaw_llm::resolve_env_key(&provider_id),
-            },
-            None => duduclaw_llm::resolve_env_key(&provider_id),
-        };
+        let key = resolve_provider_api_key(home_dir, &provider_id, &[]).await?;
         let Some(key) = key else {
             debug!(provider = %provider_id, "MoA member provider has no API key — member will fail closed");
             continue;
@@ -829,6 +844,58 @@ fn normalize_system_prompt(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn provider_key_refusals_never_read_host_credentials() {
+        let error = provider_api_key_with_host_lookup(Err("unavailable".into()), "openai", &[],
+            || panic!("host lookup after load failure")).await.unwrap_err();
+        assert_eq!(error, crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE);
+        let config = "[account_loading]\ninherit_host_credentials=false".parse().unwrap();
+        let rotator = std::sync::Arc::new(duduclaw_agent::account_rotator::create_from_config(&config));
+        for provider in ["openai", "gemini", "anthropic"] {
+            let error = provider_api_key_with_host_lookup(Ok(rotator.clone()), provider, &[],
+                || panic!("host lookup despite opt-out")).await.unwrap_err();
+            assert_eq!(crate::credential_fingerprint::account_refusal_code(&error), Some("no_usable_account"));
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_key_host_lookup_keeps_allowed_behavior() {
+        let rotator = std::sync::Arc::new(duduclaw_agent::account_rotator::create_from_config(&toml::Table::new()));
+        // An unknown fixture provider cannot resolve a process environment key.
+        let key = provider_api_key_with_host_lookup(Ok(rotator.clone()), "fixture-provider", &[],
+            || Some("fixture-key".into())).await.unwrap();
+        assert!(key.as_deref() == Some("fixture-key"));
+        assert!(provider_api_key_with_host_lookup(Ok(rotator), "fixture-provider", &[],
+            || None).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_key_uses_explicit_vendor_account_with_host_opt_out() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='fixture'\nprovider='openai'\napi_key='fixture-key'\n").unwrap();
+        let rotator = std::sync::Arc::new(duduclaw_agent::account_rotator::AccountRotator::new(
+            duduclaw_agent::account_rotator::RotationStrategy::Priority, 120));
+        rotator.load_from_config(home.path()).await.unwrap();
+        let key = provider_api_key_with_host_lookup(Ok(rotator.clone()), "openai", &[],
+            || panic!("explicit vendor key must suffice")).await.unwrap();
+        assert!(key.as_deref() == Some("fixture-key"));
+        rotator.on_rate_limited("fixture").await;
+        let error = provider_api_key_with_host_lookup(Ok(rotator), "openai", &[],
+            || panic!("exhausted account must not read host key")).await.unwrap_err();
+        assert_eq!(crate::credential_fingerprint::account_refusal_code(&error), Some("no_usable_account"));
+    }
+
+    #[tokio::test]
+    async fn provider_key_rejects_missing_and_malformed_config() {
+        for config in [None, Some("[broken"), Some("api='invalid'"), Some("[api]\nanthropic_api_key=false")] {
+            let home = tempfile::tempdir().unwrap();
+            if let Some(config) = config { std::fs::write(home.path().join("config.toml"), config).unwrap(); }
+            assert_eq!(resolve_provider_api_key(home.path(), "openai", &[]).await.unwrap_err(),
+                crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE);
+        }
+    }
 
     #[tokio::test]
     async fn moa_blocking_worker_preserves_caller_pause_between_members() {

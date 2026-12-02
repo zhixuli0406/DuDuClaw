@@ -75,7 +75,7 @@ impl MethodHandler {
                     "success": true,
                     "selected_account": selected.id,
                     "strategy": "configured",
-                    "message": format!("Rotated to account '{}'", selected.id),
+                    "message": format!("Rotated to account '{}'", duduclaw_agent::account_rotator::account_log_id(&selected.id)),
                 }),
             ),
             None => WsFrame::error_response("", "No available accounts for rotation"),

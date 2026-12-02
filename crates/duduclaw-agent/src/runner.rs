@@ -341,12 +341,12 @@ async fn print_banner(display_name: &str, model: &str, rotator: &AccountRotator)
             if days <= 0 {
                 println!(
                     "  \x1b[31m[error]\x1b[0m Account '{}' token EXPIRED — run `claude setup-token` to renew",
-                    if s.label.is_empty() { &s.id } else { &s.label }
+                    crate::account_rotator::account_log_id(&s.id)
                 );
             } else if days <= 7 {
                 println!(
                     "  \x1b[33m[warn]\x1b[0m Account '{}' token expires in {} days",
-                    if s.label.is_empty() { &s.id } else { &s.label },
+                    crate::account_rotator::account_log_id(&s.id),
                     days
                 );
             }
@@ -431,7 +431,7 @@ where
             eprint!("\r\x1b[K");
             eprintln!(
                 "  \x1b[33m[retry]\x1b[0m Trying account '{}' ({})…",
-                selected.id, method_label
+                crate::account_rotator::account_log_id(&selected.id), method_label
             );
         }
 
@@ -455,7 +455,7 @@ where
                 } else {
                     rotator.on_error(&selected.id).await;
                 }
-                warn!(account = %selected.id, error = %e, attempt, "Account failed");
+                warn!(account = %crate::account_rotator::account_log_id(&selected.id), attempt, "Account failed");
             }
         }
     }
@@ -533,14 +533,7 @@ fn streaming_command(
         None
     };
 
-    // Apply account env vars
-    for (key, value) in env_vars {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
-        }
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env_vars);
 
     // Prevent "nested session" error when launched from a Claude Code session
     cmd.env_remove("CLAUDECODE");
@@ -900,7 +893,7 @@ mod instructions_slot_tests {
 mod execution_backend_equivalence_tests {
     use super::*;
     #[tokio::test]
-    async fn agent_runner_backend_command_keeps_legacy_tokens_and_env_removals() {
+    async fn agent_runner_backend_command_scrubs_all_account_selectors() {
         let env = std::collections::HashMap::from([
             ("RUNNER_VALUE".into(), "literal $HOME;\n繁體中文".into()),
             ("ANTHROPIC_API_KEY".into(), String::new()),
@@ -922,8 +915,10 @@ mod execution_backend_equivalence_tests {
         denied.push("AskUserQuestion".into());
         if !denied.is_empty() { legacy.args(["--disallowedTools", &denied.join(",")]); }
         legacy.args(["--system-prompt-file", &guard.to_string_lossy()]);
-        for (key, value) in &env {
-            if value.is_empty() { legacy.env_remove(key); } else { legacy.env(key, value); }
+        duduclaw_core::spawn_env::apply_claude_account_env(&mut legacy, &env);
+        for name in duduclaw_core::spawn_env::CLAUDE_CREDENTIAL_SELECTORS {
+            assert!(command.as_std().get_envs().any(|(key, value)| key == *name && value.is_none()),
+                "selected default keychain must remove {name}");
         }
         legacy.env_remove("CLAUDECODE");
         assert_eq!(command.as_std().get_program(), legacy.as_std().get_program());

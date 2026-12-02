@@ -483,6 +483,8 @@ api_key_enc = "..."          # anthropic 維持舊有的 anthropic_api_key_enc �
 
 **終端機與日誌。** `duduclaw onboard` 在「偵測到 Claude … 登入」旁邊印出風險提醒。帳號輪替器自動沿用主機的 Claude 登入時（`[account_loading] inherit_host_credentials`，預設仍是開），gateway 每個行程記一次 WARN，內容相同。只要 `config.toml` 設定了 Claude 的 OAuth 帳號（provider 為 `anthropic` 或未設定），`duduclaw doctor` 與 dashboard 健康檢查都會多一列「訂閱帳號政策風險」；Copilot 座位等其他廠商的 oauth 帳號不算在內，因為這一列引用的是 Anthropic 的規範。把 GitHub Copilot 座位存進設定的操作者指令 `duduclaw auth device --provider copilot`，會先印出附 GitHub 條款連結的說明，沒有 `--accept-subscription-risk` 就停止；加上旗標時寫一筆同樣的稽核紀錄（操作者記為 `operator-cli`）。
 
+一般聊天在帳號設定檔不存在、無法讀取、格式錯誤或帳號欄位無法解析時，也會以 `account_config_unavailable` 停止回覆，明確請管理員修正；帳號、模型、執行環境及直接 API 備援都不會繞過這項拒絕。只有設定有效、未設定帳號或帳號清單為空，且 `inherit_host_credentials` 允許時，才保留預設登入備援。摘要與標題的重試判斷包含已解析憑證的不可逆摘要，因此更新 `secret://` 引用背後的值也能解除等待，一般設定變更則不會。輪替日誌不寫入原始憑證或帳號識別資料。
+
 ---
 
 ## 總結

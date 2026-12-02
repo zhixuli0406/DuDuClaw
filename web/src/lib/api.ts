@@ -75,6 +75,14 @@ export interface StandingSendSnapshot {
   settings?: StandingSendSettings;
   risk_notice: string;
 }
+export interface BackgroundJobFailure {
+  job: 'summary' | 'compression' | 'history_summary' | 'title';
+  agent_id: string;
+  agent_name: string | null;
+  reason: string;
+  count: number;
+  last_time: number;
+}
 
 export type ChatLinkChannel = 'telegram' | 'googlechat';
 export interface ChatLinkStatus {
@@ -8766,6 +8774,8 @@ export const api = {
       >,
   },
   system: {
+    backgroundFailures: () =>
+      client.call('system.background_failures', {}) as Promise<{ failures: BackgroundJobFailure[] }>,
     companyTimezone: () =>
       client.call('system.company_timezone', {}) as Promise<{
         timezone: string | null;

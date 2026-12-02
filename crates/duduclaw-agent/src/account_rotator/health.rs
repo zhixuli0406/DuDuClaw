@@ -68,7 +68,7 @@ impl AccountRotator {
             // Never shorten an existing (e.g. 24 h billing) cooldown.
             acc.cooldown_until = Some(acc.cooldown_until.map_or(until, |cur| cur.max(until)));
             warn!(
-                account = account_id,
+                account = %account_log_id(account_id),
                 kind = %kind,
                 strikes = acc.auth_dead_strikes,
                 cooldown_minutes = backoff.num_minutes(),
@@ -97,7 +97,7 @@ impl AccountRotator {
             if acc.consecutive_errors >= 3 {
                 let until = Utc::now() + chrono::Duration::seconds(self.cooldown_seconds as i64);
                 warn!(
-                    account = account_id,
+                    account = %account_log_id(account_id),
                     cooldown = self.cooldown_seconds,
                     "Account marked unhealthy after 3 errors — cooling down (auto-recovers)"
                 );
@@ -127,7 +127,7 @@ impl AccountRotator {
             let until = Utc::now() + chrono::Duration::seconds(self.cooldown_seconds as i64);
             // Never shorten an existing (e.g. 24 h billing) cooldown.
             acc.cooldown_until = Some(acc.cooldown_until.map_or(until, |cur| cur.max(until)));
-            warn!(account = account_id, cooldown = self.cooldown_seconds, "Account rate-limited");
+            warn!(account = %account_log_id(account_id), cooldown = self.cooldown_seconds, "Account rate-limited");
         }
     }
 
@@ -141,7 +141,7 @@ impl AccountRotator {
             acc.is_healthy = false;
             acc.cooldown_until = Some(Utc::now() + chrono::Duration::hours(24));
             warn!(
-                account = account_id,
+                account = %account_log_id(account_id),
                 "Account billing exhausted — marked unhealthy with 24h cooldown"
             );
         }

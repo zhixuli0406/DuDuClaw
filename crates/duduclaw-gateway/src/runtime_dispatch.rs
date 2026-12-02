@@ -1344,7 +1344,7 @@ async fn dispatch_utility_prompt(
             );
         }
         UTILITY_CALL.scope((), CLAUDE_UTILITY_AGENT_ID.scope(agent_id.to_owned(),
-            crate::channel_reply::call_claude_cli_public(prompt, &spec.model, system_prompt, home_dir)))
+            crate::channel_reply::call_claude_cli_public(prompt, &spec.model, system_prompt, home_dir, agent_dir)))
             .await
     } else {
         let fut = run_agent_prompt_text(AgentPrompt {

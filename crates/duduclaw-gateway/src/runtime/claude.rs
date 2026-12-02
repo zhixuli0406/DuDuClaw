@@ -31,7 +31,7 @@ impl AgentRuntime for ClaudeRuntime {
     ) -> Result<RuntimeResponse, String> {
         if crate::runtime_dispatch::in_utility_call() {
             let content = crate::channel_reply::call_claude_cli_public(
-                prompt, &context.model, &context.system_prompt, &self.home_dir,
+                prompt, &context.model, &context.system_prompt, &self.home_dir, context.agent_dir.as_deref(),
             ).await?;
             return Ok(RuntimeResponse {
                 content, model_used: context.model.clone(), runtime_name: "claude".into(),

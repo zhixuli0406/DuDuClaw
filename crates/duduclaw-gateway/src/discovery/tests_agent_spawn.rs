@@ -896,3 +896,16 @@ fn discovery_removed_attempt_runtimes_are_refused() {
     attempt.runtimes.get_mut("grok").unwrap().provider = Some("gemini".into());
     assert!(AttemptRunnerFactory::check_runtime_capability(&attempt,"grok").is_ok());
 }
+
+#[test]
+fn selected_default_keychain_removes_every_ambient_selector() {
+    let mut cmd = Command::new("claude");
+    for name in duduclaw_core::spawn_env::CLAUDE_CREDENTIAL_SELECTORS {
+        cmd.env(name, "ambient-fixture");
+    }
+    let selected = HashMap::from([("ANTHROPIC_API_KEY".into(), String::new())]);
+    apply_attempt_env(&mut cmd, &selected, Path::new("/t"));
+    for name in duduclaw_core::spawn_env::CLAUDE_CREDENTIAL_SELECTORS {
+        assert!(cmd.get_envs().any(|(key, value)| key == *name && value.is_none()));
+    }
+}

@@ -9,6 +9,7 @@ const companyTimezoneMock = vi.fn();
 vi.mock('@/lib/api', () => ({
   api: {
     system: {
+      backgroundFailures: () => Promise.resolve({ failures: [] }),
       config: () => configMock(),
       companyTimezone: () => companyTimezoneMock(),
       updateConfig: (f: Record<string, unknown>) => updateConfigMock(f),

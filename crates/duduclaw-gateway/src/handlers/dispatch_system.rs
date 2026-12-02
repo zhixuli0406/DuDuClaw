@@ -29,6 +29,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_failures_rpc_requires_live_admin_and_is_read_only() {
+        let (home, handler, employee) = employee_fixture().await;
+        for role in [UserRole::Employee, UserRole::Manager, UserRole::Admin] {
+            let mut context = employee.clone();
+            context.role = role; // A forged/stale Admin claim still has an employee live identity.
+            assert!(matches!(handler.handle("system.background_failures", json!({}), &context).await,
+                WsFrame::Response { ok: false, .. }));
+        }
+        let db = handler.user_db.read().await.clone().unwrap();
+        let admin = db.create_user("admin@example.test", "Admin", "password-test", UserRole::Admin).unwrap();
+        let context = db.live_user_context(&admin.id).unwrap().unwrap();
+        crate::session_summarizer::summary_attempt_finished_for_agent_async(
+            home.path(), "session", "async", "worker", Some(crate::session_summarizer::SummaryFailure::UtilityReason(
+                crate::session_summarizer::UtilityFailure::NotLoggedIn))).await;
+        let path = home.path().join("session_summary_retry.json");
+        let before = std::fs::read(&path).unwrap();
+        match handler.handle("system.background_failures", json!({"clear": true}), &context).await {
+            WsFrame::Response { ok: true, payload: Some(payload), .. } => {
+                assert_eq!(payload["failures"][0]["reason"], "not_logged_in");
+                assert_eq!(payload["failures"][0]["count"], 1);
+                assert!(!payload.to_string().contains("session_summary_retry"));
+            }
+            frame => panic!("expected Admin status, got {frame:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        *handler.user_db.write().await = None;
+        assert!(matches!(handler.handle("system.background_failures", json!({}), &context).await,
+            WsFrame::Response { ok: false, .. }));
+    }
+
+    #[tokio::test]
     async fn company_timezone_rpc_returns_only_name_and_status() {
         let (home, handler, ctx) = employee_fixture().await;
         assert_eq!(ctx.role, UserRole::Employee);
@@ -136,6 +167,28 @@ impl MethodHandler {
                 Ok(payload) => WsFrame::ok_response("", payload),
                 Err(error) => WsFrame::error_response("", &error),
             },
+            "system.background_failures" => {
+                require_admin!();
+                // Recheck live role; an absent identity database also denies.
+                if self.mfa_require_current_admin(ctx).await.is_err() {
+                    return WsFrame::error_response("", "Admin access required");
+                }
+                let home = self.home_dir.clone();
+                match tokio::task::spawn_blocking(move || crate::session_summarizer::background_failures(&home)).await {
+                    Ok(Ok(mut payload)) => {
+                        let registry = self.registry.read().await;
+                        if let Some(rows) = payload["failures"].as_array_mut() {
+                            for row in rows {
+                                let name = row["agent_id"].as_str().and_then(|id| registry.get(id))
+                                    .map(|agent| if agent.config.agent.display_name.is_empty() { agent.config.agent.name.clone() } else { agent.config.agent.display_name.clone() });
+                                row["agent_name"] = serde_json::to_value(name).unwrap_or(Value::Null);
+                            }
+                        }
+                        WsFrame::ok_response("", payload)
+                    }
+                    _ => WsFrame::error_response("", "Background job status unavailable"),
+                }
+            }
             "system.company_timezone" => {
                 use duduclaw_core::company_timezone::{self, CompanyZone};
 

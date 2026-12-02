@@ -978,9 +978,7 @@ fn fork_command(bin: &str, prompt: &str, workspace: &Path, env: &HashMap<String,
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env);
     cmd
 }
 
@@ -2395,13 +2393,17 @@ mod execution_backend_equivalence_tests {
     use super::*;
     #[tokio::test]
     async fn fork_cli_backend_command_matches_legacy_argv_env_cwd() {
-        let env = HashMap::from([("FORK_VALUE".into(), "literal $HOME;\n繁體中文".into())]);
+        let env = HashMap::from([("FORK_VALUE".into(), "literal $HOME;\n繁體中文".into()),
+            ("ANTHROPIC_API_KEY".into(), String::new())]);
         let command = fork_command("claude", "prompt $HOME;\n繁體中文", Path::new("fork workspace"), &env);
         let mut legacy = tokio::process::Command::new("claude");
         legacy.arg("-p").arg("prompt $HOME;\n繁體中文").args(["--output-format", "stream-json", "--verbose"])
             .current_dir("fork workspace").stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null()).kill_on_drop(true);
-        for (key, value) in &env { legacy.env(key, value); }
+        duduclaw_core::spawn_env::apply_claude_account_env(&mut legacy, &env);
+        for name in duduclaw_core::spawn_env::CLAUDE_CREDENTIAL_SELECTORS {
+            assert!(command.as_std().get_envs().any(|(key, value)| key == *name && value.is_none()));
+        }
         assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(),
             duduclaw_core::execution_gate::command_snapshot(&legacy));
     }

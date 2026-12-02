@@ -18,6 +18,7 @@ pub(crate) async fn call_claude_cli_public(
     model: &str,
     system_prompt: &str,
     home_dir: &Path,
+    agent_dir: Option<&Path>,
 ) -> Result<String, String> {
     crate::autonomous_runtime::require_utility_context(home_dir).await?;
     if !KNOWN_EVOLUTION_MODELS.contains(&model) {
@@ -28,7 +29,8 @@ pub(crate) async fn call_claude_cli_public(
     }
     let prompt = if system_prompt.is_empty() { user_message.to_string() }
         else { format!("{system_prompt}\n\n{user_message}") };
-    call_claude_cli_lightweight(&prompt, model, home_dir).await
+    let pool = crate::runtime::load_utility_account_pool(agent_dir)?;
+    call_claude_cli_lightweight(&prompt, model, home_dir, &pool).await
 }
 
 #[cfg(test)]
@@ -47,8 +49,8 @@ pub(crate) async fn capture_claude_utility_prompt<F: std::future::Future>(call: 
 ///
 /// Thin wrapper around [`spawn_claude_cli_with_env`] that uses the ambient
 /// environment (and any configured `ANTHROPIC_API_KEY` as fallback). This is
-/// the no-rotation path — used by compression and GVU reflection helpers.
-/// The main channel-reply path goes through [`call_claude_cli_rotated`].
+/// the legacy no-account fallback for [`call_claude_cli_rotated`]. Background
+/// utilities use their own tool-free spawn through the shared rotation loop.
 pub(super) async fn call_claude_cli(
     user_message: &str,
     model: &str,
@@ -131,20 +133,94 @@ fn apply_claude_utility_env(cmd: &mut tokio::process::Command, api_key: Option<&
 /// --no-session-persistence --tools ""` for minimal overhead and cost.
 ///
 /// Estimated 25-40% cost reduction vs the full channel reply path.
-pub(super) async fn call_claude_cli_lightweight(
+pub(crate) async fn call_claude_cli_lightweight(
     prompt: &str,
     model: &str,
     home_dir: &Path,
+    account_pool: &[String],
 ) -> Result<String, String> {
     crate::autonomous_runtime::require_utility_context(home_dir).await?;
     #[cfg(test)]
     if CAPTURE_UTILITY_INPUT.try_with(|_| ()).is_ok() {
         return Ok(String::from_utf8(claude_utility_input(prompt).unwrap().to_vec()).unwrap());
     }
+    let rotator = crate::claude_runner::get_rotator_cached(home_dir).await
+        .map_err(|_| "account_config_unavailable: account configuration could not be loaded".to_string())?;
+    run_rotated_utility(&rotator, account_pool, |env, hint| async move {
+        let prompt = match hint {
+            Some(hint) => format!("{prompt}\n<retry_context>{hint}</retry_context>"),
+            None => prompt.to_owned(),
+        };
+        spawn_claude_utility(&prompt, model, home_dir, &env,
+            crate::runtime_dispatch::SpawnPurpose::Utility).await
+    }, prompt.len()).await
+}
+
+/// Shared rotation loop, then the legacy machine login/API-key lane. Only
+/// exhaustion permits fallback; gates and host-resource failures remain final.
+async fn run_rotated_utility<F, Fut>(
+    rotator: &duduclaw_agent::account_rotator::AccountRotator,
+    pool: &[String], spawn: F, input_len: usize,
+) -> Result<String, String>
+where
+    F: Fn(std::collections::HashMap<String, String>, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let result = rotate_cli_spawn_with_policy(rotator, pool, &spawn, input_len, true).await;
+    match result {
+        Err(ref error) if error.starts_with("no accounts available:")
+            || error.starts_with("All accounts exhausted.") => {
+            if !rotator.allows_host_credentials() {
+                return Err("no_usable_account: host credential fallback is disabled".into());
+            }
+            spawn(std::collections::HashMap::new(), None).await
+        }
+        other => other,
+    }
+}
+
+fn default_utility_login_status(output: &[u8]) -> Result<(), String> {
+    let status: serde_json::Value = serde_json::from_slice(output)
+        .map_err(|_| "no_usable_account: default login status unavailable".to_owned())?;
+    match status.get("loggedIn").and_then(|v| v.as_bool()) {
+        Some(true) => Ok(()),
+        Some(false) => Err(crate::session_summarizer::UtilityFailure::NotLoggedIn.message().into()),
+        None => Err("no_usable_account: default login status unavailable".into()),
+    }
+}
+
+async fn spawn_claude_utility(
+    prompt: &str, model: &str, home_dir: &Path,
+    env: &std::collections::HashMap<String, String>,
+    purpose: crate::runtime_dispatch::SpawnPurpose,
+) -> Result<String, String> {
+    if purpose != crate::runtime_dispatch::SpawnPurpose::Utility {
+        return Err("utility_purpose_required".into());
+    }
+    crate::autonomous_runtime::require_utility_context(home_dir).await?;
     let claude_path =
         duduclaw_core::which_claude().ok_or_else(|| "claude CLI not found in PATH".to_string())?;
 
-    let api_key = get_api_key(home_dir).await;
+    let api_key = if env.is_empty() { get_api_key(home_dir).await } else { None };
+
+    if env.is_empty() && api_key.as_ref().is_none_or(|key| key.trim().is_empty()) {
+        // Probe the exact scrubbed default environment that would be used for
+        // the fallback. Never mistake an ambient token for a keychain login.
+        let mut auth = duduclaw_core::platform::async_command_for(&claude_path);
+        apply_claude_utility_env(&mut auth, None);
+        auth.args(["auth", "status"]);
+        auth.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()).kill_on_drop(true);
+        let output = duduclaw_core::execution_gate::with_runtime(
+            duduclaw_core::execution_gate::RuntimeKind::Claude,
+            crate::process_group::output_for_model(&mut auth, None, std::time::Duration::from_secs(10)),
+        ).await.map_err(|e| match e {
+            crate::process_group::OutputError::Timeout => "no_usable_account: login status timed out".to_owned(),
+            crate::process_group::OutputError::Io(e) => crate::process_group::backend_error(e, "Claude login status unavailable"),
+        })?;
+        default_utility_login_status(&output.stdout)?;
+        if !output.status.success() { return Err("no_usable_account: login status failed".into()); }
+    }
 
     let mut cmd = duduclaw_core::platform::async_command_for(&claude_path);
     cmd.args(claude_utility_args());
@@ -160,6 +236,8 @@ pub(super) async fn call_claude_cli_lightweight(
     }
 
     apply_claude_utility_env(&mut cmd, api_key.as_deref());
+    // The allowlist runs first; only rotator-owned credential overrides follow.
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -182,6 +260,7 @@ pub(super) async fn call_claude_cli_lightweight(
     let mut result_text = String::new();
     let mut observed_model: Option<String> = None;
     let mut result_error = false;
+    let mut error_reason = None;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
             if let Some(model) = event.pointer("/message/model").and_then(|v| v.as_str()) {
@@ -191,7 +270,17 @@ pub(super) async fn call_claude_cli_lightweight(
             }
             if event.get("type").and_then(|v| v.as_str()) == Some("result") {
                 crate::runtime_dispatch::record_claude_utility_result(home_dir, &event, observed_model.as_deref()).await;
-                result_error = event.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                result_error |= event.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                if result_error {
+                    if let Some(errors) = event.get("errors").and_then(|v| v.as_array()) {
+                        let text = errors.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
+                        if !text.is_empty() { error_reason = Some(crate::session_summarizer::UtilityFailure::from_error(&text)); }
+                    }
+                }
+            }
+            if let Some(error) = event.get("error").and_then(|e| e.as_str().or_else(|| e.get("message").and_then(|v| v.as_str()))) {
+                error_reason = Some(crate::session_summarizer::UtilityFailure::from_error(error));
+                result_error = true;
             }
             if let Some(text) = event.get("result").and_then(|r| r.as_str()) {
                 if !text.is_empty() {
@@ -220,7 +309,13 @@ pub(super) async fn call_claude_cli_lightweight(
 
     let status = output.status;
     if result_error || !status.success() {
-        return Err(format!("claude CLI exited with {status}"));
+        // Classify before discarding raw CLI text: stderr/result can contain
+        // credentials or prompt fragments and must never reach rotation logs.
+        let reason = error_reason.unwrap_or_else(|| {
+            crate::session_summarizer::UtilityFailure::from_error(
+                &format!("{} {}", result_text, String::from_utf8_lossy(&output.stderr)))
+        });
+        return Err(reason.message().to_owned());
     }
 
     if result_text.is_empty() {
@@ -374,6 +469,19 @@ fn sensitive_tool_names(configured: &[String]) -> Vec<String> {
     out
 }
 
+/// Only a successfully loaded, empty pool with host inheritance may use the
+/// non-rotated login path. All configuration failures remain terminal.
+async fn chat_rotator_or_default(
+    result: Result<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String>,
+) -> Result<Option<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>>, String> {
+    let rotator = result.map_err(|_| crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned())?;
+    if rotator.count().await != 0 { return Ok(Some(rotator)); }
+    if !rotator.allows_host_credentials() {
+        return Err("no_usable_account: host credential fallback is disabled".into());
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)] // one extra pass-through param (account_pool)
 pub(crate) async fn call_claude_cli_rotated(
     user_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
@@ -410,28 +518,8 @@ pub(crate) async fn call_claude_cli_rotated(
     // `agent.toml [model] effort`. `work_dir` is the agent directory. Both
     // absent ⇒ `None` and the argv is byte-identical.
     let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort(work_dir));
-    let rotator = match crate::claude_runner::get_rotator_cached(home_dir).await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(error = %e, "Rotator unavailable — falling back to non-rotated CLI path");
-            // Fallback: prepend history to prompt for non-rotated path
-            let effective_msg = format_history_as_prompt(conversation_history, user_message);
-            return call_claude_cli(
-                &effective_msg,
-                model,
-                system_prompt,
-                home_dir,
-                work_dir,
-                on_progress,
-                capabilities,
-                purpose,
-            )
-            .await;
-        }
-    };
-
-    let account_count = rotator.count().await;
-    if account_count == 0 {
+    let rotator = chat_rotator_or_default(crate::claude_runner::get_rotator_cached(home_dir).await).await?;
+    let Some(rotator) = rotator else {
         // Fresh install — no accounts configured. Use ambient env.
         let effective_msg = format_history_as_prompt(conversation_history, user_message);
         return call_claude_cli(
@@ -445,7 +533,7 @@ pub(crate) async fn call_claude_cli_rotated(
             purpose,
         )
         .await;
-    }
+    };
 
     // Delegate to the testable primitive with a closure that actually spawns the CLI.
     //
@@ -458,7 +546,7 @@ pub(crate) async fn call_claude_cli_rotated(
     // turn, no log noise, no cost duplication.
     let input_len = user_message.as_ref().len();
     let history_clone = conversation_history.to_vec();
-    rotate_cli_spawn(
+    rotate_cli_spawn_with_policy(
         &rotator,
         account_pool,
         move |env_vars, retry_hint| {
@@ -494,6 +582,7 @@ pub(crate) async fn call_claude_cli_rotated(
             }
         },
         input_len,
+        purpose == crate::runtime_dispatch::SpawnPurpose::Utility,
     )
     .await
 }
@@ -542,6 +631,17 @@ where
     F: Fn(std::collections::HashMap<String, String>, Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
+    rotate_cli_spawn_with_policy(rotator, account_pool, spawn, input_size_hint, false).await
+}
+
+async fn rotate_cli_spawn_with_policy<F, Fut>(
+    rotator: &duduclaw_agent::account_rotator::AccountRotator,
+    account_pool: &[String], spawn: F, input_size_hint: usize, strict_pool: bool,
+) -> Result<String, String>
+where
+    F: Fn(std::collections::HashMap<String, String>, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
     let account_count = rotator.count().await;
     let max_attempts = account_count.max(1);
     let mut last_error = String::new();
@@ -551,7 +651,12 @@ where
     let mut tried: Vec<String> = Vec::new();
 
     for attempt in 0..max_attempts {
-        let Some(selected) = rotator.select_with_pool_excluding(account_pool, &tried).await else {
+        let selected = if strict_pool {
+            rotator.select_with_strict_pool_excluding(account_pool, &tried).await
+        } else {
+            rotator.select_with_pool_excluding(account_pool, &tried).await
+        };
+        let Some(selected) = selected else {
             // WP10: distinguish "accounts ARE configured but none is currently
             // available" (all cooling down / marked unhealthy) from "the last
             // attempt failed with <error>". Previously both collapsed into
@@ -580,7 +685,7 @@ where
             break;
         };
         tried.push(selected.id.clone());
-        info!(account = %selected.id, attempt, "Channel CLI attempt");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), attempt, "Channel CLI attempt");
 
         match spawn(selected.env_vars.clone(), retry_hint.clone()).await {
             Ok(text) => {
@@ -599,6 +704,7 @@ where
                 // Host exhaustion cannot be repaired by rotating accounts.
                 if crate::process_group::current_spawn_failure().is_some() { return Err(e); }
                 if crate::work_outcome::is_work_result(&e) { return Err(e); }
+                if crate::credential_fingerprint::account_refusal_message(&e).is_some() { return Err(e); }
                 // `.mcp.json` spawn gate: the employee's MCP configuration
                 // could not be confirmed. That is not this account's fault —
                 // do not book it against account health, and do not try the
@@ -606,7 +712,7 @@ where
                 if e == crate::on_behalf_of::access::MAIN_TURN_REFUSAL
                     || duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&e) {
                     warn!(
-                        account = %selected.id,
+                        account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                         "MCP config could not be confirmed — not an account failure, not retried"
                     );
                     return Err(e);
@@ -614,15 +720,15 @@ where
                 // Same for an autonomy pause refusal: not an account failure,
                 // and the next account would be refused too.
                 if crate::autonomous_runtime::was_denied() {
-                    warn!(account = %selected.id, "Autonomy paused — not an account failure, not retried");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Autonomy paused — not an account failure, not retried");
                     return Err(e);
                 }
                 last_error = e.clone();
                 if crate::claude_runner::is_billing_error(&e) {
-                    warn!(account = %selected.id, error = %e, "Account billing exhausted — 24h cooldown");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account billing exhausted — 24h cooldown");
                     rotator.on_billing_exhausted(&selected.id).await;
                 } else if crate::claude_runner::is_rate_limit_error(&e) {
-                    warn!(account = %selected.id, error = %e, "Account rate-limited — cooldown");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account rate-limited — cooldown");
                     rotator.on_rate_limited(&selected.id).await;
                 } else if crate::pty_runtime::is_pty_transport_error(&e) {
                     // WP10 (2026-08-04 field incident): a wedged interactive
@@ -635,8 +741,7 @@ where
                     // handles it via the demotion breaker + fresh-spawn
                     // fallback.
                     warn!(
-                        account = %selected.id,
-                        error = %e,
+                        account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                         "PTY transport failure — NOT counted against account health"
                     );
                 } else if let Some(kind) = auth_failure_kind_for(&e) {
@@ -646,14 +751,13 @@ where
                     // the next message; `on_auth_failed` takes it out on the
                     // FIRST failure with a 15 min → 6 h backoff ladder.
                     warn!(
-                        account = %selected.id,
-                        error = %e,
+                        account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                         kind = %kind,
                         "Account authentication failed — marking credential auth-dead"
                     );
                     rotator.on_auth_failed(&selected.id, kind).await;
                 } else {
-                    warn!(account = %selected.id, error = %e, "Account CLI attempt failed");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account CLI attempt failed");
                     rotator.on_error(&selected.id).await;
                 }
                 retry_hint = retry_hint_for(&e);
@@ -668,6 +772,186 @@ where
 #[cfg(test)]
 mod utility_profile_tests {
     use super::*;
+
+    use duduclaw_agent::account_rotator::{Account, AccountRotator, AuthMethod, RotationStrategy};
+
+    fn fake_oauth_account(id: &str, priority: u32) -> Account {
+        Account {
+            id: id.to_string(),
+            auth_method: AuthMethod::OAuth,
+            provider: "anthropic".to_string(),
+            priority,
+            monthly_budget_cents: 0,
+            tags: vec![],
+            profile: "test".to_string(),
+            email: format!("{id}@example.com"),
+            subscription: "pro".to_string(),
+            label: id.to_string(),
+            expires_at: None,
+            api_key: String::new(),
+            oauth_token: None,
+            credentials_dir: Some(PathBuf::from(format!("/tmp/fake/{id}"))),
+            is_healthy: true,
+            consecutive_errors: 0,
+            spent_this_month: 0,
+            cooldown_until: None,
+            last_used: None,
+            total_requests: 0,
+            // §D5: a synthetic fixture has never been exercised, so the
+            // honest state is `Unverified` (the enum's own default) with a
+            // clean strike count — anything else would pre-bias selection.
+            credential_state: Default::default(),
+            auth_dead_strikes: 0,
+            next_probe_at: None,
+            probe_failures: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn utility_rotation_uses_pool_skips_cooldown_and_excludes_failed_accounts() {
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        for (id, priority) in [("outside", 0), ("cold", 1), ("failed", 2), ("ready", 3)] {
+            rotator.push_account_for_test(fake_oauth_account(id, priority)).await;
+        }
+        rotator.on_rate_limited("cold").await;
+        let attempts = std::sync::Mutex::new(Vec::new());
+        let result = run_rotated_utility(&rotator, &["cold".into(), "failed".into(), "ready".into()], |env, _| {
+            let profile = env.get("CLAUDE_CONFIG_DIR").cloned().unwrap_or_default();
+            attempts.lock().unwrap().push(profile.clone());
+            async move {
+                if profile.ends_with("/failed") { Err("rate limit exceeded".into()) }
+                else { Ok("summary".into()) }
+            }
+        }, 20).await;
+        assert_eq!(result.unwrap(), "summary");
+        assert_eq!(*attempts.lock().unwrap(), vec!["/tmp/fake/failed", "/tmp/fake/ready"]);
+    }
+
+    #[tokio::test]
+    async fn utility_pool_exhaustion_falls_back_to_default_never_outside_account() {
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        rotator.push_account_for_test(fake_oauth_account("pooled", 1)).await;
+        rotator.push_account_for_test(fake_oauth_account("outside", 0)).await;
+        let attempts = std::sync::Mutex::new(Vec::new());
+        let result = run_rotated_utility(&rotator, &["pooled".into()], |env, _| {
+            let profile = env.get("CLAUDE_CONFIG_DIR").cloned();
+            attempts.lock().unwrap().push(profile.clone());
+            async move {
+                if profile.is_some() { Err("authentication_failed".into()) }
+                else { Ok("default login".into()) }
+            }
+        }, 20).await;
+        assert_eq!(result.unwrap(), "default login");
+        assert_eq!(*attempts.lock().unwrap(), vec![Some("/tmp/fake/pooled".to_owned()), None]);
+    }
+
+    #[tokio::test]
+    async fn utility_without_accounts_uses_default_and_reports_missing_login() {
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        let result = run_rotated_utility(&rotator, &[], |env, _| async move {
+            assert!(env.is_empty());
+            default_utility_login_status(br#"{"loggedIn":true}"#)?;
+            Ok("default login".into())
+        }, 20).await;
+        assert_eq!(result.unwrap(), "default login");
+        let result = run_rotated_utility(&rotator, &[], |_, _| async {
+            default_utility_login_status(br#"{"loggedIn":false}"#)?;
+            Ok("must not run".into())
+        }, 20).await;
+        assert!(result.unwrap_err().starts_with("not_logged_in:"));
+        assert!(default_utility_login_status(br#"{"unrelated":true}"#).unwrap_err().starts_with("no_usable_account:"));
+    }
+
+    #[tokio::test]
+    async fn utility_host_opt_out_and_spawn_gate_never_fallback() {
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials = false\n").unwrap();
+        rotator.load_from_config(home.path()).await.unwrap();
+        let result = run_rotated_utility(&rotator, &[], |_, _| async {
+            panic!("host opt-out must not spawn");
+            #[allow(unreachable_code)] Ok(String::new())
+        }, 20).await;
+        assert!(result.unwrap_err().starts_with("no_usable_account:"));
+        rotator.push_account_for_test(fake_oauth_account("pooled", 1)).await;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let error = duduclaw_agent::mcp_spawn_gate::spawn_gate_error("test denied");
+        let result = run_rotated_utility(&rotator, &[], |_, _| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(Err(error.clone()))
+        }, 20).await;
+        assert_eq!(result.unwrap_err(), error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn utility_exhausted_pool_with_host_opt_out_never_uses_host_or_outside() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        rotator.load_from_config(home.path()).await.unwrap();
+        rotator.push_account_for_test(fake_oauth_account("pooled", 1)).await;
+        rotator.push_account_for_test(fake_oauth_account("outside", 0)).await;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let error = run_rotated_utility(&rotator, &["pooled".into()], |env, _| {
+            assert_eq!(env.get("CLAUDE_CONFIG_DIR").map(String::as_str), Some("/tmp/fake/pooled"));
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(Err("authentication_failed".into()))
+        }, 20).await.unwrap_err();
+        assert!(error.starts_with("no_usable_account:"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn exhausted_claude_pool_with_host_opt_out_runs_gated_vendor_fallback() {
+        use crate::runtime::{AgentRuntime, RuntimeContext, RuntimeRegistry, RuntimeResponse, RuntimeType};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct VendorRuntime {
+            rotator: Arc<AccountRotator>,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl AgentRuntime for VendorRuntime {
+            fn name(&self) -> &str { "codex" }
+            async fn is_available(&self) -> bool { true }
+            async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt,
+                context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+                assert!(!self.rotator.allows_host_credentials());
+                let account = self.rotator.select_for_provider("openai").await
+                    .ok_or("no_usable_account: vendor account unavailable")?;
+                assert!(account.raw_key.as_deref() == Some("vendor-fixture"));
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RuntimeResponse { content: "vendor reply".into(), model_used: context.model.clone(),
+                    runtime_name: "codex".into(), input_tokens: 0, output_tokens: 0,
+                    cache_read_tokens: 0, partial_timeout_secs: None })
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='claude-fixture'\napi_key='claude-fixture'\n[[accounts]]\nid='vendor-fixture'\nprovider='openai'\napi_key='vendor-fixture'\n").unwrap();
+        let rotator = Arc::new(AccountRotator::new(RotationStrategy::Priority, 120));
+        rotator.load_from_config(home.path()).await.unwrap();
+        rotator.on_rate_limited("claude-fixture").await;
+        let error = run_rotated_utility(&rotator, &["claude-fixture".into()], |_, _| async {
+            panic!("exhausted Claude pool must never spawn or probe host credentials");
+            #[allow(unreachable_code)] Ok(String::new())
+        }, 20).await.unwrap_err();
+        assert_eq!(crate::credential_fingerprint::account_refusal_code(&error), Some("no_usable_account"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runtimes: std::collections::HashMap<RuntimeType, Box<dyn AgentRuntime>> = std::collections::HashMap::new();
+        runtimes.insert(RuntimeType::Codex, Box::new(VendorRuntime { rotator, calls: calls.clone() }));
+        let context = RuntimeContext {
+            agent_dir: None, home_dir: home.path().to_owned(), agent_id: "worker".into(),
+            system_prompt: String::new(), model: "claude-sonnet-4-6".into(), max_tokens: 8,
+            preferred_provider: None, conversation_history: vec![], capabilities: None,
+            account_pool: vec![], effort: None, allow_cross_family_failover: true,
+        };
+        let response = crate::failover::FailoverManager::new(120).after_claude_failure(
+            &RuntimeRegistry::with_runtimes(runtimes), Some(&RuntimeType::Codex),
+            "hello", &context, &["gpt-5.4".into()], &error).await.unwrap();
+        assert_eq!(response.runtime_name, "codex");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn utility_prompt_larger_than_linux_single_arg_limit_uses_stdin() {
@@ -706,5 +990,51 @@ mod utility_profile_tests {
         assert!(args.contains(&"--no-session-persistence"));
         assert!(!args.contains(&"--dangerously-skip-permissions"));
         assert!(!args.contains(&"--resume"));
+    }
+}
+
+#[cfg(test)]
+mod account_config_chat_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unreadable_malformed_and_invalid_account_sections_stop_chat_before_spawn() {
+        for failure in ["unreadable", "malformed", "section", "entry", "legacy_section", "legacy_key", "missing"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("config.toml");
+            match failure {
+                "unreadable" => std::fs::create_dir(&path).unwrap(),
+                "malformed" => std::fs::write(&path, "[broken").unwrap(),
+                "section" => std::fs::write(&path, "accounts='invalid'").unwrap(),
+                "entry" => std::fs::write(&path, "[[accounts]]\ntype=7").unwrap(),
+                "legacy_section" => std::fs::write(&path, "api='invalid'").unwrap(),
+                "legacy_key" => std::fs::write(&path, "[api]\nanthropic_api_key=false").unwrap(),
+                _ => {}
+            }
+            let error = call_claude_cli_rotated("hello", "sonnet", "system", home.path(),
+                None, None, None, None, &[], &[], None,
+                crate::runtime_dispatch::SpawnPurpose::EmployeeTurn).await.unwrap_err();
+            assert_eq!(error, crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_accounts_use_default_login_only_with_host_permission() {
+        use duduclaw_agent::account_rotator::{create_from_config, AccountRotator, RotationStrategy};
+        for config in ["", "accounts=[]"] {
+            let table: toml::Table = config.parse().unwrap();
+            let rotator = std::sync::Arc::new(create_from_config(&table));
+            assert!(chat_rotator_or_default(Ok(rotator)).await.unwrap().is_none());
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "accounts=[]\n[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        let rotator = std::sync::Arc::new(AccountRotator::new(RotationStrategy::Priority, 120));
+        rotator.load_from_config(home.path()).await.unwrap();
+        let error = chat_rotator_or_default(Ok(rotator)).await.err().unwrap();
+        assert!(error.starts_with("no_usable_account:"));
+        let error = call_claude_cli_rotated("hello", "sonnet", "system", home.path(),
+            None, None, None, None, &[], &[], None,
+            crate::runtime_dispatch::SpawnPurpose::EmployeeTurn).await.unwrap_err();
+        assert!(error.starts_with("no_usable_account:"));
     }
 }

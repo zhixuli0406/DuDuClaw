@@ -207,6 +207,7 @@ pub(crate) mod work_outcome;
 pub mod channel_settings;
 pub mod channel_typing;
 pub mod claude_runner;
+mod credential_fingerprint;
 pub mod config_crypto;
 pub mod connector_lifecycle;
 pub mod consolidation_failures;

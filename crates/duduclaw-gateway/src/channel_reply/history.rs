@@ -190,7 +190,7 @@ async fn compress_history_with_budget(
                                 crate::metrics::global_metrics()
                                     .prompt_compression_run("async_bisect_summary")
                                     .await;
-                                crate::session_summarizer::summary_attempt_finished_async(&home, session_id, "bisect", None).await;
+                                crate::session_summarizer::summary_attempt_finished_for_agent_async(&home, session_id, "bisect", agent_id, None).await;
                                 let compressed = extract_summary_system_context(system_prompt, compressed);
                                 let turns = compressed
                                     .into_iter()
@@ -210,13 +210,13 @@ async fn compress_history_with_budget(
                             }
                             let reason = crate::session_summarizer::validate_summary_output(&summary)
                                 .err().unwrap_or(crate::session_summarizer::SummaryFailure::Budget);
-                            crate::session_summarizer::summary_attempt_finished_async(&home, session_id, "bisect", Some(reason)).await;
+                            crate::session_summarizer::summary_attempt_finished_for_agent_async(&home, session_id, "bisect", agent_id, Some(reason)).await;
                         }
                         // RM-205: unavailable is a quiet skip (byte-capped history kept).
-                        Err(error) if crate::runtime_config::is_utility_unavailable(&error) => crate::session_summarizer::summary_attempt_finished_async(
-                            &home, session_id, "bisect", Some(crate::session_summarizer::SummaryFailure::Unavailable)).await,
-                        Err(_error) => crate::session_summarizer::summary_attempt_finished_async(
-                            &home, session_id, "bisect", Some(crate::session_summarizer::SummaryFailure::Utility)).await,
+                        Err(error) if crate::runtime_config::is_utility_unavailable(&error) => crate::session_summarizer::summary_attempt_finished_for_agent_async(
+                            &home, session_id, "bisect", agent_id, Some(crate::session_summarizer::SummaryFailure::Unavailable)).await,
+                        Err(error) => crate::session_summarizer::summary_attempt_finished_for_agent_async(
+                            &home, session_id, "bisect", agent_id, Some(crate::session_summarizer::SummaryFailure::UtilityReason(crate::session_summarizer::UtilityFailure::from_error(&error)))).await,
                     }
                 }
             }

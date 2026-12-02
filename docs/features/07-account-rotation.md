@@ -23,6 +23,10 @@ DuDuClaw's account rotation does the same thing with API credentials — automat
 
 For a validation instance that must not auto-load the host's login or provider environment keys, set `[account_loading] inherit_host_credentials = false` in its `config.toml`. Explicit account credentials remain authorized. See [validation with an explicit account pool](../guides/isolated-validation.md) for the scope and failure behavior.
 
+Normal chat also stops with `account_config_unavailable` when the account file is missing, unreadable, malformed, or contains invalid account fields. The reply asks an administrator to fix the settings; account, model, runtime and direct-API fallback cannot bypass this refusal. A valid configuration with an absent or empty account list keeps default-login fallback only when `inherit_host_credentials` permits it. Summary/title retry revisions include a digest of the resolved secret material, so changing a value behind `secret://` releases backoff; unrelated settings do not. Raw credentials and account identifiers are not written to rotation logs.
+
+Account configuration failures (`account_config_unavailable`), including malformed legacy `[api]` fields, stop all model/runtime fallback. Account exhaustion (`no_usable_account`) can still use a configured fallback model/runtime through its own credential gates; it never authorizes disabled Claude host credentials. MoA members and cloud embeddings also deny on rotator load failure, and may read provider environment/global keys only when host credential inheritance is allowed. A selected default Claude keychain profile clears all credential selectors without setting `CLAUDE_CONFIG_DIR`.
+
 The system supports two types of API credentials:
 
 **OAuth Sessions** — Linked to subscription plans (Pro, Team, Max). These typically include a monthly quota of free API calls as part of the subscription. They're the "cashback cards" — use them first.
@@ -335,3 +339,13 @@ This ensures launchd/systemd-launched gateways discover the CLI binary without d
 ## The Takeaway
 
 API credentials are a limited resource — and in a multi-provider world, they're a *fleet* of limited resources. Multi-account rotation treats them like a managed fleet — automatically selecting the best available option across providers, cooling down overloaded accounts, enforcing budgets, and shifting to local inference when cloud usage is inefficient.
+
+## Claude background jobs and account pools
+
+Claude conversation summaries, compression, automatic titles, fact and instruction extraction, and wiki processing use the employee’s `[model] account_pool`. They reuse the chat rotation loop, skip cooled-down accounts, and exclude each failed account from retries. A configured utility pool never widens to another configured account outside the pool. If the pool has no usable account, or there are no accounts, the utility tries the existing default login/API-key lane. Without a valid login or key it reports `not_logged_in` or `no_usable_account`. Unreadable account settings fail closed. `[account_loading] inherit_host_credentials = false` also disables this host fallback.
+
+Claude utilities retain the tool-free, single-turn profile and fixed medium effort. Night jobs with an employee use that employee’s pool; only genuinely employee-less calls have no employee pool. Other providers keep their existing dispatch behavior.
+
+Account changes and rotator reloads make deferred summaries eligible again. Login/account-configuration failures wait at most one minute before becoming eligible, so a keychain login fix is retried on the next normal ten-minute scheduler pass. Other failures keep the existing escalating backoff. Diagnostics retain a category and canonical, sanitized message; provider text and credentials are never stored in the status view.
+
+Administrators can open **Settings → General → Background job failures** to view each failed summary, compression, history summary or title job, its employee, latest reason, consecutive count and last failure time. The view refreshes every minute and successful retries clear the record. The read-only `system.background_failures` RPC requires a live Admin identity; missing identity data or unreadable status is an error, not an empty healthy result.

@@ -167,3 +167,57 @@ async fn ambient_env_case_child() {
         _ => panic!("unknown child case"),
     }
 }
+
+#[tokio::test]
+async fn malformed_account_sections_deny_before_host_detection() {
+    for config in ["api = 'invalid'", "[api]\nanthropic_api_key = false",
+        "[api]\napi_key_enc = 7", "accounts = 'invalid'", "accounts = [1]", "[[accounts]]\nid = 7",
+        "[[accounts]]\ntype = 'unknown'", "[[accounts]]\napi_key = false",
+        "[[accounts]]\ntags = [1]", "[[accounts]]\npriority = 'high'"] {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        assert!(rotator.load_from_config_using(home.path(), || panic!("host detection must not run")).await.is_err());
+        assert!(!rotator.allows_host_credentials());
+        assert_eq!(rotator.count().await, 0);
+        assert!(rotator.credential_fingerprint().is_none());
+    }
+}
+
+#[test]
+fn resolved_secret_revision_isolated() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "account_rotator::host_inheritance_tests::resolved_secret_revision_child"])
+        .env("DUDUCLAW_RM233_REVISION_CHILD", "1")
+        .env("DUDUCLAW_RM233_SECRET_FIXTURE", "fixture-first")
+        .output().unwrap();
+    assert!(output.status.success(), "isolated credential revision regression failed");
+}
+
+#[test]
+fn resolved_secret_revision_child() {
+    if std::env::var("DUDUCLAW_RM233_REVISION_CHILD").as_deref() != Ok("1") { return; }
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        for (kind, field) in [("api_key", "api_key"), ("oauth", "oauth_token")] {
+            let home = tempfile::tempdir().unwrap();
+            let config = format!("{DISABLED}\n[[accounts]]\nid='fixture'\ntype='{kind}'\n{field}='secret://env/DUDUCLAW_RM233_SECRET_FIXTURE'\n");
+            std::fs::write(home.path().join("config.toml"), &config).unwrap();
+            let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+            // SAFETY: isolated child, private fixture variable, no concurrent readers.
+            unsafe { std::env::set_var("DUDUCLAW_RM233_SECRET_FIXTURE", "fixture-first"); }
+            rotator.load_from_config_using(home.path(), || panic!("host login disabled")).await.unwrap();
+            let first = rotator.credential_fingerprint().unwrap();
+            std::fs::write(home.path().join("config.toml"), format!("{config}\n[dashboard]\ntheme='dark'\n")).unwrap();
+            rotator.load_from_config_using(home.path(), || None).await.unwrap();
+            assert!(Some(first) == rotator.credential_fingerprint());
+            unsafe { std::env::set_var("DUDUCLAW_RM233_SECRET_FIXTURE", "fixture-second"); }
+            rotator.load_from_config_using(home.path(), || None).await.unwrap();
+            assert!(Some(first) != rotator.credential_fingerprint());
+            assert!(rotator.credential_fingerprint().is_some());
+            unsafe { std::env::remove_var("DUDUCLAW_RM233_SECRET_FIXTURE"); }
+            rotator.load_from_config_using(home.path(), || None).await.unwrap();
+            assert!(rotator.credential_fingerprint().is_none());
+            assert!(rotator.select().await.is_none());
+        }
+    });
+}

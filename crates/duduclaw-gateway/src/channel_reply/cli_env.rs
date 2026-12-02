@@ -415,13 +415,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     // Apply rotator-provided env vars (overrides any ambient/api_key values).
     // Empty-string values mean "remove this env var" — used by AccountRotator
     // to force OAuth paths to not leak a stale ANTHROPIC_API_KEY.
-    for (key, value) in env_vars {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
-        }
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env_vars);
     // RM-166: the employee's own identity pair for the agent-file-guard hook
     // (hooks inherit this CLI's env, which the allowlist above cleared). Set
     // last so nothing above can replace it; `work_dir` is the directory whose

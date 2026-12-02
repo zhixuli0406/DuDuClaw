@@ -745,6 +745,8 @@ Owner decision 2026-10-16: the subscription-login features stay as they are (set
 
 **Terminal and logs.** `duduclaw onboard` prints the risk line next to "偵測到 Claude … 登入". When the account rotator adopts the host's own Claude login (`[account_loading] inherit_host_credentials`, still on by default), the gateway logs one WARN per process with the same line. `duduclaw doctor` and the dashboard doctor add a "訂閱帳號政策風險" row whenever a Claude OAuth account (provider `anthropic` or unset) is configured in `config.toml`; other vendors' oauth accounts, such as a Copilot seat, are not counted because the row quotes Anthropic's policy. `duduclaw auth device --provider copilot`, the operator command that stores a GitHub Copilot seat, prints the notice with GitHub's terms link and stops unless `--accept-subscription-risk` is given; with the flag it writes the same audit row (actor `operator-cli`).
 
+Normal chat also stops with `account_config_unavailable` when the account file is missing, unreadable, malformed, or contains invalid account fields. The reply asks an administrator to fix the settings; account, model, runtime and direct-API fallback cannot bypass this refusal. A valid configuration with an absent or empty account list keeps default-login fallback only when `inherit_host_credentials` permits it. Summary/title retry revisions include a digest of the resolved secret material, so changing a value behind `secret://` releases backoff; unrelated settings do not. Raw credentials and account identifiers are not written to rotation logs.
+
 ---
 
 ## The Takeaway
