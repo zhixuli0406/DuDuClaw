@@ -252,9 +252,10 @@ impl RunStepStore {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Append one step event. Label/preview are secret-masked and char-capped
-    /// here (single enforcement point). Every [`PRUNE_EVERY_INSERTS`]th insert
-    /// also runs retention pruning for the writing agent.
+    /// Append outbound-gated metadata only. Model-authored tool/todo values
+    /// must first pass `thinking::step` (dispatch uses `DispatchStepGate`).
+    /// Label/preview are masked and capped again here as defense in depth.
+    /// Every [`PRUNE_EVERY_INSERTS`]th insert also prunes the writing agent.
     pub fn append(
         &self,
         agent_id: &str,
@@ -405,7 +406,9 @@ impl RunStepStore {
     /// gap: 202 intraday cron runs, zero rows anywhere the dashboard could
     /// read). Inserts the run row, then one `tool_step` per collected native
     /// tool event under session_key `dispatch:<run_id>` so `runs.get` can
-    /// replay them with the existing step query. Previews are secret-masked
+    /// replay them with the existing step query. `steps` must come from the
+    /// invocation's `DispatchStepGate`, never raw native evidence.
+    /// Dispatch retains no argument summaries. Previews are secret-masked
     /// + char-capped like every other write here. Returns the run id.
     #[allow(clippy::too_many_arguments)]
     pub fn record_dispatch_run(

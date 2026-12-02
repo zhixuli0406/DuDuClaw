@@ -35,7 +35,9 @@ pub mod producers;
 pub mod recorder;
 pub mod sanitize;
 mod step;
-pub(crate) use step::emit_step_and_persist;
+pub(crate) use step::{emit_step_and_persist, emit_todos_and_persist, emit_tool_progress, gate_progress_title};
+mod dispatch_step;
+pub(crate) use dispatch_step::{DispatchStepGate, DISPATCH_STEP_GATE, note_dispatch_tool};
 pub mod think_tags;
 
 use std::collections::HashMap;
@@ -83,6 +85,8 @@ pub fn emit_step(ev: crate::channel_reply::StepEvent) {
 /// Replace the current employee's advertised inventory, never from a ToolCall.
 /// CLI producers use runtime inventory; API producers use the outgoing request.
 pub(crate) fn set_step_tools<'a>(tools: impl IntoIterator<Item = &'a str>) {
+    let tools: Vec<_> = tools.into_iter().collect();
+    let _ = DISPATCH_STEP_GATE.try_with(|gate| gate.set_tools(tools.iter().copied()));
     let _ = THINKING_SINK.try_with(|sink| sink.set_step_tools(tools));
 }
 
@@ -399,12 +403,9 @@ pub fn install(
     };
     let forward = on_progress.map(Arc::new);
     let sink = Arc::new(ThinkingSink::new(policy, forward.clone(), ctx));
-    let inner = forward.map(|forward| {
+    let inner = forward.map(|_forward| {
         let sink = Arc::clone(&sink);
-        Box::new(move |ev| match ev {
-            ProgressEvent::Step(step) => sink.emit_step(step),
-            other => forward(other),
-        }) as ProgressCallback
+        Box::new(move |ev| sink.emit_progress(ev)) as ProgressCallback
     });
     (inner, Some(sink))
 }

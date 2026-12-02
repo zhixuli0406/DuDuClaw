@@ -191,6 +191,7 @@ impl LoopProcess {
         }
         for part in &response.parts {
             if let ContentPart::ToolCall { name, args, .. } = part {
+                super::note_dispatch_tool(name);
                 let step = StepEvent {
                     phase: StepPhase::Start,
                     tool: name.clone(),

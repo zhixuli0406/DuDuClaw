@@ -185,6 +185,7 @@ pub fn native_tool_events_from_chunks(chunks: &[RuntimeChunk]) -> Vec<NativeTool
                 }
                 _ => (true, None), // unpaired — provisional success (see doc comment)
             };
+            crate::thinking::note_dispatch_tool(name);
             events.push(NativeToolEvent {
                 tool_name: name.clone(),
                 success,
@@ -327,6 +328,7 @@ pub fn extend_native_tool_events(events: Vec<NativeToolEvent>) {
     if events.is_empty() {
         return;
     }
+    let _ = crate::thinking::DISPATCH_STEP_GATE.try_with(|gate| gate.collect(&events));
     let _ = NATIVE_TOOL_COLLECTOR.try_with(|collector| {
         if let Ok(mut guard) = collector.lock() {
             guard.extend(events);

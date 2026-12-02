@@ -19,7 +19,8 @@
 //!   no progress callback (a channel that cannot post interim messages).
 //! * The running task's title is included only when
 //!   `interim_status_show_task = true` (default false: a channel user can be
-//!   an outside customer) and the task's audience lets this channel read it.
+//!   an outside customer), the task's audience lets this channel read it,
+//!   and the employee's outbound gate accepts the complete title.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -173,7 +174,8 @@ async fn busy_run(home: &Path, agent: &str, channel: &str, show_task: bool) -> O
     let title = if show_task {
         let audience = crate::review_evidence::audience::task_audience(home, &t.id);
         crate::review_evidence::audience::channel_may_read_task(channel, &audience)
-            .then(|| t.title.clone())
+            .then(|| crate::thinking::gate_progress_title(home, agent, &t.title))
+            .flatten()
     } else {
         None
     };

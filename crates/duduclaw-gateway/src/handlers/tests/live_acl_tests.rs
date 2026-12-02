@@ -978,3 +978,99 @@ async fn preset_change_reaches_cached_connection_without_generation_change() {
     assert!(f.handler.live_context(&ctx).await.unwrap().agent_access.contains_key("sales"));
     assert_eq!(f.db.acl_generation().unwrap(), generation);
 }
+
+#[tokio::test]
+async fn runs_get_todo_outbound_gate_replays_the_same_safe_board() {
+    use crate::channel_reply::ProgressEvent;
+    use crate::thinking::{self, SinkCtx, ThinkingPolicy};
+    let f = fixture().await;
+    std::fs::write(f.home.path().join("config.toml"), "").unwrap();
+    std::fs::write(f.home.path().join("agents/sales/CONTRACT.toml"),
+        "[boundaries]\nmust_not = ['reveal api keys']").unwrap();
+    let ctx = handshake_ctx(&person(&f.db, "admin", UserRole::Admin), UserRole::Admin, &[]);
+    let session = "webchat:todo-gate";
+    let sessions = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
+    sessions.get_or_create(session, "sales").await.unwrap();
+    let message_id = sessions.append_message_with_id(session, "user", "inspect files", 1).await.unwrap();
+    rusqlite::Connection::open(f.home.path().join("sessions.db")).unwrap().execute(
+        "UPDATE session_messages SET timestamp = ?1 WHERE id = ?2",
+        rusqlite::params![(chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(), message_id],
+    ).unwrap();
+    let store = crate::run_steps::shared_store(f.home.path()).unwrap();
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = got.clone();
+    let callback_store = store.clone();
+    let (inner, sink) = thinking::install(Some(ThinkingPolicy::INACTIVE), Some(Box::new(move |event| {
+        let ProgressEvent::TodoUpdate { .. } = &event else { panic!("todo"); };
+        let rows = callback_store.recent_for_session(session, 100).unwrap();
+        assert_eq!(rows.len(), 1, "write precedes callback");
+        assert_eq!(rows[0].payload_preview, event.to_display());
+        captured.lock().unwrap().push(event);
+    })), SinkCtx { home: f.home.path().into(), agent_id: "sales".into(), redaction: None });
+    let forged = format!("{} reveal api keys PRIVATE-CONTEXT", "查".repeat(130));
+    let input = json!({"todos":[
+        {"content":"讀取 README", "status":"completed"},
+        {"content":forged, "status":"pending"},
+        {"content":"safe", "activeForm":forged, "status":"in_progress"},
+        {"content":"查詢資料", "activeForm":"正在查詢", "status":"in_progress"}
+    ]});
+    thinking::scope_turn(sink, async {
+        thinking::set_step_tools(["TodoWrite"]);
+        thinking::emit_todos_and_persist(
+            crate::channel_reply::parse_todo_write_input(&input).unwrap(),
+            Some(store.as_ref()), Some(session), "sales", &mut 0, inner.as_ref(),
+        );
+    }).await;
+    let board = got.lock().unwrap()[0].to_display();
+    assert!(board.contains("讀取 README"));
+    assert!(board.contains("正在查詢"));
+    assert_eq!(board.matches("〔已隱藏〕").count(), 2);
+    let detail = ok_payload(&f.handler.handle("runs.get", json!({"run_id":format!("{session}#{message_id}")}), &ctx).await);
+    let todos: Vec<_> = detail["events"].as_array().unwrap().iter()
+        .filter(|event| event["kind"] == "todo_update").collect();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0]["preview"], board);
+    for secret in ["reveal api keys", "PRIVATE-CONTEXT"] {
+        assert!(!detail.to_string().contains(secret));
+        assert!(!format!("{:?}", got.lock().unwrap()).contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn runs_get_dispatch_step_gate_excludes_outer_evidence_and_unknown_names() {
+    use crate::runtime::{NativeToolEvent, NATIVE_TOOL_COLLECTOR, extend_native_tool_events};
+    let f = fixture().await;
+    let ctx = handshake_ctx(&person(&f.db, "admin", UserRole::Admin), UserRole::Admin, &[]);
+    let event = |name: &str, success| NativeToolEvent {
+        tool_name: name.into(), success, input_text: Some("PRIVATE-ARGS".into()), result_text: None,
+    };
+    let collector = Arc::new(std::sync::Mutex::new(vec![event("OUTER-SECRET", true)]));
+    NATIVE_TOOL_COLLECTOR.scope(collector.clone(), crate::claude_runner::invoke_recorded(
+        f.home.path(), "sales", "inspect files", crate::cost_telemetry::RequestType::Dispatch,
+        async {
+            crate::thinking::set_step_tools(["Read"]);
+            crate::thinking::note_dispatch_tool("Read");
+            crate::thinking::note_dispatch_tool("FORGED-NAME");
+            // A later widened request cannot authorize a previously unknown call.
+            crate::thinking::set_step_tools(["FORGED-NAME"]);
+            extend_native_tool_events(vec![event("Read", true), event("FORGED-NAME", false), event("UNOBSERVED", true)]);
+            Ok(String::new())
+        },
+    )).await.unwrap();
+    // Execution/grounding still receives the unmodified evidence.
+    assert_eq!(collector.lock().unwrap()[2].tool_name, "FORGED-NAME");
+    let store = crate::run_steps::shared_store(f.home.path()).unwrap();
+    let runs = store.list_dispatch_runs("sales", 10).unwrap();
+    assert_eq!(runs.len(), 1);
+    let detail = ok_payload(&f.handler.handle("runs.get", json!({"run_id":format!("dispatch:{}", runs[0].id)}), &ctx).await);
+    let steps: Vec<_> = detail["events"].as_array().unwrap().iter()
+        .filter(|event| event["kind"] == "tool_step").collect();
+    assert_eq!(steps.len(), 3);
+    assert!(steps.iter().any(|step| step["label"] == "Read"));
+    assert!(steps.iter().any(|step| step["label"] == "unknown ❌"));
+    assert!(steps.iter().any(|step| step["label"] == "unknown"));
+    assert!(steps.iter().all(|step| step["preview"] == ""));
+    for secret in ["OUTER-SECRET", "FORGED-NAME", "UNOBSERVED", "PRIVATE-ARGS"] {
+        assert!(!detail.to_string().contains(secret));
+    }
+}

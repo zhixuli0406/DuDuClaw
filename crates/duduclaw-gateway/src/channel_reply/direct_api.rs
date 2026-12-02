@@ -3,13 +3,12 @@ use super::*;
 /// Extract a human-readable detail from a `tool_use` content block's `input`.
 ///
 /// Tries common field names: `file_path`, `path`, `command`, `pattern`, `query`.
-/// Returns the first match (truncated to 60 chars for display).
+/// Returns the full first match; the outbound gate checks it before truncation.
 pub(crate) fn extract_tool_detail(block: &serde_json::Value) -> Option<String> {
     let input = block.get("input")?;
     for key in &["file_path", "path", "command", "pattern", "query"] {
         if let Some(val) = input.get(key).and_then(|v| v.as_str()) {
-            let truncated: String = val.chars().take(60).collect();
-            return Some(truncated);
+            return bounded_step_summary(val);
         }
     }
     None

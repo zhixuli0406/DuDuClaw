@@ -1055,58 +1055,19 @@ pub(super) async fn spawn_claude_cli_with_env(
                                                 }
                                                 Some("tool_use") => {
                                                     tool_use_blocks += 1;
-                                                    // G12: persist TodoWrite boards as todo_update
-                                                    // snapshots (independent of on_progress, so
-                                                    // callback-less spawns are covered too). The
-                                                    // preview is the SAME already-rendered board
-                                                    // the channels display — no raw args.
-                                                    if let (Some(store), Some(key)) =
-                                                        (step_store.as_deref(), step_session_key.as_deref())
-                                                    {
-                                                        if block.get("name").and_then(|n| n.as_str())
-                                                            == Some("TodoWrite")
-                                                        {
-                                                            if let Some(todos) = block
-                                                                .get("input")
-                                                                .and_then(parse_todo_write_input)
-                                                            {
-                                                                let done = todos
-                                                                    .iter()
-                                                                    .filter(|t| t.status == "completed")
-                                                                    .count();
-                                                                step_seq += 1;
-                                                                store.append_best_effort(
-                                                                    &step_agent_id,
-                                                                    key,
-                                                                    crate::run_steps::KIND_TODO_UPDATE,
-                                                                    &format!("{done}/{}", todos.len()),
-                                                                    &render_todo_list(&todos),
-                                                                    step_seq,
-                                                                );
-                                                            }
+                                                    let tool = block.get("name")
+                                                        .and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
+                                                    if tool == "TodoWrite" {
+                                                        if let Some(todos) = block.get("input").and_then(parse_todo_write_input) {
+                                                            crate::thinking::emit_todos_and_persist(
+                                                                todos, step_store.as_deref(), step_session_key.as_deref(),
+                                                                &step_agent_id, &mut step_seq, on_progress,
+                                                            );
+                                                            last_tool_reported = Some(tool);
+                                                            continue;
                                                         }
                                                     }
-                                                    // Extract tool name and detail for progress
-                                                    if let Some(cb) = on_progress {
-                                                        let tool = block.get("name")
-                                                            .and_then(|n| n.as_str())
-                                                            .unwrap_or("unknown")
-                                                            .to_string();
-
-                                                        // TodoWrite carries the agent's live task
-                                                        // list — surface it as a progress board
-                                                        // instead of a generic "using tool" line.
-                                                        if tool == "TodoWrite" {
-                                                            if let Some(todos) = block
-                                                                .get("input")
-                                                                .and_then(parse_todo_write_input)
-                                                            {
-                                                                cb(ProgressEvent::TodoUpdate { todos });
-                                                                last_tool_reported = Some(tool);
-                                                                continue;
-                                                            }
-                                                        }
-
+                                                    if on_progress.is_some() {
                                                         let detail = extract_tool_detail(block);
 
                                                         // Suppress duplicate: same tool consecutively
@@ -1114,10 +1075,7 @@ pub(super) async fn spawn_claude_cli_with_env(
                                                             .as_ref()
                                                             .is_some_and(|prev| *prev == tool && detail.is_none());
                                                         if !dominated {
-                                                            cb(ProgressEvent::ToolUse {
-                                                                tool: tool.clone(),
-                                                                detail,
-                                                            });
+                                                            crate::thinking::emit_tool_progress(tool.clone(), detail, on_progress);
                                                             last_tool_reported = Some(tool);
                                                         }
                                                     }

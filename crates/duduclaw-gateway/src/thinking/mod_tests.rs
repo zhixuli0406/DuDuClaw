@@ -430,3 +430,102 @@ async fn step_outbound_gate_detector_scan_limit_withholds_summary() {
     let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
     assert!(audit.contains("step: gate_error"));
 }
+
+#[tokio::test]
+async fn todo_outbound_gate_checks_both_labels_and_legacy_progress() {
+    use crate::channel_reply::TodoItem;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    let dir = home.path().join("agents/agnes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"),
+        "[guardrails]\nenabled = true\ndeny_phrases = ['private report']\n").unwrap();
+    std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = ['reveal api keys']\n").unwrap();
+    let (cb, got) = capture();
+    let (inner, sink) = install(Some(ThinkingPolicy::INACTIVE), Some(cb), sink_ctx(home.path()));
+    scope_turn(sink, async {
+        set_step_tools(["TodoWrite", "Read"]);
+        inner.as_ref().unwrap()(ProgressEvent::TodoUpdate { todos: vec![
+            TodoItem { content: "讀取檔案🙂".into(), status: "completed".into(), active_form: None },
+            TodoItem { content: format!("{} reveal api keys PRIVATE-CONTEXT", "查".repeat(130)),
+                status: "pending".into(), active_form: Some("表面安全".into()) },
+            TodoItem { content: "安全".into(), status: "in_progress".into(),
+                active_form: Some("private report PRIVATE-CONTEXT".into()) },
+            TodoItem { content: "token=private-todo-token 查詢".into(), status: "PRIVATE-STATUS".into(), active_form: None },
+        ]});
+        let block = serde_json::json!({"input":{"query":format!("{} reveal api keys PRIVATE-CONTEXT", "查".repeat(130))}});
+        emit_tool_progress("Read".into(), crate::channel_reply::extract_tool_detail(&block), inner.as_ref());
+        inner.as_ref().unwrap()(ProgressEvent::ToolUse { tool: "FORGED-NAME".into(), detail: Some("private report".into()) });
+    }).await;
+    let events = got.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    let ProgressEvent::TodoUpdate { todos } = &events[0] else { panic!("todo"); };
+    assert_eq!(todos[0].content, "讀取檔案🙂");
+    assert_eq!(todos[0].status, "completed");
+    for todo in &todos[1..3] {
+        assert_eq!(todo.content, "〔已隱藏〕");
+        assert!(todo.active_form.is_none());
+    }
+    assert_eq!(todos[3].status, "pending");
+    assert!(!todos[3].content.contains("private-todo-token"));
+    assert!(matches!(&events[1], ProgressEvent::ToolUse { tool, detail: None } if tool == "Read"));
+    assert!(matches!(&events[2], ProgressEvent::ToolUse { tool, detail: None } if tool == "unknown"));
+    for forbidden in ["reveal api keys", "PRIVATE-CONTEXT", "private report", "PRIVATE-STATUS"] {
+        assert!(!format!("{events:?}").contains(forbidden));
+    }
+}
+
+#[tokio::test]
+async fn todo_outbound_gate_errors_and_missing_sink_drop_all_text() {
+    use crate::channel_reply::TodoItem;
+    for failure in ["no_sink", "missing_config", "invalid_contract", "oversized", "no_inventory", "poisoned"] {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/agnes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "").unwrap();
+        if failure != "missing_config" { std::fs::write(home.path().join("config.toml"), "").unwrap(); }
+        if failure == "invalid_contract" {
+            std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = 42").unwrap();
+        }
+        let (cb, got) = capture();
+        let (inner, sink) = install((failure != "no_sink").then_some(ThinkingPolicy::INACTIVE), Some(cb), sink_ctx(home.path()));
+        let store = crate::run_steps::RunStepStore::open_in_memory().unwrap();
+        scope_turn(sink, async {
+            if failure != "no_inventory" { set_step_tools(["TodoWrite"]); }
+            if failure == "poisoned" {
+                let _ = std::panic::catch_unwind(|| THINKING_SINK.with(|sink| {
+                    let _guard = sink.steps.lock().unwrap();
+                    panic!("poison steps");
+                }));
+            }
+            let text = if failure == "oversized" {
+                format!("PRIVATE-CONTEXT{}", "x".repeat(duduclaw_security::credential_detect::MAX_SCAN_BYTES))
+            } else { "PRIVATE-CONTEXT".into() };
+            let todos = vec![TodoItem { content: text, status: "in_progress".into(), active_form: Some("PRIVATE-ACTIVE".into()) }];
+            emit_todos_and_persist(todos, Some(&store), Some("webchat:todos"), "agnes", &mut 0, inner.as_ref());
+        }).await;
+        let events = got.lock().unwrap();
+        assert!(matches!(&events[0], ProgressEvent::TodoUpdate { todos } if todos.is_empty()), "{failure}");
+        let rows = store.recent_for_session("webchat:todos", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payload_preview, events[0].to_display(), "{failure}");
+        assert!(!rows[0].payload_preview.contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn progress_title_outbound_gate_checks_before_truncation_and_without_turn_sink() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    let dir = home.path().join("agents/agnes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), "").unwrap();
+    std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = ['reveal api keys']").unwrap();
+    assert_eq!(gate_progress_title(home.path(), "agnes", "讀取檔案").as_deref(), Some("讀取檔案"));
+    let forbidden = format!("{} reveal api keys PRIVATE-CONTEXT", "查".repeat(130));
+    assert!(gate_progress_title(home.path(), "agnes", &forbidden).is_none());
+    assert!(!gate_progress_title(home.path(), "agnes", "token=private-title-secret").unwrap().contains("private-title-secret"));
+    assert!(gate_progress_title(home.path(), "missing", "PRIVATE-CONTEXT").is_none());
+    std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = 42").unwrap();
+    assert!(gate_progress_title(home.path(), "agnes", "PRIVATE-CONTEXT").is_none());
+}

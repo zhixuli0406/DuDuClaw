@@ -498,7 +498,7 @@ pub(crate) fn render_todo_list(todos: &[TodoItem]) -> String {
     if total > TODO_RENDER_CAP {
         out.push_str(&format!("\n… 及其他 {} 項", total - TODO_RENDER_CAP));
     }
-    out
+    duduclaw_core::truncate_chars(&out, 500)
 }
 
 /// Callback type for sending progress events to the channel.
