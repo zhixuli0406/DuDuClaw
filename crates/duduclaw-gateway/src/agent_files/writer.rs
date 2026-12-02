@@ -330,6 +330,9 @@ fn commit_locked_inner(
         }
         // Re-check live browser authority and persist the dedicated audit
         // before history or publication. Failure leaves agent.toml untouched.
+        if let Err(error) = crate::approval::standing_send::lifecycle::file_change(&path, &current, &new) {
+            return Ok(Locked::Err(CommitError::Failed(error)));
+        }
         let before_replace = if let Some(checks) = odoo_access_guard {
             if let Err(e) = (checks.authorize_and_audit)(&current, &new) {
                 return Ok(Locked::Err(CommitError::Refused(e)));

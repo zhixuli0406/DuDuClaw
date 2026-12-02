@@ -174,6 +174,9 @@ impl MethodHandler {
     }
 
     async fn finish_agent_removal(&self, agent_id: String) -> WsFrame {
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "agent", &agent_id, "員工已移除",
+        ) { return WsFrame::error_response("", &error); }
         let mut cleanup_error = None;
         crate::mcp_start::clear(&self.home_dir, &agent_id, None);
         // RM-134 fourth review (Medium 1): in the same operation, every MCP

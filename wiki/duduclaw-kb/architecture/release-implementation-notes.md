@@ -12,6 +12,17 @@
 > before relying on them. Newest first.
 
 
+
+## Unreleased — standing mail invalidation (028-P24)
+
+- `approval/standing_send/lifecycle.rs` adds a private `standing_send_lifecycle.db` journal. Immutable creation seals bind the owner's credential epoch, role, binding timestamp/level and employee configuration hash. Immutable invalidation fences and per-state audit/notice events commit separately from `approvals.db`, so a refused consumption transaction cannot roll back an invalidation. The approval ledger mirrors `suspended` / `expired`; restoring old settings never reactivates it. Existing unsealed grants cannot authorize sends.
+- Shared cron, assignment-schedule and autopilot store writers fence before publishing edits, disables or removal, covering dashboard and gateway-backed MCP writes. Profile/policy publication, skill switches/removal/install/adoption/restore and user account/access mutations also fence grants. A failed later mutation may conservatively leave an authorization suspended. Ordinary run counters and natural completion of a one-shot assignment do not renew or invalidate a source.
+- Matching, ActionGrant consumption, native Gmail's final consumed-card check and the existing approval expiry sweep reconcile journal state against live owner/access, credential epoch, employee configuration, policy, source row and skill file. Missing or unreadable invalidation state denies standing authority; owner-card creation can still retain individual confirmation. The normal approval sweep logs a standing-journal failure without disabling unrelated pending approvals.
+- Audit events retain grant, owner, employee, tool, source, host lifecycle actor, state, reason and time; `standing_send_grant_suspended` / `standing_send_grant_expired` are also projected to `security_audit.jsonl` through its existing best-effort API. The owner-only notification outbox survives restart; inactive owners remain pending. Delivery retries use the existing sweep and existing personal-notice transport. `notified` records a transport attempt, not a delivery receipt; `audited` records a security-log projection attempt, while the immutable journal remains the durable audit. No new management RPC or reauthorization UI is included (028-P25/P26).
+- **未執行**：依交辦未執行任何 gateway／CLI cargo 指令、`cargo fmt`、原生平台／provider 活驗或安全審查。新增與既有測試均尚未執行，不能視為編譯或驗收通過。
+- **交接篩選**：`cargo test -p duduclaw-gateway --lib approval::standing_send::lifecycle`；既有比對／消耗相容性：`cargo test -p duduclaw-gateway --lib approval::standing_send`。後續由 Claude 依分工執行。
+
+
 ## Unreleased — member self-created AI deletion (216-P6)
 
 - `me.self_create.delete` 現已接線，只限企業版、一般模式、DashboardSession 登入的目前在職 Employee／Manager；本人金鑰、AI／system 身分、停權／離職、未改初始密碼、失效 credential epoch 均拒絕。參數為 `{agent_name, confirm:true}`，成功回 `{deleted:true}`。沒有新增成員封存權限；未知 `me.self_create.*` 方法仍拒絕。

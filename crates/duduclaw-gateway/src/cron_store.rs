@@ -591,19 +591,21 @@ impl CronStore {
                 Self::persist_edit(&tx, &current, row)?;
             } else {
                 scoped::check_transition(&tx, &current, row)?;
+                crate::approval::standing_send::lifecycle::invalidate_source(&tx, "cron", &current.id)?;
                 tx.execute("UPDATE cron_tasks SET name=?2,cron=?3,task=?4,enabled=?5,on_behalf_of=?6,updated_at=?7,scoped_by_user_id=?8 WHERE id=?1",
                     params![expected.id,row.name,row.cron,row.task,row.enabled,row.on_behalf_of,Utc::now().to_rfc3339(),row.scoped_by_user_id])
                     .map_err(|e| e.to_string())?;
             }
             if !scoped::requires_admission(row) || scoped::validate_scoped_schedule(row).is_ok() { Self::clear_scoped_schedule_skip_in_transaction(&tx, &row.id)?; }
         } else {
+            crate::approval::standing_send::lifecycle::invalidate_source(&tx, "cron", &current.id)?;
             tx.execute("DELETE FROM cron_tasks WHERE id=?1", params![expected.id]).map_err(|e| e.to_string())?;
         }
         commit_write(tx)?;
         Ok(true)
     }
 
-    fn row_in_transaction(conn: &Connection, id: &str) -> Result<Option<CronTaskRow>, String> {
+    pub(crate) fn row_in_transaction(conn: &Connection, id: &str) -> Result<Option<CronTaskRow>, String> {
         conn.query_row(
             "SELECT id,name,agent_id,cron,task,enabled,created_at,updated_at,last_run_at,last_status,last_error,
              run_count,failure_count,notify_channel,notify_chat_id,notify_thread_id,cron_timezone,
@@ -614,6 +616,9 @@ impl CronStore {
 
     fn persist_edit(conn: &Connection, before: &CronTaskRow, row: &CronTaskRow) -> Result<(), String> {
         scoped::check_transition(conn, before, row)?;
+        if crate::execution_source::cron(before) != crate::execution_source::cron(row) || before.enabled != row.enabled {
+            crate::approval::standing_send::lifecycle::invalidate_source(conn, "cron", &before.id)?;
+        }
         conn.execute(
             "UPDATE cron_tasks SET name=?2,agent_id=?3,cron=?4,task=?5,enabled=?6,
              notify_channel=?7,notify_chat_id=?8,notify_thread_id=?9,cron_timezone=?10,
@@ -766,6 +771,7 @@ impl CronStore {
     pub async fn delete(&self, id: &str) -> Result<bool, String> {
         let mut guard = self.conn.lock().await;
         let conn = begin_write(&mut guard)?;
+        crate::approval::standing_send::lifecycle::invalidate_source(&conn, "cron", id)?;
         let changed = conn
             .execute("DELETE FROM cron_tasks WHERE id = ?1", params![id])
             .map_err(|e| format!("delete cron task: {e}"))?;
@@ -776,6 +782,10 @@ impl CronStore {
     pub async fn delete_by_name(&self, name: &str) -> Result<bool, String> {
         let mut guard = self.conn.lock().await;
         let conn = begin_write(&mut guard)?;
+        let ids = conn.prepare("SELECT id FROM cron_tasks WHERE name=?1").map_err(|e| e.to_string())?
+            .query_map([name], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+        for id in ids { crate::approval::standing_send::lifecycle::invalidate_source(&conn, "cron", &id)?; }
         let changed = conn
             .execute("DELETE FROM cron_tasks WHERE name = ?1", params![name])
             .map_err(|e| format!("delete_by_name: {e}"))?;

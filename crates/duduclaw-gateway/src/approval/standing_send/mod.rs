@@ -6,6 +6,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod store;
+pub(crate) mod lifecycle;
 pub(crate) mod matcher;
 pub(crate) use matcher::accepts;
 

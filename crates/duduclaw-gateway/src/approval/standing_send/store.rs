@@ -73,7 +73,7 @@ fn timestamp(row: &Row<'_>, name: &str) -> rusqlite::Result<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc)).map_err(decode_error)
 }
 
-fn read_grant(row: &Row<'_>) -> rusqlite::Result<Grant> {
+pub(super) fn read_grant(row: &Row<'_>) -> rusqlite::Result<Grant> {
     let revoked_at: Option<String> = row.get("revoked_at")?;
     let grant = Grant {
         grant_id: row.get("grant_id")?,
@@ -131,6 +131,7 @@ pub(crate) fn create(tx: &Transaction<'_>, grant: &Grant) -> Result<(), String> 
             grant.created_from_approval_id, grant.created_at.to_rfc3339(),
             grant.expires_at.to_rfc3339(), grant.policy_revision],
     ).map_err(|e| format!("create standing-send grant: {e}"))?;
+    super::lifecycle::seal(tx, grant)?;
     Ok(())
 }
 

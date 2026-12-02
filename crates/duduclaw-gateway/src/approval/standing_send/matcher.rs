@@ -12,7 +12,7 @@ const FALLBACK: &str = "這次內容和授權的格式不同，請逐封確認�
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
+pub(super) struct Settings {
     #[serde(default)]
     enabled: bool,
     #[serde(default = "default_cap")]
@@ -30,7 +30,7 @@ fn default_cap() -> u32 { 20 }
 fn default_grants() -> u32 { 10 }
 fn default_days() -> u32 { 90 }
 
-fn settings(home: &Path, now: DateTime<Utc>) -> Result<Settings, String> {
+pub(super) fn settings(home: &Path, now: DateTime<Utc>) -> Result<Settings, String> {
     let raw = std::fs::read_to_string(home.join("config.toml")).map_err(|_| "settings unreadable")?;
     let table: toml::Table = raw.parse().map_err(|_| "settings malformed")?;
     let value = table.get("approval").and_then(|v| v.get("standing_send")).ok_or("standing send disabled")?;
@@ -181,6 +181,7 @@ pub(crate) fn decide_in_transaction(tx: &Transaction<'_>, home: &Path, rec: &App
     let Some(source) = crate::execution_source::source_for_approval(home, rec) else { return Ok(()); };
     // Select the same named source slot; other employees/tools/owners' grants
     // are never borrowed. A changed revision still leaves refusal evidence.
+    let lifecycle = super::lifecycle::refresh(tx, home);
     let grants: Vec<_> = store::list_for_owner(tx, &source.owner_user_id)?.into_iter().filter(|g| g.agent_id == rec.agent_id
         && g.tool.as_str() == rec.payload["name"].as_str().unwrap_or("")
         && g.source_kind.as_str() == source.kind && g.source_id == source.id).collect();
@@ -188,6 +189,7 @@ pub(crate) fn decide_in_transaction(tx: &Transaction<'_>, home: &Path, rec: &App
     let now = Utc::now();
     let day = day_bucket(home, now);
     let result = (|| {
+        lifecycle?;
         let settings = settings(home, now)?;
         let source = live(home, rec)?;
         match_fields(grant, rec, &source, now, settings.max_daily_per_grant)?;
@@ -228,6 +230,7 @@ pub(crate) fn accepts(conn: &Connection, rec: &ApprovalRecord) -> bool {
         crate::approval::verify_live_io()?;
         if rec.status != ApprovalStatus::Approved { return Err("not approved".into()); }
         let home = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(Path::parent).ok_or("no policy home")?;
+        super::lifecycle::refresh(conn, home)?;
         let now = Utc::now();
         let settings = settings(home, now)?;
         let source = live(home, rec)?;

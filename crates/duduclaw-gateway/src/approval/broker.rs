@@ -729,6 +729,12 @@ impl ApprovalBroker {
     /// Sweep: mark every pending approval past its TTL as `expired`.
     /// Returns the number expired. TTL expiry counts as DENY.
     pub async fn expire_stale(&self) -> Result<u64, String> {
+        if let Some(home) = self.home_dir() {
+            let conn = self.store.conn.lock().await;
+            if let Err(error) = standing_send::lifecycle::refresh(&conn, &home) {
+                warn!(%error, "standing authorization sweep unavailable; standing sends remain fail closed");
+            }
+        }
         let now = Utc::now();
         let pending = self.store.list_pending(None).await?;
         let mut expired = 0u64;
