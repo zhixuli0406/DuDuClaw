@@ -1,3 +1,4 @@
+import { useSelfCreateAdmin } from '@/components/self-create/useSelfCreateAdmin';
 import { AgentSeatSummary } from '@/components/shared/AgentSeatSummary';
 import { useAdminStepUp } from '@/components/step-up/useAdminStepUp';
 import { ConfirmDialog, RiskConfirmDialog } from '@/components/settings/controls';
@@ -56,6 +57,7 @@ const COLUMNS = 'minmax(0,1.4fr) minmax(0,0.8fr) minmax(0,1.5fr) minmax(0,1.5fr)
 export function UsersPage() {
   const intl = useIntl();
   const isMobile = useIsMobile();
+  const selfCreate = useSelfCreateAdmin();
   const errorText = useErrorMessage();
   const stepUp = useAdminStepUp();
   const t = (key: string, values?: Record<string, string | number>) => intl.formatMessage({ id: `users.memberSignin.${key}` }, values);
@@ -371,6 +373,7 @@ export function UsersPage() {
                 <div className="flex flex-col gap-0.5">
                   <RoleDetails user={user} managerName={nameOf(user.manager_user_id)} />
                   <UserAvatarStatus user={user} agentName={agentName} />
+                  {selfCreate.data?.settings.valid && selfCreate.data.settings.enabled && <p className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'selfCreate.memberUsage' }, { count: selfCreate.data.usage.find(u => u.user_id === user.id)?.count ?? 0, limit: selfCreate.data.settings.per_member_limit })}</p>}
                   {isAdmin && <MemberSigninBadges user={user} credential={credentials[user.id]} />}
                   {avatarAction(user)}
                 </div>
@@ -428,6 +431,7 @@ export function UsersPage() {
                   <RoleBadge role={user.role} />
                   <RoleDetails user={user} managerName={nameOf(user.manager_user_id)} />
                   <UserAvatarStatus user={user} agentName={agentName} />
+                  {selfCreate.data?.settings.valid && selfCreate.data.settings.enabled && <p className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'selfCreate.memberUsage' }, { count: selfCreate.data.usage.find(u => u.user_id === user.id)?.count ?? 0, limit: selfCreate.data.settings.per_member_limit })}</p>}
                   {isAdmin && <MemberSigninBadges user={user} credential={credentials[user.id]} />}
                 </ListGridCell>
                 <ListGridCell className="flex-wrap gap-1 py-1.5">

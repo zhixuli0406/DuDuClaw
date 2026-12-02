@@ -227,6 +227,7 @@ The General settings page also exposes two Admin-only controls using `[people] o
 [dashboard]
 task_entries = false
 ```
+
 ## WebChat employee access
 
 On every edition, non-Admin dashboard users no longer see the employee selector above the conversation. The header, history and conversation list follow the employee resolved by the server. The `@` list still shows callable employees, excluding both the main-role employee and the gateway’s default employee. An explicit binding does not permit a non-Admin to use either as the main agent. Each message is checked again; binding changes take effect within the existing 60-second access-cache window. Resuming an old conversation with the main agent returns the same unavailable message as other inaccessible targets; it is never silently moved to another employee. With no resolved employee, the composer is disabled. Admins (including the single user on a Personal install) and legacy admin-token connections retain their existing chat behaviour. Non-Admin accounts on any edition cannot use the main agent through `agents.callable` or dashboard work RPCs, including activating the agent, deciding its approvals, and resuming or handing back its computer session.
@@ -1300,6 +1301,7 @@ Enabling conversation content or adding a scope requires `acknowledge_risk:true`
 ## Scheduled-source verification (v1.87.0 foundation)
 
 Execution-source stamping has no dashboard switch or employee-supplied setting. The gateway derives it from the actual scheduled work. Legacy work without an identifiable owner or a private source receipt remains ineligible for standing-send authority. Standing-send settings and the owner sample action are available through the dedicated RPCs described below; the UI is separate.
+
 ## Outbound notice recording
 
 These settings are edited in the raw configuration editor; there is no separate settings card.
@@ -1325,6 +1327,7 @@ Scheduled results, reminders, heartbeat checks and eligible employee work notice
 ## Mail domain classification (`approval.confirm_policy`)
 
 `internal_domains = ["example.com"]` classifies mail as internal only when every recipient exactly matches a listed domain after IDNA, case and trailing-dot normalization. List subdomains separately; wildcards are rejected. An empty list, missing or malformed targets, or any unmatched recipient selects `mail_external`; otherwise `mail_internal` applies. `mail_send` checks To/Cc/Bcc and Gmail checks its gateway-derived MIME recipient snapshot. Both categories support `owner` (factory default) or `approver`, with per-employee overrides under `[approval.confirm_policy.agents."<agent_id>"]`. Read or validation failures require approver confirmation for every category. The existing mail-requester and self-approval switches still apply. This selects confirmation requirements and does not enable direct execution or standing-send authorization. Generic configuration writers refuse this table; the dedicated settings RPC/UI is a separate integration package.
+
 ## Action confirmation settings (v1.87 backend)
 
 `approvals.confirm_policy.get` and `approvals.confirm_policy.set` require a current Admin dashboard session in both editions. Member keys, system callers, Managers and Employees cannot read or write this table. The Security page controls are delivered separately.
@@ -1346,6 +1349,7 @@ Scheduled results, reminders, heartbeat checks and eligible employee work notice
 Every change from approver to owner requires `acknowledge_risk: true`, including inherited changes after removing overrides and domain changes that relax a recipient's confirmation. The server records the Admin and time. Tightening needs no acknowledgement. The dedicated writer uses locking and hash comparison and records `approval_confirm_policy_changed` with `by`, `before`, `after`, and `acknowledged`, with a durable audit intent before publication. Generic config updates and the raw editor refuse changes to this table.
 
 `[security] mail_requester_approval = false` forces both mail rows to approver; `forbid_self_approval` forces all rows to approver. The RPC reports these effective restrictions and does not change those switches. `drive_write` is not an accepted key: configure it under Integrations → Google → Drive writes.
+
 ## Redaction policy RPCs (v1.87)
 
 Consistency settings use Admin-only `redaction.consistency.get/set`. Defaults are `scope = "employee"` and `categories = []`. Fetch the current `hash` and `risk_notice`, then send `expected_hash`, `scope` and `categories`; organization-scoped saves also require `acknowledge_risk` containing the exact notice. The server records the administrator and time. Saving uses a locked hash comparison and applies the new manager immediately; unknown values or unavailable identity, config, key or audit storage refuse the change.
@@ -1360,3 +1364,13 @@ The web chat displays confirmation and task cards only from server-issued refere
 Owners can submit, cancel or request changes to an eligible confirmation. Submission includes the displayed content digest. Mail confirmation means **queued to send**, not delivered. General approval cards show their status without decision buttons. Confirmation states refresh every 30 seconds.
 
 When `system.status.task_entries` is exactly `true`, task cards link to the task details and refresh every 30 seconds. A missing or false value shows only the assignment receipt, with no status or link. Restricted task content is not displayed.
+
+## Member-created AI (enterprise, Admin only)
+
+Open **Settings → Advanced → Member-created AI** to configure creation. The master switch is off by default. Set the per-member limit (1–20, default 1), creation attempts per member per hour (1–20, default 3), and preferred company accounts. Failed attempts count toward the hourly limit. Selecting no accounts uses the company pool; unavailable preferred accounts can fall back to other company accounts. The company license seat limit also applies; the card shows the authoritative company seat usage when available.
+
+Enabling creation, raising limits, or widening the account pool requires reading the risk explanation and checking **I understand**. Narrowing or disabling saves directly. Existing AI employees keep running after creation is disabled. Unreadable settings are treated as disabled; a conflicting save requires reloading and reviewing the current settings.
+
+On **Templates**, select a company template and enable **Open for member creation**. Built-in, paid, team and unbounded-tool templates cannot be opened. Review the disabled capabilities, denied tool count, monthly cap and four optional permissions before acknowledging. A changed template pauses opening until an Admin reviews and reopens its current revision. Closing an opening needs no confirmation. In protected mode, members request a personal employee instead.
+
+The Members page shows each person's creation count while the feature is enabled. The current backend fixes the default monthly spending cap at 1000 cents, further narrowed by a lower template cap; it does not expose an editable company default. The admin list of self-created AI employees and their owners, including cleanup of departed members' AI employees, is not yet available in this dashboard: the integrated backend has no authoritative admin listing API. Member bindings are not used to infer ownership or creation provenance.
