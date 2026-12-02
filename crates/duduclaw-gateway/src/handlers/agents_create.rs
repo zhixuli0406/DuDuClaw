@@ -381,7 +381,7 @@ impl MethodHandler {
 
         // A previous employee with this id (folder removed by hand) left its
         // profile file history behind: this new employee must not inherit it.
-        if let Err(e) = crate::agent_files::history::retire(&self.home_dir, name) {
+        if let Err(e) = crate::agent_files::history::retire_before_creation(&org, name) {
             warn!(agent = name, error = %e, "old profile file history could not be moved aside");
         }
 

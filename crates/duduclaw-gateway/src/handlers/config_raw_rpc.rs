@@ -1610,6 +1610,7 @@ mod tests {
     #[tokio::test]
     async fn employee_tasks_raw_write_audits_deprecation() {
         let home = tempfile::tempdir().unwrap();
+        let _users = UserDb::new(&home.path().join("users.db")).unwrap();
         let handler = MethodHandler::new(home.path().to_path_buf()).await;
         let mut original = String::new();
         for value in [true, false] {

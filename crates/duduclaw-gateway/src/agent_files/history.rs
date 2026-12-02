@@ -277,6 +277,25 @@ pub(crate) fn retire(home: &Path, agent_id: &str) -> Result<Option<PathBuf>, Str
     }).map_err(|e| format!("cannot retire version history: {e}"))
 }
 
+/// Creation already holds the org lock and has not published its directory.
+/// There is no live profile writer to lock; taking the normal profile lock
+/// would create agents/<id> and make StagedAgentDir::publish reject the name.
+pub(crate) fn retire_before_creation(
+    org: &duduclaw_core::org_store::OrgMutationGuard, agent_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !duduclaw_core::is_valid_agent_id(agent_id) {
+        return Err("invalid agent id".into());
+    }
+    let home = org.home();
+    match std::fs::symlink_metadata(home.join("agents").join(agent_id)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(format!("cannot inspect employee directory: {error}")),
+        Ok(_) => return Err("employee directory already exists".into()),
+    }
+    discard_provisional(home, agent_id, &FileKey::AgentToml)?;
+    retire_locked(home, agent_id)
+}
+
 fn retire_locked(home: &Path, agent_id: &str) -> Result<Option<PathBuf>, String> {
     let root = home.join("agent_file_history");
     let dir = root.join(agent_id);
@@ -396,6 +415,27 @@ mod tests {
         assert!(moved.starts_with(h.join("agent_file_history/_trash")));
         assert!(list(h, "a1", &FileKey::Soul).is_empty());
         assert!(retire(h, "a1").unwrap().is_none());
+    }
+
+    #[test]
+    fn creation_retires_history_without_publishing_an_employee_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let org = duduclaw_core::org_store::lock_org_mutations(h).unwrap();
+        assert!(retire_before_creation(&org, "a1").unwrap().is_none());
+        assert!(!h.join("agents/a1").exists());
+        let key = FileKey::AgentToml;
+        let kept = record(h, "a1", &key, "active", &meta("initial"), 5).unwrap();
+        let pending = record_provisional(h, "a1", &key, "deleted", &meta("self_create.delete")).unwrap();
+        let moved = retire_before_creation(&org, "a1").unwrap().unwrap();
+        assert!(moved.join(key.history_dir()).join(format!("{kept}.toml")).is_file());
+        assert!(!moved.join(key.history_dir()).join(format!("{pending}.toml")).exists());
+        assert!(!h.join("agents/a1").exists());
+        assert!(retire_before_creation(&org, "a1").unwrap().is_none());
+        std::fs::create_dir_all(h.join("agents/a1")).unwrap();
+        record(h, "a1", &key, "replacement", &meta("initial"), 5).unwrap();
+        assert!(retire_before_creation(&org, "a1").is_err());
+        assert_eq!(list(h, "a1", &key).len(), 1);
     }
 
     #[test]
