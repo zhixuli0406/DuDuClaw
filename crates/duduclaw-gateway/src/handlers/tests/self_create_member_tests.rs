@@ -535,16 +535,16 @@ async fn self_create_delete_key_failure_does_not_skip_credentials_and_retry_revo
     let agent = delete_target(&f).await;
     let (key, credentials) = deletion_credentials(&f, &agent);
     let conn = rusqlite::Connection::open(duduclaw_core::mcp_key_store::store_path(f.home.path())).unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_key_delete BEFORE UPDATE OF deleted_at ON mcp_api_keys
-        BEGIN SELECT RAISE(ABORT, 'injected key revocation failure'); END;").unwrap();
+    // A competing writer blocks revocation without violating the pinned schema.
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     let params = json!({"agent_name":agent,"confirm":true});
     let response = payload(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await);
     assert_eq!(response["deleted"], true);
     assert_eq!(response["warning"], "self_create_cleanup_pending");
     assert!(!credentials.exists(), "key revocation failure must not skip credential removal");
     assert!(!f.home.path().join("agent_file_history").join(&agent).exists());
+    conn.execute_batch("ROLLBACK").unwrap();
     assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_none());
-    conn.execute_batch("DROP TRIGGER reject_key_delete").unwrap();
     assert_eq!(payload(f.h.handle("me.self_create.delete", params, &f.ctx).await), json!({"deleted":true}));
     assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_some());
     assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);

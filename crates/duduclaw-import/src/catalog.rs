@@ -98,6 +98,7 @@ pub(crate) const TASKS_V187: &str = include_str!("tasks-v187.sql");
 pub(crate) const TASKS_V187_UPGRADED: &str = concat!(include_str!("tasks-v181.sql"),
     "ALTER TABLE tasks ADD COLUMN source_origin_proof TEXT;\n",
     include_str!("tasks-employee-created-v186.sql"),
+    "ALTER TABLE tasks ADD COLUMN source_turn_id TEXT;\n",
     "ALTER TABLE tasks ADD COLUMN pending_question_json TEXT;\n");
 pub(crate) const USERS_V187_W5: &str = concat!(include_str!("users-v187.sql"),
     include_str!("users-incarnation-v187.sql"));

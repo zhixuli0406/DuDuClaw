@@ -5804,6 +5804,8 @@ effect = "forbid"
         "task_status",
         "tasks_block",
         "tasks_claim",
+        // Drafts a question and pauses the caller's own goal; Admin scope and the
+        // active-round gate apply, without a separate [permissions] flag.
         "goal_ask",
         "tasks_complete",
         "tasks_list",
@@ -5869,7 +5871,7 @@ effect = "forbid"
             .collect();
         assert_eq!(
             names.len(),
-            286,
+            287,
             "tool count changed — classify the new tool here"
         );
         let all: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
@@ -5889,6 +5891,8 @@ effect = "forbid"
             .filter(|t| !all.contains(**t))
             .collect();
         assert!(stale.is_empty(), "no such tool: {stale:?}");
+        assert_eq!(duduclaw_core::effect_of("goal_ask"), duduclaw_core::ToolEffect::Draft);
+        assert_eq!(crate::mcp_auth::tool_requires_scope("goal_ask"), Some(Scope::Admin));
         for (tool, effect) in [
             ("google_chat_send", duduclaw_core::ToolEffect::Send),
             ("gmail_send_draft", duduclaw_core::ToolEffect::Send),

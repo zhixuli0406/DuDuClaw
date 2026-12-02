@@ -407,10 +407,15 @@ fn import_accepts_v182_and_v186_tasks_without_importing_origin_proofs() {
     assert!(take_schema_refusal().is_none());
     let file = store(schema, "INSERT INTO tasks(id,title,description,assigned_to,created_at,updated_at,kind,goal_mode,source_channel,source_chat_id,source_origin_proof)
         VALUES ('goal','Quarterly goal','Do work','sales','now','now','goal',1,'googlechat','spaces/SECRET-CHAT','SECRET-PROOF');");
+    if schema == TASKS_V187 || schema == TASKS_V187_UPGRADED {
+        let conn = rusqlite::Connection::open(file.path()).unwrap();
+        conn.execute("UPDATE tasks SET source_turn_id='SECRET-TURN'", []).unwrap();
+    }
     let p = extract(&request(SourceKind::AuthorityTasksSqlite, "tasks.db"), source(&file), None).unwrap();
     assert_eq!(p.len(), 1);
     let encoded = serde_json::to_string(&p).unwrap();
     assert!(encoded.contains("Quarterly goal") && !encoded.contains("SECRET-PROOF"));
+    assert!(!encoded.contains("SECRET-CHAT") && !encoded.contains("SECRET-TURN"));
     }
 }
 
