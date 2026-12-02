@@ -15,6 +15,7 @@ pub fn builtin_profiles() -> HashMap<&'static str, &'static str> {
     map.insert("general", include_str!("general.toml"));
     map.insert("taiwan_strict", include_str!("taiwan_strict.toml"));
     map.insert("taiwan_minimal", include_str!("taiwan_minimal.toml"));
+    map.insert("field_names_tw", include_str!("field_names_tw.toml"));
     map.insert("financial", include_str!("financial.toml"));
     map.insert("developer", include_str!("developer.toml"));
     // 2026-09 — needs the NER model installed; `Profile::requires_model()`
@@ -126,6 +127,16 @@ labels = ["private_person"]
         let cats = prof.categories();
         assert!(cats.contains(&"EMAIL".to_string()), "{cats:?}");
         assert!(cats.windows(2).all(|w| w[0] <= w[1]), "must be sorted: {cats:?}");
+    }
+
+    #[test]
+    fn field_names_profile_is_opt_in_and_all_rules_are_structured() {
+        assert!(!crate::config::RedactionConfig::default().profiles.iter().any(|name| name == "field_names_tw"));
+        let profile = load_builtin("field_names_tw").unwrap().unwrap();
+        let engine = crate::engine::RuleEngine::from_specs(profile.into_specs()).unwrap();
+        assert_eq!(engine.rule_count(), 3);
+        assert_eq!(engine.structured_rule_count(), 3);
+        assert_eq!(engine.rule_catalogue().len(), 3);
     }
 
     #[test]

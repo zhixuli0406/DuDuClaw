@@ -25,6 +25,7 @@ use crate::ner::{InstallDirs, NerConfig};
 use crate::pipeline::ToolContext;
 use crate::rules::{Match, Rule, RuleKind, RuleSpec};
 use crate::rules::db_field;
+use crate::rules::field_name::FieldNameRule;
 use crate::rules::identity::IdentityRule;
 use crate::rules::json_path::JsonPathRule;
 use crate::rules::keyword::KeywordRule;
@@ -38,14 +39,14 @@ pub struct MatchedSpan {
     pub span: Match,
 }
 
-/// One node selected by a structured (JsonPath) rule.
+/// One node selected by a structured rule.
 #[derive(Debug, Clone)]
 pub struct StructuredHit {
     /// RFC-6901 pointer into the value that was resolved.
     pub pointer: String,
     /// The rule that selected it — carries category, restore scope and the
     /// `exclude_keys` the pipeline applies while descending.
-    pub rule: Arc<JsonPathRule>,
+    pub rule: Arc<dyn Rule>,
 }
 
 /// A collection of compiled rules with `apply()` that returns resolved
@@ -58,6 +59,7 @@ pub struct StructuredHit {
 pub struct RuleEngine {
     rules: Vec<Arc<dyn Rule>>,
     structured: Vec<Arc<JsonPathRule>>,
+    field_names: Vec<Arc<FieldNameRule>>,
 }
 
 /// Ambient resources some rule kinds need at compile time.
@@ -138,6 +140,7 @@ impl RuleEngine {
 
         let mut rules: Vec<Arc<dyn Rule>> = Vec::new();
         let mut structured: Vec<Arc<JsonPathRule>> = Vec::new();
+        let mut field_names = Vec::new();
         for spec in specs {
             // `enabled = false` parks a rule without deleting it — applied
             // here, before the kind match, so it holds for EVERY kind
@@ -170,6 +173,9 @@ impl RuleEngine {
                     };
                     let rule = IdentityRule::compile(spec, people_dir)?;
                     rules.push(Arc::new(rule));
+                }
+                RuleKind::FieldName { .. } => {
+                    field_names.push(Arc::new(FieldNameRule::compile(spec)?));
                 }
                 RuleKind::JsonPath { .. } => {
                     let rule = JsonPathRule::compile(spec)?;
@@ -224,12 +230,12 @@ impl RuleEngine {
         // claims a node first is deterministic.
         structured.sort_by_key(|r| std::cmp::Reverse(r.priority()));
 
-        Ok(RuleEngine { rules, structured })
+        Ok(RuleEngine { rules, structured, field_names })
     }
 
     /// Number of compiled rules (text + structured).
     pub fn rule_count(&self) -> usize {
-        self.rules.len() + self.structured.len()
+        self.rules.len() + self.structured.len() + self.field_names.len()
     }
 
     /// `(rule id, category)` pairs for every compiled rule — feeds the
@@ -245,12 +251,13 @@ impl RuleEngine {
                     .iter()
                     .map(|r| (r.id().to_string(), r.category().to_string())),
             )
+            .chain(self.field_names.iter().map(|r| (r.id().to_string(), r.category().to_string())))
             .collect()
     }
 
-    /// Number of compiled structured (JsonPath / db_field) rules.
+    /// Number of compiled structured (JsonPath / db_field / field_name) rules.
     pub fn structured_rule_count(&self) -> usize {
-        self.structured.len()
+        self.structured.len() + self.field_names.len()
     }
 
     /// Resolve every structured rule that applies to this tool call against
@@ -258,7 +265,8 @@ impl RuleEngine {
     ///
     /// Four gates, all of which must pass: the rule's `match_tool` glob, its
     /// `match_args` equality table, its `match_result` equality table, and the
-    /// source's category filter. Results come back in rule order (priority
+    /// source's category filter. Field-name rules use only the category
+    /// filter. Results come back in rule order (priority
     /// desc), and within a rule in path order — the pipeline relies on that
     /// being deterministic, because the first rule to claim a node is the one
     /// whose category the token carries.
@@ -295,6 +303,14 @@ impl RuleEngine {
                 });
             }
         }
+        for rule in &self.field_names {
+            if setting.allows_category(rule.category()) {
+                for pointer in rule.resolve_pointers(value) {
+                    hits.push(StructuredHit { pointer, rule: rule.clone() });
+                }
+            }
+        }
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.rule.priority()));
         hits
     }
 

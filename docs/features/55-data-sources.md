@@ -220,6 +220,22 @@ The built-in `taiwan_strict` profile (1.1.0) covers Taiwan mobile numbers with `
 
 `taiwan_minimal` (1.1.0) uses the same national-ID and credit-card rules. Both profiles reject national IDs adjacent to ASCII letters or digits, and numeric rules reject values embedded in longer ASCII digit strings. These are pattern checks: business IDs and NHI numbers have no checksum validation, and ordinary numbers with exactly those shapes can still match.
 
+### Common field names and structured results
+
+The optional `field_names_tw` profile redacts values by their JSON field name, including numeric values. Add it to the active profile list, for example `profiles = ["taiwan_strict", "field_names_tw"]`. It is disabled by default.
+
+| Category | Exact field names |
+|---|---|
+| `TW_MOBILE` | `phone`, `mobile`, `cell`, `tel`, `telephone`, `手機`, `電話`, `行動電話` |
+| `EMAIL` | `email`, `e_mail`, `mail`, `信箱`, `電子郵件` |
+| `TW_ID` | `id_number`, `national_id`, `身分證`, `身分證字號` |
+
+Keys are compared in full after folding ASCII case: `Mobile` matches `mobile`; `mobile_number` does not. Spaces and punctuation remain significant. A matched scalar becomes a token; arrays and objects retain their shape while their non-empty scalar values are tokenised. Nulls and empty strings stay unchanged. Custom rules use `type = "field_name"` with `names = ["customer_phone"]` and a `category`; a rule accepts 1–64 non-empty names, each at most 512 bytes.
+
+The rules cover native JSON, JSON embedded in text, and MCP `structuredContent`. The latter is also treated as a separate record root for `db_field` and `json_path` rules, so the same record in text and structured output receives the same protection without consuming the MCP envelope. Existing source/category filters still apply. Tokens use the same category normalisation and consistency settings as text rules; cross-conversation consistency remains opt-in.
+
+Structured inputs have a 4 MiB budget for keys, strings and node overhead, and must stay below 64 levels of nesting. Embedded JSON has the same limits, with at most 64 decoding layers. Exceeding a limit fails redaction and withholds the result instead of forwarding unprocessed fields.
+
 ### Where they live
 
 Custom rules are a **profile file**, not inline `[redaction.rules.*]` entries — the operator's mental model is "one more rule set", and profile files already show up in the profile list you tick:

@@ -20,10 +20,8 @@ use crate::source::{Caller, RestoreTarget, Source};
 use crate::token::{self, TOKEN_PREFIX, TOKEN_SUFFIX, Token};
 use crate::vault::VaultStore;
 
-/// Largest string leaf we will try to parse as embedded JSON. Past this the
-/// leaf still goes through the text pass, but the structured pass skips it —
-/// a multi-megabyte parse per leaf is a denial-of-service lever, not a
-/// feature.
+/// Maximum structured input budget (keys, strings and per-node overhead).
+/// Oversized tool results and embedded JSON are withheld, never skipped.
 pub const MAX_EMBEDDED_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// Result of a redact pass.
@@ -325,11 +323,19 @@ impl RedactionPipeline {
             SourceMode::Selective => return Ok(Vec::new()),
         }
 
+        validate_structured_value(value)?;
         let mut tokens: Vec<Token> = Vec::new();
 
         // ── 1. structured pass over the value itself ─────────────────────
         // `allow_root = false`: the root here is the tool envelope, never a record.
         self.structured_pass(value, ctx, &source, &mut tokens, false)?;
+        // MCP structuredContent is a record payload, just like JSON in text.
+        // Keep the transport envelope protected from root wildcard rules.
+        if let Some(record) = value.get_mut("structuredContent") {
+            if record.is_object() || record.is_array() {
+                self.structured_pass(record, ctx, &source, &mut tokens, true)?;
+            }
+        }
 
         // ── 2. structured pass inside JSON-bearing string leaves ─────────
         let mut embedded_err: Option<RedactionError> = None;
@@ -374,8 +380,8 @@ impl RedactionPipeline {
     ///
     /// `allow_root` decides whether a hit on the root pointer (`""`, produced
     /// by the `$` path a `model.*` rule expands to) may be tokenised. It is
-    /// true only when `value` really is the record payload — i.e. inside the
-    /// embedded-JSON pass. On the outer value the root is the MCP envelope,
+    /// true only when `value` really is the record payload — inside
+    /// embedded JSON or `structuredContent`. On the outer value the root is the MCP envelope,
     /// and consuming it would mask the transport rather than the data.
     fn structured_pass(
         &self,
@@ -419,21 +425,47 @@ impl RedactionPipeline {
         source: &Source,
         tokens: &mut Vec<Token>,
     ) -> Result<()> {
-        if s.len() > MAX_EMBEDDED_JSON_BYTES {
-            return Ok(());
-        }
+        self.redact_embedded_json_at_depth(s, ctx, source, tokens, 0)
+    }
+
+    fn redact_embedded_json_at_depth(
+        &self,
+        s: &mut String,
+        ctx: &ToolContext<'_>,
+        source: &Source,
+        tokens: &mut Vec<Token>,
+        depth: usize,
+    ) -> Result<()> {
         let trimmed = s.trim_start();
         if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
             return Ok(());
         }
-        let Ok(mut parsed) = serde_json::from_str::<Value>(s) else {
-            return Ok(());
+        if s.len() > MAX_EMBEDDED_JSON_BYTES || depth >= MAX_PATH_DEPTH {
+            return Err(RedactionError::config("embedded JSON exceeds redaction limits"));
+        }
+        let mut parsed = match serde_json::from_str::<Value>(s) {
+            Ok(parsed) => parsed,
+            Err(error) if error.classify() == serde_json::error::Category::Syntax
+                && error.to_string().strip_prefix("recursion limit exceeded at line ").is_some() => return Err(error.into()),
+            Err(_) => return Ok(()),
         };
+        validate_structured_value(&parsed)?;
 
         let before = tokens.len();
         // `allow_root = true`: `parsed` is the record payload itself, so a
         // `model.*` rule's `$` path means what the operator wrote.
         self.structured_pass(&mut parsed, ctx, source, tokens, true)?;
+        let mut embedded_error = None;
+        walk_strings(&mut parsed, &mut |leaf| {
+            if embedded_error.is_none() {
+                if let Err(error) = self.redact_embedded_json_at_depth(
+                    leaf, ctx, source, tokens, depth + 1,
+                ) {
+                    embedded_error = Some(error);
+                }
+            }
+        });
+        if let Some(error) = embedded_error { return Err(error); }
         if tokens.len() == before {
             // Nothing changed — leave the operator's exact bytes alone.
             return Ok(());
@@ -590,6 +622,30 @@ pub(crate) fn rewrite_tokens(
 /// `exclude_keys` at every object level (not just the matched node's own).
 /// A node that is already a token is left alone — that is what makes two
 /// rules selecting the same node deterministic: the first one wins.
+/// Bound all native and decoded JSON before any recursive pass can skip data.
+fn validate_structured_value(value: &Value) -> Result<()> {
+    fn visit(value: &Value, depth: usize, remaining: &mut usize) -> Result<()> {
+        if depth >= MAX_PATH_DEPTH {
+            return Err(RedactionError::config("structured result exceeds depth limit"));
+        }
+        let bytes = 16 + value.as_str().map_or(0, str::len);
+        *remaining = remaining.checked_sub(bytes)
+            .ok_or_else(|| RedactionError::config("structured result exceeds size limit"))?;
+        match value {
+            Value::Object(map) => for (key, child) in map {
+                *remaining = remaining.checked_sub(key.len())
+                    .ok_or_else(|| RedactionError::config("structured result exceeds size limit"))?;
+                visit(child, depth + 1, remaining)?;
+            },
+            Value::Array(array) => for child in array { visit(child, depth + 1, remaining)?; },
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut remaining = MAX_EMBEDDED_JSON_BYTES;
+    visit(value, 0, &mut remaining)
+}
+
 fn tokenize_node(
     node: &mut Value,
     pointer: &str,
@@ -599,7 +655,7 @@ fn tokenize_node(
     tokens: &mut Vec<Token>,
 ) -> Result<()> {
     if depth >= MAX_PATH_DEPTH {
-        return Ok(());
+        return Err(RedactionError::config("structured tokenisation exceeds depth limit"));
     }
     match node {
         // Nothing to hide, and a token would be a lie about the shape.
@@ -1396,6 +1452,137 @@ mod tests {
             {"id": 41, "name": "王小明", "email": "ming@example.test", "credit_limit": 50000},
             {"id": 42, "name": "陳美玲", "email": "meiling@example.test", "credit_limit": 0},
         ])
+    }
+
+    fn field_name_specs() -> Vec<RuleSpec> {
+        crate::profiles::load_builtin("field_names_tw").unwrap().unwrap().into_specs()
+    }
+
+    #[test]
+    fn redact_value_field_name_all_profile_aliases_and_consistency() {
+        let specs = field_name_specs();
+        let (first, _a) = build_pipeline(specs.clone(), Some("s1"));
+        let (second, _b) = build_pipeline(specs.clone(), Some("s2"));
+        let policy = ConsistencyConfig {
+            categories: vec!["TW_MOBILE".into(), "EMAIL".into(), "TW_ID".into()],
+            ..Default::default()
+        };
+        let first = first.with_consistency(policy.clone(), None).unwrap();
+        let second = second.with_consistency(policy, None).unwrap();
+        let ctx = ToolContext::new("external.lookup");
+        for spec in specs {
+            let RuleKind::FieldName { names } = spec.kind else { panic!("wrong profile kind"); };
+            for name in names {
+                let original = match spec.category.as_str() {
+                    "TW_MOBILE" => "0912-345-678", "EMAIL" => " Alice@Acme.COM ", _ => "a123456789",
+                };
+                let key = name.to_ascii_uppercase();
+                let mut left = serde_json::json!({key.clone(): original});
+                let mut right = serde_json::json!({key.clone(): crate::normalize::normalize(&spec.category, original)});
+                first.redact_value(&mut left, &ctx).unwrap();
+                second.redact_value(&mut right, &ctx).unwrap();
+                assert_eq!(left, right, "{name}");
+                assert!(left[&key].as_str().unwrap().starts_with(&format!("<REDACT:{}:", spec.category)));
+            }
+        }
+    }
+
+    #[test]
+    fn redact_value_field_name_matches_text_tokens_and_nested_json_strings() {
+        let mut specs = field_name_specs();
+        specs.extend(crate::profiles::load_builtin("taiwan_strict").unwrap().unwrap().into_specs());
+        let (p, _t) = build_pipeline(specs, Some("s1"));
+        let ctx = ToolContext::new("external.lookup");
+        let mut value = serde_json::json!({"content": [{"type": "text", "text": "手機0912345678"}],
+            "structuredContent": {"phone": "0912-345-678", "nested": "{\"json\":\"{\\\"mobile\\\":\\\"+886912345678\\\"}\"}"}});
+        p.redact_value(&mut value, &ctx).unwrap();
+        let token = value["structuredContent"]["phone"].as_str().unwrap();
+        assert_eq!(value["content"][0]["text"], format!("手機{token}"));
+        let inner: Value = serde_json::from_str(value["structuredContent"]["nested"].as_str().unwrap()).unwrap();
+        let nested: Value = serde_json::from_str(inner["json"].as_str().unwrap()).unwrap();
+        assert_eq!(nested["mobile"], token);
+    }
+
+    #[test]
+    fn redact_value_field_name_numeric_nested_and_embedded() {
+        let (p, _t) = build_pipeline(field_name_specs(), Some("s1"));
+        let ctx = ToolContext::new("external.lookup");
+        let mut value = serde_json::json!({
+            "content": [{"type": "text", "text": "{\"Mobile\":912345678,\"mobile_number\":42}"}],
+            "structuredContent": {"nested": [{"PHONE": 912345678, "電子郵件": " Alice@Acme.COM "}],
+                "mobile_number": 42, "手機號碼": 123, "mobile": [123, true, {"x": "王小明"}],
+                "email": null, "mail": "", "json": "{\"信箱\":123}"}
+        });
+        let tokens = p.redact_value(&mut value, &ctx).unwrap();
+        assert_eq!(tokens.len(), 7);
+        let embedded: Value = serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(embedded["Mobile"], value["structuredContent"]["nested"][0]["PHONE"]);
+        assert_eq!(embedded["mobile_number"], 42);
+        assert_eq!(value["structuredContent"]["mobile_number"], 42);
+        assert_eq!(value["structuredContent"]["手機號碼"], 123);
+        assert_eq!(value["structuredContent"]["email"], Value::Null);
+        assert_eq!(value["structuredContent"]["mail"], "");
+        assert_eq!(value["content"][0]["type"], "text");
+        assert!(p.redact_value(&mut value, &ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn redact_value_structured_content_db_field_second_record_root() {
+        let (p, _t) = build_pipeline(partner_wildcard_rules(), Some("s1"));
+        let args = partner_args();
+        let ctx = ToolContext { tool_name: "odoo_search", args: Some(&args) };
+        for record in [serde_json::json!({"id": 41, "name": "王小明", "amount": 123}),
+            serde_json::json!([{"id": 41, "name": "王小明", "amount": 123}])]
+        {
+            let mut value = serde_json::json!({"content": [{"type": "text", "text": record.to_string()}],
+                "structuredContent": record, "isError": false});
+            p.redact_value(&mut value, &ctx).unwrap();
+            let embedded: Value = serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(embedded, value["structuredContent"]);
+            assert!(!value.to_string().contains("王小明"));
+            assert_eq!(value["content"][0]["type"], "text");
+            assert_eq!(value["isError"], false);
+            let row = if embedded.is_array() { &embedded[0] } else { &embedded };
+            assert_eq!(row["id"], 41);
+            assert!(row["amount"].as_str().unwrap().starts_with("<REDACT:DB_FIELD:"));
+        }
+    }
+
+    #[test]
+    fn redact_value_field_name_limits_fail_closed() {
+        let (p, _t) = build_pipeline(field_name_specs(), Some("s1"));
+        let ctx = ToolContext::new("external.lookup");
+        let mut deep = serde_json::json!({"mobile": 123});
+        for _ in 0..MAX_PATH_DEPTH { deep = serde_json::json!({"nested": deep}); }
+        let mut embedded = serde_json::json!({"content": [{"text": deep.to_string()}]});
+        assert!(p.redact_value(&mut deep, &ctx).is_err());
+        assert!(p.redact_value(&mut embedded, &ctx).is_err());
+        let mut large = serde_json::json!({"structuredContent": {"mobile": "字".repeat(MAX_EMBEDDED_JSON_BYTES / 3 + 1)}});
+        assert!(p.redact_value(&mut large, &ctx).is_err());
+        let mut shallow = serde_json::json!({"mobile": 123});
+        for _ in 0..(MAX_PATH_DEPTH - 2) { shallow = serde_json::json!([shallow]); }
+        assert_eq!(p.redact_value(&mut shallow, &ctx).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn redact_value_field_name_filters_priority_and_disabled() {
+        let mut rules = field_name_specs();
+        let mut higher = json_path_rule("override", &["$.mobile"], None, &[]);
+        higher.priority = 200;
+        rules.push(higher);
+        let (p, _t) = build_pipeline(rules.clone(), Some("s1"));
+        let mut value = serde_json::json!({"mobile": 123});
+        p.redact_value(&mut value, &ToolContext::new("x")).unwrap();
+        assert!(value["mobile"].as_str().unwrap().starts_with("<REDACT:DB_FIELD:"));
+        for rule in &mut rules { rule.enabled = false; }
+        let (p, _t) = build_pipeline(rules, Some("s1"));
+        let mut value = serde_json::json!({"mobile": 123});
+        assert!(p.redact_value(&mut value, &ToolContext::new("x")).unwrap().is_empty());
+        let (mut p, _t) = build_pipeline(field_name_specs(), Some("s1"));
+        p.source_policy.tool_results.only_categories = vec!["EMAIL".into()];
+        let mut value = serde_json::json!({"mobile": 123, "email": 456});
+        assert_eq!(p.redact_value(&mut value, &ToolContext::new("x")).unwrap().len(), 1);
+        assert_eq!(value["mobile"], 123);
     }
 
     #[test]
