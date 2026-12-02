@@ -1,9 +1,11 @@
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
+import { Link } from 'react-router';
 import { Brain, Info, Loader2, Trash2, TriangleAlert } from 'lucide-react';
-import { api, type MyMemoryItem, type MyMemorySourceKind } from '@/lib/api';
+import { api, type MyConversationMemoryFact, type MyMemoryItem, type MyMemorySourceKind } from '@/lib/api';
 import { useAgentsStore } from '@/stores/agents-store';
+import { useSystemStore } from '@/stores/system-store';
 import { useAgentAvatar } from '@/stores/agent-avatar-store';
 import { ConfirmDialog } from '@/components/settings/controls';
 import { Button, Skeleton } from '@/components/mds';
@@ -13,6 +15,110 @@ import { cn } from '@/lib/utils';
 /** RM-039 「我的記憶」 — what AI employees automatically remember about the signed-in user. */
 
 const PAGE_SIZE = 20;
+const CONVERSATION_PAGE_SIZE = 50;
+
+function channelFromSubject(subject: string | undefined): string | null {
+  if (!subject?.startsWith('user:')) return null;
+  const channel = subject.slice('user:'.length).split(':', 1)[0];
+  return channel || null;
+}
+
+function channelLabel(channel: string): string {
+  const labels: Record<string, string> = { telegram: 'Telegram', googlechat: 'Google Chat', line: 'LINE', slack: 'Slack', discord: 'Discord', whatsapp: 'WhatsApp' };
+  return labels[channel.toLowerCase()] ?? channel;
+}
+
+function ConversationMemorySection() {
+  const editionProfile = useSystemStore((state) => state.status?.edition_profile);
+  const intl = useIntl();
+  const t = (key: string, values?: Record<string, string | number>) => intl.formatMessage({ id: `myMemory.conversations.${key}` }, values);
+  const [facts, setFacts] = useState<MyConversationMemoryFact[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [bound, setBound] = useState<boolean | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const requestId = useRef(0);
+
+  const loadFirst = useCallback(async () => {
+    const id = ++requestId.current;
+    setLoading(true);
+    setFailed(false);
+    try {
+      const [links, page] = await Promise.all([
+        api.chatLink.list(),
+        api.myMemory.fromConversations({ limit: CONVERSATION_PAGE_SIZE }),
+      ]);
+      if (id !== requestId.current) return;
+      setBound(links.identities.some((identity) => identity.verified));
+      setFacts(page.facts);
+      setCursor(page.next_cursor);
+    } catch {
+      if (id !== requestId.current) return;
+      setFailed(true);
+      setFacts([]);
+      setCursor(null);
+    } finally {
+      if (id === requestId.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (editionProfile !== 'enterprise') return;
+    void loadFirst();
+    return () => { requestId.current += 1; };
+  }, [editionProfile, loadFirst]);
+
+  if (editionProfile !== 'enterprise') return null;
+
+  const loadMore = async () => {
+    if (!cursor || loadingMore) return;
+    const id = requestId.current;
+    setLoadingMore(true);
+    try {
+      const page = await api.myMemory.fromConversations({ cursor, limit: CONVERSATION_PAGE_SIZE });
+      if (id !== requestId.current) return;
+      setFacts((old) => {
+        const seen = new Set(old.map((fact) => fact.id));
+        return [...old, ...page.facts.filter((fact) => !seen.has(fact.id))];
+      });
+      setCursor(page.next_cursor);
+    } catch {
+      if (id === requestId.current) setFailed(true);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  return (
+    <section aria-labelledby="conversation-memory-title" className="space-y-3">
+      <div>
+        <h2 id="conversation-memory-title" className="text-base font-medium">{t('title')}</h2>
+        <p className="mt-1 text-sm text-muted-foreground">{t('description')}</p>
+      </div>
+      {loading && <div role="status" aria-busy="true" className="space-y-3 rounded-xl border border-border bg-card p-4">
+        <span className="sr-only">{t('loading')}</span>
+        {[72, 58].map((width) => <Skeleton key={width} className="h-4" style={{ width: `${width}%` }} />)}
+      </div>}
+      {!loading && failed && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4 text-sm">
+        <span>{t('error')}</span><Button variant="outline" className="min-h-11 md:min-h-0" onClick={() => void loadFirst()}>{t('retry')}</Button>
+      </div>}
+      {!loading && !failed && bound === false && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4 text-sm">
+        <p className="text-muted-foreground">{t('unbound')}</p><Link className="inline-flex min-h-11 items-center rounded-lg border border-border px-3 font-medium hover:bg-muted" to="/me/connections">{t('connections')}</Link>
+      </div>}
+      {!loading && !failed && bound && facts.length === 0 && <p className="rounded-xl border border-border bg-card px-4 py-6 text-sm text-muted-foreground">{t('empty')}</p>}
+      {!loading && !failed && facts.length > 0 && <>
+        <ul aria-label={t('list')} className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+          {facts.map((fact) => <li key={fact.id} className="flex min-w-0 flex-col gap-1.5 px-4 py-3 sm:flex-row sm:items-start sm:justify-between">
+            <span className="break-words text-sm">{fact.content}</span>
+            <span className="shrink-0 text-xs text-muted-foreground">{fact.agent_id} · <span className="rounded-full border border-border px-2 py-0.5">{channelLabel(fact.channel)}</span> · <time dateTime={fact.observed_at}>{formatDateTime(new Date(fact.observed_at), { locale: intl.locale, year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</time></span>
+          </li>)}
+        </ul>
+        {cursor && <div className="flex justify-center"><Button variant="outline" className="min-h-11 w-full md:w-auto" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? t('loadingMore') : t('loadMore')}</Button></div>}
+      </>}
+    </section>
+  );
+}
 
 /** The three plain-language source groups the design shows. */
 type SourceGroup = 'conversation' | 'explicit' | 'other';
@@ -278,6 +384,8 @@ export function MyMemoryPage() {
         </div>
       )}
 
+      <ConversationMemorySection />
+
       {loading && (
         <div
           aria-busy="true"
@@ -348,6 +456,7 @@ export function MyMemoryPage() {
                     <span className={cn('inline-flex h-[22px] items-center rounded-full px-2.5 text-xs font-medium whitespace-nowrap', SOURCE_TAG_CLASS[group])}>
                       {sourceLabel(group)}
                     </span>
+                    {channelFromSubject(item.subject) && <span className="inline-flex min-h-[22px] items-center rounded-full border border-border px-2.5 text-xs text-muted-foreground">{t('conversations.fromChannel', { channel: channelLabel(channelFromSubject(item.subject)!) })}</span>}
                   </div>
                 </div>
                 <Button

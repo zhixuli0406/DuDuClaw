@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { mockWsClient } from '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { useAgentsStore } from '@/stores/agents-store';
+import { useSystemStore } from '@/stores/system-store';
 import { toast } from '@/lib/toast';
 import { MyMemoryPage, myMemoryErrorCode } from './MyMemoryPage';
 
@@ -39,9 +40,65 @@ beforeEach(() => {
   useAgentsStore.setState({
     agents: [{ name: 'quote-bot', display_name: 'Quote Bot' }, { name: 'duduclaw', display_name: 'DuDu' }] as never,
   });
+  useSystemStore.setState({ status: { edition_profile: 'enterprise' } as never });
 });
 
 describe('MyMemoryPage', () => {
+  const conversationFact = (over: Record<string, unknown> = {}) => ({
+    id: 'opaque-fact-1', content: '週三下午固定開會。', agent_id: 'quote-bot', channel: 'telegram', observed_at: '2026-12-02T01:12:00Z', ...over,
+  });
+
+  it('shows the linked-chat unbound prompt and keeps its memory area read-only', async () => {
+    serve((method) => {
+      if (method === 'me.chat_link.list') return { identities: [], handshakes: [], can_link: true, member_self_linking: { enabled: true, revision: 1 } };
+      if (method === 'me.memory.from_conversations') return { facts: [], next_cursor: null };
+      return PAGE_ONE;
+    });
+    renderWithProviders(<MyMemoryPage />);
+    expect(await screen.findByText(/You haven't linked a chat account/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Go to My connections' })).toHaveAttribute('href', '/me/connections');
+    expect(within(screen.getByRole('region', { name: 'From your chat conversations' })).queryByRole('button', { name: 'Delete this memory' })).not.toBeInTheDocument();
+  });
+
+  it('loads read-only conversation facts and passes the opaque cursor unchanged', async () => {
+    const user = userEvent.setup();
+    serve((method, params) => {
+      if (method === 'me.chat_link.list') return { identities: [{ channel: 'telegram', channel_user_id: 'hidden', verified: true, proof_status: 'self_confirmed' }], handshakes: [], can_link: true, member_self_linking: { enabled: true, revision: 1 } };
+      if (method === 'me.memory.from_conversations') return params?.cursor
+        ? { facts: [conversationFact({ id: 'opaque-fact-2', content: '月底一次報帳。' })], next_cursor: null }
+        : { facts: [conversationFact()], next_cursor: 'opaque-next-cursor' };
+      return PAGE_ONE;
+    });
+    renderWithProviders(<MyMemoryPage />);
+    expect(await screen.findByText('週三下午固定開會。')).toBeInTheDocument();
+    expect(screen.getByText('Telegram')).toBeInTheDocument();
+    expect(screen.queryByText('hidden')).not.toBeInTheDocument();
+    const conversations = screen.getByRole('region', { name: 'From your chat conversations' });
+    expect(within(conversations).queryByRole('button', { name: 'Delete this memory' })).not.toBeInTheDocument();
+    await user.click(within(conversations).getByRole('button', { name: 'Load more' }));
+    expect(await screen.findByText('月底一次報帳。')).toBeInTheDocument();
+    expect(mockWsClient.call).toHaveBeenCalledWith('me.memory.from_conversations', { cursor: 'opaque-next-cursor', limit: 50 });
+  });
+
+  it('renders an empty state and retryable errors for conversation memories', async () => {
+    const user = userEvent.setup();
+    let shouldFail = true;
+    serve((method) => {
+      if (method === 'me.chat_link.list') return { identities: [{ channel: 'telegram', channel_user_id: 'hidden', verified: true, proof_status: 'self_confirmed' }], handshakes: [], can_link: true, member_self_linking: { enabled: true, revision: 1 } };
+      if (method === 'me.memory.from_conversations') {
+        if (shouldFail) throw new Error('unavailable');
+        return { facts: [], next_cursor: null };
+      }
+      return PAGE_ONE;
+    });
+    const { container } = renderWithProviders(<MyMemoryPage />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('These memories are temporarily unavailable.');
+    shouldFail = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('There are no memories from chat conversations yet.')).toBeInTheDocument();
+    expect(container.querySelector('section[aria-labelledby="conversation-memory-title"]')).toBeInTheDocument();
+  });
+
   it('lists memories with employee, time and plain-language source tags', async () => {
     serve(() => PAGE_ONE);
     renderWithProviders(<MyMemoryPage />);
@@ -196,11 +253,12 @@ describe('MyMemoryPage', () => {
       return PAGE_ONE;
     });
     renderWithProviders(<MyMemoryPage />);
-    expect(await screen.findByRole('alert')).toHaveTextContent("Can't load your memories right now");
+    const memoryListError = await screen.findByText("Can't load your memories right now");
+    expect(memoryListError).toBeInTheDocument();
 
     fail = false;
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getAllByRole('button', { name: 'Try again' })[1]);
     expect(await screen.findByText('Regional discount cap is 8%.')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText("Can't load your memories right now")).not.toBeInTheDocument();
   });
 });
