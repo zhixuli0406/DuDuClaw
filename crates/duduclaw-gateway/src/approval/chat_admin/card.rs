@@ -16,6 +16,7 @@ pub(crate) struct ChatCard {
     pub(crate) body: String,
     pub(crate) approve_data: String,
     pub(crate) deny_data: String,
+    pub(crate) edit_data: Option<String>,
 }
 
 fn words(lang: Lang, zh: &'static str, en: &'static str, ja: &'static str) -> &'static str {
@@ -187,6 +188,7 @@ pub(crate) fn build(home: &Path, rec: &ApprovalRecord, valid_until: DateTime<Utc
         body: lines.join("\n"),
         approve_data: encode(DecisionSource::Approval, DecisionAct::Approve, rec.id.as_str()),
         deny_data: encode(DecisionSource::Approval, DecisionAct::Deny, rec.id.as_str()),
+        edit_data: None,
     })
 }
 
@@ -196,8 +198,28 @@ pub(crate) fn render_telegram_html(card: &ChatCard) -> String {
     format!("<b>{}</b>\n{}", crate::goal_state::xml_escape(&card.title), crate::goal_state::xml_escape(&card.body))
 }
 
+/// Owner callbacks retain an explicit verb and the entire canonical request UUID.
+/// The reserved own source belongs to the receipt-bound owner handler. Legacy
+/// parsers refuse every owner action, including when receipt persistence fails.
+pub(crate) fn owner_card(id: &str, body: String) -> Option<ChatCard> {
+    if uuid::Uuid::parse_str(id).ok()?.to_string() != id { return None; }
+    Some(ChatCard { title: "需要你確認".into(), body,
+        approve_data: format!("duduclaw:decide:own:ok:{id}"),
+        deny_data: format!("duduclaw:decide:own:no:{id}"),
+        edit_data: Some(format!("duduclaw:decide:own:edit:{id}")) })
+}
+
 impl ChatCard {
+    pub(crate) fn buttons(&self) -> Vec<(&str, &str)> {
+        let (approve, deny) = self.button_labels();
+        let mut buttons = vec![(approve, self.approve_data.as_str())];
+        if let Some(edit) = self.edit_data.as_deref() { buttons.push(("我改一下", edit)); }
+        buttons.push((deny, self.deny_data.as_str()));
+        buttons
+    }
+
     pub(crate) fn button_labels(&self) -> (&'static str, &'static str) {
+        if self.edit_data.is_some() { return ("送出", "取消"); }
         match self.title.as_str() {
             "Your approval is needed" => ("Approve", "Deny"),
             "承認をお願いします" => ("承認", "拒否"),
@@ -249,6 +271,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn owner_buttons_preserve_full_uuid_and_render_three_actions() {
+        let id = "12345678-1234-4234-8234-123456789abc";
+        let card = owner_card(id, "安全內容".into()).unwrap();
+        let buttons = card.buttons();
+        assert_eq!(buttons.iter().map(|(label, _)| *label).collect::<Vec<_>>(), vec!["送出", "我改一下", "取消"]);
+        for (_, data) in buttons {
+            assert_eq!(data.rsplit(':').next(), Some(id));
+            assert!(data.len() <= 64);
+            assert!(crate::decision_action::parse(data).is_none(), "owner buttons must never enter legacy decisions");
+        }
+        let rendered = crate::channel_format::googlechat_approval_card(&card);
+        assert_eq!(rendered[0]["card"]["sections"][0]["widgets"][1]["buttonList"]["buttons"].as_array().unwrap().len(), 3);
+        for invalid in ["12345678", "not-a-uuid", "12345678-1234-4234-8234-123456789ABC"] {
+            assert!(owner_card(invalid, String::new()).is_none());
+        }
+    }
+
     fn record(kind: &str, payload: Value) -> ApprovalRecord {
         serde_json::from_value(json!({
             "id": "12345678-1234-4234-8234-123456789abc", "agent_id": "anna",
@@ -280,7 +320,7 @@ mod tests {
         assert_eq!(field(&"界🦀".repeat(5000), 301).chars().last(), Some('界'));
         // Test escaping at the adapter boundary independently of neutralization.
         let literal = ChatCard { title: "<>&".into(), body: "<a href='x'>x</a>&".into(),
-            approve_data: card.approve_data, deny_data: card.deny_data };
+            approve_data: card.approve_data, deny_data: card.deny_data, edit_data: None };
         let html = render_telegram_html(&literal);
         assert!(html.contains("&lt;&gt;&amp;"));
         assert!(!html.contains("<a "));

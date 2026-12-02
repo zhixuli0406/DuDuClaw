@@ -749,7 +749,13 @@ mod tests {
             assert!(!crate::approval::mail_requester::eligible(home.path(), &row));
             assert!(broker.decide_bound(&id, &context, true).await.is_err());
             broker.push_new_request(&row).await;
-            assert!(provider.requests().is_empty(), "the origin must not receive the mail card");
+            for request in provider.requests() {
+                let text = request.body["text"].as_str()
+                    .or_else(|| request.body["messages"][0]["text"].as_str()).unwrap();
+                assert_eq!(text, crate::approval::owner_confirm::deliver::GROUP_NOTICE,
+                    "the group may receive only the fixed notice, never mail content");
+                assert!(request.body.get("reply_markup").is_none());
+            }
         }
     }
 

@@ -387,6 +387,12 @@ impl ApprovalBroker {
             require_credential_free_payload(value)?;
         }
         let rec = self.get(id).await?.ok_or("request not found")?;
+        // Delivered owner cards may only use the receipt-bound owner decision
+        // service, never the legacy requester/text lane (including denial).
+        if matches!(authority, BoundAuthority::Channel)
+            && super::chat_admin::receipts::has_owner_for_approval(&self.store, id).await? {
+            return Err("請按確認卡上的按鈕；目前也可到網頁處理。".into());
+        }
         if let BoundAuthority::Owner(proof) = authority {
             let home = self.home_dir().ok_or("owner confirmation requires durable identity")?;
             super::owner_confirm::ledger::validate_decision(&home, &rec, proof, status == ApprovalStatus::Approved)?;
@@ -474,6 +480,12 @@ impl ApprovalBroker {
                 if let BoundAuthority::Dashboard(ctx) = authority {
                     outbound_reviewer = Some(self.require_outbound_reviewer(ctx, &current)?);
                 }
+            }
+            if matches!(authority, BoundAuthority::Channel) {
+                let owner_card: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_admin_cards WHERE approval_id=?1 AND purpose='rm028')",
+                    [id.as_str()], |row| row.get(0)).map_err(|e| format!("read owner receipt: {e}"))?;
+                if owner_card { return Err("請按確認卡上的按鈕；目前也可到網頁處理。".into()); }
             }
             check_expected_digest(&current)?;
             if current.action_kind == crate::admin_ai::card::ACTION_KIND {
