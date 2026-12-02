@@ -505,7 +505,7 @@ pub fn format_body(name: &str, result: &str, agent: &str) -> String {
 pub async fn deliver_scheduled(home: &Path, agent: &str, target: &str, name: &str, result: &str) -> Result<(), String> {
     verify_delivery(home, agent, target)?;
     let body = {
-        let (name, result) = redact_notice(agent, target, name, result);
+        let (name, result) = redact_notice(home, agent, target, name, result);
         format_body(&name, &result, agent)
     };
     Box::pin(deliver_record(home, agent, target, &body, Some("scheduled_result"), || {})).await
@@ -516,7 +516,7 @@ pub async fn deliver_scheduled(home: &Path, agent: &str, target: &str, name: &st
 pub async fn deliver_reminder(home: &Path, agent: &str, target: &str, result: &str) -> Result<(), String> {
     verify_delivery(home, agent, target)?;
     let body = {
-        let (_, result) = redact_notice(agent, target, "", result);
+        let (_, result) = redact_notice(home, agent, target, "", result);
         crate::session_notice::format_notice(
             crate::session_notice::NoticeKind::Reminder, "reminder", "", agent,
             &chrono::Utc::now().to_rfc3339(), &bound(&result),
@@ -526,18 +526,19 @@ pub async fn deliver_reminder(home: &Path, agent: &str, target: &str, result: &s
 }
 
 // The existing WebChat admission proves that `agent` owns `target`.
-fn redact_notice(agent: &str, target: &str, name: &str, result: &str) -> (String, String) {
-    let manager = crate::redaction_sources::current();
-    redact_notice_with(manager.as_ref(), agent, target, name, result)
+fn redact_notice(home: &Path, agent: &str, target: &str, name: &str, result: &str) -> (String, String) {
+    let manager = crate::redaction_sources::current(home);
+    redact_notice_with(&manager, agent, target, name, result)
 }
 
 fn redact_notice_with(
-    manager: Option<&std::sync::Arc<duduclaw_redaction::RedactionManager>>,
+    manager: impl Into<crate::redaction_sources::RedactionState>,
     agent: &str, target: &str, name: &str, result: &str,
 ) -> (String, String) {
+    let manager = manager.into();
     let (session, _) = split_target(target);
     let redact = |text: &str| crate::redaction_sources::redact_outbound_notice(
-        manager, agent, session, agent, text);
+        &manager, agent, session, agent, text);
     let name = redact(name);
     let result = redact(result);
     let withheld = crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD;
@@ -750,6 +751,30 @@ pub(crate) mod tests {
         manager.get_or_create_with_origin(&forged, "sales", &crate::session_origin::SessionOrigin::webchat_user(&f.user))
             .await.unwrap();
         assert_eq!(bind_origin(h, Some(&forged), "sales"), None);
+    }
+
+    #[tokio::test]
+    async fn n1sec_web_notices_boot_and_hot_reload_poison_persist_only_placeholder() {
+        for hot_reload in [false, true] {
+            let f = fixture("sales").await;
+            if hot_reload {
+                let handler = crate::handlers::MethodHandler::new(f.home.path().to_owned()).await;
+                handler.swap_redaction_manager(None).await;
+                let table = toml::from_str("[redaction]\nenabled=true\nprofiles=['no_such_profile']\n").unwrap();
+                assert!(!handler.apply_redaction_hot_reload(&table).await.0);
+            } else {
+                std::fs::write(f.home.path().join("config.toml"), "[redaction]\nenabled=true\nprofiles=['no_such_profile']\n").unwrap();
+            }
+            deliver_scheduled(f.home.path(), "sales", &f.target, "alice@example.com", "alice@example.com").await.unwrap();
+            deliver_reminder(f.home.path(), "sales", &f.target, "alice@example.com").await.unwrap();
+            let stored = messages(&f).await;
+            assert_eq!(stored.len(), 2);
+            for row in stored {
+                assert!(!row.contains("alice@example.com"));
+                assert_eq!(crate::session_notice::strip_envelope(&row), crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD);
+                assert_eq!(crate::session_notice::notice_name(&row), None);
+            }
+        }
     }
 
     #[tokio::test]

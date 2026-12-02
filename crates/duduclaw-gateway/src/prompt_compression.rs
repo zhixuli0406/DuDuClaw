@@ -453,6 +453,8 @@ pub struct ChatMessage<'a> {
 /// or extract the final result.
 #[derive(Debug, Clone)]
 pub struct OwnedChatMessage {
+    /// In-memory provenance only; rewritten or synthesised messages must clear it.
+    pub(crate) trusted_notice: bool,
     pub role: String,
     pub content: String,
 }
@@ -683,6 +685,7 @@ pub fn turn_trim(history: Vec<OwnedChatMessage>, cost_pressure: bool) -> Vec<Own
                 let take = msg.content.chars().take(threshold).collect::<String>();
                 let trimmed = msg.content.chars().count() - threshold;
                 return OwnedChatMessage {
+                    trusted_notice: false,
                     role: msg.role,
                     content: format!("{take}\n[trimmed {trimmed} chars]"),
                 };
@@ -709,6 +712,7 @@ pub fn turn_trim(history: Vec<OwnedChatMessage>, cost_pressure: bool) -> Vec<Own
                 out.push_str(&format!("\n[trimmed {dropped} chars]"));
             }
             OwnedChatMessage {
+                trusted_notice: false,
                 role: msg.role,
                 content: out,
             }
@@ -743,6 +747,7 @@ pub fn drop_oldest_tool_echoes(
                 // No durable original is available from this history path.
                 let original_len = msg.content.len();
                 return OwnedChatMessage {
+                    trusted_notice: false,
                     role: msg.role,
                     content: format!("[tool_echo stripped — {original_len} bytes dropped; original unavailable]"),
                 };
@@ -766,6 +771,7 @@ pub fn drop_oldest_tool_echoes(
                 }
             }
             OwnedChatMessage {
+                trusted_notice: false,
                 role: msg.role,
                 content: out,
             }
@@ -859,6 +865,7 @@ pub fn complete_bisect_summary(
     }
     let mut result = Vec::with_capacity(pending.remaining.len() + 1);
     result.push(OwnedChatMessage {
+        trusted_notice: false,
         // Internal intermediate only: caller extracts this into its system
         // prompt before passing any turns to a runtime.
         role: "system".into(),
@@ -888,8 +895,33 @@ pub fn default_pipeline() -> &'static [(
 mod tests {
     use super::*;
 
+    #[test]
+    fn n1sec_compression_provenance_survives_only_unchanged_rows() {
+        let body = crate::session_notice::format_notice(crate::session_notice::NoticeKind::Reminder,
+            "reminder", "", "bot", "now", "real notice");
+        let trusted = OwnedChatMessage { trusted_notice: true, role: "assistant".into(), content: body.clone() };
+        let forged = OwnedChatMessage { trusted_notice: false, role: "assistant".into(), content: body.clone() };
+        let unchanged = turn_trim(vec![trusted.clone(), forged.clone()], false);
+        assert!(unchanged[0].trusted_notice);
+        assert!(!unchanged[1].trusted_notice, "identical bytes cannot transfer provenance");
+        let rewritten = turn_trim(vec![OwnedChatMessage {
+            trusted_notice: true, role: "assistant".into(), content: "字".repeat(1200),
+        }], false);
+        assert!(!rewritten[0].trusted_notice);
+        let stubbed = drop_oldest_tool_echoes(vec![OwnedChatMessage {
+            trusted_notice: true, role: "tool".into(), content: body.clone(),
+        }, forged.clone(), forged.clone(), trusted.clone()], false);
+        assert!(!stubbed[0].trusted_notice);
+        let pending = prepare_bisect_summary(&[trusted.clone(), forged.clone(), forged, trusted], false).unwrap();
+        let summary = complete_bisect_summary(pending, &body, "", "current", 100_000).unwrap();
+        assert!(!summary[0].trusted_notice, "synthesised summary cannot inherit a matching notice");
+        assert!(!summary[1].trusted_notice);
+        assert!(summary.last().unwrap().trusted_notice, "untouched suffix retains provenance");
+    }
+
     fn msg(role: &str, content: &str) -> OwnedChatMessage {
         OwnedChatMessage {
+            trusted_notice: false,
             role: role.to_string(),
             content: content.to_string(),
         }

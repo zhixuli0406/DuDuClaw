@@ -1114,11 +1114,11 @@ async fn execute_cron_task(
     // is redacted before it reaches the model (default mode `on`). The task
     // text itself is the operator's instruction and is left as written.
     // Fail closed: a redaction error skips this run.
-    let redaction = crate::redaction_sources::current();
+    let redaction = crate::redaction_sources::current(home_dir);
     let redaction_session = format!("cron:{}", task.id);
     let prompt_result: Result<String, String> = match trigger_message {
         Some(m) if !m.trim().is_empty() => crate::redaction_sources::redact_text(
-            redaction.as_ref(),
+            &redaction,
             &task.agent_id,
             Some(&redaction_session),
             m,
@@ -1215,7 +1215,7 @@ async fn execute_cron_task(
                 // Tokens minted for the trigger context go back to their
                 // real values for the operator's own channel.
                 let delivered = crate::redaction_sources::restore_for_user(
-                    redaction.as_ref(),
+                    redaction.manager().ok().flatten(),
                     &task.agent_id,
                     Some(&redaction_session),
                     response.clone(),

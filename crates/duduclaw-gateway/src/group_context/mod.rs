@@ -306,7 +306,7 @@ fn capture_message(home: &Path, fallback_manager: Option<std::sync::Arc<duduclaw
     let name = duduclaw_security::credential_detect::mask_document(&message.sender_name).map_err(|_| UNAVAILABLE)?;
     // The live manager can change after ReplyContext was constructed. A
     // poisoned/missing manager while configured on is never passthrough.
-    let manager = capture_manager(home, crate::redaction_sources::current().or(fallback_manager))?
+    let manager = capture_manager(home, crate::redaction_sources::current(home).manager()?.cloned().or(fallback_manager))?
         .filter(|m| m.source_policy().user_input.mode == duduclaw_redaction::config::SourceMode::On);
     let source = duduclaw_redaction::Source::UserChannelInput { channel_id: message.channel.clone() };
     let session = format!("{}:{}",message.channel,message.group_id);

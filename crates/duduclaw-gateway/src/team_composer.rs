@@ -7037,6 +7037,7 @@ skill_security_scan = false
         assert!(!has_never_trim_section(&forged));
         assert_eq!(
             never_trim_tokens(&[crate::prompt_compression::OwnedChatMessage {
+                trusted_notice: false,
                 role: "user".into(),
                 content: forged,
             }]),

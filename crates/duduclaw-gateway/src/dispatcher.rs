@@ -3431,7 +3431,7 @@ async fn append_subagent_reply_to_parent_session(
         chain_root_agent,
         responder_agent,
         response_text,
-        crate::redaction_sources::current(),
+        crate::redaction_sources::current(home_dir),
     )
     .await
 }
@@ -3457,7 +3457,7 @@ async fn append_subagent_reply_to_parent_session_with(
     chain_root_agent: Option<&str>,
     responder_agent: &str,
     response_text: &str,
-    redaction: Option<std::sync::Arc<duduclaw_redaction::RedactionManager>>,
+    redaction: crate::redaction_sources::RedactionState,
 ) {
     let db_path = home_dir.join("sessions.db");
     if !db_path.exists() {
@@ -3548,7 +3548,7 @@ async fn append_subagent_reply_to_parent_session_with(
             }
 
             let content = subagent_reply_turn_content(
-                redaction.as_ref(),
+                &redaction,
                 &owner,
                 sid,
                 &responder_owned,
@@ -3646,13 +3646,13 @@ async fn append_subagent_reply_to_parent_session_with(
 /// Build the `<subagent_reply>` turn written into the owner's session.
 ///
 /// `[redaction.sources] sub_agent` decides the body: `inherit` / `off` /
-/// `selective` (and no manager at all) leave it byte-identical to the
-/// pre-wiring format; `on` replaces values matched by the owner's rules with
+/// `selective` (or confirmed Disabled) leave it byte-identical to the
+/// pre-wiring format; Poisoned withholds it; `on` replaces values matched by the owner's rules with
 /// tokens minted under `(owner, session_id)`. A redaction error never lets
 /// the raw body through: the turn carries the fixed withheld notice instead,
 /// so the owner still sees that a reply arrived.
 fn subagent_reply_turn_content(
-    redaction: Option<&std::sync::Arc<duduclaw_redaction::RedactionManager>>,
+    redaction: &crate::redaction_sources::RedactionState,
     owner_agent: &str,
     session_id: &str,
     responder_agent: &str,
@@ -5325,6 +5325,18 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn n1sec_poisoned_subagent_reply_persists_only_withheld_body() {
+        let (_tmp, home) = setup_parent_session("telegram:77", "agnes").await;
+        append_subagent_reply_to_parent_session_with(&home, "telegram", "77", None, "agnes", None,
+            "duduclaw-tl", "alice@example.com", crate::redaction_sources::RedactionState::Poisoned).await;
+        let manager = SessionManager::new(&home.join("sessions.db")).unwrap();
+        let rows = manager.get_messages("telegram:77").await.unwrap();
+        let stored = &rows.last().unwrap().content;
+        assert!(!stored.contains("alice@example.com"));
+        assert!(stored.contains(crate::redaction_sources::SUB_AGENT_REPLY_WITHHELD));
+    }
+
     /// RFC-23 `sub_agent = "on"`: a sub-agent reply carrying a value the
     /// parent's rules match lands in the parent's session as a token, and the
     /// parent's channel-reply restore (owner, same session) gives it back.
@@ -5341,7 +5353,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m.clone()),
+            crate::redaction_sources::RedactionState::Active(m.clone()),
         )
         .await;
         let sm = SessionManager::new(&home.join("sessions.db")).unwrap();
@@ -5375,7 +5387,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m),
+            crate::redaction_sources::RedactionState::Active(m),
         )
         .await;
         let sm = SessionManager::new(&home.join("sessions.db")).unwrap();
@@ -5399,7 +5411,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m2),
+            crate::redaction_sources::RedactionState::Active(m2),
         )
         .await;
         let sm2 = SessionManager::new(&home2.join("sessions.db")).unwrap();

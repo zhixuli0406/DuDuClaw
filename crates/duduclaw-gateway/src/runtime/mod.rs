@@ -888,7 +888,7 @@ pub(crate) fn cap_conversation_history(history: &[ConversationTurn]) -> Vec<Conv
                         .chars().next().unwrap().len_utf8()
                 } else { boundary };
                 return vec![ConversationTurn {
-                    trusted_notice: turn.trusted_notice,
+                    trusted_notice: false,
                     role: turn.role.clone(),
                     content: turn.content.get(tail_start..).expect("UTF-8 tail boundary").to_owned(),
                 }];
@@ -914,6 +914,7 @@ pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &
 
 /// Frame history whose size is managed by the caller (the prompt budget reducer).
 pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], current_message: &str) -> String {
+    let current_message = crate::session_notice::context_text(current_message, false);
     if history.is_empty() {
         return current_message.to_string();
     }
@@ -937,7 +938,7 @@ pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], cu
         buf.push_str(crate::session_notice::HISTORY_FRAME);
         buf.push('\n');
     }
-    buf.push_str(current_message);
+    buf.push_str(&current_message);
     buf
 }
 

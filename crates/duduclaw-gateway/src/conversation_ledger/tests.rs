@@ -271,7 +271,7 @@ async fn redaction_uses_landing_owner_and_failure_persists_only_placeholder() {
         let mut sent = notice();
         sent.text = "請寄給 alice@example.com 謝謝".into();
         sent.name = "alice@example.com".into();
-        let id = super::write::record_with(tmp.path(), &landing, &sent, Some(manager.clone())).await.unwrap().unwrap();
+        let id = super::write::record_with(tmp.path(), &landing, &sent, crate::redaction_sources::RedactionState::Active(manager.clone())).await.unwrap().unwrap();
         let stored: String = db(tmp.path()).query_row("SELECT content FROM session_messages WHERE id=?1", [id], |r| r.get(0)).unwrap();
         assert!(!stored.contains("alice@example.com"));
         let body = crate::session_notice::strip_envelope(&stored);
@@ -421,4 +421,96 @@ async fn failed_append_rolls_back_lazy_channel_session_creation() {
     assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(), OutboundSkip::Db);
     assert_eq!(count(tmp.path(), "sessions"), 0);
     assert_eq!(count(tmp.path(), "session_messages"), 0);
+}
+
+#[tokio::test]
+async fn n1sec_member_binding_avatar_and_acl_changes_refuse_late_record() {
+    for channel in ["telegram", "googlechat"] {
+        for change in ["rebind", "avatar", "revoke", "aba", "generation"] {
+            let (tmp, registry) = fixture().await;
+            let (principal, chat) = if channel == "telegram" { ("42", "42") } else { ("users/42", "spaces/A") };
+            let users = bind_member(tmp.path(), channel, principal, true);
+            if channel == "googlechat" {
+                users.record_googlechat_dm("shared@ledger.test", chat, principal).unwrap();
+            }
+            let account = users.find_verified_user_id_by_channel(channel, principal).unwrap().unwrap();
+            let landing = resolve_landing(tmp.path(), channel, chat, None, None, "sender", Some(&registry)).await.unwrap();
+            match change {
+                "rebind" => {
+                    let other = users.create_user("other@ledger.test", "Other", "OtherPass-12345", duduclaw_auth::UserRole::Admin).unwrap();
+                    users.bind_agent(&other.id, "main", duduclaw_auth::AccessLevel::Owner).unwrap();
+                    users.set_avatar_as(&other.id, &other.id, Some("main")).unwrap();
+                    users.unbind_channel_identity(channel, principal).unwrap();
+                    users.bind_channel_identity(&other.id, channel, principal, true).unwrap();
+                },
+                "avatar" => {
+                    users.bind_agent(&account, "main", duduclaw_auth::AccessLevel::Owner).unwrap();
+                    users.set_avatar_as(&account, &account, Some("main")).unwrap();
+                },
+                "revoke" => users.bind_channel_identity(&account, channel, principal, false).unwrap(),
+                "aba" => {
+                    users.bind_channel_identity(&account, channel, principal, false).unwrap();
+                    users.bind_channel_identity(&account, channel, principal, true).unwrap();
+                },
+                "generation" => {
+                    Connection::open(tmp.path().join("users.db")).unwrap().execute(
+                        "UPDATE auth_meta SET value=value+1 WHERE key='acl_generation'", []).unwrap();
+                },
+                _ => unreachable!(),
+            }
+            assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(),
+                OutboundSkip::NoLanding, "{channel}: {change}");
+            assert_eq!(count(tmp.path(), "session_messages"), 0);
+            assert_eq!(count(tmp.path(), "sessions"), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn n1sec_binding_changed_during_successful_send_keeps_send_result() {
+    let (tmp, registry) = fixture().await;
+    let users = bind_member(tmp.path(), "googlechat", "users/42", true);
+    users.record_googlechat_dm("shared@ledger.test", "spaces/A", "users/42").unwrap();
+    let landing = resolve_landing(tmp.path(), "googlechat", "spaces/A", None, None, "sender", Some(&registry)).await.unwrap();
+    let account = users.find_verified_user_id_by_channel("googlechat", "users/42").unwrap().unwrap();
+    let result = delivery::record_delivery(tmp.path(), Some(&landing), "googlechat", NoticeKind::Reminder,
+        "reminder", "", async {
+            users.bind_channel_identity(&account, "googlechat", "users/42", false).unwrap();
+            Ok::<_, &'static str>("successfully delivered".to_owned())
+        }).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(count(tmp.path(), "session_messages"), 0);
+}
+
+#[tokio::test]
+async fn n1sec_new_member_binding_invalidates_pre_send_base_route() {
+    let (tmp, registry) = fixture().await;
+    let landing = resolve_landing(tmp.path(), "telegram", "42", None, None, "sender", Some(&registry)).await.unwrap();
+    let _users = bind_member(tmp.path(), "telegram", "42", true);
+    assert_eq!(record_outbound(tmp.path(), &landing, &notice()).await.unwrap_err(), OutboundSkip::NoLanding);
+    assert_eq!(count(tmp.path(), "session_messages"), 0);
+}
+
+#[tokio::test]
+async fn n1sec_channel_notice_boot_and_hot_reload_poison_persist_only_placeholder() {
+    for hot_reload in [false, true] {
+        let (tmp, registry) = fixture().await;
+        let landing = resolve_landing(tmp.path(), "telegram", "42", None, Some("avatar"), "sender", Some(&registry)).await.unwrap();
+        if hot_reload {
+            let handler = crate::handlers::MethodHandler::new(tmp.path().to_owned()).await;
+            handler.swap_redaction_manager(None).await;
+            let table = toml::from_str("[redaction]\nenabled=true\nprofiles=['no_such_profile']\n").unwrap();
+            assert!(!handler.apply_redaction_hot_reload(&table).await.0);
+        } else {
+            std::fs::write(tmp.path().join("config.toml"), "[redaction]\nenabled=true\nprofiles=['no_such_profile']\n").unwrap();
+        }
+        let mut sent = notice();
+        sent.text = "alice@example.com".into();
+        sent.name = "alice@example.com".into();
+        let id = record_outbound(tmp.path(), &landing, &sent).await.unwrap().unwrap();
+        let stored: String = db(tmp.path()).query_row("SELECT content FROM session_messages WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(crate::session_notice::strip_envelope(&stored), crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD);
+        assert!(!stored.contains("alice@example.com"));
+        assert_eq!(crate::session_notice::notice_name(&stored), None);
+    }
 }

@@ -77,6 +77,64 @@ pub(crate) struct Landing {
     pub(super) generation: Option<String>,
     pub(super) sending_agent: String,
     pub(super) alternatives: Vec<String>,
+    member_route: Option<MemberRoute>,
+}
+
+/// None at Landing level means an employee bot or non-member transport.
+/// An empty shared route is still captured, so a new binding invalidates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MemberRoute {
+    principal: Option<String>,
+    account: Option<String>,
+    avatar: Option<String>,
+    acl_generation: Option<u64>,
+    access: Option<crate::trigger_route::SenderAccess>,
+}
+
+fn member_generation(home: &Path) -> Result<Option<u64>, OutboundSkip> {
+    crate::decision_notify::open_user_db_read_only(home)
+        .map_err(|_| OutboundSkip::NoLanding)?
+        .map(|db| db.acl_generation().map_err(|_| OutboundSkip::NoLanding)).transpose()
+}
+
+fn member_route(home: &Path, channel: &str, chat: &str) -> Result<MemberRoute, OutboundSkip> {
+    let generation = member_generation(home)?;
+    let principal = if channel == "googlechat" { googlechat_member(home, chat)? }
+        else { Some(chat.to_owned()) };
+    let member = principal.as_deref().map(|principal|
+        crate::shared_app_route::member_identity_in(home, channel, principal)
+            .map_err(|_| OutboundSkip::NoLanding)).transpose()?.flatten();
+    let (access, account, avatar) = match member {
+        Some((access, avatar)) => {
+            let account = match &access.sender {
+                crate::trigger_route::Sender::Admin { user_id: Some(id) }
+                | crate::trigger_route::Sender::Account { user_id: id, .. } => id.clone(),
+                _ => return Err(OutboundSkip::NoLanding),
+            };
+            (Some(access), Some(account), Some(avatar))
+        },
+        None => (None, None, None),
+    };
+    if member_generation(home)? != generation { return Err(OutboundSkip::NoLanding); }
+    Ok(MemberRoute { principal, account, avatar, acl_generation: generation, access })
+}
+
+/// Hold the binding database's write reservation until the session commit so
+/// revocations cannot slip between the post-send check and persistence.
+/// Dropping the connection rolls back this read-only reservation.
+pub(super) fn revalidate_member_route(landing: &Landing) -> Result<Option<Connection>, OutboundSkip> {
+    let Some(expected) = &landing.member_route else { return Ok(None) };
+    let guard = if expected.acl_generation.is_some() {
+        let conn = Connection::open_with_flags(landing.home.join("users.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|_| OutboundSkip::NoLanding)?;
+        conn.busy_timeout(duduclaw_auth::db::ACL_DELIVERY_WAIT).map_err(|_| OutboundSkip::NoLanding)?;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| OutboundSkip::NoLanding)?;
+        Some(conn)
+    } else { None };
+    if member_route(&landing.home, &landing.channel, &landing.chat_id)? != *expected {
+        return Err(OutboundSkip::NoLanding);
+    }
+    Ok(guard)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,29 +263,25 @@ async fn resolve_inner(
         "googlechat" => true, // Requires the unambiguous verified DM lookup below.
         _ => false,
     };
-    let member = tokio::task::spawn_blocking(move || {
+    let member_route = tokio::task::spawn_blocking(move || {
         if !shared_private { return Ok(None); }
-        let user = if ch == "googlechat" { googlechat_member(&lookup_home, &chat)? }
-            else { Some(chat) };
-        match user {
-            Some(user) => crate::shared_app_route::member_identity_in(&lookup_home, &ch, &user)
-                .map_err(|_| OutboundSkip::NoLanding),
-            None => Ok(None),
-        }
+        member_route(&lookup_home, &ch, &chat).map(Some)
     }).await.map_err(|_| OutboundSkip::Db)??;
     let mut bucket = sender_agent.map(str::to_owned);
     if bucket.is_none() {
-        if let Some((access, primary)) = member {
-            if !duduclaw_core::is_valid_agent_id(&primary) { return Err(OutboundSkip::NoLanding); }
-            let usable = match registry {
-                Some(reg) => {
-                    let access = access.for_webchat_converse(&home).await;
-                    crate::shared_app_route::member_candidate_under(reg, &access, &primary,
-                        duduclaw_auth::acl::personal_restriction())
-                },
-                None => true, // Existing bucket only, enforced below.
-            };
-            if usable { bucket = Some(primary); }
+        if let Some(route) = &member_route {
+            if let (Some(access), Some(primary)) = (&route.access, &route.avatar) {
+                if !duduclaw_core::is_valid_agent_id(primary) { return Err(OutboundSkip::NoLanding); }
+                let usable = match registry {
+                    Some(reg) => {
+                        let access = access.clone().for_webchat_converse(&home).await;
+                        crate::shared_app_route::member_candidate_under(reg, &access, primary,
+                            duduclaw_auth::acl::personal_restriction())
+                    },
+                    None => true, // Existing bucket only, enforced below.
+                };
+                if usable { bucket = Some(primary.clone()); }
+            }
         }
     }
     let ids: Vec<String> = bases.iter().map(|base| bucket.as_ref().map_or_else(
@@ -263,13 +317,14 @@ async fn resolve_inner(
     if !duduclaw_core::is_valid_agent_id(&owner) { return Err(OutboundSkip::NoLanding); }
     let landing = Landing { home, channel: channel.into(), chat_id: chat_id.into(),
         conversation: bases[index].clone(), session: ids[index].clone(), owner,
-        generation: None, sending_agent: sending_agent.into(),
+        generation: None, member_route, sending_agent: sending_agent.into(),
         alternatives: ids.iter().filter(|sid| *sid != &ids[index]).cloned().collect() };
     tokio::task::spawn_blocking(move || finish_landing(landing, observed))
         .await.map_err(|_| OutboundSkip::Db)?
 }
 
 fn finish_landing(mut landing: Landing, observed: Option<SessionState>) -> Result<Landing, OutboundSkip> {
+    let _binding_guard = revalidate_member_route(&landing)?;
     let db = landing.home.join("sessions.db");
     if !db.exists() {
         // Do not initialise an existing DB: startup migration repairs stuck

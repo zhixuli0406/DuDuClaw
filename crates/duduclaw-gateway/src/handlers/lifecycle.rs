@@ -266,8 +266,13 @@ impl MethodHandler {
                 crate::redaction_sources::gc_config_for(m),
             )
         });
-        crate::redaction_sources::set_current(manager.clone());
-        *self.redaction_manager.write().await = manager;
+        {
+            let mut live_manager = self.redaction_manager.write().await;
+            let poison = self.redaction_poison.read().await;
+            crate::redaction_sources::set_current(&self.home_dir, crate::redaction_sources::RedactionState::from_status(
+                manager.clone(), poison.is_some()));
+            *live_manager = manager;
+        }
         *self.redaction_gc.lock().await = gc;
     }
 
@@ -278,7 +283,11 @@ impl MethodHandler {
 
     /// Enter (or clear) the redaction poison state. `None` clears it.
     pub async fn set_redaction_poison(&self, poison: Option<RedactionPoison>) {
-        *self.redaction_poison.write().await = poison;
+        let manager = self.redaction_manager.read().await;
+        let mut live_poison = self.redaction_poison.write().await;
+        crate::redaction_sources::set_current(&self.home_dir, crate::redaction_sources::RedactionState::from_status(
+            manager.clone(), poison.is_some()));
+        *live_poison = poison;
     }
 
     /// Read the current redaction poison state, if any.
