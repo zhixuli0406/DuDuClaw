@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 fn summary_policy() -> ThinkingPolicy {
     ThinkingPolicy {
+        narration_allowed: false,
         level: SinkLevel::Summary,
         max_chars: policy::DEFAULT_MAX_CHARS,
         anthropic_display: duduclaw_llm::ThinkingDisplay::Summarized,

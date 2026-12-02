@@ -4,6 +4,16 @@
 
 其他語言：[English](../64-thinking-display.md) · [日本語](../ja-JP/64-thinking-display.md)
 
+## 工作過程（出站閘基礎）
+
+Gateway 已加入工具呼叫之間說明文字的出站閘。Claude CLI、Codex、OpenAI 相容與 Direct-API 工具迴圈的來源尚未接上；這次不新增可見時間軸，也不保存過程文字。
+
+只有已登入儀表板的網頁對話可收到說明。`summary`、`status` 都允許，`off` 隱藏；實際回答員工的 `show_thinking` 只能縮小範圍，包含用 `@` 呼叫的員工。Widget 訪客、公開客服訪客、通訊軟體（即使發話者可看思考摘要）、ACP 與內部 session 都不收 narration。
+
+送出前沿用思考文字清理：遮蔽 token 變成 `〔已遮蔽〕`，不還原真值；去識別化開啟時執行規則引擎，密鑰形狀的內容一律遮蔽。整段先過輸出防護與 CONTRACT，再截短。被擋下的段落不含文字，標記 `withheld`；audit 只記加上 `narration:` 前綴的規則名稱，下一段仍獨立檢查。
+
+每段最多 1,000 個 Unicode 字元，每回合合計最多 6,000 個。段落超過回合剩餘額度時不含文字，標記 `truncated = true`、`withheld = false`。閘門要求 `config.toml`、實際回答員工的 `agent.toml` 與 `CONTRACT.toml` 可讀且有效；顯示設定未填時採預設值，檔案遺失、顯示或規則型別錯誤、閘門錯誤都不放行文字。閘門錯誤會隱藏內容，有可辨識員工時以固定錯誤代碼寫 audit。Frame 分別保留截短與安全隱藏的標記。
+
 ## WebChat 上看到什麼
 
 - **回覆還在路上**：動畫圓點旁顯示「思考中… 12 秒」。計時從按下送出那一刻開始，所以每個 runtime 都有，連模型完全不回報思考的（Grok、Gemini CLI）也一樣。超過一分鐘顯示「思考中… 1 分 5 秒」。模型有回報 token 數時旁邊多一個「約 1.2k tokens」，下面一行是模型最新的進度短句；沒有的話顯示正在執行的工具步驟。

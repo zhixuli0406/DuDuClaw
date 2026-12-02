@@ -149,6 +149,30 @@ pub(crate) struct OutboundRules {
 }
 
 impl OutboundRules {
+    /// Build display rules from the exact parsed files checked by the caller.
+    /// Unlike the legacy reply loader, malformed guardrails never default open.
+    pub(crate) fn for_display(
+        agent: &toml::Table,
+        contract: duduclaw_agent::contract::Contract,
+    ) -> Result<Self, ()> {
+        let guard = match agent.get("guardrails") {
+            None => crate::guardrail::GuardrailConfig::default(),
+            Some(value) => {
+                let table = value.as_table().ok_or(())?;
+                // The shared schema intentionally accepts malformed string lists.
+                // An outbound security boundary must reject those instead.
+                if let Some(phrases) = table.get("deny_phrases") {
+                    let phrases = phrases.as_array().ok_or(())?;
+                    if phrases.iter().any(|phrase| !phrase.is_str()) {
+                        return Err(());
+                    }
+                }
+                value.clone().try_into().map_err(|_| ())?
+            }
+        };
+        Ok(Self { guard, contract })
+    }
+
     pub(crate) fn load(home_dir: &std::path::Path, agent_id: &str) -> Self {
         let agent_dir = home_dir.join("agents").join(agent_id);
         Self {

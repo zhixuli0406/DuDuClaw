@@ -4,6 +4,16 @@ When you send a message in the dashboard WebChat, the reply area shows that the 
 
 Other languages: [繁體中文](zh-TW/64-thinking-display.md) · [日本語](ja-JP/64-thinking-display.md)
 
+## Work process (outbound gate groundwork)
+
+The gateway now has an outbound gate for explanations written between tool calls. Claude CLI, Codex and OpenAI-compatible / Direct-API tool-loop producers are not connected yet; this change does not add a visible timeline or save process text.
+
+Only signed-in dashboard WebChat turns may receive explanations. Both `summary` and `status` allow them; `off` hides them. The answering employee's `show_thinking` can only narrow this, including an employee called with `@`. Widget visitors, public customer-service visitors, messaging apps (even senders allowed thinking summaries), ACP and internal sessions never receive narration.
+
+Before forwarding, the gateway uses the thinking-text sanitizer: redaction tokens become masked placeholders (`〔已遮蔽〕`), never restored values; enabled redaction rules run and secret-shaped values are always masked. The complete segment is checked against guardrails and CONTRACT before shortening. A refused segment has no text and is marked `withheld`; the audit records only rule names prefixed with `narration:`. Later segments are checked independently.
+
+Explanations are capped at 1,000 Unicode characters per segment and 6,000 per turn. A segment exceeding the remaining turn budget carries no text, with `truncated = true` and `withheld = false`. The gate requires readable, valid `config.toml`, answering-employee `agent.toml` and `CONTRACT.toml`; absent display keys retain defaults, but missing files, invalid display/rule types or gate errors never authorize text. Gate errors are hidden and use a fixed audit code where an employee identity is available. The frame preserves truncation separately from safety withholding.
+
 ## What you see in WebChat
 
 - **While the reply is on its way:** "Thinking… 12s" next to the animated orb. The counter starts the moment you press send, so it works with every runtime, including ones whose model reports no thinking at all (Grok, Gemini CLI). Past a minute it reads "Thinking… 1m 5s". When the model reports token counts, "~1.2k tokens" appears next to it, and one line below shows the newest progress line the model reported, or else the tool step that is running.

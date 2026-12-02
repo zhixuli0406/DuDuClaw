@@ -222,6 +222,8 @@ pub enum ChatMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         withheld: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
         ts: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conv: Option<String>,
@@ -510,7 +512,7 @@ pub(crate) fn narration_frame(
     if widget_visitor { return None; }
     Some(ChatMessage::Narration {
         seq, id: ev.id, text: if ev.withheld { None } else { ev.text },
-        withheld: ev.withheld, ts: ev.ts_ms, conv,
+        withheld: ev.withheld, truncated: ev.truncated, ts: ev.ts_ms, conv,
     })
 }
 
@@ -2397,7 +2399,7 @@ mod tests {
         use crate::channel_reply::NarrationEvent;
         let mut event = NarrationEvent {
             id: "n2".into(), text: Some("我先列出資料夾裡的檔案。".into()),
-            withheld: false, source: "claude_cli", ts_ms: 1_764_660_000_123,
+            withheld: false, truncated: false, source: "claude_cli", ts_ms: 1_764_660_000_123,
         };
         let frame = narration_frame(event.clone(), Some(7), Some("c1".into()), false).unwrap();
         let json = serde_json::to_value(frame).unwrap();
@@ -2406,6 +2408,15 @@ mod tests {
             "withheld":false, "ts":1_764_660_000_123u64, "conv":"c1",
         }));
         assert!(narration_frame(event.clone(), Some(7), None, true).is_none());
+        event.text = None;
+        event.truncated = true;
+        let truncated = serde_json::to_value(narration_frame(event.clone(), Some(8), None, false).unwrap()).unwrap();
+        assert_eq!(truncated, serde_json::json!({
+            "type":"narration", "seq":8, "id":"n2", "withheld":false,
+            "truncated":true, "ts":1_764_660_000_123u64,
+        }));
+        event.text = Some("must be hidden".into());
+        event.truncated = false;
         event.withheld = true;
         let withheld = serde_json::to_value(narration_frame(event, None, None, false).unwrap()).unwrap();
         assert_eq!(withheld, serde_json::json!({
