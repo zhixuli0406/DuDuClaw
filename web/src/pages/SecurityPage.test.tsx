@@ -348,3 +348,185 @@ describe('Knowledge owner self-add master setting', () => {
     expect(mockWsClient.call).not.toHaveBeenCalledWith('approvals.chat_admin.get', {});
   });
 });
+
+// RM-028 P15: exact RPC contracts for the sections mounted by SecurityPage.
+import { ConfirmPolicySection, confirmPolicyLoosens } from '@/components/settings/sections/ConfirmPolicySection';
+import { StandingSendSettingsSection } from '@/components/settings/sections/StandingSendSettingsSection';
+import type { ConfirmPolicy } from '@/lib/api';
+import { afterEach } from 'vitest';
+
+const CONFIRM_POLICY: ConfirmPolicy = {
+  mail_external: 'owner', mail_internal: 'owner', chat_on_behalf: 'owner',
+  odoo_message: 'approver', external_api: 'approver', delete: 'approver', purchase: 'approver',
+  internal_domains: [], agents: {},
+};
+const CONFIRM_SNAPSHOT = {
+  readable: true, hash: 'policy-hash', policy: CONFIRM_POLICY, effective: CONFIRM_POLICY,
+  mail_requester_approval: true, forbid_self_approval: false,
+  fixed_categories: ['external_api', 'delete', 'purchase'],
+};
+const STANDING_SNAPSHOT = {
+  readable: true, hash: 'standing-hash', enabled: false, risk_notice: 'risk',
+  settings: { enabled: false, max_daily_per_grant: 20, max_grants_per_user: 10, max_valid_days: 90 },
+};
+
+describe('Actions requiring confirmation (P15)', () => {
+  let previousUser: ReturnType<typeof useAuthStore.getState>['user'];
+  beforeEach(() => {
+    previousUser = useAuthStore.getState().user;
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'approvals.confirm_policy.get') return CONFIRM_SNAPSHOT;
+      if (method === 'agents.list') return { agents: [{ name: 'assistant', display_name: 'Assistant' }] };
+      if (method === 'approvals.standing_send.get' || method === 'approvals.standing_send.set') return STANDING_SNAPSHOT;
+      return { success: true, hash: 'next-hash' };
+    });
+  });
+  afterEach(() => { useAuthStore.setState({ user: previousUser }); });
+
+  it('requires a fresh acknowledgement before widening and sends the backend ack', async () => {
+    renderWithProviders(<ConfirmPolicySection />);
+    fireEvent.change(await screen.findByLabelText('Send Odoo messages'), { target: { value: 'owner' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save confirmation policy' }));
+    expect(await screen.findByRole('button', { name: 'Confirm change' })).toBeDisabled();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('approvals.confirm_policy.set', expect.anything());
+    await waitFor(() => expect(screen.getByRole('checkbox')).toHaveFocus());
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Save confirmation policy' }));
+    expect(await screen.findByRole('button', { name: 'Confirm change' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm change' }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('approvals.confirm_policy.set', {
+      expected_hash: 'policy-hash', acknowledge_risk: true, policy: { ...CONFIRM_POLICY, odoo_message: 'owner' },
+    }));
+  });
+
+  it('keeps fixed rows read-only and lets an Admin tighten Gmail confirmation without ack', async () => {
+    renderWithProviders(<ConfirmPolicySection />);
+    expect(await screen.findByLabelText('Call external systems')).toBeDisabled();
+    expect(screen.getByLabelText('Delete')).toBeDisabled();
+    expect(screen.getByLabelText('Payments')).toBeDisabled();
+    expect(screen.getByLabelText('Mail outside the company')).toHaveValue('owner');
+    expect(screen.getByText(/Includes regular mail and sending Gmail drafts/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Mail outside the company'), { target: { value: 'approver' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save confirmation policy' }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('approvals.confirm_policy.set', {
+      expected_hash: 'policy-hash', policy: { ...CONFIRM_POLICY, mail_external: 'approver' },
+    }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('shows Personal Admins the policy and hides both sections from other roles without Admin RPCs', async () => {
+    useSystemStore.setState({ status: { edition_profile: 'personal' } as never });
+    const view = renderWithProviders(<ConfirmPolicySection />);
+    expect(await screen.findByLabelText('Mail outside the company')).toBeEnabled();
+    view.unmount(); mockWsClient.call.mockClear();
+    useAuthStore.setState({ user: { id: 'manager', role: 'manager' } as never });
+    renderWithProviders(<><ConfirmPolicySection /><StandingSendSettingsSection /></>);
+    expect(screen.queryByText('Actions requiring confirmation')).toBeNull();
+    expect(mockWsClient.call).not.toHaveBeenCalled();
+  });
+
+  it('restores persisted values and displays stale-hash refusals after failed writes', async () => {
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'approvals.confirm_policy.set') throw new Error('設定已變更，請重新整理後再試。');
+      return method === 'agents.list' ? { agents: [] } : CONFIRM_SNAPSHOT;
+    });
+    renderWithProviders(<ConfirmPolicySection />);
+    fireEvent.change(await screen.findByLabelText('Mail outside the company'), { target: { value: 'approver' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save confirmation policy' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('設定已變更，請重新整理後再試。');
+    expect(screen.getByLabelText('Mail outside the company')).toHaveValue('owner');
+  });
+
+  it('requires ack when restoring an employee exception to an owner-confirmed company default', async () => {
+    const policy = { ...CONFIRM_POLICY, agents: { assistant: { mail_external: 'approver' as const } } };
+    mockWsClient.call.mockImplementation(async (method: string) => method === 'agents.list'
+      ? { agents: [{ name: 'assistant', display_name: 'Assistant' }] } : { ...CONFIRM_SNAPSHOT, policy });
+    renderWithProviders(<ConfirmPolicySection />);
+    fireEvent.change(await screen.findByLabelText('Choose an AI employee'), { target: { value: 'assistant' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Restore company default' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save confirmation policy' }));
+    expect(await screen.findByRole('button', { name: 'Confirm change' })).toBeDisabled();
+  });
+
+  it('detects domain reclassification and inherited employee modes as relaxations', () => {
+    const before = { ...CONFIRM_POLICY, mail_external: 'approver' as const };
+    expect(confirmPolicyLoosens(before, { ...before, internal_domains: ['example.com'] })).toBe(true);
+    expect(confirmPolicyLoosens({ ...CONFIRM_POLICY, agents: { assistant: { mail_external: 'approver' } } }, CONFIRM_POLICY)).toBe(true);
+    expect(confirmPolicyLoosens(CONFIRM_POLICY, before)).toBe(false);
+  });
+
+  it('shows legacy and self-approval masks and acknowledges legacy migration', async () => {
+    mockWsClient.call.mockImplementation(async (method: string) => method === 'agents.list' ? { agents: [] }
+      : { ...CONFIRM_SNAPSHOT, mail_requester_approval: false, forbid_self_approval: true });
+    renderWithProviders(<ConfirmPolicySection />);
+    expect(await screen.findByText(/Owner mail confirmation is disabled/)).toBeInTheDocument();
+    expect(screen.getByText(/Self-approval is forbidden/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Manage mail with this table' }));
+    expect(await screen.findByRole('button', { name: 'Confirm change' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm change' }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('system.update_config', { security: { mail_requester_approval: true } }));
+  });
+
+  it('shows unreadable policy warnings and disables writes without a hash', async () => {
+    mockWsClient.call.mockResolvedValue({ ...CONFIRM_SNAPSHOT, readable: false, hash: null });
+    renderWithProviders(<ConfirmPolicySection />);
+    expect(await screen.findByText(/All categories currently require designated approval/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save confirmation policy' })).toBeDisabled();
+    expect(screen.getByLabelText('Mail outside the company')).toBeDisabled();
+  });
+
+  it('requires ack when saving enabled standing mail settings', async () => {
+    renderWithProviders(<StandingSendSettingsSection />);
+    fireEvent.click(await screen.findByRole('switch', { name: 'Standing mail authorization' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save standing mail settings' }));
+    expect(await screen.findByRole('button', { name: 'Confirm change' })).toBeDisabled();
+    expect(screen.getByText(/Body text may change; sent mail cannot be recalled/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm change' }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('approvals.standing_send.set', {
+      ...STANDING_SNAPSHOT.settings, enabled: true, expected_hash: 'standing-hash', acknowledge_risk: true,
+    }));
+  });
+
+  it('rejects invalid standing limits without writing', async () => {
+    renderWithProviders(<StandingSendSettingsSection />);
+    fireEvent.change(await screen.findByLabelText('Daily emails per grant'), { target: { value: '201' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save standing mail settings' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Enter whole numbers');
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('approvals.standing_send.set', expect.anything());
+  });
+});
+
+describe('P15 standing mail tightening', () => {
+  const previousUser = useAuthStore.getState().user;
+  afterEach(() => { useAuthStore.setState({ user: previousUser }); });
+  it('can disable standing mail without risk acknowledgement or deleting grants', async () => {
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
+    mockWsClient.call.mockResolvedValue({ ...STANDING_SNAPSHOT, enabled: true,
+      settings: { ...STANDING_SNAPSHOT.settings, enabled: true } });
+    renderWithProviders(<StandingSendSettingsSection />);
+    fireEvent.click(await screen.findByRole('switch', { name: 'Standing mail authorization' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save standing mail settings' }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('approvals.standing_send.set', {
+      ...STANDING_SNAPSHOT.settings, expected_hash: 'standing-hash',
+    }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('approvals.standing_send.revoke', expect.anything());
+  });
+
+  it('requires renewed acknowledgement when lowering limits while enabled', async () => {
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
+    mockWsClient.call.mockResolvedValue({ ...STANDING_SNAPSHOT, enabled: true,
+      settings: { ...STANDING_SNAPSHOT.settings, enabled: true } });
+    renderWithProviders(<StandingSendSettingsSection />);
+    fireEvent.change(await screen.findByLabelText('Daily emails per grant'), { target: { value: '10' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save standing mail settings' }));
+    expect(await screen.findByRole('button', { name: 'Confirm change' })).toBeDisabled();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('approvals.standing_send.set', expect.anything());
+  });
+});
