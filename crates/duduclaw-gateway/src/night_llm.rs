@@ -3,13 +3,9 @@
 //!
 //! The scaffold in `night_engine.rs` drives everything (budgets, prompts,
 //! caching, circuit breaker) behind the [`NightLlm`] trait; this module is the
-//! production implementation. Call path mirrors the channel-reply chain:
-//!
-//! 1. **Rotated Claude CLI** — [`crate::channel_reply::call_claude_cli_rotated`]
-//!    (AccountRotator selects OAuth/API-key accounts, cooldowns, failure
-//!    classification).
-//! 2. **Direct Anthropic API** — [`crate::direct_api::call_direct_api`] with the
-//!    stored API key, used only when the CLI path fails.
+//! production implementation. Night work uses the same strict, tool-free
+//! utility rotation and authorized host fallback as other background jobs.
+//! No independent global Direct-API fallback is permitted.
 //!
 //! The model is the agent's *utility* model (`agent.toml [model] utility`,
 //! default `claude-haiku-4-5`) — night compute always runs on the cheapest
@@ -38,8 +34,7 @@
 
 use std::path::{Path, PathBuf};
 
-use duduclaw_core::truncate_chars;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::night_engine::{NightInference, NightLlm};
 
@@ -168,7 +163,7 @@ pub fn research_capabilities() -> duduclaw_core::types::CapabilitiesConfig {
 // ── Production adapter ────────────────────────────────────────
 
 /// [`NightLlm`] implementation over the gateway's existing rotated Claude CLI
-/// path with Direct-API fallback. Holds no connection state — each `infer`
+/// utility path. Holds no connection state — each `infer`
 /// goes through the shared cached rotator / HTTP client singletons.
 pub struct RotatedNightLlm {
     home_dir: PathBuf,
@@ -203,80 +198,15 @@ impl NightLlm for RotatedNightLlm {
         // missing configuration is refused rather than broadening its pool.
         let account_pool = crate::runtime::load_utility_account_pool(
             (!self.agent_id.is_empty()).then_some(agent_dir.as_path()))?;
-        let caps = night_capabilities();
-        // ── 1) Rotated Claude CLI (subscription quota first) ──
-        let cli_err = match crate::channel_reply::call_claude_cli_rotated(
-            user,
-            &self.model,
-            system,
-            &self.home_dir,
-            None,        // work_dir — night passes never touch a workspace
-            None,        // on_progress — background task, no live progress surface
-            Some(&caps), // capabilities — locked down: night needs NO tools
-            None,        // session_id — single-shot, no multi-turn session
-            &[],         // conversation_history — prompts are self-contained
-            &account_pool, // employee pool, or empty only for an agent-less call
-            None,        // P1/WP-3 effort: resolved from the agent dir in the callee
-            crate::runtime_dispatch::SpawnPurpose::Utility, // zero-tool allowlist above
-        )
-        .await
-        {
-            Ok(text) if !text.trim().is_empty() => {
-                let cost = estimate_night_cost_millicents(&format!("{system}\n{user}"), &text);
-                debug!(
-                    agent = %self.agent_id,
-                    model = %self.model,
-                    cost_millicents = cost,
-                    "night LLM call succeeded via rotated CLI"
-                );
-                return Ok(NightInference {
-                    text,
-                    cost_millicents: cost,
-                });
-            }
-            Ok(_) => "empty CLI response".to_string(),
-            Err(e) => truncate_chars(&e, 200),
-        };
-
-        crate::budget::gate_before_spawn(&self.home_dir, Some(&agent_dir), &self.agent_id, "night_direct_fallback")
-            .await.map_err(|e| e.to_string())?;
-
-        // ── 2) Direct API fallback (paid, only if an API key is stored) ──
-        let api_key = crate::claude_runner::get_api_key_from_home(&self.home_dir).await;
-        if api_key.is_empty() {
-            return Err(format!(
-                "night LLM: CLI path failed ({cli_err}); no API key for direct fallback"
-            ));
-        }
-        warn!(
-            agent = %self.agent_id,
-            error = %cli_err,
-            "night LLM: rotated CLI failed, falling back to Direct API"
-        );
-        match crate::direct_api::call_direct_api(&api_key, &self.model, system, user, &[]).await {
-            Ok(resp) if !resp.text.trim().is_empty() => {
-                let cost = match &resp.usage {
-                    Some(u) => night_cost_from_tokens(
-                        u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens,
-                        u.output_tokens,
-                    ),
-                    None => {
-                        estimate_night_cost_millicents(&format!("{system}\n{user}"), &resp.text)
-                    }
-                };
-                Ok(NightInference {
-                    text: resp.text,
-                    cost_millicents: cost,
-                })
-            }
-            Ok(_) => Err(format!(
-                "night LLM: CLI failed ({cli_err}); direct API returned empty response"
-            )),
-            Err(e) => Err(format!(
-                "night LLM: CLI failed ({cli_err}); direct API failed ({})",
-                truncate_chars(&e, 200)
-            )),
-        }
+        let prompt = format!("{system}\n\n{user}");
+        let text = crate::channel_reply::call_claude_cli_lightweight(
+            &prompt, &self.model, &self.home_dir, &account_pool,
+        ).await?;
+        if text.trim().is_empty() { return Err("night LLM: empty CLI response".into()); }
+        let cost = estimate_night_cost_millicents(&prompt, &text);
+        debug!(agent = %self.agent_id, model = %self.model, cost_millicents = cost,
+            "night LLM call succeeded via utility rotation");
+        Ok(NightInference { text, cost_millicents: cost })
     }
 }
 
@@ -287,6 +217,18 @@ mod tests {
 
     fn write_config(dir: &Path, body: &str) {
         std::fs::write(dir.join("config.toml"), body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn night_rejects_unreadable_config_and_host_opt_out_without_fallback() {
+        for config in [None, Some("[invalid"), Some("[account_loading]\ninherit_host_credentials=false\n[api]\nanthropic_api_key='fixture-global-key'\n")] {
+            let home = tempfile::tempdir().unwrap();
+            if let Some(config) = config { write_config(home.path(), config); }
+            let llm = RotatedNightLlm::new(home.path().to_owned(), String::new(), "haiku".into());
+            let error = crate::autonomous_runtime::scope(home.path(), "", &[], llm.infer("system", "user"))
+                .await.err().expect("must deny before spawning");
+            assert!(error.starts_with("account_config_unavailable:") || error.starts_with("no_usable_account:"));
+        }
     }
 
     // ── knob (fail-safe: only an explicit true enables) ──

@@ -200,6 +200,15 @@ pub(crate) async fn tick_once(
             return;
         }
     };
+    // Filter before allocating the per-tick quota so backed-off sessions do
+    // not starve ready candidates. Read/lock failures deny this attempt.
+    let mut ready = Vec::new();
+    for candidate in candidates {
+        if crate::session_summarizer::summary_retry_ready_async(
+            home_dir, &candidate.session_id, "title",
+        ).await { ready.push(candidate); }
+    }
+    let candidates = ready;
     let to_run = decide_titling(&candidates, params);
     if to_run.is_empty() {
         debug!(
@@ -306,6 +315,49 @@ async fn title_one(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    struct FailingTitleRuntime(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl crate::runtime::AgentRuntime for FailingTitleRuntime {
+        fn name(&self) -> &str { "openai_compat" }
+        async fn is_available(&self) -> bool { true }
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &crate::runtime::RuntimeContext)
+            -> Result<crate::runtime::RuntimeResponse, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err("authentication_failed".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn second_tick_before_title_backoff_does_not_call_model() {
+        let (sm, home) = make_session_manager();
+        let dir = home.path().join("agents/utility-worker");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "[agent]\nname='utility-worker'\nstatus='active'\n[runtime]\nprovider='openai_compat'\n[model]\npreferred='gpt-5.4'\n").unwrap();
+        std::fs::write(home.path().join("config.toml"), "[runtime]\nutility_provider='openai_compat'\nutility_model='gpt-5.4'\n").unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtimes = std::collections::HashMap::from([(
+            crate::runtime::RuntimeType::OpenAiCompat,
+            Box::new(FailingTitleRuntime(calls.clone())) as Box<dyn crate::runtime::AgentRuntime>,
+        )]);
+        let _registry = crate::runtime_dispatch::testing::RegistryGuard::install(
+            home.path(), crate::runtime::RuntimeRegistry::with_runtimes(runtimes),
+        ).await;
+        sm.get_or_create("retry-title", "utility-worker").await.unwrap();
+        sm.append_message("retry-title", "user", "Discussion", 4).await.unwrap();
+        sm.append_message("retry-title", "assistant", "Answer", 4).await.unwrap();
+        let retry_path = home.path().join("session_summary_retry.json");
+        std::fs::write(&retry_path, "broken retry state").unwrap();
+        tick_once(&sm, home.path(), &TitleParams::default()).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        std::fs::remove_file(retry_path).unwrap();
+        tick_once(&sm, home.path(), &TitleParams::default()).await;
+        let first = calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(first > 0);
+        tick_once(&sm, home.path(), &TitleParams::default()).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), first);
+    }
 
     struct SessionUtilityRuntime;
 

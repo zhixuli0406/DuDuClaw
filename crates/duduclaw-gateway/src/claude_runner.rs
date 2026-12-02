@@ -3131,12 +3131,13 @@ pub(crate) async fn get_inference_mode(home_dir: &Path) -> String {
 /// that case from "up to 5 minutes stale" to "stale until the gateway is
 /// restarted". The backstop keeps the eventual-consistency property for
 /// out-of-band writes while every write this process CAN see stays instant.
-/// RM-233 also checks config modification time on reads, so external account
-/// edits become visible on the next call. The cache is scoped to its home.
+/// Credential fingerprints catch external account edits without treating
+/// ordinary config writes or TTL refreshes as credential changes.
 struct CachedRotator {
     created: std::time::Instant,
     home: PathBuf,
-    config_modified: Option<std::time::SystemTime>,
+    credential_fingerprint: [u8; 32],
+    config_fingerprint: [u8; 32],
     rotator: std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>,
 }
 
@@ -3520,9 +3521,7 @@ pub async fn get_rotator_cached(
 /// very next call, not up to [`ROTATOR_CACHE_BACKSTOP_TTL`] later.
 pub async fn invalidate_rotator_cache() {
     if let Some(cache) = ROTATOR_CACHE.get() {
-        if let Some(cached) = cache.write().await.take() {
-            crate::session_summarizer::accounts_changed(&cached.home);
-        }
+        cache.write().await.take();
     }
 }
 
@@ -3538,8 +3537,27 @@ async fn get_rotator(
     #[cfg(test)]
     if let Ok(rotator) = TEST_WORK_ROTATOR.try_with(Arc::clone) { return Ok(rotator); }
     let cache = ROTATOR_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
-    let config_modified = tokio::fs::metadata(home_dir.join("config.toml")).await.ok()
-        .and_then(|metadata| metadata.modified().ok());
+    get_rotator_from_cache(home_dir, cache).await
+}
+
+async fn get_rotator_from_cache(
+    home_dir: &Path,
+    cache: &tokio::sync::RwLock<Option<CachedRotator>>,
+) -> Result<Arc<duduclaw_agent::account_rotator::AccountRotator>, String> {
+    // Read failures deny even if a previously valid rotator is cached.
+    let config_content = tokio::fs::read_to_string(home_dir.join("config.toml")).await
+        .map_err(|_| "account configuration unavailable".to_owned())?;
+    let config_table: toml::Table = config_content.parse()
+        .map_err(|_| "invalid account configuration".to_owned())?;
+    // Ordinary configuration edits still refresh selection strategy/budgets,
+    // but only the separate credential digest releases persisted backoff.
+    use sha2::Digest;
+    let config_fingerprint: [u8; 32] = sha2::Sha256::digest(config_content.as_bytes()).into();
+    let fingerprint_home = home_dir.to_owned();
+    let credential_fingerprint = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::credential_fingerprint(&fingerprint_home))
+        .await.map_err(|_| "credential fingerprint unavailable".to_owned())?
+        .map_err(str::to_owned)?;
 
     // Fast path: valid until invalidated, or until the backstop TTL elapses
     // (out-of-band `config.toml` edits this process has no invalidate hook
@@ -3547,7 +3565,8 @@ async fn get_rotator(
     {
         let guard = cache.read().await;
         if let Some(cached) = guard.as_ref()
-            && cached.home == home_dir && cached.config_modified == config_modified
+            && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
+            && cached.config_fingerprint == config_fingerprint
             && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
             return Ok(cached.rotator.clone());
@@ -3564,7 +3583,8 @@ async fn get_rotator(
     {
         let guard = cache.read().await;
         if let Some(cached) = guard.as_ref()
-            && cached.home == home_dir && cached.config_modified == config_modified
+            && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
+            && cached.config_fingerprint == config_fingerprint
             && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
             return Ok(cached.rotator.clone());
@@ -3572,16 +3592,24 @@ async fn get_rotator(
     }
 
     // Rebuild
-    let config_content = tokio::fs::read_to_string(home_dir.join("config.toml"))
-        .await
-        .unwrap_or_default();
-    let config_table: toml::Table = config_content.parse().unwrap_or_default();
     let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
     rotator.load_from_config(home_dir).await?;
-    crate::session_summarizer::accounts_changed(home_dir);
+    // load_from_config reads the effective file itself. Do not publish a
+    // rotator under a stale fingerprint if a credential write raced loading.
+    let loaded_config = tokio::fs::read(home_dir.join("config.toml")).await
+        .map_err(|_| "account configuration unavailable".to_owned())?;
+    let loaded_config_fingerprint: [u8; 32] = sha2::Sha256::digest(&loaded_config).into();
+    let fingerprint_home = home_dir.to_owned();
+    let loaded_credentials = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::credential_fingerprint(&fingerprint_home))
+        .await.map_err(|_| "credential fingerprint unavailable".to_owned())?
+        .map_err(str::to_owned)?;
+    if loaded_config_fingerprint != config_fingerprint || loaded_credentials != credential_fingerprint {
+        return Err("account configuration changed during loading".into());
+    }
     let arc = std::sync::Arc::new(rotator);
     *cache.write().await = Some(CachedRotator {
-        created: std::time::Instant::now(), home: home_dir.to_owned(), config_modified, rotator: arc.clone(),
+        created: std::time::Instant::now(), home: home_dir.to_owned(), credential_fingerprint, config_fingerprint, rotator: arc.clone(),
     });
     Ok(arc)
 }
@@ -3672,6 +3700,9 @@ async fn call_with_rotation(
     // env (user's default `claude auth login` session). Matches the same guard
     // in `call_claude_cli_rotated` so both paths behave identically.
     if rotator.count().await == 0 {
+        if !rotator.allows_host_credentials() {
+            return Err("no_usable_account: host credential fallback is disabled".into());
+        }
         if bare_mode {
             // `--bare` strips ambient OAuth, so a fresh install with no
             // rotator accounts and bare_mode opted-in can't possibly work.
@@ -5299,13 +5330,7 @@ async fn call_claude_with_env(
         identity,
     )?;
 
-    for (key, value) in env_vars {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
-        }
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env_vars);
 
     _cmd_guards.identity.apply(&mut cmd);
 
@@ -7130,5 +7155,54 @@ mod main_assignment_tests {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod rotator_revision_tests {
+    #[tokio::test]
+    async fn cached_rotator_rejects_missing_malformed_and_unreadable_configuration() {
+        for failure in ["missing", "malformed", "unreadable"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("config.toml");
+            std::fs::write(&path, "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+            let cache = tokio::sync::RwLock::new(None);
+            super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            match failure {
+                "malformed" => std::fs::write(&path, "[broken").unwrap(),
+                "unreadable" => std::fs::create_dir(&path).unwrap(),
+                _ => {}
+            }
+            assert!(super::get_rotator_from_cache(home.path(), &cache).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ttl_rebuild_and_invalidation_preserve_backoff_until_credentials_change() {
+        let home = tempfile::tempdir().unwrap();
+        let config = "[account_loading]\ninherit_host_credentials=false\n";
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        let cache = tokio::sync::RwLock::new(None);
+        let original = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        crate::session_summarizer::summary_attempt_finished(home.path(), "s", "title",
+            Some(crate::session_summarizer::SummaryFailure::Utility));
+        {
+            let mut cached = cache.write().await;
+            cached.as_mut().unwrap().created = std::time::Instant::now() - super::ROTATOR_CACHE_BACKSTOP_TTL;
+        }
+        let refreshed = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&original, &refreshed));
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        std::fs::write(home.path().join("config.toml"), format!("{config}\n[dashboard]\ntheme='dark'\n")).unwrap();
+        let config_refreshed = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&refreshed, &config_refreshed));
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        cache.write().await.take();
+        super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        std::fs::write(home.path().join("config.toml"), format!("{config}\n[[accounts]]\nid='a'\napi_key='fixture-key'\n")).unwrap();
+        super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
     }
 }

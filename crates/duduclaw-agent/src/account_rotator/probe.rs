@@ -143,7 +143,7 @@ impl AccountRotator {
                             acc.next_probe_at = None;
                             restored += 1;
                             info!(
-                                account = id.as_str(),
+                                account = %account_log_id(id),
                                 method = ?method,
                                 priority = acc.priority,
                                 "Account restored by credential probe (200 from /v1/models)"
@@ -171,7 +171,7 @@ impl AccountRotator {
                             let probe_delay = probe_backoff(acc.probe_failures);
                             acc.next_probe_at = Some(Utc::now() + probe_delay);
                             warn!(
-                                account = id.as_str(),
+                                account = %account_log_id(id),
                                 kind = %failure,
                                 until = %until,
                                 next_probe_in_minutes = probe_delay.num_minutes(),
@@ -185,7 +185,7 @@ impl AccountRotator {
                     // direction. Retry on the next tick.
                     CredentialProbe::RateLimited | CredentialProbe::Unknown(_) => {
                         debug!(
-                            account = id.as_str(),
+                            account = %account_log_id(id),
                             outcome = ?outcome,
                             "Credential probe inconclusive — leaving account state untouched"
                         );
@@ -200,7 +200,7 @@ impl AccountRotator {
             // authentication failure.
             if !legacy_status_probe_may_restore(candidate.state) {
                 debug!(
-                    account = id.as_str(),
+                    account = %account_log_id(id),
                     state = %candidate.state,
                     "Auth-dead account has no probe-able secret — `claude auth status` \
                      must not restore it; waiting for cooldown expiry"
@@ -217,7 +217,7 @@ impl AccountRotator {
                         let claude = duduclaw_core::which_claude();
                         claude.and_then(|bin| {
                             let mut cmd = super::load::oauth_status_command(&bin);
-                            cmd.envs(account_env);
+                            duduclaw_core::spawn_env::apply_claude_account_env_std(&mut cmd, &account_env);
                             let output = cmd
                                 .args(["auth", "status"])
                                 .stdout(std::process::Stdio::piped())
@@ -252,7 +252,7 @@ impl AccountRotator {
                     acc.cooldown_until = None;
                     restored += 1;
                     info!(
-                        account = id.as_str(),
+                        account = %account_log_id(id),
                         method = ?method,
                         priority = acc.priority,
                         "Account restored by health probe"

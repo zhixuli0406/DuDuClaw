@@ -29,34 +29,44 @@ fn account_with_credentials_dir(dir: PathBuf) -> Account {
     }
 }
 
-/// Regression test for the bug where the auto-detected default OAuth
-/// session would have `CLAUDE_CONFIG_DIR=~/.claude` injected into the
-/// subprocess env, which makes `claude` CLI stop looking at the OS
-/// keychain and return "Not logged in · Please run /login" forever.
-///
-/// Fix: when `credentials_dir == ~/.claude` (the default location),
-/// `select()` must NOT set `CLAUDE_CONFIG_DIR` at all. Claude CLI then
-/// uses its normal default config + keychain lookup.
+/// The default pool member must remove ambient tenant/profile selectors so
+/// Claude CLI uses its default keychain without CLAUDE_CONFIG_DIR being set.
 #[tokio::test]
-async fn default_keychain_session_does_not_set_claude_config_dir() {
+async fn default_pool_account_replaces_ambient_profile() {
     let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
-    // Mimic what `detect_default_oauth_session()` produces.
     let default_dir = dirs::home_dir().expect("home").join(".claude");
-    rotator
-        .push_account_for_test(account_with_credentials_dir(default_dir))
-        .await;
+    rotator.push_account_for_test(account_with_credentials_dir(default_dir)).await;
+    let selected = rotator.select_with_strict_pool_excluding(&["test".into()], &[]).await.unwrap();
+    let mut cmd = tokio::process::Command::new("never-spawned");
+    duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
+    cmd.env("CLAUDE_CONFIG_DIR", "/fixture/tenant-b");
+    cmd.env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-b");
+    cmd.env("ANTHROPIC_API_KEY", "fixture-b");
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, &selected.env_vars);
+    let env: HashMap<_, _> = cmd.as_std().get_envs().collect();
+    // After env_clear(), env_remove() can delete the entry entirely rather
+    // than retaining an explicit None; neither form inherits tenant B.
+    assert!(env.get(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")).copied().flatten().is_none());
+    assert!(env.get(std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN")).copied().flatten().is_none());
+    assert!(env.get(std::ffi::OsStr::new("ANTHROPIC_API_KEY")).copied().flatten().is_none());
+}
 
-    let env = rotator.select().await.expect("should select account");
-    assert!(
-        !env.env_vars.contains_key("CLAUDE_CONFIG_DIR"),
-        "CLAUDE_CONFIG_DIR must not be set for default keychain session; \
-             setting it — even to the same path — breaks Claude CLI auth \
-             lookup. Got env_vars: {:?}",
-        env.env_vars
-    );
-    // ANTHROPIC_API_KEY must still be set empty to prevent ambient
-    // api key from overriding OAuth.
+#[test]
+fn build_default_profile_env_does_not_set_claude_config_dir() {
+    let default_dir = dirs::home_dir().expect("home").join(".claude");
+    let env = build_account_env(&account_with_credentials_dir(default_dir));
+    assert!(!env.env_vars.contains_key("CLAUDE_CONFIG_DIR"));
     assert_eq!(env.env_vars.get("ANTHROPIC_API_KEY").map(String::as_str), Some(""));
+}
+
+#[test]
+fn build_non_default_profile_env_sets_claude_config_dir() {
+    let profile_dir = dirs::home_dir().expect("home").join(".claude/profiles/work");
+    let env = build_account_env(&account_with_credentials_dir(profile_dir.clone()));
+    assert_eq!(
+        env.env_vars.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(profile_dir.to_string_lossy().as_ref())
+    );
 }
 
 /// A non-default profile directory (e.g. `~/.claude/profiles/work`)
@@ -203,4 +213,48 @@ fn anthropic_oauth_account_suppresses_autodetect() {
     seat.provider = "github".to_string();
     let anth2 = oauth_account("anthropic-oauth-2");
     assert!(!should_autodetect_anthropic_oauth(&[seat, anth2]));
+}
+
+#[derive(Clone)]
+struct SelectionLogCapture(Arc<std::sync::Mutex<String>>);
+impl tracing::Subscriber for SelectionLogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visitor<'a>(&'a mut String);
+        impl tracing::field::Visit for Visitor<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value:?};", field.name());
+            }
+        }
+        event.record(&mut Visitor(&mut self.0.lock().unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn selection_logs_never_include_email_or_token() {
+    use tracing::instrument::WithSubscriber;
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    let mut account = oauth_account("fixture-private-id");
+    account.email = "fixture-private-address".into();
+    account.label = account.email.clone();
+    account.oauth_token = Some("fixture-private-token".into());
+    rotator.push_account_for_test(account).await;
+    let captured = Arc::new(std::sync::Mutex::new(String::new()));
+    async {
+        rotator.select().await.unwrap();
+        rotator.on_rate_limited("fixture-private-id").await;
+        rotator.select_with_pool(&["fixture-private-address".into()]).await;
+    }.with_subscriber(SelectionLogCapture(captured.clone())).await;
+    let logs = captured.lock().unwrap();
+    assert!(logs.contains("Account selected for rotation"));
+    for private in ["fixture-private-address", "fixture-private-token", "fixture-private-id"] {
+        assert!(!logs.contains(private));
+    }
+    assert!(!logs.contains("email="));
 }

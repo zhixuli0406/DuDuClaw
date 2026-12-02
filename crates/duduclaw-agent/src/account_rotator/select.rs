@@ -129,7 +129,7 @@ impl AccountRotator {
                     .any(|a| a.provider == provider && account_in_pool(a, pool));
                 warn!(
                     provider,
-                    pool = ?pool,
+                    pool_entries = pool.len(),
                     pool_accounts_known = known,
                     "account_pool matched no available account — falling back to the full \
                      account set (fail-open). Fix `agent.toml [model] account_pool` if this \
@@ -201,10 +201,9 @@ impl AccountRotator {
 
         selected.map(|a| {
             info!(
-                account = %a.id,
+                account = %account_log_id(&a.id),
                 provider = %a.provider,
                 method = ?a.auth_method,
-                email = %a.email,
                 "Account selected for rotation"
             );
             build_account_env(a)
@@ -240,7 +239,7 @@ impl AccountRotator {
         {
             acc.oauth_token = Some(new_token.to_string());
         } else {
-            warn!(account = account_id, "update_seat_token: no OAuth account with this id");
+            warn!(account = %account_log_id(account_id), "update_seat_token: no OAuth account with this id");
         }
     }
 }

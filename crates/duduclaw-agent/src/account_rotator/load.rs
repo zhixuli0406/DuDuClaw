@@ -105,7 +105,7 @@ pub(super) fn detect_default_oauth_session() -> Option<Account> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    info!(subscription, email, "OAuth session detected via `claude auth status`");
+    info!(provider = "anthropic", method = "OAuth", "OAuth session detected via `claude auth status`");
 
     Some(Account {
         id: "oauth-default".to_string(),
@@ -491,6 +491,11 @@ pub(super) fn build_account_env(a: &Account) -> AccountEnv {
                     // CLI picks up keychain auth normally. Non-default profile
                     // directories (e.g. `~/.claude/profiles/work`) still get the
                     // env var because they need explicit pointing.
+                    // The rotated spawn path (duduclaw_core::spawn_env::apply_claude_account_env)
+                    // removes every Claude credential selector first, so leaving
+                    // CLAUDE_CONFIG_DIR unset for the default profile means it is
+                    // ABSENT in the child (keychain default), never inherited
+                    // from an ambient tenant.
                     let is_default_home = dirs::home_dir()
                         .map(|h| h.join(".claude"))
                         .is_some_and(|default_dir| default_dir == *dir);

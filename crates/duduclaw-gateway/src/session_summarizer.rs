@@ -397,37 +397,15 @@ struct RetryState {
     credential_revision: u64,
 }
 
-static CREDENTIAL_REVISIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>>
-    = std::sync::OnceLock::new();
-
-/// Called on account writes/cache reload. Revisions are scoped to the home,
-/// so another instance's account changes cannot reset this instance's retries.
-pub(crate) fn accounts_changed(home: &std::path::Path) {
-    let now = (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(1);
-    if let Ok(mut revisions) = CREDENTIAL_REVISIONS.get_or_init(Default::default).lock() {
-        let revision = revisions.entry(home.to_owned()).or_default();
-        *revision = now.max(revision.saturating_add(1));
-    }
-}
-
-fn credential_revision(home: &std::path::Path) -> u64 {
-    let mut paths = vec![home.join("config.toml")];
-    if let Some(host) = dirs::home_dir() {
-        paths.push(host.join(".claude.json"));
-        paths.push(host.join(".claude/.credentials.json"));
-    }
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        paths.push(std::path::PathBuf::from(dir).join(".credentials.json"));
-    }
-    let revision = CREDENTIAL_REVISIONS.get_or_init(Default::default).lock().ok()
-        .and_then(|revisions| revisions.get(home).copied()).unwrap_or(0);
-    paths.into_iter().filter_map(|path| std::fs::metadata(path).ok()?.modified().ok()?
-        .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64))
-        .fold(revision, u64::max)
+/// A content revision survives restarts and changes only with credential
+/// inputs. Cache expiry/invalidation and unrelated config writes do not count.
+fn credential_revision(home: &std::path::Path) -> Option<u64> {
+    let fingerprint = crate::credential_fingerprint::credential_fingerprint(home).ok()?;
+    Some(u64::from_le_bytes(fingerprint[..8].try_into().ok()?))
 }
 
 fn retry_ready(state: &RetryState, now: i64, revision: u64) -> bool {
-    state.next_retry_at <= now || revision > state.credential_revision
+    state.next_retry_at <= now || revision != state.credential_revision
 }
 
 type RetryMap = std::collections::BTreeMap<String, RetryState>;
@@ -450,10 +428,11 @@ fn retry_state_with_wait<T>(home: &std::path::Path, persist: bool, wait: std::ti
         let mut states: RetryMap = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(states) => states,
-                Err(error) => {
-                    tracing::warn!(reason = "corrupt_state", %error, "summary retry state is corrupt; treating as empty");
+                Err(error) if persist => {
+                    tracing::warn!(reason = "corrupt_state", %error, "repairing corrupt summary retry state");
                     RetryMap::new()
                 }
+                Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => RetryMap::new(),
             Err(e) => return Err(e),
@@ -491,7 +470,7 @@ fn summary_retry_ready_now(home: &std::path::Path, session: &str, lane: &str) ->
 
 fn summary_retry_ready_with_wait(home: &std::path::Path, session: &str, lane: &str, wait: std::time::Duration) -> bool {
     let key = format!("{lane}:{session}");
-    let revision = credential_revision(home);
+    let Some(revision) = credential_revision(home) else { return false; };
     match retry_state_with_wait(home, false, wait, |states| states.get(&key)
         .is_none_or(|s| retry_ready(s, chrono::Utc::now().timestamp(), revision))) {
         Ok(ready) => ready,
@@ -531,12 +510,15 @@ pub fn summary_attempt_finished(home: &std::path::Path, session: &str, lane: &st
 }
 
 fn summary_attempt_finished_for_agent(home: &std::path::Path, session: &str, lane: &str, agent: &str, failure: Option<SummaryFailure>) {
-    let revision = credential_revision(home);
+    let Some(revision) = credential_revision(home) else {
+        tracing::warn!(reason = "credential_state_unavailable", "summary retry state write skipped");
+        return;
+    };
     let key = format!("{lane}:{session}");
     let result = retry_state(home, true, |states| {
         if let Some(reason) = failure {
             let state = states.entry(key).or_default();
-            if revision > state.credential_revision { state.failures = 0; }
+            if revision != state.credential_revision { state.failures = 0; }
             state.failures = state.failures.saturating_add(1);
             state.credential_revision = revision;
             state.last_attempt_at = chrono::Utc::now().timestamp();
@@ -650,9 +632,9 @@ mod tests {
                 Some(SummaryFailure::UtilityReason(UtilityFailure::Execution)));
         }
         assert!(!summary_retry_ready(home.path(), "session", "async"));
-        accounts_changed(other.path());
+        std::fs::write(other.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         assert!(!summary_retry_ready(home.path(), "session", "async"));
-        accounts_changed(home.path());
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         assert!(summary_retry_ready(home.path(), "session", "async"));
         summary_attempt_finished_for_agent(home.path(), "session", "async", "worker",
             Some(SummaryFailure::UtilityReason(UtilityFailure::NotLoggedIn)));
@@ -660,6 +642,16 @@ mod tests {
         assert_eq!(rows["failures"][0]["count"], 1);
         let states: RetryMap = serde_json::from_slice(&std::fs::read(home.path().join("session_summary_retry.json")).unwrap()).unwrap();
         assert_eq!(states["async:session"].next_retry_at - states["async:session"].last_attempt_at, 60);
+    }
+
+    #[test]
+    fn unrelated_config_write_keeps_title_backoff_and_bad_reads_deny() {
+        let home = tempfile::tempdir().unwrap();
+        summary_attempt_finished(home.path(), "s", "title", Some(SummaryFailure::Utility));
+        std::fs::write(home.path().join("config.toml"), "[dashboard]\ntheme='dark'\n").unwrap();
+        assert!(!summary_retry_ready(home.path(), "s", "title"));
+        std::fs::write(home.path().join("config.toml"), "[broken").unwrap();
+        assert!(!summary_retry_ready(home.path(), "s", "title"));
     }
 
     #[test]
@@ -863,7 +855,7 @@ mod tests {
         summary_attempt_finished(home.path(), "session", "async", None);
         assert!(summary_retry_ready(home.path(), "session", "async"));
         std::fs::write(&path, "broken state").unwrap();
-        assert!(summary_retry_ready(home.path(), "session", "async"));
+        assert!(!summary_retry_ready(home.path(), "session", "async"));
     }
 
     #[test]
@@ -871,7 +863,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("session_summary_retry.json");
         std::fs::write(&path, "broken state").unwrap();
-        assert!(summary_retry_ready(home.path(), "session", "async"));
+        assert!(!summary_retry_ready(home.path(), "session", "async"));
         summary_attempt_finished(home.path(), "session", "async", Some(SummaryFailure::Utility));
         let states: RetryMap = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(states.len(), 1);

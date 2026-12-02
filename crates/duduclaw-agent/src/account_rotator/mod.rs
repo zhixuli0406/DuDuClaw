@@ -25,6 +25,12 @@ use crate::credential_probe::{
     ANTHROPIC_API_BASE, CredentialKind, CredentialProbe, probe_anthropic_credential_at,
 };
 
+/// Account ids/labels may themselves be email addresses. Log only a digest.
+fn account_log_id(id: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, id.as_bytes()).as_ref().iter()
+        .map(|byte| format!("{byte:02x}")).collect()
+}
+
 // ── Types ───────────────────────────────────────────────────
 
 mod health;

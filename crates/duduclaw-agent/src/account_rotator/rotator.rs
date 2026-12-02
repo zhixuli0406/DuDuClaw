@@ -79,7 +79,7 @@ impl AccountRotator {
                             api_key.is_empty() && has_nonempty_field(acc_table, API_KEY_ENC_FIELDS);
                         if broken {
                             warn!(
-                                account = id,
+                                account = %account_log_id(id),
                                 reason = "api_key_enc present but decrypted to nothing",
                                 "Account credential is BROKEN — it will never be selected. \
                                  Check `~/.duduclaw/.keyfile` (was it regenerated or copied \
@@ -154,7 +154,7 @@ impl AccountRotator {
                             !token_usable && has_nonempty_field(acc_table, OAUTH_TOKEN_ENC_FIELDS);
                         if broken {
                             warn!(
-                                account = id,
+                                account = %account_log_id(id),
                                 reason = "oauth_token_enc present but decrypted to nothing",
                                 "Account credential is BROKEN — it will never be selected. \
                                  Check `~/.duduclaw/.keyfile` (was it regenerated or copied \
@@ -296,21 +296,18 @@ impl AccountRotator {
             if let Some(days) = acc.days_until_expiry() {
                 if days <= 0 {
                     warn!(
-                        account = %acc.id,
-                        label = %acc.label,
+                        account = %account_log_id(&acc.id),
                         "OAuth token EXPIRED — run `claude setup-token` to renew"
                     );
                 } else if days <= 7 {
                     warn!(
-                        account = %acc.id,
-                        label = %acc.label,
+                        account = %account_log_id(&acc.id),
                         days_remaining = days,
                         "OAuth token expiring soon — run `claude setup-token` to renew"
                     );
                 } else if days <= 30 {
                     info!(
-                        account = %acc.id,
-                        label = %acc.label,
+                        account = %account_log_id(&acc.id),
                         days_remaining = days,
                         "OAuth token will expire in {days} days"
                     );

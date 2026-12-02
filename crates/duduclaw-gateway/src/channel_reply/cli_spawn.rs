@@ -133,7 +133,7 @@ fn apply_claude_utility_env(cmd: &mut tokio::process::Command, api_key: Option<&
 /// --no-session-persistence --tools ""` for minimal overhead and cost.
 ///
 /// Estimated 25-40% cost reduction vs the full channel reply path.
-pub(super) async fn call_claude_cli_lightweight(
+pub(crate) async fn call_claude_cli_lightweight(
     prompt: &str,
     model: &str,
     home_dir: &Path,
@@ -237,9 +237,7 @@ async fn spawn_claude_utility(
 
     apply_claude_utility_env(&mut cmd, api_key.as_deref());
     // The allowlist runs first; only rotator-owned credential overrides follow.
-    for (key, value) in env {
-        if value.is_empty() { cmd.env_remove(key); } else { cmd.env(key, value); }
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -509,6 +507,9 @@ pub(crate) async fn call_claude_cli_rotated(
     let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort(work_dir));
     let rotator = match crate::claude_runner::get_rotator_cached(home_dir).await {
         Ok(r) => r,
+        Err(_) if purpose == crate::runtime_dispatch::SpawnPurpose::Utility => {
+            return Err("account_config_unavailable: account configuration could not be loaded".into());
+        }
         Err(e) => {
             warn!(error = %e, "Rotator unavailable — falling back to non-rotated CLI path");
             // Fallback: prepend history to prompt for non-rotated path
@@ -529,6 +530,9 @@ pub(crate) async fn call_claude_cli_rotated(
 
     let account_count = rotator.count().await;
     if account_count == 0 {
+        if !rotator.allows_host_credentials() {
+            return Err("no_usable_account: host credential fallback is disabled".into());
+        }
         // Fresh install — no accounts configured. Use ambient env.
         let effective_msg = format_history_as_prompt(conversation_history, user_message);
         return call_claude_cli(
@@ -891,6 +895,24 @@ mod utility_profile_tests {
             std::future::ready(Err(error.clone()))
         }, 20).await;
         assert_eq!(result.unwrap_err(), error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn utility_exhausted_pool_with_host_opt_out_never_uses_host_or_outside() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+        rotator.load_from_config(home.path()).await.unwrap();
+        rotator.push_account_for_test(fake_oauth_account("pooled", 1)).await;
+        rotator.push_account_for_test(fake_oauth_account("outside", 0)).await;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let error = run_rotated_utility(&rotator, &["pooled".into()], |env, _| {
+            assert_eq!(env.get("CLAUDE_CONFIG_DIR").map(String::as_str), Some("/tmp/fake/pooled"));
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(Err("authentication_failed".into()))
+        }, 20).await.unwrap_err();
+        assert!(error.starts_with("no_usable_account:"));
         assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
