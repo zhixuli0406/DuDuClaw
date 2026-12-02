@@ -35,6 +35,9 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
         || method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
         return Some(UserRole::Admin);
     }
+    if super::standing_send_rpc::owns(method) {
+        return Some(super::standing_send_rpc::minimum_role(method));
+    }
     if method == "users.manager_change_preview" {
         return Some(UserRole::Admin);
     }

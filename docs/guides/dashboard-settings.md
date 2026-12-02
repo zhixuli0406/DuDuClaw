@@ -1,10 +1,20 @@
 # Dashboard settings map (v1.86.0)
 
-## Standing mail settings (v1.87.0 matcher foundation)
+## Conditional standing mail settings (v1.87.0 RPC)
 
-`[approval.standing_send]` is disabled by default. The matcher reads `enabled` (default `false`), `max_daily_per_grant` (20; range 1–200), `max_grants_per_user` (10; 1–50), `max_valid_days` (90; 1–365), and `enabled_ack = { by, at }`. Enabling requires an active Admin's risk acknowledgement through the dedicated RPC, supplied by the separate management package; do not enable by hand-editing TOML. Missing, malformed, disabled or unacknowledged settings cannot authorize a send. Consumption rechecks these conditions, including whether the acknowledging Admin remains active.
+`approvals.standing_send.get` returns `settings`, the effective `enabled` value, `readable`, `hash` and a risk notice. An active Admin using a dashboard JWT session may call `approvals.standing_send.set` with `expected_hash`, `enabled`, `max_daily_per_grant`, `max_grants_per_user`, `max_valid_days` and `acknowledge_risk`. Saving enabled settings requires `acknowledge_risk: true`; the gateway records the Admin ID and time. A stale hash refuses the write. The raw editor and `system.update_config` cannot change this section.
 
-The daily bucket uses `[general].company_timezone`; unset means UTC, while an invalid timezone sends the request back to individual confirmation. These checks do not create grants or enable the future settings UI. See [conditional standing mail](../features/05-security-defense.md#conditional-standing-mail-authorization-v1870-foundation) for transport limits.
+| `[approval.standing_send]` key | Default | Allowed values |
+|---|---|---|
+| `enabled` | `false` | Boolean; only the dedicated Admin RPC writes it |
+| `max_daily_per_grant` | `20` | Integer, 1–200 |
+| `max_grants_per_user` | `10` | Integer, 1–50 |
+| `max_valid_days` | `90` | Integer, 1–365; also the default grant lifetime |
+| `enabled_ack` | absent | Gateway-written `{ by, at }`; the acknowledging Admin must remain active |
+
+Missing, malformed or unreadable settings cannot enable standing mail. Admins can list all grants with `approvals.standing_send.list`, and revoke one with `approvals.standing_send.revoke { grant_id }` or all live grants with `{ all: true }`. Members use `me.standing_sends.list`, `revoke { grant_id }` and `reauthorize { grant_id }` for their own grants. Reauthorization leaves a suspended grant suspended and marks it as awaiting a new sample; it cannot send mail until the owner confirms a fresh scheduled sample. Settings, creation, revocation and reauthorization record before/after audit evidence. All these operations require a browser JWT session; personal API keys, external/internal MCP keys and shared admin-token fallback cannot use them. The management UI is delivered separately.
+
+The daily bucket uses `[general].company_timezone`; unset means UTC, while an invalid timezone sends the request back to individual confirmation. See [conditional standing mail](../features/05-security-defense.md#conditional-standing-mail-authorization-v1870-foundation) for transport limits.
 
 ## Member self-create settings (Enterprise, v1.87.0 foundation)
 
@@ -1276,7 +1286,7 @@ Enabling conversation content or adding a scope requires `acknowledge_risk:true`
 
 ## Scheduled-source verification (v1.87.0 foundation)
 
-Execution-source stamping has no dashboard switch or employee-supplied setting. The gateway derives it from the actual scheduled work. Legacy work without an identifiable owner or a private source receipt remains ineligible for standing-send authority. The standing-send settings and “send like this from now on” action are separate work; this foundation does not enable them.
+Execution-source stamping has no dashboard switch or employee-supplied setting. The gateway derives it from the actual scheduled work. Legacy work without an identifiable owner or a private source receipt remains ineligible for standing-send authority. Standing-send settings and the owner sample action are available through the dedicated RPCs described below; the UI is separate.
 ## Outbound notice recording
 
 These settings are edited in the raw configuration editor; there is no separate settings card.

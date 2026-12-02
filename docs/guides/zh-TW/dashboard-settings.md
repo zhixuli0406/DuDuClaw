@@ -1,10 +1,20 @@
 # 儀表板設定對照表（v1.86.0）
 
-## 常設寄信設定（v1.87.0 比對基礎）
+## 常設寄信授權設定（v1.87.0 RPC）
 
-`[approval.standing_send]` 預設關閉。比對器讀取 `enabled`（預設 `false`）、`max_daily_per_grant`（20；範圍 1～200）、`max_grants_per_user`（10；1～50）、`max_valid_days`（90；1～365）及 `enabled_ack = { by, at }`。開啟必須由有效的管理員確認風險，經另包提供的專用 RPC 設定；不要手動修改 TOML 開啟。設定缺漏、格式錯誤、關閉或缺少風險確認，都不能授權寄出。消耗時會重新檢查，包含當初確認風險的管理員是否仍有效。
+`approvals.standing_send.get` 回傳 `settings`、實際生效的 `enabled`、`readable`、`hash` 及風險說明。使用中的管理員登入儀表板後，可呼叫 `approvals.standing_send.set`，帶入 `expected_hash`、`enabled`、`max_daily_per_grant`、`max_grants_per_user`、`max_valid_days` 與 `acknowledge_risk`。儲存開啟的設定時必須帶 `acknowledge_risk: true`，由閘道記錄管理員 ID 與時間；設定雜湊已改變時拒絕覆寫。原始編輯器及 `system.update_config` 不能變更此區塊。
 
-每日日期使用 `[general].company_timezone`；未設定時用 UTC，無效時退回逐封確認。這些檢查不會建立授權，也不會開啟後續套件的設定介面。傳送限制見[安全防護說明](../../features/zh-TW/05-security-defense.md)。
+| `[approval.standing_send]` 鍵 | 預設 | 允許值 |
+|---|---|---|
+| `enabled` | `false` | 布林值，只能透過管理員專用 RPC 寫入 |
+| `max_daily_per_grant` | `20` | 整數，1～200 |
+| `max_grants_per_user` | `10` | 整數，1～50 |
+| `max_valid_days` | `90` | 整數，1～365，也是授權預設有效天數 |
+| `enabled_ack` | 無 | 閘道寫入 `{ by, at }`；確認風險的管理員須仍為使用中 |
+
+設定缺少、格式錯誤或無法讀取時，不會開啟常設寄信。管理員可用 `approvals.standing_send.list` 查看全部授權，用 `approvals.standing_send.revoke { grant_id }` 撤銷單張，或 `{ all: true }` 撤銷全部有效或暫停的授權。本人使用 `me.standing_sends.list`、`revoke { grant_id }`、`reauthorize { grant_id }` 管理自己的授權。重新授權只把暫停授權標為等待新樣張，狀態仍為暫停；必須再由本人確認新的排程樣張才可寄信。設定、建立、撤銷及重新授權都保留變更前後的稽核資料。以上操作只接受瀏覽器 JWT session，本人 API 金鑰、外部／內部 MCP 金鑰與共用管理 token 均不能使用。管理介面另包交付。
+
+每日日期使用 `[general].company_timezone`；未設定時用 UTC，無效時退回逐封確認。傳送限制見[安全防護說明](../../features/zh-TW/05-security-defense.md)。
 
 ## 成員自建 AI 設定（企業版，v1.87.0 基礎）
 
@@ -1196,7 +1206,7 @@ await rpc('odoo.access_set', { attachment_max_mb: 5, expected_hash: snapshot.has
 
 ## 排程來源驗證（v1.87.0 基礎）
 
-執行來源蓋章沒有儀表板開關，也不能由 AI 員工填設定指定。系統會從實際排程工作取得來源；舊工作若無法確認擁有者或缺少私有來源收據，就不具備常設寄信授權資格。常設寄信設定與「以後照此寄」屬後續功能，本次基礎不會開啟它們。
+執行來源蓋章沒有儀表板開關，也不能由 AI 員工填設定指定。系統會從實際排程工作取得來源；舊工作若無法確認擁有者或缺少私有來源收據，就不具備常設寄信授權資格。常設寄信設定與樣張確認已提供專用 RPC，操作介面另包交付。
 ## 通知紀錄設定
 
 以下設定只在原始設定編輯器修改，沒有獨立設定卡片。

@@ -14,7 +14,7 @@ draft; they have not been executed as part of its authoring.
 
 This contract describes member dashboard RPCs. Personal API keys use a restricted
 subset of this table, described in the authentication section below; existing
-ACL checks still apply. Account credential operations remain browser-only.
+ACL checks still apply. Account credential operations and `me.standing_sends.*` remain browser-only.
 The JWT-only owner-confirmation methods `me.approvals.list`, `me.approvals.get`
 and `me.approvals.decide` are outside this compatibility table and are not
 available to personal API keys.
@@ -209,6 +209,9 @@ cannot use `users.set_primary_agent` to replace it.
 | `me.google.connect_paste` | Write | Finish Google authorization using a pasted callback (Enterprise) | — | 1.85.0 |
 | `me.google.disconnect` | Write | Disconnect the personal Google account (Enterprise) | — | 1.85.0 |
 | `me.google.consents.set` | Write | Set personal Google data-use consent for an AI employee (Enterprise) | — | 1.85.0 |
+| `me.standing_sends.list` | Read | List your conditional standing mail authorizations (browser session only) | `grants` | 1.87.0 |
+| `me.standing_sends.revoke` | Write | Revoke your conditional standing mail authorization (`grant_id`; browser session only) | — | 1.87.0 |
+| `me.standing_sends.reauthorize` | Write | Request a fresh sample for your suspended authorization (`grant_id`; browser session only) | — | 1.87.0 |
 <!-- member-contract-methods:end -->
 
 ## Excluded candidates

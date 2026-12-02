@@ -102,6 +102,7 @@ mod memory_history_rpc;
 pub(crate) mod my_memory_rpc;
 mod chat_link_rpc;
 mod owner_approvals_rpc;
+mod standing_send_rpc;
 mod chat_admin_settings_rpc;
 mod confirm_policy_rpc;
 mod wiki_rpc;
@@ -709,6 +710,13 @@ impl MethodHandler {
                 return WsFrame::error_response("", &e);
             }
             return boxed_frame(|| self.handle_company(method, params, ctx)).await;
+        }
+
+        if standing_send_rpc::owns(method) {
+            if let Err(e) = acl::require_role(ctx, standing_send_rpc::minimum_role(method)) {
+                return WsFrame::error_response("", &e);
+            }
+            return boxed_frame(|| self.handle_standing_send_rpc(method, params, ctx)).await;
         }
 
         if method.split('.').take(2).eq(["me", "approvals"]) {

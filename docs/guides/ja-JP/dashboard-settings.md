@@ -1,10 +1,20 @@
 # ダッシュボード設定の対応表（v1.86.0）
 
-## 継続メール承認設定（v1.87.0 照合基盤）
+## 条件付き継続メール承認の設定（v1.87.0 RPC）
 
-`[approval.standing_send]` は既定で無効です。照合処理は `enabled`（既定 `false`）、`max_daily_per_grant`（20、範囲 1～200）、`max_grants_per_user`（10、1～50）、`max_valid_days`（90、1～365）、`enabled_ack = { by, at }` を読み取ります。有効化には有効な管理者によるリスク確認と、別パッケージの専用 RPC が必要です。TOML の手動編集で有効にしないでください。欠落、不正、無効、確認記録なしの設定では送信を承認しません。消費時にも確認者が引き続き有効な管理者であることを検証します。
+`approvals.standing_send.get` は `settings`、実効値の `enabled`、`readable`、`hash` とリスク説明を返します。有効な管理者がダッシュボードの JWT セッションから `approvals.standing_send.set` を呼び、`expected_hash`、`enabled`、`max_daily_per_grant`、`max_grants_per_user`、`max_valid_days`、`acknowledge_risk` を渡します。有効な設定を保存するには `acknowledge_risk: true` が必要です。管理者 ID と時刻はゲートウェイが記録します。ハッシュが古い場合は拒否します。生のエディターと `system.update_config` からは変更できません。
 
-日次枠は `[general].company_timezone` に従います。未設定は UTC、不正な設定は個別確認に戻ります。この基盤は承認の作成や後続の設定画面を有効にしません。伝送上の制限は[セキュリティ説明](../../features/ja-JP/05-security-defense.md)を参照してください。
+| `[approval.standing_send]` キー | 既定値 | 許可値 |
+|---|---|---|
+| `enabled` | `false` | 真偽値、管理者専用 RPC のみ書き込み可 |
+| `max_daily_per_grant` | `20` | 整数、1～200 |
+| `max_grants_per_user` | `10` | 整数、1～50 |
+| `max_valid_days` | `90` | 整数、1～365。承認の既定有効日数も兼ねる |
+| `enabled_ack` | なし | ゲートウェイが `{ by, at }` を記録。確認した管理者が引き続き有効であること |
+
+設定の欠落、不正、読み取り不能では有効になりません。管理者は `approvals.standing_send.list` で全件を確認し、`approvals.standing_send.revoke { grant_id }` で一件、`{ all: true }` で有効・停止中の全件を取り消せます。本人は `me.standing_sends.list`、`revoke { grant_id }`、`reauthorize { grant_id }` で自分の承認だけを管理します。再承認は停止状態を維持して新しいサンプル待ちとし、本人が次の定期実行サンプルを確認するまで送信できません。設定、作成、取消、再承認には変更前後の監査記録が残ります。すべてブラウザーの JWT セッション限定で、個人 API キー、外部・内部 MCP キー、共有管理トークンは使用できません。管理画面は別パッケージです。
+
+日次枠は `[general].company_timezone` に従います。未設定は UTC、不正な設定は個別確認に戻ります。伝送上の制限は[セキュリティ説明](../../features/ja-JP/05-security-defense.md)を参照してください。
 
 ## メンバーによる AI 作成設定（Enterprise、v1.87.0 基盤）
 
@@ -1204,7 +1214,7 @@ v1.85.x に戻す前に `[member_api_keys]` の `allow_conversation_content`、`
 
 ## スケジュール実行元の検証（v1.87.0 基盤）
 
-実行元の証明にダッシュボードのスイッチや AI 従業員が指定できる設定はありません。実際のスケジュール作業から取得します。所有者を確認できない旧作業や専用の証跡がない作業には、継続的なメール送信の権限を付与しません。送信許可の設定と「今後もこの形式で送信」は別の機能であり、この基盤だけでは有効になりません。
+実行元の証明にダッシュボードのスイッチや AI 従業員が指定できる設定はありません。実際のスケジュール作業から取得します。所有者を確認できない旧作業や専用の証跡がない作業には、継続的なメール送信の権限を付与しません。送信許可設定とサンプル確認には専用 RPC があり、画面は別パッケージで提供します。
 ## 通知記録の設定
 
 以下は生の設定エディターで変更します。専用の設定カードはありません。

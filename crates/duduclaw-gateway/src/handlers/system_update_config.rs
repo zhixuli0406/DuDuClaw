@@ -52,6 +52,9 @@ impl MethodHandler {
         if let Err(error) = crate::approval::confirm_policy::refuse_generic_change(&params) {
             return WsFrame::error_response("", &error);
         }
+        if let Err(error) = super::standing_send_rpc::refuse_generic_change(&params) {
+            return WsFrame::error_response("", &error);
+        }
         let config_path = self.home_dir.join("config.toml");
         // Read the text (not just the table) so the commit below can refuse
         // to overwrite a file another writer changed in the meantime. A
