@@ -438,7 +438,12 @@ fn self_create_delete_retry_revalidates_authority_and_commits_once() {
         let before = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, before.replace("'active'", "'deleted'")).unwrap();
         match revoked {
-            "personal" => { db.conn().execute("DELETE FROM isolation_personal_agents WHERE agent_name='sc-delete'", []).unwrap(); }
+            "personal" => {
+                let mut conn = db.conn();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+                assert!(crate::db::remove_personal_agent_in_transaction(&tx, "sc-delete", &ctx.user_id).unwrap());
+                tx.commit().unwrap();
+            }
             "binding" => { db.conn().execute("DELETE FROM user_agent_bindings WHERE agent_name='sc-delete'", []).unwrap(); }
             "owner" => { db.conn().execute("UPDATE member_self_created_agents SET owner_user_id='someone-else' WHERE agent_name='sc-delete'", []).unwrap(); }
             "epoch" => { db.conn().execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [&ctx.user_id]).unwrap(); }
@@ -476,7 +481,12 @@ fn self_create_delete_committed_retry_revalidates_owner_and_identity() {
             || std::fs::write(&path, before.replace("'active'", "'deleted'")).map_err(|e| e.to_string()),
             || panic!("initial deletion must commit")).unwrap();
         match revoked {
-            "personal" => { db.conn().execute("DELETE FROM isolation_personal_agents WHERE agent_name='sc-delete'", []).unwrap(); }
+            "personal" => {
+                let mut conn = db.conn();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+                assert!(crate::db::remove_personal_agent_in_transaction(&tx, "sc-delete", &ctx.user_id).unwrap());
+                tx.commit().unwrap();
+            }
             "binding" => { db.conn().execute("DELETE FROM user_agent_bindings WHERE agent_name='sc-delete'", []).unwrap(); }
             "owner" => { db.conn().execute("UPDATE member_self_created_agents SET owner_user_id='someone-else' WHERE agent_name='sc-delete'", []).unwrap(); }
             "epoch" => { db.conn().execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [&ctx.user_id]).unwrap(); }
@@ -509,6 +519,8 @@ fn self_create_delete_committed_retry_revalidates_admin() {
     db.delete_self_created_under(SelfCreateDeleteActor::Admin(&admin_ctx), "sc-delete", &seat,
         || std::fs::write(&path, before.replace("'active'", "'deleted'")).map_err(|e| e.to_string()),
         || panic!("initial deletion must commit")).unwrap();
+    // Status and role updates acquire their own seat admission after deletion.
+    drop(seat);
     db.set_user_status(&ctx.user_id, crate::UserStatus::Offboarded).unwrap();
     db.conn().execute("DELETE FROM user_agent_bindings WHERE agent_name='sc-delete'", []).unwrap();
     assert_eq!(db.authorize_self_created_delete(SelfCreateDeleteActor::Admin(&admin_ctx), "sc-delete"), Ok(true));

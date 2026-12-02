@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 fn owner(f: &Fixture) -> UserContext {
     let mut ctx = f.db.live_user_context(&f.uid).unwrap().unwrap();
-    ctx.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+    ctx.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
     ctx
 }
 
@@ -92,7 +92,7 @@ async fn owner_cannot_list_admin_only_cards() {
     let other = f.db.create_user("other@example.com", "Other", "test-password", UserRole::Employee).unwrap();
     f.db.bind_agent(&other.id, "alice", AccessLevel::Operator).unwrap();
     let mut other = f.db.live_user_context(&other.id).unwrap().unwrap();
-    other.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+    other.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
     let snapshot = ApprovalVisibility::load(f.home.path(), &rec, &ctx);
     assert!(!snapshot.may_read(&rec, &other, None));
     assert!(!snapshot.for_reader(f.home.path(), &rec, &other).may_read(&rec, &other, None));
@@ -121,7 +121,7 @@ async fn owner_cannot_list_admin_only_cards() {
     let mut password = ctx.clone();
     password.must_change_password = true;
     let mut non_session = ctx.clone();
-    non_session.origin = duduclaw_auth::ContextOrigin::Other;
+    non_session.origin = duduclaw_auth::acl::ContextOrigin::Other;
     for denied in [key, password, non_session] {
         assert!(!ApprovalVisibility::load(f.home.path(), &rec, &denied).may_read(&rec, &denied, None));
     }
@@ -139,7 +139,7 @@ async fn manager_view_unchanged() {
         let user = f.db.create_user(email, "Reader", "test-password", role).unwrap();
         f.db.bind_agent(&user.id, "alice", AccessLevel::Viewer).unwrap();
         let mut ctx = f.db.live_user_context(&user.id).unwrap().unwrap();
-        ctx.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+        ctx.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
         let rec = f.broker.get(&ordinary).await.unwrap().unwrap();
         let visibility = ApprovalVisibility::load(f.home.path(), &rec, &ctx);
         assert!(visibility.owner_reader.is_none());

@@ -166,7 +166,7 @@ impl ApprovalVisibility {
         // Recompute per reader, never retain owner authority in a shared frame.
         // Manager/Admin continue through their existing per-kind read gates.
         self.owner_reader = if fresh.role == UserRole::Employee
-            && fresh.origin == duduclaw_auth::ContextOrigin::DashboardSession
+            && fresh.origin == duduclaw_auth::acl::ContextOrigin::DashboardSession
             && fresh.member_key_id.is_none() && !fresh.requires_password_change()
             && fresh.user_id != "system" && !fresh.user_id.is_empty()
         {
@@ -200,7 +200,7 @@ impl ApprovalVisibility {
         if crate::google_identity::member_card::is_member_card(record) { return false; }
         if fresh.role == UserRole::Employee {
             return !fresh.requires_password_change() && fresh.member_key_id.is_none()
-                && fresh.origin == duduclaw_auth::ContextOrigin::DashboardSession
+                && fresh.origin == duduclaw_auth::acl::ContextOrigin::DashboardSession
                 && self.owner_reader.as_deref() == Some(fresh.user_id.as_str());
         }
         if !fresh.has_role(UserRole::Manager) || fresh.requires_password_change() { return false; }
