@@ -94,6 +94,15 @@ impl RedactionConfig {
     /// Validate config invariants. Called after loading.
     pub fn validate(&self) -> Result<()> {
         self.consistency.validate()?;
+        for (tool, rule) in &self.tool_egress {
+            if rule.restore_args == RestoreArgsMode::UserSupplied
+                && !crate::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool.as_str())
+            {
+                return Err(RedactionError::config(format!(
+                    "user_supplied restore is not permitted for tool '{tool}'"
+                )));
+            }
+        }
         if self.fail_mode != "closed" {
             return Err(RedactionError::config(format!(
                 "fail_mode must be 'closed' in MVP, got '{}'",
@@ -338,6 +347,10 @@ pub struct ToolEgressRule {
     #[serde(default)]
     pub restore_args: RestoreArgsMode,
 
+    /// Representation used by user-supplied query restoration.
+    #[serde(default)]
+    pub restore_form: RestoreForm,
+
     /// If true, log a separate `egress_allow` audit each time real
     /// values are revealed to this tool.
     #[serde(default)]
@@ -350,11 +363,21 @@ pub struct ToolEgressRule {
 pub enum RestoreArgsMode {
     /// Restore tokens to real values before executing the tool.
     Restore,
+    /// Restore only values supplied by this conversation's user to fixed read tools.
+    UserSupplied,
     /// Pass tokens through unchanged (tool doesn't need the real value).
     Passthrough,
     /// Refuse to execute the tool when any token-shaped arg is present.
     #[default]
     Deny,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreForm {
+    #[default]
+    Original,
+    Normalized,
 }
 
 // Allow operators to write `restore_args = true` / `false` / `"deny"`
@@ -368,6 +391,8 @@ impl<'de> serde::Deserialize<'de> for ToolEgressRule {
         struct Raw {
             #[serde(default)]
             restore_args: Option<RawRestoreArgs>,
+            #[serde(default)]
+            restore_form: RestoreForm,
             #[serde(default)]
             audit_reveal: bool,
         }
@@ -386,6 +411,7 @@ impl<'de> serde::Deserialize<'de> for ToolEgressRule {
                 "restore" | "true" => RestoreArgsMode::Restore,
                 "passthrough" | "false" => RestoreArgsMode::Passthrough,
                 "deny" => RestoreArgsMode::Deny,
+                "user_supplied" => RestoreArgsMode::UserSupplied,
                 other => {
                     return Err(serde::de::Error::custom(format!(
                         "unknown restore_args value: {other}"
@@ -395,6 +421,7 @@ impl<'de> serde::Deserialize<'de> for ToolEgressRule {
         };
         Ok(ToolEgressRule {
             restore_args: mode,
+            restore_form: raw.restore_form,
             audit_reveal: raw.audit_reveal,
         })
     }

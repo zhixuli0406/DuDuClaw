@@ -1083,6 +1083,7 @@ fn decide_args(layer: &McpRedactionLayer, ns_tool: &str, args: &Value) -> ArgDec
         args,
         &layer.agent_id,
         &layer.session_id,
+        false, // Third-party proxy calls never restore user-supplied values.
     ) {
         EgressDecision::Allow { args, .. } => ArgDecision::Forward(Some(args)),
         EgressDecision::Passthrough(_) => ArgDecision::Forward(None),
@@ -2470,6 +2471,27 @@ mod tests {
             },
         );
         Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(home)).unwrap())
+    }
+
+    #[test]
+    fn user_supplied_proxy_denies_even_a_bare_native_tool_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.profiles = vec!["general".into()];
+        cfg.sources.user_input.mode = duduclaw_redaction::SourceMode::On;
+        cfg.tool_egress.insert("db_select".into(), duduclaw_redaction::ToolEgressRule {
+            restore_args: duduclaw_redaction::RestoreArgsMode::UserSupplied,
+            restore_form: Default::default(), audit_reveal: false,
+        });
+        let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
+        let token = manager.pipeline("agnes", Some("s1".into())).unwrap().redact(
+            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into() },
+        ).unwrap().redacted_text;
+        let layer = McpRedactionLayer { manager, agent_id: "agnes".into(), session_id: "s1".into() };
+        for tool in ["db_select", "third_party.db_select"] {
+            assert!(matches!(decide_args(&layer, tool, &json!({"q":token})), ArgDecision::Deny { .. }));
+        }
     }
 
     fn layer_for(home: &Path) -> Arc<McpRedactionLayer> {

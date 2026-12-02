@@ -1655,6 +1655,8 @@ impl McpDispatcher {
                     &args,
                     redaction_agent,
                     &layer.session_id,
+                    !principal.is_external
+                        && duduclaw_redaction::egress::is_real_conversation(Some(&layer.session_id)),
                 ) {
                     duduclaw_redaction::EgressDecision::Allow { args: restored, .. } => {
                         if let Some(obj) = params_owned.as_object_mut() {
@@ -4204,6 +4206,7 @@ effect = "forbid"
                 (*tool).to_string(),
                 duduclaw_redaction::ToolEgressRule {
                     restore_args: duduclaw_redaction::RestoreArgsMode::Restore,
+                    restore_form: Default::default(),
                     audit_reveal: false,
                 },
             );

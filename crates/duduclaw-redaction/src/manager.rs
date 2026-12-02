@@ -280,6 +280,23 @@ impl RedactionManager {
         self.egress
             .decide(tool_name, args, agent_id, session_id, caller, &self.vault, &*self.audit)
     }
+
+    /// Transport-owned context: proxies/interceptors must pass false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_tool_call_with_context(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        agent_id: &str,
+        session_id: Option<&str>,
+        caller: &crate::source::Caller,
+        user_supplied_context: bool,
+    ) -> Result<EgressDecision> {
+        self.egress.decide_with_context(
+            tool_name, args, agent_id, session_id, caller, &self.vault, &*self.audit,
+            user_supplied_context,
+        )
+    }
 }
 
 impl std::fmt::Debug for RedactionManager {
@@ -387,6 +404,7 @@ mod tests {
             "send_email".into(),
             ToolEgressRule {
                 restore_args: RestoreArgsMode::Restore,
+                restore_form: Default::default(),
                 audit_reveal: false,
             },
         );

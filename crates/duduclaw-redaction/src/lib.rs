@@ -61,7 +61,7 @@ pub mod vault;
 
 pub use audit::{AuditEvent, AuditSink, JsonlAuditSink, NullAuditSink};
 pub use config::{
-    Profile, ProfileMeta, RedactionConfig, RestoreArgsMode, SourceMode, SourcePolicy, ToolEgressRule,
+    Profile, ProfileMeta, RedactionConfig, RestoreArgsMode, RestoreForm, SourceMode, SourcePolicy, ToolEgressRule,
 };
 pub use custom_rules::{
     build_pattern, derive_category_id, is_valid_category, matches_anywhere, matches_fully,

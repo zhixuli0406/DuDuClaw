@@ -28,6 +28,7 @@ fn config_for_test() -> RedactionConfig {
         "send_email".into(),
         ToolEgressRule {
             restore_args: RestoreArgsMode::Restore,
+            restore_form: Default::default(),
             audit_reveal: true,
         },
     );
@@ -35,6 +36,7 @@ fn config_for_test() -> RedactionConfig {
         "odoo.*".into(),
         ToolEgressRule {
             restore_args: RestoreArgsMode::Restore,
+            restore_form: Default::default(),
             audit_reveal: false,
         },
     );
@@ -42,6 +44,7 @@ fn config_for_test() -> RedactionConfig {
         "log_event".into(),
         ToolEgressRule {
             restore_args: RestoreArgsMode::Passthrough,
+            restore_form: Default::default(),
             audit_reveal: false,
         },
     );

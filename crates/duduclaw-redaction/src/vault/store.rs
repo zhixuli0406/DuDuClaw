@@ -179,6 +179,31 @@ impl VaultStore {
         ttl_hours: i64,
         token_scope: &str,
     ) -> Result<()> {
+        self.insert_mapping_with_provenance(
+            token, original, agent_id, session_id, category, rule_id,
+            restore_scope, cross_session, ttl_hours, token_scope, None,
+        )
+    }
+
+    /// Atomically persist mapping and optional user-input provenance with one TTL.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_mapping_with_provenance(
+        &self,
+        token: &str,
+        original: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        category: &str,
+        rule_id: &str,
+        restore_scope: &RestoreScope,
+        cross_session: bool,
+        ttl_hours: i64,
+        token_scope: &str,
+        user_session: Option<&str>,
+    ) -> Result<()> {
+        if user_session.is_some() && !crate::egress::is_real_conversation(user_session) {
+            return Err(RedactionError::vault("user input requires a real conversation"));
+        }
         validate_token_scope(token_scope)?;
         if !token_scope.is_empty() && !cross_session {
             return Err(RedactionError::vault("stable token scope requires cross_session"));
@@ -196,8 +221,9 @@ impl VaultStore {
         // string so cross-session entries de-duplicate correctly.
         let session_key = session_key(session_id);
 
-        let conn = self.conn.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-        conn.execute(
+        let mut conn = self.conn.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO redaction_mappings
                 (token, original_enc, category, rule_id, agent_id, session_id,
                  restore_scope, cross_session, created_at, expires_at,
@@ -219,7 +245,26 @@ impl VaultStore {
                 token_scope,
             ],
         )?;
+        if let Some(user_session) = user_session {
+            tx.execute(
+                "INSERT OR REPLACE INTO user_supplied
+                 (token, agent_id, session_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![token, agent_id, user_session, now, expires_at],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Exact, live provenance only; stable tokens never widen this session gate.
+    pub(crate) fn is_user_supplied(&self, token: &str, agent_id: &str, session_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM user_supplied
+             WHERE token = ?1 AND agent_id = ?2 AND session_id = ?3 AND expires_at > ?4)",
+            params![token, agent_id, session_id, Utc::now().timestamp()],
+            |row| row.get(0),
+        )?)
     }
 
     /// Look up a token. Returns `None` if not found OR if the token exists

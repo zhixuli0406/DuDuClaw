@@ -300,6 +300,27 @@ Organization scope lets employees correlate the same data and restore shared tok
 
 Text and field rules produce the same token when both are stable and their category and normalized value match. The vault retains original text, not the normalized HMAC input. Repeated writes to the same employee's mapping retain the latest original formatting; organization lookup selects a matching row deterministically, so another employee's recorded formatting may be returned.
 
+### User-supplied query values
+
+`restore_args = "user_supplied"` lets read-only queries use values the user typed in this conversation while the model sees only tokens. It is off by default; the setting UI is not included yet. Backend configuration:
+
+```toml
+[redaction.tool_egress."db_select"]
+restore_args = "user_supplied"
+restore_form = "original" # or "normalized"
+```
+
+Every token-bearing call must pass all six checks. Any failure refuses the entire call:
+
+1. The exact native name is `db_select`, `db_query`, `odoo_search`, `odoo_partner_search`, `odoo_crm_leads`, `odoo_sale_orders`, or `odoo_invoice_list`, and its effect is `Read`. Aliases, wildcard settings and third-party names such as `<server>.<tool>` are refused for this mode.
+2. Native dispatch has a real conversation ID. Missing or blank IDs and the fallback `mcp-session` are refused. MCP proxies and openai-compat interceptors never enable this mode.
+3. Every token has a live vault mapping and a live `user_supplied` record for this employee and this conversation. Only redacted user-channel input creates provenance; DB results and pasted tokens do not. Stable tokens cannot widen the conversation or employee boundary.
+4. The mapping has `Owner` restore scope, or the caller satisfies its existing `AnyScope` / `AllScopes` requirements.
+5. `restore_form` selects the vault's original spelling (default) or its category-normalized value. Unknown forms fail configuration parsing.
+6. Each restored token is recorded in `user_supplied_restore` with employee, conversation, tool, category, token and form, never plaintext. This is required even with `audit_reveal = false`; an unavailable sink or failed audit write refuses the call.
+
+Provenance and its mapping are written atomically with the same expiry. DB-only tokens are refused with “查詢只能使用使用者在這段對話中提供的值”, never silently passed through as query literals. A DB-returned value qualifies only if the user also supplied that value in this conversation. Invalid tool settings fail configuration validation. The existing `restore_args = true` retains its scope checks and does not gain this exception.
+
 ### RPCs
 
 | Method | Params | Returns |
