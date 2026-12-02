@@ -6,7 +6,7 @@
 
 ## 工作過程
 
-Codex 已把工具呼叫之間的說明文字接上共用出站閘，命令步驟則透過回合的 sink 送出。Claude CLI、OpenAI 相容與 Direct-API 工具迴圈的說明來源尚未接上；這次不新增可見時間軸，也不保存過程文字。
+Claude CLI 與 Codex 已把工具呼叫之間的說明文字接上共用出站閘。Claude 先暫存移除思考標籤後的 assistant 文字，直到主執行緒的下一個工具呼叫才在該步驟前送出；最終 result 會丟棄待送的答案文字。子代理文字不轉送，逾時部分回覆維持原樣。新版 Claude 模型的長說明與推理摘要混在 summarized thinking 區塊中，沿用既有思考來源依串流順序處理，不重複轉成 narration。Codex 的命令步驟透過回合的 sink 送出。OpenAI 相容與 Direct-API 工具迴圈的說明來源尚未接上；這次不新增可見時間軸，也不保存過程文字。
 
 只有已登入儀表板的網頁對話可收到說明。`summary`、`status` 都允許，`off` 隱藏；實際回答員工的 `show_thinking` 只能縮小範圍，包含用 `@` 呼叫的員工。Widget 訪客、公開客服訪客、通訊軟體（即使發話者可看思考摘要）、ACP 與內部 session 都不收 narration。
 

@@ -1,5 +1,59 @@
 use super::*;
 
+/// Text becomes narration only when a later main-thread tool call confirms
+/// it was interim prose. Thinking summaries keep their existing producer:
+/// newer models mix progress updates and reasoning without a reliable marker.
+#[derive(Default)]
+pub(super) struct ClaudeNarration {
+    pending: String,
+}
+
+impl ClaudeNarration {
+    pub(super) fn steps(
+        &mut self,
+        event: &serde_json::Value,
+        tracker: &mut StepTracker,
+    ) -> Vec<(Option<String>, StepEvent)> {
+        let subagent = event.get("parent_tool_use_id").is_some_and(|v| !v.is_null());
+        let mut before_tools = Vec::new();
+        if !subagent {
+            match event.get("type").and_then(|v| v.as_str()) {
+                Some("assistant") => {
+                    if let Some(content) = event.pointer("/message/content").and_then(|v| v.as_array()) {
+                        for block in content {
+                            match block.get("type").and_then(|v| v.as_str()) {
+                                Some("text") => {
+                                    if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                                        let text = duduclaw_core::think_tags::strip_reasoning_prefix(text);
+                                        if !text.trim().is_empty() {
+                                            if !self.pending.is_empty() { self.pending.push_str("\n\n"); }
+                                            self.pending.push_str(text.trim());
+                                        }
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    let text = std::mem::take(&mut self.pending);
+                                    before_tools.push((!text.is_empty()).then_some(text));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Some("result") => self.pending.clear(),
+                _ => {}
+            }
+        }
+        let mut before_tools = before_tools.into_iter();
+        tracker.ingest(event).into_iter().map(|step| {
+            let text = if step.phase == StepPhase::Start {
+                before_tools.next().flatten()
+            } else { None };
+            (text, step)
+        }).collect()
+    }
+}
+
 // Task-scoped fault injection: use a real executable and fail its native spawn.
 // No process-global environment changes and no shortcut around the spawn gates.
 #[cfg(all(test, unix))]
@@ -586,6 +640,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     // start/end step events for the dashboard's agentic task tree. Runs
     // alongside the existing ToolUse/TodoUpdate progress emission below.
     let mut step_tracker = StepTracker::new();
+    let mut narration = ClaudeNarration::default();
     // Thinking display: thinking blocks, `thinking_tokens` estimates and the
     // partial `stream_event` lines (see `crate::thinking::claude_stream`).
     let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
@@ -765,7 +820,10 @@ pub(super) async fn spawn_claude_cli_with_env(
                             // stream and the ToolUse/TodoUpdate emission untouched.
                             // R1: the same step stream feeds the trajectory guard
                             // (runs even when no on_progress callback is attached).
-                            for step in step_tracker.ingest(&event) {
+                            for (text, step) in narration.steps(&event, &mut step_tracker) {
+                                if let Some(text) = text {
+                                    crate::thinking::emit_narration(&text, "claude");
+                                }
                                 // G12: persist the Start boundary (tool name +
                                 // the same CJK-capped args summary the live
                                 // step tree shows). End boundaries add no

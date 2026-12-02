@@ -6,7 +6,7 @@ Other languages: [繁體中文](zh-TW/64-thinking-display.md) · [日本語](ja-
 
 ## Work process
 
-The Codex producer now sends explanations written between tool calls through the shared narration outbound gate and command steps through the turn sink. The narration producers for Claude CLI and OpenAI-compatible / Direct-API tool loops are not connected yet. This change does not add a visible timeline or save process text.
+Claude CLI and Codex send explanations written between tool calls through the shared narration outbound gate. Claude keeps stripped assistant text pending until the next main-thread tool call, then sends it before that tool step; the final result discards pending answer text. Subagent text is excluded, and timeout partial replies are unchanged. On newer Claude models, longer progress updates arrive mixed with reasoning in summarized thinking blocks; the existing thinking producer handles them in stream order without duplicating them as narration. Codex sends command steps through the turn sink. The narration producers for OpenAI-compatible / Direct-API tool loops are not connected yet. This change does not add a visible timeline or save process text.
 
 Only signed-in dashboard WebChat turns may receive explanations. Both `summary` and `status` allow them; `off` hides them. The answering employee's `show_thinking` can only narrow this, including an employee called with `@`. Widget visitors, public customer-service visitors, messaging apps (even senders allowed thinking summaries), ACP and internal sessions never receive narration.
 
