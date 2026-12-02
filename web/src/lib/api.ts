@@ -6788,6 +6788,8 @@ export type MyMemorySourceKind = 'conversation' | 'profile' | 'explicit' | 'foot
 /** One `me.memory.list` row — a fact whose subject is the caller. */
 export interface MyMemoryItem {
   id: string;
+  /** Subject identifier, when provided by the memory renderer. */
+  subject?: string;
   /** AI employee (namespace) that remembers it. */
   agent: string;
   /** Human-readable rendering of the fact. */
@@ -6802,6 +6804,22 @@ export interface MyMemoryItem {
 export interface MyMemoryListResult {
   items: MyMemoryItem[];
   /** Opaque; pass back as `cursor` for the next page. `null` = last page. */
+  next_cursor: string | null;
+}
+
+/** One read-only memory fact derived from the caller's own linked chat DMs. */
+export interface MyConversationMemoryFact {
+  id: string;
+  content: string;
+  agent_id: string;
+  /** Source channel label supplied by the gateway. */
+  channel: string;
+  observed_at: string;
+}
+
+export interface MyConversationMemoryResult {
+  facts: MyConversationMemoryFact[];
+  /** Opaque cursor; pass through unchanged to fetch the next page. */
   next_cursor: string | null;
 }
 
@@ -9361,6 +9379,11 @@ export const api = {
         ...(params.cursor ? { cursor: params.cursor } : {}),
         ...(params.limit !== undefined ? { limit: params.limit } : {}),
       }) as Promise<MyMemoryListResult>,
+    fromConversations: (params: { cursor?: string | null; limit?: number } = {}) =>
+      client.call('me.memory.from_conversations', {
+        ...(params.cursor ? { cursor: params.cursor } : {}),
+        ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      }) as Promise<MyConversationMemoryResult>,
     forget: (id: string) =>
       client.call('me.memory.forget', { id }) as Promise<MyMemoryForgetResult>,
   },
