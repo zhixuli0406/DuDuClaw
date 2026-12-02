@@ -71,7 +71,7 @@ impl OwnerProof {
             }
         }
         let edit_note = match edit_note {
-            Some(note) if !approve && !note.trim().is_empty() && note.chars().count() <= 500 => Some(escape(note)),
+            Some(note) if !approve && !note.trim().is_empty() && note.chars().count() <= 500 => Some(duduclaw_core::prepared_prompt::PreparedPrompt::data(note).to_string()),
             Some(_) => return Err("edit_note requires a denial and 1–500 characters".into()),
             None => None,
         };

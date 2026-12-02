@@ -224,7 +224,16 @@ async fn decide_locked(
         check_digest(&rec)?;
         env.broker.decide_bound_owner(id, proof, approve).await
             .map_err(DecisionRefusal::from_kind_error)?;
+        // The approval is already terminal, so even a mailbox write failure
+        // cannot authorize sending the old draft. Still audit that decision.
+        let settled = if let Some(serde_json::Value::String(note)) = proof.answer() {
+            let (home, rec) = (env.home.clone(), rec.clone());
+            tokio::task::spawn_blocking(move ||
+                super::owner_confirm::edit::reject_mail_drafts(&home, &rec, &note))
+                .await.map_err(|e| e.to_string()).and_then(|result| result)
+        } else { Ok(()) };
         super::owner_confirm::audit::decided(env, &rec, proof, approve).await?;
+        settled.map_err(|e| DecisionRefusal::Internal(format!("決定已拒絕，但草稿狀態尚未寫入：{e}")))?;
         let decided_by = proof.decided_by().map_err(DecisionRefusal::Forbidden)?;
         let display_name = identity::display_name(env, proof.user_id()).await;
         crate::approval_notify::spawn_dashboard_collapse(env.home.clone(), rec.clone(), approve, display_name.clone());

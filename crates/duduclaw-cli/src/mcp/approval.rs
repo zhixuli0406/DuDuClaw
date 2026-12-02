@@ -473,7 +473,20 @@ pub(crate) async fn run_approval_bound(
                 }
             }
         },
-        Ok(ApprovalStatus::Denied | ApprovalStatus::Answered | ApprovalStatus::Invalidated) => {
+        Ok(ApprovalStatus::Denied) => {
+            // Only ledger-attested owner edits may supply feedback. This is a
+            // tool result, never a system prompt or authority to execute.
+            let feedback = match broker.owner_edit_feedback(&approval_id).await {
+                Ok(feedback) => feedback,
+                Err(error) => {
+                    warn!(%error, "owner edit feedback unavailable; retaining denial");
+                    None
+                }
+            };
+            InstallApprovalOutcome::Denied(feedback.unwrap_or_else(||
+                subject.denied_message(&approval_id.to_string())))
+        }
+        Ok(ApprovalStatus::Answered | ApprovalStatus::Invalidated) => {
             InstallApprovalOutcome::Denied(subject.denied_message(&approval_id.to_string()))
         }
         Ok(ApprovalStatus::Expired) => {

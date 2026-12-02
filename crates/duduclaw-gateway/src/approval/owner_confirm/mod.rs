@@ -5,6 +5,7 @@ pub(crate) mod deliver;
 pub(crate) mod press;
 mod category;
 mod eligible;
+pub(in crate::approval) mod edit;
 pub(crate) mod ledger;
 pub(crate) use ledger::accepts;
 
