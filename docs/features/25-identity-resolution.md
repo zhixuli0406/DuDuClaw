@@ -253,3 +253,7 @@ Because every backend implements the same `IdentityProvider` trait, swapping Not
 ## The Takeaway
 
 A receptionist who guesses at visitors is a liability. One who checks the directory, falls back to a printed roster when the directory is down, and clips a badge on each visitor so no department has to re-check — that is a system you can build rules on. DuDuClaw's Identity Resolution gives every agent that receptionist: one trait, three providers, graceful degradation, and a `<sender>` badge the agent reads on every turn. "Who is this person?" stops being a guess and becomes a lookup.
+
+## Own messaging-app conversations (v1.87 backend integration)
+
+Verified account links also support personal DM attribution in Full-mode conversation metadata. Channel rows are marked read-only; Admin and Owner full access, manager team views and member API key visibility remain unchanged. Filtered reads and dashboard behavior still need separate integration. See [channel conversation records](80-channel-conversation-record.md).

@@ -94,3 +94,7 @@ Attachment browsing requires a host-stamped own-WebChat owner or the existing ex
 `[people] bound_history_privacy = true` is the default, including when the value is missing or malformed. Admins can explicitly set it to `false` in the advanced configuration editor for migration; this restores the previous broad direct-binding history behavior. It does not enable manager oversight or change the independent `manager_team_history` window. Re-enable it after checking bindings and notifying staff. Own-WebChat text may contain copied third-party data; intentional copies and same-OS/Bash access are outside this read-time boundary. No stored source conversation is rewritten.
 
 Restricted projection scans fail explicitly beyond 20,000 visible user/assistant messages or 8 MiB per request. A stale or restarted list cursor requires refresh. Opaque identifiers are routing names, not grants: each request rechecks live bindings and stored origin.
+
+## Own messaging-app conversations (v1.87 backend integration)
+
+Verified account links also support personal DM attribution in Full-mode conversation metadata. Channel rows are marked read-only; Admin and Owner full access, manager team views and member API key visibility remain unchanged. Filtered reads and dashboard behavior still need separate integration. See [channel conversation records](80-channel-conversation-record.md).

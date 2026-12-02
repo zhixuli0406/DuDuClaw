@@ -26,6 +26,7 @@ Detailed introductions to DuDuClaw's standout features, with metaphors and flow 
 | Document | Description |
 |----------|-------------|
 | [features/README.md](features/README.md) | Feature index + full inventory |
+| [Channel conversation records](features/80-channel-conversation-record.md) · [繁體中文](features/zh-TW/80-channel-conversation-record.md) · [日本語](features/ja-JP/80-channel-conversation-record.md) | v1.87 Full-mode backend fields; dashboard integration pending |
 | [features/feature-inventory.md](features/feature-inventory.md) | Complete feature inventory — one table row per shipped capability, grouped by area (also in `zh-TW/` and `ja-JP/`) |
 | [features/01-prediction-driven-evolution.md](features/01-prediction-driven-evolution.md) | Prediction-driven evolution — 90% zero-cost conversations |
 | [features/03-confidence-router.md](features/03-confidence-router.md) | Confidence router & local inference — smart model selection |
