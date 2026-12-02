@@ -52,7 +52,7 @@ fn record_message_blocking(
     if result.is_err() { tracing::warn!(channel, "Channel message receipt was not recorded"); }
 }
 
-fn quoted_blocking(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> Option<QuotedRow> {
+fn quoted_blocking(home: &Path, channel: &str, conversation: &str, platform_id: &str, exact_session: Option<&str>) -> Option<QuotedRow> {
     if platform_id.is_empty() || conversation.split(':').next() != Some(channel) { return None; }
     let conn = Connection::open_with_flags(home.join("sessions.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let (session, role, raw): (String, String, String) = conn.query_row(&format!(
@@ -60,10 +60,11 @@ fn quoted_blocking(home: &Path, channel: &str, conversation: &str, platform_id: 
          JOIN session_messages m ON m.id=r.session_message_id AND m.session_id=r.session_id
          JOIN (SELECT id FROM sessions WHERE NOT {}) s ON s.id=m.session_id
          WHERE r.channel=?1 AND r.message_id=?2 AND r.conversation=?3
+           AND (?4 IS NULL OR m.session_id=?4)
            AND ((r.direction='in' AND m.role='user') OR (r.direction='out' AND m.role='assistant'))
            AND m.hidden=0 AND m.undone_at IS NULL AND COALESCE(m.delivery_pending,0)=0
            AND m.notice_kind IS NOT 'turn_failure'", crate::session::STUCK_USER_CLEAR),
-        params![channel, platform_id, conversation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        params![channel, platform_id, conversation, exact_session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional().ok()??;
     if base_conversation(&session) != conversation { return None; }
     let body = crate::session_notice::strip_envelope(&raw);
@@ -88,6 +89,11 @@ pub(crate) async fn with_quoted_message<F: std::future::Future>(
 }
 
 /// Resolve only at prompt composition, keeping the host frame out of user text.
+pub(crate) async fn current_context_in_session(home: &Path, session: &str) -> crate::session_notice::PreparedPrompt {
+    if let Some(context) = crate::googlechat::quote::current_context(home, session).await { return context; }
+    current_context(home).await
+}
+
 pub(crate) async fn current_context(home: &Path) -> crate::session_notice::PreparedPrompt {
     let coordinates = CURRENT_QUOTE.try_with(Clone::clone).ok().flatten();
     match coordinates {
@@ -154,7 +160,14 @@ pub(crate) async fn quoted(home: &Path, channel: &str, conversation: &str, platf
     let (home, channel, conversation, platform_id) = (
         home.to_path_buf(), channel.to_owned(), conversation.to_owned(), platform_id.to_owned(),
     );
-    tokio::task::spawn_blocking(move || quoted_blocking(&home, &channel, &conversation, &platform_id))
+    tokio::task::spawn_blocking(move || quoted_blocking(&home, &channel, &conversation, &platform_id, None))
+        .await.ok().flatten()
+}
+
+/// Google Chat additionally pins the routed session, including its agent bucket.
+pub(crate) async fn quoted_in_session(home: &Path, conversation: &str, platform_id: &str, session: &str) -> Option<QuotedRow> {
+    let (home, conversation, platform_id, session) = (home.to_path_buf(), conversation.to_owned(), platform_id.to_owned(), session.to_owned());
+    tokio::task::spawn_blocking(move || quoted_blocking(&home, "googlechat", &conversation, &platform_id, Some(&session)))
         .await.ok().flatten()
 }
 

@@ -73,3 +73,12 @@ Fact IDs and cursors are opaque and bound to the caller. Cursors expire with the
 Lookup requires an exact message key within the same channel account and base conversation. Hidden, undone, pending, cleared, or unmapped messages are unavailable. Group messages that do not address the bot are not newly recorded. The shared encoder strips notice envelopes, masks link codes and verification codes, and frames excerpts as data with one escaping pass and a 2000-byte limit. Quoted text never gains trusted-notice provenance.
 
 Legacy receipts without an account scope are not backfilled. LINE scopes keys with an irreversible digest of the channel token, so token rotation makes earlier receipts unavailable. WhatsApp scopes keys by receiving phone-number ID. Targeted tests and live platform acceptance remain unverified.
+## Google Chat quoted messages
+
+| Source | Resolution and limits |
+|---|---|
+| `message.quotedMessageMetadata.name` | Validated snapshot → local receipt → one `spaces.messages.get` with the receiving app's credentials. The full `spaces/<id>/messages/<id>` name, space, thread and routed session must match. |
+
+Local receipts bind the exact service-account email and resource name to a visible, delivered session row. Hidden, undone, pending, cleared and legacy unscoped receipts do not expose content through the API fallback. Snapshots and API responses without a local receipt require an exact message name and thread, a canonical human sender, and `createTime` at or after the current session's creation. Bot messages require a local receipt proving the sending app; another app's bot message is unavailable. A missing configuration or changed service-account identity blocks remote lookup.
+
+Quotes are prompt-only data, passed once through the shared untrusted quote encoder (2,000-byte escaped body cap), with notice envelopes removed and linking codes and verification codes hidden. They never become trusted notices or extra stored user messages. Lookup failure uses `〔使用者引用了一則較早的訊息，內容無法取得〕`. Requests have a five-second total timeout, a 256 KiB response cap and no redirects. Snapshot field availability and real Google Chat quoting remain unverified.
