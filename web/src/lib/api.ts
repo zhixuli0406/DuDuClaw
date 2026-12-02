@@ -6906,6 +6906,9 @@ export interface ChatSessionSummary {
   channel?: string;
   read_only?: boolean;
   title_masked?: boolean;
+  own_channel?: boolean;
+  continue_available?: boolean;
+  history_from?: string;
   session_id: string;
   agent_id: string;
   /** Auto-generated title following the discussion (background titler);
@@ -6941,9 +6944,18 @@ export interface ChatSessionMessage {
   id?: number;
 }
 
+export interface ContinuedConversation {
+  session_id: string;
+  channel: string;
+}
+
 export interface ChatSessionHistory {
   read_only?: boolean;
-  privacy_mode?: 'own' | 'masked';
+  privacy_mode?: 'own' | 'masked' | 'own_channel' | 'full_channel';
+  own_channel?: boolean;
+  continue_available?: boolean;
+  history_from?: string;
+  continued_from?: ContinuedConversation;
   channel?: string;
   ner?: boolean;
   session_id: string;
@@ -7449,6 +7461,8 @@ export const api = {
    *  dashboard RPC (authz enforced server-side — a non-admin caller must pass a
    *  visible `agent_id`; other agents' sessions are never returned). */
   chatSessions: {
+    continue: (sessionId: string) =>
+      client.call('chat.sessions.continue', { session_id: sessionId }) as Promise<{ session_id: string; agent_id: string; continued_from: ContinuedConversation }>,
     /** `archived: true` (RM-173) lists only the caller's archived conversations. */
     list: (params: { agent_id?: string; limit?: number; archived?: boolean }) =>
       client.call('chat.sessions.list', params) as Promise<{ sessions: ChatSessionSummary[] }>,

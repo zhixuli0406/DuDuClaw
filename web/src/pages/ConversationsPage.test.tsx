@@ -306,3 +306,24 @@ it('opens exactly once for a title click, Enter, Space and a parent-row click', 
     act(() => { useConversationsStore.setState({ resume: originalResume }); });
   }
 });
+
+it('shows the server generic title, source and binding cutoff for own chat-app DMs', async () => {
+  vi.spyOn(api.chatSessions, 'list').mockResolvedValue({ sessions: [{
+    session_id: `view:v1:s:${'b'.repeat(64)}`, agent_id: 'sales', title: 'Telegram conversation',
+    last_active: '2026-12-02T10:00:00Z', turns: 2, tokens: 0, channel: 'telegram',
+    own_channel: true, read_only: true, continue_available: true, history_from: '2026-12-02T00:00:00Z',
+  }] });
+  renderWithProviders(<ConversationsPage />);
+  expect(await screen.findByText('Telegram conversation')).toBeInTheDocument();
+  expect(screen.getByText('Telegram')).toBeInTheDocument();
+  expect(screen.getByText(/Only showing content since/)).toBeInTheDocument();
+  expect(screen.queryByText(en['boundHistory.label'])).not.toBeInTheDocument();
+});
+
+it('uses the existing empty state when disabled own-channel history yields no rows', async () => {
+  vi.spyOn(api.chatSessions, 'list').mockResolvedValue({ sessions: [] });
+  renderWithProviders(<ConversationsPage />);
+  expect(await screen.findByText(en['webchat.history.empty'])).toBeInTheDocument();
+  expect(screen.queryByText('Telegram conversation')).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Continue on the web' })).not.toBeInTheDocument();
+});

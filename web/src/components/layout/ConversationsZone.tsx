@@ -1,3 +1,4 @@
+import { conversationTitle, conversationCutoff } from '@/lib/conversation-title';
 import { useEffect } from 'react';
 import { NavLink, useNavigate } from 'react-router';
 import { useIntl } from 'react-intl';
@@ -126,13 +127,13 @@ export function ConversationsZone({
             shown.map((s) => {
               const channel = sessionChannel(s.session_id, s.channel);
               const title =
-                (s.read_only ? intl.formatMessage({id:'boundHistory.label'}) : s.title) || intl.formatMessage({ id: 'webchat.history.untitled', defaultMessage: '(Untitled)' });
+                conversationTitle(s, intl);
               return (
                 <SidebarMenuItem key={s.session_id}>
                   <button
                     type="button"
                     onClick={() => void open(s)}
-                    title={`${title} · ${channel ? `${channel.label} · ` : ''}${timeAgo(s.last_active)}`}
+                    title={`${title}${s.own_channel && conversationCutoff(s.history_from, intl) ? ` · ${conversationCutoff(s.history_from, intl)}` : ''} · ${channel ? `${channel.label} · ` : ''}${timeAgo(s.last_active)}`}
                     className={cn(
                       sidebarMenuButtonVariants({ size: 'default' }),
                       'px-2 text-left',
@@ -140,7 +141,7 @@ export function ConversationsZone({
                         'bg-sidebar-accent font-medium text-sidebar-accent-foreground',
                     )}
                   >
-                    <span className="min-w-0 flex-1 truncate">{title}</span>
+                    <span className="min-w-0 flex-1 truncate">{title}{s.own_channel && conversationCutoff(s.history_from, intl) && <span className="block truncate text-xs text-muted-foreground">{conversationCutoff(s.history_from, intl)}</span>}</span>
                     {/* Cross-channel sessions (LINE / Telegram / …) are only
                         visible to admins; the badge says where the thread
                         lives so a Web reply isn't sent into the wrong place. */}

@@ -1,7 +1,7 @@
 import { create } from 'zustand';
-import { api, type ChatSessionHistory, type ChatSessionSummary } from '@/lib/api';
+import { api, type ContinuedConversation, type ChatSessionHistory, type ChatSessionSummary } from '@/lib/api';
 import { client } from '@/lib/ws-client';
-import { isConversationSession } from '@/lib/session-channel';
+import { isConversationSession, sessionChannel } from '@/lib/session-channel';
 import { hasMinRole } from '@/lib/roles';
 import { useAgentsStore } from './agents-store';
 import { useAuthStore } from './auth-store';
@@ -19,6 +19,11 @@ interface ConversationsState {
   readonly viewLoading: boolean;
   readonly viewError: boolean;
   readonly readOnlyView: ChatSessionHistory | null;
+  readonly continuing: boolean;
+  readonly continueError: boolean;
+  readonly viewIssue: 'missing' | 'changed' | null;
+  readonly continuedFrom: ContinuedConversation | null;
+  continueOnWeb: () => Promise<boolean>;
   fetch: () => Promise<void>;
   resume: (session: ChatSessionSummary) => Promise<boolean>;
   refreshView: () => Promise<void>;
@@ -54,6 +59,13 @@ function validExternal(history: ChatSessionHistory): boolean {
     return part.t === 'attachment' && (part.kind === 'file' || part.kind === 'image') && !part.name;
   }));
 }
+function validOwnChannel(history: ChatSessionHistory): boolean {
+  if (!history.channel || history.channel === 'webchat' || !isConversationSession(history.session_id, history.channel)) return false;
+  if (history.privacy_mode === 'own_channel' && !Number.isFinite(Date.parse(history.history_from ?? ''))) return false;
+  return history.messages.every(message => ['user', 'assistant', 'system'].includes(message.role)
+    && typeof message.content === 'string' && Number.isFinite(Date.parse(message.timestamp))
+    && (history.privacy_mode !== 'own_channel' || Date.parse(message.timestamp) >= Date.parse(history.history_from!)));
+}
 /** Call only after checking the exact history session. A lost acknowledgement
  * can recover through the client id persisted with the user row. */
 function storedUserIndex(local: ChatMessage, rows: readonly { id?: number; role: string; client_msg_id?: string | null }[]): number {
@@ -68,7 +80,7 @@ function storedUserIndex(local: ChatMessage, rows: readonly { id?: number; role:
   return match;
 }
 
-const emptyView = { viewOnly: false, viewLoading: false, viewError: false, readOnlyView: null } as const;
+const emptyView = { viewOnly: false, viewLoading: false, viewError: false, readOnlyView: null, continuing: false, continueError: false, viewIssue: null, continuedFrom: null } as const;
 export const useConversationsStore = create<ConversationsState>((set, get) => {
   client.subscribe('chat.sessions.updated', () => { void get().fetch(); });
   return {
@@ -98,7 +110,7 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
       const ticket = ++resumeEpoch;
       const key = scopeKey();
       lastTarget = session;
-      set({ viewOnly: true, viewLoading: true, viewError: false, readOnlyView: null });
+      set({ ...emptyView, viewOnly: true, viewLoading: true });
       try {
         const hist = await api.chatSessions.history(session.session_id);
         if (ticket !== resumeEpoch || key !== scopeKey()) return false;
@@ -106,6 +118,11 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
         const opaque = /^view:v1:s:[a-f0-9]{64}$/.test(hist.session_id);
         const ownAlias = /^view:v1:s:[a-f0-9]{64}$/.test(session.session_id) && hist.privacy_mode==='own' && hist.channel==='webchat' && !hist.read_only;
         if (hist.session_id !== session.session_id && !ownAlias && (!hist.read_only || !opaque || session.session_id.startsWith('view:'))) throw new Error('invalid history');
+        const sessionSource = sessionChannel(hist.session_id);
+        const requestedSource = sessionChannel(session.session_id, session.channel);
+        const channelHistory = sessionSource ? sessionSource.key !== 'webchat'
+          : requestedSource !== null && requestedSource.key !== 'webchat';
+        if (channelHistory && hist.read_only !== true) throw new Error('channel must be read-only');
         const owner = hist.agent_id;
         selectingForResume = true;
         try {
@@ -123,24 +140,52 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
         }
         finally { selectingForResume = false; }
         if (hist.read_only === true) {
-          if (!opaque || !validExternal(hist)) throw new Error('invalid masked history');
+          const masked = hist.privacy_mode === 'masked';
+          const ownChannel = hist.privacy_mode === 'own_channel';
+          const fullChannel = hist.privacy_mode === 'full_channel';
+          if (masked ? !opaque || !validExternal(hist)
+            : !(ownChannel || fullChannel) || (ownChannel && !opaque) || !validOwnChannel(hist)) throw new Error('invalid channel history');
           // Keep the interactive socket on its own session. A view handle is
           // never a resume target or an authority for citations/action cards.
           lastTarget = { ...session, session_id: hist.session_id, title: '', read_only: true };
           set({ viewOnly: true, viewLoading: false, viewError: false, readOnlyView: hist });
         } else {
           useChatStore.getState().resumeSession(hist.session_id, historyToMessages(hist.messages));
-          set({ ...emptyView });
+          set({ ...emptyView, continuedFrom: hist.continued_from ?? null });
           const id = hist.session_id;
           void fetchSessionCitations(id).then(rows => {
             if (ticket === resumeEpoch && rows.length > 0) useChatStore.getState().applyHistoryCitations(id, rows);
           });
         }
         return true;
-      } catch {
-        if (ticket === resumeEpoch) set({ viewOnly: true, viewLoading: false, viewError: true, readOnlyView: null });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : '';
+        if (ticket === resumeEpoch && key === scopeKey()) set({ viewOnly: true, viewLoading: false, viewError: true, readOnlyView: null,
+          viewIssue: reason === 'session not found' ? 'missing' : reason === 'history authority changed; refresh' ? 'changed' : null });
         return false;
       }
+    },
+    continueOnWeb: async () => {
+      const source = get().readOnlyView;
+      if (!source?.continue_available || get().continuing || source.privacy_mode === 'masked') return false;
+      const ticket = resumeEpoch;
+      const key = scopeKey();
+      const previousTarget = lastTarget;
+      set({ continuing: true, continueError: false });
+      try {
+        const result = await api.chatSessions.continue(source.session_id);
+        if (ticket !== resumeEpoch || key !== scopeKey()) return false;
+        if (result.agent_id !== source.agent_id || !result.session_id.startsWith('webchat:')) throw new Error('invalid continuation');
+        const opened = await get().resume({ session_id: result.session_id, agent_id: result.agent_id,
+          title: '', channel: 'webchat', last_active: '', turns: 0, tokens: 0 });
+        if (opened) { void get().fetch(); return true; }
+        if (resumeEpoch !== ticket + 1 || key !== scopeKey()) return false;
+      } catch {
+        if (ticket !== resumeEpoch || key !== scopeKey()) return false;
+      }
+      lastTarget = previousTarget;
+      set({ ...emptyView, viewOnly: true, readOnlyView: source, continueError: true });
+      return false;
     },
     refreshReconnected: async () => {
       const before = useChatStore.getState();
@@ -167,6 +212,7 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
           const updated = historyToMessages(hist.messages);
           // A disconnected stream has no reliable progress state. An unanswered
           // persisted user row uses the existing bounded history poll instead.
+          set({ continuedFrom: hist.continued_from ?? null });
           useChatStore.setState({ messages: updated, isStreaming: false, activeMessageId: null,
             thinking: null, steps: [], stepTree: [], phase: 'idle', viseme: REST_VISEME, lastCompletedReplyId: null });
           void fetchSessionCitations(sessionId).then(rows => {
