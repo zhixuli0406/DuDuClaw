@@ -652,6 +652,8 @@ fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Ta
     })?;
     match file {
         RawFile::Config => {
+            crate::approval::confirm_policy::refuse_subtable_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
             super::chat_admin_settings_rpc::refuse_subtable_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
             super::config_schema::check_config_types_with_stored(text, &table, stored)?;
@@ -1937,6 +1939,22 @@ OPENAI_API_KEY = "sk-env-secret"
         assert!(err.contains("line 2"), "{err}");
         let err = validate_raw(&RawFile::Config, "a = 1\nb = \n").unwrap_err();
         assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn raw_editor_cannot_write_confirm_policy() {
+        let empty = toml::Table::new();
+        let stored: toml::Table = "[approval.confirm_policy]\nmail_external='approver'".parse().unwrap();
+        for text in ["[approval.confirm_policy]\nmail_external='owner'",
+            "[approval.confirm_policy.agents.alice]\nmail_external='owner'",
+            "approval.confirm_policy.mail_external='owner'", ""] {
+            if !text.is_empty() {
+                assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&stored)).is_err());
+        }
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            "log_level='debug'\n[approval.confirm_policy]\nmail_external='approver'", Some(&stored)).is_ok());
     }
 
     #[test]

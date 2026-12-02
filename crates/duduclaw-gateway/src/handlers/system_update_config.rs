@@ -39,6 +39,9 @@ impl MethodHandler {
         // v1.68: the contract names parameters after their TOML path and may
         // send them nested; map those onto the flat names this handler reads.
         let params = super::system_update_config_v168::normalize_legacy_aliases(params);
+        if let Err(error) = crate::approval::confirm_policy::refuse_generic_change(&params) {
+            return WsFrame::error_response("", &error);
+        }
         let config_path = self.home_dir.join("config.toml");
         // Read the text (not just the table) so the commit below can refuse
         // to overwrite a file another writer changed in the meantime. A

@@ -7,6 +7,7 @@ use super::{category, Category};
 use super::super::{ApprovalRecord, ConversationAudience, DecisionContext, RequestKind,
     action_grant::ActionGrant};
 use crate::google_workspace::drive_write_policy::{self, ApprovalMode};
+use super::super::confirm_policy::{self, ConfirmMode};
 
 /// Produced only after live identity and binding checks. This is not a stored
 /// grant: decision and consumption must re-run eligibility.
@@ -19,6 +20,21 @@ pub(crate) struct OwnerProof {
 impl OwnerProof {
     pub(crate) fn user_id(&self) -> &str { &self.user_id }
     pub(crate) fn category(&self) -> Category { self.category }
+}
+
+/// Creation preflight; final record eligibility uses the same live policy.
+pub(crate) fn owner_tool_enabled(home: &Path, agent: &str, tool: &str) -> bool {
+    let Some(category) = super::category::category_for_tool(tool) else { return false; };
+    let policy = confirm_policy::load(home);
+    if policy.forbid_self_approval { return false; }
+    if category == Category::DriveWrite {
+        let Some(action) = drive_write_policy::action_for_tool(tool) else { return false; };
+        let drive = drive_write_policy::load(home);
+        // Preserve RM-131's independent member/two-person workflow and scope.
+        drive.action_enabled(action) && drive.approval_for(action) == ApprovalMode::Member
+    } else {
+        policy.mode(agent, category) == ConfirmMode::Owner
+    }
 }
 
 /// Shared with the legacy requester-mail route. Never resolve display names,
@@ -47,50 +63,6 @@ pub(crate) fn requester_user(home: &Path, context: &DecisionContext, agent: &str
     Some(uid)
 }
 
-/// Only a genuinely absent file uses the owner-selected factory defaults.
-/// Dangling symlinks, unreadable files and malformed sections deny.
-fn config(home: &Path) -> Option<toml::Table> {
-    let path = home.join("config.toml");
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            && std::fs::symlink_metadata(&path)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Some(toml::Table::new()),
-        Err(_) => return None,
-    };
-    raw.parse().ok()
-}
-
-/// P1 uses fixed defaults. P12 replaces this adapter with the validated policy
-/// table. A present table must not silently fall back to wider factory values.
-fn owner_policy(home: &Path, category: Category, tool: &str) -> Option<()> {
-    let config = config(home)?;
-    if let Some(approval) = config.get("approval") {
-        let approval = approval.as_table()?;
-        if approval.get("forbid_self_approval").map(|v| v.as_bool()).unwrap_or(Some(false))?
-            || approval.contains_key("confirm_policy") {
-            return None;
-        }
-    }
-    let mail_enabled = match config.get("security") {
-        None => true,
-        Some(security) => security.as_table()?.get("mail_requester_approval")
-            .map(|v| v.as_bool()).unwrap_or(Some(true))?,
-    };
-    match category {
-        Category::MailExternal | Category::MailInternal => mail_enabled.then_some(()),
-        Category::ChatOnBehalf | Category::OdooMessage => Some(()),
-        Category::DriveWrite => {
-            let action = drive_write_policy::action_for_tool(tool)?;
-            let policy = drive_write_policy::load(home);
-            // Do not turn the existing two-person workflow into one-person approval.
-            (policy.action_enabled(action) && policy.approval_for(action) == ApprovalMode::Member)
-                .then_some(())
-        }
-        Category::ExternalApi | Category::Delete | Category::Purchase => None,
-    }
-}
-
 /// RM-143 receipts cannot acquire owner authority. Read only: never create or
 /// migrate an approval database while checking eligibility. Missing/corrupt
 /// receipt storage cannot prove that the card is outside RM-143.
@@ -112,7 +84,7 @@ pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> Option<OwnerProof> 
     }
     let category = category(rec)?;
     let tool = rec.payload["name"].as_str()?;
-    owner_policy(home, category, tool)?;
+    if !owner_tool_enabled(home, &rec.agent_id, tool) { return None; }
     let binding = rec.binding.as_ref()?;
     if !matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled")
         || binding.actor_principal != rec.agent_id || binding.resume_handler != "live_only_v1"
