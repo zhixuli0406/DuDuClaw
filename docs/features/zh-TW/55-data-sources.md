@@ -286,6 +286,16 @@ enabled = true
 
 草稿產生的命中,`rule_id` 會帶草稿自己的 `id`,方便 UI 統計「這條規則 · N 處」。其他一切——內建規則集、欄位規則——回報方式跟以前完全一樣。一份無效的草稿會讓整次呼叫報錯,絕不會只跑一部分:一次預覽如果悄悄丟掉一條規則,回報的涵蓋範圍就會跟存檔後的規則集實際能做到的不一樣。
 
+### 跨對話一致代碼
+
+內建個資類別預設仍是每段對話各自一組代碼。管理員可以透過 `redaction.consistency.set` 逐類別開啟跨對話一致，預設範圍為 `employee`，不同 AI 員工仍使用不同代碼。既有規則的 `cross_session_stable = true` 保持原有行為；有效條件是規則已開啟，或類別列在 `consistency.categories` 中。
+
+`redaction.consistency.get` 回傳 `consistency`、`effective_scope`、目前設定的 `hash` 與 `risk_notice`。設定操作以 `{ expected_hash, scope: "employee" | "organization", categories: [...], acknowledge_risk?: true }` 取代整份一致性設定。類別代號須符合 `[A-Z0-9_]{1,32}`，最多 32 項。每次儲存全公司範圍都須確認風險，伺服器會把已驗證的管理員 ID 與 RFC3339 時間寫入 `organization_ack`，不接受呼叫端自行提供紀錄。原始編輯器、`system.update_config`、`redaction.update` 與一般設定寫入器均拒絕變更此區塊。本工作包尚未包含設定畫面。
+
+全公司範圍讓不同員工能辨識同一筆資料，也能在既有還原權限允許時還原共用代碼。代碼金鑰位於 `<home>/redaction/org/token.key`（Unix 權限 0600），與各員工的加密金鑰分開。執行期讀不到金鑰或金鑰無效時會失敗關閉。確認紀錄缺漏或格式錯誤時，範圍退回員工，並在每個行程記一次 `consistency_scope_unacknowledged`。設定影響新產生的代碼；既有保管庫紀錄保留原範圍直到到期。
+
+文字規則與欄位規則須同時啟用跨對話一致，且類別與正規化後的值相同，才會產生同一代碼。保管庫保存原文，不是用來計算 HMAC 的正規化值。同一員工重複寫入同一筆對照時保留最後一次的原文格式；全公司查找依固定順序選取符合條件的紀錄，可能還原成另一位員工曾保存的格式。
+
 ### RPC
 
 | 方法 | 參數 | 回傳 |

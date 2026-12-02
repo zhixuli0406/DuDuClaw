@@ -12,6 +12,17 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — token consistency scopes (195-P5)
+
+- `duduclaw-redaction/src/config.rs` 新增 `ConsistencyConfig`、`ConsistencyScope`、`OrganizationAck`。`categories=[]`、`scope="employee"`；類別代號限制為 `[A-Z0-9_]{1,32}`、最多 32 項，錯誤型別、未知 scope／鍵值拒絕解析。`organization_ack` 缺漏、欄位不符、空白身分或無效 RFC3339 時間均視為未確認，organization 收窄為 employee。
+- `pipeline.rs::mint_token` 共用文字與欄位流程：`stable = rule.cross_session_stable || categories 包含 category`；非 stable 沿用 conversation salt，stable 依有效範圍選 employee／organization salt。`with_consistency` 每行程最多記一次 `consistency_scope_unacknowledged`，事件不含值、代碼或金鑰。未選類別維持每對話；舊規則 flag 維持原意。切換設定只影響新代碼，舊 vault 列不重寫。
+- `manager.rs` 在已確認公司範圍載入既有 `<home>/redaction/org/token.key`；`vault/key.rs::{initialize_organization,load_organization}` 將公司 root 與 `keys/organization.key` 員工 root 分開。專用 RPC 首次啟用時以 advisory lock／create_new 建立，Unix 0600；執行期不重建遺失金鑰，無效長度、檔案／目錄 symlink 或錯誤 Unix 權限拒絕。公司 root 僅導出 stable HMAC salt，加密仍使用各列員工的 root／key_gen。金鑰內容不進入回應與日誌。
+- `handlers/redaction_consistency_rpc.rs` 新增 Admin-only `redaction.consistency.get`（設定、有效範圍、config hash、風險說明）及 `redaction.consistency.set`。set 收 `{ expected_hash, scope, categories, acknowledge_risk? }`，完整取代子表；每次 organization 儲存都要求確認，`organization_ack={by,at}` 僅由伺服器寫入。入口及 CAS／config lock 內均重驗目前 Admin；key／manager 建立失敗不發布設定。成功後替換 live manager，記錄 `redaction_consistency_changed`。
+- `config_commit.rs::commit_redaction_consistency_table` 的例外只能改這個子表，其餘設定及確認閘維持。一般 `config_commit`（含 local、boot adapter）、原始編輯器、`system.update_config`、`redaction.update` 拒絕新增／變更／刪除 consistency；JSON patch 的 nested／dotted／null 形式也拒絕。整份 TOML 的無關設定修改可原樣保留該子表。
+- `vault/store.rs::matching_rows` 統一 lookup、receipt、reveal-counter 選列：多列只接受全部都是 organization、cross-session、無 session，且 category／restore_scope 相同；允許不同員工、rule_id、加密 root 及原文格式。排序沿用精確員工／session 優先，再依 created_at 降冪、agent_id／session_id 排序。receipt 綁定全部有序列的密文與 metadata，完全不解密、不載入金鑰；新增、刪除、替換任一列即改變 receipt，reveal counter 不影響。混合範圍、權限衝突、錯誤世代拒絕；receipt 另拒絕到期／超過 64 KiB 密文的列。每個 token 最多接受 1024 列，超量失敗關閉。既有一般還原不套用 receipt 的密文大小限制。
+- 實測：`cargo test -p duduclaw-redaction config`：17 passed；`cargo test -p duduclaw-redaction pipeline::tests::cross_session`：6 passed（16 組 scope／ack／rule／category 條件、跨員工還原與 receipt、未確認事件每行程一次）；`cargo test -p duduclaw-redaction vault`：42 unit + 1 integration passed。均 0 failed。
+- Gateway 精確篩選：`cargo test -p duduclaw-gateway redaction_consistency`，涵蓋專用 RPC、角色與偽造確認紀錄、CAS、損壞金鑰、generic RPC／raw／config commit 拒絕及 boot poison。**未執行**：依交辦不編譯／測試 gateway 或 CLI；RPC 活測、多 gateway 行程寫入競態及 Windows／Linux 原生驗收留給整合者。未做自審或安全審查，未提交。設定 UI 不屬本包，CHANGELOG 等 UI 交付再更新；三語 `55-data-sources.md` 已同步本包 API 與行為。
+
 ## Unreleased — member self-create Admin RPCs (216-P3)
 
 - `handlers/self_create_admin_rpc.rs` 實作 `templates.self_create.{get,set_settings,preview,open,close}`，全部只限企業版、目前在職 Admin，且必須能讀取 users.db。`dispatch_core.rs` 明列五個方法並要求 Admin；`gates.rs` 明列企業版限制；`dashboard_scope.rs` 將整個 `templates.self_create` 命名空間的角色下限設為 Admin，未知方法不放行。

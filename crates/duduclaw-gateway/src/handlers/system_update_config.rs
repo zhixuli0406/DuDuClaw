@@ -27,6 +27,9 @@ impl MethodHandler {
     /// Only allows safe, non-sensitive fields: `log_level`, `rotation_strategy`.
     /// Uses atomic write (temp + rename) and never touches token/key fields.
     pub(crate) async fn handle_system_update_config(&self, mut params: Value, ctx: &UserContext) -> WsFrame {
+        if let Err(error) = super::redaction_consistency_rpc::refuse_generic_change(&params) {
+            return WsFrame::error_response("", &error);
+        }
         if params.as_object().is_some_and(|fields| fields.keys().any(|key| key.split('.').next() == Some("member_self_create"))) {
             return WsFrame::error_response("", super::self_create_admin_rpc::SETTINGS_ONLY);
         }

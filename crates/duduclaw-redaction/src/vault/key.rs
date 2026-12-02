@@ -78,6 +78,52 @@ pub fn load_or_generate(agent_id: &str, key_dir: &Path) -> Result<[u8; KEY_LEN]>
     Ok(key)
 }
 
+/// Load the existing company token root. Runtime reads never regenerate it.
+pub fn load_organization(redaction_dir: &Path) -> Result<[u8; KEY_LEN]> {
+    let dir = redaction_dir.join("org");
+    let path = dir.join("token.key");
+    let dir_meta = fs::symlink_metadata(&dir)?;
+    let meta = fs::symlink_metadata(&path)?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink()
+        || !meta.is_file() || meta.file_type().is_symlink() || meta.len() != KEY_LEN as u64
+    {
+        return Err(RedactionError::crypto("invalid organization token key file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            return Err(RedactionError::crypto("organization token key requires mode 0600"));
+        }
+    }
+    load("token", &dir)
+}
+
+/// Only the dedicated, acknowledged Admin operation initializes this root.
+/// Serialize competing gateway processes so they cannot observe a partial key.
+pub fn initialize_organization(redaction_dir: &Path) -> Result<()> {
+    let dir = redaction_dir.join("org");
+    fs::create_dir_all(&dir)?;
+    let meta = fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(RedactionError::crypto("invalid organization token directory"));
+    }
+    let path = dir.join("token.key");
+    duduclaw_core::with_file_lock(&path, || Ok((|| -> Result<()> {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => { load_organization(redaction_dir)?; }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut root = [0u8; KEY_LEN];
+                SystemRandom::new().fill(&mut root)
+                    .map_err(|_| RedactionError::crypto("organization key generation failed"))?;
+                write_key_secure(&path, &root)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    })()))?
+}
+
 /// Compute the key file path for an agent.
 pub fn key_path(agent_id: &str, key_dir: &Path) -> PathBuf {
     key_dir.join(format!("{agent_id}.key"))
@@ -129,6 +175,43 @@ fn write_key_secure(path: &Path, key: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn organization_key_separate_secure_persistent_and_fail_closed() {
+        let tmp = TempDir::new().unwrap();
+        assert!(load_organization(tmp.path()).is_err());
+        initialize_organization(tmp.path()).unwrap();
+        let first = load_organization(tmp.path()).unwrap();
+        initialize_organization(tmp.path()).unwrap();
+        assert_eq!(load_organization(tmp.path()).unwrap(), first);
+        let employee = load_or_generate("organization", &tmp.path().join("keys")).unwrap();
+        assert_ne!(first, employee);
+        let path = tmp.path().join("org/token.key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_organization(tmp.path()).is_err());
+            assert!(initialize_organization(tmp.path()).is_err());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::write(&path, b"invalid").unwrap();
+        assert!(load_organization(tmp.path()).is_err());
+        assert!(initialize_organization(tmp.path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn organization_key_concurrent_initialization() {
+        let tmp = TempDir::new().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| initialize_organization(tmp.path()).unwrap());
+            }
+        });
+        assert!(load_organization(tmp.path()).is_ok());
+    }
 
     #[test]
     fn generates_then_reads_back() {

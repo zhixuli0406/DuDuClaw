@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::audit::{AuditEvent, AuditSink};
-use crate::config::{SourceMode, SourcePolicy};
+use crate::config::{ConsistencyConfig, ConsistencyScope, SourceMode, SourcePolicy};
 use crate::engine::RuleEngine;
 use crate::error::{RedactionError, Result};
 use crate::rules::json_path::MAX_PATH_DEPTH;
@@ -63,6 +63,8 @@ pub struct RedactionPipeline {
     session_id: Option<String>,
     session_salt: [u8; 32],
     stable_salt: [u8; 32],
+    organization_salt: Option<[u8; 32]>,
+    consistency: ConsistencyConfig,
 
     source_policy: SourcePolicy,
     vault_ttl_hours: i64,
@@ -94,9 +96,27 @@ impl RedactionPipeline {
             session_id,
             session_salt: token::derive_session_salt(agent_key, &session_label),
             stable_salt: token::derive_stable_salt(agent_key),
+            organization_salt: None,
+            consistency: ConsistencyConfig::default(),
             source_policy,
             vault_ttl_hours,
         }
+    }
+
+    /// Apply validated company policy. A confirmed organization scope without
+    /// its existing root is an error; never silently mint employee tokens.
+    pub fn with_consistency(mut self, config: ConsistencyConfig, organization_key: Option<&[u8; 32]>) -> Result<Self> {
+        config.validate()?;
+        self.organization_salt = None;
+        if config.effective_scope() == ConsistencyScope::Organization {
+            let root = organization_key.ok_or_else(|| RedactionError::crypto("organization token key unavailable"))?;
+            self.organization_salt = Some(token::derive_stable_salt(root));
+        } else if config.scope == ConsistencyScope::Organization {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| self.audit.emit(AuditEvent::ConsistencyScopeUnacknowledged));
+        }
+        self.consistency = config;
+        Ok(self)
     }
 
     pub fn agent_id(&self) -> &str {
@@ -206,26 +226,29 @@ impl RedactionPipeline {
         source: &Source,
         path: Option<String>,
     ) -> Result<Token> {
-        // Per-session unless the rule is cross-session-stable.
-        let salt = if rule.cross_session_stable() {
-            &self.stable_salt[..]
+        let stable = self.consistency.stable(rule.category(), rule.cross_session_stable());
+        let salt = if stable {
+            self.organization_salt.as_ref().unwrap_or(&self.stable_salt)
         } else {
-            &self.session_salt[..]
+            &self.session_salt
         };
+        let token_scope = if !stable { "" }
+            else if self.organization_salt.is_some() { "organization" }
+            else { "employee" };
         // Canonicalise only the HMAC input. Keep the existing salt derivation
         // and unprefixed HMAC so already-canonical values retain their tokens.
         let normalized = crate::normalize::normalize(rule.category(), original);
         let hash = token::session_hash(salt, normalized.as_bytes());
         let tok = Token::new(rule.category(), &hash)?;
 
-        let session_for_vault = if rule.cross_session_stable() {
+        let session_for_vault = if stable {
             None
         } else {
             self.session_id.as_deref()
         };
 
         // Persist mapping (fail-closed: the caller must drop the payload).
-        self.vault.insert_mapping(
+        self.vault.insert_mapping_with_scope(
             tok.as_str(),
             original,
             &self.agent_id,
@@ -233,8 +256,9 @@ impl RedactionPipeline {
             rule.category(),
             rule.id(),
             rule.restore_scope(),
-            rule.cross_session_stable(),
+            stable,
             self.vault_ttl_hours,
+            token_scope,
         )?;
 
         let (source_category, source_detail) = source_meta(source);
@@ -770,6 +794,122 @@ mod tests {
             24,
         );
         (pipeline, tmp)
+    }
+
+    #[test]
+    fn cross_session_unacknowledged_audit_once_per_process() {
+        const CHILD: &str = "DUDUCLAW_TEST_CONSISTENCY_AUDIT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::tests::cross_session_unacknowledged_audit_once_per_process"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        let audit = Arc::new(RecordingAuditSink::default());
+        for _ in 0..3 {
+            let (mut pipeline, _tmp) = build_pipeline(vec![email_rule(50)], Some("s1"));
+            pipeline.audit = audit.clone();
+            pipeline.with_consistency(ConsistencyConfig {
+                scope: ConsistencyScope::Organization, ..Default::default()
+            }, None).unwrap();
+        }
+        let events = audit.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], AuditEvent::ConsistencyScopeUnacknowledged));
+        let event = events[0].to_record();
+        assert_eq!(event["event"], "consistency_scope_unacknowledged");
+        assert_eq!(event.as_object().unwrap().len(), 2); // Event and timestamp only.
+    }
+
+    #[test]
+    fn cross_session_consistency_scope_truth_table() {
+        use crate::config::OrganizationAck;
+        for rule_stable in [false, true] {
+            for category_stable in [false, true] {
+                for scope in [ConsistencyScope::Employee, ConsistencyScope::Organization] {
+                    for ack in [false, true] {
+                        let mut rule = email_rule(50);
+                        rule.cross_session_stable = rule_stable;
+                        let (base, _tmp) = build_pipeline(vec![rule], Some("one"));
+                        let config = ConsistencyConfig {
+                            categories: if category_stable { vec!["EMAIL".into()] } else { vec![] },
+                            scope,
+                            organization_ack: ack.then(|| OrganizationAck {
+                                by: "admin".into(), at: "2026-12-02T00:00:00Z".into(),
+                            }),
+                        };
+                        let pipeline = base.with_consistency(config, Some(&[19; 32])).unwrap();
+                        let source = Source::ToolResult { tool_name: "x".into() };
+                        let output = pipeline.redact("alice@acme.com", &source).unwrap();
+                        let stable = rule_stable || category_stable;
+                        let organization = scope == ConsistencyScope::Organization && ack;
+                        let salt = if !stable { token::derive_session_salt(&[7; 32], "one") }
+                            else if organization { token::derive_stable_salt(&[19; 32]) }
+                            else { token::derive_stable_salt(&[7; 32]) };
+                        let expected = Token::new("EMAIL", &token::session_hash(&salt, b"alice@acme.com")).unwrap();
+                        assert_eq!(output.tokens_written, vec![expected]);
+                        let other = pipeline.vault.lookup_mapping(&output.redacted_text, "other", Some("two")).unwrap();
+                        assert_eq!(other.is_some(), stable && organization);
+                        let next = pipeline.vault.lookup_mapping(&output.redacted_text, "agnes", Some("two")).unwrap();
+                        assert_eq!(next.is_some(), stable);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_session_reapplying_employee_policy_discards_organization_salt() {
+        let (pipeline, _tmp) = build_pipeline(vec![email_rule(50)], Some("s1"));
+        let config: ConsistencyConfig = toml::from_str(
+            "scope='organization'\ncategories=['EMAIL']\norganization_ack={by='admin',at='2026-12-02T00:00:00Z'}"
+        ).unwrap();
+        let pipeline = pipeline.with_consistency(config, Some(&[19; 32])).unwrap()
+            .with_consistency(ConsistencyConfig { categories: vec!["EMAIL".into()], ..Default::default() }, None).unwrap();
+        let out = pipeline.redact("alice@acme.com", &Source::ToolResult { tool_name: "x".into() }).unwrap();
+        let salt = token::derive_stable_salt(&[7; 32]);
+        assert_eq!(out.tokens_written[0], Token::new("EMAIL", &token::session_hash(&salt, b"alice@acme.com")).unwrap());
+    }
+
+    #[test]
+    fn cross_session_organization_managers_share_tokens_restore_and_receipts() {
+        use crate::{ManagerPaths, RedactionConfig, RedactionManager};
+        let tmp = TempDir::new().unwrap();
+        let mut config: RedactionConfig = toml::from_str(
+            "enabled=true\nprofiles=['taiwan_strict']\n[consistency]\nscope='organization'\ncategories=['EMAIL']\norganization_ack={by='admin',at='2026-12-02T00:00:00Z'}"
+        ).unwrap();
+        // Runtime must not generate a missing organization key.
+        assert!(RedactionManager::open(config.clone(), ManagerPaths::under_home(tmp.path())).is_err());
+        assert!(!tmp.path().join("redaction/org/token.key").exists());
+        crate::vault::key::initialize_organization(&tmp.path().join("redaction")).unwrap();
+        let first = RedactionManager::open(config.clone(), ManagerPaths::under_home(tmp.path())).unwrap();
+        let second = RedactionManager::open(config.clone(), ManagerPaths::under_home(tmp.path())).unwrap();
+        let a = first.pipeline("agnes", Some("s1".into())).unwrap();
+        let b = second.pipeline("bobby", Some("s2".into())).unwrap();
+        let source = Source::ToolResult { tool_name: "x".into() };
+        let out = a.redact("alice@acme.com", &source).unwrap();
+        // Restore across employees even before the second employee mints a row.
+        assert_eq!(b.restore(&out.redacted_text, &Caller::owner("bobby"), RestoreTarget::UserChannel).unwrap(), "alice@acme.com");
+        let other = b.redact("alice@acme.com", &source).unwrap();
+        assert_eq!(out.redacted_text, other.redacted_text);
+        for p in [&a, &b] {
+            assert_eq!(p.restore(&out.redacted_text, &Caller::owner(p.agent_id()), RestoreTarget::UserChannel).unwrap(), "alice@acme.com");
+            let args = serde_json::json!({"value": out.redacted_text});
+            assert!(p.vault.mapping_receipt(&args, p.agent_id(), p.session_id()).is_ok());
+        }
+        // An unselected built-in category remains per-conversation.
+        let mobile = a.redact("0912345678", &source).unwrap();
+        assert_ne!(mobile.redacted_text, first.pipeline("agnes", Some("s3".into())).unwrap()
+            .redact("0912345678", &source).unwrap().redacted_text);
+        assert_ne!(mobile.redacted_text, b.redact("0912345678", &source).unwrap().redacted_text);
+        // Without acknowledgment, even a present organization root is ignored.
+        config.consistency.organization_ack = None;
+        let narrowed = RedactionManager::open(config, ManagerPaths::under_home(tmp.path())).unwrap();
+        let ea = narrowed.pipeline("agnes", Some("s4".into())).unwrap().redact("alice@acme.com", &source).unwrap();
+        let eb = narrowed.pipeline("bobby", Some("s5".into())).unwrap().redact("alice@acme.com", &source).unwrap();
+        assert_ne!(ea.redacted_text, eb.redacted_text);
+        assert_ne!(ea.redacted_text, out.redacted_text);
     }
 
     #[test]

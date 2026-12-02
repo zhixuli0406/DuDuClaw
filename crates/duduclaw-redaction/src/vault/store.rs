@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use chrono::Utc;
 use duduclaw_security::crypto::CryptoEngine;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{RedactionError, Result};
@@ -234,43 +234,9 @@ impl VaultStore {
         agent_id: &str,
         session_id: Option<&str>,
     ) -> Result<Option<VaultEntry>> {
-        // Only explicitly organization-scoped rows may cross agent boundaries.
-        // Decrypt with the selected row's owner, never the requesting agent.
-        let session_key = session_key(session_id);
         let row_opt = {
-            let conn = self.conn.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-            let mut stmt = conn.prepare(
-                "SELECT token, original_enc, category, rule_id, agent_id, session_id,
-                        restore_scope, cross_session, created_at, expires_at,
-                        reveal_count, last_reveal_at, expired_marker, key_gen, token_scope
-                 FROM redaction_mappings
-                 WHERE token = ?1 AND ((agent_id = ?2
-                   AND (session_id = ?3 OR cross_session = 1)) OR token_scope = 'organization')
-                 ORDER BY (agent_id = ?2 AND session_id = ?3) DESC, created_at DESC,
-                          agent_id, session_id
-                 LIMIT 1",
-            )?;
-
-            stmt.query_row(params![token, agent_id, session_key], |row| {
-                Ok(RawRow {
-                    token: row.get(0)?,
-                    original_enc: row.get(1)?,
-                    category: row.get(2)?,
-                    rule_id: row.get(3)?,
-                    agent_id: row.get(4)?,
-                    session_id: row.get(5)?,
-                    restore_scope: row.get(6)?,
-                    cross_session: row.get::<_, i64>(7)? != 0,
-                    created_at: row.get(8)?,
-                    expires_at: row.get(9)?,
-                    reveal_count: row.get(10)?,
-                    last_reveal_at: row.get(11)?,
-                    expired_marker: row.get::<_, i64>(12)? != 0,
-                    key_gen: row.get(13)?,
-                    token_scope: row.get(14)?,
-                })
-            })
-            .optional()?
+            let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
+            matching_rows(&conn, token, agent_id, session_id, false)?.into_iter().next()
         };
 
         let Some(row) = row_opt else { return Ok(None) };
@@ -312,7 +278,7 @@ impl VaultStore {
 
     /// Pin encrypted mapping identity before an approval without moving
     /// plaintext restoration before that approval. Reject missing, expired,
-    /// oversized or ambiguous matches. Ordinary egress lookup is unchanged.
+    /// oversized or ambiguous matches. Uses the same selection as restoration.
     pub fn mapping_receipt(
         &self,
         args: &serde_json::Value,
@@ -332,60 +298,28 @@ impl VaultStore {
             .conn
             .lock()
             .map_err(|_| RedactionError::vault("mapping receipt unavailable"))?;
-        let mut stmt=conn.prepare("SELECT CASE WHEN length(original_enc)<=65536 THEN original_enc ELSE NULL END,
-            category,rule_id,agent_id,session_id,restore_scope,cross_session,created_at,expires_at,expired_marker,key_gen,token_scope
-            FROM redaction_mappings WHERE token=?1 AND ((agent_id=?2 AND (session_id=?3 OR cross_session=1)) OR token_scope='organization') LIMIT 2")?;
         for token in tokens {
-            let mut rows =
-                stmt.query(params![token.as_str(), agent_id, session_key(session_id)])?;
-            let row = rows
-                .next()?
-                .ok_or_else(|| RedactionError::vault("alias mapping is missing"))?;
-            let encrypted: Option<Vec<u8>> = row.get(0)?;
-            let category: String = row.get(1)?;
-            let rule_id: String = row.get(2)?;
-            let owner: String = row.get(3)?;
-            let session: String = row.get(4)?;
-            let scope: String = row.get(5)?;
-            let cross: i64 = row.get(6)?;
-            let created: i64 = row.get(7)?;
-            let expires: i64 = row.get(8)?;
-            let expired: i64 = row.get(9)?;
-            let key_gen: i64 = row.get(10)?;
-            let token_scope: String = row.get(11)?;
-            validate_token_scope(&token_scope)?;
-            if !(0..=key::CURRENT_KEY_GEN).contains(&key_gen) {
-                return Err(RedactionError::vault("unsupported encryption key generation"));
+            let rows = matching_rows(&conn, token.as_str(), agent_id, session_id, true)?;
+            if rows.is_empty() {
+                return Err(RedactionError::vault("alias mapping is missing"));
             }
-            if encrypted.is_none()
-                || expires <= Utc::now().timestamp()
-                || expired != 0
-                || rows.next()?.is_some()
-            {
-                return Err(RedactionError::vault(
-                    "alias mapping expired, oversized or ambiguous",
-                ));
+            // Pin the entire ordered organization set. A new, removed, expired
+            // or replaced employee row invalidates the approval receipt. No
+            // plaintext is decrypted and no key is loaded before approval.
+            hash.update(&(rows.len() as u64).to_le_bytes());
+            for row in rows {
+                if row.expires_at <= Utc::now().timestamp() || row.expired_marker {
+                    return Err(RedactionError::vault("alias mapping expired"));
+                }
+                let bytes = serde_json::to_vec(&(
+                    &row.token, &row.original_enc, &row.category, &row.rule_id,
+                    &row.agent_id, &row.session_id, &row.restore_scope,
+                    row.cross_session, row.created_at, row.expires_at,
+                    row.expired_marker, row.key_gen, &row.token_scope,
+                ))?;
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(&bytes);
             }
-            // Parse the scope, but do not decrypt or authorize a reveal here.
-            // The existing egress evaluator still enforces the caller scope.
-            let _: RestoreScope = serde_json::from_str(&scope)?;
-            let bytes = serde_json::to_vec(&(
-                token.as_str(),
-                encrypted,
-                category,
-                rule_id,
-                owner,
-                session,
-                scope,
-                cross,
-                created,
-                expires,
-                expired,
-                key_gen,
-                token_scope,
-            ))?;
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(&bytes);
         }
         let digest = hash.finish();
         let mut result = [0u8; 32];
@@ -402,20 +336,14 @@ impl VaultStore {
         session_id: Option<&str>,
     ) -> Result<()> {
         let now = Utc::now().timestamp();
-        let session_key = session_key(session_id);
-        let conn = self.conn.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-        conn.execute(
-            "UPDATE redaction_mappings
-                SET reveal_count = reveal_count + 1, last_reveal_at = ?1
-              WHERE rowid = (
-                SELECT rowid FROM redaction_mappings
-                 WHERE token = ?2 AND ((agent_id = ?3 AND (session_id = ?4 OR cross_session = 1))
-                   OR token_scope = 'organization')
-                 ORDER BY (agent_id = ?3 AND session_id = ?4) DESC, created_at DESC,
-                          agent_id, session_id LIMIT 1
-              )",
-            params![now, token, agent_id, session_key],
-        )?;
+        let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
+        if let Some(row) = matching_rows(&conn, token, agent_id, session_id, false)?.into_iter().next() {
+            conn.execute(
+                "UPDATE redaction_mappings SET reveal_count = reveal_count + 1, last_reveal_at = ?1
+                 WHERE token = ?2 AND agent_id = ?3 AND session_id = ?4",
+                params![now, token, row.agent_id, session_key(row.session_id.as_deref())],
+            )?;
+        }
         Ok(())
     }
 
@@ -481,6 +409,53 @@ impl VaultStore {
         }
         Ok(VaultStats { total, active, expired, by_category: by_cat })
     }
+}
+
+/// One selection contract for restoration, receipts and reveal counters.
+/// Multiple rows are legitimate only for the same organization token with
+/// identical category and restore policy, stored once per employee (no session).
+/// Differing rule IDs and ciphertext are expected: original formatting and
+/// encryption roots can differ. Token HMAC identity binds the normalized value.
+fn matching_rows(conn: &Connection, token: &str, agent_id: &str, session_id: Option<&str>, receipt: bool) -> Result<Vec<RawRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT token, CASE WHEN ?4=0 OR length(original_enc)<=65536 THEN original_enc ELSE NULL END,
+                category, rule_id, agent_id, session_id, restore_scope, cross_session,
+                created_at, expires_at, reveal_count, last_reveal_at, expired_marker, key_gen, token_scope
+         FROM redaction_mappings
+         WHERE token = ?1 AND ((agent_id = ?2 AND (session_id = ?3 OR cross_session = 1))
+             OR token_scope = 'organization')
+         ORDER BY (agent_id = ?2 AND session_id = ?3) DESC, created_at DESC, agent_id, session_id
+         LIMIT 1025")?;
+    let rows = stmt.query_map(params![token, agent_id, session_key(session_id), receipt as i64], |row| Ok(RawRow {
+        token: row.get(0)?, original_enc: row.get(1)?, category: row.get(2)?,
+        rule_id: row.get(3)?, agent_id: row.get(4)?, session_id: row.get(5)?,
+        restore_scope: row.get(6)?, cross_session: row.get::<_, i64>(7)? != 0,
+        created_at: row.get(8)?, expires_at: row.get(9)?, reveal_count: row.get(10)?,
+        last_reveal_at: row.get(11)?, expired_marker: row.get::<_, i64>(12)? != 0,
+        key_gen: row.get(13)?, token_scope: row.get(14)?,
+    }))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    if rows.len() > 1024 { return Err(RedactionError::vault("too many organization bindings")); }
+    for row in &rows {
+        validate_token_scope(&row.token_scope)?;
+        let _: RestoreScope = serde_json::from_str(&row.restore_scope)?;
+        if !(0..=key::CURRENT_KEY_GEN).contains(&row.key_gen) {
+            return Err(RedactionError::vault("unsupported encryption key generation"));
+        }
+        if row.token_scope == "organization"
+            && (!row.cross_session || !session_key(row.session_id.as_deref()).is_empty())
+        {
+            return Err(RedactionError::vault("invalid organization binding"));
+        }
+    }
+    if let Some(first) = rows.first() {
+        if rows.len() > 1 && rows.iter().any(|row|
+            row.token_scope != "organization" || row.category != first.category
+                || row.restore_scope != first.restore_scope)
+        {
+            return Err(RedactionError::vault("alias mapping is ambiguous"));
+        }
+    }
+    Ok(rows)
 }
 
 struct RawRow {

@@ -286,6 +286,16 @@ The wizard's last step runs the rule you just built against a sample — **befor
 
 Hits produced by a draft carry the draft's own `id` as `rule_id`, so the UI can count "this rule · N hits". Everything else — built-in profiles, field rules — reports exactly as it did before. An invalid draft is an error for the whole call, never a partial run: a preview that quietly dropped a rule would report coverage the saved rule set is not going to deliver.
 
+### Consistent tokens across conversations
+
+Built-in categories still use a separate token domain for each conversation by default. An administrator can opt individual categories into cross-conversation tokens through `redaction.consistency.set`; the default scope is `employee`, so different AI employees still receive different tokens. Existing rules with `cross_session_stable = true` retain that behavior. The effective setting is the rule's flag **or** membership in `consistency.categories`.
+
+`redaction.consistency.get` returns `consistency`, `effective_scope`, the current config `hash`, and a `risk_notice`. The set operation replaces the policy with `{ expected_hash, scope: "employee" | "organization", categories: [...], acknowledge_risk?: true }`. Category IDs must match `[A-Z0-9_]{1,32}`, with at most 32 entries. Every organization-scoped save requires risk acknowledgment; the server records the authenticated administrator's ID and an RFC3339 timestamp in `organization_ack`. Callers cannot supply that record. The raw editor, `system.update_config`, `redaction.update`, and generic config commits refuse changes to this section. The settings UI is not part of this implementation package.
+
+Organization scope lets employees correlate the same data and restore shared tokens when their existing restore permissions allow it. Its token root is `<home>/redaction/org/token.key` (0600 on Unix), separate from employee encryption roots. Runtime loading fails if this key is missing or invalid. Missing or malformed acknowledgment narrows the requested scope to employee and emits `consistency_scope_unacknowledged` once per process. These settings govern newly minted tokens; existing vault entries keep their stored scope until expiry.
+
+Text and field rules produce the same token when both are stable and their category and normalized value match. The vault retains original text, not the normalized HMAC input. Repeated writes to the same employee's mapping retain the latest original formatting; organization lookup selects a matching row deterministically, so another employee's recorded formatting may be returned.
+
 ### RPCs
 
 | Method | Params | Returns |

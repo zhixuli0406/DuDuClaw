@@ -52,6 +52,8 @@ pub(crate) fn apply_redaction_to_table(
     table: &mut toml::Table,
     params: &Value,
 ) -> Result<Vec<String>, String> {
+    super::redaction_consistency_rpc::refuse_generic_change(params)?;
+    super::redaction_consistency_rpc::refuse_generic_change(&json!({"redaction": params}))?;
     let mut changes: Vec<String> = Vec::new();
 
     let red = table
