@@ -1624,6 +1624,43 @@ mod interceptor_tests {
     }
 
     #[test]
+    fn after_call_redacts_structured_content_as_a_record_root() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let icept = interceptor(tmp.path());
+        let mut result = json!({
+            "content": [{"type": "text", "text": "{\"rows\":[{\"name\":\"王小明\"}]}"}],
+            "structuredContent": {"rows": [{"id": 3, "name": "王小明", "email": "w@example.com"}]},
+            "isError": false,
+        });
+        icept.after_call("crm_pg", "pg_select", &json!({"table": "customers"}), &mut result);
+        let embedded: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["structuredContent"]["rows"][0]["name"], embedded["rows"][0]["name"]);
+        assert!(!result.to_string().contains("王小明"));
+        assert!(!result.to_string().contains("w@example.com"));
+        assert_eq!(result["content"][0]["type"], "text");
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"]["rows"][0]["id"], 3);
+    }
+
+    #[test]
+    fn after_call_field_name_redacts_numeric_structured_content() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.profiles = vec!["field_names_tw".into()];
+        let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
+        let icept = RedactionToolInterceptor::new(manager, "agnes".into(), "s1".into());
+        let mut result = json!({"content": [{"type": "text", "text": "{\"mobile\":912345678}"}],
+            "structuredContent": {"Mobile": 912345678, "mobile_number": 42}});
+        icept.after_call("crm_pg", "pg_select", &json!({}), &mut result);
+        let embedded: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["structuredContent"]["Mobile"], embedded["mobile"]);
+        assert!(embedded["mobile"].as_str().unwrap().starts_with("<REDACT:TW_MOBILE:"));
+        assert_eq!(result["structuredContent"]["mobile_number"], 42);
+        assert_eq!(result["content"][0]["type"], "text");
+    }
+
+    #[test]
     fn after_call_is_namespaced_so_a_same_named_tool_elsewhere_is_unaffected() {
         let tmp = tempfile::TempDir::new().unwrap();
         let icept = interceptor(tmp.path());

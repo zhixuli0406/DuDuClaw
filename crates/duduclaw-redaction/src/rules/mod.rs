@@ -6,6 +6,7 @@
 //! a collection of rules and resolves overlaps.
 
 pub mod db_field;
+pub mod field_name;
 pub mod identity;
 pub mod json_path;
 pub mod keyword;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::source::Caller;
 
+pub use self::field_name::FieldNameRule;
 pub use self::identity::IdentityRule;
 pub use self::json_path::JsonPathRule;
 pub use self::keyword::KeywordRule;
@@ -141,6 +143,9 @@ pub enum RuleKind {
         #[serde(default)]
         exclude_keys: Vec<String>,
     },
+
+    /// Exact ASCII-case-insensitive object-key matching in structured results.
+    FieldName { names: Vec<String> },
 
     /// Database `table.column` sugar (2026-09). Expanded at load time into
     /// one [`RuleKind::JsonPath`] rule per bound tool — see
@@ -301,6 +306,11 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
     /// Find all matches in `text`. Implementors MAY return overlapping
     /// spans; the engine resolves overlaps globally.
     fn match_text(&self, text: &str) -> Vec<Match>;
+
+    /// Keys preserved while tokenising a selected structured node.
+    fn exclude_keys(&self) -> &[String] {
+        &[]
+    }
 
     /// Which detection engine produced this rule's matches, for the audit
     /// trail: `"rule"` for every deterministic matcher, `"ner"` for the

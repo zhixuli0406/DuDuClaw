@@ -1,0 +1,22 @@
+[meta]
+name = "常見欄位名稱"
+description = "Exact field-name rules for common Taiwan PII columns, including numeric values. Opt-in."
+version = "1.0.0"
+
+[rules.field_names_tw_mobile]
+type = "field_name"
+names = ["phone", "mobile", "cell", "tel", "telephone", "手機", "電話", "行動電話"]
+category = "TW_MOBILE"
+priority = 100
+
+[rules.field_names_tw_email]
+type = "field_name"
+names = ["email", "e_mail", "mail", "信箱", "電子郵件"]
+category = "EMAIL"
+priority = 100
+
+[rules.field_names_tw_id]
+type = "field_name"
+names = ["id_number", "national_id", "身分證", "身分證字號"]
+category = "TW_ID"
+priority = 100

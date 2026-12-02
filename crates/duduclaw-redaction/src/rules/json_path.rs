@@ -529,6 +529,10 @@ impl JsonPathRule {
 }
 
 impl Rule for JsonPathRule {
+    fn exclude_keys(&self) -> &[String] {
+        JsonPathRule::exclude_keys(self)
+    }
+
     fn id(&self) -> &str {
         &self.spec.id
     }
