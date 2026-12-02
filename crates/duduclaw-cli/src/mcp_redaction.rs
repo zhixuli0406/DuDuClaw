@@ -363,6 +363,8 @@ mod tests {
                 cross_session_stable: false,
                 apply_to_system_prompt: false,
                 enabled: true,
+                boundary: Default::default(),
+                checksum: Default::default(),
                 kind: duduclaw_redaction::RuleKind::DbField {
                     source: Some("odoo".into()),
                     connector: None,

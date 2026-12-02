@@ -198,8 +198,26 @@ fn default_true() -> bool {
     true
 }
 
-/// Operator-facing rule spec — what gets parsed from `agent.toml` / profile
-/// files. The engine compiles a [`RuleSpec`] into a `Box<dyn Rule>`.
+/// ASCII neighbor checks for the value selected by a regex rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Boundary {
+    #[default]
+    None,
+    Digit,
+    Alnum,
+}
+
+/// Optional validation of the value selected by a regex rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Checksum {
+    #[default]
+    None,
+    Luhn,
+}
+
+/// Operator-facing rule spec, including optional regex value validation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSpec {
     /// Stable id (toml key). Used in audit logs and conflict resolution.
@@ -241,6 +259,14 @@ pub struct RuleSpec {
     /// relying on a default that a future edit could change.
     #[serde(default = "default_true")]
     pub enabled: bool,
+
+    /// Regex-only check of the characters adjacent to the selected value.
+    #[serde(default)]
+    pub boundary: Boundary,
+
+    /// Regex-only checksum validation, applied to the selected value.
+    #[serde(default)]
+    pub checksum: Checksum,
 
     /// The actual matcher.
     #[serde(flatten)]

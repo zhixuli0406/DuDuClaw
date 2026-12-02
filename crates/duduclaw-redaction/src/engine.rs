@@ -379,6 +379,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex { pattern: pattern.into() },
         }
     }
@@ -404,6 +406,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Ner {
                 labels: Vec::new(),
                 min_chars: None,
@@ -568,6 +572,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Identity { source: source.into() },
         }
     }
@@ -647,6 +653,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: paths.iter().map(|s| s.to_string()).collect(),
                 match_tool: tool.map(|s| s.to_string()),
@@ -691,6 +699,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: Some("odoo".into()),
                 connector: None,
@@ -719,6 +729,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: Some("sqlserver".into()),
                 connector: None,
@@ -805,6 +817,8 @@ mod tests {
             cross_session_stable: true,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Keyword {
                 values: vec!["Amazon".into()],
                 case_sensitive: false,
@@ -848,6 +862,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: false,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Keyword {
                 values: vec!["Amazon".into()],
                 case_sensitive: false,
@@ -869,6 +885,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: false,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Identity { source: String::new() },
         };
         assert_eq!(RuleEngine::from_specs(vec![spec]).unwrap().rule_count(), 0);
@@ -884,6 +902,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: false,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: Some("odoo".into()),
                 connector: None,

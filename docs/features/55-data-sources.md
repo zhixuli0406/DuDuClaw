@@ -199,6 +199,23 @@ Each rule carries a **data-type name** you type yourself (`員工編號`, `Emplo
 
 Every rule also has an **enabled** flag, so a rule can be parked without being deleted. `enabled` is a new field on the rule spec itself and applies to *every* rule kind — a `regex`, `keyword`, `identity`, `json_path` or `db_field` rule with `enabled = false` is skipped at engine compile time, not filtered at match time. Absent means `true`, so nothing you already have changes.
 
+### Regex value spans and validation
+
+In a TOML regex rule, `(?P<v>...)` selects the value to replace and store. Without `v`, the whole match is used, including any consumed boundary characters; unnamed groups keep the old behavior. If `v` exists but does not participate or is empty, that match is skipped.
+
+`boundary = "none"` (default), `"digit"`, or `"alnum"` checks the characters immediately before and after the selected value. `digit` rejects adjacent ASCII digits; `alnum` rejects adjacent ASCII letters or digits. Chinese characters and punctuation are allowed. `checksum = "none"` (default) or `"luhn"` enables Luhn validation of the selected value, ignoring whitespace and hyphens. Unknown option values reject the configuration. These options apply to regex rules; existing rules keep their behavior when the options are omitted.
+
+```toml
+[rules.business_id]
+type = "regex"
+category = "TW_BIZ_ID"
+pattern = '統編(?P<v>[0-9]{8})'
+boundary = "digit"
+checksum = "none"
+```
+
+This replaces only `12345678` in `統編12345678。`, preserving the label and punctuation. Built-in Taiwan profile updates are a separate change.
+
 ### Where they live
 
 Custom rules are a **profile file**, not inline `[redaction.rules.*]` entries — the operator's mental model is "one more rule set", and profile files already show up in the profile list you tick:

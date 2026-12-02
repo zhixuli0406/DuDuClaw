@@ -1923,6 +1923,8 @@ mod tests {
                 cross_session_stable: false,
                 apply_to_system_prompt: false,
                 enabled: true,
+                boundary: Default::default(),
+                checksum: Default::default(),
                 kind: RuleKind::JsonPath {
                     paths: vec!["$.structuredContent.rows[*].name".into()],
                     match_tool: Some("fakepg.pg_select".into()),
@@ -2456,6 +2458,8 @@ mod tests {
                 cross_session_stable: false,
                 apply_to_system_prompt: false,
                 enabled: true,
+                boundary: Default::default(),
+                checksum: Default::default(),
                 kind: RuleKind::JsonPath {
                     paths: vec!["$.rows[*].name".into()],
                     match_tool: Some("fakepg.pg_select".into()),

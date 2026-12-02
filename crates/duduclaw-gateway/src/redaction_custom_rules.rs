@@ -753,6 +753,8 @@ pub fn parse_draft_rules(params: &Value) -> Result<Vec<RuleSpec>, String> {
             // A draft is previewed as it would behave once live; the wizard
             // never previews a rule it means to save disabled.
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: matcher.to_rule_kind(),
         });
     }
@@ -810,6 +812,8 @@ pub fn upsert_rule(home: &Path, input: &UpsertInput) -> Result<Value, String> {
         cross_session_stable: previous.is_some_and(|p| p.cross_session_stable),
         apply_to_system_prompt: previous.is_some_and(|p| p.apply_to_system_prompt),
         enabled: input.enabled,
+        boundary: previous.map(|p| p.boundary).unwrap_or_default(),
+        checksum: previous.map(|p| p.checksum).unwrap_or_default(),
         kind,
     };
 
