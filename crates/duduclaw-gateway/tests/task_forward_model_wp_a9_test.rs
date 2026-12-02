@@ -55,7 +55,7 @@ impl AcceptanceJudge for ScriptedJudge {
     async fn judge(
         &self,
         _criteria: &str,
-        _task: &str,
+        _task: &duduclaw_core::prepared_prompt::PreparedPrompt,
         _result: &str,
     ) -> Result<AcceptanceVerdict, String> {
         let mut script = self.script.lock().unwrap();

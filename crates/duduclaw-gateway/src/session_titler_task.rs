@@ -307,7 +307,7 @@ mod tests {
     impl crate::runtime::AgentRuntime for SessionUtilityRuntime {
         fn name(&self) -> &str { "openai_compat" }
         async fn is_available(&self) -> bool { panic!("owned registry must not probe host") }
-        async fn execute(&self, _prompt: &str, context: &crate::runtime::RuntimeContext)
+        async fn execute_prepared(&self, _prompt: &crate::session_notice::PreparedPrompt, context: &crate::runtime::RuntimeContext)
             -> Result<crate::runtime::RuntimeResponse, String> {
             assert_eq!(context.agent_id, "utility-worker");
             assert_eq!(context.model, "gpt-5.4");

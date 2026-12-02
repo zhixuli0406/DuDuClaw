@@ -1228,7 +1228,7 @@ impl AcceptanceJudge for ExternalAcceptanceJudge {
     async fn judge(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
     ) -> Result<AcceptanceVerdict, String> {
         self.judge_with_context(criteria, task, result, "").await
@@ -1909,7 +1909,7 @@ mod tests {
             "cat > /dev/null\necho '{\"pass\": false, \"feedback\": \"缺少測試\"}'",
         );
         let v = external(vec![bin.to_string_lossy().into_owned()], 30)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap();
         assert!(!v.passed);
@@ -1922,7 +1922,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = script(dir.path(), "slow.sh", "sleep 30\necho '{\"pass\": true}'");
         let err = external(vec![bin.to_string_lossy().into_owned()], 1)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -1946,7 +1946,7 @@ mod tests {
             ),
         );
         let err = external(vec![bin.to_string_lossy().into_owned()], 1)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -1987,7 +1987,7 @@ mod tests {
             "cat > /dev/null\nhead -c 8388608 /dev/zero | tr '\\0' 'x'",
         );
         let err = external(vec![bin.to_string_lossy().into_owned()], 30)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("no JSON object"), "{err}");
@@ -2007,7 +2007,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = script(dir.path(), "yes.sh", "cat > /dev/null\nexec yes");
         let err = external(vec![bin.to_string_lossy().into_owned()], 1)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -2023,7 +2023,7 @@ mod tests {
             "cat > /dev/null\necho 'LGTM, ship it'",
         );
         let err = external(vec![bin.to_string_lossy().into_owned()], 30)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("no JSON object"), "{err}");
@@ -2039,7 +2039,7 @@ mod tests {
             "cat > /dev/null\necho '{\"pass\": true}'\necho 'boom' >&2\nexit 3",
         );
         let err = external(vec![bin.to_string_lossy().into_owned()], 30)
-            .judge("c", "t", "r")
+            .judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r")
             .await
             .unwrap_err();
         assert!(err.contains("exited"), "{err}");
@@ -2056,7 +2056,7 @@ mod tests {
             timeout_secs: 5,
             home_dir: None,
         });
-        assert!(j.judge("c", "t", "r").await.is_err());
+        assert!(j.judge("c", &crate::session_notice::PreparedPrompt::data("t"), "r").await.is_err());
     }
 
     #[test]

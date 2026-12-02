@@ -506,11 +506,12 @@ pub trait AgentRuntime: Send + Sync {
     fn name(&self) -> &str;
 
     /// Execute a prompt and return the response.
-    async fn execute(
-        &self,
-        prompt: &str,
-        context: &RuntimeContext,
-    ) -> Result<RuntimeResponse, String>;
+    async fn execute(&self, prompt: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        self.execute_prepared(&crate::session_notice::PreparedPrompt::data(prompt), context).await
+    }
+
+    /// Providers consume typed prompts without re-entering a raw encoder.
+    async fn execute_prepared(&self, prompt: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String>;
 
     /// Check if this runtime is available (CLI installed, API key configured, etc.)
     async fn is_available(&self) -> bool;
@@ -908,18 +909,18 @@ pub(crate) fn cap_conversation_history(history: &[ConversationTurn]) -> Vec<Conv
 ///
 /// NOTE: The canonical implementation with turn trimming lives in
 /// `channel_reply.rs`. This version is for the AgentRuntime trait path.
-pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &str) -> String {
+pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> String {
     format_history_as_prompt_uncapped(&cap_conversation_history(history), current_message)
 }
 
 /// Frame history whose size is managed by the caller (the prompt budget reducer).
-pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], current_message: &str) -> String {
-    let current_message = crate::session_notice::current_message_text(current_message);
-    format_history_with_prepared_message(history, &current_message)
+pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], current_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> String {
+    let current_message = current_message.prompt_fragment();
+    format_history_prepared(history, &current_message)
 }
 
 /// The current message has already crossed its encoding boundary.
-pub(crate) fn format_history_with_prepared_message(history: &[ConversationTurn], current_message: &str) -> String {
+pub(crate) fn format_history_prepared(history: &[ConversationTurn], current_message: &crate::session_notice::PreparedPrompt) -> String {
     if history.is_empty() {
         return current_message.to_string();
     }

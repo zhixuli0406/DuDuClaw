@@ -36,7 +36,7 @@ impl AgentRuntime for ObservingRuntime {
         panic!("the owned registry must not probe host runtime availability")
     }
 
-    async fn execute(&self, prompt: &str, ctx: &RuntimeContext) -> Result<RuntimeResponse, String> {
+    async fn execute_prepared(&self, prompt: &crate::session_notice::PreparedPrompt, ctx: &RuntimeContext) -> Result<RuntimeResponse, String> {
         assert_eq!(ctx.agent_id, AGENT);
         let (_, reference) = context::env_pair().expect("real entry must install a context");
         assert_eq!(context::lookup(&ctx.home_dir, AGENT, &reference), Some(Some(PRINCIPAL.into())));
@@ -46,7 +46,7 @@ impl AgentRuntime for ObservingRuntime {
         let attendance = context::attended_call(&ctx.home_dir, AGENT, &reference);
         let was_attended = attendance.as_ref().is_some_and(|call| call.matches_turn(AGENT, &turn));
         self.observations.lock().unwrap().push(Observation {
-            prompt: prompt.into(), reference: reference.clone(), attendance, was_attended,
+            prompt: prompt.to_string(), reference: reference.clone(), attendance, was_attended,
         });
 
         if prompt == "nested-dispatch" {

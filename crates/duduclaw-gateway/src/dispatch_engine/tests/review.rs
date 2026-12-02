@@ -511,7 +511,7 @@ async fn pause_after_evaluator_prevents_the_next_judge_stage() {
     struct PausingEvaluator(std::path::PathBuf);
     #[async_trait]
     impl PreAcceptanceEvaluator for PausingEvaluator {
-        async fn evaluate(&self, _: &str, _: &str, _: &str) -> Result<PreEvaluation, String> {
+        async fn evaluate(&self, _: &str, _: &str, _: &crate::session_notice::PreparedPrompt) -> Result<PreEvaluation, String> {
             duduclaw_core::autonomy_handoff::admit().await?.handed_off();
             let paused = tokio::time::timeout(std::time::Duration::from_secs(1),
                 duduclaw_core::autonomy_gate::mutate_async(&self.0, Some("w"), Some(

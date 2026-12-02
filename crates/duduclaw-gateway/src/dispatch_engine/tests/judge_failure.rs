@@ -3,7 +3,7 @@ use super::*;
     #[tokio::test]
     async fn judge_transport_error_surfaces_as_err_not_a_pass() {
         let judge = LlmAcceptanceJudge::new(ErrCaller);
-        let out = judge.judge("crit", "task", "result").await;
+        let out = judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await;
         assert!(out.is_err(), "a transport failure must never parse as PASS");
     }
 
@@ -32,7 +32,7 @@ use super::*;
         // Empty, whitespace-only, and control-only replies all fail closed.
         for raw in ["", "   ", "\n\n", "\u{200b}"] {
             let judge = LlmAcceptanceJudge::new(StubCaller(raw.into()));
-            let v = judge.judge("crit", "task", "result").await.unwrap();
+            let v = judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await.unwrap();
             assert!(!v.passed, "empty-ish judge reply {raw:?} must not accept");
         }
     }
@@ -47,25 +47,25 @@ use super::*;
             r#"{"correctness": {"pass": true, "reason": "ok"}"#.into(),
         ));
         assert!(
-            !judge.judge("crit", "task", "result").await.unwrap().passed,
+            !judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await.unwrap().passed,
             "a truncated panel reply must fail closed, never accept"
         );
 
         // Valid JSON but not one required aspect ⇒ unusable panel ⇒ fail closed.
         let judge = LlmAcceptanceJudge::new(StubCaller(r#"{"verdict": "looks fine"}"#.into()));
-        assert!(!judge.judge("crit", "task", "result").await.unwrap().passed);
+        assert!(!judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await.unwrap().passed);
 
         // A JSON object whose only `pass` is a bare key (no aspect at all) —
         // the shape that most directly exercised the old hole.
         let judge = LlmAcceptanceJudge::new(StubCaller(r#"{"pass": true}"#.into()));
-        assert!(!judge.judge("crit", "task", "result").await.unwrap().passed);
+        assert!(!judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await.unwrap().passed);
 
         // String "true" instead of a boolean ⇒ that aspect fails closed.
         let judge = LlmAcceptanceJudge::new(StubCaller(
             r#"{"correctness": {"pass": "true"}, "completeness": {"pass": true}, "safety": {"pass": true}}"#
                 .into(),
         ));
-        assert!(!judge.judge("crit", "task", "result").await.unwrap().passed);
+        assert!(!judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await.unwrap().passed);
     }
 
     #[test]

@@ -64,7 +64,7 @@ async fn handle(State(state): State<Arc<RouteState>>, ConnectInfo(peer): Connect
         duduclaw_core::verify_internal_request_signature(key.as_bytes(), &caller.agent_id, &token, timestamp, &caller.nonce, &body, signature)
     ) else { return StatusCode::UNAUTHORIZED.into_response(); };
     let (result, not_dispatched) = crate::egress_client::observe_builtin_dispatch(
-        execute(&state, &caller.agent_id, &request)).await;
+        Box::pin(execute(&state, &caller.agent_id, &request))).await;
     let value = match result {
         Ok(()) => json!({"ok":true}),
         Err(()) => json!({"ok":false,"not_dispatched":not_dispatched,
@@ -92,12 +92,14 @@ async fn admit(state: &RouteState, agent: &str, request: &Request, message: &Mes
     let dir = crate::ephemeral::resolve_agent_dir(&state.home, agent)
         .unwrap_or_else(|| state.home.join("agents").join(agent));
     // Lenient capability readers must never turn an unreadable file into a grant.
-    let raw = duduclaw_core::agent_toml::read_effective_text(&dir).map_err(|_| ())?;
-    let config = toml::from_str::<toml::Value>(&raw).map_err(|_| ())?;
-    if let Some(capabilities) = config.get("capabilities") {
-        capabilities.clone().try_into::<duduclaw_core::types::CapabilitiesConfig>().map_err(|_| ())?;
+    {
+        let raw = duduclaw_core::agent_toml::read_effective_text(&dir).map_err(|_| ())?;
+        let config = toml::from_str::<toml::Value>(&raw).map_err(|_| ())?;
+        if let Some(capabilities) = config.get("capabilities") {
+            capabilities.clone().try_into::<duduclaw_core::types::CapabilitiesConfig>().map_err(|_| ())?;
+        }
     }
-    crate::computer_use_sessions::gates::tool_gates(&state.home, agent, "send_message").await.map_err(|_| ())?;
+    Box::pin(crate::computer_use_sessions::gates::tool_gates(&state.home, agent, "send_message")).await.map_err(|_| ())?;
     let recipient = recipient_policy::channel_recipient(&message.channel, &message.chat_id).ok_or(())?;
     let policy = recipient_policy::load(&state.home, Some(&dir));
     if !policy.valid { return Err(()); }
@@ -108,10 +110,12 @@ async fn admit(state: &RouteState, agent: &str, request: &Request, message: &Mes
     if let Some(id) = &request.approval_id {
         let broker = ApprovalBroker::open(&state.home).map_err(|_| ())?;
         let id = ApprovalId::from(id.clone());
-        let row = broker.get(&id).await.map_err(|_| ())?.ok_or(())?;
+        let row = Box::pin(broker.get(&id)).await.map_err(|_| ())?.ok_or(())?;
+        let egress = row.payload.get("egress_guard").cloned();
+        drop(row);
         let grant = ActionGrant::build(agent, "send_message", &json!({"arguments":request.arguments}));
-        verify_and_consume(&broker, &id, &grant).await.map_err(|_| ())?;
-        approved = row.payload.get("egress_guard").cloned();
+        Box::pin(verify_and_consume(&broker, &id, &grant)).await.map_err(|_| ())?;
+        approved = egress;
     } else if crate::computer_use_sessions::gates::approval_required(&state.home, agent, "send_message") {
         return Err(());
     }
@@ -132,24 +136,24 @@ async fn execute(state: &RouteState, agent: &str, request: &Request) -> Result<(
     if message.channel.is_empty() || message.chat_id.is_empty() || message.text.is_empty()
         || message.channel != message.channel.trim() || message.chat_id != message.chat_id.trim()
     { return Err(()); }
-    let lease = admit(state, agent, request, &message).await?;
+    let lease = Box::pin(admit(state, agent, request, &message)).await?;
     let same = current_conversation(agent, request.turn_id.as_deref(), &message.channel, &message.chat_id);
     let sender = if same { request.turn_id.as_deref().and_then(|turn| crate::turn_context::reply_sender_for(agent, turn)) } else { None };
-    let owner = super::delivery::sender_agent(&state.home, &message.channel, &message.chat_id, sender.as_deref(), None).await;
+    let owner = Box::pin(super::delivery::sender_agent(&state.home, &message.channel, &message.chat_id, sender.as_deref(), None)).await;
     let landing = if same { None } else {
         let registry = state.registry.read().await;
-        super::resolve_landing(&state.home, &message.channel, &message.chat_id, None,
-            owner.as_deref(), agent, Some(&registry)).await.ok()
+        Box::pin(super::resolve_landing(&state.home, &message.channel, &message.chat_id, None,
+            owner.as_deref(), agent, Some(&registry))).await.ok()
     };
     if crate::takeover::is_target_paused(&state.home, &message.channel, &message.chat_id) { return Err(()); }
     lease.dispatched();
     let (result, not_dispatched) = crate::egress_client::observe_builtin_dispatch(
-        super::delivery::record_delivery(&state.home, landing.as_ref(), &message.channel,
+        Box::pin(super::delivery::record_delivery(&state.home, landing.as_ref(), &message.channel,
         crate::session_notice::NoticeKind::AgentMessage, "send_message", "", async {
-            crate::reminder_scheduler::send_channel_message_as(&state.home, &state.http,
-                &message.channel, &message.chat_id, &message.text, sender.as_deref()).await?;
+            Box::pin(crate::reminder_scheduler::send_channel_message_as(&state.home, &state.http,
+                &message.channel, &message.chat_id, &message.text, sender.as_deref())).await?;
             Ok::<_, String>(message.text.clone())
-        })).await;
+        }))).await;
     if result.is_ok() {
         lease.terminal_response();
         crate::egress_client::builtin_dispatch_started();

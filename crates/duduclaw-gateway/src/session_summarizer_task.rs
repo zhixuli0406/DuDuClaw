@@ -284,7 +284,7 @@ mod tests {
     impl crate::runtime::AgentRuntime for SessionUtilityRuntime {
         fn name(&self) -> &str { "openai_compat" }
         async fn is_available(&self) -> bool { panic!("owned registry must not probe host") }
-        async fn execute(&self, prompt: &str, context: &crate::runtime::RuntimeContext)
+        async fn execute_prepared(&self, prompt: &crate::session_notice::PreparedPrompt, context: &crate::runtime::RuntimeContext)
             -> Result<crate::runtime::RuntimeResponse, String> {
             if context.home_dir.join("summary-clamp-fixture").exists() {
                 assert!(!prompt.contains("stale summary must be ignored"));

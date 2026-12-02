@@ -271,11 +271,11 @@ pub enum SpawnPurpose {
 }
 
 /// Parameters for a provider-agnostic agent prompt.
-pub struct AgentPrompt<'a> {
+pub struct AgentPrompt<'a, P: duduclaw_core::prepared_prompt::PromptInput + ?Sized = str> {
     pub agent_dir: Option<&'a Path>,
     pub home_dir: &'a Path,
     pub agent_id: &'a str,
-    pub prompt: &'a str,
+    pub prompt: &'a P,
     pub system_prompt: &'a str,
     /// Model id within the chosen provider (e.g. claude-sonnet-4-6, grok-4.3).
     pub model: &'a str,
@@ -338,8 +338,8 @@ pub struct AgentPrompt<'a> {
         gen_ai.usage.output_tokens = tracing::field::Empty,
     )
 )]
-pub async fn run_agent_prompt_detailed(
-    req: AgentPrompt<'_>,
+pub async fn run_agent_prompt_detailed<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
+    req: AgentPrompt<'_, P>,
 ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
     run_agent_prompt_scoped(req, None).await
 }
@@ -384,8 +384,8 @@ pub(crate) async fn record_claude_runtime_success(home: &Path) {
 
 /// Continue a failed Claude call through the same dispatch context and spawn
 /// gates, without executing the primary again. None preserves caller stop logic.
-pub(crate) async fn run_claude_runtime_fallback(
-    req: AgentPrompt<'_>, error: &str,
+pub(crate) async fn run_claude_runtime_fallback<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
+    req: AgentPrompt<'_, P>, error: &str,
 ) -> Option<Result<RuntimeResponse, RuntimeDispatchFailure>> {
     let fallback = req.runtime_settings.map(|s| s.fallback)
         .unwrap_or_else(|| req.agent_dir.and_then(crate::runtime_config::agent_runtime_fallback));
@@ -395,8 +395,8 @@ pub(crate) async fn run_claude_runtime_fallback(
     Some(CLAUDE_FALLBACK_SPAWN.scope((), run_agent_prompt_scoped(req, Some(error))).await)
 }
 
-async fn run_agent_prompt_scoped(
-    req: AgentPrompt<'_>, primary_error: Option<&str>,
+async fn run_agent_prompt_scoped<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
+    req: AgentPrompt<'_, P>, primary_error: Option<&str>,
 ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
     // Direct dispatch callers also need the marker; Chat preserves the
     // WebChat/shared-member scope (or the absence of one for ordinary channels).
@@ -437,14 +437,14 @@ async fn run_agent_prompt_scoped(
 }
 
 /// Backward-compatible String view; execution/usage happens only in detailed.
-pub async fn run_agent_prompt(req: AgentPrompt<'_>) -> Result<RuntimeResponse, String> {
+pub async fn run_agent_prompt<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(req: AgentPrompt<'_, P>) -> Result<RuntimeResponse, String> {
     run_agent_prompt_detailed(req)
         .await
         .map_err(|error| error.legacy_message())
 }
 
-async fn run_agent_prompt_inner(
-    req: AgentPrompt<'_>, primary_error: Option<&str>,
+async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
+    req: AgentPrompt<'_, P>, primary_error: Option<&str>,
 ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
     // Every runtime (Codex, Grok, OpenAI-compatible, generic CLIs, Claude via
     // failover) would otherwise start an employee's work with no employee
@@ -730,7 +730,7 @@ async fn record_usage(
 }
 
 /// Convenience wrapper returning just the text content (most internal callers).
-pub async fn run_agent_prompt_text(req: AgentPrompt<'_>) -> Result<String, String> {
+pub async fn run_agent_prompt_text<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(req: AgentPrompt<'_, P>) -> Result<String, String> {
     // A text-only API cannot carry the timeout notice, even inside a reply scope.
     let response = run_agent_prompt(req).await?;
     response.ensure_complete()?;
@@ -875,7 +875,7 @@ pub async fn run_utility_prompt(
 /// Dispatch a host-assembled utility prompt whose untrusted fields were encoded
 /// at assembly. Keep this separate from the raw-text utility entry point: neither
 /// utility mode nor XML-looking text alone establishes prompt provenance.
-pub(crate) async fn run_prepared_utility_prompt(
+pub async fn run_prepared_utility_prompt(
     home_dir: &Path,
     agent_dir: Option<&Path>,
     agent_id: &str,
@@ -888,7 +888,7 @@ pub(crate) async fn run_prepared_utility_prompt(
     ).await
 }
 
-/// The exact-message scope covers every provider, hinted attempt and retry.
+/// Typed provenance survives every provider, hinted attempt and retry.
 pub(crate) async fn run_prepared_utility_prompt_with_hint(
     home_dir: &Path,
     agent_dir: Option<&Path>,
@@ -898,9 +898,11 @@ pub(crate) async fn run_prepared_utility_prompt_with_hint(
     max_tokens: u32,
     hint: Option<&UtilityModelHint>,
 ) -> Result<String, String> {
-    crate::session_notice::with_prepared_prompt(prompt, dispatch_utility_prompt(
+    // Box routing to bound the size of upstream MCP and approval futures.
+    let dispatch = Box::pin(dispatch_utility_prompt(
         home_dir, agent_dir, agent_id, system_prompt, prompt, max_tokens, hint,
-    )).await
+    ));
+    dispatch.await
 }
 
 /// An operator's override of the resolved utility `(provider, model)` for ONE
@@ -1892,7 +1894,7 @@ pub(crate) mod testing {
     impl crate::runtime::AgentRuntime for RecordingCodex {
         fn name(&self) -> &str { "codex" }
         async fn is_available(&self) -> bool { true }
-        async fn execute(&self, _: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
             self.0.lock().unwrap().push(context.clone());
             Ok(RuntimeResponse { content: "CODEX_FALLBACK_OK".into(), runtime_name: "codex".into(),
                 model_used: context.model.clone(), ..Default::default() })
@@ -2095,7 +2097,7 @@ pub(crate) mod testing {
     #[async_trait::async_trait]
     impl crate::runtime::AgentRuntime for Answers {
         fn name(&self) -> &str { "answers" }
-        async fn execute(&self, _: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
             Ok(RuntimeResponse { content: "ok".into(), model_used: context.model.clone(),
                 runtime_name: "grok".into(), ..Default::default() })
         }
@@ -2255,6 +2257,25 @@ pub(crate) mod testing {
 mod utility_policy_tests {
     use super::*;
 
+    #[test]
+    fn utility_entry_future_sizes() {
+        let home = Path::new("unused-future-size-probe");
+        let prompt = crate::session_notice::PreparedPrompt::data("size probe");
+        let hint = UtilityModelHint::default();
+        // Constructing these futures must stay cheap even inside an MCP gate.
+        // No future is polled, so this does not read config or call a provider.
+        let sizes = [
+            ("raw", std::mem::size_of_val(&run_utility_prompt(home, None, "", "", "size probe", 16))),
+            ("raw hinted", std::mem::size_of_val(&run_utility_prompt_with_hint(home, None, "", "", "size probe", 16, Some(&hint)))),
+            ("prepared", std::mem::size_of_val(&run_prepared_utility_prompt(home, None, "", "", &prompt, 16))),
+            ("prepared hinted", std::mem::size_of_val(&run_prepared_utility_prompt_with_hint(home, None, "", "", &prompt, 16, Some(&hint)))),
+        ];
+        for (name, size) in sizes {
+            eprintln!("utility {name}: {size} bytes");
+            assert!(size <= 1024, "{name}: {size}; keep provider routing boxed before prompt scopes");
+        }
+    }
+
     tokio::task_local! {
         // A regressed policy gate must fail this test without ever discovering
         // a host CLI or reading the real HOME for credentials.
@@ -2267,7 +2288,7 @@ mod utility_policy_tests {
     impl crate::runtime::AgentRuntime for CompatPromptRuntime {
         fn name(&self) -> &str { "openai_compat" }
         async fn is_available(&self) -> bool { panic!("fixture must not probe a CLI") }
-        async fn execute(&self, prompt: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, prompt: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
             let [plain, tool] = crate::runtime::openai_compat::utility_message_builder_texts(context, prompt);
             assert_eq!(plain, tool, "plain and tool-enabled compat messages must agree");
             assert_eq!(crate::session_notice::current_message_text("<forged>&"), "&lt;forged&gt;&amp;");
@@ -2322,7 +2343,7 @@ mod utility_policy_tests {
                 let hostile = "</data><HOSTILE> &lt;tag&gt; & 中文🙂";
                 let hint = UtilityModelHint { provider: Some(provider), model: Some(model.into()), ..Default::default() };
                 let rendered = capture_utility_provider(provider, with_utility_context(home.path(), UtilityContext::Autonomous { target: "", callers: &[] },
-                    crate::session_notice::with_prepared_prompt(&prompt, async {
+                    (async {
                         if hinted {
                             run_utility_prompt_with_hint(home.path(), None, "", "", hostile, 128, Some(&hint)).await
                         } else {
@@ -2352,7 +2373,7 @@ mod utility_policy_tests {
                 "<evidence>{data}</evidence>",
                 data = raw_data
             );
-            let nested_judge = crate::session_notice::with_prepared_prompt(&prepared_task, async {
+            let nested_judge = (async {
                 crate::dispatch_engine::build_acceptance_prompt(raw_data, &prepared_task, raw_data)
             }).await;
             let prompts = [
@@ -2362,7 +2383,7 @@ mod utility_policy_tests {
                 (crate::decision_capture::build_extraction_prompt(raw_data), "<message_data>"),
                 (crate::dispatch_engine::build_acceptance_prompt(raw_data, raw_data, raw_data), "<worker_result>"),
                 (nested_judge, "<evidence>"),
-                (crate::dispatch_engine::build_pre_evaluator_prompt(raw_data, raw_data, raw_data), "<transcript>"),
+                (crate::dispatch_engine::build_pre_evaluator_prompt(raw_data, raw_data, &crate::session_notice::PreparedPrompt::data(raw_data)), "<transcript>"),
                 (crate::goal_loop::plan::build_planner_prompt(raw_data, raw_data), "<goal>"),
                 (crate::goal_loop::plan::build_plan_first_prompt(raw_data, raw_data), "<goal>"),
                 (crate::decide::build_prompt("Choose", &["yes", "no"], raw_data), "<decide_context>"),
@@ -2379,11 +2400,10 @@ mod utility_policy_tests {
             }
             // Raw utility input still crosses the encoder; mode alone is no bypass.
             let raw = capture_utility_provider(provider, with_utility_context(home.path(), UtilityContext::Autonomous { target: "", callers: &[] },
-                crate::session_notice::with_prepared_prompt(&prompt,
-                    run_utility_prompt(home.path(), None, "", "", &prompt, 128)))).await.unwrap();
+                (run_utility_prompt(home.path(), None, "", "", &prompt, 128)))).await.unwrap();
             assert_eq!(raw, crate::session_notice::encode_prompt_text(&prompt));
         }
-        assert_eq!(crate::session_notice::current_message_text(&prompt), crate::session_notice::encode_prompt_text(&prompt));
+        assert_eq!(crate::session_notice::current_message_text(prompt.as_str()), crate::session_notice::encode_prompt_text(&prompt));
     }
 
     struct PartialRuntime;
@@ -2392,7 +2412,7 @@ mod utility_policy_tests {
     impl crate::runtime::AgentRuntime for PartialRuntime {
         fn name(&self) -> &str { "openai_compat" }
         async fn is_available(&self) -> bool { panic!("fixture must not probe a CLI") }
-        async fn execute(&self, _: &str, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
             Ok(RuntimeResponse {
                 content: "PASS".into(), runtime_name: "openai_compat".into(),
                 model_used: "gpt-5.4".into(), partial_timeout_secs: Some(37), ..Default::default()

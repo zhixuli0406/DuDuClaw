@@ -14,7 +14,7 @@ pub(crate) const KEEPALIVE_INTERVAL_SECS: u64 = 90;
 pub(super) const KNOWN_EVOLUTION_MODELS: &[&str] = &["claude-haiku-4-5", "claude-haiku-4-5-20250307"];
 
 pub(crate) async fn call_claude_cli_public(
-    user_message: &str,
+    user_message: &crate::session_notice::PreparedPrompt,
     model: &str,
     system_prompt: &str,
     home_dir: &Path,
@@ -26,7 +26,7 @@ pub(crate) async fn call_claude_cli_public(
             "call_claude_cli_public: non-default evolution/utility model — proceeding (RFC-25 Phase 0)"
         );
     }
-    let prompt = if system_prompt.is_empty() { user_message.to_owned() }
+    let prompt = if system_prompt.is_empty() { user_message.to_string() }
         else { format!("{system_prompt}\n\n{user_message}") };
     call_claude_cli_lightweight(&prompt, model, home_dir).await
 }
@@ -376,7 +376,7 @@ fn sensitive_tool_names(configured: &[String]) -> Vec<String> {
 
 #[allow(clippy::too_many_arguments)] // one extra pass-through param (account_pool)
 pub(crate) async fn call_claude_cli_rotated(
-    user_message: &str,
+    user_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
     model: &str,
     system_prompt: &str,
     home_dir: &Path,
@@ -456,7 +456,7 @@ pub(crate) async fn call_claude_cli_rotated(
     // history-in-prompt. We skip `--resume` entirely and always fold the
     // conversation history into the prompt when there is any — one spawn per
     // turn, no log noise, no cost duplication.
-    let input_len = user_message.len();
+    let input_len = user_message.as_ref().len();
     let history_clone = conversation_history.to_vec();
     rotate_cli_spawn(
         &rotator,
@@ -468,7 +468,7 @@ pub(crate) async fn call_claude_cli_rotated(
             let work_dir = work_dir.map(|p| p.to_path_buf());
             let capabilities = capabilities.cloned();
             let history = history_clone.clone();
-            let user_message_owned = user_message.to_string();
+            let user_message_owned = user_message.prompt_fragment();
             async move {
                 let mut effective_prompt = format_history_as_prompt(&history, &user_message_owned);
                 // Summarized-failure retry: one-line hint appended to the user

@@ -1857,8 +1857,8 @@ mod quote_context_tests {
         crate::conversation_ledger::quote::record_reply(home.path(), "line", "line:U1", "quoted-1", row).await;
         crate::conversation_ledger::quote::with_quoted_message("line", "line:U1", Some("quoted-1"), async {
             let quote = crate::conversation_ledger::quote::current_context(home.path()).await;
-            let prepared = crate::session_notice::compose_current_message(current, &quote, "");
-            crate::session_notice::with_prepared_message(&prepared, async {
+            let prepared = crate::session_notice::compose_current_message(current, &quote, &crate::session_notice::PreparedPrompt::default());
+            (async {
                 let prompt = crate::runtime::format_history_as_prompt(&[], &prepared);
                 assert!(prompt.contains(&crate::session_notice::encode_prompt_text(quoted)));
                 assert!(prompt.ends_with(&crate::session_notice::encode_prompt_text(current)));
@@ -1884,7 +1884,7 @@ mod quote_context_tests {
         let context = crate::conversation_ledger::quote::with_quoted_message(
             "line", "line:U1", payload.quoted_message_id.as_deref(), async {
                 let quote = crate::conversation_ledger::quote::current_context(home.path()).await;
-                crate::session_notice::compose_current_message(payload.text.as_deref().unwrap(), &quote, "")
+                crate::session_notice::compose_current_message(payload.text.as_deref().unwrap(), &quote, &crate::session_notice::PreparedPrompt::default())
             },
         ).await;
         assert!(context.contains("較早的回覆"));
@@ -1897,7 +1897,7 @@ mod quote_context_tests {
             let actual = crate::conversation_ledger::quote::with_quoted_message(
                 "line", conversation, id, async {
                     let quote = crate::conversation_ledger::quote::current_context(home.path()).await;
-                    crate::session_notice::compose_current_message("追問", &quote, "")
+                    crate::session_notice::compose_current_message("追問", &quote, &crate::session_notice::PreparedPrompt::default())
                 },
             ).await;
             assert_eq!(actual, expected);

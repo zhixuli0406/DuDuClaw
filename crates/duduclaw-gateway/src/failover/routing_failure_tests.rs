@@ -14,9 +14,9 @@ impl crate::runtime::AgentRuntime for Counted {
     fn name(&self) -> &str {
         self.id.as_str()
     }
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        _prompt: &str,
+        _prompt: &crate::session_notice::PreparedPrompt,
         ctx: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -491,7 +491,7 @@ async fn dispatch_claude_fallback_receives_the_conversation_history() {
     #[async_trait::async_trait]
     impl crate::runtime::AgentRuntime for Recorder {
         fn name(&self) -> &str { self.id.as_str() }
-        async fn execute(&self, _: &str, ctx: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, ctx: &RuntimeContext) -> Result<RuntimeResponse, String> {
             self.seen.lock().unwrap().push((self.id, ctx.conversation_history.len(),
                 ctx.conversation_history.iter().map(|t| format!("{}:{}", t.role, t.content)).collect()));
             self.result.map(|content| RuntimeResponse {
@@ -585,7 +585,7 @@ struct TypedFailure {
 #[async_trait::async_trait]
 impl crate::runtime::AgentRuntime for TypedFailure {
     fn name(&self) -> &str { self.id.as_str() }
-    async fn execute(&self, _: &str, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
+    async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.record_for_other_text {
             let _ = super::failure_kind::typed(self.kind, format!("{} (earlier attempt)", self.message));
@@ -692,7 +692,7 @@ async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
     #[async_trait::async_trait]
     impl crate::runtime::AgentRuntime for NativeSpawnFailure {
         fn name(&self) -> &str { "codex" }
-        async fn execute(&self, _: &str, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
             crate::process_group::test_spawn_resource_error(libc::EAGAIN).await?;
             unreachable!("fixture always fails to spawn")
         }

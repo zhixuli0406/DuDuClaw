@@ -85,7 +85,7 @@ pub trait PreAcceptanceEvaluator: Send + Sync {
         &self,
         criteria: &str,
         task: &str,
-        transcript: &str,
+        transcript: &crate::session_notice::PreparedPrompt,
     ) -> Result<PreEvaluation, String>;
 }
 
@@ -101,8 +101,7 @@ const PRE_EVALUATOR_DISCIPLINE: &str = "紀律（務必遵守）：\n\
 /// Build the first-stage evaluator prompt (zh-TW). Single call, no tools, JSON
 /// only. External content is delimited so injected instructions inside it read
 /// as DATA (same hardening as the panel prompt).
-pub fn build_pre_evaluator_prompt(criteria: &str, task: &str, transcript: &str) -> crate::session_notice::PreparedPrompt {
-    let transcript = crate::session_notice::current_prompt_fragment(transcript);
+pub fn build_pre_evaluator_prompt(criteria: &str, task: &str, transcript: &crate::session_notice::PreparedPrompt) -> crate::session_notice::PreparedPrompt {
     duduclaw_core::prepared_prompt!(
         "你是一個廉價的第一階段進度評估器（不是驗收判官）。你唯一的工作是判斷：\
 這一輪的產出「是否已經構成一個可以送去驗收的完成候選」。\n\n\
@@ -323,19 +322,20 @@ pub(crate) fn parse_pre_evaluation_contract_with(
 ///
 /// The system prompt is deliberately NOT an item (grok-build parity: the
 /// evaluator judges the work, not its own instructions).
-pub(super) fn build_evaluator_transcript(items: &[(&str, &str)]) -> crate::session_notice::PreparedPrompt {
+pub(super) fn build_evaluator_transcript(items: &[(&str, crate::session_notice::PromptPart<'_>)]) -> crate::session_notice::PreparedPrompt {
+    use duduclaw_core::prepared_prompt::PromptFragment;
     let mut used = 0usize;
     let mut out = crate::session_notice::PreparedPrompt::default();
     for (tag, body) in items {
-        let body = body.trim();
-        if body.is_empty() {
+        let mut piece = body.prompt_fragment();
+        piece.trim_in_place();
+        if piece.is_empty() {
             continue;
         }
         if used >= EVALUATOR_TRANSCRIPT_MAX_BYTES {
             break;
         }
         let cap = EVALUATOR_ITEM_MAX_BYTES.min(EVALUATOR_TRANSCRIPT_MAX_BYTES - used);
-        let mut piece = crate::session_notice::current_prompt_fragment(body);
         piece.truncate_bytes(cap);
         if piece.is_empty() {
             // Remaining budget is smaller than one char of this item.
@@ -383,7 +383,7 @@ impl<C: duduclaw_fork::judge::LlmCaller> PreAcceptanceEvaluator for LlmPreEvalua
         &self,
         criteria: &str,
         task: &str,
-        transcript: &str,
+        transcript: &crate::session_notice::PreparedPrompt,
     ) -> Result<PreEvaluation, String> {
         let prompt = build_pre_evaluator_prompt(criteria, task, transcript);
         // Live round 8: publish the shape `parse_pre_evaluation` will accept.

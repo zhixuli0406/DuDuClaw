@@ -170,10 +170,14 @@ mod tests {
     #[async_trait]
     impl LlmCaller for Stub {
         async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(prompt)).await
+        }
+
+        async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             let i = {
                 let mut prompts = self.prompts.lock().unwrap();
                 let i = prompts.len();
-                prompts.push(prompt.into());
+                prompts.push(prompt.to_string());
                 i
             };
             if self.slow {
@@ -265,7 +269,11 @@ mod tests {
         struct ScopedCaller;
         #[async_trait]
         impl LlmCaller for ScopedCaller {
-            async fn complete(&self, _: &str) -> duduclaw_fork::Result<String> {
+            async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
+                self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(prompt)).await
+            }
+
+            async fn complete_prepared(&self, _: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
                 assert_eq!(CONTEXT.try_with(|v| *v).unwrap(), 7);
                 tokio::task::yield_now().await;
                 assert_eq!(CONTEXT.try_with(|v| *v).unwrap(), 7);

@@ -80,21 +80,21 @@ pub(crate) async fn with_quoted_message<F: std::future::Future>(
 }
 
 /// Resolve only at prompt composition, keeping the host frame out of user text.
-pub(crate) async fn current_context(home: &Path) -> String {
+pub(crate) async fn current_context(home: &Path) -> crate::session_notice::PreparedPrompt {
     let coordinates = CURRENT_QUOTE.try_with(Clone::clone).ok().flatten();
     match coordinates {
         Some((channel, conversation, id)) => quoted_context(home, &channel, &conversation, &id).await,
-        None => String::new(),
+        None => crate::session_notice::PreparedPrompt::default(),
     }
 }
 
 pub(crate) const QUOTE_UNAVAILABLE: &str = "〔使用者引用了一則較早的訊息，內容無法取得〕";
 
-pub(crate) async fn quoted_context(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> String {
+pub(crate) async fn quoted_context(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> crate::session_notice::PreparedPrompt {
     match quoted(home, channel, conversation, platform_id).await {
         Some(row) => crate::channel_format::format_untrusted_quoted_context(
             if row.role == "assistant" { crate::channel_format::QUOTED_SELF_LABEL } else { "使用者先前發送的訊息" }, &row.text),
-        None => QUOTE_UNAVAILABLE.to_owned(),
+        None => crate::session_notice::PreparedPrompt::literal(QUOTE_UNAVAILABLE),
     }
 }
 

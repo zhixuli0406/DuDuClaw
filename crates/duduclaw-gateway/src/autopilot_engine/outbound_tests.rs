@@ -30,6 +30,7 @@ async fn notify_records_success_but_not_failure_takeover_or_disabled_history() {
             assert_eq!(rows[0].1, "employee_notice");
             assert!(rows[0].2.contains("source=\"autopilot\""));
             assert!(rows[0].2.contains("進度🙂"));
+            assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), "〔由 autopilot 送出〕\n進度🙂");
         }
         if mode == "takeover" { assert!(provider.requests().is_empty()); }
     }
@@ -55,5 +56,6 @@ async fn notify_agent_candidate_records_in_its_bucket_and_partial_never_falls_ba
     let rows = notices(home.path());
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "telegram:42#agent:a");
+    assert!(rows[0].2.contains("from=\"a\""));
     assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), provider.requests()[0].body["text"].as_str().unwrap());
 }

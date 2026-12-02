@@ -18,7 +18,7 @@ struct Recorder {
 impl crate::runtime::AgentRuntime for Recorder {
     fn name(&self) -> &str { self.name }
     async fn is_available(&self) -> bool { true }
-    async fn execute(&self, _prompt: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+    async fn execute_prepared(&self, _prompt: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
         self.seen.0.lock().unwrap().push(context.model.clone());
         Ok(RuntimeResponse {
             content: "ok".into(),

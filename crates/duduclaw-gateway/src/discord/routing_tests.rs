@@ -32,9 +32,9 @@ impl crate::runtime::AgentRuntime for CountedRuntime {
     async fn is_available(&self) -> bool {
         true
     }
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        _: &str,
+        _: &crate::session_notice::PreparedPrompt,
         ctx: &crate::runtime::RuntimeContext,
     ) -> Result<crate::runtime::RuntimeResponse, String> {
         self.calls.lock().unwrap().push(Call {

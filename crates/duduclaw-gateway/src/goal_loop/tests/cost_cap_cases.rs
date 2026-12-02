@@ -50,7 +50,7 @@ async fn goal_loop_tool_streak_precedes_fast_acceptance_and_survives_restart() {
     struct Judge(Arc<AtomicUsize>);
     #[async_trait::async_trait]
     impl AcceptanceJudge for Judge {
-        async fn judge(&self, _: &str, _: &str, _: &str) -> Result<AcceptanceVerdict, String> {
+        async fn judge(&self, _: &str, _: &crate::session_notice::PreparedPrompt, _: &str) -> Result<AcceptanceVerdict, String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(AcceptanceVerdict {
                 passed: true,
@@ -445,7 +445,7 @@ async fn goal_loop_review_streak_store_error_does_not_stall_other_reviews() {
     struct Judge;
     #[async_trait::async_trait]
     impl AcceptanceJudge for Judge {
-        async fn judge(&self, _: &str, _: &str, _: &str) -> Result<AcceptanceVerdict, String> {
+        async fn judge(&self, _: &str, _: &crate::session_notice::PreparedPrompt, _: &str) -> Result<AcceptanceVerdict, String> {
             panic!("a completed-round streak must pause before the judge runs");
         }
     }

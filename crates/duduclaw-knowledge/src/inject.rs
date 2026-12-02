@@ -161,17 +161,17 @@ pub fn select(hits: &[Hit], top_k: usize, budget: usize) -> Vec<Hit> {
 }
 
 /// Escape text for an XML element or attribute.
-pub fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+pub fn xml_escape(s: &str) -> String { prepared_xml_data(s).to_string() }
+
+fn prepared_xml_data(s: &str) -> duduclaw_core::prepared_prompt::PreparedPrompt {
+    use duduclaw_core::prepared_prompt::PreparedPrompt;
+    let mut out = PreparedPrompt::default();
     for c in s.chars() {
         match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if c.is_control() && c != '\n' && c != '\t' => out.push(' '),
-            c => out.push(c),
+            '"' => out.push_literal("&quot;"),
+            '\'' => out.push_literal("&apos;"),
+            c if c.is_control() && c != '\n' && c != '\t' => out.push_literal(" "),
+            c => out.push_data(&c.to_string()),
         }
     }
     out
@@ -187,20 +187,25 @@ pub struct NumberedPassage<'a> {
 /// The `<knowledge_passages>` block for the user message. `passages` empty
 /// ⇒ `<knowledge_passages status="none"/>` (nothing relevant was found).
 pub fn render_block(mode: &str, passages: &[NumberedPassage<'_>]) -> String {
+    render_prepared_block(mode, passages).to_string()
+}
+
+pub fn render_prepared_block(mode: &str, passages: &[NumberedPassage<'_>]) -> duduclaw_core::prepared_prompt::PreparedPrompt {
+    use duduclaw_core::prepared_prompt::PreparedPrompt;
     if passages.is_empty() {
-        return "<knowledge_passages status=\"none\"/>".to_string();
+        return PreparedPrompt::literal("<knowledge_passages status=\"none\"/>");
     }
-    let mut out = format!("<knowledge_passages mode=\"{}\">\n", xml_escape(mode));
+    let mut out = duduclaw_core::prepared_prompt!("<knowledge_passages mode=\"{mode}\">\n", mode = prepared_xml_data(mode));
     for p in passages {
-        out.push_str(&format!(
-            "<passage n=\"{}\" source=\"{}\" locator=\"{}\">{}</passage>\n",
-            p.n,
-            xml_escape(&duduclaw_core::truncate_chars(&p.hit.title, 120)),
-            xml_escape(&p.hit.locator_text),
-            xml_escape(&p.hit.text),
+        out.push_prompt(&duduclaw_core::prepared_prompt!(
+            "<passage n=\"{n}\" source=\"{source}\" locator=\"{locator}\">{text}</passage>\n",
+            n = p.n,
+            source = prepared_xml_data(&duduclaw_core::truncate_chars(&p.hit.title, 120)),
+            locator = prepared_xml_data(&p.hit.locator_text),
+            text = prepared_xml_data(&p.hit.text)
         ));
     }
-    out.push_str("</knowledge_passages>");
+    out.push_literal("</knowledge_passages>");
     out
 }
 

@@ -92,7 +92,11 @@ pub struct GatewayJudgeCaller {
 #[async_trait]
 impl LlmCaller for GatewayJudgeCaller {
     async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
-        crate::ai_session_guard::with_cli_utility_context(&self.home_dir, None, duduclaw_gateway::runtime_dispatch::run_utility_prompt(
+        self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(prompt)).await
+    }
+
+    async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
+        crate::ai_session_guard::with_cli_utility_context(&self.home_dir, None, duduclaw_gateway::runtime_dispatch::run_prepared_utility_prompt(
             &self.home_dir,
             None,         // agent-less: resolve the global utility runtime
             "eval-judge", // attribution id for telemetry
@@ -137,6 +141,10 @@ mod tests {
     #[async_trait]
     impl LlmCaller for StubCaller {
         async fn complete(&self, _prompt: &str) -> duduclaw_fork::Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
             Ok(self.0.clone())
         }
     }
