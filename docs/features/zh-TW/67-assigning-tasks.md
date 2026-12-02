@@ -171,3 +171,6 @@ Google Chat 依既有順序選用員工自己的 App、該空間記錄的 App �
 `[dashboard] task_webchat_writeback` 控制任務通知寫回，與任務入口開關分開。`config.toml` 可讀且未設定此鍵時預設為 `true`；檔案無法讀取、格式錯誤、dashboard 區段不是表格或值不是布林時關閉。管理員可透過 `system.update_config` 的 `dashboard.task_webchat_writeback` 設定，`system.status.task_webchat_writeback` 回傳生效值。儀表板切換介面由後續工作包提供。
 
 寫入前會重驗同一使用者的帳號狀態、員工存取權、對話擁有者與世代、來源證明及任務內容可見範圍。訊息以助理通知資料保存，另存任務卡片參照，不從模型文字解析卡片。鑄證失敗仍保留任務，但不寫回；既有缺證明的任務不補鑄。交辦給不同於該對話所屬的 AI 員工時，也不會取得此證明。
+## 執行中向人提問
+
+目標任務後端支援 AI 員工在自己的執行輪呼叫 `goal_ask`，任務會暫停為「等你回答」（`awaiting_reply`）。問題預設保留一天，最晚到任務期限。有權操作該任務的人回答後，回答會經逸出再作為資料帶入下一輪，不會增加工具權限或跳過審批。逾期則回到既有的人工決定流程。這次後端變更尚未包含儀表板問題卡、選項按鈕與通道收取回答的介面；參數與 RPC 見 [MCP 工具文件](../../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round)。

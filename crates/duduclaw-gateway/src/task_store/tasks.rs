@@ -770,6 +770,7 @@ pub(crate) fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         cost_cap_cents: row.get(49)?,
         timeout_secs: row.get(50)?,
         source_origin_proof: row.get(53)?,
+        pending_question_json: row.get(54)?,
     })
 }
 

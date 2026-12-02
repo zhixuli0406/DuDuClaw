@@ -127,6 +127,7 @@ pub(crate) async fn handle_tools_call(
             | "tasks_update"
             | "tasks_claim"
             | "tasks_renew"
+            | "goal_ask"
             | "tasks_complete"
             | "tasks_block"
             | "responsibility_followup"
@@ -807,6 +808,7 @@ impl GatewayHandler<'_> {
         "tasks_update" => handle_tasks_update(&arguments, home_dir, record_actor).await,
         "tasks_claim" => handle_tasks_claim(&arguments, home_dir, record_actor).await,
         "tasks_renew" => handle_tasks_renew(&arguments, home_dir, default_agent).await,
+        "goal_ask" => goal_ask::handle(&arguments, home_dir, record_actor).await,
         "tasks_complete" => handle_tasks_complete(&arguments, home_dir, record_actor).await,
         "tasks_block" => handle_tasks_block(&arguments, home_dir, record_actor).await,
         // P2-A continuous responsibilities (employee side)

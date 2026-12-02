@@ -663,12 +663,36 @@ impl MethodHandler {
         };
         let action_str = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
 
-        if matches!(action_str, "continue" | "retry") {
+        if matches!(action_str, "continue" | "retry" | "answer") {
             let (task, _) = match self.authorize_private_task_read(&store, ctx, task_id, AccessLevel::Operator).await {
                 Ok(row) => row,
                 Err(frame) => return frame,
             };
             if let Err(frame) = self.deny_main_for_non_admin(ctx, &task.assigned_to).await { return frame; }
+        }
+        if action_str == "answer" {
+            match crate::dispatcher::goal_turn_active(&self.home_dir, task_id).await {
+                Ok(false) => {}
+                Ok(true) => return WsFrame::error_response("", "這一輪尚未結束，請稍後回答"),
+                Err(e) => return WsFrame::error_response("", &e),
+            }
+            let Some(answer) = params.get("answer").and_then(Value::as_str) else {
+                return WsFrame::error_response("", "answer is required");
+            };
+            return match store.resolve_needs_human_checked(task_id, "answer", answer, expected_updated_at).await {
+                Ok(true) => {
+                    let _ = store.append_activity(&crate::task_store::ActivityRow {
+                        id: uuid::Uuid::new_v4().to_string(), event_type: "goal_answered".into(),
+                        agent_id: ctx.user_id.clone(), task_id: Some(task_id.into()),
+                        summary: "已收到回答，等待下一輪執行".into(),
+                        timestamp: chrono::Utc::now().to_rfc3339(), metadata: None,
+                    }).await;
+                    let task = store.get_task(task_id).await.ok().flatten();
+                    WsFrame::ok_response("", json!({"ok": true, "task": task.as_ref().map(task_row_to_json)}))
+                }
+                Ok(false) => WsFrame::error_response("", "task is not waiting for an answer"),
+                Err(e) => WsFrame::error_response("", &e),
+            };
         }
         if action_str == "continue" {
             let message = params
@@ -718,7 +742,7 @@ impl MethodHandler {
             _ => {
                 return WsFrame::error_response(
                     "",
-                    "action must be one of retry|done|abort|takeover|continue",
+                    "action must be one of retry|done|abort|takeover|continue|answer",
                 );
             }
         };

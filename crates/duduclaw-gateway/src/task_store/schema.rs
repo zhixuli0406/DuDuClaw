@@ -372,6 +372,7 @@ impl TaskStore {
             // approval, surviving `resolve_needs_human`'s retry write (which
             // overwrites `judge_feedback`) so the approved plan reaches the
             // first execution round.
+            ("pending_question_json", "pending_question_json TEXT"),
             ("plan_pending", "plan_pending TEXT"),
             ("plan_review", "plan_review TEXT"),
             // I-3b task list operations (dashboard-ux-workbuddy 2026-08):

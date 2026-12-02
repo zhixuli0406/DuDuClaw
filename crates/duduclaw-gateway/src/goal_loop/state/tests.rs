@@ -497,6 +497,7 @@ mod pause_reason {
             PauseReason::Infra,
             PauseReason::Restart,
             PauseReason::OperatorPaused,
+            PauseReason::AwaitingReply,
             PauseReason::Unknown,
         ] {
             assert_eq!(PauseReason::from_stored(Some(r.as_str())), r);
@@ -918,4 +919,20 @@ fn observer_autoclose_is_an_allowlist() {
         PauseReason::BlockedNeedsDecision, PauseReason::Infra, PauseReason::Restart] {
         assert!(reason.observer_may_autoclose());
     }
+}
+
+#[test]
+fn awaiting_reply_round_trip() {
+    let reason = super::PauseReason::AwaitingReply;
+    assert_eq!(super::PauseReason::from_stored(Some(reason.as_str())), reason);
+    assert_eq!(serde_json::from_str::<super::PauseReason>("\"awaiting_reply\"").unwrap(), reason);
+    assert!(!reason.observer_may_autoclose());
+    assert_eq!(reason.label_zh(), "等你回答");
+}
+
+#[test]
+fn unknown_reason_still_paused() {
+    let reason = super::PauseReason::from_stored(Some("future_awaiting_reply"));
+    assert_eq!(reason, super::PauseReason::Unknown);
+    assert!(!reason.observer_may_autoclose());
 }

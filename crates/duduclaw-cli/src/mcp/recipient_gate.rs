@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(targets("create_reminder", &json!({"channel":"webchat","chat_id":"webchat:webchat:x"})),
             Some(vec![String::new()]));
         assert_eq!(targets("calendar_create_event", &json!({"attendees":42})), Some(vec![String::new()]));
-        for tool in ["github_issue_comment", "responsibility_ask", "os_notify", "send_to_agent", "spawn_agent", "team_handoff"] {
+        for tool in ["goal_ask", "github_issue_comment", "responsibility_ask", "os_notify", "send_to_agent", "spawn_agent", "team_handoff"] {
             assert_eq!(targets(tool, &json!({"to":"other@example.com"})), None);
         }
     }

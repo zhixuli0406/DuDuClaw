@@ -171,3 +171,12 @@ Cron lists and details report execution and notification separately: `last_statu
 `[dashboard] task_webchat_writeback` controls these saved task notices independently of task navigation. It defaults to `true` when `config.toml` is readable and the key is absent. An unreadable or invalid file, a non-table dashboard section, or a non-boolean value disables write-back. Admins can change it through `system.update_config` using `dashboard.task_webchat_writeback`; `system.status.task_webchat_writeback` reports the effective value. The dashboard toggle UI is a later package.
 
 The gateway checks the same user's active account, employee access, session ownership and generation, origin proof and task audience again before writing. It stores an assistant data notice and a task card reference, never model-generated card metadata. Proof creation failure leaves the task in place without web delivery. Existing tasks without web proofs are not backfilled. A task assigned to an employee other than the conversation's employee cannot acquire this proof.
+## Questions during a task
+
+The goal backend supports an employee asking a question during its own active
+round with `goal_ask`. The task pauses as `awaiting_reply`; the default answer
+window is one day, capped at the task deadline. An authorized human's answer
+is escaped and carried into the next round as data, without changing tool
+permissions or bypassing approvals. Expired questions return to the existing
+human-decision flow. Dashboard question cards and channel answer collection
+are not included in this backend change. See [the MCP tool reference](../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round).

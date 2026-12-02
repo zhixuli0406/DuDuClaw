@@ -469,7 +469,7 @@ impl GoalLoopDriver {
 
     /// End the current episode of a task seen outside needs_human, if
     /// anything was delivered for it. A deleted task is left alone.
-    async fn close_needs_human_episode(&self, task_id: &str) {
+    pub(super) async fn close_needs_human_episode(&self, task_id: &str) {
         let Ok(episode) = self.needs_human_episode(task_id).await else {
             return;
         };

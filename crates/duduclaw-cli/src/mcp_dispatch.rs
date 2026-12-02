@@ -812,6 +812,12 @@ impl McpDispatcher {
         ) {
             return jsonrpc_error(id, -32602, &message);
         }
+        if crate::mcp::goal_ask::round_paused(&self.home_dir).await {
+            return jsonrpc_error(id, -32003, "任務正在等候回答，請結束本輪。不得繼續呼叫工具。");
+        }
+        if tool_name == "goal_ask" && !crate::mcp::goal_ask::allowed(&self.home_dir, &self.default_agent).await {
+            return jsonrpc_error(id, -32003, "goal_ask requires your own active goal round");
+        }
         let isolation_denied = crate::mcp_isolation::current().is_some()
             && (!crate::mcp_isolation::tool_allowed(tool_name, principal)
                 || crate::mcp_isolation::check_tool_arguments(tool_name,
@@ -5795,6 +5801,7 @@ effect = "forbid"
         "task_status",
         "tasks_block",
         "tasks_claim",
+        "goal_ask",
         "tasks_complete",
         "tasks_list",
         "tasks_renew",

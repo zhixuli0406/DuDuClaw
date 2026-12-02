@@ -1163,3 +1163,36 @@ Per-employee changes use the admin browser RPC `odoo.agent_access_set {agent_id,
 `send_message` requires a gateway-started employee identity and a running gateway. The gateway authenticates the employee, checks tool and recipient permissions, consumes any approval for the exact message, and sends through the selected channel. A successful send to another conversation is recorded there as `agent_message`; sending back to the current conversation does not add a duplicate notice. The gateway determines the current conversation and bot identity from the live turn.
 
 History follows `[channels] record_outbound_notices` and outbound re-redaction. History failures do not turn a delivered message into a send failure. If the gateway cannot be reached or the result cannot be verified, the tool reports an error and does not retry or send directly. Check the destination before retrying an uncertain send.
+
+### `goal_ask` — ask a human during a goal round
+
+`goal_ask` accepts `question` (1–1,000 Unicode characters), optional `options`
+(up to five strings of 1–60 characters each), and optional positive integer
+`ttl_secs` (default 86,400 seconds, capped at the task's deadline). Unknown
+arguments and malformed values are refused; it has no task or employee selector.
+
+The tool is listed and callable only inside a verified goal execution round,
+for the employee assigned to that active task. A claimed task must also be held
+by that employee. An administrator scope does not bypass this record check.
+The shared scope table classifies it as `admin`, its effect is `Draft`, and
+`reads_private` is false. Explore runs may use it when all other gates pass;
+unknown lanes, missing context, unreadable records and other employees' tasks
+are refused.
+
+A successful call stores the question, parks the task as `needs_human` with
+`pause_reason: awaiting_reply` (「等你回答」), and returns immediately with an
+instruction to end the round. It never waits for an answer in the tool call. While the round is paused, its
+tool list is empty and subsequent tool calls are refused.
+Observer mode does not automatically close this pause. The task projection
+includes `pending_question` with `question`, `options`, `asked_at` and `expires_at`.
+
+After the round ends, an authorized human can answer through
+`tasks.goal_decide {task_id, action: "answer", answer, expected_updated_at?}`.
+The answer must contain 1–2,000 characters. Only an unexpired `awaiting_reply`
+question accepts it. The next round receives escaped `<human_answer>` data with
+an explicit statement that it changes no permissions. Ordinary `retry` does
+not answer an open question. Expired questions become `blocked_needs_decision`
+and use the existing human-decision workflow.
+
+This backend does not add the dashboard question card, option buttons or a
+channel answer collector; those UI and channel integrations are separate work.
