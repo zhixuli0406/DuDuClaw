@@ -197,35 +197,59 @@ impl WebChatState {
         };
         if is_widget_visitor(user) { return Ok(()); }
         let snapshot = self.acl_snapshot(user).await.map_err(|_| denied("identity_unavailable"))?;
-        // v1.81 P1g: talking to a Personal employee makes it run work for the
-        // caller — its owner only, whatever the role (read fresh; unreadable
-        // ownership refuses). Checked before the Admin shortcut.
-        if crate::runtime_readiness::isolation_active() {
-            let (home, who, target) = (self.ctx.home_dir.clone(), user.to_owned(), agent.to_owned());
-            let refused = tokio::task::spawn_blocking(move || {
-                crate::personal_visibility::acl_denies(&home, true, &who, &target)
-            })
-            .await
-            .unwrap_or(true);
-            if refused {
-                return Err(denied("personal_employee"));
-            }
-        }
-        if snapshot.role() == duduclaw_auth::UserRole::Admin
-            && super::main_credential_origin() != duduclaw_auth::acl::ContextOrigin::MemberKey { return Ok(()); }
-        let sender = SenderAccess::from_effective(snapshot.access.clone())
-            .with_credential_origin(crate::webchat::main_credential_origin())
-            .for_webchat_converse(&self.ctx.home_dir).await;
-        let reg = self.ctx.registry.read().await;
-        let loaded = reg.get(agent).ok_or_else(|| denied("unknown_agent"))?;
-        if !target_allowed(&sender, loaded, public) {
-            if let Some(reason) = sender.main_converse_refusal(loaded) {
-                return Err(ChatMessage::error_coded(reason, "agent_unavailable"));
-            }
-            return Err(denied("agent_forbidden"));
-        }
-        Ok(())
+        authorize_snapshot_target(&self.ctx, user, agent, public, snapshot, super::main_credential_origin()).await
     }
+}
+
+/// The RPC continuation path uses the socket resume policy with a fresh ACL
+/// snapshot, without creating a socket, approval store or a cross-request cache.
+pub(crate) async fn authorize_resume_target(
+    ctx: &ReplyContext, db: Arc<UserDb>, user: &str, agent: &str,
+) -> Result<TargetPolicy, ChatMessage> {
+    let (home, uid) = (ctx.home_dir.clone(), user.to_owned());
+    let snapshot = tokio::task::spawn_blocking(move || load_acl_snapshot(&home, &db, &uid, None))
+        .await.map_err(|_| agent_unavailable())?.map_err(|_| agent_unavailable())?;
+    authorize_snapshot_target(ctx, user, agent, true, snapshot.clone(),
+        duduclaw_auth::acl::ContextOrigin::DashboardSession).await?;
+    Ok(TargetPolicy::for_continuation(ctx, agent, snapshot).await)
+}
+
+async fn authorize_snapshot_target(
+    ctx: &ReplyContext, user: &str, agent: &str, public: bool,
+    snapshot: AclSnapshot, origin: duduclaw_auth::acl::ContextOrigin,
+) -> Result<(), ChatMessage> {
+    let denied = |reason: &str| {
+        tracing::warn!(user, agent, reason, "WebChat target unavailable");
+        agent_unavailable()
+    };
+    // v1.81 P1g: talking to a Personal employee makes it run work for the
+    // caller — its owner only, whatever the role (read fresh; unreadable
+    // ownership refuses). Checked before the Admin shortcut.
+    if crate::runtime_readiness::isolation_active() {
+        let (home, who, target) = (ctx.home_dir.clone(), user.to_owned(), agent.to_owned());
+        let refused = tokio::task::spawn_blocking(move || {
+            crate::personal_visibility::acl_denies(&home, true, &who, &target)
+        })
+        .await
+        .unwrap_or(true);
+        if refused {
+            return Err(denied("personal_employee"));
+        }
+    }
+    if snapshot.role() == duduclaw_auth::UserRole::Admin
+        && origin != duduclaw_auth::acl::ContextOrigin::MemberKey { return Ok(()); }
+    let sender = SenderAccess::from_effective(snapshot.access.clone())
+        .with_credential_origin(origin)
+        .for_webchat_converse(&ctx.home_dir).await;
+    let reg = ctx.registry.read().await;
+    let loaded = reg.get(agent).ok_or_else(|| denied("unknown_agent"))?;
+    if !target_allowed(&sender, loaded, public) {
+        if let Some(reason) = sender.main_converse_refusal(loaded) {
+            return Err(ChatMessage::error_coded(reason, "agent_unavailable"));
+        }
+        return Err(denied("agent_forbidden"));
+    }
+    Ok(())
 }
 
 /// `/交辦 <text>` on WebChat: a named mention must hit (or partially match)

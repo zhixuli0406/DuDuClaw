@@ -1,10 +1,10 @@
 # 本人的通訊軟體對話
 
-對話紀錄 RPC 在 Filtered 模式提供直接綁定員工的 Viewer、Operator 本人已驗證的通訊軟體歷史，並在 Full 模式提供 Admin 與直接綁定 Owner 的通道欄位。本頁整合兩者的後端讀取契約；儀表板來源標示、接續按鈕及對話來源記憶介面另行交付。
+對話紀錄 RPC 在 Filtered 模式提供直接綁定員工的 Viewer、Operator 本人已驗證的通訊軟體歷史，並在 Full 模式提供 Admin 與直接綁定 Owner 的通道欄位。本頁整合後端讀取與接續契約；儀表板來源標示、接續按鈕及對話來源記憶介面另行交付。
 
 ## Full 模式權限與欄位
 
-Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。儲存來源為通訊軟體的對話會標為唯讀，包含他人私訊與群組。Full 讀取仍包含綁定之前的訊息，也保留原始標題。網頁對話列的回應格式維持原樣。
+Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。儲存來源為通訊軟體的對話會標為唯讀，包含他人私訊與群組。Full 讀取仍包含綁定之前的訊息，也保留原始標題。網頁對話清單列的回應格式維持原樣；接續對話的歷史會新增下述來源連結。
 
 ## Full 模式 API 欄位
 
@@ -15,7 +15,7 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 | `channel` | 平台名稱，例如 `telegram`；通道列的識別碼不一致時為 `null`。不新增私訊對象的識別碼。 |
 | `read_only` | 通道對話一律為 `true`。 |
 | `own_channel` | 依目前帳號資料與設定，能否證明這是有效檢視者已驗證綁定的本人私訊。 |
-| `continue_available` | 與 `own_channel` 相同，供另外實作的接續流程使用，不授予寫入原通道對話的權限。 |
+| `continue_available` | 與 `own_channel` 相同，供接續流程使用，不授予寫入原通道對話的權限。 |
 
 `chat.sessions.history` 回傳相同欄位，並加上 `privacy_mode: "full_channel"`。既有的 Full 全文與附件授權仍適用，收起對話的還原權限也不因這些欄位改變。來源不明、內部、未蓋來源章與網頁對話，不會只憑識別碼外觀被歸為本人通道。
 
@@ -32,7 +32,7 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 ## Filtered 模式 RPC 契約
 
 - `chat.sessions.list`：本人通道列採不透明的 `session_id`，包含 `channel`、`own_channel: true`、`read_only: true`、`continue_available: true`、`history_from`（RFC 3339）。其他受限清單列的 `own_channel` 與 `continue_available` 為 `false`。
-- `chat.sessions.history`：回傳 `privacy_mode: "own_channel"`、`read_only: true`、`channel`、`history_from`、`continue_available: true`，以及可見期間內、不經外部對話遮蔽的訊息。通知保留 `notice_kind` 與顯示文字。接續旗標表示資格；接續 RPC 與儀表板按鈕另行交付。
+- `chat.sessions.history`：回傳 `privacy_mode: "own_channel"`、`read_only: true`、`channel`、`history_from`、`continue_available: true`，以及可見期間內、不經外部對話遮蔽的訊息。通知保留 `notice_kind` 與顯示文字。接續旗標表示資格；接續 RPC 見下節，儀表板按鈕另行交付。
 - 每次成功讀取全文，都必須先寫入 `own_channel_history_viewed` 稽核，記錄讀者、員工、通道與對話摘要識別碼，不含本文；寫入失敗就拒絕回傳，重複讀取也不省略稽核。
 - `chat.sessions.restore` 對本人通道回傳 `session not found`。這次變更不授予附件下載權限。
 
@@ -41,3 +41,13 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 `[people] own_channel_history` 在檔案或鍵不存在時預設為 `true`；檔案無法讀取、TOML 格式錯誤或值不是布林值時，停用本人通道升級。設為 `false` 會沿用外部對話的遮蔽檢視，不修改已儲存的訊息。
 
 成員 API 金鑰不能列出或讀取本人通道。主管團隊檢視維持既有的遮蔽與時間範圍。這次後端變更不改 Full 模式、搜尋、執行紀錄或匯出的權限。另見[直接綁定的歷史隱私](68-manager-team-history.md)與[身分解析](25-identity-resolution.md)。
+
+## 在新的網頁對話接著聊
+
+`chat.sessions.continue` 接受 `{session_id}`，可使用來源 handle 或原始識別碼。只有啟用中、已驗證綁定該私訊的本人可以接續，Admin 與 Owner 也相同；還須通過該員工的 WebChat resume 權限與個人員工擁有者檢查。群組、他人對話、成員 API 金鑰、設定關閉或無法確認權限，一律回 `session not found`。請求期間綁定變更則回 `history authority changed; refresh`。
+
+回應為 `{session_id, agent_id, continued_from: {session_id, channel}}`。外層是可由 socket resume 的新網頁對話，內層是來源的不透明 handle，不回傳來源通道的原始識別碼。每次呼叫各開一段新對話，與本人歷史讀取共用每分鐘 20 次、每小時 120 次的額度；超過時回 `history rate limited`。
+
+新對話歸呼叫者所有，第一則是可見的 `continued_from` 前情通知，取綁定截止後最後 20 則可見使用者／AI 訊息，Full 讀者也套用截止。每則先以新對話為範圍套用通知重新遮蔽政策，再由共用編碼器截短、跳脫並包成 `<continued_context>` 資料區塊。遮蔽失敗只保存固定的內容未載入提示。隱藏、撤回、工具訊息與截止前內容不帶入；歷史畫面可見的失敗通知仍視為資料。原通道對話完全不寫入，Telegram 等通訊軟體看不到後續網頁內容。
+
+新 session、僅供伺服器使用的 `continued_from` 原始來源欄位與首則通知同交易寫入；來源變動、授權撤回或必要的 `own_channel_continued` 稽核失敗都不提交。稽核只含呼叫者、員工及來源／新對話 digest，不含本文。讀取新對話歷史時，仍有來源本人綁定才重新簽發來源 handle；失去綁定不會因此取得來源權限。儀表板按鈕與連結顯示另行交付。

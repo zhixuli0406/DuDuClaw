@@ -1,10 +1,10 @@
 # Personal messaging conversations
 
-The conversation RPCs support verified personal messaging history for directly bound Viewers and Operators in Filtered mode, and channel metadata for Admin and directly bound Owner readers in Full mode. Both backend contracts are integrated here; dashboard source badges, continuation controls and conversation-derived memory UI are separate work.
+The conversation RPCs support verified personal messaging history for directly bound Viewers and Operators in Filtered mode, and channel metadata for Admin and directly bound Owner readers in Full mode. The reading and continuation RPCs are integrated here; dashboard source badges, continuation controls and conversation-derived memory UI are separate work.
 
 ## Full-mode access and metadata
 
-Admin and directly bound Owner readers keep the same conversation list and full transcript access. Stored messaging-channel conversations are marked read-only, including other people's private messages and group conversations. Full reads retain messages from before account linking and keep the original titles. WebChat rows retain their existing response shape.
+Admin and directly bound Owner readers keep the same conversation list and full transcript access. Stored messaging-channel conversations are marked read-only, including other people's private messages and group conversations. Full reads retain messages from before account linking and keep the original titles. WebChat list rows retain their existing response shape. Continued WebChat history includes the source link described below.
 
 ## Full-mode API fields
 
@@ -32,7 +32,7 @@ Bindings are loaded on every request and checked again before disclosure. Remova
 ## Filtered-mode RPC contract
 
 - `chat.sessions.list`: personal channel rows use opaque `session_id` handles and include `channel`, `own_channel: true`, `read_only: true`, `continue_available: true` and `history_from` (RFC 3339). Other restricted rows have `own_channel: false` and `continue_available: false`.
-- `chat.sessions.history`: returns `privacy_mode: "own_channel"`, `read_only: true`, `channel`, `history_from`, `continue_available: true` and messages from the visible period without external-content masking. Notice rows preserve `notice_kind` and display text. The continuation flag describes eligibility; the continuation RPC and dashboard control are separate work.
+- `chat.sessions.history`: returns `privacy_mode: "own_channel"`, `read_only: true`, `channel`, `history_from`, `continue_available: true` and messages from the visible period without external-content masking. Notice rows preserve `notice_kind` and display text. The continuation flag describes eligibility; the RPC is described below; the dashboard control is separate work.
 - Each successful personal-channel transcript read requires a durable `own_channel_history_viewed` audit event with viewer, agent, channel and a session digest, without message text. Audit failure refuses the transcript. Reads are not deduplicated.
 - `chat.sessions.restore` refuses personal channels with `session not found`. This change grants no attachment-download authority.
 
@@ -41,3 +41,13 @@ Bindings are loaded on every request and checked again before disclosure. Remova
 `[people] own_channel_history` defaults to `true` when the file or key is absent. An unreadable file, malformed TOML or a non-boolean value disables the upgrade. Set it to `false` to retain the existing masked external view; stored messages are not changed.
 
 Member API keys cannot list or read personal channels. Manager team views keep their existing masking and time windows. Full-mode access, search, runs and exports are unchanged by this backend change. See [direct-binding privacy](68-manager-team-history.md) and [identity resolution](25-identity-resolution.md).
+
+## Continue in a new WebChat
+
+`chat.sessions.continue` accepts `{session_id}` using a source handle or raw ID. Only the active, verified owner of that private channel conversation may call it, including Admin and Owner readers. The caller must also pass the employee's WebChat resume authorization and personal-employee ownership gate. Groups, other people's conversations, member API keys, disabled personal history and unavailable authority are refused with `session not found`. Binding changes during the request return `history authority changed; refresh`.
+
+The response is `{session_id, agent_id, continued_from: {session_id, channel}}`. The outer ID is a fresh resumable WebChat; the nested ID is an opaque source handle, never a raw messaging-session ID. Each call opens a distinct conversation and shares the personal-history read quota: 20 calls per minute and 120 per hour, including those history reads. A quota refusal returns `history rate limited`.
+
+The new conversation belongs to the caller and starts with one visible `continued_from` notice. It contains the last 20 visible user/AI rows at or after the binding cutoff, even for Full readers. Each row passes through the outbound-notice redaction policy in the new conversation's scope, then the shared encoder trims and frames it as `<continued_context>` data. Redaction failure stores a fixed withheld-content notice instead of the original text. Hidden/deleted conversation rows, tools and earlier content are excluded; the display reader's failure notices remain data. No message is written to the messaging conversation, and subsequent WebChat replies do not appear there.
+
+Creating the session, recording its server-only `continued_from` source ID and inserting the first notice are one transaction. Source changes, revoked authority or a failed mandatory `own_channel_continued` audit prevent commit. Audit records contain viewer, employee and source/new-session digests, without transcript text. Reading the new WebChat reissues its source handle while the reader still owns the verified source; revoked or unavailable source ownership does not grant source access. The dashboard button and link rendering are delivered separately.

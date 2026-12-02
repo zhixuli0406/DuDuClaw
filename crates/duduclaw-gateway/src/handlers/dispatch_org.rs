@@ -786,6 +786,7 @@ impl MethodHandler {
             // the agent id is resolved from the session; an unknown session id
             // fails closed ("session not found") before any turns are exposed.
             "chat.sessions.history" => boxed_frame(|| self.handle_chat_sessions_history(params, ctx)).await,
+            "chat.sessions.continue" => boxed_frame(|| self.handle_chat_sessions_continue(params, ctx)).await,
             // RM-173: restore one of the caller's own archived conversations.
             // Same session-resolved gate as `chat.sessions.history`, plus
             // write-scope (own conversation only in the filtered mode).
