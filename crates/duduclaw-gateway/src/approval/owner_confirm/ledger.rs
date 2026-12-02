@@ -40,8 +40,7 @@ impl fmt::Display for DecidedBy {
     }
 }
 
-/// Only the JWT path is issued here. Channel proofs/receipt consumption belong
-/// to the channel package; a caller cannot select a surface in RPC parameters.
+/// Issued by the JWT path or the verified receipt-bound channel handler only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WebDecision {
     approval_id: String,
@@ -50,6 +49,7 @@ pub(super) struct WebDecision {
     credential_epoch: u64,
     session: String,
     edit_note: Option<String>,
+    receipt: Option<super::super::chat_admin::receipts::Receipt>,
 }
 
 pub(crate) fn escape(text: &str) -> String {
@@ -79,15 +79,30 @@ impl OwnerProof {
         // caller did not supply an optimistic digest.
         self.decision = Some(WebDecision { approval_id: rec.id.to_string(),
             digest: digest.map(str::to_owned).unwrap_or_else(|| crate::approval::decision_digest(rec)),
-            approve, credential_epoch: ctx.credential_epoch, session, edit_note });
+            approve, credential_epoch: ctx.credential_epoch, session, edit_note, receipt: None });
         Ok(self)
+    }
+    pub(super) fn for_channel_decision(mut self, rec: &ApprovalRecord,
+        receipt: &super::super::chat_admin::receipts::Receipt, approve: bool,
+    ) -> Result<Self, String> {
+        if receipt.user_id != self.user_id() || receipt.approval_id != rec.id.as_str()
+            || receipt.purpose != "rm028" || receipt.tier != "owner"
+            || !matches!(receipt.channel.as_str(), "telegram" | "googlechat") {
+            return Err(REFUSED.into());
+        }
+        self.decision = Some(WebDecision { approval_id:rec.id.to_string(), digest:receipt.digest.clone(),
+            approve, credential_epoch:0, session:String::new(), edit_note:None, receipt:Some(receipt.clone()) });
+        Ok(self)
+    }
+    pub(crate) fn surface(&self) -> &str {
+        self.decision.as_ref().and_then(|d| d.receipt.as_ref()).map_or("web", |r| r.channel.as_str())
     }
     pub(crate) fn expected_digest(&self) -> Option<(String, String)> {
         self.decision.as_ref().map(|d| (d.approval_id.clone(), d.digest.clone()))
     }
     pub(crate) fn decided_by(&self) -> Result<String, String> {
         self.decision.as_ref().ok_or(REFUSED)?;
-        let marker = format!("owner:{}:web", self.user_id());
+        let marker = format!("owner:{}:{}", self.user_id(), self.surface());
         marker.parse::<DecidedBy>().map_err(str::to_owned)?;
         Ok(marker)
     }
@@ -105,12 +120,20 @@ fn validate_proof(home: &Path, rec: &ApprovalRecord, proof: &OwnerProof, approve
         || d.approval_id != rec.id.as_str() || approve != d.approve || (approve && d.edit_note.is_some()) {
         return Err(REFUSED.into());
     }
-    if crate::google_personal::session_for(proof.user_id()).ok().as_deref() != Some(d.session.as_str()) {
-        return Err(REFUSED.into());
+    if let Some(receipt) = &d.receipt {
+        if receipt.status != "live" || receipt.user_id != proof.user_id()
+            || receipt.approval_id != rec.id.as_str() || receipt.digest != d.digest
+            || !chrono::DateTime::parse_from_rfc3339(&receipt.valid_until)
+                .is_ok_and(|at| at > chrono::Utc::now())
+            || !super::deliver::receipt_identity(home, rec, receipt) { return Err(REFUSED.into()); }
+    } else {
+        if crate::google_personal::session_for(proof.user_id()).ok().as_deref() != Some(d.session.as_str()) {
+            return Err(REFUSED.into());
+        }
+        let db = crate::decision_notify::open_user_db_read_only(home).map_err(|_| REFUSED)?.ok_or(REFUSED)?;
+        let live = db.live_user_context(proof.user_id()).map_err(|_| REFUSED)?.ok_or(REFUSED)?;
+        if live.must_change_password || live.credential_epoch != d.credential_epoch { return Err(REFUSED.into()); }
     }
-    let db = crate::decision_notify::open_user_db_read_only(home).map_err(|_| REFUSED)?.ok_or(REFUSED)?;
-    let live = db.live_user_context(proof.user_id()).map_err(|_| REFUSED)?.ok_or(REFUSED)?;
-    if live.must_change_password || live.credential_epoch != d.credential_epoch { return Err(REFUSED.into()); }
     // State is checked by the service; the snapshot is checked at both reads.
     if rec.status == ApprovalStatus::Pending && (rec.answer.is_some() || d.digest != decision_digest_at(home, rec)) {
         return Err("approval digest mismatch; refetch the approval before deciding".into());
@@ -127,7 +150,12 @@ pub(in crate::approval) fn validate_decision(home: &Path, rec: &ApprovalRecord, 
 pub(in crate::approval) fn validate_in_transaction(home: &Path, conn: &Connection,
     rec: &ApprovalRecord, proof: &OwnerProof, approve: bool,
 ) -> Result<(), String> {
-    validate_proof(home, rec, proof, approve, eligible_in_connection(home, conn, rec))
+    validate_proof(home, rec, proof, approve, eligible_in_connection(home, conn, rec))?;
+    if proof.decision.as_ref().and_then(|d| d.receipt.as_ref())
+        .is_some_and(|r| !super::super::chat_admin::receipts::owner_matches(conn, r)) {
+        return Err(REFUSED.into());
+    }
+    Ok(())
 }
 
 pub(in crate::approval) fn insert(tx: &rusqlite::Transaction<'_>, id: &ApprovalId, approve: bool,
@@ -137,9 +165,17 @@ pub(in crate::approval) fn insert(tx: &rusqlite::Transaction<'_>, id: &ApprovalI
     if d.approval_id != id.as_str() || approve != d.approve || answer != proof.answer().as_ref() { return Err(REFUSED.into()); }
     tx.execute("INSERT INTO owner_decisions
         (approval_id,user_id,surface,card_id,digest,approve,edit_note_digest,decided_at)
-        VALUES (?1,?2,'web',NULL,?3,?4,?5,?6)",
-        params![id.as_str(), proof.user_id(), d.digest, approve, answer.map(payload_hash), decided_at])
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id.as_str(), proof.user_id(), proof.surface(), d.receipt.as_ref().map(|r| &r.card_id),
+            d.digest, approve, answer.map(payload_hash), decided_at])
         .map_err(|e| format!("insert owner decision: {e}"))?;
+    if let Some(receipt) = &d.receipt {
+        if !super::super::chat_admin::receipts::owner_matches(tx, receipt) { return Err(REFUSED.into()); }
+        let n = tx.execute("UPDATE chat_admin_cards SET status='consumed'
+            WHERE card_id=?1 AND purpose='rm028' AND status='live'", [&receipt.card_id])
+            .map_err(|e| e.to_string())?;
+        if n != 1 { return Err(REFUSED.into()); }
+    }
     Ok(())
 }
 
@@ -169,11 +205,12 @@ pub(crate) fn accepts(conn: &Connection, rec: &ApprovalRecord) -> bool {
         let receipt_matches = match by.surface {
             Surface::Web => card.is_none(),
             Surface::Telegram | Surface::Googlechat => card.as_ref().is_some_and(|card| {
-                conn.query_row("SELECT EXISTS(SELECT 1 FROM chat_admin_cards
-                    WHERE card_id=?1 AND approval_id=?2 AND purpose='rm028' AND user_id=?3
-                    AND channel=?4 AND digest=?5 AND status='consumed')",
-                    params![card, rec.id.as_str(), user, surface, saved_digest], |row| row.get::<_, bool>(0))
-                    .unwrap_or(false)
+                super::super::chat_admin::receipts::owner_in_connection(conn, card).is_some_and(|receipt|
+                    receipt.approval_id == rec.id.as_str() && receipt.user_id == user
+                    && receipt.channel == surface && receipt.digest == saved_digest && receipt.status == "consumed"
+                    && receipt.tier == "owner"
+                    && chrono::DateTime::parse_from_rfc3339(&receipt.valid_until).is_ok_and(|at| at > chrono::Utc::now())
+                    && super::deliver::receipt_identity(home, rec, &receipt))
             }),
         };
         user == by.user_id && surface == by.surface.as_str() && receipt_matches

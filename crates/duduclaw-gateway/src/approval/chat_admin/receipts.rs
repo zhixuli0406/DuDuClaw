@@ -171,6 +171,42 @@ pub(crate) async fn has_owner_for_approval(store: &ApprovalStore, id: &ApprovalI
         [id.as_str()], |r| r.get(0)).map_err(|e| format!("read owner receipt ownership: {e}"))
 }
 
+/// RM-028 has its own exact-message lookup; never broaden RM-143 queries.
+pub(crate) async fn lookup_owner_message(
+    store: &ApprovalStore, channel: &str, account: &str, dm: &str, message: &str,
+) -> Result<Option<Receipt>, String> {
+    let conn = store.conn.lock().await;
+    verify_live_io()?;
+    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM chat_admin_cards
+        WHERE purpose='rm028' AND channel=?1 AND account=?2 AND dm=?3 AND message_id=?4"))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![channel, account, dm, message], from_row)
+        .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    if rows.len() > 1 { return Err("ambiguous owner receipt".into()); }
+    Ok(rows.into_iter().next())
+}
+
+pub(crate) async fn retire_owner(store: &ApprovalStore, card: &str) -> Result<bool, String> {
+    let mut conn = store.conn.lock().await;
+    let tx = begin_live_write(&mut conn)?;
+    let n = tx.execute("UPDATE chat_admin_cards SET status='retired'
+        WHERE purpose='rm028' AND card_id=?1 AND status='live'", [card]).map_err(|e| e.to_string())?;
+    commit_live_write(tx)?;
+    Ok(n == 1)
+}
+
+pub(in crate::approval) fn owner_in_connection(conn: &rusqlite::Connection, card: &str) -> Option<Receipt> {
+    conn.query_row(&format!("SELECT {COLUMNS} FROM chat_admin_cards
+        WHERE card_id=?1 AND purpose='rm028'"), [card], from_row).ok()
+}
+
+/// Compare the entire trusted receipt again inside the decision transaction.
+pub(in crate::approval) fn owner_matches(conn: &rusqlite::Connection, receipt: &Receipt) -> bool {
+    conn.query_row(&format!("SELECT {COLUMNS} FROM chat_admin_cards
+        WHERE card_id=?1 AND purpose='rm028'"), [&receipt.card_id], from_row)
+        .is_ok_and(|stored| stored == *receipt)
+}
+
 #[cfg(test)]
 mod owner_tests {
     use super::*;

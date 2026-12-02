@@ -2088,7 +2088,14 @@ async fn handle_callback_query(
     let Some(msg) = &cb.message else {
         // Inline-mode / inaccessible callbacks cannot prove a delivered card.
         // Never substitute inline_message_id or any callback parameter.
-        let reply = if crate::decision_action::parse(data).is_some() {
+        if crate::approval::owner_confirm::press::is_owner(data) {
+            crate::approval::owner_confirm::audit::channel(&ctx.home_dir,
+                &cb.from.as_ref().map(|u| u.id.to_string()).unwrap_or_default(), "telegram",
+                crate::approval::owner_confirm::press::parse(data).as_ref().map(|a| a.id.as_str()),
+                "message_id_missing").await;
+        }
+        let reply = if crate::decision_action::parse(data).is_some()
+            || crate::approval::owner_confirm::press::is_owner(data) {
             crate::channel_decision_route::DECISION_REFUSED
         } else { "" };
         answer_callback_query(client, api_base, &cb.id, reply).await;
@@ -2107,9 +2114,10 @@ async fn handle_callback_query(
     // role, or (deployments with no approver identity at all) by an exact
     // match against the individual account the card was delivered to — never
     // by "was in the same chat".
-    if let Some(tg_uid) = cb.from.as_ref().map(|u| {
+    let tg_uid = cb.from.as_ref().map(|u| {
         crate::channel_decision_route::telegram_decision_principal(Some(u.id), u.is_bot.unwrap_or(false), false, false)
-    }) {
+    }).unwrap_or_default();
+    {
         let chat_id_string = chat_id.to_string();
         if let Some(result) = crate::decision_notify::route_verified_bound_press(
             ctx,
@@ -2279,6 +2287,9 @@ fn callback_press_origin(
     crate::approval::chat_admin::press::PressOrigin {
         message_id: message.and_then(|msg| msg.message_id).map(|id| id.to_string()),
         private: message.is_some_and(|msg| msg.chat.chat_type.as_deref() == Some("private")
+            && msg.forward_origin.is_none() && msg.sender_chat.is_none()
+            && msg.forward_from.is_none() && msg.forward_from_chat.is_none()
+            && msg.forward_sender_name.is_none() && msg.forward_date.is_none()
             && cb.from.as_ref().is_some_and(|from| from.id == msg.chat.id)),
         account: crate::chat_link_intercept::account_label("telegram", agent),
         dm: message.map(|msg| msg.chat.id.to_string()).unwrap_or_default(),
@@ -5085,3 +5096,30 @@ mod handshake_tests {
 #[cfg(test)]
 #[path = "telegram_chat_admin_tests.rs"]
 mod chat_admin_tests;
+
+#[cfg(test)]
+mod owner_press_tests {
+    use super::*;
+
+    #[test]
+    fn owner_callback_requires_original_private_message_and_human() {
+        let base = json!({"id":"callback", "from":{"id":123,"is_bot":false},
+            "data":format!("duduclaw:decide:own:ok:{}", uuid::Uuid::new_v4()),
+            "message":{"message_id":42,"chat":{"id":123,"type":"private"}}});
+        let cb: TgCallbackQuery = serde_json::from_value(base.clone()).unwrap();
+        assert!(callback_press_origin(&cb, None).private);
+        for change in [json!({"forward_origin":{"type":"hidden_user"}}),
+            json!({"forward_from":{"id":456}}), json!({"forward_date":1}),
+            json!({"sender_chat":{"id":123,"type":"private"}}),
+            json!({"chat":{"id":123,"type":"group"}})] {
+            let mut event = base.clone();
+            event["message"].as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            let cb: TgCallbackQuery = serde_json::from_value(event).unwrap();
+            assert!(!callback_press_origin(&cb, None).private);
+        }
+        for id in [1087968824, 136817688, 777000] {
+            assert!(crate::channel_decision_route::telegram_decision_principal(Some(id), false, false, false).is_empty());
+        }
+        assert!(crate::channel_decision_route::telegram_decision_principal(Some(123), true, false, false).is_empty());
+    }
+}

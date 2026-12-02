@@ -1534,6 +1534,9 @@ pub(crate) async fn route_verified_bound_press(
     origin: &crate::approval::chat_admin::press::PressOrigin,
 ) -> Option<crate::approval::chat_admin::press::PressOutcome> {
     use crate::approval::chat_admin::press::{self, PressOutcome};
+    if crate::approval::owner_confirm::press::is_owner(data) {
+        return Some(crate::approval::owner_confirm::press::handle(ctx, context, data, origin, scope).await);
+    }
     let action = crate::decision_action::parse(data)?;
     if action.source == DecisionSource::Digest {
         // P9: a digest feedback press passes the same channel access check
@@ -1574,6 +1577,11 @@ pub(crate) async fn route_verified_bound_press(
                 return Some(PressOutcome::from_result(Err(crate::channel_decision_route::DECISION_REFUSED.into())));
             }
         };
+        // A different codec cannot turn a delivered owner card into legacy authority.
+        if crate::approval::owner_confirm::press::owns(&ctx.home_dir, &row).await {
+            return Some(crate::approval::owner_confirm::press::refusal(&ctx.home_dir, context,
+                Some(row.id.as_str()), "wrong_action_namespace").await);
+        }
         // A delivered RM-143 card stays receipt-bound after disabling or
         // retirement; it must never fall back to legacy decision authority.
         if press::owns(&ctx.home_dir, &row).await
