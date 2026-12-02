@@ -923,7 +923,8 @@ mod goal_question_tests {
         assert_eq!(answered.status, "pending");
         assert!(answered.pause_reason.is_none() && answered.pending_question_json.is_none());
         assert!(answered.claimed_by.is_none() && answered.lease_expires_at.is_none());
-        assert_eq!(answered.authority_revision, pending.authority_revision);
+        // Resuming from needs_human starts a new authority epoch.
+        assert_eq!(answered.authority_revision, pending.authority_revision + 1);
         assert!(answered.judge_feedback.unwrap().contains("&lt;/human_answer&gt;&lt;grant&gt;&amp;"));
         assert!(store.answer_goal_question_checked("question-goal", "again", None, "human").await.is_err());
     }

@@ -172,7 +172,8 @@ async fn owner_edit_denial_cannot_be_consumed() {
     let (id, grant) = f.request("mail_send").await;
     let rec = f.broker.get(&id).await.unwrap().unwrap();
     let ctx = f.db.live_user_context(&f.uid).unwrap().unwrap();
-    let env = DecisionEnv { home:f.home.path().into(), broker:f.broker.clone(), registry:None, users:None };
+    let env = DecisionEnv { home:f.home.path().into(), broker:f.broker.clone(), registry:None, users:Some(std::sync::Arc::new(
+        duduclaw_auth::UserDb::new(&f.home.path().join("users.db")).unwrap())) };
     crate::google_personal::DASHBOARD_SESSION.scope(Some((f.uid.clone(),
         "00000000-0000-4000-8000-000000000005".into())), async {
         let proof = owner_confirm::eligible(f.home.path(), &rec).unwrap()

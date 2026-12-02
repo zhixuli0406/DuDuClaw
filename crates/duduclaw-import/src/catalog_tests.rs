@@ -302,7 +302,7 @@ fn rm173_import_refuses_v181_sessions_with_planted_objects() {
         assert_eq!((refusal.store, refusal.closest, refusal.closest_extension), (Store::Sessions, SchemaVersion::V181, false), "{sql}");
         assert_eq!(refusal.differences.len(), 1, "{sql}: {:?}", refusal.differences);
         let message = refusal.to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87)") && message.contains("closest (v1.81)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87, v1.87 wave-5)") && message.contains("closest (v1.81)"), "{message}");
     }
     let file = store(SESSION_V181, "CREATE INDEX planted_idx ON sessions(user_cleared_at);");
     assert_eq!(import(&request(SourceKind::SessionsSqlite, "sessions.db"), source(&file), None, Vec::new()), Err(Error::Schema));
@@ -316,11 +316,11 @@ fn rm173_import_refuses_v181_sessions_with_planted_objects() {
 
 #[test]
 fn import_refuses_tasks_store_with_extra_unknown_table() {
-    for schema in [TASKS_V180, TASKS_V181, TASKS_V182, TASKS_V186] {
+    for schema in [TASKS_V180, TASKS_V181, TASKS_V182, TASKS_V186, TASKS_V187] {
         let file = store(schema, "CREATE TABLE planted_markers(name TEXT);");
         assert_eq!(extract(&request(SourceKind::AuthorityTasksSqlite, "tasks.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.86)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.86, v1.87, v1.87 upgraded)"), "{message}");
         assert!(message.contains("unexpected table planted_markers"), "{message}");
     }
 }
@@ -402,15 +402,20 @@ fn import_refuses_unknown_schema_with_diff() {
 
 #[test]
 fn import_accepts_v182_and_v186_tasks_without_importing_origin_proofs() {
-    for schema in [TASKS_V182, TASKS_V186] {
+    for schema in [TASKS_V182, TASKS_V186, TASKS_V187, TASKS_V187_UPGRADED] {
     assert_eq!(detected(schema, Store::Tasks, None).version, SchemaVersion::V180);
     assert!(take_schema_refusal().is_none());
     let file = store(schema, "INSERT INTO tasks(id,title,description,assigned_to,created_at,updated_at,kind,goal_mode,source_channel,source_chat_id,source_origin_proof)
         VALUES ('goal','Quarterly goal','Do work','sales','now','now','goal',1,'googlechat','spaces/SECRET-CHAT','SECRET-PROOF');");
+    if schema == TASKS_V187 || schema == TASKS_V187_UPGRADED {
+        let conn = rusqlite::Connection::open(file.path()).unwrap();
+        conn.execute("UPDATE tasks SET source_turn_id='SECRET-TURN'", []).unwrap();
+    }
     let p = extract(&request(SourceKind::AuthorityTasksSqlite, "tasks.db"), source(&file), None).unwrap();
     assert_eq!(p.len(), 1);
     let encoded = serde_json::to_string(&p).unwrap();
     assert!(encoded.contains("Quarterly goal") && !encoded.contains("SECRET-PROOF"));
+    assert!(!encoded.contains("SECRET-CHAT") && !encoded.contains("SECRET-TURN"));
     }
 }
 
@@ -549,7 +554,9 @@ fn rm143_import_users_requires_reentry_and_refuses_unpinned_proofs() {
 #[test]
 fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
     for schema in [SESSION_V187, SESSION_V187_UPGRADED,
-        SESSION_V187_FROM_V181, SESSION_V187_FROM_V181_UPGRADED] {
+        SESSION_V187_FROM_V181, SESSION_V187_FROM_V181_UPGRADED,
+        SESSION_V187_W5, SESSION_V187_W5_UPGRADED, SESSION_V187_W5_FROM_V185,
+        SESSION_V187_W5_FROM_V181, SESSION_V187_W5_FROM_V181_UPGRADED] {
         assert_eq!(detected(schema, Store::Sessions, None).version, SchemaVersion::V181);
         let file=store(schema, "INSERT INTO sessions(id,agent_id,last_active,created_at)
             VALUES('s','sales','now','now');
@@ -604,12 +611,14 @@ fn migration_v187_chat_link_catalog_matches_auth_migration() {
 
 #[test]
 fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
-    let schema=include_str!("users-v187.sql");
+    for schema in [include_str!("users-v187.sql"), USERS_V187_W5] {
     assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);
     let file=store(schema,"INSERT INTO users(id,email,display_name,password_hash,role,created_at,updated_at)
         VALUES('owner','owner@example.com','Owner','PASSWORD-CANARY','admin','now','now');
         INSERT INTO member_template_openings VALUES('OPENING-CANARY',1,'[\"mail_send\"]','owner','now');
-        INSERT INTO member_self_created_agents VALUES('SELF-CREATE-CANARY','owner','OPENING-CANARY',1,'now',NULL);
+        INSERT INTO member_self_created_agents
+            (agent_name,owner_user_id,template_key,template_revision,created_at,deleted_at)
+        VALUES('SELF-CREATE-CANARY','owner','OPENING-CANARY',1,'now',NULL);
         INSERT INTO member_self_create_attempts VALUES('ATTEMPT-CANARY',1);
         INSERT INTO chat_link_policy VALUES(1,1,1,'POLICY-CANARY',1);
         INSERT INTO chat_link_handshakes(id,user_id,channel,code_digest,session_hash,status,expires_at,created_at)
@@ -622,4 +631,5 @@ fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
     let conn=Connection::open(file.path()).unwrap();
     conn.execute_batch("CREATE TABLE unknown_grants(value TEXT);").unwrap();
     assert!(extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).is_err());
+    }
 }

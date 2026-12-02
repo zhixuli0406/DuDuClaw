@@ -398,16 +398,16 @@ async fn goal_ask_non_protected_host_task_listing_matches_dispatch() {
         assert!(!tools_list::visible_tools_for_principal(&principal, home.path(), "test", true,
         &duduclaw_core::ProcessLane::Explore, None).await
             .iter().any(|tool| tool.name == "goal_ask"));
-        let denied = goal_ask::handle(&json!({"question":"選哪個？"}), home.path(), RecordActor::Agent("test")).await;
+        let denied = goal_ask::handle(&serde_json::json!({"question":"選哪個？"}), home.path(), RecordActor::Agent("test")).await;
         assert_eq!(denied["isError"], true);
     }
     conn.execute("UPDATE tasks SET status='in_progress', assigned_to='test', claimed_by='test' WHERE id='host-goal'", []).unwrap();
-    let result = goal_ask::handle(&json!({"question":"選哪個？"}), home.path(), RecordActor::Agent("test")).await;
+    let result = goal_ask::handle(&serde_json::json!({"question":"選哪個？"}), home.path(), RecordActor::Agent("test")).await;
     assert_ne!(result["isError"], true);
     assert!(goal_ask::round_paused(home.path()).await);
     assert!(tools_list::visible_tools_for_principal(&principal, home.path(), "test", true,
         &duduclaw_core::ProcessLane::Explore, None).await.is_empty());
-    assert_eq!(goal_ask::handle(&json!({"question":"再問一次"}), home.path(), RecordActor::Agent("test")).await["isError"], true);
+    assert_eq!(goal_ask::handle(&serde_json::json!({"question":"再問一次"}), home.path(), RecordActor::Agent("test")).await["isError"], true);
     unsafe { std::env::remove_var(duduclaw_core::ENV_TASK_ID); }
     assert!(!goal_ask::allowed(home.path(), "test").await);
 }

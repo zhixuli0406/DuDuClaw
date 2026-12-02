@@ -331,7 +331,7 @@ pub async fn verify_and_consume(
             && !super::chat_admin::ledger::accepts(&tx, &rec)
             && !owner_accepted
             && !standing_accepted
-            && !(rec.decided_by.as_deref() == Some(format!("{}:{}",
+            && !(rec.decided_by.as_deref() == Some(format!("requester:{}:{}",
                 binding.decision_context.channel, binding.decision_context.principal_id).as_str())
                 && super::mail_requester::eligible(&home, &rec))
         {

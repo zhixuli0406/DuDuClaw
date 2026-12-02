@@ -100,9 +100,10 @@ async fn owner_cannot_list_admin_only_cards() {
     assert!(matches!(owner_rpc(&handler, &other, "me.approvals.get", json!({"id":id.as_str()})).await,
         WsFrame::Response { ok:false, .. }));
 
+    let admin = f.db.create_user("card-admin@example.com", "Admin", "test-password", UserRole::Admin).unwrap();
     for kind in ["dynamic_unknown_kind", "support_pilot_review", crate::admin_ai::card::ACTION_KIND,
         crate::isolation_background::PERSONAL_DELEGATION_KIND] {
-        let id = f.broker.request("alice", kind, "ADMIN_ONLY_CANARY", json!({}), 300).await.unwrap();
+        let id = f.broker.request("alice", kind, "ADMIN_ONLY_CANARY", json!({"admin_user_id":admin.id}), 300).await.unwrap();
         let admin_card = f.broker.get(&id).await.unwrap().unwrap();
         assert!(!ApprovalVisibility::load(f.home.path(), &admin_card, &ctx).may_read(&admin_card, &ctx, None));
         assert!(matches!(owner_rpc(&handler, &ctx, "me.approvals.get", json!({"id":id.as_str()})).await,

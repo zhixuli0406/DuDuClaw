@@ -197,7 +197,7 @@ fn protected_branches_do_not_issue_or_pass_run_credentials() {
     for source in [include_str!("../runtime/codex.rs").replace("\r\n", "\n"),
         include_str!("../runtime/grok.rs").replace("\r\n", "\n"),
         include_str!("../runtime/generic_cli.rs").replace("\r\n", "\n")] {
-        let execute = source.split_once("async fn execute(").unwrap().1;
+        let execute = source.split_once("async fn execute_prepared(").unwrap().1;
         let branch = execute.split_once("if duduclaw_core::execution_gate::isolation_required() {").unwrap().1
             .split_once("\n        }\n").unwrap().0;
         assert!(branch.contains("return "));

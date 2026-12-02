@@ -201,13 +201,16 @@ async fn self_create_member_creation_list_status_and_company_privacy() {
 
 #[tokio::test]
 async fn self_create_member_fresh_identity_edition_and_config_fail_closed() {
-    let f = fixture().await;
+    let mut f = fixture().await;
     f.db.set_user_status(&f.ctx.user_id, UserStatus::Suspended).unwrap();
     for method in METHODS {
         assert_eq!(error(f.h.handle_self_create_member(method, request(&f), &f.ctx).await)["code"], "self_create_ineligible");
         error(f.h.handle(method, request(&f), &f.ctx).await);
     }
     f.db.set_user_status(&f.ctx.user_id, UserStatus::Active).unwrap();
+    // Suspension revokes the old credential; model a fresh dashboard login.
+    f.ctx = f.db.live_user_context(&f.ctx.user_id).unwrap().unwrap();
+    f.ctx.origin = ContextOrigin::DashboardSession;
     f.h.set_test_edition(Some(duduclaw_core::EditionProfile::Personal)).await;
     for method in METHODS {
         assert_eq!(error(f.h.handle(method, request(&f), &f.ctx).await)["code"], "enterprise_edition_required");
@@ -312,6 +315,7 @@ async fn self_create_delete_rejects_other_avatar_shared_and_missing_owner() {
     std::fs::create_dir(f.home.path().join("agents/shared")).unwrap();
     std::fs::write(f.home.path().join("agents/shared/agent.toml"), original.replace(&agent, "shared")).unwrap();
     conn.execute("INSERT INTO member_self_created_agents
+        (agent_name, owner_user_id, template_key, template_revision, created_at, deleted_at)
         SELECT 'shared', owner_user_id, template_key, template_revision, created_at, NULL
         FROM member_self_created_agents WHERE agent_name=?1", [&agent]).unwrap();
     f.db.bind_agent(&f.ctx.user_id, "shared", AccessLevel::Owner).unwrap();
@@ -372,7 +376,12 @@ async fn self_create_delete_commit_failure_restores_exact_profile() {
         CREATE TRIGGER fail_delete_commit AFTER INSERT ON auth_audit_log
         WHEN NEW.action='self_create.agent_deleted' BEGIN INSERT INTO deletion_child VALUES(1); END;").unwrap();
     let generation = f.db.acl_generation().unwrap();
+    let policy_epoch: i64 = conn.query_row(
+        "SELECT value FROM auth_meta WHERE key='isolation_policy_epoch'", [], |row| row.get(0)).unwrap();
     error(f.h.handle("me.self_create.delete", json!({"agent_name":agent,"confirm":true}), &f.ctx).await);
+    let fenced_epoch: i64 = conn.query_row(
+        "SELECT value FROM auth_meta WHERE key='isolation_policy_epoch'", [], |row| row.get(0)).unwrap();
+    assert!(fenced_epoch > policy_epoch, "compensation must not revive pre-deletion run authority");
     assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     assert!(f.h.registry.read().await.get(&agent).is_some());
     let versions = crate::agent_files::history::list(f.home.path(), &agent, &crate::agent_files::FileKey::AgentToml);
@@ -526,16 +535,16 @@ async fn self_create_delete_key_failure_does_not_skip_credentials_and_retry_revo
     let agent = delete_target(&f).await;
     let (key, credentials) = deletion_credentials(&f, &agent);
     let conn = rusqlite::Connection::open(duduclaw_core::mcp_key_store::store_path(f.home.path())).unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_key_delete BEFORE UPDATE OF deleted_at ON mcp_api_keys
-        BEGIN SELECT RAISE(ABORT, 'injected key revocation failure'); END;").unwrap();
+    // A competing writer blocks revocation without violating the pinned schema.
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     let params = json!({"agent_name":agent,"confirm":true});
     let response = payload(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await);
     assert_eq!(response["deleted"], true);
     assert_eq!(response["warning"], "self_create_cleanup_pending");
     assert!(!credentials.exists(), "key revocation failure must not skip credential removal");
     assert!(!f.home.path().join("agent_file_history").join(&agent).exists());
+    conn.execute_batch("ROLLBACK").unwrap();
     assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_none());
-    conn.execute_batch("DROP TRIGGER reject_key_delete").unwrap();
     assert_eq!(payload(f.h.handle("me.self_create.delete", params, &f.ctx).await), json!({"deleted":true}));
     assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_some());
     assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);

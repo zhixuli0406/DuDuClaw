@@ -927,21 +927,41 @@ fn verify_live_io() -> std::io::Result<()> {
 }
 
 pub(crate) fn replace_owner_only(path: &Path, content: &str) -> std::io::Result<()> {
-    let before = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
-    };
-    crate::approval::standing_send::lifecycle::file_change(path, &before, content)
-        .map_err(std::io::Error::other)?;
+    fence_replacement(path)?.replace(content)
+}
+
+/// A path-bound, durable fence acquired before a caller opens a users.db
+/// transaction. Publication and compensation use the same fence under the
+/// caller's profile/lifecycle locks; neither may open a second users.db writer.
+pub(super) struct FencedReplacement { path: PathBuf }
+
+pub(super) fn fence_replacement(path: &Path) -> std::io::Result<FencedReplacement> {
     fence_isolation_policy_path(path)?;
-    let tmp = tmp_path_for(path);
-    write_owner_only(&tmp, content)?;
-    if let Err(e) = verify_live_io().and_then(|_| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    Ok(FencedReplacement { path: path.to_path_buf() })
+}
+
+impl FencedReplacement {
+    pub(super) fn replace(&self, content: &str) -> std::io::Result<()> {
+        // The caller retains the same file/profile lock from fencing through
+        // publication or compensation. Read fresh bytes under that lock.
+        let before = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        // This hook writes only approvals.db and its independent lifecycle
+        // journal, never users.db. Do not reacquire the users.db epoch fence
+        // here: transactional callers already hold its IMMEDIATE write lock.
+        crate::approval::standing_send::lifecycle::file_change(&self.path, &before, content)
+            .map_err(std::io::Error::other)?;
+        let tmp = tmp_path_for(&self.path);
+        write_owner_only(&tmp, content)?;
+        if let Err(e) = verify_live_io().and_then(|_| std::fs::rename(&tmp, &self.path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Increment the existing users.db authority epoch before publishing policy.

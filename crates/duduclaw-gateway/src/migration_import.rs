@@ -670,11 +670,12 @@ mod tests {
         let expected=Connection::open_in_memory().unwrap();
         // RM-182 adds pinned_updated_at and session_tool_refs in v1.85.
         // Older catalogs remain pinned for imports from previous releases.
-        expected.execute_batch(include_str!("../../duduclaw-import/src/session-v185.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-tool-refs-v185.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/channel-settings-v1793.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-receipts-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-live-state-v187.sql")).unwrap();
         // The pinned text is the gateway's own schema.
         assert!(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")
             .replace("\r\n", "\n")
@@ -687,6 +688,7 @@ mod tests {
         let actual=Connection::open(home.path().join("users.db")).unwrap();
         let expected=Connection::open_in_memory().unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/users-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/users-incarnation-v187.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
         let upgraded_home=tempfile::tempdir().unwrap();
         let upgraded_path=upgraded_home.path().join("users.db");
@@ -803,12 +805,14 @@ mod tests {
         let proofs=include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql");
         let refs=include_str!("../../duduclaw-import/src/session-tool-refs-v185.sql");
         let receipts=include_str!("../../duduclaw-import/src/session-receipts-v187.sql");
-        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),proofs,refs,channel,receipts]);
+        let live=include_str!("../../duduclaw-import/src/session-live-state-v187.sql");
+        let continued="ALTER TABLE sessions ADD COLUMN continued_from TEXT;";
+        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live]);
         let from_v181=catalog(&[include_str!("../../duduclaw-import/src/session-v181.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",proofs,refs,channel,receipts]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live]);
         let from_v181_upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v181-upgraded.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",proofs,refs,channel,receipts]);
-        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v185.sql"),proofs,refs,channel,receipts]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live]);
+        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live]);
         for (release,start,expected) in [("v1.80.x",include_str!("../../duduclaw-import/src/session-v180.sql"),&upgraded),
             ("v1.79.3",include_str!("../../duduclaw-import/src/session-v1793.sql"),&upgraded),
             ("v1.81 fresh",include_str!("../../duduclaw-import/src/session-v181.sql"),&from_v181),

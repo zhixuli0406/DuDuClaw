@@ -25,6 +25,18 @@ async fn register(f: &Fixture, turn: &str, target: Option<TrustedReplyTarget>) -
     let requester = crate::knowledge::turn_requesters::register("bot", turn, who(f)).unwrap();
     (registered, requester)
 }
+// Owner confirmation requires an explicitly attested private turn. A missing
+// target deliberately remains MultiParty in the production confirmer.
+fn owner_target(f: &Fixture) -> TrustedReplyTarget {
+    f.db.bind_channel_identity(&f.user, "telegram", "123456789", true).unwrap();
+    let context = DecisionContext { channel: "telegram".into(), account_id: "bot".into(),
+        conversation_id: "123456789".into(), principal_id: "123456789".into() };
+    let mut target = TrustedReplyTarget::new(context.clone(), "fixture-token".into(),
+        context.conversation_id.clone(), None).unwrap();
+    target.conversation_audience = ConversationAudience::Private;
+    target
+}
+
 fn request(f: &Fixture, turn: &str, mode: ApprovalMode) -> ConfirmRequest {
     let arguments = create_args();
     let turn_id = Some(turn.to_owned());
@@ -65,7 +77,7 @@ async fn owner_decided_drive_consumed_once_and_rechecks_authority() {
     for change in ["none", "ledger", "arguments", "access", "policy"] {
         let f = fixture(ApprovalMode::Member);
         let turn = uuid::Uuid::new_v4().to_string();
-        let _guards = register(&f, &turn, None).await;
+        let _guards = register(&f, &turn, Some(owner_target(&f))).await;
         let confirmer = MemberConfirmer::new(f.home.path().into());
         let (broker, id, grant) = confirmer.request_member(&request(&f, &turn, ApprovalMode::Member)).await.unwrap();
         approve(f.home.path(), &broker, &id, &f.user).await;
@@ -94,7 +106,7 @@ async fn owner_drive_executor_version_consumed_once_without_task() {
     use crate::approval::owner_confirm::consumer_test_support::approve;
     let f = fixture(ApprovalMode::Member);
     let turn = uuid::Uuid::new_v4().to_string();
-    let _guards = register(&f, &turn, None).await;
+    let _guards = register(&f, &turn, Some(owner_target(&f))).await;
     let request = request(&f, &turn, ApprovalMode::Member);
     let confirmer = MemberConfirmer::new(f.home.path().into());
     let (broker, id, grant) = confirmer.request_member(&request).await.unwrap();

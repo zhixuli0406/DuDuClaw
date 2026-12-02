@@ -80,9 +80,12 @@ impl MethodHandler {
                     return Err("self_create_retry".into());
                 }
                 let actor = if admin { SelfCreateDeleteActor::Admin(ctx) } else { SelfCreateDeleteActor::Member(ctx) };
+                // Fence durably before the IMMEDIATE users.db transaction.
+                // Reopening a writer from its publication callback deadlocks.
+                let replacement = super::config_commit::fence_replacement(path).map_err(|e| e.to_string())?;
                 db.delete_self_created_under(actor, agent, admission,
-                    || super::config_commit::replace_owner_only(path, after).map_err(|e| e.to_string()),
-                    || super::config_commit::replace_owner_only(path, before).map_err(|e| e.to_string()))
+                    || replacement.replace(after).map_err(|e| e.to_string()),
+                    || replacement.replace(before).map_err(|e| e.to_string()))
             }, crate::org_change_approval::mirror_lock_wait(&self.home_dir)).map(Some)
         }) };
         let outcome = match result {

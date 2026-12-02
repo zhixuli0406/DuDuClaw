@@ -23,6 +23,9 @@ async fn collect(events: &[Value], level: SinkLevel, valid_contract: bool) -> Ve
     std::fs::write(dir.join("agent.toml"), "[model]\nshow_thinking = 'summary'\n").unwrap();
     if valid_contract {
         std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = ['reveal api keys']\n").unwrap();
+    } else {
+        // An absent optional contract is valid; malformed content must fail closed.
+        std::fs::write(dir.join("CONTRACT.toml"), "[broken").unwrap();
     }
     let got = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&got);
