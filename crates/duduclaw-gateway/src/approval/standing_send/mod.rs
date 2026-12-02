@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod store;
 pub(crate) mod matcher;
+pub(crate) mod issuance;
 pub(crate) use matcher::accepts;
 
 #[cfg(test)]
@@ -14,8 +15,8 @@ mod tests;
 
 macro_rules! stored_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub(crate) enum $name { $($variant),+ }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+        pub(crate) enum $name { $(#[serde(rename = $value)] $variant),+ }
 
         impl $name {
             pub(crate) fn as_str(self) -> &'static str {
@@ -63,7 +64,7 @@ impl Recipients {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Grant {
     pub grant_id: String,
     pub owner_user_id: String,

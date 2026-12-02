@@ -10,41 +10,51 @@ use crate::execution_source::ExecutionSource;
 
 const FALLBACK: &str = "這次內容和授權的格式不同，請逐封確認。";
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
+pub(crate) struct Settings {
     #[serde(default)]
-    enabled: bool,
+    pub enabled: bool,
     #[serde(default = "default_cap")]
-    max_daily_per_grant: u32,
+    pub max_daily_per_grant: u32,
     #[serde(default = "default_grants")]
-    max_grants_per_user: u32,
+    pub max_grants_per_user: u32,
     #[serde(default = "default_days")]
-    max_valid_days: u32,
-    enabled_ack: Option<Ack>,
+    pub max_valid_days: u32,
+    pub enabled_ack: Option<Ack>,
 }
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Ack { by: String, at: DateTime<Utc> }
+pub(crate) struct Ack { pub by: String, pub at: DateTime<Utc> }
 fn default_cap() -> u32 { 20 }
 fn default_grants() -> u32 { 10 }
 fn default_days() -> u32 { 90 }
 
-fn settings(home: &Path, now: DateTime<Utc>) -> Result<Settings, String> {
+pub(crate) fn settings(home: &Path, now: DateTime<Utc>) -> Result<Settings, String> {
     let raw = std::fs::read_to_string(home.join("config.toml")).map_err(|_| "settings unreadable")?;
     let table: toml::Table = raw.parse().map_err(|_| "settings malformed")?;
     let value = table.get("approval").and_then(|v| v.get("standing_send")).ok_or("standing send disabled")?;
-    let settings: Settings = value.clone().try_into().map_err(|_| "standing settings malformed")?;
-    if !settings.enabled || !(1..=200).contains(&settings.max_daily_per_grant)
-        || !(1..=50).contains(&settings.max_grants_per_user) || !(1..=365).contains(&settings.max_valid_days) {
-        return Err("standing send disabled or invalid limits".into());
-    }
+    let settings = parse_settings(Some(value))?;
+    if !settings.enabled { return Err("standing send disabled".into()); }
     let ack = settings.enabled_ack.as_ref().ok_or("risk acknowledgement missing")?;
     if ack.at > now { return Err("risk acknowledgement in future".into()); }
     let db = crate::decision_notify::open_user_db_read_only(home)?.ok_or("identity unavailable")?;
     let admin = db.get_user(&ack.by)?.ok_or("acknowledging Admin missing")?;
     if admin.status != duduclaw_auth::UserStatus::Active || admin.role != duduclaw_auth::UserRole::Admin {
         return Err("acknowledging Admin inactive".into());
+    }
+    Ok(settings)
+}
+
+pub(crate) fn parse_settings(value: Option<&toml::Value>) -> Result<Settings, String> {
+    let settings: Settings = match value {
+        Some(v) => v.clone().try_into().map_err(|_| "standing settings malformed")?,
+        None => Settings { enabled:false, max_daily_per_grant:20, max_grants_per_user:10,
+            max_valid_days:90, enabled_ack:None },
+    };
+    if !(1..=200).contains(&settings.max_daily_per_grant)
+        || !(1..=50).contains(&settings.max_grants_per_user) || !(1..=365).contains(&settings.max_valid_days) {
+        return Err("invalid standing settings limits".into());
     }
     Ok(settings)
 }
@@ -58,7 +68,7 @@ pub(super) fn day_bucket(home: &Path, now: DateTime<Utc>) -> Result<NaiveDate, S
     }
 }
 
-fn mailbox(value: &str) -> Result<String, String> {
+pub(crate) fn mailbox(value: &str) -> Result<String, String> {
     let value = value.trim().to_lowercase();
     if value.chars().any(|c| c.is_control() || c.is_whitespace()
         || matches!(c, '*' | '?' | '<' | '>' | ',' | ';' | ':' | '"' | '(' | ')' | '\\')) {
@@ -82,7 +92,7 @@ fn addresses(value: Option<&Value>) -> Result<Vec<String>, String> {
     raw.into_iter().map(mailbox).collect()
 }
 
-fn recipients(args: &Value) -> Result<Recipients, String> {
+pub(crate) fn recipients(args: &Value) -> Result<Recipients, String> {
     let recipients = Recipients { to:addresses(args.get("to"))?, cc:addresses(args.get("cc"))?, bcc:addresses(args.get("bcc"))? }.canonicalize();
     if recipients.to.is_empty() && recipients.cc.is_empty() && recipients.bcc.is_empty() {
         return Err("recipients missing".into());
@@ -145,7 +155,7 @@ pub(super) fn match_fields(grant: &Grant, rec: &ApprovalRecord, source: &Executi
     Ok(())
 }
 
-fn live(home: &Path, rec: &ApprovalRecord) -> Result<ExecutionSource, String> {
+pub(crate) fn live(home: &Path, rec: &ApprovalRecord) -> Result<ExecutionSource, String> {
     if rec.request_kind != RequestKind::Approval || !matches!(rec.action_kind.as_str(), "bound_action" | "mcp_call") {
         return Err("not a bound mail card".into());
     }

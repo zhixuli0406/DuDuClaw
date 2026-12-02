@@ -21,6 +21,12 @@ pub struct MemberContractMethod {
 }
 
 pub const MEMBER_CONTRACT_METHODS: &[MemberContractMethod] = &[
+    MemberContractMethod { name:"me.standing_sends.list", since:"1.87.0", kind:MemberContractKind::Read,
+        summary_en:"List your conditional standing mail authorizations", key_fields:&["grants"] },
+    MemberContractMethod { name:"me.standing_sends.revoke", since:"1.87.0", kind:MemberContractKind::Write,
+        summary_en:"Revoke your conditional standing mail authorization", key_fields:&[] },
+    MemberContractMethod { name:"me.standing_sends.reauthorize", since:"1.87.0", kind:MemberContractKind::Write,
+        summary_en:"Request a fresh sample for your suspended authorization", key_fields:&[] },
     MemberContractMethod {
         name: "users.me", since: "1.85.0", kind: MemberContractKind::Read,
         summary_en: "Read the signed-in account and direct bindings",
@@ -474,6 +480,8 @@ pub(crate) fn member_key_method(method: &str) -> Option<MemberContractKind> {
         || method.split('.').take(2).eq(["me", "member_keys"])
         || method.split('.').take(2).eq(["me", "chat_link"])
         || method.split('.').take(2).eq(["me", "approvals"])
+        || method.split('.').take(2).eq(["me", "standing_sends"])
+        || method.split('.').take(2).eq(["approvals", "standing_send"])
         || method.split('.').take(2).eq(["approvals", "chat_admin"])
         || method.split('.').take(2).eq(["me", "odoo"])
         || method.strip_prefix("me.google.").is_some_and(|op| op.starts_with("connect_"));

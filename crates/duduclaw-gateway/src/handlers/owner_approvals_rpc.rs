@@ -43,7 +43,7 @@ async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserCon
         }
         "me.approvals.get" | "me.approvals.decide" => {
             fields(&params, if method == "me.approvals.get" { &["id"] }
-                else { &["id", "approve", "expected_digest", "edit_note"] })?;
+                else { &["id", "approve", "expected_digest", "edit_note", "standing"] })?;
             let id = params["id"].as_str().filter(|id| !id.is_empty()).ok_or("id is required")?;
             let id = ApprovalId::from(id.to_owned());
             let rec = env.broker.get(&id).await?.ok_or(FORBIDDEN)?;
@@ -53,14 +53,20 @@ async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserCon
             let digest = params.get("expected_digest").map(|v| v.as_str().ok_or("expected_digest must be text")).transpose()?;
             let note = params.get("edit_note").map(|v| v.as_str().ok_or("edit_note must be text")).transpose()?;
             let proof = proof.for_web_decision(&rec, &live, approve, digest, note)?;
-            decision_service::decide(env, &id, approve, "", &Decider::Owner(proof)).await
-                .map(|outcome| outcome.value).map_err(|e| e.dashboard_text())
+            let by = Decider::Owner(proof);
+            let decision = decision_service::decide(env, &id, approve, "", &by);
+            let result = if let Some(standing) = params.get("standing") {
+                if !approve || note.is_some() { return Err("standing requires approval without edit_note".into()); }
+                let grant = crate::approval::standing_send::issuance::prepare(&env.home, &rec, &live.user_id, standing.clone()).await?;
+                crate::approval::standing_send::issuance::SAMPLE_GRANT.scope(grant, decision).await
+            } else { decision.await };
+            result.map(|outcome| outcome.value).map_err(|e| e.dashboard_text())
         }
         _ => Err("unknown owner confirmation method".into()),
     }
 }
 
-async fn run(env: &DecisionEnv, method: &str, params: Value, ctx: &UserContext) -> Result<Value, String> {
+pub(super) async fn run(env: &DecisionEnv, method: &str, params: Value, ctx: &UserContext) -> Result<Value, String> {
     let id = params["id"].as_str().map(str::to_owned);
     let result = run_inner(env, method, params, ctx).await;
     if result.is_err() && method == "me.approvals.decide" {

@@ -62,6 +62,8 @@ impl Fixture {
     /// stop at validation without contacting Google or starting an AI runner.
     async fn params(&self, method: &str) -> Value {
         match method {
+            "me.standing_sends.list" => json!({}),
+            "me.standing_sends.revoke" | "me.standing_sends.reauthorize" => json!({"grant_id":"missing"}),
             "agents.update" => json!({"agent_id": "sales", "display_name": "Sales"}),
             "users.set_primary_agent" => json!({"agent_id": "sales"}),
             "onboarding.update" => json!({"dismissed": true}),
@@ -148,7 +150,9 @@ fn error_text(frame: &WsFrame) -> Option<String> {
 async fn member_contract_methods_are_routed() {
     let f = fixture().await;
     for method in MEMBER_CONTRACT_METHODS {
-        let frame = f.base.handler.handle(method.name, f.params(method.name).await, &f.member).await;
+        let frame = crate::google_personal::DASHBOARD_SESSION.scope(
+            Some((f.member.user_id.clone(), "00000000-0000-4000-8000-000000000025".into())),
+            f.base.handler.handle(method.name, f.params(method.name).await, &f.member)).await;
         if let Some(error) = error_text(&frame) {
             for unknown in ["unknown method", "unknown_method", "method not found"] {
                 assert!(!error.contains(unknown), "{} is not routed: {frame:?}", method.name);
@@ -161,7 +165,9 @@ async fn member_contract_methods_are_routed() {
 async fn member_contract_accepts_an_ordinary_employee_with_normal_bindings() {
     let f = fixture().await;
     for method in MEMBER_CONTRACT_METHODS {
-        let frame = f.base.handler.handle(method.name, f.params(method.name).await, &f.member).await;
+        let frame = crate::google_personal::DASHBOARD_SESSION.scope(
+            Some((f.member.user_id.clone(), "00000000-0000-4000-8000-000000000025".into())),
+            f.base.handler.handle(method.name, f.params(method.name).await, &f.member)).await;
         if let Some(error) = error_text(&frame) {
             for refusal in ["permission denied", "permission_denied", "forbidden", "unauthorized",
                 "access denied", "not allowed", "admin_only", "manager_only", "login_required",
@@ -177,7 +183,9 @@ async fn member_contract_read_payloads_keep_their_key_fields() {
     let f = fixture().await;
     for method in MEMBER_CONTRACT_METHODS.iter().filter(|m| m.kind == MemberContractKind::Read) {
         assert!(!method.key_fields.is_empty(), "{} needs a snapshot", method.name);
-        let frame = f.base.handler.handle(method.name, f.params(method.name).await, &f.member).await;
+        let frame = crate::google_personal::DASHBOARD_SESSION.scope(
+            Some((f.member.user_id.clone(), "00000000-0000-4000-8000-000000000025".into())),
+            f.base.handler.handle(method.name, f.params(method.name).await, &f.member)).await;
         let payload = ok_payload(&frame);
         let fields = payload.as_object().unwrap_or_else(|| panic!("{}: {frame:?}", method.name));
         for key in method.key_fields {
@@ -204,7 +212,7 @@ fn member_contract_markdown_lists_exactly_the_contract_methods() {
     assert_eq!(names.len(), actual.len(), "duplicate method in Markdown");
     assert_eq!(MEMBER_CONTRACT_METHODS.len(), expected.len(), "duplicate contract method");
     assert_eq!(actual, expected);
-    assert!(MEMBER_CONTRACT_METHODS.iter().all(|m| matches!(m.since, "1.85.0" | "1.86.0") && !m.summary_en.is_empty()));
+    assert!(MEMBER_CONTRACT_METHODS.iter().all(|m| matches!(m.since, "1.85.0" | "1.86.0" | "1.87.0") && !m.summary_en.is_empty()));
 }
 
 #[test]

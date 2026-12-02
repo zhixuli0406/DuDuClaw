@@ -460,6 +460,7 @@ impl ApprovalBroker {
         binding.validate_host_files()?;
         self.validate_task_snapshot(binding).await?;
         let mut outbound_reviewer = None;
+        let mut standing_events = Vec::new();
         {
             let mut conn = self.store.conn.lock().await;
             self.attach_tasks(&conn, binding)?;
@@ -542,6 +543,9 @@ impl ApprovalBroker {
                 super::owner_confirm::ledger::insert(
                     &tx, id, status == ApprovalStatus::Approved, proof, answer.as_ref(), &decided_at,
                 )?;
+                let home = self.home_dir().ok_or("standing policy home missing")?;
+                standing_events = super::standing_send::issuance::in_transaction(
+                    &home, &tx, &current, proof.user_id(), status == ApprovalStatus::Approved)?;
             }
             // A decision on a workflow step wakes the same run in the same
             // transaction; the runner still re-checks every gate on resume.
@@ -549,6 +553,13 @@ impl ApprovalBroker {
                 Self::write_workflow_resume(&tx, binding, id)?;
             }
             commit_live_write(tx)?;
+        }
+        if !standing_events.is_empty() {
+            let home = self.home_dir().ok_or("standing policy home missing")?;
+            for mut event in standing_events {
+                event.details["phase"] = serde_json::json!("committed");
+                super::standing_send::issuance::audit(&home, &event)?;
+            }
         }
         if super::is_outbound_data_card(&rec) && let Some(home) = self.home_dir() {
             if let Some(ctx) = outbound_reviewer {

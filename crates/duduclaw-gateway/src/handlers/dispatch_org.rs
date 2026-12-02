@@ -122,6 +122,9 @@ impl MethodHandler {
             method if super::odoo_member_rpc::owns(method) => {
                 boxed_frame(|| self.handle_odoo_member_rpc(method, params, ctx)).await
             }
+            method if super::standing_send_rpc::owns(method) => {
+                boxed_frame(|| self.handle_standing_send_rpc(method, params, ctx)).await
+            }
             "me.approvals.list" | "me.approvals.get" | "me.approvals.decide" => {
                 boxed_frame(|| self.handle_owner_approvals_rpc(method, params, ctx)).await
             }
