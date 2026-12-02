@@ -454,7 +454,7 @@ pub(crate) fn member_key_agent_update_params(params: &serde_json::Value) -> Resu
 pub(crate) const MEMBER_KEY_CONVERSATION_METHODS: &[&str] = &[
     "chat.sessions.list", "chat.sessions.history", "chat.sessions.restore",
     "knowledge.citations.for_session", "memory.search", "memory.browse",
-    "memory.key_facts", "memory.history", "me.memory.list",
+    "memory.key_facts", "memory.history", "me.memory.list", "me.memory.from_conversations",
 ];
 
 /// HTTP reads of conversation content. Knowledge originals are collection documents;

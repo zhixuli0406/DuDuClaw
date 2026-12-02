@@ -498,6 +498,8 @@ Omitted fields stay unchanged. These operations can turn conversations off or re
 
 The conversation option gates `chat.sessions.list`, `chat.sessions.history`, `chat.sessions.restore`, `knowledge.citations.for_session`, `memory.search`, `memory.browse`, `memory.key_facts`, `memory.history`, and `me.memory.list`. It does not gate `me.memory.forget`, which deletes the holder's own memory rather than reading it.
 
+`me.memory.from_conversations` is also classified as a conversation read, but is not in the member-key contract: it always requires a personal Dashboard login, even when the key enables conversation content. It grants no additional member-key or manager team visibility. See [memory from personal messaging conversations](../features/80-channel-conversation-record.md#memory-from-personal-messaging-conversations).
+
 ### MCP credentials
 
 Use `Authorization: Bearer <member-key>` on MCP HTTP or `DUDUCLAW_MCP_API_KEY` for stdio. Never use URL query credentials. Effective scopes are the stored grant intersected with current `allow_mcp_scopes`. Only `my_tasks_list`, `my_agents_status` and the documented personal Odoo subset are available; see [MCP tools](../guides/mcp-tools.md). Personal Odoo calls always use the key holder's own connected account and have no employee/company fallback. Personal writes require acknowledged `follow_odoo_account`; otherwise only reads are available. OAuth consent refuses personal keys in this release. `/api/internal/person-key` is a loopback-only internal bridge, not a client API.
