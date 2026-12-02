@@ -9,6 +9,15 @@
 
 # Subsystem reference (developer view)
 
+## v1.87 通道修改意見（028-P19，待編譯與測試）
+
+- `approval/owner_confirm/edit_reply.rs` 在按 edit 時原子新增 `owner_edit_replies`、停用原 `rm028` 收據。紀錄綁 card ID 與驗證後的 transport account；身分、私訊、bot label、摘要沿用原收據。期限為按下後 600 秒與原卡期限的較早者；重按與重啟不延長。時間以 Unix 毫秒比對；Telegram 秒級時間取下界，同一秒內無法證明晚於按鈕的回覆會拒絕，不以四捨五入接受舊訊息。
+- `telegram.rs` 在 polling receiver 的模型佇列與文字指令之前攔截；只取 `reply_to_message.message_id`，拒絕轉傳、匿名、bot、群組與舊訊息。`googlechat.rs` 在驗證 JWT 後、handshake／模型佇列之前取 `quotedMessageMetadata.name`；同一 thread 不等於回覆該卡。Pub/Sub 只能攔下原卡回覆，沒有提交權。
+- 第一則身分／原卡綁定且時間有效的回覆以 CAS 轉為 `claimed`，無效長度、程序中斷或後續決定失敗都不重開。原文字限 1～500 個 Unicode codepoints，`取消`／`/cancel` 精確匹配取消。`comment_answer` 透過 `PreparedPrompt` 的 shared encoder 一次編碼、加上 host frame，交 `for_channel_edit` → 既有 owner decision service，寫入 Denied 的 `answer`、owner ledger 摘要並消耗收據。payload／ExecutionBinding 不變；交易內再驗收據、claim 和期限，任何 owner approval 在 edit 開始後均拒絕。
+- 等待期限在接收時與決定交易內檢查；接收時遇到窗口逾期會將紀錄標為 `expired`。沒有新訊息時不另排計時工作；跨卡同步仍屬 P20。取消／成功改寫原訊息，不附原回覆內容；更新訊息失敗不復活權限。狀態與拒絕理由沿用 `approval_owner_press` 稽核，決定另有 owner audit／ledger，不把意見原文寫入稽核。
+- **P10 seam／未整合項**：此基底的 CLI `mcp/approval.rs` 尚無 Denied answer → AI 的接續，非阻塞 mail draft 的拒絕與下一輪接續也未由本包擴充。`comment_answer` 回傳的是已編碼、已框定的資料；未來接續不可再次 encode，也不可放入 system prompt。本包沒有新增 MCP 工具。
+- **驗證狀態**：依交辦未執行 cargo／gateway／CLI build 或測試，未做真實 Telegram／Google Chat 驗收。新增案例位於 `telegram::owner_press_tests` 與 `googlechat::owner_tests`（含共享 edit_reply contract、假 JWKS 拒絕與正向 HTTP control）。指定 filters：`cargo test -p duduclaw-gateway --lib telegram::owner`、`cargo test -p duduclaw-gateway --lib googlechat::owner`。新表的 migration-import schema pin 整合未在本包驗證。
+
 ## v1.87 owner-confirmed grant consumption（028-P5，待編譯與測試）
 
 `approval/action_grant.rs::verify_and_consume` 在既有 IMMEDIATE 消耗交易內重讀卡片，拒絕變更的決定／內容／綁定，並呼叫 P4 的 `owner_confirm::accepts` 重驗本人資格及 `owner_decisions` 證據。owner marker 無法退回舊 mail requester 路徑。Google Chat／Drive 的 `member_card::decided_by_member` 改收同一筆交易連線；Gmail 原生確認仍走 ActionGrant。消耗保留核准 ID、決定者與帳本關聯，CAS 只允許一次；T3 operator CLI、個人背景委派及 disconnect-forget 只新增拒絕測試，未改授權判斷。詳見 [P5 實作紀錄](../../impl/v187-028-p5-owner-consumption.md)。UI、卡片送達與真實寄出尚未驗證。

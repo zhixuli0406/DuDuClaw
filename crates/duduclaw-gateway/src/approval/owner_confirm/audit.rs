@@ -61,7 +61,7 @@ pub(crate) async fn channel(home: &std::path::Path, principal: &str, surface: &s
     let id = id.and_then(|id| uuid::Uuid::parse_str(id).ok()).map(|id| id.to_string());
     let details = json!({"approval_id":id, "surface":surface, "reason":reason,
         "principal":duduclaw_auth::otp::mask_target(principal)});
-    let refusal = !matches!(reason, "decided" | "edit_prompt");
+    let refusal = !matches!(reason, "decided" | "edit_prompt" | "edit_submitted" | "edit_cancelled");
     let record_refusal = refusal && admit(&format!("{surface}:{principal}"));
     let home = home.to_path_buf();
     let result = tokio::task::spawn_blocking(move || {

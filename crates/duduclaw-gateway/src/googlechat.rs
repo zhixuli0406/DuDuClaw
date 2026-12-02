@@ -603,6 +603,18 @@ async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> a
         report_addon(&state).await;
         return (StatusCode::BAD_REQUEST, ADDON_DIAGNOSTIC).into_response();
     }
+    // Owner comments bypass handshakes and the model queue. Their text remains
+    // data even if it looks like a command or a linking code.
+    if event.get("type").and_then(serde_json::Value::as_str) == Some("MESSAGE")
+        && event.pointer("/message/quotedMessageMetadata").is_some() {
+        let conversation = match resolve_conversation(&state, &event).await {
+            Ok(conversation) => conversation,
+            Err(_) => return (StatusCode::BAD_REQUEST, "bad request").into_response(),
+        };
+        if let Some(outcome) = googlechat_owner_edit_reply(&state, &event, &conversation, true).await {
+            return (StatusCode::OK, axum::Json(serde_json::json!({"text":outcome.reply}))).into_response();
+        }
+    }
     // RM-143 control-plane exemption: before space recording, conversation
     // resolution, decisions, access/pairing replies, and model queue admission.
     if let Some(response) = http_handshake_intercept(&state, &event).await {
@@ -902,6 +914,50 @@ async fn route_card_press(
         .await
 }
 
+fn owner_reply_origin(event: &serde_json::Value, space: &str, agent: Option<&str>, is_dm: bool,
+    verified_http: bool,
+) -> crate::approval::chat_admin::press::PressOrigin {
+    let same_space = |name: &str| crate::googlechat_inbox::parse_message_resource_name(name)
+        .is_some_and(|(id, _)| format!("spaces/{id}") == space);
+    let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str);
+    crate::approval::chat_admin::press::PressOrigin {
+        message_id:event.pointer("/message/quotedMessageMetadata/name").and_then(serde_json::Value::as_str)
+            .filter(|name| same_space(name)).map(str::to_owned),
+        private:verified_http && is_dm && event.get("type").and_then(serde_json::Value::as_str) == Some("MESSAGE")
+            && is_human_message(&event["message"])
+            && principal.is_some_and(|p| crate::googlechat_identity::normalize_user_id(p).as_deref() == Some(p))
+            && event.pointer("/message/name").and_then(serde_json::Value::as_str).is_some_and(same_space)
+            && !crate::googlechat_space_kind::carried_spaces_conflict(space, &event["message"], event),
+        account:crate::chat_link_intercept::account_label("googlechat", agent), dm:space.into(),
+    }
+}
+
+async fn googlechat_owner_edit_reply(state: &GoogleChatState, event: &serde_json::Value,
+    conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
+) -> Option<crate::approval::chat_admin::press::PressOutcome> {
+    let space = conversation.space();
+    let origin = owner_reply_origin(event, space, state.agent.as_deref(), conversation.is_dm(), verified_http);
+    origin.message_id.as_ref()?;
+    let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str).unwrap_or("");
+    let context = crate::approval::DecisionContext { channel:"googlechat".into(),
+        account_id:state.creds.client_email().into(), conversation_id:space.into(), principal_id:principal.into() };
+    let sent_at = event.pointer("/message/createTime").and_then(serde_json::Value::as_str)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis());
+    let outcome = crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
+        (verified_http && conversation.is_dm()).then(||
+            crate::ccr_runtime::OneToOneAttestation::googlechat_dm(space, principal)).flatten(),
+        crate::approval::owner_confirm::edit_reply::intercept(&state.ctx, &context, &origin,
+            event.pointer("/message/name").and_then(serde_json::Value::as_str).unwrap_or(""), sent_at,
+            event.pointer("/message/text").and_then(serde_json::Value::as_str).unwrap_or("")),
+    ).await?;
+    if let (Some(text), Some(card)) = (&outcome.card_text, &origin.message_id) {
+        if update_message(&state.creds, card, text).await.is_err() {
+            warn!("Google Chat: owner edit card replacement failed");
+        }
+    }
+    Some(outcome)
+}
+
 /// Cache only successful admission, under the same lock as submit so a
 /// redelivery cannot race the original. Bounded, process-local, 24-hour TTL.
 fn enqueue_once(key: Option<&str>, submit: impl FnOnce() -> bool) -> bool {
@@ -993,6 +1049,8 @@ async fn handle_message(
     state: &Arc<GoogleChatState>, event: &serde_json::Value,
     conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
 ) {
+    // Pub/Sub may suppress a quoted owner card but never claim its edit reply.
+    if googlechat_owner_edit_reply(state, event, conversation, verified_http).await.is_some() { return; }
     // No internal caller may reclassify handshake text as model input.
     if handshake_route(event, false) != crate::chat_link_intercept::CodeRoute::Conversation
         || (!verified_http && pubsub_control_message(event)) {
@@ -3519,3 +3577,7 @@ mod handshake_tests {
 #[cfg(test)]
 #[path = "googlechat_chat_admin_tests.rs"]
 mod chat_admin_tests;
+
+#[cfg(test)]
+#[path = "googlechat_owner_tests.rs"]
+mod owner_tests;

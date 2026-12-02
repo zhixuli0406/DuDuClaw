@@ -50,6 +50,7 @@ pub(super) struct WebDecision {
     session: String,
     edit_note: Option<String>,
     receipt: Option<super::super::chat_admin::receipts::Receipt>,
+    edit_reply: bool,
 }
 
 pub(crate) fn escape(text: &str) -> String {
@@ -79,7 +80,7 @@ impl OwnerProof {
         // caller did not supply an optimistic digest.
         self.decision = Some(WebDecision { approval_id: rec.id.to_string(),
             digest: digest.map(str::to_owned).unwrap_or_else(|| crate::approval::decision_digest(rec)),
-            approve, credential_epoch: ctx.credential_epoch, session, edit_note, receipt: None });
+            approve, credential_epoch: ctx.credential_epoch, session, edit_note, receipt: None, edit_reply: false });
         Ok(self)
     }
     pub(super) fn for_channel_decision(mut self, rec: &ApprovalRecord,
@@ -91,8 +92,17 @@ impl OwnerProof {
             return Err(REFUSED.into());
         }
         self.decision = Some(WebDecision { approval_id:rec.id.to_string(), digest:receipt.digest.clone(),
-            approve, credential_epoch:0, session:String::new(), edit_note:None, receipt:Some(receipt.clone()) });
+            approve, credential_epoch:0, session:String::new(), edit_note:None, receipt:Some(receipt.clone()), edit_reply:false });
         Ok(self)
+    }
+    pub(super) fn for_channel_edit(self, rec: &ApprovalRecord,
+        receipt: &super::super::chat_admin::receipts::Receipt, note: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut proof = self.for_channel_decision(rec, receipt, false)?;
+        let decision = proof.decision.as_mut().ok_or(REFUSED)?;
+        decision.edit_reply = true;
+        decision.edit_note = note.map(super::edit_reply::comment_answer).transpose()?;
+        Ok(proof)
     }
     pub(crate) fn surface(&self) -> &str {
         self.decision.as_ref().and_then(|d| d.receipt.as_ref()).map_or("web", |r| r.channel.as_str())
@@ -121,7 +131,8 @@ fn validate_proof(home: &Path, rec: &ApprovalRecord, proof: &OwnerProof, approve
         return Err(REFUSED.into());
     }
     if let Some(receipt) = &d.receipt {
-        if receipt.status != "live" || receipt.user_id != proof.user_id()
+        if receipt.status != (if d.edit_reply { "retired" } else { "live" })
+            || (d.edit_reply && approve) || receipt.user_id != proof.user_id()
             || receipt.approval_id != rec.id.as_str() || receipt.digest != d.digest
             || !chrono::DateTime::parse_from_rfc3339(&receipt.valid_until)
                 .is_ok_and(|at| at > chrono::Utc::now())
@@ -151,9 +162,22 @@ pub(in crate::approval) fn validate_in_transaction(home: &Path, conn: &Connectio
     rec: &ApprovalRecord, proof: &OwnerProof, approve: bool,
 ) -> Result<(), String> {
     validate_proof(home, rec, proof, approve, eligible_in_connection(home, conn, rec))?;
+    // Starting an edit permanently fences approval of this old card, including
+    // a simultaneous web decision. A revised payload needs a fresh card.
+    if approve && conn.query_row("SELECT EXISTS(SELECT 1 FROM owner_edit_replies e
+        JOIN chat_admin_cards c ON c.card_id=e.card_id WHERE c.purpose='rm028' AND c.approval_id=?1)",
+        [rec.id.as_str()], |r| r.get::<_, bool>(0)).map_err(|_| REFUSED)? {
+        return Err(REFUSED.into());
+    }
     if proof.decision.as_ref().and_then(|d| d.receipt.as_ref())
         .is_some_and(|r| !super::super::chat_admin::receipts::owner_matches(conn, r)) {
         return Err(REFUSED.into());
+    }
+    if let Some(d) = &proof.decision {
+        if d.edit_reply && d.receipt.as_ref().is_none_or(|r|
+            !super::edit_reply::claimed_in_connection(conn, &r.card_id)) {
+            return Err(REFUSED.into());
+        }
     }
     Ok(())
 }
@@ -172,9 +196,15 @@ pub(in crate::approval) fn insert(tx: &rusqlite::Transaction<'_>, id: &ApprovalI
     if let Some(receipt) = &d.receipt {
         if !super::super::chat_admin::receipts::owner_matches(tx, receipt) { return Err(REFUSED.into()); }
         let n = tx.execute("UPDATE chat_admin_cards SET status='consumed'
-            WHERE card_id=?1 AND purpose='rm028' AND status='live'", [&receipt.card_id])
+            WHERE card_id=?1 AND purpose='rm028' AND status=?2",
+            params![receipt.card_id, if d.edit_reply { "retired" } else { "live" }])
             .map_err(|e| e.to_string())?;
         if n != 1 { return Err(REFUSED.into()); }
+        if d.edit_reply {
+            let n = tx.execute("UPDATE owner_edit_replies SET status='finished'
+                WHERE card_id=?1 AND status='claimed'", [&receipt.card_id]).map_err(|e| e.to_string())?;
+            if n != 1 { return Err(REFUSED.into()); }
+        }
     }
     Ok(())
 }
