@@ -3791,6 +3791,8 @@ mod tests {
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc();
+        let retention_until_utc = (chrono::Utc::now() + chrono::Duration::days(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let target_day = midnight.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let tomorrow = (midnight + chrono::Duration::days(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -3863,7 +3865,7 @@ mod tests {
                 policy_id: "tomorrow-policy".into(),
                 target_day_utc: target_day.clone(),
                 source_lineage: "support-queue".into(),
-                retention_until_utc: "2099-01-01T00:00:00Z".into(),
+                retention_until_utc: retention_until_utc.clone(),
                 opening_backlog: backlog,
                 planned_agents: 2,
                 planned_fixed_extra_capacity: 0,
@@ -3902,7 +3904,7 @@ mod tests {
                 score_id: "too-early".into(),
                 forecast_id: "today-forecast".into(),
                 source_lineage: "support-queue".into(),
-                retention_until_utc: "2099-01-01T00:00:00Z".into(),
+                retention_until_utc,
             })
             .is_err()
         );
@@ -4247,7 +4249,8 @@ mod tests {
             acl: "private".into(),
             queue_id: "synthetic-support-queue".into(),
             source_lineage: "local-ticket-export".into(),
-            retention_until_utc: "2099-01-01T00:00:00Z".into(),
+            retention_until_utc: (chrono::Utc::now() + chrono::Duration::days(30))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         };
         let mut unlabeled = export.clone();
         for ticket in &mut unlabeled.tickets {
@@ -4698,6 +4701,19 @@ mod tests {
 
     fn record_outcome_cli_reads_exact_export_and_checks_replay_hash_body() {
         let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let observed_through = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let window_start = observed_through - chrono::Duration::days(1);
+        let format_utc = |time: chrono::DateTime<chrono::Utc>| {
+            time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let window_start_utc = format_utc(window_start);
+        let observed_through_utc = format_utc(observed_through);
+        let retention_until_utc = format_utc(now + chrono::Duration::days(30));
         let db = dir.path().join("decisions.sqlite");
         let source_file = dir.path().join("observed.json");
         let store = DecisionStore::new(&db);
@@ -4779,8 +4795,8 @@ mod tests {
             sla_days: None,
             resolved_within_sla_by_day: None,
             queue_id: Some("support-queue".into()),
-            window_start_utc: "2026-09-01T00:00:00Z".into(),
-            observed_through_utc: "2026-09-02T00:00:00Z".into(),
+            window_start_utc: window_start_utc.clone(),
+            observed_through_utc: observed_through_utc.clone(),
             observed_days: vec![ObservedSupportDay {
                 arrivals: 4,
                 backlog_start: 0,
@@ -4862,7 +4878,7 @@ mod tests {
             "--tenant",
             "tenant-a",
             "--ticket-source-retention-until-utc",
-            "2027-01-01T00:00:00Z",
+            &retention_until_utc,
             "--acl",
             "private",
             "--observation",
@@ -4884,7 +4900,7 @@ mod tests {
                 ticket_source_file: Some(path),
                 ticket_source_retention_until_utc: Some(retention), ..
             }) if path == std::path::PathBuf::from("tickets.json")
-                && retention == "2027-01-01T00:00:00Z"));
+                && retention == retention_until_utc));
         let saved = store.get_observed_outcome(&scope, "obs-1").unwrap();
         assert_eq!(saved.assessment.arrivals_abs_error_sum, 1);
         assert_eq!(saved.assessment.backlog_abs_error_sum, 1);
@@ -4902,13 +4918,15 @@ mod tests {
             .map(|index| duduclaw_gateway::decision_ingest::TicketEvent {
                 queue_id: Some("support-queue".into()),
                 ticket_id: format!("ticket-{index}"),
-                created_at_utc: "2026-09-01T00:00:00Z".into(),
-                resolved_at_utc: (index < 2).then(|| "2026-09-01T12:00:00Z".into()),
+                created_at_utc: window_start_utc.clone(),
+                resolved_at_utc: (index < 2).then(|| {
+                    format_utc(window_start + chrono::Duration::hours(12))
+                }),
             })
             .collect::<Vec<_>>();
         let staffing = vec![duduclaw_gateway::decision_ingest::DailyStaffing {
             queue_id: Some("support-queue".into()),
-            day_utc: "2026-09-01T00:00:00Z".into(),
+            day_utc: window_start_utc.clone(),
             agents: 1,
             fixed_extra_capacity: 0,
         }];
@@ -4919,8 +4937,8 @@ mod tests {
         let ticket_export = duduclaw_gateway::decision_ingest::SupportPilotExport {
             snapshot_id: "forecast".into(),
             baseline_scenario_id: "base".into(),
-            window_start_utc: "2026-09-01T00:00:00Z".into(),
-            data_cutoff_utc: "2026-09-02T00:00:00Z".into(),
+            window_start_utc,
+            data_cutoff_utc: observed_through_utc,
             source_version_hashes: vec![ticket_rows_digest],
             seed: 1,
             horizon_days: 1,
@@ -4938,7 +4956,7 @@ mod tests {
             source_file: ticket_observation_file,
             ticket_source_file: Some(ticket_source_file),
             tenant: "tenant-a".into(),
-            ticket_source_retention_until_utc: Some("2027-01-01T00:00:00Z".into()),
+            ticket_source_retention_until_utc: Some(retention_until_utc),
             acl: "private".into(),
             observation: "obs-ticket".into(),
             snapshot: "forecast".into(),
