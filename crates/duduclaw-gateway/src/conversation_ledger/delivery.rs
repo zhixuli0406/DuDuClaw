@@ -4,6 +4,15 @@ use std::path::Path;
 use super::{Landing, OutboundNotice};
 use crate::session_notice::NoticeKind;
 
+tokio::task_local! {
+    static DELIVERED_IDS: std::cell::RefCell<Vec<String>>;
+}
+
+/// Receipt collection is isolated to the delivery future, never global state.
+pub(crate) fn note_receipts(ids: &[String]) {
+    let _ = DELIVERED_IDS.try_with(|out| out.borrow_mut().extend_from_slice(ids));
+}
+
 /// Match the existing transport selection, including inherited bot credentials.
 pub(crate) async fn sender_agent(
     home: &Path, channel: &str, chat: &str, explicit: Option<&str>, cascade: Option<&str>,
@@ -37,13 +46,17 @@ pub(crate) async fn record_delivery<E>(
     kind: NoticeKind, source: &str, name: &str,
     send: impl std::future::Future<Output = Result<String, E>>,
 ) -> Result<(), E> {
-    let (result, accepted) = crate::telegram_send::track_delivered(send).await;
+    let ((result, accepted), platform_ids) = DELIVERED_IDS.scope(std::cell::RefCell::new(Vec::new()), async {
+        let delivered = crate::telegram_send::track_delivered(send).await;
+        let ids = DELIVERED_IDS.with(|out| out.borrow().clone());
+        (delivered, ids)
+    }).await;
     let text = if channel == "telegram" { accepted } else {
         result.as_ref().ok().cloned().unwrap_or_default()
     };
     if let Some(landing) = landing.filter(|_| !text.is_empty()) {
         let notice = OutboundNotice { kind, source: source.to_owned(), name: name.to_owned(), text,
-            sent_at: chrono::Utc::now().to_rfc3339(), platform_ids: vec![] };
+            sent_at: chrono::Utc::now().to_rfc3339(), platform_ids };
         let _ = Box::pin(super::record_outbound(home, landing, &notice)).await;
     }
     result.map(|_| ())

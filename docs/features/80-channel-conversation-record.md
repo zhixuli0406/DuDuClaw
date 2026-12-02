@@ -53,3 +53,14 @@ The response is `{session_id, agent_id, continued_from: {session_id, channel}}`.
 The new conversation belongs to the caller and starts with one visible `continued_from` notice. It contains the last 20 visible user/AI rows at or after the binding cutoff, even for Full readers. Each row passes through the outbound-notice redaction policy in the new conversation's scope, then the shared encoder trims and frames it as `<continued_context>` data. Redaction failure stores a fixed withheld-content notice instead of the original text. Hidden/deleted conversation rows, tools and earlier content are excluded; the display reader's failure notices remain data. No message is written to the messaging conversation, and subsequent WebChat replies do not appear there.
 
 Creating the session, recording its server-only `continued_from` source ID and inserting the first notice are one transaction. Source changes, revoked authority or a failed mandatory `own_channel_continued` audit prevent commit. Audit records contain viewer, employee and source/new-session digests, without transcript text. Reading the new WebChat reissues its source handle while the reader still owns the verified source; revoked or unavailable source ownership does not grant source access. The dashboard button and link rendering are delivered separately.
+
+## LINE and WhatsApp quoted messages
+
+| Channel | Available quoted text | Missing local receipt |
+|---|---|---|
+| LINE | Locally recorded bot replies, scheduled notices, and earlier user messages | A fixed message says the earlier quoted content is unavailable. Quoting a decision card with an approval verb retains the existing decision flow. |
+| WhatsApp | Locally recorded bot replies, scheduled notices, and earlier user messages; the platform supplies only a message ID | Retains the existing annotation that WhatsApp omitted the quoted body. Forward annotations and chat commands keep their existing behavior. |
+
+Lookup requires an exact message key within the same channel account and base conversation. Hidden, undone, pending, cleared, or unmapped messages are unavailable. Group messages that do not address the bot are not newly recorded. The shared encoder strips notice envelopes, masks link codes and verification codes, and frames excerpts as data with one escaping pass and a 2000-byte limit. Quoted text never gains trusted-notice provenance.
+
+Legacy receipts without an account scope are not backfilled. LINE scopes keys with an irreversible digest of the channel token, so token rotation makes earlier receipts unavailable. WhatsApp scopes keys by receiving phone-number ID. Targeted tests and live platform acceptance remain unverified.

@@ -328,7 +328,7 @@ async fn send_reply(
     {
         Ok(resp) if resp.status().is_success() => {
             note_delivered("reply", request_id(&resp));
-            record_group_messages(&messages, resp.json::<serde_json::Value>().await.ok()).await;
+            record_group_messages(token, &messages, resp.json::<serde_json::Value>().await.ok()).await;
             ReplyResult::Delivered
         }
         Ok(resp) if resp.status() == reqwest::StatusCode::BAD_REQUEST => {
@@ -397,14 +397,14 @@ async fn push_to_conversation(
     {
         Ok(resp) if resp.status().is_success() => {
             note_delivered("push", request_id(&resp));
-            record_group_messages(&messages, resp.json::<serde_json::Value>().await.ok()).await;
+            record_group_messages(token, &messages, resp.json::<serde_json::Value>().await.ok()).await;
             true
         }
         // 409: this retry key was already accepted (an earlier send of the
         // same request reached LINE).
         Ok(resp) if resp.status() == reqwest::StatusCode::CONFLICT => {
             note_delivered("push", request_id(&resp));
-            record_group_messages(&messages, resp.json::<serde_json::Value>().await.ok()).await;
+            record_group_messages(token, &messages, resp.json::<serde_json::Value>().await.ok()).await;
             true
         }
         Ok(resp) => {
@@ -607,14 +607,15 @@ tokio::task_local! {
 }
 
 /// LINE accepts the whole batch and returns one sentMessages receipt per item.
-async fn record_group_messages(messages: &[serde_json::Value], receipt: Option<serde_json::Value>) {
+async fn record_group_messages(token: &str, messages: &[serde_json::Value], receipt: Option<serde_json::Value>) {
     for (index, message) in messages.iter().enumerate() {
         let id = receipt.as_ref().and_then(|v| v.get("sentMessages"))
             .and_then(|v| v.get(index)).and_then(|v| v.get("id")).and_then(|v| v.as_str());
         if let Some(id) = id {
             if let Ok(Some((home, conversation, row, count))) = QUOTE_RECEIPT.try_with(Clone::clone) {
                 if index < count {
-                    crate::conversation_ledger::quote::record_reply(&home, "line", &conversation, id, row).await;
+                    crate::conversation_ledger::quote::record_reply(&home, "line", &conversation,
+                        &crate::conversation_ledger::quote::account_message_id("line", token, id), row).await;
                 }
             }
         }
@@ -637,9 +638,9 @@ mod quote_receipt_tests {
             serde_json::json!({"type":"text","text":"思考時間"})];
         let receipt = Some(serde_json::json!({"sentMessages":[{"id":"answer"},{"id":"footer"}]}));
         QUOTE_RECEIPT.scope(Some((home.path().to_owned(), "line:U1".into(), id, 1)),
-            record_group_messages(&messages, receipt)).await;
-        assert_eq!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", "answer").await.unwrap().text, "已送出的回答");
-        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", "footer").await.is_none());
+            record_group_messages("token", &messages, receipt)).await;
+        assert_eq!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", &crate::conversation_ledger::quote::account_message_id("line", "token", "answer")).await.unwrap().text, "已送出的回答");
+        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", &crate::conversation_ledger::quote::account_message_id("line", "token", "footer")).await.is_none());
         assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U2", "answer").await.is_none());
     }
 }

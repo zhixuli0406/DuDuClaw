@@ -16,6 +16,14 @@ tokio::task_local! {
     pub(crate) static INBOUND_PLATFORM_MESSAGE: (String, String);
 }
 
+/// Account-scoped opaque key: never persist credentials or accept legacy raw ids.
+/// LINE uses its authenticated channel token; rotation deliberately invalidates
+/// old quote keys. WhatsApp uses the receiving phone-number id.
+pub(crate) fn account_message_id(channel: &str, account: &str, id: &str) -> String {
+    if account.is_empty() || id.is_empty() { return String::new(); }
+    crate::channel_ingress::digest(&["ledger-quote-v1", channel, account, id])
+}
+
 /// INSERT SELECT binds an existing, visible row and its session atomically.
 /// A duplicate id never replaces an earlier conversation's receipt.
 fn record_message_blocking(
@@ -88,13 +96,17 @@ pub(crate) async fn current_context(home: &Path) -> crate::session_notice::Prepa
     }
 }
 
+pub(crate) const WHATSAPP_QUOTE_UNAVAILABLE: &str = "〔使用者以「回覆」引用了一則先前訊息；WhatsApp 未附引用原文，請從近期對話推斷所指內容〕";
+
 pub(crate) const QUOTE_UNAVAILABLE: &str = "〔使用者引用了一則較早的訊息，內容無法取得〕";
 
 pub(crate) async fn quoted_context(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> crate::session_notice::PreparedPrompt {
     match quoted(home, channel, conversation, platform_id).await {
         Some(row) => crate::channel_format::format_untrusted_quoted_context(
             if row.role == "assistant" { crate::channel_format::QUOTED_SELF_LABEL } else { "使用者先前發送的訊息" }, &row.text),
-        None => crate::session_notice::PreparedPrompt::literal(QUOTE_UNAVAILABLE),
+        None => crate::session_notice::PreparedPrompt::literal(if channel == "whatsapp" {
+            WHATSAPP_QUOTE_UNAVAILABLE
+        } else { QUOTE_UNAVAILABLE }),
     }
 }
 
