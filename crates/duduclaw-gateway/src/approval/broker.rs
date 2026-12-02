@@ -13,6 +13,30 @@ impl ApprovalBroker {
         &self.store
     }
 
+    #[cfg(test)]
+    pub(crate) fn connection_for_tests(&self) -> &Mutex<Connection> {
+        &self.store.conn
+    }
+
+    /// Keep the connection and live-IO transaction boundary inside the broker.
+    pub(crate) async fn with_live_write<T>(
+        &self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut conn = self.store.conn.lock().await;
+        let tx = begin_live_write(&mut conn)?;
+        let result = write(&tx)?;
+        commit_live_write(tx)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn list_standing_send_grants(
+        &self, owner: Option<&str>,
+    ) -> Result<Vec<standing_send::Grant>, String> {
+        let conn = self.store.conn.lock().await;
+        if let Some(owner) = owner { return standing_send::store::list_for_owner(&conn, owner); }
+        standing_send::store::list_all(&conn)
+    }
+
     /// Open the on-disk store and wrap it in a broker.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
         Ok(Self::new(std::sync::Arc::new(ApprovalStore::open(

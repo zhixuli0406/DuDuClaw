@@ -15,7 +15,7 @@ impl TurnCards {
             Some(crate::webchat::ChatCredential::Jwt(claims))
                 if !is_widget_visitor(user) && claims.sub == user => {
                 duduclaw_auth::UserContext::from_claims(claims, false).ok().map(|mut ctx| {
-                    ctx.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+                    ctx.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
                     ctx
                 })
             }

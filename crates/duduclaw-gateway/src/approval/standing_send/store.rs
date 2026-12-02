@@ -551,3 +551,12 @@ mod tests {
         assert!(list_for_owner(&tx, "owner-1").is_err());
     }
 }
+
+pub(crate) fn list_all(conn: &rusqlite::Connection) -> Result<Vec<Grant>, String> {
+    let mut stmt = conn.prepare("SELECT DISTINCT owner_user_id FROM standing_send_grants ORDER BY owner_user_id").map_err(|e| e.to_string())?;
+    let owners = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    for owner in owners { rows.extend(list_for_owner(conn, &owner)?); }
+    Ok(rows)
+}

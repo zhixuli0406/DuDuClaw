@@ -130,14 +130,6 @@ fn set(home: &Path, ctx: &UserContext, params: Value) -> Result<Value, String> {
     crate::security_autopilot::emit_config_changed();
     Ok(get(home))
 }
-fn all_grants(conn: &rusqlite::Connection) -> Result<Vec<Grant>, String> {
-    let mut stmt = conn.prepare("SELECT DISTINCT owner_user_id FROM standing_send_grants ORDER BY owner_user_id").map_err(|e| e.to_string())?;
-    let owners = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
-    let mut rows = Vec::new();
-    for owner in owners { rows.extend(store::list_for_owner(conn, &owner)?); }
-    Ok(rows)
-}
 fn may_change(ctx: &UserContext, grant: &Grant, admin: bool) -> bool {
     if admin { ctx.role == UserRole::Admin } else { grant.owner_user_id == ctx.user_id }
 }
@@ -147,10 +139,9 @@ async fn grants(home: &Path, ctx: &UserContext, method: &str, params: Value) -> 
     let admin = method.split('.').next() == Some("approvals");
     let ctx = live(home, ctx, minimum_role(method))?;
     let broker = ApprovalBroker::open(home)?;
-    let mut conn = broker.store.conn.lock().await;
     if matches!(method, "me.standing_sends.list" | "approvals.standing_send.list") {
         fields(&params, &[])?;
-        let rows = if admin { all_grants(&conn)? } else { store::list_for_owner(&conn, &ctx.user_id)? };
+        let rows = broker.list_standing_send_grants(if admin { None } else { Some(&ctx.user_id) }).await?;
         return Ok(json!({"grants":rows}));
     }
     fields(&params, if admin { &["grant_id", "all"] } else { &["grant_id"] })?;
@@ -158,29 +149,30 @@ async fn grants(home: &Path, ctx: &UserContext, method: &str, params: Value) -> 
     let id = params.get("grant_id").map(|v| v.as_str().filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
         .ok_or("invalid grant_id")).transpose()?;
     if all && (!admin || id.is_some()) || !all && id.is_none() { return Err("choose grant_id or all".into()); }
-    let tx = crate::approval::begin_live_write(&mut conn)?;
-    let ctx = live(home, &ctx, minimum_role(method))?;
-    let rows = if all { all_grants(&tx)?.into_iter().filter(|g| matches!(g.state, State::Active | State::Suspended)).collect() }
-        else { vec![store::get(&tx, id.ok_or("grant_id required")?)?.ok_or("grant unavailable")?] };
-    let mut events = Vec::new();
-    for before in rows {
-        if !may_change(&ctx, &before, admin) { return Err("grant unavailable".into()); }
-        let (kind, reason) = if method == "me.standing_sends.reauthorize" {
-            matcher::settings(home, chrono::Utc::now())?;
-            if before.state != State::Suspended || before.expires_at <= chrono::Utc::now() { return Err("only unexpired suspended grants await a sample".into()); }
-            tx.execute("UPDATE standing_send_grants SET suspend_reason=?2 WHERE grant_id=?1 AND state='suspended' AND epoch=?3",
-                rusqlite::params![before.grant_id, issuance::AWAITING_SAMPLE, before.epoch]).map_err(|e| e.to_string())?;
-            ("standing_send_grant_reauthorized", "awaiting_sample")
-        } else {
-            store::revoke(&tx, &before.grant_id, before.epoch, &ctx.user_id, if all { "admin_revoke_all" } else { "user_revoke" }, chrono::Utc::now())?;
-            ("standing_send_grant_revoked", if all { "admin_revoke_all" } else { "user_revoke" })
-        };
-        let after = store::get(&tx, &before.grant_id)?.ok_or("grant missing")?;
-        let event = issuance::event(kind, &ctx.user_id, Some(&before), &after, reason);
-        issuance::audit(home, &event)?;
-        events.push(event);
-    }
-    crate::approval::commit_live_write(tx)?;
+    let mut events = broker.with_live_write(|tx| {
+        let ctx = live(home, &ctx, minimum_role(method))?;
+        let rows = if all { store::list_all(tx)?.into_iter().filter(|g| matches!(g.state, State::Active | State::Suspended)).collect() }
+            else { vec![store::get(tx, id.ok_or("grant_id required")?)?.ok_or("grant unavailable")?] };
+        let mut events = Vec::new();
+        for before in rows {
+            if !may_change(&ctx, &before, admin) { return Err("grant unavailable".into()); }
+            let (kind, reason) = if method == "me.standing_sends.reauthorize" {
+                matcher::settings(home, chrono::Utc::now())?;
+                if before.state != State::Suspended || before.expires_at <= chrono::Utc::now() { return Err("only unexpired suspended grants await a sample".into()); }
+                tx.execute("UPDATE standing_send_grants SET suspend_reason=?2 WHERE grant_id=?1 AND state='suspended' AND epoch=?3",
+                    rusqlite::params![before.grant_id, issuance::AWAITING_SAMPLE, before.epoch]).map_err(|e| e.to_string())?;
+                ("standing_send_grant_reauthorized", "awaiting_sample")
+            } else {
+                store::revoke(tx, &before.grant_id, before.epoch, &ctx.user_id, if all { "admin_revoke_all" } else { "user_revoke" }, chrono::Utc::now())?;
+                ("standing_send_grant_revoked", if all { "admin_revoke_all" } else { "user_revoke" })
+            };
+            let after = store::get(tx, &before.grant_id)?.ok_or("grant missing")?;
+            let event = issuance::event(kind, &ctx.user_id, Some(&before), &after, reason);
+            issuance::audit(home, &event)?;
+            events.push(event);
+        }
+        Ok(events)
+    }).await?;
     for event in &mut events { event.details["phase"] = json!("committed"); issuance::audit(home, event)?; }
     Ok(json!({"success":true, "changed":events.len()}))
 }

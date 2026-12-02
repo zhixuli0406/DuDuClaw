@@ -190,7 +190,7 @@ pub(crate) async fn try_push(home: &Path, rec: &ApprovalRecord) -> Option<Delive
     let broker = match ApprovalBroker::open(home) {
         Ok(broker) => broker,
         Err(_) => {
-            if rec.binding.is_none() || super::category(rec).is_none() { return None; }
+            if rec.binding.is_none() || super::category(home, rec).is_none() { return None; }
             record_outcome(home, rec, None, "approval_store_unavailable").await;
             return Some(DeliveryResult { first:None, failure:Some("approval_store_unavailable") });
         }

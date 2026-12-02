@@ -5177,7 +5177,7 @@ mod owner_press_tests {
     async fn owner_reply_envelope_reaches_receipt_bound_denial() {
         let f = crate::approval::owner_confirm::press::tests::PressFixture::new("telegram").await;
         assert!(f.press("edit").await.refused_reason.is_none());
-        let started_at: i64 = f.f.broker.store.conn.lock().await.query_row(
+        let started_at: i64 = f.f.broker.connection_for_tests().lock().await.query_row(
             "SELECT started_at FROM owner_edit_replies WHERE card_id=?1", [&f.receipt.card_id], |r| r.get(0)).unwrap();
         // Use the actual press second, without changing the stored edit time.
         let msg: TgMessage = serde_json::from_value(json!({"message_id":43,"date":started_at.div_euclid(1000),

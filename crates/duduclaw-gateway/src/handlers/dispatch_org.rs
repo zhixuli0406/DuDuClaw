@@ -867,7 +867,11 @@ impl MethodHandler {
                 boxed_frame(|| self.handle_approval_operations(params, ctx, true)).await
             }
             "approvals.list" | "approvals.get" => {
-                require_manager!();
+                if method == "approvals.get" {
+                    if let Err(e) = acl::require_role(ctx, UserRole::Manager) {
+                        return super::owner_approvals_rpc::coded_error("permission_denied", &e);
+                    }
+                } else { require_manager!(); }
                 if method == "approvals.get"
                     && params.get("id").and_then(Value::as_str).is_none_or(|id| id.is_empty())
                 {

@@ -89,7 +89,7 @@ async fn forged_jwks_owner_edit_callback_and_reply_rejected() {
                 .header("content-type","application/json").header("authorization",format!("Bearer {token}"))
                 .body(Body::from(event.to_string())).unwrap()).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            let conn = f.f.broker.store.conn.lock().await;
+            let conn = f.f.broker.connection_for_tests().lock().await;
             assert_eq!(conn.query_row("SELECT status FROM owner_edit_replies WHERE card_id=?1", [&f.receipt.card_id],
                 |r| r.get::<_, String>(0)).unwrap(), "awaiting");
             assert_eq!(conn.query_row("SELECT count(*) FROM owner_decisions WHERE approval_id=?1", [f.row.id.as_str()],

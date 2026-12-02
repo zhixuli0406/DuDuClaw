@@ -58,7 +58,7 @@ impl Fixture {
         crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), SESSION.into())),
             grants(self.home.path(), ctx, method, params)).await
     }
-    async fn rows(&self) -> Vec<Grant> { store::list_for_owner(&*self.broker.store.conn.lock().await, &self.owner.user_id).unwrap() }
+    async fn rows(&self) -> Vec<Grant> { store::list_for_owner(&*self.broker.connection_for_tests().lock().await, &self.owner.user_id).unwrap() }
     fn audits(&self) -> Vec<Value> {
         std::fs::read_to_string(self.home.path().join("security_audit.jsonl")).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect()
@@ -103,11 +103,7 @@ async fn grant_limit_per_user() {
     let mut other = issuance::prepare(f.home.path(), &rec, &f.owner.user_id, request()).await.unwrap();
     other.grant_id = uuid::Uuid::new_v4().to_string();
     other.source_id = "other-schedule".into();
-    let mut conn = f.broker.store.conn.lock().await;
-    let tx = crate::approval::begin_live_write(&mut conn).unwrap();
-    store::create(&tx, &other).unwrap();
-    crate::approval::commit_live_write(tx).unwrap();
-    drop(conn);
+    f.broker.with_live_write(|tx| store::create(tx, &other)).await.unwrap();
     assert!(f.decide(&rec, request()).await.unwrap_err().contains("limit"));
     assert_eq!(f.rows().await.len(), 1);
     assert_eq!(f.broker.get(&rec.id).await.unwrap().unwrap().status, ApprovalStatus::Pending);
@@ -161,10 +157,7 @@ async fn reauthorize_only_waits_for_new_sample() {
     f.decide(&rec, request()).await.unwrap();
     let id = f.rows().await[0].grant_id.clone();
     {
-        let mut conn = f.broker.store.conn.lock().await;
-        let tx = crate::approval::begin_live_write(&mut conn).unwrap();
-        store::suspend(&tx, &id, 1, "schedule_changed").unwrap();
-        crate::approval::commit_live_write(tx).unwrap();
+        f.broker.with_live_write(|tx| store::suspend(tx, &id, 1, "schedule_changed")).await.unwrap();
     }
     f.call(&f.owner, "me.standing_sends.reauthorize", json!({"grant_id":id})).await.unwrap();
     let rows = f.rows().await;
@@ -219,11 +212,11 @@ async fn strict_sample_fields_source_and_transaction_rollback() {
     assert!(f.decide(&rec, request()).await.is_err());
     rusqlite::Connection::open(f.home.path().join("cron_tasks.db")).unwrap()
         .execute("UPDATE cron_tasks SET task='Report' WHERE id='daily-report'", []).unwrap();
-    f.broker.store.conn.lock().await.execute_batch(
+    f.broker.connection_for_tests().lock().await.execute_batch(
         "CREATE TRIGGER refuse_grant BEFORE INSERT ON standing_send_grants BEGIN SELECT RAISE(ABORT,'forced failure'); END;").unwrap();
     assert!(f.decide(&rec, request()).await.is_err());
     assert_eq!(f.broker.get(&rec.id).await.unwrap().unwrap().status, ApprovalStatus::Pending);
-    let conn = f.broker.store.conn.lock().await;
+    let conn = f.broker.connection_for_tests().lock().await;
     let count: i64 = conn.query_row("SELECT count(*) FROM owner_decisions WHERE approval_id=?1", [rec.id.as_str()], |r| r.get(0)).unwrap();
     assert_eq!(count, 0);
 }

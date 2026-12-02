@@ -79,13 +79,28 @@ pub(super) async fn run(env: &DecisionEnv, method: &str, params: Value, ctx: &Us
     result
 }
 
+pub(super) fn coded_error(code: &str, message: &str) -> WsFrame {
+    WsFrame::Response { id:String::new(), ok:false, payload:None,
+        error:Some(json!({"code":code, "message":message})) }
+}
+
+fn refusal_frame(message: &str) -> WsFrame {
+    let code = match message {
+        LOGIN => "login_required",
+        FORBIDDEN | "沒有權限決定這張卡，或確認資格已變更。" => "permission_denied",
+        "approval digest mismatch; refetch the approval before deciding" => "digest_mismatch",
+        _ => return WsFrame::error_response("", message),
+    };
+    coded_error(code, message)
+}
+
 impl MethodHandler {
     pub(crate) async fn handle_owner_approvals_rpc(&self, method: &str, params: Value, ctx: &UserContext) -> WsFrame {
         if let Err(error) = session(ctx) {
             if method == "me.approvals.decide" {
                 owner_confirm::audit::refused(&self.home_dir, &ctx.user_id, params["id"].as_str()).await;
             }
-            return WsFrame::error_response("", &error);
+            return refusal_frame(&error);
         }
         let broker = match ApprovalBroker::open(&self.home_dir) {
             Ok(broker) => broker, Err(_) => return WsFrame::error_response("", "目前無法讀取確認卡片。"),
@@ -94,7 +109,7 @@ impl MethodHandler {
             broker, users:self.user_db.read().await.clone() };
         match run(&env, method, params, ctx).await {
             Ok(value) => WsFrame::ok_response("", value),
-            Err(error) => WsFrame::error_response("", &error),
+            Err(error) => refusal_frame(&error),
         }
     }
 }

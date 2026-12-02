@@ -248,3 +248,43 @@ async fn edit_note_requires_live_card_decider() {
     assert_eq!(ledger_count(&f, &rec.id), 0);
     assert!(f.broker.owner_edit_feedback(&rec.id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn owner_rpc_refusals_have_stable_codes() {
+    let f = Fixture::new();
+    let rec = card(&f).await;
+    let ctx = ctx(&f);
+    let handler = MethodHandler::new(f.home.path().to_path_buf()).await;
+    handler.set_user_db(std::sync::Arc::new(duduclaw_auth::UserDb::new(&f.home.path().join("users.db")).unwrap()),
+        std::sync::Arc::new(duduclaw_auth::JwtConfig::new(b"owner-test-secret-at-least-32-bytes-long"))).await;
+    fn check(frame: WsFrame, code: &str, message: &str) {
+        let value = serde_json::to_value(frame).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], json!({"code":code, "message":message}));
+    }
+    for method in ["me.approvals.get", "me.approvals.decide"] {
+        check(handler.handle_owner_approvals_rpc(method, json!({}), &ctx).await, "login_required", LOGIN);
+        crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), SESSION.into())), async {
+            let params = if method == "me.approvals.get" { json!({"id":"missing"}) }
+                else { json!({"id":"missing", "approve":true}) };
+            check(handler.handle_owner_approvals_rpc(method, params, &ctx).await,
+                "permission_denied", FORBIDDEN);
+        }).await;
+    }
+    let other = f.db.create_user("codes-other@example.com", "Other", "test-password", UserRole::Employee).unwrap();
+    let other = f.db.live_user_context(&other.id).unwrap().unwrap();
+    crate::google_personal::DASHBOARD_SESSION.scope(Some((other.user_id.clone(), SESSION.into())), async {
+        for method in ["me.approvals.get", "me.approvals.decide"] {
+            let params = if method == "me.approvals.get" { json!({"id":rec.id.as_str()}) } else { approve(&f, &rec) };
+            check(handler.handle_owner_approvals_rpc(method, params, &other).await,
+                "permission_denied", FORBIDDEN);
+        }
+    }).await;
+    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap()
+        .execute("UPDATE approvals SET summary='changed' WHERE id=?1", [rec.id.as_str()]).unwrap();
+    crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), SESSION.into())), async {
+        check(handler.handle_owner_approvals_rpc("me.approvals.decide", approve(&f, &rec), &ctx).await,
+            "digest_mismatch", "approval digest mismatch; refetch the approval before deciding");
+    }).await;
+    assert_eq!(ledger_count(&f, &rec.id), 0);
+}

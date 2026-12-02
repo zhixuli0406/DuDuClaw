@@ -22,6 +22,9 @@ impl MethodHandler {
     }
 
     async fn approvals_read(&self, mut params: Value, ctx: &UserContext, detail: bool) -> WsFrame {
+        let permission_denied = || if detail {
+            super::owner_approvals_rpc::coded_error("permission_denied", "permission denied")
+        } else { WsFrame::error_response("", "permission denied") };
         let step_up = super::personal_data_gate::take_step_up(&mut params);
         let status = match params.get("status") {
             None => "pending",
@@ -53,11 +56,11 @@ impl MethodHandler {
             .await
             {
                 Ok(Some(reader)) => reader,
-                _ => return WsFrame::error_response("", "permission denied"),
+                _ => return permission_denied(),
             }
         };
         if status == "decided" && !fresh.is_admin() {
-            return WsFrame::error_response("", "permission denied");
+            return permission_denied();
         }
         // The shared visibility policy also admits owner-only invalidations.
         // Never let that open this managerial payload/binding projection.
@@ -743,5 +746,22 @@ mod decided_list_tests {
         let limited = payload(f.handler.handle_approvals_list(json!({"limit":2}), &root).await);
         assert_eq!(limited["count"], 2);
         assert_eq!(limited["approvals"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod get_error_code_tests {
+    use super::*;
+    use crate::handlers::task_privacy_tests::{fixture, admin};
+
+    #[tokio::test]
+    async fn approvals_get_permission_refusal_has_stable_code() {
+        let f = fixture().await;
+        let mut ctx = admin(&f);
+        ctx.user_id = "missing-user".into();
+        let frame = f.handler.handle_approvals_get(json!({"id":"missing"}), &ctx).await;
+        let value = serde_json::to_value(frame).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], json!({"code":"permission_denied", "message":"permission denied"}));
     }
 }

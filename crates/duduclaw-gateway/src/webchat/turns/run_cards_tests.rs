@@ -3,7 +3,7 @@ use crate::approval::mail_requester::tests::Fixture;
 
 fn cards(f: &Fixture) -> TurnCards {
     let mut reader = f.db.live_user_context(&f.uid).unwrap().unwrap();
-    reader.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+    reader.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
     TurnCards { reader: Some(reader), sent: Default::default() }
 }
 
@@ -109,7 +109,7 @@ async fn cards_recheck_reader_and_isolate_session_and_turn() {
     let other = f.db.create_user("other@example.com", "Other", "test-password", duduclaw_auth::UserRole::Employee).unwrap();
     f.db.bind_agent(&other.id, "alice", duduclaw_auth::AccessLevel::Operator).unwrap();
     let mut reader = f.db.live_user_context(&other.id).unwrap().unwrap();
-    reader.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+    reader.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
     let other_cards = TurnCards { reader: Some(reader), sent: Default::default() };
     assert!(other_cards.read(f.home.path(), Some(&f.broker), "session", "turn", &cancel).await.is_empty());
     f.db.unbind_agent(&f.uid, "alice").unwrap();
