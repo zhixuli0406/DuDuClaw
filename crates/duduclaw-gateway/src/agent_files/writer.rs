@@ -140,7 +140,7 @@ pub(crate) fn commit_locked_with_lifecycle(
     guard: impl FnOnce() -> Result<(), String>,
     force_lifecycle_barrier: bool,
 ) -> Result<Outcome, CommitError> {
-    commit_locked_inner(c, render, guard, force_lifecycle_barrier, None, None)
+    commit_locked_inner(c, render, guard, force_lifecycle_barrier, None, None, None)
 }
 
 /// [`commit_locked_with_lifecycle`] with an optional hard bound on the
@@ -155,7 +155,23 @@ pub(crate) fn commit_locked_with_lifecycle_within(
     force_lifecycle_barrier: bool,
     lock_wait: Option<std::time::Duration>,
 ) -> Result<Outcome, CommitError> {
-    commit_locked_inner(c, render, guard, force_lifecycle_barrier, lock_wait, None)
+    commit_locked_inner(c, render, guard, force_lifecycle_barrier, lock_wait, None, None)
+}
+
+type TransactionalPublication<'a> = Box<dyn FnOnce(&Path, &str, &str) -> Result<(), String> + 'a>;
+
+/// RM-216: keep the profile lock and lifecycle barrier across the users.db
+/// transaction and exact-byte compensation. All ordinary validation/history
+/// rules still run before the callback; metadata cannot opt into this path.
+pub(crate) fn commit_locked_transactional(
+    c: &Commit<'_>, render: impl FnOnce(&str) -> Result<String, String>,
+    publish: impl FnOnce(&Path, &str, &str) -> Result<(), String>,
+    wait: std::time::Duration,
+) -> Result<Outcome, CommitError> {
+    if c.key != FileKey::AgentToml {
+        return Err(CommitError::Refused("transactional publication requires agent.toml".into()));
+    }
+    commit_locked_inner(c, render, || Ok(()), true, Some(wait), None, Some(Box::new(publish)))
 }
 
 /// Marker carried by every [`CommitError::Failed`] that means "the file lock
@@ -186,6 +202,7 @@ fn commit_locked_inner(
     force_lifecycle_barrier: bool,
     lock_wait: Option<std::time::Duration>,
     odoo_access_guard: Option<OdooAccessGuard<'_>>,
+    transactional_publication: Option<TransactionalPublication<'_>>,
 ) -> Result<Outcome, CommitError> {
     let path = super::file_path(c.home, c.agent_id, &c.key).map_err(CommitError::Refused)?;
     let _authority = if path.file_name().and_then(|n| n.to_str()) == Some("agent.toml") {
@@ -343,7 +360,13 @@ fn commit_locked_inner(
                     return Ok(Locked::Err(CommitError::Refused(e)));
                 }
             }
-            crate::handlers::config_commit::replace_owner_only(&path, &new)?;
+            if let Some(publish) = transactional_publication {
+                if let Err(error) = publish(&path, &current, &new) {
+                    return Ok(Locked::Err(CommitError::Failed(error)));
+                }
+            } else {
+                crate::handlers::config_commit::replace_owner_only(&path, &new)?;
+            }
         }
         // The file already landed. Skip derived baseline work if authority was revoked.
         if duduclaw_mcp_boundary::io_authority::verify_before_io().is_ok() {
@@ -570,7 +593,7 @@ async fn commit_within_policy(
     // The file lock gets what is left of the same budget (one bound total).
     let file_wait = lock_wait.map(|wait| wait.saturating_sub(started.elapsed()));
     let mut out = run_blocking(|| {
-        commit_locked_inner(&c, render, guard, false, file_wait, odoo_access_guard)
+        commit_locked_inner(&c, render, guard, false, file_wait, odoo_access_guard, None)
     })?;
     if out.unchanged {
         return Ok(out);

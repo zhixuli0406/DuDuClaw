@@ -35,10 +35,8 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
         return Some(UserRole::Admin);
     }
     if super::self_create_member_rpc::owns(method) {
-        // Reserve the P6 deletion method at the specified role floor; P5's
-        // handler still refuses it until its ownership/confirmation gates exist.
-        return Some(if super::self_create_member_rpc::METHODS.contains(&method)
-            || method == "me.self_create.delete" {
+        // Only explicitly implemented member methods receive Employee scope.
+        return Some(if super::self_create_member_rpc::METHODS.contains(&method) {
             UserRole::Employee
         } else { UserRole::Admin });
     }

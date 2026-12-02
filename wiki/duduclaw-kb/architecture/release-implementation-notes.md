@@ -12,6 +12,17 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — member self-created AI deletion (216-P6)
+
+- `me.self_create.delete` 現已接線，只限企業版、一般模式、DashboardSession 登入的目前在職 Employee／Manager；本人金鑰、AI／system 身分、停權／離職、未改初始密碼、失效 credential epoch 均拒絕。參數為 `{agent_name, confirm:true}`，成功回 `{deleted:true}`。沒有新增成員封存權限；未知 `me.self_create.*` 方法仍拒絕。
+- 必須同時具備本人尚未刪除的自建紀錄、Personal 所有者為本人、Owner 綁定，且任何使用者都未將它指定為分身。名稱、角色及狀態也在實際 `agent.toml` 檔案鎖內驗證，主員工、已刪除或未知狀態拒絕。總開關關閉或範本關閉不影響既有自建 AI 的刪除。
+- Admin 的 `agents.remove` 對自建 AI 走相同交易入口，要求 `confirm:true` 並重驗目前在職 Admin 與 credential epoch；保留原本 dispatch 的 Personal 身分確認閘。可以清理停權／離職成員留下的 Personal 自建 AI，不要求離職者仍保留 Owner 綁定；仍排除分身。停權／離職本身不自動刪除，AI 保留並繼續佔名額。
+- 鎖序：seat admission → org → authority → profile／lifecycle → users.db IMMEDIATE。profile writer 新增內部 transactional publication 回呼，保留既有驗證與歷史版本寫入；回呼驗證實際序列化的 deleted／freeze 狀態後才發布。`delete_self_created_under` 在交易內重驗操作者與擁有者、寫 `deleted_at`、`self_create.agent_deleted`（user_id 為實際操作者，detail 含 owner_user_id、agent_name）、增加 ACL generation、撤銷 incarnation 並重算名額。降級後公司已超額仍可刪除；刪除不得增加席次，目標不得仍佔席次。
+- 發布、重算或 SQL commit 失敗時，在同一檔案鎖及 lifecycle barrier 內回復原始檔案位元組，資料列與 auth 稽核回滾。成功後共用既有 MCP 金鑰撤銷、加密憑證清除、KB／瀏覽器清理與檔案歷史退休流程。清理或 registry 重載失敗回錯誤，不宣稱全部完成；成員端僅回固定 `self_create_delete_pending`，不洩漏內部錯誤。歷史自建列、Personal 身分與名稱保留，不得重用名稱；list 保留 deleted 狀態，用量排除已刪除列。
+- **實測**：`cargo test -p duduclaw-auth self_create_delete`：4 passed、0 failed，涵蓋目前身分／來源／Owner／分身檢查、名額歸還與歷史名稱拒絕、離職者的 Admin 清理與操作者稽核，以及 audit／publish／recount／deferred-FK commit 失敗補償。
+- **Gateway 精確篩選（未執行）**：`cargo test -p duduclaw-gateway self_create_delete`（確認、刪除授權、關閉總開關、quota、主／分身／共用排除、稽核／commit 失敗及 Admin 清理）；`cargo test -p duduclaw-gateway self_create_member`（五個方法的來源、角色、企業版與未知方法邊界）；既有共用刪除回歸為 `cargo test -p duduclaw-gateway agents_remove_org_store_tests`、`cargo test -p duduclaw-gateway agent_seats_persona_tests`、`cargo test -p duduclaw-gateway mcp_keys_rpc_tests`。
+- **未驗證／限制**：依交辦未編譯或測試 gateway／CLI，未做活體 RPC、跨程序競態、程序崩潰注入與原生平台驗收；安全審查由 Claude／Daybreak 接手（medium）。SQLite 與檔案系統無共同 crash-atomic commit：程序若在檔案替換與 SQL commit 之間中止，可能留下 deleted 檔案與未更新的自建列，需管理員核對修復。若補償本身寫檔失敗，回錯並留伺服器警告，不承諾已回復。未執行 cargo fmt、未提交，CHANGELOG 等頁面交付再更新。
+
 ## Unreleased — 組織圖可見範圍設定（215-P2）
 
 `handlers/org_chart_settings_rpc.rs` 新增企業版 Admin 專用的 `org.chart_settings.get/set`，並在 `dispatch_org.rs`、`gates.rs`、`mod.rs` 接線。`[org_chart] member_scope` 接受 `own`、`department`、`company`；可讀的舊設定沒有此鍵時預設 `department`，檔案缺失、讀取失敗、TOML 或欄位格式錯誤時回退 `own`、`valid: false`。get 的 scope 與 hash 取自同一份內容；無法讀取時 hash 為 null。
@@ -118,7 +129,7 @@ cargo test -p duduclaw-cli --lib mcp::egress_gate::dispatch_observation_tests::e
 - `UserDb::open_template(actor, key, revision, kept_permissions)` 以不含 `company:` 的公司範本 key 保存開放 revision；`close_template` 關閉開放。讀取 `openings()`／`openings_in(conn)` 時，未知權限、非字串陣列或無法解析的 JSON 讓整列無效；SQL 讀取錯誤直接回錯。revision 與目前磁碟版本的比對由 P3／P4 呼叫端負責，讀取不會自行改寫開放紀錄。
 - `record_attempt(user, now)` 每次先清理所有使用者嚴格早於 24 小時前的嘗試，再插入並回傳本人最近一小時的次數（含整點邊界與本次，未來時間紀錄也計入以保守處理時鐘回撥）。必須在建立前獨立提交，失敗的建立不可退還速率額度。負 Unix 秒拒絕。
 - `self_created_for(owner)`／`self_created_for_in(conn, owner)` 包含已刪除紀錄供歷史查詢；計數時由 P4 排除 `deleted_at` 非空列並在名額鎖內與 live 名稱集合相交。封存仍計數，分身不寫入這張表。
-- `record_self_created_in(tx, record, reports_to)` 供 P4 在同一筆 IMMEDIATE 交易內完成 Personal、Owner、自建紀錄與名額重算。此函式不自行提交，錯誤時呼叫端必須回滾整筆交易。`mark_deleted(owner, agent)` 只改指定擁有者本人尚未刪除的列，重複刪除不覆寫時間；P6 的管理員刪除已實作，並驗證登入來源、Personal／Owner、分身排除與確認欄位，同步自建紀錄。
+- `record_self_created_in(tx, record, reports_to)` 供 P4 在同一筆 IMMEDIATE 交易內完成 Personal、Owner、自建紀錄與名額重算。此函式不自行提交，錯誤時呼叫端必須回滾整筆交易。`mark_deleted(owner, agent)` 是儲存層輔助函式，只改指定擁有者本人尚未刪除的列，重複刪除不覆寫時間；P6 的成員／管理員實際刪除改用 `delete_self_created_under`，詳見本文件 216-P6 段落。
 - 開放、關閉、建立與刪除在同一交易內寫 `auth_audit_log` 並增加 ACL generation；嘗試只寫入嘗試表，避免每次呼叫都增長稽核表或使 ACL 快取失效。拒絕原因事件 `self_create.refused` 留給知道失敗原因的 handler。稽核失敗會使相關操作整筆回滾。儲存 API 不代替 actor 授權、範本來源／付費／團隊檢查、revision 重驗、policy 驗證或名額鎖；P3 須補齊開放事件的強制關閉清單與風險確認資訊。
 - **設定整合契約（P3）**：`[member_self_create] enabled = false`、`per_member_limit = 1`、`hourly_create_limit = 3`、`account_pool = []`（全公司帳號池偏好）。兩個數值只允許 1～20，讀取失敗或格式錯誤須關閉功能。此包未新增設定解析或 RPC。
 - 升級三張表為空；降回 v1.86 時舊版忽略新表，自建 AI 保留既有 Personal／Owner 關係，成員自建入口與刪除功能消失。

@@ -1,4 +1,4 @@
-//! RM-216: browser-only member reads and the adapter to the P4 creation path.
+//! RM-216: browser-only member reads, creation and self-created AI deletion.
 use super::*;
 use crate::company_templates as company;
 use crate::member_self_create::{create, policy, settings::Settings};
@@ -7,6 +7,7 @@ use duduclaw_core::agent_seats::AgentSeat;
 
 pub(super) const METHODS: &[&str] = &[
     "me.self_create.status", "me.self_create.templates", "me.self_create.create", "me.self_create.list",
+    "me.self_create.delete",
 ];
 
 pub(super) fn owns(method: &str) -> bool {
@@ -14,11 +15,17 @@ pub(super) fn owns(method: &str) -> bool {
 }
 
 fn refusal(code: &str) -> WsFrame {
-    let code = create::public_error(code);
+    let code = match code {
+        "self_create_confirm_required" => "self_create_confirm_required",
+        "self_create_delete_pending" => "self_create_delete_pending",
+        other => create::public_error(other),
+    };
     let message = match code {
         "self_create_browser_only" => "請登入儀表板後操作。",
         "self_create_protected_mode" => super::isolation_employee_rpc::DIRECT_CREATE_REFUSED,
         "self_create_ineligible" => "目前帳號無法使用成員自建 AI 功能。",
+        "self_create_confirm_required" => "請確認要刪除這位自建 AI 員工。",
+        "self_create_delete_pending" => "AI 已刪除，後續清理尚未完成，請聯絡管理員。",
         "self_create_disabled" => "管理員尚未開啟成員自建 AI 功能。",
         "self_create_rate_limited" => "建立嘗試次數已達上限，請一小時後再試。",
         "self_create_name_invalid" => "請輸入 1 至 64 字的名稱，且不可包含控制字元或不安全的指令。",
@@ -85,10 +92,43 @@ impl MethodHandler {
         if let Some(frame) = protected_mode_response(method, crate::runtime_readiness::isolation_active()) {
             return frame;
         }
+        if method == "me.self_create.delete" {
+            return self.self_create_member_delete(&params, ctx).await;
+        }
         match self.self_create_member_read(method, ctx).await {
             Ok(value) => WsFrame::ok_response("", value),
             Err(code) => refusal(&code),
         }
+    }
+
+    async fn self_create_member_delete(&self, params: &Value, ctx: &UserContext) -> WsFrame {
+        let Some(db) = self.user_db().await else { return refusal("self_create_ineligible"); };
+        // Repeated authoritatively in the IMMEDIATE publication transaction.
+        if !matches!(db.get_user(&ctx.user_id), Ok(Some(user))
+            if user.status == UserStatus::Active && !user.must_change_password
+                && matches!(user.role, UserRole::Employee | UserRole::Manager)
+                && user.credential_epoch == ctx.credential_epoch) {
+            return refusal("self_create_ineligible");
+        }
+        if params.get("confirm").and_then(Value::as_bool) != Some(true) {
+            return refusal("self_create_confirm_required");
+        }
+        let Some(agent) = params.get("agent_name").and_then(Value::as_str).filter(|id| is_valid_agent_id(id)) else {
+            return refusal("self_create_ineligible");
+        };
+        let admission = match self.acquire_seat_admission().await {
+            Ok(guard) => guard,
+            Err(_) => return refusal("self_create_retry"),
+        };
+        // Neither settings.enabled nor template opening affects existing AIs.
+        let result = self.remove_self_created_under(agent, ctx, false, &db, &admission).await;
+        if matches!(result, WsFrame::Response { ok: true, .. }) {
+            return WsFrame::ok_response("", json!({"deleted": true}));
+        }
+        // Never forward internal cleanup errors or another member's metadata.
+        let deleted = db.self_created_for(&ctx.user_id).is_ok_and(|records|
+            records.iter().any(|record| record.agent_name == agent && record.deleted_at.is_some()));
+        refusal(if deleted { "self_create_delete_pending" } else { "self_create_retry" })
     }
 
     async fn self_create_member_read(&self, method: &str, ctx: &UserContext) -> Result<Value, String> {
