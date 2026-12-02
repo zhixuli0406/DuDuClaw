@@ -34,10 +34,11 @@ pub(crate) fn owner_tool_enabled(home: &Path, agent: &str, tool: &str) -> bool {
         // Preserve RM-131's independent member/two-person workflow and scope.
         drive.action_enabled(action) && drive.approval_for(action) == ApprovalMode::Member
     } else if category == Category::MailExternal {
-        // Routing preflight has no recipients yet; final payload checks below
-        // select exactly one category before granting owner authority.
+        // Without verified recipients, either mail category may apply. A
+        // stricter policy must close preflight, not be bypassed by the other
+        // category's default. Final payload checks still select one category.
         [Category::MailExternal, Category::MailInternal].into_iter()
-            .any(|category| policy.mode(agent, category) == ConfirmMode::Owner)
+            .all(|category| policy.mode(agent, category) == ConfirmMode::Owner)
     } else {
         policy.mode(agent, category) == ConfirmMode::Owner
     }

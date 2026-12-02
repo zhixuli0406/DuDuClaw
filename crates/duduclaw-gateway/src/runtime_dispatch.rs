@@ -1403,13 +1403,6 @@ mod hint_tests {
         const CHILD_HOME: &str = "DUDU_TEST_JUDGE_CLI_HOME";
         if let Some(home) = std::env::var_os(CHILD_HOME) {
             let home = PathBuf::from(home);
-            // The resolver also scans fixed global installations and chooses
-            // the newest version. Assert the fixture wins before any prompt
-            // can be sent; PATH alone is not a hermetic guarantee.
-            assert_eq!(
-                duduclaw_core::which_claude().as_deref(),
-                home.join("bin/claude").to_str()
-            );
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1418,6 +1411,18 @@ mod hint_tests {
                 use crate::dispatch_engine::{DispatchEngine, GoalAcceptanceCaller, LlmAcceptanceJudge, LlmPreEvaluator};
                 use crate::task_store::{TaskRow, TaskStore};
                 use std::sync::Arc;
+                if !home.join("config.toml").exists() {
+                    let error = crate::autonomous_runtime::scope(&home, "", &[],
+                        run_utility_prompt(&home, None, "missing-config-utility", "", "fixture", 16))
+                        .await.unwrap_err();
+                    assert!(crate::credential_fingerprint::account_config_unavailable(&error), "{error}");
+                    assert!(!home.join("cli-count").exists(), "missing config must refuse before CLI execution");
+                    return;
+                }
+                // The resolver scans global installations too. Assert the
+                // fixture wins before sending prompts, but only after the
+                // missing-config case has refused without probing any CLI.
+                assert_eq!(duduclaw_core::which_claude().as_deref(), home.join("bin/claude").to_str());
                 crate::cost_telemetry::init_telemetry(&home).unwrap();
                 let store = Arc::new(TaskStore::open(&home).unwrap());
                 let worker_dir = home.join("agents/fixture-worker");
@@ -1487,8 +1492,8 @@ mod hint_tests {
         }
 
         use std::os::unix::process::CommandExt;
-        // Exercise both a configured home with no accounts and a fresh home
-        // with no config.toml. Both must preserve default CLI keychain auth.
+        // A configured home with no accounts preserves default keychain auth;
+        // a home with no config.toml must refuse before invoking the CLI.
         for configured in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();

@@ -4724,7 +4724,7 @@ mod tests {
         let snapshot = DecisionSnapshot {
             id: "forecast".into(),
             queue_id: None,
-            data_cutoff_utc: "2026-09-01T00:00:00Z".into(),
+            data_cutoff_utc: window_start_utc.clone(),
             source_version_hashes: vec!["forecast-source".into()],
             seed: 1,
             arrivals_by_day: vec![3],

@@ -74,25 +74,15 @@ fn feed(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-/// A fresh single-user home need not have config.toml. A dangling link or
-/// any other read failure is unavailable, never an empty account policy.
-pub(crate) fn account_config_bytes(home: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    let path = home.join("config.toml");
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(&path) {
-                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                _ => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
+/// Runtime requires config.toml: cmd_run_server creates it on first run, and
+/// start_gateway restores it via ensure_internal_mcp_key_for_gateway -> commit_boot_config.
+/// Missing or unreadable policy must never enable default host credentials.
+pub(crate) fn account_config_bytes(home: &Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(home.join("config.toml"))
 }
 
 fn fingerprint_with_host(home: &Path, host: Option<&Path>, ambient: Option<&Path>) -> Result<[u8; 32], &'static str> {
-    let bytes = account_config_bytes(home).map_err(|_| "account configuration unavailable")?
-        .unwrap_or_default();
+    let bytes = account_config_bytes(home).map_err(|_| "account configuration unavailable")?;
     let config: toml::Table = std::str::from_utf8(&bytes).map_err(|_| "invalid account configuration")?
         .parse().map_err(|_| "invalid account configuration")?;
     let mut hash = Sha256::new();
@@ -158,11 +148,15 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn fresh_home_has_a_revision_but_invalid_config_still_refuses() {
+    fn missing_or_invalid_account_config_refuses() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("config.toml");
-        assert!(account_config_bytes(home.path()).unwrap().is_none());
+        assert_eq!(account_config_bytes(home.path()).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(fingerprint_with_host(home.path(), None, None), Err("account configuration unavailable"));
+        std::fs::write(&path, "").unwrap();
         assert!(fingerprint_with_host(home.path(), None, None).is_ok());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(fingerprint_with_host(home.path(), None, None).is_err());
         std::fs::write(&path, "[broken").unwrap();
         assert!(fingerprint_with_host(home.path(), None, None).is_err());
         std::fs::remove_file(&path).unwrap();

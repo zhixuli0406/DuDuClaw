@@ -253,6 +253,7 @@ fn l1_stub_claude_thinking_flows_by_policy() {
     let home = dir.path();
     let bin = home.join("bin");
     std::fs::create_dir(&bin).unwrap();
+    std::fs::write(home.join("config.toml"), "").unwrap();
     std::fs::write(home.join("stream.jsonl"), fixture()).unwrap();
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '{version}\\n'; exit 0; fi\n\

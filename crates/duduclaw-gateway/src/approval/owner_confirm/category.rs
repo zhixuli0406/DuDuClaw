@@ -161,7 +161,7 @@ mod tests {
         let external = json!({"name":"mail_send","arguments":{"to":"a@outside.test"}});
         for (inside, outside) in [("owner", "approver"), ("approver", "owner")] {
             std::fs::write(&path, format!("[approval.confirm_policy]\ninternal_domains=['example.com']\nmail_internal='{inside}'\nmail_external='{outside}'\n[approval.confirm_policy.agents.bob]\nmail_internal='approver'\nmail_external='approver'\n")).unwrap();
-            assert!(owner_tool_enabled(home.path(), "alice", "mail_send"));
+            assert!(!owner_tool_enabled(home.path(), "alice", "mail_send"));
             assert_eq!(owner_payload_enabled(home.path(), "alice", &internal), inside == "owner");
             assert_eq!(owner_payload_enabled(home.path(), "alice", &external), outside == "owner");
             assert!(!owner_payload_enabled(home.path(), "bob", &internal));
