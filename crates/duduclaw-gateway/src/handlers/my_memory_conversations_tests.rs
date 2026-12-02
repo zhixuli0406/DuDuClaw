@@ -151,6 +151,8 @@ async fn conversation_memory_keys_settings_accounts_and_audit_fail_closed() {
         denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
     }
     let f = fixture().await;
+    // Initialization already writes audit events; replace the file to make appending fail.
+    std::fs::remove_file(f.home.path().join("security_audit.jsonl")).unwrap();
     std::fs::create_dir(f.home.path().join("security_audit.jsonl")).unwrap();
     denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
 }
@@ -178,10 +180,10 @@ async fn conversation_memory_foreign_and_invalid_sessions_do_not_exhaust_own_cap
         let conn = f.sessions.acquire().await;
         // Sort before the caller's session, reproducing the old global LIMIT.
         conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10001)
-            INSERT INTO sessions(id,agent_id,origin_kind) SELECT 'telegram:100'||x,'sales','channel' FROM n", []).unwrap();
+            INSERT INTO sessions(id,agent_id,origin_kind,last_active,created_at) SELECT 'telegram:100'||x,'sales','channel',?1,?1 FROM n", [SINCE]).unwrap();
         // These enter the SQL candidate range but fail final classification.
         conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10001)
-            INSERT INTO sessions(id,agent_id,origin_kind) SELECT 'telegram:123#agent:bad#'||x,'sales','channel' FROM n", []).unwrap();
+            INSERT INTO sessions(id,agent_id,origin_kind,last_active,created_at) SELECT 'telegram:123#agent:bad#'||x,'sales','channel',?1,?1 FROM n", [SINCE]).unwrap();
     }
     let page = call(&f, json!({})).await;
     let contents: Vec<_> = page["facts"].as_array().unwrap().iter().map(|fact| fact["content"].as_str().unwrap()).collect();
@@ -193,7 +195,7 @@ async fn conversation_memory_own_source_overflow_refuses_partial_facts() {
     let f = fixture().await;
     f.sessions.acquire().await.execute(
         "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10001)
-         INSERT INTO sessions(id,agent_id,origin_kind) SELECT 'telegram:123#agent:bucket_'||x,'sales','channel' FROM n", []).unwrap();
+         INSERT INTO sessions(id,agent_id,origin_kind,last_active,created_at) SELECT 'telegram:123#agent:bucket_'||x,'sales','channel',?1,?1 FROM n", [SINCE]).unwrap();
     denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
 }
 
@@ -214,8 +216,8 @@ async fn conversation_memory_recheck_reuses_sources_but_detects_source_replaceme
     let f = fixture().await;
     let initial = authority(f.home.path(), &f.reader).unwrap();
     // An unrelated/new source cannot add data to the query already performed.
-    f.sessions.acquire().await.execute("INSERT INTO sessions(id,agent_id,origin_kind)
-        VALUES ('telegram:123#agent:another','sales','channel')", []).unwrap();
+    f.sessions.acquire().await.execute("INSERT INTO sessions(id,agent_id,origin_kind,last_active,created_at)
+        VALUES ('telegram:123#agent:another','sales','channel',?1,?1)", [SINCE]).unwrap();
     recheck(f.home.path(), &f.reader, &initial).unwrap();
     for update in ["origin_kind='unknown'", "agent_id='other'", "created_at='replacement'"] {
         let conn = f.sessions.acquire().await;

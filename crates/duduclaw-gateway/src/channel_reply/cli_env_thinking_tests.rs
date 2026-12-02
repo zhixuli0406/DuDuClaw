@@ -256,6 +256,7 @@ fn l1_stub_claude_thinking_flows_by_policy() {
     std::fs::write(home.join("stream.jsonl"), fixture()).unwrap();
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '{version}\\n'; exit 0; fi\n\
+         if [ \"$1\" = auth ]; then printf '%s\\n' '{{\"loggedIn\":false}}'; exit 0; fi\n\
          n=0\nif [ -f '{h}/count' ]; then n=$(/bin/cat '{h}/count'); fi\nn=$((n+1))\n\
          printf '%s' \"$n\" > '{h}/count'\n\
          for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{h}/argv-'\"$n\"\n\

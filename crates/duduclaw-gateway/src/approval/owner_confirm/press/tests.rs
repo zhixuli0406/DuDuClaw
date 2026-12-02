@@ -217,6 +217,7 @@ async fn cancel_consumes_receipt_but_never_authorizes_execution() {
 
 #[tokio::test]
 async fn edit_retires_buttons_and_does_not_decide() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
     let f = PressFixture::new("googlechat").await;
     let result = f.press("edit").await;
     assert!(result.refused_reason.is_none());
@@ -224,8 +225,10 @@ async fn edit_retires_buttons_and_does_not_decide() {
     f.pending().await;
     let conn = f.f.broker.connection_for_tests().lock().await;
     assert_eq!(receipts::owner_in_connection(&*conn, &f.receipt.card_id).unwrap().status, "retired");
+    drop(conn);
     f.refused("ok").await;
     f.refused("edit").await;
+    }).await.expect("edit and refused presses must finish without holding the store lock");
 }
 
 #[tokio::test]

@@ -3138,6 +3138,7 @@ struct CachedRotator {
     home: PathBuf,
     credential_fingerprint: [u8; 32],
     config_fingerprint: [u8; 32],
+    config_present: bool,
     rotator: std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>,
 }
 
@@ -3544,9 +3545,17 @@ async fn get_rotator_from_cache(
     home_dir: &Path,
     cache: &tokio::sync::RwLock<Option<CachedRotator>>,
 ) -> Result<Arc<duduclaw_agent::account_rotator::AccountRotator>, String> {
-    // Read failures deny even if a previously valid rotator is cached.
-    let config_content = tokio::fs::read_to_string(home_dir.join("config.toml")).await
+    // An unconfigured single-user home uses the CLI's default keychain.
+    // Losing a previously loaded policy is still a terminal read failure.
+    let config_home = home_dir.to_owned();
+    let config_bytes = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::account_config_bytes(&config_home)).await
+        .map_err(|_| "account configuration unavailable".to_owned())?
         .map_err(|_| "account configuration unavailable".to_owned())?;
+    let config_present = config_bytes.is_some();
+    let config_bytes = config_bytes.unwrap_or_default();
+    let config_content = std::str::from_utf8(&config_bytes)
+        .map_err(|_| "invalid account configuration".to_owned())?;
     let config_table: toml::Table = config_content.parse()
         .map_err(|_| "invalid account configuration".to_owned())?;
     // Ordinary configuration edits still refresh selection strategy/budgets,
@@ -3566,10 +3575,15 @@ async fn get_rotator_from_cache(
     // for — see the static's doc comment).
     {
         let guard = cache.read().await;
+        if !config_present && guard.as_ref().is_some_and(|cached|
+            cached.home == home_dir && cached.config_present) {
+            return Err("account configuration unavailable".to_owned());
+        }
         if let Some(cached) = guard.as_ref()
             && !external_secrets
             && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
             && cached.config_fingerprint == config_fingerprint
+            && cached.config_present == config_present
             && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
             return Ok(cached.rotator.clone());
@@ -3585,10 +3599,15 @@ async fn get_rotator_from_cache(
     // Double-check after acquiring lock (another task may have rebuilt)
     {
         let guard = cache.read().await;
+        if !config_present && guard.as_ref().is_some_and(|cached|
+            cached.home == home_dir && cached.config_present) {
+            return Err("account configuration unavailable".to_owned());
+        }
         if let Some(cached) = guard.as_ref()
             && !external_secrets
             && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
             && cached.config_fingerprint == config_fingerprint
+            && cached.config_present == config_present
             && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
             return Ok(cached.rotator.clone());
@@ -3601,9 +3620,15 @@ async fn get_rotator_from_cache(
     let resolved = rotator.credential_fingerprint().ok_or("credential material unavailable")?;
     // load_from_config reads the effective file itself. Do not publish a
     // rotator under a stale fingerprint if a credential write raced loading.
-    let loaded_config = tokio::fs::read(home_dir.join("config.toml")).await
+    let config_home = home_dir.to_owned();
+    let loaded_config = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::account_config_bytes(&config_home)).await
+        .map_err(|_| "account configuration unavailable".to_owned())?
         .map_err(|_| "account configuration unavailable".to_owned())?;
-    let loaded_config_fingerprint: [u8; 32] = sha2::Sha256::digest(&loaded_config).into();
+    if loaded_config.is_some() != config_present {
+        return Err("account configuration changed during loading".into());
+    }
+    let loaded_config_fingerprint: [u8; 32] = sha2::Sha256::digest(loaded_config.as_deref().unwrap_or_default()).into();
     let fingerprint_home = home_dir.to_owned();
     let loaded_credentials = tokio::task::spawn_blocking(move ||
         crate::credential_fingerprint::credential_source_fingerprint(&fingerprint_home))
@@ -3617,6 +3642,7 @@ async fn get_rotator_from_cache(
         let guard = cache.read().await;
         if let Some(cached) = guard.as_ref()
             && cached.home == home_dir && cached.config_fingerprint == config_fingerprint
+            && cached.config_present == config_present
             && cached.credential_fingerprint == credential_fingerprint
             && cached.rotator.credential_fingerprint() == Some(resolved)
             && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
@@ -3626,7 +3652,7 @@ async fn get_rotator_from_cache(
     }
     let arc = std::sync::Arc::new(rotator);
     *cache.write().await = Some(CachedRotator {
-        created: std::time::Instant::now(), home: home_dir.to_owned(), credential_fingerprint, config_fingerprint, rotator: arc.clone(),
+        created: std::time::Instant::now(), home: home_dir.to_owned(), credential_fingerprint, config_fingerprint, config_present, rotator: arc.clone(),
     });
     Ok(arc)
 }

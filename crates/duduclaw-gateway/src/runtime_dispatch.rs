@@ -1463,6 +1463,13 @@ mod hint_tests {
                 assert_eq!(conn.query_row("SELECT COUNT(*) FROM token_usage", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
                 assert!(crate::runtime::GOAL_ROUND_ATTRIBUTION.try_with(|_| ()).is_err());
 
+                // Error-usage assertions need one attempt per call. Select the
+                // same keychain explicitly and disable the legacy host retry,
+                // which would otherwise replay each failing stub invocation.
+                std::fs::create_dir_all(home.join(".claude")).unwrap();
+                std::fs::write(home.join("config.toml"),
+                    "[runtime]\nutility_provider='claude'\nutility_model='claude-sonnet-4-6'\n[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='fixture-keychain'\ntype='oauth'\nprofile='default'\n").unwrap();
+
                 // A synthetic assistant error must not replace a genuinely
                 // observed model before terminal measured error usage arrives.
                 assert!(crate::autonomous_runtime::scope(&home, "", &[], run_utility_prompt(&home, None, "synthetic-after-model", "", "fixture", 16)).await.is_err());
@@ -1480,17 +1487,22 @@ mod hint_tests {
         }
 
         use std::os::unix::process::CommandExt;
+        // Exercise both a configured home with no accounts and a fresh home
+        // with no config.toml. Both must preserve default CLI keychain auth.
+        for configured in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let bin = home.join("bin");
         std::fs::create_dir(&bin).unwrap();
         // This intentionally requests a different model from the one the
         // result actually reports, so the recorder cannot copy a config name.
+        if configured {
         std::fs::write(
             home.join("config.toml"),
             "[runtime]\nutility_provider = \"claude\"\nutility_model = \"claude-sonnet-4-6\"\n",
         )
         .unwrap();
+        }
         for (file, reply, input, output, cache) in [
             (
                 "first.jsonl",
@@ -1527,7 +1539,7 @@ mod hint_tests {
             std::fs::write(home.join(file), lines).unwrap();
         }
         let wrapper = bin.join("claude");
-        crate::test_exec::write_executable(&wrapper, "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '99999.0.0\\n'; exit 0; fi\nif [ \"$1\" = auth ]; then printf '{\"loggedIn\":false}\\n'; exit 0; fi\nn=0\nif [ -f \"$HOME/cli-count\" ]; then n=$(/bin/cat \"$HOME/cli-count\"); fi\nn=$((n+1))\nprintf '%s' \"$n\" > \"$HOME/cli-count\"\ncase \"$n\" in\n1) /bin/cat \"$HOME/first.jsonl\";;\n2) /bin/cat \"$HOME/second.jsonl\";;\n3) /bin/cat \"$HOME/unmeasured.jsonl\";;\n4) /bin/cat \"$HOME/synthetic-after-model.jsonl\";;\n5) /bin/cat \"$HOME/synthetic-only.jsonl\";;\n6) /bin/cat \"$HOME/first.jsonl\"; exit 1;;\n*) exit 2;;\nesac\n", 0o755);
+        crate::test_exec::write_executable(&wrapper, "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '99999.0.0\\n'; exit 0; fi\n[ -z \"${CLAUDE_CONFIG_DIR+x}\" ] || { echo default-profile-must-use-keychain >&2; exit 3; }\nif [ \"$1\" = auth ]; then printf '{\"loggedIn\":true}\\n'; exit 0; fi\nn=0\nif [ -f \"$HOME/cli-count\" ]; then n=$(/bin/cat \"$HOME/cli-count\"); fi\nn=$((n+1))\nprintf '%s' \"$n\" > \"$HOME/cli-count\"\ncase \"$n\" in\n1) /bin/cat \"$HOME/first.jsonl\";;\n2) /bin/cat \"$HOME/second.jsonl\";;\n3) /bin/cat \"$HOME/unmeasured.jsonl\";;\n4) /bin/cat \"$HOME/synthetic-after-model.jsonl\";;\n5) /bin/cat \"$HOME/synthetic-only.jsonl\";;\n6) /bin/cat \"$HOME/first.jsonl\"; exit 1;;\n*) exit 2;;\nesac\n", 0o755);
         // Global telemetry/CLI discovery are process singletons. An isolated
         // child test keeps PATH/HOME/auth and parent parallel tests untouched.
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -1565,6 +1577,7 @@ mod hint_tests {
         assert!(output.status.success(), "isolated CLI regression: {} {}",
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         assert_eq!(std::fs::read_to_string(home.join("cli-count")).unwrap(), "6");
+        }
     }
 
     #[test]

@@ -405,6 +405,7 @@ mod tests {
     #[tokio::test]
     async fn failed_tick_backs_off_without_changing_history_even_after_restart() {
         let (sm, home) = make_session_manager();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         sm.get_or_create("bad-owner", "../missing").await.unwrap();
         for _ in 0..12 { sm.append_message("bad-owner", "user", "keep this", 1).await.unwrap(); }
         let before = sm.get_message_ids("bad-owner").await.unwrap();

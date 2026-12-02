@@ -74,8 +74,25 @@ fn feed(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
+/// A fresh single-user home need not have config.toml. A dangling link or
+/// any other read failure is unavailable, never an empty account policy.
+pub(crate) fn account_config_bytes(home: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let path = home.join("config.toml");
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn fingerprint_with_host(home: &Path, host: Option<&Path>, ambient: Option<&Path>) -> Result<[u8; 32], &'static str> {
-    let bytes = std::fs::read(home.join("config.toml")).map_err(|_| "account configuration unavailable")?;
+    let bytes = account_config_bytes(home).map_err(|_| "account configuration unavailable")?
+        .unwrap_or_default();
     let config: toml::Table = std::str::from_utf8(&bytes).map_err(|_| "invalid account configuration")?
         .parse().map_err(|_| "invalid account configuration")?;
     let mut hash = Sha256::new();
@@ -139,6 +156,26 @@ fn fingerprint_with_host(home: &Path, host: Option<&Path>, ambient: Option<&Path
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_home_has_a_revision_but_invalid_config_still_refuses() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        assert!(account_config_bytes(home.path()).unwrap().is_none());
+        assert!(fingerprint_with_host(home.path(), None, None).is_ok());
+        std::fs::write(&path, "[broken").unwrap();
+        assert!(fingerprint_with_host(home.path(), None, None).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(fingerprint_with_host(home.path(), None, None).is_err());
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&path).unwrap();
+            std::os::unix::fs::symlink(home.path().join("missing-config"), &path).unwrap();
+            assert!(account_config_bytes(home.path()).is_err());
+            assert!(fingerprint_with_host(home.path(), None, None).is_err());
+        }
+    }
 
 #[derive(Clone)]
 pub(crate) struct SelectionLogCapture(pub(crate) std::sync::Arc<std::sync::Mutex<String>>);

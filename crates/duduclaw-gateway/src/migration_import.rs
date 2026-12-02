@@ -615,6 +615,8 @@ mod tests {
         assert!(ledger::accepts(&conn, &record));
         conn.execute("INSERT INTO approval_turn_origins(approval_id,session_id,turn_id) VALUES (?1,?2,?3)",
             params![id, "TURN-SESSION-CANARY", "TURN-ID-CANARY"]).unwrap();
+        conn.execute("INSERT INTO owner_edit_replies(card_id,account_id,started_at,deadline,status)
+            VALUES ('card','OWNER-EDIT-ACCOUNT-CANARY',1,2,'awaiting')", []).unwrap();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         drop(conn);
         let request = duduclaw_import::ImportRequest { version:1, migration_id:RequestId([4;16]), employee:None,
@@ -631,6 +633,8 @@ mod tests {
         assert!(!encoded.contains("TURN-SESSION-CANARY"));
         assert!(!encoded.contains("TURN-ID-CANARY"));
         assert!(!encoded.contains("approval_turn_origins"));
+        assert!(!encoded.contains("OWNER-EDIT-ACCOUNT-CANARY"));
+        assert!(!encoded.contains("owner_edit_replies"));
         let proposals: Vec<duduclaw_migration::import_manifest::PendingProposal> =
             serde_json::from_value(serde_json::to_value(&extracted).unwrap()).unwrap();
         let target = tempfile::tempdir().unwrap();
@@ -642,7 +646,7 @@ mod tests {
         assert_eq!(staged[0].status, ConfirmationStatus::ExpiredRejected);
         assert!(!serde_json::to_string(&staged).unwrap().contains("SOURCE-EXECUTION-RESULT"));
         let conn = Connection::open(target.path().join("approvals.db")).unwrap();
-        for table in ["approvals", "chat_admin_cards", "chat_admin_decisions", "standing_send_grants", "standing_send_uses", "approval_turn_origins"] {
+        for table in ["approvals", "chat_admin_cards", "chat_admin_decisions", "standing_send_grants", "standing_send_uses", "approval_turn_origins", "owner_decisions", "owner_edit_replies"] {
             assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         }
         // Even presenting the old approved record verbatim supplies no authority.
@@ -667,6 +671,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
 
         let path=home.path().join("sessions.db");
@@ -745,6 +750,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
         assert_eq!(schema(&fresh), schema(&expected));
         for catalog in [include_str!("../../duduclaw-import/src/approvals-v1793.sql"),
             include_str!("../../duduclaw-import/src/approvals-v180.sql"),

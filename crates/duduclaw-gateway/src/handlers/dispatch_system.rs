@@ -31,6 +31,7 @@ mod tests {
     #[tokio::test]
     async fn background_failures_rpc_requires_live_admin_and_is_read_only() {
         let (home, handler, employee) = employee_fixture().await;
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         for role in [UserRole::Employee, UserRole::Manager, UserRole::Admin] {
             let mut context = employee.clone();
             context.role = role; // A forged/stale Admin claim still has an employee live identity.

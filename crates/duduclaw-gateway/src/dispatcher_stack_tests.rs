@@ -57,10 +57,10 @@ fn queued_wake_on_two_mib_stack() {
         .args(["-c", include_str!("../../../scripts/live-test/make-home.sh"), "make-home", home.to_str().unwrap()])
         .env("HOME", &os_home).output().unwrap();
     assert!(setup.status.success(), "{}", String::from_utf8_lossy(&setup.stderr));
-    // Keep all real gates; a fresh home has no provider credentials.
+    // Keep all real gates and host opt-out; only the stub receives this key.
     use std::io::Write;
     writeln!(std::fs::OpenOptions::new().append(true).open(home.join("config.toml")).unwrap(),
-        "\n[account_loading]\ninherit_host_credentials = false\n[dispatch]\nenabled = true").unwrap();
+        "\n[account_loading]\ninherit_host_credentials = false\n[[accounts]]\nid='stack-fixture'\ntype='api_key'\napi_key='stack-fixture-key'\n[dispatch]\nenabled = true").unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let cli = bin.join("claude");
