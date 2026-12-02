@@ -24,9 +24,9 @@ pub(crate) fn may_decide(home: &Path, rec: &ApprovalRecord, uid: &str) -> bool {
     if drive_card(rec) { drive::may_decide(home, rec, uid) }
     else { chat_card(rec) && chat_send::may_decide(home, rec, uid) }
 }
-pub(crate) fn decided_by_member(home: &Path, rec: &ApprovalRecord) -> bool {
-    if drive_card(rec) { drive::decided_by_member(home, rec) }
-    else { chat_card(rec) && chat_send::decided_by_member(home, rec) }
+pub(crate) fn decided_by_member(home: &Path, conn: &rusqlite::Connection, rec: &ApprovalRecord) -> bool {
+    if drive_card(rec) { drive::decided_by_member(home, conn, rec) }
+    else { chat_card(rec) && chat_send::decided_by_member(home, conn, rec) }
 }
 pub(crate) fn confirmation_display(rec: &ApprovalRecord) -> Value {
     if drive_card(rec) { drive::confirmation_display(rec) }

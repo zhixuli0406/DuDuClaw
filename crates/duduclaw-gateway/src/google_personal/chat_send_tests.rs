@@ -68,6 +68,33 @@ fn ctx(f: &Fixture) -> duduclaw_auth::UserContext {
     ctx
 }
 
+#[tokio::test]
+async fn owner_decided_chat_consumed_once_and_rechecks_authority() {
+    use crate::approval::owner_confirm::consumer_test_support::approve;
+    for change in ["none", "ledger", "consent", "arguments"] {
+        let f = fixture().await;
+        let turn = uuid::Uuid::new_v4().to_string();
+        let _guards = register(&f, &turn).await;
+        let (broker, id, grant) = card(&f, &turn).await;
+        approve(&f.home, &broker, &id, &f.alice.id).await;
+        let conn = rusqlite::Connection::open(f.home.join("approvals.db")).unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        assert!(member_card::decided_by_member(&f.home, &conn, &rec));
+        match change {
+            "none" => (),
+            "ledger" => { conn.execute("DELETE FROM owner_decisions WHERE approval_id=?1", [id.as_str()]).unwrap(); }
+            "consent" => { f.db.set_google_consent(&f.alice.id, "bot", false, &f.alice.id).unwrap(); }
+            "arguments" => {
+                let mut payload = rec.payload; payload["arguments"]["text"] = json!("edited");
+                conn.execute("UPDATE approvals SET payload=?1 WHERE id=?2", rusqlite::params![payload.to_string(), id.as_str()]).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(verify_and_consume(&broker, &id, &grant).await.is_ok(), change == "none", "{change}");
+        assert!(verify_and_consume(&broker, &id, &grant).await.is_err());
+    }
+}
+
 async fn confirmation_handler(home: &std::path::Path, db: std::sync::Arc<duduclaw_auth::UserDb>) -> crate::handlers::MethodHandler {
     let handler = crate::handlers::MethodHandler::new(home.to_owned()).await;
     // set_user_db resolves and publishes the edition used by Personal OAuth.

@@ -60,6 +60,36 @@ fn expire(f: &Fixture, id: &ApprovalId) {
 }
 
 #[tokio::test]
+async fn owner_decided_drive_consumed_once_and_rechecks_authority() {
+    use crate::approval::owner_confirm::consumer_test_support::approve;
+    for change in ["none", "ledger", "arguments", "access", "policy"] {
+        let f = fixture(ApprovalMode::Member);
+        let turn = uuid::Uuid::new_v4().to_string();
+        let _guards = register(&f, &turn, None).await;
+        let confirmer = MemberConfirmer::new(f.home.path().into());
+        let (broker, id, grant) = confirmer.request_member(&request(&f, &turn, ApprovalMode::Member)).await.unwrap();
+        approve(f.home.path(), &broker, &id, &f.user).await;
+        let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        assert!(member_card::decided_by_member(f.home.path(), &conn, &rec));
+        match change {
+            "none" => (),
+            "ledger" => { conn.execute("DELETE FROM owner_decisions WHERE approval_id=?1", [id.as_str()]).unwrap(); }
+            "arguments" => {
+                let mut payload = rec.payload;
+                payload["arguments"]["name"] = json!("edited.txt");
+                conn.execute("UPDATE approvals SET payload=?1 WHERE id=?2", rusqlite::params![payload.to_string(), id.as_str()]).unwrap();
+            }
+            "access" => { f.db.bind_agent(&f.user, "bot", duduclaw_auth::AccessLevel::Viewer).unwrap(); }
+            "policy" => set_policy(&f, ApprovalMode::MemberAndAdmin),
+            _ => unreachable!(),
+        }
+        assert_eq!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_ok(), change == "none", "{change}");
+        assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn only_bound_member_decides_and_grant_is_single_use() {
     let f = fixture(ApprovalMode::Member);
     let other = f.db.create_user("other@c.test", "Other", "fixture-password", UserRole::Employee).unwrap();
@@ -83,7 +113,7 @@ async fn only_bound_member_decides_and_grant_is_single_use() {
     assert!(decision_service::decide(&env, &id, true, "", &Decider::Dashboard(context(&f, &admin.id))).await.is_err());
     broker.decide_bound_dashboard(&id, &context(&f, &f.user), true).await.unwrap();
     let rec = broker.get(&id).await.unwrap().unwrap();
-    assert!(member_card::decided_by_member(f.home.path(), &rec));
+    assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap(), &rec));
     action_grant::verify_and_consume(&broker, &id, &grant).await.unwrap();
     assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
 }
@@ -150,7 +180,7 @@ async fn group_gets_only_notice_private_and_dashboard_get_escaped_card() {
             let mut stranger = ctx.clone(); stranger.principal_id = "999999999".into();
             assert!(broker.decide_bound(&id, &stranger, true).await.is_err());
             broker.decide_bound(&id, &ctx, true).await.unwrap();
-            assert!(member_card::decided_by_member(f.home.path(), &broker.get(&id).await.unwrap().unwrap()));
+            assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap(), &broker.get(&id).await.unwrap().unwrap()));
         }
         assert_eq!(broker.get(&id).await.unwrap().unwrap().payload, original);
     }

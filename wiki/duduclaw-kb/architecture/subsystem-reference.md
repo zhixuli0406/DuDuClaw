@@ -9,6 +9,10 @@
 
 # Subsystem reference (developer view)
 
+## v1.87 owner-confirmed grant consumption（028-P5，待編譯與測試）
+
+`approval/action_grant.rs::verify_and_consume` 在既有 IMMEDIATE 消耗交易內重讀卡片，拒絕變更的決定／內容／綁定，並呼叫 P4 的 `owner_confirm::accepts` 重驗本人資格及 `owner_decisions` 證據。owner marker 無法退回舊 mail requester 路徑。Google Chat／Drive 的 `member_card::decided_by_member` 改收同一筆交易連線；Gmail 原生確認仍走 ActionGrant。消耗保留核准 ID、決定者與帳本關聯，CAS 只允許一次；T3 operator CLI、個人背景委派及 disconnect-forget 只新增拒絕測試，未改授權判斷。詳見 [P5 實作紀錄](../../impl/v187-028-p5-owner-consumption.md)。UI、卡片送達與真實寄出尚未驗證。
+
 ## v1.87 MCP owner-confirmation routing（028-P3，待編譯與測試）
 
 `duduclaw-cli/src/mcp/approval.rs::run_approval_bound` 對有 ActionGrant、subject 與 payload 工具名稱一致的呼叫，透過 `ApprovalBroker::owner_confirmation_enabled` 共用 gateway 的種類／即時政策預檢，再呼叫 `request_owner_confirmation`。不另維護 CLI 工具清單；`None` 或錯誤均保留原 approver 卡及 simulation，批准後仍走 `consume_bound_approval`。`mcp_dispatch.rs` 已傳入精確 grant，無需更動。Gmail 原生路由沿用 P2 的 300 秒本人卡／90 秒備援卡，新增排程無常設授權仍待確認的測試。本人決定、帳本與下游授權不在此包；詳見 [P3 實作紀錄](../../impl/v187-028-p3-mcp-owner-route.md)。
