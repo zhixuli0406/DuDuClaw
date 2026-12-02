@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Deprecated
+
+- `[dashboard] employee_tasks` 自 v1.87.0 起棄用，保留兩個小版本，預計 v1.89.0 移除；請改用 `[dashboard] task_entries`（預設關閉，適用所有角色）。
+
 ### Fixed
 
 - 去識別化自訂正規表示式可用具名群組 `v` 限定替換範圍，避免吞入標籤與標點，並支援 ASCII 邊界檢查及 Luhn 檢查碼驗證。

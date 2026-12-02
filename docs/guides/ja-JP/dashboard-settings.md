@@ -188,11 +188,13 @@ Personal 以外の Employee アカウントには、ダッシュボード、受�
 
 タスクボード（`/tasks`）、目標（`/goals`）、タスク依頼（`/assign`）の入口は、管理者と Personal を含むすべてのロールで非表示です。サイドバーの主要ボタンとスマートフォン下部中央の ＋ は新しい会話を開き、引き継いだ文章は未送信の下書きになります。`/assign` は `/chat` に転送します。`/tasks`、`/tasks/:id`、`/goals` は通知やタスクカードなどの直接リンクから引き続き開けます。既存の権限、タスクデータ、予約、バックエンド API は変わりません。責務（`/responsibilities`）と先読み（`/foresight`）は従来の表示条件と権限を維持します。
 
-`config.toml [dashboard] employee_tasks` は引き続き解析され、`system.status` で返されますが、タスクボード・目標・タスク依頼の入口は復元しません。責務と先読みへの既存の効果は残ります。専用の設定ページはありません。
+`config.toml [dashboard] task_entries` は全ロール・両エディション共通のタスク入口設定で、既定値は `false` です。真偽値の `true` のみ有効で、設定が読めない場合や不正な場合は `false` を返します。管理者は `system.update_config` の `dashboard.task_entries`（フラットまたはネスト形式）で保存できます。書き込みは監査され、再起動なしで次の `system.status` に反映されます。フロントエンドの入口への接続と専用スイッチ画面は別パッケージで提供するため、このパッケージでは上記の非表示動作が続きます。権限やタスクデータは変わりません。
+
+`employee_tasks` は v1.87.0 から非推奨で、v1.88.x まで対応し、v1.89.0 で削除予定です。`task_entries` がない場合、従来の一般社員の責務・先読みへの効果を維持します。新しいキーがあればそちらを優先し、互換フィールド `system.status.employee_tasks` も同じ値になります。`employee_tasks = true` の読み取り時にはプロセスごとに一度警告し、詳細エディターで旧キーを変更すると `config_value_deprecated` を記録します。新しい設定には `task_entries` を使用してください。互換期間中は `system.status` が両フィールドを返します。
 
 ```toml
 [dashboard]
-employee_tasks = false
+task_entries = false
 ```
 ## WebChat のスタッフへのアクセス
 

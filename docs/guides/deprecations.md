@@ -213,6 +213,22 @@ on disk; the operator may clean them up manually.
 
 ## Still deprecated
 
+### Dashboard task entries
+
+| Deprecated name | Replacement | Deprecated since | Removal target |
+|---|---|---|---|
+| `[dashboard] employee_tasks` | `[dashboard] task_entries` | v1.87.0 | v1.89.0 |
+
+The old key remains supported through v1.88.x. Without the new key, its
+existing employee Responsibilities / Foresight behavior is preserved. When
+`task_entries` is present, it takes precedence, including in the compatibility
+`system.status.employee_tasks` response. The new preference applies to all
+roles and defaults to false. Reading `employee_tasks = true` logs one warning
+per process; changing the old key through the raw config editor emits
+`config_value_deprecated`. New dashboard controls must offer only `task_entries`
+and label any saved old value as deprecated. Frontend wiring and the toggle
+UI are separate packages. See [Dashboard settings](dashboard-settings.md#employee-sidebar).
+
 ### Skill curator configuration
 
 Automatic skill staleness, archiving and curator wiki reports have been removed. Skills remain loadable regardless of how long they have been unused.

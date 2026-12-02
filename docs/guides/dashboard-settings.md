@@ -190,11 +190,13 @@ These limits also apply to human-origin schedules created or edited through MCP.
 
 Task board (`/tasks`), Goals (`/goals`) and Assign task (`/assign`) entry points are hidden for every role, including Admin and Personal. The sidebar’s primary button and the mobile centre ＋ start a new conversation; existing prefilled text becomes an unsent draft. `/assign` redirects to `/chat`. Direct links to `/tasks`, `/tasks/:id` and `/goals` still work under their existing permissions, including notification and task-card links. Tasks, schedules and backend APIs are unchanged. Responsibilities (`/responsibilities`) and Foresight (`/foresight`) retain their existing visibility and permissions.
 
-`config.toml [dashboard] employee_tasks` still parses and is returned by `system.status`, but no longer restores the hidden task, goal or assignment entry points. Its existing effect on Responsibilities and Foresight remains. There is no dedicated settings page for this key.
+`config.toml [dashboard] task_entries` is the task-entry preference for all roles and both editions (default `false`). Only a boolean `true` enables it; unreadable or invalid configuration returns `false`. Admins can save it through `system.update_config` as `dashboard.task_entries` (flat or nested); writes are audited and the next `system.status` read reflects the value without a restart. Frontend entry wiring and a dedicated toggle are delivered separately; the hidden entries described above remain unchanged in this package. This preference does not grant permissions or change task data.
+
+`employee_tasks` is deprecated since v1.87.0 and remains supported through v1.88.x; removal is scheduled for v1.89.0. Without `task_entries`, its existing effect on employee Responsibilities and Foresight remains. If `task_entries` is present, it takes precedence, including in the compatibility `system.status.employee_tasks` field. Reading `employee_tasks = true` warns once per process; changing the old key in the raw editor records `config_value_deprecated`. Use `task_entries` for new configuration. `system.status` returns both fields during the compatibility window.
 
 ```toml
 [dashboard]
-employee_tasks = false
+task_entries = false
 ```
 ## WebChat employee access
 

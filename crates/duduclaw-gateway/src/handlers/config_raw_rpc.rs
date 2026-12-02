@@ -1452,6 +1452,26 @@ impl MethodHandler {
                 ),
             );
         }
+        if matches!(kind, RawFile::Config)
+            && key_changed(&before, &after, "dashboard.employee_tasks")
+            && super::config_commit::toml_at(&after, "dashboard.employee_tasks").is_some()
+        {
+            crate::security_autopilot::audit_and_emit(
+                &self.home_dir,
+                &duduclaw_security::audit::AuditEvent::new(
+                    "config_value_deprecated",
+                    ctx.user_id.as_str(),
+                    duduclaw_security::audit::Severity::Warning,
+                    json!({
+                        "key": "dashboard.employee_tasks", "replacement": "dashboard.task_entries",
+                        "deprecated_since": "1.87.0", "removal_version": "1.89.0",
+                        "before": super::config_commit::toml_at_json(&before, "dashboard.employee_tasks"),
+                        "after": super::config_commit::toml_at_json(&after, "dashboard.employee_tasks"),
+                        "user_id": ctx.user_id, "source": "config.raw.set",
+                    }),
+                ),
+            );
+        }
         crate::security_autopilot::emit_config_changed();
 
         let (hot_reloaded, restart_required) = self.apply_raw_reloads(&kind, &before, &after, &sections).await;
@@ -1584,6 +1604,27 @@ impl MethodHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn employee_tasks_raw_write_audits_deprecation() {
+        let home = tempfile::tempdir().unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let mut original = String::new();
+        for value in [true, false] {
+            let content = format!("[dashboard]\nemployee_tasks = {value}\n");
+            let frame = handler.handle_config_raw_set(json!({
+                "file": "config", "content": content, "base_hash": content_hash(&original),
+            }), &UserContext::admin_fallback()).await;
+            assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+            original = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        }
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        let rows: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let deprecated: Vec<_> = rows.iter().filter(|row| row["event_type"] == "config_value_deprecated").collect();
+        assert_eq!(deprecated.len(), 2);
+        assert!(audit.contains("dashboard.task_entries"));
+        assert!(audit.contains("1.89.0"));
+    }
 
     #[test]
     fn member_key_guard_refuses_widening_and_malformed_scopes() {

@@ -188,11 +188,13 @@ no_success_hours = 6    # 1..168
 
 任務看板（`/tasks`）、目標任務（`/goals`）與交辦任務（`/assign`）入口對所有角色隱藏，包含管理員與個人版。側欄主要按鈕和手機底部中央的 ＋ 都會開啟新對話；原本帶入的文字成為尚未送出的草稿。`/assign` 轉到 `/chat`。仍可透過原有連結開啟 `/tasks`、`/tasks/:id` 與 `/goals`，通知和任務卡片的連結保留，權限照舊。任務資料、排程與後端 API 沒有移除。「責任」（`/responsibilities`）與「預見」（`/foresight`）維持原有可見性與權限。
 
-`config.toml [dashboard] employee_tasks` 仍會解析，並由 `system.status` 回傳，但不再恢復任務看板、目標任務或交辦任務入口。它對「責任」與「預見」的原有影響保留；此設定沒有專用設定頁。
+`config.toml [dashboard] task_entries` 是所有角色、兩種版本共用的任務入口設定，預設 `false`。只有布林值 `true` 才啟用；設定讀不到或格式錯誤時回傳 `false`。管理員可透過 `system.update_config` 寫入 `dashboard.task_entries`（平面或巢狀參數），寫入會留下稽核紀錄，下次讀取 `system.status` 即反映新值，不必重啟。前端入口接線與專用開關畫面另行提供，本工作包仍維持上述入口隱藏行為。此設定不授予權限，也不改動任務資料。
+
+`employee_tasks` 自 v1.87.0 起棄用，保留至 v1.88.x，預計 v1.89.0 移除。未設定 `task_entries` 時，舊鍵對一般同仁「責任」「預見」的影響照舊；設定新鍵後以新鍵為準，相容欄位 `system.status.employee_tasks` 也跟隨新值。讀到 `employee_tasks = true` 時每個行程警告一次；透過原始編輯器變更舊鍵時記錄 `config_value_deprecated`。新設定請使用 `task_entries`，相容期間 `system.status` 同時回傳兩個欄位。
 
 ```toml
 [dashboard]
-employee_tasks = false
+task_entries = false
 ```
 ## 網頁對話的 AI 員工存取
 
