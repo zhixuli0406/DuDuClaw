@@ -30,6 +30,16 @@ cargo test -p duduclaw-cli --lib mcp::egress_gate::dispatch_observation_tests::e
 ```
 
 新增測試涵蓋：錯誤簽章／身分／peer／body／重放、拒絕 caller identity/session、核准參數綁定與單次消耗、本輪／其他／不同 thread、成功與失敗、設定關閉、清除與接管、Telegram 部分送達、autopilot per-agent bot bucket、CLI 回應簽章、離線無 fallback、核准只在 host scope 傳遞。未驗證：實際執行結果、真實平台、跨程序存取與中斷、保護模式／隔離執行鏈路、安全審查。
+## Unreleased — member self-create creation core (216-P4)
+
+- `member_self_create/create.rs` 提供 Rust 內部入口 `MethodHandler::create_member_employee(params, ctx)`。依序檢查 DashboardSession／非本人金鑰／非系統或 AI 身分、企業版、受保護模式、users.db 目前在職 Employee／Manager 且已改初始密碼、有效總開關、獨立交易速率計數、顯示名稱與 input_guard、公司非付費非團隊範本、開放紀錄與磁碟 revision。名稱由伺服器產生 `sc-`＋8 位隨機十六進位，最多重試五次，排除現存目錄、預設綁定與歷史身分紀錄。回傳固定錯誤碼，不含範本原文、路徑或 `seat_holders`。
+- **P5 接線契約**：本包不註冊 `me.self_create.*` RPC；P5 的 create handler 呼叫上述入口，將成功結果 `{agent_name, display_name}` 包成 response，並在 `self_create_protected_mode` 加 `alternative: "me.isolation.request_personal_employee"`。status／templates／list、方法表、enterprise gate／Dashboard scope 登記仍由 P5 完成。G13 起的拒絕寫 `self_create.refused`（code、template、revision）；前置來源／受保護模式／速率拒絕不寫拒絕稽核，速率失敗的 attempt 保留。
+- `google_signin/avatar.rs` 新增 `AvatarCreation::MemberSelfCreate` 與 `is_self_create()`；`templates_create.rs` 的共用入口在任何 raw overlay 前分流成員建立，只使用 capability 的 policy context。空白員工 writer 明確拒絕此變體。成員 artifact 直接由 P2 `apply`／`verify_final` 產生，不套一般 Admin 建立流程的 runtime／身分覆寫；`reports_to` 只取目前權威 Personal 分身或空字串，department 留空，沿用 P2 的 G1–G9 收窄。
+- `policy/staging.rs` 是唯一成員 `agent.toml` writer，`write_staged` **消耗** `VerifiedAgentToml`，不接受 raw String／bytes。不可自行建構的 `RevisionWriter` 只能在 `company_templates::with_current` 的 revision 鎖回呼中使用；交易內再比對 template id／revision、完整 opening（含 kept permissions／開放證據）與完整 context digest，重新驗證後將私有 content 原樣寫入 create-new 暫存檔、sync、atomic rename。驗證後沒有 overlay，也沒有第二個成員 TOML 寫入分支。
+- 鎖序為 **seat admission → org → template revision → config.toml → users.db IMMEDIATE**。沿用名額與 org 鎖、`StagedAgentDir`、publication marker、disabled-skill rollback；新增一位自建 AI 固定占用一席，不給分身豁免。`UserDb::publish_self_created_under` 在交易內重驗成員、設定、opening、分身，每人計數為本人未刪除紀錄與名額鎖內 live 名稱集合交集；Personal、Owner、自建紀錄、成功稽核與 ACL generation 同交易，最後 `admission.recount_in(&tx, max)` 才提交。
+- 發布或交易失敗時，只清理由本次 marker 證明擁有的目錄，並還原原 org 列與本次新增的 disabled skills；清理失敗回 `self_create_retry` 並記錄伺服器警告。沿用分身建立的既有限制：程序在目錄 rename 與 DB commit 之間中止，仍可能留下占用名額的目錄，需管理員清理。
+- **實測**：`cargo test -p duduclaw-auth self_create_publish`，4 passed、0 failed。首次執行 3 passed、1 failed，原因為測試 fixture 在名額鎖內再呼叫自行取鎖的 bind API；已將 fixture 綁定移到取鎖前，同一 filter 重跑通過。未執行 `cargo fmt`，未變更 CHANGELOG。
+- **待整合者驗證**：`cargo test -p duduclaw-gateway self_create_publish`（9 項：並發與滿額、交易內關閉、範本／opening 改版、rename 後稽核失敗補償、Personal／Owner／分身與團隊／部門授權排除、typed writer／逐位元組一致／驗證後改版、來源與速率稽核順序、raw overlay／空白 writer 拒絕、驗證後 opening 變更）；`cargo test -p duduclaw-gateway --doc member_self_create::policy::VerifiedAgentToml`（raw String 不能成為驗證型別的 compile-fail 範例）。依交辦限制，gateway／CLI 未編譯或測試，活體與跨平台未驗證，安全審查交由交辦者。
 
 ## Unreleased — member self-create Admin RPCs (216-P3)
 

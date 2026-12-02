@@ -207,3 +207,103 @@ fn self_create_admin_open_audit_failure_rolls_back() {
     assert!(db.open_template_acknowledged(&admin.id, "company-test", 1, &[], &[]).is_err());
     assert!(db.openings().unwrap().is_empty());
 }
+
+fn publish_fixture() -> (tempfile::TempDir, UserDb, String, TemplateOpening) {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("agents")).unwrap();
+    let db = UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("member@test.invalid", "Member", "password123", UserRole::Employee).unwrap();
+    db.open_template("admin", "template", 1, &[]).unwrap();
+    let opening = db.openings().unwrap().remove(0);
+    (home, db, user.id, opening)
+}
+
+fn publish_file(home: &std::path::Path, agent: &str) {
+    let dir = home.join("agents").join(agent);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), format!("[agent]\nname='{agent}'\nrole='specialist'\nstatus='active'\n")).unwrap();
+}
+
+#[test]
+fn self_create_publish_identity_atomic_and_not_team_granted() {
+    let (home, db, member, opening) = publish_fixture();
+    let manager = db.create_user("manager@test.invalid", "Manager", "password123", UserRole::Manager).unwrap();
+    db.set_manager(&member, Some(&manager.id)).unwrap();
+    let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+    db.publish_self_created_under(&member, "sc-first", &opening, "", &Default::default(), &seat, 1,
+        || Ok(1), |_| { publish_file(home.path(), "sc-first"); Ok(()) }).unwrap();
+    assert_eq!(crate::db::personal_agent_owner(&db.conn(), "sc-first").unwrap(), Some(member.clone()));
+    assert_eq!(db.get_user_agents(&member).unwrap()[0].access_level, crate::AccessLevel::Owner);
+    assert!(crate::org::team_grants_on(&db.conn(), &manager.id).unwrap().is_empty());
+    assert_eq!(db.avatar_agent(&member).unwrap(), None);
+    assert_eq!(db.self_created_for(&member).unwrap().len(), 1);
+    assert_eq!(duduclaw_core::agent_seats::seat_holders(home.path()).unwrap().len(), 1);
+    let live = ["sc-first".to_string()].into_iter().collect();
+    assert_eq!(db.publish_self_created_under(&member, "sc-second", &opening, "", &live, &seat, 0,
+        || Ok(1), |_| panic!("quota refusal must precede publication")), Err("self_create_member_limit".into()));
+}
+
+#[test]
+fn self_create_publish_rechecks_settings_opening_avatar_and_stale_names() {
+    let (home, db, member, opening) = publish_fixture();
+    db.bind_agent(&member, "sc-old", crate::AccessLevel::Owner).unwrap();
+    let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+    let no_publish = |_: &Connection| -> Result<(), String> { panic!("must not publish") };
+    assert_eq!(db.publish_self_created_under(&member, "sc-new", &opening, "", &Default::default(), &seat, 0,
+        || Err("self_create_disabled".into()), no_publish), Err("self_create_disabled".into()));
+    assert_eq!(db.publish_self_created_under(&member, "sc-new", &opening, "old-avatar", &Default::default(), &seat, 0,
+        || Ok(1), no_publish), Err("self_create_retry".into()));
+    db.open_template("admin", "template", 2, &[]).unwrap();
+    assert_eq!(db.publish_self_created_under(&member, "sc-new", &opening, "", &Default::default(), &seat, 0,
+        || Ok(1), no_publish), Err("self_create_template_changed".into()));
+    let opening = db.openings().unwrap().remove(0);
+    assert_eq!(db.publish_self_created_under(&member, "sc-old", &opening, "", &Default::default(), &seat, 0,
+        || Ok(1), no_publish), Err("self_create_name_taken".into()));
+}
+
+#[test]
+fn self_create_publish_recount_and_audit_failure_roll_back_identity() {
+    for audit_failure in [false, true] {
+        let (home, db, member, opening) = publish_fixture();
+        let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+        publish_file(home.path(), "ordinary");
+        if audit_failure {
+            db.conn().execute_batch("CREATE TRIGGER refuse_created BEFORE INSERT ON auth_audit_log
+                WHEN NEW.action='self_create.agent_created' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        }
+        let result = db.publish_self_created_under(&member, "sc-new", &opening, "", &Default::default(), &seat, 1,
+            || Ok(1), |_| { publish_file(home.path(), "sc-new"); Ok(()) });
+        assert!(result.is_err());
+        if !audit_failure { assert_eq!(result, Err("self_create_company_full".into())); }
+        assert!(db.self_created_for(&member).unwrap().is_empty());
+        assert!(db.get_user_agents(&member).unwrap().is_empty());
+        assert_eq!(crate::db::personal_agent_owner(&db.conn(), "sc-new").unwrap(), None);
+        // The gateway owns filesystem compensation; auth owns SQL rollback.
+        std::fs::remove_dir_all(home.path().join("agents/sc-new")).unwrap();
+    }
+}
+
+#[test]
+fn self_create_publish_parallel_member_limit_one() {
+    let (home, db, member, opening) = publish_fixture();
+    let db = std::sync::Arc::new(db);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let results = std::thread::scope(|scope| {
+        let mut workers = vec![];
+        for name in ["sc-a", "sc-b"] {
+            let db = db.clone(); let barrier = barrier.clone();
+            let home = home.path(); let member = &member; let opening = &opening;
+            workers.push(scope.spawn(move || {
+                barrier.wait();
+                let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home).unwrap();
+                let live = duduclaw_core::agent_seats::seat_holders(home).unwrap().into_iter().map(|s| s.id).collect();
+                db.publish_self_created_under(member, name, opening, "", &live, &seat, 0, || Ok(1),
+                    |_| { publish_file(home, name); Ok(()) })
+            }));
+        }
+        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(results.iter().filter(|r| **r == Err("self_create_member_limit".into())).count(), 1);
+    assert_eq!(db.self_created_for(&member).unwrap().len(), 1);
+}
