@@ -63,3 +63,13 @@ Only verified personal channel sessions are eligible, with current Viewer-or-hig
 The existing `memory_origins` index selects current `memories` and `key_facts` in SQL using both employee and session. Every recorded source must belong to the authorized set and have `source_observed_at` at or after its binding cutoff; mixed, unknown and pre-binding lineage is excluded. Quarantined, superseded, expired and future memory versions are excluded. The memory database is opened read-only without migrations or schema changes. Missing memory storage yields an empty page; unreadable or incompatible storage refuses the read.
 
 Fact IDs and cursors are opaque and bound to the caller. Cursors expire with the history-handle cache; invalid, expired, cross-user or other-RPC cursors are rejected. Every page recomputes source authority and shares the history-read quota. Bindings, account state, employee access and session stamps are rechecked before and after the mandatory `own_channel_memory_listed` audit (viewer and count only, including empty pages). Audit failure or changed authority withholds the response. Disabled or unreadable `own_channel_history` settings refuse this RPC. Member API keys are always refused, even with conversation content enabled; manager team views are unchanged.
+## LINE and WhatsApp quoted messages
+
+| Channel | Available quoted text | Missing local receipt |
+|---|---|---|
+| LINE | Locally recorded bot replies, scheduled notices, and earlier user messages | A fixed message says the earlier quoted content is unavailable. Quoting a decision card with an approval verb retains the existing decision flow. |
+| WhatsApp | Locally recorded bot replies, scheduled notices, and earlier user messages; the platform supplies only a message ID | Retains the existing annotation that WhatsApp omitted the quoted body. Forward annotations and chat commands keep their existing behavior. |
+
+Lookup requires an exact message key within the same channel account and base conversation. Hidden, undone, pending, cleared, or unmapped messages are unavailable. Group messages that do not address the bot are not newly recorded. The shared encoder strips notice envelopes, masks link codes and verification codes, and frames excerpts as data with one escaping pass and a 2000-byte limit. Quoted text never gains trusted-notice provenance.
+
+Legacy receipts without an account scope are not backfilled. LINE scopes keys with an irreversible digest of the channel token, so token rotation makes earlier receipts unavailable. WhatsApp scopes keys by receiving phone-number ID. Targeted tests and live platform acceptance remain unverified.

@@ -302,7 +302,8 @@ pub trait ChannelSender: Send + Sync {
         self.send_text(text).await
     }
 
-    /// Return platform message ids after successful delivery, when supported.
+    /// Return ledger receipt keys after successful delivery, when supported.
+    /// LINE and WhatsApp keys include the sending account scope.
     async fn send_text_receipt(&self, text: &str, kind: &str, ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
         self.send_text_context(text, kind, ref_id).await?;
         Ok(Vec::new())
@@ -1076,7 +1077,10 @@ impl ChannelSender for LineSender {
             .await
             .map_err(|e| ChannelSendError(format!("LINE push: {e}")))?;
         let body = require_api_success("LINE", resp).await?;
-        Ok(text_receipt_ids("line", &body))
+        let ids: Vec<String> = text_receipt_ids("line", &body).into_iter().map(|id|
+            crate::conversation_ledger::quote::account_message_id("line", &self.access_token, &id)).collect();
+        crate::conversation_ledger::delivery::note_receipts(&ids);
+        Ok(ids)
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -1500,7 +1504,10 @@ impl ChannelSender for WhatsAppSender {
             .await
             .map_err(|e| ChannelSendError(format!("WhatsApp send: {e}")))?;
         let body = require_api_success("WhatsApp", resp).await?;
-        Ok(text_receipt_ids("whatsapp", &body))
+        let ids: Vec<String> = text_receipt_ids("whatsapp", &body).into_iter().map(|id|
+            crate::conversation_ledger::quote::account_message_id("whatsapp", &self.phone_number_id, &id)).collect();
+        crate::conversation_ledger::delivery::note_receipts(&ids);
+        Ok(ids)
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
