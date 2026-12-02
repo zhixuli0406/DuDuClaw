@@ -197,6 +197,10 @@ impl MethodHandler {
                 require_admin!();
                 boxed_frame(|| self.handle_departments_remove(params)).await
             }
+            "org.chart_settings.get" | "org.chart_settings.set" => {
+                require_admin!();
+                boxed_frame(|| self.handle_org_chart_settings(method, params, ctx)).await
+            }
             // ── Org chart editing (RM-027) ──
             // A Manager proposes (an Admin approves in the approval centre);
             // an Admin applies directly after the before/after confirmation.
