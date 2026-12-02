@@ -30,6 +30,50 @@ async fn disabled_inheritance_does_not_invoke_host_detector() {
 }
 
 #[tokio::test]
+async fn config_snapshot_disables_host_inheritance_when_file_is_absent() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, DISABLED).unwrap();
+    let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    // A successful snapshot reload must also remove previously inherited accounts.
+    rotator.load_from_config_using(home.path(), || Some(detected_account())).await.unwrap();
+    assert_eq!(rotator.count().await, 1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let detector_calls = calls.clone();
+    let count = rotator.load_from_config_table_using(home.path(), &table, move || {
+        detector_calls.fetch_add(1, Ordering::SeqCst);
+        Some(detected_account())
+    }).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(count, 0);
+    assert_eq!(rotator.count().await, 0);
+    assert!(!rotator.allows_host_credentials());
+    assert!(rotator.select().await.is_none());
+    assert!(rotator.credential_fingerprint().is_some());
+}
+
+#[tokio::test]
+async fn invalid_config_snapshot_clears_accounts_policy_and_fingerprint() {
+    let home = tempfile::tempdir().unwrap();
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    for invalid in ["accounts = false", "[account_loading]\ninherit_host_credentials = 'false'"] {
+        rotator.load_from_config_table_using(home.path(), &toml::Table::new(), || Some(detected_account())).await.unwrap();
+        assert_eq!(rotator.count().await, 1);
+        assert!(rotator.credential_fingerprint().is_some());
+        let table = invalid.parse().unwrap();
+        assert!(rotator.load_from_config_table_using(home.path(), &table,
+            || panic!("invalid snapshot must not detect host credentials")).await.is_err());
+        assert_eq!(rotator.count().await, 0);
+        assert!(!rotator.allows_host_credentials());
+        assert!(rotator.select().await.is_none());
+        assert!(rotator.credential_fingerprint().is_none());
+    }
+}
+
+#[tokio::test]
 async fn absent_and_enabled_policy_preserve_host_detection() {
     for config in ["", "[account_loading]\ninherit_host_credentials = true\n"] {
         let home = tempfile::tempdir().unwrap();

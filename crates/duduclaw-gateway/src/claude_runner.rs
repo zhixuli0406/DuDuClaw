@@ -3603,10 +3603,11 @@ async fn get_rotator_from_cache(
 
     // Rebuild
     let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
-    rotator.load_from_config(home_dir).await?;
+    rotator.load_from_config_table(home_dir, &config_table).await?;
     let resolved = rotator.credential_fingerprint().ok_or("credential material unavailable")?;
-    // load_from_config reads the effective file itself. Do not publish a
-    // rotator under a stale fingerprint if a credential write raced loading.
+    // Policy comes from the validated snapshot above, never a second config read.
+    // Credential files are still resolved during loading; do not publish under
+    // a stale fingerprint if a config or credential write raced loading.
     let config_home = home_dir.to_owned();
     let loaded_config = tokio::task::spawn_blocking(move ||
         crate::credential_fingerprint::account_config_bytes(&config_home)).await
@@ -7188,6 +7189,45 @@ mod main_assignment_tests {
 
 #[cfg(test)]
 mod rotator_revision_tests {
+    #[tokio::test]
+    async fn cached_rotator_uses_validated_snapshot_across_config_removal_and_restore() {
+        use sha2::Digest;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[account_loading]\ninherit_host_credentials=false\n\
+            [[accounts]]\nid='snapshot'\napi_key='snapshot-fixture-key'\n").unwrap();
+        let bytes = crate::credential_fingerprint::account_config_bytes(home.path()).unwrap();
+        let table: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+        let config_fingerprint = sha2::Sha256::digest(&bytes).into();
+        let credential_fingerprint = crate::credential_fingerprint::credential_source_fingerprint(home.path()).unwrap();
+
+        // Deterministically simulate removal after the cache's first policy read.
+        std::fs::remove_file(&path).unwrap();
+        let rotator = duduclaw_agent::account_rotator::create_from_config(&table);
+        assert_eq!(rotator.load_from_config_table(home.path(), &table).await.unwrap(), 1);
+        assert!(!path.exists());
+        assert!(!rotator.allows_host_credentials());
+        assert!(rotator.credential_fingerprint().is_some());
+
+        // Restoring identical bytes passes the post-load checks, but cannot
+        // replace the snapshot's policy with the missing-file default.
+        std::fs::write(&path, &bytes).unwrap();
+        let restored = crate::credential_fingerprint::account_config_bytes(home.path()).unwrap();
+        assert_eq!(<[u8; 32]>::from(sha2::Sha256::digest(&restored)), config_fingerprint);
+        assert_eq!(crate::credential_fingerprint::credential_source_fingerprint(home.path()).unwrap(), credential_fingerprint);
+        let rotator = std::sync::Arc::new(rotator);
+        let cache = tokio::sync::RwLock::new(Some(super::CachedRotator {
+            created: std::time::Instant::now(), home: home.path().to_owned(),
+            credential_fingerprint, config_fingerprint, rotator: rotator.clone(),
+        }));
+        let cached = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&rotator, &cached));
+        assert!(!cached.allows_host_credentials());
+        let selected = cached.select().await.unwrap();
+        assert_eq!(selected.id, "snapshot");
+        assert_eq!(selected.raw_key.as_deref(), Some("snapshot-fixture-key"));
+    }
+
     #[tokio::test]
     async fn cached_rotator_rejects_missing_malformed_and_unreadable_configuration() {
         for failure in ["missing", "malformed", "unreadable"] {

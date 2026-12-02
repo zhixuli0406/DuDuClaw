@@ -37,6 +37,21 @@ impl AccountRotator {
         self.load_from_config_using(home_dir, detect_default_oauth_session).await
     }
 
+    /// Load accounts from a caller-owned policy snapshot without reopening config.toml.
+    /// Credential files and secret references are still resolved at load time.
+    pub async fn load_from_config_table(&self, home_dir: &Path, table: &toml::Table) -> Result<usize, String> {
+        self.load_from_config_table_using(home_dir, table, detect_default_oauth_session).await
+    }
+
+    pub(super) async fn load_from_config_table_using(
+        &self,
+        home_dir: &Path,
+        table: &toml::Table,
+        detector: impl FnOnce() -> Option<Account> + Send + 'static,
+    ) -> Result<usize, String> {
+        self.load_accounts_using(home_dir, Ok(table), detector).await
+    }
+
     /// Keep host-session detection injectable without mutating process PATH/HOME.
     pub(super) async fn load_from_config_using(
         &self,
@@ -55,10 +70,24 @@ impl AccountRotator {
             // the diagnostic actionable without returning the source text.
             let table: toml::Table = content.parse()
                 .map_err(|_| "Failed to parse account config.toml".to_string())?;
-            super::load::validate_account_config(&table)?;
-            let inherit = host_credentials_policy(&table)?;
-            Ok((table, inherit))
+            Ok(table)
         }.await;
+        self.load_accounts_using(home_dir, config.as_ref().map_err(Clone::clone), detector).await
+    }
+
+    /// Both entry points share validation, fail-closed cleanup and publication.
+    async fn load_accounts_using(
+        &self,
+        home_dir: &Path,
+        config: Result<&toml::Table, String>,
+        detector: impl FnOnce() -> Option<Account> + Send + 'static,
+    ) -> Result<usize, String> {
+        *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let config = config.and_then(|table| {
+            super::load::validate_account_config(table)?;
+            let inherit = host_credentials_policy(table)?;
+            Ok((table, inherit))
+        });
         let (table, inherit_host_credentials) = match config {
             Ok(config) => config,
             Err(error) => {
@@ -330,7 +359,7 @@ impl AccountRotator {
 
         info!(total = count, oauth = oauth_count, api_key = apikey_count, strategy = ?self.strategy, "Accounts loaded");
         let mut accounts = self.accounts.write().await;
-        let fingerprint = super::load::resolved_credential_fingerprint(&table, &loaded, inherit_host_credentials);
+        let fingerprint = super::load::resolved_credential_fingerprint(table, &loaded, inherit_host_credentials);
         *accounts = loaded;
         *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = fingerprint;
         self.inherit_host_credentials.store(inherit_host_credentials, Ordering::Relaxed);
