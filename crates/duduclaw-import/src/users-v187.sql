@@ -1,4 +1,5 @@
 -- v1.87 UserDb schema, pinned from reviewed initializer DDL (no source data).
+-- MFA restore email codes are secrets: recognize their schema, never carry their rows.
 -- All new authority tables are recognition-only: self-create grants, ownership,
 -- attempts and chat-link policy/handshakes are never read, copied or archived.
 -- Only the existing user/binding proposals are emitted; fresh confirmation is required.
@@ -267,6 +268,10 @@ CREATE TABLE mfa_policy_state (
 CREATE TABLE mfa_recovery_codes (
         user_id TEXT NOT NULL, code_hash TEXT NOT NULL, PRIMARY KEY(user_id, code_hash));
 
+CREATE TABLE mfa_restore_email_codes (
+        token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL, email TEXT NOT NULL,
+        code_hash TEXT NOT NULL, epoch INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+
 CREATE TABLE mfa_reset_audit_outbox (
             attempt_id TEXT PRIMARY KEY,
             actor_user_id TEXT NOT NULL,
@@ -442,6 +447,7 @@ CREATE INDEX idx_mfa_email_sends ON mfa_email_sends(user_id,sent_at);
 CREATE INDEX idx_mfa_passkey_ceremonies_user ON mfa_passkey_ceremonies(user_id);
 
 CREATE INDEX idx_mfa_passkeys_user ON mfa_passkeys(user_id);
+CREATE INDEX idx_mfa_restore_email_codes_user ON mfa_restore_email_codes(user_id, purpose);
 
 CREATE INDEX idx_otp_created ON otp_challenges(created_at);
 
@@ -769,6 +775,10 @@ CREATE TRIGGER mfa_email_user_deleted AFTER DELETE ON users BEGIN
             DELETE FROM mfa_email_sends WHERE user_id=OLD.id;
             DELETE FROM mfa_factor_preferences WHERE user_id=OLD.id;
             DELETE FROM mfa_factor_failures WHERE user_id=OLD.id;
+        END;
+
+CREATE TRIGGER mfa_restore_email_codes_user_deleted AFTER DELETE ON users BEGIN
+            DELETE FROM mfa_restore_email_codes WHERE user_id=OLD.id;
         END;
 
 CREATE TRIGGER mfa_password_epoch AFTER UPDATE OF password_hash ON users

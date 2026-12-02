@@ -213,11 +213,11 @@ async fn only_post_binding_title_is_loaded_and_notices_keep_display_semantics() 
 }
 
 #[tokio::test]
-async fn null_and_malformed_timestamps_are_excluded_from_own_channel_history() {
+async fn empty_and_malformed_timestamps_are_excluded_from_own_channel_history() {
     let f = fixture().await;
     {
         let c = f.sessions.acquire().await;
-        c.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES (?1,'user','NULL TIMESTAMP SECRET',NULL)", [ID]).unwrap();
+        c.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES (?1,'user','EMPTY TIMESTAMP SECRET','')", [ID]).unwrap();
         c.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES (?1,'user','MALFORMED TIMESTAMP SECRET','not-a-timestamp')", [ID]).unwrap();
     }
 

@@ -553,6 +553,25 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
 }
 
 #[test]
+fn migration_v187_chat_link_catalog_matches_auth_migration() {
+    // Compare SQLite's stored SQL, including autoindexes and exact index names.
+    // Recognizing these objects must not authorize importing their contents.
+    let chat_link = include_str!("../../duduclaw-auth/src/chat_link.rs");
+    let ddl = chat_link.split("conn.execute_batch(\"").nth(1).unwrap().split("\")").next().unwrap();
+    let actual = Connection::open_in_memory().unwrap();
+    actual.execute_batch("CREATE TABLE users(id TEXT PRIMARY KEY);").unwrap();
+    actual.execute_batch(ddl).unwrap();
+    let expected = Connection::open_in_memory().unwrap();
+    expected.execute_batch(include_str!("users-v187.sql")).unwrap();
+    let chat_link_schema = |conn: &Connection| {
+        schema(conn).unwrap().into_iter()
+            .filter(|row| row.2.starts_with("chat_link_"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(chat_link_schema(&actual), chat_link_schema(&expected));
+}
+
+#[test]
 fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
     let schema=include_str!("users-v187.sql");
     assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);

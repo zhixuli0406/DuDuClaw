@@ -681,6 +681,7 @@ mod tests {
         assert_eq!(schema(&actual),schema(&expected));
 
         // M87-U1 / chat-link: exact recognition adds no transferable grants.
+        // MFA restore-code schema is recognized too, but its secret rows are never imported.
         drop(duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap());
         let actual=Connection::open(home.path().join("users.db")).unwrap();
         let expected=Connection::open_in_memory().unwrap();

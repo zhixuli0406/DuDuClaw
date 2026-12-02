@@ -186,6 +186,7 @@ static GOOGLECHAT_INBOX: [Catalog; 3] = [
 // M87-U1 / 028-P16: recognize self-create tables and chat-link policy without
 // authorizing reads. Like department/seat grants, openings and ownership must
 // be confirmed afresh; attempts, handshakes and policy state are not archived.
+// MFA restore email codes join the exact pin for recognition only; their secrets are never carried.
 // Existing users and bindings still produce only inactive authority proposals.
 static USERS: [Catalog; 2] = [
     Catalog::new(SchemaVersion::V1793, include_str!("users-v1793.sql")),

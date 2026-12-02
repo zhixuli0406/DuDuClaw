@@ -179,6 +179,20 @@ fn settings_only_refusal(frame: WsFrame) {
     }
 }
 
+fn assert_no_settings_change_audit(home: &Path) {
+    // Edition initialization may audit team-history transitions independently
+    // of a refused config write. Only the dedicated settings RPC may emit this.
+    let audit = match std::fs::read_to_string(home.join("security_audit.jsonl")) {
+        Ok(audit) => audit,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("failed to read security audit: {error}"),
+    };
+    for line in audit.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        assert_ne!(event["event_type"], "member_self_create_settings_changed");
+    }
+}
+
 #[tokio::test]
 async fn self_create_admin_system_update_refuses_nested_flat_and_null_settings() {
     let (home, h, _db, ctx) = fixture().await;
@@ -191,7 +205,7 @@ async fn self_create_admin_system_update_refuses_nested_flat_and_null_settings()
         settings_only_refusal(h.handle("system.update_config", params, &ctx).await);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
-    assert!(!home.path().join("security_audit.jsonl").exists());
+    assert_no_settings_change_audit(home.path());
 }
 
 #[tokio::test]
@@ -210,5 +224,5 @@ async fn self_create_admin_raw_editor_refuses_settings_add_change_and_delete() {
             "base_hash": got["hash"], "acknowledge_risk": true}), &ctx).await);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
-    assert!(!home.path().join("security_audit.jsonl").exists());
+    assert_no_settings_change_audit(home.path());
 }

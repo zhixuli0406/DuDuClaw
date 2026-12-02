@@ -171,11 +171,14 @@ fn own_channel_sql_cutoff_preserves_microseconds_offsets_and_legacy_timestamps()
     assert_eq!(conversation_turns(&c, "telegram:123", Some(since)).unwrap(), 4);
     assert_eq!(conversation_turns(&c, "telegram:123", None).unwrap(), 6);
     assert!(conversation_rows_since(&c, "telegram:123", "invalid").is_err());
-    c.execute("UPDATE session_messages SET timestamp='invalid' WHERE id=1", []).unwrap();
-    assert!(conversation_rows_since(&c, "telegram:123", since).is_err());
-    assert!(conversation_turns(&c, "telegram:123", Some(since)).is_err());
-    c.execute("UPDATE session_messages SET timestamp=NULL WHERE id=1", []).unwrap();
-    assert!(conversation_rows_since(&c, "telegram:123", since).is_err());
+    // Bad stored timestamps exclude only that row; the cutoff remains valid.
+    // This lightweight schema also permits NULL, unlike the production table.
+    for stamp in [Some("invalid"), Some(""), None] {
+        c.execute("UPDATE session_messages SET timestamp=?1 WHERE id=1", [stamp]).unwrap();
+        let rows = conversation_rows_since(&c, "telegram:123", since).unwrap();
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [2,3,5,6]);
+        assert_eq!(conversation_turns(&c, "telegram:123", Some(since)).unwrap(), 4);
+    }
 }
 
 #[test]
