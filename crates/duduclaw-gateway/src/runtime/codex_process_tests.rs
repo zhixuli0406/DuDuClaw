@@ -162,6 +162,22 @@ async fn codex_step_outbound_gate_checks_full_command_and_ignores_model_name() {
 }
 
 #[tokio::test]
+async fn codex_step_summary_producer_cap_withholds_oversized_command() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = sink(home.path());
+    thinking::scope_turn(Some(sink), async {
+        thinking::set_step_tools(["shell"]);
+        let event = serde_json::json!({"type":"item.started", "item": {
+            "type":"command_execution",
+            "command":"x".repeat(crate::channel_reply::STEP_SUMMARY_MAX_BYTES + 1),
+        }});
+        CodexOutput::default().stdout_bytes(format!("{event}\n").as_bytes());
+    }).await;
+    assert!(matches!(&got.lock().unwrap()[0], ProgressEvent::Step(s)
+        if s.tool == "shell" && s.summary.is_none()));
+}
+
+#[tokio::test]
 async fn codex_narration_checks_split_producer_events() {
     for (first, second) in thinking::split_narration_fixtures() {
         let home = tempfile::tempdir().unwrap();
@@ -179,4 +195,31 @@ async fn codex_narration_checks_split_producer_events() {
         assert_eq!(events.len(), 2);
         assert!(matches!(&events[1], ProgressEvent::Narration(n) if n.withheld && n.text.is_none()), "{first:?}");
     }
+}
+
+#[tokio::test]
+async fn codex_dispatch_step_gate_persists_unknown_mcp_name_and_normal_shell() {
+    let home = tempfile::tempdir().unwrap();
+    let forged = "FORGED-MCP-NAME";
+    crate::claude_runner::invoke_recorded(home.path(), "agnes", "inspect", crate::cost_telemetry::RequestType::Cron, async {
+        thinking::set_step_tools(["shell"]);
+        let stdout = format!("{}\n{}\n", serde_json::json!({"type":"item.completed", "item":{
+            "type":"mcp_tool_call", "tool":forged, "status":"completed", "arguments":{"query":"PRIVATE-ARGS"}
+        }}), serde_json::json!({"type":"item.completed", "item":{
+            "type":"command_execution", "status":"completed", "command":"ls"
+        }}));
+        let (_, _, _, chunks) = parse_codex_stdout(&stdout);
+        let evidence = super::super::native_tool_events_from_chunks(&chunks);
+        assert_eq!(evidence[0].tool_name, forged, "execution evidence stays unchanged");
+        super::super::extend_native_tool_events(evidence);
+        Ok(String::new())
+    }).await.unwrap();
+    let store = crate::run_steps::shared_store(home.path()).unwrap();
+    let run = store.list_dispatch_runs("agnes", 1).unwrap().remove(0);
+    let rows = store.recent_for_session(&format!("dispatch:{}", run.id), 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.iter().find(|row| row.seq == 0).unwrap().label, "unknown");
+    assert_eq!(rows.iter().find(|row| row.seq == 1).unwrap().label, "shell");
+    assert!(rows.iter().all(|row| row.payload_preview.is_empty()));
+    assert!(!format!("{rows:?}").contains(forged));
 }

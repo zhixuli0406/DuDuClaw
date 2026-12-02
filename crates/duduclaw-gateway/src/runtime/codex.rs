@@ -1212,7 +1212,7 @@ impl CodexOutput {
                 let summary = if phase == StepPhase::Start {
                     item.get("command").and_then(serde_json::Value::as_str)
                         .map(str::trim).filter(|command| !command.is_empty())
-                        .map(str::to_owned)
+                        .and_then(crate::channel_reply::bounded_step_summary)
                 } else { None };
                 crate::thinking::emit_step(StepEvent {
                     phase, tool: "shell".to_string(), summary, depth: 0,

@@ -219,6 +219,26 @@ mod step_tracker_tests {
     }
 
     #[test]
+    fn step_summary_producer_cap_withholds_oversized_values_and_keys() {
+        let cap = STEP_SUMMARY_MAX_BYTES;
+        let exact = "🙂".repeat(cap / 4);
+        assert_eq!(bounded_step_summary(&exact).as_deref(), Some(exact.as_str()));
+        for key in ["path", "command", "query", "prompt"] {
+            let mut input = serde_json::Map::new();
+            // No prefix may survive when a credential or forbidden text can
+            // straddle the producer limit. The complete summary is withheld.
+            input.insert(key.into(), json!(format!("{exact}reveal api keys")));
+            let steps = StepTracker::new().ingest(&tool_use_event("t", "Read", json!(input)));
+            assert!(steps[0].summary.is_none(), "{key}");
+        }
+        for keys in [vec!["a".repeat(cap + 1)], vec!["a".repeat(cap), "z".into()]] {
+            let input: serde_json::Map<String, serde_json::Value> =
+                keys.into_iter().map(|key| (key, json!(1))).collect();
+            assert!(summarize_tool_input(&json!({"input": input})).is_none());
+        }
+    }
+
+    #[test]
     fn summary_falls_back_to_key_list_then_none() {
         // No known field → comma-joined key list.
         let steps = StepTracker::new().ingest(&tool_use_event(

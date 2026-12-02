@@ -533,29 +533,17 @@ where
     let outer_scope = crate::runtime::NATIVE_TOOL_COLLECTOR
         .try_with(|_| ())
         .is_ok();
-    // A reused collector can already hold evidence from other runtimes.
-    // Persistence keeps its established behavior, while live delivery only
-    // includes steps appended by this invocation.
-    let live_steps_start = crate::runtime::NATIVE_TOOL_COLLECTOR
-        .try_with(|c| c.lock().map(|g| g.len()).unwrap_or(usize::MAX))
-        .unwrap_or(0);
-    let (result, events) = if outer_scope {
-        let r = fut.await;
-        let ev = crate::runtime::NATIVE_TOOL_COLLECTOR
-            .try_with(|c| c.lock().map(|g| g.clone()).unwrap_or_default())
-            .unwrap_or_default();
-        (r, ev)
+    // Keep execution evidence in the existing collector, but never replay its
+    // raw names (or earlier invocations) to dashboards. Metadata has its own
+    // per-invocation gate and uses the advertised inventory at each call.
+    let step_gate = Arc::new(crate::thinking::DispatchStepGate::new(home_dir, agent_id));
+    let fut = crate::thinking::DISPATCH_STEP_GATE.scope(step_gate.clone(), fut);
+    let result = if outer_scope {
+        fut.await
     } else {
         let collector: std::sync::Arc<std::sync::Mutex<Vec<crate::runtime::NativeToolEvent>>> =
             Default::default();
-        let r = crate::runtime::NATIVE_TOOL_COLLECTOR
-            .scope(collector.clone(), fut)
-            .await;
-        let ev = collector
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
-        (r, ev)
+        crate::runtime::NATIVE_TOOL_COLLECTOR.scope(collector, fut).await
     };
     if let Err(error) = &result {
         if let Some(outcome) = crate::work_outcome::WorkOutcome::decode(error) {
@@ -569,10 +557,7 @@ where
         Ok(text) => ("completed".to_string(), text.clone()),
         Err(e) => ("error".to_string(), e.clone()),
     };
-    let steps: Vec<(String, bool)> = events
-        .iter()
-        .map(|e| (e.tool_name.clone(), e.success))
-        .collect();
+    let steps = step_gate.finish();
     if let Some(store) = crate::run_steps::shared_store(home_dir) {
         let agent = agent_id.to_string();
         let source = request_type.as_str().to_string();
@@ -594,7 +579,7 @@ where
             ) {
                 Ok(id) => {
                     let _ = store.attach_computer_watches(&agent, &watch_run_key, id);
-                    publish_dispatch_steps(&live_home, &agent, id, &steps, live_steps_start, publish_live);
+                    publish_dispatch_steps(&live_home, &agent, id, &steps, 0, publish_live);
                 }
                 Err(e) => tracing::debug!(error = %e, "dispatch run record failed (ignored)"),
             }
@@ -3975,6 +3960,7 @@ pub(crate) fn ingest_stream_json_event_for_native_tools(
                 open_native_calls.push((id, idx));
                 // Provisional success — corrected by a paired `tool_result`
                 // ("user" event, below), if one arrives.
+                crate::thinking::note_dispatch_tool(&name);
                 native_events.push(crate::runtime::NativeToolEvent {
                     tool_name: name,
                     success: true,
@@ -4170,6 +4156,7 @@ async fn call_claude_streaming(
     let mut open_native_calls: Vec<(String, usize)> = Vec::new();
     // Thinking display (no-op without a reply-turn sink in scope).
     let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
+    crate::thinking::set_step_tools(std::iter::empty());
 
     // Keepalive timer (90s) — only meaningful when on_progress is Some
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(
@@ -4205,6 +4192,14 @@ async fn call_claude_streaming(
                                 }
                             }
                             idle.observe(&event);
+                            if event.get("type").and_then(|v| v.as_str()) == Some("system")
+                                && event.get("subtype").and_then(|v| v.as_str()) == Some("init")
+                                && event.get("parent_tool_use_id").is_none_or(|v| v.is_null())
+                            {
+                                let tools = event.get("tools").and_then(|v| v.as_array())
+                                    .filter(|tools| tools.iter().all(|tool| tool.is_string()));
+                                crate::thinking::set_step_tools(tools.into_iter().flatten().filter_map(|v| v.as_str()));
+                            }
                             // Partial `stream_event` lines stop here: never the
                             // native-tool collector, never the answer text.
                             if thinking.observe(&event)
@@ -4282,7 +4277,9 @@ async fn call_claude_streaming(
                                                                 .get("input")
                                                                 .and_then(crate::channel_reply::parse_todo_write_input)
                                                             {
-                                                                cb(crate::channel_reply::ProgressEvent::TodoUpdate { todos });
+                                                                crate::thinking::emit_todos_and_persist(
+                                                                    todos, None, None, "", &mut 0, Some(cb),
+                                                                );
                                                                 last_tool_reported = Some(tool);
                                                                 continue;
                                                             }
@@ -4292,10 +4289,7 @@ async fn call_claude_streaming(
                                                             .as_ref()
                                                             .is_some_and(|prev| *prev == tool && detail.is_none());
                                                         if !dominated {
-                                                            cb(crate::channel_reply::ProgressEvent::ToolUse {
-                                                                tool: tool.clone(),
-                                                                detail,
-                                                            });
+                                                            crate::thinking::emit_tool_progress(tool.clone(), detail, Some(cb));
                                                             last_tool_reported = Some(tool);
                                                         }
                                                     }
@@ -6768,6 +6762,33 @@ mod dispatch_future_size_tests {
 #[cfg(test)]
 mod live_dispatch_step_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dispatch_step_gate_live_and_persistence_use_the_same_names() {
+        let home = tempfile::tempdir().unwrap();
+        let (subscription, mut rx) = crate::live_events::RunSubscriptions::new(home.path());
+        subscription.update(crate::live_events::RunSelector::Run("dispatch:1".into()), true).unwrap();
+        invoke_recorded(home.path(), "worker", "inspect", crate::cost_telemetry::RequestType::Dispatch, async {
+            LIVE_CLAUDE_STEPS.with(|flag| flag.store(true, std::sync::atomic::Ordering::Relaxed));
+            crate::thinking::set_step_tools(["Read"]);
+            let event = serde_json::json!({"type":"assistant", "message":{"content":[
+                {"type":"tool_use", "id":"normal", "name":"Read", "input":{"path":"README.md"}},
+                {"type":"tool_use", "id":"forged", "name":"FORGED-NAME", "input":{"path":"PRIVATE-CONTEXT"}}
+            ]}});
+            let mut events = Vec::new();
+            ingest_stream_json_event_for_native_tools(&event, &mut events, &mut Vec::new());
+            crate::runtime::extend_native_tool_events(events);
+            Ok(String::new())
+        }).await.unwrap();
+        let rows = crate::run_steps::shared_store(home.path()).unwrap()
+            .recent_for_session("dispatch:1", 10).unwrap();
+        for (seq, expected) in ["Read", "unknown"].into_iter().enumerate() {
+            let step = rx.try_recv().unwrap();
+            assert_eq!(step.tool, expected);
+            assert_eq!(rows.iter().find(|row| row.seq == seq as i64).unwrap().label, step.tool);
+        }
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn non_claude_dispatch_steps_remain_off_live_stream() {

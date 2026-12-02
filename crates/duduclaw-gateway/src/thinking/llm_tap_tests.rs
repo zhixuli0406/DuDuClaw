@@ -517,6 +517,28 @@ fn process_request() -> ChatRequest {
 }
 
 #[tokio::test]
+async fn tool_loop_step_summary_producer_cap_withholds_oversized_args() {
+    let home = process_home();
+    let (sink, got) = sink_at(SinkLevel::Summary, home.path());
+    scope_turn(Some(sink), async {
+        let process = LoopProcess::default();
+        let mut response = resp(vec![ContentPart::ToolCall {
+            id: "call".into(), name: "search".into(),
+            args: serde_json::json!({"query": "x".repeat(crate::channel_reply::STEP_SUMMARY_MAX_BYTES + 1)}),
+        }]);
+        response.stop = StopReason::ToolUse;
+        process.report(&response, &process_request());
+        assert!(process.pending.lock().unwrap()[0].summary.is_none(),
+            "retained producer state must be bounded before the sink gate");
+        process.end_steps();
+    }).await;
+    let events = got.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| matches!(event, ProgressEvent::Step(step)
+        if step.tool == "search" && step.summary.is_none())));
+}
+
+#[tokio::test]
 async fn tool_loop_step_outbound_gate_checks_names_and_full_args_in_all_modes() {
     for mode in 0..3 {
         let home = process_home();
@@ -586,4 +608,69 @@ async fn tool_loop_narration_checks_multiple_text_parts_and_across_responses() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn tool_loop_dispatch_step_gate_persists_unknown_for_unexecuted_call() {
+    struct Responses(Mutex<std::collections::VecDeque<ChatResponse>>);
+    #[async_trait]
+    impl ChatProvider for Responses {
+        fn id(&self) -> &str { "dispatch-step-fixture" }
+        async fn complete(&self, _: &ChatRequest) -> Result<ChatResponse, LlmError> {
+            Ok(self.0.lock().unwrap().pop_front().expect("scripted response"))
+        }
+        async fn stream(&self, req: &ChatRequest) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
+            let response = self.complete(req).await?;
+            Ok(Box::pin(futures_util::stream::once(async move { Ok(StreamEvent::Done(response)) })))
+        }
+    }
+    struct Executor(Mutex<Vec<String>>);
+    #[async_trait]
+    impl duduclaw_llm::ToolExecutor for Executor {
+        fn defs(&self) -> Vec<duduclaw_llm::ToolDef> { process_request().tools }
+        async fn call(&self, name: &str, _: serde_json::Value) -> Result<duduclaw_llm::ToolOutcome, String> {
+            self.0.lock().unwrap().push(name.into());
+            Ok(duduclaw_llm::ToolOutcome::ok("found"))
+        }
+    }
+    struct RefuseForged;
+    impl duduclaw_llm::ToolInterceptor for RefuseForged {
+        fn before_call(&self, _: &str, tool: &str, args: serde_json::Value) -> duduclaw_llm::InterceptDecision {
+            if tool == "search" { duduclaw_llm::InterceptDecision::Allow(args) }
+            else { duduclaw_llm::InterceptDecision::Deny("refused".into()) }
+        }
+        fn after_call(&self, _: &str, _: &str, _: &serde_json::Value, _: &mut serde_json::Value) {}
+    }
+    let home = process_home();
+    let forged = "FORGED-UNEXECUTED-NAME";
+    let executor = Executor(Mutex::new(Vec::new()));
+    crate::claude_runner::invoke_recorded(home.path(), "agnes", "inspect", crate::cost_telemetry::RequestType::Dispatch, async {
+        let mut response = resp(vec![
+            ContentPart::ToolCall { id: "forged".into(), name: forged.into(), args: serde_json::json!({"query":"PRIVATE-ARGS"}) },
+            ContentPart::ToolCall { id: "normal".into(), name: "search".into(), args: serde_json::json!({"query":"safe"}) },
+        ]);
+        response.stop = StopReason::ToolUse;
+        let provider = ReasoningTap::new(Responses(Mutex::new(std::collections::VecDeque::from([
+            response, resp(vec![ContentPart::Text("done".into())]),
+        ]))), "openai_compat", ThinkingKind::Summary, false);
+        let outcome = duduclaw_llm::run_tool_loop_with_provenance(
+            &provider, process_request(), &executor, 3,
+            duduclaw_llm::ProvenanceConfig::default(), Some(Arc::new(RefuseForged)),
+        ).await.unwrap();
+        assert_eq!(*executor.0.lock().unwrap(), ["search"]);
+        assert_eq!(outcome.tool_calls[0].tool_name, forged);
+        assert!(!outcome.tool_calls[0].success);
+        crate::runtime::extend_native_tool_events(outcome.tool_calls.into_iter().map(|call| crate::runtime::NativeToolEvent {
+            tool_name: call.tool_name, success: call.success, input_text: call.input_text, result_text: call.result_text,
+        }).collect());
+        Ok(String::new())
+    }).await.unwrap();
+    let store = crate::run_steps::shared_store(home.path()).unwrap();
+    let run = store.list_dispatch_runs("agnes", 1).unwrap().remove(0);
+    let rows = store.recent_for_session(&format!("dispatch:{}", run.id), 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.iter().find(|row| row.seq == 0).unwrap().label, "unknown ❌");
+    assert_eq!(rows.iter().find(|row| row.seq == 1).unwrap().label, "search");
+    assert!(rows.iter().all(|row| row.payload_preview.is_empty()));
+    for text in [forged, "PRIVATE-ARGS"] { assert!(!format!("{rows:?}").contains(text)); }
 }

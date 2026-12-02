@@ -95,8 +95,8 @@ impl StepPhase {
 pub struct StepEvent {
     pub phase: StepPhase,
     pub tool: String,
-    /// Selected argument text; the outbound sink masks/checks it before capping
-    /// to 120 chars. `None` for `End` phase.
+    /// Selected argument text, bounded at the producer; the outbound sink
+    /// masks/checks it before capping to 120 chars. `None` for `End` phase.
     pub summary: Option<String>,
     /// Nesting depth (outstanding tool calls when this step started).
     pub depth: usize,
@@ -214,11 +214,19 @@ pub(super) fn matched_custom_slug<'a>(invoked: &str, approved: &'a HashSet<Strin
     approved.get(invoked).map(String::as_str)
 }
 
-/// Select the full argument summary for the dashboard outbound gate.
+/// Bound retained raw arguments without splitting credentials or hiding a
+/// forbidden suffix from the outbound gate. Oversized summaries are withheld.
+pub(crate) const STEP_SUMMARY_MAX_BYTES: usize = 4 * 1024;
+
+pub(crate) fn bounded_step_summary(text: &str) -> Option<String> {
+    (text.len() <= STEP_SUMMARY_MAX_BYTES).then(|| text.to_string())
+}
+
+/// Select a bounded argument summary for the dashboard outbound gate.
 ///
 /// Prefers the most informative field (path / command / query / prompt …);
 /// falls back to a compact comma-joined key list. Uses
-/// the full value: masking and outbound checks must precede truncation.
+/// the full value or none: masking/checks must precede display truncation.
 pub(crate) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> {
     let input = block.get("input")?;
     for key in &[
@@ -234,7 +242,7 @@ pub(crate) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> 
         if let Some(val) = input.get(key).and_then(|v| v.as_str()) {
             let val = val.trim();
             if !val.is_empty() {
-                return Some(val.to_string());
+                return bounded_step_summary(val);
             }
         }
     }
@@ -243,11 +251,17 @@ pub(crate) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> 
     if obj.is_empty() {
         return None;
     }
-    let joined = obj
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut joined = String::new();
+    for key in obj.keys() {
+        let separator = if joined.is_empty() { "" } else { ", " };
+        if joined.len().saturating_add(separator.len()).saturating_add(key.len())
+            > STEP_SUMMARY_MAX_BYTES
+        {
+            return None;
+        }
+        joined.push_str(separator);
+        joined.push_str(key);
+    }
     Some(joined)
 }
 
@@ -484,7 +498,7 @@ pub(crate) fn render_todo_list(todos: &[TodoItem]) -> String {
     if total > TODO_RENDER_CAP {
         out.push_str(&format!("\n… 及其他 {} 項", total - TODO_RENDER_CAP));
     }
-    out
+    duduclaw_core::truncate_chars(&out, 500)
 }
 
 /// Callback type for sending progress events to the channel.
