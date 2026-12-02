@@ -596,25 +596,20 @@ async fn deliver_with_hook(
 /// Goal results share the RM-124 transactional writer and RM-165 envelope.
 /// Recheck the proof and task audience inside the session write transaction.
 pub(crate) async fn deliver_goal(
-    home: &Path, task: &crate::task_store::TaskRow, target: &str, text: &str,
+    home: &Path, task: &crate::task_store::TaskRow, target: &str, event: &str, text: &str,
 ) -> Result<(), String> {
     let proof = crate::goal_webchat::admitted(home, task)?;
     if proof.recipient != target { return Err("origin_proof_invalid".into()); }
     if !crate::goal_webchat::may_read(home, task, &proof.user_id) {
         return Err("task_audience_denied".into());
     }
-    let (_, text) = redact_notice(home, &task.assigned_to, target, "", text);
-    let body = crate::session_notice::format_notice(
-        crate::session_notice::NoticeKind::EmployeeNotice, "goal", "", &task.assigned_to,
-        &chrono::Utc::now().to_rfc3339(), &bound(&text),
-    );
-    Box::pin(deliver_record(home, &task.assigned_to, target, &body,
-        Some("employee_notice"), Some(task), || {})).await
+    Box::pin(deliver_record(home, &task.assigned_to, target, text,
+        Some("employee_notice"), Some((task, event)), || {})).await
 }
 
 async fn deliver_record(
     home: &Path, agent: &str, target: &str, body: &str,
-    notice_kind: Option<&str>, goal: Option<&crate::task_store::TaskRow>, after_append: impl FnOnce(),
+    notice_kind: Option<&str>, goal: Option<(&crate::task_store::TaskRow, &str)>, after_append: impl FnOnce(),
 ) -> Result<(), String> {
     let generation = crate::trigger_route::access::read_generation(home)
         .ok_or("授權狀態無法讀取，已停止傳送")?;
@@ -626,7 +621,7 @@ async fn deliver_record(
     let manager = crate::session::SessionManager::new(&home.join("sessions.db"))
         .map_err(|_| "對話紀錄無法開啟".to_string())?;
     let mut conn = manager.acquire().await;
-    let tx = conn.transaction().map_err(|_| "對話紀錄無法寫入".to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| "對話紀錄無法寫入".to_string())?;
     // RM-173: never into a user clear left at its original id
     // (`STUCK_USER_CLEAR`) — its cleared content would be the context.
     let still: bool = tx
@@ -645,7 +640,7 @@ async fn deliver_record(
         return Err("WebChat 對話已不存在或無法存取".into());
     }
     let now = chrono::Utc::now().to_rfc3339();
-    let card_ref = if let Some(task) = goal {
+    if let Some((task, event)) = goal {
         let proof = crate::goal_webchat::admitted(home, task)?;
         if proof.recipient != target || proof.user_id != owner {
             return Err("origin_proof_invalid".into());
@@ -653,24 +648,18 @@ async fn deliver_record(
         if !crate::goal_webchat::may_read(home, task, &owner) {
             return Err("task_audience_denied".into());
         }
-        let card = crate::session::StoredCardRef {
-            kind: crate::webchat::CardKind::Task, id: task.id.clone(),
-        };
-        if !card.valid() { return Err("invalid chat card reference".into()); }
-        Some(serde_json::to_string(&card).map_err(|_| "task_card_unserializable")?)
-    } else { None };
-    tx.execute(
-        "INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind,card_ref)
-         VALUES (?1,'assistant',?2,0,?3,?4,?5)",
-        params![session, body, now, notice_kind, card_ref],
-    )
-    .map_err(|_| "對話紀錄無法寫入".to_string())?;
-    // RM-173: lifts a retention archive only, never a user clear.
-    tx.execute(
-        &format!("UPDATE sessions SET last_active=?2, {} WHERE id=?1", crate::session::UNARCHIVE_ON_ACTIVITY),
-        params![session, now],
-    )
-        .map_err(|_| "對話紀錄無法寫入".to_string())?;
+        crate::conversation_ledger::append_webchat_goal(&tx, home, session, task, event, &body, &now)?;
+    } else {
+        tx.execute(
+            "INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind)
+             VALUES (?1,'assistant',?2,0,?3,?4)",
+            params![session, body, now, notice_kind],
+        ).map_err(|_| "對話紀錄無法寫入".to_string())?;
+        tx.execute(
+            &format!("UPDATE sessions SET last_active=?2, {} WHERE id=?1", crate::session::UNARCHIVE_ON_ACTIVITY),
+            params![session, now],
+        ).map_err(|_| "對話紀錄無法寫入".to_string())?;
+    }
     after_append();
     // Commit while holding the users.db ACL lease (BEGIN IMMEDIATE blocks every
     // authorisation write until we are done) and the edition snapshot (an
@@ -742,13 +731,17 @@ pub(crate) mod tests {
         task.source_origin_proof = Some(f.proof.clone());
         task.on_behalf_of = Some(format!("user:{}", f.user));
         crate::task_store::TaskStore::open(home).unwrap().insert_task(&task).await.unwrap();
-        let body = crate::session_notice::format_notice(crate::session_notice::NoticeKind::EmployeeNotice,
-            "goal", "", "sales", "now", "結果");
-        let result = deliver_record(home, "sales", &f.target, &body, Some("employee_notice"), Some(&task), || {
+        let result = deliver_record(home, "sales", &f.target, "結果", Some("employee_notice"), Some((&task, "needs_human")), || {
             UserDb::new(&home.join("users.db")).unwrap().set_user_status(&f.user, UserStatus::Suspended).unwrap();
         }).await;
         assert!(result.is_err());
         assert!(messages(&f).await.is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM goal_webchat_receipts", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "authorization rollback must also roll back the receipt");
+        UserDb::new(&home.join("users.db")).unwrap().set_user_status(&f.user, UserStatus::Active).unwrap();
+        deliver_goal(home, &task, &f.target, "needs_human", "結果").await.unwrap();
+        assert_eq!(messages(&f).await.len(), 1);
     }
 
     #[test]

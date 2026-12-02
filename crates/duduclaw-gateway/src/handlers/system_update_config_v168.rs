@@ -787,6 +787,26 @@ mod tests {
         assert!(audit.contains("dashboard.task_entries = true"));
     }
 
+    #[tokio::test]
+    async fn update_config_task_webchat_writeback_admin_only() {
+        let home = tempfile::tempdir().unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        for role in [UserRole::Employee, UserRole::Manager] {
+            let mut ctx = UserContext::admin_fallback();
+            ctx.role = role;
+            let frame = handler.handle("system.update_config",
+                json!({"dashboard.task_webchat_writeback": false}), &ctx).await;
+            assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+            assert!(!home.path().join("config.toml").exists());
+        }
+        let frame = handler.handle("system.update_config",
+            json!({"dashboard": {"task_webchat_writeback": false}}), &UserContext::admin_fallback()).await;
+        assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+        assert!(!crate::goal_webchat::enabled(home.path()));
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("dashboard.task_webchat_writeback = false"));
+    }
+
     #[test]
     fn task_webchat_writeback_boolean_and_protected_change() {
         for params in [json!({"dashboard.task_webchat_writeback": false}),

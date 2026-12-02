@@ -11,7 +11,7 @@ pub(crate) mod quote;
 pub(crate) use quote::quoted;
 
 pub(crate) use landing::{Landing, resolve_landing};
-pub(crate) use write::{OutboundNotice, record_outbound};
+pub(crate) use write::{OutboundNotice, record_outbound, append_webchat_goal, migrate_goal_receipts};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -88,7 +88,6 @@ pub(super) fn append_inner(
         .map_err(|_| OutboundSkip::NoLanding)?.to_rfc3339();
     let content = crate::session_notice::format_notice(notice.kind, &notice.source, &name,
         &landing.sending_agent, &sent_at, &body);
-    let tokens = (content.chars().count() as i64 / 3).max(1);
     // Lock order matches auth: users.db reservation (or its creation lock)
     // BEFORE sessions.db. Keep the guard alive through tx.commit(), including
     // when resolve observed no users.db. Vault I/O finishes before either lock.
@@ -119,13 +118,8 @@ pub(super) fn append_inner(
     crate::session_origin::store::insert_or_stamp(&tx, &landing.session, &landing.owner,
         &crate::session_origin::SessionOrigin::of_kind(crate::session_origin::OriginKind::Channel), true, &now)
         .map_err(|_| OutboundSkip::Db)?;
-    tx.execute("INSERT INTO session_messages
-        (session_id, role, content, tokens, timestamp, hidden, notice_kind)
-        VALUES (?1, 'assistant', ?2, ?3, ?4, 0, ?5)",
-        params![landing.session, content, tokens, now, notice.kind.as_str()]).map_err(|_| OutboundSkip::Db)?;
-    let id = tx.last_insert_rowid();
-    tx.execute(&format!("UPDATE sessions SET total_tokens=total_tokens+?1, last_active=?2, {} WHERE id=?3",
-        crate::session::UNARCHIVE_ON_ACTIVITY), params![tokens, now, landing.session]).map_err(|_| OutboundSkip::Db)?;
+    let id = append_notice(&tx, &landing.session, &content, notice.kind, None, &now)
+        .map_err(|_| OutboundSkip::Db)?;
     for platform_id in &notice.platform_ids {
         // No replacement: a collision cannot redirect another conversation's
         // receipt. Roll back the entire append instead.
@@ -139,4 +133,70 @@ pub(super) fn append_inner(
     before_commit();
     tx.commit().map_err(|_| OutboundSkip::Db)?;
     Ok((id, redaction_failed))
+}
+
+/// Shared RM-165 persistence boundary for host-authored data notices. Callers
+/// hold the transaction and their destination-specific authorization leases.
+fn append_notice(
+    tx: &rusqlite::Transaction<'_>, session: &str, content: &str,
+    kind: NoticeKind, card_ref: Option<&str>, now: &str,
+) -> rusqlite::Result<i64> {
+    let tokens = (content.chars().count() as i64 / 3).max(1);
+    tx.execute("INSERT INTO session_messages
+        (session_id, role, content, tokens, timestamp, hidden, notice_kind, card_ref)
+        VALUES (?1, 'assistant', ?2, ?3, ?4, 0, ?5, ?6)",
+        params![session, content, tokens, now, kind.as_str(), card_ref])?;
+    let id = tx.last_insert_rowid();
+    tx.execute(&format!("UPDATE sessions SET total_tokens=total_tokens+?1, last_active=?2, {} WHERE id=?3",
+        crate::session::UNARCHIVE_ON_ACTIVITY), params![tokens, now, session])?;
+    Ok(id)
+}
+
+pub(crate) fn migrate_goal_receipts(conn: &Connection) -> rusqlite::Result<()> {
+    // Deliberately survive message deletion: a retry must not resurrect a
+    // cleared notice. Insertion and its receipt always commit together.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS goal_webchat_receipts (
+        task_id TEXT NOT NULL, event TEXT NOT NULL, revision TEXT NOT NULL,
+        session_id TEXT NOT NULL, session_message_id INTEGER NOT NULL,
+        PRIMARY KEY(task_id, event, revision)
+    )")
+}
+
+/// Exact WebChat landing only; scheduled_webchat holds the owner/generation,
+/// ACL and edition fences. Redact and encode raw result text exactly once.
+/// Returns false for an already committed logical event.
+pub(crate) fn append_webchat_goal(
+    tx: &rusqlite::Transaction<'_>, home: &Path, session: &str,
+    task: &crate::task_store::TaskRow, event: &str, text: &str, now: &str,
+) -> Result<bool, String> {
+    use rusqlite::OptionalExtension;
+    if !matches!(event, "completed" | "needs_human" | "observer") {
+        return Err("unknown_goal_notice_event".into());
+    }
+    let revision = if event == "completed" {
+        task.completed_at.as_deref().unwrap_or("")
+    } else { &task.updated_at };
+    let existing: Option<String> = tx.query_row(
+        "SELECT session_id FROM goal_webchat_receipts WHERE task_id=?1 AND event=?2 AND revision=?3",
+        params![task.id, event, revision], |r| r.get(0)).optional()
+        .map_err(|_| "goal_receipt_unreadable")?;
+    if let Some(existing) = existing {
+        return if existing == session { Ok(false) } else { Err("goal_receipt_target_mismatch".into()) };
+    }
+    let redaction = crate::redaction_sources::current(home);
+    let text = crate::redaction_sources::redact_outbound_notice(
+        &redaction, &task.assigned_to, session, &task.assigned_to, text);
+    let content = crate::session_notice::format_notice(NoticeKind::EmployeeNotice,
+        "goal", "", &task.assigned_to, now, &crate::scheduled_webchat::bound(&text));
+    let card = crate::session::StoredCardRef {
+        kind: crate::webchat::CardKind::Task, id: task.id.clone(),
+    };
+    if !card.valid() { return Err("invalid chat card reference".into()); }
+    let card = serde_json::to_string(&card).map_err(|_| "task_card_unserializable")?;
+    let id = append_notice(tx, session, &content, NoticeKind::EmployeeNotice, Some(&card), now)
+        .map_err(|_| "goal_notice_write_failed")?;
+    tx.execute("INSERT INTO goal_webchat_receipts
+        (task_id,event,revision,session_id,session_message_id) VALUES (?1,?2,?3,?4,?5)",
+        params![task.id, event, revision, session, id]).map_err(|_| "goal_receipt_write_failed")?;
+    Ok(true)
 }
