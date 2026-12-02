@@ -165,3 +165,7 @@ assign_schedule_min_interval_minutes = 60  # 管理者以外。引き上げの�
 Google Chat は既存の選択順序に従い、社員専用の Chat アプリ、スペースに記録されたアプリ、または共通アプリを使用します。選ばれたアプリには、そのスペースへの送信権限が必要です。受信者保護は継続され、保存済みの検証された会話は作成元として扱います。別の通知先を指定しても、この扱いは適用されません。ユーザーに紐付けられていない送信者は、スケジュールを作成しただけでは検証済みの作成元として扱われません。
 
 定期実行の一覧と詳細は、実行結果 `last_status` と通知結果 `last_delivery_status` を別々に返します。通知結果は `delivered`、`delivery_failed`、`delivery_refused`（上記の送信時確認で拒否）、または未送信の空値です。失敗時の `last_delivery_reason` は固定コード `notification_delivery_failed`、拒否時は `origin_unproven`、`origin_proof_invalid`、`origin_public_visitor`、`origin_state_unreadable`、`origin_account_inactive`、`origin_access_revoked`、`origin_identity_unbound`、`origin_conversation_changed` のいずれかです。これらは直近の実行についての情報です。リマインダーは従来の `delivered` / `failed` を使い、一覧に `error` も表示します（拒否されたリマインダーは `failed` で、`error` に同じコードが入ります）。送信失敗を配信済みとして記録することはありません。
+
+## タスク実行中の質問
+
+目標タスクのバックエンドは、担当 AI 従業員が自身の実行ラウンドで `goal_ask` を呼び出すと、タスクを回答待ち（`awaiting_reply`）にします。有効期間は既定で 1 日、上限はタスクの期限です。操作権限を持つ人の回答はエスケープしたデータとして次のラウンドに渡され、ツール権限や承認条件は変わりません。期限切れの場合は既存の人による判断の流れに戻ります。このバックエンド変更には、ダッシュボードの質問カード、選択肢ボタン、チャネルから回答を受け取る UI は含まれません。詳細は [MCP ツールリファレンス](../../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round)を参照してください。

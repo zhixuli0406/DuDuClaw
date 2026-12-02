@@ -23,6 +23,10 @@ impl GoalLoopDriver {
         // pushes an approval to the agent's channel (Observer: notify-only, auto
         // close). Runs before dispatch so a task escalated this tick is notified
         // next tick (avoids double-processing within one tick).
+        for id in self.store.expire_goal_questions(now).await? {
+            self.notified_needs_human.lock().await.remove(&id);
+            self.close_needs_human_episode(&id).await;
+        }
         self.reconcile_needs_human().await;
 
         // ── P2-A: steering sweep, stop reconciliation, responsibility wake

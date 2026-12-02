@@ -244,6 +244,7 @@ mod skills_lifecycle;
 mod spawn;
 mod tasks;
 mod tasks_goals;
+pub(crate) mod goal_ask;
 mod team_handoff;
 mod tools_def;
 mod tools_list;

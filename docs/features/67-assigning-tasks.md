@@ -165,3 +165,13 @@ Delivery to the creating conversation is re-checked at send time, before every n
 Google Chat notifications can use the employee's own Chat app, the app recorded for that space, or the shared app, following the existing app selection order. The selected app must still have access to the space. Recipient protection remains active: a stored, verified source conversation is allowed as a source; choosing another destination does not gain that exemption. An unlinked channel sender does not gain a verified-source exemption merely by creating a schedule.
 
 Cron lists and details report execution and notification separately: `last_status` describes the work; `last_delivery_status` is `delivered`, `delivery_failed`, `delivery_refused` (the send-time check above refused it), or empty when no delivery was attempted. `last_delivery_reason` contains the fixed code `notification_delivery_failed` on delivery failure, or on refusal one of `origin_unproven`, `origin_proof_invalid`, `origin_public_visitor`, `origin_state_unreadable`, `origin_account_inactive`, `origin_access_revoked`, `origin_identity_unbound` or `origin_conversation_changed`. These fields describe the latest run. Reminder lists retain `delivered` / `failed` status and include `error` when available (a refused reminder is `failed` with the same code). A failed send is never recorded as a delivered notification.
+
+## Questions during a task
+
+The goal backend supports an employee asking a question during its own active
+round with `goal_ask`. The task pauses as `awaiting_reply`; the default answer
+window is one day, capped at the task deadline. An authorized human's answer
+is escaped and carried into the next round as data, without changing tool
+permissions or bypassing approvals. Expired questions return to the existing
+human-decision flow. Dashboard question cards and channel answer collection
+are not included in this backend change. See [the MCP tool reference](../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round).

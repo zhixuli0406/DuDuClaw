@@ -24,7 +24,7 @@ pub(crate) const TASK_COLUMNS: &str = "id, title, description, status, priority,
      pause_reason, plan_pending, archived, pinned, team_spec_json, kind, discovery_spec_json,
      discovery_run_id, discovery_approval_id, criteria_ledger, authority_revision, \
      on_behalf_of, created_via, cost_cap_cents, timeout_secs, plan_review, a2a_owner, \
-     source_origin_proof";
+     source_origin_proof, pending_question_json";
 
 /// I-3a marker stamped onto `judge_feedback` by [`TaskStore::continue_from_terminal`]
 /// so [`crate::goal_loop::GoalLoopDriver::enqueue_work`] can tell a dashboard
@@ -37,6 +37,8 @@ pub(crate) const TASK_COLUMNS: &str = "id, title, description, status, priority,
 /// 'needs_human')`, and `continue_from_terminal` always leaves the row in
 /// `pending`; the marker is fully overwritten the moment the task next
 /// passes through `accept_review`/`reject_review`.
+pub(crate) const HUMAN_ANSWER_PREFIX: &str = "\u{0}duduclaw:human_answer\u{0}";
+
 pub(crate) const CONTINUE_MESSAGE_PREFIX: &str = "\u{0}duduclaw:continue\u{0}";
 
 // ── Task row ────────────────────────────────────────────────
@@ -65,6 +67,8 @@ mod resp_notice;
 mod resp_types;
 mod responsibility;
 mod review;
+mod goal_questions;
+pub use goal_questions::PendingQuestion;
 mod schema;
 mod steering;
 mod stop;
@@ -434,6 +438,9 @@ pub struct TaskRow {
     /// copied onto the goal's deferred-queue entries. Never serialized out.
     #[serde(default, skip_serializing)]
     pub source_origin_proof: Option<String>,
+    /// A pending human question, written only by the goal execution service.
+    #[serde(default)]
+    pub pending_question_json: Option<String>,
 }
 
 fn empty_deps() -> String {
@@ -513,6 +520,7 @@ impl TaskRow {
             on_behalf_of: None,
             created_via: None,
             source_origin_proof: None,
+            pending_question_json: None,
         }
     }
 }

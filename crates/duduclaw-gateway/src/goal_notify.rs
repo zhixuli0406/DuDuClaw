@@ -570,6 +570,9 @@ fn progress_body(task: &TaskRow, progress: &GoalProgress) -> String {
             )
         }
         GoalProgress::NeedsHuman { buttons_elsewhere } => {
+            if let Some(question) = pending_question_text(task) {
+                return format!("❓ 目標 #{short} 等你回答：\n{question}");
+            }
             // H11: name the class here too — this mirror line is often the
             // only thing a person reads in the launching conversation.
             let pause = crate::pause_reason::PauseReason::from_stored(task.pause_reason.as_deref())
@@ -650,6 +653,16 @@ pub async fn notify_goal_progress(
 const LINE_SECONDARY_ACTIONS_HINT: &str =
     "（放棄／交給我：此通道無法顯示這兩個按鈕，請至儀表板的待辦決定頁處理。）";
 
+fn pending_question_text(task: &TaskRow) -> Option<String> {
+    if task.status != "needs_human" || task.pause_reason.as_deref() != Some("awaiting_reply") { return None; }
+    let question: crate::task_store::PendingQuestion = serde_json::from_str(task.pending_question_json.as_deref()?).ok()?;
+    let mut text = duduclaw_core::truncate_chars(&question.question, 1000);
+    for (index, option) in question.options.iter().take(5).enumerate() {
+        text.push_str(&format!("\n{}. {}", index + 1, duduclaw_core::truncate_chars(option, 60)));
+    }
+    Some(text)
+}
+
 /// Render the zh-TW needs_human approval body for a goal task. `trajectory`
 /// is the optional D2 forward-trajectory line (see
 /// [`build_needs_human_trajectory`]) — rendered above the "請選擇" line
@@ -659,6 +672,9 @@ const LINE_SECONDARY_ACTIONS_HINT: &str =
 /// line since those actions are still reachable via a second row/overflow
 /// menu there.
 fn needs_human_body(task: &TaskRow, trajectory: Option<&str>, channel: &str) -> String {
+    if let Some(question) = pending_question_text(task) {
+        return format!("❓ 等你回答\n任務：{}\n問題：{question}\n編號：{}", task.title, task.id);
+    }
     let reason = task
         .judge_feedback
         .as_deref()
@@ -729,8 +745,8 @@ const TRAJECTORY_FEEDBACK_MAX_CHARS: usize = 300;
 /// back to the plain needs_human body with no trajectory line, exactly as
 /// before this feature existed.
 async fn build_needs_human_trajectory(home_dir: &Path, task: &TaskRow) -> Option<String> {
-    if crate::pause_reason::PauseReason::from_stored(task.pause_reason.as_deref())
-        == crate::pause_reason::PauseReason::OperatorPaused
+    if matches!(crate::pause_reason::PauseReason::from_stored(task.pause_reason.as_deref()),
+        crate::pause_reason::PauseReason::OperatorPaused | crate::pause_reason::PauseReason::AwaitingReply)
     {
         return None;
     }
@@ -3855,4 +3871,25 @@ pub(crate) async fn send_employee_notice(
                 Ok(text.to_owned())
             } else { Err(()) }
         })).await.is_ok()
+}
+
+#[cfg(test)]
+mod goal_question_notice_tests {
+    use super::*;
+
+    #[test]
+    fn awaiting_reply_notice_carries_question_without_judge_instructions() {
+        let mut task = TaskRow::new("id".into(), "title".into(), "goal".into(), "medium".into(), "alice".into(), "owner".into());
+        task.status = "needs_human".into();
+        task.pause_reason = Some("awaiting_reply".into());
+        task.judge_feedback = Some("stale judge feedback".into());
+        task.pending_question_json = Some(serde_json::json!({"question":"使用哪個版本？", "options":["甲","乙"],
+            "asked_at":"2026-12-02T00:00:00Z", "expires_at":"2026-12-03T00:00:00Z"}).to_string());
+        let body = needs_human_body(&task, Some("unrelated trajectory"), "telegram");
+        assert!(body.contains("等你回答"));
+        assert!(body.contains("使用哪個版本？") && body.contains("1. 甲") && body.contains("2. 乙"));
+        assert!(!body.contains("stale judge") && !body.contains("unrelated trajectory"));
+        task.pause_reason = Some("blocked_needs_decision".into());
+        assert!(pending_question_text(&task).is_none());
+    }
 }

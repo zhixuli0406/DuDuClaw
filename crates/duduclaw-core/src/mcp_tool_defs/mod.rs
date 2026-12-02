@@ -307,6 +307,13 @@ pub fn build_tool_schema(tool: &ToolDef) -> Value {
     }
     let mut input_schema = serde_json::json!({"type":"object","properties":properties,"required":required});
     google::drive_write_schema(tool.name, &mut input_schema);
+    if tool.name == "goal_ask" {
+        input_schema["properties"]["question"] = serde_json::json!({"type":"string","minLength":1,"maxLength":1000});
+        input_schema["properties"]["options"] = serde_json::json!({"type":"array","maxItems":5,
+            "items":{"type":"string","minLength":1,"maxLength":60}});
+        input_schema["properties"]["ttl_secs"] = serde_json::json!({"type":"integer","minimum":1,"default":86400});
+        input_schema["additionalProperties"] = serde_json::json!(false);
+    }
     let mut schema = serde_json::json!({
         "name": tool.name,
         "description": tool.description,

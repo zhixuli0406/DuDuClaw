@@ -165,3 +165,7 @@ assign_schedule_min_interval_minutes = 60  # 非管理員；只能調高（60..1
 Google Chat 依既有順序選用員工自己的 App、該空間記錄的 App 或共用 App，選中的 App 仍須有權在該空間發訊。收件人防護持續生效：已保存且驗證過的來源對話視為來源；另外指定的對象不會取得這項豁免。尚未綁定使用者的通道，不會只因建立排程就取得已驗證來源的豁免。
 
 例行工作清單與明細會分別回報工作與通知結果：`last_status` 是工作執行狀態；`last_delivery_status` 為 `delivered`（已送達）、`delivery_failed`（傳送失敗）、`delivery_refused`（傳送前的確認未通過），未嘗試傳送時為空。失敗時 `last_delivery_reason` 為固定代碼 `notification_delivery_failed`；未通過確認時為 `origin_unproven`、`origin_proof_invalid`、`origin_public_visitor`、`origin_state_unreadable`、`origin_account_inactive`、`origin_access_revoked`、`origin_identity_unbound`、`origin_conversation_changed` 其中之一。這些欄位記錄最近一次執行。提醒清單沿用 `delivered`／`failed` 狀態，並在有錯誤時列出 `error`（未通過確認的提醒為 `failed`，`error` 帶相同代碼）；傳送失敗不會記成已送達。
+
+## 執行中向人提問
+
+目標任務後端支援 AI 員工在自己的執行輪呼叫 `goal_ask`，任務會暫停為「等你回答」（`awaiting_reply`）。問題預設保留一天，最晚到任務期限。有權操作該任務的人回答後，回答會經逸出再作為資料帶入下一輪，不會增加工具權限或跳過審批。逾期則回到既有的人工決定流程。這次後端變更尚未包含儀表板問題卡、選項按鈕與通道收取回答的介面；參數與 RPC 見 [MCP 工具文件](../../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round)。

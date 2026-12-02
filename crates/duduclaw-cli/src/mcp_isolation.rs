@@ -31,7 +31,7 @@ pub(crate) fn boundary_route(name: &str) -> Option<BoundaryRoute> {
         || crate::mcp_isolation_inference::supports(name)
         || (cfg!(target_os = "linux") && name == "discovery_artifact")
         || crate::mcp_fork::is_fork_tool(name)
-        || matches!(name, "inspect_branches" | "diff_branches" | "fork_cost"
+        || matches!(name, "goal_ask" | "inspect_branches" | "diff_branches" | "fork_cost"
             | "discovery_catalog" | "discovery_list" | "discovery_tree" | "discovery_cancel") {
         return Some(BoundaryRoute::GatewayHandler(effect));
     }

@@ -1219,6 +1219,7 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "admin",
         "task",
     ),
+    ("goal_ask", "Ask a human during your own goal round", "admin", "task"),
     ("tasks_complete", "Mark a board task done", "admin", "task"),
     ("tasks_block", "Mark a board task blocked", "admin", "task"),
     ("credential_declare", "Declare a held credential service without its value", "admin", "task"),

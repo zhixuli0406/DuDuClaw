@@ -22,6 +22,8 @@ pub(crate) fn task_row_to_json(r: &TaskRow) -> Value {
         "completed_at": r.completed_at,
         "blocked_reason": r.blocked_reason,
         "judge_feedback": r.judge_feedback,
+        "pending_question": r.pending_question_json.as_deref()
+            .and_then(|raw| serde_json::from_str::<crate::task_store::PendingQuestion>(raw).ok()),
         "parent_task_id": r.parent_task_id,
         "tags": r.tags.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
         "message_id": r.message_id,
@@ -93,6 +95,8 @@ pub(crate) fn task_iteration_to_json(r: &TaskIterationRow) -> Value {
         "judged_at": r.judged_at,
         "verdict": r.verdict,
         "judge_feedback": r.judge_feedback,
+        "pending_question": r.pending_question_json.as_deref()
+            .and_then(|raw| serde_json::from_str::<crate::task_store::PendingQuestion>(raw).ok()),
         "feedback_class": r.feedback_class,
         // Per-aspect MAV panel results (`[{name, pass, reason}]`) — null for
         // deterministic rejections and legacy rows.
