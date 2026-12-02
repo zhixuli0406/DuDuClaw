@@ -507,8 +507,8 @@ fn rm143_import_users_requires_reentry_and_refuses_unpinned_proofs() {
     for forbidden in ["SECRET", "proof_method", "proof_user_id", "proven_at", "proof_account", "proof_dm", "chat_link_"] {
         assert!(!encoded.contains(forbidden));
     }
-    // Users is intentionally still an exact v1.79.3-only reader. Even one
-    // RM-143 column or table refuses the whole source, never a partial copy.
+    // Only complete pinned shapes are accepted. A partial RM-143 upgrade
+    // matches neither v1.79.3 nor v1.87 and must refuse the whole source.
     let chat_link = include_str!("../../duduclaw-auth/src/chat_link.rs");
     let ddl = chat_link.split("conn.execute_batch(\"").nth(1).unwrap().split("\")").next().unwrap();
     for extra in ["ALTER TABLE channel_identities ADD COLUMN proof_method TEXT;",
@@ -519,4 +519,57 @@ fn rm143_import_users_requires_reentry_and_refuses_unpinned_proofs() {
         let file = store(include_str!("users-v1793.sql"), &format!("{rows} {extra}"));
         assert_eq!(extract(&request(SourceKind::AuthorityUsersSqlite, "users.db"), source(&file), None).err(), Some(Error::Schema));
     }
+}
+
+
+#[test]
+fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
+    for schema in [SESSION_V187, SESSION_V187_UPGRADED,
+        SESSION_V187_FROM_V181, SESSION_V187_FROM_V181_UPGRADED] {
+        assert_eq!(detected(schema, Store::Sessions, None).version, SchemaVersion::V181);
+        let file=store(schema, "INSERT INTO sessions(id,agent_id,last_active,created_at)
+            VALUES('s','sales','now','now');
+            INSERT INTO session_messages(session_id,role,content,timestamp,notice_kind)
+            VALUES('s','assistant','notice body','now','employee_notice');
+            INSERT INTO session_messages(session_id,role,content,timestamp,hidden,notice_kind)
+            VALUES('s','assistant','HIDDEN-FAILURE-CANARY','now',1,'turn_failure');
+            INSERT INTO message_session_map(channel,message_id,session_id,created_at,
+                session_message_id,direction,conversation)
+            VALUES('telegram','old-message','s','now',1,'outbound','ROUTING-CANARY');");
+        let mut out=Vec::new();
+        assert_eq!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut out),Ok(1));
+        let record: serde_json::Value=serde_json::from_slice(&out).unwrap();
+        let payload: serde_json::Value=serde_json::from_str(record["content"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["notice_kind"],"employee_notice");
+        assert_eq!(payload["trusted_notice"],true);
+        assert_eq!(payload["text"],"notice body");
+        let encoded=String::from_utf8(out).unwrap();
+        assert!(!encoded.contains("HIDDEN-FAILURE-CANARY"));
+        assert!(!encoded.contains("ROUTING-CANARY"));
+        let conn=Connection::open(file.path()).unwrap();
+        conn.execute_batch("CREATE TRIGGER unexpected AFTER INSERT ON session_messages BEGIN SELECT 1; END;").unwrap();
+        assert!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut Vec::new()).is_err());
+    }
+}
+
+#[test]
+fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
+    let schema=include_str!("users-v187.sql");
+    assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);
+    let file=store(schema,"INSERT INTO users(id,email,display_name,password_hash,role,created_at,updated_at)
+        VALUES('owner','owner@example.com','Owner','PASSWORD-CANARY','admin','now','now');
+        INSERT INTO member_template_openings VALUES('OPENING-CANARY',1,'[\"mail_send\"]','owner','now');
+        INSERT INTO member_self_created_agents VALUES('SELF-CREATE-CANARY','owner','OPENING-CANARY',1,'now',NULL);
+        INSERT INTO member_self_create_attempts VALUES('ATTEMPT-CANARY',1);
+        INSERT INTO chat_link_policy VALUES(1,1,1,'POLICY-CANARY',1);
+        INSERT INTO chat_link_handshakes(id,user_id,channel,code_digest,session_hash,status,expires_at,created_at)
+        VALUES('HANDSHAKE-CANARY','owner','telegram',X'0102','SESSION-CANARY','waiting',100,1);
+        INSERT INTO chat_link_attempts VALUES(X'0304',1,1,0);");
+    let proposals=extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).unwrap();
+    assert_eq!(proposals.len(),1);
+    assert_eq!(proposals[0].category,C::User);
+    assert!(!serde_json::to_string(&proposals).unwrap().contains("CANARY"));
+    let conn=Connection::open(file.path()).unwrap();
+    conn.execute_batch("CREATE TABLE unknown_grants(value TEXT);").unwrap();
+    assert!(extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).is_err());
 }

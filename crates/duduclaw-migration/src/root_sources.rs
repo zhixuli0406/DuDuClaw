@@ -30,6 +30,19 @@ pub fn classify(path:&Path)->Option<Source> {
         let id=*parts.get(1)?;if !agent_id(id) {return None;}Some(id.to_string())
     } else {None};
     let tail=if agent.is_some(){parts.get(2..)?}else{parts.as_slice()};
+    // 028-P22: execution_sources.db and its age-indexed receipts are local
+    // scheduled-send evidence, never content or authority proposals (RM-143).
+    // 195-P4: the entire redaction vault v3 stays behind, including
+    // redaction_mappings (key_gen/token_scope), vault_meta, user_supplied and
+    // key_rotation. Neither ciphertext, reveal provenance nor key state may
+    // become a new installation's authority. Reject the directory before the
+    // employee work-product fallback, including its keys and SQLite sidecars.
+    if matches!(tail.first(),Some(&"redaction")) && tail.get(1)!=Some(&"profiles") {
+        return None;
+    }
+    if matches!(tail,["execution_sources.db"|"execution_sources.db-wal"|"execution_sources.db-shm"]) {
+        return None;
+    }
     let kind=match tail {
         ["config.toml"|"org.toml"|"users.db"|"tasks.db"|"approvals.db"|"mcp_keys.db"|"agent.toml"|".mcp.json"|"SOUL.md"|"IDENTITY.md"|"INSTRUCTIONS.md"|"CONTRACT.toml"
             |"roles.json"|"departments.json"|"channel_bindings.json"|"connectors.json"|"data_sources.json"|"approvals.json"
@@ -220,6 +233,17 @@ mod actual_stores_tests {
             "agents/sales/.soul_hash","agents/sales/.soul_hashes/sales.hash","agents/sales/.soul_history/SOUL_20260101.md","soul_hashes/sales.hash",
             "agents/sales/USER.md","agents/sales/SKILLS/a/scripts/run.sh"] {
             assert_eq!(classify(Path::new(path)).unwrap().kind,"authority","{path}");
+        }
+    }
+    #[test]
+    fn migration_source_skips_v187_execution_receipts_and_redaction_vault() {
+        for prefix in ["", "agents/sales/"] {
+            for name in ["execution_sources.db", "execution_sources.db-wal", "execution_sources.db-shm",
+                "redaction/vault.db", "redaction/vault.db-wal", "redaction/vault.db-shm",
+                "redaction/keys/key.json", "redaction/audit.jsonl", "redaction/override.flag"] {
+                assert!(classify(Path::new(&format!("{prefix}{name}"))).is_none(), "{prefix}{name}");
+            }
+            assert_eq!(classify(Path::new(&format!("{prefix}redaction/profiles/custom.toml"))).unwrap().kind,"authority");
         }
     }
     #[test]

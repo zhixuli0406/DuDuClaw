@@ -120,9 +120,9 @@ pub(crate) fn session_schema_variant(conn:&Connection)->Result<Detected> {
 ///   archive as an inactivity archive.
 fn session_message_query(version: SchemaVersion) -> &'static str {
     match version {
-        SchemaVersion::V1793 => "SELECT m.id, m.role, m.content, m.timestamp, s.archived_at, s.last_active, 0 FROM main.session_messages AS m JOIN main.sessions AS s ON m.session_id = s.id WHERE s.agent_id = ?1 AND m.hidden = 0 AND m.undone_at IS NULL ORDER BY m.id",
-        SchemaVersion::V180 => "SELECT m.id, m.role, m.content, m.timestamp, s.archived_at, s.last_active, 0 FROM main.session_messages AS m JOIN main.sessions AS s ON m.session_id = s.id WHERE s.agent_id = ?1 AND m.hidden = 0 AND m.undone_at IS NULL AND m.delivery_pending = 0 ORDER BY m.id",
-        SchemaVersion::V181 => "SELECT m.id, m.role, m.content, m.timestamp, s.archived_at, s.last_active, s.archive_reason IS 'retention' FROM main.session_messages AS m JOIN main.sessions AS s ON m.session_id = s.id WHERE s.agent_id = ?1 AND s.user_cleared_at IS NULL AND (s.archive_reason IS NULL OR s.archive_reason IS 'retention') AND m.hidden = 0 AND m.undone_at IS NULL AND m.delivery_pending = 0 ORDER BY m.id",
+        SchemaVersion::V1793 => "SELECT m.id, m.role, m.content, m.timestamp, s.archived_at, s.last_active, 0, m.notice_kind FROM main.session_messages AS m JOIN main.sessions AS s ON m.session_id = s.id WHERE s.agent_id = ?1 AND m.hidden = 0 AND m.undone_at IS NULL ORDER BY m.id",
+        SchemaVersion::V180 => "SELECT m.id, m.role, m.content, m.timestamp, s.archived_at, s.last_active, 0, m.notice_kind FROM main.session_messages AS m JOIN main.sessions AS s ON m.session_id = s.id WHERE s.agent_id = ?1 AND m.hidden = 0 AND m.undone_at IS NULL AND m.delivery_pending = 0 ORDER BY m.id",
+        SchemaVersion::V181 => "SELECT m.id, m.role, m.content, m.timestamp, s.archived_at, s.last_active, s.archive_reason IS 'retention', m.notice_kind FROM main.session_messages AS m JOIN main.sessions AS s ON m.session_id = s.id WHERE s.agent_id = ?1 AND s.user_cleared_at IS NULL AND (s.archive_reason IS NULL OR s.archive_reason IS 'retention') AND m.hidden = 0 AND m.undone_at IS NULL AND m.delivery_pending = 0 ORDER BY m.id",
     }
 }
 
@@ -155,7 +155,7 @@ fn session_authorization(version: SchemaVersion, context: AuthContext<'_>) -> Au
     match context.action {
         AuthAction::Select => Authorization::Allow,
         AuthAction::Read { table_name: "sessions", column_name: "id" | "agent_id" | "archived_at" | "last_active" }
-        | AuthAction::Read { table_name: "session_messages", column_name: "id" | "session_id" | "role" | "content" | "timestamp" | "hidden" | "undone_at" }
+        | AuthAction::Read { table_name: "session_messages", column_name: "id" | "session_id" | "role" | "content" | "timestamp" | "hidden" | "undone_at" | "notice_kind" }
             if main => Authorization::Allow,
         AuthAction::Read { table_name: "session_messages", column_name: "delivery_pending" }
             if matches!(version, SchemaVersion::V180 | SchemaVersion::V181) && main => Authorization::Allow,
@@ -188,8 +188,14 @@ pub(crate) fn sessions<R: Read, W: Write>(input: R, wal: Option<&mut dyn Read>, 
         let role: String = row.get(1)?;
         if !matches!(role.as_str(), "user" | "assistant" | "system" | "tool") { return Err(Error::Content); }
         // Role and timestamps remain quoted historical content, never a live system message.
+        // Notice classification is conversation data. trusted_notice is derived
+        // by the old reader from notice_kind, not a persisted SQLite column.
+        // Both stay quoted in the historical payload, never a live trust flag.
+        let notice_kind: Option<String> = row.get(7)?;
+        let trusted_notice = notice_kind.is_some();
         let text = serde_json::to_string(&serde_json::json!({
-            "role": role, "text": row.get::<_, String>(2)?, "timestamp": row.get::<_, String>(3)?
+            "role": role, "text": row.get::<_, String>(2)?, "timestamp": row.get::<_, String>(3)?,
+            "notice_kind": notice_kind, "trusted_notice": trusted_notice
         })).map_err(|_| Error::Content)?;
         emitter.emit(&format!("message:{id}"), ImportedContent::Conversation { text, recorded_at_unix: None })?;
     }
