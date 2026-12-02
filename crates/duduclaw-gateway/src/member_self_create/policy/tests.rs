@@ -565,10 +565,32 @@ fn final_artifact_refuses_reintroduced_grants_and_missing_explicit_denials() {
 }
 
 #[test]
-fn self_create_update_refuses_widening_and_rechecks_template_ceiling() {
+fn self_create_update_accepts_explicit_default_native_sandbox() {
     let t = template();
     let ctx = context(&t, &[]);
     let before = applied(&ctx);
+    assert!(before["capabilities"].get("native_sandbox").is_none());
+    assert!(!duduclaw_core::types::CapabilitiesConfig::default().native_sandbox);
+    let mut after = before.clone();
+    section_mut(&mut after, "capabilities").unwrap().insert("native_sandbox".into(), false.into());
+    // Raw TOML differs, but the effective authority remains false -> false.
+    assert_ne!(before, after);
+    assert!(update::verify_update(&before, &mut after, &ctx).is_ok());
+}
+
+#[test]
+fn self_create_update_refuses_widening_and_rechecks_template_ceiling() {
+    let mut t = template();
+    edit(&mut t, |table| {
+        let caps = section_mut(table, "capabilities").unwrap();
+        // The restaurant template omits native_sandbox (effective false).
+        // Start with real restrictions so these edits actually widen authority.
+        caps.insert("native_sandbox".into(), true.into());
+        caps.insert("scoped_tools".into(), strings(vec!["Read".into()]));
+    });
+    let ctx = context(&t, &[]);
+    let before = applied(&ctx);
+    assert_eq!(before["capabilities"]["native_sandbox"].as_bool(), Some(true));
     for (section_name, key, value) in [
         ("permissions", "can_create_agents", true.into()),
         ("permissions", "can_send_cross_agent", true.into()),
@@ -580,6 +602,8 @@ fn self_create_update_refuses_widening_and_rechecks_template_ceiling() {
         ("capabilities", "denied_tools", strings(vec![])),
         ("capabilities", "system_operator", true.into()),
         ("capabilities", "native_sandbox", false.into()),
+        ("capabilities", "scoped_tools", strings(vec![])),
+        ("capabilities", "scoped_tools", strings(vec!["Write".into()])),
         ("budget", "monthly_limit_cents", 0.into()),
         ("budget", "monthly_limit_cents", 1001.into()),
         ("budget", "hard_stop", false.into()),
@@ -593,6 +617,16 @@ fn self_create_update_refuses_widening_and_rechecks_template_ceiling() {
     section_mut(&mut drifted, "capabilities").unwrap().insert("allowed_tools".into(), strings(vec!["*".into()]));
     assert!(update::verify_update(&drifted, &mut drifted.clone(), &ctx).is_err(),
         "an unchanged but wider stored config must still fail the template ceiling");
+    for key in ["native_sandbox", "scoped_tools"] {
+        let mut wider = before.clone();
+        section_mut(&mut wider, "capabilities").unwrap().remove(key);
+        assert!(update::verify_update(&before, &mut wider.clone(), &ctx).is_err(), "removed {key}");
+        assert!(update::verify_update(&wider, &mut wider.clone(), &ctx).is_err(), "template {key}");
+    }
+    let mut narrower = before.clone();
+    section_mut(&mut narrower, "capabilities").unwrap()
+        .insert("scoped_tools".into(), strings(vec!["Read".into(), "Write".into()]));
+    assert!(update::verify_update(&before, &mut narrower, &ctx).is_ok());
 }
 
 #[test]

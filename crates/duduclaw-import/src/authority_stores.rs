@@ -148,7 +148,9 @@ pub(super) fn approvals(input:impl Read,wal:Option<&mut dyn Read>,builder:&mut B
     // Exact v1.79.3, v1.80.x, v1.81, v1.86 or v1.87 catalog. The v1.80 decision-lease columns
     // and the v1.81 `employee_incarnation` column are never authorized below;
     // v1.86 chat-admin receipts, decisions, execution_result and v1.87 standing-send
-    // grants/uses are also denied. Only ids and
+    // grants/uses and owner decisions are also denied. Owner decisions belong
+    // to live turns and must never become consumable in the new installation.
+    // Only ids and
     // the authority schema version are read. (The v1.81/v1.86/v1.87 approvals
     // catalog maps as V180; only sessions.db yields V181, refused here: fail
     // closed.)
