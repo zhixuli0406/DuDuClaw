@@ -1581,7 +1581,14 @@ mod hint_tests {
             "child must execute the fixture test: {}", String::from_utf8_lossy(&output.stdout));
         assert!(output.status.success(), "isolated CLI regression: {} {}",
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        assert_eq!(std::fs::read_to_string(home.join("cli-count")).unwrap(), "6");
+        if configured {
+            assert_eq!(std::fs::read_to_string(home.join("cli-count")).unwrap(), "6");
+        } else {
+            assert!(
+                !home.join("cli-count").exists(),
+                "missing config must refuse before CLI execution"
+            );
+        }
         }
     }
 
