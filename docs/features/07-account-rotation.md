@@ -23,6 +23,8 @@ DuDuClaw's account rotation does the same thing with API credentials — automat
 
 For a validation instance that must not auto-load the host's login or provider environment keys, set `[account_loading] inherit_host_credentials = false` in its `config.toml`. Explicit account credentials remain authorized. See [validation with an explicit account pool](../guides/isolated-validation.md) for the scope and failure behavior.
 
+Normal chat also stops with `account_config_unavailable` when the account file is missing, unreadable, malformed, or contains invalid account fields. The reply asks an administrator to fix the settings; account, model, runtime and direct-API fallback cannot bypass this refusal. A valid configuration with an absent or empty account list keeps default-login fallback only when `inherit_host_credentials` permits it. Summary/title retry revisions include a digest of the resolved secret material, so changing a value behind `secret://` releases backoff; unrelated settings do not. Raw credentials and account identifiers are not written to rotation logs.
+
 The system supports two types of API credentials:
 
 **OAuth Sessions** — Linked to subscription plans (Pro, Team, Max). These typically include a monthly quota of free API calls as part of the subscription. They're the "cashback cards" — use them first.

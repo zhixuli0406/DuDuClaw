@@ -2787,7 +2787,7 @@ async fn try_direct_api(
                         .or_else(|| env.env_vars.get("ANTHROPIC_API_KEY").cloned())
                     {
                         if !key.is_empty() {
-                            info!(account = %env.id, "Direct API: using the stored [[accounts]] API key");
+                            info!(account = %duduclaw_agent::account_rotator::account_log_id(&env.id), "Direct API: using the stored [[accounts]] API key");
                             api_key = key;
                         }
                     }
@@ -3555,9 +3555,11 @@ async fn get_rotator_from_cache(
     let config_fingerprint: [u8; 32] = sha2::Sha256::digest(config_content.as_bytes()).into();
     let fingerprint_home = home_dir.to_owned();
     let credential_fingerprint = tokio::task::spawn_blocking(move ||
-        crate::credential_fingerprint::credential_fingerprint(&fingerprint_home))
+        crate::credential_fingerprint::credential_source_fingerprint(&fingerprint_home))
         .await.map_err(|_| "credential fingerprint unavailable".to_owned())?
         .map_err(str::to_owned)?;
+
+    let external_secrets = crate::credential_fingerprint::has_secret_references(&config_table);
 
     // Fast path: valid until invalidated, or until the backstop TTL elapses
     // (out-of-band `config.toml` edits this process has no invalidate hook
@@ -3565,6 +3567,7 @@ async fn get_rotator_from_cache(
     {
         let guard = cache.read().await;
         if let Some(cached) = guard.as_ref()
+            && !external_secrets
             && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
             && cached.config_fingerprint == config_fingerprint
             && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
@@ -3583,6 +3586,7 @@ async fn get_rotator_from_cache(
     {
         let guard = cache.read().await;
         if let Some(cached) = guard.as_ref()
+            && !external_secrets
             && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
             && cached.config_fingerprint == config_fingerprint
             && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
@@ -3594,6 +3598,7 @@ async fn get_rotator_from_cache(
     // Rebuild
     let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
     rotator.load_from_config(home_dir).await?;
+    let resolved = rotator.credential_fingerprint().ok_or("credential material unavailable")?;
     // load_from_config reads the effective file itself. Do not publish a
     // rotator under a stale fingerprint if a credential write raced loading.
     let loaded_config = tokio::fs::read(home_dir.join("config.toml")).await
@@ -3601,11 +3606,23 @@ async fn get_rotator_from_cache(
     let loaded_config_fingerprint: [u8; 32] = sha2::Sha256::digest(&loaded_config).into();
     let fingerprint_home = home_dir.to_owned();
     let loaded_credentials = tokio::task::spawn_blocking(move ||
-        crate::credential_fingerprint::credential_fingerprint(&fingerprint_home))
+        crate::credential_fingerprint::credential_source_fingerprint(&fingerprint_home))
         .await.map_err(|_| "credential fingerprint unavailable".to_owned())?
         .map_err(str::to_owned)?;
     if loaded_config_fingerprint != config_fingerprint || loaded_credentials != credential_fingerprint {
         return Err("account configuration changed during loading".into());
+    }
+    // Unchanged external secrets must not reset cooldowns or account health.
+    {
+        let guard = cache.read().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.home == home_dir && cached.config_fingerprint == config_fingerprint
+            && cached.credential_fingerprint == credential_fingerprint
+            && cached.rotator.credential_fingerprint() == Some(resolved)
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        {
+            return Ok(cached.rotator.clone());
+        }
     }
     let arc = std::sync::Arc::new(rotator);
     *cache.write().await = Some(CachedRotator {
@@ -3694,7 +3711,8 @@ async fn call_with_rotation(
     // scan await. Keep that configuration out of the rotation future frame.
     Box::pin(crate::budget::gate_before_spawn(home_dir, Some(&budget_dir), agent_id, "claude_rotation"))
         .await.map_err(|e| e.legacy_message())?;
-    let rotator = get_rotator(home_dir).await?;
+    let rotator = get_rotator(home_dir).await
+        .map_err(|_| crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned())?;
 
     // Fresh-install passthrough: no accounts configured → fall back to ambient
     // env (user's default `claude auth login` session). Matches the same guard
@@ -3784,14 +3802,14 @@ async fn call_with_rotation(
         // failure. Falls through to the next account.
         if bare_mode && selected.auth_method == duduclaw_agent::account_rotator::AuthMethod::OAuth {
             warn!(
-                account = %selected.id,
+                account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                 "skipping OAuth account — agent requested cli_bare_mode \
                  which requires ANTHROPIC_API_KEY auth"
             );
             continue;
         }
 
-        info!(account = %selected.id, method = ?selected.auth_method, attempt, bare_mode, "Trying account");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), method = ?selected.auth_method, attempt, bare_mode, "Trying account");
 
         let bare_scope = BARE_MODE.scope(
             bare_mode,
@@ -3867,6 +3885,7 @@ async fn call_with_rotation(
                 return Ok(response.text);
             }
             Err(e) => {
+                if crate::credential_fingerprint::account_refusal_message(&e).is_some() { return Err(e); }
                 if crate::work_outcome::is_work_result(&e) { return Err(e); }
                 // Defensive: the `.mcp.json` spawn gate runs once before this
                 // loop (`call_claude_for_agent_impl`), so its refusal never
@@ -3885,7 +3904,7 @@ async fn call_with_rotation(
                 last_error = e.clone();
                 if is_billing_error(&e) {
                     // Billing/credit exhaustion: long cooldown (24h), mark unhealthy immediately
-                    warn!(account = %selected.id, error = %e, "Account billing exhausted — 24h cooldown");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account billing exhausted — 24h cooldown");
                     rotator.on_billing_exhausted(&selected.id).await;
                 } else if is_rate_limit_error(&e) {
                     rotator.on_rate_limited(&selected.id).await;
@@ -3899,7 +3918,7 @@ async fn call_with_rotation(
                 } else {
                     rotator.on_error(&selected.id).await;
                 }
-                warn!(account = %selected.id, error = %e, "Account failed, trying next");
+                warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account failed, trying next");
             }
         }
     }
@@ -7186,7 +7205,7 @@ mod rotator_revision_tests {
         let cache = tokio::sync::RwLock::new(None);
         let original = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
         crate::session_summarizer::summary_attempt_finished(home.path(), "s", "title",
-            Some(crate::session_summarizer::SummaryFailure::Utility));
+            Some(crate::session_summarizer::SummaryFailure::Utility)).await;
         {
             let mut cached = cache.write().await;
             cached.as_mut().unwrap().created = std::time::Instant::now() - super::ROTATOR_CACHE_BACKSTOP_TTL;
@@ -7204,5 +7223,52 @@ mod rotator_revision_tests {
         std::fs::write(home.path().join("config.toml"), format!("{config}\n[[accounts]]\nid='a'\napi_key='fixture-key'\n")).unwrap();
         super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
         assert!(crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+    }
+}
+
+#[cfg(test)]
+mod rm233_runner_log_tests {
+    use super::*;
+    use tracing::instrument::WithSubscriber;
+
+    #[tokio::test]
+    async fn runner_selection_failure_and_bare_skip_logs_are_redacted() {
+        use duduclaw_agent::account_rotator::{Account, AccountRotator, AuthMethod, RotationStrategy};
+        use crate::credential_fingerprint::tests::SelectionLogCapture;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "[agent]\nname='fixture'\n").unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        for bare in [false, true] {
+            let rotator = Arc::new(AccountRotator::new(RotationStrategy::Priority, 120));
+            let mut account: Account = serde_json::from_value(serde_json::json!({
+                "id": "fixture-private-id", "auth_method": AuthMethod::OAuth,
+                "priority": 1, "monthly_budget_cents": 0,
+            })).unwrap();
+            account.is_healthy = true;
+            account.email = "fixture-private-address".into();
+            account.label = "fixture-private-label".into();
+            account.oauth_token = Some("fixture-private-token".into());
+            rotator.push_account_for_test(account).await;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let result = TEST_WORK_ROTATOR.scope(rotator, TEST_WORK_ERROR.scope(
+                ("fixture-private-token".into(), calls.clone()),
+                call_with_rotation(home.path(), "fixture", "hello", "sonnet", "system",
+                    crate::cost_telemetry::RequestType::Dispatch, None, Some(&dir), bare,
+                    &[], None, SpawnIdentity::default()),
+            )).with_subscriber(SelectionLogCapture(captured.clone())).await;
+            assert!(result.is_err());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), usize::from(!bare));
+        }
+        let logs = captured.lock().unwrap();
+        for message in ["Trying account", "Account failed, trying next", "skipping OAuth account"] {
+            assert!(logs.contains(message));
+        }
+        assert!(logs.contains(&duduclaw_agent::account_rotator::account_log_id("fixture-private-id")));
+        for value in ["fixture-private-id", "fixture-private-address", "fixture-private-label", "fixture-private-token"] {
+            assert!(!logs.contains(value));
+        }
     }
 }

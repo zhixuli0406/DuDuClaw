@@ -469,6 +469,19 @@ fn sensitive_tool_names(configured: &[String]) -> Vec<String> {
     out
 }
 
+/// Only a successfully loaded, empty pool with host inheritance may use the
+/// non-rotated login path. All configuration failures remain terminal.
+async fn chat_rotator_or_default(
+    result: Result<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String>,
+) -> Result<Option<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>>, String> {
+    let rotator = result.map_err(|_| crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned())?;
+    if rotator.count().await != 0 { return Ok(Some(rotator)); }
+    if !rotator.allows_host_credentials() {
+        return Err("no_usable_account: host credential fallback is disabled".into());
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)] // one extra pass-through param (account_pool)
 pub(crate) async fn call_claude_cli_rotated(
     user_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
@@ -505,34 +518,8 @@ pub(crate) async fn call_claude_cli_rotated(
     // `agent.toml [model] effort`. `work_dir` is the agent directory. Both
     // absent ⇒ `None` and the argv is byte-identical.
     let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort(work_dir));
-    let rotator = match crate::claude_runner::get_rotator_cached(home_dir).await {
-        Ok(r) => r,
-        Err(_) if purpose == crate::runtime_dispatch::SpawnPurpose::Utility => {
-            return Err("account_config_unavailable: account configuration could not be loaded".into());
-        }
-        Err(e) => {
-            warn!(error = %e, "Rotator unavailable — falling back to non-rotated CLI path");
-            // Fallback: prepend history to prompt for non-rotated path
-            let effective_msg = format_history_as_prompt(conversation_history, user_message);
-            return call_claude_cli(
-                &effective_msg,
-                model,
-                system_prompt,
-                home_dir,
-                work_dir,
-                on_progress,
-                capabilities,
-                purpose,
-            )
-            .await;
-        }
-    };
-
-    let account_count = rotator.count().await;
-    if account_count == 0 {
-        if !rotator.allows_host_credentials() {
-            return Err("no_usable_account: host credential fallback is disabled".into());
-        }
+    let rotator = chat_rotator_or_default(crate::claude_runner::get_rotator_cached(home_dir).await).await?;
+    let Some(rotator) = rotator else {
         // Fresh install — no accounts configured. Use ambient env.
         let effective_msg = format_history_as_prompt(conversation_history, user_message);
         return call_claude_cli(
@@ -546,7 +533,7 @@ pub(crate) async fn call_claude_cli_rotated(
             purpose,
         )
         .await;
-    }
+    };
 
     // Delegate to the testable primitive with a closure that actually spawns the CLI.
     //
@@ -698,7 +685,7 @@ where
             break;
         };
         tried.push(selected.id.clone());
-        info!(account = %selected.id, attempt, "Channel CLI attempt");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), attempt, "Channel CLI attempt");
 
         match spawn(selected.env_vars.clone(), retry_hint.clone()).await {
             Ok(text) => {
@@ -717,6 +704,7 @@ where
                 // Host exhaustion cannot be repaired by rotating accounts.
                 if crate::process_group::current_spawn_failure().is_some() { return Err(e); }
                 if crate::work_outcome::is_work_result(&e) { return Err(e); }
+                if crate::credential_fingerprint::account_refusal_message(&e).is_some() { return Err(e); }
                 // `.mcp.json` spawn gate: the employee's MCP configuration
                 // could not be confirmed. That is not this account's fault —
                 // do not book it against account health, and do not try the
@@ -724,7 +712,7 @@ where
                 if e == crate::on_behalf_of::access::MAIN_TURN_REFUSAL
                     || duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&e) {
                     warn!(
-                        account = %selected.id,
+                        account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                         "MCP config could not be confirmed — not an account failure, not retried"
                     );
                     return Err(e);
@@ -732,15 +720,15 @@ where
                 // Same for an autonomy pause refusal: not an account failure,
                 // and the next account would be refused too.
                 if crate::autonomous_runtime::was_denied() {
-                    warn!(account = %selected.id, "Autonomy paused — not an account failure, not retried");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Autonomy paused — not an account failure, not retried");
                     return Err(e);
                 }
                 last_error = e.clone();
                 if crate::claude_runner::is_billing_error(&e) {
-                    warn!(account = %selected.id, error = %e, "Account billing exhausted — 24h cooldown");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account billing exhausted — 24h cooldown");
                     rotator.on_billing_exhausted(&selected.id).await;
                 } else if crate::claude_runner::is_rate_limit_error(&e) {
-                    warn!(account = %selected.id, error = %e, "Account rate-limited — cooldown");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account rate-limited — cooldown");
                     rotator.on_rate_limited(&selected.id).await;
                 } else if crate::pty_runtime::is_pty_transport_error(&e) {
                     // WP10 (2026-08-04 field incident): a wedged interactive
@@ -753,8 +741,7 @@ where
                     // handles it via the demotion breaker + fresh-spawn
                     // fallback.
                     warn!(
-                        account = %selected.id,
-                        error = %e,
+                        account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                         "PTY transport failure — NOT counted against account health"
                     );
                 } else if let Some(kind) = auth_failure_kind_for(&e) {
@@ -764,14 +751,13 @@ where
                     // the next message; `on_auth_failed` takes it out on the
                     // FIRST failure with a 15 min → 6 h backoff ladder.
                     warn!(
-                        account = %selected.id,
-                        error = %e,
+                        account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                         kind = %kind,
                         "Account authentication failed — marking credential auth-dead"
                     );
                     rotator.on_auth_failed(&selected.id, kind).await;
                 } else {
-                    warn!(account = %selected.id, error = %e, "Account CLI attempt failed");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account CLI attempt failed");
                     rotator.on_error(&selected.id).await;
                 }
                 retry_hint = retry_hint_for(&e);
@@ -953,5 +939,49 @@ mod utility_profile_tests {
         assert!(args.contains(&"--no-session-persistence"));
         assert!(!args.contains(&"--dangerously-skip-permissions"));
         assert!(!args.contains(&"--resume"));
+    }
+}
+
+#[cfg(test)]
+mod account_config_chat_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unreadable_malformed_and_invalid_account_sections_stop_chat_before_spawn() {
+        for failure in ["unreadable", "malformed", "section", "entry", "missing"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("config.toml");
+            match failure {
+                "unreadable" => std::fs::create_dir(&path).unwrap(),
+                "malformed" => std::fs::write(&path, "[broken").unwrap(),
+                "section" => std::fs::write(&path, "accounts='invalid'").unwrap(),
+                "entry" => std::fs::write(&path, "[[accounts]]\ntype=7").unwrap(),
+                _ => {}
+            }
+            let error = call_claude_cli_rotated("hello", "sonnet", "system", home.path(),
+                None, None, None, None, &[], &[], None,
+                crate::runtime_dispatch::SpawnPurpose::EmployeeTurn).await.unwrap_err();
+            assert_eq!(error, crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_accounts_use_default_login_only_with_host_permission() {
+        use duduclaw_agent::account_rotator::{create_from_config, AccountRotator, RotationStrategy};
+        for config in ["", "accounts=[]"] {
+            let table: toml::Table = config.parse().unwrap();
+            let rotator = std::sync::Arc::new(create_from_config(&table));
+            assert!(chat_rotator_or_default(Ok(rotator)).await.unwrap().is_none());
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "accounts=[]\n[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        let rotator = std::sync::Arc::new(AccountRotator::new(RotationStrategy::Priority, 120));
+        rotator.load_from_config(home.path()).await.unwrap();
+        let error = chat_rotator_or_default(Ok(rotator)).await.err().unwrap();
+        assert!(error.starts_with("no_usable_account:"));
+        let error = call_claude_cli_rotated("hello", "sonnet", "system", home.path(),
+            None, None, None, None, &[], &[], None,
+            crate::runtime_dispatch::SpawnPurpose::EmployeeTurn).await.unwrap_err();
+        assert!(error.starts_with("no_usable_account:"));
     }
 }

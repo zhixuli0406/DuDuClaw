@@ -714,3 +714,21 @@ async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
     assert!(manager.health_summary().await.iter().all(|health| health.consecutive_failures == 0));
 }
+
+#[tokio::test]
+async fn account_configuration_refusals_never_run_runtime_or_model_fallback() {
+    for error in [crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE,
+        "no_usable_account: host credential fallback is disabled"] {
+        assert!(!claude_runtime_fallback_eligible(error, Some(&RuntimeType::Codex)));
+        assert!(FailoverManager::model_fallback_for("opus", "sonnet", error).is_none());
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
+        map.insert(RuntimeType::Codex, Box::new(Counted { id: RuntimeType::Codex, result: Ok("must not run"), calls: calls.clone() }));
+        let registry = RuntimeRegistry::with_runtimes(map);
+        let failure = FailoverManager::new(120).after_claude_failure(&registry, Some(&RuntimeType::Codex),
+            "hello", &ctx(home.path()), &[], error).await.unwrap_err();
+        assert!(failure.preflight.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}

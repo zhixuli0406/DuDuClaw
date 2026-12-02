@@ -341,12 +341,12 @@ async fn print_banner(display_name: &str, model: &str, rotator: &AccountRotator)
             if days <= 0 {
                 println!(
                     "  \x1b[31m[error]\x1b[0m Account '{}' token EXPIRED — run `claude setup-token` to renew",
-                    if s.label.is_empty() { &s.id } else { &s.label }
+                    crate::account_rotator::account_log_id(&s.id)
                 );
             } else if days <= 7 {
                 println!(
                     "  \x1b[33m[warn]\x1b[0m Account '{}' token expires in {} days",
-                    if s.label.is_empty() { &s.id } else { &s.label },
+                    crate::account_rotator::account_log_id(&s.id),
                     days
                 );
             }
@@ -431,7 +431,7 @@ where
             eprint!("\r\x1b[K");
             eprintln!(
                 "  \x1b[33m[retry]\x1b[0m Trying account '{}' ({})…",
-                selected.id, method_label
+                crate::account_rotator::account_log_id(&selected.id), method_label
             );
         }
 
@@ -455,7 +455,7 @@ where
                 } else {
                     rotator.on_error(&selected.id).await;
                 }
-                warn!(account = %selected.id, error = %e, attempt, "Account failed");
+                warn!(account = %crate::account_rotator::account_log_id(&selected.id), attempt, "Account failed");
             }
         }
     }

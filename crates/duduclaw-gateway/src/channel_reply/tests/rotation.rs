@@ -918,3 +918,47 @@ mod rotation_tests {
 
 // ── Claude Code SDK (claude CLI) ────────────────────────────
 
+
+#[tokio::test]
+async fn gateway_rotation_logs_use_opaque_account_ids() {
+    use tracing::instrument::WithSubscriber;
+    use duduclaw_agent::account_rotator::{AccountRotator, RotationStrategy};
+    use crate::credential_fingerprint::tests::SelectionLogCapture;
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    let mut account: duduclaw_agent::account_rotator::Account = serde_json::from_value(serde_json::json!({
+        "id": "fixture-private-id", "auth_method": duduclaw_agent::account_rotator::AuthMethod::OAuth, "priority": 1, "monthly_budget_cents": 0
+    })).unwrap();
+    account.is_healthy = true;
+    account.email = "fixture-private-address".into();
+    account.label = "fixture-private-label".into();
+    account.oauth_token = Some("fixture-private-token".into());
+    rotator.push_account_for_test(account).await;
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let _ = rotate_cli_spawn(&rotator, &[], |_, _| async {
+        Err("rate limit: fixture-private-token".into())
+    }, 1).with_subscriber(SelectionLogCapture(captured.clone())).await;
+    let logs = captured.lock().unwrap();
+    assert!(logs.contains("Channel CLI attempt"));
+    assert!(logs.contains("Account rate-limited"));
+    assert!(logs.contains(&duduclaw_agent::account_rotator::account_log_id("fixture-private-id")));
+    for value in ["fixture-private-id", "fixture-private-address", "fixture-private-label", "fixture-private-token"] {
+        assert!(!logs.contains(value));
+    }
+}
+
+#[tokio::test]
+async fn account_configuration_refusal_never_rotates() {
+    use duduclaw_agent::account_rotator::{AccountRotator, RotationStrategy};
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='one'\napi_key='fixture-one'\n[[accounts]]\nid='two'\napi_key='fixture-two'\n").unwrap();
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    rotator.load_from_config(home.path()).await.unwrap();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let error = rotate_cli_spawn(&rotator, &[], |_, _| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Err(crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.into()) }
+    }, 1).await.unwrap_err();
+    assert!(error.starts_with("account_config_unavailable:"));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(rotator.status().await.iter().all(|account| account.is_healthy));
+}

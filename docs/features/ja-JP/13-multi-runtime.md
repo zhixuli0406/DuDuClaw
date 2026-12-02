@@ -485,6 +485,8 @@ api_key_enc = "..."          # anthropic は従来通り anthropic_api_key_enc �
 
 **ターミナルとログ。** `duduclaw onboard` は「偵測到 Claude … 登入」の横にリスクの 1 行を表示します。アカウントローテーターがホスト自身の Claude ログインを採用するとき（`[account_loading] inherit_host_credentials`、既定は引き続きオン）、gateway はプロセスごとに 1 回、同じ内容の WARN を記録します。`config.toml` に Claude の OAuth アカウント（provider が `anthropic` または未設定）があると、`duduclaw doctor` とダッシュボードのヘルスチェックに「訂閱帳號政策風險」の行が加わります。Copilot のシートなど他のベンダーの oauth アカウントは数えません。この行は Anthropic の規約を引用しているためです。GitHub Copilot のシートを設定に保存する運用者向けコマンド `duduclaw auth device --provider copilot` は、GitHub の規約へのリンク付きの説明を表示し、`--accept-subscription-risk` がなければ停止します。フラグを付けると同じ監査行を書き込みます（操作者は `operator-cli`）。
 
+通常のチャットも、アカウント設定ファイルが存在しない、読み取れない、形式が不正、またはアカウント項目を解析できない場合は `account_config_unavailable` で応答を停止し、管理者に修正を求めます。アカウント・モデル・実行環境・直接 API のフォールバックでこの拒否を回避することはありません。有効な設定でアカウント一覧が未設定または空の場合に限り、`inherit_host_credentials` が許可すれば既定ログインを利用します。要約とタイトルの再試行判定には解決済み認証情報の不可逆ダイジェストを含むため、`secret://` の参照先の値を更新すると待機が解除されます。無関係な設定変更では解除されません。ローテーションログに認証情報やアカウント識別子の原文は記録しません。
+
 ---
 
 ## まとめ

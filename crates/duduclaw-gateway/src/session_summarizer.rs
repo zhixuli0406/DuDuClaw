@@ -399,8 +399,8 @@ struct RetryState {
 
 /// A content revision survives restarts and changes only with credential
 /// inputs. Cache expiry/invalidation and unrelated config writes do not count.
-fn credential_revision(home: &std::path::Path) -> Option<u64> {
-    let fingerprint = crate::credential_fingerprint::credential_fingerprint(home).ok()?;
+async fn credential_revision(home: &std::path::Path) -> Option<u64> {
+    let fingerprint = crate::credential_fingerprint::credential_fingerprint(home).await.ok()?;
     Some(u64::from_le_bytes(fingerprint[..8].try_into().ok()?))
 }
 
@@ -459,18 +459,13 @@ fn retry_state_with_wait<T>(home: &std::path::Path, persist: bool, wait: std::ti
 }
 
 #[cfg(test)]
-pub fn summary_retry_ready(home: &std::path::Path, session: &str, lane: &str) -> bool {
-    summary_retry_ready_with_wait(home, session, lane, std::time::Duration::from_millis(250))
+pub async fn summary_retry_ready(home: &std::path::Path, session: &str, lane: &str) -> bool {
+    let Some(revision) = credential_revision(home).await else { return false; };
+    summary_retry_ready_with_wait(home, session, lane, std::time::Duration::from_millis(250), revision)
 }
 
-/// A single lock attempt: contention skips summarization without sleeping.
-fn summary_retry_ready_now(home: &std::path::Path, session: &str, lane: &str) -> bool {
-    summary_retry_ready_with_wait(home, session, lane, std::time::Duration::ZERO)
-}
-
-fn summary_retry_ready_with_wait(home: &std::path::Path, session: &str, lane: &str, wait: std::time::Duration) -> bool {
+fn summary_retry_ready_with_wait(home: &std::path::Path, session: &str, lane: &str, wait: std::time::Duration, revision: u64) -> bool {
     let key = format!("{lane}:{session}");
-    let Some(revision) = credential_revision(home) else { return false; };
     match retry_state_with_wait(home, false, wait, |states| states.get(&key)
         .is_none_or(|s| retry_ready(s, chrono::Utc::now().timestamp(), revision))) {
         Ok(ready) => ready,
@@ -484,8 +479,9 @@ fn summary_retry_ready_with_wait(home: &std::path::Path, session: &str, lane: &s
 /// Move filesystem access and JSON parsing off Tokio workers as well as using
 /// a zero-wait lock. A join failure also skips this summary attempt.
 pub async fn summary_retry_ready_async(home: &std::path::Path, session: &str, lane: &str) -> bool {
+    let Some(revision) = credential_revision(home).await else { return false; };
     let (home, session, lane) = (home.to_owned(), session.to_owned(), lane.to_owned());
-    tokio::task::spawn_blocking(move || summary_retry_ready_now(&home, &session, &lane))
+    tokio::task::spawn_blocking(move || summary_retry_ready_with_wait(&home, &session, &lane, std::time::Duration::ZERO, revision))
         .await.unwrap_or(false)
 }
 
@@ -497,23 +493,29 @@ pub async fn summary_attempt_finished_async(home: &std::path::Path, session: &st
 pub async fn summary_attempt_finished_for_agent_async(
     home: &std::path::Path, session: &str, lane: &str, agent: &str, failure: Option<SummaryFailure>,
 ) {
+    let Some(revision) = credential_revision(home).await else {
+        tracing::warn!(reason = "credential_state_unavailable", "summary retry state write skipped");
+        return;
+    };
     let (home, session, lane, agent) = (home.to_owned(), session.to_owned(), lane.to_owned(), agent.to_owned());
     if let Err(error) = tokio::task::spawn_blocking(move || {
-        summary_attempt_finished_for_agent(&home, &session, &lane, &agent, failure);
+        persist_attempt_finished(&home, &session, &lane, &agent, failure, revision);
     }).await {
         tracing::warn!(%error, reason = "store", "summary retry state task failed");
     }
 }
 
-pub fn summary_attempt_finished(home: &std::path::Path, session: &str, lane: &str, failure: Option<SummaryFailure>) {
-    summary_attempt_finished_for_agent(home, session, lane, "", failure);
+#[cfg(test)]
+pub async fn summary_attempt_finished(home: &std::path::Path, session: &str, lane: &str, failure: Option<SummaryFailure>) {
+    summary_attempt_finished_for_agent_async(home, session, lane, "", failure).await;
 }
 
-fn summary_attempt_finished_for_agent(home: &std::path::Path, session: &str, lane: &str, agent: &str, failure: Option<SummaryFailure>) {
-    let Some(revision) = credential_revision(home) else {
-        tracing::warn!(reason = "credential_state_unavailable", "summary retry state write skipped");
-        return;
-    };
+#[cfg(test)]
+async fn summary_attempt_finished_for_agent(home: &std::path::Path, session: &str, lane: &str, agent: &str, failure: Option<SummaryFailure>) {
+    summary_attempt_finished_for_agent_async(home, session, lane, agent, failure).await;
+}
+
+fn persist_attempt_finished(home: &std::path::Path, session: &str, lane: &str, agent: &str, failure: Option<SummaryFailure>, revision: u64) {
     let key = format!("{lane}:{session}");
     let result = retry_state(home, true, |states| {
         if let Some(reason) = failure {
@@ -623,45 +625,48 @@ mod tests {
         }).collect()
     }
 
-    #[test]
-    fn account_changes_release_persisted_backoff_and_restart_failure_count() {
+    #[tokio::test]
+    async fn account_changes_release_persisted_backoff_and_restart_failure_count() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         let other = tempfile::tempdir().unwrap();
         for _ in 0..4 {
             summary_attempt_finished_for_agent(home.path(), "session", "async", "worker",
-                Some(SummaryFailure::UtilityReason(UtilityFailure::Execution)));
+                Some(SummaryFailure::UtilityReason(UtilityFailure::Execution))).await;
         }
-        assert!(!summary_retry_ready(home.path(), "session", "async"));
+        assert!(!summary_retry_ready(home.path(), "session", "async").await);
         std::fs::write(other.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
-        assert!(!summary_retry_ready(home.path(), "session", "async"));
-        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
-        assert!(summary_retry_ready(home.path(), "session", "async"));
+        assert!(!summary_retry_ready(home.path(), "session", "async").await);
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='fixture'\napi_key='fixture-key'\n").unwrap();
+        assert!(summary_retry_ready(home.path(), "session", "async").await);
         summary_attempt_finished_for_agent(home.path(), "session", "async", "worker",
-            Some(SummaryFailure::UtilityReason(UtilityFailure::NotLoggedIn)));
+            Some(SummaryFailure::UtilityReason(UtilityFailure::NotLoggedIn))).await;
         let rows = background_failures(home.path()).unwrap();
         assert_eq!(rows["failures"][0]["count"], 1);
         let states: RetryMap = serde_json::from_slice(&std::fs::read(home.path().join("session_summary_retry.json")).unwrap()).unwrap();
         assert_eq!(states["async:session"].next_retry_at - states["async:session"].last_attempt_at, 60);
     }
 
-    #[test]
-    fn unrelated_config_write_keeps_title_backoff_and_bad_reads_deny() {
+    #[tokio::test]
+    async fn unrelated_config_write_keeps_title_backoff_and_bad_reads_deny() {
         let home = tempfile::tempdir().unwrap();
-        summary_attempt_finished(home.path(), "s", "title", Some(SummaryFailure::Utility));
-        std::fs::write(home.path().join("config.toml"), "[dashboard]\ntheme='dark'\n").unwrap();
-        assert!(!summary_retry_ready(home.path(), "s", "title"));
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        summary_attempt_finished(home.path(), "s", "title", Some(SummaryFailure::Utility)).await;
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n[dashboard]\ntheme='dark'\n").unwrap();
+        assert!(!summary_retry_ready(home.path(), "s", "title").await);
         std::fs::write(home.path().join("config.toml"), "[broken").unwrap();
-        assert!(!summary_retry_ready(home.path(), "s", "title"));
+        assert!(!summary_retry_ready(home.path(), "s", "title").await);
     }
 
-    #[test]
-    fn utility_reason_survives_persistence_without_provider_secrets() {
+    #[tokio::test]
+    async fn utility_reason_survives_persistence_without_provider_secrets() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         let raw = "authentication_failed: credential=private-fixture-credential prompt=private-conversation";
         let reason = UtilityFailure::from_error(raw);
         assert_eq!(reason, UtilityFailure::NotLoggedIn);
         summary_attempt_finished_for_agent(home.path(), "private-session", "compression", "worker",
-            Some(SummaryFailure::UtilityReason(reason)));
+            Some(SummaryFailure::UtilityReason(reason))).await;
         let raw_state = std::fs::read_to_string(home.path().join("session_summary_retry.json")).unwrap();
         assert!(!raw_state.contains("private-fixture-credential"));
         assert!(!raw_state.contains("private-conversation"));
@@ -672,13 +677,14 @@ mod tests {
         assert_eq!(row["job"], "compression");
         assert!(row["last_time"].as_i64().unwrap() > 0);
         assert!(!status.to_string().contains("private-session"));
-        summary_attempt_finished_for_agent(home.path(), "private-session", "compression", "worker", None);
+        summary_attempt_finished_for_agent(home.path(), "private-session", "compression", "worker", None).await;
         assert_eq!(background_failures(home.path()).unwrap()["failures"], serde_json::json!([]));
     }
 
     #[test]
     fn background_status_refuses_corrupt_state() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         std::fs::write(home.path().join("session_summary_retry.json"), "not JSON").unwrap();
         assert!(background_failures(home.path()).is_err());
     }
@@ -788,6 +794,7 @@ mod tests {
     #[tokio::test]
     async fn busy_retry_lock_is_not_ready_without_waiting_for_release() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         let path = home.path().join("session_summary_retry.json");
         let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -839,62 +846,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retry_schedule_is_bounded_and_persists_across_reads() {
+    #[tokio::test]
+    async fn retry_schedule_is_bounded_and_persists_across_reads() {
         let home = tempfile::tempdir().unwrap();
-        assert!(summary_retry_ready(home.path(), "session", "async"));
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        assert!(summary_retry_ready(home.path(), "session", "async").await);
         for (failures, delay) in [(1, 600), (2, 3600), (3, 21600), (4, 86400), (100, 86400)] {
             assert_eq!(summary_retry_delay(failures), delay);
         }
-        summary_attempt_finished(home.path(), "session", "async", Some(SummaryFailure::Utility));
-        assert!(!summary_retry_ready(home.path(), "session", "async"));
+        summary_attempt_finished(home.path(), "session", "async", Some(SummaryFailure::Utility)).await;
+        assert!(!summary_retry_ready(home.path(), "session", "async").await);
         let path = home.path().join("session_summary_retry.json");
         let states: RetryMap = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(states["async:session"].failures, 1);
         assert!(states["async:session"].next_retry_at > chrono::Utc::now().timestamp());
-        summary_attempt_finished(home.path(), "session", "async", None);
-        assert!(summary_retry_ready(home.path(), "session", "async"));
+        summary_attempt_finished(home.path(), "session", "async", None).await;
+        assert!(summary_retry_ready(home.path(), "session", "async").await);
         std::fs::write(&path, "broken state").unwrap();
-        assert!(!summary_retry_ready(home.path(), "session", "async"));
+        assert!(!summary_retry_ready(home.path(), "session", "async").await);
     }
 
-    #[test]
-    fn corrupt_retry_state_is_replaced_on_next_persist() {
+    #[tokio::test]
+    async fn corrupt_retry_state_is_replaced_on_next_persist() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         let path = home.path().join("session_summary_retry.json");
         std::fs::write(&path, "broken state").unwrap();
-        assert!(!summary_retry_ready(home.path(), "session", "async"));
-        summary_attempt_finished(home.path(), "session", "async", Some(SummaryFailure::Utility));
+        assert!(!summary_retry_ready(home.path(), "session", "async").await);
+        summary_attempt_finished(home.path(), "session", "async", Some(SummaryFailure::Utility)).await;
         let states: RetryMap = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(states.len(), 1);
         assert_eq!(states["async:session"].failures, 1);
     }
 
-    #[test]
-    fn retry_state_persistence_prunes_stale_entries() {
+    #[tokio::test]
+    async fn retry_state_persistence_prunes_stale_entries() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         let path = home.path().join("session_summary_retry.json");
         let now = chrono::Utc::now().timestamp();
         let mut states = RetryMap::new();
         states.insert("stale:session".into(), RetryState { failures: 1, next_retry_at: now - RETRY_STATE_MAX_AGE_SECONDS - 1, ..Default::default() });
         states.insert("recent:session".into(), RetryState { failures: 2, next_retry_at: now - 10, ..Default::default() });
         std::fs::write(&path, serde_json::to_vec(&states).unwrap()).unwrap();
-        summary_attempt_finished(home.path(), "write", "async", None);
+        summary_attempt_finished(home.path(), "write", "async", None).await;
         let states: RetryMap = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(!states.contains_key("stale:session"));
         assert!(states.contains_key("recent:session"));
     }
 
-    #[test]
-    fn retry_state_persistence_caps_entries_by_oldest_retry_time() {
+    #[tokio::test]
+    async fn retry_state_persistence_caps_entries_by_oldest_retry_time() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         let path = home.path().join("session_summary_retry.json");
         let now = chrono::Utc::now().timestamp();
         let states: RetryMap = (0..=RETRY_STATE_MAX_ENTRIES)
             .map(|i| (format!("session:{i}"), RetryState { failures: 1, next_retry_at: now + i as i64, ..Default::default() }))
             .collect();
         std::fs::write(&path, serde_json::to_vec(&states).unwrap()).unwrap();
-        summary_attempt_finished(home.path(), "write", "async", None);
+        summary_attempt_finished(home.path(), "write", "async", None).await;
         let states: RetryMap = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(states.len(), RETRY_STATE_MAX_ENTRIES);
         assert!(!states.contains_key("session:0"));

@@ -23,6 +23,8 @@ DuDuClaw 的帳號輪替對 API 認證資料做的是同一件事——自動、
 
 若驗證環境不能自動載入主機登入或供應商環境金鑰，請在該環境的 `config.toml` 設定 `[account_loading] inherit_host_credentials = false`。明確指定的帳號認證資料仍可使用。適用範圍與錯誤處理見[使用明確指定的帳號池驗證](../../guides/zh-TW/isolated-validation.md)。
 
+一般聊天在帳號設定檔不存在、無法讀取、格式錯誤或帳號欄位無法解析時，也會以 `account_config_unavailable` 停止回覆，明確請管理員修正；帳號、模型、執行環境及直接 API 備援都不會繞過這項拒絕。只有設定有效、未設定帳號或帳號清單為空，且 `inherit_host_credentials` 允許時，才保留預設登入備援。摘要與標題的重試判斷包含已解析憑證的不可逆摘要，因此更新 `secret://` 引用背後的值也能解除等待，一般設定變更則不會。輪替日誌不寫入原始憑證或帳號識別資料。
+
 系統支援兩種 API 認證資料：
 
 **OAuth Session** — 連結到訂閱方案（Pro、Team、Max）。通常包含月度免費 API 呼叫配額。它們是「回饋卡」（優先使用）。

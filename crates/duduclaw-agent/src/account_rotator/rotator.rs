@@ -8,11 +8,18 @@ impl AccountRotator {
         Self {
             accounts: Arc::new(RwLock::new(Vec::new())),
             inherit_host_credentials: AtomicBool::new(true),
+            loaded_credential_fingerprint: std::sync::RwLock::new(None),
             strategy,
             round_robin_index: Arc::new(RwLock::new(0)),
             cooldown_seconds,
             probe_base_url: ANTHROPIC_API_BASE.to_string(),
         }
+    }
+
+    /// Irreversible revision of the material resolved by the last successful load.
+    /// Never expose this digest in diagnostics. Broken credentials have no revision.
+    pub fn credential_fingerprint(&self) -> Option<[u8; 32]> {
+        *self.loaded_credential_fingerprint.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Point the credential health probe at a different API base.
@@ -36,6 +43,7 @@ impl AccountRotator {
         home_dir: &Path,
         detector: impl FnOnce() -> Option<Account> + Send + 'static,
     ) -> Result<usize, String> {
+        *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = None;
         let config_path = home_dir.join("config.toml");
         let config = async {
             let content = match tokio::fs::read_to_string(&config_path).await {
@@ -47,6 +55,7 @@ impl AccountRotator {
             // the diagnostic actionable without returning the source text.
             let table: toml::Table = content.parse()
                 .map_err(|_| "Failed to parse account config.toml".to_string())?;
+            super::load::validate_account_config(&table)?;
             let inherit = host_credentials_policy(&table)?;
             Ok((table, inherit))
         }.await;
@@ -76,17 +85,15 @@ impl AccountRotator {
                         // it (the old behavior) hid a wrong/rotated `.keyfile`
                         // behind a silently smaller pool.
                         let broken =
-                            api_key.is_empty() && has_nonempty_field(acc_table, API_KEY_ENC_FIELDS);
+                            api_key.is_empty();
                         if broken {
                             warn!(
                                 account = %account_log_id(id),
-                                reason = "api_key_enc present but decrypted to nothing",
+                                reason = "API credential unavailable",
                                 "Account credential is BROKEN — it will never be selected. \
                                  Check `~/.duduclaw/.keyfile` (was it regenerated or copied \
                                  from another machine?) and re-save this account's API key."
                             );
-                        } else if api_key.is_empty() {
-                            continue;
                         }
                         let provider = acc_table
                             .get("provider")
@@ -151,11 +158,12 @@ impl AccountRotator {
                         let token_usable =
                             oauth_token.as_ref().is_some_and(|t| !t.trim().is_empty());
                         let broken =
-                            !token_usable && has_nonempty_field(acc_table, OAUTH_TOKEN_ENC_FIELDS);
+                            !token_usable && (has_nonempty_field(acc_table, OAUTH_TOKEN_ENC_FIELDS)
+                                || super::load::has_secret_reference(acc_table));
                         if broken {
                             warn!(
                                 account = %account_log_id(id),
-                                reason = "oauth_token_enc present but decrypted to nothing",
+                                reason = "OAuth credential unavailable",
                                 "Account credential is BROKEN — it will never be selected. \
                                  Check `~/.duduclaw/.keyfile` (was it regenerated or copied \
                                  from another machine?) and re-save this account's token \
@@ -226,6 +234,11 @@ impl AccountRotator {
         if loaded.is_empty()
             && let Some(api) = table.get("api").and_then(|v| v.as_table()) {
                 let api_key = resolve_api_key(home_dir, api).await;
+                if api_key.is_empty() && super::load::has_secret_reference(api) {
+                    self.accounts.write().await.clear();
+                    self.inherit_host_credentials.store(false, Ordering::Relaxed);
+                    return Err("Account credential unavailable".into());
+                }
                 if !api_key.is_empty() {
                     loaded.push(Account {
                         id: "main".to_string(),
@@ -317,7 +330,9 @@ impl AccountRotator {
 
         info!(total = count, oauth = oauth_count, api_key = apikey_count, strategy = ?self.strategy, "Accounts loaded");
         let mut accounts = self.accounts.write().await;
+        let fingerprint = super::load::resolved_credential_fingerprint(&table, &loaded, inherit_host_credentials);
         *accounts = loaded;
+        *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = fingerprint;
         self.inherit_host_credentials.store(inherit_host_credentials, Ordering::Relaxed);
         Ok(count)
     }
