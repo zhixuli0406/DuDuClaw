@@ -96,7 +96,9 @@ pub(crate) fn is_enterprise_only_method(method: &str) -> bool {
     if method.split('.').take(2).eq(["me", "google"]) || method == "agents.primary_owner_set" { return true; }
     if matches!(method, "agents.main_access.get" | "agents.main_access.set") { return true; }
     if matches!(method, "templates.self_create.get" | "templates.self_create.set_settings"
-        | "templates.self_create.preview" | "templates.self_create.open" | "templates.self_create.close") {
+        | "templates.self_create.preview" | "templates.self_create.open" | "templates.self_create.close"
+        | "me.self_create.status" | "me.self_create.templates" | "me.self_create.create"
+        | "me.self_create.list" | "me.self_create.delete") {
         return true;
     }
     // Existing MFA recovery must remain available after an edition downgrade.

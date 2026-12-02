@@ -683,12 +683,13 @@ impl MethodHandler {
         // G12: members always add one seat, even when they have a Personal avatar.
         let own_admission = match batch_admission {
             Some(admission) => {
-                if self.seat_refusal_under(admission, 1, None).await.is_some() {
-                    return Err("self_create_company_full".into());
+                if let Some(refusal) = self.seat_refusal_under(admission, 1, None).await {
+                    return Err(super::agents_basic::member_seat_refusal_code(&refusal).into());
                 }
                 None
             }
-            None => Some(self.admit_agent_seats(1, None).await.map_err(|_| "self_create_company_full")?),
+            None => Some(self.admit_agent_seats(1, None).await
+                .map_err(|refusal| super::agents_basic::member_seat_refusal_code(&refusal))?),
         };
         let admission = own_admission.as_ref().or(batch_admission).ok_or("self_create_retry")?;
         let live = duduclaw_core::agent_seats::seat_holders(self.home_dir())

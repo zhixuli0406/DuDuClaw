@@ -1,4 +1,4 @@
-//! P4 creation core. P5 wires the browser RPC to this ordered gate sequence.
+//! Creation core: the browser RPC delegates to this ordered gate sequence.
 use duduclaw_auth::{acl::ContextOrigin, UserContext, UserRole, UserStatus};
 use serde_json::{json, Value};
 use crate::{company_templates as company, google_signin::avatar::AvatarCreation,
@@ -11,16 +11,21 @@ pub(crate) fn enabled_settings(home: &std::path::Path) -> Result<Settings, Strin
     Ok(settings)
 }
 
+pub(crate) fn require_browser(ctx: &UserContext) -> Result<(), &'static str> {
+    if ctx.origin != ContextOrigin::DashboardSession || ctx.member_key_id.is_some()
+        || ctx.user_id == "system" || ctx.user_id.is_empty()
+        || ctx.user_id.split_once(':').is_some_and(|(kind, _)| matches!(kind, "agent" | "ai" | "system")) {
+        return Err("self_create_browser_only");
+    }
+    Ok(())
+}
+
 impl MethodHandler {
     /// Rust-only entry point; takes the server's context, never an actor in JSON.
     /// Returns fixed codes only. The P5 adapter adds the protected-mode alternative.
     pub(crate) async fn create_member_employee(&self, params: &Value, ctx: &UserContext) -> Result<Value, String> {
         // G11, edition, G14, current member, enabled settings, G15: no refusal audit.
-        if ctx.origin != ContextOrigin::DashboardSession || ctx.member_key_id.is_some()
-            || ctx.user_id == "system" || ctx.user_id.is_empty()
-            || ctx.user_id.split_once(':').is_some_and(|(kind, _)| matches!(kind, "agent" | "ai" | "system")) {
-            return Err("self_create_browser_only".into());
-        }
+        require_browser(ctx)?;
         if self.resolve_edition_profile().await.is_personal() { return Err("enterprise_edition_required".into()); }
         if crate::runtime_readiness::isolation_active() { return Err("self_create_protected_mode".into()); }
         let db = self.user_db().await.ok_or("self_create_ineligible")?;
@@ -117,6 +122,9 @@ impl MethodHandler {
 
 pub(crate) fn public_error(code: &str) -> &'static str {
     match code {
+        "self_create_browser_only" => "self_create_browser_only",
+        "self_create_rate_limited" => "self_create_rate_limited",
+        "self_create_name_invalid" => "self_create_name_invalid",
         "enterprise_edition_required" => "enterprise_edition_required",
         "self_create_disabled" => "self_create_disabled",
         "self_create_ineligible" => "self_create_ineligible",

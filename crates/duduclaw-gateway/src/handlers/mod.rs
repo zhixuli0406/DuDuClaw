@@ -69,6 +69,7 @@ mod templates_rpc;
 mod templates_create;
 mod templates_library;
 mod self_create_admin_rpc;
+mod self_create_member_rpc;
 mod agents_ops;
 mod main_agent_access;
 mod autonomy_rpc;
@@ -836,6 +837,12 @@ impl MethodHandler {
             if let Err(e) = acl::require_role(ctx, role) {
                 return WsFrame::error_response("", &e);
             }
+        }
+
+        // Gateway-owned member creation: unknown methods cannot fall through
+        // to an extension, even for an Admin. Only explicitly registered RPCs run.
+        if self_create_member_rpc::owns(method) {
+            return boxed_frame(|| self.handle_self_create_member(method, params, ctx)).await;
         }
 
         if let Some(request) = credential_request {
