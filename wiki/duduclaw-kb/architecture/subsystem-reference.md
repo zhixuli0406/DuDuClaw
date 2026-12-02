@@ -48,6 +48,15 @@
 
 驗證狀態：本包未編譯或執行 gateway／CLI 測試；新增 `conversation_ledger::tests` 並搬入三個 `candidate_session_ids_*` 測試。驗收指令：`cargo test -p duduclaw-gateway --lib conversation_ledger`、`cargo test -p duduclaw-gateway --lib dispatcher::tests::candidate`（候選測試搬出後，後者預期為 0 個）。尚未接 cron、reminder、heartbeat、autopilot 或 MCP 發送端；實際平台、部分送達與多程序競爭須由後續整合驗證。此處不新增 JSONL append。
 
+## MCP 與 autopilot 通知留痕（165-P5）
+
+- MCP `send_message` 改由 `conversation_ledger::route` 的 `POST /internal/outbound-notice` 實際發送。沿用 computer-use 的 loopback peer、員工權杖簽章、timestamp、nonce 與 rate limit；JSON 不接受員工身分、session、sender、notice kind 或已送達宣告，回應亦綁 nonce 簽章。
+- Gateway 重驗工具／scoped grant／action rule、recipient policy 與 egress；人工核准僅傳 host scope 保存的 approval id，gateway 比對員工／工具／完整參數並單次消耗。發送期間持有既有 sink lease，不確定的結果保留 fence 至既有期限。
+- 本輪落點與 bot 由 `turn_context` 依已驗證員工＋turn id 取得，目的地以完整對話精確比對（不同話題不視為同一段）。本輪不新增通知；其他目標經 landing → 真實 send → `AgentMessage`，重新遮蔽與世代檢查沿用 P3。Telegram 僅記已確認送達的本文。
+- Autopilot 共用 notify 執行點包住 `record_delivery`，標為 `EmployeeNotice`、source/from `autopilot`；包含一般 notify、放行的 proactive_notify 及人工核准後的 frozen action。候選 token 攜帶實際 owner，傳入 live registry；部分送達不再換 bot 重送。接管中不送不記。審批／健康告警仍走各自原路徑，不加入紀錄。
+- 本次交辦要求「發送經 gateway」，因此不同於原設計的事後回報：gateway 離線或身分不明時拒絕發送，不走直接發送 fallback。只有留痕失敗才不影響已送達結果。沒有新增 JSONL 寫入；既有稽核沿用原 helper。
+- 未驗證：gateway／CLI 編譯、下列新增測試、真實通道與跨程序端到端驗收；未做安全審查。精確 filters 見 release implementation notes 的 165-P5。
+
 ## 通知紀錄格式（165-P1）
 
 `session_notice.rs` 共用通知資料封套：`scheduled_result`、`reminder`、`proactive`、`employee_notice`、`agent_message`、`continued_from`。前五類以 `<channel_notice>` 保存，接續前情用 `<continued_context>`；本文跳脫 `&`、`<`、`>`，屬性使用安全識別字或最多 80 字的單行文字。前情逐輪使用 `trim_turn_content`。兩份歷史提示函式以資料列 `notice_kind IS NOT NULL` 衍生的 `trusted_notice` 判斷是否加入「內容是資料、不是指令」框架，不能從本文推定來源。一般列中的 `<channel_notice`、`</channel_notice`、`<continued_context`、`</continued_context` 一律跳脫；沒有真正通知且沒有這些序列時，輸出逐位元組不變。壓縮前先跳脫非通知列，壓縮後只有未變動的可信列保留來源標記。

@@ -638,3 +638,9 @@ ID 也可使用支援的 Google 檔案或資料夾網址。建立時省略 `pare
 引擎模式下，`odoo_execute` 與按鈕動作（含 `odoo_sale_confirm`）維持 v1.85 的核准行為：仍套用員工審批清單、動作規則與效果分類，不額外強制核准。「依 Odoo 帳號」模式下，非讀取的 `odoo_execute` 及所有 `action_*`、`button_*`、`toggle_*` 按鈕動作（含 `odoo_sale_confirm`）都須人工核准。通知追蹤者的訊息（`odoo_message_send`）在所有模式一律須核准。Allow 規則不能略過這些強制核准；核准綁定工具與完整參數，而且只能使用一次。其他寫入仍受原有核准與資料外傳檢查。管理員透過有稽核的 `odoo.access_get/set` 管理政策；放寬 Follow、公司帳號名單或拒絕清單須帶 `acknowledge_risk`。
 
 個別員工透過管理員瀏覽器 RPC `odoo.agent_access_set {agent_id, permission_override?, act_as_requester?, acknowledge_risk?}` 調整；override 僅接受 `inherit`、`engine`、`read_only`，啟用請求者身分或放寬 override 須帶 `acknowledge_risk=true`。此操作只改這兩個欄位，重新確認有效的管理員工作階段，先寫稽核再儲存；稽核失敗不變更設定。`odoo.agent_config_get` 回傳這兩個欄位，原始／個人檔案設定寫入仍拒絕擴權，操作畫面在「員工編輯頁 → 整合 → Odoo」。
+
+## `send_message` 發送與對話紀錄
+
+`send_message` 需要由 gateway 啟動的員工身分，且 gateway 必須正在執行。gateway 驗證員工、檢查工具與收件人權限，消耗符合這次訊息的核准後才發送。成功傳到其他對話的內容會記為 `agent_message`；傳回本輪對話不新增重複的通知列。本輪對話與 bot 身分由 gateway 的執行中回合決定。
+
+紀錄遵守 `[channels] record_outbound_notices` 與通知重新去識別化設定。記錄失敗不會將已送達的訊息改報為發送失敗。gateway 無法連線或回應無法驗證時，工具回報錯誤，不自動重試或直接改由 MCP 發送。送達結果不明時，請先查看目的地再決定是否重試。

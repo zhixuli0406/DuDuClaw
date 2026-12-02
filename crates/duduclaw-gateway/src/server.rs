@@ -2451,6 +2451,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 mq_for_autopilot,
                 ap_rx,
             )
+            .with_registry(handler.registry().clone())
             .with_proactive_gate(proactive_gate)
             .with_tick_hub(tick_hub);
             // v1.82 (security): attach the real ApprovalBroker so rules with
@@ -3631,6 +3632,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         crate::egress_guard::RouteState::new(home_dir.clone()),
     )));
     app = app.merge(crate::credential_declaration::router(home_dir.clone()));
+    app = app.merge(crate::conversation_ledger::route::router(
+        home_dir.clone(), state.handler.registry().clone(),
+    ));
     // ── Document knowledge base (internal) ────────────────────────
     // `POST /api/internal/knowledge` behind the read-only `knowledge_*` MCP
     // tools: same loopback + signed-identity authentication as the

@@ -701,12 +701,17 @@ pub(crate) async fn resolve_agent_channel_token_owner_via_reports_to(
 /// is exactly the one the user has talked to. Callers should try each
 /// candidate in order until one send succeeds.
 pub async fn channel_dm_token_candidates(home_dir: &Path, channel: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    channel_dm_token_candidates_with_owners(home_dir, channel).await.into_iter().map(|(_, token)| token).collect()
+}
+
+/// Preserve the bot owner alongside each candidate for outbound history routing.
+pub(crate) async fn channel_dm_token_candidates_with_owners(home_dir: &Path, channel: &str) -> Vec<(Option<String>, String)> {
+    let mut out: Vec<(Option<String>, String)> = Vec::new();
     if let Some(field) = crate::otp_delivery::token_field(channel) {
         // No `is_empty` guard: the resolver cannot hand back an empty token
         // (WP-H1 — `Secret::new` refuses the empty string).
         if let Some(tok) = read_encrypted_config_field(home_dir, "channels", field).await {
-            out.push(tok);
+            out.push((None, tok));
         }
     }
     let agents_dir = home_dir.join("agents");
@@ -724,8 +729,8 @@ pub async fn channel_dm_token_candidates(home_dir: &Path, channel: &str) -> Vec<
     for id in ids {
         if let Some(tok) = read_agent_channel_token(home_dir, &id, channel, &sm_cfg).await {
             let tok = tok.expose_owned();
-            if !out.contains(&tok) {
-                out.push(tok);
+            if !out.iter().any(|(_, existing)| existing == &tok) {
+                out.push((Some(id.clone()), tok));
             }
         }
     }

@@ -659,3 +659,9 @@ Engine は `allowed_models` の正確な対象と `allowed_actions` の `activit
 Engine モードでは、`odoo_execute` とボタン操作（`odoo_sale_confirm` を含む）の承認動作は v1.85 と同じです。従業員の承認リスト、操作ルール、効果分類は引き続き適用し、追加の強制承認はありません。「Odoo アカウントに従う」モードでは、読み取り以外の `odoo_execute` とすべての `action_*`、`button_*`、`toggle_*` 操作（`odoo_sale_confirm` を含む）に人の承認が必要です。フォロワーへのメッセージ（`odoo_message_send`）は全モードで常に承認が必要です。Allow ルールではこれらの強制承認を省略できず、承認はツールと正確な引数に結び付き、一度だけ使えます。ほかの書き込みも既存の承認・データ送信チェックを受けます。管理者は監査付き `odoo.access_get/set` で管理し、Follow・会社アカウント一覧・拒否リストの権限拡大には `acknowledge_risk` が必要です。
 
 従業員ごとの変更には管理者のブラウザー RPC `odoo.agent_access_set {agent_id, permission_override?, act_as_requester?, acknowledge_risk?}` を使います。override は `inherit`、`engine`、`read_only` のみ受け付け、依頼者の ID の有効化や制限の緩和には `acknowledge_risk=true` が必要です。この 2 項目だけを変更し、有効な管理者セッションを再確認して書き込み前に監査します。監査失敗時は変更しません。`odoo.agent_config_get` は両項目を返し、生の設定やプロフィールの書き込みでは権限拡大を拒否します。操作画面は「スタッフ編集 → 連携 → Odoo」にあります。
+
+## `send_message` の配信と会話履歴
+
+`send_message` には gateway が起動した社員の身元と、稼働中の gateway が必要です。gateway は社員を認証し、ツールと宛先の権限を確認して、該当するメッセージの承認を消費してから送信します。別の会話への送信に成功すると `agent_message` として記録します。現在の会話への送信では通知を重複追加しません。会話と bot の身元は gateway の実行中ターンから決定します。
+
+履歴は `[channels] record_outbound_notices` と通知の再匿名化設定に従います。履歴への記録失敗によって、配信済みメッセージを送信失敗と報告することはありません。gateway に接続できない場合や応答を検証できない場合はエラーを返し、自動再試行や MCP からの直接送信は行いません。配信結果が不明な場合は、再試行前に宛先を確認してください。

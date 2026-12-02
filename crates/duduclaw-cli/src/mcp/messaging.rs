@@ -3,8 +3,8 @@ use super::*;
 pub(crate) async fn handle_send_message(
     params: &Value,
     home_dir: &Path,
-    http: &reqwest::Client,
-    _agent_id: &str,
+    _http: &reqwest::Client,
+    agent_id: &str,
 ) -> Value {
     let channel = params.get("channel").and_then(|v| v.as_str()).unwrap_or("");
     let chat_id = params.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -14,28 +14,64 @@ pub(crate) async fn handle_send_message(
         return super::egress_gate::pre_dispatch_error("Error: channel, chat_id, and text are required");
     }
 
-    // Delegate to the unified `channel_sender::resolve_channel_target` +
-    // `create_sender` path via `reminder_scheduler::send_channel_message`
-    // (same shared implementation `autopilot_engine`'s `notify` action now
-    // uses) — supports every bot-pushable channel
-    // (telegram/line/discord/slack/whatsapp/feishu/googlechat/teams/wecom/
-    // dingtalk), not just the original hardcoded telegram/line/discord
-    // three. WebChat is refused inside `resolve_channel_target`: it's a
-    // session-scoped WebSocket connection with no persistent bot identity a
-    // stateless MCP call can deliver into.
-    // B11: a message back into the conversation that came through an
-    // employee's own bot / app goes out through that bot / app.
-    let sender = duduclaw_gateway::claude_runner::reply_sender_for(channel, chat_id);
-    let result = duduclaw_gateway::reminder_scheduler::send_channel_message_as(
-        home_dir,
-        http,
-        channel,
-        chat_id,
-        text,
-        sender.as_deref(),
-    )
-    .await.map(|()| "Message sent successfully.".to_string()).map_err(|e| e.to_string());
-    sink_result(result)
+    let request = duduclaw_gateway::conversation_ledger::route::Request {
+        op: "send_message".into(), arguments: params.clone(),
+        turn_id: crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_TURN_ID).ok(),
+        approval_id: super::approval::take_message_approval(),
+    };
+    sink_result(send_via_gateway(home_dir, agent_id, &request).await
+        .map(|()| "Message sent successfully.".to_string()))
+}
+
+async fn send_via_gateway(home: &Path, agent: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> Result<(), String> {
+    let local_error = || {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
+        "無法驗證發送訊息的員工身分或請求，訊息尚未送出。".to_string()
+    };
+    let key = crate::mcp_isolation_identity::var(duduclaw_core::ENV_MCP_API_KEY).map_err(|_| local_error())?;
+    let token = crate::mcp_isolation_identity::var(duduclaw_core::ENV_AGENT_TOKEN).map_err(|_| local_error())?;
+    post_message(home, agent, &key, &token, request).await
+}
+
+async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> Result<(), String> {
+    use duduclaw_gateway::conversation_ledger::route::{ROUTE, RESPONSE_HEADER, MAX_BODY_BYTES};
+    let local_error = || {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
+        "無法驗證發送訊息的員工身分或請求，訊息尚未送出。".to_string()
+    };
+    if key.is_empty() || token.is_empty() || !duduclaw_core::is_valid_agent_id(agent) { return Err(local_error()); }
+    let bytes = serde_json::to_vec(request).map_err(|_| local_error())?;
+    if bytes.len() > MAX_BODY_BYTES { return Err(local_error()); }
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
+    let nonce: [u8; 16] = rand::random();
+    let (port, _) = duduclaw_core::gateway_port_for_home(home);
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(120)).build().map_err(|_| local_error())?;
+    let mut post = client.post(format!("http://127.0.0.1:{port}{ROUTE}")).header("Content-Type", "application/json");
+    for (name, value) in super::computer_use_client::signed_headers(&key, agent, &token, timestamp, &nonce, &bytes) {
+        post = post.header(name, value);
+    }
+    // No direct-send fallback or retry: a lost reply may follow a real send.
+    let mut response = post.body(bytes).send().await.map_err(|_| "無法確認 gateway 是否已送出訊息；請先查看對話，避免重複發送。".to_string())?;
+    if !response.status().is_success() { return Err("gateway 拒絕訊息發送請求。".into()); }
+    let signature = response.headers().get(RESPONSE_HEADER).and_then(|v| v.to_str().ok())
+        .ok_or("gateway 回應缺少簽章。")?.to_owned();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "gateway 回應未完整收到。")? {
+        if bytes.len() + chunk.len() > 8192 { return Err("gateway 回應過大。".into()); }
+        bytes.extend_from_slice(&chunk);
+    }
+    interpret_message_response(key, agent, token, &hex::encode(nonce), &bytes, &signature)
+}
+
+fn interpret_message_response(key: &str, agent: &str, token: &str, nonce: &str, bytes: &[u8], signature: &str) -> Result<(), String> {
+    use duduclaw_gateway::conversation_ledger::route::RESPONSE_DOMAIN;
+    if !duduclaw_core::verify_internal_request_signature(key.as_bytes(), agent, token,
+        RESPONSE_DOMAIN, nonce, bytes, signature) { return Err("gateway 回應無法驗證。".into()); }
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| "gateway 回應格式錯誤。")?;
+    if value["ok"] == true { return Ok(()); }
+    if value["not_dispatched"] == true { duduclaw_gateway::egress_client::builtin_not_dispatched(); }
+    Err("訊息未能確認送達；請確認員工權限、收件人核准與通道狀態。".into())
 }
 
 pub(crate) async fn handle_web_search(params: &Value, http: &reqwest::Client) -> Value {
@@ -239,5 +275,56 @@ mod delivery_tests {
             assert_eq!(out["isError"], true);
             assert!(!out["content"][0]["text"].as_str().unwrap().contains("successfully"));
         }
+    }
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    #[test]
+    fn gateway_success_requires_response_signature_for_this_employee_and_nonce() {
+        use duduclaw_gateway::conversation_ledger::route::RESPONSE_DOMAIN;
+        let bytes = br#"{"ok":true}"#;
+        let signature = duduclaw_core::internal_request_signature(b"key", "bot", "token", RESPONSE_DOMAIN, "nonce", bytes);
+        assert!(interpret_message_response("key", "bot", "token", "nonce", bytes, &signature).is_ok());
+        assert!(interpret_message_response("key", "other", "token", "nonce", bytes, &signature).is_err());
+        assert!(interpret_message_response("key", "bot", "token", "other", bytes, &signature).is_err());
+        assert!(interpret_message_response("key", "bot", "token", "nonce", br#"{"ok":false}"#, &signature).is_err());
+    }
+
+    #[tokio::test]
+    async fn offline_gateway_never_reports_success_or_falls_back_to_direct_send() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        std::fs::write(home.path().join("config.toml"), format!("[gateway]\nport={port}\n")).unwrap();
+        let request = duduclaw_gateway::conversation_ledger::route::Request {
+            op: "send_message".into(), arguments: serde_json::json!({"channel":"telegram","chat_id":"42","text":"hi"}),
+            turn_id: None, approval_id: None,
+        };
+        let out = sink_result(post_message(home.path(), "bot", "key", "token", &request).await.map(|()| "sent".into()));
+        assert_eq!(out["isError"], true);
+        assert!(!home.path().join("sessions.db").exists());
+    }
+
+    #[tokio::test]
+    async fn message_approval_is_host_scoped_and_left_for_gateway_consumption() {
+        use duduclaw_gateway::approval::{ApprovalBroker, ApprovalStatus, action_grant::{ActionGrant, ACTION_GRANT_KEY}};
+        let home = tempfile::tempdir().unwrap();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        let mut payload = serde_json::json!({"name":"send_message","arguments":{"channel":"telegram","chat_id":"42","text":"hi"}});
+        let grant = ActionGrant::build("bot", "send_message", &payload);
+        payload[ACTION_GRANT_KEY] = grant.to_json();
+        let id = broker.request("bot", "mcp_call", "send", payload, 300).await.unwrap();
+        broker.decide(&id, true, "dashboard:test").await.unwrap();
+        super::super::approval::with_odoo_approval_call(async {
+            super::super::approval::consume_bound_approval(&broker, &id, &grant).await.unwrap();
+            assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Approved);
+            assert_eq!(super::super::approval::take_message_approval().as_deref(), Some(id.as_str()));
+            assert_eq!(super::super::approval::take_message_approval(), None);
+        }).await;
+        assert_eq!(super::super::approval::take_message_approval(), None);
     }
 }

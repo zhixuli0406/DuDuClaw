@@ -84,12 +84,20 @@ pub(crate) fn odoo_requires_approval(tool: &str, payload: &Value, mode: OdooAppr
 
 // Host-only proof, never a JSON flag. Each dispatch starts empty; a consumed
 // exact-call approval may authorize one matching execution in that call only.
+// Message approvals remain pending consumption until the gateway send point.
 tokio::task_local! {
+    static MESSAGE_APPROVAL: std::cell::RefCell<Option<String>>;
     static ODOO_APPROVAL: std::cell::RefCell<Option<duduclaw_gateway::approval::action_grant::ActionGrant>>;
 }
 
 pub(crate) async fn with_odoo_approval_call<F: std::future::Future>(future: F) -> F::Output {
-    ODOO_APPROVAL.scope(std::cell::RefCell::new(None), future).await
+    MESSAGE_APPROVAL.scope(std::cell::RefCell::new(None),
+        ODOO_APPROVAL.scope(std::cell::RefCell::new(None), future)).await
+}
+
+/// Host dispatch metadata, never read from tool arguments.
+pub(super) fn take_message_approval() -> Option<String> {
+    MESSAGE_APPROVAL.try_with(|cell| cell.borrow_mut().take()).ok().flatten()
 }
 
 fn record_odoo_approval(grant: &duduclaw_gateway::approval::action_grant::ActionGrant) {
@@ -106,6 +114,11 @@ pub(super) async fn consume_bound_approval(
     id: &duduclaw_gateway::approval::ApprovalId,
     grant: &duduclaw_gateway::approval::action_grant::ActionGrant,
 ) -> std::result::Result<(), duduclaw_gateway::approval::action_grant::GrantRefusal> {
+    // The gateway consumes send_message's exact grant at the actual send point.
+    if grant.tool == "send_message" {
+        return MESSAGE_APPROVAL.try_with(|cell| *cell.borrow_mut() = Some(id.as_str().to_owned()))
+            .map_err(|_| duduclaw_gateway::approval::action_grant::GrantRefusal::NotApproved);
+    }
     duduclaw_gateway::approval::action_grant::verify_and_consume(broker, id, grant).await?;
     record_odoo_approval(grant);
     Ok(())
