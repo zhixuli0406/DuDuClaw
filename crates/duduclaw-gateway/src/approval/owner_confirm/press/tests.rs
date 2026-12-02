@@ -222,7 +222,8 @@ async fn edit_retires_buttons_and_does_not_decide() {
     assert!(result.refused_reason.is_none());
     assert!(result.card_text.unwrap().contains("10 分鐘"));
     f.pending().await;
-    assert_eq!(receipts::owner_in_connection(&f.f.broker.store.conn.lock().await, &f.receipt.card_id).unwrap().status, "retired");
+    let conn = f.f.broker.connection_for_tests().lock().await;
+    assert_eq!(receipts::owner_in_connection(&*conn, &f.receipt.card_id).unwrap().status, "retired");
     f.refused("ok").await;
     f.refused("edit").await;
 }
