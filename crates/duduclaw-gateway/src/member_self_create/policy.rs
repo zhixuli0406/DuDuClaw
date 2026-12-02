@@ -9,13 +9,15 @@
 use std::collections::BTreeSet;
 
 use duduclaw_core::mcp_tool_scope::{tool_requires_scope, Scope, PERMISSION_GATED_TOOLS};
+use duduclaw_core::org_field_guard::{AGENT_ORG_FIELDS, AGENT_SECURITY_KEYS};
+use sha2::{Digest, Sha256};
 use toml::{Table, Value};
 
-use crate::company_templates::CompanyTemplate;
+use crate::company_templates::{CompanyTemplate, MAX_TEXT};
 
 /// G2/G4: authority grants forced off in assessment, application and verification.
 /// Restrictions such as native_sandbox and scoped_tools must survive unchanged.
-pub const FORCED_OFF: &[(&str, &str)] = &[
+const BASELINE_FORCED_OFF: &[(&str, &str)] = &[
     ("permissions", "can_create_agents"),
     ("capabilities", "system_operator"),
     ("capabilities", "os_native"),
@@ -25,6 +27,63 @@ pub const FORCED_OFF: &[(&str, &str)] = &[
     ("capabilities", "browser_via_bash"),
     ("capabilities", "git_credentials"),
 ];
+
+/// Derive coverage from the guard's authority lists, including future keys in
+/// any section. Unknown keys are rejected when present, never copied verbatim.
+fn authority_fields() -> impl Iterator<Item = (&'static str, &'static str)> {
+    AGENT_SECURITY_KEYS.iter().flat_map(|(section, keys)| {
+        keys.iter().map(move |key| (*section, *key))
+    }).chain(AGENT_ORG_FIELDS.iter().map(|key| ("agent", *key)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorityPolicy { Off, Name, Role, Status, ReportsTo, Department, AccountPool, Reject }
+
+fn authority_policy(section: &str, key: &str) -> AuthorityPolicy {
+    match (section, key) {
+        ("prompt", "cli_bare_mode") => AuthorityPolicy::Off,
+        ("agent", "name") => AuthorityPolicy::Name,
+        ("agent", "role") => AuthorityPolicy::Role,
+        ("agent", "status") => AuthorityPolicy::Status,
+        ("agent", "reports_to") => AuthorityPolicy::ReportsTo,
+        ("agent", "department") => AuthorityPolicy::Department,
+        ("model", "account_pool") => AuthorityPolicy::AccountPool,
+        _ => AuthorityPolicy::Reject,
+    }
+}
+
+fn forced_off_fields() -> Vec<(&'static str, &'static str)> {
+    BASELINE_FORCED_OFF.iter().copied().chain(authority_fields()
+        .filter(|(section, key)| authority_policy(section, key) == AuthorityPolicy::Off))
+        .collect()
+}
+
+fn reject_unsupported_authority(table: &Table) -> Result<()> {
+    for (name, key) in authority_fields() {
+        if authority_policy(name, key) == AuthorityPolicy::Reject
+            && section(table, name)?.is_some_and(|table| table.contains_key(key))
+        { return Err(PolicyViolation::InvalidPolicy); }
+    }
+    Ok(())
+}
+
+fn force_authority_fields(table: &mut Table, ctx: &PolicyContext<'_>) -> Result<()> {
+    reject_unsupported_authority(table)?;
+    for (section, key) in authority_fields() {
+        let value = match authority_policy(section, key) {
+            AuthorityPolicy::Off => false.into(),
+            AuthorityPolicy::Name => ctx.agent_name.into(),
+            AuthorityPolicy::Role => "specialist".into(),
+            AuthorityPolicy::Status => "active".into(),
+            AuthorityPolicy::ReportsTo => ctx.reports_to.unwrap_or("").into(),
+            AuthorityPolicy::Department => "".into(),
+            AuthorityPolicy::AccountPool => strings(ctx.account_pool.to_vec()),
+            AuthorityPolicy::Reject => continue,
+        };
+        section_mut(table, section)?.insert(key.into(), value);
+    }
+    Ok(())
+}
 
 pub const KEEPABLE_PERMISSIONS: &[&str] = &[
     "can_send_cross_agent", "can_schedule_tasks",
@@ -64,6 +123,8 @@ pub struct Assessment {
 /// administrator's preference, not a hard isolation boundary.
 pub struct PolicyContext<'a> {
     pub template: &'a CompanyTemplate,
+    /// Positive revision of the transaction-resolved template opening.
+    pub opening_revision: i64,
     pub kept_permissions: &'a [String],
     pub agent_name: &'a str,
     pub display_name: &'a str,
@@ -71,6 +132,32 @@ pub struct PolicyContext<'a> {
     pub account_pool: &'a [String],
     /// Zero adds no cap. Use DEFAULT_MONTHLY_LIMIT_CENTS for an absent setting.
     pub monthly_limit_cents: u64,
+}
+
+/// The owned, exact artifact accepted by `verify_final`, with SHA-256 digests
+/// of its bytes and trusted context. Only verification can construct this type.
+///
+/// Staging writers MUST accept only this type, write `content()` verbatim under
+/// the same template/opening/context revision lock used for verification, then
+/// atomically rename the staged file. No overlay may be applied after verification.
+/// A digest is a binding, not authorization or a replacement for that lock.
+#[must_use]
+pub struct VerifiedAgentToml {
+    content: String,
+    digest: String,
+    template_id: String,
+    template_revision: u64,
+    opening_revision: i64,
+    context_digest: String,
+}
+
+impl VerifiedAgentToml {
+    pub fn content(&self) -> &str { &self.content }
+    pub fn digest(&self) -> &str { &self.digest }
+    pub fn template_id(&self) -> &str { &self.template_id }
+    pub fn template_revision(&self) -> u64 { self.template_revision }
+    pub fn opening_revision(&self) -> i64 { self.opening_revision }
+    pub fn context_digest(&self) -> &str { &self.context_digest }
 }
 
 pub fn assess(template: &CompanyTemplate, kept: &[String]) -> Assessment {
@@ -90,7 +177,7 @@ pub fn assess_with_monthly_limit(
         Ok((limit, denied)) => Assessment {
             eligible: true,
             refusals: vec![],
-            forced_off: FORCED_OFF.iter().map(|(s, k)| format!("{s}.{k}"))
+            forced_off: forced_off_fields().iter().map(|(s, k)| format!("{s}.{k}"))
                 .chain(["capabilities.auto_approve_install".to_owned()])
                 .chain(KEEPABLE_PERMISSIONS.iter().filter(|k| !kept.iter().any(|v| v.as_str() == **k))
                     .map(|k| format!("permissions.{k}")))
@@ -120,11 +207,25 @@ pub fn apply(table: Table, ctx: &PolicyContext<'_>) -> Result<Table> {
 /// narrowing. This also preserves restrictions outside G1-G9 (approval rules,
 /// container limits, etc.), and refuses injected sections and future overlays.
 /// Exact equality is intentional: callers must not mutate policy after apply.
-pub fn verify_final(staged_toml: &str, ctx: &PolicyContext<'_>) -> Result<()> {
+pub fn verify_final(staged_toml: String, ctx: &PolicyContext<'_>) -> Result<VerifiedAgentToml> {
+    if staged_toml.len() > MAX_TEXT { return Err(PolicyViolation::InvalidPolicy); }
     let staged: Table = staged_toml.parse().map_err(|_| PolicyViolation::InvalidPolicy)?;
     let expected = narrow(template_table(ctx.template, ctx.kept_permissions)?, ctx)?;
     if staged != expected { return Err(PolicyViolation::InvalidPolicy); }
-    validate_config(&staged)
+    validate_config(&staged)?;
+    // Structured encoding binds all context inputs without concatenation ambiguity.
+    let context = serde_json::to_vec(&(
+        "member-self-create-policy-v1", ctx.template, ctx.opening_revision,
+        ctx.kept_permissions, ctx.agent_name, ctx.display_name, ctx.reports_to,
+        ctx.account_pool, ctx.monthly_limit_cents,
+    )).map_err(|_| PolicyViolation::InvalidPolicy)?;
+    Ok(VerifiedAgentToml {
+        digest: format!("{:x}", Sha256::digest(staged_toml.as_bytes())),
+        content: staged_toml,
+        template_id: ctx.template.id.clone(), template_revision: ctx.template.revision,
+        opening_revision: ctx.opening_revision,
+        context_digest: format!("{:x}", Sha256::digest(&context)),
+    })
 }
 
 fn template_table(template: &CompanyTemplate, kept: &[String]) -> Result<Table> {
@@ -133,10 +234,12 @@ fn template_table(template: &CompanyTemplate, kept: &[String]) -> Result<Table> 
     {
         return Err(PolicyViolation::TemplateUnavailable);
     }
+    if template.agent_toml.len() > MAX_TEXT { return Err(PolicyViolation::InvalidPolicy); }
     if kept.iter().any(|key| !KEEPABLE_PERMISSIONS.iter().any(|allowed| key.as_str() == *allowed)) {
         return Err(PolicyViolation::InvalidPolicy);
     }
     let table: Table = template.agent_toml.parse().map_err(|_| PolicyViolation::InvalidPolicy)?;
+    reject_unsupported_authority(&table)?;
     if FORBIDDEN_SECTIONS.iter().any(|key| table.contains_key(*key)) {
         return Err(PolicyViolation::InvalidPolicy);
     }
@@ -150,7 +253,7 @@ fn template_table(template: &CompanyTemplate, kept: &[String]) -> Result<Table> 
 
 fn narrow(mut table: Table, ctx: &PolicyContext<'_>) -> Result<Table> {
     let display_name = ctx.display_name.trim();
-    if !crate::company_templates::identifier(ctx.agent_name)
+    if ctx.opening_revision <= 0 || !crate::company_templates::identifier(ctx.agent_name)
         || display_name.is_empty() || display_name.chars().count() > 64
         || display_name.chars().any(char::is_control)
         || ctx.reports_to.is_some_and(|name| !crate::company_templates::identifier(name)
@@ -163,16 +266,12 @@ fn narrow(mut table: Table, ctx: &PolicyContext<'_>) -> Result<Table> {
     let permissions = narrowed_permissions(&table, ctx.kept_permissions)?;
     let denied = denied_tools(&table, &permissions)?;
     table.insert("permissions".into(), Value::Table(permissions));
-    for (section, key) in FORCED_OFF {
+    for (section, key) in &forced_off_fields() {
         section_mut(&mut table, section)?.insert((*key).into(), false.into());
     }
+    force_authority_fields(&mut table, ctx)?;
     let agent = section_mut(&mut table, "agent")?;
-    for (key, value) in [
-        ("name", ctx.agent_name), ("display_name", display_name), ("role", "specialist"),
-        ("reports_to", ctx.reports_to.unwrap_or("")), ("department", ""), ("status", "active"),
-    ] {
-        agent.insert(key.into(), value.into());
-    }
+    agent.insert("display_name".into(), display_name.into());
     agent.insert("trigger".into(), format!("@{display_name}").into());
     let caps = section_mut(&mut table, "capabilities")?;
     caps.remove("auto_approve_install");
@@ -183,7 +282,6 @@ fn narrow(mut table: Table, ctx: &PolicyContext<'_>) -> Result<Table> {
     }
     caps.insert("recipient_guard".into(), "ask".into());
     caps.insert("denied_tools".into(), strings(denied));
-    section_mut(&mut table, "model")?.insert("account_pool".into(), strings(ctx.account_pool.to_vec()));
     section_mut(&mut table, "budget")?.insert("monthly_limit_cents".into(),
         Value::Integer(i64::try_from(limit).map_err(|_| PolicyViolation::InvalidPolicy)?));
     // Fill only absent fields. Existing warning/hard-stop/daily settings survive.
