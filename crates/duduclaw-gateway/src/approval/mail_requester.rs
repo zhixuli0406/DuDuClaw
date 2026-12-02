@@ -287,8 +287,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn mail_requester_company_approver_denies_owner() {
-        // P13 is not wired: even a matching configured domain remains external.
-        assert_confirm_policy_denies_owner("[approval.confirm_policy]\nmail_external='approver'\ninternal_domains=['example.com']").await;
+        assert_confirm_policy_denies_owner("[approval.confirm_policy]\nmail_external='approver'").await;
+        // P13 classifies the fixture's exact domain as internal. Tightening
+        // that category must also fence pending decisions and consumption.
+        assert_confirm_policy_denies_owner("[approval.confirm_policy]\nmail_internal='approver'\ninternal_domains=['example.com']").await;
     }
 
     #[tokio::test]

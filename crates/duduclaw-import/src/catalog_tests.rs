@@ -471,25 +471,37 @@ fn v186_import_approvals_discards_source_execution_result() {
 
 #[test]
 fn v187_import_approvals_discards_owner_decisions() {
-    assert_eq!(detected(APPROVALS_V187, Store::Approvals, None).version, SchemaVersion::V180);
-    let file = store(APPROVALS_V187,
-        "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)
-        VALUES ('SECRET-APPROVAL','sales','gmail_send','old','approved','now','owner:SECRET-USER:web');
-        INSERT INTO owner_decisions VALUES ('SECRET-APPROVAL','SECRET-USER','web',
-            'SECRET-CARD','SECRET-DIGEST',1,'SECRET-NOTE','now');");
-    let proposals = extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).unwrap();
-    assert_eq!(proposals.len(), 1);
-    assert_eq!(proposals[0].category, C::LegacyApproval);
-    assert_eq!(proposals[0].fields.len(), 1);
-    assert_eq!(proposals[0].fields[0].name, "reference");
-    let encoded = serde_json::to_string(&proposals).unwrap();
-    for forbidden in ["SECRET", "owner:", "owner_decisions"] {
-        assert!(!encoded.contains(forbidden));
-    }
-    for extra in ["ALTER TABLE owner_decisions ADD COLUMN planted TEXT;",
-        "CREATE TRIGGER planted AFTER INSERT ON owner_decisions BEGIN SELECT 1; END;"] {
-        let file = store(APPROVALS_V187, extra);
-        assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
+    for catalog in [APPROVALS_V187, APPROVALS_V187_W6] {
+        assert_eq!(detected(catalog, Store::Approvals, None).version, SchemaVersion::V180);
+        let file = store(catalog,
+            "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)
+            VALUES ('SECRET-APPROVAL','sales','gmail_send','old','approved','now','owner:SECRET-USER:web');
+            INSERT INTO owner_decisions VALUES ('SECRET-APPROVAL','SECRET-USER','web',
+                'SECRET-CARD','SECRET-DIGEST',1,'SECRET-NOTE','now');");
+        if catalog == APPROVALS_V187_W6 {
+            let conn = Connection::open(file.path()).unwrap();
+            conn.execute_batch("INSERT INTO approval_turn_origins(approval_id,session_id,turn_id)
+                VALUES ('SECRET-APPROVAL','SECRET-SESSION','SECRET-TURN');
+                PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+        let proposals = extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].category, C::LegacyApproval);
+        assert_eq!(proposals[0].fields.len(), 1);
+        assert_eq!(proposals[0].fields[0].name, "reference");
+        let encoded = serde_json::to_string(&proposals).unwrap();
+        for forbidden in ["SECRET", "owner:", "owner_decisions", "approval_turn_origins"] {
+            assert!(!encoded.contains(forbidden));
+        }
+        if catalog == APPROVALS_V187_W6 {
+            let file = store(catalog, "ALTER TABLE approval_turn_origins ADD COLUMN planted TEXT;");
+            assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
+        }
+        for extra in ["ALTER TABLE owner_decisions ADD COLUMN planted TEXT;",
+            "CREATE TRIGGER planted AFTER INSERT ON owner_decisions BEGIN SELECT 1; END;"] {
+            let file = store(catalog, extra);
+            assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
+        }
     }
 }
 
@@ -556,7 +568,9 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
     for schema in [SESSION_V187, SESSION_V187_UPGRADED,
         SESSION_V187_FROM_V181, SESSION_V187_FROM_V181_UPGRADED,
         SESSION_V187_W5, SESSION_V187_W5_UPGRADED, SESSION_V187_W5_FROM_V185,
-        SESSION_V187_W5_FROM_V181, SESSION_V187_W5_FROM_V181_UPGRADED] {
+        SESSION_V187_W5_FROM_V181, SESSION_V187_W5_FROM_V181_UPGRADED,
+        SESSION_V187_W6, SESSION_V187_W6_UPGRADED, SESSION_V187_W6_FROM_V185,
+        SESSION_V187_W6_FROM_V181, SESSION_V187_W6_FROM_V181_UPGRADED] {
         assert_eq!(detected(schema, Store::Sessions, None).version, SchemaVersion::V181);
         let file=store(schema, "INSERT INTO sessions(id,agent_id,last_active,created_at)
             VALUES('s','sales','now','now');
@@ -567,6 +581,12 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
             INSERT INTO message_session_map(channel,message_id,session_id,created_at,
                 session_message_id,direction,conversation)
             VALUES('telegram','old-message','s','now',1,'outbound','ROUTING-CANARY');");
+        if schema.contains("CREATE TABLE IF NOT EXISTS goal_webchat_receipts") {
+            let conn=Connection::open(file.path()).unwrap();
+            conn.execute_batch("INSERT INTO goal_webchat_receipts(task_id,event,revision,session_id,session_message_id)
+                VALUES('GOAL-RECEIPT-CANARY','completed','SOURCE-REVISION-CANARY','s',1);
+                PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
         let mut out=Vec::new();
         assert_eq!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut out),Ok(1));
         let record: serde_json::Value=serde_json::from_slice(&out).unwrap();
@@ -577,6 +597,9 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
         let encoded=String::from_utf8(out).unwrap();
         assert!(!encoded.contains("HIDDEN-FAILURE-CANARY"));
         assert!(!encoded.contains("ROUTING-CANARY"));
+        assert!(!encoded.contains("GOAL-RECEIPT-CANARY"));
+        assert!(!encoded.contains("SOURCE-REVISION-CANARY"));
+        assert!(!encoded.contains("goal_webchat_receipts"));
         let conn=Connection::open(file.path()).unwrap();
         conn.execute_batch("CREATE TRIGGER unexpected AFTER INSERT ON session_messages BEGIN SELECT 1; END;").unwrap();
         // This import supplies only the main file, so include the planted

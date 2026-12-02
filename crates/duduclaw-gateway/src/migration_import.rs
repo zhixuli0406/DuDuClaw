@@ -613,6 +613,8 @@ mod tests {
             VALUES('STANDING-USE-CANARY','STANDING-GRANT-CANARY',1,'approval','run',
                 'digest','2026-12-02','authorized','2026-12-02T00:01:00Z');").unwrap();
         assert!(ledger::accepts(&conn, &record));
+        conn.execute("INSERT INTO approval_turn_origins(approval_id,session_id,turn_id) VALUES (?1,?2,?3)",
+            params![id, "TURN-SESSION-CANARY", "TURN-ID-CANARY"]).unwrap();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         drop(conn);
         let request = duduclaw_import::ImportRequest { version:1, migration_id:RequestId([4;16]), employee:None,
@@ -626,6 +628,9 @@ mod tests {
         assert!(!encoded.contains("STANDING-GRANT-CANARY"));
         assert!(!encoded.contains("STANDING-USE-CANARY"));
         assert!(!encoded.contains("private@example.com"));
+        assert!(!encoded.contains("TURN-SESSION-CANARY"));
+        assert!(!encoded.contains("TURN-ID-CANARY"));
+        assert!(!encoded.contains("approval_turn_origins"));
         let proposals: Vec<duduclaw_migration::import_manifest::PendingProposal> =
             serde_json::from_value(serde_json::to_value(&extracted).unwrap()).unwrap();
         let target = tempfile::tempdir().unwrap();
@@ -637,7 +642,7 @@ mod tests {
         assert_eq!(staged[0].status, ConfirmationStatus::ExpiredRejected);
         assert!(!serde_json::to_string(&staged).unwrap().contains("SOURCE-EXECUTION-RESULT"));
         let conn = Connection::open(target.path().join("approvals.db")).unwrap();
-        for table in ["approvals", "chat_admin_cards", "chat_admin_decisions", "standing_send_grants", "standing_send_uses"] {
+        for table in ["approvals", "chat_admin_cards", "chat_admin_decisions", "standing_send_grants", "standing_send_uses", "approval_turn_origins"] {
             assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         }
         // Even presenting the old approved record verbatim supplies no authority.
@@ -661,6 +666,7 @@ mod tests {
         expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
 
         let path=home.path().join("sessions.db");
@@ -676,6 +682,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/channel-settings-v1793.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-receipts-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-live-state-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql")).unwrap();
         // The pinned text is the gateway's own schema.
         assert!(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")
             .replace("\r\n", "\n")
@@ -737,6 +744,7 @@ mod tests {
         expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
         assert_eq!(schema(&fresh), schema(&expected));
         for catalog in [include_str!("../../duduclaw-import/src/approvals-v1793.sql"),
             include_str!("../../duduclaw-import/src/approvals-v180.sql"),
@@ -806,13 +814,14 @@ mod tests {
         let refs=include_str!("../../duduclaw-import/src/session-tool-refs-v185.sql");
         let receipts=include_str!("../../duduclaw-import/src/session-receipts-v187.sql");
         let live=include_str!("../../duduclaw-import/src/session-live-state-v187.sql");
+        let goals=include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql");
         let continued="ALTER TABLE sessions ADD COLUMN continued_from TEXT;";
-        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live]);
+        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals]);
         let from_v181=catalog(&[include_str!("../../duduclaw-import/src/session-v181.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals]);
         let from_v181_upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v181-upgraded.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live]);
-        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals]);
+        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals]);
         for (release,start,expected) in [("v1.80.x",include_str!("../../duduclaw-import/src/session-v180.sql"),&upgraded),
             ("v1.79.3",include_str!("../../duduclaw-import/src/session-v1793.sql"),&upgraded),
             ("v1.81 fresh",include_str!("../../duduclaw-import/src/session-v181.sql"),&from_v181),

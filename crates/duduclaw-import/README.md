@@ -90,6 +90,10 @@ RM-143 adds `approvals-v186.sql` (the v1.81 pin plus `chat_admin_cards`,
 `chat_admin_decisions` and their index). The reader still authorizes only approval
 ids and the authority schema version: no receipts, decision ledger, or `chat-admin:`
 authority crosses installations. Old approvals become inert `LegacyApproval` proposals.
+The v1.87 wave-6 catalog also recognizes `approval_turn_origins` and its index,
+alongside standing-send grants/uses and owner decisions. These tables remain
+outside the reader's column allowlist: turn correlation and authorization must
+be established again on the target. Earlier exact catalogs remain accepted.
 User channel identities likewise become re-entry proposals, never copied rows;
 no source principal or proof columns are emitted. RM-143 proof columns and
 `chat_link_*` tables remain outside the users pin, so such sources are refused in
@@ -117,6 +121,11 @@ The v1.85 session catalogs add RM-182's `pinned_updated_at` and bounded
 are pinned separately; the gateway tests compare the fresh and upgraded schemas.
 They still use the v1.81 import mapping: pin timestamps and tool references are
 never imported as authority, and unknown schema objects are still refused.
+The v1.87 wave-6 session catalogs additionally recognize `goal_webchat_receipts`
+for fresh stores and every pinned upgrade column order. These source-local
+delivery deduplication rows are never read or emitted by the importer. The
+earlier wave-5 catalogs remain accepted; recognizing either schema does not
+transfer continuation links, live card references or turn authority.
 `approvals.db` likewise has a third catalog, `approvals-v181.sql`: the v1.80.x store plus
 the SR5 `approvals.employee_incarnation` column (a card bound to its employee's
 incarnation). v1.79.3, v1.80.x and v1.81 are accepted (exact match only;

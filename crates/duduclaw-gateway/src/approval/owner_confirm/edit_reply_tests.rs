@@ -166,7 +166,8 @@ async fn expired_or_failed_claim_allows_digest_bound_web_approval() {
                 .for_web_decision(&f.row, &ctx, true,
                     Some(&crate::approval::decision_digest_at(f.f.home.path(), &f.row)), None).unwrap();
             let env = DecisionEnv { home:f.f.home.path().to_path_buf(), registry:Some(f.ctx.registry.clone()),
-                broker:f.f.broker.clone(), users:None };
+                broker:f.f.broker.clone(),
+                users:Some(std::sync::Arc::new(duduclaw_auth::UserDb::new(&f.f.home.path().join("users.db")).unwrap())) };
             decision_service::decide(&env, &f.row.id, true, "", &Decider::Owner(proof)).await.unwrap();
         }).await;
         assert_eq!(f.f.broker.get(&f.row.id).await.unwrap().unwrap().status, ApprovalStatus::Approved);

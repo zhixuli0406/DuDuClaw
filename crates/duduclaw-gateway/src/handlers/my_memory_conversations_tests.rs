@@ -36,17 +36,13 @@ async fn fixture() -> Fixture {
     handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
     handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"memory-test-secret-32-bytes!!!!!!"))).await;
     let sessions = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
-    {
-        let conn = sessions.acquire().await;
-        for id in [SOURCE, "telegram:456", "telegram:-100123", "discord:123", "telegram:123#agent:unbound"] {
-            let agent = if id.ends_with("#agent:unbound") { "unbound" } else { "sales" };
-            conn.execute("INSERT INTO sessions(id,agent_id,origin_kind) VALUES (?1,?2,'channel')",
-                params![id, agent]).unwrap();
-        }
-        for (id, owner) in [("webchat:own", &reader.user_id), ("webchat:other", &other.user_id)] {
-            conn.execute("INSERT INTO sessions(id,agent_id,origin_kind,owner_user_id) VALUES (?1,'sales','webchat_user',?2)",
-                params![id, owner]).unwrap();
-        }
+    use crate::session_origin::{OriginKind, SessionOrigin};
+    for id in [SOURCE, "telegram:456", "telegram:-100123", "discord:123", "telegram:123#agent:unbound"] {
+        let agent = if id.ends_with("#agent:unbound") { "unbound" } else { "sales" };
+        sessions.get_or_create_with_origin(id, agent, &SessionOrigin::of_kind(OriginKind::Channel)).await.unwrap();
+    }
+    for (id, owner) in [("webchat:own", &reader.user_id), ("webchat:other", &other.user_id)] {
+        sessions.get_or_create_with_origin(id, "sales", &SessionOrigin::webchat_user(owner)).await.unwrap();
     }
     drop(SqliteMemoryEngine::new(&home.path().join("memory.db")).unwrap());
     let conn = Connection::open(home.path().join("memory.db")).unwrap();

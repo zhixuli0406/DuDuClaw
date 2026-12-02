@@ -203,18 +203,19 @@ async fn group_gets_only_notice_private_and_dashboard_get_escaped_card() {
         crate::notify_push::TEST_EXACT_CONFIRMATIONS.scope(sent.clone(),
             crate::approval_notify::notify_new_approval(f.home.path(), &rec)).await;
         let sent = sent.lock().unwrap().clone();
-        assert_eq!(sent.len(), 1);
+        // RM-028 takes over delivery: a manually verified link is not the
+        // handshake proof required to receive a private owner card.
+        assert!(crate::notify_push::person_notice_test::take(f.home.path()).is_empty());
         if audience == ConversationAudience::MultiParty {
-            assert_eq!(sent[0].1, GROUP_NOTICE);
-            let notices = crate::notify_push::person_notice_test::take(f.home.path());
-            assert_eq!(notices.len(), 1); assert_eq!(notices[0].0, f.user);
-            assert_eq!(notices[0].1, body);
+            assert_eq!(sent, vec![(ctx.clone(), crate::approval::owner_confirm::deliver::GROUP_NOTICE.into())]);
+            assert!(crate::approval::owner_confirm::eligible(f.home.path(), &rec).is_none());
             assert!(broker.decide_bound(&id, &ctx, true).await.is_err());
         } else {
-            assert_eq!(sent[0].1, body);
+            assert!(sent.is_empty(), "an unproven private destination must not get a raw fallback card");
+            assert!(crate::approval::owner_confirm::eligible(f.home.path(), &rec).is_some());
             let mut stranger = ctx.clone(); stranger.principal_id = "999999999".into();
             assert!(broker.decide_bound(&id, &stranger, true).await.is_err());
-            broker.decide_bound(&id, &ctx, true).await.unwrap();
+            crate::approval::owner_confirm::consumer_test_support::approve(f.home.path(), &broker, &id, &f.user).await;
             assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap(), &broker.get(&id).await.unwrap().unwrap()));
         }
         assert_eq!(broker.get(&id).await.unwrap().unwrap().payload, original);

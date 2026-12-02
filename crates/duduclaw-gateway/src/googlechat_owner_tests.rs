@@ -108,6 +108,10 @@ async fn forged_jwks_owner_edit_callback_and_reply_rejected() {
     assert_ne!(body["text"], crate::channel_decision_route::DECISION_REFUSED);
     let row = f.f.broker.get(&f.row.id).await.unwrap().unwrap();
     assert_eq!(row.status, crate::approval::ApprovalStatus::Denied);
-    assert!(row.answer.as_ref().and_then(serde_json::Value::as_str).unwrap().contains("<owner_edit_note>\n修改\n</owner_edit_note>"));
+    let answer = row.answer.as_ref().and_then(serde_json::Value::as_str).unwrap();
+    assert_eq!(answer, "修改");
+    let feedback = f.f.broker.owner_edit_feedback(&f.row.id).await.unwrap().unwrap();
+    assert!(feedback.contains(&format!("<approval_edit_note>\n{answer}\n</approval_edit_note>")));
+    assert_eq!(feedback.matches("<approval_edit_note>").count(), 1);
 
 }

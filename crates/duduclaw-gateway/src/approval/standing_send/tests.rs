@@ -14,7 +14,7 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) async fn new(cap: u32) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::fs_safe::private_test_home().unwrap();
         let agent = format!("standing-{}", uuid::Uuid::new_v4().simple());
         let dir = home.path().join("agents").join(&agent);
         std::fs::create_dir_all(&dir).unwrap();
@@ -294,7 +294,14 @@ async fn owner_must_remain_active_and_operator() {
     db.bind_agent(&f.owner, &f.agent, duduclaw_auth::AccessLevel::Viewer).unwrap();
     assert!(!accepts(&*f.broker.store.conn.lock().await, &rec));
     db.bind_agent(&f.owner, &f.agent, duduclaw_auth::AccessLevel::Operator).unwrap();
-    assert!(accepts(&*f.broker.store.conn.lock().await, &rec));
+    // Restoring access never revives the durably suspended authorization.
+    assert!(!accepts(&*f.broker.store.conn.lock().await, &rec));
+    assert_eq!(store::get(&*f.broker.store.conn.lock().await, "grant-1").unwrap().unwrap().state, State::Suspended);
+    assert_eq!(f.card(f.payload()).await.status, ApprovalStatus::Pending);
+    // Check inactivity independently of the suspension caused by access loss.
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    let db = duduclaw_auth::UserDb::new(&f.home.path().join("users.db")).unwrap();
     db.set_user_status(&f.owner, duduclaw_auth::UserStatus::Suspended).unwrap();
     assert!(!accepts(&*f.broker.store.conn.lock().await, &rec));
 }

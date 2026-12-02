@@ -1361,11 +1361,11 @@ fn fresh_item(v: &toml::Value, inline: bool) -> toml_edit::Item {
     }
 }
 
-/// A new `[section]`: implicit, so a section holding only sub-sections gets
-/// no empty header of its own (as `toml::to_string_pretty` writes it).
+/// A new `[section]`: nonempty parents can be implicit, but an empty table
+/// needs an explicit header or serializing it silently loses the value.
 fn fresh_table(t: &toml::Table) -> toml_edit::Table {
     let mut out = toml_edit::Table::new();
-    out.set_implicit(true);
+    out.set_implicit(!t.is_empty());
     for (k, v) in t {
         out.insert(k, fresh_item(v, false));
     }

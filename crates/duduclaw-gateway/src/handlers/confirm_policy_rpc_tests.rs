@@ -144,13 +144,23 @@ fn unknown_keys_fixed_categories_and_forged_ack_refused() {
         json!({"agents":{"alice":{"delete":"owner"}}}), json!({"agents":{"../alice":{}}}),
         json!({"agents":{"alice":{"unknown":"owner"}}}), json!({"mail_external":"invalid"}),
         json!({"loosened_ack":{"by":"forged", "at":"2026-12-02T00:00:00Z"}}),
-        json!({"internal_domains":["EXAMPLE.com"]}), json!({"mail_external":null})] {
+        json!({"internal_domains":["https://example.com"]}), json!({"mail_external":null})] {
         assert!(write(home.path(), &db, &ctx, policy.clone(), true).is_err(), "{policy}");
     }
     for value in [json!({"policy":{}}), json!({"expected_hash":"", "policy":{}, "extra":true}),
         json!({"expected_hash":"", "policy":{}, "acknowledge_risk":"true"})] {
         assert!(request(value).is_err());
     }
+}
+
+#[test]
+fn internal_domains_are_normalized_before_publication() {
+    let (home, db, ctx) = fixture();
+    write(home.path(), &db, &ctx, json!({"internal_domains":["EXAMPLE.com.", "bücher.example"]}), false).unwrap();
+    assert_eq!(get(home.path())["policy"]["internal_domains"], json!(["example.com", "xn--bcher-kva.example"]));
+    let saved: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+    assert_eq!(saved["approval"]["confirm_policy"]["internal_domains"].as_array().unwrap(),
+        &vec![toml::Value::String("example.com".into()), toml::Value::String("xn--bcher-kva.example".into())]);
 }
 
 #[test]
@@ -184,11 +194,18 @@ async fn only_live_admin_dashboard_sessions_can_read_or_write() {
         let value = if method.ends_with(".get") { json!({}) } else { params(home.path(), json!({}), false) };
         assert!(!matches!(handler.handle_confirm_policy_rpc(method, value.clone(), &ctx).await, WsFrame::Response { ok: true, .. }));
         for role in [UserRole::Employee, UserRole::Manager] {
-            let mut denied = ctx.clone(); denied.role = role;
-            let frame = crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), "00000000-0000-4000-8000-000000000001".into())),
+            // Dispatch reloads roles from users.db, not from the supplied context.
+            let user = db.create_user(&format!("{method}-{role}@example.test"), "Non-admin", "password-test", role).unwrap();
+            let mut denied = db.live_user_context(&user.id).unwrap().unwrap();
+            denied.role = UserRole::Admin; // A forged/stale role must not elevate the live account.
+            let frame = crate::google_personal::DASHBOARD_SESSION.scope(Some((user.id.clone(), "00000000-0000-4000-8000-000000000001".into())),
                 handler.handle(method, value.clone(), &denied)).await;
             assert!(!matches!(frame, WsFrame::Response { ok: true, .. }));
         }
+        let mut stale = ctx.clone(); stale.credential_epoch += 1;
+        let frame = crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), "00000000-0000-4000-8000-000000000001".into())),
+            handler.handle(method, value.clone(), &stale)).await;
+        assert!(!matches!(frame, WsFrame::Response { ok: true, .. }));
         let mut key = ctx.clone(); key.member_key_id = Some("key".into());
         assert!(require_session(&key).is_err());
     }

@@ -151,7 +151,12 @@ async fn credential_epoch_change_refuses_consumption_durably() {
     let f = Fixture::new(2).await;
     let rec = f.card(f.payload()).await;
     let db = duduclaw_auth::UserDb::new(&f.home.path().join("users.db")).unwrap();
-    db.change_own_password(&f.owner, "new-test-password").unwrap();
+    let before = db.get_user(&f.owner).unwrap().unwrap().credential_epoch;
+    // Legacy accounts at epoch zero keep zero on password changes. Exercise
+    // an actual credential-epoch change, independent of MFA enrollment state.
+    rusqlite::Connection::open(f.home.path().join("users.db")).unwrap().execute(
+        "UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [&f.owner]).unwrap();
+    assert_eq!(db.get_user(&f.owner).unwrap().unwrap().credential_epoch, before + 1);
     let grant = ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload);
     assert!(verify_and_consume(&f.broker, &rec.id, &grant).await.is_err());
     // The consumer's transaction can roll back, but the journal cannot.

@@ -75,6 +75,13 @@ pub(crate) const APPROVALS_V187: &str = concat!(include_str!("approvals-v186.sql
     "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n",
     include_str!("approvals-standing-send-v187.sql"),
     include_str!("approvals-owner-decisions-v187.sql"));
+// Wave integration adds turn correlation. Recognize the exact schema without
+// giving the importer read authority over its runtime-only rows.
+pub(crate) const APPROVALS_V187_W6: &str = concat!(include_str!("approvals-v186.sql"),
+    "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n",
+    include_str!("approvals-standing-send-v187.sql"),
+    include_str!("approvals-owner-decisions-v187.sql"),
+    include_str!("approvals-turn-origins-v187.sql"));
 // M87-S1: receipt columns are routing state, not transferable conversation data.
 // Keep all four column-order histories pinned; notice_kind already exists in
 // every older pin and is carried only as quoted message metadata (never trust).
@@ -121,6 +128,31 @@ pub(crate) const SESSION_V187_W5_FROM_V181_UPGRADED: &str = concat!(include_str!
     "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
     include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
     include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"));
+// Current stores also carry source-local goal delivery receipts.
+pub(crate) const SESSION_V187_W6: &str = concat!(include_str!("session-v187.sql"),
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
+    include_str!("session-goal-receipts-v187.sql"));
+pub(crate) const SESSION_V187_W6_UPGRADED: &str = concat!(include_str!("session-v185-upgraded.sql"),
+    "ALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
+    include_str!("session-goal-receipts-v187.sql"));
+pub(crate) const SESSION_V187_W6_FROM_V185: &str = concat!(include_str!("session-v185.sql"),
+    "ALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
+    include_str!("session-goal-receipts-v187.sql"));
+pub(crate) const SESSION_V187_W6_FROM_V181: &str = concat!(include_str!("session-v181.sql"),
+    "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
+    include_str!("session-goal-receipts-v187.sql"));
+pub(crate) const SESSION_V187_W6_FROM_V181_UPGRADED: &str = concat!(include_str!("session-v181-upgraded.sql"),
+    "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
+    include_str!("session-goal-receipts-v187.sql"));
 const MAX_REPORTED: usize = 16;
 
 /// A legacy store with more than one accepted schema version.
@@ -168,7 +200,7 @@ impl Catalog {
 // Sessions v1.82 = either v1.81 shape plus the gateway-owned
 // `schedule_origin_proofs` table, which the reader never reads (its
 // authorizer denies it), so both map as V181.
-static SESSIONS: [Catalog; 19] = [Catalog::new(SchemaVersion::V1793, SESSION_V1793), Catalog::new(SchemaVersion::V180, SESSION_V180),
+static SESSIONS: [Catalog; 24] = [Catalog::new(SchemaVersion::V1793, SESSION_V1793), Catalog::new(SchemaVersion::V180, SESSION_V180),
     Catalog::new(SchemaVersion::V181, SESSION_V181), Catalog::new(SchemaVersion::V181, SESSION_V181_UPGRADED),
     Catalog { version: SchemaVersion::V181, sql: SESSION_V182, label: "v1.82" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V182_UPGRADED, label: "v1.82" },
@@ -185,6 +217,11 @@ static SESSIONS: [Catalog; 19] = [Catalog::new(SchemaVersion::V1793, SESSION_V17
     Catalog { version: SchemaVersion::V181, sql: SESSION_V187_W5_FROM_V185, label: "v1.87 wave-5" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V187_W5_FROM_V181, label: "v1.87 wave-5" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V187_W5_FROM_V181_UPGRADED, label: "v1.87 wave-5" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187_W6, label: "v1.87 wave-6" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187_W6_UPGRADED, label: "v1.87 wave-6" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187_W6_FROM_V185, label: "v1.87 wave-6" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187_W6_FROM_V181, label: "v1.87 wave-6" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187_W6_FROM_V181_UPGRADED, label: "v1.87 wave-6" },
 ];
 // Tasks: the v1.81 catalog is the v1.80.x one plus the `task_store_markers`
 // table of the goal-creator backfill. It has no readable content for the
@@ -207,11 +244,12 @@ static MEMORY: [Catalog; 2] = [Catalog::new(SchemaVersion::V1793, MEMORY_V1793),
 // column; the reader never authorizes it, so it maps as V180.
 // v1.86 adds installation-local receipts and decisions, never authorized for reading.
 // Execution results also stay on the source; both exact v1.86 shapes map as V180.
-static APPROVALS: [Catalog; 6] = [Catalog::new(SchemaVersion::V1793, APPROVALS_V1793), Catalog::new(SchemaVersion::V180, APPROVALS_V180),
+static APPROVALS: [Catalog; 7] = [Catalog::new(SchemaVersion::V1793, APPROVALS_V1793), Catalog::new(SchemaVersion::V180, APPROVALS_V180),
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V181, label: "v1.81" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V186, label: "v1.86" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V186_EXECUTION_RESULT, label: "v1.86" },
-    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187, label: "v1.87" }];
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187, label: "v1.87" },
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_W6, label: "v1.87 wave-6" }];
 // Recovery state is fingerprinted for schema inventory, never imported or replayed.
 const GOOGLECHAT_INBOX_V182: &str = include_str!("googlechat-inbox-v182.sql");
 const GOOGLECHAT_INBOX_V183_V1: &str = concat!(include_str!("googlechat-inbox-v182.sql"), include_str!("googlechat-placeholders-v183.sql"));
