@@ -3,6 +3,73 @@ use crate::approval::{mail_requester::tests::Fixture, owner_confirm::consumer_te
 use rusqlite::params;
 use serde_json::json;
 
+async fn approved_google_chat_task(f: &Fixture) -> (ApprovalId, ActionGrant) {
+    let store = crate::task_store::TaskStore::open(f.home.path()).unwrap();
+    let mut task = crate::task_store::TaskRow::new(
+        "owner-chat-task".into(), "Send update".into(), "Send the approved update".into(),
+        "medium".into(), "alice".into(), "manager".into(),
+    );
+    task.status = "pending".into();
+    store.insert_task(&task).await.unwrap();
+    let task = store.get_task(&task.id).await.unwrap().unwrap();
+    let (id, grant) = f.request_with_task("google_chat_send", Some(&task)).await;
+    approve(f.home.path(), &f.broker, &id, &f.uid).await;
+    (id, grant)
+}
+
+async fn assert_google_chat_task_change_refused(sql: &str) {
+    let f = Fixture::new();
+    let (id, grant) = approved_google_chat_task(&f).await;
+    let tasks = rusqlite::Connection::open(f.home.path().join("tasks.db")).unwrap();
+    assert_eq!(tasks.execute(sql, ["owner-chat-task"]).unwrap(), 1);
+    let before = f.broker.get(&id).await.unwrap().unwrap();
+    let approvals = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+    // The owner's decision is still valid; task authority must independently
+    // prevent consumption after a manager edits, reassigns or closes the task.
+    assert!(crate::approval::owner_confirm::accepts(&approvals, &before));
+    assert!(matches!(verify_and_consume(&f.broker, &id, &grant).await,
+        Err(GrantRefusal::Store(reason)) if reason.contains("task")));
+    let after = f.broker.get(&id).await.unwrap().unwrap();
+    assert_eq!(after.status, ApprovalStatus::Approved);
+    assert_eq!(after.invalidated_reason, None);
+    assert_eq!(after.decided_by, before.decided_by);
+    assert_eq!(after.decided_at, before.decided_at);
+}
+
+#[tokio::test]
+async fn owner_google_chat_task_contract_changed_refuses_unconsumed() {
+    assert_google_chat_task_change_refused(
+        "UPDATE tasks SET description='Changed authority contract' WHERE id=?1",
+    ).await;
+}
+
+#[tokio::test]
+async fn owner_google_chat_task_reassigned_refuses_unconsumed() {
+    assert_google_chat_task_change_refused(
+        "UPDATE tasks SET assigned_to='bob' WHERE id=?1",
+    ).await;
+}
+
+#[tokio::test]
+async fn owner_google_chat_task_closed_refuses_unconsumed() {
+    assert_google_chat_task_change_refused(
+        "UPDATE tasks SET status='done' WHERE id=?1",
+    ).await;
+}
+
+#[tokio::test]
+async fn owner_google_chat_task_unchanged_consumed_once() {
+    let f = Fixture::new();
+    let (id, grant) = approved_google_chat_task(&f).await;
+    let other = ApprovalBroker::open(f.home.path()).unwrap();
+    let (a, b) = tokio::join!(verify_and_consume(&f.broker, &id, &grant), verify_and_consume(&other, &id, &grant));
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    assert_eq!(verify_and_consume(&f.broker, &id, &grant).await, Err(GrantRefusal::NotApproved));
+    let rec = f.broker.get(&id).await.unwrap().unwrap();
+    assert_eq!(rec.status, ApprovalStatus::Invalidated);
+    assert!(rec.invalidated_reason.unwrap().starts_with(CONSUMED_PREFIX));
+}
+
 #[tokio::test]
 async fn owner_decided_mail_consumed_once() {
     let f = Fixture::new();

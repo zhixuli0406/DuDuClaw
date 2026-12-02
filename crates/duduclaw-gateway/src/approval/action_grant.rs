@@ -245,20 +245,20 @@ pub async fn verify_and_consume(
     if !grant.matches_stored(stored) {
         return Err(GrantRefusal::Mismatch);
     }
-    // Bound mail decisions retain the execution snapshot through the actual
-    // single-use claim, including current requester authority after approval.
-    if rec.payload["name"] == "mail_send" && rec.payload.get("egress_guard").is_some() {
-        if let Some(binding) = rec.binding.as_ref().filter(|binding|
-            matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled") && binding.resume_handler == "live_only_v1") {
-            broker.validate_task_snapshot(binding).await.map_err(GrantRefusal::Store)?;
-        }
+    let owner = rec.decided_by.as_deref().is_some_and(|by| by.split(':').next() == Some("owner"));
+    let bound_mail = rec.payload["name"] == "mail_send" && rec.payload.get("egress_guard").is_some();
+    // Bound mail and owner decisions retain the execution snapshot through the
+    // single-use claim. The owner marker only selects these additional gates;
+    // owner authority must still be accepted inside the transaction below.
+    let consume_binding = (bound_mail || owner)
+        .then_some(rec.binding.as_ref()).flatten().filter(|binding|
+            matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled") && binding.resume_handler == "live_only_v1");
+    if let Some(binding) = consume_binding {
+        broker.validate_task_snapshot(binding).await.map_err(GrantRefusal::Store)?;
     }
     let reason = format!("{CONSUMED_PREFIX}{}", uuid::Uuid::new_v4());
     let mut conn = broker.store.conn.lock().await;
-    let mail_binding = (rec.payload["name"] == "mail_send" && rec.payload.get("egress_guard").is_some())
-        .then_some(rec.binding.as_ref()).flatten().filter(|binding|
-            matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled") && binding.resume_handler == "live_only_v1");
-    if let Some(binding) = mail_binding {
+    if let Some(binding) = consume_binding {
         broker.attach_tasks(&conn, binding).map_err(GrantRefusal::Store)?;
     }
     // Live-I/O authority is re-verified around the IMMEDIATE transaction.
@@ -276,7 +276,6 @@ pub async fn verify_and_consume(
     }
     // An owner marker never falls through to legacy requester authority,
     // including for non-mail tools and malformed owner markers.
-    let owner = rec.decided_by.as_deref().is_some_and(|by| by.split(':').next() == Some("owner"));
     let owner_accepted = owner && super::owner_confirm::accepts(&tx, &rec);
     if owner && !owner_accepted { return Err(GrantRefusal::Mismatch); }
     if crate::google_identity::member_card::is_member_card(&rec) {
@@ -309,7 +308,7 @@ pub async fn verify_and_consume(
             return Err(GrantRefusal::Mismatch);
         }
     }
-    if let Some(binding) = mail_binding {
+    if let Some(binding) = consume_binding {
         ApprovalBroker::check_task(&tx, binding).map_err(GrantRefusal::Store)?;
         let home = broker.home_dir().ok_or_else(|| GrantRefusal::Store("missing policy home".into()))?;
         binding.validate(&rec.payload).map_err(GrantRefusal::Store)?;
@@ -319,7 +318,8 @@ pub async fn verify_and_consume(
                 .map_err(GrantRefusal::Store)? != binding.environment_hash {
             return Err(GrantRefusal::Store("policy changed; request a new approval".into()));
         }
-        if !rec.decided_by.as_deref().is_some_and(|who| who.strip_prefix("dashboard:").is_some())
+        if bound_mail
+            && !rec.decided_by.as_deref().is_some_and(|who| who.strip_prefix("dashboard:").is_some())
             && !super::chat_admin::ledger::accepts(&tx, &rec)
             && !owner_accepted
             && !(rec.decided_by.as_deref() == Some(format!("{}:{}",

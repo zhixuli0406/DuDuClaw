@@ -119,16 +119,24 @@ pub(crate) mod tests {
             } }
         }
         pub(crate) async fn request(&self, tool: &str) -> (ApprovalId, ActionGrant) {
+            self.request_with_task(tool, None).await
+        }
+        pub(crate) async fn request_with_task(
+            &self, tool: &str, task: Option<&crate::task_store::TaskRow>,
+        ) -> (ApprovalId, ActionGrant) {
             let mut payload = json!({"name":tool, "arguments":{
                 "to":"recipient@example.com", "subject":"A real subject", "body":"Mail body"},
                 "egress_guard":{"sources":["memory_read"], "recipient_guard":{"reason":"outside_allowed_recipients"}}});
+            if let Some(task) = task { payload["task_id"] = json!(task.id); }
             let grant = ActionGrant::build("alice", tool, &payload);
             payload["action_grant"] = grant.to_json();
             let binding = ExecutionBinding {
                 conversation_audience: super::super::ConversationAudience::Private,
                 schema_version:1, run_id:"test-turn".into(), run_origin_kind:"ingress".into(),
                 actor_principal:"alice".into(), decision_context:self.context.clone(),
-                task_id:None, task_revision:None, task_snapshot_hash:None,
+                task_id:task.map(|task| task.id.clone()),
+                task_revision:task.map(|task| task.authority_revision),
+                task_snapshot_hash:task.map(|task| task.authority_snapshot_hash()),
                 payload_hash:payload_hash(&payload), policy_revision:policy_revision(self.home.path(), "alice").unwrap(),
                 cwd:None, environment_hash:environment_hash(self.home.path(), "alice", "test-turn").unwrap_or_else(|_| "unreadable".into()), file_hashes:Default::default(),
                 expires_at:(chrono::Utc::now()+chrono::Duration::seconds(300)).to_rfc3339(),
