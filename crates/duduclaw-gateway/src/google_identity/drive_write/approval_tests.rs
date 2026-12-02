@@ -90,6 +90,29 @@ async fn owner_decided_drive_consumed_once_and_rechecks_authority() {
 }
 
 #[tokio::test]
+async fn owner_drive_executor_version_consumed_once_without_task() {
+    use crate::approval::owner_confirm::consumer_test_support::approve;
+    let f = fixture(ApprovalMode::Member);
+    let turn = uuid::Uuid::new_v4().to_string();
+    let _guards = register(&f, &turn, None).await;
+    let request = request(&f, &turn, ApprovalMode::Member);
+    let confirmer = MemberConfirmer::new(f.home.path().into());
+    let (broker, id, grant) = confirmer.request_member(&request).await.unwrap();
+    let rec = broker.get(&id).await.unwrap().unwrap();
+    let binding = rec.binding.as_ref().unwrap();
+    assert_eq!(binding.environment_hash, request.version);
+    assert_ne!(binding.environment_hash,
+        crate::approval::mail_requester::environment_hash(f.home.path(), "bot", &turn).unwrap());
+    assert!(binding.task_id.is_none());
+    approve(f.home.path(), &broker, &id, &f.user).await;
+    action_grant::verify_and_consume(&broker, &id, &grant).await.unwrap();
+    assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
+    let rec = broker.get(&id).await.unwrap().unwrap();
+    assert_eq!(rec.status, ApprovalStatus::Invalidated);
+    assert!(rec.invalidated_reason.unwrap().starts_with(crate::approval::action_grant::CONSUMED_PREFIX));
+}
+
+#[tokio::test]
 async fn only_bound_member_decides_and_grant_is_single_use() {
     let f = fixture(ApprovalMode::Member);
     let other = f.db.create_user("other@c.test", "Other", "fixture-password", UserRole::Employee).unwrap();
