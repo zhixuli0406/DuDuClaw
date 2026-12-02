@@ -302,7 +302,7 @@ fn rm173_import_refuses_v181_sessions_with_planted_objects() {
         assert_eq!((refusal.store, refusal.closest, refusal.closest_extension), (Store::Sessions, SchemaVersion::V181, false), "{sql}");
         assert_eq!(refusal.differences.len(), 1, "{sql}: {:?}", refusal.differences);
         let message = refusal.to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85)") && message.contains("closest (v1.81)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87)") && message.contains("closest (v1.81)"), "{message}");
     }
     let file = store(SESSION_V181, "CREATE INDEX planted_idx ON sessions(user_cleared_at);");
     assert_eq!(import(&request(SourceKind::SessionsSqlite, "sessions.db"), source(&file), None, Vec::new()), Err(Error::Schema));
@@ -347,7 +347,7 @@ fn sr5r3_import_refuses_approvals_with_an_extra_column() {
         let file = store(schema, "ALTER TABLE approvals ADD COLUMN planted_column TEXT;");
         assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87)"), "{message}");
         assert!(message.contains("changed table approvals"), "{message}");
     }
     // Half-upgraded: v1.80.x plus the incarnation column with a different type.
@@ -548,7 +548,14 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
         assert!(!encoded.contains("ROUTING-CANARY"));
         let conn=Connection::open(file.path()).unwrap();
         conn.execute_batch("CREATE TRIGGER unexpected AFTER INSERT ON session_messages BEGIN SELECT 1; END;").unwrap();
-        assert!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut Vec::new()).is_err());
+        // This import supplies only the main file, so include the planted
+        // trigger in that snapshot rather than leaving it in the WAL.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let mut refused_out=Vec::new();
+        assert_eq!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut refused_out),Err(Error::Schema));
+        assert!(refused_out.is_empty());
+        assert_eq!(take_schema_refusal().expect("refusal report").differences,
+            vec![Difference::Unexpected { object: "trigger".into(), name: "unexpected".into() }]);
     }
 }
 
