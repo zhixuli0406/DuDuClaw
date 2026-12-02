@@ -6262,6 +6262,20 @@ export interface ApprovalSimulation {
   risk_points: string[];
 }
 
+/** Sanitized owner projection returned by me.approvals.get. */
+export interface OwnerApprovalCard {
+  id: string;
+  agent_id: string;
+  summary: string;
+  status: string;
+  expires_at: string;
+  display: Record<string, string | Array<{ name: string; size: number | null }>>;
+  answer?: string | null;
+  digest: string;
+  decided_by_display?: string | null;
+  decided_at?: string | null;
+}
+
 export interface ApprovalItem {
   /** Digest of the decision payload; absent on older gateways. */
   digest?: string | null;
@@ -9050,7 +9064,18 @@ export const api = {
   },
   // WP14-T14.7 — HITL approval center. `list` is manager-gated; `decide` errors
   // on already-terminal requests or board-kind requests without admin scope.
+  me: {
+    approvals: {
+      get: (id: string) => client.call('me.approvals.get', { id }) as Promise<OwnerApprovalCard>,
+      decide: (id: string, approve: boolean, expectedDigest: string, editNote?: string) =>
+        client.call('me.approvals.decide', {
+          id, approve, expected_digest: expectedDigest,
+          ...(editNote ? { edit_note: editNote } : {}),
+        }) as Promise<{ id: string; decided: 'approved' | 'denied' }>,
+    },
+  },
   approvals: {
+    chatGet: (id: string) => client.call('approvals.get', { id }) as Promise<{ approvals: ApprovalItem[]; count: number }>,
     get: (id: string) => client.call('approvals.list', { id }) as Promise<{ approvals: ApprovalItem[]; count: number }>,
     /** `actionKind` (e.g. 'knowledge_quarantine') filters to one approval kind. */
     list: (agentId?: string, actionKind?: string, options?: { status?: 'pending' | 'decided'; limit?: number }) =>

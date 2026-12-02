@@ -1339,3 +1339,11 @@ Consistency settings use Admin-only `redaction.consistency.get/set`. Defaults ar
 
 `redaction.update` accepts `tool_egress.<tool>.restore_args = "user_supplied"` only for the fixed read-only tool allowlist. It is off by default; `restore_form` is `original` by default or `normalized`. `user_input` protection must be on to create user-input provenance. The raw editor refuses consistency changes and changes to user-supplied restoration settings; `redaction.update` also refuses consistency changes. The dedicated controls are scheduled separately. See [Data sources](../features/55-data-sources.md#user-supplied-query-values) for all six runtime checks and the limits of this mode.
 
+
+## Chat cards (v1.87.0)
+
+The web chat displays confirmation and task cards only from server-issued references. Confirmation cards precede task cards; during a turn, cards remain visible in the work-process area even when its steps are folded. Card contents are fetched with the current reader's permissions. Unsupported kinds show a fallback; failed reads offer Retry.
+
+Owners can submit, cancel or request changes to an eligible confirmation. Submission includes the displayed content digest. Mail confirmation means **queued to send**, not delivered. General approval cards show their status without decision buttons. Confirmation states refresh every 30 seconds.
+
+When `system.status.task_entries` is exactly `true`, task cards link to the task details and refresh every 30 seconds. A missing or false value shows only the assignment receipt, with no status or link. Restricted task content is not displayed.

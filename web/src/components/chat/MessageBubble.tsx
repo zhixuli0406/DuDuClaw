@@ -7,6 +7,7 @@ import { noticeLabelId, noticeName } from '@/lib/session-notice';
 import { cn } from '@/lib/utils';
 import { AttachmentChip } from './AttachmentChip';
 import { HistoryAttachmentCard } from './HistoryAttachmentCard';
+import { ChatCards } from './ChatCard';
 import { AssignedTaskCard } from './AssignedTaskCard';
 import { CitationSourceList } from './CitationChips';
 import { MarkdownContent } from './MarkdownContent';
@@ -22,6 +23,7 @@ export function MessageBubble({
   leading,
   label,
   onRetry,
+  hideCards = false,
 }: {
   message: ChatMessage;
   leading?: ReactNode;
@@ -29,6 +31,7 @@ export function MessageBubble({
    *  message called another AI staff member by `@`. */
   label?: string;
   onRetry?: () => void;
+  hideCards?: boolean;
 }) {
   const intl = useIntl();
   const cancel = useChatStore(s => s.cancel);
@@ -86,7 +89,8 @@ export function MessageBubble({
             </button>}
           </div>
         )}
-        {message.task && !isUser && <AssignedTaskCard task={message.task} />}
+        {!hideCards && message.role === 'assistant' && message.cards?.length ? <ChatCards cards={message.cards} /> : null}
+        {message.task && !isUser && !message.cards?.some(card => card.kind === 'task' && card.id === message.task?.id) && <AssignedTaskCard task={message.task} />}
         {message.computerWatch && !isUser && (
           <Link to={message.computerWatch.href} target="_blank" rel="noreferrer"
             className="mt-2 inline-flex rounded-md border border-surface-border px-3 py-2 text-sm font-medium text-primary hover:bg-secondary">
