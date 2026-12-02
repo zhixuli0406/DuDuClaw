@@ -738,6 +738,7 @@ pub use goal_loop::plan as goal_plan;
 //        `tasks_create kind="goal"` entry so the H9-G contract freeze and the
 //        I-1c plan-first parking can never drift between the two rails ──
 pub mod goal_create_core;
+pub(crate) mod goal_webchat;
 // Scheduled assignments: work handed to an AI employee for later or on a
 // repeat, re-authorized at every fire (`assign_schedule/mod.rs`).
 pub mod assign_schedule;

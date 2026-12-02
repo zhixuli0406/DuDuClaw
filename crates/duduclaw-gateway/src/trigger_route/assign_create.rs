@@ -110,6 +110,18 @@ pub(crate) async fn create(home: &Path, lang: Lang, spec: CreateSpec, caller: &A
         return refusal;
     }
     let via = spec.grant.label();
+    let source_origin_proof = if caller.channel == "webchat" {
+        match crate::recipient_guard::origin::mint_webchat_assignment(
+            home, &spec.agent, caller.conversation, &principal,
+        ) {
+            Ok(proof) => Some(proof),
+            Err(reason) => {
+                crate::goal_webchat::audit(home, &spec.agent, task_id.as_deref().unwrap_or("assignment"),
+                    Some(caller.conversation), &format!("dropped:{}", reason.code()));
+                None
+            }
+        }
+    } else { None };
     let req = GoalCreateRequest {
         agent_id: spec.agent.clone(),
         created_by: format!("assign:{}", caller.channel),
@@ -122,7 +134,10 @@ pub(crate) async fn create(home: &Path, lang: Lang, spec: CreateSpec, caller: &A
         source_label: source_label(caller.channel),
         on_behalf_of: Some(principal.clone()),
         created_via: Some(caller.channel.to_string()),
-        source: Some(crate::chat_commands::source_from_session(caller.conversation)),
+        source: Some(if caller.channel == "webchat" {
+            ("webchat".into(), caller.conversation.to_owned())
+        } else { crate::chat_commands::source_from_session(caller.conversation) }),
+        source_origin_proof,
         task_id: task_id.clone(),
         grant_via: Some(via.clone()),
         ..Default::default()

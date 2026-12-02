@@ -336,6 +336,44 @@ pub fn verify(
     Ok(proof)
 }
 
+/// A goal may write only to its original session and the account it was
+/// created for. Resolve the stamped recipient from the gateway record, never
+/// from a newly bound session (which could have been cleared and recreated).
+pub(crate) fn verify_webchat_goal(
+    home: &Path, task: &crate::task_store::TaskRow,
+) -> Result<OriginProof, OriginDenial> {
+    if task.source_channel.as_deref() != Some(crate::scheduled_webchat::CHANNEL) {
+        return Err(OriginDenial::ProofInvalid);
+    }
+    let session = task.source_chat_id.as_deref().ok_or(OriginDenial::NoProof)?;
+    if crate::scheduled_webchat::parse(session).is_none() {
+        return Err(OriginDenial::PublicVisitor);
+    }
+    let id = task.source_origin_proof.as_deref().ok_or(OriginDenial::NoProof)?;
+    if !valid_id(id) { return Err(OriginDenial::ProofInvalid); }
+    let conn = open_read(home)?;
+    let proof = load(&conn, id)?;
+    if !proof.is_webchat() || proof.session != session
+        || task.on_behalf_of.as_deref() != Some(format!("user:{}", proof.user_id).as_str())
+    {
+        return Err(OriginDenial::ProofInvalid);
+    }
+    check(home, &conn, &task.assigned_to, &proof.recipient, &proof)?;
+    Ok(proof)
+}
+
+/// Gateway-only chat assignment mint. The caller supplies the authenticated
+/// principal; a missing principal never borrows the session row's owner.
+pub(crate) fn mint_webchat_assignment(
+    home: &Path, agent: &str, session: &str, principal: &str,
+) -> Result<String, MintRefusal> {
+    let user = principal.strip_prefix("user:").filter(|u| !u.is_empty())
+        .ok_or(MintRefusal::Denied(OriginDenial::ProofInvalid))?;
+    let target = crate::scheduled_webchat::bind_origin(home, Some(session), agent)
+        .ok_or(MintRefusal::Denied(OriginDenial::ProofInvalid))?;
+    try_mint_webchat(home, agent, &target, Some(user))
+}
+
 /// Live checks of one record (shared by [`verify`] and minting).
 fn check(
     home: &Path, conn: &Connection, agent: &str, recipient: &str, proof: &OriginProof,
@@ -997,6 +1035,37 @@ pub(crate) mod tests {
             attested_private: false,
         }).unwrap();
         assert!(mint(h, "mint-sales", turn, RECIPIENT).is_none(), "unbound sender");
+    }
+
+    #[tokio::test]
+    async fn proof_bound_to_owner_and_agent() {
+        let f = crate::scheduled_webchat::tests::fixture("sales").await;
+        let mut task = crate::task_store::TaskRow::new("goal".into(), "目標".into(), "工作".into(),
+            "medium".into(), "sales".into(), "test".into());
+        task.source_channel = Some("webchat".into());
+        task.source_chat_id = Some(f.session.clone());
+        task.source_origin_proof = Some(f.proof.clone());
+        task.on_behalf_of = Some(format!("user:{}", f.user));
+        assert!(verify_webchat_goal(f.home.path(), &task).is_ok());
+        task.on_behalf_of = Some(format!("user:{}x", f.user));
+        assert_eq!(verify_webchat_goal(f.home.path(), &task), Err(OriginDenial::ProofInvalid));
+        task.on_behalf_of = Some(format!("user:{}", f.user));
+        task.assigned_to = "sales-other".into();
+        assert_eq!(verify_webchat_goal(f.home.path(), &task), Err(OriginDenial::ProofInvalid));
+        task.assigned_to = "sales".into();
+        task.source_chat_id = Some(format!("{}x", f.session));
+        assert_eq!(verify_webchat_goal(f.home.path(), &task), Err(OriginDenial::ProofInvalid));
+        assert!(mint_webchat_assignment(f.home.path(), "sales", &f.session, "user:someone-else").is_err());
+        assert!(mint_webchat_assignment(f.home.path(), "sales", &f.session, "").is_err());
+    }
+
+    #[tokio::test]
+    async fn widget_session_never_minted() {
+        let f = crate::scheduled_webchat::tests::fixture("sales").await;
+        let conn = rusqlite::Connection::open(f.home.path().join("sessions.db")).unwrap();
+        conn.execute("UPDATE sessions SET origin_kind='webchat_visitor' WHERE id=?1", [&f.session]).unwrap();
+        assert!(mint_webchat_assignment(f.home.path(), "sales", &f.session, &format!("user:{}", f.user)).is_err());
+        assert!(mint_webchat_assignment(f.home.path(), "sales", "webchat:widget-visitor:1", &format!("user:{}", f.user)).is_err());
     }
 
     #[tokio::test]

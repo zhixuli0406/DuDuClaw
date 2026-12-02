@@ -380,7 +380,8 @@ pub(crate) fn stored_origin(
     proven_origin(context).map(|origin| (origin.recipient, origin.proof))
 }
 
-/// The proven origin of the current turn (see [`proven_origin`]).
+/// Test helper for the proven channel origin of the current turn.
+#[cfg(test)]
 pub(crate) async fn schedule_origin(
     home: &Path, acting: Option<&str>, executor: &str,
 ) -> Option<ProvenOrigin> {

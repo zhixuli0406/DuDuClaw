@@ -63,7 +63,7 @@ The hidden dashboard goal form restricts its risk-boundary field to Admins, and 
 ## Following up
 
 - In a messaging app, progress comes back to the conversation and `/交辦 狀態` lists your unfinished tasks.
-- In WebChat the reply carries a task card; **View progress** opens the **Goals** page in its **Assigned by me** view. WebChat does not receive progress pushes.
+- In WebChat the reply carries a task card. For a signed-in conversation with a valid gateway origin proof, completion, failure and requests for a human decision are saved to that same conversation. Reload it to see the message; there is no live socket push.
 - **Goals → Assigned by me** (`tasks.list_page` with `on_behalf_of: "me"`) lists every task you handed over, across employees. You see each task's content (description, criteria, result) even when you reach the employee only through a report. The server takes "me" from your signed-in identity; another account's id in that field is ignored. The task detail page still needs a direct binding to the employee.
 
 ## How many
@@ -150,7 +150,7 @@ Assigning works in groups, but only for linked accounts, and **everyone in the g
 
 - The wait after `/交辦 @name` is kept in memory; a gateway restart forgets it. On LINE, if the gateway restarts between accepting your next message and handling it, that message goes to the default employee as conversation (on any channel, a message handled again after a restart is treated as conversation).
 - A failure is answered with a fixed sentence; the cause goes to the gateway log only.
-- WebChat assignments get no progress messages in the chat; use the Goals page.
+- WebChat write-back requires the original owner, conversation generation and AI employee to remain valid. Visitors and tasks without a proof receive no write-back; a refused web destination is never redirected elsewhere.
 - Discord, Slack and the webhook channels (WhatsApp, Feishu, Teams, WeCom, Google Chat, DingTalk) answer with text only; only LINE and WebChat were tested end to end.
 - A manager who reaches an employee only through a report sees the task's content in the **Assigned by me** list and in `/交辦 狀態`, but not on the task detail page.
 
@@ -165,3 +165,9 @@ Delivery to the creating conversation is re-checked at send time, before every n
 Google Chat notifications can use the employee's own Chat app, the app recorded for that space, or the shared app, following the existing app selection order. The selected app must still have access to the space. Recipient protection remains active: a stored, verified source conversation is allowed as a source; choosing another destination does not gain that exemption. An unlinked channel sender does not gain a verified-source exemption merely by creating a schedule.
 
 Cron lists and details report execution and notification separately: `last_status` describes the work; `last_delivery_status` is `delivered`, `delivery_failed`, `delivery_refused` (the send-time check above refused it), or empty when no delivery was attempted. `last_delivery_reason` contains the fixed code `notification_delivery_failed` on delivery failure, or on refusal one of `origin_unproven`, `origin_proof_invalid`, `origin_public_visitor`, `origin_state_unreadable`, `origin_account_inactive`, `origin_access_revoked`, `origin_identity_unbound` or `origin_conversation_changed`. These fields describe the latest run. Reminder lists retain `delivered` / `failed` status and include `error` when available (a refused reminder is `failed` with the same code). A failed send is never recorded as a delivered notification.
+
+### WebChat task write-back setting
+
+`[dashboard] task_webchat_writeback` controls these saved task notices independently of task navigation. It defaults to `true` when `config.toml` is readable and the key is absent. An unreadable or invalid file, a non-table dashboard section, or a non-boolean value disables write-back. Admins can change it through `system.update_config` using `dashboard.task_webchat_writeback`; `system.status.task_webchat_writeback` reports the effective value. The dashboard toggle UI is a later package.
+
+The gateway checks the same user's active account, employee access, session ownership and generation, origin proof and task audience again before writing. It stores an assistant data notice and a task card reference, never model-generated card metadata. Proof creation failure leaves the task in place without web delivery. Existing tasks without web proofs are not backfilled. A task assigned to an employee other than the conversation's employee cannot acquire this proof.

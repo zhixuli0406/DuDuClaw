@@ -1284,3 +1284,7 @@ outbound_notice = "on"
 - The source accepts `on`, `off`, `selective`, and `inherit`, plus the existing category-filter table form. Only `on` re-redacts notices; the other three modes pass them through. Unknown values are rejected by the existing redaction parser.
 
 Scheduled results, reminders, heartbeat checks and eligible employee work notices now use these settings. Deferred notices are recorded at delivery time. WebChat scheduled results and reminders also re-redact names and text before writing; turning recording off skips those new history entries as well. A redaction failure stores the fixed withheld-content message.
+
+## WebChat task write-back (v1.87.0 backend)
+
+`[dashboard] task_webchat_writeback` defaults to on for a readable configuration without the key. Unreadable or malformed configuration and non-boolean values disable delivery. Admin-only `system.update_config` accepts the boolean key (flat or nested); changes are audited and take effect on the next delivery. `system.status.task_webchat_writeback` exposes the effective value. The toggle UI is not included yet. See [assigning tasks](../features/67-assigning-tasks.md#webchat-task-write-back-setting).

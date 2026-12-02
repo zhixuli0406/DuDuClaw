@@ -297,6 +297,14 @@ impl MethodHandler {
                     if let Some(a) = artifact { row["artifact"] = a; }
                     if let Some(id) = &entry.client_msg_id { row["client_msg_id"] = json!(id); }
                     if let Some(kind) = &entry.notice_kind { row["notice_kind"] = json!(kind); }
+                    if m.role == "assistant" && entry.notice_kind.as_deref() == Some("employee_notice") {
+                        if let Some(card) = entry.card_ref.as_deref()
+                            .and_then(|raw| serde_json::from_str::<crate::webchat::CardRef>(raw).ok())
+                            .filter(|card| card.kind == crate::webchat::CardKind::Task && !card.id.is_empty())
+                        {
+                            row["cards"] = json!([card]);
+                        }
+                    }
                     messages.push(row);
                 }
                 let channels = if initial == Mode::Full {

@@ -101,6 +101,7 @@ impl MethodHandler {
             // Read-only employee navigation preference. Unreadable or malformed
             // config keeps task surfaces hidden; this never gates an RPC.
             "employee_tasks": DashboardConfig::from_home(&self.home_dir).employee_tasks,
+            "task_webchat_writeback": crate::goal_webchat::enabled(&self.home_dir),
             // v1.68: whether this binary was built with the `otel` feature.
             // Without it `[telemetry] otlp_endpoint` is accepted and saved but
             // exports nothing, so the settings page says so next to the field.

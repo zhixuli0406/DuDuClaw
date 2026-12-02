@@ -206,6 +206,18 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
             let principal = &crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL;
             let (reply, task) = match &cmd {
                 crate::chat_commands::ChatCommand::Assign(assign_cmd) => {
+                    // Commands bypass the normal reply pipeline. Establish the
+                    // authenticated conversation even when assignment is its
+                    // first turn; a failed stamp still permits task creation,
+                    // but the assignment mint will refuse its write-back.
+                    if !is_widget_visitor(&auth_user)
+                        && crate::scheduled_webchat::parse(sid).is_some_and(|(tag, agent)|
+                            tag == crate::webchat::webchat_owner_tag(&auth_user)
+                                && agent.is_none_or(|agent| agent == effective_agent_id))
+                    {
+                        let _ = state.ctx.session_manager.get_or_create_with_origin(sid, effective_agent_id,
+                            &crate::session_origin::SessionOrigin::webchat_user(&auth_user)).await;
+                    }
                     let ac =
                         caller.assign_caller(&state.ctx.home_dir, sid, Some(effective_agent_id));
                     let r = principal.scope(auth_user.clone(), Box::pin(crate::trigger_route::assign::run(

@@ -71,6 +71,7 @@ pub(crate) struct WebChatHistoryMessage {
     pub message: SessionMessage,
     pub notice_kind: Option<String>,
     pub client_msg_id: Option<String>,
+    pub card_ref: Option<String>,
 }
 
 /// One row of `list_title_candidates` — a session the background auto-titler
@@ -314,6 +315,9 @@ impl SessionManager {
             "ALTER TABLE session_messages ADD COLUMN notice_kind TEXT NULL",
             [],
         );
+
+        // Host-only task references; never inferred from model message text.
+        let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN card_ref TEXT NULL", []);
 
         // Instruction Pinning: persist extracted task instructions across turns
         // (arXiv 2505.06120 — combats U-shaped attention degradation in multi-turn)
@@ -1196,7 +1200,7 @@ impl SessionManager {
     pub(crate) async fn webchat_history(&self, session_id: &str) -> Result<Vec<WebChatHistoryMessage>> {
         let conn = self.acquire().await;
         let mut stmt = conn.prepare(
-            "SELECT id, role, content, tokens, timestamp, notice_kind, client_msg_id FROM session_messages
+            "SELECT id, role, content, tokens, timestamp, notice_kind, client_msg_id, card_ref FROM session_messages
              WHERE session_id = ?1 AND undone_at IS NULL
                AND (hidden = 0 OR notice_kind = 'turn_failure') ORDER BY id ASC",
         ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
@@ -1208,6 +1212,7 @@ impl SessionManager {
             },
             notice_kind: row.get(5)?,
             client_msg_id: row.get(6)?,
+            card_ref: row.get(7)?,
         })).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))
