@@ -12,6 +12,14 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — 組織圖可見範圍設定（215-P2）
+
+`handlers/org_chart_settings_rpc.rs` 新增企業版 Admin 專用的 `org.chart_settings.get/set`，並在 `dispatch_org.rs`、`gates.rs`、`mod.rs` 接線。`[org_chart] member_scope` 接受 `own`、`department`、`company`；可讀的舊設定沒有此鍵時預設 `department`，檔案缺失、讀取失敗、TOML 或欄位格式錯誤時回退 `own`、`valid: false`。get 的 scope 與 hash 取自同一份內容；無法讀取時 hash 為 null。
+
+set 要求 `expected_hash`，經共用設定提交流程保留註解與其他鍵、在檔案鎖內再次驗證 hash 與目前有效 Admin 身分。依 Q16，選擇 `company` 必須帶布林 `acknowledge_risk: true`，重複儲存也要確認；成功後寫入 `org_chart_settings_changed`，記錄操作者、前後範圍與風險確認者／時間。錯誤 TOML 或非 table 區段不覆寫。提供 `org_chart_scope(home)` 給後續合併圖資料包使用；人員投影與 `org.chart` 留在 215-P3，本包尚無使用者可見畫面。
+
+依交辦未執行 gateway／cli cargo、cargo fmt、編譯或活體驗證；未提交、未開子代理。新增測試涵蓋預設、三檔範圍、無效／不可讀設定、過期 hash、風險確認、稽核、非 Admin、身分降權及個人版拒絕，交整合者執行：`cargo test -p duduclaw-gateway org_chart_settings`。前端與七欄位人員隱私投影由後續工作包驗證；安全審查依規劃併入 215-P3。
+
 ## Unreleased — MCP／autopilot 通知留痕（165-P5）
 
 接續 P4 已有的心跳、三種員工通知及延後送達接線。補上 autopilot 的 notify／proactive_notify／核准後 frozen action，並依本次交辦將規格另列 P6 的 MCP send_message 一併接入。MCP 由簽章 loopback 交給 gateway 發送及記錄，身分與本輪對話均由 host 驗證，不接受 caller 指定 session。核准在 gateway 實際送出前比對完整參數並單次消耗；原有 egress fence 保留。autopilot 候選 bot 保留 owner，部分送達停止嘗試下一候選。產品文件三語與既有 CHANGELOG 同步擴大涵蓋範圍。

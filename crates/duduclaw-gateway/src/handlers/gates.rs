@@ -95,6 +95,7 @@ pub(crate) fn is_enterprise_only_method(method: &str) -> bool {
     if matches!(method, "odoo.schema_scan" | "odoo.permission_options") { return false; }
     if method.split('.').take(2).eq(["me", "google"]) || method == "agents.primary_owner_set" { return true; }
     if matches!(method, "agents.main_access.get" | "agents.main_access.set") { return true; }
+    if matches!(method, "org.chart_settings.get" | "org.chart_settings.set") { return true; }
     if matches!(method, "templates.self_create.get" | "templates.self_create.set_settings"
         | "templates.self_create.preview" | "templates.self_create.open" | "templates.self_create.close") {
         return true;
