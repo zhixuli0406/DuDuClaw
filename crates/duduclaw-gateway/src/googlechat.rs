@@ -1780,17 +1780,63 @@ pub(crate) async fn send_text_to_space_receipt_as(
     }
     let (creds, member) = sending_creds(home_dir, agent, space).await
         .map_err(GoogleChatSendError::Configuration)?;
+    send_text_with_creds(home_dir, &creds, member.as_deref(), space, markdown).await
+}
+
+/// A notice's landing and delivery share this host-selected app identity.
+/// Keep the credential source, rather than consulting the space roster again.
+pub(crate) struct PreparedNoticeText {
+    home: std::path::PathBuf,
+    space: String,
+    creds: Arc<GoogleChatCreds>,
+    member: Option<String>,
+}
+
+impl PreparedNoticeText {
+    pub(crate) async fn prepare(home: &Path, agent: Option<&str>, space: &str) -> Result<Self, GoogleChatSendError> {
+        crate::product_policy::require_channel(home, "googlechat")
+            .map_err(GoogleChatSendError::Configuration)?;
+        if !crate::google_workspace::chat_read::valid_space(space) {
+            return Err(GoogleChatSendError::InvalidTarget);
+        }
+        let (creds, member) = sending_creds(home, agent, space).await
+            .map_err(GoogleChatSendError::Configuration)?;
+        let prepared = Self { home: home.to_owned(), space: space.to_owned(), creds, member };
+        if matches!(&prepared.creds.source, CredSource::Candidate)
+            || agent.is_some_and(|expected| prepared.sender_agent() != Some(expected))
+        {
+            return Err(GoogleChatSendError::Configuration("notice sending app unavailable".into()));
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) fn sender_agent(&self) -> Option<&str> {
+        match &self.creds.source {
+            CredSource::Agent(agent) => Some(agent),
+            CredSource::Global | CredSource::Candidate => None,
+        }
+    }
+
+    pub(crate) async fn send(self, text: &str) -> Result<(), GoogleChatSendError> {
+        send_text_with_creds(&self.home, &self.creds, self.member.as_deref(), &self.space, text)
+            .await.map(|_| ())
+    }
+}
+
+async fn send_text_with_creds(
+    home_dir: &Path, creds: &GoogleChatCreds, member: Option<&str>, space: &str, markdown: &str,
+) -> Result<Vec<String>, GoogleChatSendError> {
     let formatted = crate::markdown_render::to_googlechat_text(markdown);
     let mut ids = Vec::new();
     for chunk in crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK) {
-        let status = match post_message(&creds, space, None, &chunk).await {
+        let status = match post_message(creds, space, None, &chunk).await {
             Ok(name) => { ids.extend(name); continue; }
             Err(status) => status,
         };
         {
             // The registry picked an app that is no longer in the space
             // (403 / 404): forget it so the next send picks another (L-3).
-            if let Some(member) = member.as_deref()
+            if let Some(member) = member
                 && matches!(status, Some(403) | Some(404))
             {
                 warn!(space, member, ?status, "Google Chat: removing inaccessible app from space roster");

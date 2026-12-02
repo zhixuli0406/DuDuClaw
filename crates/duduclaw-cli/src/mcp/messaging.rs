@@ -6,13 +6,12 @@ pub(crate) async fn handle_send_message(
     http: &reqwest::Client,
     agent_id: &str,
 ) -> Value {
+    if !duduclaw_gateway::conversation_ledger::route::valid_message_arguments(params) {
+        return super::egress_gate::pre_dispatch_error("Error: only non-empty channel, chat_id, and text are accepted");
+    }
     let channel = params.get("channel").and_then(|v| v.as_str()).unwrap_or("");
     let chat_id = params.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
     let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
-
-    if channel.is_empty() || chat_id.is_empty() || text.is_empty() {
-        return super::egress_gate::pre_dispatch_error("Error: channel, chat_id, and text are required");
-    }
 
     let request = duduclaw_gateway::conversation_ledger::route::Request {
         op: "send_message".into(), arguments: params.clone(),
@@ -20,12 +19,29 @@ pub(crate) async fn handle_send_message(
         approval_id: super::approval::take_message_approval(),
     };
     let result = complete_message_send(send_via_gateway(home_dir, agent_id, &request).await, || async {
+        Box::pin(consume_direct_message_approval(home_dir, agent_id, &request)).await?;
         let sender = duduclaw_gateway::claude_runner::reply_sender_for(channel, chat_id);
         duduclaw_gateway::reminder_scheduler::send_channel_message_as(
             home_dir, http, channel, chat_id, text, sender.as_deref(),
         ).await.map_err(|error| error.to_string())
     }).await;
     sink_result(result.map(|()| "Message sent successfully.".to_string()))
+}
+
+/// Online delivery consumes this grant in the gateway. A connection refusal
+/// proves that it did not dispatch; the direct path must consume it instead.
+async fn consume_direct_message_approval(
+    home: &Path, agent: &str, request: &duduclaw_gateway::conversation_ledger::route::Request,
+) -> std::result::Result<(), String> {
+    use duduclaw_gateway::approval::{ApprovalBroker, ApprovalId, action_grant::{ActionGrant, verify_and_consume}};
+    let Some(id) = &request.approval_id else { return Ok(()); };
+    let refused = || {
+        duduclaw_gateway::egress_client::builtin_not_dispatched();
+        "訊息核准已失效或不符合這次發送，訊息尚未送出。".to_string()
+    };
+    let broker = ApprovalBroker::open(home).map_err(|_| refused())?;
+    let grant = ActionGrant::build(agent, "send_message", &serde_json::json!({"arguments":request.arguments}));
+    Box::pin(verify_and_consume(&broker, &ApprovalId::from(id.clone()), &grant)).await.map_err(|_| refused())
 }
 
 #[derive(Debug)]
@@ -322,6 +338,50 @@ mod delivery_tests {
 #[cfg(test)]
 mod outbound_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn caller_notice_metadata_is_rejected_before_gateway_or_direct_send() {
+        let home = tempfile::tempdir().unwrap();
+        for key in ["notice_kind", "trusted_notice", "session_id", "sending_agent", "delivered", "turn_id"] {
+            let mut arguments = message_request().arguments;
+            arguments[key] = serde_json::json!(true);
+            let result = handle_send_message(&arguments, home.path(), &reqwest::Client::new(), "bot").await;
+            assert_eq!(result["isError"], true, "{key}");
+            assert!(result["content"][0]["text"].as_str().unwrap().contains("only non-empty"));
+        }
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn offline_send_consumes_only_the_exact_message_approval_once() {
+        use duduclaw_gateway::approval::{ApprovalBroker, ApprovalStatus, action_grant::{ActionGrant, ACTION_GRANT_KEY}};
+        let home = tempfile::tempdir().unwrap();
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        let mut request = message_request();
+        let mut payload = serde_json::json!({"name":"send_message","arguments":request.arguments});
+        let grant = ActionGrant::build("bot", "send_message", &payload);
+        payload[ACTION_GRANT_KEY] = grant.to_json();
+        let id = broker.request("bot", "mcp_call", "send", payload, 300).await.unwrap();
+        broker.decide(&id, true, "dashboard:test").await.unwrap();
+        request.approval_id = Some(id.as_str().into());
+        assert!(consume_direct_message_approval(home.path(), "other", &request).await.is_err());
+        request.arguments["chat_id"] = serde_json::json!("43");
+        assert!(consume_direct_message_approval(home.path(), "bot", &request).await.is_err());
+        assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Approved);
+        request.arguments["chat_id"] = serde_json::json!("42");
+        let sends = std::cell::Cell::new(0);
+        for expected in [true, false] {
+            let result = complete_message_send(Err(GatewaySendError::Unavailable), || async {
+                consume_direct_message_approval(home.path(), "bot", &request).await?;
+                sends.set(sends.get() + 1);
+                Ok(())
+            }).await;
+            assert_eq!(result.is_ok(), expected);
+        }
+        assert_eq!(sends.get(), 1);
+        assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Invalidated);
+        assert!(!home.path().join("sessions.db").exists());
+    }
 
     #[test]
     fn gateway_success_requires_response_signature_for_this_employee_and_nonce() {

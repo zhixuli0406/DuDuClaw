@@ -30,6 +30,23 @@ struct Message {
     text: String,
 }
 
+impl Message {
+    fn parse(arguments: &Value) -> Result<Self, ()> {
+        if !arguments.is_object() { return Err(()); }
+        let message: Self = serde_json::from_value(arguments.clone()).map_err(|_| ())?;
+        if message.channel.is_empty() || message.chat_id.is_empty() || message.text.is_empty()
+            || message.channel != message.channel.trim() || message.chat_id != message.chat_id.trim()
+        { return Err(()); }
+        Ok(message)
+    }
+}
+
+/// Apply the same closed argument schema before either transport, including
+/// the MCP client's offline fallback. No notice metadata is caller-controlled.
+pub fn valid_message_arguments(arguments: &Value) -> bool {
+    Message::parse(arguments).is_ok()
+}
+
 struct RouteState {
     home: PathBuf,
     registry: Arc<RwLock<AgentRegistry>>,
@@ -83,6 +100,7 @@ fn current_conversation(agent: &str, turn: Option<&str>, channel: &str, chat: &s
             let conversation = duduclaw_core::session_conversation(&reply);
             conversation == format!("{channel}:{chat}")
                 || (channel == "discord" && conversation == format!("discord:thread:{chat}"))
+                || (channel == "slack" && conversation == format!("slack:group:{chat}"))
         })
 }
 
@@ -132,14 +150,21 @@ async fn admit(state: &RouteState, agent: &str, request: &Request, message: &Mes
 async fn execute(state: &RouteState, agent: &str, request: &Request) -> Result<(), ()> {
     crate::egress_client::builtin_not_dispatched();
     if request.op != "send_message" { return Err(()); }
-    let message: Message = serde_json::from_value(request.arguments.clone()).map_err(|_| ())?;
-    if message.channel.is_empty() || message.chat_id.is_empty() || message.text.is_empty()
-        || message.channel != message.channel.trim() || message.chat_id != message.chat_id.trim()
-    { return Err(()); }
+    let message = Message::parse(&request.arguments)?;
     let lease = Box::pin(admit(state, agent, request, &message)).await?;
     let same = current_conversation(agent, request.turn_id.as_deref(), &message.channel, &message.chat_id);
     let sender = if same { request.turn_id.as_deref().and_then(|turn| crate::turn_context::reply_sender_for(agent, turn)) } else { None };
-    let owner = Box::pin(super::delivery::sender_agent(&state.home, &message.channel, &message.chat_id, sender.as_deref(), None)).await;
+    // Resolve the app once. A Google Chat roster change while resolving the
+    // landing must not send through one app and record in another app's bucket.
+    let googlechat = if message.channel == "googlechat" {
+        Some(Box::pin(crate::googlechat::PreparedNoticeText::prepare(
+            &state.home, sender.as_deref(), &message.chat_id)).await.map_err(|_| ())?)
+    } else { None };
+    let owner = match googlechat.as_ref() {
+        Some(prepared) => prepared.sender_agent().map(str::to_owned),
+        None => Box::pin(super::delivery::sender_agent(&state.home, &message.channel,
+            &message.chat_id, sender.as_deref(), None)).await,
+    };
     let landing = if same { None } else {
         let registry = state.registry.read().await;
         Box::pin(super::resolve_landing(&state.home, &message.channel, &message.chat_id, None,
@@ -150,8 +175,12 @@ async fn execute(state: &RouteState, agent: &str, request: &Request) -> Result<(
     let (result, not_dispatched) = crate::egress_client::observe_builtin_dispatch(
         Box::pin(super::delivery::record_delivery(&state.home, landing.as_ref(), &message.channel,
         crate::session_notice::NoticeKind::AgentMessage, "send_message", "", async {
-            Box::pin(crate::reminder_scheduler::send_channel_message_as(&state.home, &state.http,
-                &message.channel, &message.chat_id, &message.text, sender.as_deref())).await?;
+            if let Some(prepared) = googlechat {
+                Box::pin(prepared.send(&message.text)).await.map_err(|error| error.to_string())?;
+            } else {
+                Box::pin(crate::reminder_scheduler::send_channel_message_as(&state.home, &state.http,
+                    &message.channel, &message.chat_id, &message.text, sender.as_deref())).await?;
+            }
             Ok::<_, String>(message.text.clone())
         }))).await;
     if result.is_ok() {
