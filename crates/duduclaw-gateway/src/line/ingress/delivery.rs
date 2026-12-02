@@ -601,12 +601,47 @@ impl crate::channel_sender::ChannelSender for LineNoticeCollector {
 }
 
 
+tokio::task_local! {
+    /// Home, exact base conversation, stored row, answer item count.
+    pub(crate) static QUOTE_RECEIPT: Option<(std::path::PathBuf, String, i64, usize)>;
+}
+
 /// LINE accepts the whole batch and returns one sentMessages receipt per item.
 async fn record_group_messages(messages: &[serde_json::Value], receipt: Option<serde_json::Value>) {
     for (index, message) in messages.iter().enumerate() {
         let id = receipt.as_ref().and_then(|v| v.get("sentMessages"))
             .and_then(|v| v.get(index)).and_then(|v| v.get("id")).and_then(|v| v.as_str());
+        if let Some(id) = id {
+            let _ = QUOTE_RECEIPT.try_with(|target| {
+                if let Some((home, conversation, row, count)) = target {
+                    if index < *count {
+                        crate::conversation_ledger::quote::record_reply(home, "line", conversation, id, *row);
+                    }
+                }
+            });
+        }
         crate::channel_reply::group_buffer::delivered(
             &crate::channel_reply::group_buffer::payload_text(message), id).await;
+    }
+}
+
+#[cfg(test)]
+mod quote_receipt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn line_quote_receipt_binds_answer_but_not_thinking_footer() {
+        let home = tempfile::tempdir().unwrap();
+        let manager = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
+        manager.get_or_create("line:U1#agent:bot", "bot").await.unwrap();
+        let id = manager.append_message_with_id("line:U1#agent:bot", "assistant", "已送出的回答", 0).await.unwrap();
+        let messages = vec![serde_json::json!({"type":"text","text":"已送出的回答"}),
+            serde_json::json!({"type":"text","text":"思考時間"})];
+        let receipt = Some(serde_json::json!({"sentMessages":[{"id":"answer"},{"id":"footer"}]}));
+        QUOTE_RECEIPT.scope(Some((home.path().to_owned(), "line:U1".into(), id, 1)),
+            record_group_messages(&messages, receipt)).await;
+        assert_eq!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", "answer").unwrap().text, "已送出的回答");
+        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", "footer").is_none());
+        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U2", "answer").is_none());
     }
 }

@@ -448,6 +448,8 @@ impl TurnRollback {
 /// rolls the turn back — adapters do not have to do anything beyond the
 /// `still_valid` call they already make.
 pub struct GuardedReply {
+    /// Persisted assistant row, absent for live-only or refused replies.
+    pub stored_message_id: Option<i64>,
     pub text: String,
     /// Present only for sensitive delivery: the output pipeline's ticket-free
     /// text. Every durable fallback must use this instead of transport text.
@@ -473,6 +475,7 @@ pub struct GuardedReply {
 impl std::fmt::Debug for GuardedReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuardedReply")
+            .field("stored_message_id", &self.stored_message_id)
             .field("text", &self.history_text.as_deref().unwrap_or(&self.text))
             .field("artifact", &self.artifact)
             .field("answered_by", &self.answered_by)
@@ -561,6 +564,7 @@ impl GuardedReply {
         rollback: Option<TurnRollback>,
     ) -> Self {
         let reply = Self {
+            stored_message_id: None,
             text,
             history_text: None,
             artifact,
@@ -607,6 +611,7 @@ impl GuardedReply {
 
     pub(super) fn refused() -> Self {
         Self {
+            stored_message_id: None,
             text: CCR_DELIVERY_REFUSED_TEXT.to_string(),
             history_text: None,
             artifact: None,

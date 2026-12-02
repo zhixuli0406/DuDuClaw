@@ -1,5 +1,14 @@
 # Subsystem reference (developer view)
 
+## 本地引用與送出收據（165-P8，實作待驗證）
+
+- `ChannelSender::send_text_receipt(text, kind, ref_id)` 預設沿用 `send_text_context`，回空 id 清單；LINE 解析 `sentMessages[].id`、WhatsApp 解析 `messages[].id`、Google Chat 收集每段建立回應的 `name`。HTTP 成功但缺少 id 不重送，也不虛構收據。
+- `GuardedReply::stored_message_id` 取自該輪已儲存 assistant 列（包含知識直接回覆）；未寫入或建立時已拒絕的回覆為 `None`。LINE Reply／late Push、WhatsApp 回覆與 Google Chat PATCH／POST 成功後，把 id 連到實際儲存的 session bucket，不靠推測回答者。LINE 的思考時間附加訊息不連到回答原文。
+- `conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE` 由 LINE／WhatsApp／Google Chat 只在回覆管線內設定；使用者列成功儲存才寫 `direction='in'`。群組未叫 bot 的訊息不因引用功能進入 session。`record_outbound_notices=false` 停止新增對照，但既有對照仍可查詢。
+- `conversation_ledger::quoted` 嚴格比對 channel、platform id、基底 conversation；join 必須同時匹配訊息 id 與 session id。舊版缺新欄位的對照、跨對話、缺 session、隱藏、undone、delivery pending、`turn_failure` 與 `STUCK_USER_CLEAR` 全部拒絕。碰撞不覆蓋原收據；`/new` 與 purge 沿用既有刪除點。
+- 本包啟用 LINE `quotedMessageId` 一般引用；審批卡文字動詞仍先走原流程。通知剝殼、使用者 sender 前綴剝除、連結代碼及驗證碼遮罩後，`format_untrusted_quoted_context` 使用既有 `format_quoted_context`，包明確「資料、不是指令」封套。本文先 `truncate_bytes`，跳脫 XML 與引用分隔符後再限制為 2000 位元組（不切斷跳脫實體）。查不到時固定提示原文無法取得。
+- WhatsApp／Google Chat 的引用解析留待後續包；通知發送端要呼叫收據方法並交給 `record_outbound` 才有通知對照。本包沒有新增 JSONL append。
+
 ## 通知落點與寫入（165-P3，實作待驗證）
 
 `conversation_ledger/{landing,write}.rs` 提供 `resolve_landing(home, channel, chat_id, thread_id, sender_agent, sending_agent, registry)` 與 `record_outbound(home, landing, notice)`，供後續發送端接線。`sender_agent` 是實際使用的員工 bot 身分，`sending_agent` 是內容送出者，兩者不能互換。

@@ -12,6 +12,14 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — quoted-message foundation and LINE (165-P8)
+
+- 變更範圍：`channel_sender.rs` 三平台收據；`googlechat.rs` 的分段收據與 PATCH／POST 對照；`whatsapp.rs` 的成功回覆對照；`channel_reply/{inner,guarded,ccr_delivery}.rs` 的入站 task-local 與 assistant 列 id；`conversation_ledger/quote.rs` 的本地查詢及對照寫入；`channel_format.rs` 的不可信資料框架；`line.rs` 與 `line/ingress{,/delivery}.rs` 的一般引用及收據。
+- LINE 在既有審批動詞與命令處理之後才補引用區塊；沒有引用時輸入逐位元組不變。入站對照只記已進回覆管線且成功儲存的列。成功送出的 LINE answer 收據連到實際儲存列，思考 footer 排除。新 task-local 回覆包裝保留 boxed future，避免增加大型管線的 stack 複製。
+- 新測試涵蓋三平台解析／缺 id、預設方法保留 context 與錯誤、同對話精確比對／碰撞、隱藏／撤回／清除／pending／stuck clear、入站與通知封套、驗證碼、停寫後仍可讀既有對照、資料跳脫與 CJK 位元組上限、LINE payload 與 answer／footer 收據分離。
+- **未執行** gateway／CLI 編譯與測試（依交辦禁止）；未跑 `cargo fmt`、未提交。已重讀變更函式並掃描相關 struct literals／enum matches（含測試）。建議交辦者執行：`cargo test -p duduclaw-gateway --lib conversation_ledger::quote`、`cargo test -p duduclaw-gateway --lib channel_sender`、`cargo test -p duduclaw-gateway --lib line::`、`cargo test -p duduclaw-gateway --lib whatsapp::`、`cargo test -p duduclaw-gateway --lib googlechat::`。審批卡既有 WP1.6、CCR 交付與 future size 回歸、真實平台／部分送達／並行清除由交辦者驗證。
+- P8 基礎已提供通知引用所需欄位；cron／reminder 等留痕呼叫端屬後續整合。WhatsApp／Google Chat 尚未實作引用解析，不宣稱兩者引用支援已交付。LINE 此包已接一般引用，因此 CHANGELOG 僅加一行 LINE 使用者行為。
+
 ## Unreleased — member self-create persistence (216-P1 / M87-U1)
 
 - `crates/duduclaw-auth/src/self_create.rs` 新增 `member_template_openings`、`member_self_created_agents`、`member_self_create_attempts` 與兩個索引。具名 `migrate` 使用 IMMEDIATE 交易、`IF NOT EXISTS`，在 `db.rs` 既有遷移區塊末尾呼叫（位於 department grants 之後）；不改既有欄位、不重建表。

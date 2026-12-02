@@ -393,18 +393,24 @@ pub(super) async fn attach_turn_rollback(
     ctx: &ReplyContext,
 ) -> GuardedReply {
     let sensitive = delivery.take_sensitive_notice();
+    let stored_message_id = delivery.assistant_message.lock().ok()
+        .and_then(|row| row.as_ref().map(|(_, id)| *id));
     if !delivery.waits_for_turn_delivery() && guards
         .iter()
         .all(duduclaw_llm::CcrDeliveryGuards::is_empty)
     {
         delivery.settle(&ctx.session_manager, true).await;
-        return GuardedReply::new(text, artifact, guards, None).await.with_sensitive_delivery(sensitive);
+        let mut reply = GuardedReply::new(text, artifact, guards, None).await.with_sensitive_delivery(sensitive);
+        if !reply.refused { reply.stored_message_id = stored_message_id; }
+        return reply;
     }
     let rollback = TurnRollback {
         delivery,
         session_mgr: ctx.session_manager.clone(),
     };
-    GuardedReply::new(text, artifact, guards, Some(rollback)).await.with_sensitive_delivery(sensitive)
+    let mut reply = GuardedReply::new(text, artifact, guards, Some(rollback)).await.with_sensitive_delivery(sensitive);
+    if !reply.refused { reply.stored_message_id = stored_message_id; }
+    reply
 }
 
 /// Build a session reply and retain its source leases through channel send.
