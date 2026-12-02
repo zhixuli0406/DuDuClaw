@@ -653,9 +653,11 @@ async fn deliver_record(
         if !crate::goal_webchat::may_read(home, task, &owner) {
             return Err("task_audience_denied".into());
         }
-        Some(serde_json::to_string(&crate::webchat::CardRef {
-            kind: crate::webchat::CardKind::Task, id: task.id.clone(), at: chrono::Utc::now(),
-        }).map_err(|_| "task_card_unserializable")?)
+        let card = crate::session::StoredCardRef {
+            kind: crate::webchat::CardKind::Task, id: task.id.clone(),
+        };
+        if !card.valid() { return Err("invalid chat card reference".into()); }
+        Some(serde_json::to_string(&card).map_err(|_| "task_card_unserializable")?)
     } else { None };
     tx.execute(
         "INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind,card_ref)

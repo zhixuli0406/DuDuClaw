@@ -2111,12 +2111,17 @@ mod tests {
         assert!(crate::session_notice::strip_envelope(&messages[0]).contains("<system>"));
         let manager = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
         let rows = manager.webchat_history(&f.session).await.unwrap();
-        let card: serde_json::Value = serde_json::from_str(rows[0].card_ref.as_deref().unwrap()).unwrap();
-        assert_eq!(card["kind"], "task");
-        assert_eq!(card["id"], task.id);
+        let card = rows[0].card_ref.as_ref().unwrap();
+        assert_eq!(card.kind, crate::webchat::CardKind::Task);
+        assert_eq!(card.id, task.id);
+        let raw: String = rusqlite::Connection::open(f.home.path().join("sessions.db")).unwrap()
+            .query_row("SELECT card_ref FROM session_messages WHERE id=?1", [rows[0].id], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            serde_json::json!({"kind": "task", "id": task.id}));
         assert!(crate::session_notice::trusted_row("assistant", rows[0].notice_kind.as_deref()));
         let bounded = crate::chat_attachments::history_rows(f.home.path(), &f.session, 20).unwrap();
-        assert_eq!(bounded[0].card_ref, rows[0].card_ref);
+        assert_eq!(serde_json::to_value(&bounded[0].card_ref).unwrap(),
+            serde_json::to_value(&rows[0].card_ref).unwrap());
         assert_eq!(super::goal_card_target(f.home.path(), &task), notice.destination);
     }
 

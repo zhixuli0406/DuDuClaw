@@ -335,6 +335,7 @@ impl TaskStore {
             // P5 goal-loop source write-back (v1.37).
             ("source_channel", "source_channel TEXT"),
             ("source_chat_id", "source_chat_id TEXT"),
+            ("source_turn_id", "source_turn_id TEXT"),
             // Iterative Kanban (v1.45): revision-round cache columns.
             (
                 "revision_round",

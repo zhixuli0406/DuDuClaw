@@ -210,6 +210,8 @@ mod workflow_errors;
 #[cfg(test)]
 mod task_privacy_tests;
 #[cfg(test)]
+mod chat_history_cards_tests;
+#[cfg(test)]
 mod task_a2a_privacy_tests;
 #[cfg(test)]
 mod f5_privacy_tests;

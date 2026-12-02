@@ -76,3 +76,86 @@ pub(crate) fn chat_history_row_content_and_artifact(role: &str, raw_content: &st
     let content = duduclaw_core::truncate_chars(&body, CHAT_HISTORY_MSG_MAX_CHARS);
     (content, artifact)
 }
+
+/// Host-owned correlations only. This function never examines message text.
+pub(crate) fn chat_history_card_candidates(
+    entry: &crate::session::WebChatHistoryMessage,
+    turns: &std::collections::BTreeMap<String, Vec<crate::session::StoredCardRef>>,
+) -> Vec<crate::session::StoredCardRef> {
+    if entry.message.role != "assistant" || entry.notice_kind.as_deref() == Some("turn_failure") {
+        return Vec::new();
+    }
+    let mut cards = entry.turn_id.as_ref().and_then(|turn| turns.get(turn)).cloned().unwrap_or_default();
+    if let Some(card) = &entry.card_ref { cards.push(card.clone()); }
+    cards.retain(crate::session::StoredCardRef::valid);
+    let mut seen = std::collections::BTreeSet::new();
+    cards.retain(|card| seen.insert((matches!(card.kind, crate::webchat::CardKind::Task), card.id.clone())));
+    cards
+}
+
+impl MethodHandler {
+    /// Loading a conversation is not authority to read its referenced cards.
+    /// Missing identity, origin, record or ACL always omits the reference.
+    pub(crate) async fn chat_history_cards(
+        &self, ctx: &UserContext, session: &str,
+        entries: &[&crate::session::WebChatHistoryMessage],
+    ) -> std::collections::BTreeMap<i64, Vec<crate::webchat::CardRef>> {
+        use crate::session::StoredCardRef;
+        use crate::webchat::{CardKind, CardRef};
+        let mut result = std::collections::BTreeMap::new();
+        let mut turns: std::collections::BTreeMap<String, Vec<StoredCardRef>> = Default::default();
+        let broker = crate::approval::ApprovalBroker::open(&self.home_dir).ok();
+        let origins = match &broker {
+            Some(broker) => broker.records_for_session(session).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for (turn, id) in &origins {
+            turns.entry(turn.clone()).or_default().push(StoredCardRef { kind: CardKind::Approval, id: id.to_string() });
+        }
+        let task_store = self.task_store().await.ok();
+        let tasks = match &task_store {
+            Some(store) => store.cards_for_session(session).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for (turn, task) in &tasks {
+            if let Some(turn) = turn {
+                turns.entry(turn.clone()).or_default().push(StoredCardRef { kind: CardKind::Task, id: task.id.clone() });
+            }
+        }
+        for entry in entries {
+            for card in chat_history_card_candidates(entry, &turns) {
+                let Some((fresh, department)) = super::approval_visibility::fresh_reader(&self.home_dir, ctx) else { continue; };
+                let at = match card.kind {
+                    CardKind::Approval => {
+                        let Some(broker) = &broker else { continue; };
+                        if !origins.iter().any(|(_, id)| id.to_string() == card.id) { continue; }
+                        let Ok(Some(record)) = broker.get(&crate::approval::ApprovalId::from(card.id.clone())).await else { continue; };
+                        let home = self.home_dir.clone();
+                        let reader = fresh.clone();
+                        let check_record = record.clone();
+                        let visible = tokio::task::spawn_blocking(move || {
+                            super::approval_visibility::ApprovalVisibility::load(&home, &check_record, &reader)
+                                .may_read(&check_record, &reader, department.as_deref())
+                        }).await.unwrap_or(false);
+                        if !visible { continue; }
+                        record.created_at
+                    }
+                    CardKind::Task => {
+                        if !tasks.iter().any(|(_, task)| task.id == card.id) { continue; }
+                        let Some(store) = &task_store else { continue; };
+                        let Ok(Some(task)) = store.get_task(&card.id).await else { continue; };
+                        let Ok(reader) = super::task_privacy::TaskReader::new(&self.home_dir, &fresh) else { continue; };
+                        if reader.hides(&task.assigned_to) { continue; }
+                        if task.source_channel.as_deref() != Some("webchat") || task.source_chat_id.as_deref() != Some(session)
+                            || !super::task_privacy::task_content_visible(&self.home_dir, &fresh, &task.id, &task.assigned_to)
+                        { continue; }
+                        task.created_at
+                    }
+                };
+                let Ok(at) = chrono::DateTime::parse_from_rfc3339(&at) else { continue; };
+                result.entry(entry.id).or_insert_with(Vec::new).push(CardRef { kind: card.kind, id: card.id, at: at.with_timezone(&chrono::Utc) });
+            }
+        }
+        result
+    }
+}

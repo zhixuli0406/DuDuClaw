@@ -278,6 +278,8 @@ impl MethodHandler {
                 let store = match self.workflow_store().await {
                     Ok(s) => s, Err(e) => return WsFrame::error_response("", &e),
                 };
+                let entries: Vec<_> = projected.iter().map(|(entry, _, _)| entry).collect();
+                let mut cards = self.chat_history_cards(&live, &session_id, &entries).await;
                 let mut messages = Vec::new();
                 for (entry, body, candidates) in projected {
                     let m = &entry.message;
@@ -295,16 +297,9 @@ impl MethodHandler {
                         "tokens": m.tokens, "attachments": attachments, "id": entry.id,
                     });
                     if let Some(a) = artifact { row["artifact"] = a; }
+                    if let Some(cards) = cards.remove(&entry.id) { row["cards"] = json!(cards); }
                     if let Some(id) = &entry.client_msg_id { row["client_msg_id"] = json!(id); }
                     if let Some(kind) = &entry.notice_kind { row["notice_kind"] = json!(kind); }
-                    if m.role == "assistant" && entry.notice_kind.as_deref() == Some("employee_notice") {
-                        if let Some(card) = entry.card_ref.as_deref()
-                            .and_then(|raw| serde_json::from_str::<crate::webchat::CardRef>(raw).ok())
-                            .filter(|card| card.kind == crate::webchat::CardKind::Task && !card.id.is_empty())
-                        {
-                            row["cards"] = json!([card]);
-                        }
-                    }
                     messages.push(row);
                 }
                 let channels = if initial == Mode::Full {
