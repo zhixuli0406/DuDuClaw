@@ -114,9 +114,15 @@ async fn confirmed_effect<I: LocalIo>(io: &mut I, template: &NativeCallTemplate)
             if current_account != account || current_raw != raw || current_full["message"]["id"] != full["message"]["id"] {
                 return Err(changed_snapshot());
             }
+            if let Ok(context) = template.confirmation() {
+                context.recheck_mail().await.map_err(confirmation_error)?;
+            }
             let result = google_request(io, template, reqwest::Method::POST, &format!("{GMAIL_BASE}/drafts/send"), &[],
                 Some(&json!({"id":draft,"message":{"raw":raw}}))).await.map_err(unconfirmed_effect)?;
             let id = response_id(io, &result, "id").map_err(unconfirmed_effect)?;
+            if let Ok(context) = template.confirmation() {
+                context.mail_sent(&id).await.map_err(confirmation_error).map_err(unconfirmed_effect)?;
+            }
             Ok(json!({"status":"sent","id":id,"account":account}))
         }
         CalendarDelete { calendar, event, notify } => {

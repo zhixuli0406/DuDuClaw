@@ -246,11 +246,12 @@ pub async fn verify_and_consume(
         return Err(GrantRefusal::Mismatch);
     }
     let owner = rec.decided_by.as_deref().is_some_and(|by| by.split(':').next() == Some("owner"));
+    let standing = super::standing_send::matcher::is_standing(&rec);
     let bound_mail = rec.payload["name"] == "mail_send" && rec.payload.get("egress_guard").is_some();
     // Bound mail and owner decisions retain the execution snapshot through the
     // single-use claim. The owner marker only selects these additional gates;
     // owner authority must still be accepted inside the transaction below.
-    let consume_binding = (bound_mail || owner)
+    let consume_binding = (bound_mail || owner || standing)
         .then_some(rec.binding.as_ref()).flatten().filter(|binding|
             matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled") && binding.resume_handler == "live_only_v1");
     if let Some(binding) = consume_binding {
@@ -278,6 +279,8 @@ pub async fn verify_and_consume(
     // including for non-mail tools and malformed owner markers.
     let owner_accepted = owner && super::owner_confirm::accepts(&tx, &rec);
     if owner && !owner_accepted { return Err(GrantRefusal::Mismatch); }
+    let standing_accepted = standing && super::standing_send::accepts(&tx, &current);
+    if standing && !standing_accepted { return Err(GrantRefusal::Mismatch); }
     if crate::google_identity::member_card::is_member_card(&rec) {
         let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;
         if !crate::google_identity::member_card::decided_by_member(&home, &tx, &rec) {
@@ -327,6 +330,7 @@ pub async fn verify_and_consume(
             && !rec.decided_by.as_deref().is_some_and(|who| who.strip_prefix("dashboard:").is_some())
             && !super::chat_admin::ledger::accepts(&tx, &rec)
             && !owner_accepted
+            && !standing_accepted
             && !(rec.decided_by.as_deref() == Some(format!("{}:{}",
                 binding.decision_context.channel, binding.decision_context.principal_id).as_str())
                 && super::mail_requester::eligible(&home, &rec))

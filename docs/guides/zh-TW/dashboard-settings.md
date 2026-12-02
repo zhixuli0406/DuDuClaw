@@ -1,5 +1,11 @@
 # 儀表板設定對照表（v1.86.0）
 
+## 常設寄信設定（v1.87.0 比對基礎）
+
+`[approval.standing_send]` 預設關閉。比對器讀取 `enabled`（預設 `false`）、`max_daily_per_grant`（20；範圍 1～200）、`max_grants_per_user`（10；1～50）、`max_valid_days`（90；1～365）及 `enabled_ack = { by, at }`。開啟必須由有效的管理員確認風險，經另包提供的專用 RPC 設定；不要手動修改 TOML 開啟。設定缺漏、格式錯誤、關閉或缺少風險確認，都不能授權寄出。消耗時會重新檢查，包含當初確認風險的管理員是否仍有效。
+
+每日日期使用 `[general].company_timezone`；未設定時用 UTC，無效時退回逐封確認。這些檢查不會建立授權，也不會開啟後續套件的設定介面。傳送限制見[安全防護說明](../../features/zh-TW/05-security-defense.md)。
+
 ## 成員自建 AI 設定（企業版，v1.87.0 基礎）
 
 此包提供管理員設定與公司範本開放 RPC。成員建立流程及 Dashboard 操作介面由後續套件提供，單獨開啟設定尚不會提供成員建立入口。

@@ -192,7 +192,9 @@ pub(crate) async fn create_owner_bound(home: &Path, agent: &str, request: OwnerR
     // Preserve the exact row before notifying. Notification never changes who
     // may decide, and a transport outage never grants authority.
     let record = broker.get(&id).await?.ok_or("mail approval disappeared")?;
-    tokio::spawn(async move { broker.push_new_request(&record).await; });
+    if record.status == crate::approval::ApprovalStatus::Pending {
+        tokio::spawn(async move { broker.push_new_request(&record).await; });
+    }
     Ok(Some(id))
 }
 
