@@ -601,3 +601,21 @@ it('retains handed-over attachments when send reports a transport failure', asyn
   expect(screen.getByText('brief.txt')).toBeVisible();
   send.mockRestore();
 });
+
+
+it('preserves a request-changes draft when streaming finishes and later turns arrive', async () => {
+  const card = { id: 'approval-stream', agent_id: 'main', summary: 'Review reply', status: 'pending',
+    digest: 'a'.repeat(64), expires_at: new Date(Date.now() + 300000).toISOString(), display: { text: 'Please review' } };
+  vi.spyOn(api.me.approvals, 'get').mockResolvedValue(card as never);
+  const reply = { id: 'stream-reply', role: 'assistant' as const, content: 'Working', timestamp: 1,
+    turnId: 'stream-turn', cards: [{ kind: 'approval' as const, id: card.id, at: '2026-12-02T00:00:00Z' }] };
+  useChatStore.setState({ isStreaming: true, activeMessageId: 'stream-turn', messages: [reply] });
+  renderWithProviders(<WebChatPage />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Request changes' }));
+  const input = screen.getByRole('textbox', { name: 'What should change?' });
+  fireEvent.change(input, { target: { value: 'Keep this draft' } });
+  act(() => useChatStore.setState({ isStreaming: false, activeMessageId: null, messages: [{ ...reply, content: 'Finished' }] }));
+  expect(screen.getByDisplayValue('Keep this draft')).toBe(input);
+  act(() => useChatStore.setState({ messages: [{ ...reply, content: 'Finished' }, { id: 'next', role: 'user', content: 'Next', timestamp: 2 }] }));
+  expect(screen.getByDisplayValue('Keep this draft')).toBe(input);
+});

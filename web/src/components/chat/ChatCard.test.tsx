@@ -7,6 +7,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useSystemStore } from '@/stores/system-store';
 import { ChatCard, ChatCards } from './ChatCard';
 import { MessageBubble } from './MessageBubble';
+import { cardReadDenied } from './chat-card-state';
 import { TaskInsights } from './TaskInsights';
 
 const id = 'approval-1';
@@ -77,6 +78,12 @@ describe('chat card dispatcher', () => {
   });
   it('shows denied when both authorized reads deny access', async () => {
     mockWsClient.call.mockRejectedValue('permission_denied');
+    showApproval();
+    expect(await screen.findByText('You do not have permission to view this card.')).toBeInTheDocument();
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
+  });
+  it('shows denied for a structured login_required read rejection', async () => {
+    mockWsClient.call.mockRejectedValue({ code: -32000, data: { code: 'login_required' }, message: 'Sign in required' });
     showApproval();
     expect(await screen.findByText('You do not have permission to view this card.')).toBeInTheDocument();
     expect(screen.queryByRole('button')).not.toBeInTheDocument();
@@ -205,4 +212,40 @@ describe('task cards', () => {
     renderWithProviders(<ChatCard card={ref('task')} />);
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeEnabled();
   });
+});
+
+
+it('shares one task poll across cards and distinguishes absent from restricted tasks', async () => {
+  const interval = vi.spyOn(globalThis, 'setInterval');
+  mockWsClient.call.mockResolvedValue({ tasks: [task()] });
+  renderWithProviders(<ChatCards cards={[ref('task'), { kind: 'task', id: 'missing', at: '2026-12-02T00:00:00Z' }]} />);
+  await screen.findByText('Follow quotation');
+  expect(screen.getByText('Task status is unavailable.')).toBeInTheDocument();
+  expect(screen.queryByText('You do not have permission to view this card.')).not.toBeInTheDocument();
+  expect(mockWsClient.call.mock.calls.filter(([method]) => method === 'tasks.list')).toHaveLength(1);
+  const polls = interval.mock.calls.filter(([, delay]) => delay === 30_000);
+  expect(polls).toHaveLength(1);
+  await act(async () => { (polls[0][0] as () => void)(); });
+  expect(mockWsClient.call.mock.calls.filter(([method]) => method === 'tasks.list')).toHaveLength(2);
+});
+it('sends the displayed digest when denying an owner card', async () => {
+  mockWsClient.call.mockImplementation(async method => method === 'me.approvals.get' ? owner() : { id, decided: 'denied' });
+  showApproval();
+  fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+  expect(mockWsClient.call).toHaveBeenCalledWith('me.approvals.decide', { id, approve: false, expected_digest: 'a'.repeat(64) });
+});
+it('prefers structured permission codes over legacy translated messages', () => {
+  expect(cardReadDenied({ code: -32000, data: { code: 'permission_denied' }, message: 'unrelated' })).toBe(true);
+  expect(cardReadDenied({ code: 'network', message: '沒有權限檢視或決定這張卡。' })).toBe(false);
+  expect(cardReadDenied('沒有權限檢視或決定這張卡。')).toBe(true);
+  expect(cardReadDenied('permission denied')).toBe(true);
+});
+it('recognizes a structured digest mismatch with a localized message', async () => {
+  mockWsClient.call.mockImplementation(async method => {
+    if (method === 'me.approvals.get') return owner();
+    throw { code: -32000, data: { code: 'digest_mismatch' }, message: '內容已更新' };
+  });
+  showApproval();
+  fireEvent.click(await screen.findByRole('button', { name: 'Submit' }));
+  expect(await screen.findByText('Content changed')).toBeInTheDocument();
 });

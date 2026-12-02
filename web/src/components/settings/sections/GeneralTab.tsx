@@ -61,11 +61,14 @@ export function GeneralTab() {
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
   const [saved, setSaved] = useState(false);
   // P05: a failed load used to leave the form showing its hard-coded defaults —
   // indistinguishable from "the gateway really is set to info/priority". Both
   // failure paths now leave a persistent, retryable notice on the page.
   const [loadError, setLoadError] = useState<unknown>(null);
+  const configDisabled = loading || !loaded || loadError != null;
   const [saveError, setSaveError] = useState<unknown>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (savedTimerRef.current) clearTimeout(savedTimerRef.current); }, []);
@@ -74,9 +77,11 @@ export function GeneralTab() {
   const initialRef = useRef<FlatValues>({});
 
   const load = useCallback(() => {
+    setLoading(true);
     setLoadError(null);
     api.system.config().then((res) => {
       const raw = (res as Record<string, unknown>)?.config;
+      if (typeof raw !== 'string') throw new Error(intl.formatMessage({ id: 'errorState.manage.loadFailed' }));
       if (typeof raw === 'string') {
         // v1.68: read each key from its own section (the old unanchored
         // regexes could pick up `level` / `strategy` from another table).
@@ -99,6 +104,7 @@ export function GeneralTab() {
         setMemoryLanguage(memoryLanguageValue);
         setDefaultLanguage(language);
         setPublicUrl(publicUrlValue);
+        setLoaded(true);
         initialRef.current = {
           company_timezone: timezone, 'memory.language': memoryLanguageValue, default_language: language,
           'dashboard.public_url': publicUrlValue, 'dashboard.task_entries': taskEntriesValue,
@@ -109,7 +115,7 @@ export function GeneralTab() {
       console.warn("[api]", e);
       setLoadError(e);
       toast.error(intl.formatMessage({ id: 'toast.error.loadFailed' }, { message: formatError(e) }));
-    });
+    }).finally(() => setLoading(false));
     // Best-effort: non-admin sessions / older gateways just keep the row hidden.
     api.system.autostartStatus().then((s) => {
       if (s.supported) setAutostart(s.enabled);
@@ -139,6 +145,7 @@ export function GeneralTab() {
   };
 
   const handleSave = async (confirmTimezone = false) => {
+    if (configDisabled || saving) return;
     const current: FlatValues = {
       default_language: defaultLanguage,
       'memory.language': memoryLanguage,
@@ -153,7 +160,8 @@ export function GeneralTab() {
       toast.error(intl.formatMessage({ id: 'settings.general.publicUrl.invalid' }));
       return;
     }
-    const payload = changedPayload(initialRef.current, current);
+    const loadedCurrent = Object.fromEntries(Object.entries(current).filter(([key]) => Object.hasOwn(initialRef.current, key)));
+    const payload = changedPayload(initialRef.current, loadedCurrent);
     if (isAdmin && confirmTimezone) payload.company_timezone = companyTimezoneValue;
     if ('company_timezone' in payload && !companyTimezoneValid) {
       toast.error(intl.formatMessage({ id: 'settings.general.companyTimezone.invalidInput' }));
@@ -181,6 +189,9 @@ export function GeneralTab() {
       savedTimerRef.current = setTimeout(() => setSaved(false), 2000);
     } catch (e) {
       console.warn("[api]", e);
+      setTaskEntries(initialRef.current['dashboard.task_entries'] as boolean);
+      setOwnChannelHistory(initialRef.current['people.own_channel_history'] as boolean);
+      setPersistProcess(initialRef.current['thinking.persist'] as boolean);
       setSaveError(e);
       toast.error(intl.formatMessage({ id: 'toast.error.saveFailed' }, { message: formatError(e) }));
     } finally {
@@ -229,6 +240,7 @@ export function GeneralTab() {
           <RowSelect
             label={intl.formatMessage({ id: 'settings.general.defaultLanguage' })}
             description={intl.formatMessage({ id: 'settings.general.defaultLanguage.help' })}
+            disabled={configDisabled || saving}
             value={defaultLanguage}
             onChange={setDefaultLanguage}
             options={languageOptions}
@@ -251,7 +263,7 @@ export function GeneralTab() {
                   <div className="flex flex-wrap items-center gap-2">
                     <span>{intl.formatMessage({ id: 'settings.general.companyTimezone.detected' })}</span>
                     {isAdmin && (
-                      <Button variant="outline" size="sm" disabled={saving} onClick={() => void handleSave(true)}>
+                      <Button variant="outline" size="sm" disabled={saving || configDisabled} onClick={() => void handleSave(true)}>
                         {intl.formatMessage({ id: 'settings.general.companyTimezone.confirm' })}
                       </Button>
                     )}
@@ -269,19 +281,19 @@ export function GeneralTab() {
                 value={companyTimezone}
                 onChange={(e) => setCompanyTimezone(e.target.value)}
                 placeholder={intl.formatMessage({ id: 'settings.general.companyTimezone.placeholder' })}
-                disabled={!isAdmin || saving}
+                disabled={!isAdmin || configDisabled || saving}
                 autoComplete="off"
               />
               <datalist id="company-timezones">
                 {timeZones.map((zone) => <option key={zone} value={zone} />)}
               </datalist>
-              <Button variant="outline" size="sm" disabled={!isAdmin || saving || !companyTimezone} onClick={() => setCompanyTimezone('')}>
+              <Button variant="outline" size="sm" disabled={!isAdmin || configDisabled || saving || !companyTimezone} onClick={() => setCompanyTimezone('')}>
                 {intl.formatMessage({ id: 'settings.general.companyTimezone.clear' })}
               </Button>
             </div>
           </SettingsRow>
           <RowSelect
-            disabled={!isAdmin}
+            disabled={!isAdmin || configDisabled}
             label={intl.formatMessage({ id: 'settings.general.memoryLanguage' })}
             description={intl.formatMessage({ id: 'settings.general.memoryLanguage.help' })}
             value={memoryLanguage}
@@ -298,6 +310,7 @@ export function GeneralTab() {
               <RowSwitch
                 label={intl.formatMessage({ id: 'settings.general.taskEntries' })}
                 description={intl.formatMessage({ id: 'settings.general.taskEntries.help' })}
+                disabled={configDisabled || saving}
                 checked={taskEntries}
                 onChange={setTaskEntries}
               />
@@ -309,12 +322,14 @@ export function GeneralTab() {
               <RowSwitch
                 label={intl.formatMessage({ id: 'settings.general.ownChannelHistory' })}
                 description={intl.formatMessage({ id: 'settings.general.ownChannelHistory.help' })}
+                disabled={configDisabled || saving}
                 checked={ownChannelHistory}
                 onChange={setOwnChannelHistory}
               />
               <RowSwitch
                 label={intl.formatMessage({ id: 'settings.general.persistProcess' })}
                 description={intl.formatMessage({ id: 'settings.general.persistProcess.help' })}
+                disabled={configDisabled || saving}
                 checked={persistProcess}
                 onChange={setPersistProcess}
               />
@@ -324,29 +339,32 @@ export function GeneralTab() {
             </>
           )}
           {isAdmin && (
-            <RowText
-              label={intl.formatMessage({ id: 'settings.general.publicUrl' })}
-              description={
-                <>
-                  {intl.formatMessage({ id: 'settings.general.publicUrl.help' })}
-                  {!publicUrlValid && (
-                    <span role="alert" className="mt-1 block text-red-600 dark:text-red-400">
-                      {intl.formatMessage({ id: 'settings.general.publicUrl.invalid' })}
-                    </span>
-                  )}
-                </>
-              }
-              value={publicUrl}
-              onChange={setPublicUrl}
-              placeholder="https://example.com/agents/"
-              autoComplete="off"
-            />
+            <fieldset disabled={configDisabled || saving} className="min-w-0">
+              <RowText
+                label={intl.formatMessage({ id: 'settings.general.publicUrl' })}
+                description={
+                  <>
+                    {intl.formatMessage({ id: 'settings.general.publicUrl.help' })}
+                    {!publicUrlValid && (
+                      <span role="alert" className="mt-1 block text-red-600 dark:text-red-400">
+                        {intl.formatMessage({ id: 'settings.general.publicUrl.invalid' })}
+                      </span>
+                    )}
+                  </>
+                }
+                value={publicUrl}
+                onChange={setPublicUrl}
+                placeholder="https://example.com/agents/"
+                autoComplete="off"
+              />
+            </fieldset>
           )}
           {/* Login/boot autostart — hidden when unsupported or not admin */}
           {autostart !== null && (
             <RowSwitch
               label={intl.formatMessage({ id: 'settings.general.autostart' })}
               description={intl.formatMessage({ id: 'settings.general.autostart.help' })}
+              disabled={configDisabled || autostartBusy}
               checked={autostart}
               onChange={(v) => { if (!autostartBusy) void handleAutostartToggle(v); }}
             />
@@ -372,7 +390,7 @@ export function GeneralTab() {
       )}
 
       {/* Save — a failed write stays on screen next to the button that caused
-          it, so the user knows the form still holds unsaved edits. */}
+          it, while policy switches return to their loaded values. */}
       {saveError != null && (
         <ErrorState
           variant="inline"
@@ -388,7 +406,7 @@ export function GeneralTab() {
           savingLabel={intl.formatMessage({ id: 'common.saving' })}
           savedLabel={intl.formatMessage({ id: 'settings.general.saved' })}
         />
-        <Button variant="brand" size="sm" onClick={() => void handleSave()} disabled={saving}>
+        <Button variant="brand" size="sm" onClick={() => void handleSave()} disabled={saving || configDisabled}>
           {saving ? intl.formatMessage({ id: 'common.saving' }) : intl.formatMessage({ id: 'common.save' })}
         </Button>
       </div>

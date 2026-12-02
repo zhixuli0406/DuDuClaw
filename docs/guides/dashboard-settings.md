@@ -1374,3 +1374,11 @@ Enabling creation, raising limits, or widening the account pool requires reading
 On **Templates**, select a company template and enable **Open for member creation**. Built-in, paid, team and unbounded-tool templates cannot be opened. Review the disabled capabilities, denied tool count, monthly cap and four optional permissions before acknowledging. A changed template pauses opening until an Admin reviews and reopens its current revision. Closing an opening needs no confirmation. In protected mode, members request a personal employee instead.
 
 The Members page shows each person's creation count while the feature is enabled. The current backend fixes the default monthly spending cap at 1000 cents, further narrowed by a lower template cap; it does not expose an editable company default. The admin list of self-created AI employees and their owners, including cleanup of departed members' AI employees, is not yet available in this dashboard: the integrated backend has no authoritative admin listing API. Member bindings are not used to infer ownership or creation provenance.
+
+### Load failures and unsaved edits
+
+General settings controls and Save stay disabled until configuration loads successfully. A refused save restores the loaded task, conversation-history and work-process switch values. Missing conversation-history and work-process settings default to enabled.
+
+Switching the dashboard language preserves unsaved consistency settings and risk acknowledgement. A confirmation-policy conflict requires **Reload confirmation policy** before saving again. Standing mail notices describe saved settings until a save succeeds.
+
+WebChat confirmation cards retain revision notes when a reply finishes streaming. Every owner decision sends the digest of the displayed card. Task cards share a status refresh; a task missing from the returned list shows that its status is unavailable. In **My memory**, a failed next page keeps existing conversation memories visible and offers an inline retry; a failure to load chat connections does not block memories.

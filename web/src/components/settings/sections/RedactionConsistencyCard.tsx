@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { AlertTriangle } from 'lucide-react';
 import { api, type RedactionConsistency, type RedactionConsistencyScope, type RedactionConsistencyState, type RedactionFieldRule, type RedactionProfileInfo } from '@/lib/api';
@@ -37,25 +37,29 @@ function ConsistencySettings({ enabled, fieldRules, profiles, categoryLabels, on
   const [checked, setChecked] = useState(false);
   const [consent, setConsent] = useState(false);
 
+  const latest = useRef({ intl, onLoaded, dirty: false });
+  latest.current.intl = intl;
+  latest.current.onLoaded = onLoaded;
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    setState(null);
-    setDraft(null);
+    const preserveDraft = latest.current.dirty;
     setSaved(false);
-    setConsent(false);
-    onLoaded(null);
+    if (!preserveDraft) setConsent(false);
     try {
       const result = await api.redaction.consistency.get();
       if (!result?.hash || !result.risk_notice || !Array.isArray(result.consistency?.categories)
         || !['employee', 'organization'].includes(result.consistency.scope)
-        || !['employee', 'organization'].includes(result.effective_scope)) throw new Error(intl.formatMessage({ id: 'redaction.consistency.loadError' }));
-      setState(result);
-      setDraft(result.consistency);
-      onLoaded(result.consistency);
+        || !['employee', 'organization'].includes(result.effective_scope)) throw new Error(latest.current.intl.formatMessage({ id: 'redaction.consistency.loadError' }));
+      // Retain the original CAS token and risk notice with an unsaved draft.
+      if (!preserveDraft && !latest.current.dirty) {
+        setState(result);
+        setDraft(result.consistency);
+        latest.current.onLoaded(result.consistency);
+      }
     } catch (e) { setError(formatError(e)); }
     finally { setLoading(false); }
-  }, [intl, onLoaded]);
+  }, []);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { if (!enabled) { setConsent(false); setDialog(null); setChecked(false); } }, [enabled]);
 
@@ -66,6 +70,7 @@ function ConsistencySettings({ enabled, fieldRules, profiles, categoryLabels, on
   ])];
   const dirty = !!state && !!draft && (state.effective_scope !== state.consistency.scope || state.consistency.scope !== draft.scope
     || JSON.stringify([...state.consistency.categories].sort()) !== JSON.stringify([...draft.categories].sort()));
+  latest.current.dirty = dirty;
   const disabled = !enabled || loading || saving;
   const label = (cat: string) => categoryLabel(intl, cat, categoryLabels);
   const toggle = (cat: string, active: boolean) => {

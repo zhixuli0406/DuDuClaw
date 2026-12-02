@@ -437,7 +437,7 @@ describe('Actions requiring confirmation (P15)', () => {
     renderWithProviders(<ConfirmPolicySection />);
     fireEvent.change(await screen.findByLabelText('Mail outside the company'), { target: { value: 'approver' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save confirmation policy' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('設定已變更，請重新整理後再試。');
+    expect(await screen.findByRole('alert')).toHaveTextContent('These settings have changed. Reload before saving again.');
     expect(screen.getByLabelText('Mail outside the company')).toHaveValue('owner');
   });
 
