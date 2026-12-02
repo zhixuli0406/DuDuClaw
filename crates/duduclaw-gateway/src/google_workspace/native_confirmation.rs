@@ -494,6 +494,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gmail_send_draft_scheduled_owner_card_without_standing_grant() {
+        let (home, agent, user) = gmail_owner_fixture();
+        let mut row = crate::cron_store::CronTaskRow::new("gmail-schedule".into(), "Report".into(),
+            agent.clone(), "0 9 * * 1".into(), "Send report".into());
+        row.on_behalf_of = Some(format!("user:{user}"));
+        row.created_by_user_id = Some(user.clone());
+        let source = crate::execution_source::cron(&row).unwrap();
+        let _turn = crate::execution_source::scope(&agent, Some(source.clone()),
+            duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("gmail-scheduled-session".into()), async {
+                crate::turn_context::register(&agent, "gmail-scheduled-turn", "runtime:cron").unwrap()
+            }),
+        ).await;
+        let broker = ApprovalBroker::open(home.path()).unwrap();
+        let before = chrono::Utc::now();
+        let id = duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some("gmail-scheduled-turn".into()),
+            request_confirmation(&broker, &agent, "gmail_send_draft", "Confirm scheduled Gmail", gmail_payload(&agent)),
+        ).await.unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        assert_eq!(rec.action_kind, "bound_action");
+        assert_eq!(rec.status, ApprovalStatus::Pending);
+        assert!(rec.decided_by.is_none());
+        assert_eq!(rec.on_behalf_of, Some(format!("user:{user}")));
+        assert_eq!(crate::execution_source::source_for_approval(home.path(), &rec), Some(source));
+        assert!(crate::approval::owner_confirm::eligible(home.path(), &rec).is_some());
+        let binding = rec.binding.as_ref().unwrap();
+        assert_eq!(binding.run_origin_kind, "scheduled");
+        let expiry = chrono::DateTime::parse_from_rfc3339(&binding.expires_at).unwrap();
+        assert!(expiry >= before + chrono::Duration::seconds(300));
+        assert!(expiry <= chrono::Utc::now() + chrono::Duration::seconds(300));
+    }
+
+    #[tokio::test]
     async fn gmail_send_draft_falls_back_to_admin_card() {
         let (home, agent, user) = gmail_owner_fixture();
         let broker = ApprovalBroker::open(home.path()).unwrap();

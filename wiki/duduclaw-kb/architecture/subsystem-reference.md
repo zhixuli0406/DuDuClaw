@@ -1,5 +1,9 @@
 # Subsystem reference (developer view)
 
+## v1.87 MCP owner-confirmation routing（028-P3，待編譯與測試）
+
+`duduclaw-cli/src/mcp/approval.rs::run_approval_bound` 對有 ActionGrant、subject 與 payload 工具名稱一致的呼叫，透過 `ApprovalBroker::owner_confirmation_enabled` 共用 gateway 的種類／即時政策預檢，再呼叫 `request_owner_confirmation`。不另維護 CLI 工具清單；`None` 或錯誤均保留原 approver 卡及 simulation，批准後仍走 `consume_bound_approval`。`mcp_dispatch.rs` 已傳入精確 grant，無需更動。Gmail 原生路由沿用 P2 的 300 秒本人卡／90 秒備援卡，新增排程無常設授權仍待確認的測試。本人決定、帳本與下游授權不在此包；詳見 [P3 實作紀錄](../../impl/v187-028-p3-mcp-owner-route.md)。
+
 ## v1.87 migration-import schema catalog（M87-A1／S1／U1，2026-12-02，待 gateway 驗證）
 
 `duduclaw-import/src/catalog.rs` 對來源的完整 `sqlite_schema`（含索引、trigger、SQL 定義與欄位順序）比對 pin；未知、缺漏或變更的物件仍拒絕，不以部分表名相符放行。舊 pin 不改寫。v1.87 approvals 新增完整 standing-send DDL，sessions 保留 fresh、v1.80 升級、v1.81 fresh 升級及 v1.81 upgraded 升級四種形狀；users 新增完整 `UserDb` pin，既有來源仍可用舊 pin。辨識 schema 不代表授權讀取其資料。
