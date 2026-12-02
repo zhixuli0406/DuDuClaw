@@ -432,6 +432,13 @@ pub(crate) mod tests {
 }
 
 impl super::ApprovalBroker {
+    /// Routing preflight only: the live gateway must still attest the owner,
+    /// turn and exact ActionGrant before creating a bound confirmation.
+    pub fn owner_confirmation_enabled(&self, agent_id: &str, tool: &str) -> bool {
+        self.home_dir().is_some_and(|home|
+            super::owner_confirm::owner_tool_enabled(&home, agent_id, tool))
+    }
+
     /// Compatibility entry point for the v1.86 mail requester route.
     pub async fn request_mail_requester(
         &self, agent_id: &str, summary: &str, payload: &serde_json::Value,

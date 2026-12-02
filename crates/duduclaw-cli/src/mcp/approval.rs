@@ -386,20 +386,23 @@ pub(crate) async fn run_approval_bound(
         );
     }
 
-    // Only the gateway can attach a verified requester. A missing live turn,
-    // disabled setting or unavailable route retains the Admin-only envelope.
-    let requester_approval = if matches!(subject, ApprovalSubject::ToolCall("mail_send"))
-        && payload.get("egress_guard").is_some() && grant.is_some()
+    // Reuse the gateway's category/policy preflight, not a second tool list.
+    // Only the live gateway can attest the owner and bind this exact call.
+    // Missing eligibility or an unavailable route retains the approver card.
+    let owner_approval = if grant.is_some()
+        && matches!(subject, ApprovalSubject::ToolCall(tool)
+            if payload.get("name").and_then(Value::as_str) == Some(tool)
+                && broker.owner_confirmation_enabled(agent_id, tool))
     {
-        match broker.request_mail_requester(agent_id, summary, &payload, ttl_seconds, simulation.as_ref()).await {
+        match broker.request_owner_confirmation(agent_id, summary, &payload, ttl_seconds, simulation.as_ref()).await {
             Ok(id) => id,
             Err(error) => {
-                warn!(%error, "mail requester approval unavailable; retaining dashboard Admin approval");
+                warn!(%error, "owner confirmation unavailable; retaining approver route");
                 None
             }
         }
     } else { None };
-    let requested = if let Some(id) = requester_approval { Ok(id) } else { match simulation {
+    let requested = if let Some(id) = owner_approval { Ok(id) } else { match simulation {
         Some(sim) => {
             broker
                 .request_with_simulation(agent_id, kind, &summary, payload, ttl_seconds, sim)
@@ -471,6 +474,10 @@ pub(crate) async fn run_approval_bound(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "approval_owner_tests.rs"]
+mod owner_tests;
 
 /// [`run_approval`] for an install (`mcp_install`, install wording). Split
 /// out from [`gate_install_approval`] so tests can drive it with an
