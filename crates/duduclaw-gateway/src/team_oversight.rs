@@ -26,20 +26,22 @@ pub struct TeamOversight {
 /// A missing/unreadable/malformed file is off. A valid config without the
 /// key uses the enterprise default. Wrong table/key types never widen it.
 pub fn configured(home: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(home.join("config.toml")) else {
-        return false;
-    };
-    let Ok(table) = raw.parse::<toml::Table>() else {
-        return false;
-    };
+    configured_checked(home).unwrap_or(false)
+}
+
+/// Previews must distinguish a disabled setting from an unreadable one.
+/// Unlike observe_window, this performs no writes or audit observations.
+pub(crate) fn configured_checked(home: &Path) -> Result<bool, String> {
+    let raw = std::fs::read_to_string(home.join("config.toml")).map_err(|e| e.to_string())?;
+    let table = raw.parse::<toml::Table>().map_err(|e| e.to_string())?;
     match table.get("people") {
-        None => true,
+        None => Ok(true),
         Some(toml::Value::Table(people)) => match people.get("manager_team_history") {
-            None => true,
-            Some(toml::Value::Boolean(on)) => *on,
-            _ => false,
+            None => Ok(true),
+            Some(toml::Value::Boolean(on)) => Ok(*on),
+            _ => Err("invalid manager_team_history setting".into()),
         },
-        _ => false,
+        _ => Err("invalid people settings".into()),
     }
 }
 

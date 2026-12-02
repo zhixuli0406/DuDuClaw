@@ -270,6 +270,10 @@ impl MethodHandler {
                 require_admin!();
                 boxed_frame(|| self.handle_users_create(params, ctx)).await
             }
+            "users.manager_change_preview" => {
+                require_admin!();
+                boxed_frame(|| self.handle_users_manager_change_preview(params, ctx)).await
+            }
             "users.update" => {
                 require_admin!();
                 boxed_frame(|| self.handle_users_update(params, ctx)).await

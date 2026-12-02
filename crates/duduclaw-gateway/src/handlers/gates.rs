@@ -90,6 +90,7 @@ pub const ENTERPRISE_ONLY_ERROR_CODE: &str = "enterprise_edition_required";
 ///   cross-*agent*; a Personal owner (always the Admin) re-parents their own
 ///   employees with `org.apply_change`. Role floors live in `dashboard_scope`.
 pub(crate) fn is_enterprise_only_method(method: &str) -> bool {
+    if method == "users.manager_change_preview" { return true; }
     // Account-rights metadata follows schema scanning in both editions.
     // dispatch_system separately requires Admin for both RPCs.
     if matches!(method, "odoo.schema_scan" | "odoo.permission_options") { return false; }

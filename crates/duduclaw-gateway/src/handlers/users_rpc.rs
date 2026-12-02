@@ -27,6 +27,7 @@ pub(super) fn validate_settings(params: &Value, allowed: &[&str]) -> Result<(), 
                 "display_name" => !text.trim().is_empty() && text.len() <= 200,
                 "password" => (8..=1024).contains(&text.len()),
                 "department" => text.trim().is_empty() || duduclaw_core::is_valid_department(text.trim()),
+                "preview_digest" => text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()),
                 _ => true,
             };
             if !valid { return Err(setting_error(key, "invalid value")); }
@@ -278,8 +279,58 @@ impl MethodHandler {
         }
     }
 
+    pub(crate) async fn handle_users_manager_change_preview(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        if ctx.role != UserRole::Admin { return WsFrame::error_response("", "admin required"); }
+        if let Err(frame) = validate_settings(&params, &["user_id", "manager_user_id", "department"]) { return frame; }
+        let Some(user_id) = params.get("user_id").and_then(Value::as_str) else {
+            return setting_error("user_id", "user_id is required");
+        };
+        if params.get("manager_user_id").is_none() && params.get("department").is_none() {
+            return setting_error("params", "a manager or department change is required");
+        }
+        let manager = match parse_manager_change(&params) {
+            Ok(manager) => manager,
+            Err(_) => return setting_error("manager_user_id", "invalid manager id"),
+        };
+        let department = params.get("department").map(|value| value.as_str()
+            .map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned));
+        let db = match self.user_db.read().await.as_ref() {
+            Some(db) => db.clone(),
+            None => return WsFrame::error_response("", "user system not initialized"),
+        };
+        let user_id = user_id.to_owned();
+        let home = self.home_dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let history = crate::team_oversight::configured_checked(&home).map_err(duduclaw_auth::OrgError::Db)?;
+            let manager = match &manager {
+                ManagerChange::Unchanged => None,
+                ManagerChange::Clear => Some(None),
+                ManagerChange::Set(id) => Some(Some(id.as_str())),
+            };
+            db.manager_change_preview(&user_id, manager, department.as_ref().map(|d| d.as_deref()), history)
+        }).await;
+        match result {
+            Ok(Ok(preview)) => WsFrame::ok_response("", json!(preview)),
+            Ok(Err(error)) => org_error_frame(&error),
+            Err(_) => org_error_frame(&duduclaw_auth::OrgError::Db("preview task failed".into())),
+        }
+    }
+
     pub(crate) async fn handle_users_update(&self, params: Value, ctx: &UserContext) -> WsFrame {
-        if let Err(frame) = validate_settings(&params, &["user_id", "display_name", "role", "password", "department", "manager_user_id"]) { return frame; }
+        if ctx.role != UserRole::Admin { return WsFrame::error_response("", "admin required"); }
+        if let Err(frame) = validate_settings(&params, &["user_id", "display_name", "role", "password", "department", "manager_user_id", "preview_digest"]) { return frame; }
+        let preview_digest = params.get("preview_digest").and_then(Value::as_str);
+        if preview_digest.is_some() {
+            if params.get("manager_user_id").is_none() && params.get("department").is_none() {
+                return setting_error("preview_digest", "a manager or department change is required");
+            }
+            if params.get("role").is_some() {
+                return setting_error("role", "change roles separately from a placement preview");
+            }
+            if let Err(error) = crate::team_oversight::configured_checked(&self.home_dir) {
+                return org_error_frame(&duduclaw_auth::OrgError::Db(error));
+            }
+        }
         let db = match self.user_db.read().await.as_ref() {
             Some(db) => db.clone(),
             None => return WsFrame::error_response("", "user system not initialized"),
@@ -346,6 +397,7 @@ impl MethodHandler {
             let display_name = display_name.map(str::to_string);
             let password = password.map(str::to_string);
             let manager_change = manager_change.clone();
+            let preview_digest = preview_digest.map(str::to_owned);
             let actor = ctx.user_id.clone();
             tokio::task::spawn_blocking(move || {
                 let manager = match &manager_change {
@@ -362,6 +414,7 @@ impl MethodHandler {
                         password: password.as_deref(),
                         department: department_change.as_ref().map(|d| d.as_deref()),
                         manager,
+                        preview_digest: preview_digest.as_deref(),
                     },
                 )
             })
@@ -369,16 +422,6 @@ impl MethodHandler {
         };
         match applied {
             Ok(Ok(())) => {
-                if manager_change != ManagerChange::Unchanged {
-                    let _ = db.log_action(
-                        Some(&ctx.user_id),
-                        "user.set_manager",
-                        Some(user_id),
-                        Some(&format!("manager={}", manager_change.target().unwrap_or("none"))),
-                        None,
-                    );
-                }
-                let _ = db.log_action(Some(&ctx.user_id), "user.update", Some(user_id), None, None);
                 WsFrame::ok_response("", json!({"status": "updated"}))
             }
             Ok(Err(duduclaw_auth::UserWriteError::Org(e))) => org_error_frame(&e),

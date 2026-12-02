@@ -31,6 +31,9 @@ const EMPLOYEE_METHODS: &[&str] = &[
 const MANAGER_METHODS: &[&str] = &["org.propose_change", "org.pending_changes", "org.placement"];
 
 pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
+    if method == "users.manager_change_preview" {
+        return Some(UserRole::Admin);
+    }
     if EMPLOYEE_METHODS.contains(&method) {
         return Some(UserRole::Employee);
     }

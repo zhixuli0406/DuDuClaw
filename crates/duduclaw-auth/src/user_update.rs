@@ -51,6 +51,7 @@ pub struct UserUpdate<'a> {
     pub password: Option<&'a str>,
     pub department: Option<Option<&'a str>>,
     pub manager: Option<Option<&'a str>>,
+    pub preview_digest: Option<&'a str>,
 }
 
 /// A new account (`users.create`).
@@ -78,6 +79,12 @@ fn apply_update(
     load_user(tx, user_id)
         .map_err(other)?
         .ok_or(UserWriteError::Org(OrgError::UserNotFound))?;
+    if let Some(expected) = update.preview_digest {
+        // A role change has authority effects not described by this preview.
+        if update.role.is_some() { return Err(other("preview cannot include a role change")); }
+        let actual = crate::org::manager_change_digest_on(tx, user_id, update.manager, update.department)?;
+        if expected != actual { return Err(OrgError::PreviewStale.into()); }
+    }
     // Check the stored credential before any field changes, including a
     // password supplied in this same request. All role writers use this path.
     if matches!(update.role, Some(UserRole::Admin | UserRole::Manager)) {
@@ -125,7 +132,7 @@ fn apply_update(
         write_manager(tx, user_id, manager)?;
     }
     // Role, the forced-change flag and the manager are live-context input.
-    if update.role.is_some() || update.password.is_some() || update.manager.is_some() {
+    if update.role.is_some() || update.password.is_some() || update.manager.is_some() || update.department.is_some() {
         bump_acl_generation(tx).map_err(other)?;
     }
     Ok(())
@@ -152,7 +159,22 @@ impl UserDb {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(other)?;
         let since = crate::admin_eligibility::high_water(&tx).map_err(other)?;
+        let before = load_user(&tx, user_id).map_err(other)?.ok_or(OrgError::UserNotFound)?;
         apply_update(&tx, user_id, update, password_hash.as_deref())?;
+        // Authority and its audit commit together. Audit failure rolls back
+        // every field, including legacy updates that carry no preview digest.
+        let detail = serde_json::json!({
+            "manager_before": before.manager_user_id,
+            "manager_after": update.manager.unwrap_or(before.manager_user_id.as_deref()),
+            "department_before": before.department,
+            "department_after": update.department.map(clean_department).unwrap_or(before.department.as_deref()),
+            "preview_digest": update.preview_digest,
+        }).to_string();
+        for action in [Some("user.update"), update.manager.map(|_| "user.set_manager")].into_iter().flatten() {
+            tx.execute("INSERT INTO auth_audit_log (user_id, action, target, detail, ip, timestamp)
+                VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                params![actor, action, user_id, detail, Utc::now().to_rfc3339()]).map_err(other)?;
+        }
         if let Some(actor) = actor { crate::admin_eligibility::stamp_actor(&tx, since, actor).map_err(other)?; }
         tx.commit().map_err(other)
     }
