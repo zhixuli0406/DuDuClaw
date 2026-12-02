@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { ActorAvatar, Badge, Button, Textarea } from '@/components/mds';
 import { api, type ApprovalItem, type OwnerApprovalCard } from '@/lib/api';
+import { rpcErrorCode, rpcErrorMessage } from '@/lib/rpc-error';
 import { formatError } from '@/lib/toast';
 import { cardReadDenied, ChatCardState, chatCardClass, useCardRead } from './chat-card-state';
 
@@ -68,7 +69,8 @@ function ApprovalContent({ view }: { view: ApprovalView }) {
     } catch (failure) {
       setError(formatError(failure));
       // Keep the feedback for a retry. Polling refreshes cross-surface decisions.
-      const code = failure && typeof failure === 'object' && 'code' in failure ? failure.code : failure;
+      // Legacy owner decisions have no structured error code yet.
+      const code = rpcErrorCode(failure) ?? rpcErrorMessage(failure);
       if (code === 'digest_mismatch' || code === 'approval digest mismatch; refetch the approval before deciding') setResult('changed');
       else if (code === 'expired') setResult('expired');
       else if (cardReadDenied(failure)) setResult('denied');

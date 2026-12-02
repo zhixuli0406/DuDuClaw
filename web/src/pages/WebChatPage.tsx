@@ -1,4 +1,3 @@
-import { ChatCards } from '@/components/chat/ChatCard';
 import { ContinuedConversation } from '@/components/chat/ContinuedConversation';
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useVisibleAgents } from '@/lib/data-scope';
@@ -356,10 +355,20 @@ function InteractiveWebChatPage() {
         )
       : undefined;
 
+  // Split off the current turn's reply (still streaming, or just finished with
+  // its thinking) so the step tree and thinking line can sit above it.
+  const { streamingAssistant, turnReply } = splitTurnMessages(messages, isStreaming, activeMessageId);
+  const liveCards = isStreaming ? streamingAssistant?.cards : undefined;
+  const insightsVisible = !!liveCards?.length || stepTree.length > 0 || steps.length > 0 || turnReply !== null;
+  const empty = messages.length === 0;
+
   const renderMessage = (msg: (typeof messages)[number]) => msg.noticeKind === 'continued_from'
     ? <ContinuedConversation key={msg.id} content={msg.content} /> : (
     <div key={msg.id} className="space-y-1">
-      {msg.role === 'assistant' && msg.thinking && (
+      {insightsVisible && msg.id === (streamingAssistant ?? turnReply)?.id && (
+        <TaskInsights tree={stepTree} todos={steps} streaming={isStreaming} thinking={turnReply?.thinking ?? thinking} />
+      )}
+      {msg.role === 'assistant' && msg.thinking && msg.id !== (streamingAssistant ?? turnReply)?.id && (
         <div className="pl-[34px]">
           <ThinkingSection thinking={msg.thinking} compact />
         </div>
@@ -372,13 +381,6 @@ function InteractiveWebChatPage() {
       />
     </div>
   );
-
-  // Split off the current turn's reply (still streaming, or just finished with
-  // its thinking) so the step tree and thinking line can sit above it.
-  const { prior: priorMessages, following, streamingAssistant, turnReply } = splitTurnMessages(messages, isStreaming, activeMessageId);
-  const liveCards = isStreaming ? streamingAssistant?.cards : undefined;
-  const insightsVisible = !!liveCards?.length || stepTree.length > 0 || steps.length > 0 || turnReply !== null;
-  const empty = messages.length === 0;
 
   const newConversation = () => {
     startNewConversation();
@@ -695,30 +697,12 @@ function InteractiveWebChatPage() {
             </div>
           ) : (
             <>
-              {priorMessages.map(renderMessage)}
-
-              {insightsVisible && (
-                <TaskInsights
-                  tree={stepTree}
-                  todos={steps}
-                  streaming={isStreaming}
-                  thinking={turnReply?.thinking ?? (liveCards?.length ? thinking : null)}
-                  pendingCards={liveCards?.length ? <ChatCards cards={liveCards} /> : undefined}
-                />
+              {messages.map(renderMessage)}
+              {insightsVisible && !streamingAssistant && !turnReply && (
+                <TaskInsights tree={stepTree} todos={steps} streaming={isStreaming} thinking={thinking} />
               )}
-
-              {streamingAssistant && <MessageBubble message={streamingAssistant} leading={leadingAvatar} hideCards={!!liveCards?.length} />}
-
-              {turnReply && (
-                <MessageBubble
-                  message={turnReply}
-                  leading={assistantAvatar(turnReply)}
-                  label={answeredByLabel(turnReply)}
-                />
-              )}
-
               {isStreaming && activeMessageId && !streamingAssistant && <ThinkingStatus thinking={thinking} stepTree={stepTree} />}
-              {following.map(renderMessage)}
+
             </>
           )}
 

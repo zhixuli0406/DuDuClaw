@@ -55,7 +55,7 @@ export function StandingSendSettingsSection() {
       <Button variant="outline" disabled={loading || saving} onClick={() => void load()}>{t('reload')}</Button>
       {form && <>
         <div className="flex items-center justify-between gap-3"><label htmlFor="standing-enabled">{t('title')}</label><Switch id="standing-enabled" checked={form.enabled} disabled={disabled} onCheckedChange={(enabled) => { setForm({ ...form, enabled }); setSaved(false); }} /></div>
-        {!snapshot?.enabled && <p role="status" className="text-sm text-warning">{t(form.enabled ? 'inactive' : 'paused')}</p>}
+        {!snapshot?.enabled && <p role="status" className="text-sm text-warning">{t(snapshot?.settings?.enabled ? 'inactive' : 'paused')}</p>}
         {form.enabled_ack && <p className="break-words text-sm text-muted-foreground">{intl.formatMessage({ id: 'security.standingSend.ackBy' }, { by: form.enabled_ack.by, at: form.enabled_ack.at })}</p>}
         <div className="grid gap-4 sm:grid-cols-3">{limits.map(([key, max]) => <div className="space-y-2" key={key}><label className="text-sm" htmlFor={`standing-${key}`}>{t(key)}</label><Input className="min-h-11" id={`standing-${key}`} type="number" min={1} max={max} step={1} value={Number.isNaN(form[key]) ? '' : form[key]} disabled={disabled} onChange={(e) => { setForm({ ...form, [key]: e.target.valueAsNumber }); setSaved(false); }} /><p className="text-xs text-muted-foreground">1–{max}</p></div>)}</div>
         <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" disabled={disabled} onClick={() => { setForm(snapshot?.settings ?? null); setSaved(false); }}>{t('reset')}</Button><Button disabled={disabled} onClick={() => void save()}>{t('save')}</Button></div>

@@ -262,3 +262,30 @@ describe('MyMemoryPage', () => {
     expect(screen.queryByText("Can't load your memories right now")).not.toBeInTheDocument();
   });
 });
+
+
+it('keeps facts visible when chat links fail and retries a failed next page inline', async () => {
+  const user = userEvent.setup();
+  useSystemStore.setState({ status: { edition_profile: 'enterprise' } as never });
+  const conversationFact = (over = {}) => ({ id: 'first', content: '週三下午固定開會。', agent_id: 'main', channel: 'telegram', observed_at: '2026-12-02T00:00:00Z', ...over });
+  let failMore = true;
+  serve((method, params) => {
+    if (method === 'me.chat_link.list') throw new Error('links offline');
+    if (method === 'me.memory.from_conversations') {
+      if (params?.cursor && failMore) throw new Error('page offline');
+      return params?.cursor ? { facts: [conversationFact({ id: 'next-fact', content: 'Next fact' })], next_cursor: null }
+        : { facts: [conversationFact()], next_cursor: 'retry-cursor' };
+    }
+    return PAGE_ONE;
+  });
+  renderWithProviders(<MyMemoryPage />);
+  await screen.findByText('週三下午固定開會。');
+  const region = screen.getByRole('region', { name: 'From your chat conversations' });
+  await user.click(within(region).getByRole('button', { name: 'Load more' }));
+  expect(await within(region).findByRole('alert')).toBeInTheDocument();
+  expect(screen.getByText('週三下午固定開會。')).toBeVisible();
+  failMore = false;
+  await user.click(within(region).getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByText('Next fact')).toBeInTheDocument();
+  expect(screen.getByText('週三下午固定開會。')).toBeVisible();
+});

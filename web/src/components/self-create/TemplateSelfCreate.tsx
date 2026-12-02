@@ -4,6 +4,7 @@ import { Link } from 'react-router';
 import { api, type SelfCreatePermission, type SelfCreatePreview } from '@/lib/api';
 import type { LibraryTemplateDetail } from '@/lib/template-library';
 import { Badge, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Switch } from '@/components/mds';
+import { rpcErrorCode, rpcErrorMessage } from '@/lib/rpc-error';
 import { useSelfCreateAdmin } from './useSelfCreateAdmin';
 
 export const keepablePermissions: SelfCreatePermission[] = ['can_send_cross_agent', 'can_schedule_tasks', 'can_modify_own_skills', 'can_modify_own_soul'];
@@ -31,6 +32,7 @@ export function TemplateSelfCreate({ template, onReload }: { template: LibraryTe
         .catch(() => { if (active) setError(t('previewError')); });
     }
     return () => { active = false; request.current++; };
+    // Locale changes must not repeat the assessment or invalidate an open preview.
     // The parent keys this component by the template's identity and revision.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.allowed, template.id, template.revision, reason]);
@@ -45,6 +47,8 @@ export function TemplateSelfCreate({ template, onReload }: { template: LibraryTe
     }).catch(() => { if (id === request.current) setError(t('previewError')); })
       .finally(() => { if (id === request.current) setLoading(false); });
     return () => { request.current++; };
+    // Locale changes only affect labels; preview refreshes are tied to the selected permissions and revision.
+    // The parent remounts for a new template revision.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dialog, kept, template.id, assessed?.revision]);
   if (!state.allowed) return null;
@@ -54,7 +58,13 @@ export function TemplateSelfCreate({ template, onReload }: { template: LibraryTe
     if (busy) return;
     setBusy(true); setError('');
     try { await action(); setDialog(false); await state.reload(); }
-    catch { setError(t('changed')); setPreview(null); setAck(false); }
+    catch (failure) {
+      const code = rpcErrorCode(failure) ?? rpcErrorMessage(failure);
+      const changed = ['stale_hash', 'changed', 'self_create_template_changed'].includes(code ?? '');
+      const permission = ['forbidden', 'permission_denied', 'unauthorized', '需要管理員權限。'].includes(code ?? '');
+      setError(t(changed ? 'changed' : permission ? 'permissionError' : 'retryError'));
+      setPreview(null); setAck(false);
+    }
     finally { setBusy(false); }
   };
   const rejected = reason || (assessed && !assessed.eligible ? 'unavailable' : null);

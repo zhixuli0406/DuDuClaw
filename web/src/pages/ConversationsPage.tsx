@@ -55,6 +55,7 @@ const FETCH_LIMIT = 200;
 /** Rows per page. */
 const PAGE_SIZE = 20;
 
+const RESPONSIVE_COLUMNS = '!grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_minmax(0,0.5fr)_minmax(0,0.9fr)] @2xl:!grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_minmax(0,0.7fr)_minmax(0,0.5fr)_minmax(0,0.9fr)]';
 const COLUMNS = 'minmax(0,2.2fr) minmax(0,1fr) minmax(0,0.7fr) minmax(0,0.5fr) minmax(0,0.9fr)';
 
 type LoadState = 'loading' | 'ready' | 'error';
@@ -323,14 +324,14 @@ export function ConversationsPage() {
             columns={COLUMNS}
             className="min-h-[40vh]"
             header={
-              <ListGridHeader>
+              <ListGridHeader className={RESPONSIVE_COLUMNS}>
                 <ListGridHeaderCell>
                   {intl.formatMessage({ id: 'conversations.col.title' })}
                 </ListGridHeaderCell>
                 <ListGridHeaderCell>
                   {intl.formatMessage({ id: 'conversations.col.agent' })}
                 </ListGridHeaderCell>
-                <ListGridHeaderCell>
+                <ListGridHeaderCell hideBelow>
                   {intl.formatMessage({ id: 'conversations.col.channel' })}
                 </ListGridHeaderCell>
                 <ListGridHeaderCell className="justify-end">
@@ -348,6 +349,7 @@ export function ConversationsPage() {
               const owner = agentLabel(s.agent_id);
               return (
                 <ListGridRow
+                  className={RESPONSIVE_COLUMNS}
                   key={s.session_id}
                   selected={s.session_id === activeSessionId}
                   onClick={() => void open(s)}
@@ -368,7 +370,7 @@ export function ConversationsPage() {
                       {owner}
                     </span>
                   </ListGridCell>
-                  <ListGridCell>
+                  <ListGridCell hideBelow>
                     {channel && <Badge variant="secondary">{channel.label}</Badge>}
                   </ListGridCell>
                   <ListGridCell className="justify-end">

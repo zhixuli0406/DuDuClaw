@@ -195,3 +195,32 @@ describe('<GeneralTab> company time zone (RM-222)', () => {
     expect(screen.queryByRole('button', { name: 'Confirm' })).not.toBeInTheDocument();
   });
 });
+
+
+describe('GeneralTab load and save protection', () => {
+  beforeEach(() => useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never));
+  it('disables switches and Save before a successful load, including after a failure', async () => {
+    configMock.mockRejectedValue(new Error('offline'));
+    renderWithProviders(<GeneralTab />);
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    await screen.findByRole('alert');
+    for (const control of screen.getAllByRole('switch')) {
+      expect(control).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(control);
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(updateConfigMock).not.toHaveBeenCalled();
+  });
+  it('restores loaded switch values after a rejected save', async () => {
+    configMock.mockResolvedValue({ config: '[dashboard]\ntask_entries = true\n[people]\nown_channel_history = false\n[thinking]\npersist = false\n' });
+    updateConfigMock.mockRejectedValue(new Error('refused'));
+    renderWithProviders(<GeneralTab />);
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Task features' })).toBeChecked());
+    for (const control of screen.getAllByRole('switch')) fireEvent.click(control);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByRole('alert');
+    expect(screen.getByRole('switch', { name: 'Task features' })).toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Show my messaging conversations' })).not.toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Save WebChat work process' })).not.toBeChecked();
+  });
+});

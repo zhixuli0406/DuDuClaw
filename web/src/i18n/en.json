@@ -13107,5 +13107,9 @@
   "webchat.card.field.destination_name": "Destination",
   "webchat.card.field.preview": "Preview",
   "webchat.card.field.rename_before": "Previous name",
-  "webchat.card.field.rename_after": "New name"
+  "webchat.card.field.rename_after": "New name",
+  "webchat.card.task.unavailable": "Task status is unavailable.",
+  "selfCreate.permissionError": "You do not have permission to change this setting.",
+  "selfCreate.retryError": "Could not save the change. Please try again.",
+  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again."
 }

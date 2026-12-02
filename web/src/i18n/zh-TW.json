@@ -13107,5 +13107,9 @@
   "webchat.card.field.destination_name": "目的地",
   "webchat.card.field.preview": "內容預覽",
   "webchat.card.field.rename_before": "原名稱",
-  "webchat.card.field.rename_after": "新名稱"
+  "webchat.card.field.rename_after": "新名稱",
+  "webchat.card.task.unavailable": "目前無法取得任務狀態。",
+  "selfCreate.permissionError": "你沒有權限變更這項設定。",
+  "selfCreate.retryError": "無法儲存變更，請再試一次。",
+  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。"
 }

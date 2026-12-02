@@ -327,3 +327,15 @@ it('uses the existing empty state when disabled own-channel history yields no ro
   expect(screen.queryByText('Telegram conversation')).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Continue on the web' })).not.toBeInTheDocument();
 });
+
+
+it('hides channel cells and uses matching responsive column templates for header and rows', async () => {
+  vi.spyOn(api.chatSessions, 'list').mockResolvedValue({ sessions: fakeSessions(1) } as never);
+  const { container } = renderWithProviders(<ConversationsPage />);
+  await screen.findByText('對話 1');
+  const header = container.querySelector('[data-slot="list-grid-header"]')!;
+  const row = container.querySelector('[data-slot="list-grid-row"]')!;
+  expect(header.children[2]).toHaveClass('hidden', '@2xl:flex');
+  expect(row.children[2]).toHaveClass('hidden', '@2xl:flex');
+  for (const token of header.classList) if (token.includes('grid-cols-')) expect(row).toHaveClass(token);
+});

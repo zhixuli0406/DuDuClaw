@@ -1,13 +1,16 @@
 import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Button, Skeleton } from '@/components/mds';
+import { rpcErrorCode, rpcErrorMessage } from '@/lib/rpc-error';
 import { formatError } from '@/lib/toast';
 export const chatCardClass = 'min-w-0 rounded-xl border border-surface-border bg-card p-3 text-card-foreground [overflow-wrap:anywhere]';
 
 /** Only enumerated RPC permission failures are treated as denied reads. */
 export function cardReadDenied(error: unknown): boolean {
-  const code = error && typeof error === 'object' && 'code' in error ? error.code : error;
-  return new Set(['forbidden', 'permission_denied', 'unauthorized', '沒有權限檢視或決定這張卡。']).has(code as string);
+  const code = rpcErrorCode(error);
+  if (code) return ['forbidden', 'permission_denied', 'unauthorized', 'login_required'].includes(code);
+  // Owner RPCs currently return plain strings; remove this fallback after backend migration.
+  return ['forbidden', 'permission_denied', 'unauthorized', 'permission denied', '沒有權限檢視或決定這張卡。', '請登入後再確認自己的卡片。'].includes(rpcErrorMessage(error) ?? '');
 }
 
 export function useCardRead<T>(read: () => Promise<T>, interval = 0) {

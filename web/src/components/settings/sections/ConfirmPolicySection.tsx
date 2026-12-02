@@ -3,7 +3,7 @@ import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
 import { api, type ConfirmCategory, type ConfirmMode, type ConfirmPolicy, type ConfirmPolicySnapshot } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth-store';
-import { settingsRefusal } from '@/lib/settings-refusal';
+import { settingsWriteRefusal } from '@/lib/settings-refusal';
 import { Button, Card, CardHeader, CardTitle, CardDescription, CardContent, Input,
   Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter } from '@/components/mds';
 
@@ -54,11 +54,11 @@ export function ConfirmPolicySection({ onLegacySaved }: { onLegacySaved?: () => 
   const [adding, setAdding] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<{ kind: 'load' } | { kind: 'save'; message: string } | null>(null);
   const [saved, setSaved] = useState(false);
   const [risk, setRisk] = useState<'save' | 'migrate' | null>(null);
   const load = useCallback(async () => {
-    setLoading(true); setError(''); setSaved(false); setSnapshot(null); setForm(null);
+    setLoading(true); setError(null); setSaved(false); setSnapshot(null); setForm(null);
     try {
       const next = await api.confirmPolicy.get();
       // A malformed RPC response must never turn into an editable factory policy.
@@ -66,7 +66,7 @@ export function ConfirmPolicySection({ onLegacySaved }: { onLegacySaved?: () => 
       const { loosened_ack: _ack, ...policy } = next.policy;
       setSnapshot(next); setForm(policy); setDomains(policy.internal_domains.join('\n'));
       return true;
-    } catch { setError('loadError'); return false; }
+    } catch { setError({ kind: 'load' }); return false; }
     finally { setLoading(false); }
   }, []);
   useEffect(() => {
@@ -77,7 +77,7 @@ export function ConfirmPolicySection({ onLegacySaved }: { onLegacySaved?: () => 
   if (!isAdmin) return null;
   const disabled = loading || saving || !snapshot?.hash || !form;
   const modeOptions = <><option value="owner">{t('owner')}</option><option value="approver">{t('approver')}</option></>;
-  function change(next: ConfirmPolicy) { setForm(next); setError(''); setSaved(false); }
+  function change(next: ConfirmPolicy) { setForm(next); setError(null); setSaved(false); }
   function candidate(): ConfirmPolicy {
     return { ...form!, internal_domains: [...new Set(domains.split(/[\s,，]+/u).filter(Boolean).map((d) => d.toLowerCase().replace(/\.$/, '')))] };
   }
@@ -85,7 +85,7 @@ export function ConfirmPolicySection({ onLegacySaved }: { onLegacySaved?: () => 
     if (disabled || !form || !snapshot?.hash) return;
     const next = candidate();
     if (!ack && confirmPolicyLoosens(snapshot.policy, next)) { setRisk('save'); return; }
-    setSaving(true); setError(''); setSaved(false); setRisk(null);
+    setSaving(true); setError(null); setSaved(false); setRisk(null);
     try {
       await api.confirmPolicy.set({ expected_hash: snapshot.hash, policy: next, ...(ack ? { acknowledge_risk: true } : {}) });
       setSaved(await load());
@@ -94,13 +94,13 @@ export function ConfirmPolicySection({ onLegacySaved }: { onLegacySaved?: () => 
       // a concurrent writer will keep refusing until the Admin explicitly refreshes.
       const { loosened_ack: _ack, ...policy } = snapshot.policy;
       setForm(policy); setDomains(policy.internal_domains.join('\n'));
-      setError(settingsRefusal(err, t('saveError')));
+      setError({ kind: 'save', message: settingsWriteRefusal(err, t('saveError'), t('staleError')) });
     } finally { setSaving(false); }
   }
   async function migrate() {
-    setRisk(null); setSaving(true); setError('');
+    setRisk(null); setSaving(true); setError(null);
     try { await api.system.updateConfig({ security: { mail_requester_approval: true } }); onLegacySaved?.(); await load(); }
-    catch (err) { setError(settingsRefusal(err, t('saveError'))); }
+    catch (err) { setError({ kind: 'save', message: settingsWriteRefusal(err, t('saveError'), t('staleError')) }); }
     finally { setSaving(false); }
   }
   function override(key: ConfirmCategory, value?: ConfirmMode) {
@@ -115,7 +115,7 @@ export function ConfirmPolicySection({ onLegacySaved }: { onLegacySaved?: () => 
     <CardHeader><CardTitle>{t('title')}</CardTitle><CardDescription>{t('description')}</CardDescription></CardHeader>
     <CardContent className="space-y-5">
       {loading && <p role="status">{t('loading')}</p>}
-      {error && <p role="alert" className="text-sm text-destructive">{error === 'loadError' ? t(error) : error}</p>}
+      {error && <p role="alert" className="text-sm text-destructive">{error.kind === 'load' ? t('loadError') : error.message}</p>}
       <Button variant="outline" disabled={loading || saving} onClick={() => void load()}>{t('reload')}</Button>
       {form && snapshot && <>
         {!snapshot.readable && <p role="status" className="text-sm text-warning">{t('unreadable')}</p>}

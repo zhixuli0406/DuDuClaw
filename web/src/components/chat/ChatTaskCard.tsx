@@ -1,11 +1,10 @@
-import { useCallback } from 'react';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
 import { ChevronRight } from 'lucide-react';
 import { ActorAvatar, Badge } from '@/components/mds';
-import { api } from '@/lib/api';
+import { useTaskCardPoll } from './task-card-poll';
 import { useSystemStore } from '@/stores/system-store';
-import { ChatCardState, chatCardClass, useCardRead } from './chat-card-state';
+import { ChatCardState, chatCardClass } from './chat-card-state';
 
 export function ChatTaskCard({ id }: { id: string }) {
   const enabled = useSystemStore(state => state.status?.task_entries === true);
@@ -19,14 +18,12 @@ function TaskReceipt({ id }: { id: string }) {
 
 function TaskProgress({ id }: { id: string }) {
   const intl = useIntl();
-  const read = useCallback(async () => {
-    const result = await api.tasks.list();
-    const task = result.tasks.find(task => task.id === id);
-    if (!task || task.restricted) throw 'permission_denied';
-    return task;
-  }, [id]);
-  const { data: task, loading, error, retry } = useCardRead(read, 30_000);
-  if (!task) return <ChatCardState loading={loading} error={error} retry={retry} />;
+  const { tasks, loading, error, retry } = useTaskCardPoll();
+  const task = tasks?.find(task => task.id === id);
+  if (task?.restricted) return <ChatCardState error="permission_denied" />;
+  if (!task) return tasks
+    ? <div className={chatCardClass} role="status">{intl.formatMessage({ id: 'webchat.card.task.unavailable' })}</div>
+    : <ChatCardState loading={loading} error={error} retry={retry} />;
   const status = task.status === 'done' ? 'done' : task.status === 'failed' ? 'failed'
     : task.status === 'needs_human' && String(task.pause_reason) === 'awaiting_reply' ? 'answer'
       : task.status === 'needs_human' || task.status === 'pending_approval' ? 'decision'

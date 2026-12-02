@@ -38,19 +38,21 @@ function ConversationMemorySection() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [loadMoreFailed, setLoadMoreFailed] = useState(false);
   const requestId = useRef(0);
 
   const loadFirst = useCallback(async () => {
     const id = ++requestId.current;
     setLoading(true);
     setFailed(false);
+    setLoadMoreFailed(false);
     try {
-      const [links, page] = await Promise.all([
-        api.chatLink.list(),
-        api.myMemory.fromConversations({ limit: CONVERSATION_PAGE_SIZE }),
-      ]);
+      void api.chatLink.list().then(links => {
+        if (id === requestId.current) setBound(links.identities.some(identity => identity.verified));
+      }).catch(() => { if (id === requestId.current) setBound(null); });
+      const page = await api.myMemory.fromConversations({ limit: CONVERSATION_PAGE_SIZE });
       if (id !== requestId.current) return;
-      setBound(links.identities.some((identity) => identity.verified));
+      if (!Array.isArray(page.facts)) throw new Error('Invalid memory response');
       setFacts(page.facts);
       setCursor(page.next_cursor);
     } catch {
@@ -75,6 +77,7 @@ function ConversationMemorySection() {
     if (!cursor || loadingMore) return;
     const id = requestId.current;
     setLoadingMore(true);
+    setLoadMoreFailed(false);
     try {
       const page = await api.myMemory.fromConversations({ cursor, limit: CONVERSATION_PAGE_SIZE });
       if (id !== requestId.current) return;
@@ -84,7 +87,7 @@ function ConversationMemorySection() {
       });
       setCursor(page.next_cursor);
     } catch {
-      if (id === requestId.current) setFailed(true);
+      if (id === requestId.current) setLoadMoreFailed(true);
     } finally {
       setLoadingMore(false);
     }
@@ -114,7 +117,8 @@ function ConversationMemorySection() {
             <span className="shrink-0 text-xs text-muted-foreground">{fact.agent_id} · <span className="rounded-full border border-border px-2 py-0.5">{channelLabel(fact.channel)}</span> · <time dateTime={fact.observed_at}>{formatDateTime(new Date(fact.observed_at), { locale: intl.locale, year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</time></span>
           </li>)}
         </ul>
-        {cursor && <div className="flex justify-center"><Button variant="outline" className="min-h-11 w-full md:w-auto" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? t('loadingMore') : t('loadMore')}</Button></div>}
+        {loadMoreFailed && <div role="alert" className="text-sm"><span>{t('error')}</span><Button variant="outline" disabled={loadingMore} onClick={() => void loadMore()}>{t('retry')}</Button></div>}
+        {cursor && !loadMoreFailed && <div className="flex justify-center"><Button variant="outline" className="min-h-11 w-full md:w-auto" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? t('loadingMore') : t('loadMore')}</Button></div>}
       </>}
     </section>
   );
