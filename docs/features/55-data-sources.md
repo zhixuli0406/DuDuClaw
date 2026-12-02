@@ -214,7 +214,11 @@ boundary = "digit"
 checksum = "none"
 ```
 
-This replaces only `12345678` in `統編12345678。`, preserving the label and punctuation. Built-in Taiwan profile updates are a separate change.
+This replaces only `12345678` in `統編12345678。`, preserving the label and punctuation.
+
+The built-in `taiwan_strict` profile (1.1.0) covers Taiwan mobile numbers with `0`, `886`, or `+886` prefixes, including optional spaces or hyphens; landlines with domestic or international prefixes, including `(02)2345-6789` and `（02）2345-6789`; national IDs; eight-digit business IDs; twelve-digit NHI card numbers; sixteen-digit credit cards that pass Luhn validation; and ASCII email addresses, including subdomains. IDs, numbers, and emails can touch Chinese text without consuming the label or punctuation. Mobile matches take precedence over overlapping NHI matches, so `+886912345678` is captured in full as `TW_MOBILE`.
+
+`taiwan_minimal` (1.1.0) uses the same national-ID and credit-card rules. Both profiles reject national IDs adjacent to ASCII letters or digits, and numeric rules reject values embedded in longer ASCII digit strings. These are pattern checks: business IDs and NHI numbers have no checksum validation, and ordinary numbers with exactly those shapes can still match.
 
 ### Where they live
 
