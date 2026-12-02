@@ -36,7 +36,7 @@ pub enum SelfCreateDeleteActor<'a> {
     Admin(&'a crate::acl::UserContext),
 }
 
-fn deletion_owner_in(conn: &Connection, actor: &SelfCreateDeleteActor<'_>, agent: &str) -> Result<String, String> {
+fn deletion_owner_in(conn: &Connection, actor: &SelfCreateDeleteActor<'_>, agent: &str) -> Result<(String, bool), String> {
     let (ctx, admin) = match actor {
         SelfCreateDeleteActor::Member(ctx) => (*ctx, false),
         SelfCreateDeleteActor::Admin(ctx) => (*ctx, true),
@@ -50,14 +50,14 @@ fn deletion_owner_in(conn: &Connection, actor: &SelfCreateDeleteActor<'_>, agent
         AND ((?3 AND role='admin') OR (NOT ?3 AND role IN ('employee','manager'))))",
         params![ctx.user_id, ctx.credential_epoch, admin], |row| row.get(0)).map_err(store_error)?;
     if !eligible { return Err("self_create_ineligible".into()); }
-    let owner: Option<String> = conn.query_row("SELECT s.owner_user_id
+    let owner: Option<(String, bool)> = conn.query_row("SELECT s.owner_user_id, s.deleted_at IS NOT NULL
         FROM member_self_created_agents s JOIN isolation_personal_agents p
             ON p.agent_name=s.agent_name AND p.owner_user_id=s.owner_user_id
-        WHERE s.agent_name=?1 AND s.deleted_at IS NULL
+        WHERE s.agent_name=?1
         AND NOT EXISTS(SELECT 1 FROM users WHERE avatar_agent_id=s.agent_name)
         AND (?3 OR (s.owner_user_id=?2 AND EXISTS(SELECT 1 FROM user_agent_bindings b
             WHERE b.agent_name=s.agent_name AND b.user_id=?2 AND b.access_level='owner')))",
-        params![agent, ctx.user_id, admin], |row| row.get(0)).optional().map_err(store_error)?;
+        params![agent, ctx.user_id, admin], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(store_error)?;
     owner.ok_or_else(|| "self_create_ineligible".into())
 }
 
@@ -177,9 +177,12 @@ fn require_admin_in(conn: &Connection, actor: &str) -> Result<(), String> {
 }
 
 impl UserDb {
-    /// Early refusal before profile history is touched; publication rechecks it.
-    pub fn authorize_self_created_delete(&self, actor: SelfCreateDeleteActor<'_>, agent: &str) -> Result<(), String> {
-        deletion_owner_in(&self.conn(), &actor, agent).map(|_| ())
+    /// Revalidate identity and Personal ownership in one snapshot. True means
+    /// deletion already committed: resume cleanup without publishing/history IO.
+    pub fn authorize_self_created_delete(&self, actor: SelfCreateDeleteActor<'_>, agent: &str) -> Result<bool, String> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
+        deletion_owner_in(&tx, &actor, agent).map(|(_, committed)| committed)
     }
 
     /// Read failures must never be interpreted as an ordinary (non-self-created) AI.
@@ -191,8 +194,8 @@ impl UserDb {
     /// Caller holds seat -> org -> authority -> profile/lifecycle locks. Both
     /// callbacks run under those locks. Restore the exact prior file if the
     /// publication, recount or SQLite commit fails; never restore credentials.
-    /// A file already marked deleted may retry while deleted_at is NULL: the
-    /// same live Personal ownership and actor checks still run in this transaction.
+    /// Retries, including committed deletions, recheck live Personal ownership
+    /// and actor identity. The deletion audit is only emitted on the first commit.
     pub fn delete_self_created_under(
         &self, actor: SelfCreateDeleteActor<'_>, agent: &str,
         admission: &duduclaw_core::agent_seats::SeatAdmission,
@@ -204,13 +207,13 @@ impl UserDb {
         }
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
-        let owner = deletion_owner_in(&tx, &actor, agent)?;
+        let (owner, _) = deletion_owner_in(&tx, &actor, agent)?;
         let actor_id = match actor {
             SelfCreateDeleteActor::Member(ctx) | SelfCreateDeleteActor::Admin(ctx) => &ctx.user_id,
         };
         let before = duduclaw_core::agent_seats::seat_holders_in(admission.home(), &tx)
             .map_err(|e| e.to_string())?.len();
-        if !mark_deleted_in(&tx, actor_id, &owner, agent)? { return Err("self_create_ineligible".into()); }
+        mark_deleted_in(&tx, actor_id, &owner, agent)?;
         duduclaw_core::employee_incarnation::retire(&tx, agent).map_err(store_error)?;
         let result = (|| {
             publish()?;

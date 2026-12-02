@@ -284,7 +284,8 @@ async fn self_create_delete_confirm_quota_and_disabled_switch() {
     assert_eq!(status["remaining"], 1);
     assert_eq!(status["company_seats_full"], false);
     assert_eq!(payload(f.h.handle("me.self_create.list", json!({}), &f.ctx).await)[0]["status"], "deleted");
-    error(f.h.handle("me.self_create.delete", json!({"agent_name": agent, "confirm": true}), &f.ctx).await);
+    assert_eq!(payload(f.h.handle("me.self_create.delete", json!({"agent_name": agent, "confirm": true}), &f.ctx).await),
+        json!({"deleted": true}));
     assert_eq!(f.db.query_audit_log(Some(&f.ctx.user_id), Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
     std::fs::write(f.home.path().join("config.toml"), "[member_self_create]\nenabled=true\n").unwrap();
     let next = delete_target(&f).await;
@@ -432,6 +433,110 @@ async fn self_create_delete_retries_deleted_profile_with_pending_record() {
     let versions: Vec<crate::agent_files::history::VersionEntry> = std::fs::read_to_string(index).unwrap()
         .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert!(versions.iter().any(|v| v.source == "self_create.delete" && !v.provisional));
-    error(f.h.handle("me.self_create.delete", params, &f.ctx).await);
+    assert_eq!(payload(f.h.handle("me.self_create.delete", params, &f.ctx).await), json!({"deleted": true}));
+    assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+}
+
+fn deletion_credentials(f: &Fixture, agent: &str) -> (String, std::path::PathBuf) {
+    use duduclaw_auth::mcp_keys::{Expiry, KeyBinding, McpKeyStore, NewMcpKey};
+    let key = McpKeyStore::open(f.home.path()).unwrap().create(NewMcpKey {
+        name: "deletion regression".into(), client_id: agent.into(), binding: KeyBinding::Employee,
+        env: "prod".into(), scopes: vec!["memory:read".into()], expiry: Expiry::Never,
+        created_by: Some("admin".into()),
+    }, chrono::Utc::now()).unwrap();
+    let env = json!({"API_TOKEN": "regression-test-credential"}).as_object().unwrap().clone();
+    duduclaw_security::mcp_secret_store::store_mcp_env(f.home.path(), agent, "test", &env).unwrap();
+    let path = f.home.path().join("secrets/mcp").join(format!("{agent}.enc"));
+    assert!(path.is_file());
+    (key.key.id, path)
+}
+
+#[tokio::test]
+async fn self_create_delete_finalize_failure_still_revokes_keys_and_removes_credentials() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let (key, credentials) = deletion_credentials(&f, &agent);
+    crate::agent_files::history::fail_next_finalize(f.home.path(), &agent, &crate::agent_files::FileKey::AgentToml);
+    let response = payload(f.h.handle("me.self_create.delete", json!({"agent_name":agent,"confirm":true}), &f.ctx).await);
+    assert_eq!(response["deleted"], true);
+    assert_eq!(response["warning"], "self_create_cleanup_pending", "injected post-commit failure reached");
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_some());
+    assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_some());
+    assert!(!credentials.exists());
+    assert!(f.h.registry.read().await.get(&agent).is_none());
+    assert!(!f.home.path().join("agent_file_history").join(&agent).exists());
+    let retired = std::fs::read_dir(f.home.path().join("agent_file_history/_trash")).unwrap()
+        .next().unwrap().unwrap().path();
+    let index = retired.join(crate::agent_files::FileKey::AgentToml.history_dir()).join("index.jsonl");
+    let rows: Vec<crate::agent_files::history::VersionEntry> = std::fs::read_to_string(index).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| !row.provisional), "retirement reconciles provisional history");
+}
+
+#[tokio::test]
+async fn self_create_delete_committed_retry_completes_partial_cleanup() {
+    for admin_retry in [false, true] {
+        let f = fixture().await;
+        let agent = delete_target(&f).await;
+        let (key, credentials) = deletion_credentials(&f, &agent);
+        let saved = credentials.with_extension("saved");
+        std::fs::rename(&credentials, &saved).unwrap();
+        std::fs::create_dir(&credentials).unwrap(); // remove_file fails after the DB commit.
+        let params = json!({"agent_name":agent,"confirm":true});
+        let response = payload(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await);
+        assert_eq!(response["deleted"], true);
+        assert_eq!(response["warning"], "self_create_cleanup_pending");
+        assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_some());
+        assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_some());
+        std::fs::remove_dir(&credentials).unwrap();
+        std::fs::rename(&saved, &credentials).unwrap();
+        // No history directory remains. Retry must not republish or write history.
+        let history = f.home.path().join("agent_file_history").join(&agent);
+        assert!(!history.exists());
+        if admin_retry {
+            let admin = f.db.create_user("retry-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+            let mut ctx = f.db.live_user_context(&admin.id).unwrap().unwrap();
+            ctx.origin = ContextOrigin::DashboardSession;
+            f.db.set_user_status(&f.ctx.user_id, UserStatus::Offboarded).unwrap();
+            let params = json!({"agent_id":agent,"confirm":true});
+            f.db.update_user(&admin.id, None, Some(UserRole::Employee), None).unwrap();
+            error(f.h.handle_agents_remove_as(params.clone(), &ctx).await);
+            assert!(credentials.exists(), "stale Admin cannot resume cleanup");
+            f.db.update_user(&admin.id, None, Some(UserRole::Admin), None).unwrap();
+            payload(f.h.handle_agents_remove_as(params, &ctx).await);
+        } else {
+            let other = f.db.create_user("retry-other@test.invalid", "Other", "password123", UserRole::Employee).unwrap();
+            let mut ctx = f.db.live_user_context(&other.id).unwrap().unwrap();
+            ctx.origin = ContextOrigin::DashboardSession;
+            error(f.h.handle("me.self_create.delete", params.clone(), &ctx).await);
+            assert!(credentials.exists(), "another member cannot resume cleanup");
+            assert_eq!(payload(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await), json!({"deleted":true}));
+            assert_eq!(payload(f.h.handle("me.self_create.delete", params, &f.ctx).await), json!({"deleted":true}));
+        }
+        assert!(!credentials.exists());
+        assert!(!history.exists());
+        assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn self_create_delete_key_failure_does_not_skip_credentials_and_retry_revokes() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let (key, credentials) = deletion_credentials(&f, &agent);
+    let conn = rusqlite::Connection::open(duduclaw_core::mcp_key_store::store_path(f.home.path())).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_key_delete BEFORE UPDATE OF deleted_at ON mcp_api_keys
+        BEGIN SELECT RAISE(ABORT, 'injected key revocation failure'); END;").unwrap();
+    let params = json!({"agent_name":agent,"confirm":true});
+    let response = payload(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await);
+    assert_eq!(response["deleted"], true);
+    assert_eq!(response["warning"], "self_create_cleanup_pending");
+    assert!(!credentials.exists(), "key revocation failure must not skip credential removal");
+    assert!(!f.home.path().join("agent_file_history").join(&agent).exists());
+    assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_none());
+    conn.execute_batch("DROP TRIGGER reject_key_delete").unwrap();
+    assert_eq!(payload(f.h.handle("me.self_create.delete", params, &f.ctx).await), json!({"deleted":true}));
+    assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap().get_any(&key).unwrap().deleted_at.is_some());
     assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
 }

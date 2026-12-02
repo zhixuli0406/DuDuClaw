@@ -452,12 +452,68 @@ fn self_create_delete_retry_revalidates_authority_and_commits_once() {
             assert!(published.get());
             assert!(db.self_created_for(&ctx.user_id).unwrap()[0].deleted_at.is_some());
             assert_eq!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
-            assert!(db.delete_self_created_under(SelfCreateDeleteActor::Member(&ctx), "sc-delete", &seat,
-                || panic!("completed deletion cannot publish again"), || Ok(())).is_err());
+            assert!(db.authorize_self_created_delete(SelfCreateDeleteActor::Member(&ctx), "sc-delete").unwrap());
+            db.delete_self_created_under(SelfCreateDeleteActor::Member(&ctx), "sc-delete", &seat,
+                || Ok(()), || panic!("successful retry must not compensate")).unwrap();
+            assert_eq!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
         } else {
             assert!(result.is_err(), "{revoked}");
             assert!(!published.get());
             assert!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().is_empty());
         }
     }
+}
+
+#[test]
+fn self_create_delete_committed_retry_revalidates_owner_and_identity() {
+    for revoked in ["none", "personal", "binding", "owner", "epoch", "status", "password", "avatar"] {
+        let (home, db, ctx, _) = deletion_fixture();
+        let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+        let path = home.path().join("agents/sc-delete/agent.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        db.delete_self_created_under(SelfCreateDeleteActor::Member(&ctx), "sc-delete", &seat,
+            || std::fs::write(&path, before.replace("'active'", "'deleted'")).map_err(|e| e.to_string()),
+            || panic!("initial deletion must commit")).unwrap();
+        match revoked {
+            "personal" => { db.conn().execute("DELETE FROM isolation_personal_agents WHERE agent_name='sc-delete'", []).unwrap(); }
+            "binding" => { db.conn().execute("DELETE FROM user_agent_bindings WHERE agent_name='sc-delete'", []).unwrap(); }
+            "owner" => { db.conn().execute("UPDATE member_self_created_agents SET owner_user_id='someone-else' WHERE agent_name='sc-delete'", []).unwrap(); }
+            "epoch" => { db.conn().execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [&ctx.user_id]).unwrap(); }
+            "status" => { db.conn().execute("UPDATE users SET status='suspended' WHERE id=?1", [&ctx.user_id]).unwrap(); }
+            "password" => { db.conn().execute("UPDATE users SET must_change_password=1 WHERE id=?1", [&ctx.user_id]).unwrap(); }
+            "avatar" => { db.conn().execute("UPDATE users SET avatar_agent_id='sc-delete' WHERE id=?1", [&ctx.user_id]).unwrap(); }
+            _ => {}
+        }
+        let result = db.authorize_self_created_delete(SelfCreateDeleteActor::Member(&ctx), "sc-delete");
+        if revoked == "none" { assert_eq!(result, Ok(true)); }
+        else { assert!(result.is_err(), "{revoked}"); }
+        let published = std::cell::Cell::new(false);
+        let result = db.delete_self_created_under(SelfCreateDeleteActor::Member(&ctx), "sc-delete", &seat,
+            || { published.set(true); Ok(()) }, || panic!("retry must not compensate"));
+        assert_eq!(result.is_ok(), revoked == "none", "{revoked}");
+        assert_eq!(published.get(), revoked == "none", "{revoked}");
+        assert_eq!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn self_create_delete_committed_retry_revalidates_admin() {
+    let (home, db, ctx, _) = deletion_fixture();
+    let admin = db.create_user("retry-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+    let mut admin_ctx = db.live_user_context(&admin.id).unwrap().unwrap();
+    admin_ctx.origin = crate::acl::ContextOrigin::DashboardSession;
+    let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+    let path = home.path().join("agents/sc-delete/agent.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    db.delete_self_created_under(SelfCreateDeleteActor::Admin(&admin_ctx), "sc-delete", &seat,
+        || std::fs::write(&path, before.replace("'active'", "'deleted'")).map_err(|e| e.to_string()),
+        || panic!("initial deletion must commit")).unwrap();
+    db.set_user_status(&ctx.user_id, crate::UserStatus::Offboarded).unwrap();
+    db.conn().execute("DELETE FROM user_agent_bindings WHERE agent_name='sc-delete'", []).unwrap();
+    assert_eq!(db.authorize_self_created_delete(SelfCreateDeleteActor::Admin(&admin_ctx), "sc-delete"), Ok(true));
+    db.update_user(&admin.id, None, Some(UserRole::Employee), None).unwrap();
+    assert!(db.authorize_self_created_delete(SelfCreateDeleteActor::Admin(&admin_ctx), "sc-delete").is_err());
+    db.update_user(&admin.id, None, Some(UserRole::Admin), None).unwrap();
+    db.conn().execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [&admin.id]).unwrap();
+    assert!(db.authorize_self_created_delete(SelfCreateDeleteActor::Admin(&admin_ctx), "sc-delete").is_err());
 }

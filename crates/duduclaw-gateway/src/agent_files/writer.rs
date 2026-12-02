@@ -97,6 +97,8 @@ pub(crate) struct Outcome {
     pub version_id: Option<String>,
     pub unchanged: bool,
     pub registry_reloaded: bool,
+    /// Publication succeeded; history maintenance must not undo caller cleanup.
+    pub history_warning: Option<String>,
 }
 
 /// Why a write did not happen.
@@ -303,6 +305,7 @@ fn commit_locked_inner(
                 version_id: None,
                 unchanged: true,
                 registry_reloaded: true,
+                history_warning: None,
             }));
         }
         if c.key == FileKey::User && new.chars().count() > super::MAX_USER_CHARS {
@@ -344,7 +347,8 @@ fn commit_locked_inner(
             approval_id: c.meta.approval_id.clone(),
             decided_by: c.meta.decided_by.clone(),
         };
-        let version_id = match history::ensure_initial(c.home, c.agent_id, &c.key, &current, keep)
+        let version_id = match history::discard_provisional(c.home, c.agent_id, &c.key)
+            .and_then(|_| history::ensure_initial(c.home, c.agent_id, &c.key, &current, keep))
             .and_then(|_| if transactional_publication.is_some() {
                 history::record_provisional(c.home, c.agent_id, &c.key, &new, &meta)
             } else {
@@ -354,6 +358,7 @@ fn commit_locked_inner(
             Ok(id) => id,
             Err(e) => return Ok(Locked::Err(CommitError::Failed(e))),
         };
+        let mut history_warning = None;
         if !accept_current {
             if bound.is_some() && skill_binding(c).ok() != Some(bound.clone()) {
                 return Ok(Locked::Err(CommitError::Refused("the skill folder changed while saving; nothing was written".into())));
@@ -370,7 +375,8 @@ fn commit_locked_inner(
                     return Ok(Locked::Err(CommitError::Failed(error)));
                 }
                 if let Err(error) = history::finalize(c.home, c.agent_id, &c.key, &version_id, keep) {
-                    return Ok(Locked::Err(CommitError::Failed(error)));
+                    warn!(agent = c.agent_id, %error, "publication committed; history reconciliation pending");
+                    history_warning = Some(error);
                 }
             } else {
                 crate::handlers::config_commit::replace_owner_only(&path, &new)?;
@@ -388,6 +394,7 @@ fn commit_locked_inner(
             version_id: Some(version_id),
             unchanged: false,
             registry_reloaded: false,
+            history_warning,
         }))
     };
     let result = match lock_wait {

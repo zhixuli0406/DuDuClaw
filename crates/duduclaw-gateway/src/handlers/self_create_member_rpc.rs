@@ -122,8 +122,12 @@ impl MethodHandler {
         };
         // Neither settings.enabled nor template opening affects existing AIs.
         let result = self.remove_self_created_under(agent, ctx, false, &db, &admission).await;
-        if matches!(result, WsFrame::Response { ok: true, .. }) {
-            return WsFrame::ok_response("", json!({"deleted": true}));
+        if let WsFrame::Response { ok: true, payload, .. } = &result {
+            let mut response = json!({"deleted": true});
+            if payload.as_ref().and_then(|value| value.get("warning")).is_some() {
+                response["warning"] = json!("self_create_cleanup_pending");
+            }
+            return WsFrame::ok_response("", response);
         }
         // Never forward internal cleanup errors or another member's metadata.
         let deleted = db.self_created_for(&ctx.user_id).is_ok_and(|records|
