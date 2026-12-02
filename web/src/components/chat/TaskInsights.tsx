@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
 import {
   Check,
@@ -91,11 +91,13 @@ export function TaskInsights({
   todos,
   streaming,
   thinking,
+  pendingCards,
 }: {
   tree: readonly StepNode[];
   todos: readonly ChatStep[];
   streaming: boolean;
   thinking?: TurnThinking | null;
+  pendingCards?: ReactNode;
 }) {
   const intl = useIntl();
   const [open, setOpen] = useState(true);
@@ -111,14 +113,14 @@ export function TaskInsights({
   }, [streaming]);
 
   const total = tree.length + todos.length;
-  if (total === 0 && !thinking) return null;
+  if (total === 0 && !thinking && !pendingCards) return null;
 
   const runningLabel = intl.formatMessage({ id: 'chat.insights.running', defaultMessage: 'In progress' });
   const doneLabel = intl.formatMessage({ id: 'chat.insights.done', defaultMessage: 'Done' });
 
   return (
     <div className="rounded-xl border border-surface-border bg-surface p-3">
-      {thinking && (
+      {thinking && !pendingCards && (
         <div className={cn(total > 0 && 'mb-2 border-b border-border pb-2')}>
           <ThinkingSection thinking={thinking} />
         </div>
@@ -155,6 +157,8 @@ export function TaskInsights({
           ))}
         </ol>
       )}
+      {pendingCards}
+      {pendingCards && thinking && <div className="mt-2"><ThinkingSection thinking={thinking} /></div>}
     </div>
   );
 }

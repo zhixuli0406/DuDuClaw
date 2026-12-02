@@ -1,3 +1,4 @@
+import { ChatCards } from '@/components/chat/ChatCard';
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useVisibleAgents } from '@/lib/data-scope';
 import { useCallableAgents } from '@/stores/callable-agents-store';
@@ -373,7 +374,8 @@ function InteractiveWebChatPage() {
   // Split off the current turn's reply (still streaming, or just finished with
   // its thinking) so the step tree and thinking line can sit above it.
   const { prior: priorMessages, following, streamingAssistant, turnReply } = splitTurnMessages(messages, isStreaming, activeMessageId);
-  const insightsVisible = stepTree.length > 0 || steps.length > 0 || turnReply !== null;
+  const liveCards = isStreaming ? streamingAssistant?.cards : undefined;
+  const insightsVisible = !!liveCards?.length || stepTree.length > 0 || steps.length > 0 || turnReply !== null;
   const empty = messages.length === 0;
 
   const newConversation = () => {
@@ -698,11 +700,12 @@ function InteractiveWebChatPage() {
                   tree={stepTree}
                   todos={steps}
                   streaming={isStreaming}
-                  thinking={turnReply?.thinking ?? null}
+                  thinking={turnReply?.thinking ?? (liveCards?.length ? thinking : null)}
+                  pendingCards={liveCards?.length ? <ChatCards cards={liveCards} /> : undefined}
                 />
               )}
 
-              {streamingAssistant && <MessageBubble message={streamingAssistant} leading={leadingAvatar} />}
+              {streamingAssistant && <MessageBubble message={streamingAssistant} leading={leadingAvatar} hideCards={!!liveCards?.length} />}
 
               {turnReply && (
                 <MessageBubble
