@@ -134,6 +134,67 @@ fn require_admin_in(conn: &Connection, actor: &str) -> Result<(), String> {
 }
 
 impl UserDb {
+    /// Resolve only an authoritative Personal avatar, never the legacy primary.
+    pub fn self_create_reports_to(&self, member: &str) -> Result<String, String> {
+        self_create_reports_to_in(&self.conn(), member)
+    }
+
+    /// Seat -> org -> template/config locks -> IMMEDIATE users transaction.
+    /// The caller holds the seat and org locks and compensates its own directory
+    /// and org row if publication, recount or commit fails. No avatar exemption.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_self_created_under(
+        &self, member: &str, agent: &str, opening: &TemplateOpening, reports_to: &str,
+        live: &std::collections::BTreeSet<String>,
+        admission: &duduclaw_core::agent_seats::SeatAdmission, max: usize,
+        policy_check: impl FnOnce() -> Result<u8, String>,
+        publish: impl FnOnce(&Connection) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.home.as_deref() != Some(admission.home()) {
+            return Err("self_create_retry".into());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
+        require_self_create_member_in(&tx, member)?;
+        let limit = policy_check()?;
+        if !(1..=20).contains(&limit) { return Err("self_create_disabled".into()); }
+        require_opening_in(&tx, opening)?;
+        if self_create_reports_to_in(&tx, member)? != reports_to {
+            return Err("self_create_retry".into());
+        }
+        let used = self_created_for_in(&tx, member)?.iter()
+            .filter(|record| record.deleted_at.is_none() && live.contains(&record.agent_name)).count();
+        if used >= usize::from(limit) { return Err("self_create_member_limit".into()); }
+        if self_create_name_used_in(&tx, agent)? {
+            return Err("self_create_name_taken".into());
+        }
+        publish(&tx)?;
+        crate::db::insert_personal_agent_in_transaction(&tx, agent, member).map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        crate::db::bind_agent_in_transaction(&tx, member, agent, crate::AccessLevel::Owner, &now)
+            .map_err(|e| e.to_string())?;
+        record_self_created_in(&tx, &SelfCreatedAgent {
+            agent_name: agent.into(), owner_user_id: member.into(), template_key: opening.template_key.clone(),
+            template_revision: opening.revision, created_at: now, deleted_at: None,
+        }, reports_to)?;
+        admission.recount_in(&tx, max).map_err(|_| "self_create_company_full".to_owned())?;
+        tx.commit().map_err(store_error)
+    }
+
+    pub fn self_create_name_used(&self, agent: &str) -> Result<bool, String> {
+        self_create_name_used_in(&self.conn(), agent)
+    }
+
+    pub fn record_self_create_refusal(&self, member: &str, code: &str,
+        template: &str, revision: Option<i64>) -> Result<(), String> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
+        audit(&tx, member, "self_create.refused", template,
+            serde_json::json!({"code": code, "template": template, "revision": revision}),
+            &Utc::now().to_rfc3339())?;
+        tx.commit().map_err(store_error)
+    }
+
     pub fn open_template(&self, actor: &str, key: &str, revision: i64,
         kept_permissions: &[String]) -> Result<(), String> {
         self.open_template_inner(actor, key, revision, kept_permissions, &[], false)
@@ -245,6 +306,40 @@ impl UserDb {
         tx.commit().map_err(store_error)?;
         Ok(changed)
     }
+}
+
+pub fn require_self_create_member_in(conn: &Connection, member: &str) -> Result<(), String> {
+    let eligible: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1
+        AND status='active' AND role IN ('employee','manager') AND must_change_password=0)",
+        [member], |row| row.get(0)).map_err(store_error)?;
+    if !eligible { return Err("self_create_ineligible".into()); }
+    Ok(())
+}
+
+pub fn require_opening_in(conn: &Connection, expected: &TemplateOpening) -> Result<(), String> {
+    if !openings_in(conn)?.iter().any(|opening| opening == expected) {
+        return Err("self_create_template_changed".into());
+    }
+    Ok(())
+}
+
+fn self_create_reports_to_in(conn: &Connection, member: &str) -> Result<String, String> {
+    let avatar: Option<String> = conn.query_row("SELECT avatar_agent_id FROM users WHERE id=?1",
+        [member], |row| row.get(0)).map_err(store_error)?;
+    if let Some(agent) = avatar {
+        if crate::avatar::current_personal_avatar_member_in(conn, &agent).map_err(store_error)?.as_deref() == Some(member) {
+            return Ok(agent);
+        }
+    }
+    Ok(String::new())
+}
+
+fn self_create_name_used_in(conn: &Connection, agent: &str) -> Result<bool, String> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM user_agent_bindings WHERE agent_name=?1)
+        OR EXISTS(SELECT 1 FROM isolation_personal_agents WHERE agent_name=?1)
+        OR EXISTS(SELECT 1 FROM users WHERE avatar_agent_id=?1)
+        OR EXISTS(SELECT 1 FROM member_self_created_agents WHERE agent_name=?1)",
+        [agent], |row| row.get(0)).map_err(store_error)
 }
 
 #[cfg(test)]

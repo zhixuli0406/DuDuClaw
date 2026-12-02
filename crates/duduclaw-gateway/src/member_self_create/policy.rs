@@ -1,8 +1,8 @@
 //! Pure policy for a projected company template and the exact staged TOML.
 //!
 //! Callers must pin the template revision and resolve the current personal
-//! avatar inside the creation transaction. This module does no I/O and grants
-//! no authority to open a template or create an employee. In particular,
+//! avatar inside the creation transaction. The policy functions do no I/O and
+//! grant no authority; the private `staging` child owns verified writes. In particular,
 //! `verify_final` must receive the serialized bytes about to be written, after
 //! all assembly/overlays; do not verify a proposal and then write another value.
 
@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use toml::{Table, Value};
 
 use crate::company_templates::{CompanyTemplate, MAX_TEXT};
+
+pub(crate) mod staging;
 
 /// G2/G4: authority grants forced off in assessment, application and verification.
 /// Restrictions such as native_sandbox and scoped_tools must survive unchanged.
@@ -141,6 +143,14 @@ pub struct PolicyContext<'a> {
 /// the same template/opening/context revision lock used for verification, then
 /// atomically rename the staged file. No overlay may be applied after verification.
 /// A digest is a binding, not authorization or a replacement for that lock.
+///
+/// A raw serialized proposal cannot satisfy the staging writer's artifact type
+/// (the writer's exact function signature is also asserted in publish tests).
+/// ```compile_fail
+/// use duduclaw_gateway::member_self_create::policy::VerifiedAgentToml;
+/// fn consume_for_staging(_: VerifiedAgentToml) {}
+/// consume_for_staging(String::from("[agent]\nname='sc-raw'"));
+/// ```
 #[must_use]
 pub struct VerifiedAgentToml {
     content: String,
