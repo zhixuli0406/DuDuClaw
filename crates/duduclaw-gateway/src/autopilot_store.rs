@@ -250,7 +250,7 @@ fn in_immediate_tx<T>(
 }
 
 /// SELECT list of one rule (shared by `get_rule` and the rule fence).
-const RULE_SELECT: &str = "SELECT id, name, enabled, trigger_event, conditions, action,
+pub(crate) const RULE_SELECT: &str = "SELECT id, name, enabled, trigger_event, conditions, action,
                     created_at, last_triggered_at, trigger_count, sequence, metadata,
                         active_window, run_policy, owner_department, created_by_user_id, updated_by_user_id, updated_at
              FROM autopilot_rules WHERE id = ?1";
@@ -512,6 +512,7 @@ impl AutopilotStore {
                     return Err("permission denied".into());
                 }
             }
+            crate::approval::standing_send::lifecycle::invalidate_source(conn, "autopilot_rule", id)?;
             let mut sets: Vec<String> = Vec::new();
             let mut binds: Vec<String> = Vec::new();
 
@@ -618,6 +619,7 @@ impl AutopilotStore {
                     return Err("permission denied".into());
                 }
             }
+            crate::approval::standing_send::lifecycle::invalidate_source(conn, "autopilot_rule", id)?;
             let n = conn.execute(
                 "UPDATE autopilot_rules SET name = ?1, enabled = ?2,
                  trigger_event = ?3, conditions = ?4, action = ?5, sequence = ?6,
@@ -646,6 +648,7 @@ impl AutopilotStore {
     ) -> Result<Option<AutopilotRuleRow>, String> {
         let conn = self.conn.lock().await;
         in_immediate_tx(&conn, "set rule extensions", |conn| {
+            crate::approval::standing_send::lifecycle::invalidate_source(conn, "autopilot_rule", id)?;
             let n = conn.execute(
                 "UPDATE autopilot_rules SET
                  active_window = CASE WHEN ?1 THEN ?2 ELSE active_window END,
@@ -669,6 +672,7 @@ impl AutopilotStore {
 
     pub async fn remove_rule(&self, id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().await;
+        crate::approval::standing_send::lifecycle::invalidate_source(&conn, "autopilot_rule", id)?;
         let count = conn
             .execute("DELETE FROM autopilot_rules WHERE id = ?1", params![id])
             .map_err(|e| format!("remove rule: {e}"))?;
@@ -1099,7 +1103,7 @@ fn row_to_dispatch(row: &rusqlite::Row) -> rusqlite::Result<AutopilotDispatchRow
     })
 }
 
-fn row_to_rule(row: &rusqlite::Row) -> rusqlite::Result<AutopilotRuleRow> {
+pub(crate) fn row_to_rule(row: &rusqlite::Row) -> rusqlite::Result<AutopilotRuleRow> {
     Ok(AutopilotRuleRow {
         active_window: row.get(11)?,
         run_policy: row.get(12)?,

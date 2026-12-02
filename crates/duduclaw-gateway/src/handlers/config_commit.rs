@@ -708,6 +708,7 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
             }
         }
         let write = || {
+            crate::approval::standing_send::lifecycle::file_change(path, &current, &new_content)?;
             fence_isolation_policy_path(path).map_err(|e| e.to_string())?;
             #[cfg(test)]
             if mfa_actor.is_some() {
@@ -864,6 +865,13 @@ fn verify_live_io() -> std::io::Result<()> {
 }
 
 pub(crate) fn replace_owner_only(path: &Path, content: &str) -> std::io::Result<()> {
+    let before = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    crate::approval::standing_send::lifecycle::file_change(path, &before, content)
+        .map_err(std::io::Error::other)?;
     fence_isolation_policy_path(path)?;
     let tmp = tmp_path_for(path);
     write_owner_only(&tmp, content)?;

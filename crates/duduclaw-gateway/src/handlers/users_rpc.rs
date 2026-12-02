@@ -391,6 +391,12 @@ impl MethodHandler {
         // Every field of this request commits together or not at all: a
         // refused manager or demotion leaves the name, password and
         // department as they were.
+        if role.is_some() || password.is_some() || department_change.is_some()
+            || !matches!(&manager_change, ManagerChange::Unchanged) {
+            if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+                &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+            ) { return WsFrame::error_response("", &error); }
+        }
         let applied = {
             let db = db.clone();
             let user_id = user_id.to_string();
@@ -455,6 +461,9 @@ impl MethodHandler {
         };
 
         let google_affected_agents = crate::google_personal::lifecycle::affected_agents(&self.home_dir, &db, user_id);
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.set_user_status_as_under(Some(ctx.user_id.as_str()), user_id, duduclaw_auth::UserStatus::Suspended, Some((&seat_admission, seat_cap))) {
             Ok(()) => {
                 let cleanup_error = crate::google_personal::lifecycle::disconnect(&self.home_dir, &db, user_id, &ctx.user_id, true).await.err();
@@ -530,6 +539,9 @@ impl MethodHandler {
             Ok(value) => value == Some(AccessLevel::Owner),
             Err(_) => return WsFrame::error_response("", "無法確認原有負責人，未變更綁定。"),
         };
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.bind_agent_as_under(&ctx.user_id, user_id, agent_name, access_level, Some((seat_admission, seat_cap))) {
             Ok(()) => {
                 if was_owner || access_level == AccessLevel::Owner {
@@ -580,6 +592,9 @@ impl MethodHandler {
             Ok(value) => value == Some(AccessLevel::Owner),
             Err(_) => return WsFrame::error_response("", "無法確認原有負責人，未變更綁定。"),
         };
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.unbind_agent_under(user_id, agent_name, Some((&seat_admission, seat_cap))) {
             Ok(()) => {
                 if was_owner {
@@ -644,6 +659,9 @@ impl MethodHandler {
             }
         }
         let google_affected_agents = crate::google_personal::lifecycle::affected_agents(&self.home_dir, &db, user_id);
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         let outcome = match db.offboard_user_under(user_id, transfer_to, Some(&ctx.user_id), Some((&seat_admission, seat_cap))) {
             Ok(outcome) => outcome,
             Err(duduclaw_auth::OrgError::UserNotFound) => {
@@ -954,6 +972,9 @@ impl MethodHandler {
             return WsFrame::ok_response("", json!({"status": "unchanged", "email": email}));
         }
         // F6d (Q3): the session user is the account; stamped owner-authenticated.
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", &ctx.user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.change_own_email(&ctx.user_id, email) {
             Ok(()) => {
                 // The audit row keeps both addresses: it is the only record of
@@ -1035,6 +1056,9 @@ impl MethodHandler {
         }
 
         // F6d (Q3): the session user is the account; stamped owner-authenticated.
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", &ctx.user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.change_own_password(&ctx.user_id, new_password) {
             Ok(()) => {
                 let _ = db.log_action(

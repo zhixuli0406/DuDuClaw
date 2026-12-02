@@ -142,6 +142,13 @@ fn live_status_list() -> String {
 }
 
 impl TaskStore {
+    /// Read the current source under a caller-owned connection, without
+    /// opening/migrating a missing database or trusting a queued-run receipt.
+    pub(crate) fn schedule_in_connection(conn: &Connection, id: &str) -> Result<Option<AssignScheduleRow>, String> {
+        conn.query_row(&format!("SELECT {COLUMNS} FROM assign_schedules WHERE id=?1"), [id], row_to_schedule)
+            .optional().map_err(|e| e.to_string())
+    }
+
     /// Serialize the slot claim, task insertion and slot consumption with
     /// pause/remove across all connections. If control won first, no task
     /// exists; if insertion won first, management acts on the next slot.
@@ -394,6 +401,7 @@ impl TaskStore {
         let mut connection = self.conn.lock().await;
         let conn = begin_live_write(&mut connection)?;
         verify_live_io()?;
+        crate::approval::standing_send::lifecycle::invalidate_source(&conn, "assign_schedule", id)?;
         let changed = conn
             .execute(
                 "UPDATE assign_schedules SET status = 'paused', pause_reason = ?2, updated_at = ?3 \
@@ -416,6 +424,7 @@ impl TaskStore {
         let mut connection = self.conn.lock().await;
         let conn = begin_live_write(&mut connection)?;
         verify_live_io()?;
+        crate::approval::standing_send::lifecycle::invalidate_source(&conn, "assign_schedule", id)?;
         let changed = conn
             .execute(
                 "UPDATE assign_schedules SET status = 'active', pause_reason = NULL, next_fire_at = ?2, \
@@ -437,6 +446,7 @@ impl TaskStore {
         let mut connection = self.conn.lock().await;
         let conn = begin_live_write(&mut connection)?;
         verify_live_io()?;
+        crate::approval::standing_send::lifecycle::invalidate_source(&conn, "assign_schedule", id)?;
         let changed = conn
             .execute(
                 "UPDATE assign_schedules SET status = 'removed', next_fire_at = NULL, updated_at = ?2 \

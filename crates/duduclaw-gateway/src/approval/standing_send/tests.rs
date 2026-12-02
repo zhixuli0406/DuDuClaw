@@ -3,17 +3,17 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use crate::approval::{ApprovalBroker, ApprovalStatus, action_grant::{ActionGrant, verify_and_consume}};
 
-struct Fixture {
-    home: tempfile::TempDir,
-    agent: String,
-    owner: String,
-    source: crate::execution_source::ExecutionSource,
-    broker: ApprovalBroker,
+pub(super) struct Fixture {
+    pub(super) home: tempfile::TempDir,
+    pub(super) agent: String,
+    pub(super) owner: String,
+    pub(super) source: crate::execution_source::ExecutionSource,
+    pub(super) broker: ApprovalBroker,
     _turn: crate::turn_context::TurnGuard,
 }
 
 impl Fixture {
-    async fn new(cap: u32) -> Self {
+    pub(super) async fn new(cap: u32) -> Self {
         let home = tempfile::tempdir().unwrap();
         let agent = format!("standing-{}", uuid::Uuid::new_v4().simple());
         let dir = home.path().join("agents").join(&agent);
@@ -26,10 +26,14 @@ impl Fixture {
         std::fs::write(home.path().join("config.toml"), format!(
             "[general]\ncompany_timezone='Asia/Taipei'\n[dashboard]\npublic_url='https://dashboard.example.test'\n[approval.standing_send]\nenabled=true\nenabled_ack={{by='{}',at='{}'}}\n",
             admin.id, Utc::now().to_rfc3339())).unwrap();
-        let source = crate::execution_source::ExecutionSource {
-            kind:"cron".into(), id:"daily-report".into(), revision_hash:"a".repeat(64),
-            skill:None, owner_user_id:owner.clone(),
-        };
+        let cron = crate::cron_store::CronStore::open(home.path()).unwrap();
+        let mut row = crate::cron_store::CronTaskRow::new("daily-report".into(), "Daily".into(),
+            agent.clone(), "0 9 * * *".into(), "report".into());
+        row.on_behalf_of = Some(format!("user:{owner}"));
+        row.created_by_user_id = Some(owner.clone());
+        row.scoped_by_user_id = Some(owner.clone());
+        cron.insert(&row).await.unwrap();
+        let source = crate::execution_source::cron(&row).unwrap();
         let turn = crate::execution_source::scope(&agent, Some(source.clone()),
             duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("standing-session".into()), async {
                 crate::turn_context::register(&agent, "standing-turn", "scheduled:daily-report").unwrap()
@@ -45,7 +49,7 @@ impl Fixture {
         f
     }
 
-    fn grant(&self, cap: u32) -> Grant {
+    pub(super) fn grant(&self, cap: u32) -> Grant {
         Grant { grant_id:"grant-1".into(), owner_user_id:self.owner.clone(), agent_id:self.agent.clone(),
             tool:Tool::GmailSendDraft, sender_account:"owner@example.com".into(), source_kind:SourceKind::Cron,
             source_id:self.source.id.clone(), source_revision_hash:self.source.revision_hash.clone(),
@@ -57,14 +61,14 @@ impl Fixture {
             policy_revision:crate::approval::policy_revision(self.home.path(), &self.agent).unwrap() }
     }
 
-    fn payload(&self) -> serde_json::Value {
+    pub(super) fn payload(&self) -> serde_json::Value {
         json!({"name":"gmail_send_draft", "native_google_confirmation":true,
             "arguments":{"account":"Owner@Example.com", "to":"Recipient@Example.com", "cc":"", "bcc":"",
                 "subject":"每日報告🙂", "attachments":[], "recipients":["mail:recipient@example.com"],
                 "content_hash":"b".repeat(64), "draft_id":"draft-1"}})
     }
 
-    async fn card(&self, mut payload: serde_json::Value) -> crate::approval::ApprovalRecord {
+    pub(super) async fn card(&self, mut payload: serde_json::Value) -> crate::approval::ApprovalRecord {
         payload["action_grant"] = ActionGrant::build(&self.agent, payload["name"].as_str().unwrap(), &payload).to_json();
         let id = crate::egress_guard::mail_approval::create_owner_bound(self.home.path(), &self.agent,
             crate::egress_guard::mail_approval::OwnerRequest { turn_id:"standing-turn".into(), summary:"Scheduled mail".into(),
