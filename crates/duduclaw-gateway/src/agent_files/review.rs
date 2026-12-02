@@ -338,7 +338,8 @@ mod tests {
             // hint returns before probing runtime availability; the model call seam is also unreachable.
             let error = hint(home.path(), &cfg).await.unwrap_err();
             assert!(error.contains(removed.display_name) && error.contains(removed.removed_in), "{error}");
-            assert_eq!(call_model(home.path(), "never sent", &cfg).await.unwrap_err(), error);
+            let (prompt, _) = build_prompt(&input, "removed-provider-test");
+            assert_eq!(call_model(home.path(), &prompt, &cfg).await.unwrap_err(), error);
             let AiOutcome::Failed(detail) = review(&input, &cfg).await else {
                 panic!("a cached pass must not bypass removed runtime validation");
             };

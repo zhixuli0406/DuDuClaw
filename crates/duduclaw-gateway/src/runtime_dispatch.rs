@@ -898,9 +898,12 @@ pub(crate) async fn run_prepared_utility_prompt_with_hint(
     max_tokens: u32,
     hint: Option<&UtilityModelHint>,
 ) -> Result<String, String> {
-    crate::session_notice::with_prepared_prompt(prompt, dispatch_utility_prompt(
+    // Keep provider routing out of the nested task-local scope state machines.
+    // Inlining it here inflates every upstream MCP handler and approval future.
+    let dispatch = Box::pin(dispatch_utility_prompt(
         home_dir, agent_dir, agent_id, system_prompt, prompt, max_tokens, hint,
-    )).await
+    ));
+    crate::session_notice::with_prepared_prompt(prompt, dispatch).await
 }
 
 /// An operator's override of the resolved utility `(provider, model)` for ONE
@@ -2254,6 +2257,25 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod utility_policy_tests {
     use super::*;
+
+    #[test]
+    fn utility_entry_future_sizes() {
+        let home = Path::new("unused-future-size-probe");
+        let prompt = crate::session_notice::PreparedPrompt::data("size probe");
+        let hint = UtilityModelHint::default();
+        // Constructing these futures must stay cheap even inside an MCP gate.
+        // No future is polled, so this does not read config or call a provider.
+        let sizes = [
+            ("raw", std::mem::size_of_val(&run_utility_prompt(home, None, "", "", "size probe", 16))),
+            ("raw hinted", std::mem::size_of_val(&run_utility_prompt_with_hint(home, None, "", "", "size probe", 16, Some(&hint)))),
+            ("prepared", std::mem::size_of_val(&run_prepared_utility_prompt(home, None, "", "", &prompt, 16))),
+            ("prepared hinted", std::mem::size_of_val(&run_prepared_utility_prompt_with_hint(home, None, "", "", &prompt, 16, Some(&hint)))),
+        ];
+        for (name, size) in sizes {
+            eprintln!("utility {name}: {size} bytes");
+            assert!(size <= 1024, "{name}: {size}; keep provider routing boxed before prompt scopes");
+        }
+    }
 
     tokio::task_local! {
         // A regressed policy gate must fail this test without ever discovering
