@@ -182,7 +182,7 @@ pub(crate) fn classify_primary_failure(failure: PrimaryFailure<'_>) -> FallbackD
 
     // ── Refusals (checked first; fail closed) ──────────────────────────
     if crate::entry_gate::background_refusal_code(error).is_some()
-        || crate::credential_fingerprint::account_refusal_message(error).is_some() {
+        || crate::credential_fingerprint::account_config_unavailable(error) {
         return Refused(FallbackRefusal::Policy);
     }
     if crate::budget::budget_refusal_message(error).is_some() {
@@ -217,6 +217,12 @@ pub(crate) fn classify_primary_failure(failure: PrimaryFailure<'_>) -> FallbackD
     // returned as-is (`?`), so their wording starts the string.
     if starts_with_ignore_ascii_case(error, "product profile does not allow") {
         return Refused(FallbackRefusal::Policy);
+    }
+
+    // Account exhaustion is local to this vendor; the next runtime must use
+    // its own credential gates. It never authorizes Claude host inheritance.
+    if crate::credential_fingerprint::account_refusal_code(error) == Some("no_usable_account") {
+        return Eligible(FallbackTrigger::AuthFailure);
     }
 
     // 1. The runtime's typed kind for exactly this error decides alone.

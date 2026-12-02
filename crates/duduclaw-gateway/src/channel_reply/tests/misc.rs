@@ -509,6 +509,15 @@ mod api_key_resolution_tests {
     use super::*;
 
     #[tokio::test]
+    async fn direct_api_host_lane_denies_invalid_config_and_host_opt_out() {
+        for config in ["api='invalid'", "[account_loading]\ninherit_host_credentials=false\n[api]\nanthropic_api_key='fixture-host-key'"] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            assert!(get_api_key(home.path()).await.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn env_first_then_config_and_none_without_either() {
         let tmp = tempfile::tempdir().unwrap();
         // No env value, no config.toml: nothing.

@@ -104,17 +104,26 @@ impl ReplyFailure {
             "{name} 啟動 AI 子程序失敗。\n主機可用的程序數量或記憶體不足，請通知管理員。"
         ))
     }
+    fn account_refusal_code(&self) -> Option<&'static str> {
+        let code = crate::credential_fingerprint::account_refusal_code;
+        let mut codes = vec![code(&self.summary)];
+        if let Some(runtime) = &self.runtime {
+            codes.push(runtime.preflight.as_ref().and_then(|preflight| code(&preflight.error)));
+            codes.extend(runtime.steps.iter().map(|step| match &step.outcome {
+                RuntimeStepOutcome::ExecutionError(error) => code(error),
+                _ => None,
+            }));
+        }
+        if codes.contains(&Some("account_config_unavailable")) {
+            Some("account_config_unavailable")
+        } else { codes.into_iter().flatten().next() }
+    }
     fn account_refusal_message(&self) -> Option<&'static str> {
-        let message = crate::credential_fingerprint::account_refusal_message;
-        message(&self.summary).or_else(|| self.runtime.as_ref().and_then(|runtime|
-            runtime.preflight.as_ref().and_then(|preflight| message(&preflight.error))
-                .or_else(|| runtime.steps.iter().find_map(|step| match &step.outcome {
-                    RuntimeStepOutcome::ExecutionError(error) => message(error),
-                    _ => None,
-                }))))
+        self.account_refusal_code().and_then(|code|
+            crate::credential_fingerprint::account_refusal_message(&format!("{code}:")))
     }
     pub(super) fn stop_fallbacks(&self) -> bool {
-        if self.account_refusal_message().is_some() { return true; }
+        if self.account_refusal_code() == Some("account_config_unavailable") { return true; }
         if self.spawn_resource.is_some() { return true; }
         if self.summary == crate::on_behalf_of::access::MAIN_TURN_REFUSAL { return true; }
         if crate::work_outcome::is_work_result(&self.summary) { return true; }
@@ -161,7 +170,7 @@ impl ReplyFailure {
     /// configuration (Codex external configuration layers, Grok global MCP
     /// sources) has its own code instead of `unknown` (v1.84.0).
     pub(super) fn reason_code(&self) -> &'static str {
-        if self.account_refusal_message().is_some() { return "account_config_unavailable"; }
+        if let Some(code) = self.account_refusal_code() { return code; }
         let gate_error = match &self.runtime {
             Some(runtime) => runtime.steps.iter().find_map(|step| match &step.outcome {
                 RuntimeStepOutcome::ExecutionError(error)
@@ -876,6 +885,14 @@ mod budget_message_tests {
 #[cfg(test)]
 mod account_refusal_tests {
     use super::*;
+
+    #[test]
+    fn account_exhaustion_keeps_its_code_and_allows_other_runtime_fallback() {
+        let failure = ReplyFailure::cli("no_usable_account: host credential fallback is disabled".into(), None);
+        assert!(!failure.stop_fallbacks());
+        assert!(!failure.retryable_empty());
+        assert_eq!(failure.reason_code(), "no_usable_account");
+    }
 
     #[test]
     fn account_refusal_is_visible_and_stops_chat_fallbacks() {

@@ -902,6 +902,57 @@ mod utility_profile_tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
+    #[tokio::test]
+    async fn exhausted_claude_pool_with_host_opt_out_runs_gated_vendor_fallback() {
+        use crate::runtime::{AgentRuntime, RuntimeContext, RuntimeRegistry, RuntimeResponse, RuntimeType};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct VendorRuntime {
+            rotator: Arc<AccountRotator>,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl AgentRuntime for VendorRuntime {
+            fn name(&self) -> &str { "codex" }
+            async fn is_available(&self) -> bool { true }
+            async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt,
+                context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+                assert!(!self.rotator.allows_host_credentials());
+                let account = self.rotator.select_for_provider("openai").await
+                    .ok_or("no_usable_account: vendor account unavailable")?;
+                assert!(account.raw_key.as_deref() == Some("vendor-fixture"));
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RuntimeResponse { content: "vendor reply".into(), model_used: context.model.clone(),
+                    runtime_name: "codex".into(), input_tokens: 0, output_tokens: 0,
+                    cache_read_tokens: 0, partial_timeout_secs: None })
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='claude-fixture'\napi_key='claude-fixture'\n[[accounts]]\nid='vendor-fixture'\nprovider='openai'\napi_key='vendor-fixture'\n").unwrap();
+        let rotator = Arc::new(AccountRotator::new(RotationStrategy::Priority, 120));
+        rotator.load_from_config(home.path()).await.unwrap();
+        rotator.on_rate_limited("claude-fixture").await;
+        let error = run_rotated_utility(&rotator, &["claude-fixture".into()], |_, _| async {
+            panic!("exhausted Claude pool must never spawn or probe host credentials");
+            #[allow(unreachable_code)] Ok(String::new())
+        }, 20).await.unwrap_err();
+        assert_eq!(crate::credential_fingerprint::account_refusal_code(&error), Some("no_usable_account"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runtimes: std::collections::HashMap<RuntimeType, Box<dyn AgentRuntime>> = std::collections::HashMap::new();
+        runtimes.insert(RuntimeType::Codex, Box::new(VendorRuntime { rotator, calls: calls.clone() }));
+        let context = RuntimeContext {
+            agent_dir: None, home_dir: home.path().to_owned(), agent_id: "worker".into(),
+            system_prompt: String::new(), model: "claude-sonnet-4-6".into(), max_tokens: 8,
+            preferred_provider: None, conversation_history: vec![], capabilities: None,
+            account_pool: vec![], effort: None, allow_cross_family_failover: true,
+        };
+        let response = crate::failover::FailoverManager::new(120).after_claude_failure(
+            &RuntimeRegistry::with_runtimes(runtimes), Some(&RuntimeType::Codex),
+            "hello", &context, &["gpt-5.4".into()], &error).await.unwrap();
+        assert_eq!(response.runtime_name, "codex");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn utility_prompt_larger_than_linux_single_arg_limit_uses_stdin() {
         let prompt = "中文🙂".repeat(20_000);
@@ -948,7 +999,7 @@ mod account_config_chat_tests {
 
     #[tokio::test]
     async fn unreadable_malformed_and_invalid_account_sections_stop_chat_before_spawn() {
-        for failure in ["unreadable", "malformed", "section", "entry", "missing"] {
+        for failure in ["unreadable", "malformed", "section", "entry", "legacy_section", "legacy_key", "missing"] {
             let home = tempfile::tempdir().unwrap();
             let path = home.path().join("config.toml");
             match failure {
@@ -956,6 +1007,8 @@ mod account_config_chat_tests {
                 "malformed" => std::fs::write(&path, "[broken").unwrap(),
                 "section" => std::fs::write(&path, "accounts='invalid'").unwrap(),
                 "entry" => std::fs::write(&path, "[[accounts]]\ntype=7").unwrap(),
+                "legacy_section" => std::fs::write(&path, "api='invalid'").unwrap(),
+                "legacy_key" => std::fs::write(&path, "[api]\nanthropic_api_key=false").unwrap(),
                 _ => {}
             }
             let error = call_claude_cli_rotated("hello", "sonnet", "system", home.path(),

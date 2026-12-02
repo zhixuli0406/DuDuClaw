@@ -718,7 +718,7 @@ async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
 #[tokio::test]
 async fn account_configuration_refusals_never_run_runtime_or_model_fallback() {
     for error in [crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE,
-        "no_usable_account: host credential fallback is disabled"] {
+        "All accounts exhausted. Last error: account_config_unavailable: invalid config"] {
         assert!(!claude_runtime_fallback_eligible(error, Some(&RuntimeType::Codex)));
         assert!(FailoverManager::model_fallback_for("opus", "sonnet", error).is_none());
         let home = tempfile::tempdir().unwrap();
@@ -731,4 +731,35 @@ async fn account_configuration_refusals_never_run_runtime_or_model_fallback() {
         assert!(failure.preflight.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn no_usable_account_allows_the_configured_runtime_fallback() {
+    let error = "no_usable_account: host credential fallback is disabled";
+    assert!(claude_runtime_fallback_eligible(error, Some(&RuntimeType::Codex)));
+    let home = tempfile::tempdir().unwrap();
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
+    map.insert(RuntimeType::Claude, Box::new(Counted {
+        id: RuntimeType::Claude, result: Err(error), calls: primary_calls.clone(),
+    }));
+    map.insert(RuntimeType::Codex, Box::new(Counted {
+        id: RuntimeType::Codex, result: Ok("vendor fallback"), calls: fallback_calls.clone(),
+    }));
+    let registry = RuntimeRegistry::with_runtimes(map);
+    let context = ctx(home.path());
+    for after_rotation in [false, true] {
+        let manager = FailoverManager::new(120);
+        let response = if after_rotation {
+            manager.after_claude_failure(&registry, Some(&RuntimeType::Codex),
+                "hello", &context, &[], error).await
+        } else {
+            manager.execute_with_failover_detailed(&registry, &RuntimeType::Claude,
+                Some(&RuntimeType::Codex), "hello", &context, &[]).await
+        }.unwrap();
+        assert_eq!(response.runtime_name, "codex");
+    }
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
 }

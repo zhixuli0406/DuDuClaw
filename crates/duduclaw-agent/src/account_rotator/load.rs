@@ -625,6 +625,13 @@ pub(super) fn validate_account_config(config: &toml::Table) -> Result<(), String
     if let Some(section) = config.get("secret_manager") {
         let _: SecretManagerConfig = section.clone().try_into().map_err(|_| invalid())?;
     }
+    if let Some(section) = config.get("api") {
+        let table = section.as_table().ok_or_else(invalid)?;
+        for key in ["anthropic_api_key", "anthropic_api_key_enc", "api_key", "api_key_enc",
+            "oauth_token", "oauth_token_enc"] {
+            if table.get(key).is_some_and(|value| !value.is_str()) { return Err(invalid()); }
+        }
+    }
     let Some(section) = config.get("accounts") else { return Ok(()); };
     for account in section.as_array().ok_or_else(invalid)? {
         let table = account.as_table().ok_or_else(invalid)?;

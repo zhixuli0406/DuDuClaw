@@ -7,9 +7,21 @@ pub(crate) const ACCOUNT_CONFIG_UNAVAILABLE: &str =
     "account_config_unavailable: account configuration could not be loaded";
 
 /// Anchored gateway error codes: provider prose is never searched for a match.
-pub(crate) fn account_refusal_message(error: &str) -> Option<&'static str> {
+pub(crate) fn account_refusal_code(error: &str) -> Option<&'static str> {
     let error = error.strip_prefix("All accounts exhausted. Last error: ").unwrap_or(error);
     match error.split_once(':').map(|(code, _)| code) {
+        Some("account_config_unavailable") => Some("account_config_unavailable"),
+        Some("no_usable_account") => Some("no_usable_account"),
+        _ => None,
+    }
+}
+
+pub(crate) fn account_config_unavailable(error: &str) -> bool {
+    account_refusal_code(error) == Some("account_config_unavailable")
+}
+
+pub(crate) fn account_refusal_message(error: &str) -> Option<&'static str> {
+    match account_refusal_code(error) {
         Some("account_config_unavailable") => Some("帳號設定無法讀取或格式錯誤，已停止回覆。請管理員修正帳號設定後重試；系統不會改用這台機器的登入。"),
         Some("no_usable_account") => Some("沒有可用帳號，已停止回覆。請管理員檢查帳號與主機憑證繼承設定。"),
         _ => None,

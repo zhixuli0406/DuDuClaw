@@ -25,6 +25,8 @@ For a validation instance that must not auto-load the host's login or provider e
 
 Normal chat also stops with `account_config_unavailable` when the account file is missing, unreadable, malformed, or contains invalid account fields. The reply asks an administrator to fix the settings; account, model, runtime and direct-API fallback cannot bypass this refusal. A valid configuration with an absent or empty account list keeps default-login fallback only when `inherit_host_credentials` permits it. Summary/title retry revisions include a digest of the resolved secret material, so changing a value behind `secret://` releases backoff; unrelated settings do not. Raw credentials and account identifiers are not written to rotation logs.
 
+Account configuration failures (`account_config_unavailable`), including malformed legacy `[api]` fields, stop all model/runtime fallback. Account exhaustion (`no_usable_account`) can still use a configured fallback model/runtime through its own credential gates; it never authorizes disabled Claude host credentials. MoA members and cloud embeddings also deny on rotator load failure, and may read provider environment/global keys only when host credential inheritance is allowed. A selected default Claude keychain profile clears all credential selectors without setting `CLAUDE_CONFIG_DIR`.
+
 The system supports two types of API credentials:
 
 **OAuth Sessions** — Linked to subscription plans (Pro, Team, Max). These typically include a monthly quota of free API calls as part of the subscription. They're the "cashback cards" — use them first.

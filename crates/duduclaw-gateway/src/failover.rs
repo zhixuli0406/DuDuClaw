@@ -141,7 +141,7 @@ impl FailoverManager {
         fallback: &'a str,
         error: &str,
     ) -> Option<&'a str> {
-        if crate::credential_fingerprint::account_refusal_message(error).is_none()
+        if !crate::credential_fingerprint::account_config_unavailable(error)
             && crate::entry_gate::background_refusal_code(error).is_none()
             && !crate::work_outcome::is_work_result(error) && model::is_llm_fallback_error(error)
             && model::should_attempt_model_fallback(primary, fallback)
@@ -236,7 +236,7 @@ impl FailoverManager {
                 }
                 Err(error)=>{
                     if crate::entry_gate::background_refusal_code(&error).is_some()
-                        || crate::credential_fingerprint::account_refusal_message(&error).is_some() {
+                        || crate::credential_fingerprint::account_config_unavailable(&error) {
                         return Err(RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                             RuntimePreflightKind::Config, error).skip_fallback(fallback, FallbackRefusal::Policy));
                     }
@@ -280,7 +280,7 @@ impl FailoverManager {
     ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
         let primary = RuntimeType::Claude;
         if crate::entry_gate::background_refusal_code(error).is_some()
-            || crate::credential_fingerprint::account_refusal_message(error).is_some() {
+            || crate::credential_fingerprint::account_config_unavailable(error) {
             return Err(RuntimeDispatchFailure::preflight(Some(primary), &context.model,
                 RuntimePreflightKind::Config, error.to_owned()).skip_fallback(fallback, FallbackRefusal::Policy));
         }

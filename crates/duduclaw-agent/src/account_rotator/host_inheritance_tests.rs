@@ -170,7 +170,8 @@ async fn ambient_env_case_child() {
 
 #[tokio::test]
 async fn malformed_account_sections_deny_before_host_detection() {
-    for config in ["accounts = 'invalid'", "accounts = [1]", "[[accounts]]\nid = 7",
+    for config in ["api = 'invalid'", "[api]\nanthropic_api_key = false",
+        "[api]\napi_key_enc = 7", "accounts = 'invalid'", "accounts = [1]", "[[accounts]]\nid = 7",
         "[[accounts]]\ntype = 'unknown'", "[[accounts]]\napi_key = false",
         "[[accounts]]\ntags = [1]", "[[accounts]]\npriority = 'high'"] {
         let home = tempfile::tempdir().unwrap();

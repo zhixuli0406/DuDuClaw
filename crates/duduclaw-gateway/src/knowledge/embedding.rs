@@ -6,7 +6,7 @@
 //! - `openai` / `gemini`: only when an Admin acknowledged the disclosure for
 //!   exactly this provider, host and model, the redaction rules compile, and
 //!   an API key resolves (account rotator, optionally narrowed to
-//!   `cloud_account`, then the provider's env var).
+//!   `cloud_account`, then the provider's env var only when host inheritance allows it).
 //! - anything that is not usable resolves to an [`UnavailableEmbedder`]
 //!   carrying the zh-TW reason, which search shows as "keyword only" — never
 //!   another provider in its place.
@@ -114,26 +114,9 @@ pub fn local_loaded() -> bool {
         .is_some_and(|(_, e)| e.is_loaded())
 }
 
-async fn resolve_key(home: &Path, target: &CloudTarget, account: &str) -> Option<String> {
-    let provider = target.provider.as_str();
-    let pool: Vec<String> = if account.is_empty() {
-        Vec::new()
-    } else {
-        vec![account.to_string()]
-    };
-    let rotator_key = match crate::claude_runner::get_rotator_cached(home).await {
-        Ok(r) => r
-            .select_for_provider_with_pool(provider, &pool)
-            .await
-            .and_then(|a| a.raw_key),
-        Err(e) => {
-            tracing::warn!(error = %e, "knowledge: account rotator unavailable; trying env key");
-            None
-        }
-    };
-    rotator_key
-        .filter(|k| !k.trim().is_empty())
-        .or_else(|| duduclaw_core::provider_env::resolve_env_key(provider))
+async fn resolve_key(home: &Path, target: &CloudTarget, account: &str) -> Result<Option<String>, String> {
+    let pool: Vec<String> = if account.is_empty() { Vec::new() } else { vec![account.to_string()] };
+    crate::direct_api::resolve_provider_api_key(home, target.provider.as_str(), &pool).await
 }
 
 async fn cloud(home: &Path, cfg: &EmbeddingConfig) -> Arc<dyn Embedder> {
@@ -170,11 +153,13 @@ async fn cloud(home: &Path, cfg: &EmbeddingConfig) -> Arc<dyn Embedder> {
         Ok(r) => super::redaction_adapter::guarded(home, r),
         Err(e) => return unavailable(format!("{e}，文件內容不會送到雲端，目前只用關鍵字")),
     };
-    let Some(key) = resolve_key(home, &target, &cfg.cloud_account).await else {
-        return unavailable(format!(
+    let key = match resolve_key(home, &target, &cfg.cloud_account).await {
+        Ok(Some(key)) => key,
+        Ok(None) => return unavailable(format!(
             "找不到 {} 的 API 金鑰（請在帳號頁新增，或設定環境變數），目前只用關鍵字",
             target.provider.vendor()
-        ));
+        )),
+        Err(error) => return unavailable(format!("{error}，文件內容不會送到雲端，目前只用關鍵字")),
     };
     let transport = match HttpTransport::new(cfg.allow_private_endpoint) {
         Ok(t) => Arc::new(t),
@@ -303,6 +288,23 @@ pub fn warn_keyword_only(reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cloud_key_preserves_typed_account_refusals() {
+        for (config, code) in [
+            ("api='invalid'", "account_config_unavailable"),
+            ("[api]\nanthropic_api_key=false", "account_config_unavailable"),
+            ("[account_loading]\ninherit_host_credentials=false", "no_usable_account"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join("config.toml"),
+                format!("{config}\n[knowledge.embedding]\nprovider='openai'\n")).unwrap();
+            let cfg = EmbeddingConfig::from_home(home.path());
+            let target = cfg.cloud_target().unwrap().unwrap();
+            let error = resolve_key(home.path(), &target, "").await.unwrap_err();
+            assert_eq!(crate::credential_fingerprint::account_refusal_code(&error), Some(code));
+        }
+    }
 
     #[tokio::test]
     async fn defaults_without_a_model_are_keyword_only_with_a_reason() {
