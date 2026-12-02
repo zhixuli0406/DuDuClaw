@@ -128,6 +128,16 @@ pub(crate) mod tests {
                 "to":"recipient@example.com", "subject":"A real subject", "body":"Mail body"},
                 "egress_guard":{"sources":["memory_read"], "recipient_guard":{"reason":"outside_allowed_recipients"}}});
             if let Some(task) = task { payload["task_id"] = json!(task.id); }
+            // This shared fixture exercises generic owner/task gates. Real
+            // Google consumption tests use Snapshot::capture / confirmation_version.
+            // Never give a non-mail tool the mail-specific environment hash.
+            let environment = if tool == "mail_send" {
+                environment_hash(self.home.path(), "alice", "test-turn").unwrap_or_else(|_| "unreadable".into())
+            } else {
+                duduclaw_core::google_identity::google_arguments_digest(&json!([
+                    tool, "fixture-account", "fixture-credential", "fixture-permission-snapshot",
+                ]))
+            };
             let grant = ActionGrant::build("alice", tool, &payload);
             payload["action_grant"] = grant.to_json();
             let binding = ExecutionBinding {
@@ -138,7 +148,7 @@ pub(crate) mod tests {
                 task_revision:task.map(|task| task.authority_revision),
                 task_snapshot_hash:task.map(|task| task.authority_snapshot_hash()),
                 payload_hash:payload_hash(&payload), policy_revision:policy_revision(self.home.path(), "alice").unwrap(),
-                cwd:None, environment_hash:environment_hash(self.home.path(), "alice", "test-turn").unwrap_or_else(|_| "unreadable".into()), file_hashes:Default::default(),
+                cwd:None, environment_hash:environment, file_hashes:Default::default(),
                 expires_at:(chrono::Utc::now()+chrono::Duration::seconds(300)).to_rfc3339(),
                 resume_handler:"live_only_v1".into(), resume_version:1,
             };

@@ -310,6 +310,11 @@ pub async fn verify_and_consume(
     }
     if let Some(binding) = consume_binding {
         ApprovalBroker::check_task(&tx, binding).map_err(GrantRefusal::Store)?;
+    }
+    // The environment hash belongs to the tool's snapshot format. Google
+    // member cards revalidate their own versions above; only mail uses this
+    // policy/environment/host-file gate.
+    if let Some(binding) = consume_binding.filter(|_| bound_mail) {
         let home = broker.home_dir().ok_or_else(|| GrantRefusal::Store("missing policy home".into()))?;
         binding.validate(&rec.payload).map_err(GrantRefusal::Store)?;
         binding.validate_host_files().map_err(GrantRefusal::Store)?;
