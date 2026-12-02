@@ -9,6 +9,8 @@ mod knowledge;
 mod locks;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod owner_tests;
 
 use std::{path::PathBuf, sync::Arc};
 use duduclaw_agent::registry::AgentRegistry;
@@ -28,6 +30,7 @@ pub(crate) use locks::force_decide_failure;
 pub(crate) enum Decider {
     Dashboard(UserContext),
     ChatAdmin(ChatAdminProof),
+    Owner(super::owner_confirm::OwnerProof),
 }
 
 /// Only verified transport/step-up code may construct this proof. No caller
@@ -139,7 +142,7 @@ impl DecisionRefusal {
 
 impl Decider {
     pub(crate) fn user_id(&self) -> &str {
-        match self { Self::Dashboard(ctx) => &ctx.user_id, Self::ChatAdmin(proof) => &proof.user_id }
+        match self { Self::Dashboard(ctx) => &ctx.user_id, Self::ChatAdmin(proof) => &proof.user_id, Self::Owner(proof) => proof.user_id() }
     }
 }
 
@@ -189,6 +192,7 @@ pub(crate) async fn decide_with_reach(
     let expected = match by {
         Decider::Dashboard(_) => super::EXPECTED_DECISION_DIGEST.try_with(Clone::clone).ok().flatten(),
         Decider::ChatAdmin(proof) => Some((id.to_string(), proof.digest.clone())),
+        Decider::Owner(proof) => proof.expected_digest(),
     };
     let lock = decision_lock(id.as_str());
     let _guard = lock.lock().await;
@@ -209,6 +213,28 @@ async fn decide_locked(
     let rec = env.broker.get(id).await
         .map_err(|e| DecisionRefusal::Internal(format!("讀取審核失敗：{e}")))?
         .ok_or(DecisionRefusal::NotFound)?;
+    if let Decider::Owner(proof) = by {
+        // Owner authority is confined to its own bound path; never enter any
+        // managerial kind handler or manufacture a dashboard/chat-admin actor.
+        super::owner_confirm::ledger::validate_decision(&env.home, &rec, proof, approve)
+            .map_err(|error| if error == "approval digest mismatch; refetch the approval before deciding" {
+                DecisionRefusal::DigestMismatch
+            } else { DecisionRefusal::Forbidden(error) })?;
+        check_state(env, &rec, true).await?;
+        check_digest(&rec)?;
+        env.broker.decide_bound_owner(id, proof, approve).await
+            .map_err(DecisionRefusal::from_kind_error)?;
+        super::owner_confirm::audit::decided(env, &rec, proof, approve).await?;
+        let decided_by = proof.decided_by().map_err(DecisionRefusal::Forbidden)?;
+        let display_name = identity::display_name(env, proof.user_id()).await;
+        crate::approval_notify::spawn_dashboard_collapse(env.home.clone(), rec.clone(), approve, display_name.clone());
+        return Ok(DecisionOutcome {
+            value: json!({"id": id.as_str(), "decided": if approve { "approved" } else { "denied" },
+                "execution_status": "awaiting_execution"}),
+            status: if approve { ApprovalStatus::Approved } else { ApprovalStatus::Denied },
+            decided_by, display_name, channel: None,
+        });
+    }
     if super::is_outbound_data_card(&rec) {
         if let Decider::Dashboard(ctx) = by {
             env.broker.require_outbound_reviewer(ctx, &rec)
@@ -220,6 +246,7 @@ async fn decide_locked(
         let allowed = tokio::task::spawn_blocking(move || match &decider {
             Decider::Dashboard(ctx) => crate::admin_ai::may_decide(&home, &record, &ctx.user_id),
             Decider::ChatAdmin(proof) => crate::admin_ai::may_decide_chat(&home, &record, proof),
+            Decider::Owner(_) => false,
         }).await.map_err(|e| DecisionRefusal::Internal(e.to_string()))?;
         if !allowed { return Err(DecisionRefusal::Forbidden(crate::admin_ai::REFUSAL.into())); }
     }
@@ -234,6 +261,7 @@ async fn decide_locked(
         return Err(DecisionRefusal::Forbidden("Only the requesting member may confirm".into()));
     }
     let actor = match by {
+        Decider::Owner(_) => return Err(DecisionRefusal::NotSupportedInChat),
         Decider::Dashboard(ctx) => DecisionActor::Dashboard { user_id: ctx.user_id.clone() },
         Decider::ChatAdmin(proof) => {
             if rec.request_kind != super::RequestKind::Approval {

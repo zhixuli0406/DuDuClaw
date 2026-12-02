@@ -158,6 +158,16 @@ impl ApprovalStore {
              );
              CREATE INDEX IF NOT EXISTS idx_chat_admin_cards_approval
                  ON chat_admin_cards(approval_id, status);
+             CREATE TABLE IF NOT EXISTS owner_decisions (
+                 approval_id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL,
+                 surface TEXT NOT NULL CHECK(surface IN ('web','telegram','googlechat')),
+                 card_id TEXT,
+                 digest TEXT NOT NULL,
+                 approve INTEGER NOT NULL CHECK(approve IN (0,1)),
+                 edit_note_digest TEXT,
+                 decided_at TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS chat_admin_decisions (
                  approval_id TEXT PRIMARY KEY,
                  card_id TEXT NOT NULL,

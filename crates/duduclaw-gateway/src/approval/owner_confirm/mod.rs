@@ -1,7 +1,9 @@
-//! Fixed owner-confirmation categories and live eligibility only.
-//! Decision endpoints, receipts and consumption are wired by later packages.
+//! Owner-confirmation eligibility, decisions and durable consumption evidence.
+pub(crate) mod audit;
 mod category;
 mod eligible;
+pub(crate) mod ledger;
+pub(crate) use ledger::accepts;
 
 pub(crate) use category::{category, Category};
 pub(crate) use eligible::{eligible, owner_tool_enabled, requester_user, OwnerProof};

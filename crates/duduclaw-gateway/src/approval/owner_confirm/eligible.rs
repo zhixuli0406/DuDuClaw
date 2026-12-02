@@ -15,6 +15,7 @@ use super::super::confirm_policy::{self, ConfirmMode};
 pub(crate) struct OwnerProof {
     user_id: String,
     category: Category,
+    pub(super) decision: Option<super::ledger::WebDecision>,
 }
 
 impl OwnerProof {
@@ -66,9 +67,7 @@ pub(crate) fn requester_user(home: &Path, context: &DecisionContext, agent: &str
 /// RM-143 receipts cannot acquire owner authority. Read only: never create or
 /// migrate an approval database while checking eligibility. Missing/corrupt
 /// receipt storage cannot prove that the card is outside RM-143.
-fn outside_chat_admin(home: &Path, rec: &ApprovalRecord) -> Option<()> {
-    let conn = rusqlite::Connection::open_with_flags(home.join("approvals.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+fn outside_chat_admin(conn: &rusqlite::Connection, rec: &ApprovalRecord) -> Option<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_admin_cards WHERE approval_id=?1 AND purpose='rm143')",
         [rec.id.as_str()], |row| row.get(0),
@@ -77,7 +76,13 @@ fn outside_chat_admin(home: &Path, rec: &ApprovalRecord) -> Option<()> {
 }
 
 pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> Option<OwnerProof> {
+    let conn = crate::review_evidence::audience::readonly_db(&home.join("approvals.db")).ok()?;
+    eligible_in_connection(home, &conn, rec)
+}
+
+pub(super) fn eligible_in_connection(home: &Path, conn: &rusqlite::Connection, rec: &ApprovalRecord) -> Option<OwnerProof> {
     if rec.request_kind != RequestKind::Approval
+        || super::super::is_activation_record(rec)
         || crate::approval_notify::is_dashboard_only_kind(&rec.action_kind)
         || rec.action_kind == crate::isolation_background::PERSONAL_DELEGATION_KIND {
         return None;
@@ -121,6 +126,6 @@ pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> Option<OwnerProof> 
         && !crate::google_identity::member_card::eligible(home, rec) {
         return None;
     }
-    outside_chat_admin(home, rec)?;
-    Some(OwnerProof { user_id, category })
+    outside_chat_admin(conn, rec)?;
+    Some(OwnerProof { user_id, category, decision: None })
 }

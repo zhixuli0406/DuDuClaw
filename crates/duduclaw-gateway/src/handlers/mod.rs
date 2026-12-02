@@ -99,6 +99,7 @@ mod memory_rpc;
 mod memory_history_rpc;
 pub(crate) mod my_memory_rpc;
 mod chat_link_rpc;
+mod owner_approvals_rpc;
 mod chat_admin_settings_rpc;
 mod wiki_rpc;
 mod shared_wiki_rpc;
@@ -702,6 +703,16 @@ impl MethodHandler {
                 return WsFrame::error_response("", &e);
             }
             return boxed_frame(|| self.handle_company(method, params, ctx)).await;
+        }
+
+        if method.split('.').take(2).eq(["me", "approvals"]) {
+            if !matches!(method, "me.approvals.list" | "me.approvals.get" | "me.approvals.decide") {
+                return WsFrame::error_response("", "unknown owner confirmation method");
+            }
+            if let Err(e) = acl::require_role(ctx, UserRole::Employee) {
+                return WsFrame::error_response("", &e);
+            }
+            return boxed_frame(|| self.handle_owner_approvals_rpc(method, params, ctx)).await;
         }
 
         // RM-143 is available in both editions. Reserve the entire namespace
