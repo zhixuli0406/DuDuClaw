@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Security
+
+- 儀表板的路由套件 `react-router` 升到 7.18.7，修補 7.18.4 以前的高風險公告（GHSA-2rq8-3rm6-2w8f、GHSA-qhgm-jj2j-75wj、GHSA-mjj8-rxh9-q8f5）。
+
 ## [1.86.0] - 2026-12-01 — 在聊天軟體核准、管理員 AI 分身調整全公司設定、部門主管授權、雲端硬碟寫入、公司 Google 帳號開通、Odoo 本人帳號權限
 
 ### Added
