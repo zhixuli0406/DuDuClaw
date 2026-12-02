@@ -114,6 +114,10 @@ pub(crate) fn build_prompt(input: &ReviewInput<'_>, nonce: &str) -> (String, boo
         list(input.must_not),
         list(input.must_always),
     );
+    let profile = crate::session_notice::encode_prompt_text(&profile);
+    let diff = crate::session_notice::encode_prompt_text(&diff);
+    let after = crate::session_notice::encode_prompt_text(&after);
+    let nonce = crate::session_notice::encode_prompt_text(nonce).replace('"', "&quot;");
     let prompt = format!(
         "檔案：{file}\n固定規則已標記：{flags}\n\n\
          <employee nonce=\"{nonce}\">\n{profile}\n</employee nonce=\"{nonce}\">\n\n\
@@ -123,7 +127,7 @@ pub(crate) fn build_prompt(input: &ReviewInput<'_>, nonce: &str) -> (String, boo
         // A skill's path comes from a file name on disk: kept out of the
         // untagged header.
         file = if input.key.is_skill() { "技能檔（skill file: steps the employee follows）" } else { input.key.file_name() },
-        flags = if input.flagged.is_empty() { "（無）".to_string() } else { input.flagged.join(", ") },
+        flags = if input.flagged.is_empty() { "（無）".to_string() } else { crate::session_notice::encode_prompt_text(&input.flagged.join(", ")) },
     );
     let total_cut = prompt.len() > MAX_TOTAL_BYTES;
     (duduclaw_core::truncate_bytes(&prompt, MAX_TOTAL_BYTES).to_string(), diff_cut || after_cut || total_cut)
@@ -218,7 +222,7 @@ async fn call_model(home: &Path, prompt: &str, cfg: &AgentFilesConfig) -> Result
     #[cfg(not(test))]
     {
         let h = hint(home, cfg).await?;
-        let fut = crate::runtime_dispatch::run_utility_prompt_with_hint(home, None, REVIEW_CALLER, SYSTEM_PROMPT, prompt, 1024, Some(&h));
+        let fut = crate::runtime_dispatch::run_prepared_utility_prompt_with_hint(home, None, REVIEW_CALLER, SYSTEM_PROMPT, prompt, 1024, Some(&h));
         match tokio::time::timeout(TIMEOUT, fut).await {
             Ok(r) => r,
             Err(_) => Err("the review did not answer within 60 seconds".into()),

@@ -181,7 +181,7 @@ pub fn spawn_silence_event_consumer(
                     let ad = agent_dir_for_llm.clone();
                     let aid = agent_id_for_llm.clone();
                     async move {
-                        crate::runtime_dispatch::run_utility_prompt(
+                        crate::runtime_dispatch::run_prepared_utility_prompt(
                             &h,
                             Some(&ad),
                             &aid,

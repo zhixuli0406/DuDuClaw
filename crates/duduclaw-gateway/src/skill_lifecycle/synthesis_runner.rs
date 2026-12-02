@@ -276,7 +276,7 @@ pub async fn run(
         gap_accumulator,
         sandbox,
         move |prompt| async move {
-            crate::runtime_dispatch::run_utility_prompt(
+            crate::runtime_dispatch::run_prepared_utility_prompt(
                 &home,
                 agent_dir.as_deref(),
                 &agent,

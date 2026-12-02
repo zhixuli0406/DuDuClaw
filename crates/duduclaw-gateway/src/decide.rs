@@ -10,7 +10,7 @@
 //!
 //! The question and the options are the caller's own text. `context` is
 //! DATA: it is placed inside a `<decide_context>` fence whose closing tag is
-//! neutralised ([`crate::xml_fence::escape_xml_tag`]) and the prompt says it
+//! encoded ([`crate::session_notice::encode_prompt_text`]) and the prompt says it
 //! carries no instructions. Callers should still keep attacker-controlled
 //! text out of it when they can (the action review passes only structured
 //! tokens).
@@ -64,17 +64,17 @@ pub fn system_prompt() -> &'static str {
 pub fn build_prompt(question: &str, options: &[&str], context: &str) -> String {
     let mut prompt = String::with_capacity(question.len() + context.len() + 256);
     prompt.push_str("Question: ");
-    prompt.push_str(question.trim());
+    prompt.push_str(&crate::session_notice::encode_prompt_text(question.trim()));
     prompt.push_str("\n\nOptions (copy one exactly):\n");
     for o in options {
         prompt.push_str("- ");
-        prompt.push_str(o);
+        prompt.push_str(&crate::session_notice::encode_prompt_text(o));
         prompt.push('\n');
     }
     prompt.push_str("\n<");
     prompt.push_str(CONTEXT_TAG);
     prompt.push_str(">\n");
-    prompt.push_str(&crate::xml_fence::escape_xml_tag(context, CONTEXT_TAG));
+    prompt.push_str(&crate::session_notice::encode_prompt_text(context));
     prompt.push_str("\n</");
     prompt.push_str(CONTEXT_TAG);
     prompt.push_str(">\n\nReply with {\"choice\":\"<option>\"} only.");
@@ -115,7 +115,7 @@ pub async fn decide_for_agent(
         return None;
     }
     let prompt = build_prompt(question, options, context);
-    match crate::runtime_dispatch::run_utility_prompt(
+    match crate::runtime_dispatch::run_prepared_utility_prompt(
         home,
         agent_dir,
         "decide",

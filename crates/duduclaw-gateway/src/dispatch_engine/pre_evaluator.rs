@@ -102,6 +102,9 @@ const PRE_EVALUATOR_DISCIPLINE: &str = "紀律（務必遵守）：\n\
 /// only. External content is delimited so injected instructions inside it read
 /// as DATA (same hardening as the panel prompt).
 pub fn build_pre_evaluator_prompt(criteria: &str, task: &str, transcript: &str) -> String {
+    let criteria = crate::session_notice::encode_prompt_text(criteria);
+    let task = crate::session_notice::encode_prompt_text(task);
+    let transcript = crate::session_notice::current_message_text(transcript);
     format!(
         "你是一個廉價的第一階段進度評估器（不是驗收判官）。你唯一的工作是判斷：\
 這一輪的產出「是否已經構成一個可以送去驗收的完成候選」。\n\n\
@@ -330,7 +333,8 @@ pub(super) fn build_evaluator_transcript(items: &[(&str, &str)]) -> String {
             break;
         }
         let cap = EVALUATOR_ITEM_MAX_BYTES.min(EVALUATOR_TRANSCRIPT_MAX_BYTES - used);
-        let piece = duduclaw_core::truncate_bytes(body, cap);
+        let body = crate::session_notice::current_message_text(body);
+        let piece = duduclaw_core::truncate_bytes(&body, cap);
         if piece.is_empty() {
             // Remaining budget is smaller than one char of this item.
             break;

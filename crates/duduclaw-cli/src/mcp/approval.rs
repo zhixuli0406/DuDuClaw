@@ -405,6 +405,7 @@ pub(crate) async fn run_approval_bound(
     let owner_approval = if grant.is_some()
         && matches!(subject, ApprovalSubject::ToolCall(tool)
             if payload.get("name").and_then(Value::as_str) == Some(tool)
+                && (tool != "mail_send" || payload["egress_guard"].is_object())
                 && broker.owner_confirmation_enabled(agent_id, tool))
     {
         match broker.request_owner_confirmation(agent_id, summary, &payload, ttl_seconds, simulation.as_ref()).await {

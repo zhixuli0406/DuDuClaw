@@ -198,7 +198,7 @@ async fn summarize_one(
             .map_err(|_| SummaryFailure::ReadState)?;
         let agent_id = agent_dir.as_ref().and(agent_id.as_deref()).unwrap_or("");
         // The protected sections never enter the utility-model prompt.
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
             home_dir,
             agent_dir.as_deref(),
             agent_id,

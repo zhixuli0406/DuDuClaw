@@ -94,7 +94,7 @@ struct UtilityReviewCaller<'a> {
 #[async_trait]
 impl LlmCaller for UtilityReviewCaller<'_> {
     async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
             self.home,
             None,
             "goal-plan-review",

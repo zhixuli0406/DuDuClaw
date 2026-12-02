@@ -225,7 +225,7 @@ fn gate_errors_fail_closed_including_valid_toml_with_invalid_types() {
         ("agents/agnes/agent.toml", Some("[model]\nshow_thinking = 42")),
         ("agents/agnes/agent.toml", Some("[guardrails]\nenabled = 'yes'")),
         ("agents/agnes/agent.toml", Some("[guardrails]\ndeny_phrases = ['x', 2]")),
-        ("agents/agnes/CONTRACT.toml", None),
+        ("agents/agnes/CONTRACT.toml", Some("not = [valid")),
         ("agents/agnes/CONTRACT.toml", Some("[boundaries]\nmust_not = 42")),
     ] {
         let home = home();
@@ -284,4 +284,20 @@ fn narration_event_has_only_one_production_constructor() {
     let mut found = Vec::new();
     visit(&root, &mut found);
     assert_eq!(found, vec![root.join("thinking/narration.rs")]);
+}
+
+#[test]
+fn missing_contract_allows_narration_without_audit_noise_but_read_errors_deny() {
+    let home = home();
+    let path = home.path().join("agents/agnes/CONTRACT.toml");
+    std::fs::remove_file(&path).unwrap();
+    let (sink, got) = rig(home.path(), at(SinkLevel::Status), None);
+    for text in ["先查看檔案", "接著核對結果"] { sink.accept_narration(text, "codex"); }
+    assert!(got.lock().unwrap().iter().all(|event| !event.withheld && event.text.is_some()));
+    assert_eq!(got.lock().unwrap().len(), 2);
+    assert!(!home.path().join("security_audit.jsonl").exists());
+    std::fs::create_dir(path).unwrap();
+    let (sink, got) = rig(home.path(), at(SinkLevel::Status), None);
+    sink.accept_narration("must not escape", "codex");
+    assert!(got.lock().unwrap()[0].withheld);
 }

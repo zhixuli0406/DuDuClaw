@@ -100,6 +100,7 @@ pub(crate) fn format_title_prompt(transcript: &str) -> String {
         duduclaw_core::ChineseVariant::Simplified => "- 这段对话使用简体中文，标题必须用简体中文",
         duduclaw_core::ChineseVariant::None => "- 使用對話本身的主要語言",
     };
+    let bounded = crate::session_notice::encode_prompt_text(&bounded);
     format!(
         "你是對話標題產生器。閱讀 <conversation> 中的對話，為它取一個簡短標題，\
          概括目前討論的主要內容。\n\
@@ -265,7 +266,7 @@ async fn title_one(
     let agent_dir = crate::runtime_config::session_agent_dir(home_dir, agent_id.as_deref())?;
     let agent_id = agent_dir.as_ref().and(agent_id.as_deref()).unwrap_or("");
     // Existing session owners use their own utility runtime and model.
-    let raw = crate::runtime_dispatch::run_utility_prompt(
+    let raw = crate::runtime_dispatch::run_prepared_utility_prompt(
         home_dir,
         agent_dir.as_deref(),
         agent_id,

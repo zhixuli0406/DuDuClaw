@@ -164,7 +164,7 @@ async fn compress_history_with_budget(
                 {
                     let generated = if pending.has_unprotected_text {
                         let prompt = bisect_summary_prompt(&home, agent_id, &pending.transcript).await;
-                        crate::runtime_dispatch::run_utility_prompt(
+                        crate::runtime_dispatch::run_prepared_utility_prompt(
                             &home,
                             Some(&agent_dir),
                             agent_id,

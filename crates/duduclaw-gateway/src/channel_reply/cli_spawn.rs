@@ -77,7 +77,7 @@ pub(super) async fn call_background_utility(
     agent_id: &str,
     max_tokens: u32,
 ) -> Result<String, String> {
-    crate::runtime_dispatch::run_utility_prompt(
+    crate::runtime_dispatch::run_prepared_utility_prompt(
         home_dir, agent_dir, agent_id, "", prompt, max_tokens,
     ).await
 }

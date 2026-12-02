@@ -57,6 +57,7 @@ pub(super) fn format_tool_activity(
 /// Wrap an aggregated activity body in its prompt tag. Single source of the
 /// tag so the judge prompt and the H1 evaluator transcript never drift.
 fn wrap_tool_activity(body: &str) -> String {
+    let body = crate::session_notice::encode_prompt_text(body);
     format!("<tool_activity>\n{body}\n</tool_activity>")
 }
 

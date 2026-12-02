@@ -480,7 +480,7 @@ pub async fn classify_llm(
     let prompt = build_situation_prompt(tool_name, args);
     match crate::autonomous_runtime::scope(
         home_dir, agent_dir.file_name().and_then(|s| s.to_str()).unwrap_or("invalid:agent-dir"), &[],
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
         home_dir,
         Some(agent_dir),
         "situation-classifier",

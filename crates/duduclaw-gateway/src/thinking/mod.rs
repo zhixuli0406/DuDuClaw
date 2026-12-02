@@ -214,7 +214,11 @@ pub(crate) fn answering_agent() -> Option<String> {
 
 impl ThinkingSink {
     /// Forward tool metadata independently of the thinking-text display level.
-    pub fn emit_step(&self, ev: crate::channel_reply::StepEvent) {
+    pub fn emit_step(&self, mut ev: crate::channel_reply::StepEvent) {
+        ev.summary = ev.summary.map(|summary| sanitize::mask_text(
+            &crate::run_steps::mask_secretish(&summary),
+            self.ctx.redaction.as_ref().map(|manager| manager.engine().as_ref()),
+        ));
         if let Some(cb) = &self.forward {
             cb(ProgressEvent::Step(ev));
         }
@@ -385,7 +389,7 @@ pub fn redaction_for_display(
 
 /// Wrap a turn's progress callback with a thinking sink, or `None` when no
 /// sink may be installed (public visitors). Returns the callback to hand to
-/// the reply pipeline (same events, unchanged) and the sink.
+/// the reply pipeline (step summaries masked) and the sink.
 pub fn install(
     policy: Option<ThinkingPolicy>,
     on_progress: Option<ProgressCallback>,
@@ -394,16 +398,15 @@ pub fn install(
     let Some(policy) = policy else {
         return (on_progress, None);
     };
-    let (inner, forward) = match on_progress {
-        Some(cb) => {
-            let shared: Arc<ProgressCallback> = Arc::new(cb);
-            let for_inner = Arc::clone(&shared);
-            let inner: ProgressCallback = Box::new(move |ev| for_inner(ev));
-            (Some(inner), Some(shared))
-        }
-        None => (None, None),
-    };
-    let sink = Arc::new(ThinkingSink::new(policy, forward, ctx));
+    let forward = on_progress.map(Arc::new);
+    let sink = Arc::new(ThinkingSink::new(policy, forward.clone(), ctx));
+    let inner = forward.map(|forward| {
+        let sink = Arc::clone(&sink);
+        Box::new(move |ev| match ev {
+            ProgressEvent::Step(step) => sink.emit_step(step),
+            other => forward(other),
+        }) as ProgressCallback
+    });
     (inner, Some(sink))
 }
 

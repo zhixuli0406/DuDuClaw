@@ -187,7 +187,7 @@ impl DispatchEngine {
             // the cheap first-stage evaluator reads this plus its own
             // transcript, so it never inherits panel-only additions.
             let task_text = format!("{}\n{}", task.title, task.description);
-            let mut task_desc = task_text.clone();
+            let mut task_desc = crate::session_notice::encode_prompt_text(&task_text);
             // This round's tool-evidence body, shared between the panel's
             // `<tool_activity>` block and the H1 evaluator transcript.
             let mut tool_activity_body: Option<String> = None;
@@ -555,7 +555,7 @@ impl DispatchEngine {
                                     "{task_desc}\n\n<workspace>\n{}\n</workspace>\n(receipt \
                                      paths are relative to this directory, which is the \
                                      assignee's working directory)\n{block}",
-                                    workspace.display()
+                                    crate::session_notice::encode_prompt_text(&workspace.display().to_string())
                                 )
                             }
                             None => format!("{task_desc}\n\n{block}"),
@@ -574,6 +574,7 @@ impl DispatchEngine {
             // it focuses on the qualitative aspects rather than re-deriving what
             // the zero-cost check already verified.
             if let Some(note) = &deterministic_note {
+                let note = crate::session_notice::encode_prompt_text(note);
                 task_desc =
                     format!("{task_desc}\n\n<deterministic_check>{note}</deterministic_check>");
             }
@@ -602,6 +603,7 @@ impl DispatchEngine {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| crate::goal_loop::DEFAULT_BASELINE_BOUNDARY.to_string()),
             };
+            let risk_boundary = crate::session_notice::encode_prompt_text(&risk_boundary);
             task_desc =
                 format!("{task_desc}\n\n<risk_boundary>\n{risk_boundary}\n</risk_boundary>");
 
@@ -609,6 +611,7 @@ impl DispatchEngine {
             // the MAV panel's task block — same neutral note the H1
             // transcript item below carries.
             if let Some(note) = &bail_hint_note {
+                let note = crate::session_notice::encode_prompt_text(note);
                 task_desc = format!("{task_desc}\n\n<bail_hint>\n{note}\n</bail_hint>");
             }
 
@@ -683,38 +686,42 @@ impl DispatchEngine {
                                 )
                             })
                             .unwrap_or_default();
-                        let transcript = build_evaluator_transcript(&[
-                            ("workspace", workspace_item.as_str()),
-                            ("worker_result", result.as_str()),
-                            ("tool_activity", tool_activity_body.as_deref().unwrap_or("")),
-                            // Live round 8: the evaluator's single failure mode
-                            // is trusting a confident narrator, and the round it
-                            // wrongly rejected had real files on disk. This item
-                            // is the wrapped block (tag included) because it
-                            // stands on its own as a distinct evidence source,
-                            // and `build_evaluator_transcript` drops an empty
-                            // item entirely.
-                            (
-                                "artifact_receipts",
-                                artifact_receipts_block.as_deref().unwrap_or(""),
-                            ),
-                            (
-                                "previous_round_feedback",
-                                task.judge_feedback.as_deref().unwrap_or(""),
-                            ),
-                            // H5 follow-up: `build_evaluator_transcript`
-                            // already truncates each item to
-                            // `EVALUATOR_ITEM_MAX_BYTES` via
-                            // `duduclaw_core::truncate_bytes` and drops empty
-                            // items entirely, so an absent hint contributes
-                            // nothing to the transcript.
-                            ("bail_hint", bail_hint_note.as_deref().unwrap_or("")),
-                        ]);
+                        let transcript = crate::session_notice::with_prepared_message(
+                            artifact_receipts_block.as_deref().unwrap_or(""), async {
+                                build_evaluator_transcript(&[
+                                ("workspace", workspace_item.as_str()),
+                                ("worker_result", result.as_str()),
+                                ("tool_activity", tool_activity_body.as_deref().unwrap_or("")),
+                                // Live round 8: the evaluator's single failure mode
+                                // is trusting a confident narrator, and the round it
+                                // wrongly rejected had real files on disk. This item
+                                // is the wrapped block (tag included) because it
+                                // stands on its own as a distinct evidence source,
+                                // and `build_evaluator_transcript` drops an empty
+                                // item entirely.
+                                (
+                                    "artifact_receipts",
+                                    artifact_receipts_block.as_deref().unwrap_or(""),
+                                ),
+                                (
+                                    "previous_round_feedback",
+                                    task.judge_feedback.as_deref().unwrap_or(""),
+                                ),
+                                // H5 follow-up: `build_evaluator_transcript`
+                                // already truncates each item to
+                                // `EVALUATOR_ITEM_MAX_BYTES` via
+                                // `duduclaw_core::truncate_bytes` and drops empty
+                                // items entirely, so an absent hint contributes
+                                // nothing to the transcript.
+                                ("bail_hint", bail_hint_note.as_deref().unwrap_or("")),
+                            ])
+                        }).await;
                         match self.admit_review_model(&task).await? {
                             ReviewAdmission::Allowed => (),
                             ReviewAdmission::Paused => return Ok::<(), String>(()),
                         };
-                        let eval_fut = evaluator.evaluate(&criteria, &task_text, &transcript);
+                        let eval_fut = crate::session_notice::with_prepared_message(&transcript,
+                            evaluator.evaluate(&criteria, &task_text, &transcript));
                         let eval_result =
                             time::timeout(Duration::from_secs(EVALUATOR_TIMEOUT_SECS), eval_fut)
                                 .await;
@@ -1189,13 +1196,14 @@ async fn call_mav(
     result: &str,
     handles: &[String],
 ) -> Result<AcceptanceVerdict, String> {
-    if handles.is_empty() {
-        judge.judge(criteria, task_desc, result).await
-    } else {
-        judge
-            .judge_with_criteria(criteria, task_desc, result, handles)
-            .await
-    }
+    // task_desc was composed here from encoded fields and host evidence blocks.
+    crate::session_notice::with_prepared_message(task_desc, async {
+        if handles.is_empty() {
+            judge.judge(criteria, task_desc, result).await
+        } else {
+            judge.judge_with_criteria(criteria, task_desc, result, handles).await
+        }
+    }).await
 }
 
 impl DispatchEngine {

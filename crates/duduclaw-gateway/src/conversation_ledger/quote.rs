@@ -18,7 +18,7 @@ tokio::task_local! {
 
 /// INSERT SELECT binds an existing, visible row and its session atomically.
 /// A duplicate id never replaces an earlier conversation's receipt.
-pub(crate) fn record_message(
+fn record_message_blocking(
     home: &Path, channel: &str, conversation: &str, platform_id: &str,
     session: &str, message_id: i64, direction: &str,
 ) {
@@ -44,7 +44,7 @@ pub(crate) fn record_message(
     if result.is_err() { tracing::warn!(channel, "Channel message receipt was not recorded"); }
 }
 
-pub(crate) fn quoted(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> Option<QuotedRow> {
+fn quoted_blocking(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> Option<QuotedRow> {
     if platform_id.is_empty() || conversation.split(':').next() != Some(channel) { return None; }
     let conn = Connection::open_with_flags(home.join("sessions.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let (session, role, raw): (String, String, String) = conn.query_row(&format!(
@@ -80,15 +80,18 @@ pub(crate) async fn with_quoted_message<F: std::future::Future>(
 }
 
 /// Resolve only at prompt composition, keeping the host frame out of user text.
-pub(crate) fn current_context(home: &Path) -> String {
-    CURRENT_QUOTE.try_with(|coordinates| coordinates.as_ref().map(|(channel, conversation, id)|
-        quoted_context(home, channel, conversation, id))).ok().flatten().unwrap_or_default()
+pub(crate) async fn current_context(home: &Path) -> String {
+    let coordinates = CURRENT_QUOTE.try_with(Clone::clone).ok().flatten();
+    match coordinates {
+        Some((channel, conversation, id)) => quoted_context(home, &channel, &conversation, &id).await,
+        None => String::new(),
+    }
 }
 
 pub(crate) const QUOTE_UNAVAILABLE: &str = "〔使用者引用了一則較早的訊息，內容無法取得〕";
 
-pub(crate) fn quoted_context(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> String {
-    match super::quoted(home, channel, conversation, platform_id) {
+pub(crate) async fn quoted_context(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> String {
+    match quoted(home, channel, conversation, platform_id).await {
         Some(row) => crate::channel_format::format_untrusted_quoted_context(
             if row.role == "assistant" { crate::channel_format::QUOTED_SELF_LABEL } else { "使用者先前發送的訊息" }, &row.text),
         None => QUOTE_UNAVAILABLE.to_owned(),
@@ -96,22 +99,51 @@ pub(crate) fn quoted_context(home: &Path, channel: &str, conversation: &str, pla
 }
 
 /// Resolve the actual stored bucket, rather than guessing the responder's route.
-pub(crate) fn record_reply(home: &Path, channel: &str, conversation: &str, platform_id: &str, row: i64) {
+fn record_reply_blocking(home: &Path, channel: &str, conversation: &str, platform_id: &str, row: i64) {
     let session = Connection::open_with_flags(home.join("sessions.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .and_then(|conn| conn.query_row("SELECT session_id FROM session_messages WHERE id=?1", [row], |r| r.get::<_, String>(0)));
-    if let Ok(session) = session { record_message(home, channel, conversation, platform_id, &session, row, "out"); }
+    if let Ok(session) = session { record_message_blocking(home, channel, conversation, platform_id, &session, row, "out"); }
 }
 
 tokio::task_local! {
     pub(crate) static OUTBOUND_PLATFORM_MESSAGE: Option<(std::path::PathBuf, String, String, i64)>;
 }
 
-pub(crate) fn record_current_reply(platform_id: &str) {
-    let _ = OUTBOUND_PLATFORM_MESSAGE.try_with(|target| {
-        if let Some((home, channel, conversation, row)) = target {
-            record_reply(home, channel, conversation, platform_id, *row);
-        }
-    });
+/// Await the blocking receipt write so the next inbound quote can see it.
+pub(crate) async fn record_current_reply(platform_id: &str) {
+    if let Ok(Some((home, channel, conversation, row))) = OUTBOUND_PLATFORM_MESSAGE.try_with(Clone::clone) {
+        record_reply(&home, &channel, &conversation, platform_id, row).await;
+    }
+}
+
+pub(crate) async fn record_message(
+    home: &Path, channel: &str, conversation: &str, platform_id: &str,
+    session: &str, message_id: i64, direction: &str,
+) {
+    let (home, channel, conversation, platform_id, session, direction) = (
+        home.to_path_buf(), channel.to_owned(), conversation.to_owned(),
+        platform_id.to_owned(), session.to_owned(), direction.to_owned(),
+    );
+    if tokio::task::spawn_blocking(move || record_message_blocking(
+        &home, &channel, &conversation, &platform_id, &session, message_id, &direction,
+    )).await.is_err() { tracing::warn!("Channel message receipt worker failed"); }
+}
+
+pub(crate) async fn record_reply(home: &Path, channel: &str, conversation: &str, platform_id: &str, row: i64) {
+    let (home, channel, conversation, platform_id) = (
+        home.to_path_buf(), channel.to_owned(), conversation.to_owned(), platform_id.to_owned(),
+    );
+    if tokio::task::spawn_blocking(move || record_reply_blocking(
+        &home, &channel, &conversation, &platform_id, row,
+    )).await.is_err() { tracing::warn!("Channel reply receipt worker failed"); }
+}
+
+pub(crate) async fn quoted(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> Option<QuotedRow> {
+    let (home, channel, conversation, platform_id) = (
+        home.to_path_buf(), channel.to_owned(), conversation.to_owned(), platform_id.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || quoted_blocking(&home, &channel, &conversation, &platform_id))
+        .await.ok().flatten()
 }
 
 #[cfg(test)]
@@ -124,25 +156,25 @@ mod tests {
         let manager = SessionManager::new(&home.path().join("sessions.db")).unwrap();
         manager.get_or_create("line:U1#agent:bot", "bot").await.unwrap();
         let id = manager.append_message_with_id("line:U1#agent:bot", "assistant", "先前的中文🙂", 0).await.unwrap();
-        record_reply(home.path(), "line", "line:U1", "sent-1", id);
+        record_reply(home.path(), "line", "line:U1", "sent-1", id).await;
         (home, manager, id)
     }
 
     #[tokio::test]
     async fn exact_conversation_channel_and_collision() {
         let (home, manager, id) = fixture().await;
-        assert_eq!(quoted(home.path(), "line", "line:U1", "sent-1").unwrap().text, "先前的中文🙂");
+        assert_eq!(quoted(home.path(), "line", "line:U1", "sent-1").await.unwrap().text, "先前的中文🙂");
         for (channel, conversation, platform) in [
             ("line", "line:U2", "sent-1"), ("line", "line:U1evil", "sent-1"),
             ("whatsapp", "line:U1", "sent-1"), ("line", "line:U1", "sent-10"),
-        ] { assert!(quoted(home.path(), channel, conversation, platform).is_none()); }
+        ] { assert!(quoted(home.path(), channel, conversation, platform).await.is_none()); }
         manager.get_or_create("line:U2", "bot").await.unwrap();
         let other = manager.append_message_with_id("line:U2", "assistant", "other", 0).await.unwrap();
-        record_reply(home.path(), "line", "line:U2", "sent-1", other);
-        assert!(quoted(home.path(), "line", "line:U2", "sent-1").is_none());
-        assert!(quoted(home.path(), "line", "line:U1", "sent-1").is_some());
-        record_reply(home.path(), "line", "line:U2", "forged", id);
-        assert!(quoted(home.path(), "line", "line:U2", "forged").is_none());
+        record_reply(home.path(), "line", "line:U2", "sent-1", other).await;
+        assert!(quoted(home.path(), "line", "line:U2", "sent-1").await.is_none());
+        assert!(quoted(home.path(), "line", "line:U1", "sent-1").await.is_some());
+        record_reply(home.path(), "line", "line:U2", "forged", id).await;
+        assert!(quoted(home.path(), "line", "line:U2", "forged").await.is_none());
     }
 
     #[tokio::test]
@@ -151,15 +183,15 @@ mod tests {
             let (home, _, id) = fixture().await;
             let conn = Connection::open(home.path().join("sessions.db")).unwrap();
             conn.execute(&format!("UPDATE session_messages SET {update} WHERE id=?1"), [id]).unwrap();
-            assert!(quoted(home.path(), "line", "line:U1", "sent-1").is_none(), "{update}");
+            assert!(quoted(home.path(), "line", "line:U1", "sent-1").await.is_none(), "{update}");
         }
         let (home, manager, _) = fixture().await;
         manager.clear_for_user("line:U1#agent:bot").await.unwrap();
-        assert!(quoted(home.path(), "line", "line:U1", "sent-1").is_none());
+        assert!(quoted(home.path(), "line", "line:U1", "sent-1").await.is_none());
         let (home, _, _) = fixture().await;
         Connection::open(home.path().join("sessions.db")).unwrap().execute(
             "UPDATE sessions SET archive_reason='user'", []).unwrap();
-        assert!(quoted(home.path(), "line", "line:U1", "sent-1").is_none());
+        assert!(quoted(home.path(), "line", "line:U1", "sent-1").await.is_none());
     }
 
     #[tokio::test]
@@ -167,33 +199,45 @@ mod tests {
         let (home, manager, _) = fixture().await;
         let session = "line:U1#agent:bot";
         let id = manager.append_message_with_id(session, "user", "自己先前的問題", 0).await.unwrap();
-        record_message(home.path(), "line", "line:U1", "in-1", session, id, "in");
-        let context = quoted_context(home.path(), "line", "line:U1", "in-1");
+        record_message(home.path(), "line", "line:U1", "in-1", session, id, "in").await;
+        let context = quoted_context(home.path(), "line", "line:U1", "in-1").await;
         assert!(context.contains("使用者先前發送的訊息"));
         assert!(context.contains("自己先前的問題"));
         let notice = crate::session_notice::format_notice(crate::session_notice::NoticeKind::ScheduledResult,
             "cron", "排程", "bot", "2026-12-02T00:00:00Z", "提醒本文");
         let id = manager.append_message_with_id(session, "assistant", &notice, 0).await.unwrap();
-        record_reply(home.path(), "line", "line:U1", "notice-1", id);
-        assert_eq!(quoted(home.path(), "line", "line:U1", "notice-1").unwrap().text, "提醒本文");
+        record_reply(home.path(), "line", "line:U1", "notice-1", id).await;
+        assert_eq!(quoted(home.path(), "line", "line:U1", "notice-1").await.unwrap().text, "提醒本文");
         let id = manager.append_message_with_id(session, "user", "[sender_id: U1]\n123456", 0).await.unwrap();
-        record_message(home.path(), "line", "line:U1", "code-1", session, id, "in");
-        assert_eq!(quoted(home.path(), "line", "line:U1", "code-1").unwrap().text, "[驗證碼已隱藏]");
+        record_message(home.path(), "line", "line:U1", "code-1", session, id, "in").await;
+        assert_eq!(quoted(home.path(), "line", "line:U1", "code-1").await.unwrap().text, "[驗證碼已隱藏]");
     }
 
     #[tokio::test]
     async fn missing_legacy_or_disabled_receipts_fail_closed() {
         let (home, manager, id) = fixture().await;
         manager.record_message_session("line", "legacy", "line:U1#agent:bot").await.unwrap();
-        assert!(quoted(home.path(), "line", "line:U1", "legacy").is_none());
+        assert!(quoted(home.path(), "line", "line:U1", "legacy").await.is_none());
         std::fs::write(home.path().join("config.toml"), "[channels]\nrecord_outbound_notices=false\n").unwrap();
-        record_reply(home.path(), "line", "line:U1", "disabled", id);
-        assert!(quoted(home.path(), "line", "line:U1", "disabled").is_none());
-        assert!(quoted(home.path(), "line", "line:U1", "sent-1").is_some());
-        assert_eq!(quoted_context(home.path(), "line", "line:U1", "missing"), QUOTE_UNAVAILABLE);
+        record_reply(home.path(), "line", "line:U1", "disabled", id).await;
+        assert!(quoted(home.path(), "line", "line:U1", "disabled").await.is_none());
+        assert!(quoted(home.path(), "line", "line:U1", "sent-1").await.is_some());
+        assert_eq!(quoted_context(home.path(), "line", "line:U1", "missing").await, QUOTE_UNAVAILABLE);
         let empty = tempfile::tempdir().unwrap();
-        assert!(quoted(empty.path(), "line", "line:U1", "id").is_none());
+        assert!(quoted(empty.path(), "line", "line:U1", "id").await.is_none());
         assert!(!empty.path().join("sessions.db").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scoped_reply_receipt_is_committed_before_returning() {
+        let (home, _, row) = fixture().await;
+        record_current_reply("outside").await;
+        assert!(quoted(home.path(), "line", "line:U1", "outside").await.is_none());
+        OUTBOUND_PLATFORM_MESSAGE.scope(Some((home.path().to_path_buf(),
+            "line".into(), "line:U1".into(), row)), async {
+            record_current_reply("scoped").await;
+        }).await;
+        assert_eq!(quoted(home.path(), "line", "line:U1", "scoped").await.unwrap().text, "先前的中文🙂");
     }
 
     #[test]

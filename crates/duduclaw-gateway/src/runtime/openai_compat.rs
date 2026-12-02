@@ -74,6 +74,42 @@ struct ChatMessage {
     content: String,
 }
 
+/// Shared with regression tests so they inspect the actual plain wire messages.
+fn build_plain_messages(context: &RuntimeContext, prompt: &str) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(context.conversation_history.len() + 2);
+    messages.push(ChatMessage {
+        role: "system".to_string(),
+        content: context.system_prompt.clone(),
+    });
+    for turn in &super::cap_conversation_history(&context.conversation_history) {
+        // Skip empty turns: strict OpenAI-compat providers reject them, and
+        // an empty assistant turn (from a past dropped reply) teaches the
+        // model to answer with nothing — self-reinforcing session breakage.
+        if turn.content.trim().is_empty() {
+            continue;
+        }
+        messages.push(ChatMessage {
+            role: turn.role.clone(),
+            content: crate::session_notice::context_text(&turn.content, turn.trusted_notice),
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: crate::session_notice::current_message_text(prompt),
+    });
+    messages
+}
+
+#[cfg(test)]
+pub(crate) fn utility_message_builder_texts(context: &RuntimeContext, prompt: &str) -> [String; 2] {
+    let plain = build_plain_messages(context, prompt).pop().unwrap().content;
+    let tool = build_tool_chat_request(context, prompt, context.model.clone());
+    let ContentPart::Text(tool) = &tool.messages.last().unwrap().parts[0] else {
+        panic!("expected the current user message to be text");
+    };
+    [plain, tool.clone()]
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<Choice>,
@@ -306,27 +342,7 @@ impl OpenAiCompatRuntime {
 
         // System prompt, then prior turns (RFC-25 A1 — native multi-turn so the
         // agent keeps context across turns), then the current user message.
-        let mut messages = Vec::with_capacity(context.conversation_history.len() + 2);
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: context.system_prompt.clone(),
-        });
-        for turn in &super::cap_conversation_history(&context.conversation_history) {
-            // Skip empty turns: strict OpenAI-compat providers reject them, and
-            // an empty assistant turn (from a past dropped reply) teaches the
-            // model to answer with nothing — self-reinforcing session breakage.
-            if turn.content.trim().is_empty() {
-                continue;
-            }
-            messages.push(ChatMessage {
-                role: turn.role.clone(),
-                content: crate::session_notice::context_text(&turn.content, turn.trusted_notice),
-            });
-        }
-        messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: crate::session_notice::current_message_text(prompt),
-        });
+        let messages = build_plain_messages(context, prompt);
 
         let body = ChatCompletionRequest {
             model: context.model.clone(),

@@ -1014,7 +1014,7 @@ fn parse_os_intent_reply(raw: &str) -> OsIntentResult {
 /// uses. A call error is fail-closed to `Chat` (never a guessed tool).
 async fn resolve_l2(home_dir: &Path, agent_dir: Option<&Path>, text: &str) -> OsIntentResult {
     let prompt = build_os_intent_prompt(text);
-    match crate::runtime_dispatch::run_utility_prompt(
+    match crate::runtime_dispatch::run_prepared_utility_prompt(
         home_dir,
         agent_dir,
         "os-intent-router",

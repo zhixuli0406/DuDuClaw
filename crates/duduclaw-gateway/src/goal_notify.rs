@@ -757,7 +757,7 @@ async fn build_needs_human_trajectory(home_dir: &Path, task: &TaskRow) -> Option
     // EVERY other candidate's dispatch this tick. Bound it — a slow/unreachable
     // provider degrades to no trajectory line instead of stalling the loop.
     let reply = run_task_trajectory(home_dir, task, async {
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
             home_dir,
             Some(&agent_dir),
             "needs-human-trajectory",
@@ -1285,7 +1285,7 @@ async fn build_kickoff_trajectory(home_dir: &Path, approval_id: &str) -> Option<
     // unreachable/slow provider degrades to no trajectory line instead of
     // stalling the kickoff push.
     let reply = run_task_trajectory(home_dir, &task, async {
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
             home_dir,
             Some(&agent_dir),
             "kickoff-trajectory",

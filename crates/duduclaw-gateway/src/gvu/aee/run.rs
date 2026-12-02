@@ -868,11 +868,14 @@ where
     } else {
         must_not.join("; ")
     };
+    let prompt_agent_id = crate::session_notice::encode_prompt_text(agent_id);
+    let boundaries = crate::session_notice::encode_prompt_text(&boundaries);
+    let body = crate::session_notice::encode_prompt_text(&body);
     let prompt = format!(
         "You are an evolution quality judge for a DuDuClaw agent's playbook.\n\
          A playbook entry is one concrete, actionable behavioural rule the agent \
          will be shown when a matching situation occurs.\n\n\
-         ## Agent\n{agent_id}\n\n\
+         ## Agent\n{prompt_agent_id}\n\n\
          ## Contract boundaries the entry must never cross\n{boundaries}\n\n\
          ## Proposed entries\n{body}\n\n\
          ## Score each on\n\

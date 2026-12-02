@@ -655,7 +655,7 @@ async fn receive_webhook(
                         }
                         for id in send_text_receipt(&state.http, &access_token, &phone_id, sender, &chunk).await {
                             if let Some(row) = guarded.stored_message_id {
-                                crate::conversation_ledger::quote::record_reply(&state.ctx.home_dir, "whatsapp", &session_id, &id, row);
+                                crate::conversation_ledger::quote::record_reply(&state.ctx.home_dir, "whatsapp", &session_id, &id, row).await;
                             }
                         }
                     }

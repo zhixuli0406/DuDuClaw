@@ -292,7 +292,7 @@ enabled = true
 
 `redaction.consistency.get` 回傳 `consistency`、`effective_scope`、目前設定的 `hash` 與 `risk_notice`。設定操作以 `{ expected_hash, scope: "employee" | "organization", categories: [...], acknowledge_risk?: true }` 取代整份一致性設定。類別代號須符合 `[A-Z0-9_]{1,32}`，最多 32 項。每次儲存全公司範圍都須確認風險，伺服器會把已驗證的管理員 ID 與 RFC3339 時間寫入 `organization_ack`，不接受呼叫端自行提供紀錄。原始編輯器、`system.update_config`、`redaction.update` 與一般設定寫入器均拒絕變更此區塊。本工作包尚未包含設定畫面。
 
-全公司範圍讓不同員工能辨識同一筆資料，也能在既有還原權限允許時還原共用代碼。代碼金鑰位於 `<home>/redaction/org/token.key`（Unix 權限 0600），與各員工的加密金鑰分開。執行期讀不到金鑰或金鑰無效時會失敗關閉。確認紀錄缺漏或格式錯誤時，範圍退回員工，並在每個行程記一次 `consistency_scope_unacknowledged`。設定影響新產生的代碼；既有保管庫紀錄保留原範圍直到到期。
+全公司範圍讓不同員工能辨識同一筆資料，也能在既有還原權限允許時還原共用代碼。代碼金鑰位於 `<home>/redaction/org/token.key`（Unix 權限 0600），與各員工的加密金鑰分開。執行期讀不到金鑰或金鑰無效時會失敗關閉。確認紀錄缺漏或格式錯誤時，範圍退回員工，並在每個行程記一次 `consistency_scope_unacknowledged`。設定影響新產生的代碼；既有保管庫紀錄保留原範圍直到到期。 從全公司範圍切回逐員工範圍，不會回溯解除既有全公司範圍紀錄的關聯，也不會撤銷這些紀錄原有的跨員工辨識與還原能力；既有紀錄仍保留原範圍，直到 TTL 到期。
 
 文字規則與欄位規則須同時啟用跨對話一致，且類別與正規化後的值相同，才會產生同一代碼。保管庫保存原文，不是用來計算 HMAC 的正規化值。同一員工重複寫入同一筆對照時保留最後一次的原文格式；全公司查找依固定順序選取符合條件的紀錄，可能還原成另一位員工曾保存的格式。
 

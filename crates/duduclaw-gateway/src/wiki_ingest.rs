@@ -727,11 +727,10 @@ pub fn build_cloud_ingest_prompt_with_privacy_and_language(
 ) -> String {
     let input = format!("{user_text}\n{assistant_reply}");
     let language_rule = json_memory_language_instruction(language, &input);
-    // Case-insensitive XML tag escape to prevent prompt injection
-    // Handles Unicode case folding; see `crate::xml_fence`.
-    use crate::xml_fence::escape_xml_tag;
-    let safe_user = escape_xml_tag(user_text, "user");
-    let safe_assistant = escape_xml_tag(assistant_reply, "assistant");
+    // Encode raw fields once before adding the host-owned data frames.
+    use crate::session_notice::encode_prompt_text;
+    let safe_user = encode_prompt_text(user_text);
+    let safe_assistant = encode_prompt_text(assistant_reply);
     let privacy = privacy_line
         .map(|l| format!("{l}\n\n"))
         .unwrap_or_default();
@@ -932,9 +931,9 @@ pub fn build_cloud_ingest_prompt_with_knowledge_and_privacy_and_language(
 ) -> String {
     let input = format!("{user_text}\n{assistant_reply}");
     let language_rule = json_memory_language_instruction(language, &input);
-    use crate::xml_fence::escape_xml_tag;
-    let safe_user = escape_xml_tag(user_text, "user");
-    let safe_assistant = escape_xml_tag(assistant_reply, "assistant");
+    use crate::session_notice::encode_prompt_text;
+    let safe_user = encode_prompt_text(user_text);
+    let safe_assistant = encode_prompt_text(assistant_reply);
     let privacy = privacy_line
         .map(|l| format!("{l}\n"))
         .unwrap_or_default();
@@ -1131,7 +1130,7 @@ async fn run_knowledge_branch(
                 memory_language.as_deref(),
             );
             let agent_dir = home_dir.join("agents").join(agent_id);
-            crate::runtime_dispatch::run_utility_prompt(
+            crate::runtime_dispatch::run_prepared_utility_prompt(
                 home_dir,
                 Some(&agent_dir),
                 agent_id,
@@ -1795,7 +1794,7 @@ async fn run_ingest_inner(
             let agent_dir = home_dir.join("agents").join(agent_id);
             let dispatched = match utility_override {
                 Some(r) => r,
-                None => crate::runtime_dispatch::run_utility_prompt(
+                None => crate::runtime_dispatch::run_prepared_utility_prompt(
                     home_dir,
                     Some(&agent_dir),
                     agent_id,

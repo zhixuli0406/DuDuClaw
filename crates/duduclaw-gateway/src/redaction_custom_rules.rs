@@ -1279,7 +1279,7 @@ pub fn build_suggest_prompt(
     }
     if let Some(fb) = feedback {
         s.push_str("\nYour previous attempt failed these checks:\n");
-        s.push_str(fb);
+        s.push_str(&xml_escape(fb));
         s.push('\n');
     }
     s.push_str("\nReply with the pattern only.");
@@ -1384,7 +1384,7 @@ pub struct CloudSuggester {
 #[async_trait::async_trait]
 impl PatternSuggester for CloudSuggester {
     async fn complete(&self, system: &str, user: &str) -> Result<String, String> {
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
             &self.home_dir,
             None,
             "redaction-suggest-pattern",

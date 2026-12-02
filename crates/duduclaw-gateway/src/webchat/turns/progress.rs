@@ -284,6 +284,10 @@ mod tests {
         }
         forward(Some(5), narration(2), &inbox, &mut visible, &mut meta,
             &mut sink, Some("c".into()), true).await;
+        for event in [step(StepPhase::Start), step(StepPhase::End)] {
+            forward(Some(6), event, &inbox, &mut visible, &mut meta,
+                &mut sink, Some("c".into()), true).await;
+        }
         sink.frame(ChatMessage::error_coded("test terminal", "test")).await;
         for expected in 1..=4 {
             let frame = rx.recv().await.unwrap();
@@ -294,6 +298,26 @@ mod tests {
         }
         let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
         assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["type"], "error");
+    }
+
+    #[tokio::test]
+    async fn step_frame_masks_raw_callback_summaries() {
+        let (tx, mut rx) = outbound_channel();
+        let mut sink = TurnSink::new(tx, "s", None, "m").acknowledged();
+        let inbox = ProgressInbox::default();
+        let mut visible = ThinkingVisibility::default();
+        let mut meta = crate::thinking::DoneMetaBuilder::default();
+        let mut event = step(StepPhase::Start);
+        if let ProgressEvent::Step(step) = &mut event {
+            step.summary = Some("curl token=private-frame-token 查詢📁".into());
+        }
+        forward(Some(1), event, &inbox, &mut visible, &mut meta, &mut sink, None, false).await;
+        let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
+        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame["type"], "step");
+        let summary = frame["summary"].as_str().unwrap();
+        assert!(!summary.contains("private-frame-token"));
+        assert!(summary.contains("查詢📁"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -467,11 +491,14 @@ pub(super) async fn forward(
             None => return,
         },
         // C-P1: structured step boundary → dedicated `step` frame.
+        ProgressEvent::Step(_) if widget_visitor => return,
         ProgressEvent::Step(step) => ChatMessage::Step {
             seq,
             phase: step.phase.as_str().to_string(),
             tool: step.tool,
-            summary: step.summary,
+            summary: step.summary.map(|summary| crate::thinking::sanitize::mask_text(
+                &crate::run_steps::mask_secretish(&summary), None,
+            )),
             depth: step.depth,
             ts: step.ts_ms,
             conv: conv_nonce.clone(),

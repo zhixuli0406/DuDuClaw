@@ -335,7 +335,7 @@ impl ProactiveGate {
             raw_event_text,
             persona_lines,
             |system, prompt| async move {
-                crate::autonomous_runtime::scope(&home, &aid, &[], crate::runtime_dispatch::run_utility_prompt(
+                crate::autonomous_runtime::scope(&home, &aid, &[], crate::runtime_dispatch::run_prepared_utility_prompt(
                     &home,
                     agent_dir,
                     &aid,
@@ -400,10 +400,13 @@ impl ProactiveGate {
         }
 
         // Sanitize the perceived text (P2-5) → prompt-safe DATA.
-        let sanitized = duduclaw_security::perception::sanitize_perception_text(
+        let mut sanitized = duduclaw_security::perception::sanitize_perception_text(
             raw_event_text,
             duduclaw_security::perception::DEFAULT_PERCEPTION_MAX_CHARS,
         );
+        // The sanitizer neutralizes angle brackets but preserves ampersands.
+        // Encode those raw data bytes before its host-owned XML frame is added.
+        sanitized.text = crate::session_notice::encode_prompt_text(&sanitized.text);
         let system = build_system_prompt();
         let prompt = build_score_prompt(
             &sanitized.as_xml_data("os_event"),
@@ -590,7 +593,7 @@ fn build_score_prompt(
     } else {
         persona_lines
             .iter()
-            .map(|l| format!("- {l}"))
+            .map(|l| format!("- {}", crate::session_notice::encode_prompt_text(l)))
             .collect::<Vec<_>>()
             .join("\n")
     };

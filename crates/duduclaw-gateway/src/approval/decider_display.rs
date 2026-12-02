@@ -14,6 +14,22 @@ pub(crate) fn decider_display(
             Lang::Ja => "ダッシュボード",
         };
         (user.to_owned(), source.to_owned())
+    } else if marker.starts_with("owner:") {
+        use crate::approval::owner_confirm::ledger::{DecidedBy, Surface};
+        let by = marker.parse::<DecidedBy>().ok()?;
+        let surface = match (lang, by.surface()) {
+            (Lang::ZhTw, Surface::Web) => "網頁",
+            (Lang::En, Surface::Web) => "web",
+            (Lang::Ja, Surface::Web) => "Web",
+            (_, Surface::Telegram) => "Telegram",
+            (_, Surface::Googlechat) => "Google Chat",
+        };
+        let source = match lang {
+            Lang::ZhTw => format!("本人，{surface}"),
+            Lang::En => format!("self, {surface}"),
+            Lang::Ja => format!("本人、{surface}"),
+        };
+        (by.user_id().to_owned(), source)
     } else {
         let by = marker.parse::<crate::approval::chat_admin::ledger::DecidedBy>().ok()?;
         let channel = match by.channel().as_str() {
@@ -50,4 +66,24 @@ pub(crate) fn decider_display(
         Lang::En => format!("{name} ({source})"),
         Lang::ZhTw | Lang::Ja => format!("{name}（{source}）"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_markers_show_name_self_and_surface() {
+        let user = uuid::Uuid::new_v4().to_string();
+        for (surface, label) in [("web", "網頁"), ("telegram", "Telegram"), ("googlechat", "Google Chat")] {
+            let marker = format!("owner:{user}:{surface}");
+            assert_eq!(decider_display(&marker, |id| (id == user).then(|| "小明".into()), Lang::ZhTw),
+                Some(format!("小明（本人，{label}）")));
+            assert_eq!(decider_display(&marker, |_| None, Lang::ZhTw), None);
+        }
+        for marker in [format!("owner:{user}:web:extra"), format!("owner:{user}:slack"),
+            "owner:invalid:web".into(), "owner::web".into()] {
+            assert_eq!(decider_display(&marker, |_| Some("小明".into()), Lang::ZhTw), None);
+        }
+    }
 }

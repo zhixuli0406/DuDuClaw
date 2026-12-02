@@ -246,8 +246,8 @@ impl MethodHandler {
                 Ok(value) => WsFrame::ok_response("", value), Err(e) => WsFrame::error_response("", &e),
             };
         }
-        // P2 supplies the cutoff-aware OwnChannel reader. Until that wiring
-        // lands, no other restricted class may fall through to Full history.
+        // External and cutoff-aware OwnChannel readers return above.
+        // Only the caller's own webchat may use the full history reader.
         if class != Class::Own { return WsFrame::error_response("", "session not found"); }
 
         let admission = match crate::chat_attachments::limits::history(&self.home_dir, &live.user_id) {

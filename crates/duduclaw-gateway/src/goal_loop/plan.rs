@@ -39,6 +39,8 @@ pub struct PlannedSubtask {
 /// hardening). The model is told splitting is optional — an empty array means
 /// "keep it as one task".
 pub fn build_planner_prompt(goal: &str, criteria: &str) -> String {
+    let goal = crate::session_notice::encode_prompt_text(goal);
+    let criteria = crate::session_notice::encode_prompt_text(criteria);
     format!(
         "You are a task planner. OPTIONALLY decompose the GOAL into a small DAG of \
 sub-tasks (at most 6) that can run with dependency ordering. Only split when the \
@@ -240,7 +242,7 @@ pub struct UtilityDecomposeCaller {
 #[async_trait]
 impl duduclaw_fork::judge::LlmCaller for UtilityDecomposeCaller {
     async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
             &self.home_dir,
             None,
             "goal-decompose-planner",
@@ -269,6 +271,8 @@ impl duduclaw_fork::judge::LlmCaller for UtilityDecomposeCaller {
 /// Build the plan-first prompt. Free text, not JSON — this is a proposal a
 /// human reads, not data a driver parses.
 pub fn build_plan_first_prompt(goal: &str, criteria: &str) -> String {
+    let goal = crate::session_notice::encode_prompt_text(goal);
+    let criteria = crate::session_notice::encode_prompt_text(criteria);
     format!(
         "You are helping a person decide whether to approve an AI agent's plan \
 before any work starts. Given the GOAL and ACCEPTANCE_CRITERIA below, write a \
@@ -319,7 +323,7 @@ pub struct UtilityPlanFirstCaller {
 #[async_trait]
 impl duduclaw_fork::judge::LlmCaller for UtilityPlanFirstCaller {
     async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
             &self.home_dir,
             None,
             "goal-plan-first",

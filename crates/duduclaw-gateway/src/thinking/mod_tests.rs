@@ -55,19 +55,26 @@ async fn emit_and_policy_are_no_ops_outside_a_turn() {
 }
 
 #[tokio::test]
-async fn sink_steps_forward_unchanged_at_every_thinking_level() {
+async fn sink_steps_mask_summaries_at_every_thinking_level() {
     let home = tempfile::tempdir().unwrap();
     for level in [SinkLevel::Off, SinkLevel::Signal, SinkLevel::Status, SinkLevel::Summary] {
         let (cb, got) = capture();
-        let (_, sink) = install(Some(ThinkingPolicy { level, ..summary_policy() }), Some(cb), sink_ctx(home.path()));
+        let (inner, sink) = install(Some(ThinkingPolicy { level, ..summary_policy() }), Some(cb), sink_ctx(home.path()));
         let step = crate::channel_reply::StepEvent {
             phase: crate::channel_reply::StepPhase::Start,
-            tool: "shell".into(), summary: Some("查詢📁".into()), depth: 0, ts_ms: 7,
+            tool: "shell".into(), summary: Some("curl token=private-step-token 查詢📁".into()), depth: 0, ts_ms: 7,
         };
         scope_turn(sink, async { emit_step(step.clone()); }).await;
+        inner.unwrap()(ProgressEvent::Step(step.clone()));
         let events = got.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0], ProgressEvent::Step(ev) if ev == &step));
+        assert_eq!(events.len(), 2);
+        for event in events.iter() {
+            let ProgressEvent::Step(ev) = event else { panic!("step"); };
+            assert_eq!((ev.phase, &ev.tool, ev.depth, ev.ts_ms), (step.phase, &step.tool, step.depth, step.ts_ms));
+            let summary = ev.summary.as_deref().unwrap();
+            assert!(!summary.contains("private-step-token"));
+            assert!(summary.contains("查詢📁"));
+        }
     }
 }
 

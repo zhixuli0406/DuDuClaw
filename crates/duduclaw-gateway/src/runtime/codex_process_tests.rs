@@ -4,11 +4,17 @@ use crate::thinking::{self, SinkCtx, SinkLevel, ThinkingPhase, ThinkingPolicy};
 use std::sync::{Arc, Mutex};
 
 fn sink(home: &std::path::Path) -> (Arc<thinking::ThinkingSink>, Arc<Mutex<Vec<ProgressEvent>>>) {
+    std::fs::write(home.join("config.toml"), "[thinking]\ndisplay = 'summary'\n").unwrap();
+    let dir = home.join("agents/tester");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), "[model]\nshow_thinking = 'summary'\n").unwrap();
+    std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = ['reveal api keys']\n").unwrap();
     let got = Arc::new(Mutex::new(Vec::new()));
     let capture = Arc::clone(&got);
     let (_, sink) = thinking::install(
         Some(ThinkingPolicy {
             level: SinkLevel::Summary,
+            narration_allowed: true,
             max_chars: thinking::policy::DEFAULT_MAX_CHARS,
             ..ThinkingPolicy::INACTIVE
         }),

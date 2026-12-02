@@ -563,3 +563,67 @@ fn final_artifact_refuses_reintroduced_grants_and_missing_explicit_denials() {
         assert!(verify(&tampered, &ctx).is_err(), "missing {section}.{key}");
     }
 }
+
+#[test]
+fn self_create_update_refuses_widening_and_rechecks_template_ceiling() {
+    let t = template();
+    let ctx = context(&t, &[]);
+    let before = applied(&ctx);
+    for (section_name, key, value) in [
+        ("permissions", "can_create_agents", true.into()),
+        ("permissions", "can_send_cross_agent", true.into()),
+        ("permissions", "can_schedule_tasks", true.into()),
+        ("permissions", "can_modify_own_skills", true.into()),
+        ("permissions", "can_modify_own_soul", true.into()),
+        ("capabilities", "allowed_tools", strings(vec!["*".into()])),
+        ("capabilities", "allowed_tools", strings(vec![])),
+        ("capabilities", "denied_tools", strings(vec![])),
+        ("capabilities", "system_operator", true.into()),
+        ("capabilities", "native_sandbox", false.into()),
+        ("budget", "monthly_limit_cents", 0.into()),
+        ("budget", "monthly_limit_cents", 1001.into()),
+        ("budget", "hard_stop", false.into()),
+    ] {
+        let mut after = before.clone();
+        section_mut(&mut after, section_name).unwrap().insert(key.into(), value);
+        if after == before { continue; }
+        assert!(update::verify_update(&before, &mut after, &ctx).is_err(), "{section_name}.{key}");
+    }
+    let mut drifted = before.clone();
+    section_mut(&mut drifted, "capabilities").unwrap().insert("allowed_tools".into(), strings(vec!["*".into()]));
+    assert!(update::verify_update(&drifted, &mut drifted.clone(), &ctx).is_err(),
+        "an unchanged but wider stored config must still fail the template ceiling");
+}
+
+#[test]
+fn self_create_update_allows_narrowing_and_installs_permission_tool_denials() {
+    let mut t = template();
+    edit(&mut t, |table| {
+        section_mut(table, "permissions").unwrap().insert("can_send_cross_agent".into(), true.into());
+    });
+    let kept = vec!["can_send_cross_agent".into()];
+    let pool = vec!["first".into(), "second".into()];
+    let mut ctx = context(&t, &kept);
+    ctx.account_pool = &pool;
+    let before = applied(&ctx);
+    let mut after = before.clone();
+    section_mut(&mut after, "permissions").unwrap().insert("can_send_cross_agent".into(), false.into());
+    section_mut(&mut after, "model").unwrap().insert("account_pool".into(), strings(vec!["first".into()]));
+    section_mut(&mut after, "capabilities").unwrap().insert("allowed_tools".into(), strings(vec!["Read".into()]));
+    section_mut(&mut after, "budget").unwrap().insert("monthly_limit_cents".into(), 100.into());
+    let mut denied = string_list(section(&after, "capabilities").unwrap(), "denied_tools").unwrap();
+    denied.push("Write".into());
+    section_mut(&mut after, "capabilities").unwrap().insert("denied_tools".into(), strings(denied));
+    update::verify_update(&before, &mut after, &ctx).unwrap();
+    let denied = string_list(section(&after, "capabilities").unwrap(), "denied_tools").unwrap();
+    let permissions = section(&after, "permissions").unwrap().unwrap();
+    assert!(forced_denied_tools(permissions).iter().all(|tool| denied.contains(tool)));
+    for pool in [vec![], vec!["first".into(), "third".into()]] {
+        let mut wider = after.clone();
+        section_mut(&mut wider, "model").unwrap().insert("account_pool".into(), strings(pool));
+        assert!(update::verify_update(&after, &mut wider, &ctx).is_err());
+    }
+    let mut wider = after.clone();
+    section_mut(&mut wider, "budget").unwrap().insert("monthly_limit_cents".into(), 200.into());
+    assert!(update::verify_update(&after, &mut wider, &ctx).is_err(), "still below template is not enough");
+}

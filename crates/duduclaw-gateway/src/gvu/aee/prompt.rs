@@ -122,8 +122,8 @@ pub fn assemble(snapshot: &PlaybookSnapshot, ctx: &PromptContext) -> String {
     format!(
         "{}\n{CACHE_SPLIT_MARKER}\n{}\n{CACHE_SPLIT_MARKER}\n{}",
         block1(),
-        block2(snapshot, ctx),
-        block3(ctx),
+        crate::session_notice::encode_prompt_text(&block2(snapshot, ctx)),
+        crate::session_notice::encode_prompt_text(&block3(ctx)),
     )
 }
 

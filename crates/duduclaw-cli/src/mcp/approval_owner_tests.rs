@@ -182,3 +182,15 @@ fn owner_preflight_uses_live_policy_and_exact_categories() {
         duduclaw_gateway::approval::ApprovalStore::open_in_memory().unwrap()));
     assert!(!memory.owner_confirmation_enabled("alice", "google_chat_send"));
 }
+
+#[tokio::test]
+async fn mail_without_egress_marker_skips_owner_route() {
+    let f = Fixture::new();
+    let _registered = f.register().await;
+    let payload = json!({"name":"mail_send", "arguments":{"message":"內容"}});
+    let grant = ActionGrant::build(&f.agent, "mail_send", &payload);
+    let rec = f.request_card(ApprovalSubject::ToolCall("mail_send"), payload, Some(&grant)).await;
+    assert_eq!(rec.action_kind, "mcp_call");
+    assert!(rec.binding.is_none());
+    assert_eq!(rec.status, ApprovalStatus::Pending);
+}

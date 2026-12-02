@@ -426,7 +426,7 @@ async fn run_judge_utility(
     prompt: &str,
     hint: Option<&crate::runtime_dispatch::UtilityModelHint>,
 ) -> Result<String, String> {
-    crate::runtime_dispatch::run_utility_prompt_with_hint(
+    crate::runtime_dispatch::run_prepared_utility_prompt_with_hint(
         home_dir,
         None,            // agent-less: resolve the global utility runtime
         JUDGE_CALLER_ID, // attribution id for telemetry
@@ -641,6 +641,9 @@ pub fn build_acceptance_prompt_with_criteria(
     difficulty: Difficulty,
     handles: &[String],
 ) -> String {
+    let criteria = crate::session_notice::encode_prompt_text(criteria);
+    let task = crate::session_notice::current_message_text(task);
+    let result = crate::session_notice::encode_prompt_text(result);
     let aspects = panel_aspects(difficulty);
     let mut aspect_lines = aspects
         .iter()
@@ -660,11 +663,11 @@ each handle to its criterion text (the worker's own statuses there are NOT \
 evidence). Return exactly one {{\"id\", \"pass\", \"reason\"}} object per \
 handle; a missing or duplicated handle counts as FAIL for that criterion. \
 \"correctness\" passes only if every criterion passes.",
-            list = handles.join(", ")
+            list = crate::session_notice::encode_prompt_text(&handles.join(", "))
         ));
         json_schema.push_str(&format!(
             ", \"criteria\": [{{\"id\": \"{first}\", \"pass\": true|false, \"reason\": \"...\"}}, ...]",
-            first = handles[0]
+            first = crate::session_notice::encode_prompt_text(&handles[0])
         ));
     }
     let count_word = match aspects.len() {

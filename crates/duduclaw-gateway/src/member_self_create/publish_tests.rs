@@ -45,7 +45,7 @@ fn request(f: &Fixture) -> Value { json!({"template_id": format!("company:{}", f
 fn conn(f: &Fixture) -> rusqlite::Connection { rusqlite::Connection::open(f.home.path().join("users.db")).unwrap() }
 fn absent(f: &Fixture, name: &str) {
     assert!(!f.home.path().join("agents").join(name).exists());
-    assert!(!duduclaw_core::org_store::load(f.home.path()).contains_key(name));
+    assert!(!duduclaw_core::org_store::load(f.home.path()).contains(name));
     assert!(f.db.get_agent_users(name).unwrap().is_empty());
     assert!(f.db.self_created_for(&f.ctx.user_id).unwrap().is_empty());
     assert!(std::fs::read_dir(f.home.path().join("agents")).unwrap().all(|e|
@@ -70,7 +70,7 @@ async fn self_create_publish_parallel_limit_one_and_company_full_no_residue() {
     f.h.set_agent_cap_fixture(Some(1)).await;
     assert_eq!(publish(&f, "sc-full", None, &|| Ok(1)).await, Err("self_create_company_full".into()));
     assert!(!f.home.path().join("agents/sc-full").exists());
-    assert!(!duduclaw_core::org_store::load(f.home.path()).contains_key("sc-full"));
+    assert!(!duduclaw_core::org_store::load(f.home.path()).contains("sc-full"));
     let error = f.h.create_member_employee(&params, &f.ctx).await.unwrap_err();
     assert_eq!(error, "self_create_company_full");
     assert!(!error.contains("seat_holders"));
@@ -152,7 +152,8 @@ async fn self_create_publish_writer_consumes_verified_bytes_under_revision_lock(
     // Compile-time signature assertion: the sole writer takes ownership of the
     // opaque verified type, not &str, String, bytes or a generic conversion.
     let _writer: fn(&RevisionWriter<'_>, VerifiedAgentToml, &Path, &PolicyContext<'_>,
-        &TemplateOpening, &rusqlite::Connection) -> Result<(), String> = RevisionWriter::write_staged;
+        &TemplateOpening, &rusqlite::Connection) -> Result<(), String> = |writer, verified, stage, ctx, opening, conn|
+            writer.write_staged(verified, stage, ctx, opening, conn);
     let f = fixture().await;
     for change_revision in [false, true] {
         let ctx = context(&f, "sc-bytes", None);
@@ -235,4 +236,64 @@ async fn self_create_publish_writer_rechecks_opening_after_verification() {
     });
     assert_eq!(result, Err("self_create_template_changed".into()));
     assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn self_created_agents_update_refuses_widening_allows_narrowing_and_admin() {
+    let f = fixture().await;
+    f.h.create_member_employee(&request(&f), &f.ctx).await.unwrap();
+    let name = f.db.self_created_for(&f.ctx.user_id).unwrap()[0].agent_name.clone();
+    let caller = f.db.live_user_context(&f.ctx.user_id).unwrap().unwrap();
+    let path = f.home.path().join("agents").join(&name).join("agent.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    for mut params in [json!({"can_create_agents":true}), json!({"can_send_cross_agent":true}),
+        json!({"capabilities":{"allowed_tools":["*"]}}), json!({"capabilities":{"denied_tools":[]}}),
+        json!({"monthly_limit_cents":0}), json!({"monthly_limit_cents":1001})] {
+        params["agent_id"] = json!(name);
+        let response = f.h.handle_agents_update_as(params, Some(&caller)).await;
+        assert!(matches!(response, crate::protocol::WsFrame::Response { ok: false, error: Some(ref error), .. }
+            if error.to_string().contains("只能縮小")), "{response:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+    let response = f.h.handle_agents_update_as(json!({"agent_id":name,
+        "monthly_limit_cents":100, "account_pool":["limited"],
+        "capabilities":{"allowed_tools":["Read"]}}), Some(&caller)).await;
+    assert!(matches!(response, crate::protocol::WsFrame::Response { ok: true, .. }), "{response:?}");
+    let narrowed = std::fs::read_to_string(&path).unwrap();
+    for mut params in [json!({"monthly_limit_cents":200}), json!({"account_pool":[]}),
+        json!({"account_pool":["limited", "extra"]})] {
+        params["agent_id"] = json!(name);
+        let response = f.h.handle_agents_update_as(params, Some(&caller)).await;
+        assert!(matches!(response, crate::protocol::WsFrame::Response { ok: false, .. }), "{response:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), narrowed);
+    }
+    let admin = f.db.create_user("update-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+    let admin = f.db.live_user_context(&admin.id).unwrap().unwrap();
+    let response = f.h.handle_agents_update_as(json!({"agent_id":name,
+        "can_create_agents":true, "can_send_cross_agent":true, "monthly_limit_cents":2000,
+        "account_pool":[], "capabilities":{"allowed_tools":["*"], "denied_tools":[]}}), Some(&admin)).await;
+    assert!(matches!(response, crate::protocol::WsFrame::Response { ok: true, .. }), "{response:?}");
+    let stored: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(stored["permissions"]["can_create_agents"].as_bool(), Some(true));
+    assert_eq!(stored["budget"]["monthly_limit_cents"].as_integer(), Some(2000));
+}
+
+#[tokio::test]
+async fn self_created_update_checks_record_by_agent_and_fails_closed_without_template() {
+    let f = fixture().await;
+    f.h.create_member_employee(&request(&f), &f.ctx).await.unwrap();
+    let name = f.db.self_created_for(&f.ctx.user_id).unwrap()[0].agent_name.clone();
+    let other = f.db.create_user("other-owner@test.invalid", "Other", "password123", UserRole::Employee).unwrap();
+    // Historical creator identity is not the current caller's authority.
+    // The creation record must be found by agent name, not caller user ID.
+    conn(&f).execute("UPDATE member_self_created_agents SET owner_user_id=?1 WHERE agent_name=?2",
+        rusqlite::params![other.id, name]).unwrap();
+    let caller = f.db.live_user_context(&f.ctx.user_id).unwrap().unwrap();
+    let response = f.h.handle_agents_update_as(json!({"agent_id":name,"can_send_cross_agent":true}), Some(&caller)).await;
+    assert!(matches!(response, crate::protocol::WsFrame::Response { ok: false, error: Some(ref error), .. }
+        if error.to_string().contains("只能縮小")), "{response:?}");
+    conn(&f).execute("DELETE FROM member_template_openings", []).unwrap();
+    let response = f.h.handle_agents_update_as(json!({"agent_id":name,"monthly_limit_cents":100}), Some(&caller)).await;
+    assert!(matches!(response, crate::protocol::WsFrame::Response { ok: false, error: Some(ref error), .. }
+        if error.to_string().contains("無法確認")), "{response:?}");
 }
