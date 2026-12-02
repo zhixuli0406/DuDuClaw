@@ -101,7 +101,7 @@ async fn owner_ledger_failure_rolls_back_status_and_answer() {
     crate::google_personal::DASHBOARD_SESSION.scope(Some((f.uid.clone(), SESSION.into())), async {
         let ctx = f.db.live_user_context(&f.uid).unwrap().unwrap();
         let proof = owner_confirm::eligible(f.home.path(), &rec).unwrap()
-            .for_web_decision(&rec, &ctx, false, None, Some("改成下週一")).unwrap();
+            .for_web_decision(&rec, &ctx, false, Some(&crate::approval::decision_digest_at(f.home.path(), &rec)), Some("改成下週一")).unwrap();
         assert!(decide(&env(&f), &rec.id, false, "", &Decider::Owner(proof)).await.is_err());
     }).await;
     let saved = f.broker.get(&rec.id).await.unwrap().unwrap();
@@ -152,7 +152,7 @@ async fn owner_proof_cannot_decide_an_admin_kind_or_another_card() {
     crate::google_personal::DASHBOARD_SESSION.scope(Some((f.uid.clone(), SESSION.into())), async {
         let ctx = f.db.live_user_context(&f.uid).unwrap().unwrap();
         let denial = owner_confirm::eligible(f.home.path(), &rec).unwrap()
-            .for_web_decision(&rec, &ctx, false, None, None).unwrap();
+            .for_web_decision(&rec, &ctx, false, Some(&crate::approval::decision_digest_at(f.home.path(), &rec)), None).unwrap();
         assert!(decide(&env(&f), &rec.id, true, "", &Decider::Owner(denial)).await.is_err());
         let by = proof(&f, &rec);
         assert!(decide(&env(&f), &other.id, true, "", &by).await.is_err());

@@ -198,6 +198,32 @@ pub(super) async fn live_owner_cards(store: &ApprovalStore) -> Result<Vec<Receip
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+/// Claim elapsed edit windows and their retired cards in one transaction.
+/// Includes rows expired by a late reply, which still need a provider rewrite.
+pub(super) async fn expire_owner_edits(store: &ApprovalStore) -> Result<Vec<Receipt>, String> {
+    let mut conn = store.conn.lock().await;
+    let tx = begin_live_write(&mut conn)?;
+    let cards = {
+        let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM chat_admin_cards
+            WHERE purpose='rm028' AND status='retired' AND card_id IN
+            (SELECT card_id FROM owner_edit_replies WHERE status='expired'
+                OR (status IN ('awaiting','claimed') AND deadline<=?1))"))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([chrono::Utc::now().timestamp_millis()], from_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for card in &cards {
+        tx.execute("UPDATE owner_edit_replies SET status='expired' WHERE card_id=?1",
+            [&card.card_id]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE chat_admin_cards SET status='expired'
+            WHERE card_id=?1 AND purpose='rm028' AND status='retired'",
+            [&card.card_id]).map_err(|e| e.to_string())?;
+    }
+    commit_live_write(tx)?;
+    Ok(cards)
+}
+
 pub(super) async fn mark_owner_sync(
     store: &ApprovalStore, card: &str, status: TerminalStatus,
     home: &std::path::Path, expected: &crate::approval::ApprovalRecord,

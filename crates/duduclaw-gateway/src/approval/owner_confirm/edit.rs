@@ -5,12 +5,16 @@ pub(in crate::approval) fn reject_mail_drafts(
     home: &std::path::Path, rec: &crate::approval::ApprovalRecord, note: &str,
 ) -> Result<(), String> {
     if rec.payload["name"] != "mail_send" { return Ok(()); }
+    // Mail notes are plain display text, not prompt fragments. Undo exactly
+    // the data encoder's entities once, before the mailbox's character cap.
+    // Keep the attested approval answer encoded for the feedback consumer.
+    let display_note = note.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
     // Use the mailbox fold before the user-facing 200-item list limit.
     // Match both immutable approval and employee IDs.
     for draft in crate::mail::read_mailbox(home).outbox.into_iter().filter(|draft|
         draft.approval_id == rec.id.as_str() && draft.agent_id == rec.agent_id
             && draft.status == crate::mail::OutboxStatus::Pending) {
-        crate::mail::record_outbox_rejected_checked(home, &draft.mail_id, &draft.agent_id, note)?;
+        crate::mail::record_outbox_rejected_checked(home, &draft.mail_id, &draft.agent_id, &display_note)?;
     }
     Ok(())
 }

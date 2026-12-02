@@ -40,13 +40,15 @@ pub(crate) struct TimelineItem {
     // Once discarded for size, text must not be reintroduced by an update.
     #[serde(skip)]
     text_discarded: bool,
+    #[serde(skip)]
+    serialized_bytes: usize,
 }
 
 impl TimelineItem {
     fn new(seq: u64, kind: &str, id: String, started_ts: u64) -> Self {
         Self { seq, kind: kind.into(), id, started_ts, text: None, withheld: None,
             tool: None, summary: None, depth: None, phase: None, kind_detail: None,
-            duration_ms: None, tokens: None, truncated: false, text_discarded: false }
+            duration_ms: None, tokens: None, truncated: false, text_discarded: false, serialized_bytes: 0 }
     }
 }
 
@@ -56,6 +58,7 @@ pub(super) struct Timeline {
     items: Vec<TimelineItem>,
     truncated: bool,
     thinking_revoked: bool,
+    item_bytes: usize,
 }
 
 impl Timeline {
@@ -67,34 +70,40 @@ impl Timeline {
         let seq = self.next_seq;
         match event {
             ProgressEvent::Narration(n) => {
-                let item = self.upsert(seq, "narration", &n.id, n.ts_ms);
-                // Withheld is authoritative even if a malformed callback has text.
-                item.text = if n.withheld || item.text_discarded { None } else { n.text.clone() };
-                item.withheld = Some(n.withheld);
-                item.truncated |= n.truncated;
+                let index = self.upsert(seq, "narration", &n.id, n.ts_ms);
+                self.update(index, |item| {
+                    // Withheld is authoritative even if a malformed callback has text.
+                    item.text = if n.withheld || item.text_discarded { None } else { n.text.clone() };
+                    item.withheld = Some(n.withheld);
+                    item.truncated |= n.truncated;
+                });
             }
             ProgressEvent::Thinking(t) => {
                 if t.kind == ThinkingKind::Redacted {
                     // Match ProgressInbox's whole-turn barrier, including already
                     // evicted blocks and all future ids. No unbounded id set.
                     self.thinking_revoked = true;
-                    for item in &mut self.items {
-                        if item.kind == "thinking" {
-                            item.text = None;
-                            item.kind_detail = Some("redacted".into());
+                    for index in 0..self.items.len() {
+                        if self.items[index].kind == "thinking" {
+                            self.update(index, |item| {
+                                item.text = None;
+                                item.kind_detail = Some("redacted".into());
+                            });
                         }
                     }
                 }
                 let revoked = self.thinking_revoked;
-                let item = self.upsert(seq, "thinking", &t.block_id, t.started_at.unwrap_or_else(crate::thinking::now_ms));
-                item.phase = Some(t.phase.as_str().into());
-                item.kind_detail = Some(if revoked { "redacted" } else { t.kind.as_str() }.into());
-                // The gate emits complete snapshots. A text-less snapshot
-                // revokes the prior text too (for example a tightened ceiling).
-                item.text = if revoked || item.text_discarded { None } else { t.text.clone() };
-                if t.duration_ms.is_some() { item.duration_ms = t.duration_ms; }
-                if t.tokens.is_some() { item.tokens = t.tokens; }
-                item.truncated |= t.truncated;
+                let index = self.upsert(seq, "thinking", &t.block_id, t.started_at.unwrap_or_else(crate::thinking::now_ms));
+                self.update(index, |item| {
+                    item.phase = Some(t.phase.as_str().into());
+                    item.kind_detail = Some(if revoked { "redacted" } else { t.kind.as_str() }.into());
+                    // The gate emits complete snapshots. A text-less snapshot
+                    // revokes the prior text too (for example a tightened ceiling).
+                    item.text = if revoked || item.text_discarded { None } else { t.text.clone() };
+                    if t.duration_ms.is_some() { item.duration_ms = t.duration_ms; }
+                    if t.tokens.is_some() { item.tokens = t.tokens; }
+                    item.truncated |= t.truncated;
+                });
             }
             ProgressEvent::Step(s) => {
                 let open = if s.phase == StepPhase::End {
@@ -103,9 +112,10 @@ impl Timeline {
                         && item.phase.as_deref() == Some("start"))
                 } else { None };
                 if let Some(index) = open {
-                    let item = &mut self.items[index];
-                    item.phase = Some("end".into());
-                    item.duration_ms = Some(s.ts_ms.saturating_sub(item.started_ts));
+                    self.update(index, |item| {
+                        item.phase = Some("end".into());
+                        item.duration_ms = Some(s.ts_ms.saturating_sub(item.started_ts));
+                    });
                 } else {
                     let mut item = TimelineItem::new(seq, "step", format!("s{seq}"), s.ts_ms);
                     item.tool = Some(s.tool.clone());
@@ -114,12 +124,12 @@ impl Timeline {
                     ));
                     item.depth = Some(s.depth);
                     item.phase = Some(s.phase.as_str().into());
-                    self.items.push(item);
+                    self.push(item);
                 }
             }
             ProgressEvent::TodoUpdate { .. } => {
-                let item = self.upsert(seq, "todo", "todo", crate::thinking::now_ms());
-                item.text = Some(event.to_display());
+                let index = self.upsert(seq, "todo", "todo", crate::thinking::now_ms());
+                self.update(index, |item| item.text = Some(event.to_display()));
             }
             _ => unreachable!(),
         }
@@ -129,20 +139,35 @@ impl Timeline {
         (!matches!(event, ProgressEvent::TodoUpdate { .. })).then_some(seq)
     }
 
-    fn upsert(&mut self, seq: u64, kind: &str, id: &str, ts: u64) -> &mut TimelineItem {
+    fn upsert(&mut self, seq: u64, kind: &str, id: &str, ts: u64) -> usize {
         let index = match self.items.iter().position(|item| item.kind == kind && item.id == id) {
             Some(index) => index,
             None => {
-                self.items.push(TimelineItem::new(seq, kind, id.into(), ts));
+                self.push(TimelineItem::new(seq, kind, id.into(), ts));
                 self.items.len() - 1
             }
         };
-        &mut self.items[index]
+        index
+    }
+
+    fn push(&mut self, mut item: TimelineItem) {
+        item.serialized_bytes = serialized_size(&item);
+        self.item_bytes += item.serialized_bytes;
+        self.items.push(item);
+    }
+
+    fn update(&mut self, index: usize, mutate: impl FnOnce(&mut TimelineItem)) {
+        let item = &mut self.items[index];
+        self.item_bytes -= item.serialized_bytes;
+        mutate(item);
+        item.serialized_bytes = serialized_size(item);
+        self.item_bytes += item.serialized_bytes;
     }
 
     fn over_budget(&self) -> bool {
-        self.items.len() > MAX_ITEMS || serde_json::to_vec(&self.items)
-            .map_or(true, |bytes| bytes.len() > ITEMS_BYTES)
+        // Array brackets and commas preserve the previous serialized budget.
+        self.items.len() > MAX_ITEMS
+            || self.item_bytes + 2 + self.items.len().saturating_sub(1) > ITEMS_BYTES
     }
 
     fn bound(&mut self) {
@@ -150,20 +175,28 @@ impl Timeline {
         self.truncated = true;
         // Shed content in priority order, preserving timing/token metadata.
         for index in 0..self.items.len() {
-            if self.items[index].kind == "thinking" && self.items[index].text.take().is_some() {
-                self.items[index].truncated = true;
-                self.items[index].text_discarded = true;
+            if self.items[index].kind == "thinking" && self.items[index].text.is_some() {
+                self.update(index, |item| {
+                    item.text = None;
+                    item.truncated = true;
+                    item.text_discarded = true;
+                });
             }
             if !self.over_budget() { return; }
         }
         for index in 0..self.items.len() {
-            if self.items[index].kind == "step" && self.items[index].summary.take().is_some() {
-                self.items[index].truncated = true;
+            if self.items[index].kind == "step" && self.items[index].summary.is_some() {
+                self.update(index, |item| {
+                    item.summary = None;
+                    item.truncated = true;
+                });
             }
             if !self.over_budget() { return; }
         }
         // Final truncation drops whole oldest items; never splits UTF-8 or JSON.
-        while !self.items.is_empty() && self.over_budget() { self.items.remove(0); }
+        while !self.items.is_empty() && self.over_budget() {
+            self.item_bytes -= self.items.remove(0).serialized_bytes;
+        }
     }
 
     pub(super) fn process(&self, level: SinkLevel, agent: Option<&str>, widget: bool) -> Option<serde_json::Value> {
@@ -174,6 +207,22 @@ impl Timeline {
             "items": items, "truncated": self.truncated });
         (serde_json::to_vec(&value).ok()?.len() <= MAX_BYTES).then_some(value)
     }
+}
+
+/// Count only changed items, without allocating a serialized copy under the
+/// inbox lock. TimelineItem contains only infallibly serializable primitives.
+fn serialized_size(item: &TimelineItem) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut counter = Counter(0);
+    if serde_json::to_writer(&mut counter, item).is_err() { return ITEMS_BYTES + 1; }
+    counter.0
 }
 
 /// Used both for terminal reconciliation and P8's read-time history projection.

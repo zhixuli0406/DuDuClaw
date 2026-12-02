@@ -483,6 +483,19 @@ mod tests {
     }
 
     #[test]
+    fn oversized_or_deep_tool_result_is_withheld() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let manager = db_field_manager(tmp.path());
+        let oversized = serde_json::json!({"secret": "x".repeat(duduclaw_redaction::pipeline::MAX_EMBEDDED_JSON_BYTES)});
+        let mut deep = serde_json::json!("private@example.com");
+        for _ in 0..64 { deep = serde_json::json!([deep]); }
+        for mut value in [oversized, deep] {
+            redact_tool_result_with(&manager, "odoo_search", &mut value, "agnes", "s1", None);
+            assert_eq!(value, Value::String(REDACTION_FAILED_PLACEHOLDER.into()));
+        }
+    }
+
+    #[test]
     fn pipeline_build_failure_withholds_the_whole_result() {
         // §10.2: a pipeline that cannot be built must never degrade to
         // passthrough. Force the failure by replacing the key directory (which

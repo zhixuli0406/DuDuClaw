@@ -1602,6 +1602,20 @@ mod interceptor_tests {
     }
 
     #[test]
+    fn after_call_oversized_or_deep_result_is_withheld() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let icept = interceptor(tmp.path());
+        let oversized = json!({"secret": "x".repeat(duduclaw_redaction::pipeline::MAX_EMBEDDED_JSON_BYTES)});
+        let mut deep = json!("private@example.com");
+        for _ in 0..64 { deep = json!([deep]); }
+        for mut result in [oversized, deep] {
+            icept.after_call("crm_pg", "pg_select", &json!({}), &mut result);
+            assert_eq!(result, Value::String(REDACTION_FAILED_PLACEHOLDER.into()));
+            assert!(result.as_str().unwrap().contains("withheld"));
+        }
+    }
+
+    #[test]
     fn after_call_tokenises_the_configured_field() {
         let tmp = tempfile::TempDir::new().unwrap();
         let icept = interceptor(tmp.path());

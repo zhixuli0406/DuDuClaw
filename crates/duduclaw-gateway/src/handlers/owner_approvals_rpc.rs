@@ -47,10 +47,14 @@ async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserCon
             let id = params["id"].as_str().filter(|id| !id.is_empty()).ok_or("id is required")?;
             let id = ApprovalId::from(id.to_owned());
             let rec = env.broker.get(&id).await?.ok_or(FORBIDDEN)?;
-            let proof = owned(&env.home, &rec, &live).ok_or(FORBIDDEN)?;
-            if method == "me.approvals.get" { return Ok(owner_confirm::card::project(&env.home, &rec)); }
+            if method == "me.approvals.get" {
+                owned(&env.home, &rec, &live).ok_or(FORBIDDEN)?;
+                return Ok(owner_confirm::card::project(&env.home, &rec));
+            }
             let approve = params["approve"].as_bool().ok_or("approve must be a boolean")?;
             let digest = params.get("expected_digest").map(|v| v.as_str().ok_or("expected_digest must be text")).transpose()?;
+            owner_confirm::ledger::required_web_digest(digest)?;
+            let proof = owned(&env.home, &rec, &live).ok_or(FORBIDDEN)?;
             let note = params.get("edit_note").map(|v| v.as_str().ok_or("edit_note must be text")).transpose()?;
             let proof = proof.for_web_decision(&rec, &live, approve, digest, note)?;
             let by = Decider::Owner(proof);

@@ -206,3 +206,40 @@ fn textless_gated_snapshot_clears_previous_thinking_text() {
     recorder.record(&thinking("t0", ThinkingKind::Summary, None));
     assert!(recorder.items[0].text.is_none());
 }
+
+#[test]
+fn incremental_bytes_preserve_exact_budget_boundary() {
+    let mut recorder = Timeline::default();
+    recorder.record(&narration(0, ""));
+    let overhead = serde_json::to_vec(&recorder.items).unwrap().len();
+    let text = "x".repeat(ITEMS_BYTES - overhead);
+    recorder.record(&narration(0, &text));
+    assert_eq!(serde_json::to_vec(&recorder.items).unwrap().len(), ITEMS_BYTES);
+    assert_eq!(recorder.item_bytes + 2, ITEMS_BYTES);
+    assert!(!recorder.over_budget());
+    assert!(!recorder.truncated);
+    recorder.record(&narration(0, &(text + "x")));
+    assert!(recorder.truncated);
+    assert!(recorder.items.is_empty());
+    assert_eq!(recorder.item_bytes, 0);
+}
+
+#[test]
+fn incremental_bytes_follow_updates_redaction_and_eviction() {
+    let mut recorder = Timeline::default();
+    let check = |recorder: &Timeline| {
+        assert_eq!(recorder.item_bytes + 2 + recorder.items.len().saturating_sub(1),
+            serde_json::to_vec(&recorder.items).unwrap().len());
+    };
+    for event in [narration(0, "引號\"\n🦀"), step(StepPhase::Start, 10),
+        step(StepPhase::End, 20), thinking("t", ThinkingKind::Summary, Some("摘要🦀")),
+        thinking("u", ThinkingKind::Summary, Some("另一個摘要")),
+        thinking("t", ThinkingKind::Redacted, None), ProgressEvent::TodoUpdate { todos:vec![] }] {
+        recorder.record(&event);
+        check(&recorder);
+    }
+    for id in 0..MAX_ITEMS + 5 {
+        recorder.record(&narration(id, &"多行\n\"🦀".repeat(100)));
+        check(&recorder);
+    }
+}

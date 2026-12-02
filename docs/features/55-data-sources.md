@@ -599,3 +599,7 @@ Change this source in the raw configuration editor. `[channels] record_outbound_
 ## The takeaway
 
 `db_field` used to mean "Odoo, and only Odoo." It now means "any table this agent is allowed to see through any tool" — a customer's own MCP server (redacted at arm's length, through a proxy), or a database DuDuClaw connects to itself (redacted at the source, through its own MCP tools). Both routes land in the same registry, the same dashboard card, and the same `source =` field on a rule, so an operator writes the masking policy once and doesn't need to know or care which route the data actually took to get there.
+
+## Structured result limits
+
+With structured tool-result redaction enabled, each result and parsed embedded JSON is limited to a 4 MiB inspection budget, counting UTF-8 string/key bytes plus 16 bytes per JSON node. Depth must stay below `MAX_PATH_DEPTH = 64` (root depth 0; depths 0–63 are accepted). Exceeding either limit fails closed: the MCP proxy and direct API interceptor replace the entire result with `[redaction failed — value withheld]`. They do not pass through raw or partially redacted data. Preview/verification calls return an error, and transcript storage refuses to save the result. Reduce the query size or nesting and retry.

@@ -5177,11 +5177,10 @@ mod owner_press_tests {
     async fn owner_reply_envelope_reaches_receipt_bound_denial() {
         let f = crate::approval::owner_confirm::press::tests::PressFixture::new("telegram").await;
         assert!(f.press("edit").await.refused_reason.is_none());
-        // Telegram dates have second precision; model a reply sent a second
-        // after the prompt without introducing wall-clock sleeps in the test.
-        f.f.broker.store.conn.lock().await.execute("UPDATE owner_edit_replies SET started_at=?1 WHERE card_id=?2",
-            rusqlite::params![chrono::Utc::now().timestamp_millis()-1000,f.receipt.card_id]).unwrap();
-        let msg: TgMessage = serde_json::from_value(json!({"message_id":43,"date":chrono::Utc::now().timestamp(),
+        let started_at: i64 = f.f.broker.store.conn.lock().await.query_row(
+            "SELECT started_at FROM owner_edit_replies WHERE card_id=?1", [&f.receipt.card_id], |r| r.get(0)).unwrap();
+        // Use the actual press second, without changing the stored edit time.
+        let msg: TgMessage = serde_json::from_value(json!({"message_id":43,"date":started_at.div_euclid(1000),
             "chat":{"id":123,"type":"private"},"from":{"id":123,"is_bot":false},"text":"改成下週一",
             "reply_to_message":{"message_id":42,"chat":{"id":123,"type":"private"},"from":{"id":99,"is_bot":true}}})).unwrap();
         let context = crate::approval::DecisionContext { principal_id:telegram_message_principal(&msg),
@@ -5191,6 +5190,9 @@ mod owner_press_tests {
         assert!(outcome.refused_reason.is_none());
         assert!(outcome.card_text.is_some());
         assert_eq!(f.f.broker.get(&f.row.id).await.unwrap().unwrap().status, crate::approval::ApprovalStatus::Denied);
+        let feedback = f.f.broker.owner_edit_feedback(&f.row.id).await.unwrap().unwrap();
+        assert!(feedback.contains("<approval_edit_note>\n改成下週一\n</approval_edit_note>"));
+        assert_eq!(feedback.matches("<approval_edit_note>").count(), 1);
     }
 
     #[test]

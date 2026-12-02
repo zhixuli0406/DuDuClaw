@@ -58,6 +58,14 @@ pub(crate) fn escape(text: &str) -> String {
         .replace('"', "&quot;").replace('\'', "&#39;")
 }
 
+pub(crate) fn required_web_digest(digest: Option<&str>) -> Result<&str, String> {
+    let digest = digest.ok_or("owner decision requires expected_digest")?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("expected_digest must be a lowercase SHA-256 hex digest".into());
+    }
+    Ok(digest)
+}
+
 impl OwnerProof {
     pub(crate) fn for_web_decision(mut self, rec: &ApprovalRecord, ctx: &duduclaw_auth::UserContext,
         approve: bool, digest: Option<&str>, edit_note: Option<&str>,
@@ -65,21 +73,15 @@ impl OwnerProof {
         if ctx.user_id != self.user_id() || ctx.user_id == "system" || ctx.member_key_id.is_some()
             || ctx.must_change_password { return Err(REFUSED.into()); }
         let session = crate::google_personal::session_for(&ctx.user_id).map_err(|_| REFUSED)?;
-        if approve && digest.is_none() { return Err("approve requires expected_digest".into()); }
-        if let Some(digest) = digest {
-            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-                return Err("expected_digest must be a lowercase SHA-256 hex digest".into());
-            }
-        }
+        let digest = required_web_digest(digest)?;
         let edit_note = match edit_note {
-            Some(note) if !approve && !note.trim().is_empty() && note.chars().count() <= 500 => Some(duduclaw_core::prepared_prompt::PreparedPrompt::data(note).to_string()),
+            Some(note) if !approve => Some(super::edit_reply::comment_answer(note)?),
             Some(_) => return Err("edit_note requires a denial and 1–500 characters".into()),
             None => None,
         };
-        // Denials also bind the snapshot that was authorized, even when the
-        // caller did not supply an optimistic digest.
+        // Every web decision binds the snapshot displayed to the owner.
         self.decision = Some(WebDecision { approval_id: rec.id.to_string(),
-            digest: digest.map(str::to_owned).unwrap_or_else(|| crate::approval::decision_digest(rec)),
+            digest: digest.to_owned(),
             approve, credential_epoch: ctx.credential_epoch, session, edit_note, receipt: None, edit_reply: false });
         Ok(self)
     }
@@ -162,11 +164,12 @@ pub(in crate::approval) fn validate_in_transaction(home: &Path, conn: &Connectio
     rec: &ApprovalRecord, proof: &OwnerProof, approve: bool,
 ) -> Result<(), String> {
     validate_proof(home, rec, proof, approve, eligible_in_connection(home, conn, rec))?;
-    // Starting an edit permanently fences approval of this old card, including
-    // a simultaneous web decision. A revised payload needs a fresh card.
+    // Only an unanswered, unexpired edit window fences approval. A claimed
+    // reply can fail after its durable claim; the web remains a recovery path.
     if approve && conn.query_row("SELECT EXISTS(SELECT 1 FROM owner_edit_replies e
-        JOIN chat_admin_cards c ON c.card_id=e.card_id WHERE c.purpose='rm028' AND c.approval_id=?1)",
-        [rec.id.as_str()], |r| r.get::<_, bool>(0)).map_err(|_| REFUSED)? {
+        JOIN chat_admin_cards c ON c.card_id=e.card_id WHERE c.purpose='rm028' AND c.approval_id=?1
+        AND e.status='awaiting' AND e.deadline>?2)",
+        params![rec.id.as_str(), chrono::Utc::now().timestamp_millis()], |r| r.get::<_, bool>(0)).map_err(|_| REFUSED)? {
         return Err(REFUSED.into());
     }
     if proof.decision.as_ref().and_then(|d| d.receipt.as_ref())

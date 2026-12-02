@@ -118,11 +118,23 @@ fn org_chart_unreadable_state_fails_closed() {
         "UPDATE users SET role='unknown' WHERE id='boss'",
         "UPDATE users SET status='unknown' WHERE id='boss'",
         "UPDATE users SET display_name=NULL WHERE id='boss'",
-        "UPDATE users SET status=NULL WHERE id='boss'",
     ] {
         let conn = fixture();
         conn.execute_batch(mutation).unwrap();
         assert!(chart_people(&conn).is_err(), "{mutation}");
         assert!(people_chain_stubs(&conn, &["self".into()], 8).is_err(), "{mutation}");
     }
+}
+
+#[test]
+fn org_chart_null_legacy_status_defaults_to_active() {
+    let conn = fixture();
+    conn.execute("UPDATE users SET status=NULL WHERE id='boss'", []).unwrap();
+    let people = chart_people(&conn).unwrap();
+    assert_eq!(people.iter().find(|p| p.id == "boss").unwrap().status, UserStatus::Active);
+    let stubs = people_chain_stubs(&conn, &["self".into()], 1).unwrap();
+    assert_eq!(stubs.len(), 1);
+    assert_eq!(stubs[0].id, "boss");
+    conn.execute("UPDATE users SET status='unknown' WHERE id='boss'", []).unwrap();
+    assert!(chart_people(&conn).is_err());
 }

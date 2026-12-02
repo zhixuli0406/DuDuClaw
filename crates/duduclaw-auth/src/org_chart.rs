@@ -39,7 +39,7 @@ pub struct ChartPersonStub {
 /// Unknown roles/statuses and unreadable rows fail the entire read closed.
 pub fn chart_people(conn: &Connection) -> Result<Vec<ChartPerson>, String> {
     let mut stmt = conn.prepare("SELECT id, display_name, role, department,
-        manager_user_id, status FROM users WHERE status <> 'offboarded' OR status IS NULL
+        manager_user_id, COALESCE(status, 'active') FROM users WHERE status <> 'offboarded' OR status IS NULL
         ORDER BY id").map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| Ok((
         r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
@@ -104,7 +104,7 @@ pub fn people_chain_stubs(
 ) -> Result<Vec<ChartPersonStub>, String> {
     let visible: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
     let mut stubs = BTreeMap::new();
-    let mut stmt = conn.prepare("SELECT display_name, role, manager_user_id, status FROM users
+    let mut stmt = conn.prepare("SELECT display_name, role, manager_user_id, COALESCE(status, 'active') FROM users
         WHERE id = ?1").map_err(|e| e.to_string())?;
     for id in ids {
         let mut next = Some(id.clone());

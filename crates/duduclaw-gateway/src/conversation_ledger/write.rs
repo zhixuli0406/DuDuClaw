@@ -173,9 +173,17 @@ pub(crate) fn append_webchat_goal(
     if !matches!(event, "completed" | "needs_human" | "observer") {
         return Err("unknown_goal_notice_event".into());
     }
+    // Bookkeeping timestamps do not identify an event. The durable authority
+    // epoch changes on a new attempt/transition; questions also have an ask id.
     let revision = if event == "completed" {
-        task.completed_at.as_deref().unwrap_or("")
-    } else { &task.updated_at };
+        task.completed_at.as_deref().filter(|at| !at.trim().is_empty()).map(str::to_owned)
+            .unwrap_or_else(|| format!("completion:{}:{}:{}", task.id, task.status, task.authority_revision))
+    } else {
+        let question = task.pending_question_json.as_deref()
+            .and_then(|raw| serde_json::from_str::<crate::task_store::PendingQuestion>(raw).ok())
+            .map(|question| question.asked_at.to_rfc3339());
+        serde_json::json!(["transition", task.id, task.status, task.authority_revision, question]).to_string()
+    };
     let existing: Option<String> = tx.query_row(
         "SELECT session_id FROM goal_webchat_receipts WHERE task_id=?1 AND event=?2 AND revision=?3",
         params![task.id, event, revision], |r| r.get(0)).optional()

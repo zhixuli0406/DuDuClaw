@@ -134,6 +134,7 @@ pub(crate) async fn maintenance(home: &Path) {
     let check_home = home.to_path_buf();
     if !tokio::task::spawn_blocking(move || check_home.join("approvals.db").exists()).await.unwrap_or(false) { return; }
     let Some(store) = open_store(home).await else { return; };
+    expire_owner_edits_with_sender(home, &store, &Network::new(home)).await;
     // Owner confirmation is independent of the RM-143 feature switch.
     match receipts::live_owner_cards(&store).await {
         Ok(cards) => {
@@ -165,6 +166,25 @@ pub(crate) async fn maintenance(home: &Path) {
         tracing::warn!("chat-admin maintenance approval expiry unavailable");
     }
     maintain_live(home, &broker.store, live, &Network::new(home)).await;
+}
+
+pub(super) async fn expire_owner_edits_with_sender(home: &Path, store: &ApprovalStore, sender: &impl Sender) {
+    let cards = match receipts::expire_owner_edits(store).await {
+        Ok(cards) => cards,
+        Err(_) => { tracing::warn!("owner edit expiry unavailable"); return; }
+    };
+    let text = press::words(press::language(home).await,
+        "已逾時，請到網頁處理。", "Timed out. Please continue on the web.", "時間切れです。Web で操作してください。");
+    for receipt in cards {
+        let edited = match (target(&receipt), receipt.message_id.as_ref()) {
+            (Some(target), Some(message_id)) => {
+                let message = PushedMessage { edit_chat_id:receipt.dm.clone(), message_id:message_id.clone() };
+                tokio::time::timeout(Duration::from_secs(15), sender.edit(&target, &message, &text)).await.unwrap_or(false)
+            }
+            _ => false,
+        };
+        if !edited { tracing::warn!("owner edit expiry card rewrite failed; continue on the web"); }
+    }
 }
 
 pub(super) async fn maintain_live(home: &Path, store: &ApprovalStore, live: Vec<Receipt>, sender: &impl Sender) {

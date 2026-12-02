@@ -744,6 +744,49 @@ pub(crate) mod tests {
         assert_eq!(messages(&f).await.len(), 1);
     }
 
+    #[tokio::test]
+    async fn goal_notice_retries_ignore_bookkeeping_bumps() {
+        let f = fixture("sales").await;
+        std::fs::write(f.home.path().join("config.toml"), "").unwrap();
+        let store = crate::task_store::TaskStore::open(f.home.path()).unwrap();
+        let mut task = crate::task_store::TaskRow::new("goal".into(), "報表".into(), "工作".into(),
+            "medium".into(), "sales".into(), "test".into());
+        task.status = "needs_human".into();
+        task.source_channel = Some("webchat".into());
+        task.source_chat_id = Some(f.session.clone());
+        task.source_origin_proof = Some(f.proof.clone());
+        task.on_behalf_of = Some(format!("user:{}", f.user));
+        store.insert_task(&task).await.unwrap();
+        for event in ["needs_human", "observer"] {
+            deliver_goal(f.home.path(), &task, &f.target, event, "請確認").await.unwrap();
+        }
+        rusqlite::Connection::open(f.home.path().join("tasks.db")).unwrap()
+            .execute("UPDATE tasks SET updated_at='later bookkeeping' WHERE id=?1", [&task.id]).unwrap();
+        let retry = store.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(retry.authority_revision, task.authority_revision);
+        for event in ["needs_human", "observer"] {
+            deliver_goal(f.home.path(), &retry, &f.target, event, "請確認").await.unwrap();
+        }
+        assert_eq!(messages(&f).await.len(), 2);
+        // A fresh question in the same authority epoch is a distinct event.
+        let mut next = retry.clone();
+        next.pending_question_json = Some(serde_json::json!({"question":"下一題", "options":[],
+            "asked_at":chrono::Utc::now(), "expires_at":chrono::Utc::now()+chrono::Duration::minutes(10)}).to_string());
+        deliver_goal(f.home.path(), &next, &f.target, "needs_human", "下一題").await.unwrap();
+        assert_eq!(messages(&f).await.len(), 3);
+        // Timestamp-less completions have a nonempty, attempt-bound identity.
+        next.status = "done".into();
+        for _ in 0..2 {
+            deliver_goal(f.home.path(), &next, &f.target, "completed", "完成").await.unwrap();
+        }
+        next.authority_revision += 1;
+        deliver_goal(f.home.path(), &next, &f.target, "completed", "再次完成").await.unwrap();
+        assert_eq!(messages(&f).await.len(), 5);
+        let conn = rusqlite::Connection::open(f.home.path().join("sessions.db")).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM goal_webchat_receipts WHERE revision=''", [],
+            |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
     #[test]
     fn parse_accepts_only_dashboard_webchat_ids() {
         let tag = "0123456789ab";

@@ -177,7 +177,7 @@ async fn owner_edit_denial_cannot_be_consumed() {
     crate::google_personal::DASHBOARD_SESSION.scope(Some((f.uid.clone(),
         "00000000-0000-4000-8000-000000000005".into())), async {
         let proof = owner_confirm::eligible(f.home.path(), &rec).unwrap()
-            .for_web_decision(&rec, &ctx, false, None, Some("請改成明天寄出")).unwrap();
+            .for_web_decision(&rec, &ctx, false, Some(&crate::approval::decision_digest_at(f.home.path(), &rec)), Some("請改成明天寄出")).unwrap();
         decision_service::decide(&env, &id, false, "", &Decider::Owner(proof)).await.unwrap();
     }).await;
     assert_eq!(verify_and_consume(&f.broker, &id, &grant).await, Err(GrantRefusal::NotApproved));

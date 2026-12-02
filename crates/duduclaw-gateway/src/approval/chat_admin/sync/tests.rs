@@ -151,3 +151,46 @@ async fn stale_sync_snapshot_cannot_retire_new_decision() {
     sync_owner_with_sender(home.path(), &store, &current, &sender).await;
     assert_eq!(sender.edits.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn elapsed_edit_windows_rewrite_retired_cards_without_reply() {
+    for status in ["awaiting", "claimed", "expired"] {
+        let (home, store, rec, receipt) = fixture().await;
+        {
+            let conn = store.conn.lock().await;
+            conn.execute("UPDATE chat_admin_cards SET status='retired' WHERE card_id=?1", [&receipt.card_id]).unwrap();
+            conn.execute("INSERT INTO owner_edit_replies(card_id,account_id,started_at,deadline,status)
+                VALUES(?1,'telegram',?2,?3,?4)", rusqlite::params![receipt.card_id,
+                    Utc::now().timestamp_millis()-600_001, Utc::now().timestamp_millis()-1, status]).unwrap();
+        }
+        let sender = Recording::new(&store);
+        expire_owner_edits_with_sender(home.path(), &store, &sender).await;
+        expire_owner_edits_with_sender(home.path(), &store, &sender).await;
+        let edits = sender.edits.lock().unwrap();
+        assert_eq!(edits.len(), 1);
+        assert!(!edits[0].2.contains("private"));
+        assert!(!edits[0].2.contains("10"));
+        assert!(edits[0].2.contains("網頁") || edits[0].2.contains("web") || edits[0].2.contains("Web"));
+        drop(edits);
+        let conn = store.conn.lock().await;
+        assert_eq!(conn.query_row("SELECT status FROM owner_edit_replies WHERE card_id=?1",
+            [&receipt.card_id], |r| r.get::<_, String>(0)).unwrap(), "expired");
+        assert_eq!(receipts::owner_in_connection(&conn, &receipt.card_id).unwrap().status, "expired");
+        drop(conn);
+        assert_eq!(store.get(&rec.id).await.unwrap().unwrap().status, ApprovalStatus::Pending);
+    }
+}
+
+#[tokio::test]
+async fn content_change_racing_owner_sync_keeps_card_live_for_next_pass() {
+    let (home, store, rec, receipt) = fixture().await;
+    store.conn.lock().await.execute("UPDATE approvals SET summary='changed private content' WHERE id=?1",
+        [rec.id.as_str()]).unwrap();
+    assert!(!receipts::mark_owner_sync(&store, &receipt.card_id, TerminalStatus::Retired, home.path(), &rec).await.unwrap());
+    assert_eq!(receipts::live_owner_cards(&store).await.unwrap().len(), 1);
+    let current = store.get(&rec.id).await.unwrap().unwrap();
+    let sender = Recording::new(&store);
+    sync_owner_with_sender(home.path(), &store, &current, &sender).await;
+    assert!(receipts::live_owner_cards(&store).await.unwrap().is_empty());
+    assert_eq!(sender.edits.lock().unwrap().len(), 1);
+}

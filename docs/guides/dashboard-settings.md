@@ -1361,7 +1361,9 @@ Consistency settings use Admin-only `redaction.consistency.get/set`. Defaults ar
 
 The web chat displays confirmation and task cards only from server-issued references. Confirmation cards precede task cards; during a turn, cards remain visible in the work-process area even when its steps are folded. Card contents are fetched with the current reader's permissions. Unsupported kinds show a fallback; failed reads offer Retry.
 
-Owners can submit, cancel or request changes to an eligible confirmation. Submission includes the displayed content digest. Mail confirmation means **queued to send**, not delivered. General approval cards show their status without decision buttons. Confirmation states refresh every 30 seconds.
+Owners can submit, cancel or request changes to an eligible confirmation. Every decision, including cancel and request changes, must include the displayed content digest; missing or stale digests require reloading the card. Mail confirmation means **queued to send**, not delivered. General approval cards show their status without decision buttons. Confirmation states refresh every 30 seconds.
+
+After a Telegram or Google Chat Edit window expires, continue on the web with the current card. A failed chat edit decision also leaves this recovery path available. The retired chat prompt is replaced during maintenance with a fixed timeout message; no comment or operation content is included.
 
 When `system.status.task_entries` is exactly `true`, task cards link to the task details and refresh every 30 seconds. A missing or false value shows only the assignment receipt, with no status or link. Restricted task content is not displayed.
 
