@@ -137,6 +137,7 @@ pub(crate) struct ApprovalVisibility {
     employee_requires_admin: Option<bool>,
     admin_ai_reader: Option<String>,
     outbound_reader: Option<String>,
+    owner_reader: Option<String>,
 }
 
 impl ApprovalVisibility {
@@ -157,11 +158,22 @@ impl ApprovalVisibility {
             .then(|| ActivationVisibility::load(home, &record.payload));
         let task = approval_task_ref(&record.payload).filter(|_| record.binding.is_none())
             .map(|id| TaskVisibility::load(home, &id));
-        Self { collection_acl, activation, task, employee_requires_admin: None, admin_ai_reader: None, outbound_reader: None }
+        Self { collection_acl, activation, task, employee_requires_admin: None, admin_ai_reader: None, outbound_reader: None, owner_reader: None }
     }
 
     pub(crate) fn for_reader(mut self, home: &Path, record: &ApprovalRecord, fresh: &UserContext) -> Self {
         self.employee_requires_admin = None;
+        // Recompute per reader, never retain owner authority in a shared frame.
+        // Manager/Admin continue through their existing per-kind read gates.
+        self.owner_reader = if fresh.role == UserRole::Employee
+            && fresh.origin == duduclaw_auth::ContextOrigin::DashboardSession
+            && fresh.member_key_id.is_none() && !fresh.requires_password_change()
+            && fresh.user_id != "system" && !fresh.user_id.is_empty()
+        {
+            crate::approval::owner_confirm::eligible(home, record)
+                .filter(|proof| proof.user_id() == fresh.user_id)
+                .map(|proof| proof.user_id().to_owned())
+        } else { None };
         self.outbound_reader = (crate::approval::is_outbound_data_card(record)
             && crate::approval::outbound::authorize(home, fresh, record).is_ok())
             .then(|| fresh.user_id.clone());
@@ -177,6 +189,8 @@ impl ApprovalVisibility {
     /// No I/O: both approvals.get/list and live pushes use this decision.
     /// Bound cards may be listed with their binding redacted; permission to
     /// decide is a separate gate and does not hide their metadata here.
+    /// Employee owners get invalidations and the owner projection through
+    /// `me.approvals.*` only; generic approvals.list/get remain Manager+.
     pub(crate) fn may_read(&self, record: &ApprovalRecord, fresh: &UserContext, department: Option<&str>) -> bool {
         if record.action_kind == crate::admin_ai::card::ACTION_KIND {
             return fresh.is_admin() && !fresh.requires_password_change()
@@ -184,6 +198,11 @@ impl ApprovalVisibility {
                 && record.payload["admin_user_id"].as_str() == Some(fresh.user_id.as_str());
         }
         if crate::google_identity::member_card::is_member_card(record) { return false; }
+        if fresh.role == UserRole::Employee {
+            return !fresh.requires_password_change() && fresh.member_key_id.is_none()
+                && fresh.origin == duduclaw_auth::ContextOrigin::DashboardSession
+                && self.owner_reader.as_deref() == Some(fresh.user_id.as_str());
+        }
         if !fresh.has_role(UserRole::Manager) || fresh.requires_password_change() { return false; }
         if !fresh.is_admin() && self.employee_requires_admin != Some(false) { return false; }
         let allowed = match dashboard_only_reader(record) {
@@ -578,3 +597,7 @@ mod admin_ai_tests {
 
     }
 }
+
+#[cfg(test)]
+#[path = "approval_visibility_owner_tests.rs"]
+mod owner_tests;
