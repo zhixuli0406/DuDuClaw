@@ -307,3 +307,123 @@ fn self_create_publish_parallel_member_limit_one() {
     assert_eq!(results.iter().filter(|r| **r == Err("self_create_member_limit".into())).count(), 1);
     assert_eq!(db.self_created_for(&member).unwrap().len(), 1);
 }
+
+fn deletion_fixture() -> (tempfile::TempDir, UserDb, crate::acl::UserContext, TemplateOpening) {
+    let (home, db, member, opening) = publish_fixture();
+    let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+    db.publish_self_created_under(&member, "sc-delete", &opening, "", &Default::default(), &seat, 0,
+        || Ok(1), |_| { publish_file(home.path(), "sc-delete"); Ok(()) }).unwrap();
+    let mut ctx = db.live_user_context(&member).unwrap().unwrap();
+    ctx.origin = crate::acl::ContextOrigin::DashboardSession;
+    (home, db, ctx, opening)
+}
+
+#[test]
+fn self_create_delete_authorization_is_current_and_owner_only() {
+    let (home, db, ctx, _) = deletion_fixture();
+    let other = db.create_user("other@test.invalid", "Other", "password123", UserRole::Employee).unwrap();
+    let mut other_ctx = db.live_user_context(&other.id).unwrap().unwrap();
+    other_ctx.origin = crate::acl::ContextOrigin::DashboardSession;
+    let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+    let refused = |candidate: &crate::acl::UserContext, agent: &str| {
+        assert!(db.delete_self_created_under(SelfCreateDeleteActor::Member(candidate), agent, &seat,
+            || panic!("unauthorized publication"), || panic!("nothing to compensate")).is_err());
+    };
+    refused(&other_ctx, "sc-delete");
+    refused(&ctx, "ordinary");
+    let mut key = ctx.clone(); key.member_key_id = Some("key".into());
+    refused(&key, "sc-delete");
+    key = ctx.clone(); key.origin = crate::acl::ContextOrigin::MemberKey;
+    refused(&key, "sc-delete");
+    db.conn().execute("UPDATE users SET avatar_agent_id='sc-delete' WHERE id=?1", [&ctx.user_id]).unwrap();
+    refused(&ctx, "sc-delete");
+    db.conn().execute("UPDATE users SET avatar_agent_id=NULL WHERE id=?1", [&ctx.user_id]).unwrap();
+    db.conn().execute("UPDATE users SET status='suspended' WHERE id=?1", [&ctx.user_id]).unwrap();
+    refused(&ctx, "sc-delete");
+    db.conn().execute("UPDATE users SET status='active', credential_epoch=credential_epoch+1 WHERE id=?1", [&ctx.user_id]).unwrap();
+    refused(&ctx, "sc-delete");
+    db.conn().execute("UPDATE users SET credential_epoch=credential_epoch-1 WHERE id=?1", [&ctx.user_id]).unwrap();
+    db.conn().execute("DELETE FROM user_agent_bindings WHERE agent_name='sc-delete'", []).unwrap();
+    refused(&ctx, "sc-delete");
+    assert!(db.self_created_for(&ctx.user_id).unwrap()[0].deleted_at.is_none());
+}
+
+#[test]
+fn self_create_delete_recounts_and_never_reuses_identity() {
+    let (home, db, ctx, opening) = deletion_fixture();
+    let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+    let path = home.path().join("agents/sc-delete/agent.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let generation = db.acl_generation().unwrap();
+    db.delete_self_created_under(SelfCreateDeleteActor::Member(&ctx), "sc-delete", &seat,
+        || std::fs::write(&path, before.replace("'active'", "'deleted'")).map_err(|e| e.to_string()),
+        || panic!("successful delete must not compensate")).unwrap();
+    assert!(db.acl_generation().unwrap() > generation);
+    assert!(db.self_created_for(&ctx.user_id).unwrap()[0].deleted_at.is_some());
+    assert!(duduclaw_core::agent_seats::seat_holders(home.path()).unwrap().is_empty());
+    assert!(db.self_create_name_used("sc-delete").unwrap());
+    assert_eq!(db.publish_self_created_under(&ctx.user_id, "sc-delete", &opening, "", &Default::default(), &seat, 1,
+        || Ok(1), |_| panic!("deleted names cannot be reused")), Err("self_create_name_taken".into()));
+    db.publish_self_created_under(&ctx.user_id, "sc-next", &opening, "", &Default::default(), &seat, 1,
+        || Ok(1), |_| { publish_file(home.path(), "sc-next"); Ok(()) }).unwrap();
+    assert_eq!(db.query_audit_log(Some(&ctx.user_id), Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+}
+
+#[test]
+fn self_create_delete_admin_can_clean_departed_owner_and_audits_actor() {
+    let (home, db, ctx, _) = deletion_fixture();
+    let admin = db.create_user("admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+    let mut admin_ctx = db.live_user_context(&admin.id).unwrap().unwrap();
+    admin_ctx.origin = crate::acl::ContextOrigin::DashboardSession;
+    db.set_user_status(&ctx.user_id, crate::UserStatus::Offboarded).unwrap();
+    db.conn().execute("DELETE FROM user_agent_bindings WHERE agent_name='sc-delete'", []).unwrap();
+    assert_eq!(duduclaw_core::agent_seats::seat_holders(home.path()).unwrap().len(), 1);
+    let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+    let path = home.path().join("agents/sc-delete/agent.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    db.delete_self_created_under(SelfCreateDeleteActor::Admin(&admin_ctx), "sc-delete", &seat,
+        || std::fs::write(&path, before.replace("'active'", "'deleted'")).map_err(|e| e.to_string()),
+        || panic!("successful delete must not compensate")).unwrap();
+    let entries = db.query_audit_log(Some(&admin.id), Some("self_create.agent_deleted"), 10).unwrap();
+    assert_eq!(entries.len(), 1);
+    let detail: serde_json::Value = serde_json::from_str(entries[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["owner_user_id"], ctx.user_id);
+    assert_eq!(detail["agent_name"], "sc-delete");
+}
+
+#[test]
+fn self_create_delete_failure_compensates_file_and_rolls_back_audit() {
+    for failure in ["audit", "publish", "recount", "commit"] {
+        let (home, db, ctx, _) = deletion_fixture();
+        if failure == "audit" {
+            db.conn().execute_batch("CREATE TRIGGER reject_delete BEFORE INSERT ON auth_audit_log
+                WHEN NEW.action='self_create.agent_deleted' BEGIN SELECT RAISE(ABORT, 'audit failed'); END;").unwrap();
+        }
+        if failure == "commit" {
+            db.conn().execute_batch("CREATE TABLE deletion_parent(id INTEGER PRIMARY KEY);
+                CREATE TABLE deletion_child(id INTEGER REFERENCES deletion_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                CREATE TRIGGER fail_delete_commit AFTER INSERT ON auth_audit_log
+                WHEN NEW.action='self_create.agent_deleted' BEGIN INSERT INTO deletion_child VALUES(1); END;").unwrap();
+        }
+        let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+        let path = home.path().join("agents/sc-delete/agent.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let generation = db.acl_generation().unwrap();
+        let compensated = std::cell::Cell::new(false);
+        assert!(db.delete_self_created_under(SelfCreateDeleteActor::Member(&ctx), "sc-delete", &seat, || {
+            assert_ne!(failure, "audit", "audit must precede publication");
+            if failure != "recount" {
+                std::fs::write(&path, before.replace("'active'", "'deleted'")).unwrap();
+            }
+            if failure == "publish" { Err("injected write error".into()) } else { Ok(()) }
+        }, || {
+            compensated.set(true);
+            std::fs::write(&path, &before).map_err(|e| e.to_string())
+        }).is_err(), "{failure}");
+        assert_eq!(compensated.get(), failure != "audit", "{failure}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(db.self_created_for(&ctx.user_id).unwrap()[0].deleted_at.is_none());
+        assert_eq!(db.acl_generation().unwrap(), generation);
+        assert!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().is_empty());
+    }
+}

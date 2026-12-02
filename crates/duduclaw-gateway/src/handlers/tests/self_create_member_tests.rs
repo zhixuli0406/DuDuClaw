@@ -84,7 +84,7 @@ async fn self_create_member_browser_only_and_explicit_authorization() {
         assert_eq!(super::super::dashboard_scope::minimum_role(method), Some(UserRole::Admin));
         error(f.h.handle(method, request(&f), &f.ctx).await);
     }
-    // The fifth method's role is reserved by the contract, but P6 owns its implementation.
+    // Deletion is enumerated but still requires a concrete target and consent.
     assert_eq!(super::super::dashboard_scope::minimum_role("me.self_create.delete"), Some(UserRole::Employee));
     assert!(super::super::gates::is_enterprise_only_method("me.self_create.delete"));
     assert!(super::super::member_contract::member_key_method("me.self_create.delete").is_none());
@@ -243,4 +243,165 @@ fn self_create_member_seat_error_conversion_discards_private_fields() {
         "seat_holders": [{"id": "private-agent"}], "message": "private-agent"});
     assert_eq!(super::super::agents_basic::member_seat_refusal_code(&refusal), "self_create_company_full");
     assert_eq!(super::super::agents_basic::member_seat_refusal_code(&json!({"message": "private-agent"})), "self_create_retry");
+}
+
+async fn delete_target(f: &Fixture) -> String {
+    payload(f.h.handle("me.self_create.create", request(f), &f.ctx).await)["agent_name"]
+        .as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn self_create_delete_confirm_quota_and_disabled_switch() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let path = f.home.path().join("agents").join(&agent).join("agent.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    for confirm in [Value::Null, json!(false), json!("true"), json!(1)] {
+        let params = json!({"agent_name": agent, "confirm": confirm});
+        assert_eq!(error(f.h.handle("me.self_create.delete", params, &f.ctx).await)["code"],
+            "self_create_confirm_required");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+    assert_eq!(error(f.h.handle("me.self_create.delete", json!({"agent_name": agent}), &f.ctx).await)["code"],
+        "self_create_confirm_required");
+    // Neither archive nor the old Admin delete RPC is available to members.
+    error(f.h.handle("agents.archive", json!({"agent_id": agent}), &f.ctx).await);
+    error(f.h.handle("agents.remove", json!({"agent_id": agent, "confirm": true}), &f.ctx).await);
+    std::fs::write(f.home.path().join("config.toml"), "[member_self_create]\nenabled=false\n").unwrap();
+    f.h.set_agent_cap_fixture(Some(1)).await;
+    assert_eq!(payload(f.h.handle("me.self_create.delete", json!({"agent_name": agent, "confirm": true}), &f.ctx).await),
+        json!({"deleted": true}));
+    let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(table["agent"]["status"].as_str(), Some("deleted"));
+    assert_eq!(table["heartbeat"]["enabled"].as_bool(), Some(false));
+    assert_eq!(table["evolution"]["enabled"].as_bool(), Some(false));
+    assert!(f.h.registry.read().await.get(&agent).is_none());
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_some());
+    assert!(f.db.self_create_name_used(&agent).unwrap());
+    assert!(duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap().is_empty());
+    let status = payload(f.h.handle("me.self_create.status", json!({}), &f.ctx).await);
+    assert_eq!(status["used"], 0);
+    assert_eq!(status["remaining"], 1);
+    assert_eq!(status["company_seats_full"], false);
+    assert_eq!(payload(f.h.handle("me.self_create.list", json!({}), &f.ctx).await)[0]["status"], "deleted");
+    error(f.h.handle("me.self_create.delete", json!({"agent_name": agent, "confirm": true}), &f.ctx).await);
+    assert_eq!(f.db.query_audit_log(Some(&f.ctx.user_id), Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+    std::fs::write(f.home.path().join("config.toml"), "[member_self_create]\nenabled=true\n").unwrap();
+    let next = delete_target(&f).await;
+    assert_ne!(next, agent);
+}
+
+#[tokio::test]
+async fn self_create_delete_rejects_other_avatar_shared_and_missing_owner() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let path = f.home.path().join("agents").join(&agent).join("agent.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let other = f.db.create_user("deleter@test.invalid", "Other", "password123", UserRole::Employee).unwrap();
+    let mut other_ctx = f.db.live_user_context(&other.id).unwrap().unwrap();
+    other_ctx.origin = ContextOrigin::DashboardSession;
+    let params = json!({"agent_name": agent, "confirm": true});
+    let denied = error(f.h.handle("me.self_create.delete", params.clone(), &other_ctx).await);
+    assert!(!denied.to_string().contains(&agent));
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    conn.execute("UPDATE users SET avatar_agent_id=?1 WHERE id=?2", rusqlite::params![agent, f.ctx.user_id]).unwrap();
+    error(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await);
+    conn.execute("UPDATE users SET avatar_agent_id=NULL WHERE id=?1", [&f.ctx.user_id]).unwrap();
+    // A self-create record alone never turns a shared employee into Personal.
+    std::fs::create_dir(f.home.path().join("agents/shared")).unwrap();
+    std::fs::write(f.home.path().join("agents/shared/agent.toml"), original.replace(&agent, "shared")).unwrap();
+    conn.execute("INSERT INTO member_self_created_agents
+        SELECT 'shared', owner_user_id, template_key, template_revision, created_at, NULL
+        FROM member_self_created_agents WHERE agent_name=?1", [&agent]).unwrap();
+    f.db.bind_agent(&f.ctx.user_id, "shared", AccessLevel::Owner).unwrap();
+    error(f.h.handle("me.self_create.delete", json!({"agent_name":"shared", "confirm":true}), &f.ctx).await);
+    conn.execute("DELETE FROM user_agent_bindings WHERE agent_name=?1", [&agent]).unwrap();
+    error(f.h.handle("me.self_create.delete", params, &f.ctx).await);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn self_create_delete_audit_failure_leaves_file_and_quota_intact() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let path = f.home.path().join("agents").join(&agent).join("agent.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_delete BEFORE INSERT ON auth_audit_log
+        WHEN NEW.action='self_create.agent_deleted' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;").unwrap();
+    error(f.h.handle("me.self_create.delete", json!({"agent_name": agent, "confirm": true}), &f.ctx).await);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_none());
+    assert_eq!(duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn self_create_delete_admin_departed_owner_and_current_role() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let admin = f.db.create_user("delete-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+    let mut ctx = f.db.live_user_context(&admin.id).unwrap().unwrap();
+    ctx.origin = ContextOrigin::DashboardSession;
+    f.db.set_user_status(&f.ctx.user_id, UserStatus::Offboarded).unwrap();
+    assert_eq!(duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap().len(), 1);
+    error(f.h.handle_agents_remove_as(json!({"agent_id":agent}), &ctx).await);
+    f.db.update_user(&admin.id, None, Some(UserRole::Employee), None).unwrap();
+    let params = json!({"agent_id":agent, "confirm":true});
+    error(f.h.handle_agents_remove_as(params.clone(), &ctx).await);
+    f.db.update_user(&admin.id, None, Some(UserRole::Admin), None).unwrap();
+    ctx = f.db.live_user_context(&admin.id).unwrap().unwrap();
+    ctx.origin = ContextOrigin::DashboardSession;
+    // Direct adapter tests isolate lifecycle from the existing dispatch step-up.
+    payload(f.h.handle_agents_remove_as(params, &ctx).await);
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_some());
+    assert!(duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap().is_empty());
+    assert_eq!(f.db.query_audit_log(Some(&admin.id), Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn self_create_delete_commit_failure_restores_exact_profile() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let path = f.home.path().join("agents").join(&agent).join("agent.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    conn.execute_batch("CREATE TABLE deletion_parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE deletion_child(id INTEGER REFERENCES deletion_parent(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_delete_commit AFTER INSERT ON auth_audit_log
+        WHEN NEW.action='self_create.agent_deleted' BEGIN INSERT INTO deletion_child VALUES(1); END;").unwrap();
+    let generation = f.db.acl_generation().unwrap();
+    error(f.h.handle("me.self_create.delete", json!({"agent_name":agent,"confirm":true}), &f.ctx).await);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    assert!(f.h.registry.read().await.get(&agent).is_some());
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_none());
+    assert_eq!(f.db.acl_generation().unwrap(), generation);
+    assert!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().is_empty());
+    assert_eq!(duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn self_create_delete_main_unknown_status_and_missing_store_refused() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let path = f.home.path().join("agents").join(&agent).join("agent.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let params = json!({"agent_name":agent,"confirm":true});
+    for (key, value) in [("role", "main"), ("status", "future-status")] {
+        let mut table: toml::Table = original.parse().unwrap();
+        table.get_mut("agent").unwrap().as_table_mut().unwrap().insert(key.into(), value.into());
+        let text = toml::to_string(&table).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        error(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+    std::fs::write(&path, &original).unwrap();
+    let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+    conn.execute_batch("DROP TABLE member_self_created_agents").unwrap();
+    error(f.h.handle("me.self_create.delete", params, &f.ctx).await);
+    let admin = f.db.create_user("missing-store-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+    let mut ctx = f.db.live_user_context(&admin.id).unwrap().unwrap();
+    ctx.origin = ContextOrigin::DashboardSession;
+    error(f.h.handle_agents_remove_as(json!({"agent_id":agent,"confirm":true}), &ctx).await);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
 }

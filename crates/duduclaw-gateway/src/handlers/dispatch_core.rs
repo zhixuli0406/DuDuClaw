@@ -165,7 +165,7 @@ impl MethodHandler {
             }
             "agents.remove" => {
                 require_admin!();
-                boxed_frame(|| self.handle_agents_remove(params)).await
+                boxed_frame(|| self.handle_agents_remove_as(params, ctx)).await
             }
             // ── WP4 off-boarding lifecycle (all admin-gated) ──
             "agents.archive" => {

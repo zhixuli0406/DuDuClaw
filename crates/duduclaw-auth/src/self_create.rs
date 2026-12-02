@@ -2,7 +2,7 @@
 //! template revision, policy, Personal ownership and seat limits before writes.
 
 use chrono::Utc;
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::user_row::bump_acl_generation;
 use crate::UserDb;
@@ -28,6 +28,49 @@ pub struct SelfCreatedAgent {
     pub template_revision: i64,
     pub created_at: String,
     pub deleted_at: Option<String>,
+}
+
+/// The operation selects the authority; request JSON cannot select Admin mode.
+pub enum SelfCreateDeleteActor<'a> {
+    Member(&'a crate::acl::UserContext),
+    Admin(&'a crate::acl::UserContext),
+}
+
+fn deletion_owner_in(conn: &Connection, actor: &SelfCreateDeleteActor<'_>, agent: &str) -> Result<String, String> {
+    let (ctx, admin) = match actor {
+        SelfCreateDeleteActor::Member(ctx) => (*ctx, false),
+        SelfCreateDeleteActor::Admin(ctx) => (*ctx, true),
+    };
+    if ctx.member_key_id.is_some() || ctx.must_change_password
+        || (!admin && ctx.origin != crate::acl::ContextOrigin::DashboardSession) {
+        return Err("self_create_ineligible".into());
+    }
+    let eligible: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1
+        AND status='active' AND must_change_password=0 AND credential_epoch=?2
+        AND ((?3 AND role='admin') OR (NOT ?3 AND role IN ('employee','manager'))))",
+        params![ctx.user_id, ctx.credential_epoch, admin], |row| row.get(0)).map_err(store_error)?;
+    if !eligible { return Err("self_create_ineligible".into()); }
+    let owner: Option<String> = conn.query_row("SELECT s.owner_user_id
+        FROM member_self_created_agents s JOIN isolation_personal_agents p
+            ON p.agent_name=s.agent_name AND p.owner_user_id=s.owner_user_id
+        WHERE s.agent_name=?1 AND s.deleted_at IS NULL
+        AND NOT EXISTS(SELECT 1 FROM users WHERE avatar_agent_id=s.agent_name)
+        AND (?3 OR (s.owner_user_id=?2 AND EXISTS(SELECT 1 FROM user_agent_bindings b
+            WHERE b.agent_name=s.agent_name AND b.user_id=?2 AND b.access_level='owner')))",
+        params![agent, ctx.user_id, admin], |row| row.get(0)).optional().map_err(store_error)?;
+    owner.ok_or_else(|| "self_create_ineligible".into())
+}
+
+fn mark_deleted_in(tx: &Transaction<'_>, actor: &str, owner: &str, agent: &str) -> Result<bool, String> {
+    let now = Utc::now().to_rfc3339();
+    let changed = tx.execute("UPDATE member_self_created_agents SET deleted_at=?1
+        WHERE agent_name=?2 AND owner_user_id=?3 AND deleted_at IS NULL", params![now, agent, owner])
+        .map_err(store_error)? == 1;
+    if changed {
+        audit(tx, actor, "self_create.agent_deleted", agent,
+            serde_json::json!({"owner_user_id": owner, "agent_name": agent}), &now)?;
+    }
+    Ok(changed)
 }
 
 fn store_error(error: rusqlite::Error) -> String {
@@ -134,6 +177,57 @@ fn require_admin_in(conn: &Connection, actor: &str) -> Result<(), String> {
 }
 
 impl UserDb {
+    /// Early refusal before profile history is touched; publication rechecks it.
+    pub fn authorize_self_created_delete(&self, actor: SelfCreateDeleteActor<'_>, agent: &str) -> Result<(), String> {
+        deletion_owner_in(&self.conn(), &actor, agent).map(|_| ())
+    }
+
+    /// Read failures must never be interpreted as an ordinary (non-self-created) AI.
+    pub fn is_self_created(&self, agent: &str) -> Result<bool, String> {
+        self.conn().query_row("SELECT EXISTS(SELECT 1 FROM member_self_created_agents WHERE agent_name=?1)",
+            [agent], |row| row.get(0)).map_err(store_error)
+    }
+
+    /// Caller holds seat -> org -> authority -> profile/lifecycle locks. Both
+    /// callbacks run under those locks. Restore the exact prior file if the
+    /// publication, recount or SQLite commit fails; never restore credentials.
+    pub fn delete_self_created_under(
+        &self, actor: SelfCreateDeleteActor<'_>, agent: &str,
+        admission: &duduclaw_core::agent_seats::SeatAdmission,
+        publish: impl FnOnce() -> Result<(), String>,
+        compensate: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.home.as_deref() != Some(admission.home()) || !duduclaw_core::is_valid_agent_id(agent) {
+            return Err("self_create_ineligible".into());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
+        let owner = deletion_owner_in(&tx, &actor, agent)?;
+        let actor_id = match actor {
+            SelfCreateDeleteActor::Member(ctx) | SelfCreateDeleteActor::Admin(ctx) => &ctx.user_id,
+        };
+        let before = duduclaw_core::agent_seats::seat_holders_in(admission.home(), &tx)
+            .map_err(|e| e.to_string())?.len();
+        if !mark_deleted_in(&tx, actor_id, &owner, agent)? { return Err("self_create_ineligible".into()); }
+        duduclaw_core::employee_incarnation::retire(&tx, agent).map_err(store_error)?;
+        let result = (|| {
+            publish()?;
+            let seats = duduclaw_core::agent_seats::seat_holders_in(admission.home(), &tx)
+                .map_err(|e| e.to_string())?;
+            if seats.len() > before || seats.iter().any(|seat| seat.id == agent) {
+                return Err("self_create_retry".into());
+            }
+            // A downgrade may already exceed the company cap. Deletion must
+            // reduce seats, not demand admission of a new one.
+            tx.commit().map_err(store_error)
+        })();
+        if let Err(error) = result {
+            compensate().map_err(|rollback| format!("self create deletion compensation failed: {rollback}; {error}"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Resolve only an authoritative Personal avatar, never the legacy primary.
     pub fn self_create_reports_to(&self, member: &str) -> Result<String, String> {
         self_create_reports_to_in(&self.conn(), member)
@@ -290,19 +384,12 @@ impl UserDb {
         self_created_for_in(&self.conn(), owner)
     }
 
-    /// Storage ownership guard only; P6 also validates Personal + Owner, avatar
-    /// exclusion and explicit confirmation before removing the live employee.
+    /// Storage-only helper. Live deletions use `delete_self_created_under` so
+    /// authorization, publication, audit and quota recount share a transaction.
     pub fn mark_deleted(&self, owner: &str, agent: &str) -> Result<bool, String> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
-        let now = Utc::now().to_rfc3339();
-        let changed = tx.execute("UPDATE member_self_created_agents SET deleted_at=?1
-            WHERE agent_name=?2 AND owner_user_id=?3 AND deleted_at IS NULL", params![now, agent, owner])
-            .map_err(store_error)? != 0;
-        if changed {
-            audit(&tx, owner, "self_create.agent_deleted", agent,
-                serde_json::json!({"owner_user_id": owner}), &now)?;
-        }
+        let changed = mark_deleted_in(&tx, owner, owner, agent)?;
         tx.commit().map_err(store_error)?;
         Ok(changed)
     }
