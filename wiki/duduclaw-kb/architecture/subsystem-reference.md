@@ -445,3 +445,11 @@ Wave-5 integration unifies 060-P6 task write-back on S-P2's `StoredCardRef` (`{k
 - `approval/owner_confirm/eligible.rs`、`approval/mail_requester.rs`、`egress_guard/mail_approval.rs`：建立、本人決定與執行重驗套用分類後政策與員工覆寫。無收件人的工具預檢僅判定是否有可用的本人確認類別，不授權執行。
 - `core/tool_effect.rs` 的兩種寄信工具仍為 `Send`；沒有直接執行或新增常設寄信授權。專用設定 RPC／UI 仍由 P14／P15 接續。
 - 本包依交辦未執行 gateway／CLI cargo，測試與實際寄送未驗證。
+
+### RM-028 P20：本人確認卡同步（2026-12-02）
+
+- `approval/chat_admin/sync.rs`：決定 lifecycle 後在背景重讀紀錄；維護流程獨立處理 RM-028，改寫已送達的卡片為純狀態文字。內容變更、本人資格或證明撤銷、逾期均停用原卡。
+- `approval/chat_admin/receipts.rs`：新增 RM-028 專用同步列舉與終止 CAS，交易內重驗 approval digest。既有 RM-143 決定查詢及 feature-off sweep 不擴大用途。原按下卡的 consumed 收據仍由轉接器處理，其他 live 收據只更新原 bot／應用程式、DM 與 message ID。
+- `approval/live_events.rs`、`approval/broker.rs`：決定、失效與文字替換觸發背景同步；網頁沿用既有授權讀取／更新，不新增內容廣播。
+- 改寫上限 15 秒；失敗輸出靜態 warn，收據保持終止，不自動重試、不回滾決定。背景同步與按下的 CAS 防止重複處理，不授予新的決定權。
+- 指定驗證：`cargo test -p duduclaw-gateway --lib approval::chat_admin::sync`。依交辦限制未在此工作樹執行 gateway／CLI cargo；真實 Telegram／Google Chat 與網頁同卡只決定一次仍待 Claude 驗收。
