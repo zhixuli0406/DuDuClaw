@@ -1,3 +1,4 @@
+import type { RedactionConsistency } from '@/lib/api';
 import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { api, type RedactionConfig, type RedactionFieldRule, type RedactionDataSource, type DbSourceSummary } from '@/lib/api';
@@ -134,6 +135,7 @@ function FieldRuleRow({
 }
 
 export function RedactionFieldRulesCard({
+  consistency = null,
   fieldRules,
   dataSources,
   categoryLabels,
@@ -142,6 +144,7 @@ export function RedactionFieldRulesCard({
   sourceFilterLabel = null,
   onClearSourceFilter,
 }: {
+  consistency?: RedactionConsistency | null;
   fieldRules: Array<RedactionFieldRule>;
   dataSources: RedactionDataSource[];
   /** `RedactionConfig.category_labels` (DESIGN-redaction-ner-and-custom-
@@ -295,6 +298,7 @@ export function RedactionFieldRulesCard({
       {panel?.type === 'form' && panel.ruleId === null && (
         <div className="mb-3">
           <FieldRuleFormPanel
+            consistency={consistency}
             isNew
             form={form}
             onChange={setForm}
@@ -325,6 +329,7 @@ export function RedactionFieldRulesCard({
             <div key={rule.id}>
               {panel?.type === 'form' && panel.ruleId === rule.id ? (
                 <FieldRuleFormPanel
+            consistency={consistency}
                   isNew={false}
                   form={form}
                   onChange={setForm}

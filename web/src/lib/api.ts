@@ -5213,9 +5213,35 @@ export interface RedactionProfileInfo {
   requires_model?: boolean;
 }
 
-export type RedactionRestoreArgs = 'restore' | 'passthrough' | 'deny';
+export type RedactionConsistencyScope = 'employee' | 'organization';
+export interface RedactionConsistency {
+  categories: string[];
+  scope: RedactionConsistencyScope;
+  organization_ack?: { by: string; at: string } | null;
+}
+export interface RedactionConsistencyState {
+  consistency: RedactionConsistency;
+  effective_scope: RedactionConsistencyScope;
+  hash: string;
+  risk_notice: string;
+}
+export interface RedactionConsistencyInput {
+  expected_hash: string;
+  scope: RedactionConsistencyScope;
+  categories: string[];
+  acknowledge_risk?: string;
+}
+export interface RedactionConsistencyResult {
+  success: boolean;
+  applied: boolean;
+  hash: string;
+  consistency: RedactionConsistency;
+}
+
+export type RedactionRestoreArgs = 'restore' | 'user_supplied' | 'passthrough' | 'deny';
 
 export interface RedactionEgressRule {
+  restore_form?: 'original' | 'normalized';
   restore_args: RedactionRestoreArgs;
   audit_reveal: boolean;
 }
@@ -9983,6 +10009,11 @@ export const api = {
     kokoroInstall: () => client.call('voice.kokoro_install') as Promise<{ started: boolean }>,
   },
   redaction: {
+    consistency: {
+      get: () => client.call('redaction.consistency.get') as Promise<RedactionConsistencyState>,
+      set: (fields: RedactionConsistencyInput) =>
+        client.call('redaction.consistency.set', { ...fields }) as Promise<RedactionConsistencyResult>,
+    },
     get: () => client.call('redaction.get') as Promise<RedactionConfig>,
     update: (fields: RedactionUpdate) =>
       client.call('redaction.update', { ...fields }) as Promise<{

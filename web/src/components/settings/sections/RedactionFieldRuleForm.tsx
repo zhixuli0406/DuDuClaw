@@ -1,9 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useAuthStore } from '@/stores/auth-store';
+import type { RedactionConsistency } from '@/lib/api';
+import { BUILTIN_CONSISTENCY_CATEGORIES, fieldRuleCategoryDefault, isBuiltinConsistencyCategory } from './redactionConsistency';
+import { useEffect, useId, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Plus, Trash2, AlertTriangle, Loader2 } from 'lucide-react';
 import { api, type RedactionRestoreScope, type RedactionDataSource, type DbSourceTable, type DbSourceSummary } from '@/lib/api';
 import {
   Button,
+  Switch,
   Input,
   Select,
   SelectTrigger,
@@ -35,30 +39,9 @@ import {
 // Mode switch (資料表欄位 / JSON 路徑) preserves id/category/restoreScope/
 // priority across a switch — only the mode-specific fields reset.
 
-const KNOWN_FIELD_RULE_CATEGORIES = [
-  'DB_FIELD',
-  'CRM_NOTE',
-  'TW_ID',
-  'TW_MOBILE',
-  'TW_LANDLINE',
-  'TW_NHI',
-  'TW_BIZ_ID',
-  'EMAIL',
-  'CREDIT_CARD',
-  'IBAN',
-  'SWIFT_BIC',
-  'IPV4',
-  'JWT',
-  'PEM_PRIVATE_KEY',
-  'AWS_ACCESS_KEY',
-  'GITHUB_TOKEN',
-  'GITLAB_PAT',
-  'SLACK_TOKEN',
-  'ANTHROPIC_KEY',
-  'OPENAI_KEY',
-] as const;
+const KNOWN_FIELD_RULE_CATEGORIES = BUILTIN_CONSISTENCY_CATEGORIES;
 
-function CategoryPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function CategoryPicker({ value, onChange, builtinsUnavailable }: { value: string; onChange: (v: string) => void; builtinsUnavailable: boolean }) {
   const intl = useIntl();
   const known = (KNOWN_FIELD_RULE_CATEGORIES as readonly string[]).includes(value);
   return (
@@ -67,14 +50,14 @@ function CategoryPicker({ value, onChange }: { value: string; onChange: (v: stri
         value={known ? value : '__custom__'}
         onValueChange={(v) => onChange(v === null || v === '__custom__' ? '' : v)}
       >
-        <SelectTrigger className="w-full">
+        <SelectTrigger className="w-full" aria-label={intl.formatMessage({ id: 'redaction.fieldRules.form.category.label' })}>
           <SelectValue>
             {known ? categoryLabel(intl, value) : intl.formatMessage({ id: 'redaction.profile.custom' })}
           </SelectValue>
         </SelectTrigger>
         <SelectContent>
           {KNOWN_FIELD_RULE_CATEGORIES.map((c) => (
-            <SelectItem key={c} value={c}>{categoryLabel(intl, c)}</SelectItem>
+            <SelectItem key={c} value={c} disabled={builtinsUnavailable}>{categoryLabel(intl, c)}</SelectItem>
           ))}
           <SelectItem value="__custom__">{intl.formatMessage({ id: 'redaction.profile.custom' })}</SelectItem>
         </SelectContent>
@@ -140,6 +123,7 @@ function RestoreScopePicker({
 }
 
 export function FieldRuleFormPanel({
+  consistency = null,
   isNew,
   form,
   onChange,
@@ -151,6 +135,7 @@ export function FieldRuleFormPanel({
   dbSourceNames,
   dbSources,
 }: {
+  consistency?: RedactionConsistency | null;
   isNew: boolean;
   form: FieldRuleFormState;
   onChange: (next: FieldRuleFormState) => void;
@@ -169,6 +154,9 @@ export function FieldRuleFormPanel({
 }) {
   const intl = useIntl();
   const t = (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values);
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
+  const consistencyLabelId = useId();
+  const consistencyKnown = !isNew || !isBuiltinConsistencyCategory(form.category) || consistency !== null;
   const freeForm = isFreeFormSource(form.source, dataSources);
   const errors = validateFieldRuleForm(form, isNew, dataSources);
   const [attempted, setAttempted] = useState(false);
@@ -222,6 +210,7 @@ export function FieldRuleFormPanel({
   const handleSave = () => {
     setAttempted(true);
     if (Object.keys(errors).length > 0) return;
+    if (!consistencyKnown) return;
     onSave();
   };
 
@@ -254,9 +243,26 @@ export function FieldRuleFormPanel({
           {attempted && errors.id && <p className="text-xs text-destructive">{t('redaction.fieldRules.form.error.id')}</p>}
         </FieldBlock>
         <FieldBlock label={t('redaction.fieldRules.form.category.label')} description={t('redaction.fieldRules.form.category.hint')}>
-          <CategoryPicker value={form.category} onChange={(category) => onChange({ ...form, category })} />
+          <CategoryPicker builtinsUnavailable={isNew && !consistency} value={form.category} onChange={(category) => onChange({
+            ...form, category,
+            ...(isNew ? { crossSessionStable: fieldRuleCategoryDefault(category, consistency) ?? false } : {}),
+          })} />
+          {isBuiltinConsistencyCategory(form.category) && <p className="mt-1.5 text-xs text-muted-foreground">{t('redaction.consistency.normalization')}</p>}
         </FieldBlock>
       </div>
+
+      {isAdmin && <div className="space-y-1.5">
+        <label className="flex items-center justify-between gap-3 text-sm">
+          <span id={consistencyLabelId}>{t('redaction.consistency.fieldSwitch')}</span>
+          <Switch aria-labelledby={consistencyLabelId} checked={form.crossSessionStable}
+            disabled={saving || (isNew && isBuiltinConsistencyCategory(form.category) && !consistencyKnown)}
+            onCheckedChange={(value) => {
+              if (saving || (isNew && isBuiltinConsistencyCategory(form.category) && !consistencyKnown)) return;
+              onChange({ ...form, crossSessionStable: value });
+            }} />
+        </label>
+        {!consistencyKnown && <p role="status" className="text-xs text-destructive">{t('redaction.consistency.fieldUnavailable')}</p>}
+      </div>}
 
       {form.mode === 'db_field' ? (
         <>
