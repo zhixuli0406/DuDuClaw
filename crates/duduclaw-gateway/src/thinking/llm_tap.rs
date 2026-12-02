@@ -1,5 +1,6 @@
 //! A read-only [`ChatProvider`] decorator that reports a tool loop's
-//! reasoning as thinking events.
+//! reasoning as thinking events, interim text as gated narration, and tool
+//! boundaries through the sink step channel.
 //!
 //! Wraps the provider a `duduclaw-llm` tool loop calls (openai-compat
 //! runtime, operator Direct-API loop). It never changes a request or the
@@ -17,12 +18,14 @@
 //!   text) are reported as they arrive, and the stream's final
 //!   [`StreamEvent::Done`] response is what the loop gets.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use duduclaw_llm::{ChatProvider, ChatRequest, ChatResponse, ContentPart, LlmError, StreamEvent};
+use duduclaw_llm::{ChatProvider, ChatRequest, ChatResponse, ContentPart, LlmError, StopReason, StreamEvent};
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+
+use crate::channel_reply::{StepEvent, StepPhase, summarize_tool_input};
 
 use super::event::ThinkingKind;
 use super::recorder::Recorder;
@@ -36,6 +39,7 @@ pub struct ReasoningTap<P> {
     /// One recorder for the whole loop, so block ids stay unique across
     /// rounds.
     rec: Mutex<Recorder>,
+    process: Arc<LoopProcess>,
 }
 
 impl<P> ReasoningTap<P> {
@@ -52,6 +56,7 @@ impl<P> ReasoningTap<P> {
             text_kind,
             live,
             rec: Mutex::new(rec),
+            process: Arc::new(LoopProcess::default()),
         }
     }
 
@@ -125,6 +130,7 @@ impl<P> ReasoningTap<P> {
                     if !live_text {
                         self.report_parts(&resp);
                     }
+                    self.process.report(&resp);
                     return Ok(with_estimated_usage(req, resp));
                 }
                 _ => {}
@@ -153,6 +159,55 @@ impl<P> ReasoningTap<P> {
         }
         rec.delta(delta);
         true
+    }
+}
+
+/// Side-channel state only: never edits provider responses or arguments.
+#[derive(Default)]
+struct LoopProcess {
+    pending: Mutex<Vec<StepEvent>>,
+}
+
+impl LoopProcess {
+    fn end_steps(&self) {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        for mut step in pending {
+            step.phase = StepPhase::End;
+            step.summary = None;
+            step.ts_ms = super::now_ms();
+            super::emit_step(step);
+        }
+    }
+
+    fn report(&self, response: &ChatResponse) {
+        if response.stop != StopReason::ToolUse {
+            return;
+        }
+        for part in &response.parts {
+            if let ContentPart::Text(text) = part {
+                super::emit_narration(text, "tool_loop");
+            }
+        }
+        for part in &response.parts {
+            if let ContentPart::ToolCall { name, args, .. } = part {
+                let step = StepEvent {
+                    phase: StepPhase::Start,
+                    tool: name.clone(),
+                    summary: summarize_tool_input(&serde_json::json!({"input": args})),
+                    // Calls in one response are siblings, not nested calls.
+                    depth: 0,
+                    ts_ms: super::now_ms(),
+                };
+                self.pending.lock().unwrap_or_else(|p| p.into_inner()).push(step.clone());
+                super::emit_step(step);
+            }
+        }
+    }
+}
+
+impl<P> Drop for ReasoningTap<P> {
+    fn drop(&mut self) {
+        self.process.end_steps();
     }
 }
 
@@ -196,6 +251,7 @@ impl<P: ChatProvider> ChatProvider for ReasoningTap<P> {
     }
 
     async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
+        self.process.end_steps();
         crate::isolation_readiness::check_execution().map_err(LlmError::InvalidRequest)?;
         if self.live && super::policy().wants_live() {
             match self.inner.stream(req).await {
@@ -215,6 +271,7 @@ impl<P: ChatProvider> ChatProvider for ReasoningTap<P> {
         crate::isolation_readiness::check_execution().map_err(LlmError::InvalidRequest)?;
         let resp = self.inner.complete(req).await?;
         self.report_parts(&resp);
+        self.process.report(&resp);
         Ok(resp)
     }
 
@@ -222,9 +279,16 @@ impl<P: ChatProvider> ChatProvider for ReasoningTap<P> {
         &self,
         req: &ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
+        self.process.end_steps();
         crate::isolation_readiness::check_execution().map_err(LlmError::InvalidRequest)?;
-        // The tool loops only call `complete()`; pass through untouched.
-        self.inner.stream(req).await
+        let process = Arc::clone(&self.process);
+        let stream = self.inner.stream(req).await?;
+        Ok(Box::pin(stream.map(move |event| {
+            if let Ok(StreamEvent::Done(response)) = &event {
+                process.report(response);
+            }
+            event
+        })))
     }
 }
 

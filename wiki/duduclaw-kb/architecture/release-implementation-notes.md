@@ -30,6 +30,21 @@ set 要求 `expected_hash`，經共用設定提交流程保留註解與其他鍵
 - 舊訊息／舊任務沒有可靠 turn 關聯時不猜測；獨立儲存的 gateway task 寫回參照仍可在來源 session 與權限驗證後還原。`owner_confirm` 尚未存在於本分支，沒有新增替代授權；後續該模組落地時需接上主人可讀判斷。S-P3 卡片元件與 060 寫回呼叫端不屬本包。
 - 未驗證：依交辦不執行 cargo／cargo fmt；`web/node_modules` 不存在，未安裝依賴或執行 Vitest；編譯、實際重載及 B2 安全審查待整合端進行。
 - 目標測試：`cargo test -p duduclaw-gateway --lib chat_history`、`cargo test -p duduclaw-gateway --lib approval::turn_origin`、`cargo test -p duduclaw-gateway --lib session_card_ref_column_migration_idempotent`、`cargo test -p duduclaw-gateway --lib other_users_session_never_returns_cards`；前端在 `web/`：`npx vitest run src/stores/chat-store.test.ts -t historyToMessages`。
+## v1.87 work package 174-P6 — tool loop producer（未發版）
+
+- `thinking/llm_tap.rs`：`ReasoningTap` 在非串流回應、live `complete()` 的 `Done` 及直接 `stream()` 的 `Done`，只針對 `stop == ToolUse` 的 Text parts 呼叫 `thinking::emit_narration(..., "tool_loop")`；最終答案及尚未確定 stop reason 的串流 delta 不產生說明。
+- 同一回應的 ToolCall 各送一個深度 0 的 Step start，參數摘要重用 `summarize_tool_input`，經 sink 的 `mask_secretish`／`sanitize::mask_text` 後轉送。下一次 complete／stream 開始或 tap drop 時送 Step end。無 sink 時不送事件；widget 訪客沿用既有無 sink／WebChat frame 過濾。
+- `runtime/openai_compat.rs` 與 `channel_reply/direct_api.rs` 原已建構此 tap，無須新增建構參數。producer 只讀回應，不改 parts、Reasoning signature、工具參數或 stop reason；原有 live stream 缺 usage 時的估算行為維持。
+- `thinking/llm_tap_tests.rs` 新增假 provider 測試：一段說明＋兩個 start、下一輪兩個 end、drop 收尾、摘要遮罩與 CJK／emoji、完整回應保留（含簽章）、三種呼叫方式的最終答案不產生說明、無 sink 不產生步驟。既有測試保留。
+
+本 worktree 依交辦不執行 gateway／cli cargo、不跑 cargo fmt、不提交；未修改 `duduclaw-llm`。新增及既有 Rust 測試均未執行，未聲稱編譯通過。交整合者執行的精確命令：
+
+```sh
+cargo test -p duduclaw-gateway thinking::llm_tap
+```
+
+尚未驗證：上述測試與編譯、實際 OpenAI 相容／Direct-API 工具回合、widget WebSocket 實際隔離。時間軸紀錄與保存屬 P7／P8；待網頁時間軸交付才更新 CHANGELOG。
+
 
 ## Unreleased — MCP／autopilot 通知留痕（165-P5）
 
