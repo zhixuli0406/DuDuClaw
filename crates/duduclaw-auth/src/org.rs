@@ -234,8 +234,8 @@ const TEAM_CTE: &str = "WITH RECURSIVE team(id, depth) AS (
 /// Native Linux isolation (v1.81 P1): an agent with an
 /// `isolation_personal_agents` mirror row is a Personal employee and relays
 /// nothing to anyone above its owner — a manager gets no derived access to a
-/// subordinate's Personal employee. Only protected installs write mirror rows,
-/// so other installs are unchanged. A missing mirror table is an error (the
+/// subordinate's Personal employee. Since v1.85, avatars write mirror rows in
+/// every mode. A missing mirror table is an error (the
 /// caller narrows), never "no Personal employees".
 pub fn team_grants_on(
     conn: &Connection,
