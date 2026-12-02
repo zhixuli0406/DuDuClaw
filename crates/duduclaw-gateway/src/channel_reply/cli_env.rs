@@ -831,29 +831,6 @@ pub(super) async fn spawn_claude_cli_with_env(
                                 if let Some(text) = text {
                                     crate::thinking::emit_narration(&text, "claude_cli");
                                 }
-                                // G12: persist the Start boundary (tool name +
-                                // the same CJK-capped args summary the live
-                                // step tree shows). End boundaries add no
-                                // transcript value and are not persisted.
-                                // TodoWrite is persisted separately as a richer
-                                // `todo_update` event (board snapshot) — skip it
-                                // here so the transcript doesn't show two cards
-                                // (a bare tool_step + the board) for one call.
-                                if step.phase == StepPhase::Start && step.tool != "TodoWrite" {
-                                    if let (Some(store), Some(key)) =
-                                        (step_store.as_deref(), step_session_key.as_deref())
-                                    {
-                                        step_seq += 1;
-                                        store.append_best_effort(
-                                            &step_agent_id,
-                                            key,
-                                            crate::run_steps::KIND_TOOL_STEP,
-                                            &step.tool,
-                                            step.summary.as_deref().unwrap_or(""),
-                                            step_seq,
-                                        );
-                                    }
-                                }
                                 let obs = crate::trajectory_guard::ToolStep::from(&step);
                                 for sig in traj_guard.observe_step(&obs) {
                                     if sig.severity == crate::trajectory_guard::Severity::High {
@@ -875,9 +852,12 @@ pub(super) async fn spawn_claude_cli_with_env(
                                         }
                                     }
                                 }
-                                if let Some(cb) = on_progress {
-                                    cb(ProgressEvent::Step(step));
-                                }
+                                // Gate before either persistence or delivery;
+                                // runs.get must replay exactly the live metadata.
+                                crate::thinking::emit_step_and_persist(
+                                    step, step_store.as_deref(), step_session_key.as_deref(),
+                                    &step_agent_id, &mut step_seq, on_progress,
+                                );
                             }
 
                             // L5 §14: count real invocations of approved custom

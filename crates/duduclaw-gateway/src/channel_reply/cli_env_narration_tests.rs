@@ -32,7 +32,9 @@ async fn collect(events: &[Value], level: SinkLevel, valid_contract: bool) -> Ve
         Some(Arc::new(cb)),
         SinkCtx { home: home.path().to_path_buf(), agent_id: "agnes".into(), redaction: None },
     ));
+    let store = crate::run_steps::RunStepStore::open(home.path()).unwrap();
     crate::thinking::scope_turn(Some(sink), async {
+        let mut seq = 0;
         let mut narration = ClaudeNarration::default();
         let mut steps = StepTracker::new();
         let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
@@ -41,12 +43,26 @@ async fn collect(events: &[Value], level: SinkLevel, valid_contract: bool) -> Ve
             if thinking.observe(event) == crate::thinking::claude_stream::Flow::Consumed { continue; }
             for (text, step) in narration.steps(event, &mut steps) {
                 if let Some(text) = text { crate::thinking::emit_narration(&text, "claude_cli"); }
-                crate::thinking::emit_step(step);
+                crate::thinking::emit_step_and_persist(
+                    step, Some(&store), Some("webchat:step-test"), "agnes", &mut seq, None,
+                );
             }
         }
         thinking.finish();
     }).await;
-    Arc::try_unwrap(got).ok().unwrap().into_inner().unwrap()
+    let events = Arc::try_unwrap(got).ok().unwrap().into_inner().unwrap();
+    let rows = store.recent_for_session("webchat:step-test", 100).unwrap();
+    let steps: Vec<_> = events.iter().filter_map(|event| match event {
+        ProgressEvent::Step(step) if step.phase == StepPhase::Start && step.tool != "TodoWrite" => Some(step),
+        _ => None,
+    }).collect();
+    assert_eq!(rows.len(), steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let row = rows.iter().find(|row| row.seq == index as i64 + 1).unwrap();
+        assert_eq!(row.label, step.tool);
+        assert_eq!(row.payload_preview, step.summary.as_deref().unwrap_or(""));
+    }
+    events
 }
 
 fn shape(events: &[ProgressEvent]) -> Vec<String> {

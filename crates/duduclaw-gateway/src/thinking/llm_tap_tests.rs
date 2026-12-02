@@ -517,6 +517,28 @@ fn process_request() -> ChatRequest {
 }
 
 #[tokio::test]
+async fn tool_loop_step_summary_producer_cap_withholds_oversized_args() {
+    let home = process_home();
+    let (sink, got) = sink_at(SinkLevel::Summary, home.path());
+    scope_turn(Some(sink), async {
+        let process = LoopProcess::default();
+        let mut response = resp(vec![ContentPart::ToolCall {
+            id: "call".into(), name: "search".into(),
+            args: serde_json::json!({"query": "x".repeat(crate::channel_reply::STEP_SUMMARY_MAX_BYTES + 1)}),
+        }]);
+        response.stop = StopReason::ToolUse;
+        process.report(&response, &process_request());
+        assert!(process.pending.lock().unwrap()[0].summary.is_none(),
+            "retained producer state must be bounded before the sink gate");
+        process.end_steps();
+    }).await;
+    let events = got.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| matches!(event, ProgressEvent::Step(step)
+        if step.tool == "search" && step.summary.is_none())));
+}
+
+#[tokio::test]
 async fn tool_loop_step_outbound_gate_checks_names_and_full_args_in_all_modes() {
     for mode in 0..3 {
         let home = process_home();

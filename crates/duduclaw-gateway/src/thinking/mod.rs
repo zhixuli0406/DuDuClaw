@@ -35,6 +35,7 @@ pub mod producers;
 pub mod recorder;
 pub mod sanitize;
 mod step;
+pub(crate) use step::emit_step_and_persist;
 pub mod think_tags;
 
 use std::collections::HashMap;

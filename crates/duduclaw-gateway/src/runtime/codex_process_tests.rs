@@ -162,6 +162,22 @@ async fn codex_step_outbound_gate_checks_full_command_and_ignores_model_name() {
 }
 
 #[tokio::test]
+async fn codex_step_summary_producer_cap_withholds_oversized_command() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = sink(home.path());
+    thinking::scope_turn(Some(sink), async {
+        thinking::set_step_tools(["shell"]);
+        let event = serde_json::json!({"type":"item.started", "item": {
+            "type":"command_execution",
+            "command":"x".repeat(crate::channel_reply::STEP_SUMMARY_MAX_BYTES + 1),
+        }});
+        CodexOutput::default().stdout_bytes(format!("{event}\n").as_bytes());
+    }).await;
+    assert!(matches!(&got.lock().unwrap()[0], ProgressEvent::Step(s)
+        if s.tool == "shell" && s.summary.is_none()));
+}
+
+#[tokio::test]
 async fn codex_narration_checks_split_producer_events() {
     for (first, second) in thinking::split_narration_fixtures() {
         let home = tempfile::tempdir().unwrap();

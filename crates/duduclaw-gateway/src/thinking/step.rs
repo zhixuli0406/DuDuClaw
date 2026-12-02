@@ -2,10 +2,45 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{ThinkingSink, narration, sanitize};
-use crate::channel_reply::{ProgressEvent, StepEvent};
+use crate::channel_reply::{ProgressCallback, ProgressEvent, StepEvent, StepPhase};
 
 const TOOL_CHARS: usize = 80;
 const SUMMARY_CHARS: usize = 120;
+
+/// Gate once, then persist and forward the same event. Persistence must also
+/// fail closed when no turn sink (and therefore no trusted inventory) exists.
+pub(crate) fn emit_step_and_persist(
+    mut event: StepEvent,
+    store: Option<&crate::run_steps::RunStepStore>,
+    session_key: Option<&str>,
+    agent_id: &str,
+    seq: &mut i64,
+    fallback: Option<&ProgressCallback>,
+) {
+    let sink = super::THINKING_SINK.try_with(std::sync::Arc::clone).ok();
+    if let Some(sink) = &sink {
+        event = sink.gate_step(event);
+    } else {
+        event.tool = "unknown".to_string();
+        event.summary = None;
+    }
+    // TodoWrite has its own board snapshot; end boundaries add no preview.
+    if event.phase == StepPhase::Start && event.tool != "TodoWrite" {
+        if let (Some(store), Some(key)) = (store, session_key) {
+            *seq += 1;
+            store.append_best_effort(
+                agent_id, key, crate::run_steps::KIND_TOOL_STEP,
+                &event.tool, event.summary.as_deref().unwrap_or(""), *seq,
+            );
+        }
+    }
+    // Use the sink's original callback: the installed wrapper would gate again.
+    let forward = match &sink {
+        Some(sink) => sink.forward.as_deref(),
+        None => fallback,
+    };
+    if let Some(forward) = forward { forward(ProgressEvent::Step(event)); }
+}
 
 #[derive(Default)]
 pub(super) struct StepState {
@@ -23,7 +58,12 @@ impl ThinkingSink {
 
     /// Preserve the boundary even when identity, inventory or rules are absent.
     /// The callback receives only gated metadata, including at Off/Signal.
-    pub fn emit_step(&self, mut event: StepEvent) {
+    pub fn emit_step(&self, event: StepEvent) {
+        let event = self.gate_step(event);
+        if let Some(forward) = &self.forward { forward(ProgressEvent::Step(event)); }
+    }
+
+    fn gate_step(&self, mut event: StepEvent) -> StepEvent {
         let agent = narration::answering_agent(self);
         let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(String, Option<String>, Vec<String>), ()> {
             let agent = agent.as_ref().map_err(|_| ())?;
@@ -71,6 +111,6 @@ impl ThinkingSink {
                 duduclaw_security::audit::log_contract_violation(&self.ctx.home, &agent, &rules);
             }
         }
-        if let Some(forward) = &self.forward { forward(ProgressEvent::Step(event)); }
+        event
     }
 }

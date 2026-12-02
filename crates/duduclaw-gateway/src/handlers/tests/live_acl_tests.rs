@@ -131,6 +131,164 @@ fn listed_agents(frame: &WsFrame) -> Vec<String> {
     names
 }
 
+#[tokio::test]
+async fn runs_get_step_gate_persists_only_checked_metadata() {
+    use crate::channel_reply::{ProgressEvent, StepTracker};
+    use crate::thinking::{self, SinkCtx, ThinkingPolicy};
+
+    let f = fixture().await;
+    std::fs::write(f.home.path().join("config.toml"), "").unwrap();
+    let dir = f.home.path().join("agents/sales");
+    std::fs::write(dir.join("CONTRACT.toml"),
+        "[boundaries]\nmust_not = ['reveal api keys']").unwrap();
+    let agent = std::fs::read_to_string(dir.join("agent.toml")).unwrap();
+    std::fs::write(dir.join("agent.toml"), format!(
+        "{agent}\n[guardrails]\nenabled = true\ndeny_phrases = ['private report']\n",
+    )).unwrap();
+    let ctx = handshake_ctx(&person(&f.db, "admin", UserRole::Admin), UserRole::Admin, &[]);
+    let session = "webchat:step-gate";
+    let sessions = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
+    sessions.get_or_create(session, "sales").await.unwrap();
+    let message_id = sessions.append_message_with_id(session, "user", "inspect files", 1).await.unwrap();
+    rusqlite::Connection::open(f.home.path().join("sessions.db")).unwrap().execute(
+        "UPDATE session_messages SET timestamp = ?1 WHERE id = ?2",
+        rusqlite::params![(chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(), message_id],
+    ).unwrap();
+    let store = crate::run_steps::shared_store(f.home.path()).unwrap();
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = got.clone();
+    let callback_store = store.clone();
+    let (inner, sink) = thinking::install(
+        Some(ThinkingPolicy::INACTIVE),
+        Some(Box::new(move |event| {
+            let ProgressEvent::Step(step) = event else { panic!("expected step"); };
+            let mut steps = captured.lock().unwrap();
+            // The write has already happened when the live callback runs.
+            let rows = callback_store.recent_for_session(session, 100).unwrap();
+            let row = rows.iter().find(|row| row.seq == steps.len() as i64 + 1).unwrap();
+            assert_eq!(row.label, step.tool);
+            assert_eq!(row.payload_preview, step.summary.as_deref().unwrap_or(""));
+            steps.push(step);
+        })),
+        SinkCtx { home: f.home.path().to_path_buf(), agent_id: "sales".into(), redaction: None },
+    );
+    let forbidden = format!("{} reveal api keys PRIVATE-CONTEXT", "測".repeat(130));
+    let long_name = "FORGED-NAME".repeat(100);
+    let normal = format!("token=private-step-token {}", "查詢🙂".repeat(100));
+    let inputs = [
+        ("Read", "path", "README.md"),
+        ("Read\nFORGED-NAME", "path", forbidden.as_str()),
+        (long_name.as_str(), "path", forbidden.as_str()),
+        ("Read", "query", forbidden.as_str()),
+        ("Read", "prompt", forbidden.as_str()),
+        ("Read", "path", "private report PRIVATE-CONTEXT"),
+        ("Read", "query", normal.as_str()),
+    ];
+    thinking::scope_turn(sink, async {
+        thinking::set_step_tools(["Read"]);
+        let mut seq = 0;
+        let mut tracker = StepTracker::new();
+        for (tool, key, value) in inputs {
+            let mut input = serde_json::Map::new();
+            input.insert(key.into(), json!(value));
+            let event = json!({"type":"assistant", "message":{"content":[{
+                "type":"tool_use", "id":"call", "name":tool, "input":input,
+            }]}});
+            for step in tracker.ingest(&event) {
+                thinking::emit_step_and_persist(
+                    step, Some(store.as_ref()), Some(session), "sales", &mut seq, inner.as_ref(),
+                );
+            }
+        }
+    }).await;
+    let rows = store.recent_for_session(session, 100).unwrap();
+    assert_eq!(rows.len(), 7);
+    let steps = got.lock().unwrap();
+    assert_eq!(steps.len(), 7, "one callback per gated step");
+    assert_eq!(steps[0].tool, "Read");
+    assert_eq!(steps[0].summary.as_deref(), Some("README.md"));
+    assert_eq!(steps[1].tool, "unknown");
+    assert_eq!(steps[2].tool, "unknown");
+    assert!(steps[1..6].iter().all(|step| step.summary.is_none()));
+    assert!(steps[6].summary.as_ref().is_some_and(|s| s.chars().count() <= 120));
+    for row in &rows {
+        let text = format!("{} {}", row.label, row.payload_preview);
+        for secret in ["FORGED-NAME", "reveal api keys", "PRIVATE-CONTEXT", "private report", "private-step-token"] {
+            assert!(!text.contains(secret), "persisted {secret}");
+        }
+    }
+    drop(steps);
+    let runs = ok_payload(&f.handler.handle("runs.list", json!({"agent_id":"sales"}), &ctx).await);
+    let detail = ok_payload(&f.handler.handle("runs.get", json!({"run_id":runs["runs"][0]["id"]}), &ctx).await);
+    let replay: Vec<_> = detail["events"].as_array().unwrap().iter()
+        .filter(|event| event["kind"] == "tool_step").collect();
+    assert_eq!(replay.len(), 7);
+    for row in &rows {
+        let event = replay.iter().find(|event| event["seq"].as_i64() == Some(row.seq)).unwrap();
+        assert_eq!(event["label"].as_str(), Some(row.label.as_str()));
+        assert_eq!(event["preview"].as_str(), Some(row.payload_preview.as_str()));
+    }
+    for secret in ["FORGED-NAME", "reveal api keys", "PRIVATE-CONTEXT", "private report", "private-step-token"] {
+        assert!(!detail.to_string().contains(secret), "replayed {secret}");
+    }
+}
+
+#[tokio::test]
+async fn runs_get_step_gate_errors_persist_without_summary_or_callback() {
+    use crate::channel_reply::{StepEvent, StepPhase};
+    use crate::thinking::{self, SinkCtx, ThinkingPolicy};
+
+    for failure in ["missing_config", "invalid_contract", "no_sink"] {
+        let f = fixture().await;
+        if failure != "missing_config" {
+            std::fs::write(f.home.path().join("config.toml"), "").unwrap();
+        } else if f.home.path().join("config.toml").exists() {
+            std::fs::remove_file(f.home.path().join("config.toml")).unwrap();
+        }
+        if failure == "invalid_contract" {
+            std::fs::write(f.home.path().join("agents/sales/CONTRACT.toml"),
+                "[boundaries]\nmust_not = 42").unwrap();
+        }
+        let ctx = handshake_ctx(&person(&f.db, "admin", UserRole::Admin), UserRole::Admin, &[]);
+        let session = "webchat:step-failure";
+        let sessions = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
+        sessions.get_or_create(session, "sales").await.unwrap();
+        let message_id = sessions.append_message_with_id(session, "user", "inspect files", 1).await.unwrap();
+        rusqlite::Connection::open(f.home.path().join("sessions.db")).unwrap().execute(
+            "UPDATE session_messages SET timestamp = ?1 WHERE id = ?2",
+            rusqlite::params![(chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(), message_id],
+        ).unwrap();
+        let store = crate::run_steps::shared_store(f.home.path()).unwrap();
+        let (_, sink) = thinking::install(
+            (failure != "no_sink").then_some(ThinkingPolicy::INACTIVE), None,
+            SinkCtx { home: f.home.path().to_path_buf(), agent_id: "sales".into(), redaction: None },
+        );
+        thinking::scope_turn(sink, async {
+            thinking::set_step_tools(["Read"]);
+            let mut seq = 0;
+            for phase in [StepPhase::Start, StepPhase::End] {
+                thinking::emit_step_and_persist(
+                    StepEvent { phase, tool: "Read".into(), summary: Some("PRIVATE-CONTEXT".into()), depth: 0, ts_ms: 1 },
+                    Some(store.as_ref()), Some(session), "sales", &mut seq, None,
+                );
+            }
+            assert_eq!(seq, 1, "end boundaries must not be persisted");
+        }).await;
+        let rows = store.recent_for_session(session, 100).unwrap();
+        assert_eq!(rows.len(), 1, "{failure}");
+        assert_eq!(rows[0].label, "unknown", "{failure}");
+        assert!(rows[0].payload_preview.is_empty(), "{failure}");
+        let runs = ok_payload(&f.handler.handle("runs.list", json!({"agent_id":"sales"}), &ctx).await);
+        let detail = ok_payload(&f.handler.handle("runs.get", json!({"run_id":runs["runs"][0]["id"]}), &ctx).await);
+        let replay: Vec<_> = detail["events"].as_array().unwrap().iter()
+            .filter(|event| event["kind"] == "tool_step").collect();
+        assert_eq!(replay.len(), 1, "{failure}");
+        assert_eq!(replay[0]["label"], "unknown");
+        assert_eq!(replay[0]["preview"], "");
+        assert!(!detail.to_string().contains("PRIVATE-CONTEXT"));
+    }
+}
+
 // ── live ACL ─────────────────────────────────────────────────────────
 
 fn org_agent_fields(home: &std::path::Path, name: &str, department: &str, parent: &str) {
