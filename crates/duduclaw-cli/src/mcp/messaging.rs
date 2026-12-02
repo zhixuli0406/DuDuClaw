@@ -42,10 +42,10 @@ impl From<&str> for GatewaySendError {
     fn from(message: &str) -> Self { Self::Final(message.into()) }
 }
 
-async fn complete_message_send<F, Fut>(gateway: Result<(), GatewaySendError>, direct_send: F) -> Result<(), String>
+async fn complete_message_send<F, Fut>(gateway: std::result::Result<(), GatewaySendError>, direct_send: F) -> std::result::Result<(), String>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = std::result::Result<(), String>>,
 {
     match gateway {
         Ok(()) => Ok(()),
@@ -57,7 +57,7 @@ where
     }
 }
 
-async fn send_via_gateway(home: &Path, agent: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> Result<(), GatewaySendError> {
+async fn send_via_gateway(home: &Path, agent: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> std::result::Result<(), GatewaySendError> {
     let local_error = || {
         duduclaw_gateway::egress_client::builtin_not_dispatched();
         GatewaySendError::Final("無法驗證發送訊息的員工身分或請求，訊息尚未送出。".to_string())
@@ -67,7 +67,7 @@ async fn send_via_gateway(home: &Path, agent: &str, request: &duduclaw_gateway::
     post_message(home, agent, &key, &token, request).await
 }
 
-async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> Result<(), GatewaySendError> {
+async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> std::result::Result<(), GatewaySendError> {
     use duduclaw_gateway::conversation_ledger::route::{ROUTE, RESPONSE_HEADER, MAX_BODY_BYTES};
     let local_error = || {
         duduclaw_gateway::egress_client::builtin_not_dispatched();
@@ -105,7 +105,7 @@ async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request:
     interpret_message_response(key, agent, token, &hex::encode(nonce), &bytes, &signature).map_err(Into::into)
 }
 
-fn interpret_message_response(key: &str, agent: &str, token: &str, nonce: &str, bytes: &[u8], signature: &str) -> Result<(), String> {
+fn interpret_message_response(key: &str, agent: &str, token: &str, nonce: &str, bytes: &[u8], signature: &str) -> std::result::Result<(), String> {
     use duduclaw_gateway::conversation_ledger::route::RESPONSE_DOMAIN;
     if !duduclaw_core::verify_internal_request_signature(key.as_bytes(), agent, token,
         RESPONSE_DOMAIN, nonce, bytes, signature) { return Err("gateway 回應無法驗證。".into()); }
