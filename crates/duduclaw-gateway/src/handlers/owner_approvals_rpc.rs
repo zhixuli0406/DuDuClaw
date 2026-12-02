@@ -1,9 +1,11 @@
 //! RM-028: JWT-only decisions by the live owner of an eligible bound card.
 use super::{MethodHandler, UserContext, WsFrame};
 use crate::approval::{ApprovalBroker, ApprovalId, ApprovalRecord,
-    decision_digest_at, decision_service::{self, Decider, DecisionEnv}, owner_confirm};
+    decision_service::{self, Decider, DecisionEnv}, owner_confirm};
 use serde_json::{Value, json};
 use std::path::Path;
+#[cfg(test)]
+use crate::approval::decision_digest_at;
 
 const FORBIDDEN: &str = "沒有權限檢視或決定這張卡。";
 const LOGIN: &str = "請登入後再確認自己的卡片。";
@@ -27,45 +29,6 @@ fn owned(home: &Path, rec: &ApprovalRecord, ctx: &UserContext) -> Option<owner_c
     (proof.user_id() == ctx.user_id).then_some(proof)
 }
 
-/// Explicit, sanitized projection only. Never serialize execution bindings,
-/// channel identities, source receipts, grants, or the unrestricted payload.
-fn project(home: &Path, rec: &ApprovalRecord) -> Value {
-    use owner_confirm::ledger::escape;
-    let safe = |value: &Value| {
-        let value = duduclaw_security::credential_protection::sanitize_output_value(value.clone());
-        let text = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
-        escape(&duduclaw_core::truncate_bytes(&text.replace(['\r', '\n'], " "), 2000))
-    };
-    let args = &rec.payload["arguments"];
-    let mut display = json!({});
-    match owner_confirm::category(rec) {
-        Some(owner_confirm::Category::MailExternal | owner_confirm::Category::MailInternal) => {
-            for key in ["account", "from", "to", "cc", "bcc", "subject", "body_preview", "attachments"] {
-                if let Some(value) = args.get(key) { display[key] = json!(safe(value)); }
-            }
-            if let Some(body) = args["body"].as_str() {
-                display["body_preview"] = json!(safe(&json!(crate::google_workspace::native_confirmation::body_preview(body))));
-            }
-        }
-        Some(owner_confirm::Category::ChatOnBehalf) => {
-            let value = crate::google_identity::chat_send::confirmation_display(rec);
-            if let Some(fields) = value.as_object() {
-                for (key, value) in fields { display[key] = json!(safe(value)); }
-            }
-        }
-        Some(owner_confirm::Category::DriveWrite) => {
-            display = crate::google_identity::drive_write::approval::confirmation_display(rec);
-        }
-        // Detailed Odoo labels/relations are projected by the follow-up card
-        // package. Keep the gateway-created summary, never expose raw RPC data.
-        _ => (),
-    }
-    json!({"id":rec.id.as_str(), "agent_id":safe(&json!(rec.agent_id)),
-        "summary":safe(&json!(rec.summary)), "status":rec.status.as_str(),
-        "expires_at":rec.deadline_rfc3339(), "display":display,
-        "answer":rec.answer.as_ref().map(safe), "digest":decision_digest_at(home, rec)})
-}
-
 async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserContext) -> Result<Value, String> {
     session(ctx)?;
     let live = crate::review_evidence::audience::fresh_dashboard_context(&env.home, ctx).map_err(|_| LOGIN)?;
@@ -75,7 +38,7 @@ async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserCon
             fields(&params, &[])?;
             let rows = env.broker.list_pending(None).await?;
             let approvals: Vec<_> = rows.iter().filter(|rec| !rec.is_stale(chrono::Utc::now())
-                && owned(&env.home, rec, &live).is_some()).map(|rec| project(&env.home, rec)).collect();
+                && owned(&env.home, rec, &live).is_some()).map(|rec| owner_confirm::card::project(&env.home, rec)).collect();
             Ok(json!({"approvals":approvals}))
         }
         "me.approvals.get" | "me.approvals.decide" => {
@@ -85,7 +48,7 @@ async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserCon
             let id = ApprovalId::from(id.to_owned());
             let rec = env.broker.get(&id).await?.ok_or(FORBIDDEN)?;
             let proof = owned(&env.home, &rec, &live).ok_or(FORBIDDEN)?;
-            if method == "me.approvals.get" { return Ok(project(&env.home, &rec)); }
+            if method == "me.approvals.get" { return Ok(owner_confirm::card::project(&env.home, &rec)); }
             let approve = params["approve"].as_bool().ok_or("approve must be a boolean")?;
             let digest = params.get("expected_digest").map(|v| v.as_str().ok_or("expected_digest must be text")).transpose()?;
             let note = params.get("edit_note").map(|v| v.as_str().ok_or("edit_note must be text")).transpose()?;

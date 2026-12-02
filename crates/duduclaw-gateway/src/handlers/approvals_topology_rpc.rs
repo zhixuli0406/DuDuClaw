@@ -59,6 +59,11 @@ impl MethodHandler {
         if status == "decided" && !fresh.is_admin() {
             return WsFrame::error_response("", "permission denied");
         }
+        // The shared visibility policy also admits owner-only invalidations.
+        // Never let that open this managerial payload/binding projection.
+        if !fresh.has_role(UserRole::Manager) {
+            return WsFrame::ok_response("", json!({"approvals":[], "count":0}));
+        }
         let broker = match crate::approval::ApprovalBroker::open(&self.home_dir) {
             Ok(b) => b,
             Err(e) => return WsFrame::error_response("", &format!("open approvals: {e}")),
