@@ -14,7 +14,7 @@ pub(crate) async fn decided(env: &DecisionEnv, rec: &ApprovalRecord, proof: &Own
         Category::Delete => "delete", Category::Purchase => "purchase",
     };
     let details = json!({"approval_id":rec.id.as_str(), "kind":rec.action_kind,
-        "category":category, "user_id":proof.user_id(), "surface":"web", "approve":approve,
+        "category":category, "user_id":proof.user_id(), "surface":proof.surface(), "approve":approve,
         "edit_note":proof.answer().is_some(), "at":chrono::Utc::now().to_rfc3339()});
     let (home, db, user, agent) = (env.home.clone(), env.users.clone(), proof.user_id().to_owned(), rec.agent_id.clone());
     tokio::task::spawn_blocking(move || {
@@ -52,4 +52,29 @@ pub(crate) async fn refused(home: &std::path::Path, user: &str, id: Option<&str>
         &home, &AuditEvent::new("approval_owner_refused", "owner_confirm", Severity::Warning, details),
     )).await;
     if !matches!(result, Ok(Ok(()))) { tracing::warn!("owner refusal audit could not be written"); }
+}
+
+/// Channel refusals include a fixed reason and a masked principal, never card contents.
+pub(crate) async fn channel(home: &std::path::Path, principal: &str, surface: &str,
+    id: Option<&str>, reason: &'static str,
+) {
+    let id = id.and_then(|id| uuid::Uuid::parse_str(id).ok()).map(|id| id.to_string());
+    let details = json!({"approval_id":id, "surface":surface, "reason":reason,
+        "principal":duduclaw_auth::otp::mask_target(principal)});
+    let refusal = !matches!(reason, "decided" | "edit_prompt");
+    let record_refusal = refusal && admit(&format!("{surface}:{principal}"));
+    let home = home.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        // Keep every transport outcome; the standard refusal event retains
+        // its per-principal five-per-minute cap.
+        let press = duduclaw_security::audit::try_append_audit_event(&home,
+            &AuditEvent::new("approval_owner_press", "owner_confirm",
+                if refusal { Severity::Warning } else { Severity::Info }, details.clone()));
+        let refused = if record_refusal {
+            duduclaw_security::audit::try_append_audit_event(&home,
+                &AuditEvent::new("approval_owner_refused", "owner_confirm", Severity::Warning, details))
+        } else { Ok(()) };
+        press.and(refused)
+    }).await;
+    if !matches!(result, Ok(Ok(()))) { tracing::warn!("owner press audit could not be written"); }
 }

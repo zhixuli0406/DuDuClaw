@@ -703,7 +703,7 @@ pub(crate) struct CardPress {
 /// Read a decision press from a `CARD_CLICKED` event, or `None` for
 /// anything else: a non-human or malformed presser, a malformed or
 /// inconsistent space, another function, a missing, repeated or
-/// disagreeing decision parameter, or a source other than Goal or Approval.
+/// disagreeing decision parameter, or a source other than Goal, Approval or Owner.
 pub(crate) fn parse_card_press(event: &serde_json::Value) -> Option<CardPress> {
     use crate::channel_format::{GOOGLECHAT_DECISION_FUNCTION, GOOGLECHAT_DECISION_PARAM};
     use serde_json::Value;
@@ -754,23 +754,39 @@ pub(crate) fn parse_card_press(event: &serde_json::Value) -> Option<CardPress> {
     if from_action > 1 || values.iter().any(|v| *v != action) || action.len() > 512 {
         return None;
     }
-    let decoded = crate::decision_action::parse(action)?;
-    if !matches!(decoded.source, crate::decision_action::DecisionSource::Goal
-        | crate::decision_action::DecisionSource::Approval) {
-        return None;
+    if !crate::approval::owner_confirm::press::is_owner(action) {
+        let decoded = crate::decision_action::parse(action)?;
+        if !matches!(decoded.source, crate::decision_action::DecisionSource::Goal
+            | crate::decision_action::DecisionSource::Approval) { return None; }
     }
     Some(CardPress { space: space.to_string(), user: user.to_string(), action: action.to_string() })
 }
 
+// Used only to reject/audit malformed owner envelopes, never to authorize one.
+fn carries_owner_action(event: &serde_json::Value) -> bool {
+    event.pointer("/common/parameters/decision").and_then(serde_json::Value::as_str)
+        .is_some_and(crate::approval::owner_confirm::press::is_owner)
+        || event.pointer("/action/parameters").and_then(serde_json::Value::as_array).is_some_and(|params|
+            params.iter().any(|p| p["key"].as_str() == Some(crate::channel_format::GOOGLECHAT_DECISION_PARAM)
+                && p["value"].as_str().is_some_and(crate::approval::owner_confirm::press::is_owner)))
+}
+
 /// Apply a verified decision press and answer it in the space. Anything
-/// unreadable or unknown is acknowledged with an empty 200 and changes
-/// nothing (no detail goes back to the caller).
+/// unreadable or unknown changes nothing. Malformed owner actions get the
+/// fixed refusal and an audit event; other unknown actions get an empty 200.
 async fn card_clicked(
     state: &Arc<GoogleChatState>,
     event: &serde_json::Value,
 ) -> axum::response::Response {
     let ack = || (StatusCode::OK, axum::Json(serde_json::json!({}))).into_response();
     let Some(press) = parse_card_press(event) else {
+        if carries_owner_action(event) {
+            crate::approval::owner_confirm::audit::channel(&state.ctx.home_dir, "", "googlechat", None,
+                "invalid_envelope").await;
+            return (StatusCode::OK, axum::Json(serde_json::json!({
+                "text":crate::channel_decision_route::DECISION_REFUSED
+            }))).into_response();
+        }
         info!("Google Chat: CARD_CLICKED without a usable decision ignored");
         return ack();
     };
@@ -830,10 +846,16 @@ async fn route_card_press(
     // and user.email presence are not documented and need live testing. This
     // adapter uses only the verified HUMAN user.name and receipt/handshake proof;
     // it neither infers a sub nor uses email/displayName as identity.
-    if crate::decision_action::parse(&press.action)
-        .is_some_and(|action| action.source == crate::decision_action::DecisionSource::Approval)
+    if (crate::approval::owner_confirm::press::is_owner(&press.action)
+        || crate::decision_action::parse(&press.action)
+            .is_some_and(|action| action.source == crate::decision_action::DecisionSource::Approval))
         && event.pointer("/message/sender/type").and_then(serde_json::Value::as_str) != Some("BOT")
     {
+        if crate::approval::owner_confirm::press::is_owner(&press.action) {
+            crate::approval::owner_confirm::audit::channel(&state.ctx.home_dir, &press.user, "googlechat",
+                crate::approval::owner_confirm::press::parse(&press.action).as_ref().map(|a| a.id.as_str()),
+                "message_not_bot").await;
+        }
         return Some(crate::approval::chat_admin::press::PressOutcome::refused(
             crate::channel_decision_route::DECISION_REFUSED.into(), "message_not_bot", false));
     }
@@ -2773,6 +2795,21 @@ mod card_click_tests {
         let mut e = click(action);
         mutate(&mut e);
         parse_card_press(&e)
+    }
+
+    #[test]
+    fn owner_buttons_reach_receipt_handler_and_preserve_human_envelope_checks() {
+        for act in ["ok", "edit", "no"] {
+            let wire = format!("duduclaw:decide:own:{act}:{}", uuid::Uuid::new_v4());
+            assert_eq!(parse_card_press(&click(&wire)).unwrap().action, wire);
+            assert!(mutated(&wire, |e| e["user"]["type"] = json!("BOT")).is_none());
+            assert!(mutated(&wire, |e| e["common"]["parameters"]["decision"] = json!("other")).is_none());
+            assert!(mutated(&wire, |e| e["message"]["space"]["name"] = json!("spaces/OTHER")).is_none());
+        }
+        let malformed = "duduclaw:decide:own:ok:short";
+        assert!(carries_owner_action(&click(malformed)));
+        assert!(parse_card_press(&click(malformed)).is_some()); // handler audits/refuses, never downgrades
+        assert!(crate::approval::owner_confirm::press::parse(malformed).is_none());
     }
 
     #[test]

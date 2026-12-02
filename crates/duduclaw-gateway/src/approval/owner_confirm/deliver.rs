@@ -72,6 +72,32 @@ fn targets(home: &Path, rec: &ApprovalRecord, owner: &str) -> Result<Vec<Target>
     Ok(targets)
 }
 
+/// Recheck the exact currently proven user, bot account and private destination.
+pub(super) fn receipt_identity(home: &Path, rec: &ApprovalRecord, receipt: &receipts::Receipt) -> bool {
+    targets(home, rec, &receipt.user_id).is_ok_and(|targets| targets.iter().any(|target|
+        target.proof.channel == receipt.channel && target.proof.proof_account == receipt.account
+        && target.proof.channel_user_id == receipt.principal && target.proof.proof_dm == receipt.dm))
+}
+
+/// Only the receipt-bound press handler may replace a retired snapshot.
+pub(super) async fn resend(home: &Path, broker: &ApprovalBroker, rec: &ApprovalRecord,
+    receipt: &receipts::Receipt,
+) -> bool {
+    let lock = crate::approval::decision_service::decision_lock(&format!("owner-delivery:{}", rec.id));
+    let _guard = lock.lock().await;
+    let result = match prepare(home, rec) {
+        Ok(mut plan) => {
+            plan.targets.retain(|t| t.user_id == receipt.user_id && t.proof.channel == receipt.channel
+                && t.proof.proof_account == receipt.account && t.proof.proof_dm == receipt.dm
+                && t.proof.channel_user_id == receipt.principal);
+            run(home, &broker.store, rec, plan, &Network::new(home)).await
+        }
+        Err(reason) => DeliveryResult { first:None, failure:Some(reason) },
+    };
+    record_outcome(home, rec, Some(&receipt.user_id), result.failure.unwrap_or("delivered")).await;
+    result.first.is_some()
+}
+
 fn prepare(home: &Path, rec: &ApprovalRecord) -> Result<Plan, &'static str> {
     let proof = super::eligible(home, rec).ok_or("owner_ineligible")?;
     if rec.status != ApprovalStatus::Pending || rec.expires_at().is_none_or(|at| at <= Utc::now()) {

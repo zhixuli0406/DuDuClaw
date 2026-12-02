@@ -2,6 +2,7 @@
 pub(crate) mod audit;
 pub(crate) mod card;
 pub(crate) mod deliver;
+pub(crate) mod press;
 mod category;
 mod eligible;
 pub(crate) mod ledger;
