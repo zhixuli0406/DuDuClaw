@@ -80,7 +80,7 @@ pub(crate) async fn create_owner_bound(home: &Path, agent: &str, request: OwnerR
     if legacy_mail {
         if !crate::approval::mail_requester::enabled(home) { return Ok(None); }
     }
-    if !crate::approval::owner_confirm::owner_tool_enabled(home, agent, tool) {
+    if !crate::approval::owner_confirm::owner_payload_enabled(home, agent, &request.payload) {
         return Ok(None);
     }
     let source = crate::turn_context::execution_source_for(agent, &request.turn_id);

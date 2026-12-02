@@ -1218,3 +1218,7 @@ outbound_notice = "on"
 ## WebChat タスクの書き戻し（v1.87.0 バックエンド）
 
 `[dashboard] task_webchat_writeback` は設定が読めてキーがない場合、有効です。設定が読めない、不正、または値が真偽値でない場合は停止します。管理者だけが `system.update_config` で変更でき、フラット形式とネスト形式に対応します。変更は監査に記録され、次の配信から適用されます。`system.status.task_webchat_writeback` は実効値を返します。切り替え UI は本パッケージに含みません。[タスクの依頼](../../features/ja-JP/67-assigning-tasks.md#webchat-タスクの書き戻し設定)を参照してください。
+
+## メールドメインの分類（`approval.confirm_policy`）
+
+`internal_domains = ["example.com"]` は、全受信者のドメインを IDN、大文字・小文字、末尾ドットについて正規化し、リストと完全一致する場合だけ社内とします。サブドメインは個別登録し、ワイルドカードは拒否します。空リスト、受信者の欠落・判定不能、１件でも不一致なら `mail_external`、それ以外は `mail_internal` です。`mail_send` は To/Cc/Bcc、Gmail はゲートウェイが MIME から得た全受信者のスナップショットを使います。両区分は `owner`（既定）または `approver` を設定でき、`[approval.confirm_policy.agents."<agent_id>"]` で個別指定できます。読み取り・検証失敗時はすべて指定承認者による承認が必要です。既存のメール本人確認と自己承認禁止スイッチも有効です。直接実行や継続的な送信許可は与えません。汎用設定書き込みはこの表を拒否し、専用 RPC・画面は後続パッケージで提供します。

@@ -1105,3 +1105,9 @@ Odoo の認証主体は、アバター所有者の個人認証情報、`act_as_r
 キャンバスは保存前に HTML の許可リストと CSS トークン検査を通ります。文書スタイルは `.ddc-canvas` 内に限定し、インラインスタイルにも同じ宣言ルールを適用します。CSS 外部リソース、未対応のセレクター・プロパティ、アニメーション、fixed／absolute 配置を削除します。SVG `fill`／`stroke` は色、`none`、ローカルのフラグメント参照のみを許可します。入力と保存後の HTML は各 256 KiB、保持するスタイルシート CSS は合計 32 KiB、500 ルールまでです。検査に失敗すると保存しません。
 
 ダッシュボードでは制限的な CSP と不透明なオリジンの `<iframe sandbox="">` が第二の防御になります。外部表示でも両方を維持し、`allow-scripts` と `allow-same-origin` を追加しないでください。HTML 検査は HTTPS 画像を引き続き許可しますが、ダッシュボードの CSP はブロックします。既存の保存済み HTML は書き換えません。作成ルールと削除レポートは [Live Canvas styles](../../guides/ja-JP/mcp-tools.md#live-canvas-styles) を参照してください。
+
+## メールの社内・社外分類
+
+`mail_send` と `gmail_send_draft` は `[approval.confirm_policy]` の `internal_domains` に従い、`mail_internal`／`mail_external` とスタッフ別設定を適用します。全受信者のドメインがリストに完全一致する場合のみ社内です。IDN、大文字・小文字、末尾のドットを正規化し、サブドメインは個別登録が必要です。`mail_send` は To/Cc/Bcc、Gmail はゲートウェイが草稿 MIME から取得した Bcc を含む全受信者のスナップショットを検査します。不一致、欠落、判定不能な形式が１件でもあれば社外となり、空リストもすべて社外です。
+
+設定が読めない場合や無効な場合は、すべて指定承認者の承認が必要です。両メールツールの既定は本人確認で、`mail_requester_approval = false` と `forbid_self_approval = true` は引き続き本人確認を無効にします。この分類は直接実行や継続的な送信許可を与えません。

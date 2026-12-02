@@ -118,20 +118,17 @@ pub(crate) fn parse(table: Option<&toml::Value>) -> Result<ConfirmPolicy, Config
         }
         policy.validate()?;
     }
-    for domain in &raw.internal_domains {
-        if domain.len() > 253 || domain.is_empty() || domain.split('.').any(|label|
-            label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
-                || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')) {
-            return Err(ConfigError("internal_domains must contain lowercase DNS domains"));
-        }
-    }
+    let internal_domains = raw.internal_domains.iter().map(|domain|
+        super::owner_confirm::normalize_domain(domain)
+            .ok_or(ConfigError("internal_domains must contain DNS domains")))
+        .collect::<Result<Vec<_>, _>>()?;
     if let Some(ack) = &raw.loosened_ack {
         if ack.by.trim().is_empty() || ack.by.chars().any(char::is_control)
             || chrono::DateTime::parse_from_rfc3339(&ack.at).is_err() {
             return Err(ConfigError("invalid confirm_policy loosened_ack"));
         }
     }
-    Ok(ConfirmPolicy { company, agents: raw.agents, internal_domains: raw.internal_domains,
+    Ok(ConfirmPolicy { company, agents: raw.agents, internal_domains,
         loosened_ack: raw.loosened_ack, mail_enabled: true, forbid_self_approval: false })
 }
 
@@ -286,7 +283,7 @@ mod tests {
         for raw in ["unknown='owner'", "drive_write='owner'", "agents=[]",
             "[agents.alice]\nunknown='owner'", "[agents.alice]\ninternal_domains=[]",
             "internal_domains='example.com'", "internal_domains=[1]",
-            "internal_domains=['EXAMPLE.com']", "internal_domains=['example.com.evil/']",
+            "internal_domains=['example.com.evil/']",
             "internal_domains=['']", "internal_domains=['.example.com']",
             "loosened_ack={by='',at='2026-12-02T00:00:00Z'}",
             "loosened_ack={by='admin',at='invalid'}", "loosened_ack={by='admin'}",

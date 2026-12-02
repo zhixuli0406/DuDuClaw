@@ -6,8 +6,8 @@ mod eligible;
 pub(crate) mod ledger;
 pub(crate) use ledger::accepts;
 
-pub(crate) use category::{category, Category};
-pub(crate) use eligible::{eligible, owner_tool_enabled, requester_user, OwnerProof};
+pub(crate) use category::{category, normalize_domain, Category};
+pub(crate) use eligible::{eligible, owner_payload_enabled, owner_tool_enabled, requester_user, OwnerProof};
 
 #[cfg(test)]
 mod tests;

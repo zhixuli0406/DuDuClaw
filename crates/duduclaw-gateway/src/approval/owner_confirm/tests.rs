@@ -36,6 +36,7 @@ fn rebind(f: &Fixture, rec: &mut ApprovalRecord) {
 
 #[test]
 fn category_table_exact_action_and_tool_pairs() {
+    let f = fixture();
     use Category::*;
     for (tool, expected) in [
         ("mail_send", MailExternal), ("gmail_send_draft", MailExternal),
@@ -51,22 +52,22 @@ fn category_table_exact_action_and_tool_pairs() {
         for kind in ["bound_action", "mcp_call"] {
             let mut rec = record(tool);
             rec.action_kind = kind.into();
-            assert_eq!(category(&rec), Some(expected), "{kind}/{tool}");
+            assert_eq!(category(f.home.path(), &rec), Some(expected), "{kind}/{tool}");
         }
     }
     for tool in ["", "unknown", "mail_send_extra", "gmail_send_draft.evil", "MAIL_SEND",
         "mcp__duduclaw__mail_send", "mcp__third_party__send", "send_message",
         "odoo_create", "odoo_write", "odoo_execute", "docs_append", "gmail_create_draft"] {
-        assert_eq!(category(&record(tool)), None, "{tool}");
+        assert_eq!(category(f.home.path(), &record(tool)), None, "{tool}");
     }
     for kind in ["unknown", "bound_question", "mcp_install", "bound_action_extra", "MCP_CALL"] {
         let mut rec = record("mail_send");
         rec.action_kind = kind.into();
-        assert_eq!(category(&rec), None, "{kind}");
+        assert_eq!(category(f.home.path(), &rec), None, "{kind}");
     }
     let mut rec = record("mail_send");
     rec.payload["name"] = json!(["mail_send"]);
-    assert_eq!(category(&rec), None);
+    assert_eq!(category(f.home.path(), &rec), None);
 }
 
 #[tokio::test]
@@ -76,7 +77,7 @@ async fn factory_defaults_allow_mail_chat_but_not_odoo_message() {
         let rec = bound(&f, tool).await;
         let proof = eligible(f.home.path(), &rec).unwrap();
         assert_eq!(proof.user_id(), f.uid);
-        assert_eq!(Some(proof.category()), category(&rec));
+        assert_eq!(Some(proof.category()), category(f.home.path(), &rec));
     }
     for tool in ["odoo_message_send", "odoo_write", "odoo_sale_confirm", "calendar_delete_event",
         "mcp__external__send", "drive_create_file", "drive_copy_file", "drive_update_file",
@@ -405,4 +406,30 @@ async fn odoo_message_requires_explicit_owner_policy() {
         "[approval.confirm_policy]\nodoo_message='owner'").unwrap();
     rebind(&f, &mut rec);
     assert!(eligible(f.home.path(), &rec).is_some());
+}
+
+#[tokio::test]
+async fn classified_mail_policy_applies_to_owner_and_legacy_decisions() {
+    let f = fixture();
+    for tool in ["mail_send", "gmail_send_draft"] {
+        let mut rec = bound(&f, tool).await;
+        rec.payload["arguments"]["to"] = json!("a@example.com");
+        rec.payload["arguments"]["recipients"] = json!(["mail:a@example.com"]);
+        for (inside, outside) in [("owner", "approver"), ("approver", "owner")] {
+            std::fs::write(f.home.path().join("config.toml"), format!(
+                "[approval.confirm_policy]\ninternal_domains=['example.com']\nmail_internal='{inside}'\nmail_external='{outside}'\n")).unwrap();
+            rebind(&f, &mut rec);
+            let binding = rec.binding.as_mut().unwrap();
+            binding.environment_hash = super::super::mail_requester::environment_hash(
+                f.home.path(), &rec.agent_id, &binding.run_id).unwrap();
+            let proof = eligible(f.home.path(), &rec);
+            assert_eq!(proof.is_some(), inside == "owner", "{tool}");
+            if let Some(proof) = proof { assert_eq!(proof.category(), Category::MailInternal); }
+            if tool == "mail_send" {
+                assert_eq!(super::super::mail_requester::eligible(f.home.path(), &rec), inside == "owner");
+            }
+        }
+        // Restore factory defaults for the next bound request.
+        std::fs::write(f.home.path().join("config.toml"), "").unwrap();
+    }
 }

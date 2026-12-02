@@ -1210,3 +1210,7 @@ outbound_notice = "on"
 ## 網頁對話任務寫回（v1.87.0 後端）
 
 `[dashboard] task_webchat_writeback` 在設定可讀且缺少此鍵時預設開啟。設定無法讀取、格式錯誤或值非布林時停止寫回。僅管理員可透過 `system.update_config` 寫入此布林鍵（支援平面或巢狀參數）；變更會留下稽核，下一次送達時生效。`system.status.task_webchat_writeback` 提供生效值，切換介面尚未包含在本包。詳見[交辦任務](../../features/zh-TW/67-assigning-tasks.md#網頁對話任務寫回設定)。
+
+## 寄信網域分類（`approval.confirm_policy`）
+
+`internal_domains = ["example.com"]` 只有在所有收件人網域經 IDN、大小寫與尾點正規化後，都精確符合清單時才判為內部。子網域須另列，不接受萬用字元。空清單、缺少或無法判定的收件人，或任何一位不符合時，套用 `mail_external`；其餘套用 `mail_internal`。`mail_send` 檢查 To／Cc／Bcc，Gmail 使用 gateway 從 MIME 取得的完整收件人快照。兩類可設 `owner`（出廠值）或 `approver`，並在 `[approval.confirm_policy.agents."<agent_id>"]` 覆寫。設定讀取或驗證失敗時全部由指定的人核准；既有寄信本人確認與禁止自批開關仍有效。分類不開放直接執行或常設寄信授權。通用設定寫入器拒絕修改此表，專用設定 RPC／畫面由後續工作包提供。
