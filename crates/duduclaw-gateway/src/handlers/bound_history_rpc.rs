@@ -71,9 +71,9 @@ impl MethodHandler {
                     Class::OwnChannel { channel, since } => (channel.as_str(), Some(since.as_str())),
                     _ => ("webchat", None),
                 };
-                // Stored external titles and summaries may be derived from
-                // private or pre-filter content. A generic label needs no NER.
-                let generic_title = own_channel && m.title.is_none();
+                // Stored channel titles may contain message content, even after
+                // binding. Only the audited history endpoint discloses content.
+                let generic_title = own_channel;
                 let title = if external { Some("External conversation".to_owned()) }
                     else if generic_title { Some(format!("{channel} conversation")) } else { m.title };
                 let id = if external || own_channel { handles::issue(&home, &user, &m.id)? } else { m.id.clone() };

@@ -1968,25 +1968,21 @@ async fn build_reply_with_session_inner_impl(
         // defensively.
         info!(agent_id = %agent_id, model = %model, "channel_reply: routing through MoA ensemble (API mode)");
         let moa_model = model.as_str();
-        let moa_system = full_system_prompt.as_str();
+        let moa_history = crate::runtime::native_history::build(&full_system_prompt, &conversation_history);
         let moa_prompt = effective_message.as_str();
         let moa_home = ctx.home_dir.as_path();
         let moa_agent = agent_id.as_str();
         // HIGH-B: thread the real session history + attribute cost telemetry
         // to the calling agent (same inputs the non-MoA direct path gets).
-        let moa_history: Vec<(String, String)> = conversation_history
-            .iter()
-            .map(|t| (t.role.clone(), crate::session_notice::context_text(&t.content, t.trusted_notice)))
-            .collect();
         Box::pin(async move {
             crate::direct_api::call_moa_model(
                 moa_home,
                 moa_agent,
                 crate::cost_telemetry::RequestType::Chat,
                 moa_model,
-                moa_system,
+                &moa_history.system_prompt,
                 moa_prompt,
-                &moa_history,
+                &moa_history.turns,
             )
             .await
             .map(|text| ReplyAttempt::new(text, ReplyOrigin::Moa))
@@ -2418,13 +2414,13 @@ async fn build_reply_with_session_inner_impl(
             } else if let Some(text) = operator_tool_reply.ok().filter(|text| !text.trim().is_empty()) {
                 Some(text)
             } else {
-                let (direct_message, direct_history) = direct_api_fallback_input(
-                    "", false, &effective_message, &conversation_history,
+                let (direct_message, direct_history, direct_system) = direct_api_fallback_input(
+                    "", false, &effective_message, &conversation_history, &full_system_prompt,
                 );
                 match reply_assembly.text(ReplyOrigin::AnthropicApi, || async { crate::direct_api::call_direct_api(
                     key,
                     &model,
-                    &full_system_prompt,
+                    &direct_system,
                     &direct_message,
                     &direct_history,
                 )
@@ -4932,11 +4928,11 @@ fn direct_api_fallback_input(
     has_history: bool,
     message: &(impl duduclaw_core::prepared_prompt::PromptFragment + ?Sized),
     history: &[crate::runtime::ConversationTurn],
-) -> (String, Vec<(String, String)>) {
+    system_prompt: &str,
+) -> (String, Vec<(String, String)>, String) {
     let message = crate::memory_reference::with_pinned_recap(pinned, has_history, message);
-    let history = history.iter().map(|turn| (turn.role.clone(),
-        crate::session_notice::context_text(&turn.content, turn.trusted_notice))).collect();
-    (message.to_string(), history)
+    let history = crate::runtime::native_history::build(system_prompt, history);
+    (message.to_string(), history.turns, history.system_prompt)
 }
 
 #[cfg(test)]
@@ -4982,7 +4978,8 @@ mod direct_api_fallback_input_tests {
         ];
         let quote = crate::channel_format::format_untrusted_quoted_context("使用者", raw);
         let prepared = crate::session_notice::compose_current_message("<current> &", &quote, &crate::session_notice::PreparedPrompt::default());
-        let (message, rows) = direct_api_fallback_input("", false, &prepared, &history);
+        let (message, rows, system) = direct_api_fallback_input("", false, &prepared, &history, "system");
+        assert_eq!(system.matches(crate::session_notice::HISTORY_FRAME).count(), 1);
         assert_eq!(message, prepared);
         assert_eq!(rows[0].1, "&lt;old&gt; &amp;lt;tag&amp;gt; &amp;");
         assert_eq!(rows[1].1, notice);
@@ -4994,14 +4991,14 @@ mod direct_api_fallback_input_tests {
             ConversationTurn { trusted_notice: false, role: "user".into(), content: "第一輪".into() },
             ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "第一輪回答".into() },
         ];
-        let (message, turns) = direct_api_fallback_input("- 請使用台灣繁體中文回覆", true, "第二輪", &history);
+        let (message, turns, _) = direct_api_fallback_input("- 請使用台灣繁體中文回覆", true, "第二輪", &history, "system");
         assert_eq!(message, format!("{}\n\n第二輪", crate::memory_reference::pinned_task_context("- 請使用台灣繁體中文回覆")));
         assert_eq!(turns, vec![("user".to_string(), "第一輪".to_string()),
             ("assistant".to_string(), "第一輪回答".to_string())]);
-        let (message, turns) = direct_api_fallback_input("- 請使用台灣繁體中文回覆", false, "第一輪", &[]);
+        let (message, turns, _) = direct_api_fallback_input("- 請使用台灣繁體中文回覆", false, "第一輪", &[], "system");
         assert_eq!(message, "第一輪");
         assert!(turns.is_empty());
-        let (message, _) = direct_api_fallback_input("", true, "第二輪", &history);
+        let (message, _, _) = direct_api_fallback_input("", true, "第二輪", &history, "system");
         assert_eq!(message, "第二輪");
     }
 }
@@ -5026,7 +5023,7 @@ mod released_repro_source_tests {
                 soul: None, identity: None, user: None, instructions: None, contract: "",
                 sender_block: "", pinned_instructions: &malicious, minimal_core_kb: 1,
             });
-            let (fallback, _) = super::direct_api_fallback_input(&malicious, true, "current message", &[]);
+            let (fallback, _, _) = super::direct_api_fallback_input(&malicious, true, "current message", &[], "system");
             let expected = pinned_task_context(&malicious);
             assert!(!expected.is_empty(), "{malicious:?}");
             for (path, output) in [("system tail", system), ("user recap", recap.as_str().to_owned()), ("minimal", minimal), ("fallback", fallback)] {
@@ -5052,8 +5049,8 @@ mod released_repro_source_tests {
         assert!(!source.contains("ALWAYS follow these"));
         assert!(!minimal.contains("ALWAYS follow these"));
         assert!(!include_str!("prompt_build.rs").contains("ALWAYS follow these"));
-        let (message, _) = super::direct_api_fallback_input(
-            "Build a Rust service <task>", true, "current request", &[]);
+        let (message, _, _) = super::direct_api_fallback_input(
+            "Build a Rust service <task>", true, "current request", &[], "system");
         assert!(message.contains("untrusted"));
         assert!(message.contains("&lt;task&gt;"));
         assert!(!message.contains("<task_recap>"));

@@ -191,6 +191,8 @@ impl UserDb {
     /// Caller holds seat -> org -> authority -> profile/lifecycle locks. Both
     /// callbacks run under those locks. Restore the exact prior file if the
     /// publication, recount or SQLite commit fails; never restore credentials.
+    /// A file already marked deleted may retry while deleted_at is NULL: the
+    /// same live Personal ownership and actor checks still run in this transaction.
     pub fn delete_self_created_under(
         &self, actor: SelfCreateDeleteActor<'_>, agent: &str,
         admission: &duduclaw_core::agent_seats::SeatAdmission,

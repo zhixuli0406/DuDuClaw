@@ -177,12 +177,16 @@ async fn disabled_or_unreadable_setting_reverts_to_masked_and_fences_proof() {
         let list = payload(f.handler.handle_chat_sessions_list(json!({"agent_id":"sales"}), &f.reader).await);
         assert!(list["sessions"].as_array().unwrap().iter().all(|row| row["own_channel"] == false));
     }
+    std::fs::remove_file(f.home.path().join("config.toml")).unwrap();
+    assert!(proof.recheck(f.home.path(), &f.reader).is_err());
+    let list = payload(f.handler.handle_chat_sessions_list(json!({"agent_id":"sales"}), &f.reader).await);
+    assert!(list["sessions"].as_array().unwrap().iter().all(|row| row["own_channel"] == false));
     std::fs::write(f.home.path().join("config.toml"), "[people]\nown_channel_history=false").unwrap();
     assert_eq!(history(&f, ID).await["privacy_mode"], "masked");
 }
 
 #[tokio::test]
-async fn only_post_binding_title_is_loaded_and_notices_keep_display_semantics() {
+async fn own_channel_list_hides_post_binding_title_and_notices_keep_display_semantics() {
     let f = fixture().await;
     {
         let c = f.sessions.acquire().await;
@@ -196,7 +200,9 @@ async fn only_post_binding_title_is_loaded_and_notices_keep_display_semantics() 
     }
     let list = payload(f.handler.handle_chat_sessions_list(json!({"agent_id":"sales"}), &f.reader).await);
     let row = list["sessions"].as_array().unwrap().iter().find(|row| row["own_channel"] == true).unwrap();
-    assert_eq!(row["title"], "New title");
+    assert_eq!(row["title"], "telegram conversation");
+    assert_eq!(row["title_masked"], true);
+    assert!(!list.to_string().contains("New title"));
     assert_eq!(row["turns"], 3);
     let result = history(&f, ID).await;
     assert_eq!(result["messages"][1]["notice_kind"], "reminder");

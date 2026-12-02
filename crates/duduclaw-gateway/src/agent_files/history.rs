@@ -25,6 +25,9 @@ pub(crate) struct VersionEntry {
     pub source: String,
     pub sha256: String,
     pub size: usize,
+    /// Transactional writes are not visible/restorable until publication commits.
+    #[serde(default)]
+    pub provisional: bool,
     #[serde(default)]
     pub verdict: Option<String>,
     #[serde(default)]
@@ -94,12 +97,33 @@ pub(crate) fn record(
     meta: &VersionMeta,
     keep: usize,
 ) -> Result<String, String> {
+    record_inner(home, agent_id, key, content, meta, keep, false)
+}
+
+/// Persist rollback material without advertising an uncommitted version.
+pub(crate) fn record_provisional(
+    home: &Path, agent_id: &str, key: &FileKey, content: &str, meta: &VersionMeta,
+) -> Result<String, String> {
+    // A failed callback must not evict any previously committed version.
+    record_inner(home, agent_id, key, content, meta, usize::MAX, true)
+}
+
+fn record_inner(
+    home: &Path, agent_id: &str, key: &FileKey, content: &str, meta: &VersionMeta,
+    keep: usize, provisional: bool,
+) -> Result<String, String> {
     duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
     let dir = file_dir(home, agent_id, key);
     ensure_private_dir(&dir)?;
     let sha = super::hash_of(content);
     let now = chrono::Utc::now();
-    let id = format!("{}-{}", now.timestamp_millis(), duduclaw_core::truncate_bytes(&sha, 12));
+    let mut stamp = now.timestamp_millis();
+    let mut id = format!("{stamp}-{}", duduclaw_core::truncate_bytes(&sha, 12));
+    // The profile lock serializes writers. Distinguish retries even within one ms.
+    while dir.join(format!("{id}.{}", key.ext())).exists() {
+        stamp += 1;
+        id = format!("{stamp}-{}", duduclaw_core::truncate_bytes(&sha, 12));
+    }
     let body = dir.join(format!("{id}.{}", key.ext()));
     if !body.exists() {
         crate::handlers::config_commit::write_owner_only(&body, content)
@@ -113,6 +137,7 @@ pub(crate) fn record(
         source: meta.source.clone(),
         sha256: sha,
         size: content.len(),
+        provisional,
         verdict: meta.verdict.map(|v| v.as_str().to_string()),
         reason_categories: meta.reason_categories.clone(),
         confirm_reason: meta.confirm_reason.clone(),
@@ -155,6 +180,35 @@ pub(crate) fn record(
     Ok(id)
 }
 
+/// Finalize only after the external transaction has succeeded. A crash or
+/// failure before this point leaves a hidden provisional record, never a false
+/// claim that deletion committed. Caller still holds the profile lock.
+pub(crate) fn finalize(
+    home: &Path, agent_id: &str, key: &FileKey, version_id: &str, keep: usize,
+) -> Result<(), String> {
+    let dir = file_dir(home, agent_id, key);
+    let index = dir.join("index.jsonl");
+    duduclaw_core::with_file_lock(&index, || {
+        duduclaw_mcp_boundary::io_authority::verify_before_io()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        let mut rows = read_index(&dir);
+        let entry = rows.iter_mut().find(|row| row.version_id == version_id && row.provisional)
+            .ok_or_else(|| std::io::Error::other("provisional version missing"))?;
+        entry.provisional = false;
+        let keep = keep.max(1);
+        let dropped: Vec<_> = if rows.len() > keep { rows.drain(..rows.len() - keep).collect() } else { Vec::new() };
+        let text: String = rows.iter().map(|row| serde_json::to_string(row).map(|line| line + "\n"))
+            .collect::<Result<Vec<_>, _>>().map_err(std::io::Error::other)?.concat();
+        crate::handlers::config_commit::replace_owner_only(&index, &text)?;
+        for old in dropped {
+            if !rows.iter().any(|row| row.version_id == old.version_id) {
+                let _ = std::fs::remove_file(dir.join(format!("{}.{}", old.version_id, key.ext())));
+            }
+        }
+        Ok(())
+    }).map_err(|e| format!("cannot finalize the version: {e}"))
+}
+
 /// Before the first recorded change, keep what the file contained as an
 /// `initial` version (nothing when the file was empty or absent).
 pub(crate) fn ensure_initial(home: &Path, agent_id: &str, key: &FileKey, before: &str, keep: usize) -> Result<(), String> {
@@ -184,14 +238,14 @@ pub(crate) fn retire(home: &Path, agent_id: &str) -> Result<Option<PathBuf>, Str
 
 /// Every kept version, newest first.
 pub(crate) fn list(home: &Path, agent_id: &str, key: &FileKey) -> Vec<VersionEntry> {
-    let mut rows = read_index(&file_dir(home, agent_id, key));
+    let mut rows: Vec<_> = read_index(&file_dir(home, agent_id, key)).into_iter().filter(|row| !row.provisional).collect();
     rows.reverse();
     rows
 }
 
 /// The newest version, if any.
 pub(crate) fn last(home: &Path, agent_id: &str, key: &FileKey) -> Option<VersionEntry> {
-    read_index(&file_dir(home, agent_id, key)).pop()
+    list(home, agent_id, key).into_iter().next()
 }
 
 /// The newest version whose content hashes to `sha256`.
@@ -205,7 +259,7 @@ pub(crate) fn read_version(home: &Path, agent_id: &str, key: &FileKey, version_i
         return Err("invalid version id".into());
     }
     let dir = file_dir(home, agent_id, key);
-    if !read_index(&dir).iter().any(|v| v.version_id == version_id) {
+    if !read_index(&dir).iter().any(|v| v.version_id == version_id && !v.provisional) {
         return Err("this version is no longer kept".into());
     }
     std::fs::read_to_string(dir.join(format!("{version_id}.{}", key.ext())))
@@ -255,6 +309,28 @@ mod tests {
             assert_eq!(std::fs::metadata(body).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn provisional_history_is_hidden_until_successful_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let key = FileKey::AgentToml;
+        let initial = record(h, "a1", &key, "active", &meta("initial"), 1).unwrap();
+        let failed = record_provisional(h, "a1", &key, "deleted", &meta("self_create.delete")).unwrap();
+        assert_eq!(list(h, "a1", &key).len(), 1);
+        assert_eq!(last(h, "a1", &key).unwrap().version_id, initial);
+        assert!(read_version(h, "a1", &key, &failed).is_err());
+        assert!(find_by_sha(h, "a1", &key, &super::super::hash_of("deleted")).is_none());
+        // A retry can stage the same bytes without finalizing the failed attempt.
+        let retry = record_provisional(h, "a1", &key, "deleted", &meta("self_create.delete")).unwrap();
+        assert_ne!(retry, failed);
+        finalize(h, "a1", &key, &retry, 1).unwrap();
+        assert_eq!(list(h, "a1", &key).len(), 1);
+        assert_eq!(last(h, "a1", &key).unwrap().version_id, retry);
+        assert_eq!(read_version(h, "a1", &key, &retry).unwrap(), "deleted");
+        assert!(read_version(h, "a1", &key, &failed).is_err());
+        assert!(read_version(h, "a1", &key, &initial).is_err());
     }
 
     #[test]
