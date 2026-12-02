@@ -295,3 +295,69 @@ fn gc_failure_rolls_back_mapping_changes() {
     assert!(store.purge_expired(0).is_err());
     assert_eq!(store.stats().unwrap().total, 1);
 }
+
+#[test]
+fn mapping_receipt_organization_pins_all_employees_without_reading_keys() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("vault.db");
+    let keys = tmp.path().join("keys");
+    let store = VaultStore::open(&db, &keys).unwrap();
+    for agent in ["alice", "bob"] {
+        store.insert_mapping_with_scope(TOKEN, ORIGINAL, agent, None, "EMAIL", agent,
+            &RestoreScope::Owner, true, 24, "organization").unwrap();
+    }
+    let args = serde_json::json!({"value": TOKEN});
+    let initial = store.mapping_receipt(&args, "charlie", Some("s1")).unwrap();
+    store.record_reveal(TOKEN, "charlie", Some("s1")).unwrap();
+    assert_eq!(initial, store.mapping_receipt(&args, "charlie", Some("s1")).unwrap());
+    // Cold store and absent owner keys: receipts remain metadata-only.
+    drop(store);
+    std::fs::remove_file(keys.join("alice.key")).unwrap();
+    std::fs::remove_file(keys.join("bob.key")).unwrap();
+    let store = VaultStore::open(&db, &keys).unwrap();
+    assert_eq!(initial, store.mapping_receipt(&args, "charlie", Some("s1")).unwrap());
+    assert!(store.lookup_mapping(TOKEN, "charlie", Some("s1")).is_err());
+    assert!(!keys.join("alice.key").exists());
+    assert!(!keys.join("bob.key").exists());
+    store.conn.lock().unwrap().execute(
+        "UPDATE redaction_mappings SET original_enc=?1 WHERE agent_id='bob'", [vec![1u8, 2, 3]]).unwrap();
+    let changed = store.mapping_receipt(&args, "charlie", Some("s1")).unwrap();
+    assert_ne!(initial, changed);
+    store.conn.lock().unwrap().execute("DELETE FROM redaction_mappings WHERE agent_id='bob'", []).unwrap();
+    assert_ne!(changed, store.mapping_receipt(&args, "charlie", Some("s1")).unwrap());
+}
+
+#[test]
+fn mapping_receipt_organization_rejects_genuine_ambiguity_and_invalid_rows() {
+    for mutation in [
+        "UPDATE redaction_mappings SET token_scope='employee' WHERE agent_id='alice'",
+        "UPDATE redaction_mappings SET restore_scope='\"agent\"' WHERE agent_id='bob'",
+        "UPDATE redaction_mappings SET category='PERSON' WHERE agent_id='bob'",
+        "UPDATE redaction_mappings SET session_id='s1' WHERE agent_id='bob'",
+        "UPDATE redaction_mappings SET cross_session=0 WHERE agent_id='bob'",
+        "UPDATE redaction_mappings SET key_gen=999 WHERE agent_id='bob'",
+        "UPDATE redaction_mappings SET expires_at=1 WHERE agent_id='bob'",
+        "UPDATE redaction_mappings SET expired_marker=1 WHERE agent_id='bob'",
+        "UPDATE redaction_mappings SET original_enc=zeroblob(65537) WHERE agent_id='bob'",
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let store = VaultStore::in_memory(tmp.path().into()).unwrap();
+        for agent in ["alice", "bob"] {
+            store.insert_mapping_with_scope(TOKEN, ORIGINAL, agent, None, "EMAIL", "email",
+                &RestoreScope::Owner, true, 24, "organization").unwrap();
+        }
+        store.conn.lock().unwrap().execute(mutation, []).unwrap();
+        assert!(store.mapping_receipt(&serde_json::json!({"value": TOKEN}), "alice", Some("s2")).is_err(), "{mutation}");
+    }
+}
+
+#[test]
+fn mapping_receipt_size_limit_does_not_limit_ordinary_restoration() {
+    let tmp = TempDir::new().unwrap();
+    let store = VaultStore::in_memory(tmp.path().into()).unwrap();
+    let original = "x".repeat(70_000);
+    store.insert_mapping_with_scope(TOKEN, &original, "alice", None, "EMAIL", "field",
+        &RestoreScope::Owner, true, 24, "organization").unwrap();
+    assert_eq!(store.lookup_mapping(TOKEN, "bob", None).unwrap().unwrap().original, Some(original));
+    assert!(store.mapping_receipt(&serde_json::json!({"value": TOKEN}), "bob", None).is_err());
+}

@@ -78,6 +78,7 @@ pub struct RedactionManager {
     /// Cached per-agent key bytes — loaded once per agent.
     agent_keys: Mutex<HashMap<String, [u8; 32]>>,
     egress: Arc<EgressEvaluator>,
+    organization_key: Option<[u8; 32]>,
 }
 
 /// Materialise the data-source registry a config resolves to: the built-in
@@ -166,6 +167,10 @@ impl RedactionManager {
             Some(p) => Arc::new(JsonlAuditSink::new(p.clone())),
             None => Arc::new(NullAuditSink),
         };
+        let organization_key = if config.consistency.effective_scope() == crate::config::ConsistencyScope::Organization {
+            let base = paths.key_dir.parent().ok_or_else(|| RedactionError::config("redaction key directory has no parent"))?;
+            Some(key::load_organization(base)?)
+        } else { None };
         let egress = Arc::new(EgressEvaluator::new(config.tool_egress.clone()));
 
         Ok(Self {
@@ -176,6 +181,7 @@ impl RedactionManager {
             paths,
             agent_keys: Mutex::new(HashMap::new()),
             egress,
+            organization_key,
         })
     }
 
@@ -249,7 +255,7 @@ impl RedactionManager {
         session_id: Option<String>,
     ) -> Result<RedactionPipeline> {
         let key_bytes = self.agent_key(agent_id)?;
-        Ok(RedactionPipeline::new(
+        RedactionPipeline::new(
             self.engine.clone(),
             self.vault.clone(),
             self.audit.clone(),
@@ -258,7 +264,7 @@ impl RedactionManager {
             &key_bytes,
             self.config.sources.clone(),
             self.config.vault_ttl_hours,
-        ))
+        ).with_consistency(self.config.consistency.clone(), self.organization_key.as_ref())
     }
 
     /// One-shot egress decision — caller hands us the tool name + arg

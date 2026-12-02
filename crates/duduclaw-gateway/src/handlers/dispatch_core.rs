@@ -297,6 +297,10 @@ impl MethodHandler {
                 require_admin!();
                 boxed_frame(|| self.handle_redaction_get()).await
             }
+            "redaction.consistency.get" | "redaction.consistency.set" => {
+                require_admin!();
+                boxed_frame(|| self.handle_redaction_consistency(method, params, ctx)).await
+            }
             "redaction.update" => {
                 require_admin!();
                 boxed_frame(|| self.handle_redaction_update(params)).await

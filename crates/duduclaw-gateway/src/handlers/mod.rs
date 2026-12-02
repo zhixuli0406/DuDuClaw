@@ -75,6 +75,7 @@ mod autonomy_rpc;
 pub(crate) mod agents_update;
 mod contract_rpc;
 mod redaction_rpc;
+mod redaction_consistency_rpc;
 mod identity_rpc;
 mod inference_rpc;
 mod mcp_keys_rpc;

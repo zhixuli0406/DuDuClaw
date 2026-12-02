@@ -652,6 +652,8 @@ fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Ta
     })?;
     match file {
         RawFile::Config => {
+            super::redaction_consistency_rpc::refuse_subtable_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
             crate::approval::confirm_policy::refuse_subtable_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
             super::self_create_admin_rpc::refuse_settings_change(
@@ -1941,6 +1943,21 @@ OPENAI_API_KEY = "sk-env-secret"
         assert!(err.contains("line 2"), "{err}");
         let err = validate_raw(&RawFile::Config, "a = 1\nb = \n").unwrap_err();
         assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn raw_editor_cannot_write_redaction_consistency() {
+        let empty = toml::Table::new();
+        let stored: toml::Table = "[redaction.consistency]\nscope='employee'".parse().unwrap();
+        for text in ["[redaction.consistency]\nscope='organization'",
+            "redaction.consistency.categories=['EMAIL']", "[redaction.consistency]\n", ""] {
+            if !text.is_empty() {
+                assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&stored)).is_err());
+        }
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            "log_level='debug'\n[redaction.consistency]\nscope='employee'", Some(&stored)).is_ok());
     }
 
     #[test]
