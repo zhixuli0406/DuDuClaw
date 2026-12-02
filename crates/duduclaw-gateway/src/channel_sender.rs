@@ -302,6 +302,12 @@ pub trait ChannelSender: Send + Sync {
         self.send_text(text).await
     }
 
+    /// Return platform message ids after successful delivery, when supported.
+    async fn send_text_receipt(&self, text: &str, kind: &str, ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
+        self.send_text_context(text, kind, ref_id).await?;
+        Ok(Vec::new())
+    }
+
     /// Send a photo (PNG bytes) with an optional caption.
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError>;
 
@@ -1054,6 +1060,10 @@ pub struct LineSender {
 #[async_trait]
 impl ChannelSender for LineSender {
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
+        self.send_text_receipt(text, "notify", "").await.map(|_| ())
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
         let resp = self
             .http
             .post(crate::line::line_api_url("/message/push"))
@@ -1065,8 +1075,8 @@ impl ChannelSender for LineSender {
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("LINE push: {e}")))?;
-        require_api_success("LINE", resp).await?;
-        Ok(())
+        let body = require_api_success("LINE", resp).await?;
+        Ok(text_receipt_ids("line", &body))
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -1468,6 +1478,10 @@ pub struct WhatsAppSender {
 #[async_trait]
 impl ChannelSender for WhatsAppSender {
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
+        self.send_text_receipt(text, "notify", "").await.map(|_| ())
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
         let url = format!(
             "https://graph.facebook.com/v20.0/{}/messages",
             self.phone_number_id
@@ -1485,8 +1499,8 @@ impl ChannelSender for WhatsAppSender {
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("WhatsApp send: {e}")))?;
-        require_api_success("WhatsApp", resp).await?;
-        Ok(())
+        let body = require_api_success("WhatsApp", resp).await?;
+        Ok(text_receipt_ids("whatsapp", &body))
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -1843,6 +1857,11 @@ impl ChannelSender for GoogleChatSender {
         crate::googlechat::send_text_to_space_as(&self.home_dir, self.agent.as_deref(), &self.space, text)
             .await
             .map_err(|e| ChannelSendError(e.user_message(&self.home_dir)))
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
+        crate::googlechat::send_text_to_space_receipt_as(&self.home_dir, self.agent.as_deref(), &self.space, text)
+            .await.map_err(|e| ChannelSendError(e.user_message(&self.home_dir)))
     }
 
     async fn send_photo(&self, _png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -2712,4 +2731,52 @@ impl ChannelSender for PolicyBlockedSender {
     async fn send_photo(&self, _: &[u8], _: &str) -> Result<(), ChannelSendError> { Err(ChannelSendError(self.message.clone())) }
     async fn request_confirmation(&self, _: &str, _: Option<&[u8]>, _: u64) -> Result<bool, ChannelSendError> { Err(ChannelSendError(self.message.clone())) }
     fn channel_type(&self) -> &'static str { "policy_blocked" }
+}
+
+/// A successful send without a parseable receipt must never be retried.
+pub(crate) fn text_receipt_ids(channel: &str, body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { return Vec::new(); };
+    if channel == "googlechat" {
+        return value.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()]).unwrap_or_default();
+    }
+    let field = match channel { "line" => "sentMessages", "whatsapp" => "messages", _ => return Vec::new() };
+    value.get(field).and_then(|v| v.as_array()).into_iter().flatten()
+        .filter_map(|v| v.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned)).collect()
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    struct ContextSender(std::sync::Mutex<Vec<String>>);
+    #[async_trait]
+    impl ChannelSender for ContextSender {
+        async fn send_text(&self, _: &str) -> Result<(), ChannelSendError> { panic!("context override must be used") }
+        async fn send_text_context(&self, text: &str, kind: &str, reference: &str) -> Result<(), ChannelSendError> {
+            self.0.lock().unwrap().push(format!("{kind}:{reference}:{text}"));
+            if text == "fail" { return Err(ChannelSendError("failed".into())); }
+            Ok(())
+        }
+        async fn send_photo(&self, _: &[u8], _: &str) -> Result<(), ChannelSendError> { Ok(()) }
+        async fn request_confirmation(&self, _: &str, _: Option<&[u8]>, _: u64) -> Result<bool, ChannelSendError> { Ok(false) }
+        fn channel_type(&self) -> &'static str { "test" }
+    }
+    #[tokio::test]
+    async fn default_receipt_preserves_context_and_send_errors() {
+        let sender = ContextSender(std::sync::Mutex::new(Vec::new()));
+        assert!(sender.send_text_receipt("hello", "cron", "job").await.unwrap().is_empty());
+        assert!(sender.send_text_receipt("fail", "cron", "job").await.is_err());
+        assert_eq!(*sender.0.lock().unwrap(), vec!["cron:job:hello", "cron:job:fail"]);
+    }
+
+    #[test]
+    fn text_receipts_three_platforms_and_missing_ids() {
+        for (platform, body, expected) in [
+            ("line", r#"{"sentMessages":[{"id":"1"},{"id":"2"}]}"#, vec!["1", "2"]),
+            ("whatsapp", r#"{"messages":[{"id":"wamid.1"}]}"#, vec!["wamid.1"]),
+            ("googlechat", r#"{"name":"spaces/a/messages/b"}"#, vec!["spaces/a/messages/b"]),
+            ("line", "invalid", vec![]), ("line", r#"{"sentMessages":[{}, {"id":""}]}"#, vec![]),
+            ("unknown", r#"{"messages":[{"id":"1"}]}"#, vec![]),
+        ] { assert_eq!(text_receipt_ids(platform, body), expected); }
+    }
 }

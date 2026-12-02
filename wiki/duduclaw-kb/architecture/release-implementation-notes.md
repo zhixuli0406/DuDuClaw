@@ -31,6 +31,13 @@
 - `CssReport` 提供 `rules_kept`、按 `CssDropReason` 分組的 `rules_dropped`／`declarations_dropped`。固定原因為 Url、Import、FontFace、OtherAtRule、Property、Selector、OverLimit、Syntax、Value；不回顯輸入。拒絕整個包裝規則只計一次，不另算未走訪的子項；輸入整體拒絕也計一次；清空的規則以 Syntax 計數。P2 可將同一份宣告報告分別彙整到 stylesheet 與 inline 欄位。
 - **尚未接線**：本包不改 `canvas.rs`，現有 inline style／SVG 外連缺口尚未由此包關閉。P2 須接入 style 抽取、共用宣告清理、SVG fill／stroke 專用顏色及本地片段驗證、HTML 組合與 `SanitizeReport`；SVG 的 `url(#id)` 例外不可套用到一般 CSS。P3 才將移除結果寫入工具文字。本包不宣告使用者可見行為已改變，也不更新 CHANGELOG。
 - 測試寫在 `canvas_css::tests`：全部屬性／display 白名單、允許函式與選擇器、每種拒絕項、作用範圍、media、移除原因、32 KiB／500 條／輸入與深度上限、Unicode、截斷語料與 512 組固定種子混合 token，並檢查輸出重餵冪等。**未執行編譯／Rust 測試**（交辦禁止）；交辦者驗收指令為 `cargo test -p duduclaw-gateway canvas_css`，`cargo deny`／`cargo audit` 與安全審查亦待交辦者執行。
+## Unreleased — quoted-message foundation and LINE (165-P8)
+
+- 變更範圍：`channel_sender.rs` 三平台收據；`googlechat.rs` 的分段收據與 PATCH／POST 對照；`whatsapp.rs` 的成功回覆對照；`channel_reply/{inner,guarded,ccr_delivery}.rs` 的入站 task-local 與 assistant 列 id；`conversation_ledger/quote.rs` 的本地查詢及對照寫入；`channel_format.rs` 的不可信資料框架；`line.rs` 與 `line/ingress{,/delivery}.rs` 的一般引用及收據。
+- LINE 在既有審批動詞與命令處理之後才補引用區塊；沒有引用時輸入逐位元組不變。入站對照只記已進回覆管線且成功儲存的列。成功送出的 LINE answer 收據連到實際儲存列，思考 footer 排除。新 task-local 回覆包裝保留 boxed future，避免增加大型管線的 stack 複製。
+- 新測試涵蓋三平台解析／缺 id、預設方法保留 context 與錯誤、同對話精確比對／碰撞、隱藏／撤回／清除／pending／stuck clear、入站與通知封套、驗證碼、停寫後仍可讀既有對照、資料跳脫與 CJK 位元組上限、LINE payload 與 answer／footer 收據分離。
+- **未執行** gateway／CLI 編譯與測試（依交辦禁止）；未跑 `cargo fmt`、未提交。已重讀變更函式並掃描相關 struct literals／enum matches（含測試）。建議交辦者執行：`cargo test -p duduclaw-gateway --lib conversation_ledger::quote`、`cargo test -p duduclaw-gateway --lib channel_sender`、`cargo test -p duduclaw-gateway --lib line::`、`cargo test -p duduclaw-gateway --lib whatsapp::`、`cargo test -p duduclaw-gateway --lib googlechat::`。審批卡既有 WP1.6、CCR 交付與 future size 回歸、真實平台／部分送達／並行清除由交辦者驗證。
+- P8 基礎已提供通知引用所需欄位；cron／reminder 等留痕呼叫端屬後續整合。WhatsApp／Google Chat 尚未實作引用解析，不宣稱兩者引用支援已交付。LINE 此包已接一般引用，因此 CHANGELOG 僅加一行 LINE 使用者行為。
 
 ## Unreleased — member self-create persistence (216-P1 / M87-U1)
 

@@ -1289,6 +1289,10 @@ async fn build_reply_with_session_inner_impl(
         ).await {
             Ok(id) => {
                 if user_message_id.is_none() { user_message_id = Some(id); }
+                if let Ok((channel, platform_id)) = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.try_with(Clone::clone) {
+                    crate::conversation_ledger::quote::record_message(&ctx.home_dir, &channel,
+                        crate::conversation_ledger::quote::base_conversation(session_id), &platform_id, session_id, id, "in");
+                }
                 crate::credential_ledger::bind_message(&ctx.home_dir, &credential_source, session_id, id);
             }
             Err(e) => {

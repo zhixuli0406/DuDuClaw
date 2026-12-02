@@ -13,7 +13,7 @@ mod upkeep;
 mod worker;
 
 pub(super) use delivery::{
-    LineNoticeCollector, deliver, deliver_with_reply_extra, line_progress_callback,
+    LineNoticeCollector, deliver, deliver_with_reply_extra, line_progress_callback, QUOTE_RECEIPT,
 };
 #[cfg(test)]
 use revision::line_revision;

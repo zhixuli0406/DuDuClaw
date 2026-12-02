@@ -573,14 +573,15 @@ async fn receive_webhook(
                         None,
                     );
                     let on_progress = thinking.wrap(on_progress);
-                    let guarded = thinking
+                    let guarded = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.scope(
+                        ("whatsapp".to_owned(), msg.id.clone()), Box::pin(thinking
                         .scope(build_guarded_reply_with_session(
                             &input_text,
                             &state.ctx,
                             &session_id,
                             sender,
                             Some(on_progress),
-                        ))
+                        ))))
                         .await;
                     let thinking_footer = thinking.finish().await;
 
@@ -652,7 +653,11 @@ async fn receive_webhook(
                             .await;
                             break;
                         }
-                        send_text(&state.http, &access_token, &phone_id, sender, &chunk).await;
+                        for id in send_text_receipt(&state.http, &access_token, &phone_id, sender, &chunk).await {
+                            if let Some(row) = guarded.stored_message_id {
+                                crate::conversation_ledger::quote::record_reply(&state.ctx.home_dir, "whatsapp", &session_id, &id, row);
+                            }
+                        }
                     }
                 }
             }
@@ -671,6 +676,12 @@ async fn send_text(
     to: &str,
     text: &str,
 ) {
+    let _ = send_text_receipt(http, token, phone_number_id, to, text).await;
+}
+
+async fn send_text_receipt(
+    http: &reqwest::Client, token: &str, phone_number_id: &str, to: &str, text: &str,
+) -> Vec<String> {
     let body = SendTextMessage {
         messaging_product: "whatsapp".to_string(),
         to: to.to_string(),
@@ -695,8 +706,9 @@ async fn send_text(
             );
         }
         Err(e) => error!("WhatsApp send error: {e}"),
-        _ => {}
+        Ok(resp) => return crate::channel_sender::text_receipt_ids("whatsapp", &resp.text().await.unwrap_or_default()),
     }
+    Vec::new()
 }
 
 /// Download a media file from the WhatsApp Cloud API.

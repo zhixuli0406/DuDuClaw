@@ -1314,7 +1314,9 @@ async fn handle_message(
         }
     } else { Err("Google Chat bound approvals require a verified HTTP DM".into()) };
     let recovery_binding = registration.as_ref().map(|r| r.reply_binding());
-    let (guarded, deliberate_silence) = crate::googlechat_inbox::REPLY_BINDING.scope(
+    let (guarded, deliberate_silence) = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.scope(
+        ("googlechat".to_owned(), message.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned()),
+        Box::pin(crate::googlechat_inbox::REPLY_BINDING.scope(
         recovery_binding, crate::approval::scope_trusted_reply(trusted_target,
         crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async { match &routed_agent {
         // Avatars use the same own-bot bucket as employee apps; explicit @
@@ -1345,7 +1347,7 @@ async fn handle_message(
                 ))
                 .await
         }
-    } })))))).await;
+    } })))))))).await;
     let thinking_footer = thinking.finish().await;
     if !guarded.still_valid().await {
         report_delivery(delivery_target, deliver_reply(
@@ -1405,7 +1407,10 @@ async fn handle_message(
         agent: guarded.answered_by.as_ref().map(|who| who.id.as_str()).or(delivery_target.agent),
         ..delivery_target
     };
-    report_delivery(answered, group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), thread.as_deref()).scope(deliver_reply(
+    let receipt_target = guarded.stored_message_id.map(|row|
+        (state.ctx.home_dir.clone(), "googlechat".to_owned(), session_id.clone(), row));
+    report_delivery(answered, crate::conversation_ledger::quote::OUTBOUND_PLATFORM_MESSAGE.scope(receipt_target,
+        group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), thread.as_deref()).scope(deliver_reply(
         &state.creds,
         &space,
         thread.as_deref(),
@@ -1413,7 +1418,7 @@ async fn handle_message(
         registration.as_ref(),
         &reply,
         Some(&guarded),
-    )).await);
+    ))).await);
 }
 
 /// Deliver the final reply: first chunk replaces the placeholder (PATCH),
@@ -1524,7 +1529,10 @@ async fn deliver_reply(
             post_message(creds, space, thread, chunk).await
         };
         match result {
-            Ok(id) => crate::channel_reply::group_buffer::delivered(chunk, id.as_deref()).await,
+            Ok(id) => {
+                if let Some(id) = id.as_deref() { crate::conversation_ledger::quote::record_current_reply(id); }
+                crate::channel_reply::group_buffer::delivered(chunk, id.as_deref()).await;
+            }
             Err(status) => {
                 warn!(?status, "Google Chat chunk delivery failed");
                 failure.get_or_insert(status);
@@ -1739,14 +1747,25 @@ pub async fn send_text_to_space_as(
     space: &str,
     markdown: &str,
 ) -> Result<(), GoogleChatSendError> {
+    send_text_to_space_receipt_as(home_dir, agent, space, markdown).await.map(|_| ())
+}
+
+pub(crate) async fn send_text_to_space_receipt_as(
+    home_dir: &Path, agent: Option<&str>, space: &str, markdown: &str,
+) -> Result<Vec<String>, GoogleChatSendError> {
     if !crate::google_workspace::chat_read::valid_space(space) {
         return Err(GoogleChatSendError::InvalidTarget);
     }
     let (creds, member) = sending_creds(home_dir, agent, space).await
         .map_err(GoogleChatSendError::Configuration)?;
     let formatted = crate::markdown_render::to_googlechat_text(markdown);
+    let mut ids = Vec::new();
     for chunk in crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK) {
-        if let Err(status) = post_message(&creds, space, None, &chunk).await {
+        let status = match post_message(&creds, space, None, &chunk).await {
+            Ok(name) => { ids.extend(name); continue; }
+            Err(status) => status,
+        };
+        {
             // The registry picked an app that is no longer in the space
             // (403 / 404): forget it so the next send picks another (L-3).
             if let Some(member) = member.as_deref()
@@ -1761,7 +1780,7 @@ pub async fn send_text_to_space_as(
             });
         }
     }
-    Ok(())
+    Ok(ids)
 }
 
 /// A knowledge approval card is already rendered as inert plain fields.
