@@ -196,7 +196,7 @@ pub(crate) async fn answer(
         });
     drop(guard);
     Some(
-        match ctx.session_manager.get_or_create(session_id, agent).await {
+        match crate::session_origin::ensure_turn_session(&ctx.session_manager, session_id, agent).await {
             Ok(_) => format!("OWN_BOT_REPLY agent={agent} session={session_id}"),
             Err(e) => format!("SESSION_CLASH {e}"),
         },

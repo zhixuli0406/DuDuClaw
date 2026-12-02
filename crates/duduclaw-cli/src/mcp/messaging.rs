@@ -3,7 +3,7 @@ use super::*;
 pub(crate) async fn handle_send_message(
     params: &Value,
     home_dir: &Path,
-    _http: &reqwest::Client,
+    http: &reqwest::Client,
     agent_id: &str,
 ) -> Value {
     let channel = params.get("channel").and_then(|v| v.as_str()).unwrap_or("");
@@ -19,25 +19,59 @@ pub(crate) async fn handle_send_message(
         turn_id: crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_TURN_ID).ok(),
         approval_id: super::approval::take_message_approval(),
     };
-    sink_result(send_via_gateway(home_dir, agent_id, &request).await
-        .map(|()| "Message sent successfully.".to_string()))
+    let result = complete_message_send(send_via_gateway(home_dir, agent_id, &request).await, || async {
+        let sender = duduclaw_gateway::claude_runner::reply_sender_for(channel, chat_id);
+        duduclaw_gateway::reminder_scheduler::send_channel_message_as(
+            home_dir, http, channel, chat_id, text, sender.as_deref(),
+        ).await.map_err(|error| error.to_string())
+    }).await;
+    sink_result(result.map(|()| "Message sent successfully.".to_string()))
 }
 
-async fn send_via_gateway(home: &Path, agent: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> Result<(), String> {
+#[derive(Debug)]
+enum GatewaySendError {
+    Unavailable,
+    Final(String),
+}
+
+impl From<String> for GatewaySendError {
+    fn from(message: String) -> Self { Self::Final(message) }
+}
+
+impl From<&str> for GatewaySendError {
+    fn from(message: &str) -> Self { Self::Final(message.into()) }
+}
+
+async fn complete_message_send<F, Fut>(gateway: Result<(), GatewaySendError>, direct_send: F) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    match gateway {
+        Ok(()) => Ok(()),
+        Err(GatewaySendError::Final(error)) => Err(error),
+        Err(GatewaySendError::Unavailable) => {
+            tracing::warn!("Gateway unavailable; sending directly without recording. This notice will not be recorded.");
+            direct_send().await
+        }
+    }
+}
+
+async fn send_via_gateway(home: &Path, agent: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> Result<(), GatewaySendError> {
     let local_error = || {
         duduclaw_gateway::egress_client::builtin_not_dispatched();
-        "無法驗證發送訊息的員工身分或請求，訊息尚未送出。".to_string()
+        GatewaySendError::Final("無法驗證發送訊息的員工身分或請求，訊息尚未送出。".to_string())
     };
     let key = crate::mcp_isolation_identity::var(duduclaw_core::ENV_MCP_API_KEY).map_err(|_| local_error())?;
     let token = crate::mcp_isolation_identity::var(duduclaw_core::ENV_AGENT_TOKEN).map_err(|_| local_error())?;
     post_message(home, agent, &key, &token, request).await
 }
 
-async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> Result<(), String> {
+async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request: &duduclaw_gateway::conversation_ledger::route::Request) -> Result<(), GatewaySendError> {
     use duduclaw_gateway::conversation_ledger::route::{ROUTE, RESPONSE_HEADER, MAX_BODY_BYTES};
     let local_error = || {
         duduclaw_gateway::egress_client::builtin_not_dispatched();
-        "無法驗證發送訊息的員工身分或請求，訊息尚未送出。".to_string()
+        GatewaySendError::Final("無法驗證發送訊息的員工身分或請求，訊息尚未送出。".to_string())
     };
     if key.is_empty() || token.is_empty() || !duduclaw_core::is_valid_agent_id(agent) { return Err(local_error()); }
     let bytes = serde_json::to_vec(request).map_err(|_| local_error())?;
@@ -51,8 +85,15 @@ async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request:
     for (name, value) in super::computer_use_client::signed_headers(&key, agent, &token, timestamp, &nonce, &bytes) {
         post = post.header(name, value);
     }
-    // No direct-send fallback or retry: a lost reply may follow a real send.
-    let mut response = post.body(bytes).send().await.map_err(|_| "無法確認 gateway 是否已送出訊息；請先查看對話，避免重複發送。".to_string())?;
+    // Only a failure to establish the connection can safely use the legacy sender.
+    // Timeouts and lost replies may follow a real send and must never retry.
+    let mut response = post.body(bytes).send().await.map_err(|error| {
+        if error.is_connect() && !error.is_timeout() {
+            GatewaySendError::Unavailable
+        } else {
+            GatewaySendError::Final("無法確認 gateway 是否已送出訊息；請先查看對話，避免重複發送。".into())
+        }
+    })?;
     if !response.status().is_success() { return Err("gateway 拒絕訊息發送請求。".into()); }
     let signature = response.headers().get(RESPONSE_HEADER).and_then(|v| v.to_str().ok())
         .ok_or("gateway 回應缺少簽章。")?.to_owned();
@@ -61,7 +102,7 @@ async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request:
         if bytes.len() + chunk.len() > 8192 { return Err("gateway 回應過大。".into()); }
         bytes.extend_from_slice(&chunk);
     }
-    interpret_message_response(key, agent, token, &hex::encode(nonce), &bytes, &signature)
+    interpret_message_response(key, agent, token, &hex::encode(nonce), &bytes, &signature).map_err(Into::into)
 }
 
 fn interpret_message_response(key: &str, agent: &str, token: &str, nonce: &str, bytes: &[u8], signature: &str) -> Result<(), String> {
@@ -293,20 +334,76 @@ mod outbound_tests {
         assert!(interpret_message_response("key", "bot", "token", "nonce", br#"{"ok":false}"#, &signature).is_err());
     }
 
+    fn message_request() -> duduclaw_gateway::conversation_ledger::route::Request {
+        duduclaw_gateway::conversation_ledger::route::Request {
+            op: "send_message".into(), arguments: serde_json::json!({"channel":"telegram","chat_id":"42","text":"hi"}),
+            turn_id: None, approval_id: None,
+        }
+    }
+
     #[tokio::test]
-    async fn offline_gateway_never_reports_success_or_falls_back_to_direct_send() {
+    async fn gateway_unreachable_uses_direct_send_without_recording() {
         let home = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         std::fs::write(home.path().join("config.toml"), format!("[gateway]\nport={port}\n")).unwrap();
-        let request = duduclaw_gateway::conversation_ledger::route::Request {
-            op: "send_message".into(), arguments: serde_json::json!({"channel":"telegram","chat_id":"42","text":"hi"}),
-            turn_id: None, approval_id: None,
-        };
-        let out = sink_result(post_message(home.path(), "bot", "key", "token", &request).await.map(|()| "sent".into()));
-        assert_eq!(out["isError"], true);
-        assert!(!home.path().join("sessions.db").exists());
+        let gateway = post_message(home.path(), "bot", "key", "token", &message_request()).await;
+        assert!(matches!(&gateway, Err(GatewaySendError::Unavailable)));
+        let called = std::cell::Cell::new(false);
+        let result = complete_message_send(gateway, || async {
+            called.set(true);
+            Ok(())
+        }).await;
+        assert!(result.is_ok());
+        assert!(called.get());
+        // The fallback has no session store or ledger write path.
+        let mut files: Vec<_> = std::fs::read_dir(home.path()).unwrap()
+            .map(|entry| entry.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, vec![std::ffi::OsString::from("config.toml")]);
+    }
+
+    #[tokio::test]
+    async fn gateway_refuses_without_direct_send() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Include authentication refusals and gateway failures: neither can fall back.
+        for status in [401, 403, 500] {
+            let home = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::fs::write(home.path().join("config.toml"), format!("[gateway]\nport={port}\n")).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length: usize = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        }).unwrap();
+                        if request.len() >= end + 4 + length { break; }
+                    }
+                }
+                socket.write_all(format!("HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            });
+            let gateway = post_message(home.path(), "bot", "key", "token", &message_request()).await;
+            assert!(matches!(&gateway, Err(GatewaySendError::Final(_))));
+            let called = std::cell::Cell::new(false);
+            let result = complete_message_send(gateway, || async {
+                called.set(true);
+                Ok(())
+            }).await;
+            assert!(result.is_err());
+            assert!(!called.get());
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

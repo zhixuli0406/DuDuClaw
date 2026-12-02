@@ -257,3 +257,5 @@ A receptionist who guesses at visitors is a liability. One who checks the direct
 ## Chat-account bindings and history
 
 Verified account bindings in the local user database also authorize personal messaging history; directory-provider results alone do not. A direct Viewer or Operator can read their own Telegram, LINE, Slack or Google Chat DM from verification onward, subject to current employee access and `[people] own_channel_history`. Groups and Discord DMs are excluded. Member API keys and manager team views are unchanged. See [personal messaging conversations](80-channel-conversation-record.md); this change implements the backend read contract, with dashboard controls handled separately.
+
+Verified account links also support personal DM attribution in Full-mode conversation metadata. Channel rows are marked read-only; Admin and Owner full access, manager team views and member API key visibility remain unchanged. Filtered own-channel reads are described above; dashboard rendering and web continuation remain separate integrations. See [channel conversation records](80-channel-conversation-record.md).
