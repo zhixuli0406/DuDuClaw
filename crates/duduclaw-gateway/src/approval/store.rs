@@ -158,6 +158,14 @@ impl ApprovalStore {
              );
              CREATE INDEX IF NOT EXISTS idx_chat_admin_cards_approval
                  ON chat_admin_cards(approval_id, status);
+             CREATE TABLE IF NOT EXISTS owner_edit_replies (
+                 card_id TEXT PRIMARY KEY REFERENCES chat_admin_cards(card_id),
+                 account_id TEXT NOT NULL,
+                 started_at INTEGER NOT NULL,
+                 deadline INTEGER NOT NULL,
+                 status TEXT NOT NULL CHECK(status IN ('awaiting','claimed','finished','expired')),
+                 reply_id TEXT
+             );
              CREATE TABLE IF NOT EXISTS owner_decisions (
                  approval_id TEXT PRIMARY KEY,
                  user_id TEXT NOT NULL,

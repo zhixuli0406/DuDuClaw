@@ -130,9 +130,12 @@ where F: FnOnce(PathBuf, ApprovalBroker, ApprovalRecord, receipts::Receipt) -> F
             else { "內容已更新，這張卡已失效。請到網頁重新確認。" }.into(), "digest_mismatch", true);
     }
     if action.act == Act::Edit {
-        // P19 owns collecting a reply and submitting its escaped edit_note.
-        // A tap alone is neither approval nor denial and never consumes a grant.
-        let reply = "請直接回覆這則訊息說明要怎麼改（10 分鐘內）。".to_owned();
+        // Retire the button receipt and arm a single reply atomically. A repeat
+        // press cannot extend the deadline or revive the original card.
+        if super::edit_reply::begin(&broker.store, &receipt, context).await.is_err() {
+            return refused("edit_start_failed");
+        }
+        let reply = "請直接回覆這則訊息說明要怎麼改（10 分鐘內，且原確認期限仍有效）。回覆「取消」可取消這次操作。".to_owned();
         return PressOutcome { reply:reply.clone(), card_text:Some(reply), card_link:None, refused_reason:None };
     }
     let approve = action.act == Act::Approve;
@@ -150,4 +153,4 @@ where F: FnOnce(PathBuf, ApprovalBroker, ApprovalRecord, receipts::Receipt) -> F
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

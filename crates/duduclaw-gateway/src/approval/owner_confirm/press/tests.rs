@@ -3,18 +3,18 @@ use crate::approval::{mail_requester::tests::Fixture, action_grant::{ActionGrant
 use crate::approval::chat_admin::press::tests::{reply_context, PRIVATE};
 use rusqlite::params;
 
-struct PressFixture {
-    f: Fixture,
-    ctx: ReplyContext,
-    context: DecisionContext,
-    origin: PressOrigin,
-    row: ApprovalRecord,
-    receipt: receipts::Receipt,
-    grant: ActionGrant,
+pub(crate) struct PressFixture {
+    pub(crate) f: Fixture,
+    pub(crate) ctx: ReplyContext,
+    pub(crate) context: DecisionContext,
+    pub(crate) origin: PressOrigin,
+    pub(crate) row: ApprovalRecord,
+    pub(crate) receipt: receipts::Receipt,
+    pub(crate) grant: ActionGrant,
 }
 
 impl PressFixture {
-    async fn new(channel: &str) -> Self {
+    pub(crate) async fn new(channel: &str) -> Self {
         let f = Fixture::new();
         std::fs::write(f.home.path().join("config.toml"),
             "[channels]\ntelegram_bot_token='fixture-token'\ngooglechat_project_number='123456789012'\ngooglechat_service_account_json_enc='fixture'\n").unwrap();
@@ -46,11 +46,11 @@ impl PressFixture {
         Self { f, ctx, context, origin, row, receipt, grant }
     }
     fn wire(&self, act: &str) -> String { format!("duduclaw:decide:own:{act}:{}", self.row.id) }
-    async fn press(&self, act: &str) -> PressOutcome {
+    pub(crate) async fn press(&self, act: &str) -> PressOutcome {
         crate::decision_notify::route_verified_bound_press(&self.ctx, &self.context, &self.wire(act), PRIVATE, &self.origin)
             .await.expect("owner namespace must be intercepted")
     }
-    async fn pending(&self) {
+    pub(crate) async fn pending(&self) {
         assert_eq!(self.f.broker.get(&self.row.id).await.unwrap().unwrap().status, ApprovalStatus::Pending);
         let conn = self.f.broker.store.conn.lock().await;
         assert_eq!(conn.query_row("SELECT count(*) FROM owner_decisions WHERE approval_id=?1",
@@ -216,13 +216,15 @@ async fn cancel_consumes_receipt_but_never_authorizes_execution() {
 }
 
 #[tokio::test]
-async fn edit_only_prompts_and_does_not_decide() {
+async fn edit_retires_buttons_and_does_not_decide() {
     let f = PressFixture::new("googlechat").await;
     let result = f.press("edit").await;
     assert!(result.refused_reason.is_none());
     assert!(result.card_text.unwrap().contains("10 分鐘"));
     f.pending().await;
-    assert_eq!(receipts::owner_in_connection(&f.f.broker.store.conn.lock().await, &f.receipt.card_id).unwrap().status, "live");
+    assert_eq!(receipts::owner_in_connection(&f.f.broker.store.conn.lock().await, &f.receipt.card_id).unwrap().status, "retired");
+    f.refused("ok").await;
+    f.refused("edit").await;
 }
 
 #[tokio::test]
