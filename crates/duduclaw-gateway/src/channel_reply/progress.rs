@@ -95,16 +95,14 @@ impl StepPhase {
 pub struct StepEvent {
     pub phase: StepPhase,
     pub tool: String,
-    /// CJK-safe args summary (≤120 chars). `None` for `End` phase.
+    /// Selected argument text; the outbound sink masks/checks it before capping
+    /// to 120 chars. `None` for `End` phase.
     pub summary: Option<String>,
     /// Nesting depth (outstanding tool calls when this step started).
     pub depth: usize,
     /// Wall-clock timestamp, unix epoch milliseconds.
     pub ts_ms: u64,
 }
-
-/// Max chars for a step's args summary (CJK-safe, per project convention 1).
-pub(super) const STEP_SUMMARY_CHAR_CAP: usize = 120;
 
 /// Current wall-clock time in unix epoch milliseconds (saturating on error).
 pub(super) fn now_unix_ms() -> u64 {
@@ -216,13 +214,11 @@ pub(super) fn matched_custom_slug<'a>(invoked: &str, approved: &'a HashSet<Strin
     approved.get(invoked).map(String::as_str)
 }
 
-/// Build a CJK-safe (≤120 char) one-line summary of a `tool_use` block's args
-/// for the dashboard step tree.
+/// Select the full argument summary for the dashboard outbound gate.
 ///
 /// Prefers the most informative field (path / command / query / prompt …);
 /// falls back to a compact comma-joined key list. Uses
-/// [`duduclaw_core::truncate_chars`] — never raw byte slicing (project
-/// convention 1: `&s[..n]` panics mid-char on CJK/emoji input).
+/// the full value: masking and outbound checks must precede truncation.
 pub(crate) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> {
     let input = block.get("input")?;
     for key in &[
@@ -238,7 +234,7 @@ pub(crate) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> 
         if let Some(val) = input.get(key).and_then(|v| v.as_str()) {
             let val = val.trim();
             if !val.is_empty() {
-                return Some(duduclaw_core::truncate_chars(val, STEP_SUMMARY_CHAR_CAP));
+                return Some(val.to_string());
             }
         }
     }
@@ -252,10 +248,7 @@ pub(crate) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> 
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    Some(duduclaw_core::truncate_chars(
-        &joined,
-        STEP_SUMMARY_CHAR_CAP,
-    ))
+    Some(joined)
 }
 
 /// Stateful converter from parsed stream-json events to ordered [`StepEvent`]s

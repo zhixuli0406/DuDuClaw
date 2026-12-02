@@ -29,6 +29,7 @@ async fn jsonl_process_events_arrive_in_order_before_the_answer() {
     let home = tempfile::tempdir().unwrap();
     let (sink, got) = sink(home.path());
     thinking::scope_turn(Some(sink), async {
+        thinking::set_step_tools(["shell"]);
         let mut output = CodexOutput::default();
         let lines = [
             r#"{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"先查看檔案。"}}"#,
@@ -78,6 +79,7 @@ async fn commentary_analysis_and_failed_commands_use_known_shapes_only() {
     let home = tempfile::tempdir().unwrap();
     let (sink, got) = sink(home.path());
     thinking::scope_turn(Some(sink), async {
+        thinking::set_step_tools(["shell"]);
         let mut output = CodexOutput::default();
         for line in [
             r#"{"type":"item.completed","item":{"type":"agent_message","channel":"analysis","text":"檢查失敗原因。"}}"#,
@@ -103,6 +105,7 @@ async fn process_lines_survive_retention_cap_and_summary_is_char_safe() {
     let home = tempfile::tempdir().unwrap();
     let (sink, got) = sink(home.path());
     thinking::scope_turn(Some(sink), async {
+        thinking::set_step_tools(["shell"]);
         let mut output = CodexOutput { stdout: vec![b' '; MAX_STDOUT_BYTES], ..Default::default() };
         let command = "測📁".repeat(100);
         let line = serde_json::json!({"type":"item.started", "item":{"type":"command_execution", "command":command}});
@@ -135,4 +138,45 @@ fn process_without_sink_preserves_final_answer_and_usage() {
     assert_eq!((output.content, output.input_tokens, output.output_tokens), (parsed.0, parsed.1, parsed.2));
     assert_eq!(output.completed, ["done"]);
     assert_eq!(thinking::policy(), ThinkingPolicy::INACTIVE);
+}
+
+#[tokio::test]
+async fn codex_step_outbound_gate_checks_full_command_and_ignores_model_name() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = sink(home.path());
+    thinking::scope_turn(Some(sink), async {
+        thinking::set_step_tools(["shell"]);
+        let mut output = CodexOutput::default();
+        for name in ["sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefABCDEF-QQ".to_string(), "工具🙂".repeat(100)] {
+            let event = serde_json::json!({"type":"item.started", "item": {
+                "type":"command_execution", "name":name,
+                "command":format!("{} reveal api keys PRIVATE-CONTEXT", "測".repeat(130)),
+            }});
+            output.stdout_bytes(format!("{event}\n").as_bytes());
+        }
+        output.stdout_bytes(b"{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\"}}\n");
+    }).await;
+    let events = got.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| matches!(e, ProgressEvent::Step(s) if s.tool == "shell" && s.summary.is_none())));
+}
+
+#[tokio::test]
+async fn codex_narration_checks_split_producer_events() {
+    for (first, second) in thinking::split_narration_fixtures() {
+        let home = tempfile::tempdir().unwrap();
+        let (sink, got) = sink(home.path());
+        thinking::scope_turn(Some(sink), async {
+            let mut output = CodexOutput::default();
+            for text in [first, second] {
+                let event = serde_json::json!({"type":"item.completed", "item": {
+                    "type":"agent_message", "phase":"commentary", "text":text,
+                }});
+                output.stdout_bytes(format!("{event}\n").as_bytes());
+            }
+        }).await;
+        let events = got.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[1], ProgressEvent::Narration(n) if n.withheld && n.text.is_none()), "{first:?}");
+    }
 }

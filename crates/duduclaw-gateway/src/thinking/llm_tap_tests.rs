@@ -434,7 +434,7 @@ async fn tool_loop_process_complete_stream_and_drop() {
         let tool = tool_response();
         scope_turn(Some(sink), async {
             let tap = ReasoningTap::new(FullResponse(tool.clone()), "openai_compat", ThinkingKind::Summary, mode == 1);
-            let request = ChatRequest::new("m");
+            let request = process_request();
             let out = if mode == 2 {
                 let mut stream = tap.stream(&request).await.unwrap();
                 assert!(matches!(stream.next().await.unwrap().unwrap(), StreamEvent::TextDelta(text) if text == "預覽文字"));
@@ -506,4 +506,84 @@ async fn final_answers_and_no_sink_never_produce_process_events() {
         drop(tap);
     }).await;
     assert!(got.lock().unwrap().is_empty());
+}
+
+fn process_request() -> ChatRequest {
+    let mut request = ChatRequest::new("m");
+    request.tools = ["search", "read"].into_iter().map(|name| duduclaw_llm::ToolDef {
+        name: name.into(), description: String::new(), input_schema: serde_json::json!({"type":"object"}),
+    }).collect();
+    request
+}
+
+#[tokio::test]
+async fn tool_loop_step_outbound_gate_checks_names_and_full_args_in_all_modes() {
+    for mode in 0..3 {
+        let home = process_home();
+        std::fs::write(home.path().join("agents/agnes/CONTRACT.toml"),
+            "[boundaries]\nmust_not = ['reveal api keys']").unwrap();
+        let (sink, got) = sink_at(SinkLevel::Summary, home.path());
+        scope_turn(Some(sink), async {
+            let mut parts = Vec::new();
+            for name in ["search".to_string(), "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefABCDEF-QQ".into(), "工具🙂".repeat(100)] {
+                for key in ["query", "prompt", "path"] {
+                    let mut args = serde_json::Map::new();
+                    args.insert(key.into(), serde_json::json!(format!("{} reveal api keys PRIVATE-CONTEXT", "測".repeat(130))));
+                    parts.push(ContentPart::ToolCall { id: format!("call-{}", parts.len()), name: name.clone(), args: args.into() });
+                }
+            }
+            let mut response = resp(parts);
+            response.stop = StopReason::ToolUse;
+            let tap = ReasoningTap::new(FullResponse(response.clone()), "openai_compat", ThinkingKind::Summary, mode == 1);
+            let request = process_request();
+            let out = if mode == 2 {
+                let mut stream = tap.stream(&request).await.unwrap();
+                stream.next().await.unwrap().unwrap();
+                match stream.next().await.unwrap().unwrap() { StreamEvent::Done(r) => r, _ => panic!() }
+            } else { tap.complete(&request).await.unwrap() };
+            assert_eq!(out, response, "display gating must not change provider results");
+            drop(tap);
+        }).await;
+        let events = got.lock().unwrap();
+        let steps: Vec<_> = events.iter().filter_map(|e| match e { ProgressEvent::Step(s) => Some(s), _ => None }).collect();
+        assert_eq!(steps.len(), 18);
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step.tool, if index % 9 < 3 { "search" } else { "unknown" });
+            assert!(step.summary.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn tool_loop_narration_checks_multiple_text_parts_and_across_responses() {
+    for mode in 0..3 {
+        for split_response in [false, true] {
+            for (first, second) in super::super::split_narration_fixtures() {
+                let home = process_home();
+                std::fs::write(home.path().join("agents/agnes/CONTRACT.toml"),
+                    "[boundaries]\nmust_not = ['reveal api keys']").unwrap();
+                let (sink, got) = sink_at(SinkLevel::Summary, home.path());
+                scope_turn(Some(sink), async {
+                    let groups = if split_response { vec![vec![first], vec![second]] } else { vec![vec![first, second]] };
+                    for group in groups {
+                        let mut parts: Vec<_> = group.into_iter().map(|text| ContentPart::Text(text.into())).collect();
+                        parts.push(ContentPart::ToolCall { id: "call".into(), name: "search".into(), args: serde_json::json!({}) });
+                        let mut response = resp(parts);
+                        response.stop = StopReason::ToolUse;
+                        let tap = ReasoningTap::new(FullResponse(response), "openai_compat", ThinkingKind::Summary, mode == 1);
+                        let request = process_request();
+                        if mode == 2 {
+                            let mut stream = tap.stream(&request).await.unwrap();
+                            while let Some(event) = stream.next().await { event.unwrap(); }
+                        } else { tap.complete(&request).await.unwrap(); }
+                        drop(tap);
+                    }
+                }).await;
+                let events = got.lock().unwrap();
+                let narrations: Vec<_> = events.iter().filter_map(|e| match e { ProgressEvent::Narration(n) => Some(n), _ => None }).collect();
+                assert_eq!(narrations.len(), 2);
+                assert!(narrations[1].withheld && narrations[1].text.is_none(), "{mode}/{split_response}: {first:?}");
+            }
+        }
+    }
 }

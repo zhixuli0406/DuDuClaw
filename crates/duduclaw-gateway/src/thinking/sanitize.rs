@@ -66,14 +66,18 @@ pub fn sanitize_for_display(text: &str, ctx: &SanitizeCtx<'_>, cap_chars: usize)
 
 /// Steps 1–4 only (pure).
 pub fn mask_text(text: &str, engine: Option<&RuleEngine>) -> String {
+    clean_text(&mask_sensitive_text(text, engine))
+}
+
+/// Mask without trimming or changing separators, for cross-segment detection.
+pub(super) fn mask_sensitive_text(text: &str, engine: Option<&RuleEngine>) -> String {
     let step1 = duduclaw_redaction::token::mask_tokens_for_display(text);
     let step2 = match engine {
         Some(engine) => mask_rule_spans(&step1, engine),
         None => step1,
     };
     let step3 = mask_secret_words(&step2);
-    let credentials_masked = duduclaw_security::credential_detect::mask(&step3);
-    clean_text(&credentials_masked)
+    duduclaw_security::credential_detect::mask(&step3)
 }
 
 fn truncate(text: String, cap_chars: usize) -> Sanitized {

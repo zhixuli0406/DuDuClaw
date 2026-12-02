@@ -1212,7 +1212,7 @@ impl CodexOutput {
                 let summary = if phase == StepPhase::Start {
                     item.get("command").and_then(serde_json::Value::as_str)
                         .map(str::trim).filter(|command| !command.is_empty())
-                        .map(|command| duduclaw_core::truncate_chars(command, 120))
+                        .map(str::to_owned)
                 } else { None };
                 crate::thinking::emit_step(StepEvent {
                     phase, tool: "shell".to_string(), summary, depth: 0,
@@ -2082,6 +2082,9 @@ async fn execute_codex_command_with_input(
     // environment and its default KEY/SECRET/TOKEN exclusions intact.
     cmd.args(["-c", "shell_environment_policy.inherit=\"all\""]);
     let idle = crate::runtime_config::idle_timeout_secs(&context.home_dir, context.agent_dir.as_deref());
+    // Codex's native command_execution surface has a fixed display identity;
+    // item.name and other model-produced fields can never add tools here.
+    crate::thinking::set_step_tools(["shell"]);
     let output = CODEX_IDLE_TIMEOUT.scope(idle, collect_codex_output_bound(
         cmd, std::time::Duration::from_secs(timeout_secs), input, work_root, Some(_run_identity.spawn_binding()),
     )).await?;

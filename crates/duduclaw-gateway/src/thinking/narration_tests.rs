@@ -104,12 +104,13 @@ async fn contract_is_checked_at_status_audits_only_rules_and_does_not_latch() {
 fn segment_and_turn_limits_are_cjk_emoji_safe_and_ids_are_per_turn() {
     let home = home();
     let (sink, got) = rig(home.path(), at(SinkLevel::Summary), None);
-    for _ in 0..7 { sink.accept_narration(&"測🙂".repeat(600), "tool_loop"); }
+    for _ in 0..7 { sink.accept_narration(&"測🙂".repeat(500), "tool_loop"); }
     let events = got.lock().unwrap();
     assert_eq!(events.len(), 7);
     for (id, event) in events.iter().enumerate() {
         assert_eq!(event.id, format!("n{id}"));
-        assert!(event.truncated && !event.withheld);
+        assert_eq!(event.truncated, id >= 6);
+        assert!(!event.withheld);
         assert_eq!(event.source, "tool_loop");
         if id < 6 {
             assert_eq!(event.text.as_deref(), Some("測🙂".repeat(500).as_str()));
@@ -315,4 +316,64 @@ async fn narration_accepts_claude_cli_and_refuses_claude_alias() {
     assert_eq!(events[0].source, "claude_cli");
     assert!(!events[0].withheld);
     assert!(events[1].withheld && events[1].text.is_none());
+}
+
+#[test]
+fn split_sensitive_narration_is_withheld_before_completion_and_audits_no_payload() {
+    for source in ["claude_cli", "codex", "tool_loop"] {
+        for (first, second) in super::super::split_narration_fixtures() {
+            let home = home();
+            let (sink, got) = rig(home.path(), at(SinkLevel::Status), None);
+            sink.accept_narration(first, source);
+            sink.accept_narration(second, source);
+            sink.accept_narration("。接著檢查結果。", source);
+            let events = got.lock().unwrap();
+            assert!(events[1].withheld && events[1].text.is_none(), "{source}: {first:?}");
+            assert_eq!(events[2].text.as_deref(), Some("。接著檢查結果。"));
+            let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+            assert!(audit.contains("narration:"));
+            assert!(!audit.contains(second) && !audit.contains("PRIVATE-CONTEXT"));
+        }
+    }
+}
+
+#[test]
+fn split_guardrail_and_long_contract_are_checked_across_segments() {
+    let home = home();
+    std::fs::write(home.path().join("agents/agnes/agent.toml"),
+        "[guardrails]\nenabled = true\ndeny_phrases = ['private report']\n").unwrap();
+    let (sink, got) = rig(home.path(), at(SinkLevel::Status), None);
+    sink.accept_narration("private ", "codex");
+    sink.accept_narration("report", "codex");
+    assert!(got.lock().unwrap()[1].withheld);
+    let phrase = format!("{}禁止", "長".repeat(1_500));
+    std::fs::write(home.path().join("agents/agnes/CONTRACT.toml"),
+        format!("[boundaries]\nmust_not = ['{phrase}']\n")).unwrap();
+    let (sink, got) = rig(home.path(), at(SinkLevel::Status), None);
+    sink.accept_narration(&"長".repeat(900), "tool_loop");
+    sink.accept_narration(&format!("{}禁止", "長".repeat(600)), "tool_loop");
+    assert!(got.lock().unwrap()[1].withheld);
+}
+
+#[test]
+fn narration_source_transcript_budget_is_bounded_before_display() {
+    let home = home();
+    let (sink, got) = rig(home.path(), at(SinkLevel::Summary), None);
+    for _ in 0..6 { sink.accept_narration(&"測🙂".repeat(600), "tool_loop"); }
+    let events = got.lock().unwrap();
+    assert!(events[..5].iter().all(|n| n.truncated && n.text.as_ref().unwrap().chars().count() == 1_000));
+    assert!(events[5].truncated && events[5].text.is_none());
+    assert_eq!(sink.narration.lock().unwrap().security_text.chars().count(), 6_000);
+}
+
+#[test]
+fn narration_detector_scan_limit_withholds_without_logging_text() {
+    let home = home();
+    let (sink, got) = rig(home.path(), at(SinkLevel::Status), None);
+    let oversized = "x".repeat(duduclaw_security::credential_detect::MAX_SCAN_BYTES + 1);
+    sink.accept_narration(&oversized, "codex");
+    assert!(got.lock().unwrap()[0].withheld);
+    assert!(got.lock().unwrap()[0].text.is_none());
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    assert!(audit.contains("narration: gate_error") && !audit.contains(&oversized));
 }

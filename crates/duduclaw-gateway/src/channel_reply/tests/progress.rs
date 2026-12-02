@@ -209,13 +209,13 @@ mod step_tracker_tests {
     }
 
     #[test]
-    fn summary_is_cjk_safe_and_capped() {
-        // 200 CJK chars — raw byte slicing at 120 would panic mid-char.
+    fn summary_preserves_full_cjk_input_for_outbound_gate() {
+        // Preserve all 200 chars so detectors run before the sink caps output.
         let long = "指令".repeat(100);
         let steps =
-            StepTracker::new().ingest(&tool_use_event("t1", "Bash", json!({ "command": long })));
+            StepTracker::new().ingest(&tool_use_event("t1", "Bash", json!({ "command": &long })));
         let summary = steps[0].summary.as_deref().expect("summary present");
-        assert_eq!(summary.chars().count(), STEP_SUMMARY_CHAR_CAP);
+        assert_eq!(summary, long);
     }
 
     #[test]

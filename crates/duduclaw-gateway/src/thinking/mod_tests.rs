@@ -57,6 +57,9 @@ async fn emit_and_policy_are_no_ops_outside_a_turn() {
 #[tokio::test]
 async fn sink_steps_mask_summaries_at_every_thinking_level() {
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    std::fs::create_dir_all(home.path().join("agents/agnes")).unwrap();
+    std::fs::write(home.path().join("agents/agnes/agent.toml"), "").unwrap();
     for level in [SinkLevel::Off, SinkLevel::Signal, SinkLevel::Status, SinkLevel::Summary] {
         let (cb, got) = capture();
         let (inner, sink) = install(Some(ThinkingPolicy { level, ..summary_policy() }), Some(cb), sink_ctx(home.path()));
@@ -64,7 +67,7 @@ async fn sink_steps_mask_summaries_at_every_thinking_level() {
             phase: crate::channel_reply::StepPhase::Start,
             tool: "shell".into(), summary: Some("curl token=private-step-token 查詢📁".into()), depth: 0, ts_ms: 7,
         };
-        scope_turn(sink, async { emit_step(step.clone()); }).await;
+        scope_turn(sink, async { set_step_tools(["shell"]); emit_step(step.clone()); }).await;
         inner.unwrap()(ProgressEvent::Step(step.clone()));
         let events = got.lock().unwrap();
         assert_eq!(events.len(), 2);
@@ -316,4 +319,114 @@ async fn an_answering_employee_without_a_directory_shows_no_text() {
         };
         assert!(t.text.is_none(), "{t:?}");
     }
+}
+
+#[tokio::test]
+async fn step_outbound_gate_checks_inventory_rules_caps_and_failures() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    let dir = home.path().join("agents/agnes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), "").unwrap();
+    std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = ['reveal api keys']").unwrap();
+    let (cb, got) = capture();
+    let (_, sink) = install(Some(summary_policy()), Some(cb), sink_ctx(home.path()));
+    let long = "工具🙂".repeat(100);
+    scope_turn(sink, async {
+        set_step_tools(["Read", long.as_str(), "Read\n\t\0", "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefABCDEF-QQ"]);
+        for tool in ["Read", "invented-secret-tool", long.as_str(), "Read\n\t\0",
+            "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefABCDEF-QQ"] {
+            emit_step(crate::channel_reply::StepEvent {
+                phase: crate::channel_reply::StepPhase::Start, tool: tool.into(),
+                summary: Some(format!("{} reveal api keys PRIVATE-CONTEXT", "測".repeat(130))),
+                depth: 2, ts_ms: 7,
+            });
+        }
+    }).await;
+    let events = got.lock().unwrap();
+    let steps: Vec<_> = events.iter().map(|e| match e { ProgressEvent::Step(s) => s, _ => panic!() }).collect();
+    assert_eq!(steps[0].tool, "Read");
+    assert_eq!(steps[1].tool, "unknown");
+    assert_eq!(steps[2].tool.chars().count(), 80);
+    assert_eq!(steps[3].tool, "Read");
+    assert!(!steps[4].tool.contains("sk-ant"));
+    assert!(steps.iter().all(|s| s.summary.is_none() && s.depth == 2 && s.ts_ms == 7));
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    assert!(audit.contains("step: reveal api keys") && !audit.contains("PRIVATE-CONTEXT"));
+    drop(events);
+    // New sink: malformed files must not reuse a permissive cached rule set.
+    std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = 42").unwrap();
+    let (cb, got) = capture();
+    let (inner, _) = install(Some(summary_policy()), Some(cb), sink_ctx(home.path()));
+    inner.unwrap()(ProgressEvent::Step(crate::channel_reply::StepEvent {
+        phase: crate::channel_reply::StepPhase::Start, tool: "Read".into(),
+        summary: Some("PRIVATE-CONTEXT".into()), depth: 0, ts_ms: 1,
+    }));
+    assert!(matches!(&got.lock().unwrap()[0], ProgressEvent::Step(s)
+        if s.tool == "unknown" && s.summary.is_none()));
+}
+
+#[tokio::test]
+async fn step_outbound_gate_uses_answering_employee_and_refuses_poisoned_state() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    for id in ["agnes", "other"] {
+        let dir = home.path().join("agents").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), if id == "other" {
+            "[guardrails]\nenabled = true\ndeny_phrases = ['private report']"
+        } else { "" }).unwrap();
+    }
+    let (cb, got) = capture();
+    let (_, sink) = install(Some(summary_policy()), Some(cb), sink_ctx(home.path()));
+    let sink = sink.unwrap();
+    let step = crate::channel_reply::StepEvent {
+        phase: crate::channel_reply::StepPhase::Start, tool: "Read".into(),
+        summary: Some("private report".into()), depth: 0, ts_ms: 1,
+    };
+    scope_turn(Some(Arc::clone(&sink)), async {
+        set_step_tools(["Read"]);
+        emit_step(step.clone());
+        crate::claude_runner::CHANNEL_REPLY_AGENT_ID.scope("other".into(), async {
+            // The default employee's inventory must not carry across routing.
+            emit_step(step.clone());
+            set_step_tools(["Read"]);
+            emit_step(step.clone());
+        }).await;
+        // A later request narrows the turn's inventory instead of unioning it.
+        set_step_tools(["Write"]);
+        emit_step(step.clone());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = sink.steps.lock().unwrap();
+            panic!("poison fixture");
+        }));
+        emit_step(step);
+    }).await;
+    let events = got.lock().unwrap();
+    assert!(matches!(&events[0], ProgressEvent::Step(s) if s.tool == "Read" && s.summary.as_deref() == Some("private report")));
+    assert!(matches!(&events[1], ProgressEvent::Step(s) if s.tool == "unknown" && s.summary.is_none()));
+    assert!(matches!(&events[2], ProgressEvent::Step(s) if s.tool == "Read" && s.summary.is_none()));
+    assert!(matches!(&events[3], ProgressEvent::Step(s) if s.tool == "unknown"));
+    assert!(matches!(&events[4], ProgressEvent::Step(s) if s.tool == "unknown" && s.summary.is_none()));
+}
+
+#[tokio::test]
+async fn step_outbound_gate_detector_scan_limit_withholds_summary() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    std::fs::create_dir_all(home.path().join("agents/agnes")).unwrap();
+    std::fs::write(home.path().join("agents/agnes/agent.toml"), "").unwrap();
+    let (cb, got) = capture();
+    let (_, sink) = install(Some(summary_policy()), Some(cb), sink_ctx(home.path()));
+    scope_turn(sink, async {
+        set_step_tools(["Read"]);
+        emit_step(crate::channel_reply::StepEvent {
+            phase: crate::channel_reply::StepPhase::Start, tool: "Read".into(),
+            summary: Some("x".repeat(duduclaw_security::credential_detect::MAX_SCAN_BYTES + 1)),
+            depth: 0, ts_ms: 1,
+        });
+    }).await;
+    assert!(matches!(&got.lock().unwrap()[0], ProgressEvent::Step(s) if s.summary.is_none()));
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    assert!(audit.contains("step: gate_error"));
 }
