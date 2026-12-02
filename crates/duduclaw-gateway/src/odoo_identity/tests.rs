@@ -41,11 +41,12 @@ impl Fixture {
         f
     }
     fn config(&self, access: &str, url: &str, scopes: &[&str]) {
+        let created_at = chrono::Utc::now().to_rfc3339();
         std::fs::write(self.home.path().join("config.toml"), format!(
             "[odoo]\nmember_credentials=true\nurl='{url}'\ndb='company'\n[odoo_access]\n{access}\n\
              [member_api_keys]\nenabled=true\nallow_mcp_scopes={}\n\
              [mcp_keys.\"{INTERNAL_KEY}\"]\nclient_id='gateway-internal'\nis_external=false\n\
-             created_at='2026-11-01T00:00:00Z'\nscopes=['admin']\n",
+             created_at='{created_at}'\nscopes=['admin']\n",
             serde_json::to_string(scopes).unwrap(),
         )).unwrap();
     }
