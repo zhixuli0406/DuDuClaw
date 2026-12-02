@@ -53,8 +53,14 @@ impl MethodHandler {
                     .clone().try_into().map_err(|_| "self_create_ineligible".to_owned())?;
                 if section.get("name").and_then(toml::Value::as_str) != Some(agent)
                     || matches!(role, duduclaw_core::types::AgentRole::Main)
-                    || !matches!(section.get("status").and_then(toml::Value::as_str), Some("active" | "paused" | "terminated" | "archived")) {
+                    || !matches!(section.get("status").and_then(toml::Value::as_str), Some("active" | "paused" | "terminated" | "archived" | "deleted")) {
                     return Err("self_create_ineligible".into());
+                }
+                // Crash recovery: the file may have landed before users.db committed.
+                // The callback below revalidates Personal/Owner/identity in SQL even
+                // when these bytes are unchanged; completed DB records still refuse.
+                if section.get("status").and_then(toml::Value::as_str) == Some("deleted") {
+                    return Ok(current.to_owned());
                 }
                 offboard_freeze_table(&mut table, "deleted")?;
                 super::config_commit::render_preserving(current, &table)

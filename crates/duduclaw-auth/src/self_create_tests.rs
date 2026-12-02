@@ -427,3 +427,37 @@ fn self_create_delete_failure_compensates_file_and_rolls_back_audit() {
         assert!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().is_empty());
     }
 }
+
+#[test]
+fn self_create_delete_retry_revalidates_authority_and_commits_once() {
+    use crate::self_create::SelfCreateDeleteActor;
+    for revoked in ["none", "personal", "binding", "owner", "epoch"] {
+        let (home, db, ctx, _) = deletion_fixture();
+        let path = home.path().join("agents/sc-delete/agent.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, before.replace("'active'", "'deleted'")).unwrap();
+        match revoked {
+            "personal" => { db.conn().execute("DELETE FROM isolation_personal_agents WHERE agent_name='sc-delete'", []).unwrap(); }
+            "binding" => { db.conn().execute("DELETE FROM user_agent_bindings WHERE agent_name='sc-delete'", []).unwrap(); }
+            "owner" => { db.conn().execute("UPDATE member_self_created_agents SET owner_user_id='someone-else' WHERE agent_name='sc-delete'", []).unwrap(); }
+            "epoch" => { db.conn().execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [&ctx.user_id]).unwrap(); }
+            _ => {}
+        }
+        let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+        let published = std::cell::Cell::new(false);
+        let result = db.delete_self_created_under(SelfCreateDeleteActor::Member(&ctx), "sc-delete", &seat,
+            || { published.set(true); Ok(()) }, || panic!("no file mutation needs compensation"));
+        if revoked == "none" {
+            result.unwrap();
+            assert!(published.get());
+            assert!(db.self_created_for(&ctx.user_id).unwrap()[0].deleted_at.is_some());
+            assert_eq!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+            assert!(db.delete_self_created_under(SelfCreateDeleteActor::Member(&ctx), "sc-delete", &seat,
+                || panic!("completed deletion cannot publish again"), || Ok(())).is_err());
+        } else {
+            assert!(result.is_err(), "{revoked}");
+            assert!(!published.get());
+            assert!(db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().is_empty());
+        }
+    }
+}

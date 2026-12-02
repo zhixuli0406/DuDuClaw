@@ -374,6 +374,8 @@ async fn self_create_delete_commit_failure_restores_exact_profile() {
     error(f.h.handle("me.self_create.delete", json!({"agent_name":agent,"confirm":true}), &f.ctx).await);
     assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     assert!(f.h.registry.read().await.get(&agent).is_some());
+    let versions = crate::agent_files::history::list(f.home.path(), &agent, &crate::agent_files::FileKey::AgentToml);
+    assert!(versions.iter().all(|v| v.source != "self_create.delete"), "failed deletion must not finalize history");
     assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_none());
     assert_eq!(f.db.acl_generation().unwrap(), generation);
     assert!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().is_empty());
@@ -404,4 +406,32 @@ async fn self_create_delete_main_unknown_status_and_missing_store_refused() {
     ctx.origin = ContextOrigin::DashboardSession;
     error(f.h.handle_agents_remove_as(json!({"agent_id":agent,"confirm":true}), &ctx).await);
     assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn self_create_delete_retries_deleted_profile_with_pending_record() {
+    let f = fixture().await;
+    let agent = delete_target(&f).await;
+    let path = f.home.path().join("agents").join(&agent).join("agent.toml");
+    let mut table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    super::super::offboard_freeze_table(&mut table, "deleted").unwrap();
+    let crashed = toml::to_string(&table).unwrap();
+    std::fs::write(&path, &crashed).unwrap();
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_none());
+    let params = json!({"agent_name":agent,"confirm":true});
+    assert_eq!(payload(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await),
+        json!({"deleted":true}));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), crashed);
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_some());
+    assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
+    assert!(f.h.registry.read().await.get(&agent).is_none());
+    let trash = f.home.path().join("agent_file_history/_trash");
+    let retired = std::fs::read_dir(trash).unwrap().map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(&format!("{agent}-"))).unwrap();
+    let index = retired.join(crate::agent_files::FileKey::AgentToml.history_dir()).join("index.jsonl");
+    let versions: Vec<crate::agent_files::history::VersionEntry> = std::fs::read_to_string(index).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(versions.iter().any(|v| v.source == "self_create.delete" && !v.provisional));
+    error(f.h.handle("me.self_create.delete", params, &f.ctx).await);
+    assert_eq!(f.db.query_audit_log(None, Some("self_create.agent_deleted"), 10).unwrap().len(), 1);
 }

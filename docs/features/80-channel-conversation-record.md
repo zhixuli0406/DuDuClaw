@@ -25,11 +25,13 @@ Admin and directly bound Owner readers keep the same conversation list and full 
 
 The reader must have an active account, no pending password change and current access to the AI employee. A verified chat-account binding is required, whether entered by an administrator or linked by the member. The stored session origin must be `channel`. Groups and Discord DMs are never attributed to a member; a matching-looking session ID alone grants no access.
 
-Only messages at or after verification are returned. Legacy bindings without a verification timestamp use their creation time. Google Chat uses the later of the identity and verified DM-space timestamps, including valid thread variants. Filtering occurs in SQL before message limits. A stored title is withheld if any message predates the binding; the list uses a generic channel conversation title instead. Turn counts cover only the visible period.
+Only messages at or after verification are returned. Legacy bindings without a verification timestamp use their creation time. Google Chat uses the later of the identity and verified DM-space timestamps, including valid thread variants. Filtering occurs in SQL before message limits. Filtered lists always withhold stored channel titles and use a generic channel conversation title. Turn counts cover only the visible period.
 
 Bindings are loaded on every request and checked again before disclosure. Removal, reassignment or a changed cutoff during a read refuses the response with `history authority changed; refresh`. Subsequent reads use the current classification: a former personal channel can remain accessible only through the existing masked external view. Unreadable binding data never enables full-text access.
 
 ## Filtered-mode RPC contract
+
+Personal channel list rows always use a generic channel title, including when all messages are after binding. Turn counts and timestamps remain available; content-derived titles are not disclosed by the list.
 
 - `chat.sessions.list`: personal channel rows use opaque `session_id` handles and include `channel`, `own_channel: true`, `read_only: true`, `continue_available: true` and `history_from` (RFC 3339). Other restricted rows have `own_channel: false` and `continue_available: false`.
 - `chat.sessions.history`: returns `privacy_mode: "own_channel"`, `read_only: true`, `channel`, `history_from`, `continue_available: true` and messages from the visible period without external-content masking. Notice rows preserve `notice_kind` and display text. The continuation flag describes eligibility; the RPC is described below; the dashboard control is separate work.
@@ -38,7 +40,7 @@ Bindings are loaded on every request and checked again before disclosure. Remova
 
 ## Filtered-mode setting and unchanged boundaries
 
-`[people] own_channel_history` defaults to `true` when the file or key is absent. An unreadable file, malformed TOML or a non-boolean value disables the upgrade. Set it to `false` to retain the existing masked external view; stored messages are not changed.
+`[people] own_channel_history` defaults to `true` only when a regular, readable config parses successfully and the key is absent. A missing, unreadable or non-regular file, malformed TOML or a non-boolean value disables the upgrade. Set it to `false` to retain the existing masked external view; stored messages are not changed.
 
 Member API keys cannot list or read personal channels. Manager team views keep their existing masking and time windows. Full-mode access, search, runs and exports are unchanged by this backend change. See [direct-binding privacy](68-manager-team-history.md) and [identity resolution](25-identity-resolution.md).
 

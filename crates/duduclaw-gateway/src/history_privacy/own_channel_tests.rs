@@ -146,12 +146,16 @@ fn configuration_defaults_on_only_when_readable_and_valid() {
         assert_eq!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }), expected, "{raw}");
     }
     clear_config_path(&config_path);
-    assert!(own_channel_configured(home.path()));
-    assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }));
+    assert!(!own_channel_configured(home.path()));
+    assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::External { .. }));
     clear_config_path(&config_path);
     std::fs::write(&config_path, "[people]\n").unwrap();
     assert!(own_channel_configured(home.path()));
     assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::OwnChannel { .. }));
+    clear_config_path(&config_path);
+    std::fs::write(&config_path, [0xff, 0xfe]).unwrap();
+    assert!(!own_channel_configured(home.path()));
+    assert!(matches!(classify_in(home.path(), &user, "telegram:123"), Class::External { .. }));
     clear_config_path(&config_path);
     std::fs::create_dir(&config_path).unwrap();
     assert!(!own_channel_configured(home.path()));

@@ -25,11 +25,13 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 
 讀者必須是啟用中的帳號、沒有待修改密碼，且目前仍有該 AI 員工的存取權。管理員代填或本人連結的已驗證聊天帳號都適用；對話的儲存來源必須為 `channel`。群組與 Discord 私訊不歸屬個人，不能只憑對話識別碼的外觀取得權限。
 
-只回傳驗證時間起的訊息。舊綁定沒有驗證時間時採建立時間；Google Chat 採帳號綁定與已驗證私訊空間兩者較晚的時間，包含有效的討論串變體。SQL 先依時間篩選，再套用訊息筆數限制。只要對話有任何綁定前的訊息，就不讀取儲存的標題，清單改用通用的通道對話標題；訊息筆數也只計算可見期間。
+只回傳驗證時間起的訊息。舊綁定沒有驗證時間時採建立時間；Google Chat 採帳號綁定與已驗證私訊空間兩者較晚的時間，包含有效的討論串變體。SQL 先依時間篩選，再套用訊息筆數限制。Filtered 清單一律不回傳儲存的通道標題，改用通用的通道對話標題；訊息筆數也只計算可見期間。
 
 每次請求重新載入綁定，回傳前再確認。讀取途中解除、移轉綁定或改變截止時間，會回傳 `history authority changed; refresh`。後續讀取依當下分類處理；原本的本人對話仍可能透過既有的外部對話遮蔽模式開啟。無法讀取綁定資料時，不會因此開放全文。
 
 ## Filtered 模式 RPC 契約
+
+本人通道清單一律使用通道通用標題，即使所有訊息都在綁定之後也一樣。清單保留輪數與時間，不回傳取材自訊息內容的標題。
 
 - `chat.sessions.list`：本人通道列採不透明的 `session_id`，包含 `channel`、`own_channel: true`、`read_only: true`、`continue_available: true`、`history_from`（RFC 3339）。其他受限清單列的 `own_channel` 與 `continue_available` 為 `false`。
 - `chat.sessions.history`：回傳 `privacy_mode: "own_channel"`、`read_only: true`、`channel`、`history_from`、`continue_available: true`，以及可見期間內、不經外部對話遮蔽的訊息。通知保留 `notice_kind` 與顯示文字。接續旗標表示資格；接續 RPC 見下節，儀表板按鈕另行交付。
@@ -38,7 +40,7 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 
 ## Filtered 模式設定與原有權限
 
-`[people] own_channel_history` 在檔案或鍵不存在時預設為 `true`；檔案無法讀取、TOML 格式錯誤或值不是布林值時，停用本人通道升級。設為 `false` 會沿用外部對話的遮蔽檢視，不修改已儲存的訊息。
+`[people] own_channel_history` 只有在一般設定檔可讀、解析成功且未指定此鍵時，才預設為 `true`；檔案不存在、無法讀取、不是一般檔案、TOML 格式錯誤或值不是布林值時，停用本人通道升級。設為 `false` 會沿用外部對話的遮蔽檢視，不修改已儲存的訊息。
 
 成員 API 金鑰不能列出或讀取本人通道。主管團隊檢視維持既有的遮蔽與時間範圍。這次後端變更不改 Full 模式、搜尋、執行紀錄或匯出的權限。另見[直接綁定的歷史隱私](68-manager-team-history.md)與[身分解析](25-identity-resolution.md)。
 

@@ -294,7 +294,7 @@ fn commit_locked_inner(
         }
         let hash = super::hash_of(&new);
         let accept_current = new == current && c.baseline == Baseline::AcceptCurrent && c.key.protected_doc().is_some();
-        if existed && new == current && !accept_current {
+        if existed && new == current && !accept_current && transactional_publication.is_none() {
             return Ok(Locked::Done(Outcome {
                 before: current,
                 after: new,
@@ -333,7 +333,8 @@ fn commit_locked_inner(
             }
             Some(checks.recheck)
         } else { None };
-        // The version first: a change that cannot be undone is not written.
+        // Keep rollback material first; transactional versions stay provisional
+        // until the publication callback (including its DB commit) succeeds.
         let meta = VersionMeta {
             user_id: c.meta.user_id.clone(),
             source: c.meta.source.to_string(),
@@ -344,7 +345,11 @@ fn commit_locked_inner(
             decided_by: c.meta.decided_by.clone(),
         };
         let version_id = match history::ensure_initial(c.home, c.agent_id, &c.key, &current, keep)
-            .and_then(|_| history::record(c.home, c.agent_id, &c.key, &new, &meta, keep))
+            .and_then(|_| if transactional_publication.is_some() {
+                history::record_provisional(c.home, c.agent_id, &c.key, &new, &meta)
+            } else {
+                history::record(c.home, c.agent_id, &c.key, &new, &meta, keep)
+            })
         {
             Ok(id) => id,
             Err(e) => return Ok(Locked::Err(CommitError::Failed(e))),
@@ -362,6 +367,9 @@ fn commit_locked_inner(
             }
             if let Some(publish) = transactional_publication {
                 if let Err(error) = publish(&path, &current, &new) {
+                    return Ok(Locked::Err(CommitError::Failed(error)));
+                }
+                if let Err(error) = history::finalize(c.home, c.agent_id, &c.key, &version_id, keep) {
                     return Ok(Locked::Err(CommitError::Failed(error)));
                 }
             } else {
