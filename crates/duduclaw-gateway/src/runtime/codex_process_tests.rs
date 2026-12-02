@@ -1,0 +1,132 @@
+use super::*;
+use crate::channel_reply::{ProgressEvent, StepPhase};
+use crate::thinking::{self, SinkCtx, SinkLevel, ThinkingPhase, ThinkingPolicy};
+use std::sync::{Arc, Mutex};
+
+fn sink(home: &std::path::Path) -> (Arc<thinking::ThinkingSink>, Arc<Mutex<Vec<ProgressEvent>>>) {
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::clone(&got);
+    let (_, sink) = thinking::install(
+        Some(ThinkingPolicy {
+            level: SinkLevel::Summary,
+            max_chars: thinking::policy::DEFAULT_MAX_CHARS,
+            ..ThinkingPolicy::INACTIVE
+        }),
+        Some(Box::new(move |ev| capture.lock().unwrap().push(ev))),
+        SinkCtx { home: home.to_path_buf(), agent_id: "tester".into(), redaction: None },
+    );
+    (sink.unwrap(), got)
+}
+
+#[tokio::test]
+async fn jsonl_process_events_arrive_in_order_before_the_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = sink(home.path());
+    thinking::scope_turn(Some(sink), async {
+        let mut output = CodexOutput::default();
+        let lines = [
+            r#"{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"先查看檔案。"}}"#,
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"ls 測試📁","status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"type":"reasoning","text":"整理結果"}}"#,
+        ];
+        for line in lines {
+            let before = got.lock().unwrap().len();
+            output.stdout_bytes(line.as_bytes());
+            assert_eq!(got.lock().unwrap().len(), before, "incomplete line must wait");
+            output.stdout_bytes(b"\n");
+            assert!(got.lock().unwrap().len() > before, "each completed line emits immediately");
+        }
+        assert!(output.content.is_empty());
+        {
+            let events = got.lock().unwrap();
+            assert_eq!(events.len(), 5, "{events:?}");
+            assert!(matches!(&events[0], ProgressEvent::Narration(n)
+                if n.source == "codex" && n.text.as_deref() == Some("先查看檔案。")));
+            assert!(matches!(&events[1], ProgressEvent::Step(s)
+                if s.phase == StepPhase::Start && s.tool == "shell"
+                    && s.summary.as_deref() == Some("ls 測試📁") && s.depth == 0));
+            assert!(matches!(&events[2], ProgressEvent::Step(s)
+                if s.phase == StepPhase::End && s.summary.is_none()));
+            assert!(matches!(&events[3], ProgressEvent::Thinking(t) if t.phase == ThinkingPhase::Start));
+            assert!(matches!(&events[4], ProgressEvent::Thinking(t)
+                if t.phase == ThinkingPhase::End && t.text.as_deref() == Some("整理結果")));
+        }
+        output.stdout_bytes(concat!(
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"答案\"}}\n",
+            "{\"type\":\"turn.completed\",\"usage\":{\"reasoning_output_tokens\":64}}\n"
+        ).as_bytes());
+        thinking::producers::report_codex(
+            &thinking::producers::CodexThinking { reasoning_tokens: output.reasoning_tokens, ..Default::default() },
+            output.reasoning.as_mut().unwrap(),
+        );
+        assert_eq!(output.content, "答案");
+        let events = got.lock().unwrap();
+        assert_eq!(events.len(), 6, "final answer and usage must not replay summaries");
+        assert!(matches!(&events[5], ProgressEvent::Thinking(t) if t.block_id == "turn" && t.tokens == Some(64)));
+    }).await;
+}
+
+#[tokio::test]
+async fn commentary_analysis_and_failed_commands_use_known_shapes_only() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = sink(home.path());
+    thinking::scope_turn(Some(sink), async {
+        let mut output = CodexOutput::default();
+        for line in [
+            r#"{"type":"item.completed","item":{"type":"agent_message","channel":"analysis","text":"檢查失敗原因。"}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"  "}}"#,
+            r#"{"type":"item.started","item":{"type":"unknown","command":"ignored"}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed"}}"#,
+            r#"{"type":"item.failed","item":{"type":"command_execution","status":"failed"}}"#,
+            "not json",
+        ] {
+            output.stdout_bytes(line.as_bytes());
+            output.stdout_bytes(b"\n");
+        }
+        let events = got.lock().unwrap();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(&events[0], ProgressEvent::Narration(n) if n.text.as_deref() == Some("檢查失敗原因。")));
+        assert!(events[1..].iter().all(|ev| matches!(ev, ProgressEvent::Step(s)
+            if s.phase == StepPhase::End && s.summary.is_none())));
+    }).await;
+}
+
+#[tokio::test]
+async fn process_lines_survive_retention_cap_and_summary_is_char_safe() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = sink(home.path());
+    thinking::scope_turn(Some(sink), async {
+        let mut output = CodexOutput { stdout: vec![b' '; MAX_STDOUT_BYTES], ..Default::default() };
+        let command = "測📁".repeat(100);
+        let line = serde_json::json!({"type":"item.started", "item":{"type":"command_execution", "command":command}});
+        output.stdout_bytes(format!("{line}\n").as_bytes());
+        output.stdout_bytes(b"{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"\"}}\n");
+        output.stdout_bytes(b"{\"type\":\"turn.completed\",\"usage\":{\"reasoning_output_tokens\":77}}\n");
+        assert!(output.truncated);
+        assert_eq!(output.reasoning_tokens, Some(77));
+        let events = got.lock().unwrap();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(&events[0], ProgressEvent::Step(s) if s.summary.as_deref() == Some("測📁".repeat(60).as_str())));
+        assert!(matches!(&events[2], ProgressEvent::Thinking(t)
+            if t.phase == ThinkingPhase::End && t.kind == thinking::ThinkingKind::Omitted && t.text.is_none()));
+    }).await;
+}
+
+#[test]
+fn process_without_sink_preserves_final_answer_and_usage() {
+    let stdout = concat!(
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"phase\":\"commentary\",\"text\":\"check\"}}\n",
+        "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"status\":\"completed\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"summary\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}\n",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"reasoning_output_tokens\":3}}\n"
+    );
+    let mut output = CodexOutput::default();
+    output.stdout_bytes(stdout.as_bytes());
+    let parsed = parse_codex_stdout(stdout);
+    assert_eq!((output.content, output.input_tokens, output.output_tokens), (parsed.0, parsed.1, parsed.2));
+    assert_eq!(output.completed, ["done"]);
+    assert_eq!(thinking::policy(), ThinkingPolicy::INACTIVE);
+}

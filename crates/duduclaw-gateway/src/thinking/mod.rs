@@ -67,6 +67,11 @@ pub fn emit(ev: ThinkingEvent) {
     let _ = THINKING_SINK.try_with(|sink| sink.accept(ev));
 }
 
+/// Report a tool boundary through the current turn's callback. No scope ⇒ no-op.
+pub fn emit_step(ev: crate::channel_reply::StepEvent) {
+    let _ = THINKING_SINK.try_with(|sink| sink.emit_step(ev));
+}
+
 /// The next block number of the current turn, or `None` outside one.
 pub fn next_block_number() -> Option<usize> {
     THINKING_SINK
@@ -201,6 +206,13 @@ pub(crate) fn answering_agent() -> Option<String> {
 }
 
 impl ThinkingSink {
+    /// Forward tool metadata independently of the thinking-text display level.
+    pub fn emit_step(&self, ev: crate::channel_reply::StepEvent) {
+        if let Some(cb) = &self.forward {
+            cb(ProgressEvent::Step(ev));
+        }
+    }
+
     pub fn new(
         policy: ThinkingPolicy,
         forward: Option<Arc<ProgressCallback>>,

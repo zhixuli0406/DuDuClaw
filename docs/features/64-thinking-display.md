@@ -4,6 +4,10 @@ When you send a message in the dashboard WebChat, the reply area shows that the 
 
 Other languages: [繁體中文](zh-TW/64-thinking-display.md) · [日本語](ja-JP/64-thinking-display.md)
 
+## Work process
+
+The Codex producer sends between-tool narration through the shared narration outbound gate and sends command steps through the turn sink. Narration requires `status` or `summary` and is masked, checked against outbound rules, and shortened before delivery; `off`, messaging-app signal sinks and public widget visitors receive none. Completed reasoning summaries arrive line by line, with usage added after execution. Without a turn sink these process events do nothing. The ordered timeline UI is a separate work package.
+
 ## What you see in WebChat
 
 - **While the reply is on its way:** "Thinking… 12s" next to the animated orb. The counter starts the moment you press send, so it works with every runtime, including ones whose model reports no thinking at all (Grok, Gemini CLI). Past a minute it reads "Thinking… 1m 5s". When the model reports token counts, "~1.2k tokens" appears next to it, and one line below shows the newest progress line the model reported, or else the tool step that is running.
