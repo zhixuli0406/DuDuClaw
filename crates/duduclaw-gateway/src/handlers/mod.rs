@@ -103,6 +103,7 @@ pub(crate) mod my_memory_rpc;
 mod chat_link_rpc;
 mod owner_approvals_rpc;
 mod chat_admin_settings_rpc;
+mod confirm_policy_rpc;
 mod wiki_rpc;
 mod shared_wiki_rpc;
 pub(crate) use shared_wiki_rpc::SharedWikiReader;
@@ -730,6 +731,16 @@ impl MethodHandler {
                 return WsFrame::error_response("", &e);
             }
             return boxed_frame(|| self.handle_chat_link_rpc(method, params, ctx)).await;
+        }
+
+        if method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
+            let Some(role) = confirm_policy_rpc::minimum_role(method) else {
+                return WsFrame::error_response("", "不支援此確認方式操作。");
+            };
+            if ctx.role != role {
+                return WsFrame::error_response("", "只有管理員可以設定確認方式。");
+            }
+            return boxed_frame(|| self.handle_confirm_policy_rpc(method, params, ctx)).await;
         }
 
         if method.split('.').take(2).eq(["approvals", "chat_admin"]) {

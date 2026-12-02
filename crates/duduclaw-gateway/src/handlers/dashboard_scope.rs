@@ -31,6 +31,10 @@ const EMPLOYEE_METHODS: &[&str] = &[
 const MANAGER_METHODS: &[&str] = &["org.propose_change", "org.pending_changes", "org.placement"];
 
 pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
+    if matches!(method, "approvals.confirm_policy.get" | "approvals.confirm_policy.set")
+        || method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
+        return Some(UserRole::Admin);
+    }
     if method == "users.manager_change_preview" {
         return Some(UserRole::Admin);
     }

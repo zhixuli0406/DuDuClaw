@@ -1,13 +1,13 @@
 //! RM-028: company confirmation defaults with strict employee overrides.
 use std::{collections::BTreeMap, path::Path};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use super::owner_confirm::Category;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ConfirmMode { Owner, Approver }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CategoryPolicy {
     pub(crate) mail_external: Option<ConfirmMode>,
@@ -20,7 +20,7 @@ pub(crate) struct CategoryPolicy {
 }
 
 impl CategoryPolicy {
-    fn get(&self, category: Category) -> Option<ConfirmMode> {
+    pub(crate) fn get(&self, category: Category) -> Option<ConfirmMode> {
         match category {
             Category::MailExternal => self.mail_external,
             Category::MailInternal => self.mail_internal,
@@ -41,14 +41,14 @@ impl CategoryPolicy {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LoosenedAck {
     pub(crate) by: String,
     pub(crate) at: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfirmPolicy {
     pub(crate) company: CategoryPolicy,
     pub(crate) agents: BTreeMap<String, CategoryPolicy>,
@@ -59,7 +59,7 @@ pub(crate) struct ConfirmPolicy {
 }
 
 impl ConfirmPolicy {
-    fn closed() -> Self {
+    pub(crate) fn closed() -> Self {
         Self { company: CategoryPolicy::default(), agents: BTreeMap::new(),
             internal_domains: Vec::new(), loosened_ack: None, mail_enabled: false,
             forbid_self_approval: true }
@@ -155,10 +155,14 @@ fn read(home: &Path) -> Result<ConfirmPolicy, ConfigError> {
         Err(_) => return Err(ConfigError("cannot read config.toml")),
     };
     let root: toml::Table = raw.parse().map_err(|_| ConfigError("cannot parse config.toml"))?;
-    let approval = section(&root, "approval")?;
+    parse_root(&root)
+}
+
+pub(crate) fn parse_root(root: &toml::Table) -> Result<ConfirmPolicy, ConfigError> {
+    let approval = section(root, "approval")?;
     let mut cfg = parse(approval.and_then(|table| table.get("confirm_policy")))?;
     cfg.forbid_self_approval = boolean(approval, "forbid_self_approval", false)?;
-    cfg.mail_enabled = boolean(section(&root, "security")?, "mail_requester_approval", true)?;
+    cfg.mail_enabled = boolean(section(root, "security")?, "mail_requester_approval", true)?;
     Ok(cfg)
 }
 

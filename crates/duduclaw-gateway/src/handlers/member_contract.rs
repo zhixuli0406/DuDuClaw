@@ -475,6 +475,7 @@ pub(crate) fn member_key_method(method: &str) -> Option<MemberContractKind> {
         || method.split('.').take(2).eq(["me", "chat_link"])
         || method.split('.').take(2).eq(["me", "approvals"])
         || method.split('.').take(2).eq(["approvals", "chat_admin"])
+        || method.split('.').take(2).eq(["approvals", "confirm_policy"])
         || method.split('.').take(2).eq(["me", "odoo"])
         || method.strip_prefix("me.google.").is_some_and(|op| op.starts_with("connect_"));
     if excluded { return None; }

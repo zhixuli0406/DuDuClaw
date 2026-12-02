@@ -1100,3 +1100,7 @@ Odoo 依序選擇身分：分身持有人的本人憑證；開啟 `act_as_reques
 畫布寫入前會先經過 HTML 白名單與 CSS token 清理。文件樣式限制在 `.ddc-canvas`，inline style 共用宣告白名單。CSS 外部資源、不支援的選擇器與屬性、動畫及 fixed／absolute 定位會移除；SVG `fill`／`stroke` 只接受顏色、`none` 與本地片段參照。原始輸入與存檔各限 256 KiB，保留的樣式表 CSS 合計限 32 KiB、500 條規則。清理失敗就拒絕寫入。
 
 儀表板另以限制性 CSP 與不透明來源的 `<iframe sandbox="">` 提供第二層防護。外部顯示端必須保留這兩層限制，不得加上 `allow-scripts` 或 `allow-same-origin`。HTML 清理器仍接受 HTTPS 圖片，儀表板 CSP 會阻擋它們。既有存檔不會重新清理。撰寫規則與移除回報見 [Live Canvas styles](../../guides/zh-TW/mcp-tools.md#live-canvas-styles)。
+
+## 管理員確認方式設定 RPC（v1.87）
+
+只有目前有效的管理員儀表板工作階段能透過 `approvals.confirm_policy.get`／`set` 讀取或整張取代公司設定與逐員工覆寫。改成本人確認前必須明確確認風險，移除覆寫後繼承本人確認、或修改網域後放寬寄信確認方式，也適用此規則。外部 API、刪除、付款固定由指定的人核准。Gmail 寄出草稿預設本人確認，管理員可改回指定的人核准；舊寄信開關與禁止自我核准的限制仍優先。專用 writer 在鎖內比對內容 hash，驗證實際寫入的設定，生效前先持久記錄稽核意圖，稽核包含變更前後設定。一般設定更新與原始編輯器不能變更此表。欄位與 RPC 契約見[需要確認的動作](../../guides/zh-TW/dashboard-settings.md#需要確認的動作v187-後端)。

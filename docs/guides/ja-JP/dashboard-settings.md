@@ -1218,3 +1218,25 @@ outbound_notice = "on"
 ## WebChat タスクの書き戻し（v1.87.0 バックエンド）
 
 `[dashboard] task_webchat_writeback` は設定が読めてキーがない場合、有効です。設定が読めない、不正、または値が真偽値でない場合は停止します。管理者だけが `system.update_config` で変更でき、フラット形式とネスト形式に対応します。変更は監査に記録され、次の配信から適用されます。`system.status.task_webchat_writeback` は実効値を返します。切り替え UI は本パッケージに含みません。[タスクの依頼](../../features/ja-JP/67-assigning-tasks.md#webchat-タスクの書き戻し設定)を参照してください。
+
+## 操作の確認方法（v1.87 バックエンド）
+
+`approvals.confirm_policy.get` と `approvals.confirm_policy.set` は、両エディションで有効な管理者のダッシュボードセッションを必要とします。メンバーキー、システム、Manager、Employee は設定表を読み書きできません。セキュリティ設定画面の操作 UI は別の作業パッケージで提供します。
+
+`get {}` は会社設定と従業員別設定の `policy`、既存の制限を適用した `effective`、`readable`、`hash`、`mail_requester_approval`、`forbid_self_approval`、`fixed_categories` を返します。他の設定は返しません。読めない設定や無効な設定は、すべて指定承認者による承認として表示します。TOML が有効で設定表だけが無効な場合は、置換用の hash を返します。ファイルを読めない場合や TOML 自体が壊れている場合は、先にファイルを修復してください。
+
+`set` は `{ expected_hash, policy, acknowledge_risk?: true }` を受け取り、`[approval.confirm_policy]` 全体を置換します。`get` の hash を使い、競合したら再読み込みしてください。会社のキーを省略すると初期値に戻り、従業員別設定を省略すると上書きが解除されるため、確認条件の緩和になる場合があります。読み取った policy を送信する前に、サーバー管理の `loosened_ack` を除いてください。
+
+| キー | 値と初期値 |
+|---|---|
+| `mail_external`, `mail_internal` | `owner`（本人確認）/ `approver`（指定承認者）；初期値 `owner`。Gmail 下書き送信にも適用し、管理者は `approver` に戻せます |
+| `chat_on_behalf` | `owner` / `approver`；初期値 `owner` |
+| `odoo_message` | `owner` / `approver`；初期値 `approver` |
+| `external_api`, `delete`, `purchase` | `approver` 固定 |
+| `internal_domains` | 小文字の DNS ドメインの完全一致；初期値 `[]`（全受信者が外部） |
+| `agents."<agent_id>"` | 上記七つの操作キーの上書き。省略したキーは会社設定を継承。有効な従業員 ID が必要 |
+| `loosened_ack` | 最後の緩和をサーバーが `{ by, at }` で記録。クライアントから指定不可 |
+
+指定承認者から本人確認への緩和には、必ず `acknowledge_risk: true` が必要です。上書き解除による継承や、ドメイン変更による受信者の確認条件の緩和も対象です。管理者と時刻を記録し、厳格化には確認不要です。専用 writer はロックと hash 比較を使い、公開前に監査意図を永続化します。`approval_confirm_policy_changed` は `by`、`before`、`after`、`acknowledged` を含みます。通常の設定更新と raw エディターからは変更できません。
+
+`[security] mail_requester_approval = false` は両メール行を、`forbid_self_approval` は全行を指定承認者に固定します。RPC は適用後の結果を表示し、これらのスイッチを変更しません。`drive_write` キーは対象外です。「連携 → Google → Drive 書き込み」で設定してください。
