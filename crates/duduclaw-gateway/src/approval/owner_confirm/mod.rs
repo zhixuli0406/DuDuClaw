@@ -1,6 +1,7 @@
 //! Owner-confirmation eligibility, decisions and durable consumption evidence.
 pub(crate) mod audit;
 pub(crate) mod card;
+pub(crate) mod deliver;
 mod category;
 mod eligible;
 pub(crate) mod ledger;

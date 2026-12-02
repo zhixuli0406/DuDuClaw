@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::approval::{ApprovalId, ApprovalStore, begin_live_write, commit_live_write, verify_live_io};
 
 /// Times use RFC3339, matching the approvals table. purpose is reserved for
-/// shared delivery infrastructure; RM-143 writes only the literal rm143.
+/// shared delivery infrastructure, isolated by rm143 / rm028 purpose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Receipt {
     pub(crate) card_id: String,
@@ -47,7 +47,7 @@ const COLUMNS: &str = "card_id, approval_id, purpose, user_id, channel, account,
 pub(crate) async fn by_card_id(store: &ApprovalStore, card_id: &str) -> Result<Option<Receipt>, String> {
     let conn = store.conn.lock().await;
     verify_live_io()?;
-    conn.query_row(&format!("SELECT {COLUMNS} FROM chat_admin_cards WHERE card_id=?1"),
+    conn.query_row(&format!("SELECT {COLUMNS} FROM chat_admin_cards WHERE card_id=?1 AND purpose='rm143'"),
         [card_id], from_row).optional().map_err(|e| format!("read chat-admin receipt: {e}"))
 }
 
@@ -64,11 +64,17 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
 /// Only future delivery code may call this, after a successful channel send.
 /// Identity/destination must come from the caller-verified proof, not payloads.
 pub(crate) async fn insert(store: &ApprovalStore, receipt: &Receipt) -> Result<(), String> {
-    if receipt.purpose != "rm143" || receipt.status != "live"
-        || !matches!(receipt.tier.as_str(), "T1" | "T2")
+    if !matches!(receipt.purpose.as_str(), "rm143" | "rm028") || receipt.status != "live"
+        || (receipt.purpose == "rm143" && !matches!(receipt.tier.as_str(), "T1" | "T2"))
         || uuid::Uuid::parse_str(&receipt.user_id).is_err()
         || super::ledger::parse_channel(&receipt.channel).is_err() {
         return Err("invalid chat-admin delivery receipt".into());
+    }
+    if receipt.purpose == "rm028" && (receipt.tier != "owner"
+        || !matches!(receipt.channel.as_str(), "telegram" | "googlechat")
+        || receipt.message_id.as_deref().is_none_or(str::is_empty)
+        || uuid::Uuid::parse_str(&receipt.approval_id).ok().is_none_or(|id| id.to_string() != receipt.approval_id)) {
+        return Err("invalid owner delivery receipt".into());
     }
     let mut conn = store.conn.lock().await;
     let tx = begin_live_write(&mut conn)?;
@@ -90,7 +96,7 @@ pub(crate) async fn lookup_message(
     verify_live_io()?;
     conn.query_row(
         &format!("SELECT {COLUMNS} FROM chat_admin_cards
-            WHERE channel = ?1 AND account = ?2 AND dm = ?3 AND message_id = ?4"),
+            WHERE channel = ?1 AND account = ?2 AND dm = ?3 AND message_id = ?4 AND purpose = 'rm143'"),
         params![channel, account, dm, message_id], from_row,
     ).optional().map_err(|e| format!("lookup chat-admin receipt: {e}"))
 }
@@ -103,7 +109,7 @@ pub(crate) async fn lookup_without_message_id(
     let conn = store.conn.lock().await;
     verify_live_io()?;
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM chat_admin_cards
-        WHERE approval_id = ?1 AND user_id = ?2 AND dm = ?3 AND message_id IS NULL
+        WHERE approval_id = ?1 AND user_id = ?2 AND dm = ?3 AND message_id IS NULL AND purpose = 'rm143'
         ORDER BY sent_at, card_id"))
         .map_err(|e| format!("prepare chat-admin receipt lookup: {e}"))?;
     let rows = stmt.query_map(params![approval_id.as_str(), user_id, dm], from_row)
@@ -115,7 +121,7 @@ pub(crate) async fn list_live(store: &ApprovalStore, approval_id: &ApprovalId) -
     let conn = store.conn.lock().await;
     verify_live_io()?;
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM chat_admin_cards
-        WHERE approval_id = ?1 AND status = 'live' ORDER BY sent_at, card_id"))
+        WHERE approval_id = ?1 AND purpose = 'rm143' AND status = 'live' ORDER BY sent_at, card_id"))
         .map_err(|e| format!("prepare live chat-admin receipts: {e}"))?;
     let rows = stmt.query_map([approval_id.as_str()], from_row)
         .map_err(|e| format!("list live chat-admin receipts: {e}"))?;
@@ -150,9 +156,52 @@ pub(crate) async fn mark(
 ) -> Result<bool, String> {
     let mut conn = store.conn.lock().await;
     let tx = begin_live_write(&mut conn)?;
-    let n = tx.execute("UPDATE chat_admin_cards SET status = ?1 WHERE card_id = ?2 AND status = 'live'",
+    let n = tx.execute("UPDATE chat_admin_cards SET status = ?1 WHERE card_id = ?2 AND purpose = 'rm143' AND status = 'live'",
         params![status.as_str(), card_id])
         .map_err(|e| format!("mark chat-admin receipt: {e}"))?;
     commit_live_write(tx)?;
     Ok(n == 1)
+}
+
+/// Receipt existence remains authoritative after retirement and proof revocation.
+pub(crate) async fn has_owner_for_approval(store: &ApprovalStore, id: &ApprovalId) -> Result<bool, String> {
+    let conn = store.conn.lock().await;
+    verify_live_io()?;
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM chat_admin_cards WHERE approval_id=?1 AND purpose='rm028')",
+        [id.as_str()], |r| r.get(0)).map_err(|e| format!("read owner receipt ownership: {e}"))
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rm143_queries_ignore_rm028_receipts() {
+        let store = ApprovalStore::open_in_memory().unwrap();
+        let id = ApprovalId::new();
+        let receipt = Receipt {
+            card_id:uuid::Uuid::new_v4().to_string(), approval_id:id.to_string(), purpose:"rm028".into(),
+            user_id:uuid::Uuid::new_v4().to_string(), channel:"telegram".into(), account:"telegram".into(),
+            principal:"123".into(), dm:"123".into(), message_id:Some("42".into()), digest:"digest".into(),
+            tier:"owner".into(), valid_until:"2999-01-01T00:00:00Z".into(), status:"live".into(),
+            sent_at:chrono::Utc::now().to_rfc3339(),
+        };
+        insert(&store, &receipt).await.unwrap();
+        assert!(by_card_id(&store, &receipt.card_id).await.unwrap().is_none());
+        assert!(lookup_message(&store, "telegram", "telegram", "123", "42").await.unwrap().is_none());
+        assert!(lookup_without_message_id(&store, &id, &receipt.user_id, "123").await.unwrap().is_empty());
+        assert!(list_live(&store, &id).await.unwrap().is_empty());
+        assert!(list_all_live(&store).await.unwrap().is_empty());
+        assert!(!has_for_approval(&store, &id).await.unwrap());
+        assert!(has_owner_for_approval(&store, &id).await.unwrap());
+        assert!(!mark(&store, &receipt.card_id, TerminalStatus::Retired).await.unwrap());
+        let status: String = store.conn.lock().await.query_row("SELECT status FROM chat_admin_cards WHERE card_id=?1",
+            [&receipt.card_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "live");
+        let mut invalid = receipt.clone();
+        invalid.purpose = "other".into();
+        assert!(insert(&store, &invalid).await.is_err());
+        invalid.purpose = "rm028".into(); invalid.message_id = None;
+        assert!(insert(&store, &invalid).await.is_err());
+    }
 }

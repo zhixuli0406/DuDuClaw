@@ -4,15 +4,15 @@ use std::path::Path;
 use serde_json::{json, Value};
 use crate::{decision_card::PushedMessage, isolation_http::LiveRequest};
 
-pub(in crate::approval::chat_admin) struct Network<'a> {
+pub(in crate::approval) struct Network<'a> {
     home: &'a Path,
     http: reqwest::Client,
 }
 
 impl<'a> Network<'a> {
-    pub(in crate::approval::chat_admin) fn new(home: &'a Path) -> Self { Self { home, http: reqwest::Client::new() } }
+    pub(in crate::approval) fn new(home: &'a Path) -> Self { Self { home, http: reqwest::Client::new() } }
 
-    pub(in crate::approval::chat_admin) async fn totp_prompt(&self, receipt: &super::receipts::Receipt, text: &str) -> Option<String> {
+    pub(in crate::approval) async fn totp_prompt(&self, receipt: &super::receipts::Receipt, text: &str) -> Option<String> {
         duduclaw_mcp_boundary::io_authority::verify_before_io().ok()?;
         if receipt.channel != "telegram" { return None; }
         let target = super::super::sync::target(receipt)?;
@@ -22,6 +22,46 @@ impl<'a> Network<'a> {
             "text":text, "reply_parameters":{"message_id":mid,"allow_sending_without_reply":false},
             "reply_markup":{"force_reply":true,"selective":true}})).await.ok()?;
         response["result"]["message_id"].as_i64().filter(|m| *m > 0).map(|m| m.to_string())
+    }
+
+    /// Revalidate the recipient after asynchronous credential resolution.
+    pub(in crate::approval) async fn send_checked(
+        &self, target: &Target, card: &card::ChatCard, approval_id: &str,
+        check: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<PushedMessage>, ()> {
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|_| ())?;
+        let channel = target.proof.channel.as_str();
+        let dm = &target.proof.proof_dm;
+        if channel == "googlechat" {
+            if !check() { return Err(()); }
+            let message_id = crate::googlechat::send_untrusted_card_as(self.home, target.agent.as_deref(), dm,
+                json!({"text": format!("{}\n{}", card.title, card.body),
+                    "cardsV2":crate::channel_format::googlechat_approval_card(card)})).await.map_err(|_| ())?;
+            return Ok(Some(PushedMessage { edit_chat_id: dm.clone(), message_id }));
+        }
+        let token = self.token(target).await.ok_or(())?;
+        if !check() { return Err(()); }
+        if channel == "telegram" {
+            let body = telegram_card(dm, card);
+            let response = self.telegram(&token, "sendMessage", body).await?;
+            let message_id = response["result"]["message_id"].as_i64().filter(|id| *id > 0).ok_or(())?;
+            return Ok(Some(PushedMessage { edit_chat_id: dm.clone(), message_id: message_id.to_string() }));
+        }
+        let text = format!("{}\n{}", card.title, card.body);
+        let markup = crate::channel_format::decision_markup(channel, crate::decision_action::DecisionSource::Approval, approval_id).ok_or(())?;
+        if channel == "discord" {
+            // proof_dm already identifies the DM. Never run the legacy
+            // recipient_id -> DM resolver (or its channel fallback) here.
+            let body = crate::channel_sender::card_message_payload(channel, dm, &text, markup, true).map_err(|_| ())?;
+            let response = self.http.post(format!("https://discord.com/api/v10/channels/{dm}/messages"))
+                .header("Authorization", format!("Bot {token}")).json(&body).send_authorized().await.map_err(|_| ())?;
+            if !response.status().is_success() { return Err(()); }
+            let body: Value = response.json().await.map_err(|_| ())?;
+            let message_id = body["id"].as_str().filter(|id| id.parse::<u64>().is_ok()).ok_or(())?.to_owned();
+            return Ok(Some(PushedMessage { edit_chat_id: dm.clone(), message_id }));
+        }
+        crate::channel_sender::send_untrusted_card(self.home, &self.http, channel, &token, dm, &text, Some(markup))
+            .await.map_err(|_| ())
     }
 
     async fn token(&self, target: &Target) -> Option<String> {
@@ -74,38 +114,7 @@ impl Sender for Network<'_> {
     }
 
     async fn send(&self, target: &Target, card: &card::ChatCard, approval_id: &str) -> Result<Option<PushedMessage>, ()> {
-        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|_| ())?;
-        let channel = target.proof.channel.as_str();
-        let dm = &target.proof.proof_dm;
-        if channel == "googlechat" {
-            let message_id = crate::googlechat::send_untrusted_card_as(self.home, target.agent.as_deref(), dm,
-                json!({"text": format!("{}\n{}", card.title, card.body),
-                    "cardsV2":crate::channel_format::googlechat_approval_card(card)})).await.map_err(|_| ())?;
-            return Ok(Some(PushedMessage { edit_chat_id: dm.clone(), message_id }));
-        }
-        let token = self.token(target).await.ok_or(())?;
-        if channel == "telegram" {
-            let (approve, deny) = card.button_labels();
-            let body = telegram_card(dm, card, approve, deny);
-            let response = self.telegram(&token, "sendMessage", body).await?;
-            let message_id = response["result"]["message_id"].as_i64().filter(|id| *id > 0).ok_or(())?;
-            return Ok(Some(PushedMessage { edit_chat_id: dm.clone(), message_id: message_id.to_string() }));
-        }
-        let text = format!("{}\n{}", card.title, card.body);
-        let markup = crate::channel_format::decision_markup(channel, crate::decision_action::DecisionSource::Approval, approval_id).ok_or(())?;
-        if channel == "discord" {
-            // proof_dm already identifies the DM. Never run the legacy
-            // recipient_id -> DM resolver (or its channel fallback) here.
-            let body = crate::channel_sender::card_message_payload(channel, dm, &text, markup, true).map_err(|_| ())?;
-            let response = self.http.post(format!("https://discord.com/api/v10/channels/{dm}/messages"))
-                .header("Authorization", format!("Bot {token}")).json(&body).send_authorized().await.map_err(|_| ())?;
-            if !response.status().is_success() { return Err(()); }
-            let body: Value = response.json().await.map_err(|_| ())?;
-            let message_id = body["id"].as_str().filter(|id| id.parse::<u64>().is_ok()).ok_or(())?.to_owned();
-            return Ok(Some(PushedMessage { edit_chat_id: dm.clone(), message_id }));
-        }
-        crate::channel_sender::send_untrusted_card(self.home, &self.http, channel, &token, dm, &text, Some(markup))
-            .await.map_err(|_| ())
+        self.send_checked(target, card, approval_id, &|| true).await
     }
 
     async fn replace(&self, target: &Target, message: Option<&PushedMessage>) -> bool {
@@ -167,11 +176,11 @@ impl Sender for Network<'_> {
     }
 }
 
-fn telegram_card(dm: &str, card: &card::ChatCard, approve: &str, deny: &str) -> Value {
+fn telegram_card(dm: &str, card: &card::ChatCard) -> Value {
+    let buttons: Vec<_> = card.buttons().into_iter()
+        .map(|(label, data)| json!({"text":label,"callback_data":data})).collect();
     json!({"chat_id":dm, "text":card::render_telegram_html(card), "parse_mode":"HTML",
-        "link_preview_options":{"is_disabled":true}, "reply_markup":{"inline_keyboard":[[
-            {"text":approve,"callback_data":card.approve_data}, {"text":deny,"callback_data":card.deny_data}
-        ]]}})
+        "link_preview_options":{"is_disabled":true}, "reply_markup":{"inline_keyboard":[buttons]}})
 }
 
 fn telegram_reminder(dm: &str, message: i64, text: &str) -> Value {
@@ -184,8 +193,8 @@ mod tests {
 
     #[test]
     fn telegram_payload_uses_html_and_reminder_replies_without_buttons() {
-        let card = card::ChatCard { title:"<title>".into(), body:"<body>".into(), approve_data:"approve".into(), deny_data:"deny".into() };
-        let payload = telegram_card("123", &card, "核准", "拒絕");
+        let card = card::ChatCard { title:"<title>".into(), body:"<body>".into(), approve_data:"approve".into(), deny_data:"deny".into(), edit_data:None };
+        let payload = telegram_card("123", &card);
         assert_eq!(payload["parse_mode"], "HTML");
         assert_eq!(payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "approve");
         assert!(payload["text"].as_str().unwrap().contains("&lt;body&gt;"));
@@ -193,6 +202,17 @@ mod tests {
         assert_eq!(reminder["reply_to_message_id"], 42);
         assert!(reminder.get("reply_markup").is_none());
         assert!(reminder.get("parse_mode").is_none());
+    }
+
+    #[test]
+    fn owner_telegram_card_has_three_explicit_uuid_actions() {
+        let card = card::owner_card("12345678-1234-4234-8234-123456789abc", "<safe>".into()).unwrap();
+        let payload = telegram_card("123", &card);
+        let buttons = payload["reply_markup"]["inline_keyboard"][0].as_array().unwrap();
+        assert_eq!(buttons.len(), 3);
+        assert_eq!(buttons[1]["text"], "我改一下");
+        assert_eq!(buttons[1]["callback_data"], card.edit_data.unwrap());
+        assert!(payload["text"].as_str().unwrap().contains("&lt;safe&gt;"));
     }
 
     #[tokio::test]
