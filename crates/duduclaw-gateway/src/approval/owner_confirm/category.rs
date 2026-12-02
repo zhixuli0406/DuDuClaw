@@ -45,7 +45,7 @@ fn internal_address(address: &str, domains: &[String]) -> bool {
     normalize_domain(domain).is_some_and(|host| domains.iter().any(|allowed| allowed == &host))
 }
 
-pub(super) fn category_for_payload(payload: &Value, policy: &ConfirmPolicy) -> Option<Category> {
+pub(crate) fn category_for_payload(payload: &Value, policy: &ConfirmPolicy) -> Option<Category> {
     let tool = payload.get("name")?.as_str()?;
     let base = category_for_tool(tool)?;
     if base != Category::MailExternal { return Some(base); }

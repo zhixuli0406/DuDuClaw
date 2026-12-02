@@ -176,14 +176,33 @@ async fn conversation_memory_recheck_detects_binding_acl_and_source_changes() {
 }
 
 #[tokio::test]
-async fn conversation_memory_scan_overflow_and_missing_stores_do_not_return_partial_facts() {
+async fn conversation_memory_foreign_and_invalid_sessions_do_not_exhaust_own_cap() {
     let f = fixture().await;
     {
         let conn = f.sessions.acquire().await;
-        conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000)
-            INSERT INTO sessions(id,agent_id,origin_kind) SELECT 'telegram:overflow-'||x,'sales','channel' FROM n", []).unwrap();
+        // Sort before the caller's session, reproducing the old global LIMIT.
+        conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10001)
+            INSERT INTO sessions(id,agent_id,origin_kind) SELECT 'telegram:100'||x,'sales','channel' FROM n", []).unwrap();
+        // These enter the SQL candidate range but fail final classification.
+        conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10001)
+            INSERT INTO sessions(id,agent_id,origin_kind) SELECT 'telegram:123#agent:bad#'||x,'sales','channel' FROM n", []).unwrap();
     }
+    let page = call(&f, json!({})).await;
+    let contents: Vec<_> = page["facts"].as_array().unwrap().iter().map(|fact| fact["content"].as_str().unwrap()).collect();
+    assert_eq!(contents, ["own-b", "own-a"]);
+}
+
+#[tokio::test]
+async fn conversation_memory_own_source_overflow_refuses_partial_facts() {
+    let f = fixture().await;
+    f.sessions.acquire().await.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10001)
+         INSERT INTO sessions(id,agent_id,origin_kind) SELECT 'telegram:123#agent:bucket_'||x,'sales','channel' FROM n", []).unwrap();
     denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
+}
+
+#[tokio::test]
+async fn conversation_memory_missing_stores_do_not_return_partial_facts() {
     let f = fixture().await;
     std::fs::remove_file(f.home.path().join("memory.db")).unwrap();
     assert!(call(&f, json!({})).await["facts"].as_array().unwrap().is_empty());
@@ -192,4 +211,22 @@ async fn conversation_memory_scan_overflow_and_missing_stores_do_not_return_part
     denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
     std::fs::remove_file(f.home.path().join("users.db")).unwrap();
     denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
+}
+
+#[tokio::test]
+async fn conversation_memory_recheck_reuses_sources_but_detects_source_replacement() {
+    let f = fixture().await;
+    let initial = authority(f.home.path(), &f.reader).unwrap();
+    // An unrelated/new source cannot add data to the query already performed.
+    f.sessions.acquire().await.execute("INSERT INTO sessions(id,agent_id,origin_kind)
+        VALUES ('telegram:123#agent:another','sales','channel')", []).unwrap();
+    recheck(f.home.path(), &f.reader, &initial).unwrap();
+    for update in ["origin_kind='unknown'", "agent_id='other'", "created_at='replacement'"] {
+        let conn = f.sessions.acquire().await;
+        conn.execute(&format!("UPDATE sessions SET {update} WHERE id=?1"), [SOURCE]).unwrap();
+        drop(conn);
+        assert_eq!(recheck(f.home.path(), &f.reader, &initial).unwrap_err(), CHANGED);
+        f.sessions.acquire().await.execute("UPDATE sessions SET origin_kind='channel',agent_id='sales',created_at=?1 WHERE id=?2",
+            params![initial.created_at[SOURCE], SOURCE]).unwrap();
+    }
 }

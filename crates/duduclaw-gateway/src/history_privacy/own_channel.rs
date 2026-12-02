@@ -55,6 +55,21 @@ impl OwnChannels {
         }
     }
 
+    /// SQL candidate roots, never authority by themselves. Readers must still
+    /// classify every row and enforce its verification cutoff.
+    pub(crate) fn session_roots(&self) -> Vec<String> {
+        self.bindings.iter().filter_map(|binding| {
+            let root = format!("{}:{}", binding.channel, binding.destination);
+            let valid = match binding.channel.as_str() {
+                "telegram" | "line" | "slack" => valid_sender(&binding.channel, &binding.destination),
+                "googlechat" => crate::googlechat_conversation::space_from_session(&root)
+                    == Some(binding.destination.as_str()),
+                _ => false,
+            };
+            valid.then_some(root)
+        }).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
     /// Fence a response against removal, reassignment, later verification,
     /// account suspension or a setting change during the request.
     pub fn recheck(&self, home: &Path, user: &UserContext) -> Result<(), String> {

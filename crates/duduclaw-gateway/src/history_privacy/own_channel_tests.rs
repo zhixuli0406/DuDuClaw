@@ -71,6 +71,19 @@ fn four_channels_and_agent_buckets_use_verified_cutoff() {
 }
 
 #[test]
+fn session_roots_only_include_verified_supported_exact_destinations() {
+    let (home, db, user) = fixture();
+    for (channel, sender) in [("telegram", "123"), ("telegram", "12%"),
+        ("line", "U_123"), ("line", "U123"), ("slack", "U456"),
+        ("slack", "group:C123"), ("discord", "123")] {
+        bind(&db, channel, sender);
+    }
+    dm(&db);
+    assert_eq!(OwnChannels::load(home.path(), &user).unwrap().session_roots(),
+        ["googlechat:spaces/AAA", "line:U123", "slack:U456", "telegram:123"]);
+}
+
+#[test]
 fn groups_discord_and_nonexact_or_malformed_ids_never_match_even_if_bound() {
     let (home, db, user) = fixture();
     for (channel, sender) in [("telegram", "123"), ("telegram", "-100123"),

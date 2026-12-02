@@ -12,6 +12,68 @@ async fn refresh_fixture(f: &Fixture) {
     refresh(&conn, f.home.path()).unwrap();
 }
 
+fn direct_policy(f: &Fixture, external: &str, domains: &[&str]) {
+    let path = f.home.path().join("config.toml");
+    let mut config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    config.get_mut("approval").unwrap().as_table_mut().unwrap().insert("confirm_policy".into(),
+        format!("mail_external='{external}'\nmail_internal='owner'\ninternal_domains={}",
+            serde_json::json!(domains)).parse::<toml::Value>().unwrap());
+    // Intentionally bypass config_commit/file_change lifecycle notifications.
+    std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn direct_external_policy_tightening_refuses_consumption_durably() {
+    let f = Fixture::new(2).await;
+    direct_policy(&f, "owner", &[]);
+    let rec = f.card(f.payload()).await;
+    assert_eq!(rec.status, ApprovalStatus::Approved);
+    direct_policy(&f, "approver", &[]);
+    assert_eq!(crate::approval::policy_revision(f.home.path(), &f.agent).unwrap(),
+        rec.binding.as_ref().unwrap().policy_revision);
+    assert!(super::super::matcher::live(f.home.path(), &rec).is_err());
+    let grant = ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload);
+    assert!(verify_and_consume(&f.broker, &rec.id, &grant).await.is_err());
+    refresh_fixture(&f).await;
+    assert_eq!(state(&f).await, State::Suspended);
+    direct_policy(&f, "owner", &[]);
+    assert!(verify_and_consume(&f.broker, &rec.id, &grant).await.is_err());
+}
+
+#[tokio::test]
+async fn direct_external_policy_tightening_preserves_internal_grant() {
+    let f = Fixture::new(2).await;
+    direct_policy(&f, "owner", &["example.com"]);
+    let rec = f.card(f.payload()).await;
+    assert_eq!(rec.status, ApprovalStatus::Approved);
+    direct_policy(&f, "approver", &["example.com"]);
+    refresh_fixture(&f).await;
+    assert_eq!(state(&f).await, State::Active);
+    let grant = ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload);
+    verify_and_consume(&f.broker, &rec.id, &grant).await.unwrap();
+    super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_internal_domain_removal_refuses_consumption_and_provider_recheck() {
+    for consumed in [false, true] {
+        let f = Fixture::new(2).await;
+        direct_policy(&f, "approver", &["example.com"]);
+        let rec = f.card(f.payload()).await;
+        assert_eq!(rec.status, ApprovalStatus::Approved);
+        let grant = ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload);
+        if consumed { verify_and_consume(&f.broker, &rec.id, &grant).await.unwrap(); }
+        direct_policy(&f, "approver", &[]);
+        if consumed {
+            assert!(super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.is_err());
+        } else {
+            assert!(verify_and_consume(&f.broker, &rec.id, &grant).await.is_err());
+        }
+        refresh_fixture(&f).await;
+        assert_eq!(state(&f).await, State::Suspended);
+    }
+}
+
 #[tokio::test]
 async fn schedule_edit_suspends_grant() {
     let f = Fixture::new(2).await;

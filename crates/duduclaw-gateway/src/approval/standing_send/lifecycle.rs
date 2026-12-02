@@ -123,7 +123,17 @@ fn live_skill_hash(home: &Path, agent: &str, name: &str) -> Result<String, Strin
 
 fn live_reason(home: &Path, conn: &Connection, grant: &Grant) -> Result<(), String> {
     super::matcher::settings(home, Utc::now())?;
-    if !crate::approval::owner_confirm::owner_tool_enabled(home, &grant.agent_id, grant.tool.as_str()) {
+    // Classify the sealed To/Cc/Bcc against today's internal domains. A change
+    // to an unrelated category must not suspend an otherwise valid grant.
+    let policy = crate::approval::confirm_policy::load(home);
+    let recipients: Vec<_> = grant.recipients.to.iter().chain(&grant.recipients.cc)
+        .chain(&grant.recipients.bcc).map(|address| format!("mail:{address}")).collect();
+    let payload = serde_json::json!({"name":grant.tool.as_str(), "arguments":{
+        "to":grant.recipients.to.join(","), "cc":grant.recipients.cc.join(","),
+        "bcc":grant.recipients.bcc.join(","), "recipients":recipients}});
+    let category = crate::approval::owner_confirm::category_for_payload(&payload, &policy)
+        .ok_or("mail confirmation category unavailable")?;
+    if policy.mode(&grant.agent_id, category) != crate::approval::confirm_policy::ConfirmMode::Owner {
         return Err("mail confirmation policy changed".into());
     }
     let db = crate::decision_notify::open_user_db_read_only(home)?.ok_or("identity unavailable")?;

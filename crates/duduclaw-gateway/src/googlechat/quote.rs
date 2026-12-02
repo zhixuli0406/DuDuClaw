@@ -159,6 +159,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sent_notice_and_send_message_chunks_are_quotable_with_app_scoped_receipts() {
+        use crate::channel_sender::{ChannelSender, GoogleChatSender};
+        use crate::conversation_ledger::{resolve_landing, delivery::record_delivery};
+        use crate::session_notice::NoticeKind;
+        use axum::{Router, routing::post};
+
+        let home = tempfile::tempdir().unwrap();
+        let agent = format!("quote-{}", uuid::Uuid::new_v4().simple());
+        let dir = home.path().join("agents").join(&agent);
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = json!({"client_email":format!("{agent}@test.invalid"),"private_key":"unused"});
+        std::fs::write(dir.join("agent.toml"), format!(
+            "[agent]\nid='{agent}'\n[channels.googlechat]\nproject_number='123456'\nservice_account_json='{account}'\n")).unwrap();
+        let creds = crate::googlechat_agents::agent_creds(home.path(), &agent).await.unwrap();
+        *creds.token.write().await = ("test-token".into(), std::time::Instant::now());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new().route("/spaces/A/messages", post(move |headers: axum::http::HeaderMap| {
+            let count = count.clone();
+            async move {
+                assert_eq!(headers.get("authorization").unwrap(), "Bearer test-token");
+                let id = count.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({"name":format!("spaces/A/messages/m{id}")}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        super::super::test_routes::set(creds.client_email(), &format!("http://{}", listener.local_addr().unwrap()), "unused");
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let manager = SessionManager::new(&home.path().join("sessions.db")).unwrap();
+        let session = format!("googlechat:spaces/A#agent:{agent}");
+        crate::session_origin::ensure_turn_session(&manager, &session, &agent).await.unwrap();
+        let mut event = event();
+        let conversation = GoogleChatConversation::from_event(&event, true, false).unwrap();
+        for scheduled in [true, false] {
+            let landing = resolve_landing(home.path(), "googlechat", "spaces/A", None,
+                Some(&agent), &agent, None).await.unwrap();
+            let text = format!("{} {}", if scheduled { "排程通知" } else { "主動訊息" }, "中文內容 ".repeat(1500));
+            let first = hits.load(Ordering::SeqCst);
+            record_delivery(home.path(), Some(&landing), "googlechat", NoticeKind::Reminder, "reminder", "提醒", async {
+                if scheduled {
+                    super::super::PreparedNoticeText::prepare(home.path(), Some(&agent), "spaces/A").await.unwrap()
+                        .send(&text).await.unwrap();
+                } else {
+                    let sender = GoogleChatSender { home_dir: home.path().into(), space: "spaces/A".into(),
+                        user_id: "users/123".into(), agent: Some(agent.clone()) };
+                    sender.send_text(&text).await.unwrap();
+                }
+                Ok::<_, ()>(text.clone())
+            }).await.unwrap();
+            let last = hits.load(Ordering::SeqCst);
+            assert!(last > first + 1, "exercise every chunk's receipt");
+            for id in first..last {
+                event["message"]["quotedMessageMetadata"]["name"] = json!(format!("spaces/A/messages/m{id}"));
+                let prompt = resolve(home.path(), &creds, &event["message"], &conversation, &session).await.unwrap();
+                assert!(prompt.contains(if scheduled { "排程通知" } else { "主動訊息" }));
+                assert!(prompt.contains(crate::channel_format::QUOTED_SELF_LABEL));
+                assert!(!prompt.contains("<channel_notice"));
+            }
+        }
+        let conn = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+        let receipts: i64 = conn.query_row("SELECT count(*) FROM message_session_map WHERE channel='googlechat'",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(receipts as usize, hits.load(Ordering::SeqCst));
+        assert_eq!(resolve(home.path(), &make_creds(home.path()), &event["message"], &conversation, &session).await.unwrap(),
+            crate::conversation_ledger::quote::QUOTE_UNAVAILABLE);
+        task.abort();
+        crate::googlechat_agents::forget(&agent);
+    }
+
+    #[tokio::test]
     async fn snapshot_local_hit_and_single_untrusted_encoding() {
         let (home, manager, creds, mut event, conversation) = fixture().await;
         let row = manager.append_message_with_id(SESSION, "assistant", "本機通知", 0).await.unwrap();

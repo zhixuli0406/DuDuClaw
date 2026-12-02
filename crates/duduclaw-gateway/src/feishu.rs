@@ -374,7 +374,7 @@ fn feishu_quote_row(event: &serde_json::Value, body: &serde_json::Value, app_id:
     })
 }
 
-fn feishu_thread_receipt(event: &serde_json::Value) -> Option<String> {
+pub(crate) fn feishu_thread_receipt(event: &serde_json::Value) -> Option<String> {
     let message = &event["message"];
     let tenant = event["sender"]["tenant_key"].as_str()?;
     let chat = message["chat_id"].as_str()?;

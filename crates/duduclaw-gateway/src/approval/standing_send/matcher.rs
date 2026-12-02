@@ -171,7 +171,9 @@ pub(crate) fn live(home: &Path, rec: &ApprovalRecord) -> Result<ExecutionSource,
     }
     let tool = rec.payload["name"].as_str().ok_or("tool missing")?;
     Tool::parse(tool)?;
-    if !crate::approval::owner_confirm::owner_tool_enabled(home, &rec.agent_id, tool)
+    // Re-read effective confirmation policy and internal domains at every
+    // decision/consumption fence, including config edits outside config_commit.
+    if !crate::approval::owner_confirm::owner_payload_enabled(home, &rec.agent_id, &rec.payload)
         || !crate::approval::action_grant::ActionGrant::build(&rec.agent_id, tool, &rec.payload)
             .matches_stored(&rec.payload["action_grant"]) { return Err("mail authority changed".into()); }
     let source = crate::execution_source::source_for_approval(home, rec).ok_or("source receipt unavailable")?;

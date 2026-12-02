@@ -1832,7 +1832,16 @@ async fn send_text_with_creds(
     let mut ids = Vec::new();
     for chunk in crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK) {
         let status = match post_message(creds, space, None, &chunk).await {
-            Ok(name) => { ids.extend(name.filter(|name| quote::same_space(name, space)).map(|name| quote::receipt_id(creds, &name))); continue; }
+            Ok(name) => {
+                if let Some(name) = name.filter(|name| quote::same_space(name, space)) {
+                    let id = quote::receipt_id(creds, &name);
+                    // Collect before wrappers discard the return value, once
+                    // per accepted chunk, using the same app scope as quotes.
+                    crate::conversation_ledger::delivery::note_receipts(std::slice::from_ref(&id));
+                    ids.push(id);
+                }
+                continue;
+            }
             Err(status) => status,
         };
         {

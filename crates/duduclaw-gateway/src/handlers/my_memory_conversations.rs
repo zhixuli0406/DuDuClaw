@@ -13,49 +13,79 @@ struct Authority {
     channels: OwnChannels,
     sources: Vec<ConversationSource>,
     modes: std::collections::BTreeMap<String, Mode>,
+    created_at: std::collections::BTreeMap<String, String>,
 }
 
-/// Scan only stamped channel rows. Even Full readers must prove personal DM
-/// ownership. The cap is checked before classification, never partial success.
+/// Narrow to verified DM roots in SQL, then classify before applying the cap.
+/// Even Full readers must prove personal ownership; overflow is never partial.
 fn authority(home: &Path, ctx: &UserContext) -> Result<Authority, String> {
     if ctx.member_key_id.is_some() || !privacy::own_channel_configured(home) {
         return Err("session not found".into());
     }
     let channels = OwnChannels::load(home, ctx)?;
     let conn = read::open(home)?;
-    let mut stmt = conn.prepare("SELECT id,agent_id,archive_reason,user_cleared_at FROM sessions
-        WHERE origin_kind='channel' ORDER BY id LIMIT ?1").map_err(|_| "history unavailable")?;
-    let rows = stmt.query_map([(conversations::MAX_CONVERSATION_SOURCES + 1) as i64], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
-    }).map_err(|_| "history unavailable")?;
+    // Literal BINARY ranges use the session id index without LIKE wildcard or
+    // collation semantics. ':' < ';' bounds only the delimited suffix.
+    let mut stmt = conn.prepare("SELECT id,agent_id,created_at FROM sessions
+        WHERE origin_kind='channel' AND archive_reason IS NOT 'user' AND user_cleared_at IS NULL
+        AND (id=?1 OR (id>=?2 AND id<?3) OR (id>=?4 AND id<?5)) ORDER BY id")
+        .map_err(|_| "history unavailable")?;
     let mut sources = Vec::new();
     let mut modes = std::collections::BTreeMap::new();
+    let mut access = std::collections::BTreeMap::new();
+    let mut created_at = std::collections::BTreeMap::new();
     let origin = SessionOrigin::of_kind(OriginKind::Channel);
-    for (index, row) in rows.enumerate() {
-        if index == conversations::MAX_CONVERSATION_SOURCES {
-            return Err("history unavailable".into());
+    for root in channels.session_roots() {
+        let (thread_start, thread_end) = if root.split_once(':').map(|(channel, _)| channel) == Some("googlechat") {
+            (format!("{root}:thread:"), format!("{root}:thread;"))
+        } else { (String::new(), String::new()) };
+        let rows = stmt.query_map(rusqlite::params![root, format!("{root}#agent:"), format!("{root}#agent;"),
+            thread_start, thread_end], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .map_err(|_| "history unavailable")?;
+        for row in rows {
+            let (session, agent_id, created) = row.map_err(|_| "history unavailable")?;
+            let Class::OwnChannel { channel, since } = channels.classify(&session, Some(&origin)) else { continue; };
+            let mode = access.entry(agent_id.clone()).or_insert_with(|| {
+                // Cross-agent listings never use Admin break-glass or manager oversight.
+                if crate::personal_visibility::acl_denies(home,
+                    crate::runtime_readiness::isolation_active(), &ctx.user_id, &agent_id) { return None; }
+                privacy::mode(home, ctx, &agent_id).ok()
+            });
+            let Some(mode) = *mode else { continue; };
+            if sources.len() == conversations::MAX_CONVERSATION_SOURCES {
+                return Err("history unavailable".into());
+            }
+            modes.insert(agent_id.clone(), mode);
+            created_at.insert(session.clone(), created);
+            sources.push(ConversationSource { agent_id, session, channel, since });
         }
-        let (session, agent_id, archive_reason, user_cleared_at) = row.map_err(|_| "history unavailable")?;
-        if archive_reason.as_deref() == Some("user") || user_cleared_at.is_some() { continue; }
-        let Class::OwnChannel { channel, since } = channels.classify(&session, Some(&origin)) else { continue; };
-        let Ok(mode) = privacy::mode(home, ctx, &agent_id) else { continue; };
-        // Cross-agent listings never use Admin break-glass or manager oversight.
-        if crate::personal_visibility::acl_denies(home,
-            crate::runtime_readiness::isolation_active(), &ctx.user_id, &agent_id) { continue; }
-        modes.insert(agent_id.clone(), mode);
-        sources.push(ConversationSource { agent_id, session, channel, since });
     }
-    Ok(Authority { channels, sources, modes })
+    Ok(Authority { channels, sources, modes, created_at })
 }
 
 fn recheck(home: &Path, ctx: &UserContext, initial: &Authority) -> Result<(), String> {
     let live = super::bound_history_rpc::live_bound_reader(home, ctx).map_err(|_| CHANGED)?;
     initial.channels.recheck(home, &live)?;
-    // Re-read session stamps as well as bindings/ACLs: a clear, purge or
-    // reassignment during the memory query must not disclose the old result.
-    if authority(home, &live).map_err(|_| CHANGED)? != *initial {
-        return Err(CHANGED.into());
+    if !privacy::own_channel_configured(home) { return Err(CHANGED.into()); }
+    for (agent, mode) in &initial.modes {
+        if privacy::mode(home, &live, agent).map_err(|_| CHANGED)? != *mode
+            || crate::personal_visibility::acl_denies(home,
+                crate::runtime_readiness::isolation_active(), &live.user_id, agent) {
+            return Err(CHANGED.into());
+        }
+    }
+    // Recheck only the already authorized source set by primary key. New rows
+    // cannot expand this response. Clear, purge/recreate, restamp and reassignment
+    // must still invalidate the result without reclassifying the whole company.
+    let conn = read::open(home).map_err(|_| CHANGED)?;
+    let mut stmt = conn.prepare("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND agent_id=?2
+        AND created_at=?3 AND origin_kind='channel' AND archive_reason IS NOT 'user'
+        AND user_cleared_at IS NULL)").map_err(|_| CHANGED)?;
+    for source in &initial.sources {
+        let created = initial.created_at.get(&source.session).ok_or(CHANGED)?;
+        let valid: bool = stmt.query_row(rusqlite::params![source.session, source.agent_id, created],
+            |r| r.get(0)).map_err(|_| CHANGED)?;
+        if !valid { return Err(CHANGED.into()); }
     }
     Ok(())
 }
@@ -132,11 +162,9 @@ impl MethodHandler {
             facts.push(json!({"id":id,"content":row.content,"agent_id":row.agent_id,
                 "channel":row.channel,"observed_at":row.observed_at}));
         }
-        for (agent, mode) in &initial.modes { self.bound_history_recheck(&live, agent, *mode)?; }
         recheck(&self.home_dir, &live, &initial)?;
         audit::write(&self.home_dir, "own_channel_memory_listed", &live.user_id, "",
             json!({"viewer":live.user_id,"count":facts.len()}), None)?;
-        for (agent, mode) in &initial.modes { self.bound_history_recheck(&live, agent, *mode)?; }
         recheck(&self.home_dir, &live, &initial)?;
         Ok(json!({"facts":facts,"next_cursor":next_cursor}))
     }

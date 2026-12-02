@@ -1331,6 +1331,7 @@ impl ChannelSender for SlackSender {
             .map_err(|e| ChannelSendError(format!("Slack postMessage: {e}")))?;
         let body = require_api_success("Slack", resp).await?;
         require_slack_ok(&body)?;
+        crate::conversation_ledger::delivery::note_receipts(&text_receipt_ids("slack", &body));
         Ok(())
     }
 
@@ -1671,6 +1672,7 @@ impl ChannelSender for FeishuSender {
             .map_err(|e| ChannelSendError(format!("Feishu send: {e}")))?;
         let body = require_api_success("Feishu", resp).await?;
         require_feishu_code_zero(&body)?;
+        crate::conversation_ledger::delivery::note_receipts(&text_receipt_ids("feishu", &body));
         Ok(())
     }
 
@@ -2743,6 +2745,21 @@ impl ChannelSender for PolicyBlockedSender {
 /// A successful send without a parseable receipt must never be retried.
 pub(crate) fn text_receipt_ids(channel: &str, body: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { return Vec::new(); };
+    // Thread quotes require the complete provider scope, never a bare ts/id.
+    // Reuse ingress validation so send and quote receipt keys cannot diverge.
+    if channel == "slack" {
+        if value["ok"] != true { return Vec::new(); }
+        let Some(team) = value["message"]["team"].as_str() else { return Vec::new(); };
+        let payload = serde_json::json!({"team_id":team,"event":{
+            "team":team,"channel":value["channel"],"ts":value["ts"],
+            "thread_ts":value["message"]["thread_ts"]}});
+        return crate::slack::slack_thread_receipt(&payload, team).into_iter().collect();
+    }
+    if channel == "feishu" {
+        if value["code"] != 0 { return Vec::new(); }
+        let event = serde_json::json!({"sender":value["data"]["sender"],"message":value["data"]});
+        return crate::feishu::feishu_thread_receipt(&event).into_iter().collect();
+    }
     if channel == "googlechat" {
         return value.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
             .map(|s| vec![s.to_owned()]).unwrap_or_default();
@@ -2785,5 +2802,59 @@ mod receipt_tests {
             ("line", "invalid", vec![]), ("line", r#"{"sentMessages":[{}, {"id":""}]}"#, vec![]),
             ("unknown", r#"{"messages":[{"id":"1"}]}"#, vec![]),
         ] { assert_eq!(text_receipt_ids(platform, body), expected); }
+    }
+
+    #[test]
+    fn slack_and_feishu_text_receipts_preserve_quote_scope() {
+        let slack = serde_json::json!({"ok":true,"channel":"C123","ts":"1760000000.000001",
+            "message":{"team":"T123","text":"notice"}});
+        let feishu = serde_json::json!({"code":0,"data":{"message_id":"om_notice","chat_id":"oc_chat",
+            "sender":{"tenant_key":"tenant1","sender_type":"app","id":"app1"}}});
+        assert_eq!(text_receipt_ids("slack", &slack.to_string()),
+            [serde_json::json!(["T123","C123","1760000000.000001","1760000000.000001"]).to_string()]);
+        assert_eq!(text_receipt_ids("feishu", &feishu.to_string()),
+            [serde_json::json!(["tenant1","oc_chat","om_notice","","om_notice"]).to_string()]);
+        for (platform, original, changes) in [
+            ("slack", slack, vec![("/ok", serde_json::json!(false)),
+                ("/message/team", serde_json::Value::Null), ("/channel", serde_json::json!("C123:other")),
+                ("/ts", serde_json::json!(""))]),
+            ("feishu", feishu, vec![("/code", serde_json::json!(999)),
+                ("/data/sender/tenant_key", serde_json::Value::Null),
+                ("/data/chat_id", serde_json::json!("oc_chat:other")), ("/data/message_id", serde_json::json!(""))]),
+        ] {
+            for (path, value) in changes {
+                let mut response = original.clone();
+                *response.pointer_mut(path).unwrap() = value;
+                assert!(text_receipt_ids(platform, &response.to_string()).is_empty(), "{platform}/{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_and_feishu_notice_receipts_reach_thread_quote_ledger() {
+        use crate::conversation_ledger::{delivery, quote, resolve_landing};
+        use crate::session_notice::NoticeKind;
+        for (channel, chat, session, response) in [
+            ("slack", "C123", "slack:group:C123#agent:bot", serde_json::json!({"ok":true,
+                "channel":"C123","ts":"1760000000.000001","message":{"team":"T123"}})),
+            ("feishu", "oc_chat", "feishu:oc_chat#agent:bot", serde_json::json!({"code":0,
+                "data":{"message_id":"om_notice","chat_id":"oc_chat","sender":{"tenant_key":"tenant1"}}})),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            delivery::tests::seed(home.path(), "bot", session).await;
+            let landing = resolve_landing(home.path(), channel, chat, None, Some("bot"), "bot", None).await.unwrap();
+            let ids = text_receipt_ids(channel, &response.to_string());
+            assert_eq!(ids.len(), 1);
+            delivery::record_delivery(home.path(), Some(&landing), channel, NoticeKind::Reminder, "reminder", "", async {
+                delivery::note_receipts(&ids);
+                Ok::<_, ()>("已送出的提醒".into())
+            }).await.unwrap();
+            let context = quote::THREAD_QUOTE.scope(Some(quote::ThreadQuote {
+                session: quote::base_conversation(session).into(), channel,
+                receipt_id: ids[0].clone(), row: None, unavailable: true,
+            }), quote::thread_context(home.path(), session)).await;
+            assert!(context.contains("已送出的提醒"));
+            assert!(context.contains(crate::channel_format::QUOTED_SELF_LABEL));
+        }
     }
 }

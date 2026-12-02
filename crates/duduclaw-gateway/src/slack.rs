@@ -661,7 +661,7 @@ fn slack_thread_row(body: &serde_json::Value, thread: &str, team: &str, bot_user
     })
 }
 
-fn slack_thread_receipt(payload: &serde_json::Value, team: &str) -> Option<String> {
+pub(crate) fn slack_thread_receipt(payload: &serde_json::Value, team: &str) -> Option<String> {
     let event = &payload["event"];
     let channel = event["channel"].as_str()?;
     let ts = event["ts"].as_str()?;
