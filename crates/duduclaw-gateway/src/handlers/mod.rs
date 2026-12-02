@@ -100,6 +100,7 @@ mod accounts_basic;
 mod memory_rpc;
 mod memory_history_rpc;
 pub(crate) mod my_memory_rpc;
+mod my_memory_conversations;
 mod chat_link_rpc;
 mod owner_approvals_rpc;
 mod chat_admin_settings_rpc;
@@ -744,7 +745,7 @@ impl MethodHandler {
 
         // RM-039 "my memory" is gateway-owned self-service: an extension must
         // never answer it, and every method has an explicit role entry. The
-        // handler scopes every read and delete to the caller's own subjects.
+        // handler scopes reads/deletes to own subjects or verified conversations.
         if method.starts_with("me.memory.") {
             let Some(role) = my_memory_rpc::minimum_role(method) else {
                 return WsFrame::error_response("", "不支援此操作。");
