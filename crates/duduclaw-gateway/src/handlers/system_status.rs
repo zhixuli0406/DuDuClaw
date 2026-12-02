@@ -119,6 +119,7 @@ impl MethodHandler {
             // Presentation preferences for every role; never RPC authorization.
             "task_entries": dashboard.task_entries,
             "employee_tasks": dashboard.employee_tasks,
+            "task_webchat_writeback": crate::goal_webchat::enabled(&self.home_dir),
             // v1.68: whether this binary was built with the `otel` feature.
             // Without it `[telemetry] otlp_endpoint` is accepted and saved but
             // exports nothing, so the settings page says so next to the field.
@@ -267,5 +268,39 @@ mod dashboard_config_tests {
         assert!(DashboardConfig::from_home(home.path()).task_entries);
         std::fs::write(&path, "[dashboard]\ntask_entries = false").unwrap();
         assert!(!DashboardConfig::from_home(home.path()).task_entries);
+    }
+
+    #[test]
+    fn employee_tasks_requires_explicit_boolean_true() {
+        assert!(DashboardConfig::from_content("[dashboard]\nemployee_tasks = true").employee_tasks);
+        for content in [
+            "",
+            "[dashboard]",
+            "[dashboard]\nemployee_tasks = false",
+            "[dashboard]\nemployee_tasks = \"true\"",
+            "[dashboard]\nemployee_tasks = 1",
+            "dashboard = true",
+            "[dashboard",
+        ] {
+            assert!(!DashboardConfig::from_content(content).employee_tasks, "{content}");
+        }
+    }
+
+    #[test]
+    fn employee_tasks_defaults_false_when_config_cannot_be_read() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!DashboardConfig::from_home(home.path()).employee_tasks);
+        std::fs::create_dir(home.path().join("config.toml")).unwrap();
+        assert!(!DashboardConfig::from_home(home.path()).employee_tasks);
+    }
+
+    #[test]
+    fn employee_tasks_reloads_the_config_without_changing_other_preferences() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[dashboard]\nemployee_tasks = true\nother = true").unwrap();
+        assert!(DashboardConfig::from_home(home.path()).employee_tasks);
+        std::fs::write(&path, "[dashboard]\nemployee_tasks = false").unwrap();
+        assert!(!DashboardConfig::from_home(home.path()).employee_tasks);
     }
 }

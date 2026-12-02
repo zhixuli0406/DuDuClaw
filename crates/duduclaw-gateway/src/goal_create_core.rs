@@ -395,6 +395,16 @@ async fn create_goal_task_inner(
             .then(|| crate::discord::guild_id_for_channel(home_dir, chat_id))
             .flatten();
         task.source_origin_proof = req.source_origin_proof.clone();
+        if channel == crate::scheduled_webchat::CHANNEL {
+            // MCP carries the gateway-stamped target; history uses the exact
+            // session id. Keep even an unproven source so it cannot fall back.
+            task.source_chat_id = Some(crate::scheduled_webchat::target_parts(chat_id).0.to_owned());
+            if let Err(reason) = crate::recipient_guard::origin::verify_webchat_goal(home_dir, &task) {
+                task.source_origin_proof = None;
+                crate::goal_webchat::audit(home_dir, &task.assigned_to, &task.id,
+                    task.source_chat_id.as_deref(), &format!("dropped:{}", reason.code()));
+            }
+        }
     }
 
     crate::team_composer::check_team_dispatchable(home_dir, &req.agent_id)?;
@@ -650,6 +660,27 @@ mod tests {
                 assert_eq!(count, 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn goal_create_webchat_proof_failure_keeps_task_and_refused_source() {
+        let f = crate::scheduled_webchat::tests::fixture("a").await;
+        let store = store_in(f.home.path()).await;
+        let mut request = req("a");
+        request.source = Some(("webchat".into(), f.target.clone()));
+        request.on_behalf_of = Some(format!("user:{}", f.user));
+        request.created_via = Some("agent".into());
+        request.source_origin_proof = Some("invalid".into());
+        let task = create_goal_task(f.home.path(), &store, request.clone()).await.unwrap().task;
+        assert!(task.source_origin_proof.is_none());
+        assert_eq!(task.source_chat_id.as_deref(), Some(f.session.as_str()));
+        assert!(matches!(crate::goal_notify::goal_target(f.home.path(), &task),
+            crate::goal_notify::GoalTarget::Refused(crate::recipient_guard::origin::OriginDenial::NoProof)));
+        request.source_origin_proof = Some(f.proof.clone());
+        let task = create_goal_task(f.home.path(), &store, request).await.unwrap().task;
+        assert_eq!(task.source_origin_proof.as_deref(), Some(f.proof.as_str()));
+        assert!(matches!(crate::goal_notify::goal_target(f.home.path(), &task),
+            crate::goal_notify::GoalTarget::WebChat { .. }));
     }
 
     /// The contract freeze is the whole point of routing both callers here:

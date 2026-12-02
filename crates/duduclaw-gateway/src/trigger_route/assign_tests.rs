@@ -470,3 +470,26 @@ async fn listed_main_assignment_is_precomputed_and_schedules_keep_the_legacy_gat
     let reply = plan(&reg, Lang::ZhTw, &cmd("/交辦 @main 工作"), &caller);
     assert!(matches!(reply, Plan::Reply(AssignReply { text, .. }) if text == crate::on_behalf_of::access::MAIN_TURN_REFUSAL));
 }
+
+#[tokio::test]
+async fn webchat_assign_mints_proof() {
+    let (home, reg) = registry(false).await;
+    let org = org(home.path());
+    let session = format!("webchat:webchat:{}:c0ffee#agent:sales-rep#conv:assign",
+        crate::webchat::webchat_owner_tag(&org.emp1));
+    let manager = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
+    manager.get_or_create_with_origin(&session, "sales-rep",
+        &crate::session_origin::SessionOrigin::webchat_user(&org.emp1)).await.unwrap();
+    let mut caller = caller(home.path(), &session, "U_emp1", Some("web-event"));
+    caller.channel = "webchat";
+    caller.access = caller.access.with_credential_origin(duduclaw_auth::acl::ContextOrigin::DashboardSession);
+    let reply = run_line(&reg, &caller, "/交辦 @sales-rep 整理報表").await;
+    let id = reply.task.expect("web assignment created").id;
+    let store = crate::task_store::TaskStore::open(home.path()).unwrap();
+    let task = store.get_task(&id).await.unwrap().unwrap();
+    assert_eq!(task.source_chat_id.as_deref(), Some(session.as_str()));
+    assert!(task.source_origin_proof.is_some());
+    let proof = crate::recipient_guard::origin::verify_webchat_goal(home.path(), &task).unwrap();
+    assert_eq!(proof.user_id, org.emp1);
+    assert_eq!(proof.session, session);
+}

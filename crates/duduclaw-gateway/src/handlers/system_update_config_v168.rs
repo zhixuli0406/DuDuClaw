@@ -68,6 +68,7 @@ const PROTECTED_KEYS: &[&str] = &[
     "security.chat_credentials",
     // RM-129: decides where OAuth providers send authorization codes.
     "dashboard.public_url",
+    "dashboard.task_webchat_writeback",
 ];
 
 /// Team role slots. The dashboard contract says `synthesizer`; the config
@@ -184,6 +185,10 @@ pub(crate) fn apply_v168_keys(table: &mut toml::Table, params: &Value) -> Result
     apply_redaction_purge(table, params, &mut out)?;
     apply_dashboard_public_url(table, params, &mut out)?;
     apply_dashboard_task_entries(table, params, &mut out)?;
+    if let Some(value) = bool_param(params, "dashboard.task_webchat_writeback")? {
+        set_bool(table, &["dashboard"], "task_webchat_writeback", value, &mut out)?;
+        out.applied_immediate = true;
+    }
 
     for key in PROTECTED_KEYS {
         let (b, a) = (toml_at_json(&before, key), toml_at_json(table, key));
@@ -780,6 +785,19 @@ mod tests {
         assert_eq!(toml_at(&table, "dashboard.task_entries").and_then(toml::Value::as_bool), Some(true));
         let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
         assert!(audit.contains("dashboard.task_entries = true"));
+    }
+
+    #[test]
+    fn task_webchat_writeback_boolean_and_protected_change() {
+        for params in [json!({"dashboard.task_webchat_writeback": false}),
+            json!({"dashboard": {"task_webchat_writeback": false}})] {
+            let (table, outcome) = apply(params).unwrap();
+            assert_eq!(toml_at(&table, "dashboard.task_webchat_writeback").unwrap().as_bool(), Some(false));
+            assert!(outcome.applied_immediate);
+            assert!(outcome.protected.iter().any(|change| change.key == "dashboard.task_webchat_writeback"));
+        }
+        assert!(apply(json!({"dashboard.task_webchat_writeback": "true"})).is_err());
+        assert!(apply(json!({"dashboard.task_webchat_writeback": 1})).is_err());
     }
 
     #[test]

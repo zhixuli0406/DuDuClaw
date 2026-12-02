@@ -467,17 +467,33 @@ pub(crate) async fn handle_tasks_create(
             on_behalf_of: on_behalf_of.clone(),
             ..Default::default()
         };
-        // H3: progress / needs-human pushes default to the conversation this
-        // turn answers only with the gateway proof stored alongside; it is
-        // re-verified before every push. Unproven ⇒ no source (the goal
-        // falls back to the employee's own notification settings).
-        let req = match schedule_origin(home_dir, actor.agent(), &assigned_to).await {
-            Some(origin) => duduclaw_gateway::goal_create_core::GoalCreateRequest {
-                source: Some((origin.channel, origin.chat)),
-                source_origin_proof: Some(origin.proof),
+        // Only the host-bound turn context supplies a web destination. Keep
+        // an unproven web source as well: it must never fall back elsewhere.
+        let context = turn_context(home_dir, actor.agent(), &assigned_to).await;
+        let req = if let Some(target) = context.as_ref().and_then(|c| c.webchat_origin.clone()) {
+            duduclaw_gateway::goal_create_core::GoalCreateRequest {
+                source: Some(("webchat".into(), target)),
+                source_origin_proof: context.as_ref().and_then(|c| c.webchat_origin_proof_id.clone()),
                 ..req
-            },
-            None => req,
+            }
+        } else if let Some(reply) = context.as_ref().and_then(|c| c.reply_channel.as_deref())
+            .filter(|reply| reply.split_once(':').is_some_and(|(channel, _)| channel == "webchat"))
+        {
+            // The web turn exists but binding its session failed. Persist a
+            // refused source instead of selecting a proactive destination.
+            duduclaw_gateway::goal_create_core::GoalCreateRequest {
+                source: Some(("webchat".into(), reply.to_owned())),
+                ..req
+            }
+        } else {
+            match context.as_ref().and_then(proven_origin) {
+                Some(origin) => duduclaw_gateway::goal_create_core::GoalCreateRequest {
+                    source: Some((origin.channel, origin.chat)),
+                    source_origin_proof: Some(origin.proof),
+                    ..req
+                },
+                None => req,
+            }
         };
         let admission_home = home_dir.to_path_buf();
         let admission_agent = actor.agent().map(str::to_owned);

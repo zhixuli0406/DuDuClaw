@@ -63,7 +63,7 @@ dashboard 帳號如果點名一位完全碰不到的員工，得到的拒絕和 
 ## 追進度
 
 - 在通訊軟體裡，進度會回到對話，`/交辦 狀態` 列出還沒結束的任務。
-- WebChat 的回覆附一張任務卡片，**看進度** 會開啟「目標」頁的「我交辦的」。WebChat 不會收到進度推播。
+- WebChat 的回覆附一張任務卡片。已登入且有有效來源證明的對話，會在同一段對話留下任務完成、失敗或需要人決定的訊息；重新載入即可看到，目前沒有即時推播。
 - 「目標 → 我交辦的」（`tasks.list_page` 帶 `on_behalf_of: "me"`）列出你交辦的所有任務，不分員工。就算你只經由部屬碰得到那位員工，也看得到任務內容（說明、驗收標準、結果）。伺服器從你登入的身分換算「me」，在這個欄位帶別人的帳號 ID 會被忽略。任務詳細頁仍然需要直接綁定那位員工。
 
 ## 數量上限
@@ -150,7 +150,7 @@ assign_schedule_min_interval_minutes = 60  # 非管理員；只能調高（60..1
 
 - `/交辦 @名字` 之後的等待只存在記憶體，gateway 重啟就會忘記。LINE 上若在收下你的下一則訊息之後、處理之前重啟，那則訊息會當成一般對話交給預設員工（任何通道上，重啟後再處理一次的訊息都會當成一般對話）。
 - 失敗時只回一句固定的說明，原因只寫進 gateway 日誌。
-- WebChat 交辦的任務不會在聊天裡收到進度，請看「目標」頁。
+- WebChat 寫回須維持原本的擁有者、對話世代與 AI 員工；訪客或缺少來源證明的任務不寫回，拒絕後也不轉送到其他對話。
 - Discord、Slack 和 webhook 通道（WhatsApp、飛書、Teams、企業微信、Google Chat、釘釘）只回文字；只有 LINE 和 WebChat 做過端到端實測。
 - 只經由部屬碰得到員工的主管，在「我交辦的」清單和 `/交辦 狀態` 看得到任務內容，任務詳細頁則看不到。
 
@@ -165,3 +165,9 @@ assign_schedule_min_interval_minutes = 60  # 非管理員；只能調高（60..1
 Google Chat 依既有順序選用員工自己的 App、該空間記錄的 App 或共用 App，選中的 App 仍須有權在該空間發訊。收件人防護持續生效：已保存且驗證過的來源對話視為來源；另外指定的對象不會取得這項豁免。尚未綁定使用者的通道，不會只因建立排程就取得已驗證來源的豁免。
 
 例行工作清單與明細會分別回報工作與通知結果：`last_status` 是工作執行狀態；`last_delivery_status` 為 `delivered`（已送達）、`delivery_failed`（傳送失敗）、`delivery_refused`（傳送前的確認未通過），未嘗試傳送時為空。失敗時 `last_delivery_reason` 為固定代碼 `notification_delivery_failed`；未通過確認時為 `origin_unproven`、`origin_proof_invalid`、`origin_public_visitor`、`origin_state_unreadable`、`origin_account_inactive`、`origin_access_revoked`、`origin_identity_unbound`、`origin_conversation_changed` 其中之一。這些欄位記錄最近一次執行。提醒清單沿用 `delivered`／`failed` 狀態，並在有錯誤時列出 `error`（未通過確認的提醒為 `failed`，`error` 帶相同代碼）；傳送失敗不會記成已送達。
+
+### 網頁對話任務寫回設定
+
+`[dashboard] task_webchat_writeback` 控制任務通知寫回，與任務入口開關分開。`config.toml` 可讀且未設定此鍵時預設為 `true`；檔案無法讀取、格式錯誤、dashboard 區段不是表格或值不是布林時關閉。管理員可透過 `system.update_config` 的 `dashboard.task_webchat_writeback` 設定，`system.status.task_webchat_writeback` 回傳生效值。儀表板切換介面由後續工作包提供。
+
+寫入前會重驗同一使用者的帳號狀態、員工存取權、對話擁有者與世代、來源證明及任務內容可見範圍。訊息以助理通知資料保存，另存任務卡片參照，不從模型文字解析卡片。鑄證失敗仍保留任務，但不寫回；既有缺證明的任務不補鑄。交辦給不同於該對話所屬的 AI 員工時，也不會取得此證明。

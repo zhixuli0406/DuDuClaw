@@ -508,7 +508,7 @@ pub async fn deliver_scheduled(home: &Path, agent: &str, target: &str, name: &st
         let (name, result) = redact_notice(home, agent, target, name, result);
         format_body(&name, &result, agent)
     };
-    Box::pin(deliver_record(home, agent, target, &body, Some("scheduled_result"), || {})).await
+    Box::pin(deliver_record(home, agent, target, &body, Some("scheduled_result"), None, || {})).await
 }
 
 /// Reminders have no schedule name; bound and escape their payload with the
@@ -522,7 +522,7 @@ pub async fn deliver_reminder(home: &Path, agent: &str, target: &str, result: &s
             &chrono::Utc::now().to_rfc3339(), &bound(&result),
         )
     };
-    Box::pin(deliver_record(home, agent, target, &body, Some("reminder"), || {})).await
+    Box::pin(deliver_record(home, agent, target, &body, Some("reminder"), None, || {})).await
 }
 
 // The existing WebChat admission proves that `agent` owns `target`.
@@ -590,12 +590,31 @@ async fn deliver_with_hook(
     body: &str,
     after_append: impl FnOnce(),
 ) -> Result<(), String> {
-    Box::pin(deliver_record(home, agent, target, body, None, after_append)).await
+    Box::pin(deliver_record(home, agent, target, body, None, None, after_append)).await
+}
+
+/// Goal results share the RM-124 transactional writer and RM-165 envelope.
+/// Recheck the proof and task audience inside the session write transaction.
+pub(crate) async fn deliver_goal(
+    home: &Path, task: &crate::task_store::TaskRow, target: &str, text: &str,
+) -> Result<(), String> {
+    let proof = crate::goal_webchat::admitted(home, task)?;
+    if proof.recipient != target { return Err("origin_proof_invalid".into()); }
+    if !crate::goal_webchat::may_read(home, task, &proof.user_id) {
+        return Err("task_audience_denied".into());
+    }
+    let (_, text) = redact_notice(home, &task.assigned_to, target, "", text);
+    let body = crate::session_notice::format_notice(
+        crate::session_notice::NoticeKind::EmployeeNotice, "goal", "", &task.assigned_to,
+        &chrono::Utc::now().to_rfc3339(), &bound(&text),
+    );
+    Box::pin(deliver_record(home, &task.assigned_to, target, &body,
+        Some("employee_notice"), Some(task), || {})).await
 }
 
 async fn deliver_record(
     home: &Path, agent: &str, target: &str, body: &str,
-    notice_kind: Option<&str>, after_append: impl FnOnce(),
+    notice_kind: Option<&str>, goal: Option<&crate::task_store::TaskRow>, after_append: impl FnOnce(),
 ) -> Result<(), String> {
     let generation = crate::trigger_route::access::read_generation(home)
         .ok_or("授權狀態無法讀取，已停止傳送")?;
@@ -626,10 +645,22 @@ async fn deliver_record(
         return Err("WebChat 對話已不存在或無法存取".into());
     }
     let now = chrono::Utc::now().to_rfc3339();
+    let card_ref = if let Some(task) = goal {
+        let proof = crate::goal_webchat::admitted(home, task)?;
+        if proof.recipient != target || proof.user_id != owner {
+            return Err("origin_proof_invalid".into());
+        }
+        if !crate::goal_webchat::may_read(home, task, &owner) {
+            return Err("task_audience_denied".into());
+        }
+        Some(serde_json::to_string(&crate::webchat::CardRef {
+            kind: crate::webchat::CardKind::Task, id: task.id.clone(), at: chrono::Utc::now(),
+        }).map_err(|_| "task_card_unserializable")?)
+    } else { None };
     tx.execute(
-        "INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind)
-         VALUES (?1,'assistant',?2,0,?3,?4)",
-        params![session, body, now, notice_kind],
+        "INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind,card_ref)
+         VALUES (?1,'assistant',?2,0,?3,?4,?5)",
+        params![session, body, now, notice_kind, card_ref],
     )
     .map_err(|_| "對話紀錄無法寫入".to_string())?;
     // RM-173: lifts a retention archive only, never a user clear.
@@ -695,6 +726,27 @@ pub(crate) mod tests {
     pub(crate) async fn messages(f: &Fixture) -> Vec<String> {
         let manager = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
         manager.get_messages(&f.session).await.unwrap().into_iter().map(|m| m.content).collect()
+    }
+
+    #[tokio::test]
+    async fn goal_writeback_acl_change_rolls_back() {
+        let f = fixture("sales").await;
+        let home = f.home.path();
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        let mut task = crate::task_store::TaskRow::new("goal".into(), "報表".into(), "工作".into(),
+            "medium".into(), "sales".into(), "test".into());
+        task.source_channel = Some("webchat".into());
+        task.source_chat_id = Some(f.session.clone());
+        task.source_origin_proof = Some(f.proof.clone());
+        task.on_behalf_of = Some(format!("user:{}", f.user));
+        crate::task_store::TaskStore::open(home).unwrap().insert_task(&task).await.unwrap();
+        let body = crate::session_notice::format_notice(crate::session_notice::NoticeKind::EmployeeNotice,
+            "goal", "", "sales", "now", "結果");
+        let result = deliver_record(home, "sales", &f.target, &body, Some("employee_notice"), Some(&task), || {
+            UserDb::new(&home.join("users.db")).unwrap().set_user_status(&f.user, UserStatus::Suspended).unwrap();
+        }).await;
+        assert!(result.is_err());
+        assert!(messages(&f).await.is_empty());
     }
 
     #[test]
@@ -791,7 +843,7 @@ pub(crate) mod tests {
         assert_eq!(crate::redaction_sources::restore_for_user(Some(&manager), "sales", Some(&f.session), result.clone()),
             "請寄給 alice@example.com");
         let body = format_body(&name, &result, "sales");
-        deliver_record(f.home.path(), "sales", &f.target, &body, Some("scheduled_result"), || {}).await.unwrap();
+        deliver_record(f.home.path(), "sales", &f.target, &body, Some("scheduled_result"), None, || {}).await.unwrap();
         assert!(!messages(&f).await[0].contains("alice@example.com"));
     }
 
