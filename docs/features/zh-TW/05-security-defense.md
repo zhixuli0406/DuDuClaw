@@ -1108,3 +1108,6 @@ Odoo 依序選擇身分：分身持有人的本人憑證；開啟 `act_as_reques
 `mail_send` 與 `gmail_send_draft` 依 `[approval.confirm_policy]` 的 `internal_domains` 區分內外部，套用 `mail_internal`／`mail_external` 及個別員工覆寫。所有收件人都必須與清單中的網域精確相同；比對前統一 IDN、大小寫並去除尾點，子網域必須另列。`mail_send` 檢查 To／Cc／Bcc；Gmail 使用 gateway 從草稿 MIME 取得的完整收件人快照，包含密件副本。任一不符、缺少或格式無法判定時歸外部，清單為空也全部歸外部。
 
 設定讀不到或無效時，全部改由指定的人核准。兩種寄信工具出廠皆須本人確認，既有 `mail_requester_approval = false` 與 `forbid_self_approval = true` 仍可關閉本人確認。分類不授予直接執行或常設寄信授權。
+## 管理員確認方式設定 RPC（v1.87）
+
+只有目前有效的管理員儀表板工作階段能透過 `approvals.confirm_policy.get`／`set` 讀取或整張取代公司設定與逐員工覆寫。改成本人確認前必須明確確認風險，移除覆寫後繼承本人確認、或修改網域後放寬寄信確認方式，也適用此規則。外部 API、刪除、付款固定由指定的人核准。Gmail 寄出草稿預設本人確認，管理員可改回指定的人核准；舊寄信開關與禁止自我核准的限制仍優先。專用 writer 在鎖內比對內容 hash，驗證實際寫入的設定，生效前先持久記錄稽核意圖，稽核包含變更前後設定。一般設定更新與原始編輯器不能變更此表。欄位與 RPC 契約見[需要確認的動作](../../guides/zh-TW/dashboard-settings.md#需要確認的動作v187-後端)。

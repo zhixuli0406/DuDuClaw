@@ -1214,3 +1214,24 @@ outbound_notice = "on"
 ## 寄信網域分類（`approval.confirm_policy`）
 
 `internal_domains = ["example.com"]` 只有在所有收件人網域經 IDN、大小寫與尾點正規化後，都精確符合清單時才判為內部。子網域須另列，不接受萬用字元。空清單、缺少或無法判定的收件人，或任何一位不符合時，套用 `mail_external`；其餘套用 `mail_internal`。`mail_send` 檢查 To／Cc／Bcc，Gmail 使用 gateway 從 MIME 取得的完整收件人快照。兩類可設 `owner`（出廠值）或 `approver`，並在 `[approval.confirm_policy.agents."<agent_id>"]` 覆寫。設定讀取或驗證失敗時全部由指定的人核准；既有寄信本人確認與禁止自批開關仍有效。分類不開放直接執行或常設寄信授權。通用設定寫入器拒絕修改此表，專用設定 RPC／畫面由後續工作包提供。
+## 需要確認的動作（v1.87 後端）
+
+兩種版本的 `approvals.confirm_policy.get`、`approvals.confirm_policy.set` 都只接受目前有效的管理員儀表板工作階段。成員金鑰、系統呼叫、主管與一般同仁都不能讀寫設定表。安全設定頁的操作介面由後續工作包提供。
+
+`get {}` 回傳公司設定與員工覆寫 `policy`、套用舊設定限制後的 `effective`、`readable`、`hash`、`mail_requester_approval`、`forbid_self_approval`、`fixed_categories`，不包含其他原始設定。讀不到或格式錯誤時顯示全部由指定的人核准。若 TOML 有效但設定表內容錯誤，仍提供 hash，讓管理員重新儲存設定表；檔案無法讀取或 TOML 損壞時，須先修復檔案。
+
+`set` 接受 `{ expected_hash, policy, acknowledge_risk?: true }`，以 `policy` 整張取代 `[approval.confirm_policy]`。使用 `get` 回傳的 hash；設定已被別人修改時須重新整理。省略公司欄位會套用出廠值，省略員工覆寫會刪除覆寫，這些操作也可能構成放寬。送回讀取結果前，須移除由伺服器管理的 `loosened_ack`。
+
+| 設定鍵 | 值與預設 |
+|---|---|
+| `mail_external`、`mail_internal` | `owner`（本人確認）或 `approver`（指定的人核准）；預設 `owner`，涵蓋 Gmail 寄出草稿，管理員可改回 `approver` |
+| `chat_on_behalf` | `owner` 或 `approver`；預設 `owner` |
+| `odoo_message` | `owner` 或 `approver`；預設 `approver` |
+| `external_api`、`delete`、`purchase` | 固定 `approver` |
+| `internal_domains` | 小寫完整 DNS 網域，精確比對；預設 `[]`，所有收件人視為外部 |
+| `agents."<agent_id>"` | 覆寫七種動作欄位；省略的欄位繼承公司設定，員工 ID 必須有效 |
+| `loosened_ack` | 伺服器記錄最近一次放寬的 `{ by, at }`，用戶端不得提供 |
+
+任何由指定的人核准改成本人確認，都要帶 `acknowledge_risk: true`，包括移除覆寫後繼承較寬鬆的公司設定，以及變更網域後讓收件人的確認方式放寬。伺服器記下管理員與時間；收緊不需風險確認。專用 writer 以鎖與 hash 比對寫入，生效前先持久記錄稽核意圖，`approval_confirm_policy_changed` 包含 `by`、`before`、`after`、`acknowledged`。一般設定更新與原始編輯器拒絕變更此表。
+
+`[security] mail_requester_approval = false` 會把兩種寄信強制改為指定的人核准；`forbid_self_approval` 會讓全部動作由指定的人核准。RPC 顯示限制後的結果，不會修改這些開關。`drive_write` 不在此表，請到「整合 → Google → 雲端硬碟寫入」設定。

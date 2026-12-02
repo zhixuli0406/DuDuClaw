@@ -1294,3 +1294,24 @@ Scheduled results, reminders, heartbeat checks and eligible employee work notice
 ## Mail domain classification (`approval.confirm_policy`)
 
 `internal_domains = ["example.com"]` classifies mail as internal only when every recipient exactly matches a listed domain after IDNA, case and trailing-dot normalization. List subdomains separately; wildcards are rejected. An empty list, missing or malformed targets, or any unmatched recipient selects `mail_external`; otherwise `mail_internal` applies. `mail_send` checks To/Cc/Bcc and Gmail checks its gateway-derived MIME recipient snapshot. Both categories support `owner` (factory default) or `approver`, with per-employee overrides under `[approval.confirm_policy.agents."<agent_id>"]`. Read or validation failures require approver confirmation for every category. The existing mail-requester and self-approval switches still apply. This selects confirmation requirements and does not enable direct execution or standing-send authorization. Generic configuration writers refuse this table; the dedicated settings RPC/UI is a separate integration package.
+## Action confirmation settings (v1.87 backend)
+
+`approvals.confirm_policy.get` and `approvals.confirm_policy.set` require a current Admin dashboard session in both editions. Member keys, system callers, Managers and Employees cannot read or write this table. The Security page controls are delivered separately.
+
+`get {}` returns `policy` (company settings and employee overrides), `effective` (including legacy restrictions), `readable`, `hash`, `mail_requester_approval`, `forbid_self_approval`, and `fixed_categories`. It never returns the rest of `config.toml`. Unreadable or invalid settings display an all-approver policy. Valid TOML with an invalid policy retains a hash so an Admin can replace that policy; an unreadable file or malformed TOML must be repaired first.
+
+`set` accepts `{ expected_hash, policy, acknowledge_risk?: true }`. `policy` replaces the entire `[approval.confirm_policy]` table. Use the hash from `get`; a concurrent edit requires reloading. Omitted company keys use factory defaults and omitted employee overrides are removed, so these operations can also require acknowledgement. Remove the server-owned `loosened_ack` metadata before submitting a retrieved policy.
+
+| Policy key | Values / factory default |
+|---|---|
+| `mail_external`, `mail_internal` | `owner` / `approver`; default `owner`, including Gmail draft sending; Admins may revert to `approver` |
+| `chat_on_behalf` | `owner` / `approver`; default `owner` |
+| `odoo_message` | `owner` / `approver`; default `approver` |
+| `external_api`, `delete`, `purchase` | Fixed at `approver` |
+| `internal_domains` | Lowercase exact DNS domains; default `[]` (all recipients external) |
+| `agents."<agent_id>"` | Overrides of the seven action keys; omitted keys inherit company settings; valid employee IDs required |
+| `loosened_ack` | Server-written `{ by, at }` for the last relaxation; clients cannot supply it |
+
+Every change from approver to owner requires `acknowledge_risk: true`, including inherited changes after removing overrides and domain changes that relax a recipient's confirmation. The server records the Admin and time. Tightening needs no acknowledgement. The dedicated writer uses locking and hash comparison and records `approval_confirm_policy_changed` with `by`, `before`, `after`, and `acknowledged`, with a durable audit intent before publication. Generic config updates and the raw editor refuse changes to this table.
+
+`[security] mail_requester_approval = false` forces both mail rows to approver; `forbid_self_approval` forces all rows to approver. The RPC reports these effective restrictions and does not change those switches. `drive_write` is not an accepted key: configure it under Integrations → Google → Drive writes.
