@@ -183,6 +183,7 @@ pub(crate) fn apply_v168_keys(table: &mut toml::Table, params: &Value) -> Result
     apply_team(table, params, &mut out)?;
     apply_redaction_purge(table, params, &mut out)?;
     apply_dashboard_public_url(table, params, &mut out)?;
+    apply_dashboard_task_entries(table, params, &mut out)?;
 
     for key in PROTECTED_KEYS {
         let (b, a) = (toml_at_json(&before, key), toml_at_json(table, key));
@@ -722,6 +723,15 @@ fn apply_dashboard_public_url(table: &mut toml::Table, params: &Value, out: &mut
     Ok(())
 }
 
+/// Navigation only; the RPC dispatch requires Admin and audits the commit.
+fn apply_dashboard_task_entries(table: &mut toml::Table, params: &Value, out: &mut V168Outcome) -> Result<(), String> {
+    if let Some(v) = bool_param(params, "dashboard.task_entries")? {
+        set_bool(table, &["dashboard"], "task_entries", v, out)?;
+        out.applied_immediate = true;
+    }
+    Ok(())
+}
+
 fn apply_redaction_purge(table: &mut toml::Table, params: &Value, out: &mut V168Outcome) -> Result<(), String> {
     if let Some(v) = u64_param(params, "redaction.purge_after_expire_days", 0, 3650)? {
         set_int(table, &["redaction"], "purge_after_expire_days", v, out)?;
@@ -738,6 +748,38 @@ mod tests {
         let mut t = toml::Table::new();
         let o = apply_v168_keys(&mut t, &params)?;
         Ok((t, o))
+    }
+
+    #[test]
+    fn task_entries_is_boolean_immediate_and_audited() {
+        for params in [json!({"dashboard.task_entries": true}), json!({"dashboard": {"task_entries": false}})] {
+            let (table, out) = apply(params).unwrap();
+            assert!(toml_at(&table, "dashboard.task_entries").unwrap().is_bool());
+            assert!(out.applied_immediate && out.restart_required.is_empty());
+            assert!(out.changes.iter().any(|c| c.starts_with("dashboard.task_entries = ")));
+        }
+        for bad in [json!("true"), json!(1), json!([])] {
+            assert!(apply(json!({"dashboard": {"task_entries": bad}})).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn update_config_task_entries_admin_only() {
+        let home = tempfile::tempdir().unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        for role in [UserRole::Employee, UserRole::Manager] {
+            let mut ctx = UserContext::admin_fallback();
+            ctx.role = role;
+            let frame = handler.handle("system.update_config", json!({"dashboard.task_entries": true}), &ctx).await;
+            assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+            assert!(!home.path().join("config.toml").exists());
+        }
+        let frame = handler.handle("system.update_config", json!({"dashboard": {"task_entries": true}}), &UserContext::admin_fallback()).await;
+        assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+        let table: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+        assert_eq!(toml_at(&table, "dashboard.task_entries").and_then(toml::Value::as_bool), Some(true));
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("dashboard.task_entries = true"));
     }
 
     #[test]

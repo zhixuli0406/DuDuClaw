@@ -468,7 +468,9 @@ export interface SystemStatus {
    * gateway's own 404 middleware). Read through `useDecisionEnabled`.
    */
   decision_enabled?: boolean;
-  /** Employee task navigation preference; absent means false. UX only. */
+  /** Task navigation preference for every role; absent means false. UX only. */
+  task_entries?: boolean;
+  /** @deprecated Use task_entries. Removed in v1.89.0. */
   employee_tasks?: boolean;
   /** v1.68 W2: whether this build was compiled with OpenTelemetry tracing
    *  (`otel` cargo feature). Absent on older gateways → treat as `false`. */
