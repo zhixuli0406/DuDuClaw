@@ -108,7 +108,7 @@ impl MemberConfirmer {
             Ok(rec) => rec,
             Err(outcome) => return Ok(outcome),
         };
-        if !member_card::decided_by_member(&self.home, &member) { return Ok(ConfirmOutcome::Denied); }
+        // Member/owner authority is checked inside the single-use transaction.
         action_grant::verify_and_consume(&broker, &id, &grant).await.map_err(|_| "member grant invalid")?;
         let mut approval_ids = vec![id.to_string()];
         let mut decided_by = vec![member.decided_by.clone().ok_or("member decision missing")?];
@@ -201,11 +201,12 @@ pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> bool {
 pub(crate) fn may_decide(home: &Path, rec: &ApprovalRecord, uid: &str) -> bool {
     rec.payload["drive_snapshot"]["member"].as_str() == Some(uid) && eligible(home, rec)
 }
-pub(crate) fn decided_by_member(home: &Path, rec: &ApprovalRecord) -> bool {
+pub(crate) fn decided_by_member(home: &Path, conn: &rusqlite::Connection, rec: &ApprovalRecord) -> bool {
     if !eligible(home, rec) { return false; }
     let Some(binding) = &rec.binding else { return false; };
     let Some(uid) = rec.payload["drive_snapshot"]["member"].as_str() else { return false; };
     rec.decided_by.as_deref() == Some(format!("dashboard:{uid}").as_str())
+        || crate::approval::owner_confirm::accepts(conn, rec)
         || (binding.conversation_audience == ConversationAudience::Private
             && rec.decided_by.as_deref() == Some(format!("{}:{}", binding.decision_context.channel, binding.decision_context.principal_id).as_str()))
 }

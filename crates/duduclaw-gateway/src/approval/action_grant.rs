@@ -197,7 +197,7 @@ impl ActionGrant {
                 s.push('\n');
             }
         }
-        s.push_str(&format!("\n參數指紋：{}", &self.args_digest[..16]));
+        s.push_str(&format!("\n參數指紋：{}", duduclaw_core::truncate_chars(&self.args_digest, 16)));
         s
     }
 
@@ -245,24 +245,12 @@ pub async fn verify_and_consume(
     if !grant.matches_stored(stored) {
         return Err(GrantRefusal::Mismatch);
     }
-    if crate::google_identity::member_card::is_member_card(&rec) {
-        let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;
-        if !crate::google_identity::member_card::decided_by_member(&home, &rec) { return Err(GrantRefusal::Mismatch); }
-    }
     // Bound mail decisions retain the execution snapshot through the actual
     // single-use claim, including current requester authority after approval.
     if rec.payload["name"] == "mail_send" && rec.payload.get("egress_guard").is_some() {
         if let Some(binding) = rec.binding.as_ref().filter(|binding|
             matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled") && binding.resume_handler == "live_only_v1") {
-            let home = broker.home_dir().ok_or_else(|| GrantRefusal::Store("missing policy home".into()))?;
-            binding.validate(&rec.payload).map_err(GrantRefusal::Store)?;
-            binding.validate_host_files().map_err(GrantRefusal::Store)?;
             broker.validate_task_snapshot(binding).await.map_err(GrantRefusal::Store)?;
-            if super::policy_revision(&home, &rec.agent_id).map_err(GrantRefusal::Store)? != binding.policy_revision
-                || super::mail_requester::environment_hash(&home, &rec.agent_id, &binding.run_id)
-                    .map_err(GrantRefusal::Store)? != binding.environment_hash {
-                return Err(GrantRefusal::Store("policy changed; request a new approval".into()));
-            }
         }
     }
     let reason = format!("{CONSUMED_PREFIX}{}", uuid::Uuid::new_v4());
@@ -275,6 +263,28 @@ pub async fn verify_and_consume(
     }
     // Live-I/O authority is re-verified around the IMMEDIATE transaction.
     let tx = super::begin_live_write(&mut conn).map_err(GrantRefusal::Store)?;
+    // Re-read after acquiring the write lock. No decision or binding field
+    // from the preflight snapshot may authorize a row edited while waiting.
+    let current = super::store::record_in_connection(&tx, id).map_err(GrantRefusal::Store)?
+        .ok_or(GrantRefusal::NotApproved)?;
+    if current.status != ApprovalStatus::Approved { return Err(GrantRefusal::AlreadyUsed); }
+    if super::decision_digest(&current) != super::decision_digest(&rec)
+        || current.payload != rec.payload || current.action_kind != rec.action_kind
+        || current.on_behalf_of != rec.on_behalf_of || current.decided_by != rec.decided_by
+        || current.decided_at != rec.decided_at {
+        return Err(GrantRefusal::Mismatch);
+    }
+    // An owner marker never falls through to legacy requester authority,
+    // including for non-mail tools and malformed owner markers.
+    let owner = rec.decided_by.as_deref().is_some_and(|by| by.split(':').next() == Some("owner"));
+    let owner_accepted = owner && super::owner_confirm::accepts(&tx, &rec);
+    if owner && !owner_accepted { return Err(GrantRefusal::Mismatch); }
+    if crate::google_identity::member_card::is_member_card(&rec) {
+        let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;
+        if !crate::google_identity::member_card::decided_by_member(&home, &tx, &rec) {
+            return Err(GrantRefusal::Mismatch);
+        }
+    }
     if rec.action_kind == crate::admin_ai::card::ACTION_KIND {
         let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;
         if !crate::admin_ai::decided_by_admin(&home, &rec, &tx) { return Err(GrantRefusal::Mismatch); }
@@ -302,9 +312,19 @@ pub async fn verify_and_consume(
     if let Some(binding) = mail_binding {
         ApprovalBroker::check_task(&tx, binding).map_err(GrantRefusal::Store)?;
         let home = broker.home_dir().ok_or_else(|| GrantRefusal::Store("missing policy home".into()))?;
+        binding.validate(&rec.payload).map_err(GrantRefusal::Store)?;
+        binding.validate_host_files().map_err(GrantRefusal::Store)?;
+        if super::policy_revision(&home, &rec.agent_id).map_err(GrantRefusal::Store)? != binding.policy_revision
+            || super::mail_requester::environment_hash(&home, &rec.agent_id, &binding.run_id)
+                .map_err(GrantRefusal::Store)? != binding.environment_hash {
+            return Err(GrantRefusal::Store("policy changed; request a new approval".into()));
+        }
         if !rec.decided_by.as_deref().is_some_and(|who| who.strip_prefix("dashboard:").is_some())
             && !super::chat_admin::ledger::accepts(&tx, &rec)
-            && !super::mail_requester::eligible(&home, &rec)
+            && !owner_accepted
+            && !(rec.decided_by.as_deref() == Some(format!("{}:{}",
+                binding.decision_context.channel, binding.decision_context.principal_id).as_str())
+                && super::mail_requester::eligible(&home, &rec))
         {
             return Err(GrantRefusal::Store("mail requester authority changed".into()));
         }
@@ -476,6 +496,10 @@ mod action_grant_tests {
 #[cfg(test)]
 #[path = "action_grant_chat_admin_tests.rs"]
 mod chat_admin_tests;
+
+#[cfg(test)]
+#[path = "action_grant_owner_tests.rs"]
+mod owner_tests;
 
 #[cfg(test)]
 #[tokio::test]

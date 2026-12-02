@@ -10,3 +10,6 @@ pub(crate) use eligible::{eligible, owner_tool_enabled, requester_user, OwnerPro
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod consumer_test_support;

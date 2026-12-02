@@ -491,6 +491,14 @@ mod tests {
         assert!(expiry <= chrono::Utc::now() + chrono::Duration::seconds(300));
         assert_eq!(binding.run_id, "gmail-owner-turn");
         assert_eq!(broker.list_pending(None).await.unwrap().len(), 1);
+        crate::approval::owner_confirm::consumer_test_support::approve(home.path(), &broker, &id, &user).await;
+        let grant = ActionGrant::build(&agent, "gmail_send_draft", &rec.payload);
+        let mut edited = rec.payload.clone();
+        edited["arguments"]["content_hash"] = json!("b".repeat(64));
+        let edited = ActionGrant::build(&agent, "gmail_send_draft", &edited);
+        assert!(action_grant::verify_and_consume(&broker, &id, &edited).await.is_err());
+        action_grant::verify_and_consume(&broker, &id, &grant).await.unwrap();
+        assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
     }
 
     #[tokio::test]
@@ -523,6 +531,10 @@ mod tests {
         let expiry = chrono::DateTime::parse_from_rfc3339(&binding.expires_at).unwrap();
         assert!(expiry >= before + chrono::Duration::seconds(300));
         assert!(expiry <= chrono::Utc::now() + chrono::Duration::seconds(300));
+        crate::approval::owner_confirm::consumer_test_support::approve(home.path(), &broker, &id, &user).await;
+        let grant = ActionGrant::build(&agent, "gmail_send_draft", &rec.payload);
+        action_grant::verify_and_consume(&broker, &id, &grant).await.unwrap();
+        assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
     }
 
     #[tokio::test]
