@@ -1,5 +1,20 @@
 # 儀表板設定對照表（v1.86.0）
 
+## 成員自建 AI 設定（企業版，v1.87.0 基礎）
+
+此包提供管理員設定與公司範本開放 RPC。成員建立流程及 Dashboard 操作介面由後續套件提供，單獨開啟設定尚不會提供成員建立入口。
+
+| `[member_self_create]` 設定 | 預設 | 用途 |
+|---|---|---|
+| `enabled` | `false` | 成員自建 AI 的總開關，預設關閉。 |
+| `per_member_limit` | `1` | 每位成員可保有的自建 AI 員工數，範圍 1～20。 |
+| `hourly_create_limit` | `3` | 每位成員每小時的建立嘗試次數，範圍 1～20。 |
+| `account_pool` | `[]` | 優先使用的已設定公司帳號 ID；空陣列表示全公司帳號池。這是優先順序，不是隔離邊界；池內沒有可用帳號時，可能改用其他公司帳號。 |
+
+先以 `templates.self_create.get` 讀取設定，再呼叫 `templates.self_create.set_settings`，將回傳的 `hash` 帶入 `expected_hash`。開啟總開關、調高任一上限或擴大帳號池，都必須閱讀風險說明並傳送 `acknowledge_risk:true`；關閉或縮小範圍不必確認。每次成功變更都記錄 `member_self_create_settings_changed`，放寬時另記確認者與時間。設定讀不到或格式無效時，功能關閉。原始設定編輯器、`system.update_config` 與通用設定寫入均拒絕新增、修改或刪除此區段，請使用專用 RPC。
+
+開放公司範本前，先呼叫 `templates.self_create.preview` 查看拒絕原因、強制關閉能力及保留權限。`templates.self_create.open` 必須帶入 `company:<key>` ID、已檢視的 revision、明確的 `kept_permissions` 與 `acknowledge_risk:true`；開放稽核包含 `forced_off` 與確認的管理員。範本修改後，舊開放紀錄失效，須重新檢視並開放新版本。`templates.self_create.close` 可關閉開放紀錄，不必確認風險。這五個 RPC 限目前仍有效的企業版管理員使用，不接受本人 API 金鑰。
+
 ## 部門與主要 AI 員工權限設定（企業版，v1.86.0）
 
 | 位置 | 操作與目前狀態 |

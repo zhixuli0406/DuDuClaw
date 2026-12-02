@@ -654,6 +654,8 @@ fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Ta
         RawFile::Config => {
             crate::approval::confirm_policy::refuse_subtable_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::self_create_admin_rpc::refuse_settings_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
             super::chat_admin_settings_rpc::refuse_subtable_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
             super::config_schema::check_config_types_with_stored(text, &table, stored)?;

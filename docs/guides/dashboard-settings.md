@@ -1,5 +1,20 @@
 # Dashboard settings map (v1.86.0)
 
+## Member self-create settings (Enterprise, v1.87.0 foundation)
+
+This package provides Admin settings and company-template opening RPCs. The member creation flow and its dashboard controls are delivered in later packages; enabling this policy alone does not make that flow available.
+
+| `[member_self_create]` setting | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Master switch for member self-creation. |
+| `per_member_limit` | `1` | Maximum active self-created AI employees per member; 1–20. |
+| `hourly_create_limit` | `3` | Creation attempts per member per hour; 1–20. |
+| `account_pool` | `[]` | Prefer these configured company account IDs. Empty means the company-wide pool. This is a preference, not isolation: other company accounts may be used when the preferred pool has no available account. |
+
+Use `templates.self_create.get` and save with `templates.self_create.set_settings`, passing the returned `hash` as `expected_hash`. Enabling the switch, raising either limit or widening the account pool requires reading the risk notice and sending `acknowledge_risk:true`. Disabling or narrowing does not require acknowledgement. Every successful settings change records `member_self_create_settings_changed`; widening includes who acknowledged it and when. Unreadable or invalid settings disable the feature. The raw editor, `system.update_config` and generic config commits refuse adding, changing or deleting this section; use the dedicated RPC.
+
+Before opening a company template, call `templates.self_create.preview` to inspect refusals, forced-off capabilities and retained permissions. `templates.self_create.open` requires its `company:<key>` ID, the reviewed revision, explicit `kept_permissions` and `acknowledge_risk:true`. The opening audit includes `forced_off` and the acknowledging Admin. Editing a template makes its previous opening lapse; review and open the new revision again. `templates.self_create.close` closes an opening without risk acknowledgement. These five RPCs require an active Enterprise Admin and do not accept personal API keys.
+
 ## Department and main employee access settings (Enterprise, v1.86.0)
 
 | Location | Controls and current availability |

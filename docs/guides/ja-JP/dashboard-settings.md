@@ -1,5 +1,20 @@
 # ダッシュボード設定の対応表（v1.86.0）
 
+## メンバーによる AI 作成設定（Enterprise、v1.87.0 基盤）
+
+このパッケージは管理者設定と会社テンプレートの公開 RPC を提供します。メンバーの作成フローと Dashboard の操作画面は後続パッケージで提供されるため、この設定だけを有効にしても作成画面は利用できません。
+
+| `[member_self_create]` の設定 | 初期値 | 内容 |
+|---|---|---|
+| `enabled` | `false` | メンバーによる AI 作成のマスタースイッチ。初期状態では無効です。 |
+| `per_member_limit` | `1` | メンバーごとに保持できる自作 AI 社員数。1～20。 |
+| `hourly_create_limit` | `3` | メンバーごとの 1 時間あたりの作成試行回数。1～20。 |
+| `account_pool` | `[]` | 優先する設定済み会社アカウント ID。空配列は会社全体のプールを意味します。これは優先設定であり、分離境界ではありません。利用可能なアカウントがない場合、別の会社アカウントが使われることがあります。 |
+
+`templates.self_create.get` で読み取り、返された `hash` を `expected_hash` として `templates.self_create.set_settings` に渡します。有効化、いずれかの上限の引き上げ、アカウントプールの拡大には、リスク説明を読んで `acknowledge_risk:true` を送る必要があります。無効化や制限の縮小には確認は不要です。成功した変更はすべて `member_self_create_settings_changed` に記録され、拡大時には確認者と日時も記録されます。設定を読めない場合や形式が無効な場合は機能を無効にします。生の設定エディター、`system.update_config`、汎用設定コミットでは、このセクションの追加・変更・削除を拒否します。専用 RPC を使用してください。
+
+会社テンプレートを公開する前に `templates.self_create.preview` で拒否理由、強制無効化される機能、保持する権限を確認します。`templates.self_create.open` には `company:<key>` ID、確認済み revision、明示的な `kept_permissions`、`acknowledge_risk:true` が必要です。公開監査には `forced_off` と確認した管理者を記録します。テンプレートを変更すると以前の公開は失効するため、新しい revision を再確認して公開してください。`templates.self_create.close` はリスク確認なしで公開を停止できます。これら 5 つの RPC は有効な Enterprise 管理者専用で、個人 API キーは使用できません。
+
 ## 部門権限とメイン利用者の設定（エンタープライズ、v1.86.0）
 
 | 場所 | 操作と現在の対応状況 |

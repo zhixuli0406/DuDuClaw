@@ -42,7 +42,7 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if method.strip_prefix("isolation.").is_some_and(|rest| rest.starts_with("connector_")) {
         return Some(UserRole::Admin);
     }
-    if namespace == "org" {
+    if namespace == "org" || method.split('.').take(2).eq(["templates", "self_create"]) {
         return Some(UserRole::Admin);
     }
     if matches!(namespace, "cron" | "reminders" | "assign_schedules")
