@@ -457,7 +457,7 @@ impl MethodHandler {
         // rotation strategy reflects them on the next call.
         crate::claude_runner::invalidate_rotator_cache().await;
 
-        info!(account = %duduclaw_agent::account_rotator::account_log_id(account_id), changed_fields = changes.len(), "accounts.update completed");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(&account_id), changed_fields = changes.len(), "accounts.update completed");
         WsFrame::ok_response(
             "",
             json!({ "success": true, "account_id": account_id, "changes": changes }),
