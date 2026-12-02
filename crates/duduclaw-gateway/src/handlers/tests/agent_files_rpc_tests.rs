@@ -776,6 +776,8 @@ async fn rename_validates_the_name_and_never_syncs_injected_text() {
 #[tokio::test]
 async fn soft_delete_moves_the_history_aside() {
     let f = fixture().await;
+    let db = Arc::new(UserDb::new(&f.home.join("users.db")).unwrap());
+    f.h.set_user_db(db, Arc::new(JwtConfig::new(b"history-delete-test-secret-12345678"))).await;
     test_seam::set(&f.home, |_| Ok(PASS.into()));
     ok(&f.call("agents.update", json!({ "agent_id": "b1", "icon": "x" }), &f.admin).await);
     assert!(f.home.join("agent_file_history/b1").exists());

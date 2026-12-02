@@ -402,7 +402,7 @@ fn import_refuses_unknown_schema_with_diff() {
 
 #[test]
 fn import_accepts_v182_and_v186_tasks_without_importing_origin_proofs() {
-    for schema in [TASKS_V182, TASKS_V186] {
+    for schema in [TASKS_V182, TASKS_V186, TASKS_V187, TASKS_V187_UPGRADED] {
     assert_eq!(detected(schema, Store::Tasks, None).version, SchemaVersion::V180);
     assert!(take_schema_refusal().is_none());
     let file = store(schema, "INSERT INTO tasks(id,title,description,assigned_to,created_at,updated_at,kind,goal_mode,source_channel,source_chat_id,source_origin_proof)
@@ -549,7 +549,9 @@ fn rm143_import_users_requires_reentry_and_refuses_unpinned_proofs() {
 #[test]
 fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
     for schema in [SESSION_V187, SESSION_V187_UPGRADED,
-        SESSION_V187_FROM_V181, SESSION_V187_FROM_V181_UPGRADED] {
+        SESSION_V187_FROM_V181, SESSION_V187_FROM_V181_UPGRADED,
+        SESSION_V187_W5, SESSION_V187_W5_UPGRADED, SESSION_V187_W5_FROM_V185,
+        SESSION_V187_W5_FROM_V181, SESSION_V187_W5_FROM_V181_UPGRADED] {
         assert_eq!(detected(schema, Store::Sessions, None).version, SchemaVersion::V181);
         let file=store(schema, "INSERT INTO sessions(id,agent_id,last_active,created_at)
             VALUES('s','sales','now','now');
@@ -604,12 +606,14 @@ fn migration_v187_chat_link_catalog_matches_auth_migration() {
 
 #[test]
 fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
-    let schema=include_str!("users-v187.sql");
+    for schema in [include_str!("users-v187.sql"), USERS_V187_W5] {
     assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);
     let file=store(schema,"INSERT INTO users(id,email,display_name,password_hash,role,created_at,updated_at)
         VALUES('owner','owner@example.com','Owner','PASSWORD-CANARY','admin','now','now');
         INSERT INTO member_template_openings VALUES('OPENING-CANARY',1,'[\"mail_send\"]','owner','now');
-        INSERT INTO member_self_created_agents VALUES('SELF-CREATE-CANARY','owner','OPENING-CANARY',1,'now',NULL);
+        INSERT INTO member_self_created_agents
+            (agent_name,owner_user_id,template_key,template_revision,created_at,deleted_at)
+        VALUES('SELF-CREATE-CANARY','owner','OPENING-CANARY',1,'now',NULL);
         INSERT INTO member_self_create_attempts VALUES('ATTEMPT-CANARY',1);
         INSERT INTO chat_link_policy VALUES(1,1,1,'POLICY-CANARY',1);
         INSERT INTO chat_link_handshakes(id,user_id,channel,code_digest,session_hash,status,expires_at,created_at)
@@ -622,4 +626,5 @@ fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
     let conn=Connection::open(file.path()).unwrap();
     conn.execute_batch("CREATE TABLE unknown_grants(value TEXT);").unwrap();
     assert!(extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).is_err());
+    }
 }

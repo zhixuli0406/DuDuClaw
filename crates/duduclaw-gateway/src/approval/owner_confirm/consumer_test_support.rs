@@ -6,7 +6,7 @@ pub(crate) async fn approve(home: &Path, broker: &ApprovalBroker, id: &ApprovalI
     let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
     let ctx = db.live_user_context(uid).unwrap().unwrap();
     let rec = broker.get(id).await.unwrap().unwrap();
-    let env = DecisionEnv { home:home.into(), broker:broker.clone(), registry:None, users:None };
+    let env = DecisionEnv { home:home.into(), broker:broker.clone(), registry:None, users:Some(std::sync::Arc::new(db)) };
     crate::google_personal::DASHBOARD_SESSION.scope(Some((uid.into(),
         "00000000-0000-4000-8000-000000000005".into())), async {
         let proof = super::eligible(home, &rec).unwrap().for_web_decision(&rec, &ctx, true,

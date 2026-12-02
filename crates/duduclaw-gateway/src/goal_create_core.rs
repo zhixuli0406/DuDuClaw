@@ -665,6 +665,10 @@ mod tests {
     #[tokio::test]
     async fn goal_create_webchat_proof_failure_keeps_task_and_refused_source() {
         let f = crate::scheduled_webchat::tests::fixture("a").await;
+        // This is an ordinary employee, not an unknown/main target.
+        crate::trigger_route::tests::write_agent(&f.home.path().join("agents"),
+            "a", "Assistant", "@a", "specialist", "");
+        std::fs::write(f.home.path().join("config.toml"), "").unwrap();
         let store = store_in(f.home.path()).await;
         let mut request = req("a");
         request.source = Some(("webchat".into(), f.target.clone()));

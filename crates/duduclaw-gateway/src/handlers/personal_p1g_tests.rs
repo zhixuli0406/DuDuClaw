@@ -580,9 +580,13 @@ fn p1g_http_routes_naming_an_employee_are_reviewed() {
     assert!(body("handle_causal_import_wiki").contains("ctx.hides_agent(&request.agent_id)"));
     assert!(body("handle_reliability_summary_http").contains("caller.hides_agent(&agent_id)"));
     let webchat = include_str!("../webchat/access.rs");
-    let refuse = webchat.find("denied(\"personal_employee\")").unwrap();
-    let shortcut = webchat.rfind("if snapshot.role() == duduclaw_auth::UserRole::Admin\n            && super::main_credential_origin() != duduclaw_auth::acl::ContextOrigin::MemberKey { return Ok(()); }").unwrap();
-    assert!(refuse < shortcut, "the Personal check runs before the Admin shortcut");
+    let target = webchat.split_once("async fn authorize_snapshot_target(").unwrap().1;
+    let (before_admin, admin_branch) = target.split_once(
+        "if snapshot.role() == duduclaw_auth::UserRole::Admin").unwrap();
+    assert!(before_admin.contains("denied(\"personal_employee\")"),
+        "the Personal check runs before the Admin shortcut");
+    assert!(admin_branch.split_once("let sender").unwrap().0.contains(
+        "&& origin != duduclaw_auth::acl::ContextOrigin::MemberKey { return Ok(()); }"));
 }
 
 #[test]

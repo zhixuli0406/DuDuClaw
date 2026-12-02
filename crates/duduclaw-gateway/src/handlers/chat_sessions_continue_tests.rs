@@ -128,10 +128,10 @@ async fn continue_non_owner_groups_keys_and_disabled_setting_are_not_found() {
     }
     let issued = f.db.member_key_create(&f.reader.user_id, "key", 1, f.reader.credential_epoch, true, &[]).unwrap();
     let key = crate::member_keys::authenticate(f.home.path(), &f.db, &issued.secret).unwrap();
-    for frame in [f.handler.handle_chat_sessions_continue(json!({"session_id":SOURCE}), &key).await,
-        f.handler.handle("chat.sessions.continue", json!({"session_id":SOURCE}), &key).await] {
-        assert_eq!(error(frame), "session not found");
-    }
+    assert_eq!(error(f.handler.handle_chat_sessions_continue(json!({"session_id":SOURCE}), &key).await),
+        "session not found");
+    assert_eq!(error(f.handler.handle("chat.sessions.continue", json!({"session_id":SOURCE}), &key).await)["code"],
+        "member_key_forbidden");
     assert!(super::super::member_contract::member_key_method("chat.sessions.continue").is_none());
     for config in ["[people]\nown_channel_history=false\n", "[people]\nown_channel_history='bad'\n", "[broken"] {
         std::fs::write(f.home.path().join("config.toml"), config).unwrap();
@@ -196,7 +196,10 @@ async fn continue_redacts_in_target_scope_and_escapes_forged_envelopes() {
 #[tokio::test]
 async fn continue_audit_failure_rolls_back_session_and_first_notice() {
     let f = fixture(UserRole::Employee, AccessLevel::Operator).await;
-    std::fs::create_dir(f.home.path().join("security_audit.jsonl")).unwrap();
+    // Fixture setup may already have emitted an audit event.
+    let audit = f.home.path().join("security_audit.jsonl");
+    if audit.exists() { std::fs::remove_file(&audit).unwrap(); }
+    std::fs::create_dir(audit).unwrap();
     assert_eq!(error(call(&f, SOURCE).await), "session not found");
     assert_eq!(count(&f).await, 0);
     assert_eq!(f.sessions.acquire().await.query_row(

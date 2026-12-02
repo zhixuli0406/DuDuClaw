@@ -556,6 +556,9 @@ async fn tool_loop_step_outbound_gate_checks_names_and_full_args_in_all_modes() 
             }
             let mut response = resp(parts);
             response.stop = StopReason::ToolUse;
+            // Keep usage estimation out of this display-only contract test.
+            response.usage.input_tokens = 3;
+            response.usage.output_tokens = 4;
             let tap = ReasoningTap::new(FullResponse(response.clone()), "openai_compat", ThinkingKind::Summary, mode == 1);
             let request = process_request();
             let out = if mode == 2 {
