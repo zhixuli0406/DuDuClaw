@@ -294,7 +294,7 @@ enabled = true
 
 組み込みの個人情報カテゴリは、既定では会話ごとに異なるトークンを使います。管理者は `redaction.consistency.set` でカテゴリごとに会話間の一貫性を有効にできます。範囲の既定値は `employee` で、AI 社員が異なればトークンも異なります。既存ルールの `cross_session_stable = true` は引き続き有効です。ルールのフラグ、または `consistency.categories` への登録のどちらかで一貫性が有効になります。
 
-`redaction.consistency.get` は `consistency`、`effective_scope`、現在の設定の `hash`、`risk_notice` を返します。設定操作は `{ expected_hash, scope: "employee" | "organization", categories: [...], acknowledge_risk?: true }` でポリシー全体を置き換えます。カテゴリ ID は `[A-Z0-9_]{1,32}`、最大 32 件です。全社範囲で保存するたびにリスク確認が必要で、サーバーが認証済み管理者の ID と RFC3339 時刻を `organization_ack` に記録します。この記録を呼び出し元から指定することはできません。生の設定エディター、`system.update_config`、`redaction.update`、汎用設定書き込みは、このセクションの変更を拒否します。設定 UI はこの実装パッケージに含まれていません。
+`redaction.consistency.get` は `consistency`、`effective_scope`、現在の設定の `hash`、`risk_notice` を返します。設定操作は `{ expected_hash, scope: "employee" | "organization", categories: [...], acknowledge_risk?: string }` でポリシー全体を置き換えます。カテゴリ ID は `[A-Z0-9_]{1,32}`、最大 32 件です。全社範囲で保存するたびに `acknowledge_risk` が get の `risk_notice` 全文と一致する必要があります。真偽値や一般的な確認文は拒否します。サーバーが認証済み管理者の ID と RFC3339 時刻を `organization_ack` に記録します。この記録を呼び出し元から指定することはできません。生の設定エディター、`system.update_config`、`redaction.update`、汎用設定書き込みは、このセクションの変更を拒否します。設定 UI はこの実装パッケージに含まれていません。専用ライターは設定ロック内で元のハッシュと管理者の現在の権限を再確認します。`log_action` は公開前に `consistency_changed` の `by`、`before`、`after` を記録し、監査失敗時は書き込みを拒否します。この記録は承認を示し、セキュリティ監査の `redaction_consistency_changed` が公開成功を示します。
 
 全社範囲では社員間で同じデータを関連付けられ、既存の復元権限が許す場合に共有トークンを復元できます。トークン鍵は `<home>/redaction/org/token.key`（Unix では 0600）に保存され、社員ごとの暗号化鍵とは別です。実行時に鍵が欠落・不正なら処理は失敗します。確認記録が欠落・不正なら社員範囲に縮小し、プロセスごとに一度 `consistency_scope_unacknowledged` を記録します。設定は新しく生成するトークンに適用され、既存の保管庫レコードは期限まで元の範囲を維持します。 全社範囲から社員ごとの範囲へ戻しても、既存の全社範囲レコードの関連付けや社員間の識別・復元は遡って解除されません。これらのレコードは TTL が切れるまで元の範囲を維持します。
 
@@ -304,10 +304,10 @@ enabled = true
 
 `restore_args = "user_supplied"` は、この会話でユーザーが入力した値を読み取り専用の検索に渡します。モデルに見えるのは引き続きトークンだけです。既定では無効で、設定画面はまだ含まれていません。バックエンド設定の例：
 
-```toml
-[redaction.tool_egress."db_select"]
-restore_args = "user_supplied"
-restore_form = "original" # または "normalized"
+管理者専用の `redaction.update` RPC に送信します。固定許可リスト内のツールだけを受け付け、形式は `original`（既定）または `normalized` です。不明なモード、形式、フィールド、誤った型は拒否します。生の設定エディターは既存値の保持だけが可能で、有効化・変更・削除は `redaction.update` を使います。
+
+```json
+{"tool_egress":{"db_select":{"restore_args":"user_supplied","restore_form":"original","audit_reveal":false}}}
 ```
 
 トークンを含む呼び出しは、次の六つの条件をすべて満たす必要があります。一つでも失敗すれば呼び出し全体を拒否します。

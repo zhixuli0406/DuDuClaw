@@ -1261,3 +1261,9 @@ outbound_notice = "on"
 指定承認者から本人確認への緩和には、必ず `acknowledge_risk: true` が必要です。上書き解除による継承や、ドメイン変更による受信者の確認条件の緩和も対象です。管理者と時刻を記録し、厳格化には確認不要です。専用 writer はロックと hash 比較を使い、公開前に監査意図を永続化します。`approval_confirm_policy_changed` は `by`、`before`、`after`、`acknowledged` を含みます。通常の設定更新と raw エディターからは変更できません。
 
 `[security] mail_requester_approval = false` は両メール行を、`forbid_self_approval` は全行を指定承認者に固定します。RPC は適用後の結果を表示し、これらのスイッチを変更しません。`drive_write` キーは対象外です。「連携 → Google → Drive 書き込み」で設定してください。
+## 匿名化設定 RPC（v1.87）
+
+一貫トークン設定は管理者専用の `redaction.consistency.get/set` を使用します。既定値は `scope = "employee"`、`categories = []` です。現在の `hash` と `risk_notice` を取得し、`expected_hash`、`scope`、`categories` を送信します。全社範囲の保存には通知全文と一致する `acknowledge_risk` も必要です。サーバーが管理者と時刻を記録し、設定ロック内でハッシュを比較して保存後、直ちに適用します。不明な値や、身分・設定・キー・監査の読み書き失敗は変更を拒否します。
+
+`redaction.update` の `tool_egress.<tool>.restore_args = "user_supplied"` は固定の読み取り専用ツールだけを受け付け、既定では無効です。`restore_form` は `original`（既定）か `normalized` です。入力の出所を記録するには `user_input` 保護を有効にします。生の設定エディターは一貫性設定とユーザー入力値の復元設定の変更を拒否し、`redaction.update` も一貫性設定の変更を拒否します。専用 UI は別パッケージで実装します。六つの実行時条件と制限は[データソース](../../features/ja-JP/55-data-sources.md)を参照してください。
+

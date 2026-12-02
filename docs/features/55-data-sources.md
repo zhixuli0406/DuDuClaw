@@ -294,7 +294,7 @@ Hits produced by a draft carry the draft's own `id` as `rule_id`, so the UI can 
 
 Built-in categories still use a separate token domain for each conversation by default. An administrator can opt individual categories into cross-conversation tokens through `redaction.consistency.set`; the default scope is `employee`, so different AI employees still receive different tokens. Existing rules with `cross_session_stable = true` retain that behavior. The effective setting is the rule's flag **or** membership in `consistency.categories`.
 
-`redaction.consistency.get` returns `consistency`, `effective_scope`, the current config `hash`, and a `risk_notice`. The set operation replaces the policy with `{ expected_hash, scope: "employee" | "organization", categories: [...], acknowledge_risk?: true }`. Category IDs must match `[A-Z0-9_]{1,32}`, with at most 32 entries. Every organization-scoped save requires risk acknowledgment; the server records the authenticated administrator's ID and an RFC3339 timestamp in `organization_ack`. Callers cannot supply that record. The raw editor, `system.update_config`, `redaction.update`, and generic config commits refuse changes to this section. The settings UI is not part of this implementation package.
+`redaction.consistency.get` returns `consistency`, `effective_scope`, the current config `hash`, and a `risk_notice`. The set operation replaces the policy with `{ expected_hash, scope: "employee" | "organization", categories: [...], acknowledge_risk?: string }`. Category IDs must match `[A-Z0-9_]{1,32}`, with at most 32 entries. Every organization-scoped save requires `acknowledge_risk` to exactly match the `risk_notice` returned by get (a boolean or generic acknowledgment is refused); the server records the authenticated administrator's ID and an RFC3339 timestamp in `organization_ack`. Callers cannot supply that record. The raw editor, `system.update_config`, `redaction.update`, and generic config commits refuse changes to this section. The settings UI is not part of this implementation package. The dedicated writer checks the original hash under the config lock and rechecks the live Admin identity. `log_action` records `consistency_changed` with `by`, `before` and `after` before publication; an audit failure prevents the write. This authorization record does not prove publication: `redaction_consistency_changed` in the security audit confirms success.
 
 Organization scope lets employees correlate the same data and restore shared tokens when their existing restore permissions allow it. Its token root is `<home>/redaction/org/token.key` (0600 on Unix), separate from employee encryption roots. Runtime loading fails if this key is missing or invalid. Missing or malformed acknowledgment narrows the requested scope to employee and emits `consistency_scope_unacknowledged` once per process. These settings govern newly minted tokens; existing vault entries keep their stored scope until expiry. Switching from organization scope back to employee scope does not retroactively unlink existing organization-scoped rows or revoke their cross-employee correlation/restoration. Those rows retain their stored scope until their TTL expires.
 
@@ -302,13 +302,13 @@ Text and field rules produce the same token when both are stable and their categ
 
 ### User-supplied query values
 
-`restore_args = "user_supplied"` lets read-only queries use values the user typed in this conversation while the model sees only tokens. It is off by default; the setting UI is not included yet. Backend configuration:
+`restore_args = "user_supplied"` lets read-only queries use values the user typed in this conversation while the model sees only tokens. It is off by default; the setting UI is not included yet. Use the Admin-only `redaction.update` RPC to configure the tool:
 
-```toml
-[redaction.tool_egress."db_select"]
-restore_args = "user_supplied"
-restore_form = "original" # or "normalized"
+```json
+{"tool_egress":{"db_select":{"restore_args":"user_supplied","restore_form":"original","audit_reveal":false}}}
 ```
+
+The RPC accepts only fixed allowlist tools for this mode and validates `restore_form` (`original` by default or `normalized`). Unknown modes, forms, fields and wrong types are refused. The raw editor can preserve these settings, but cannot enable, change or delete them; use `redaction.update`.
 
 Every token-bearing call must pass all six checks. Any failure refuses the entire call:
 

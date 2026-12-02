@@ -181,6 +181,8 @@ pub fn tool_requires_scope(tool_name: &str) -> Option<Scope> {
         });
     }
     match tool_name {
+        // Privacy policy RPCs stay explicitly Admin-scoped at every bridge.
+        "redaction.consistency.get" | "redaction.consistency.set" => Some(Scope::Admin),
         // Dashboard session administration stays explicitly Admin-only.
         "sessions.policy" | "sessions.policy_update" | "users.revoke_sessions" => Some(Scope::Admin),
         "discovery_catalog" | "discovery_list" | "discovery_tree" | "discovery_artifact" | "discovery_cancel" => Some(Scope::DiscoveryExecute),

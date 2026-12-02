@@ -1253,3 +1253,9 @@ outbound_notice = "on"
 任何由指定的人核准改成本人確認，都要帶 `acknowledge_risk: true`，包括移除覆寫後繼承較寬鬆的公司設定，以及變更網域後讓收件人的確認方式放寬。伺服器記下管理員與時間；收緊不需風險確認。專用 writer 以鎖與 hash 比對寫入，生效前先持久記錄稽核意圖，`approval_confirm_policy_changed` 包含 `by`、`before`、`after`、`acknowledged`。一般設定更新與原始編輯器拒絕變更此表。
 
 `[security] mail_requester_approval = false` 會把兩種寄信強制改為指定的人核准；`forbid_self_approval` 會讓全部動作由指定的人核准。RPC 顯示限制後的結果，不會修改這些開關。`drive_write` 不在此表，請到「整合 → Google → 雲端硬碟寫入」設定。
+## 去識別化設定 RPC（v1.87）
+
+一致代碼設定使用僅限管理員的 `redaction.consistency.get/set`，預設為 `scope = "employee"`、`categories = []`。先取得目前的 `hash` 與 `risk_notice`，再傳入 `expected_hash`、`scope`、`categories`；儲存全公司範圍時，`acknowledge_risk` 必須包含完整風險文字。伺服器記下管理員與時間，在設定鎖內比對雜湊後寫入，並立即套用新的管理器。未知值，或身分、設定、金鑰、稽核儲存無法讀寫時，都拒絕變更。
+
+`redaction.update` 的 `tool_egress.<tool>.restore_args = "user_supplied"` 只接受固定唯讀工具清單，預設關閉；`restore_form` 預設 `original`，也可設為 `normalized`。必須開啟 `user_input` 保護才會產生使用者輸入來源紀錄。原始編輯器拒絕修改一致代碼與使用者提供值的還原設定；`redaction.update` 也拒絕修改一致代碼設定。專用操作畫面另包實作。完整六項執行期檢查與限制見[資料來源](../../features/zh-TW/55-data-sources.md#使用者提供的查詢值)。
+
