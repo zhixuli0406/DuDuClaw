@@ -15,7 +15,7 @@ async fn own_bot_refuses_files_before_reactions_and_downloads() {
         "text":"檢查附件", "files":[{"url_private":"https://example.invalid/report.pdf",
             "name":"report.pdf", "mimetype":"application/pdf"}]
     }});
-    handle_event(&payload, &provider.token, "BOT", &ctx, &reqwest::Client::new(), Some("worker"), None).await;
+    handle_event(&payload, &provider.token, "BOT", "", &ctx, &reqwest::Client::new(), Some("worker"), None).await;
     assert!(provider.requests().iter().any(|r| r.body["text"].as_str()
         .is_some_and(|text| text.contains("model_provider_mismatch"))));
     assert!(!provider.requests().iter().any(|r| r.path.ends_with("/reactions.add")));
@@ -45,7 +45,7 @@ async fn blocked_sender_skips_file_download_and_keeps_the_silent_access_flow() {
         "text":"檢查附件", "files":[{"url_private":download_url.as_str(),
             "name":"report.pdf", "mimetype":"application/pdf"}]
     }});
-    handle_event(&payload, &provider.token, "BOT", &ctx, &reqwest::Client::new(), Some("worker"), None).await;
+    handle_event(&payload, &provider.token, "BOT", "", &ctx, &reqwest::Client::new(), Some("worker"), None).await;
     let requests = provider.requests();
     assert!(!requests.iter().any(|r| r.path == "/blocked-file" || r.method == "GET"), "{requests:?}");
     assert!(!requests.iter().any(|r| r.path.ends_with("/chat.postMessage")), "{requests:?}");
