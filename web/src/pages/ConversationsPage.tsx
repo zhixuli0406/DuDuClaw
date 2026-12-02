@@ -1,3 +1,4 @@
+import { conversationTitle, conversationCutoff } from '@/lib/conversation-title';
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
 import { useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useSelectableAgents, useVisibleAgents } from '@/lib/data-scope';
@@ -160,7 +161,7 @@ export function ConversationsPage() {
     return sessions.filter((s) => {
       const channel = sessionChannel(s.session_id, s.channel);
       const haystack = [
-        (s.read_only ? intl.formatMessage({id:'boundHistory.label'}) : s.title) || untitled,
+        conversationTitle(s, intl),
         agentLabel(s.agent_id),
         s.agent_id,
         channel?.label ?? '',
@@ -343,7 +344,7 @@ export function ConversationsPage() {
           >
             {visible.map((s) => {
               const channel = sessionChannel(s.session_id, s.channel);
-              const title = (s.read_only ? intl.formatMessage({id:'boundHistory.label'}) : s.title) || untitled;
+              const title = conversationTitle(s, intl);
               const owner = agentLabel(s.agent_id);
               return (
                 <ListGridRow
@@ -354,10 +355,11 @@ export function ConversationsPage() {
                   <ListGridCell>
                     <button
                       type="button"
-                      className="min-w-0 truncate text-left text-sm text-foreground hover:underline"
+                      className="min-w-0 truncate text-left text-sm text-foreground hover:underline focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
                       title={title}
                     >
                       {title}
+                      {s.own_channel && conversationCutoff(s.history_from, intl) && <span className="block truncate text-xs text-muted-foreground" title={conversationCutoff(s.history_from, intl)!}>{conversationCutoff(s.history_from, intl)}</span>}
                     </button>
                   </ListGridCell>
                   <ListGridCell className="gap-2">
@@ -366,7 +368,7 @@ export function ConversationsPage() {
                       {owner}
                     </span>
                   </ListGridCell>
-                  <ListGridCell hideBelow>
+                  <ListGridCell>
                     {channel && <Badge variant="secondary">{channel.label}</Badge>}
                   </ListGridCell>
                   <ListGridCell className="justify-end">

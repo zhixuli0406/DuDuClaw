@@ -1,3 +1,6 @@
+import { isConversationSession } from '@/lib/session-channel';
+import { channelLabel } from '@/lib/session-channel';
+import { conversationTitle, conversationCutoff } from '@/lib/conversation-title';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Archive, History, RefreshCw } from 'lucide-react';
@@ -67,7 +70,7 @@ export function SessionHistoryMenu({
         ...(agentId ? { agent_id: agentId } : {}), limit: 50,
         ...(archived ? { archived: true } : {}),
       });
-      if (isCurrent()) setListing({ key, state: 'ready', sessions: res?.sessions ?? [] });
+      if (isCurrent()) setListing({ key, state: 'ready', sessions: (res?.sessions ?? []).filter(s => isConversationSession(s.session_id, s.channel)) });
     } catch {
       if (isCurrent()) setListing({ key, state: 'error', sessions: [] });
     }
@@ -203,8 +206,7 @@ export function SessionHistoryMenu({
 
             {state === 'ready' && archived &&
               sessions.map((s) => {
-                const label = (s.read_only ? intl.formatMessage({ id: 'boundHistory.label' }) : s.title?.trim()) ||
-                  intl.formatMessage({ id: 'webchat.history.untitled', defaultMessage: '（無標題）' });
+                const label = conversationTitle(s, intl);
                 return (
                   <div
                     key={s.session_id}
@@ -213,6 +215,8 @@ export function SessionHistoryMenu({
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span className="truncate text-sm text-foreground">{label}</span>
                       <span className="flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
+                        {s.channel && s.channel !== 'webchat' && <span>{channelLabel(s.channel)}</span>}
+                        {s.own_channel && conversationCutoff(s.history_from, intl) && <span>{conversationCutoff(s.history_from, intl)}</span>}
                         <span>{timeAgo(s.last_active)}</span>
                         {/* RM-173: the caller cleared it (`/new`), not the inactivity rule. */}
                         {s.archive_reason === 'user' && (
@@ -257,14 +261,12 @@ export function SessionHistoryMenu({
                     )}
                   >
                     <span className="truncate text-sm text-foreground">
-                      {(s.read_only ? intl.formatMessage({ id: 'boundHistory.label' }) : s.title?.trim()) ||
-                        intl.formatMessage({
-                          id: 'webchat.history.untitled',
-                          defaultMessage: '（無標題）',
-                        })}
+                      {conversationTitle(s, intl)}
                     </span>
                     <span className="flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
-                      <span>{timeAgo(s.last_active)}</span>
+                      {s.channel && s.channel !== 'webchat' && <span>{channelLabel(s.channel)}</span>}
+                        {s.own_channel && conversationCutoff(s.history_from, intl) && <span>{conversationCutoff(s.history_from, intl)}</span>}
+                        <span>{timeAgo(s.last_active)}</span>
                       <span aria-hidden>·</span>
                       <span>
                         {intl.formatMessage(

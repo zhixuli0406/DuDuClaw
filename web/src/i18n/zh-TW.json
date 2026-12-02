@@ -12850,5 +12850,20 @@
   "odoo.permissions.permissionConfirm.acknowledge": "我了解開放後的影響",
   "odoo.permissions.permissionConfirm.audit": "開放會留下稽核紀錄。",
   "mainAccess.reload": "重新載入",
-  "mainAccess.listChanged": "名單在你載入後已被其他人修改，已重新載入，請再確認一次。"
+  "mainAccess.listChanged": "名單在你載入後已被其他人修改，已重新載入，請再確認一次。",
+  "ownHistory.channelTitle": "{channel} 對話",
+  "ownHistory.since": "只顯示 {date} 之後的內容",
+  "ownHistory.continue": "在網頁接著聊",
+  "ownHistory.continuing": "正在開啟新對話…",
+  "ownHistory.continueError": "目前無法接續，請重新整理或稍後再試。",
+  "ownHistory.description": "這段對話來自 {channel}，只能在這裡檢視。",
+  "ownHistory.missing": "找不到這段對話。管理員可能已關閉通訊軟體對話紀錄，或你的綁定已變更。",
+  "ownHistory.changed": "你的對話檢視權限已變更，請重新整理。",
+  "ownHistory.empty": "這段期間還沒有可檢視的訊息。",
+  "ownHistory.you": "你",
+  "ownHistory.continuedTitle": "接續自 {channel} 對話",
+  "ownHistory.continuedGeneric": "接續自通訊軟體對話",
+  "ownHistory.viewSource": "查看原對話",
+  "ownHistory.sourceUnavailable": "原對話已無法檢視",
+  "ownHistory.context": "接續的前情"
 }

@@ -1,3 +1,4 @@
+import { ContinuedConversation } from '@/components/chat/ContinuedConversation';
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useVisibleAgents } from '@/lib/data-scope';
 import { useCallableAgents } from '@/stores/callable-agents-store';
@@ -354,7 +355,8 @@ function InteractiveWebChatPage() {
         )
       : undefined;
 
-  const renderMessage = (msg: (typeof messages)[number]) => (
+  const renderMessage = (msg: (typeof messages)[number]) => msg.noticeKind === 'continued_from'
+    ? <ContinuedConversation key={msg.id} content={msg.content} /> : (
     <div key={msg.id} className="space-y-1">
       {msg.role === 'assistant' && msg.thinking && (
         <div className="pl-[34px]">
