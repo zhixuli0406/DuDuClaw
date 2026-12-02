@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "run_cards.rs"]
+mod cards;
+
 pub(in crate::webchat) struct TurnInput {
     pub state: Arc<WebChatState>,
     pub auth_user: String,
@@ -363,10 +366,25 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     // stamped onto the assistant_done frame below.
     let mut thinking_meta = crate::thinking::DoneMetaBuilder::default();
     let mut thinking_visibility = super::progress::ThinkingVisibility::default();
+    let mut turn_cards = cards::TurnCards::new(&auth_user, credential.as_ref());
+    let mut card_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    card_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (reply, deliberate_silence) = loop {
         thinking_visibility.flush_redaction(&progress, &mut sink).await;
         tokio::select! {
             r = &mut work => break r,
+            _ = card_tick.tick(), if turn_cards.enabled() => {
+                if state.chat_credential_validity(credential.as_ref(), true).await
+                    == crate::handlers::live_context::SocketValidity::Valid
+                {
+                    let refs = turn_cards.read(&state.ctx.home_dir, state.approvals.as_ref(),
+                        sid, &ticket.id, &ticket.delivery_cancel).await;
+                    for frame in turn_cards.frames(refs, conv_nonce.clone()) {
+                        if ticket.delivery_cancel.is_cancelled() { break; }
+                        sink.frame(frame).await;
+                    }
+                }
+            }
             Some((stored_sid, id)) = accepted_rx.recv() => {
                 sink.value(serde_json::json!({"type":"turn_accepted", "user_row_id":id, "session_id":stored_sid})).await;
             }
@@ -578,6 +596,10 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     }
 
     let tokens = crate::cost_telemetry::estimate_tokens(&reply) as u32;
+    // Re-read even cards created after the last tick, and recheck authority
+    // rather than retaining a reference whose reader access was revoked.
+    let cards = turn_cards.read(&state.ctx.home_dir, state.approvals.as_ref(),
+        sid, &ticket.id, &ticket.delivery_cancel).await;
     let done = ChatMessage::AssistantDone {
         process: None,
         content: reply,
@@ -590,7 +612,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         citations,
         thinking: thinking_meta.build(),
         task: None,
-        cards: None,
+        cards: (!cards.is_empty()).then_some(cards),
     };
     if let Ok(json) = serde_json::to_string(&done) {
         if !guarded.still_valid().await {
