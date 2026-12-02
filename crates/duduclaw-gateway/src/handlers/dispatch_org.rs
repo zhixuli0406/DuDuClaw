@@ -122,6 +122,9 @@ impl MethodHandler {
             method if super::odoo_member_rpc::owns(method) => {
                 boxed_frame(|| self.handle_odoo_member_rpc(method, params, ctx)).await
             }
+            "me.approvals.list" | "me.approvals.get" | "me.approvals.decide" => {
+                boxed_frame(|| self.handle_owner_approvals_rpc(method, params, ctx)).await
+            }
             "me.google.write_confirmations" | "me.google.write_confirm"
             | "me.google.chat_confirmations" | "me.google.chat_confirm" | "me.google.status"
             | "me.google.write_connect_start"

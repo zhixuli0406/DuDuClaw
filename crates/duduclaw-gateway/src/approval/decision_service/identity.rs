@@ -83,6 +83,7 @@ pub(super) async fn knowledge_user(env: &DecisionEnv, by: &Decider) -> Result<du
     let (home, users, by) = (env.home.clone(), env.users.clone(), by.clone());
     tokio::task::spawn_blocking(move || {
         let live = match &by {
+            Decider::Owner(_) => return Err(forbidden()),
             Decider::Dashboard(ctx) => crate::review_evidence::audience::fresh_dashboard_context(&home, ctx)
                 .map_err(|_| DecisionRefusal::Forbidden("permission denied".into()))?,
             Decider::ChatAdmin(proof) => {
