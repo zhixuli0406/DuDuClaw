@@ -186,6 +186,36 @@ pub(crate) async fn lookup_owner_message(
     Ok(rows.into_iter().next())
 }
 
+/// State synchronization alone may enumerate RM-028 receipts. Decision and
+/// feature-off queries above remain purpose-isolated.
+pub(super) async fn live_owner_cards(store: &ApprovalStore) -> Result<Vec<Receipt>, String> {
+    let conn = store.conn.lock().await;
+    verify_live_io()?;
+    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM chat_admin_cards
+        WHERE purpose='rm028' AND status='live' ORDER BY sent_at, card_id"))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], from_row).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub(super) async fn mark_owner_sync(
+    store: &ApprovalStore, card: &str, status: TerminalStatus,
+    home: &std::path::Path, expected: &crate::approval::ApprovalRecord,
+) -> Result<bool, String> {
+    let mut conn = store.conn.lock().await;
+    let tx = begin_live_write(&mut conn)?;
+    let current = crate::approval::store::record_in_connection(&tx, &expected.id)?;
+    if current.as_ref().is_none_or(|row|
+        crate::approval::decision_digest_at(home, row) != crate::approval::decision_digest_at(home, expected)) {
+        return Ok(false);
+    }
+    let n = tx.execute("UPDATE chat_admin_cards SET status=?1
+        WHERE purpose='rm028' AND card_id=?2 AND status='live'",
+        params![status.as_str(), card]).map_err(|e| e.to_string())?;
+    commit_live_write(tx)?;
+    Ok(n == 1)
+}
+
 pub(crate) async fn retire_owner(store: &ApprovalStore, card: &str) -> Result<bool, String> {
     let mut conn = store.conn.lock().await;
     let tx = begin_live_write(&mut conn)?;

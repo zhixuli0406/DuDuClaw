@@ -102,6 +102,9 @@ impl ApprovalStore {
     /// authority, and clients retain a slow reconciliation poll.
     pub(super) async fn emit_lifecycle(&self, event: &str, rec: &ApprovalRecord, status: ApprovalStatus) {
         let Some(home) = self.db_path.as_ref().and_then(|p| p.parent()) else { return };
+        if status != ApprovalStatus::Pending {
+            chat_admin::sync::spawn_owner_sync(home.to_path_buf(), rec.id.clone());
+        }
         if matches!(status, ApprovalStatus::Expired | ApprovalStatus::Invalidated) {
             chat_admin::sync::spawn_expire(home.to_path_buf(), rec.clone());
         }

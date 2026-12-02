@@ -720,10 +720,11 @@ impl ApprovalBroker {
         summary: &str,
         payload: &Value,
     ) -> Result<(), String> {
-        self.store
-            .replace_text(id, summary, payload)
-            .await
-            .map(|_| ())
+        self.store.replace_text(id, summary, payload).await?;
+        if let Some(home) = self.home_dir() {
+            chat_admin::sync::spawn_owner_sync(home, id.clone());
+        }
+        Ok(())
     }
 
     /// Sweep: mark every pending approval past its TTL as `expired`.

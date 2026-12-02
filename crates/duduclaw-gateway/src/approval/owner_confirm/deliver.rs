@@ -73,7 +73,7 @@ fn targets(home: &Path, rec: &ApprovalRecord, owner: &str) -> Result<Vec<Target>
 }
 
 /// Recheck the exact currently proven user, bot account and private destination.
-pub(super) fn receipt_identity(home: &Path, rec: &ApprovalRecord, receipt: &receipts::Receipt) -> bool {
+pub(in crate::approval) fn receipt_identity(home: &Path, rec: &ApprovalRecord, receipt: &receipts::Receipt) -> bool {
     targets(home, rec, &receipt.user_id).is_ok_and(|targets| targets.iter().any(|target|
         target.proof.channel == receipt.channel && target.proof.proof_account == receipt.account
         && target.proof.channel_user_id == receipt.principal && target.proof.proof_dm == receipt.dm))
