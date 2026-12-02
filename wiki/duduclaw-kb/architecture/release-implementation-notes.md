@@ -1,5 +1,17 @@
 # Release implementation notes (developer view)
 
+## Unreleased — 組織圖 auth 讀取函式（215-P1）
+
+`duduclaw-auth::org_chart` 提供唯讀的 `chart_people`、`personal_owner_map`、`current_avatar_map`、`self_created_set` 與 `people_chain_stubs`。人員投影只有 `id`、`display_name`、`role`、`department`、`manager_id`、`status`、`is_self` 七欄，排除離職者、保留停權者；`is_self` 初始為 false，由通過授權的呼叫端依本人 id 設定。上級 stub 僅含 `id`、`display_name`、`role`，不重複回傳已在可見集合的人；own 範圍傳 depth 1，其餘上級鏈最多 8 層，循環不重複走訪，遇離職或不存在的上級停止。
+
+Personal map 與有效分身 map 都以 AI 名稱對應成員 id；有效分身直接沿用 `current_personal_avatar_member_in`，要求 Active、唯一分身指標、同一 Personal 擁有者與 Owner 綁定。自建集合只讀未刪除的紀錄。資料表缺失、SQL／欄位讀取失敗或人員角色／狀態無法解析時回錯，呼叫端必須拒絕，不能用空集合替代。`org.rs` 更新 v1.85 起分身在所有模式都寫入 Personal 表的註解。
+
+這些函式是內部資料來源，不是成員讀取端點；215-P3 必須先重讀本人身分與部門，套用 215-P2 專用設定 RPC 管理的 scope，設定不可讀時限 own，並依設計補上 Manager 部屬。回應前過濾人員、owner 與 responsible ids，不能把完整 map 直接序列化給成員。本包不新增設定寫入途徑，也不接線 gateway RPC。
+
+實際測試：`cargo test -p duduclaw-auth --lib org_chart_`，6 passed、0 failed、607 filtered out。測試涵蓋七欄序列化、離職排除與停權保留、stub 三欄與可見集合排除、8 層上限與手寫循環、分身條件失效、缺表與損壞欄位的錯誤。編譯有既有依賴與 `otp.rs` 警告，未修改無關檔案。
+
+未驗證：gateway／CLI 編譯、實際 RPC、Admin／Manager／Employee × scope 矩陣、本人金鑰與受保護模式畫面；整合者於 215-P3 執行 `cargo test -p duduclaw-gateway org_chart_rpc`，既有設定包為 `cargo test -p duduclaw-gateway org_chart_settings`。依交辦未執行 cargo fmt、未提交；安全審查併入 215-P3，由 Claude／Daybreak 接手。
+
 > L2 internal. Moved verbatim out of the root `CLAUDE.md` on 2026-10-12 so the
 > always-loaded agent instructions stay short. User-facing release notes are in
 > `CHANGELOG.md`; these notes keep the file paths, function names, audit event

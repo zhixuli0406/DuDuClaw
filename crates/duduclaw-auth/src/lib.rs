@@ -19,6 +19,7 @@ pub mod signin_members;
 pub mod signin_onboarding;
 pub mod models;
 pub mod org;
+pub mod org_chart;
 pub mod org_write;
 pub mod team_history;
 pub mod otp;
