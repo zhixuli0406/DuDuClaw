@@ -32,10 +32,10 @@ pub(crate) fn admitted(home: &Path, task: &TaskRow) -> Result<crate::recipient_g
     crate::recipient_guard::origin::verify_webchat_goal(home, task).map_err(|e| e.code().to_owned())
 }
 
-pub(crate) async fn deliver(home: &Path, task: &TaskRow, text: &str) -> NotifyOutcome {
+pub(crate) async fn deliver(home: &Path, task: &TaskRow, event: &str, text: &str) -> NotifyOutcome {
     let result = match admitted(home, task) {
         Err(reason) => Err(reason),
-        Ok(proof) => crate::scheduled_webchat::deliver_goal(home, task, &proof.recipient, text).await,
+        Ok(proof) => crate::scheduled_webchat::deliver_goal(home, task, &proof.recipient, event, text).await,
     };
     record(home, task, result).await
 }

@@ -484,6 +484,8 @@ impl SessionManager {
         // goals (`recipient_guard::origin`); jobs store only the opaque id.
         crate::recipient_guard::origin::migrate(conn)
             .map_err(|e| DuDuClawError::Gateway(format!("origin proof table: {e}")))?;
+        crate::conversation_ledger::migrate_goal_receipts(conn)
+            .map_err(|e| DuDuClawError::Gateway(format!("goal notice receipts: {e}")))?;
         Self::migrate_legacy_user_clears(conn)?;
         Self::repair_summary_bookmarks(conn)?;
         Self::sweep_webchat_cancellations(conn, WEBCHAT_CANCEL_RETENTION_DAYS)?;
