@@ -914,7 +914,12 @@ pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &
 
 /// Frame history whose size is managed by the caller (the prompt budget reducer).
 pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], current_message: &str) -> String {
-    let current_message = crate::session_notice::context_text(current_message, false);
+    let current_message = crate::session_notice::current_message_text(current_message);
+    format_history_with_prepared_message(history, &current_message)
+}
+
+/// The current message has already crossed its encoding boundary.
+pub(crate) fn format_history_with_prepared_message(history: &[ConversationTurn], current_message: &str) -> String {
     if history.is_empty() {
         return current_message.to_string();
     }

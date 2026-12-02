@@ -1146,10 +1146,6 @@ async fn process_line_events(
                         format!("line:{sender}")
                     };
 
-                // Commands and approval-card verbs have already been handled.
-                let input_text = input_with_quoted_message(&state.ctx.home_dir, &session_id,
-                    &input_text, msg.quoted_message_id.as_deref());
-
                 #[cfg(test)]
                 if let Some(job) =
                     crate::decision_notify::native_loop_fixture::take_job_for(token, &input_text)
@@ -1214,6 +1210,8 @@ async fn process_line_events(
                 };
                 let guarded = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.scope(
                     ("line".to_owned(), msg.id.clone().unwrap_or_default()),
+                    crate::conversation_ledger::quote::with_quoted_message(
+                    "line", &session_id, msg.quoted_message_id.as_deref(),
                     Box::pin(group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, crate::ccr_runtime::reply_principal_for_sender(sender), false, thinking
                     .scope(crate::trigger_route::as_called_turn(
                         called,
@@ -1225,7 +1223,7 @@ async fn process_line_events(
                             crate::ccr_runtime::reply_principal_for_sender(sender),
                             on_progress,
                         ),
-                    ))))))
+                    )))))))
                     .await;
                 drop(loading_guard);
                 let thinking_footer = thinking.finish().await;
@@ -1328,13 +1326,6 @@ async fn process_line_events(
         }
     }
     .await
-}
-
-fn input_with_quoted_message(home: &Path, conversation: &str, input: &str, quoted_id: Option<&str>) -> String {
-    match quoted_id {
-        Some(id) => format!("{}\n\n{input}", crate::conversation_ledger::quote::quoted_context(home, "line", conversation, id)),
-        None => input.to_owned(),
-    }
 }
 
 /// A message from a 1:1 chat (`source.type == "user"`).
@@ -1865,11 +1856,26 @@ mod quote_context_tests {
         let payload: LineMessage = serde_json::from_value(serde_json::json!({
             "type":"text", "id":"in-1", "text":"這個不急", "quotedMessageId":"quoted-1"
         })).unwrap();
-        let context = input_with_quoted_message(home.path(), "line:U1", payload.text.as_deref().unwrap(), payload.quoted_message_id.as_deref());
+        let context = crate::conversation_ledger::quote::with_quoted_message(
+            "line", "line:U1", payload.quoted_message_id.as_deref(), async {
+                let quote = crate::conversation_ledger::quote::current_context(home.path());
+                crate::session_notice::compose_current_message(payload.text.as_deref().unwrap(), &quote, "")
+            },
+        ).await;
         assert!(context.contains("較早的回覆"));
         assert!(context.ends_with("這個不急"));
-        assert_eq!(input_with_quoted_message(home.path(), "line:U1", "普通訊息🙂", None), "普通訊息🙂");
-        assert_eq!(input_with_quoted_message(home.path(), "line:U2", "追問", Some("quoted-1")),
-            "〔使用者引用了一則較早的訊息，內容無法取得〕\n\n追問");
+        assert_eq!(crate::conversation_ledger::quote::current_context(home.path()), "");
+        for (conversation, id, expected) in [
+            ("line:U1", None, "追問"),
+            ("line:U2", Some("quoted-1"), "〔使用者引用了一則較早的訊息，內容無法取得〕\n\n追問"),
+        ] {
+            let actual = crate::conversation_ledger::quote::with_quoted_message(
+                "line", conversation, id, async {
+                    let quote = crate::conversation_ledger::quote::current_context(home.path());
+                    crate::session_notice::compose_current_message("追問", &quote, "")
+                },
+            ).await;
+            assert_eq!(actual, expected);
+        }
     }
 }

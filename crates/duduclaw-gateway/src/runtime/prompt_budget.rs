@@ -221,7 +221,7 @@ pub fn current_layout(system_prompt: &str) -> Option<Arc<PromptLayout>> {
 
 /// Preserve legacy framing while encoding untrusted history/current text.
 fn assemble(system_prompt: &str, history: &[ConversationTurn], safe_prompt: &str) -> String {
-    let with_history = super::format_history_as_prompt_uncapped(history, safe_prompt);
+    let with_history = super::format_history_with_prepared_message(history, safe_prompt);
     if system_prompt.is_empty() {
         with_history
     } else {
@@ -266,6 +266,8 @@ pub fn single_argument_payload(context: &RuntimeContext, user_prompt: &str, runt
 /// reducible is left and it still does not fit). See the module doc for the
 /// order.
 pub fn try_single_argument_payload(context: &RuntimeContext, user_prompt: &str, runtime: &str) -> Result<String, PromptTooLarge> {
+    // Encode before adding the argv guard, preserving exact prepared-message provenance.
+    let user_prompt = crate::session_notice::current_message_text(user_prompt);
     // Prevent argument injection: a prompt starting with '-' would be parsed as a flag.
     let safe_prompt = if user_prompt.starts_with('-') {
         format!(" {user_prompt}")
@@ -460,6 +462,22 @@ pub(crate) mod tests {
         assert_eq!(single_argument_payload(&ctx, "-flag message", "grok"), expected);
         let bare = context(String::new(), vec![]);
         assert_eq!(single_argument_payload(&bare, "hi", "grok"), "hi");
+    }
+
+    #[tokio::test]
+    async fn n1sec_round3_prepared_message_survives_argv_guard_and_budget_reduction() {
+        let quote = crate::channel_format::format_untrusted_quoted_context("使用者", "<quoted> &lt;tag&gt;");
+        let prepared = format!("- {}", crate::session_notice::compose_current_message("<current> &", &quote, ""));
+        let ctx = context("system context ".repeat(20_000), vec![crate::runtime::ConversationTurn {
+            trusted_notice: false, role: "user".into(), content: "<old> &lt;tag&gt;".into(),
+        }]);
+        crate::session_notice::with_prepared_message(&prepared, async {
+            let prompt = try_single_argument_payload(&ctx, &prepared, "grok").unwrap();
+            assert!(prompt.ends_with(&format!(" {prepared}")));
+            assert!(prompt.contains("<quoted_message>"));
+            assert!(prompt.contains("&lt;quoted&gt; &amp;lt;tag&amp;gt;"));
+            assert!(!prompt.contains("&amp;amp;"));
+        }).await;
     }
 
     #[test]

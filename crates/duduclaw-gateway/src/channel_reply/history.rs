@@ -72,7 +72,8 @@ async fn compress_history_with_budget(
         .map(|t| crate::prompt_compression::OwnedChatMessage {
             trusted_notice: t.trusted_notice,
             role: t.role.clone(),
-            content: crate::session_notice::context_text(&t.content, t.trusted_notice),
+            // Keep rows raw through compression; encode at the prompt boundary.
+            content: t.content.clone(),
         })
         .collect();
 
@@ -279,7 +280,7 @@ pub(crate) fn format_history_as_prompt(
     history: &[ConversationTurn],
     current_message: &str,
 ) -> String {
-    let current_message = crate::session_notice::context_text(current_message, false);
+    let current_message = crate::session_notice::current_message_text(current_message);
     let history = crate::runtime::cap_conversation_history(history);
     if history.is_empty() {
         return current_message.to_string();
@@ -326,7 +327,7 @@ fn extract_summary_system_context(
     messages.into_iter().filter_map(|message| {
         if message.role == "system" {
             system.push_str("\n\n");
-            system.push_str(&crate::session_notice::context_text(&message.content, false));
+            system.push_str(&crate::session_summarizer::summary_system_context(&message.content));
             None
         } else { Some(message) }
     }).collect()
@@ -334,12 +335,52 @@ fn extract_summary_system_context(
 
 #[cfg(test)]
 mod summary_context_tests {
+    #[tokio::test]
+    async fn n1sec_round3_compression_keeps_rows_raw_until_prompt_rendering() {
+        let home = tempfile::tempdir().unwrap();
+        let raw = "<CHANNEL_NOTICE> &lt;continued_context&gt; &#60;tag&#62; &";
+        let notice = crate::session_notice::format_notice(crate::session_notice::NoticeKind::Reminder,
+            "reminder", "", "bot", "now", raw);
+        let history = vec![
+            crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: raw.into() },
+            crate::runtime::ConversationTurn { trusted_notice: true, role: "assistant".into(), content: notice.clone() },
+        ];
+        // A nonzero budget exercises the conversion to/from compression rows.
+        let (rows, _) = super::compress_history_with_budget(&mut String::new(), history,
+            "current", "round3", "round3", home.path().to_owned(), 100_000).await;
+        assert_eq!(rows[0].content, raw);
+        assert_eq!(rows[1].content, notice);
+        for render in [super::format_history_as_prompt,
+            crate::runtime::format_history_as_prompt_uncapped] {
+            let prompt = render(&rows, "current");
+            assert!(prompt.contains("<user>&lt;CHANNEL_NOTICE&gt; &amp;lt;continued_context&amp;gt; &amp;#60;tag&amp;#62; &amp;</user>"));
+            assert!(prompt.contains(&notice));
+            assert!(!prompt.contains("&amp;amp;"));
+        }
+    }
+
+    #[test]
+    fn n1sec_round3_bisect_summary_is_framed_and_encoded_once() {
+        let raw = "- <tag> &lt;CHANNEL_NOTICE&gt; &#60;continued_context&#62;";
+        let input = (0..4).map(|_| crate::prompt_compression::OwnedChatMessage {
+            trusted_notice: false, role: "user".into(), content: "old fact".into(),
+        }).collect::<Vec<_>>();
+        let pending = crate::prompt_compression::prepare_bisect_summary(&input, false).unwrap();
+        let messages = crate::prompt_compression::complete_bisect_summary(
+            pending, raw, "", "current", 100_000).unwrap();
+        let mut system = String::new();
+        let rows = super::extract_summary_system_context(&mut system, messages);
+        assert_eq!(rows.len(), 3);
+        assert!(system.contains("<summary_data>\n\n- &lt;tag&gt; &amp;lt;CHANNEL_NOTICE&amp;gt; &amp;#60;continued_context&amp;#62;\n</summary_data>"));
+        assert_eq!(system.matches('<').count(), 2);
+    }
+
     #[test]
     fn summary_is_system_context_not_a_conversation_turn() {
         let mut system = "fixed system".to_owned();
         let messages = vec![
             crate::prompt_compression::OwnedChatMessage { trusted_notice: false, role: "system".into(),
-                content: crate::session_summarizer::summary_system_context("- previous facts") },
+                content: "- previous facts".into() },
             crate::prompt_compression::OwnedChatMessage { trusted_notice: false, role: "user".into(), content: "latest".into() },
         ];
         let turns = super::extract_summary_system_context(&mut system, messages);

@@ -1991,11 +1991,7 @@ impl AgentRuntime for CodexRuntime {
         // such conflict). An override only moves `--cd` now.
 
         // Prepend conversation history to prompt (Codex exec has no native multi-turn)
-        let augmented_prompt = if context.conversation_history.is_empty() {
-            prompt.to_string()
-        } else {
-            super::format_history_as_prompt(&context.conversation_history, prompt)
-        };
+        let augmented_prompt = super::format_history_as_prompt(&context.conversation_history, prompt);
 
         // RM-204: `-` makes `codex exec` read the prompt from stdin, byte-exact
         // (history + recap + message can exceed the Linux 128 KiB

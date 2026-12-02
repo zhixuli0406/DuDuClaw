@@ -1,7 +1,16 @@
 use super::*;
 
 pub const PROMPT_BUDGET: usize = 6_000;
-use duduclaw_security::group_context::{OPEN, CLOSE, one_line, envelope, is_safe, row_is_safe, ScanRow};
+use duduclaw_security::group_context::{OPEN, CLOSE, envelope, is_safe, row_is_safe, ScanRow};
+
+// Normalize line boundaries without replacing XML metacharacters: the shared
+// encoder handles them once, after the input guard has seen the original text.
+fn one_line(value: &str) -> String {
+    value.chars().map(|c| match c {
+        '〔' => '［', '〕' => '］',
+        c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => ' ', c => c,
+    }).collect()
+}
 
 /// Messages arrive newest first. Only lines after the newest bot reply are
 /// candidates. Keep the newest safe lines within the complete block's budget.
@@ -22,6 +31,7 @@ pub fn format_context(messages: &[BufferedMessage], budget: usize) -> String {
             tracing::warn!("group context prompt line omitted by input guard");
             continue;
         }
+        let line = crate::session_notice::encode_prompt_text(&line);
         let size = line.chars().count() + 1;
         if size > remaining { break; }
         remaining -= size;

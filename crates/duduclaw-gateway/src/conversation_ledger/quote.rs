@@ -67,6 +67,24 @@ pub(crate) fn quoted(home: &Path, channel: &str, conversation: &str, platform_id
     Some(QuotedRow { role, text })
 }
 
+tokio::task_local! {
+    // Adapter-supplied coordinates, never parsed from the user's message.
+    static CURRENT_QUOTE: Option<(String, String, String)>;
+}
+
+pub(crate) async fn with_quoted_message<F: std::future::Future>(
+    channel: &str, conversation: &str, platform_id: Option<&str>, future: F,
+) -> F::Output {
+    let coordinates = platform_id.map(|id| (channel.to_owned(), conversation.to_owned(), id.to_owned()));
+    CURRENT_QUOTE.scope(coordinates, future).await
+}
+
+/// Resolve only at prompt composition, keeping the host frame out of user text.
+pub(crate) fn current_context(home: &Path) -> String {
+    CURRENT_QUOTE.try_with(|coordinates| coordinates.as_ref().map(|(channel, conversation, id)|
+        quoted_context(home, channel, conversation, id))).ok().flatten().unwrap_or_default()
+}
+
 pub(crate) const QUOTE_UNAVAILABLE: &str = "〔使用者引用了一則較早的訊息，內容無法取得〕";
 
 pub(crate) fn quoted_context(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> String {

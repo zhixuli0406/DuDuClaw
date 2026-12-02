@@ -869,10 +869,11 @@ pub fn complete_bisect_summary(
         // Internal intermediate only: caller extracts this into its system
         // prompt before passing any turns to a runtime.
         role: "system".into(),
-        content: crate::session_summarizer::summary_system_context(&content),
+        content,
     });
     result.extend(pending.remaining);
-    let combined_system = format!("{system_prompt}\n\n{}", result[0].content);
+    let combined_system = format!("{system_prompt}\n\n{}",
+        crate::session_summarizer::summary_system_context(&result[0].content));
     let views: Vec<_> = result.iter().skip(1).map(OwnedChatMessage::as_view).collect();
     (estimate_request_tokens(&combined_system, &views, user_message) <= budget_tokens)
         .then_some(result)
@@ -1568,7 +1569,7 @@ mod tests {
                 .unwrap();
         assert_eq!(candidate.len(), 4);
         assert_eq!(candidate[0].role, "system");
-        assert!(candidate[0].content.contains("Do not mention, quote, or comment"));
+        assert!(candidate[0].content.contains("- old request summarized"));
         assert!(candidate[0].content.contains(&protected_section));
         assert_eq!(candidate[1].content, "recent answer");
         assert_eq!(candidate[3].content, "latest answer");

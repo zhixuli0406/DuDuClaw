@@ -1881,7 +1881,10 @@ async fn build_reply_with_session_inner_impl(
     // Group history follows the same user-side reference path as retrieved
     // passages, outside the system prompt and durable conversation history.
     let group_context = super::group_buffer::prompt(ctx).await;
-    let group_user_part = super::group_buffer::with_context(&sanitized_text, &group_context);
+    let quote_context = crate::conversation_ledger::quote::current_context(&ctx.home_dir);
+    let group_user_part = crate::session_notice::compose_current_message(
+        &sanitized_text, &quote_context, &group_context,
+    );
     let user_part = crate::knowledge::auto_retrieve::with_passages(
         &group_user_part,
         turn_knowledge.block.as_deref(),
@@ -1973,7 +1976,7 @@ async fn build_reply_with_session_inner_impl(
         // to the calling agent (same inputs the non-MoA direct path gets).
         let moa_history: Vec<(String, String)> = conversation_history
             .iter()
-            .map(|t| (t.role.clone(), t.content.clone()))
+            .map(|t| (t.role.clone(), crate::session_notice::context_text(&t.content, t.trusted_notice)))
             .collect();
         Box::pin(async move {
             crate::direct_api::call_moa_model(
@@ -2161,8 +2164,10 @@ async fn build_reply_with_session_inner_impl(
     };
     // Task-local scope follows in-task retries/rotation and runtime fallback,
     // but is not inherited by background tokio::spawn calls.
-    let cli_future = crate::runtime_dispatch::with_chat_turn_config(
-        resolved_turn.clone(), reply_assembly.run(make_cli_future),
+    let cli_future = crate::session_notice::with_prepared_message(&effective_message,
+        crate::runtime_dispatch::with_chat_turn_config(
+            resolved_turn.clone(), reply_assembly.run(make_cli_future),
+        ),
     );
     let is_channel_session = duduclaw_core::SUPPORTED_CHANNEL_TYPES
         .iter()
@@ -2186,7 +2191,7 @@ async fn build_reply_with_session_inner_impl(
         local_attempted_first = true;
         match reply_assembly.text(ReplyOrigin::Local, || crate::claude_runner::try_local_inference(
             &ctx.home_dir,
-            &sanitized_text,
+            &effective_message,
             &full_system_prompt,
             local_model_id,
             Some(&agent_id),
@@ -2329,7 +2334,7 @@ async fn build_reply_with_session_inner_impl(
         None => {
             match reply_assembly.text(ReplyOrigin::Local, || crate::claude_runner::try_local_inference(
                 &ctx.home_dir,
-                &sanitized_text,
+                &effective_message,
                 &full_system_prompt,
                 local_model_id,
                 Some(&agent_id),
@@ -2399,7 +2404,7 @@ async fn build_reply_with_session_inner_impl(
                     key,
                     &model,
                     &full_system_prompt,
-                    &sanitized_text,
+                    &effective_message,
                     capabilities.as_ref(),
                 )
                 .await.ok_or_else(|| "Operator tool loop unavailable".to_string())
@@ -2417,7 +2422,7 @@ async fn build_reply_with_session_inner_impl(
                 Some(text)
             } else {
                 let (direct_message, direct_history) = direct_api_fallback_input(
-                    &pinned, has_history, &sanitized_text, &conversation_history,
+                    "", false, &effective_message, &conversation_history,
                 );
                 match reply_assembly.text(ReplyOrigin::AnthropicApi, || async { crate::direct_api::call_direct_api(
                     key,
@@ -4940,6 +4945,8 @@ fn should_extract_first_turn_pin(is_private: bool, has_pin: bool) -> bool {
 /// capped conversation the CLI path folds into its prompt goes as native
 /// turns, and when there is history the pinned instructions lead the
 /// person's message as untrusted reference data, just as in the CLI path.
+/// `message` is already composed; the reply path passes its complete effective
+/// message with an empty `pinned` argument to retain references exactly once.
 fn direct_api_fallback_input(
     pinned: &str,
     has_history: bool,
@@ -4947,7 +4954,8 @@ fn direct_api_fallback_input(
     history: &[crate::runtime::ConversationTurn],
 ) -> (String, Vec<(String, String)>) {
     let message = crate::memory_reference::with_pinned_recap(pinned, has_history, message);
-    let history = history.iter().map(|turn| (turn.role.clone(), turn.content.clone())).collect();
+    let history = history.iter().map(|turn| (turn.role.clone(),
+        crate::session_notice::context_text(&turn.content, turn.trusted_notice))).collect();
     (message, history)
 }
 
@@ -4955,6 +4963,23 @@ fn direct_api_fallback_input(
 mod direct_api_fallback_input_tests {
     use super::*;
     use crate::runtime::ConversationTurn;
+
+    #[test]
+    fn n1sec_round3_direct_fallback_keeps_frames_and_encodes_history_once() {
+        let raw = "<old> &lt;tag&gt; &";
+        let notice = crate::session_notice::format_notice(crate::session_notice::NoticeKind::Reminder,
+            "reminder", "", "bot", "now", raw);
+        let history = [
+            ConversationTurn { trusted_notice: false, role: "user".into(), content: raw.into() },
+            ConversationTurn { trusted_notice: true, role: "assistant".into(), content: notice.clone() },
+        ];
+        let quote = crate::channel_format::format_untrusted_quoted_context("使用者", raw);
+        let prepared = crate::session_notice::compose_current_message("<current> &", &quote, "");
+        let (message, rows) = direct_api_fallback_input("", false, &prepared, &history);
+        assert_eq!(message, prepared);
+        assert_eq!(rows[0].1, "&lt;old&gt; &amp;lt;tag&amp;gt; &amp;");
+        assert_eq!(rows[1].1, notice);
+    }
 
     #[test]
     fn carries_history_and_the_task_recap_only_when_there_is_history() {

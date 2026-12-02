@@ -100,8 +100,8 @@ pub(crate) fn payload_text(value: &serde_json::Value) -> String {
 }
 
 /// Reuse the channel reply reference-block insertion point. Empty/flagged
-/// history leaves the triggering message byte-identical and never stops it.
-pub(super) fn with_context(user_text: &str, block: &str) -> String {
+/// history leaves the already encoded message byte-identical and never stops it.
+pub(crate) fn with_context(user_text: &str, block: &str) -> String {
     crate::knowledge::auto_retrieve::with_passages(user_text,
         (!block.is_empty()).then_some(block))
 }

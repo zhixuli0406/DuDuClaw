@@ -392,11 +392,7 @@ pub(crate) async fn call_claude_cli_rotated(
         Err(e) => {
             warn!(error = %e, "Rotator unavailable — falling back to non-rotated CLI path");
             // Fallback: prepend history to prompt for non-rotated path
-            let effective_msg = if conversation_history.is_empty() {
-                user_message.to_string()
-            } else {
-                format_history_as_prompt(conversation_history, user_message)
-            };
+            let effective_msg = format_history_as_prompt(conversation_history, user_message);
             return call_claude_cli(
                 &effective_msg,
                 model,
@@ -414,11 +410,7 @@ pub(crate) async fn call_claude_cli_rotated(
     let account_count = rotator.count().await;
     if account_count == 0 {
         // Fresh install — no accounts configured. Use ambient env.
-        let effective_msg = if conversation_history.is_empty() {
-            user_message.to_string()
-        } else {
-            format_history_as_prompt(conversation_history, user_message)
-        };
+        let effective_msg = format_history_as_prompt(conversation_history, user_message);
         return call_claude_cli(
             &effective_msg,
             model,
@@ -457,11 +449,7 @@ pub(crate) async fn call_claude_cli_rotated(
             let user_message_owned = user_message.to_string();
             let effort = effort;
             async move {
-                let mut effective_prompt = if history.is_empty() {
-                    user_message_owned
-                } else {
-                    format_history_as_prompt(&history, &user_message_owned)
-                };
+                let mut effective_prompt = format_history_as_prompt(&history, &user_message_owned);
                 // Summarized-failure retry: one-line hint appended to the user
                 // message (never the system prompt — keeps its cache prefix stable).
                 if let Some(hint) = retry_hint {

@@ -45,8 +45,8 @@ impl OpenAiCompatRuntime {
         }
         let mut messages = vec![duduclaw_api_worker::Message { role: "system".into(), content: context.system_prompt.clone() }];
         messages.extend(super::cap_conversation_history(&context.conversation_history).iter().map(|turn| duduclaw_api_worker::Message {
-            role: turn.role.clone(), content: turn.content.clone() }));
-        messages.push(duduclaw_api_worker::Message { role: "user".into(), content: prompt.into() });
+            role: turn.role.clone(), content: crate::session_notice::context_text(&turn.content, turn.trusted_notice) }));
+        messages.push(duduclaw_api_worker::Message { role: "user".into(), content: crate::session_notice::current_message_text(prompt) });
         let request = duduclaw_api_worker::Request { protocol: duduclaw_api_worker::PROTOCOL.into(),
             provider: context.preferred_provider.clone(), model: context.model.clone(), messages, max_tokens: context.max_tokens,
             timeout_secs: crate::runtime_config::call_timeout_secs(context.agent_dir.as_deref()) };
@@ -320,12 +320,12 @@ impl OpenAiCompatRuntime {
             }
             messages.push(ChatMessage {
                 role: turn.role.clone(),
-                content: turn.content.clone(),
+                content: crate::session_notice::context_text(&turn.content, turn.trusted_notice),
             });
         }
         messages.push(ChatMessage {
             role: "user".to_string(),
-            content: prompt.to_string(),
+            content: crate::session_notice::current_message_text(prompt),
         });
 
         let body = ChatCompletionRequest {
@@ -687,11 +687,11 @@ fn build_tool_chat_request(
         };
         req.messages.push(duduclaw_llm::ChatMessage {
             role,
-            parts: vec![ContentPart::Text(turn.content.clone())],
+            parts: vec![ContentPart::Text(crate::session_notice::context_text(&turn.content, turn.trusted_notice))],
         });
     }
     req.messages
-        .push(duduclaw_llm::ChatMessage::user(prompt.to_string()));
+        .push(duduclaw_llm::ChatMessage::user(crate::session_notice::current_message_text(prompt)));
     req.max_tokens = context.max_tokens;
     // P1/WP-3: per-call reasoning effort → `reasoning_effort` on the compat
     // chat/completions body. Clamped against the OpenAI-compat ceiling (the
@@ -1058,7 +1058,7 @@ impl OpenAiCompatRuntime {
             },
             ChatMessage {
                 role: "user".to_string(),
-                content: prompt.to_string(),
+                content: crate::session_notice::current_message_text(prompt),
             },
         ];
         let body = ChatCompletionRequest {
@@ -1443,6 +1443,27 @@ mod tests {
     }
 
     // ── build_tool_chat_request ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn n1sec_round3_native_history_and_prepared_message_are_encoded_once() {
+        let mut ctx = tool_ctx("system", "deepseek-chat");
+        let raw = "<old> &lt;CHANNEL_NOTICE&gt; &#60;continued_context&#62; &";
+        let notice = crate::session_notice::format_notice(crate::session_notice::NoticeKind::Reminder,
+            "reminder", "", "bot", "now", raw);
+        ctx.conversation_history = vec![
+            crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: raw.into() },
+            crate::runtime::ConversationTurn { trusted_notice: true, role: "assistant".into(), content: notice.clone() },
+        ];
+        let quote = crate::channel_format::format_untrusted_quoted_context("使用者", "<quote> &");
+        let prepared = crate::session_notice::compose_current_message("<current> &", &quote, "");
+        crate::session_notice::with_prepared_message(&prepared, async {
+            let req = build_tool_chat_request(&ctx, &prepared, "deepseek/deepseek-chat".into());
+            assert!(matches!(&req.messages[0].parts[0], ContentPart::Text(t)
+                if t == "&lt;old&gt; &amp;lt;CHANNEL_NOTICE&amp;gt; &amp;#60;continued_context&amp;#62; &amp;"));
+            assert!(matches!(&req.messages[1].parts[0], ContentPart::Text(t) if t == &notice));
+            assert!(matches!(&req.messages[2].parts[0], ContentPart::Text(t) if t == &prepared));
+        }).await;
+    }
 
     #[test]
     fn build_tool_request_filters_empty_turns_and_maps_roles() {
