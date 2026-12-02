@@ -2050,6 +2050,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "cron",
+ "cssparser 0.37.0",
  "csv",
  "dirs 5.0.1",
  "duduclaw-agent",
