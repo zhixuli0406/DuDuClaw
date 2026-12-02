@@ -73,7 +73,8 @@ pub(crate) const APPROVALS_V186_EXECUTION_RESULT: &str = concat!(
 // never read grants or uses. Installation-local authority must be re-established.
 pub(crate) const APPROVALS_V187: &str = concat!(include_str!("approvals-v186.sql"),
     "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n",
-    include_str!("approvals-standing-send-v187.sql"));
+    include_str!("approvals-standing-send-v187.sql"),
+    include_str!("approvals-owner-decisions-v187.sql"));
 // M87-S1: receipt columns are routing state, not transferable conversation data.
 // Keep all four column-order histories pinned; notice_kind already exists in
 // every older pin and is carried only as quoted message metadata (never trust).

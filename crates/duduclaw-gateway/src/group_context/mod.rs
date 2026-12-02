@@ -306,7 +306,7 @@ fn capture_message(home: &Path, fallback_manager: Option<std::sync::Arc<duduclaw
     let name = duduclaw_security::credential_detect::mask_document(&message.sender_name).map_err(|_| UNAVAILABLE)?;
     // The live manager can change after ReplyContext was constructed. A
     // poisoned/missing manager while configured on is never passthrough.
-    let manager = capture_manager(home, crate::redaction_sources::current(home).manager()?.cloned().or(fallback_manager))?
+    let manager = capture_manager(home, fallback_manager)?
         .filter(|m| m.source_policy().user_input.mode == duduclaw_redaction::config::SourceMode::On);
     let source = duduclaw_redaction::Source::UserChannelInput { channel_id: message.channel.clone() };
     let session = format!("{}:{}",message.channel,message.group_id);
@@ -316,7 +316,7 @@ fn capture_message(home: &Path, fallback_manager: Option<std::sync::Arc<duduclaw
     insert(home,scope,&message)
 }
 
-fn capture_manager(home: &Path, manager: Option<std::sync::Arc<duduclaw_redaction::RedactionManager>>)
+fn capture_manager(home: &Path, fallback_manager: Option<std::sync::Arc<duduclaw_redaction::RedactionManager>>)
     -> Result<Option<std::sync::Arc<duduclaw_redaction::RedactionManager>>, String>
 {
     use duduclaw_redaction::{CliFlag, EnvSetting};
@@ -330,16 +330,30 @@ fn capture_manager(home: &Path, manager: Option<std::sync::Arc<duduclaw_redactio
         Err(_) => return Err(UNAVAILABLE.into()),
     };
     let enabled_override = env == EnvSetting::On || cli == CliFlag::On;
+    // Resolve live state only after validating the source policy. Explicit
+    // source Off needs neither a live manager nor a vault/key; On still fails
+    // closed on missing/poisoned state, even with a stale fallback manager.
+    let manager = || crate::redaction_sources::current(home).manager()
+        .map(|manager| manager.cloned().or_else(|| fallback_manager.clone()));
     match crate::redaction_integration::classify_redaction_boot(raw.as_deref()) {
         crate::redaction_integration::BootOutcome::Poisoned(_) => Err(UNAVAILABLE.into()),
-        crate::redaction_integration::BootOutcome::Enabled(_) => manager.map(Some).ok_or_else(|| UNAVAILABLE.into()),
-        crate::redaction_integration::BootOutcome::Disabled if enabled_override => manager.map(Some).ok_or_else(|| UNAVAILABLE.into()),
+        crate::redaction_integration::BootOutcome::Enabled(config) => {
+            use duduclaw_redaction::config::SourceMode;
+            if config.sources.user_input.mode == SourceMode::Off { return Ok(None); }
+            let manager = manager()?.ok_or_else(|| UNAVAILABLE.to_string())?;
+            if config.sources.user_input.mode == SourceMode::On
+                && manager.source_policy().user_input.mode != SourceMode::On {
+                return Err(UNAVAILABLE.into());
+            }
+            Ok(Some(manager))
+        },
+        crate::redaction_integration::BootOutcome::Disabled if enabled_override => manager()?.map(Some).ok_or_else(|| UNAVAILABLE.into()),
         crate::redaction_integration::BootOutcome::Disabled => {
             // An explicit off setting supersedes a stale ReplyContext manager.
             // Missing legacy config still permits a supplied live manager.
             let explicit = raw.as_deref().and_then(|raw| raw.parse::<toml::Table>().ok())
                 .is_some_and(|table| table.contains_key("redaction"));
-            Ok(if explicit { None } else { manager })
+            if explicit { Ok(None) } else { manager() }
         }
     }
 }

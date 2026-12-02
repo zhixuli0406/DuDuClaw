@@ -1364,6 +1364,9 @@ async fn collect_codex_output_bound(
         let mut output = CodexOutput::default();
         output.stdout_bytes(event.to_string().as_bytes());
         output.finish_line();
+        // An assistant item alone is partial output. Model the terminal event
+        // too, so the real collector recognizes a completed utility turn.
+        output.stdout_bytes(b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}\n");
         return Ok(output);
     }
 

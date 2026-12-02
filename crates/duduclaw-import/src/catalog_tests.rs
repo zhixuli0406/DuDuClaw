@@ -465,6 +465,30 @@ fn v186_import_approvals_discards_source_execution_result() {
 }
 
 #[test]
+fn v187_import_approvals_discards_owner_decisions() {
+    assert_eq!(detected(APPROVALS_V187, Store::Approvals, None).version, SchemaVersion::V180);
+    let file = store(APPROVALS_V187,
+        "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)
+        VALUES ('SECRET-APPROVAL','sales','gmail_send','old','approved','now','owner:SECRET-USER:web');
+        INSERT INTO owner_decisions VALUES ('SECRET-APPROVAL','SECRET-USER','web',
+            'SECRET-CARD','SECRET-DIGEST',1,'SECRET-NOTE','now');");
+    let proposals = extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].category, C::LegacyApproval);
+    assert_eq!(proposals[0].fields.len(), 1);
+    assert_eq!(proposals[0].fields[0].name, "reference");
+    let encoded = serde_json::to_string(&proposals).unwrap();
+    for forbidden in ["SECRET", "owner:", "owner_decisions"] {
+        assert!(!encoded.contains(forbidden));
+    }
+    for extra in ["ALTER TABLE owner_decisions ADD COLUMN planted TEXT;",
+        "CREATE TRIGGER planted AFTER INSERT ON owner_decisions BEGIN SELECT 1; END;"] {
+        let file = store(APPROVALS_V187, extra);
+        assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
+    }
+}
+
+#[test]
 fn rm143_import_v186_approvals_discards_chat_admin_evidence() {
     assert_eq!(detected(APPROVALS_V186, Store::Approvals, None).version, SchemaVersion::V180);
     let rows = "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)

@@ -660,6 +660,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-v186.sql")).unwrap();
         expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
 
         let path=home.path().join("sessions.db");
@@ -733,6 +734,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-v186.sql")).unwrap();
         expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
         assert_eq!(schema(&fresh), schema(&expected));
         for catalog in [include_str!("../../duduclaw-import/src/approvals-v1793.sql"),
             include_str!("../../duduclaw-import/src/approvals-v180.sql"),
