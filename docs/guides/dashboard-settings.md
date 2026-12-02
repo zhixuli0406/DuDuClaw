@@ -1,5 +1,16 @@
 # Dashboard settings map (v1.86.0)
 
+## Actions requiring confirmation (v1.87.0)
+
+In **Security → Actions requiring confirmation**, Admins in both editions choose owner confirmation or designated approval for external mail, internal mail, Google Chat sent on a member’s behalf, and Odoo messages. Both mail categories include sending Gmail drafts and default to owner confirmation; switch either back to designated approval to require a manager or administrator. External systems, deletion and payments always require designated approval. Drive writes link to **Integrations → Google → Drive writes**.
+
+Enter company domains separated by spaces or commas. An empty list treats every recipient as external. Choose an AI employee to add exceptions or restore company defaults; only differences are listed. Saving a relaxation, including domain reclassification or removing a restrictive exception, shows the risk explanation and requires a fresh checked acknowledgement. Tightening saves directly. The dedicated `approvals.confirm_policy.get/set` RPCs use `expected_hash`; writes never include the gateway-owned `loosened_ack`. On refusal, the form restores the loaded values and shows the reason; reload after a conflict.
+
+If the legacy mail requester switch is off, mail still requires designated approval. **Manage mail with this table** asks for risk acknowledgement before re-enabling that switch; it preserves the confirmation policy. If self-approval is forbidden, all owner-confirmation categories remain subject to designated approval. Invalid policy data fails closed. A valid configuration hash allows repairing the policy by saving; an unreadable configuration file requires repair before writing.
+
+The adjacent **Standing mail authorization** settings are Admin-only in both editions, off by default, and apply only to mail matching an authorized automation, fixed recipients and subject conditions. Saving enabled settings always requires fresh risk acknowledgement, even when lowering a limit. The body may change and sent mail cannot be recalled; daily limits, per-send notifications and revocation still apply. Turning the switch off pauses grants without deleting them. The controls show the acknowledging administrator and time, effective pause status, and limits from the server. Grant listing and revocation screens belong to the separate standing-grant management package.
+
+
 ## Conditional standing mail settings (v1.87.0 RPC)
 
 `approvals.standing_send.get` returns `settings`, the effective `enabled` value, `readable`, `hash` and a risk notice. An active Admin using a dashboard JWT session may call `approvals.standing_send.set` with `expected_hash`, `enabled`, `max_daily_per_grant`, `max_grants_per_user`, `max_valid_days` and `acknowledge_risk`. Saving enabled settings requires `acknowledge_risk: true`; the gateway records the Admin ID and time. A stale hash refuses the write. The raw editor and `system.update_config` cannot change this section.
@@ -12,7 +23,7 @@
 | `max_valid_days` | `90` | Integer, 1–365; also the default grant lifetime |
 | `enabled_ack` | absent | Gateway-written `{ by, at }`; the acknowledging Admin must remain active |
 
-Missing, malformed or unreadable settings cannot enable standing mail. Admins can list all grants with `approvals.standing_send.list`, and revoke one with `approvals.standing_send.revoke { grant_id }` or all live grants with `{ all: true }`. Members use `me.standing_sends.list`, `revoke { grant_id }` and `reauthorize { grant_id }` for their own grants. Reauthorization leaves a suspended grant suspended and marks it as awaiting a new sample; it cannot send mail until the owner confirms a fresh scheduled sample. Settings, creation, revocation and reauthorization record before/after audit evidence. All these operations require a browser JWT session; personal API keys, external/internal MCP keys and shared admin-token fallback cannot use them. The management UI is delivered separately.
+Missing, malformed or unreadable settings cannot enable standing mail. Admins can list all grants with `approvals.standing_send.list`, and revoke one with `approvals.standing_send.revoke { grant_id }` or all live grants with `{ all: true }`. Members use `me.standing_sends.list`, `revoke { grant_id }` and `reauthorize { grant_id }` for their own grants. Reauthorization leaves a suspended grant suspended and marks it as awaiting a new sample; it cannot send mail until the owner confirms a fresh scheduled sample. Settings, creation, revocation and reauthorization record before/after audit evidence. All these operations require a browser JWT session; personal API keys, external/internal MCP keys and shared admin-token fallback cannot use them. The settings UI is described above; grant management screens are delivered separately.
 
 The daily bucket uses `[general].company_timezone`; unset means UTC, while an invalid timezone sends the request back to individual confirmation. See [conditional standing mail](../features/05-security-defense.md#conditional-standing-mail-authorization-v1870-foundation) for transport limits.
 

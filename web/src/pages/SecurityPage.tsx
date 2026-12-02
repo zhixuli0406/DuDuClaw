@@ -1,3 +1,5 @@
+import { ConfirmPolicySection } from '@/components/settings/sections/ConfirmPolicySection';
+import { StandingSendSettingsSection } from '@/components/settings/sections/StandingSendSettingsSection';
 import { ChatApprovalCard } from '@/components/settings/sections/ChatApprovalCard';
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
 import { useEffect, useState, useCallback, useRef, type ReactNode } from 'react';
@@ -6,7 +8,7 @@ import { useNavigate } from 'react-router';
 import { api, type AuditEvent, type KillswitchConfig, type EgressShadowReport } from '@/lib/api';
 import { useConnectionStore } from '@/stores/connection-store';
 import { useSystemStore } from '@/stores/system-store';
-import { AdvancedSection, ConfirmDialog, OptionSelect } from '@/components/settings/controls';
+import { AdvancedSection, ConfirmDialog, OptionSelect, RiskConfirmDialog } from '@/components/settings/controls';
 import { ChipEditor } from '@/components/shared/ChipEditor';
 import { CredentialHygienePanel } from '@/components/CredentialHygienePanel';
 import { CredentialAuditPanel } from '@/components/CredentialAuditPanel';
@@ -85,6 +87,7 @@ interface SecurityStatus {
 }
 
 export function SecurityPage() {
+  const [legacyRevision, setLegacyRevision] = useState(0);
   const intl = useIntl();
   const navigate = useNavigate();
   const isAdmin = useAuthStore((s) => s.user?.role) === 'admin';
@@ -181,7 +184,9 @@ export function SecurityPage() {
 
       {isAdmin && <WebsiteCredentialsPanel />}
 
-      <EgressGuardSection status={status} onSaved={refreshSecurityStatus} />
+      <EgressGuardSection key={legacyRevision} status={status} onSaved={refreshSecurityStatus} />
+      {isAdmin && <ConfirmPolicySection onLegacySaved={() => setLegacyRevision((value) => value + 1)} />}
+      {isAdmin && <StandingSendSettingsSection />}
       {isAdmin && <ChatApprovalCard />}
 
       <ForgetReceiptsPanel />
@@ -739,6 +744,7 @@ function SecurityCard({
 
 function EgressGuardSection({ status, onSaved }: { status: SecurityStatus | null; onSaved: () => Promise<void> }) {
   const isAdmin = useAuthStore((s) => s.user?.role) === 'admin';
+  const [mailRisk, setMailRisk] = useState(false);
   const intl = useIntl();
   const t = (id: string) => intl.formatMessage({ id });
   const form = useConfigForm((tables) => ({
@@ -778,11 +784,14 @@ function EgressGuardSection({ status, onSaved }: { status: SecurityStatus | null
           <Switch
             id="mail-requester-approval"
             checked={form.values['security.mail_requester_approval'] === true}
-            onCheckedChange={(value) => form.set('security.mail_requester_approval', value)}
+            onCheckedChange={(value) => { if (value) setMailRisk(true); else form.set('security.mail_requester_approval', false); }}
             disabled={!form.loaded || form.saving || form.loadError != null}
           />
         </div>
         <p className="text-xs text-muted-foreground">{t('security.mailRequester.description')}</p>
+        {isAdmin && <a href="#confirm-policy" className="text-sm underline underline-offset-4">{t('security.confirmPolicy.legacyLink')}</a>}
+        <RiskConfirmDialog open={mailRisk} onClose={() => setMailRisk(false)} onConfirm={() => { form.set('security.mail_requester_approval', true); setMailRisk(false); }} title={t('security.confirmPolicy.riskTitle')} body={t('security.confirmPolicy.riskBody')} />
+
         {isAdmin && <><div className="flex items-center justify-between gap-3">
           <label htmlFor="knowledge-owner-self-add" className="text-sm">{t('kb.selfAdd.adminLabel')}</label>
           <Switch id="knowledge-owner-self-add" checked={form.values['knowledge.owner_self_add'] === true}

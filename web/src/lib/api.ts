@@ -46,6 +46,36 @@ import type {
   AutopilotUpdateFields,
 } from './autopilot-rules';
 
+export type ConfirmCategory = 'mail_external' | 'mail_internal' | 'chat_on_behalf' | 'odoo_message' | 'external_api' | 'delete' | 'purchase';
+export type ConfirmMode = 'owner' | 'approver';
+export type ConfirmPolicy = Record<ConfirmCategory, ConfirmMode> & {
+  internal_domains: string[];
+  agents: Record<string, Partial<Record<ConfirmCategory, ConfirmMode>>>;
+};
+export interface ConfirmPolicySnapshot {
+  readable: boolean;
+  hash: string | null;
+  policy: ConfirmPolicy & { loosened_ack?: { by: string; at: string } };
+  effective: ConfirmPolicy;
+  mail_requester_approval: boolean;
+  forbid_self_approval: boolean;
+  fixed_categories: ConfirmCategory[];
+}
+export interface StandingSendSettings {
+  enabled: boolean;
+  max_daily_per_grant: number;
+  max_grants_per_user: number;
+  max_valid_days: number;
+  enabled_ack?: { by: string; at: string };
+}
+export interface StandingSendSnapshot {
+  readable: boolean;
+  hash: string | null;
+  enabled: boolean;
+  settings?: StandingSendSettings;
+  risk_notice: string;
+}
+
 export type ChatLinkChannel = 'telegram' | 'googlechat';
 export interface ChatLinkStatus {
   handshake_id: string;
@@ -7379,6 +7409,17 @@ export interface MyOdooStatus {
 const odooStatus = () => client.call('me.odoo.status', {}) as Promise<MyOdooStatus>;
 
 export const api = {
+  confirmPolicy: {
+    get: () => client.call('approvals.confirm_policy.get', {}) as Promise<ConfirmPolicySnapshot>,
+    set: (params: { expected_hash: string; policy: ConfirmPolicy; acknowledge_risk?: boolean }) =>
+      client.call('approvals.confirm_policy.set', params) as Promise<{ success: boolean; hash: string }>,
+  },
+  standingSend: {
+    get: () => client.call('approvals.standing_send.get', {}) as Promise<StandingSendSnapshot>,
+    set: (params: Omit<StandingSendSettings, 'enabled_ack'> & { expected_hash: string; acknowledge_risk?: boolean }) =>
+      client.call('approvals.standing_send.set', params) as Promise<StandingSendSnapshot>,
+  },
+
   skillTrust: {
     get: () => client.call('skill_trust.get', {}) as Promise<SkillTrustSettings>,
     pin: (params: { publisher: string; public_key: string; acknowledge_risk: true; password: string; code: string }) =>
