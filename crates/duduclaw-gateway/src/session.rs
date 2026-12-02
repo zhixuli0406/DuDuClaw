@@ -1232,7 +1232,7 @@ impl SessionManager {
                  WHERE session_id=?1 AND hidden=0 AND undone_at IS NULL ORDER BY id ASC",
             ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
             let rows = stmt.query_map([session_id], |row| Ok((row.get::<_, i64>(0)?, SessionMessage {
-                trusted_notice: row.get::<_, Option<String>>(5)?.is_some(),
+                trusted_notice: crate::session_notice::trusted_row(&row.get::<_, String>(1)?, row.get::<_, Option<String>>(5)?.as_deref()),
                 role: row.get(1)?, content: row.get(2)?, tokens: row.get(3)?, timestamp: row.get(4)?,
             }))).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
             for row in rows {
@@ -1264,7 +1264,7 @@ impl SessionManager {
         let rows = stmt
             .query_map(params![session_id], |row| {
                 Ok(SessionMessage {
-                    trusted_notice: row.get::<_, Option<String>>(4)?.is_some(),
+                    trusted_notice: crate::session_notice::trusted_row(&row.get::<_, String>(0)?, row.get::<_, Option<String>>(4)?.as_deref()),
                     role: row.get(0)?,
                     content: row.get(1)?,
                     tokens: row.get(2)?,

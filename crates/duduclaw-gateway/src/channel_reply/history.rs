@@ -70,6 +70,7 @@ async fn compress_history_with_budget(
     let owned: Vec<crate::prompt_compression::OwnedChatMessage> = history
         .iter()
         .map(|t| crate::prompt_compression::OwnedChatMessage {
+            trusted_notice: t.trusted_notice,
             role: t.role.clone(),
             content: crate::session_notice::context_text(&t.content, t.trusted_notice),
         })
@@ -140,7 +141,7 @@ async fn compress_history_with_budget(
             let turns = compressed
                 .into_iter()
                 .map(|m| ConversationTurn {
-                    trusted_notice: history.iter().any(|t| t.trusted_notice && t.role == m.role && t.content == m.content),
+                    trusted_notice: m.trusted_notice,
                     role: m.role,
                     content: m.content,
                 })
@@ -193,7 +194,7 @@ async fn compress_history_with_budget(
                                 let turns = compressed
                                     .into_iter()
                                     .map(|message| ConversationTurn {
-                                        trusted_notice: history.iter().any(|t| t.trusted_notice && t.role == message.role && t.content == message.content),
+                                        trusted_notice: message.trusted_notice,
                                         role: message.role,
                                         content: message.content,
                                     })
@@ -278,6 +279,9 @@ pub(crate) fn format_history_as_prompt(
     history: &[ConversationTurn],
     current_message: &str,
 ) -> String {
+    let current_message = crate::session_notice::context_text(current_message, false)
+        .replace("<current_message", "&lt;current_message")
+        .replace("</current_message", "&lt;/current_message");
     let history = crate::runtime::cap_conversation_history(history);
     if history.is_empty() {
         return current_message.to_string();
@@ -285,7 +289,9 @@ pub(crate) fn format_history_as_prompt(
     let mut buf = String::with_capacity(history.len() * 200 + current_message.len() + 64);
     buf.push_str("<conversation_history>\n");
     for turn in &history {
-        let content = trim_turn_content(&crate::session_notice::context_text(&turn.content, turn.trusted_notice));
+        let trimmed = trim_turn_content(&turn.content);
+        let content = crate::session_notice::context_text(&trimmed,
+            turn.trusted_notice && turn.content.chars().count() <= TURN_TRIM_THRESHOLD);
         // Escape closing tags in content to prevent XML structure corruption
         let safe_content = content
             .replace("</user>", "&lt;/user&gt;")
@@ -312,7 +318,7 @@ pub(crate) fn format_history_as_prompt(
         buf.push_str(crate::session_notice::HISTORY_FRAME);
     }
     buf.push_str("\n<current_message>\n");
-    buf.push_str(current_message);
+    buf.push_str(&current_message);
     buf.push_str("\n</current_message>");
     buf
 }
@@ -326,7 +332,7 @@ fn extract_summary_system_context(
     messages.into_iter().filter_map(|message| {
         if message.role == "system" {
             system.push_str("\n\n");
-            system.push_str(&message.content);
+            system.push_str(&crate::session_notice::context_text(&message.content, false));
             None
         } else { Some(message) }
     }).collect()
@@ -338,9 +344,9 @@ mod summary_context_tests {
     fn summary_is_system_context_not_a_conversation_turn() {
         let mut system = "fixed system".to_owned();
         let messages = vec![
-            crate::prompt_compression::OwnedChatMessage { role: "system".into(),
+            crate::prompt_compression::OwnedChatMessage { trusted_notice: false, role: "system".into(),
                 content: crate::session_summarizer::summary_system_context("- previous facts") },
-            crate::prompt_compression::OwnedChatMessage { role: "user".into(), content: "latest".into() },
+            crate::prompt_compression::OwnedChatMessage { trusted_notice: false, role: "user".into(), content: "latest".into() },
         ];
         let turns = super::extract_summary_system_context(&mut system, messages);
         assert_eq!(turns.len(), 1);
@@ -455,6 +461,26 @@ mod history_byte_cap_tests {
 #[cfg(test)]
 mod pending_frame_tests {
     use super::*;
+    #[test]
+    fn n1sec_trimmed_notice_and_synthetic_system_context_are_untrusted() {
+        let content = crate::session_notice::format_notice(crate::session_notice::NoticeKind::Reminder,
+            "reminder", "", "bot", "now", &"字".repeat(1200));
+        let history = [ConversationTurn { trusted_notice: true, role: "assistant".into(), content: content.clone() }];
+        let prompt = format_history_as_prompt(&history, "好");
+        assert!(!prompt.contains("<channel_notice kind="));
+        let mut system = String::new();
+        let remaining = extract_summary_system_context(&mut system, vec![crate::prompt_compression::OwnedChatMessage {
+            trusted_notice: false, role: "system".into(), content,
+        }]);
+        assert!(remaining.is_empty());
+        assert!(!system.contains("<channel_notice"));
+        let capped = crate::runtime::cap_conversation_history(&[ConversationTurn {
+            trusted_notice: true, role: "assistant".into(),
+            content: "字".repeat(crate::runtime::CONVERSATION_HISTORY_MAX_BYTES),
+        }]);
+        assert!(!capped[0].trusted_notice);
+    }
+
     #[test]
     fn absent_pending_block_preserves_history_frame_byte_for_byte() {
         let history = vec![ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "old reply".into() }];

@@ -1108,7 +1108,7 @@ async fn build_reply_with_session_inner_impl(
     // finalize) sees only that. Default mode is `off` (passthrough). Fail
     // closed: a redaction error stops the turn instead of sending the raw text.
     let redacted_user_text = match crate::redaction_sources::redact_text(
-        ctx.redaction_manager.as_ref(),
+        &crate::redaction_sources::current(&ctx.home_dir),
         &agent_id,
         Some(session_id),
         text,
@@ -1264,7 +1264,7 @@ async fn build_reply_with_session_inner_impl(
             &ctx.home_dir, &original, &credential_source, &credential_sender, &agent_id, "chat",
         ).await;
         let original = match crate::redaction_sources::redact_text(
-            ctx.redaction_manager.as_ref(), &agent_id, Some(session_id), &credential_text,
+            &crate::redaction_sources::current(&ctx.home_dir), &agent_id, Some(session_id), &credential_text,
             &duduclaw_redaction::Source::UserChannelInput {
                 channel_id: session_id.split(':').next().unwrap_or("").to_string(),
             },
@@ -1760,7 +1760,7 @@ async fn build_reply_with_session_inner_impl(
     // `selective` — only rules marked `apply_to_system_prompt` fire. Fail
     // closed like the user-input pass above.
     let full_system_prompt = match crate::redaction_sources::redact_text(
-        ctx.redaction_manager.as_ref(),
+        &crate::redaction_sources::current(&ctx.home_dir),
         &agent_id,
         Some(session_id),
         &full_system_prompt,

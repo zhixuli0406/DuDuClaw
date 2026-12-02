@@ -1,7 +1,7 @@
 //! Transactional notice append. Delivery remains the caller's responsibility.
 
-use std::{path::Path, sync::Arc};
-use duduclaw_redaction::RedactionManager;
+use std::path::Path;
+use crate::redaction_sources::RedactionState;
 use rusqlite::{Connection, params};
 use super::{Landing, OutboundSkip};
 use crate::session_notice::NoticeKind;
@@ -22,17 +22,17 @@ pub(crate) struct OutboundNotice {
 pub(crate) async fn record_outbound(
     home: &Path, landing: &Landing, notice: &OutboundNotice,
 ) -> Result<Option<i64>, OutboundSkip> {
-    record_with(home, landing, notice, crate::redaction_sources::current()).await
+    record_with(home, landing, notice, crate::redaction_sources::current(home)).await
 }
 
 pub(super) async fn record_with(
     home: &Path, landing: &Landing, notice: &OutboundNotice,
-    redaction: Option<Arc<RedactionManager>>,
+    redaction: RedactionState,
 ) -> Result<Option<i64>, OutboundSkip> {
     let home = home.to_owned();
     let landing = landing.clone();
     let notice = notice.clone();
-    let result = tokio::task::spawn_blocking(move || append(&home, &landing, &notice, redaction.as_ref()))
+    let result = tokio::task::spawn_blocking(move || append(&home, &landing, &notice, &redaction))
         .await.unwrap_or(Err(OutboundSkip::Db));
     match result {
         Ok((id, redaction_failed)) => {
@@ -51,7 +51,7 @@ pub(super) async fn record_with(
 
 fn append(
     home: &Path, landing: &Landing, notice: &OutboundNotice,
-    redaction: Option<&Arc<RedactionManager>>,
+    redaction: &RedactionState,
 ) -> Result<(i64, bool), OutboundSkip> {
     if !super::config::record_outbound_notices(home) { return Err(OutboundSkip::Disabled); }
     if home.canonicalize().map_err(|_| OutboundSkip::Db)? != landing.home
@@ -98,6 +98,7 @@ fn append(
     if crate::takeover::is_target_paused(home, &landing.channel, &landing.chat_id) {
         return Err(OutboundSkip::NoLanding);
     }
+    let _binding_guard = super::landing::revalidate_member_route(landing)?;
     let now = chrono::Utc::now().to_rfc3339();
     crate::session_origin::store::insert_or_stamp(&tx, &landing.session, &landing.owner,
         &crate::session_origin::SessionOrigin::of_kind(crate::session_origin::OriginKind::Channel), true, &now)

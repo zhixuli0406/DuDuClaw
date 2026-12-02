@@ -1101,6 +1101,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 .await;
             }
             crate::redaction_integration::BootOutcome::Disabled => {
+                if handler.get_redaction_poison().await.is_none() {
+                    handler.swap_redaction_manager(None).await;
+                }
                 tracing::debug!("Redaction pipeline not enabled in config.toml");
             }
         }

@@ -30,32 +30,85 @@
 //! Fail closed: a redaction error means the raw text must not reach the model.
 //! Notices return a fixed placeholder; other callers handle the error.
 
-use std::sync::{Arc, RwLock};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, LazyLock, RwLock}};
 
 use duduclaw_redaction::{RedactionManager, Source};
 
-static CURRENT: RwLock<Option<Arc<RedactionManager>>> = RwLock::new(None);
-
-/// Record the live manager (set by `swap_redaction_manager`, at boot and on
-/// every `redaction.update`), for call sites without a `ReplyContext`.
-pub fn set_current(manager: Option<Arc<RedactionManager>>) {
-    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = manager;
+/// Explicit state shared by every source, including callers without ReplyContext.
+#[derive(Clone)]
+pub enum RedactionState {
+    Disabled,
+    Active(Arc<RedactionManager>),
+    Poisoned,
 }
 
-/// The live manager, `None` when redaction is off.
-pub fn current() -> Option<Arc<RedactionManager>> {
-    CURRENT.read().unwrap_or_else(|e| e.into_inner()).clone()
+impl RedactionState {
+    pub fn from_status(manager: Option<Arc<RedactionManager>>, poisoned: bool) -> Self {
+        if poisoned { Self::Poisoned }
+        else { manager.map(Self::Active).unwrap_or(Self::Disabled) }
+    }
+
+    pub fn manager(&self) -> Result<Option<&Arc<RedactionManager>>, String> {
+        match self {
+            Self::Disabled => Ok(None),
+            Self::Active(manager) => Ok(Some(manager)),
+            Self::Poisoned => Err("redaction unavailable".into()),
+        }
+    }
 }
 
-/// Redact `text` from `source` for `(agent_id, session_id)`. No manager ⇒
-/// the text unchanged. `Err` ⇒ the caller must not send the text onward.
+impl From<&RedactionState> for RedactionState {
+    fn from(state: &RedactionState) -> Self { state.clone() }
+}
+
+// Explicit manager injection is used by isolated tests and source-specific adapters.
+impl From<Option<&Arc<RedactionManager>>> for RedactionState {
+    fn from(manager: Option<&Arc<RedactionManager>>) -> Self {
+        Self::from_status(manager.cloned(), false)
+    }
+}
+
+// Scope live state to its home: isolated handlers must never borrow another
+// gateway's Disabled state or manager. Missing state is resolved fail closed.
+static CURRENT: LazyLock<RwLock<HashMap<PathBuf, RedactionState>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn home_key(home: &Path) -> PathBuf {
+    home.canonicalize().unwrap_or_else(|_| home.to_owned())
+}
+
+pub fn set_current(home: &Path, state: RedactionState) {
+    CURRENT.write().unwrap_or_else(|e| e.into_inner()).insert(home_key(home), state);
+}
+
+pub fn current(home: &Path) -> RedactionState {
+    let Ok(states) = CURRENT.read() else { return RedactionState::Poisoned };
+    if let Some(state) = states.get(&home_key(home)) { return state.clone(); }
+    drop(states);
+    // No installed manager is safe only when the boot classifier confirms off.
+    let raw = match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(raw) => Some(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return RedactionState::Poisoned,
+    };
+    match crate::redaction_integration::classify_redaction_boot(raw.as_deref()) {
+        crate::redaction_integration::BootOutcome::Disabled => RedactionState::Disabled,
+        crate::redaction_integration::BootOutcome::Enabled(_)
+        | crate::redaction_integration::BootOutcome::Poisoned(_) => RedactionState::Poisoned,
+    }
+}
+
+/// Redact `text` from `source` for `(agent_id, session_id)`. Disabled ⇒
+/// the text unchanged; poisoned ⇒ error. `Err` ⇒ the caller must not send the text onward.
 pub fn redact_text(
-    manager: Option<&Arc<RedactionManager>>,
+    state: impl Into<RedactionState>,
     agent_id: &str,
     session_id: Option<&str>,
     text: &str,
     source: &Source,
 ) -> Result<String, String> {
+    let state = state.into();
+    let manager = state.manager()?;
     let Some(manager) = manager else {
         return Ok(text.to_string());
     };
@@ -87,12 +140,14 @@ pub const SUB_AGENT_REPLY_WITHHELD: &str =
 /// (`inherit`) byte-identical to the pre-wiring path even when the owner's
 /// vault key cannot be loaded.
 pub fn redact_sub_agent_reply(
-    manager: Option<&Arc<RedactionManager>>,
+    state: impl Into<RedactionState>,
     owner_agent: &str,
     session_id: &str,
     responder_agent: &str,
     text: &str,
 ) -> Result<String, String> {
+    let state = state.into();
+    let manager = state.manager()?;
     let Some(m) = manager else {
         return Ok(text.to_string());
     };
@@ -117,20 +172,29 @@ pub const OUTBOUND_NOTICE_WITHHELD: &str =
 /// Prepare an already-delivered notice for persistence. Only the landing
 /// owner's vault/session receives mappings; the sender is audit metadata.
 /// All errors are replaced here so callers can never fall back to plaintext.
-/// No manager means redaction is disabled. Non-on modes follow the existing
-/// source policy (selective is only active for system prompts).
+/// Only confirmed Disabled or explicit source Off permits plaintext.
+/// Poisoned or unsupported non-redacting modes withhold the restored content.
 pub fn redact_outbound_notice(
-    manager: Option<&Arc<RedactionManager>>,
+    state: impl Into<RedactionState>,
     landing_owner_agent: &str,
     landing_session: &str,
     sending_agent: &str,
     text: &str,
 ) -> String {
+    let state = state.into();
+    let manager = match state.manager() {
+        Ok(manager) => manager,
+        Err(_) => return OUTBOUND_NOTICE_WITHHELD.to_string(),
+    };
     let Some(m) = manager else {
         return text.to_string();
     };
-    if m.source_policy().outbound_notice.mode != duduclaw_redaction::config::SourceMode::On {
+    if m.source_policy().outbound_notice.mode == duduclaw_redaction::config::SourceMode::Off {
         return text.to_string();
+    }
+    // Inherit/selective cannot guarantee a redaction pass for restored text.
+    if m.source_policy().outbound_notice.mode != duduclaw_redaction::config::SourceMode::On {
+        return OUTBOUND_NOTICE_WITHHELD.to_string();
     }
     match redact_text(
         manager,
@@ -215,6 +279,39 @@ mod tests {
     const EMAIL_TEXT: &str = "請寄給 alice@example.com 謝謝";
 
     #[test]
+    fn n1sec_missing_live_manager_distinguishes_boot_poison_from_disabled() {
+        for config in ["[redaction]\nenabled=true\nprofiles=['missing']\n", "[redaction\nenabled=true"] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            let state = current(home.path());
+            assert!(matches!(state, RedactionState::Poisoned));
+            assert_eq!(redact_outbound_notice(&state, "owner", "s", "sender", EMAIL_TEXT), OUTBOUND_NOTICE_WITHHELD);
+            assert!(redact_sub_agent_reply(&state, "owner", "s", "child", EMAIL_TEXT).is_err());
+            for source in [Source::CronContext, Source::UserChannelInput { channel_id: "telegram".into() },
+                Source::SystemPrompt { component: "test".into() }] {
+                assert!(redact_text(&state, "owner", Some("s"), EMAIL_TEXT, &source).is_err());
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        assert!(matches!(current(home.path()), RedactionState::Disabled));
+        std::fs::write(home.path().join("config.toml"), "[redaction]\nenabled=false\n").unwrap();
+        assert!(matches!(current(home.path()), RedactionState::Disabled));
+    }
+
+    #[test]
+    fn n1sec_poison_dominates_manager_and_non_redacting_notice_modes_withhold() {
+        let home = tempfile::tempdir().unwrap();
+        let m = manager(home.path(), "outbound_notice='off'", "");
+        let state = RedactionState::from_status(Some(m), true);
+        assert_eq!(redact_outbound_notice(&state, "owner", "s", "sender", EMAIL_TEXT), OUTBOUND_NOTICE_WITHHELD);
+        for mode in ["inherit", "selective"] {
+            let home = tempfile::tempdir().unwrap();
+            let m = manager(home.path(), &format!("outbound_notice='{mode}'"), "");
+            assert_eq!(redact_outbound_notice(Some(&m), "owner", "s", "sender", EMAIL_TEXT), OUTBOUND_NOTICE_WITHHELD);
+        }
+    }
+
+    #[test]
     fn outbound_notice_redacts_restored_text_under_landing_owner() {
         let tmp = tempfile::tempdir().unwrap();
         let m = manager(tmp.path(), "", "");
@@ -255,12 +352,12 @@ mod tests {
     }
 
     #[test]
-    fn outbound_notice_disabled_and_non_on_modes_pass_through() {
+    fn n1sec_outbound_notice_only_disabled_and_explicit_off_pass_through() {
         assert_eq!(
             redact_outbound_notice(None, "agnes", "telegram:1", "sender", EMAIL_TEXT),
             EMAIL_TEXT,
         );
-        for mode in ["off", "selective", "inherit"] {
+        for mode in ["off"] {
             let tmp = tempfile::tempdir().unwrap();
             let m = manager(tmp.path(), &format!("outbound_notice = \"{mode}\""), "");
             let keys = tmp.path().join("redaction/keys");
