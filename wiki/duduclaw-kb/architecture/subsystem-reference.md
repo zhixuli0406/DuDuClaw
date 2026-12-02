@@ -1,5 +1,26 @@
 # Subsystem reference (developer view)
 
+## v1.87 migration-import schema catalog（M87-A1／S1／U1，2026-12-02，待 gateway 驗證）
+
+`duduclaw-import/src/catalog.rs` 對來源的完整 `sqlite_schema`（含索引、trigger、SQL 定義與欄位順序）比對 pin；未知、缺漏或變更的物件仍拒絕，不以部分表名相符放行。舊 pin 不改寫。v1.87 approvals 新增完整 standing-send DDL，sessions 保留 fresh、v1.80 升級、v1.81 fresh 升級及 v1.81 upgraded 升級四種形狀；users 新增完整 `UserDb` pin，既有來源仍可用舊 pin。辨識 schema 不代表授權讀取其資料。
+
+| 來源物件 | 處置與理由 |
+| --- | --- |
+| approvals.db `standing_send_grants` | 僅辨識、不讀取、不複製、不封存；持續寄送權限必須由新安裝重新建立，與 RM-143 決策帳本相同。其兩個索引、四個 grant triggers 一併精確辨識。 |
+| approvals.db `standing_send_uses` | 僅辨識、不搬移、不封存；舊安裝的寄送資格、使用額度與結果不能成為新安裝收據。其 daily-use 索引、唯一索引及兩個 use triggers 同樣列入完整比對。 |
+| approvals.db `approvals`、RM-143 cards／decisions、`execution_result` | 保持原規則：approval 僅成為失效／待重新確認的提案；cards、decisions、執行結果與帳本均不攜入目標。 |
+| sessions.db `session_messages.notice_kind`、衍生的 `trusted_notice` | 隨可匯入訊息放進歷史 JSON，僅作被引用的對話資料。`trusted_notice` 不是 SQL 欄位，依原讀取規則由 `notice_kind IS NOT NULL` 推導；不設為目標訊息的可信來源旗標。既有 hidden／undone／未送達／user-clear 排除仍生效。`notice_kind` 已存在舊 pin，無須重寫舊 schema。 |
+| sessions.db `message_session_map.session_message_id`／`direction`／`conversation` | M87-S1 三個 nullable 欄位追加進四種 pin；整張 map 仍不讀取、不搬移。這是舊安裝的外部訊息路由與收據，不是新安裝可用的對話綁定。 |
+| users.db `member_template_openings` | 與 department／seat grants 同樣僅辨識、不搬移、不封存；模板開放與保留權限必須重新授權。 |
+| users.db `member_self_created_agents` | 僅辨識、不搬移、不封存；自建員工擁有權與建立來源不能自動授權新安裝。既有 `user_agent_bindings` 仍只產生待確認提案，不從新表額外推導綁定。 |
+| users.db `member_self_create_attempts` | 僅辨識、不搬移、不封存；限流嘗試是安裝本機狀態。兩個 self-create 索引隨完整 pin 比對。 |
+| users.db `chat_link_policy` | 僅辨識、不搬移、不封存；原站啟用狀態、revision 與操作者不構成新站政策，新站使用自己的預設與授權。 |
+| users.db `chat_link_handshakes`／`chat_link_attempts` | 僅辨識、不讀取、不搬移、不封存；不轉移驗證碼、配對證據或限流狀態。原有使用者／binding 提案欄位白名單不擴大。 |
+| execution_sources.db `execution_sources`、`recorded_at`、`execution_sources_age` | 整個檔案與 WAL／SHM 留在來源，不複製、不封存、不產生提案；執行來源收據屬新安裝必須重新取得的資格證據，不加入可讀 SQLite catalog。 |
+| redaction vault v3 `redaction_mappings`（含 `key_gen`／`token_scope`）、`vault_meta`、`user_supplied`、`key_rotation` 與索引 | 整個 vault、金鑰與 sidecars 留在來源，不複製、不封存；密文、還原來源證據與金鑰輪替狀態均綁定原安裝。`root_sources::classify` 在 work-product fallback 前明確排除 `redaction/` 中除 `profiles/` 之外的檔案；profiles 仍走既有政策提案。 |
+
+`GatewayImportWriter` 保持歷史內容先進 inert archive、確認後才能 materialize 的流程；上述被排除的權限表／vault 不進該 archive。未知 SQL 物件、views 或 triggers 不因新增 pin 而放行。gateway 測試維持完整 schema 相等斷言與 RM-143 目標帳本為空斷言，並擴充 standing-send 與 users.db 比對。此交辦未編譯 gateway、未執行 Rust 測試；實際驗收由交辦者執行。
+
 ## 通知落點與寫入（165-P3，實作待驗證）
 
 `conversation_ledger/{landing,write}.rs` 提供 `resolve_landing(home, channel, chat_id, thread_id, sender_agent, sending_agent, registry)` 與 `record_outbound(home, landing, notice)`，供後續發送端接線。`sender_agent` 是實際使用的員工 bot 身分，`sending_agent` 是內容送出者，兩者不能互換。

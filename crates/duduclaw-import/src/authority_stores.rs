@@ -145,10 +145,11 @@ pub(super) fn approvals(input:impl Read,wal:Option<&mut dyn Read>,builder:&mut B
     if let Some(wal)=wal {crate::sqlite::copy_bounded(wal,&temp.path().join("source.db-wal"))?;}
     let mut conn=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     crate::sqlite::harden(&mut conn)?;check_sqlite(&conn)?;
-    // Exact v1.79.3, v1.80.x, v1.81 or v1.86 catalog. The v1.80 decision-lease columns
+    // Exact v1.79.3, v1.80.x, v1.81, v1.86 or v1.87 catalog. The v1.80 decision-lease columns
     // and the v1.81 `employee_incarnation` column are never authorized below;
-    // v1.86 chat-admin receipts, decisions and execution_result are also denied. Only ids and
-    // the authority schema version are read. (The v1.81/v1.86 approvals
+    // v1.86 chat-admin receipts, decisions, execution_result and v1.87 standing-send
+    // grants/uses are also denied. Only ids and
+    // the authority schema version are read. (The v1.81/v1.86/v1.87 approvals
     // catalog maps as V180; only sessions.db yields V181, refused here: fail
     // closed.)
     match crate::catalog::detect(&conn,crate::catalog::Store::Approvals,None)?.version {

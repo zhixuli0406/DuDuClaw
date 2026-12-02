@@ -69,17 +69,40 @@ pub(crate) const APPROVALS_V186_EXECUTION_RESULT: &str = concat!(
     include_str!("approvals-v186.sql"),
     "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n"
 );
+// M87-A1: recognize the complete ledger, including its indexes/triggers, but
+// never read grants or uses. Installation-local authority must be re-established.
+pub(crate) const APPROVALS_V187: &str = concat!(include_str!("approvals-v186.sql"),
+    "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n",
+    include_str!("approvals-standing-send-v187.sql"));
+// M87-S1: receipt columns are routing state, not transferable conversation data.
+// Keep all four column-order histories pinned; notice_kind already exists in
+// every older pin and is carried only as quoted message metadata (never trust).
+pub(crate) const SESSION_V187: &str = concat!(include_str!("session-v185.sql"),
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"));
+pub(crate) const SESSION_V187_UPGRADED: &str = concat!(include_str!("session-v185-upgraded.sql"),
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"));
+pub(crate) const SESSION_V187_FROM_V181: &str = concat!(include_str!("session-v181.sql"),
+    "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\n",
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"));
+pub(crate) const SESSION_V187_FROM_V181_UPGRADED: &str = concat!(include_str!("session-v181-upgraded.sql"),
+    "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\n",
+    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+    include_str!("session-receipts-v187.sql"));
 const MAX_REPORTED: usize = 16;
 
 /// A legacy store with more than one accepted schema version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Store { Sessions, Tasks, Cron, Memory, Approvals, GoogleChatInbox }
+pub enum Store { Sessions, Tasks, Cron, Memory, Approvals, GoogleChatInbox, Users }
 impl Store {
     pub fn file_name(self) -> &'static str {
         match self {
             Self::Sessions => "sessions.db", Self::Tasks => "tasks.db", Self::Cron => "cron_tasks.db",
             Self::Memory => "memory.db", Self::Approvals => "approvals.db",
             Self::GoogleChatInbox => "googlechat_inbox.db",
+            Self::Users => "users.db",
         }
     }
 }
@@ -101,8 +124,8 @@ impl Catalog {
         Catalog { version, sql, label: match version { SchemaVersion::V1793 => "v1.79.3", SchemaVersion::V180 => "v1.80.x", SchemaVersion::V181 => "v1.81" } }
     }
 }
-// Ordered oldest first; adding a release means a new catalog file, a new
-// variant and its own mapping in every reader (the matches are exhaustive).
+// Ordered oldest first; every new shape needs an exact pin. A new reader
+// mapping needs a version variant; additive unread fields retain the old mapping.
 // Sessions v1.81 = v1.80.x plus the RM-173 `sessions.archive_reason` and
 // `sessions.user_cleared_at` columns and the `session_migrations` marker
 // table, in two pinned shapes: a fresh store (the columns after
@@ -115,14 +138,18 @@ impl Catalog {
 // Sessions v1.82 = either v1.81 shape plus the gateway-owned
 // `schedule_origin_proofs` table, which the reader never reads (its
 // authorizer denies it), so both map as V181.
-static SESSIONS: [Catalog; 10] = [Catalog::new(SchemaVersion::V1793, SESSION_V1793), Catalog::new(SchemaVersion::V180, SESSION_V180),
+static SESSIONS: [Catalog; 14] = [Catalog::new(SchemaVersion::V1793, SESSION_V1793), Catalog::new(SchemaVersion::V180, SESSION_V180),
     Catalog::new(SchemaVersion::V181, SESSION_V181), Catalog::new(SchemaVersion::V181, SESSION_V181_UPGRADED),
     Catalog { version: SchemaVersion::V181, sql: SESSION_V182, label: "v1.82" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V182_UPGRADED, label: "v1.82" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V185, label: "v1.85" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V185_UPGRADED, label: "v1.85" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V185_FROM_V181, label: "v1.85" },
-    Catalog { version: SchemaVersion::V181, sql: SESSION_V185_FROM_V181_UPGRADED, label: "v1.85" }];
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V185_FROM_V181_UPGRADED, label: "v1.85" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187, label: "v1.87" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187_UPGRADED, label: "v1.87" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187_FROM_V181, label: "v1.87" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V187_FROM_V181_UPGRADED, label: "v1.87" }];
 // Tasks: the v1.81 catalog is the v1.80.x one plus the `task_store_markers`
 // table of the goal-creator backfill. It has no readable content for the
 // importer (the authorizer denies that table), so it maps as V180.
@@ -142,10 +169,11 @@ static MEMORY: [Catalog; 2] = [Catalog::new(SchemaVersion::V1793, MEMORY_V1793),
 // column; the reader never authorizes it, so it maps as V180.
 // v1.86 adds installation-local receipts and decisions, never authorized for reading.
 // Execution results also stay on the source; both exact v1.86 shapes map as V180.
-static APPROVALS: [Catalog; 5] = [Catalog::new(SchemaVersion::V1793, APPROVALS_V1793), Catalog::new(SchemaVersion::V180, APPROVALS_V180),
+static APPROVALS: [Catalog; 6] = [Catalog::new(SchemaVersion::V1793, APPROVALS_V1793), Catalog::new(SchemaVersion::V180, APPROVALS_V180),
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V181, label: "v1.81" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V186, label: "v1.86" },
-    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V186_EXECUTION_RESULT, label: "v1.86" }];
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V186_EXECUTION_RESULT, label: "v1.86" },
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187, label: "v1.87" }];
 // Recovery state is fingerprinted for schema inventory, never imported or replayed.
 const GOOGLECHAT_INBOX_V182: &str = include_str!("googlechat-inbox-v182.sql");
 const GOOGLECHAT_INBOX_V183_V1: &str = concat!(include_str!("googlechat-inbox-v182.sql"), include_str!("googlechat-placeholders-v183.sql"));
@@ -155,11 +183,20 @@ static GOOGLECHAT_INBOX: [Catalog; 3] = [
     Catalog { version: SchemaVersion::V181, sql: GOOGLECHAT_INBOX_V183_V1, label: "v1.83" },
     Catalog { version: SchemaVersion::V181, sql: GOOGLECHAT_INBOX_V183, label: "v1.83" },
 ];
+// M87-U1 / 028-P16: recognize self-create tables and chat-link policy without
+// authorizing reads. Like department/seat grants, openings and ownership must
+// be confirmed afresh; attempts, handshakes and policy state are not archived.
+// Existing users and bindings still produce only inactive authority proposals.
+static USERS: [Catalog; 2] = [
+    Catalog::new(SchemaVersion::V1793, include_str!("users-v1793.sql")),
+    Catalog { version: SchemaVersion::V1793, sql: include_str!("users-v187.sql"), label: "v1.87" },
+];
 fn catalogs(store: Store) -> &'static [Catalog] {
     match store {
         Store::Sessions => &SESSIONS, Store::Tasks => &TASKS, Store::Cron => &CRON,
         Store::Memory => &MEMORY, Store::Approvals => &APPROVALS,
         Store::GoogleChatInbox => &GOOGLECHAT_INBOX,
+        Store::Users => &USERS,
     }
 }
 
