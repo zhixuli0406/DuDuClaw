@@ -1148,7 +1148,7 @@ async fn process_line_events(
 
                 // Commands and approval-card verbs have already been handled.
                 let input_text = input_with_quoted_message(&state.ctx.home_dir, &session_id,
-                    &input_text, msg.quoted_message_id.as_deref());
+                    &input_text, msg.quoted_message_id.as_deref()).await;
 
                 #[cfg(test)]
                 if let Some(job) =
@@ -1330,9 +1330,9 @@ async fn process_line_events(
     .await
 }
 
-fn input_with_quoted_message(home: &Path, conversation: &str, input: &str, quoted_id: Option<&str>) -> String {
+async fn input_with_quoted_message(home: &Path, conversation: &str, input: &str, quoted_id: Option<&str>) -> String {
     match quoted_id {
-        Some(id) => format!("{}\n\n{input}", crate::conversation_ledger::quote::quoted_context(home, "line", conversation, id)),
+        Some(id) => format!("{}\n\n{input}", crate::conversation_ledger::quote::quoted_context(home, "line", conversation, id).await),
         None => input.to_owned(),
     }
 }
@@ -1861,15 +1861,15 @@ mod quote_context_tests {
         let manager = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
         manager.get_or_create("line:U1", "bot").await.unwrap();
         let row = manager.append_message_with_id("line:U1", "assistant", "較早的回覆", 0).await.unwrap();
-        crate::conversation_ledger::quote::record_reply(home.path(), "line", "line:U1", "quoted-1", row);
+        crate::conversation_ledger::quote::record_reply(home.path(), "line", "line:U1", "quoted-1", row).await;
         let payload: LineMessage = serde_json::from_value(serde_json::json!({
             "type":"text", "id":"in-1", "text":"這個不急", "quotedMessageId":"quoted-1"
         })).unwrap();
-        let context = input_with_quoted_message(home.path(), "line:U1", payload.text.as_deref().unwrap(), payload.quoted_message_id.as_deref());
+        let context = input_with_quoted_message(home.path(), "line:U1", payload.text.as_deref().unwrap(), payload.quoted_message_id.as_deref()).await;
         assert!(context.contains("較早的回覆"));
         assert!(context.ends_with("這個不急"));
-        assert_eq!(input_with_quoted_message(home.path(), "line:U1", "普通訊息🙂", None), "普通訊息🙂");
-        assert_eq!(input_with_quoted_message(home.path(), "line:U2", "追問", Some("quoted-1")),
+        assert_eq!(input_with_quoted_message(home.path(), "line:U1", "普通訊息🙂", None).await, "普通訊息🙂");
+        assert_eq!(input_with_quoted_message(home.path(), "line:U2", "追問", Some("quoted-1")).await,
             "〔使用者引用了一則較早的訊息，內容無法取得〕\n\n追問");
     }
 }

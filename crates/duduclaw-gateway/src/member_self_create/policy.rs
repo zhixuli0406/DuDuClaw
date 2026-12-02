@@ -16,6 +16,7 @@ use toml::{Table, Value};
 use crate::company_templates::{CompanyTemplate, MAX_TEXT};
 
 pub(crate) mod staging;
+pub(crate) mod update;
 
 /// G2/G4: authority grants forced off in assessment, application and verification.
 /// Restrictions such as native_sandbox and scoped_tools must survive unchanged.

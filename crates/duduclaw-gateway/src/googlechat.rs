@@ -1530,7 +1530,7 @@ async fn deliver_reply(
         };
         match result {
             Ok(id) => {
-                if let Some(id) = id.as_deref() { crate::conversation_ledger::quote::record_current_reply(id); }
+                if let Some(id) = id.as_deref() { crate::conversation_ledger::quote::record_current_reply(id).await; }
                 crate::channel_reply::group_buffer::delivered(chunk, id.as_deref()).await;
             }
             Err(status) => {

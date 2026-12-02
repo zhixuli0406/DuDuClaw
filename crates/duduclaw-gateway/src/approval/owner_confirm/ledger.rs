@@ -17,6 +17,10 @@ impl Surface {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecidedBy { user_id: String, surface: Surface }
+impl DecidedBy {
+    pub(crate) fn user_id(&self) -> &str { &self.user_id }
+    pub(crate) fn surface(&self) -> Surface { self.surface }
+}
 impl FromStr for DecidedBy {
     type Err = &'static str;
     fn from_str(value: &str) -> Result<Self, Self::Err> {

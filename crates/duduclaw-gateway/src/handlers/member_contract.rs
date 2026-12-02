@@ -22,21 +22,6 @@ pub struct MemberContractMethod {
 
 pub const MEMBER_CONTRACT_METHODS: &[MemberContractMethod] = &[
     MemberContractMethod {
-        name: "me.approvals.list", since: "1.87.0", kind: MemberContractKind::Read,
-        summary_en: "List pending owner confirmations in an authenticated JWT session",
-        key_fields: &["approvals"],
-    },
-    MemberContractMethod {
-        name: "me.approvals.get", since: "1.87.0", kind: MemberContractKind::Read,
-        summary_en: "Read an eligible owner confirmation and its digest",
-        key_fields: &["id", "status", "digest", "display"],
-    },
-    MemberContractMethod {
-        name: "me.approvals.decide", since: "1.87.0", kind: MemberContractKind::Write,
-        summary_en: "Decide one's own eligible confirmation in an authenticated JWT session",
-        key_fields: &[],
-    },
-    MemberContractMethod {
         name: "users.me", since: "1.85.0", kind: MemberContractKind::Read,
         summary_en: "Read the signed-in account and direct bindings",
         // Department grants are always empty for member-key authentication.

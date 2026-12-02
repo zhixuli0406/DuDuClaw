@@ -612,13 +612,11 @@ async fn record_group_messages(messages: &[serde_json::Value], receipt: Option<s
         let id = receipt.as_ref().and_then(|v| v.get("sentMessages"))
             .and_then(|v| v.get(index)).and_then(|v| v.get("id")).and_then(|v| v.as_str());
         if let Some(id) = id {
-            let _ = QUOTE_RECEIPT.try_with(|target| {
-                if let Some((home, conversation, row, count)) = target {
-                    if index < *count {
-                        crate::conversation_ledger::quote::record_reply(home, "line", conversation, id, *row);
-                    }
+            if let Ok(Some((home, conversation, row, count))) = QUOTE_RECEIPT.try_with(Clone::clone) {
+                if index < count {
+                    crate::conversation_ledger::quote::record_reply(&home, "line", &conversation, id, row).await;
                 }
-            });
+            }
         }
         crate::channel_reply::group_buffer::delivered(
             &crate::channel_reply::group_buffer::payload_text(message), id).await;
@@ -640,8 +638,8 @@ mod quote_receipt_tests {
         let receipt = Some(serde_json::json!({"sentMessages":[{"id":"answer"},{"id":"footer"}]}));
         QUOTE_RECEIPT.scope(Some((home.path().to_owned(), "line:U1".into(), id, 1)),
             record_group_messages(&messages, receipt)).await;
-        assert_eq!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", "answer").unwrap().text, "已送出的回答");
-        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", "footer").is_none());
-        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U2", "answer").is_none());
+        assert_eq!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", "answer").await.unwrap().text, "已送出的回答");
+        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U1", "footer").await.is_none());
+        assert!(crate::conversation_ledger::quoted(home.path(), "line", "line:U2", "answer").await.is_none());
     }
 }

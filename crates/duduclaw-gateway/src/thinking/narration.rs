@@ -27,7 +27,8 @@ pub(super) struct NarrationState {
 
 /// Unlike thinking's status fallback, an invalid display setting cannot
 /// authorize narration text. Missing keys retain their documented defaults;
-/// missing/unreadable files and invalid section types deny.
+/// missing config/agent files, unreadable files and invalid section types deny.
+/// An absent optional CONTRACT.toml has the runtime's empty-contract meaning.
 fn display_level(table: &toml::Table, section: &str, key: &str) -> Result<SinkLevel, ()> {
     let Some(section) = table.get(section) else { return Ok(SinkLevel::Summary); };
     let section = section.as_table().ok_or(())?;
@@ -67,8 +68,11 @@ fn load_rules(home: &Path, agent_id: &str) -> Result<DisplayRules, ()> {
     let global = read_table(&home.join("config.toml"))?;
     let dir = home.join("agents").join(agent_id);
     let agent = read_table(&dir.join("agent.toml"))?;
-    let contract_text = std::fs::read_to_string(dir.join("CONTRACT.toml")).map_err(|_| ())?;
-    let contract = toml::from_str(&contract_text).map_err(|_| ())?;
+    let contract = match std::fs::read_to_string(dir.join("CONTRACT.toml")) {
+        Ok(text) => toml::from_str(&text).map_err(|_| ())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(_) => return Err(()),
+    };
     let ceiling = display_level(&global, "thinking", "display")?
         .min(display_level(&agent, "model", "show_thinking")?);
     Ok(DisplayRules {

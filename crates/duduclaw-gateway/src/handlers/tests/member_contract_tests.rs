@@ -215,3 +215,12 @@ fn drive_confirmation_contract_is_browser_only_since_1_86() {
         assert!(super::super::member_contract::member_key_method(method).is_none());
     }
 }
+
+#[test]
+fn owner_confirmation_methods_are_outside_member_key_contract() {
+    for method in ["me.approvals.list", "me.approvals.get", "me.approvals.decide"] {
+        assert!(!super::super::member_contract::MEMBER_CONTRACT_METHODS.iter()
+            .any(|entry| entry.name == method));
+        assert!(super::super::member_contract::member_key_method(method).is_none());
+    }
+}

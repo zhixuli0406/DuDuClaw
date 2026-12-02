@@ -15,6 +15,9 @@ draft; they have not been executed as part of its authoring.
 This contract describes member dashboard RPCs. Personal API keys use a restricted
 subset of this table, described in the authentication section below; existing
 ACL checks still apply. Account credential operations remain browser-only.
+The JWT-only owner-confirmation methods `me.approvals.list`, `me.approvals.get`
+and `me.approvals.decide` are outside this compatibility table and are not
+available to personal API keys.
 
 ## Transport and authentication
 
