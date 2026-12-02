@@ -18,6 +18,144 @@ fn generation(db: &UserDb) -> u64 {
     db.acl_generation().unwrap()
 }
 
+#[test]
+fn manager_change_preview_rolls_back_and_matches_committed_grants() {
+    let (db, _t) = test_db();
+    let o = org(&db);
+    let next = person(&db, "next", UserRole::Manager);
+    record_personal(&db, "private", &o.emp1);
+    let before = db.get_user(&o.lead).unwrap().unwrap();
+    let before_generation = generation(&db);
+    let audits: i64 = db.conn().query_row("SELECT COUNT(*) FROM auth_audit_log", [], |r| r.get(0)).unwrap();
+    let preview = db.manager_change_preview(&o.lead, Some(Some(&next)), Some(Some("研發")), true).unwrap();
+    assert_eq!(db.get_user(&o.lead).unwrap().unwrap(), before);
+    assert_eq!(generation(&db), before_generation);
+    assert_eq!(db.conn().query_row("SELECT COUNT(*) FROM auth_audit_log", [], |r| r.get::<_, i64>(0)).unwrap(), audits);
+    assert_eq!(preview.call_access.gained.len(), 1);
+    assert_eq!(preview.call_access.gained[0], PreviewCallAccess {
+        user_id: next.clone(), agent_name: "sales".into(), level: AccessLevel::Operator,
+    });
+    assert_eq!(preview.call_access.lost[0].user_id, o.mgr);
+    assert_eq!(preview.history_oversight.gained, vec![PreviewHistoryAccess {
+        viewer_user_id: next.clone(), user_id: o.emp1.clone(), agent_name: "sales".into(),
+    }]);
+    assert_eq!(preview.history_oversight.lost.len(), 1);
+    assert_eq!(preview.department.after.as_deref(), Some("研發"));
+    db.apply_user_update_as(Some(&next), &o.lead, &crate::UserUpdate {
+        manager: Some(Some(&next)), department: Some(Some("研發")),
+        preview_digest: Some(&preview.digest), ..Default::default()
+    }).unwrap();
+    let actual = db.effective_access(&next).unwrap().unwrap();
+    assert_eq!(actual.team.len(), preview.call_access.gained.len());
+    assert_eq!(actual.team["sales"].level, preview.call_access.gained[0].level);
+    assert!(!db.effective_access(&o.mgr).unwrap().unwrap().team.contains_key("sales"));
+    assert_eq!(db.overseen_reports(&next, "sales").unwrap()[0].user_id, o.emp1);
+    assert!(db.overseen_reports(&o.mgr, "sales").unwrap().is_empty());
+    let detail: String = db.conn().query_row("SELECT detail FROM auth_audit_log WHERE action='user.set_manager' AND target=?1",
+        [&o.lead], |r| r.get(0)).unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["preview_digest"], preview.digest);
+}
+
+#[test]
+fn manager_change_preview_binding_race_refuses_entire_update_and_legacy_still_works() {
+    let (db, _t) = test_db();
+    let o = org(&db);
+    let preview = db.manager_change_preview(&o.emp1, Some(None), None, true).unwrap();
+    db.bind_agent(&o.other, "new-binding", AccessLevel::Viewer).unwrap();
+    let before = db.get_user(&o.emp1).unwrap().unwrap();
+    let before_generation = generation(&db);
+    let update = crate::UserUpdate {
+        manager: Some(None), display_name: Some("must-not-land"),
+        preview_digest: Some(&preview.digest), ..Default::default()
+    };
+    assert_eq!(db.apply_user_update(&o.emp1, &update), Err(crate::UserWriteError::Org(OrgError::PreviewStale)));
+    assert_eq!(db.get_user(&o.emp1).unwrap().unwrap(), before);
+    assert_eq!(generation(&db), before_generation);
+    db.apply_user_update(&o.emp1, &crate::UserUpdate { preview_digest: None, ..update }).unwrap();
+    assert_eq!(db.get_user(&o.emp1).unwrap().unwrap().manager_user_id, None);
+}
+
+#[test]
+fn manager_change_preview_binds_target_fields_user_and_timestamp() {
+    let (db, _t) = test_db();
+    let o = org(&db);
+    let preview = db.manager_change_preview(&o.emp1, None, Some(Some("sales")), false).unwrap();
+    assert!(!preview.history_oversight.enabled);
+    assert!(preview.history_oversight.gained.is_empty());
+    assert!(preview.history_oversight.lost.is_empty());
+    assert!(preview.call_access.gained.is_empty());
+    for (user, manager, department) in [
+        (o.emp1.as_str(), None, Some(Some("other"))),
+        (o.emp1.as_str(), Some(None), Some(Some("sales"))),
+        (o.emp2.as_str(), None, Some(Some("sales"))),
+    ] {
+        assert_eq!(db.apply_user_update(user, &crate::UserUpdate {
+            manager, department, preview_digest: Some(&preview.digest), ..Default::default()
+        }), Err(crate::UserWriteError::Org(OrgError::PreviewStale)));
+    }
+    db.update_user(&o.emp1, Some("new name"), None, None).unwrap();
+    assert_eq!(db.apply_user_update(&o.emp1, &crate::UserUpdate {
+        department: Some(Some("sales")), preview_digest: Some(&preview.digest), ..Default::default()
+    }), Err(crate::UserWriteError::Org(OrgError::PreviewStale)));
+    let preview = db.manager_change_preview(&o.emp1, None, Some(Some("sales")), false).unwrap();
+    db.apply_user_update(&o.emp1, &crate::UserUpdate {
+        department: Some(Some(" sales ")), preview_digest: Some(&preview.digest), ..Default::default()
+    }).unwrap();
+    let clear = db.manager_change_preview(&o.emp1, None, Some(None), false).unwrap();
+    assert_eq!(clear.department.before.as_deref(), Some("sales"));
+    assert_eq!(clear.department.after, None);
+}
+
+#[test]
+fn manager_change_preview_cycle_role_depth_errors_preserve_state() {
+    let (db, _t) = test_db();
+    let o = org(&db);
+    let before_generation = generation(&db);
+    assert_eq!(db.manager_change_preview(&o.mgr, Some(Some(&o.lead)), None, true).unwrap_err(), OrgError::Cycle);
+    assert_eq!(db.manager_change_preview(&o.emp1, Some(Some(&o.emp2)), None, true).unwrap_err(), OrgError::ManagerRoleTooLow);
+    assert_eq!(db.manager_change_preview(&o.emp1, Some(Some("missing")), None, true).unwrap_err(), OrgError::ManagerNotFound);
+    assert_eq!(generation(&db), before_generation);
+    let mut parent = o.emp2.clone();
+    db.update_user(&parent, None, Some(UserRole::Manager), None).unwrap();
+    for i in 0..6 {
+        let child = person(&db, &format!("deep-{i}"), UserRole::Manager);
+        db.set_manager(&child, Some(&parent)).unwrap();
+        parent = child;
+    }
+    assert_eq!(db.manager_change_preview(&o.emp1, Some(Some(&parent)), None, true).unwrap_err(), OrgError::TooDeep);
+}
+
+#[test]
+fn manager_change_preview_unreadable_state_and_failed_audit_deny() {
+    let (db, _t) = test_db();
+    let o = org(&db);
+    let before = db.get_user(&o.emp1).unwrap().unwrap();
+    let preview = db.manager_change_preview(&o.emp1, Some(None), None, true).unwrap();
+    db.conn().execute_batch("CREATE TRIGGER refuse_preview_audit BEFORE INSERT ON auth_audit_log BEGIN SELECT RAISE(ABORT, 'unwritable audit'); END;").unwrap();
+    assert!(db.apply_user_update(&o.emp1, &crate::UserUpdate {
+        manager: Some(None), preview_digest: Some(&preview.digest), ..Default::default()
+    }).is_err());
+    assert_eq!(db.get_user(&o.emp1).unwrap().unwrap(), before);
+    db.conn().execute("DELETE FROM auth_meta WHERE key='acl_generation'", []).unwrap();
+    assert!(db.manager_change_preview(&o.emp1, Some(None), None, true).is_err());
+    assert!(db.apply_user_update(&o.emp1, &crate::UserUpdate {
+        manager: Some(None), preview_digest: Some(&preview.digest), ..Default::default()
+    }).is_err());
+    assert_eq!(db.get_user(&o.emp1).unwrap().unwrap(), before);
+}
+
+#[test]
+fn manager_change_preview_unreadable_personal_mirror_and_binding_deny() {
+    let (db, _t) = test_db();
+    let o = org(&db);
+    db.conn().execute("UPDATE user_agent_bindings SET access_level='corrupt' WHERE user_id=?1", [&o.emp1]).unwrap();
+    assert!(db.manager_change_preview(&o.emp1, Some(None), None, true).is_err());
+    db.conn().execute("UPDATE user_agent_bindings SET access_level='owner' WHERE user_id=?1", [&o.emp1]).unwrap();
+    db.conn().execute("ALTER TABLE isolation_personal_agents RENAME TO unavailable_personal_mirror", []).unwrap();
+    assert!(db.manager_change_preview(&o.emp1, Some(None), None, true).is_err());
+}
+
 /// admin; mgr (Manager); lead (Manager, under mgr); emp1 (under lead, sales
 /// Owner); emp2 (under mgr, hr Viewer); other (finance Owner, no manager).
 struct Org {

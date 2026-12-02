@@ -105,6 +105,114 @@ info:
     name: Proprietary
 
 paths:
+  /rpc/users.manager_change_preview:
+    post:
+      summary: Preview a member's manager or department change (Enterprise, Admin)
+      description: |
+        RM-215 P4. Dashboard RPC only; member API keys are not allowed.
+        Supply at least one of manager_user_id and department. An absent key
+        leaves the field unchanged; null or an empty string clears it. Strings
+        are trimmed. Uses the same manager validation as users.update (active
+        Manager/Admin, no cycles, at most eight people in a reporting chain).
+        Simulates the change in one SQLite transaction and rolls back; users,
+        timestamps, audit records and acl_generation are unchanged.
+        call_access compares derived team grants for the old and new manager
+        chains. A level change appears as a lost old level and a gained new
+        level; a change of via-user/depth alone is not an access change.
+        Personal AI employees are excluded. history_oversight lists only
+        viewer/member/AI relationships, never conversation content. When the
+        team-history setting is disabled, both history arrays are empty.
+        Missing, unreadable or malformed settings/database state refuse the
+        preview; a valid config with no people.manager_team_history key uses
+        the existing enabled default.
+        The SHA-256 digest binds the user, normalized target fields (including
+        which fields were supplied), updated_at and acl_generation. Submit
+        the same placement fields and this digest to users.update.
+        Person placement does not change AI reports_to, AI department,
+        delegation_policy, ownership or frozen agent configuration fields.
+        AI placement continues through org.apply_change (Admin) or
+        org.propose_change (Manager); drag-to-transfer ownership is unsupported.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id]
+              anyOf:
+                - required: [manager_user_id]
+                - required: [department]
+              properties:
+                user_id: {type: string, minLength: 1, maxLength: 256}
+                manager_user_id: {type: [string, 'null'], maxLength: 128}
+                department: {type: [string, 'null'], description: 'Non-empty department names use the existing 64-byte validation.'}
+      responses:
+        '200':
+          description: WsFrame payload on success; coded error on refusal (manager_cycle, manager_too_deep, manager_role, manager_inactive, manager_not_found, user_not_found, invalid_setting, internal_error).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [digest, call_access, history_oversight, department]
+                properties:
+                  digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+                  call_access:
+                    type: object
+                    required: [gained, lost]
+                    properties:
+                      gained: {type: array, items: {$ref: '#/components/schemas/ManagerPreviewCallAccess'}}
+                      lost: {type: array, items: {$ref: '#/components/schemas/ManagerPreviewCallAccess'}}
+                  history_oversight:
+                    type: object
+                    required: [enabled, gained, lost]
+                    properties:
+                      enabled: {type: boolean}
+                      gained: {type: array, items: {$ref: '#/components/schemas/ManagerPreviewHistoryAccess'}}
+                      lost: {type: array, items: {$ref: '#/components/schemas/ManagerPreviewHistoryAccess'}}
+                  department:
+                    type: object
+                    required: [before, after, approval_routing_note]
+                    properties:
+                      before: {type: [string, 'null']}
+                      after: {type: [string, 'null']}
+                      approval_routing_note: {type: string, description: 'Department changes affect installation approval routing, not department-manager grants or AI delegation.'}
+  /rpc/users.update:
+    post:
+      summary: Update a member atomically (Enterprise, Admin)
+      description: |
+        All supplied fields commit together or none do. Graph placement edits
+        must first call users.manager_change_preview and carry preview_digest;
+        legacy member-page updates may omit it. With a digest, at least one
+        placement field is required and role must be changed separately.
+        Digest comparison runs inside the write transaction before any field
+        is changed. A changed target, updated_at or acl_generation returns
+        manager_preview_stale and leaves the entire request unapplied. Refresh
+        the preview before confirming again. Unreadable history settings also
+        refuse a preview-backed submit. Department writes increment the ACL
+        generation as well as manager writes. user.update and, when supplied,
+        user.set_manager audit entries commit in the same transaction, including
+        the placement before/after values and preview_digest (null for legacy
+        requests). An audit failure rolls back the update.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id]
+              properties:
+                user_id: {type: string, minLength: 1, maxLength: 256}
+                display_name: {type: string}
+                role: {type: string, enum: [employee, manager, admin]}
+                password: {type: string, writeOnly: true}
+                manager_user_id: {type: [string, 'null']}
+                department: {type: [string, 'null']}
+                preview_digest: {type: string, pattern: '^[0-9a-fA-F]{64}$'}
+      responses:
+        '200':
+          description: 'WsFrame payload {status: updated}, or a coded error including manager_preview_stale. No partial writes.'
   /api/login:
     post:
       summary: 密碼登入（MFA 第一階段）
@@ -3440,6 +3548,20 @@ paths:
 
 components:
   schemas:
+    ManagerPreviewCallAccess:
+      type: object
+      required: [user_id, agent_name, level]
+      properties:
+        user_id: {type: string, description: Manager or Admin on an affected reporting chain.}
+        agent_name: {type: string}
+        level: {type: string, enum: [viewer, operator]}
+    ManagerPreviewHistoryAccess:
+      type: object
+      required: [viewer_user_id, user_id, agent_name]
+      properties:
+        viewer_user_id: {type: string}
+        user_id: {type: string, description: Active subordinate whose conversation history can be overseen.}
+        agent_name: {type: string}
     EmptyParams:
       type: object
       description: No parameters required

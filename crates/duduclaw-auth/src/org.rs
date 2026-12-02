@@ -39,6 +39,7 @@ pub const MANAGER_ROLE: &str = "manager_role";
 pub const MANAGER_HAS_REPORTS: &str = "manager_has_reports";
 pub const MANAGER_NOT_FOUND: &str = "manager_not_found";
 pub const MANAGER_INACTIVE: &str = "manager_inactive";
+pub const MANAGER_PREVIEW_STALE: &str = "manager_preview_stale";
 pub const TRANSFER_TARGET_INVALID: &str = "transfer_target_invalid";
 pub const PERSONAL_EMPLOYEE_HANDOVER: &str = "personal_employee_handover_required";
 
@@ -49,6 +50,7 @@ pub enum OrgError {
     SelfManager,
     ManagerNotFound,
     ManagerInactive,
+    PreviewStale,
     ManagerRoleTooLow,
     Cycle,
     TooDeep,
@@ -70,6 +72,7 @@ impl OrgError {
             Self::SelfManager | Self::Cycle => MANAGER_CYCLE,
             Self::ManagerNotFound => MANAGER_NOT_FOUND,
             Self::ManagerInactive => MANAGER_INACTIVE,
+            Self::PreviewStale => MANAGER_PREVIEW_STALE,
             Self::ManagerRoleTooLow => MANAGER_ROLE,
             Self::TooDeep => MANAGER_TOO_DEEP,
             Self::HasReports => MANAGER_HAS_REPORTS,
@@ -97,6 +100,11 @@ impl From<String> for OrgError {
         Self::Db(e)
     }
 }
+
+#[path = "org_preview.rs"]
+mod preview;
+pub use preview::{ManagerChangePreview, PreviewCallAccess, PreviewChanges, PreviewDepartment, PreviewHistoryAccess, PreviewHistoryOversight};
+pub(crate) use preview::manager_change_digest_on;
 
 /// Access to an agent that comes from a subordinate's binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
