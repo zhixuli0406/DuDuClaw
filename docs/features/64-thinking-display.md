@@ -4,15 +4,17 @@ When you send a message in the dashboard WebChat, the reply area shows that the 
 
 Other languages: [繁體中文](zh-TW/64-thinking-display.md) · [日本語](ja-JP/64-thinking-display.md)
 
-## Work process (outbound gate groundwork)
+## Work process
 
-The gateway now has an outbound gate for explanations written between tool calls. Claude CLI, Codex and OpenAI-compatible / Direct-API tool-loop producers are not connected yet; this change does not add a visible timeline or save process text.
+The Codex producer now sends explanations written between tool calls through the shared narration outbound gate and command steps through the turn sink. The narration producers for Claude CLI and OpenAI-compatible / Direct-API tool loops are not connected yet. This change does not add a visible timeline or save process text.
 
 Only signed-in dashboard WebChat turns may receive explanations. Both `summary` and `status` allow them; `off` hides them. The answering employee's `show_thinking` can only narrow this, including an employee called with `@`. Widget visitors, public customer-service visitors, messaging apps (even senders allowed thinking summaries), ACP and internal sessions never receive narration.
 
 Before forwarding, the gateway uses the thinking-text sanitizer: redaction tokens become masked placeholders (`〔已遮蔽〕`), never restored values; enabled redaction rules run and secret-shaped values are always masked. The complete segment is checked against guardrails and CONTRACT before shortening. A refused segment has no text and is marked `withheld`; the audit records only rule names prefixed with `narration:`. Later segments are checked independently.
 
 Explanations are capped at 1,000 Unicode characters per segment and 6,000 per turn. A segment exceeding the remaining turn budget carries no text, with `truncated = true` and `withheld = false`. The gate requires readable, valid `config.toml`, answering-employee `agent.toml` and `CONTRACT.toml`; absent display keys retain defaults, but missing files, invalid display/rule types or gate errors never authorize text. Gate errors are hidden and use a fixed audit code where an employee identity is available. The frame preserves truncation separately from safety withholding.
+
+Completed Codex reasoning summaries are reported as each JSONL line arrives, with usage added after execution without replaying summaries. Command steps are forwarded independently of the thinking-text display level. Without a turn sink these process events do nothing. The ordered timeline UI is a separate work package.
 
 ## What you see in WebChat
 

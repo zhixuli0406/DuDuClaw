@@ -48,6 +48,27 @@ async fn emit_and_policy_are_no_ops_outside_a_turn() {
     ));
     assert_eq!(policy(), ThinkingPolicy::INACTIVE);
     assert!(!policy().wants_live());
+    emit_step(crate::channel_reply::StepEvent {
+        phase: crate::channel_reply::StepPhase::Start,
+        tool: "shell".into(), summary: Some("ls".into()), depth: 0, ts_ms: 1,
+    });
+}
+
+#[tokio::test]
+async fn sink_steps_forward_unchanged_at_every_thinking_level() {
+    let home = tempfile::tempdir().unwrap();
+    for level in [SinkLevel::Off, SinkLevel::Signal, SinkLevel::Status, SinkLevel::Summary] {
+        let (cb, got) = capture();
+        let (_, sink) = install(Some(ThinkingPolicy { level, ..summary_policy() }), Some(cb), sink_ctx(home.path()));
+        let step = crate::channel_reply::StepEvent {
+            phase: crate::channel_reply::StepPhase::Start,
+            tool: "shell".into(), summary: Some("查詢📁".into()), depth: 0, ts_ms: 7,
+        };
+        scope_turn(sink, async { emit_step(step.clone()); }).await;
+        let events = got.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], ProgressEvent::Step(ev) if ev == &step));
+    }
 }
 
 #[tokio::test]

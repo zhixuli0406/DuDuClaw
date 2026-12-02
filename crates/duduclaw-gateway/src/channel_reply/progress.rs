@@ -223,7 +223,7 @@ pub(super) fn matched_custom_slug<'a>(invoked: &str, approved: &'a HashSet<Strin
 /// falls back to a compact comma-joined key list. Uses
 /// [`duduclaw_core::truncate_chars`] — never raw byte slicing (project
 /// convention 1: `&s[..n]` panics mid-char on CJK/emoji input).
-pub(super) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> {
+pub(crate) fn summarize_tool_input(block: &serde_json::Value) -> Option<String> {
     let input = block.get("input")?;
     for key in &[
         "file_path",

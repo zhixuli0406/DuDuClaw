@@ -1156,6 +1156,8 @@ tokio::task_local! { static CODEX_IDLE_TIMEOUT: u64; }
 
 #[derive(Default)]
 struct CodexOutput {
+    reasoning: Option<crate::thinking::Recorder>,
+    reasoning_tokens: Option<u64>,
     idle: Option<crate::work_outcome::IdleWatch>,
     terminal_at: Option<tokio::time::Instant>,
     stdout: Vec<u8>,
@@ -1174,6 +1176,53 @@ struct CodexOutput {
 }
 
 impl CodexOutput {
+    /// Observe only known process-event shapes; answer parsing stays separate.
+    fn process_event(&mut self, event: &CodexEvent) {
+        use crate::channel_reply::{StepEvent, StepPhase};
+        if event.event_type == "turn.completed" {
+            if let Some(tokens) = event.extra.pointer("/usage/reasoning_output_tokens")
+                .and_then(serde_json::Value::as_u64)
+            {
+                self.reasoning_tokens = Some(tokens);
+            }
+            return;
+        }
+        let Some(item) = event.extra.get("item") else { return; };
+        let kind = item.get("type").and_then(serde_json::Value::as_str);
+        match (event.event_type.as_str(), kind) {
+            ("item.completed", Some("agent_message"))
+                if item.get("phase").and_then(serde_json::Value::as_str) == Some("commentary")
+                    || item.get("channel").and_then(serde_json::Value::as_str) == Some("analysis") =>
+            {
+                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    // 174-P3 owns this outbound gate; never forward raw narration.
+                    crate::thinking::emit_narration(text, "codex");
+                }
+            }
+            ("item.completed", Some("reasoning")) => {
+                let text = item.get("text").and_then(serde_json::Value::as_str).unwrap_or_default();
+                crate::thinking::producers::report_codex_reasoning(
+                    text, self.reasoning.get_or_insert_with(|| crate::thinking::Recorder::new("codex")),
+                );
+            }
+            ("item.started" | "item.completed" | "item.failed", Some("command_execution")) => {
+                let phase = if event.event_type == "item.started" { StepPhase::Start } else { StepPhase::End };
+                let summary = if phase == StepPhase::Start {
+                    item.get("command").and_then(serde_json::Value::as_str)
+                        .map(str::trim).filter(|command| !command.is_empty())
+                        .map(|command| duduclaw_core::truncate_chars(command, 120))
+                } else { None };
+                crate::thinking::emit_step(StepEvent {
+                    phase, tool: "shell".to_string(), summary, depth: 0,
+                    ts_ms: crate::thinking::now_ms(),
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn stdout_bytes(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             if self.dropping_line {
@@ -1206,6 +1255,7 @@ impl CodexOutput {
         // retention cap. In particular, final usage must not disappear merely
         // because earlier tool output consumed the raw-log budget.
         if let Ok(event) = serde_json::from_str::<CodexEvent>(&line) {
+            self.process_event(&event);
             if event.event_type == "turn.completed" && self.terminal_at.is_none() {
                 self.terminal_at = Some(tokio::time::Instant::now());
             }
@@ -2035,7 +2085,6 @@ async fn execute_codex_command_with_input(
     }
 
     // Parse JSONL output
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let mut response = RuntimeResponse {
         partial_timeout_secs: (output.status.is_none() && output.terminal_at.is_none()).then_some(timeout_secs),
         content: output.content.clone(),
@@ -2046,10 +2095,13 @@ async fn execute_codex_command_with_input(
         runtime_name: "codex".to_string(),
     };
     super::extend_native_tool_events(super::native_tool_events_from_chunks(&output.chunks));
-    // Thinking display: `reasoning` items and reasoning tokens, reported
-    // after the run (no-op outside a reply turn).
+    // Reasoning blocks were emitted as their lines arrived. Only supplement
+    // usage here, including usage beyond the retained stdout budget.
     crate::thinking::producers::report_codex(
-        &crate::thinking::producers::parse_codex_thinking(&stdout),
+        &crate::thinking::producers::CodexThinking {
+            reasoning_tokens: output.reasoning_tokens,
+            ..Default::default()
+        },
         &mut crate::thinking::Recorder::new("codex"),
     );
 
@@ -2083,6 +2135,10 @@ async fn execute_codex_command_with_input(
 #[cfg(test)]
 #[path = "codex_timeout_usage_tests.rs"]
 mod timeout_usage_tests;
+
+#[cfg(test)]
+#[path = "codex_process_tests.rs"]
+mod process_tests;
 
 impl CodexRuntime {
     /// Execute and return chunks. Codex CLI does not support true streaming,
