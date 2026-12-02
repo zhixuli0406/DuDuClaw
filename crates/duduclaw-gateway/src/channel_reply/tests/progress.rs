@@ -345,7 +345,7 @@ mod channel_allowlist_tests {
             }),
             ProgressEvent::Narration(NarrationEvent {
                 id: "n0".into(), text: Some("masked explanation".into()),
-                withheld: false, source: "claude_cli", ts_ms: 1,
+                withheld: false, truncated: false, source: "claude_cli", ts_ms: 1,
             }),
             ProgressEvent::ModelInfo { model: "m".into() },
             ProgressEvent::Interim {

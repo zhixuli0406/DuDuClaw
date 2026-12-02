@@ -6,10 +6,10 @@
 
 | Runtime | 顯示什麼 | 請求什麼時候會改 | 工具間說明 |
 |---|---|---|---|
-| Claude CLI | 即時思考文字（CLI 有給時）、持續更新的 token 估計、被加密的區塊、整輪思考 token 總數 | 只有讀者能看文字時才加 `--include-partial-messages`；Claude Code ≥ 2.1.317（暫定門檻）或版本未知時，另加 `--thinking-display summarized` 要求摘要；本版本在 Linux 受保護模式不要求思考摘要 | 已預留傳遞協定，來源尚未接上 |
-| Codex CLI | 推理摘要（`reasoning` 項目）與推理 token，執行完才出現 | 只有讀者能看文字時才加 `-c model_reasoning_summary=auto` | 已預留傳遞協定，來源尚未接上 |
-| OpenAI 相容 API（DeepSeek、Qwen、vLLM、OpenRouter 等） | 模型原文推理（`reasoning_content`、`reasoning`，或答案開頭的 `<think>…</think>`）；去識別化開啟時才顯示文字 | 沒有文字讀者時一律不改；有的話工具迴圈改用串流，推理邊寫邊出現 | 已預留傳遞協定，來源尚未接上 |
-| Anthropic Direct API | 思考摘要、未提供摘要與被加密的區塊，呼叫結束後出現 | 只有讀者能看文字、而且模型本來每次都會思考（Opus 5／5.5、Sonnet 5／5.5、Haiku 5.5、Fable、Mythos）時，才要求摘要顯示，費用不變 | 已預留傳遞協定，來源尚未接上 |
+| Claude CLI | 即時思考文字（CLI 有給時）、持續更新的 token 估計、被加密的區塊、整輪思考 token 總數 | 只有讀者能看文字時才加 `--include-partial-messages`；Claude Code ≥ 2.1.317（暫定門檻）或版本未知時，另加 `--thinking-display summarized` 要求摘要；本版本在 Linux 受保護模式不要求思考摘要 | 出站閘已建立，來源尚未接上 |
+| Codex CLI | 推理摘要（`reasoning` 項目）與推理 token，執行完才出現 | 只有讀者能看文字時才加 `-c model_reasoning_summary=auto` | 出站閘已建立，來源尚未接上 |
+| OpenAI 相容 API（DeepSeek、Qwen、vLLM、OpenRouter 等） | 模型原文推理（`reasoning_content`、`reasoning`，或答案開頭的 `<think>…</think>`）；去識別化開啟時才顯示文字 | 沒有文字讀者時一律不改；有的話工具迴圈改用串流，推理邊寫邊出現 | 出站閘已建立，來源尚未接上 |
+| Anthropic Direct API | 思考摘要、未提供摘要與被加密的區塊，呼叫結束後出現 | 只有讀者能看文字、而且模型本來每次都會思考（Opus 5／5.5、Sonnet 5／5.5、Haiku 5.5、Fable、Mythos）時，才要求摘要顯示，費用不變 | 出站閘已建立，來源尚未接上 |
 | Grok CLI | 沒有（只有計時） | 不改 | 沒有說明來源 |
 
 ## 細節

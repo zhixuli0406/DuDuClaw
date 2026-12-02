@@ -155,7 +155,7 @@ mod tests {
     fn narration(id: usize) -> ProgressEvent {
         ProgressEvent::Narration(crate::channel_reply::NarrationEvent {
             id: format!("n{id}"), text: Some("先查看資料".into()),
-            withheld: false, source: "claude_cli", ts_ms: 1,
+            withheld: false, truncated: false, source: "claude_cli", ts_ms: 1,
         })
     }
 

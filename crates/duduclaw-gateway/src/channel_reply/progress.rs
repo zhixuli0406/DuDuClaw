@@ -57,6 +57,7 @@ pub enum ProgressEvent {
 /// One gated, dashboard-only explanation between tool calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarrationEvent {
+    pub truncated: bool,
     pub id: String,
     pub text: Option<String>,
     pub withheld: bool,

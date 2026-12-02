@@ -29,6 +29,7 @@ pub mod done_meta;
 pub mod event;
 pub mod gate;
 pub mod llm_tap;
+mod narration;
 pub mod policy;
 pub mod producers;
 pub mod recorder;
@@ -65,6 +66,11 @@ pub fn now_ms() -> u64 {
 /// Report one thinking event to the current turn. No scope ⇒ no-op.
 pub fn emit(ev: ThinkingEvent) {
     let _ = THINKING_SINK.try_with(|sink| sink.accept(ev));
+}
+
+/// Report between-tool text through the outbound gate. No scope ⇒ no-op.
+pub fn emit_narration(text: &str, source: &'static str) {
+    let _ = THINKING_SINK.try_with(|sink| sink.accept_narration(text, source));
 }
 
 /// The next block number of the current turn, or `None` outside one.
@@ -170,6 +176,7 @@ pub struct ThinkingSink {
     forward: Option<Arc<ProgressCallback>>,
     ctx: SinkCtx,
     state: Mutex<SinkState>,
+    narration: Mutex<narration::NarrationState>,
     /// Per-turn cache of outbound rules by employee id.
     rules: Mutex<HashMap<String, Arc<crate::channel_reply::OutboundRules>>>,
     /// Per-turn cache of display ceilings by employee id.
@@ -212,6 +219,7 @@ impl ThinkingSink {
                 gate: gate::Gate::new(policy.level, policy.max_chars, redaction_on),
                 stats: TurnStats::default(),
             }),
+            narration: Mutex::new(narration::NarrationState::default()),
             policy,
             forward,
             ctx,
