@@ -12,6 +12,25 @@
 > before relying on them. Newest first.
 
 
+## Unreleased — MCP／autopilot 通知留痕（165-P5）
+
+接續 P4 已有的心跳、三種員工通知及延後送達接線。補上 autopilot 的 notify／proactive_notify／核准後 frozen action，並依本次交辦將規格另列 P6 的 MCP send_message 一併接入。MCP 由簽章 loopback 交給 gateway 發送及記錄，身分與本輪對話均由 host 驗證，不接受 caller 指定 session。核准在 gateway 實際送出前比對完整參數並單次消耗；原有 egress fence 保留。autopilot 候選 bot 保留 owner，部分送達停止嘗試下一候選。產品文件三語與既有 CHANGELOG 同步擴大涵蓋範圍。
+
+本次要求發送經 gateway，故 gateway 離線時回錯誤、不直接發送；不採原設計的「CLI 先送成功，gateway 離線只警告」。留痕失敗維持 best effort，不改變已完成的發送結果。
+
+依交辦未執行編譯或測試，未跑 cargo fmt、未提交、未自審或開子代理。交整合者執行的精確命令：
+
+```sh
+cargo test -p duduclaw-gateway --lib conversation_ledger::route::tests
+cargo test -p duduclaw-gateway --lib autopilot_engine::outbound_tests
+cargo test -p duduclaw-gateway --lib config_crypto::dm_token_candidate_tests
+cargo test -p duduclaw-gateway --lib conversation_ledger::delivery::tests::employee_categories_exclude_security_health_approvals_and_unknown
+cargo test -p duduclaw-cli --lib mcp::messaging
+cargo test -p duduclaw-cli --lib mcp::egress_gate::dispatch_observation_tests::egress_builtin_local_failures_attest_not_dispatched
+```
+
+新增測試涵蓋：錯誤簽章／身分／peer／body／重放、拒絕 caller identity/session、核准參數綁定與單次消耗、本輪／其他／不同 thread、成功與失敗、設定關閉、清除與接管、Telegram 部分送達、autopilot per-agent bot bucket、CLI 回應簽章、離線無 fallback、核准只在 host scope 傳遞。未驗證：實際執行結果、真實平台、跨程序存取與中斷、保護模式／隔離執行鏈路、安全審查。
+
 ## Unreleased — member self-create Admin RPCs (216-P3)
 
 - `handlers/self_create_admin_rpc.rs` 實作 `templates.self_create.{get,set_settings,preview,open,close}`，全部只限企業版、目前在職 Admin，且必須能讀取 users.db。`dispatch_core.rs` 明列五個方法並要求 Admin；`gates.rs` 明列企業版限制；`dashboard_scope.rs` 將整個 `templates.self_create` 命名空間的角色下限設為 Admin，未知方法不放行。

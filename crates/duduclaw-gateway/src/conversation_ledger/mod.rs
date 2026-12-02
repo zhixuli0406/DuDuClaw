@@ -3,6 +3,7 @@
 //! success, once per logical message (or only its actually delivered portion).
 
 pub mod config;
+pub mod route;
 pub(crate) mod landing;
 mod write;
 pub(crate) mod delivery;

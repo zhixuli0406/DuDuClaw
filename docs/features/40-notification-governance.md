@@ -1,6 +1,6 @@
 # Notification governance
 
-This change introduces the shared history format for scheduled results, reminders, proactive notices, employee notices, AI messages, and continued conversations. The existing WebChat schedule delivery uses it now. Recording outbound channel notifications is connected in later work packages; approval/decision cards, security/health notices and login/verification codes are excluded from that recording scope.
+This change introduces the shared history format for scheduled results, reminders, proactive notices, employee notices, AI messages, and continued conversations. WebChat schedule delivery and eligible outbound channel notifications use it; approval/decision cards, security/health notices and login/verification codes are excluded from that recording scope.
 
 > Every push gets a severity level, quiet hours defer what can wait, one digest a day covers the rest, and action-rate metrics expose the notification types nobody responds to.
 
@@ -273,6 +273,6 @@ External cron results are chunked to the channel limit (including Discord's 2000
 
 ## Which notifications enter history
 
-Successful scheduled results, reminders, heartbeat checks and employee work notices are recorded after delivery. Deferred work notices are recorded only when actually sent, and are batched separately from notices excluded from history. Approval and decision cards, security and health alerts, login codes and verification codes are excluded. Employee work types currently eligible are responsibility notices, skill-gap digests and evolution-stagnation notices; unknown types are excluded. Autopilot actions and MCP sends are not connected to this recording path yet.
+Successful scheduled results, reminders, heartbeat checks and employee work notices are recorded after delivery. Deferred work notices are recorded only when actually sent, and are batched separately from notices excluded from history. Approval and decision cards, security and health alerts, login codes and verification codes are excluded. Employee work types currently eligible are responsibility notices, skill-gap digests and evolution-stagnation notices; unknown types are excluded. Autopilot `notify` and approved `proactive_notify` actions are recorded as employee notices. MCP `send_message` is recorded as an AI message when its destination differs from the current conversation; sends back to the current conversation do not add a duplicate notice.
 
 Recording is best effort: an unresolved landing, cleared conversation or storage failure does not change delivery status or retry the send. Telegram partial delivery records only accepted body chunks. The recording switch and re-redaction settings are described in [Dashboard settings](../guides/dashboard-settings.md#outbound-notice-recording).

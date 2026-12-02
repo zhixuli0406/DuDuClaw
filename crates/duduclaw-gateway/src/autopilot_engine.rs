@@ -970,6 +970,7 @@ impl Drop for EngineRunning {
 
 pub struct AutopilotEngine {
     home_dir: PathBuf,
+    registry: Option<Arc<tokio::sync::RwLock<duduclaw_agent::registry::AgentRegistry>>>,
     store: Arc<AutopilotStore>,
     task_store: Arc<TaskStore>,
     message_queue: Option<Arc<MessageQueue>>,
@@ -1086,6 +1087,7 @@ impl AutopilotEngine {
         ));
         Self {
             home_dir,
+            registry: None,
             store,
             task_store,
             message_queue,
@@ -1109,6 +1111,12 @@ impl AutopilotEngine {
             #[cfg(test)]
             notice_pusher: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Supply the live registry for new outbound conversation landings.
+    pub fn with_registry(mut self, registry: Arc<tokio::sync::RwLock<duduclaw_agent::registry::AgentRegistry>>) -> Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// v1.82 (M2): whether the rule's circuit breaker blocks an approved
@@ -2112,6 +2120,9 @@ impl AutopilotEngine {
     /// Send an already-rendered notification (`notify` / an allowed
     /// `proactive_notify` / the frozen copy of either after approval).
     async fn send_notify(&self, channel: &str, chat_id: &str, text: &str) -> Result<(), String> {
+        if crate::takeover::is_target_paused(&self.home_dir, channel, chat_id) {
+            return Err("notification target is paused".into());
+        }
         // telegram/line/discord/slack keep the multi-candidate (global +
         // per-agent) token fallback the 2026-08-13 login-OTP outage fix
         // added (`config_crypto::channel_dm_token_candidates`) — an
@@ -2139,17 +2150,17 @@ impl AutopilotEngine {
             }
             let candidates = resolve_channel_tokens(&self.home_dir, channel).await?;
             let mut last_err = String::new();
-            for token in &candidates {
+            for (owner, token) in &candidates {
                 let target = crate::channel_sender::ChannelTarget {
                     channel_type: channel.to_string(),
                     chat_id: chat_id.to_string(),
                     token: token.clone(),
                     extra_id: None,
                 };
-                match crate::channel_sender::create_sender_for_home(&self.home_dir, &target, notify_http_client().clone())
-                    .send_text(text)
-                    .await
-                {
+                let (result, partial) = crate::telegram_send::track_partial(
+                    self.deliver_notify(&target, owner.as_deref(), text)).await;
+                if partial { return result; }
+                match result {
                     Ok(()) => return Ok(()),
                     Err(e) => last_err = e.to_string(),
                 }
@@ -2168,10 +2179,26 @@ impl AutopilotEngine {
         // channels are refused inside `resolve_channel_target`.
         let target =
             crate::channel_sender::resolve_channel_target(&self.home_dir, channel, chat_id).await?;
-        crate::channel_sender::create_sender_for_home(&self.home_dir, &target, notify_http_client().clone())
-            .send_text(text)
-            .await
-            .map_err(|e| e.to_string())
+        let owner = crate::conversation_ledger::delivery::sender_agent(
+            &self.home_dir, channel, chat_id, None, None).await;
+        self.deliver_notify(&target, owner.as_deref(), text).await
+    }
+
+    async fn deliver_notify(&self, target: &crate::channel_sender::ChannelTarget, owner: Option<&str>, text: &str) -> Result<(), String> {
+        let registry = match &self.registry { Some(registry) => Some(registry.read().await), None => None };
+        let landing = crate::conversation_ledger::resolve_landing(&self.home_dir,
+            &target.channel_type, &target.chat_id, None, owner, "autopilot", registry.as_deref()).await.ok();
+        drop(registry);
+        if crate::takeover::is_target_paused(&self.home_dir, &target.channel_type, &target.chat_id) {
+            return Err("notification target is paused".into());
+        }
+        crate::conversation_ledger::delivery::record_delivery(&self.home_dir, landing.as_ref(),
+            &target.channel_type, crate::session_notice::NoticeKind::EmployeeNotice, "autopilot", "",
+            async {
+                crate::channel_sender::create_sender_for_home(&self.home_dir, target, notify_http_client().clone())
+                    .send_text(text).await.map_err(|error| error.to_string())?;
+                Ok::<_, String>(text.to_owned())
+            }).await
     }
 
     /// P2-2 `proactive_notify`: route a *system-initiated* notification through
@@ -2750,7 +2777,7 @@ fn prepare_notify(
 /// per-agent-token concept and instead resolves through
 /// `channel_sender::resolve_channel_target` directly in `action_notify` —
 /// this function is deliberately NOT the place to add them.
-async fn resolve_channel_tokens(home_dir: &Path, channel: &str) -> Result<Vec<String>, String> {
+async fn resolve_channel_tokens(home_dir: &Path, channel: &str) -> Result<Vec<(Option<String>, String)>, String> {
     let field = match channel {
         "telegram" => "telegram_bot_token",
         "line" => "line_channel_token",
@@ -2758,7 +2785,7 @@ async fn resolve_channel_tokens(home_dir: &Path, channel: &str) -> Result<Vec<St
         "slack" => "slack_bot_token",
         other => return Err(format!("unsupported notify.channel: {other}")),
     };
-    let candidates = crate::config_crypto::channel_dm_token_candidates(home_dir, channel).await;
+    let candidates = crate::config_crypto::channel_dm_token_candidates_with_owners(home_dir, channel).await;
     if candidates.is_empty() {
         return Err(format!(
             "channels.{field} not configured (no global or agent-level {channel} bot token)"
@@ -5806,3 +5833,7 @@ json_fields = { secret = "/secret" }
         assert_eq!(resolve_tick_field_name(&cfg, "2330"), "z2330");
     }
 }
+
+#[cfg(test)]
+#[path = "autopilot_engine/outbound_tests.rs"]
+mod outbound_tests;

@@ -258,3 +258,5 @@ Scheduled results, reminders, heartbeat proactive checks and employee work notif
 WebChat scheduled results and reminders retain their existing labels. Their names and text, like channel notices, are re-redacted before storage using the conversation owner’s session. A redaction failure stores a fixed withheld-content message instead of plaintext.
 
 Set `[channels] record_outbound_notices = false` to stop keeping conversation copies of notices sent through chat apps. Web conversation delivery, including scheduled results and reminders, is unaffected. Existing history remains available.
+
+Autopilot notifications and MCP `send_message` calls to another conversation also enter history after delivery. A `send_message` back to the current conversation does not add a duplicate notice.
