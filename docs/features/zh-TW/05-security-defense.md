@@ -1102,3 +1102,9 @@ Odoo 依序選擇身分：分身持有人的本人憑證；開啟 `act_as_reques
 畫布寫入前會先經過 HTML 白名單與 CSS token 清理。文件樣式限制在 `.ddc-canvas`，inline style 共用宣告白名單。CSS 外部資源、不支援的選擇器與屬性、動畫及 fixed／absolute 定位會移除；SVG `fill`／`stroke` 只接受顏色、`none` 與本地片段參照。原始輸入與存檔各限 256 KiB，保留的樣式表 CSS 合計限 32 KiB、500 條規則。清理失敗就拒絕寫入。
 
 儀表板另以限制性 CSP 與不透明來源的 `<iframe sandbox="">` 提供第二層防護。外部顯示端必須保留這兩層限制，不得加上 `allow-scripts` 或 `allow-same-origin`。HTML 清理器仍接受 HTTPS 圖片，儀表板 CSP 會阻擋它們。既有存檔不會重新清理。撰寫規則與移除回報見 [Live Canvas styles](../../guides/zh-TW/mcp-tools.md#live-canvas-styles)。
+
+## 寄信的內外部分類
+
+`mail_send` 與 `gmail_send_draft` 依 `[approval.confirm_policy]` 的 `internal_domains` 區分內外部，套用 `mail_internal`／`mail_external` 及個別員工覆寫。所有收件人都必須與清單中的網域精確相同；比對前統一 IDN、大小寫並去除尾點，子網域必須另列。`mail_send` 檢查 To／Cc／Bcc；Gmail 使用 gateway 從草稿 MIME 取得的完整收件人快照，包含密件副本。任一不符、缺少或格式無法判定時歸外部，清單為空也全部歸外部。
+
+設定讀不到或無效時，全部改由指定的人核准。兩種寄信工具出廠皆須本人確認，既有 `mail_requester_approval = false` 與 `forbid_self_approval = true` 仍可關閉本人確認。分類不授予直接執行或常設寄信授權。

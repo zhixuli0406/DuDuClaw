@@ -3,7 +3,7 @@ use std::path::Path;
 use duduclaw_auth::{AccessLevel, UserRole, UserStatus};
 use duduclaw_knowledge::requester::RequesterIdentity;
 
-use super::{category, Category};
+use super::Category;
 use super::super::{ApprovalRecord, ConversationAudience, DecisionContext, RequestKind,
     action_grant::ActionGrant};
 use crate::google_workspace::drive_write_policy::{self, ApprovalMode};
@@ -33,9 +33,25 @@ pub(crate) fn owner_tool_enabled(home: &Path, agent: &str, tool: &str) -> bool {
         let drive = drive_write_policy::load(home);
         // Preserve RM-131's independent member/two-person workflow and scope.
         drive.action_enabled(action) && drive.approval_for(action) == ApprovalMode::Member
+    } else if category == Category::MailExternal {
+        // Routing preflight has no recipients yet; final payload checks below
+        // select exactly one category before granting owner authority.
+        [Category::MailExternal, Category::MailInternal].into_iter()
+            .any(|category| policy.mode(agent, category) == ConfirmMode::Owner)
     } else {
         policy.mode(agent, category) == ConfirmMode::Owner
     }
+}
+
+/// Final bound arguments select the effective mail policy, including legacy
+/// requester decisions. This predicate grants no execution/standing authority.
+pub(crate) fn owner_payload_enabled(home: &Path, agent: &str, payload: &serde_json::Value) -> bool {
+    let policy = confirm_policy::load(home);
+    let Some(category) = super::category::category_for_payload(payload, &policy) else { return false; };
+    if category == Category::DriveWrite {
+        return payload["name"].as_str().is_some_and(|tool| owner_tool_enabled(home, agent, tool));
+    }
+    policy.mode(agent, category) == ConfirmMode::Owner
 }
 
 /// Shared with the legacy requester-mail route. Never resolve display names,
@@ -87,9 +103,9 @@ pub(super) fn eligible_in_connection(home: &Path, conn: &rusqlite::Connection, r
         || rec.action_kind == crate::isolation_background::PERSONAL_DELEGATION_KIND {
         return None;
     }
-    let category = category(rec)?;
+    let category = super::category(home, rec)?;
     let tool = rec.payload["name"].as_str()?;
-    if !owner_tool_enabled(home, &rec.agent_id, tool) { return None; }
+    if !owner_payload_enabled(home, &rec.agent_id, &rec.payload) { return None; }
     let binding = rec.binding.as_ref()?;
     if !matches!(binding.run_origin_kind.as_str(), "ingress" | "scheduled")
         || binding.actor_principal != rec.agent_id || binding.resume_handler != "live_only_v1"

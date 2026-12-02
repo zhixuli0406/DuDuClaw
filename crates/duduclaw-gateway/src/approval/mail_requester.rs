@@ -46,9 +46,7 @@ pub(crate) fn requester_user(home: &Path, context: &DecisionContext, agent: &str
 /// Only the gateway's mail route creates this binding and stamps on_behalf_of
 /// from the live turn registry. Legacy/unattributed requests remain Admin-only.
 pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> bool {
-    // Until domain classification is wired, the shared tool category treats
-    // all mail as external, even when internal_domains is configured.
-    if !super::owner_confirm::owner_tool_enabled(home, &rec.agent_id, "mail_send")
+    if !super::owner_confirm::owner_payload_enabled(home, &rec.agent_id, &rec.payload)
         || rec.request_kind != RequestKind::Approval
         || !matches!(rec.action_kind.as_str(), "bound_action" | "mcp_call")
         || rec.payload["name"] != "mail_send" || !rec.payload["egress_guard"].is_object() {

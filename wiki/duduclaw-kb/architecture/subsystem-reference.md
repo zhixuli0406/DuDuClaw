@@ -418,3 +418,11 @@ Validation and exact remaining gates: [security follow-up handoff](../../reports
 Wave-5 integration unifies 060-P6 task write-back on S-P2's `StoredCardRef` (`{kind,id}`) in the single `session_messages.card_ref` column. `scheduled_webchat::deliver_record` retains its proof/audience/ACL transaction; history uses `chat_history_cards` for live visibility checks and reconstructs wire timestamps from the referenced record. The old employee-notice projection no longer overrides those checks. Both migration/test sets are retained; this integration was not compiled or tested.
 
 `session.rs` keeps gateway `turn_id` and optional `{kind,id}` `card_ref` separately from message text. `approval/turn_origin.rs::records_for_session` reads at most 256 non-cancelled host correlations. `task_store/tasks.rs::cards_for_session` reads at most 100 WebChat-source tasks; internal `source_turn_id` is stamped from the execution context. `handlers/chat_history_util.rs` attaches only same-turn or stored references and checks live reader visibility for each card. `chat_sessions_rpc.rs` retains the existing conversation gate. `chat_attachments.rs` reads display metadata without adding it to model context; `web/src/stores/chat-store.ts` validates history `cards` with the S-P1 parser. Unreadable identities, origins and ACLs omit cards. Legacy rows without a trusted turn remain unlinked; no text-marker inference. Owner-confirmation visibility is pending the separate owner-confirm module. Build, Vitest, live reload and B2 review are not verified in this package worktree.
+
+### RM-028 P13：寄信內外部分類
+
+- `approval/owner_confirm/category.rs`：IDNA／大小寫／尾點正規化、精確主機比對；子網域不繼承。`mail_send` 讀最終 To／Cc／Bcc；Gmail 讀 gateway 的 MIME 收件人快照。任一不符或無法判定歸外部。
+- `approval/confirm_policy.rs`：設定網域共用相同正規化；讀取／驗證失敗維持全 approver。
+- `approval/owner_confirm/eligible.rs`、`approval/mail_requester.rs`、`egress_guard/mail_approval.rs`：建立、本人決定與執行重驗套用分類後政策與員工覆寫。無收件人的工具預檢僅判定是否有可用的本人確認類別，不授權執行。
+- `core/tool_effect.rs` 的兩種寄信工具仍為 `Send`；沒有直接執行或新增常設寄信授權。專用設定 RPC／UI 仍由 P14／P15 接續。
+- 本包依交辦未執行 gateway／CLI cargo，測試與實際寄送未驗證。

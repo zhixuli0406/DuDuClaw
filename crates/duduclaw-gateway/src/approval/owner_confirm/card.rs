@@ -14,7 +14,7 @@ pub(crate) fn project(home: &Path, rec: &ApprovalRecord) -> Value {
     };
     let args = &rec.payload["arguments"];
     let mut display = json!({});
-    match owner_confirm::category(rec) {
+    match owner_confirm::category(home, rec) {
         Some(owner_confirm::Category::MailExternal | owner_confirm::Category::MailInternal) => {
             for key in ["account", "from", "to", "cc", "bcc", "subject", "body_preview"] {
                 if let Some(value) = args.get(key) { display[key] = json!(safe(value)); }
