@@ -1,3 +1,4 @@
+import { applyTimeline, startTurnTimeline, parseProcess, reconcileTimeline, type ChatProcess, type TurnTimeline } from './chat-timeline';
 import { canSelectAgent, refreshCallableGrants } from './callable-agents-store';
 import { create } from 'zustand';
 import { parseHistoryAttachments, type HistoryAttachment } from '@/lib/history-attachments';
@@ -24,6 +25,7 @@ import {
 import { IN_TURN_FRAME_TYPES, parseChatArtifact, parseComputerWatch, parseCardRef, parseCardRefs, shouldRenderFrame, type CardRef, type ComputerWatchRef } from './chat-frames';
 
 export * from './chat-thinking';
+export * from './chat-timeline';
 export * from './chat-frames';
 
 export interface ResolvedChatAgent {
@@ -108,6 +110,7 @@ export interface ChatMessage {
   /** The turn's thinking (wall time, tokens, masked blocks) — in memory only,
    *  never part of the stored history. */
   readonly thinking?: TurnThinking;
+  readonly process?: ChatProcess;
 }
 
 /** A task created from the chat, as `assistant_done.task` carries it. */
@@ -247,6 +250,7 @@ interface ChatStore {
   /** The running turn's thinking, until its reply lands (then it
    *  moves onto that assistant message). Null between turns. */
   readonly thinking: TurnThinking | null;
+  readonly timeline: TurnTimeline;
   readonly isStreaming: boolean;
   /** Client message id of the foreground running turn; queued turns keep theirs on the user message. */
   readonly activeMessageId: string | null;
@@ -356,15 +360,15 @@ interface ChatStore {
   setTtsEnabled: (v: boolean) => void;
 }
 
-type TurnActivity = Pick<ChatStore, 'thinking' | 'steps' | 'stepTree' | 'phase' | 'viseme' | 'lastTurnFrameAt'>;
+type TurnActivity = Pick<ChatStore, 'timeline' | 'thinking' | 'steps' | 'stepTree' | 'phase' | 'viseme' | 'lastTurnFrameAt'>;
 
 function currentActivity(state: ChatStore): TurnActivity {
-  const { thinking, steps, stepTree, phase, viseme, lastTurnFrameAt } = state;
-  return { thinking, steps, stepTree, phase, viseme, lastTurnFrameAt };
+  const { timeline, thinking, steps, stepTree, phase, viseme, lastTurnFrameAt } = state;
+  return { timeline, thinking, steps, stepTree, phase, viseme, lastTurnFrameAt };
 }
 
 function freshActivity(): TurnActivity {
-  return { thinking: startTurnThinking(Date.now()), steps: [], stepTree: [],
+  return { timeline: startTurnTimeline(), thinking: startTurnThinking(Date.now()), steps: [], stepTree: [],
     phase: 'thinking', viseme: REST_VISEME, lastTurnFrameAt: Date.now() };
 }
 
@@ -372,7 +376,7 @@ function freshActivity(): TurnActivity {
 function remainingActivity(messages: readonly ChatMessage[], phase: 'done' | 'error') {
   const running = messages.find(m => m.role === 'user' && m.delivery === 'running');
   return {
-    ...(running?.liveActivity ?? { thinking: null, phase, viseme: REST_VISEME }),
+    ...(running?.liveActivity ?? { timeline: startTurnTimeline(), thinking: null, phase, viseme: REST_VISEME }),
     activeMessageId: running?.turnId ?? null,
     isStreaming: !!running || messages.some(m => m.delivery === 'queued'),
   };
@@ -508,6 +512,7 @@ export function admissionText(admission: unknown): string {
 /** The wire shape of one message returned by `chat.sessions.history`. */
 export interface HistoryMessageWire {
   readonly cards?: unknown;
+  readonly process?: unknown;
   readonly attachments?: unknown;
   readonly notice_kind?: string | null;
   readonly role: string;
@@ -546,6 +551,7 @@ export function historyToMessages(raw: readonly HistoryMessageWire[]): ChatMessa
     const artifact = role === 'assistant' ? parseChatArtifact(m.artifact) : undefined;
     const attachments = parseHistoryAttachments(m.attachments);
     const cards = role === 'assistant' ? parseCardRefs(m.cards) : [];
+    const process = role === 'assistant' ? parseProcess(m.process) : undefined;
     return {
       id: nextId(),
       role,
@@ -555,6 +561,7 @@ export function historyToMessages(raw: readonly HistoryMessageWire[]): ChatMessa
       ...(typeof m.tokens === 'number' ? { tokens: m.tokens } : {}),
       ...(artifact ? { artifact } : {}),
       ...(cards.length ? { cards } : {}),
+      ...(process ? { process } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(typeof m.id === 'number' && Number.isFinite(m.id) ? { historyId: m.id } : {}),
       ...(m.role === 'user' && typeof m.client_msg_id === 'string' && m.client_msg_id
@@ -918,10 +925,15 @@ export const useChatStore = create<ChatStore>((set, get) => {
             }, VISEME_IDLE_MS);
             break;
 
+          case 'narration':
+            if (get().thinking) set(state => ({ timeline: applyTimeline(state.timeline, data, Date.now()) }));
+            break;
+
           case 'step':
             // Structured tool-step boundary (T7.3). Fold into the step tree;
             // pairing / orphan handling lives in the pure `applyStep` reducer.
             set((state) => ({
+              ...(state.thinking ? { timeline: applyTimeline(state.timeline, data, Date.now()) } : {}),
               stepTree: applyStep(state.stepTree, {
                 phase: data.phase,
                 tool: data.tool,
@@ -937,7 +949,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
             // validates every field. Only folded while a turn is open — a
             // straggler after the reply has nowhere to go.
             set((state) =>
-              state.thinking ? { thinking: applyThinking(state.thinking, data as ThinkingFrame) } : {},
+              state.thinking ? { thinking: applyThinking(state.thinking, data as ThinkingFrame),
+                timeline: applyTimeline(state.timeline, data, Date.now()) } : {},
             );
             break;
 
@@ -949,6 +962,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
             if (data.kind === 'keepalive') break;
             if (data.kind === 'tool') break;
             set((state) => ({
+              ...(state.thinking ? { timeline: applyTimeline(state.timeline, data, Date.now()) } : {}),
               steps: [
                 ...state.steps,
                 {
@@ -1021,6 +1035,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
               const mergedCards = mergeCardRefs(last?.role === 'assistant' ? last.cards : undefined, cards);
               const cardsField = mergedCards.length ? { cards: mergedCards } : {};
               // The turn's thinking moves onto its reply; the wall time ends now.
+              const process = reconcileTimeline(state.timeline, data.process);
               const thinking = state.thinking
                 ? { thinking: finishTurnThinking(state.thinking, Date.now(), thinkingMeta) }
                 : {};
@@ -1034,6 +1049,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                   ...(citations ? { citations } : {}),
                   ...answeredBy,
                   ...thinking,
+                  process,
                   ...taskField,
                   ...cardsField,
                 };
@@ -1049,6 +1065,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                   ...(citations ? { citations } : {}),
                   ...answeredBy,
                   ...thinking,
+                  process,
                   ...taskField,
                   ...cardsField,
                 });
@@ -1114,7 +1131,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                 sessionId: get().ownSessionId,
                 steps: [],
                 stepTree: [],
-                thinking: null,
+                timeline: startTurnTimeline(), thinking: null,
                 isStreaming: false,
                 activeMessageId: null,
                 phase: 'idle' as ChatPhase,
@@ -1139,7 +1156,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                   timestamp: Date.now(),
                 },
               ],
-              thinking: null,
+              timeline: startTurnTimeline(), thinking: null,
               isStreaming: state.messages.some(m => m.delivery === 'queued'),
               activeMessageId: null,
               phase: 'error' as ChatPhase,
@@ -1171,7 +1188,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     messages: [], lastCompletedReplyId: null,
     steps: [],
     stepTree: [],
-    thinking: null,
+    timeline: startTurnTimeline(), thinking: null,
     isStreaming: false,
     activeMessageId: null,
     lastTurnFrameAt: null,
@@ -1222,7 +1239,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         messages: [], lastCompletedReplyId: null,
         steps: [],
         stepTree: [],
-        thinking: null,
+        timeline: startTurnTimeline(), thinking: null,
         isStreaming: false,
         activeMessageId: null,
         phase: 'idle',
@@ -1259,7 +1276,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       }
       clearVisemeIdle();
       set(state => ({
-        messages: [], lastCompletedReplyId: null, steps: [], stepTree: [], thinking: null, isStreaming: false, activeMessageId: null,
+        messages: [], lastCompletedReplyId: null, steps: [], stepTree: [], timeline: startTurnTimeline(), thinking: null, isStreaming: false, activeMessageId: null,
         phase: 'idle', viseme: REST_VISEME, resumedExplicitly: false, acceptedSessionId: null, convId: nextConvId(),
         sessionId: identityChanged ? null : state.ownSessionId,
         ...(identityChanged ? { ownSessionId: null, selectedAgentId: null, resolvedAgent: undefined, assignmentError: null } : {}),
@@ -1275,7 +1292,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         lastCompletedReplyId: null,
         steps: [],
         stepTree: [],
-        thinking: null,
+        timeline: startTurnTimeline(), thinking: null,
         isStreaming: false,
         activeMessageId: null,
         phase: 'idle',
@@ -1366,7 +1383,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
           stepTree: [], // fresh tool step tree for this turn
           // The timer starts now, for every runtime — it never waits on the
           // provider reporting thinking.
-          thinking: startTurnThinking(Date.now()),
+          timeline: startTurnTimeline(), thinking: startTurnThinking(Date.now()),
           isStreaming: true,
           activeMessageId: msgId,
           lastTurnFrameAt: Date.now(),
@@ -1415,7 +1432,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         messages: [], lastCompletedReplyId: null,
         steps: [],
         stepTree: [],
-        thinking: null,
+        timeline: startTurnTimeline(), thinking: null,
         isStreaming: false,
         activeMessageId: null,
         phase: 'idle',

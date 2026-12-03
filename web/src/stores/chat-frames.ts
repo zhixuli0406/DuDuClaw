@@ -65,6 +65,7 @@ export const IN_TURN_FRAME_TYPES: ReadonlySet<string> = new Set([
   'step',
   'progress',
   'thinking',
+  'narration',
   'computer_watch',
   'card',
 ]);
