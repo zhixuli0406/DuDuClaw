@@ -83,6 +83,10 @@ jobs:
         # the glibc baseline check run.
         run: python3 scripts/package-linux-release.py --target ${{ matrix.target }} --skip-build --output-dir .
 
+      - name: Check Linux archive size budget
+        if: runner.os == 'Linux'
+        run: python3 scripts/check_update_archive_size.py --binary target/${{ matrix.target }}/release/duduclaw --archive-name duduclaw-linux-${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'x64' || 'arm64' }}.tar.gz --summary "$GITHUB_STEP_SUMMARY"
+
       - name: Guard x86_64 dynamic symbol count
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |

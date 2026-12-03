@@ -30,10 +30,8 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: ${{ startsWith(matrix.os, 'windows') && 'none' || 'symbols' }}
       CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(matrix.os, 'windows') && 'fat' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ startsWith(matrix.os, 'windows') && '1' || '16' }}
-      # Keep opt-level from [profile.release] at "s" on every platform; do not
-      # override it (<=1.79.2 updaters reject >=200 MiB; Linux opt-level 3 was ~226 MB).
-      # Windows alone uses fat LTO and 1 codegen unit: thin LTO / 16 units produced
-      # a 210,582,016-byte v1.86.0 exe, over the 209,715,200-byte archive-size limit.
+      # [profile.release] (thin/16) is the general release profile for non-Windows targets.
+      # Official Windows releases use fat LTO / 1 codegen unit (owner decision 2026-12-02, RM-230).
     permissions:
       contents: write
     strategy:
@@ -176,7 +174,7 @@ jobs:
           bash scripts/macos/sign-gateway.sh --app "_gateway/DuDuClaw Gateway.app" --exe target/${{ matrix.target }}/release/duduclaw --out ${{ matrix.artifact }}.app.zip
           bash scripts/macos/verify-gateway-signature.sh --app "_gateway/DuDuClaw Gateway.app" --exe target/${{ matrix.target }}/release/duduclaw --tag "$TAG"
           python3 scripts/verify_release_marker.py --tag "$TAG" --archive ${{ matrix.artifact }}.app.zip
-          python3 scripts/check_update_archive_size.py ${{ matrix.artifact }}.app.zip
+          python3 scripts/check_update_archive_size.py --summary "$GITHUB_STEP_SUMMARY" ${{ matrix.artifact }}.app.zip
           shasum -a 256 ${{ matrix.artifact }}.app.zip > ${{ matrix.artifact }}.app.zip.sha256
 
       - name: Check binary is portable (Windows)
@@ -191,6 +189,10 @@ jobs:
         # skips F metadata signing; the release operator signs it offline.
         run: python3 scripts/package-linux-release.py --target ${{ matrix.target }} --skip-build --output-dir .
 
+      - name: Check Linux archive size budget
+        if: runner.os == 'Linux'
+        run: python3 scripts/check_update_archive_size.py --binary target/${{ matrix.target }}/release/duduclaw --archive-name ${{ matrix.artifact }}.tar.gz --summary "$GITHUB_STEP_SUMMARY"
+
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -200,7 +202,6 @@ jobs:
           cd _pkg
           tar czf ../${{ matrix.artifact }}.tar.gz duduclaw python
           cd ..
-          python3 scripts/check_update_archive_size.py ${{ matrix.artifact }}.tar.gz
           shasum -a 256 ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
           rm -rf _pkg
 
@@ -213,7 +214,7 @@ jobs:
           cd _pkg
           7z a ../${{ matrix.artifact }}.zip duduclaw.exe python
           cd ..
-          python scripts/check_update_archive_size.py ${{ matrix.artifact }}.zip
+          python scripts/check_update_archive_size.py --summary "$env:GITHUB_STEP_SUMMARY" ${{ matrix.artifact }}.zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Standard "hash  filename" layout so the in-app updater can parse it
           $hash = (Get-FileHash ${{ matrix.artifact }}.zip -Algorithm SHA256).Hash.ToLower()
