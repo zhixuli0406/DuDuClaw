@@ -27,7 +27,7 @@ pub enum CheckAction { Audit, Withhold }
 #[serde(rename_all = "snake_case")]
 pub enum ModelBoundAction { Audit, Withhold, Stop }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Canaries { pub values: Vec<String> }
 

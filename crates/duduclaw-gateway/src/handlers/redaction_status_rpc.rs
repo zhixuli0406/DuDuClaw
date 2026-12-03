@@ -4,6 +4,72 @@
 use super::*;
 
 impl MethodHandler {
+    /// All model-check controls expose operational metadata to administrators only.
+    pub(crate) async fn handle_redaction_model_checks(&self, method: &str, params: Value, ctx: &UserContext) -> WsFrame {
+        if !ctx.is_admin() { return WsFrame::error_response("", "需要管理員權限。"); }
+        let Some(db) = self.user_db.read().await.clone() else {
+            return WsFrame::error_response("", "無法確認管理員身分。");
+        };
+        let manager = self.get_redaction_manager().await;
+        let (home, ctx, method) = (self.home_dir.clone(), ctx.clone(), method.to_string());
+        let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            super::system_update_config::require_live_admin_at_commit(&home, &ctx)?;
+            let root = home.join("redaction");
+            match method.as_str() {
+                "redaction.canaries.list" => {
+                    let canaries = duduclaw_redaction::model_bound::Canaries::load(&root.join("canaries.toml"))
+                        .map_err(|_| "無法讀取金絲雀設定。")?;
+                    Ok(json!({"values": canaries.values}))
+                }
+                "redaction.canaries.set" => {
+                    // Deserialize directly without echoing parser errors or values.
+                    let canaries: duduclaw_redaction::model_bound::Canaries = serde_json::from_value(params)
+                        .map_err(|_| "金絲雀設定格式錯誤。")?;
+                    canaries.validate().map_err(|_| "最多 50 筆金絲雀，每筆須為 4～128 字元。")?;
+                    let count = canaries.values.len();
+                    duduclaw_redaction::dashboard::set_canaries(&root, &ctx.user_id, canaries.values, || {
+                        use duduclaw_redaction::RedactionError;
+                        super::system_update_config::require_live_admin_at_commit(&home, &ctx)
+                            .map_err(|_| RedactionError::config("administrator unavailable"))?;
+                        db.log_action(Some(&ctx.user_id), "redaction.canaries.set_requested", Some("redaction"),
+                            Some(&json!({"count": count}).to_string()), None)
+                            .map_err(|_| RedactionError::config("action audit unavailable"))?;
+                        Ok(())
+                    }).map_err(|_| "無法儲存金絲雀設定。")?;
+                    Ok(json!({"ok": true, "count": count}))
+                }
+                "redaction.canaries.acknowledge" => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Ack { incident_id: String }
+                    let ack: Ack = serde_json::from_value(params).map_err(|_| "請重新整理警示後再確認。")?;
+                    // Only a server-generated UUID can reach the action audit.
+                    uuid::Uuid::parse_str(&ack.incident_id).map_err(|_| "警示代碼無效。")?;
+                    duduclaw_redaction::dashboard::acknowledge_canary(&root, &ctx.user_id, &ack.incident_id, || {
+                        use duduclaw_redaction::RedactionError;
+                        super::system_update_config::require_live_admin_at_commit(&home, &ctx)
+                            .map_err(|_| RedactionError::config("administrator unavailable"))?;
+                        db.log_action(Some(&ctx.user_id), "redaction.canaries.acknowledge_requested", Some("redaction"), None, None)
+                            .map_err(|_| RedactionError::config("action audit unavailable"))?;
+                        Ok(())
+                    }).map_err(|_| "無法確認警示，請重新整理後再試。")?;
+                    Ok(json!({"ok": true}))
+                }
+                "redaction.model_checks.summary" => {
+                    let manager = manager.ok_or("去識別化未啟用或無法使用，無法讀取送出檢查。")?;
+                    duduclaw_redaction::dashboard::handle_model_checks_summary(&manager)
+                        .map_err(|_| "無法讀取送出檢查紀錄。".into())
+                }
+                _ => Err("不允許此去識別化操作。".into()),
+            }
+        }).await;
+        match result {
+            Ok(Ok(value)) => WsFrame::ok_response("", value),
+            Ok(Err(message)) => WsFrame::error_response("", &message),
+            Err(_) => WsFrame::error_response("", "無法完成去識別化操作。"),
+        }
+    }
+
     // ── RFC-23 Redaction read-only RPCs ─────────────────────
 
     pub(crate) async fn handle_redaction_stats(&self) -> WsFrame {

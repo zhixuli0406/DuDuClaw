@@ -1397,3 +1397,17 @@ WebChat confirmation cards retain revision notes when a reply finishes streaming
 Account changes and rotator reloads make deferred summaries eligible again. Login/account-configuration failures wait at most one minute before becoming eligible, so a keychain login fix is retried on the next normal ten-minute scheduler pass. Other failures keep the existing escalating backoff. Diagnostics retain a category and canonical, sanitized message; provider text and credentials are never stored in the status view.
 
 Administrators can open **Settings → General → Background job failures** to view each failed summary, compression, history summary or title job, its employee, latest reason, consecutive count and last failure time. The view refreshes every minute and successful retries clear the record. The read-only `system.background_failures` RPC requires a live Admin identity; missing identity data or unreadable status is an error, not an empty healthy result.
+
+
+## Redaction model checks and canaries (v1.87 backend)
+
+The model-check dashboard card is delivered separately. Its backend RPCs are Admin-only, including reads: `redaction.canaries.list`, `redaction.canaries.set`, `redaction.model_checks.summary` and `redaction.canaries.acknowledge`. A missing or stale administrator identity refuses access. No member-callable method is added.
+
+| Control | Storage / default | Takes effect |
+| --- | --- | --- |
+| Invented canary values | `<home>/redaction/canaries.toml`, `values = []` when absent; at most 50 values of 4–128 Unicode characters | Next model-bound check, without restarting; write only through `redaction.canaries.set { values }` |
+| Residual action | `[redaction] residual_action = "audit"`; accepts `audit` or `withhold` | Next manager reload after saving redaction settings |
+| Canary action | `[redaction] canary_action = "withhold"`; accepts `audit` or `withhold` | Next manager reload; `audit` explicitly allows delivery but retains warnings |
+| Canary banner acknowledgment | `redaction.canaries.acknowledge { incident_id }`, using the summary's current `banner.incident_id` | Immediate; audited; stale IDs refuse to clear newer incidents |
+
+The summary returns `last_24_hours` / `last_7_days` counters (`checks`, `residual`, `canary`, `unredacted_tool_results`), latest 50 metadata events and persistent `banner`. Residual and canary counts are payload counts, not individual matches. Windows cover retained `audit.jsonl` and `audit.jsonl.1`; `coverage = "retained_audit_files"` states this retention limit. The banner persists separately in `redaction/canary-alert.json` until acknowledged, even across audit rotation. Unreadable or malformed records return errors rather than zero counts. Changes and acknowledgments record administrator identity without original values. See [model-bound checks](../features/55-data-sources.md#model-bound-checks) for coverage and CLI-tool limits.

@@ -42,6 +42,10 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if super::redaction_keys_rpc::owns(method) {
         return Some(UserRole::Admin);
     }
+    if method.split('.').take(2).eq(["redaction", "canaries"])
+        || method.split('.').take(2).eq(["redaction", "model_checks"]) {
+        return Some(UserRole::Admin);
+    }
     if matches!(method, "redaction.consistency.get" | "redaction.consistency.set") {
         return Some(UserRole::Admin);
     }

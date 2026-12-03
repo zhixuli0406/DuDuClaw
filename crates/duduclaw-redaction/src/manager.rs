@@ -237,25 +237,29 @@ impl RedactionManager {
         let tool = ctx.map(|c| c.tool_name.to_string()).or_else(|| match source {
             crate::Source::ToolResult { tool_name } => Some(tool_name.clone()), _ => None,
         });
-        self.audit.emit(AuditEvent::ModelBoundCheck {
+        self.audit.emit_required(AuditEvent::ModelBoundCheck {
             agent_id: agent_id.into(), session_id: session_id.map(str::to_string),
             source: source.category().into(), tool: tool.clone(), sha256: out.sha256.clone(),
             bytes: out.bytes, tokens: out.tokens, residual: out.residual.len(), canary: out.canary.len(),
-        });
+        })?;
+        if !out.canary.is_empty() {
+            crate::dashboard::record_canary_alert(path.parent()
+                .ok_or_else(|| RedactionError::config("canary directory unavailable"))?)?;
+        }
         for hit in &out.canary {
-            self.audit.emit(AuditEvent::CanaryLeak {
+            self.audit.emit_required(AuditEvent::CanaryLeak {
                 agent_id: agent_id.into(), session_id: session_id.map(str::to_string),
                 source: source.category().into(), tool: tool.clone(), canary_index: hit.index,
                 path: hit.path.clone(), action: out.action,
-            });
+            })?;
         }
         if matches!(source, crate::Source::ToolResult { .. })
             && matches!(self.config.sources.tool_results.mode,
                 crate::SourceMode::Off | crate::SourceMode::Inherit | crate::SourceMode::Selective)
         {
-            self.audit.emit(AuditEvent::UnredactedToolResult {
+            self.audit.emit_required(AuditEvent::UnredactedToolResult {
                 agent_id: agent_id.into(), session_id: session_id.map(str::to_string), tool,
-            });
+            })?;
         }
         Ok(out)
     }
