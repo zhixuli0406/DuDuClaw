@@ -1,17 +1,8 @@
 import { useState } from 'react';
 import { useIntl } from 'react-intl';
-import { latestThinkingLine, thinkingTokens, type StepNode, type TurnThinking } from '@/stores/chat-store';
+import { latestThinkingLine, thinkingTokens, type TurnThinking } from '@/stores/chat-store';
 import { ThinkingOrbIndicator } from './ThinkingOrbIndicator';
 import { formatThinkingDuration, formatThinkingTokens, useElapsedSeconds } from './thinking-format';
-
-/** The newest still-running tool step, as a one-line fallback progress text. */
-function runningStepLine(tree: readonly StepNode[]): string | undefined {
-  for (let i = tree.length - 1; i >= 0; i -= 1) {
-    const node = tree[i];
-    if (node.running) return node.summary ? `${node.tool} · ${node.summary}` : node.tool;
-  }
-  return undefined;
-}
 
 /**
  * ThinkingStatus — the live "the employee is thinking" row shown while a reply
@@ -28,17 +19,15 @@ function runningStepLine(tree: readonly StepNode[]): string | undefined {
  */
 export function ThinkingStatus({
   thinking,
-  stepTree,
 }: {
   thinking: TurnThinking | null;
-  stepTree: readonly StepNode[];
 }) {
   const intl = useIntl();
   // A turn normally carries its send time; fall back to first render.
   const [mountedAt] = useState(() => Date.now());
   const seconds = useElapsedSeconds(thinking?.startedAt ?? mountedAt);
   const tokens = thinking ? thinkingTokens(thinking) : undefined;
-  const line = latestThinkingLine(thinking) ?? runningStepLine(stepTree);
+  const line = latestThinkingLine(thinking);
 
   return (
     <div className="flex justify-start">

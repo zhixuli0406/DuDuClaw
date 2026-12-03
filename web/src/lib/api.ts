@@ -52,12 +52,6 @@ export interface OrgChartSettings {
   valid: boolean;
   hash: string | null;
 }
-export interface OrgChartSettingsResult {
-  member_scope: OrgChartScope;
-  hash: string;
-  audit_recorded: boolean;
-}
-
 export type ConfirmCategory = 'mail_external' | 'mail_internal' | 'chat_on_behalf' | 'odoo_message' | 'external_api' | 'delete' | 'purchase';
 export type ConfirmMode = 'owner' | 'approver';
 export type ConfirmPolicy = Record<ConfirmCategory, ConfirmMode> & {
@@ -245,7 +239,6 @@ export type OrgChartAgent = Pick<AgentInfo, 'name' | 'role'> & Partial<Pick<Agen
   'display_name' | 'status' | 'icon' | 'reports_to' | 'department'>>;
 
 /** RM-215 directory projections. Person rows deliberately have no account status. */
-export type OrgChartScope = 'own' | 'department' | 'company';
 export interface ChartPersonStub {
   id: string;
   display_name: string;
@@ -272,15 +265,15 @@ export interface OrgChartResult {
   agents: ChartAgent[];
   agent_stubs: ChartAgentStub[];
 }
-export interface OrgChartSettings {
+export interface OrgChartSettingsResult {
   member_scope: OrgChartScope;
-  valid: boolean;
-  hash: string | null;
+  hash: string;
+  audit_recorded: boolean;
 }
 export interface OrgChartSettingsUpdate {
   member_scope: OrgChartScope;
   expected_hash: string;
-  acknowledge_risk?: boolean;
+  acknowledge_risk?: true;
 }
 export type ManagerChangePreviewParams = { user_id: string } & (
   | { manager_user_id: string | null; department?: string | null }
@@ -7911,8 +7904,8 @@ export const api = {
     chart: () => client.call('org.chart', {}) as Promise<OrgChartResult>,
     chartSettings: {
       get: () => client.call('org.chart_settings.get') as Promise<OrgChartSettings>,
-      set: (params: { member_scope: OrgChartScope; expected_hash: string; acknowledge_risk?: true }) =>
-        client.call('org.chart_settings.set', params) as Promise<OrgChartSettingsResult>,
+      set: (params: OrgChartSettingsUpdate) =>
+        client.call('org.chart_settings.set', { ...params }) as Promise<OrgChartSettingsResult>,
     },
     /** File a change for an Admin to approve (Manager or above). */
     proposeChange: (agentId: string, fields: OrgChangeFields, reason?: string) =>

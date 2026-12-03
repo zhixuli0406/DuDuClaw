@@ -11,8 +11,8 @@ describe('combined organization RPC client', () => {
   });
   it('reads and updates settings including explicit company acknowledgement', async () => {
     await api.org.chartSettings.get();
-    expect(mockWsClient.call).toHaveBeenLastCalledWith('org.chart_settings.get', {});
-    const params = { member_scope: 'company' as const, expected_hash: 'hash', acknowledge_risk: true };
+    expect(mockWsClient.call).toHaveBeenLastCalledWith('org.chart_settings.get');
+    const params = { member_scope: 'company' as const, expected_hash: 'hash', acknowledge_risk: true as const };
     await api.org.chartSettings.set(params);
     expect(mockWsClient.call).toHaveBeenLastCalledWith('org.chart_settings.set', params);
   });

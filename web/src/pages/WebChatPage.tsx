@@ -694,7 +694,7 @@ function InteractiveWebChatPage() {
             <>
               <TimelineMessages messages={messages} timeline={timeline} thinking={thinking}
                 isStreaming={isStreaming} activeMessageId={activeMessageId} renderMessage={renderMessage} />
-              {isStreaming && <ThinkingStatus thinking={thinking} stepTree={[]} />}
+              {isStreaming && <ThinkingStatus thinking={thinking} />}
 
             </>
           )}
