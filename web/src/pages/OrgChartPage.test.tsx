@@ -1,9 +1,12 @@
 import { mockWsClient } from '@/test/mocks';
 import { mockCallableGrants } from '@/test/callable-grants';
+import { useSystemStore } from '@/stores/system-store';
+import { useOrgChartStore } from '@/stores/org-chart-store';
+import type { OrgChartResult } from '@/lib/api';
 import { useAgentsStore } from '@/stores/agents-store';
 import type { ReactElement } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { api } from '@/lib/api';
 import { renderWithProviders } from '@/test/render';
 import { useAuthStore } from '@/stores/auth-store';
@@ -27,6 +30,9 @@ const structure = [{ name: 'finance', display_name: 'Finance assistant', departm
 
 beforeEach(() => {
   vi.clearAllMocks();
+  localStorage.clear();
+  useSystemStore.setState({ status: { edition_profile: 'personal' } as never });
+  useOrgChartStore.getState().reset();
   vi.spyOn(api.agents, 'callable').mockResolvedValue({ agents: structure.map(a => ({ ...a, selectable: true, via: 'binding' })), default_agent: null } as never);
   useAuthStore.setState({ user: { id: 'employee-one', email: 'one@test.invalid', display_name: 'Reader',
     role: 'employee', status: 'active' }, bindings: [] });
@@ -188,5 +194,134 @@ describe('org chart editing (RM-027)', () => {
     expect(content.props.placement.props.isAdmin).toBe(true);
     renderWithProviders(content);
     expect(await screen.findByRole('button', { name: 'Apply change' })).toBeEnabled();
+  });
+});
+
+
+describe('enterprise merged organization chart (RM-215)', () => {
+  const result: OrgChartResult = {
+    scope: 'department', scope_valid: true, departments: [{ name: 'Finance' }],
+    people: [{ id: 'employee-one', display_name: 'Reader', role: 'employee', department: 'Finance', manager_id: 'ancestor', is_self: true }],
+    people_stubs: [{ id: 'ancestor', display_name: 'Outside manager', role: 'manager' }],
+    agents: [{ ...structure[0], kind: 'avatar', owner_user_id: 'employee-one', responsible_user_ids: [] }],
+    agent_stubs: [{ name: 'outside-ai', role: 'main' }],
+  };
+  beforeEach(() => {
+    useSystemStore.setState({ status: { edition_profile: 'enterprise' } as never });
+    vi.spyOn(api.org, 'chart').mockResolvedValue(result);
+    vi.spyOn(api.org, 'pendingChanges').mockResolvedValue({ pending: [], count: 0 } as never);
+  });
+
+  it.each(['employee', 'manager', 'admin'] as const)('renders people, ancestors and owned AI for %s using org.chart', async role => {
+    useAuthStore.setState({ user: { id: 'employee-one', role, status: 'active' } } as never);
+    renderWithProviders(<OrgChartPage />);
+    const tree = await screen.findByRole('tree', { name: 'Finance' });
+    expect(within(tree).getByRole('treeitem', { name: 'Reader' })).toBeInTheDocument();
+    const stub = within(tree).getByRole('treeitem', { name: 'Outside manager' });
+    expect(within(stub).queryByRole('button', { name: /Outside manager/ })).toBeInTheDocument(); // Collapse only; the ancestor has no selection action.
+    expect(within(tree).getByText('Avatar')).toBeInTheDocument();
+    expect(within(tree).getByText('Finance assistant')).toBeInTheDocument();
+    expect(api.org.chart).toHaveBeenCalled();
+    expect(mockWsClient.call.mock.calls.some(([method]) => method === 'agents.org_chart')).toBe(false);
+    if (role === 'employee') expect(mockWsClient.call.mock.calls.some(([method]) => method === 'agents.list')).toBe(false);
+  });
+
+  it('explains own-only visibility even when there are no chart nodes', async () => {
+    vi.mocked(api.org.chart).mockResolvedValue({ ...result, scope: 'own', people: [], people_stubs: [], agents: [], agent_stubs: [] });
+    renderWithProviders(<OrgChartPage />);
+    expect(await screen.findByText('The organization chart has no content yet')).toBeInTheDocument();
+    expect(screen.getByText(/An admin can open wider visibility/)).toBeInTheDocument();
+  });
+
+  it('shows the safe scope fallback when visibility settings cannot be read', async () => {
+    vi.mocked(api.org.chart).mockResolvedValue({ ...result, scope: 'own', scope_valid: false });
+    renderWithProviders(<OrgChartPage />);
+    expect(await screen.findByText(/visibility settings are unavailable/)).toBeInTheDocument();
+  });
+
+  it('shows the org_chart_too_large message', async () => {
+    vi.mocked(api.org.chart).mockRejectedValue({ code: 'org_chart_too_large' });
+    renderWithProviders(<OrgChartPage />);
+    expect(await screen.findByText(/exceeds the display limit/)).toBeInTheDocument();
+    expect(screen.queryByRole('tree')).not.toBeInTheDocument();
+  });
+
+  it('retries a failed directory request', async () => {
+    vi.mocked(api.org.chart).mockRejectedValueOnce(new Error('Directory unavailable')).mockResolvedValueOnce(result);
+    renderWithProviders(<OrgChartPage />);
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('tree', { name: 'Finance' })).toBeInTheDocument();
+    expect(api.org.chart).toHaveBeenCalledTimes(2);
+  });
+
+  it('switches to the existing AI chart, provides a text alternative and remembers the view', async () => {
+    renderWithProviders(<OrgChartPage />);
+    await screen.findByRole('tree', { name: 'Finance' });
+    fireEvent.click(screen.getByRole('radio', { name: 'AI staff only' }));
+    expect(screen.getByRole('radio', { name: 'AI staff only' })).toBeChecked();
+    expect(screen.getByRole('img', { name: 'AI staff organization chart' })).toBeInTheDocument();
+    expect(screen.getByText('View text alternative')).toBeInTheDocument();
+    expect(chart.mock.calls.at(-1)?.[0].agents.map((a: OrgChartAgent) => a.name)).toEqual(['finance', 'outside-ai']);
+    expect(localStorage.getItem('duduclaw.org-chart.view')).toBe('ai');
+    fireEvent.click(screen.getByRole('radio', { name: 'People and AI' }));
+    expect(screen.getByRole('tree', { name: 'Finance' })).toBeInTheDocument();
+    expect(localStorage.getItem('duduclaw.org-chart.view')).toBe('combined');
+  });
+
+  it('restores the AI view and tolerates unavailable storage', async () => {
+    localStorage.setItem('duduclaw.org-chart.view', 'ai');
+    const rendered = renderWithProviders(<OrgChartPage />);
+    expect(await screen.findByRole('img', { name: 'AI staff organization chart' })).toBeInTheDocument();
+    rendered.unmount();
+    const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked'); });
+    const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
+    renderWithProviders(<OrgChartPage />);
+    expect(await screen.findByRole('tree', { name: 'Finance' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: 'AI staff only' }));
+    expect(screen.getByRole('img', { name: 'AI staff organization chart' })).toBeInTheDocument();
+    get.mockRestore();
+    set.mockRestore();
+  });
+
+  it('navigates and collapses the tree with the keyboard and opens person facts', async () => {
+    renderWithProviders(<OrgChartPage />);
+    const tree = await screen.findByRole('tree', { name: 'Finance' });
+    const ancestor = within(tree).getByRole('treeitem', { name: 'Outside manager' });
+    const person = within(tree).getByRole('treeitem', { name: 'Reader' });
+    act(() => ancestor.focus());
+    fireEvent.keyDown(ancestor, { key: 'ArrowDown' });
+    expect(person).toHaveFocus();
+    fireEvent.keyDown(person, { key: 'Enter' });
+    expect(panel.setPanel).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Reader' }));
+    expect(panel.setSheetOpen).toHaveBeenLastCalledWith(true);
+    panel.setPanel.mockClear();
+    fireEvent.keyDown(ancestor, { key: 'Enter' });
+    expect(panel.setPanel).not.toHaveBeenCalled();
+    expect(ancestor).toHaveAttribute('aria-expanded', 'false');
+    expect(within(tree).queryByRole('treeitem', { name: 'Reader' })).not.toBeInTheDocument();
+  });
+
+  it('opens a read-only AI card for an employee without requesting configuration', async () => {
+    renderWithProviders(<OrgChartPage />);
+    const ai = await screen.findByRole('treeitem', { name: 'Finance assistant' });
+    fireEvent.keyDown(ai, { key: 'Enter' });
+    await waitFor(() => expect(panel.setPanel).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Finance assistant' })));
+    const content = panel.setPanel.mock.calls.at(-1)![0].content as ReactElement<{ readOnly: boolean }>;
+    expect(content.props.readOnly).toBe(true);
+    renderWithProviders(content);
+    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument();
+    expect(mockWsClient.call.mock.calls.some(([method]) => ['agents.list', 'agents.status', 'agents.inspect', 'agents.pause'].includes(String(method)))).toBe(false);
+  });
+
+  it('shows a loading state until the request completes', async () => {
+    let resolve!: (value: OrgChartResult) => void;
+    vi.mocked(api.org.chart).mockImplementation(() => new Promise(r => { resolve = r; }));
+    renderWithProviders(<OrgChartPage />);
+    expect(screen.getByRole('status', { name: 'Loading organization chart' })).toBeInTheDocument();
+    expect(screen.queryByRole('tree')).not.toBeInTheDocument();
+    await waitFor(() => expect(api.org.chart).toHaveBeenCalled());
+    await act(async () => resolve(result));
+    expect(await screen.findByRole('tree', { name: 'Finance' })).toBeInTheDocument();
   });
 });
