@@ -1,6 +1,6 @@
 # Personal messaging conversations
 
-The conversation RPCs support verified personal messaging history for directly bound Viewers and Operators in Filtered mode, and channel metadata for Admin and directly bound Owner readers in Full mode. The reading and continuation RPCs are integrated here; dashboard source badges, continuation controls and conversation-derived memory UI are separate work.
+The conversation RPCs support verified personal messaging history for directly bound Viewers and Operators in Filtered mode, and channel metadata for Admin and directly bound Owner readers in Full mode. The dashboard shows source badges, continuation controls, conversation-derived memory, and a binding notice on the Members page. Admins can turn personal channel history off in Settings → General; it is on by default.
 
 ## Full-mode access and metadata
 
@@ -19,7 +19,7 @@ Admin and directly bound Owner readers keep the same conversation list and full 
 
 `chat.sessions.history` returns the same fields plus `privacy_mode: "full_channel"`. The existing Full transcript and attachment authorization still applies. These fields do not change archive restoration authorization. Unknown, internal, unstamped and WebChat origins are not attributed from ID shape alone.
 
-`[people] own_channel_history` defaults on. Turning it off, invalid configuration, unreadable binding data or an unprovable binding makes the ownership and continuation flags false; it does not remove an existing Full reader's transcript access. A failure to read the stored session origin rejects the request. Member self-linking defaults off and is a separate setting; this backend change does not enable it or add the planned admin dashboard toggle.
+`[people] own_channel_history` defaults on. Admins can change it in Settings → General through the audited configuration commit path. Turning it off, invalid configuration, unreadable binding data or an unprovable binding makes the ownership and continuation flags false; it does not remove an existing Full reader's transcript access. A failure to read the stored session origin rejects the request. Member self-linking defaults off and is a separate setting.
 
 ## Filtered mode: identity and visible period
 

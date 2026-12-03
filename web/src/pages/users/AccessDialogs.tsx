@@ -196,6 +196,9 @@ export function BindChannelIdentityDialog({
           <p className="text-xs text-muted-foreground">
             {intl.formatMessage({ id: 'users.channelIdentity.explain' })}
           </p>
+          <p className="rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground" role="note">
+            {intl.formatMessage({ id: 'users.channelIdentity.historyNotice' })}
+          </p>
           {error && (
             <div className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</div>
           )}

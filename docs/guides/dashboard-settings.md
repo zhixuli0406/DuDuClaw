@@ -1,5 +1,11 @@
 # Dashboard settings map (v1.86.0)
 
+## Own messaging conversation history (v1.87.0)
+
+In **Settings → General**, Admins can control **Show my messaging conversations**. It is on by default. When enabled, a directly bound employee can read their own one-to-one messaging-app conversation with AI employees in Conversation history, for messages from after the binding, and can continue in WebChat. Group conversations are excluded. Turning it off disables this personal-history view and continuation. Turning it back on restores access for eligible employees; read the risk notice shown with the switch. Missing, unreadable or invalid settings fail closed. Changes are saved through the normal audited configuration commit path.
+
+When binding an employee's chat identity on the Members page, the dialog and bound identity row explain that the employee will be able to read their own post-binding direct messages and continue in WebChat. Confirm that the account belongs to that employee. This does not include group conversations.
+
 ## Actions requiring confirmation (v1.87.0)
 
 In **Security → Actions requiring confirmation**, Admins in both editions choose owner confirmation or designated approval for external mail, internal mail, Google Chat sent on a member’s behalf, and Odoo messages. Both mail categories include sending Gmail drafts and default to owner confirmation; switch either back to designated approval to require a manager or administrator. External systems, deletion and payments always require designated approval. Drive writes link to **Integrations → Google → Drive writes**.
