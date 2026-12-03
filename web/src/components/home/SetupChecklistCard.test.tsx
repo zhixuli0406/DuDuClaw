@@ -1,3 +1,4 @@
+import { useSystemStore } from '@/stores/system-store';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { IntlProvider } from 'react-intl';
@@ -16,7 +17,7 @@ function show() {
   return render(<IntlProvider locale="zh-TW" messages={{ 'setup.title': '設定清單', 'setup.progress': '已完成 {done} / {total}', 'setup.dismiss': '暫時隱藏', 'setup.open': '開啟清單' }}><MemoryRouter><SetupChecklistCard /></MemoryRouter></IntlProvider>);
 }
 describe('SetupChecklistCard', () => {
-  beforeEach(() => { vi.restoreAllMocks(); localStorage.clear(); state.allowed = true; state.data = { ...complete, skills: 0 }; state.enabled.mockClear(); });
+  beforeEach(() => { vi.restoreAllMocks(); useSystemStore.setState({ status: null }); localStorage.clear(); state.allowed = true; state.data = { ...complete, skills: 0 }; state.enabled.mockClear(); });
   it('shows an unfinished checklist entry', () => {
     show();
     expect(screen.getByText('已完成 7 / 8')).toBeInTheDocument();
@@ -53,4 +54,15 @@ describe('SetupChecklistCard', () => {
     show();
     expect(screen.queryByText('設定清單')).not.toBeInTheDocument();
   });
+});
+
+
+it.each([true, false, undefined])('counts unfinished task setup only when enabled: %s', taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never });
+  localStorage.clear();
+  state.allowed = true;
+  state.data = { ...complete, tasks: 0 };
+  show();
+  if (taskEntries) expect(screen.getByText('已完成 8 / 9')).toBeInTheDocument();
+  else expect(screen.queryByText('設定清單')).not.toBeInTheDocument();
 });

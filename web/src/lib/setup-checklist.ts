@@ -1,4 +1,3 @@
-import { TASK_ENTRY_POINTS_HIDDEN } from '@/lib/task-entry-visibility';
 import { client } from '@/lib/ws-client';
 
 const SETUP_READ_TIMEOUT_MS = 10_000;
@@ -42,11 +41,18 @@ export const setupItems: readonly SetupItem[] = [
   { id: 'permissions', label: 'setup.permissions', to: '/manage/users', section: 'people', check: d => d.users == null ? d.users : d.users.filter(u => u.role === 'employee').every(u => u.bindings.length > 0) },
   { id: 'skills', label: 'setup.skills', to: '/skills', section: 'capabilities', check: d => positive(d.skills) },
   { id: 'routines', label: 'setup.routines', to: '/routines', section: 'capabilities', optional: true, check: d => positive(d.routines) },
-  ...(!TASK_ENTRY_POINTS_HIDDEN ? [{ id: 'tasks', label: 'setup.tasks', to: '/assign', section: 'start' as const, check: (d: SetupData) => positive(d.tasks) }] : []),
 ];
-export const setupSections: readonly SetupSection[] = ['company', 'people', 'capabilities', ...(!TASK_ENTRY_POINTS_HIDDEN ? ['start' as const] : [])];
-export function setupProgress(data: SetupData) {
-  const required = setupItems.filter(item => !item.optional);
+export const setupSections: readonly SetupSection[] = ['company', 'people', 'capabilities'];
+const taskSetupItem: SetupItem = { id: 'tasks', label: 'setup.tasks', to: '/assign', section: 'start', check: d => positive(d.tasks) };
+
+export function getSetupItems(taskEntries = false): readonly SetupItem[] {
+  return taskEntries === true ? [...setupItems, taskSetupItem] : setupItems;
+}
+export function getSetupSections(taskEntries = false): readonly SetupSection[] {
+  return taskEntries === true ? [...setupSections, 'start'] : setupSections;
+}
+export function setupProgress(data: SetupData, taskEntries = false) {
+  const required = getSetupItems(taskEntries).filter(item => !item.optional);
   return { done: required.filter(item => item.check(data) === true).length, total: required.length };
 }
 async function read<T>(method: string, normalize: (value: unknown) => T): Promise<T | null> {

@@ -1,3 +1,4 @@
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { useNavigate } from 'react-router';
@@ -51,6 +52,7 @@ export function WorldStage({ agents, variant = 'band', onToggleList }: WorldStag
   const intl = useIntl();
   const navigate = useNavigate();
   const role = useAuthStore((s) => s.user?.role);
+  const taskEntries = useTaskEntriesVisible();
   const isManager = hasMinRole(role, 'manager');
   const isFull = variant === 'full';
 
@@ -79,10 +81,10 @@ export function WorldStage({ agents, variant = 'band', onToggleList }: WorldStag
 
   const onObject = useCallback(
     (object: WorldObjectId, agentId?: string) => {
-      const route = worldObjectRoute(object, { isManager }, agentId);
+      const route = worldObjectRoute(object, { isManager, taskEntries }, agentId);
       if (route) navigate(route);
     },
-    [isManager, navigate],
+    [isManager, navigate, taskEntries],
   );
 
   const onRecenter = useCallback(() => {
