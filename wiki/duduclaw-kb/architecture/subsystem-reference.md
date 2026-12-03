@@ -465,3 +465,10 @@ Wave-5 integration unifies 060-P6 task write-back on S-P2's `StoredCardRef` (`{k
 - `approval/live_events.rs`、`approval/broker.rs`：決定、失效與文字替換觸發背景同步；網頁沿用既有授權讀取／更新，不新增內容廣播。
 - 改寫上限 15 秒；失敗輸出靜態 warn，收據保持終止，不自動重試、不回滾決定。背景同步與按下的 CAS 防止重複處理，不授予新的決定權。
 - 指定驗證：`cargo test -p duduclaw-gateway --lib approval::chat_admin::sync`。依交辦限制未在此工作樹執行 gateway／CLI cargo；真實 Telegram／Google Chat 與網頁同卡只決定一次仍待 Claude 驗收。
+
+## Live Canvas 文件與基本樣式（189-P4）
+
+- `crates/duduclaw-gateway/src/canvas_css.rs`：樣式表與 inline 宣告白名單清理；`canvas.rs` 組合清理後樣式與 `.ddc-canvas` 存檔容器。
+- `crates/duduclaw-gateway/src/canvas_doc.rs`：`CANVAS_CSP`、`CANVAS_BASE_CSS` 與 `canvas_document` 為完整文件的單一來源。固定 head 先寫入 CSP 與零特異度的元素基本樣式，存檔 HTML 僅放 body；CSP 與原前端逐位元組相同。
+- `handlers/canvas_rpc.rs`：`canvas.get` 的非空目前／歷史版本附 `document`，清空版本省略此欄位。`web/src/pages/CanvasPage.tsx` 優先使用文件，舊 gateway 才走 `web/src/lib/canvas-doc.ts` 的既有退回樣式與 CSP；兩條路徑均使用 `sandbox=""` iframe。
+- 驗證交接：Rust 測試 filter 為 `canvas_doc`；本包依交辦不編譯或測試 gateway。瀏覽器深淺色與安全審查由 Claude 執行。

@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { canvasSrcDoc, CANVAS_SANDBOX } from './canvas-doc';
 
-describe('canvasSrcDoc', () => {
+describe('canvasSrcDoc legacy gateway fallback', () => {
   it('embeds the sanitized html inside a self-contained document', () => {
     const doc = canvasSrcDoc('<h1>週報</h1><p>營收 100</p>');
     expect(doc.startsWith('<!doctype html>')).toBe(true);
     expect(doc).toContain('<meta charset="utf-8">');
-    expect(doc).toContain('<h1>週報</h1><p>營收 100</p>');
+    expect(doc).toContain('<body><h1>週報</h1><p>營收 100</p></body>');
     expect(doc).toContain('</body></html>');
   });
 
@@ -38,5 +38,9 @@ describe('canvasSrcDoc', () => {
     // No remote image source that would let CSS url() phone home.
     expect(doc).not.toContain('img-src https:');
     expect(doc).toContain("form-action 'none'");
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    expect(parsed.head.querySelector('meta[http-equiv]')?.getAttribute('content')).toBe(
+      "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'",
+    );
   });
 });

@@ -343,6 +343,7 @@ pub mod audit_export;
 pub mod budget;
 pub mod canvas;
 pub mod canvas_css;
+pub mod canvas_doc;
 pub mod capability;
 pub mod capability_grants;
 pub mod channel_link;

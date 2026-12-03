@@ -668,6 +668,8 @@ Engine モードでは、`odoo_execute` とボタン操作（`odoo_sale_confirm`
 
 ## Live Canvas styles
 
+`canvas.get` は内容のある現在・履歴バージョンに `canvas.document` を返します。制限的な CSP と、見出し・段落・リスト・表・キャプション・引用・コードの基本スタイルを含む完全な HTML 文書で、ライト／ダーク表示に対応します。基本セレクターの詳細度はゼロのため、AI の CSS が優先されます。保存された断片は `canvas.html` に残ります。消去済みの場合は `document` を省略し、未作成の場合は `canvas: null` を返します。旧 gateway にこのフィールドがない場合、同等の CSP と基本スタイルで `html` を包んでください。`document` は `sandbox=""` iframe の `srcdoc` でのみ使用し、`allow-scripts`／`allow-same-origin` の追加やホスト DOM への直接挿入は禁止です。
+
 `canvas_push` は静的 HTML、文書内の `<style>`、インラインの `style` 属性を受け付けます。CSS とともに表示する HTML 本文も必要です。CSS だけの場合は本文の追加を求めるエラーになります。入力と保存後の HTML（CSS と生成されるコンテナーを含む）は、それぞれ **256 KiB** 以下でなければなりません。
 
 サーバーはスタイルシートを結合してトークン単位で検査し、セレクターに `.ddc-canvas` を付けます。本文は `<div class="ddc-canvas">` に格納され、`html`、`body`、`:root` もこのコンテナーを指します。保持する CSS は全スタイルシート合計で **32 KiB、500 ルール**までです。超過分は削除して集計します。インラインスタイルも各 32 KiB までで、同じ宣言ルールを適用します。

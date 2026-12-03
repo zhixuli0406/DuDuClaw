@@ -647,6 +647,8 @@ ID 也可使用支援的 Google 檔案或資料夾網址。建立時省略 `pare
 
 ## Live Canvas styles
 
+`canvas.get` 在目前版本與歷史版本有內容時，會回傳 `canvas.document`：包含限制性 CSP 與基本樣式的完整 HTML 文件。基本樣式涵蓋標題、段落、清單、表格、表格標題、引言與程式碼，並支援深淺色；選擇器特異度為零，AI 提供的 CSS 可優先套用。存檔片段仍在 `canvas.html`；清空時不帶 `document`，從未推送時則回傳 `canvas: null`。舊版 gateway 沒有此欄位，顯示端可用同等 CSP 與基本樣式包裝 `html`。`document` 只能放在 `sandbox=""` iframe 的 `srcdoc`，不得加入 `allow-scripts`／`allow-same-origin`，也不得直接插入宿主頁面 DOM。
+
 `canvas_push` 接受靜態 HTML、文件中的 `<style>` 與 inline `style` 屬性。除了 CSS，也要提供可顯示的 HTML 內容；只有 CSS 時會拒絕並提示補上 body。原始輸入與最後存檔（含 CSS、程式產生的容器）各自不得超過 **256 KiB**。
 
 伺服器會合併各個樣式表，經 token 清理後，替選擇器加上 `.ddc-canvas` 範圍；清理後的 body 放進 `<div class="ddc-canvas">`。`html`、`body` 與 `:root` 選擇器改為指向這個容器。所有樣式表合計最多保留 **32 KiB、500 條規則**，超出的規則移除並計數。每個 inline style 也限制在 32 KiB，套用同一份宣告規則。
