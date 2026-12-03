@@ -13143,5 +13143,21 @@
   "webchat.card.task.unavailable": "タスクの状況を取得できません。",
   "selfCreate.permissionError": "この設定を変更する権限がありません。",
   "selfCreate.retryError": "変更を保存できませんでした。もう一度お試しください。",
-  "security.confirmPolicy.staleError": "設定が変更されています。再読み込みしてから保存してください。"
+  "security.confirmPolicy.staleError": "設定が変更されています。再読み込みしてから保存してください。",
+  "chat.process.title": "作業過程",
+  "chat.process.working": "AI 社員が作業中です",
+  "chat.process.complete": "返信が完了しました",
+  "chat.process.incomplete": "未完了",
+  "chat.process.running": "進行中",
+  "chat.process.done": "完了",
+  "chat.process.unreported": "終了の報告なし",
+  "chat.process.narration": "説明",
+  "chat.process.step": "ステップ",
+  "chat.process.todo": "やることリスト",
+  "chat.process.withheld": "この説明は安全ルールにより非表示です",
+  "chat.process.statusOnly": "内容は提供されていません",
+  "chat.process.show": "全文を表示",
+  "chat.process.hide": "全文を閉じる",
+  "chat.process.seconds": "{seconds} 秒",
+  "chat.process.steps": "{count} ステップ"
 }

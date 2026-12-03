@@ -13143,5 +13143,21 @@
   "webchat.card.task.unavailable": "目前無法取得任務狀態。",
   "selfCreate.permissionError": "你沒有權限變更這項設定。",
   "selfCreate.retryError": "無法儲存變更，請再試一次。",
-  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。"
+  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。",
+  "chat.process.title": "工作過程",
+  "chat.process.working": "AI 員工正在工作",
+  "chat.process.complete": "回覆完成",
+  "chat.process.incomplete": "未完成",
+  "chat.process.running": "進行中",
+  "chat.process.done": "已完成",
+  "chat.process.unreported": "未回報結束",
+  "chat.process.narration": "說明",
+  "chat.process.step": "步驟",
+  "chat.process.todo": "待辦清單",
+  "chat.process.withheld": "此段說明因安全規則未顯示",
+  "chat.process.statusOnly": "內容未提供",
+  "chat.process.show": "展開全文",
+  "chat.process.hide": "收合全文",
+  "chat.process.seconds": "{seconds} 秒",
+  "chat.process.steps": "{count} 個步驟"
 }

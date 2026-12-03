@@ -13143,5 +13143,21 @@
   "webchat.card.task.unavailable": "Task status is unavailable.",
   "selfCreate.permissionError": "You do not have permission to change this setting.",
   "selfCreate.retryError": "Could not save the change. Please try again.",
-  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again."
+  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again.",
+  "chat.process.title": "Work process",
+  "chat.process.working": "AI employee is working",
+  "chat.process.complete": "Reply complete",
+  "chat.process.incomplete": "Incomplete",
+  "chat.process.running": "In progress",
+  "chat.process.done": "Complete",
+  "chat.process.unreported": "End not reported",
+  "chat.process.narration": "Narration",
+  "chat.process.step": "Step",
+  "chat.process.todo": "To-do list",
+  "chat.process.withheld": "This narration was withheld by safety rules",
+  "chat.process.statusOnly": "Content unavailable",
+  "chat.process.show": "Show full text",
+  "chat.process.hide": "Hide full text",
+  "chat.process.seconds": "{seconds}s",
+  "chat.process.steps": "{count, plural, one {# step} other {# steps}}"
 }
