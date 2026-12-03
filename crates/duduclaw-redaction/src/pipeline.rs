@@ -623,7 +623,7 @@ pub(crate) fn rewrite_tokens(
 /// A node that is already a token is left alone — that is what makes two
 /// rules selecting the same node deterministic: the first one wins.
 /// Bound all native and decoded JSON before any recursive pass can skip data.
-fn validate_structured_value(value: &Value) -> Result<()> {
+pub(crate) fn validate_structured_value(value: &Value) -> Result<()> {
     fn visit(value: &Value, depth: usize, remaining: &mut usize) -> Result<()> {
         if depth >= MAX_PATH_DEPTH {
             return Err(RedactionError::config("structured result exceeds depth limit"));
@@ -728,7 +728,7 @@ pub(crate) fn walk_strings(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
 /// `text`. Uses the same scan as [`rewrite_tokens`]; only spans that actually
 /// parse as a token are protected, since a malformed look-alike is not
 /// vault-backed and re-redacting it costs nothing.
-fn token_spans(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn token_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut offset = 0usize;
     let mut rest = text;

@@ -49,6 +49,7 @@ pub mod error;
 pub mod gc;
 pub mod locate;
 pub mod manager;
+pub mod model_bound;
 pub mod ner;
 pub mod normalize;
 pub mod pipeline;
