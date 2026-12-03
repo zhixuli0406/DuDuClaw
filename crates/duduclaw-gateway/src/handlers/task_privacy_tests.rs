@@ -159,10 +159,18 @@ async fn single_task_rpcs_refuse_reader_outside_audience() {
             "{method}: open task"
         );
     }
-    // A decision on a private needs_human card is content too.
-    assert!(denied(
-        &call(&f, "tasks.goal_decide", PRIVATE, &f.bob).await
-    ));
+    // Decision validation must not distinguish an inaccessible task from a
+    // missing one, for any action or malformed revision/note combination.
+    for task in [PRIVATE, "missing-task"] {
+        for action in ["retry", "done", "abort", "takeover", "answer", "continue", "invalid"] {
+            for revision in [None, Some(json!(42)), Some(json!("stale"))] {
+                let mut params = json!({"task_id":task, "action":action, "note":42});
+                if let Some(revision) = revision { params["expected_updated_at"] = revision; }
+                assert!(denied(&f.handler.handle_tasks_goal_decide(params, &f.bob).await),
+                    "{task}: {action}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -567,7 +575,7 @@ async fn admin_decides_a_private_needs_human_task_on_the_dashboard() {
     ));
     let decided = f
         .handler
-        .handle_tasks_goal_decide(json!({"task_id": PRIVATE, "action": "done"}), &root)
+        .handle_tasks_goal_decide(json!({"task_id": PRIVATE, "action": "done", "expected_updated_at": store.get_task(PRIVATE).await.unwrap().unwrap().updated_at}), &root)
         .await;
     assert!(ok(&decided), "{decided:?}");
     assert_ne!(

@@ -108,7 +108,7 @@ async fn conversation_memory_only_own_after_cutoff_and_audits_every_read() {
 
 #[tokio::test]
 async fn conversation_memory_cursor_is_opaque_bound_to_user_and_domain() {
-    let f = fixture().await;
+    let mut f = fixture().await;
     let first = call(&f, json!({"limit":1})).await;
     let cursor = first["next_cursor"].as_str().unwrap();
     let second = call(&f, json!({"limit":1,"cursor":cursor})).await;
@@ -122,6 +122,9 @@ async fn conversation_memory_cursor_is_opaque_bound_to_user_and_domain() {
         denied(f.handler.handle_my_memory_rpc(METHOD, json!({"cursor":forged}), &f.reader).await);
     }
     f.db.unbind_channel_identity("telegram", "123").unwrap();
+    // Unbinding revokes the old login as well as the conversation authority.
+    denied(f.handler.handle_my_memory_rpc(METHOD, json!({"cursor":cursor}), &f.reader).await);
+    f.reader = f.db.live_user_context(&f.reader.user_id).unwrap().unwrap();
     assert!(call(&f, json!({"cursor":cursor})).await["facts"].as_array().unwrap().is_empty());
 }
 

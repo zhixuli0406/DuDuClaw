@@ -31,7 +31,11 @@ async fn redaction_status_admin_controls_summary_and_live_identity() {
         denied(handler.handle_redaction_model_checks(method, json!({}), &forged).await);
     }
     payload(handler.handle("redaction.canaries.set", json!({"values":["fake-canary"]}), &admin).await);
-    assert_eq!(payload(handler.handle("redaction.canaries.list", json!({}), &admin).await)["values"], json!(["fake-canary"]));
+    let metadata = payload(handler.handle("redaction.canaries.list", json!({}), &admin).await);
+    use sha2::{Digest, Sha256};
+    assert_eq!(metadata, json!({"count":1,"ids":[hex::encode(Sha256::digest(b"fake-canary"))]}));
+    assert!(metadata.get("values").is_none());
+    assert!(!metadata.to_string().contains("fake-canary"));
     denied(handler.handle("redaction.canaries.set", json!({"values":["bad"]}), &admin).await);
     let cfg: duduclaw_redaction::RedactionConfig = toml::from_str("enabled=true\nprofiles=['general']").unwrap();
     let manager = Arc::new(duduclaw_redaction::RedactionManager::open(cfg,

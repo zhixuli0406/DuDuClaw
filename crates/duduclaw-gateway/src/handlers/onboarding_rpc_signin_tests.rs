@@ -62,7 +62,10 @@ async fn signin_steps_follow_live_mfa_avatar_and_verified_chat_authorities() {
     assert_eq!(result["steps_remaining"], 1);
     // Removing a binding must be visible on the very next call.
     db.unbind_channel_identity("googlechat", "users/test-onboarding").unwrap();
-    let next = payload(handler.handle("onboarding.get", json!({}), &ctx).await);
+    assert!(matches!(handler.handle("onboarding.get", json!({}), &ctx).await,
+        WsFrame::Response { ok: false, .. }));
+    let fresh = db.live_user_context(&ctx.user_id).unwrap().unwrap();
+    let next = payload(handler.handle("onboarding.get", json!({}), &fresh).await);
     assert_eq!(next["signin_steps"]["google_chat"]["status"], "admin_binds");
 }
 
