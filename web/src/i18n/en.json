@@ -13143,5 +13143,15 @@
   "webchat.card.task.unavailable": "Task status is unavailable.",
   "selfCreate.permissionError": "You do not have permission to change this setting.",
   "selfCreate.retryError": "Could not save the change. Please try again.",
-  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again."
+  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again.",
+  "webchat.card.task.reply": "Reply",
+  "webchat.card.task.replyHint": "Your reply will be reference data for the next round (up to 2000 characters).",
+  "webchat.card.task.abort": "Abandon",
+  "webchat.card.task.markDone": "Mark complete",
+  "webchat.card.task.retry": "Retry",
+  "webchat.card.task.replyRetry": "Reply and retry",
+  "webchat.card.task.sending": "Sending…",
+  "webchat.card.task.processed": "Processed. The task status has been updated.",
+  "webchat.card.task.decisionFailed": "Not sent. The task may have changed or your access was revoked. Your reply is still here. Reload the task and try again.",
+  "webchat.card.task.reload": "Reload task"
 }

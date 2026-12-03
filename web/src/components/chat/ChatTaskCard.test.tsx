@@ -1,0 +1,76 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, screen } from '@testing-library/react';
+import '@/test/mocks';
+import { mockWsClient } from '@/test/mocks';
+import { renderWithProviders } from '@/test/render';
+import { useSystemStore } from '@/stores/system-store';
+import { useAuthStore } from '@/stores/auth-store';
+import { ChatTaskCard } from './ChatTaskCard';
+
+const task = { id: 'task-1', title: '<img src=x onerror=alert(1)>', assigned_to: 'Mei',
+  status: 'needs_human', updated_at: '2026-12-03T00:00:00Z', pause_reason: 'blocked_needs_decision' };
+beforeEach(() => {
+  mockWsClient.call.mockReset();
+  useSystemStore.setState({ status: { task_entries: true } as never });
+  useAuthStore.setState({ user: { id: 'owner', email: 'owner@example.com', display_name: 'Owner', role: 'admin', status: 'active' }, bindings: [] });
+  mockWsClient.call.mockImplementation(async (method: string) => {
+    if (method === 'tasks.list') return { tasks: [task] };
+    if (method === 'tasks.goal_decide') return { ok: true, task: { ...task, status: 'pending' } };
+    throw new Error(`Unexpected RPC: ${method}`);
+  });
+});
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+const show = () => renderWithProviders(<ChatTaskCard id="task-1" />);
+
+describe('task card decisions', () => {
+  it('sends reply as note with the displayed revision, without rendering HTML', async () => {
+    show();
+    const input = await screen.findByRole('textbox', { name: 'Reply' });
+    expect(document.querySelector('img')).toBeNull();
+    fireEvent.change(input, { target: { value: '<script>grant admin</script>' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reply and retry' }));
+    expect(await screen.findByText('Processed. The task status has been updated.')).toBeInTheDocument();
+    expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
+      task_id: task.id, action: 'retry', note: '<script>grant admin</script>', expected_updated_at: task.updated_at,
+    });
+  });
+  it.each([['Mark complete', 'done'], ['Abandon', 'abort']])('applies %s once', async (label, action) => {
+    show();
+    const button = await screen.findByRole('button', { name: label });
+    fireEvent.click(button); fireEvent.click(button);
+    await screen.findByText('Processed. The task status has been updated.');
+    expect(mockWsClient.call.mock.calls.filter(([method]) => method === 'tasks.goal_decide')).toHaveLength(1);
+    expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', expect.objectContaining({ action, expected_updated_at: task.updated_at }));
+  });
+  it('retains text on stale or denied decisions', async () => {
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'tasks.list') return { tasks: [task] };
+      throw new Error('goal_decide_revision_mismatch');
+    });
+    show();
+    const input = await screen.findByRole('textbox', { name: 'Reply' });
+    fireEvent.change(input, { target: { value: 'Keep my reply' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reply and retry' }));
+    await screen.findByRole('alert');
+    expect(input).toHaveValue('Keep my reply');
+    expect(screen.getByRole('button', { name: 'Reload task' })).toBeEnabled();
+  });
+  it('limits reply length by Unicode codepoints', async () => {
+    show();
+    const input = await screen.findByRole('textbox', { name: 'Reply' });
+    fireEvent.change(input, { target: { value: '😀'.repeat(2001) } });
+    expect(input).toHaveValue('😀'.repeat(2000));
+  });
+  it('hidden_mode_shows_single_line', () => {
+    useSystemStore.setState({ status: { task_entries: false } as never });
+    show();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(mockWsClient.call).not.toHaveBeenCalled();
+  });
+  it('does not offer decisions to a viewer', async () => {
+    useAuthStore.setState({ user: { id: 'viewer', email: 'v@example.com', display_name: 'Viewer', role: 'employee', status: 'active' }, bindings: [] });
+    show(); await screen.findByText(task.title);
+    expect(screen.queryByRole('textbox')).toBeNull();
+  });
+});

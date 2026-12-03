@@ -182,3 +182,9 @@ is escaped and carried into the next round as data, without changing tool
 permissions or bypassing approvals. Expired questions return to the existing
 human-decision flow. Dashboard question cards and channel answer collection
 are not included in this backend change. See [the MCP tool reference](../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round).
+
+### Decide and reply on conversation task cards
+
+With Task features enabled, a task waiting for a decision offers Retry, Mark complete and Abandon. Enter up to 2000 characters and choose Reply and retry to provide reference data for the next round. A reply grants no additional authority. Failed submissions preserve your text; reload the task before trying again. Every decision rechecks Operator access and the task audience, and rejects changed or spent card revisions.
+
+Channels supporting buttons and quoted replies also offer Reply: quote the original task card with your response. A verified linked identity, Operator access, the existing button decision eligibility and the task audience are all required. Google Chat requires verified HTTP events. Ordinary chat and quotes of unrelated messages do not retry tasks. Old channel cards without revision receipts are refused after upgrading; use the dashboard instead.

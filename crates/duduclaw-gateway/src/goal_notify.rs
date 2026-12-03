@@ -34,6 +34,8 @@
 //! terminal state. Everything is best-effort and fail-soft: a missing token
 //! or unconfigured destination is logged, never panics.
 
+pub(crate) mod reply;
+
 use std::path::Path;
 
 use tracing::info;
@@ -1560,6 +1562,10 @@ pub(crate) async fn apply_needs_human(
     task_id: &str,
     act: DecisionAct,
 ) -> Result<String, String> {
+    let receipt = reply::checked_press(home_dir, channel, channel_user_id, task_id).await?;
+    let task_id = receipt.0.as_str();
+    let expected_updated_at = Some(receipt.1.as_str());
+    if act == DecisionAct::Reply { return Ok("請直接回覆這則任務卡訊息（最多 2000 字）。".into()); }
     let verb = crate::decision_notify::settled_verb(DecisionSource::Goal, act);
     let store = TaskStore::open(home_dir).map_err(|e| format!("開啟任務資料庫失敗：{e}"))?;
     let task = store.get_task(task_id).await.map_err(|e| e.to_string())?;
@@ -1598,7 +1604,7 @@ pub(crate) async fn apply_needs_human(
     if act == DecisionAct::Takeover {
         let decider_id = format!("channel:{channel}:{channel_user_id}");
         let changed = store
-            .claim_needs_human(task_id, &decider_id)
+            .claim_needs_human_checked(task_id, &decider_id, expected_updated_at)
             .await
             .map_err(|e| e.to_string())?;
         if !changed {
@@ -1642,7 +1648,7 @@ pub(crate) async fn apply_needs_human(
         _ => return Err("不支援的動作".into()),
     };
     let changed = store
-        .resolve_needs_human_with_survival_evidence(task_id, decision, "")
+        .resolve_needs_human_checked(task_id, decision, "", expected_updated_at)
         .await
         .map_err(|e| e.to_string())?;
     if !changed {
@@ -2669,6 +2675,16 @@ mod tests {
         store
     }
 
+    async fn bound_goal_action(home: &Path, task: &str, act: DecisionAct) -> String {
+        let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let user = db.create_user("card@test.invalid", "Reviewer", "fixture-password", duduclaw_auth::UserRole::Manager).unwrap();
+        db.bind_agent(&user.id, "alice", duduclaw_auth::AccessLevel::Operator).unwrap();
+        db.bind_channel_identity(&user.id, "telegram", "555", true).unwrap();
+        let receipt = reply::prepare(home, task, "telegram", "555", None).await.unwrap();
+        reply::delivered(home, &receipt, "10").unwrap();
+        crate::decision_action::encode(DecisionSource::Goal, act, &receipt)
+    }
+
     #[tokio::test]
     async fn decide_from_channel_ignores_non_goal_actions() {
         let dir = tempfile::tempdir().unwrap();
@@ -2695,7 +2711,7 @@ mod tests {
         seed_notify_target(dir.path(), "alice", "telegram", "555");
         let store = seed_needs_human_task(dir.path(), "g1", "alice").await;
 
-        let action = crate::decision_action::encode(DecisionSource::Goal, DecisionAct::Retry, "g1");
+        let action = bound_goal_action(dir.path(), "g1", DecisionAct::Retry).await;
         let out = decide_from_channel(dir.path(), "telegram", "555", &action)
             .await
             .unwrap();
@@ -2709,7 +2725,7 @@ mod tests {
         let again = decide_from_channel(dir.path(), "telegram", "555", &action)
             .await
             .unwrap();
-        assert!(again.unwrap().contains("已被處理過"));
+        assert!(again.is_err(), "spent revision must be refused");
     }
 
     #[tokio::test]
@@ -2722,7 +2738,7 @@ mod tests {
             dir.path(),
             "telegram",
             "555",
-            &crate::decision_action::encode(DecisionSource::Goal, DecisionAct::Abort, "g2"),
+            &bound_goal_action(dir.path(), "g2", DecisionAct::Abort).await,
         )
         .await
         .unwrap();
@@ -2742,7 +2758,7 @@ mod tests {
         let store = seed_needs_human_task(dir.path(), "g8", "alice").await;
 
         let action =
-            crate::decision_action::encode(DecisionSource::Goal, DecisionAct::Takeover, "g8");
+            bound_goal_action(dir.path(), "g8", DecisionAct::Takeover).await;
         let out = decide_from_channel(dir.path(), "telegram", "555", &action)
             .await
             .unwrap();
@@ -2764,15 +2780,15 @@ mod tests {
         seed_notify_target(dir.path(), "alice", "telegram", "555");
         let store = seed_needs_human_task(dir.path(), "g9", "alice").await;
         let action =
-            crate::decision_action::encode(DecisionSource::Goal, DecisionAct::Takeover, "g9");
+            bound_goal_action(dir.path(), "g9", DecisionAct::Takeover).await;
 
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let out = decide_from_channel(dir.path(), "telegram", "555", &action)
                 .await
                 .unwrap();
             assert!(
-                out.is_ok(),
-                "repeated takeover must stay a no-op success: {out:?}"
+                out.is_ok() == (attempt == 0),
+                "takeover receipt must be single-use: {out:?}"
             );
         }
         assert_eq!(
@@ -2825,15 +2841,14 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            out.is_ok(),
-            "a settled task's takeover press must ack, not error: {out:?}"
+            out.is_err(),
+            "a settled task's old card must be refused: {out:?}"
         );
-        assert!(out.unwrap().contains("已不在待人工決定狀態"));
         assert_eq!(store.get_task("g11").await.unwrap().unwrap().status, "done");
     }
 
     #[tokio::test]
-    async fn a_card_pushed_before_the_encoding_change_still_decides() {
+    async fn a_legacy_card_without_revision_receipt_is_refused() {
         // Cards already sitting in a channel carry the pre-unification
         // encoding; they must keep working through the rotation.
         let dir = tempfile::tempdir().unwrap();
@@ -2843,8 +2858,8 @@ mod tests {
         let out = decide_from_channel(dir.path(), "telegram", "555", "duduclaw:goal_done:g3")
             .await
             .unwrap();
-        assert!(out.is_ok(), "legacy encoding must still decide: {out:?}");
-        assert_eq!(store.get_task("g3").await.unwrap().unwrap().status, "done");
+        assert!(out.is_err(), "legacy card has no revision proof: {out:?}");
+        assert_eq!(store.get_task("g3").await.unwrap().unwrap().status, "needs_human");
     }
 
     #[tokio::test]

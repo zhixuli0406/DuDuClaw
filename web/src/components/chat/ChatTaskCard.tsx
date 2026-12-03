@@ -1,14 +1,18 @@
+import { useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
 import { ChevronRight } from 'lucide-react';
-import { ActorAvatar, Badge } from '@/components/mds';
+import { ActorAvatar, Badge, Button, Textarea } from '@/components/mds';
 import { useTaskCardPoll } from './task-card-poll';
+import { api } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth-store';
 import { useSystemStore } from '@/stores/system-store';
 import { ChatCardState, chatCardClass } from './chat-card-state';
 
 export function ChatTaskCard({ id }: { id: string }) {
   const enabled = useSystemStore(state => state.status?.task_entries === true);
-  return enabled ? <TaskProgress id={id} /> : <TaskReceipt id={id} />;
+  const userId = useAuthStore(state => state.user?.id);
+  return enabled ? <TaskProgress key={`${id}:${userId}`} id={id} /> : <TaskReceipt id={id} />;
 }
 
 function TaskReceipt({ id }: { id: string }) {
@@ -19,6 +23,14 @@ function TaskReceipt({ id }: { id: string }) {
 function TaskProgress({ id }: { id: string }) {
   const intl = useIntl();
   const { tasks, loading, error, retry } = useTaskCardPoll();
+  const [note, setNote] = useState('');
+  const [noteRevision, setNoteRevision] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [settled, setSettled] = useState<string>();
+  const sending = useRef(false);
+  const canOperate = useAuthStore(state => state.user?.role === 'admin' || state.bindings.some(binding =>
+    binding.agent_name === tasks?.find(row => row.id === id)?.assigned_to && binding.access_level !== 'viewer'));
   const task = tasks?.find(task => task.id === id);
   if (task?.restricted) return <ChatCardState error="permission_denied" />;
   if (!task) return tasks
@@ -28,7 +40,20 @@ function TaskProgress({ id }: { id: string }) {
     : task.status === 'needs_human' && String(task.pause_reason) === 'awaiting_reply' ? 'answer'
       : task.status === 'needs_human' || task.status === 'pending_approval' ? 'decision'
       : task.status === 'cancelled' ? 'cancelled' : 'running';
-  return <Link to={`/tasks/${encodeURIComponent(id)}`} className={`${chatCardClass} flex items-center gap-3 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50 hover:bg-muted`}>
+  const decide = async (action: 'retry' | 'done' | 'abort') => {
+    if (sending.current || !task.updated_at || Array.from(note).length > 2000) return;
+    sending.current = true; setBusy(true); setFailed(false);
+    try {
+      const result = await api.tasks.goalDecide(id, action, note.trim(), noteRevision ?? task.updated_at);
+      if (!result.ok || !result.task || result.task.status === 'needs_human') throw new Error('stale decision');
+      setSettled(task.updated_at); setNote(''); retry();
+    } catch { setFailed(true); }
+    finally { sending.current = false; setBusy(false); }
+  };
+  const decisions = status === 'decision' && task.status === 'needs_human' && task.updated_at && canOperate;
+  const processed = settled !== undefined && settled === task.updated_at;
+  return <div className={chatCardClass}>
+  <Link to={`/tasks/${encodeURIComponent(id)}`} className={`rounded-md flex items-center gap-3 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50 hover:bg-muted`}>
     <span className="min-w-0 flex-1"><span className="block font-medium">{task.title}</span>
       <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
         <span>{intl.formatMessage({ id: 'webchat.card.taskNumber' }, { id: Array.from(id).slice(0, 8).join('') })}</span>
@@ -37,5 +62,19 @@ function TaskProgress({ id }: { id: string }) {
     </span>
     <span role="status" aria-live="polite">{(status === 'decision' || status === 'answer') && <span className="sr-only">{intl.formatMessage({ id: `webchat.card.task.${status}` })}</span>}</span>
     <Badge variant="secondary">{intl.formatMessage({ id: `webchat.card.task.${status}` })}</Badge><ChevronRight className="size-4 shrink-0" aria-hidden="true" />
-  </Link>;
+  </Link>
+  {processed && <p role="status" className="mt-3 text-sm">{intl.formatMessage({ id: 'webchat.card.task.processed' })}</p>}
+  {decisions && !processed && <div className="mt-3 space-y-3" role="group" aria-label={intl.formatMessage({ id: 'webchat.card.task.decision' })}>
+    <Textarea aria-label={intl.formatMessage({ id: 'webchat.card.task.reply' })}
+      placeholder={intl.formatMessage({ id: 'webchat.card.task.replyHint' })}
+      value={note} disabled={busy} onChange={event => { setNoteRevision(noteRevision ?? task.updated_at); setNote(Array.from(event.target.value).slice(0, 2000).join('')); }} />
+    {failed && <div role="alert" className="space-y-2 text-sm text-destructive"><p>{intl.formatMessage({ id: 'webchat.card.task.decisionFailed' })}</p>
+      <Button size="sm" variant="outline" onClick={() => { retry(); setNoteRevision(undefined); setFailed(false); }}>{intl.formatMessage({ id: 'webchat.card.task.reload' })}</Button></div>}
+    <div className="flex flex-wrap justify-end gap-2">
+      <Button size="sm" variant="outline" disabled={busy} onClick={() => void decide('abort')}>{intl.formatMessage({ id: 'webchat.card.task.abort' })}</Button>
+      <Button size="sm" variant="outline" disabled={busy} onClick={() => void decide('done')}>{intl.formatMessage({ id: 'webchat.card.task.markDone' })}</Button>
+      <Button size="sm" disabled={busy} onClick={() => void decide('retry')}>{intl.formatMessage({ id: busy ? 'webchat.card.task.sending' : note.trim() ? 'webchat.card.task.replyRetry' : 'webchat.card.task.retry' })}</Button>
+    </div>
+  </div>}
+  </div>;
 }

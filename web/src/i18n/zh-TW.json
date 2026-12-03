@@ -13143,5 +13143,15 @@
   "webchat.card.task.unavailable": "目前無法取得任務狀態。",
   "selfCreate.permissionError": "你沒有權限變更這項設定。",
   "selfCreate.retryError": "無法儲存變更，請再試一次。",
-  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。"
+  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。",
+  "webchat.card.task.reply": "回覆",
+  "webchat.card.task.replyHint": "回覆會帶給 AI 員工，作為下一輪的參考（最多 2000 字）",
+  "webchat.card.task.abort": "放棄",
+  "webchat.card.task.markDone": "標為完成",
+  "webchat.card.task.retry": "重試",
+  "webchat.card.task.replyRetry": "回覆並重試",
+  "webchat.card.task.sending": "送出中…",
+  "webchat.card.task.processed": "已處理，任務狀態已更新。",
+  "webchat.card.task.decisionFailed": "沒有送出，任務可能剛被處理或權限已變更。你的回覆還在輸入框裡，請重新載入任務後再試。",
+  "webchat.card.task.reload": "重新載入任務"
 }

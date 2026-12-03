@@ -9869,12 +9869,16 @@ export const api = {
       client.call('tasks.timeline', { task_id: taskId }) as Promise<GoalTimeline>,
     /** needs_human intervention through the SAME path as channel buttons
      *  (fail-closed, clears stale claim/lease on retry, collapses cards). */
-    goalDecide: (taskId: string, action: 'retry' | 'done' | 'abort' | 'takeover', note?: string) =>
-      client.call('tasks.goal_decide', { task_id: taskId, action, note: note ?? '' }) as Promise<{
-        ok: boolean;
-        message: string;
-        task: TaskInfo | null;
-      }>,
+    goalDecide: async (taskId: string, action: 'retry' | 'done' | 'abort' | 'takeover', note?: string,
+      expectedUpdatedAt?: string): Promise<{ ok: boolean; message: string; task: TaskInfo | null }> => {
+      // Conversation cards pass the revision actually shown to the user. Older
+      // action surfaces obtain a snapshot before calling the same checked RPC.
+      const revision = expectedUpdatedAt ?? (await api.tasks.list()).tasks.find(task => task.id === taskId)?.updated_at;
+      if (!revision) throw new Error('Task revision unavailable');
+      return client.call('tasks.goal_decide', { task_id: taskId, action, note: note ?? '', expected_updated_at: revision }) as Promise<{
+        ok: boolean; message: string; task: TaskInfo | null;
+      }>;
+    },
     /** I-3a "接著做": reopen a `done`/`failed`/`cancelled` goal task with a
      *  required follow-up message (new round, same acceptance criteria and
      *  risk boundary — still goes through the MAV judge). Separate from

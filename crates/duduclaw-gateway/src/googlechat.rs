@@ -1051,6 +1051,28 @@ async fn handle_message(
 ) {
     // Pub/Sub may suppress a quoted owner card but never claim its edit reply.
     if googlechat_owner_edit_reply(state, event, conversation, verified_http).await.is_some() { return; }
+    let origin = owner_reply_origin(event, conversation.space(), state.agent.as_deref(), conversation.is_dm(), verified_http);
+    let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str).unwrap_or("");
+    let context = crate::approval::DecisionContext { channel: "googlechat".into(),
+        account_id: state.creds.client_email().into(), conversation_id: conversation.space().into(), principal_id: principal.into() };
+    if crate::goal_notify::reply::recognizes(&state.ctx.home_dir, &context, &origin) {
+        if !verified_http || !is_human_message(&event["message"])
+            || crate::googlechat_space_kind::carried_spaces_conflict(conversation.space(), &event["message"], event)
+            || crate::decision_notify::check_trusted_decision_access(&state.ctx, &context,
+                crate::decision_notify::DecisionAccessScope { channel_id: (!conversation.is_dm()).then_some(conversation.space()),
+                    guild_id: None, session_id: None }, "").await.is_err()
+        { return; }
+    }
+    let reply = crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
+        (verified_http && conversation.is_dm()).then(|| crate::ccr_runtime::OneToOneAttestation::googlechat_dm(conversation.space(), principal)).flatten(),
+        crate::goal_notify::reply::intercept(&state.ctx.home_dir, &context, &origin,
+            event.pointer("/message/text").and_then(serde_json::Value::as_str).unwrap_or("")),
+    ).await;
+    if let Some(outcome) = reply {
+        let text = outcome.unwrap_or_else(|error| error);
+        let _ = post_message(&state.creds, conversation.space(), None, &text).await;
+        return;
+    }
     // No internal caller may reclassify handshake text as model input.
     if handshake_route(event, false) != crate::chat_link_intercept::CodeRoute::Conversation
         || (!verified_http && pubsub_control_message(event)) {
@@ -2057,6 +2079,12 @@ pub(crate) async fn send_card_to_space_as(
     markdown: &str,
     cards_v2: serde_json::Value,
 ) -> Result<(), GoogleChatSendError> {
+    send_card_to_space_as_with_id(home_dir, agent, space, markdown, cards_v2).await.map(|_| ())
+}
+
+pub(crate) async fn send_card_to_space_as_with_id(
+    home_dir: &Path, agent: Option<&str>, space: &str, markdown: &str, cards_v2: serde_json::Value,
+) -> Result<Option<String>, GoogleChatSendError> {
     if !crate::google_workspace::chat_read::valid_space(space) || !cards_v2.is_array() {
         return Err(GoogleChatSendError::InvalidTarget);
     }
@@ -2065,25 +2093,29 @@ pub(crate) async fn send_card_to_space_as(
     let formatted = crate::markdown_render::to_googlechat_text(markdown);
     let chunks = crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK);
     let last = chunks.len().saturating_sub(1);
+    let mut message = None;
     for (i, chunk) in chunks.iter().enumerate() {
         let mut body = serde_json::json!({ "text": chunk });
         if i == last {
             body["cardsV2"] = cards_v2.clone();
         }
-        if let Err(status) = post_message_json(&creds, space, None, body, None).await {
-            if let Some(member) = member.as_deref()
-                && matches!(status, Some(403) | Some(404))
-            {
-                warn!(space, member, ?status, "Google Chat: removing inaccessible app from space roster");
-                crate::agent_channels::gchat_spaces::forget(home_dir, space, member);
+        match post_message_json(&creds, space, None, body, None).await {
+            Ok(name) => { if i == last { message = name; } }
+            Err(status) => {
+                if let Some(member) = member.as_deref()
+                    && matches!(status, Some(403) | Some(404))
+                {
+                    warn!(space, member, ?status, "Google Chat: removing inaccessible app from space roster");
+                    crate::agent_channels::gchat_spaces::forget(home_dir, space, member);
+                }
+                return Err(match status {
+                    Some(status) => GoogleChatSendError::Http { status },
+                    None => GoogleChatSendError::Transport,
+                });
             }
-            return Err(match status {
-                Some(status) => GoogleChatSendError::Http { status },
-                None => GoogleChatSendError::Transport,
-            });
         }
     }
-    Ok(())
+    Ok(message)
 }
 
 /// The app a send uses. `agent` names the app the conversation came in
