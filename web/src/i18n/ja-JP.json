@@ -13228,6 +13228,7 @@
   "standingSend.inboxTitle": "あなたの確認待ち",
   "standingSend.cardsError": "確認カードを読み込めません。再読み込みしてください。",
   "standingSend.cardsEmpty": "現在、確認が必要な項目はありません。",
+  "standingSend.trialStarted": "試行を開始しました。メールのサンプルが作成されたら、受信トレイで確認し「今後もこの条件で送信」を選んでください。",
   "standingSend.trialPending": "メール送信の試行はバックエンドの対応待ちです。",
   "standingSend.from": "差出人アドレス",
   "standingSend.senderHeader": "代理送信者アドレス"

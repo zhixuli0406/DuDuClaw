@@ -133,6 +133,15 @@ fn current_source(home: &Path, grant: &Grant) -> Result<crate::execution_source:
     source.ok_or_else(|| "source identity unavailable".into())
 }
 
+pub(super) fn validate_sample_source(home: &Path, grant: &Grant) -> Result<(), String> {
+    let source = current_source(home, grant)?;
+    if source.owner_user_id != grant.owner_user_id || source.revision_hash != grant.source_revision_hash
+        || source.skill.as_ref().map(|(n, h)| (n, h)) != grant.skill_name.as_ref().zip(grant.skill_hash.as_ref()) {
+        return Err("sample source changed".into());
+    }
+    Ok(())
+}
+
 fn live_skill_hash(home: &Path, agent: &str, name: &str) -> Result<String, String> {
     duduclaw_agent::skill_state::validate_skill_name(name).map_err(|e| e.to_string())?;
     let dir = home.join("agents").join(agent).join("SKILLS").canonicalize().map_err(|e| e.to_string())?;

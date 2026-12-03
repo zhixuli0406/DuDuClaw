@@ -13228,6 +13228,7 @@
   "standingSend.inboxTitle": "等你確認",
   "standingSend.cardsError": "確認卡片暫時無法載入，請重新讀取。",
   "standingSend.cardsEmpty": "目前沒有需要你確認的事。",
+  "standingSend.trialStarted": "已開始試跑。若產生寄信樣張，請到收件匣確認並選擇「以後照此寄」。",
   "standingSend.trialPending": "試跑寄信尚待後端支援，目前無法使用。",
   "standingSend.from": "寄件人地址",
   "standingSend.senderHeader": "代寄人地址"

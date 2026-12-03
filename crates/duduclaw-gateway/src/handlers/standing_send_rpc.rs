@@ -149,7 +149,7 @@ async fn grants(home: &Path, ctx: &UserContext, method: &str, params: Value) -> 
         let mut grants = Vec::new();
         for row in &rows { grants.push(crate::approval::standing_send::ui::row(home, row)?); }
         let snapshot = get(home);
-        return Ok(json!({"grants":grants, "enabled":snapshot["enabled"], "readable":snapshot["readable"], "trial_supported":false}));
+        return Ok(json!({"grants":grants, "enabled":snapshot["enabled"], "readable":snapshot["readable"], "trial_supported":true}));
     }
     fields(&params, if admin { &["grant_id", "all"] } else { &["grant_id"] })?;
     let all = params.get("all").map(|v| v.as_bool().ok_or("all must be boolean")).transpose()?.unwrap_or(false);

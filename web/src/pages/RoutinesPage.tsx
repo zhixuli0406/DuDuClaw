@@ -73,6 +73,7 @@ interface Routine {
   can_edit?: boolean;
   can_resume?: boolean;
   can_run?: boolean;
+  can_trial?: boolean;
   last_run_at?: string | null;
   last_status?: string | null;
   skip_reason?: 'timezone_or_interval' | null;
@@ -388,7 +389,7 @@ function RoutineRow({
         )}
       </ListGridCell>
       <ListGridCell className="justify-end">
-        {routine.can_manage === true && <DropdownMenu>
+        {(routine.can_manage === true || routine.can_run === true) && <DropdownMenu>
           <DropdownMenuTrigger
             render={
               <Button
@@ -411,11 +412,11 @@ function RoutineRow({
               <Pencil />
               {intl.formatMessage({ id: 'routines.edit' })}
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={onToggle} disabled={busy || (!routine.enabled && routine.can_resume !== true)}>
+            <DropdownMenuItem onClick={onToggle} disabled={busy || routine.can_manage !== true || (!routine.enabled && routine.can_resume !== true)}>
               {routine.enabled ? <Pause /> : <Play />}
               {intl.formatMessage({ id: routine.enabled ? 'routines.pause' : 'routines.resume' })}
             </DropdownMenuItem>
-            <DropdownMenuItem variant="destructive" onClick={onRemove} disabled={busy}>
+            <DropdownMenuItem variant="destructive" onClick={onRemove} disabled={busy || routine.can_manage !== true}>
               <Trash2 />
               {intl.formatMessage({ id: 'routines.remove' })}
             </DropdownMenuItem>
@@ -560,16 +561,22 @@ function RoutinesContent() {
                 { id: 'routines.runNowStatus' },
                 { status: runStatusText(intl, res.run_status) },
               )
-            : intl.formatMessage({ id: 'routines.runNowToast' }),
+            : intl.formatMessage({ id: trial ? 'standingSend.trialStarted' : 'routines.runNowToast' }),
         );
         await load();
       } catch (e) {
         // A stated refusal ends this press; the next one is a new request.
         // A timeout or lost connection keeps the id for the retry.
         if (serverAnswered(e)) runNowIds.current.settle(id);
+        // Only these exact, static admission messages are safe to surface as-is.
+        const admissionMessage = e instanceof Error && [
+          'Automation run limit reached (3 per schedule per 10 minutes)',
+          'Automation run limit reached (10 per user per 10 minutes)',
+          'Automation busy; retry after an active run finishes',
+        ].includes(e.message) ? e.message : errorText(e);
         console.warn('[api]', e);
         toast.error(
-          intl.formatMessage({ id: 'toast.error.actionFailed' }, { message: errorText(e) }),
+          intl.formatMessage({ id: 'toast.error.actionFailed' }, { message: admissionMessage }),
         );
       } finally {
         setBusy((p) => {
@@ -691,7 +698,7 @@ function RoutinesContent() {
                   routine={r}
                   trialSupported={standing?.trial_supported === true}
                   authorized={mailGrants(r.id).some(g => g.state === 'active')}
-                  onTrial={mailGrants(r.id).length ? () => void runNow(r.id, true) : undefined}
+                  onTrial={standing?.enabled === true && standing.readable === true && r.can_trial === true ? () => void runNow(r.id, true) : undefined}
                   busy={!!busy[r.id]}
                   onToggle={() =>
                     act(

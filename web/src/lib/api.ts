@@ -8974,6 +8974,7 @@ export const api = {
           cron_timezone?: string | null;
           task?: string;
           enabled: boolean;
+          can_trial?: boolean;
           last_run_at?: string | null;
           last_status?: string | null;
           skip_reason?: 'timezone_or_interval' | null;

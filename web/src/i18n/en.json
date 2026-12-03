@@ -13228,6 +13228,7 @@
   "standingSend.inboxTitle": "Waiting for your confirmation",
   "standingSend.cardsError": "Could not load confirmation cards. Please reload.",
   "standingSend.cardsEmpty": "Nothing needs your confirmation right now.",
+  "standingSend.trialStarted": "Trial started. If a mail sample is produced, confirm it in your inbox and choose “Send like this next time”.",
   "standingSend.trialPending": "Mail trial runs are not yet supported by the backend.",
   "standingSend.from": "From address",
   "standingSend.senderHeader": "Sending-on-behalf address"

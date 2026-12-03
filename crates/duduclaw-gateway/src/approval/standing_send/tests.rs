@@ -617,3 +617,32 @@ fn send_lease_wait_is_bounded() {
     });
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
+
+
+#[tokio::test]
+async fn trial_sample_never_uses_existing_standing_grant() {
+    let f = Fixture::new(2).await;
+    let mut source = f.source.clone();
+    source.trial = true;
+    let _trial_turn = crate::execution_source::scope(&f.agent, Some(source.clone()),
+        duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("standing-session".into()), async {
+            crate::turn_context::register(&f.agent, "standing-turn", "scheduled:daily-report").unwrap()
+        })).await;
+    let rec = f.card(f.payload()).await;
+    assert_eq!(rec.status, ApprovalStatus::Pending);
+    assert_eq!(crate::execution_source::source_for_approval(f.home.path(), &rec), Some(source));
+    let conn = f.broker.store.conn.lock().await;
+    assert!(store::use_for_approval(&conn, rec.id.as_str()).unwrap().is_none());
+    assert!(!matcher::accepts(&conn, &rec));
+}
+
+#[tokio::test]
+async fn sample_source_rechecked_before_issuance() {
+    let f = Fixture::new(2).await;
+    let grant = f.grant(2);
+    lifecycle::validate_sample_source(f.home.path(), &grant).unwrap();
+    let cron = crate::cron_store::CronStore::open(f.home.path()).unwrap();
+    // Disabling the actual row after sample preparation must deny issuance.
+    cron.set_enabled(&f.source.id, false).await.unwrap();
+    assert!(lifecycle::validate_sample_source(f.home.path(), &grant).is_err());
+}
