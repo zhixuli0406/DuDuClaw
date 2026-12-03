@@ -1410,6 +1410,7 @@ export interface TaskInfo {
    *  `'unknown'` rather than absent. Only meaningful while
    *  `status === 'needs_human'`; cleared once a human resolves the pause. */
   pause_reason?: PauseReasonToken;
+  pending_question?: { question: string; options: string[]; asked_at: string; expires_at: string } | null;
   /** I-1c "想一想": a generated execution plan awaiting human approval.
    *  Only meaningful while `status === 'needs_human'` — the server clears it
    *  after the first dispatch that follows approval, and scopes it to
@@ -9959,11 +9960,19 @@ export const api = {
       client.call('tasks.timeline', { task_id: taskId }) as Promise<GoalTimeline>,
     /** needs_human intervention through the SAME path as channel buttons
      *  (fail-closed, clears stale claim/lease on retry, collapses cards). */
-    goalDecide: (taskId: string, action: 'retry' | 'done' | 'abort' | 'takeover', note?: string) =>
-      client.call('tasks.goal_decide', { task_id: taskId, action, note: note ?? '' }) as Promise<{
-        ok: boolean;
-        message: string;
-        task: TaskInfo | null;
+    goalDecide: async (taskId: string, action: 'retry' | 'done' | 'abort' | 'takeover', note?: string,
+      expectedUpdatedAt?: string): Promise<{ ok: boolean; message: string; task: TaskInfo | null }> => {
+      // Conversation cards pass the revision actually shown to the user. Older
+      // action surfaces obtain a snapshot before calling the same checked RPC.
+      const revision = expectedUpdatedAt ?? (await api.tasks.list()).tasks.find(task => task.id === taskId)?.updated_at;
+      if (!revision) throw new Error('Task revision unavailable');
+      return client.call('tasks.goal_decide', { task_id: taskId, action, note: note ?? '', expected_updated_at: revision }) as Promise<{
+        ok: boolean; message: string; task: TaskInfo | null;
+      }>;
+    },
+    goalAnswer: (taskId: string, answer: string, expectedUpdatedAt: string) =>
+      client.call('tasks.goal_decide', { task_id: taskId, action: 'answer', answer, expected_updated_at: expectedUpdatedAt }) as Promise<{
+        ok: boolean; task: TaskInfo | null;
       }>,
     /** I-3a "接著做": reopen a `done`/`failed`/`cancelled` goal task with a
      *  required follow-up message (new round, same acceptance criteria and

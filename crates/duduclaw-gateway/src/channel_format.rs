@@ -989,7 +989,8 @@ pub fn telegram_goal_buttons(task_id: &str) -> Value {
         "inline_keyboard": [
             [
                 { "text": "🔄 重試", "callback_data": encode(DecisionSource::Goal, DecisionAct::Retry, task_id) },
-                { "text": "✅ 標記完成", "callback_data": encode(DecisionSource::Goal, DecisionAct::Done, task_id) }
+                { "text": "✅ 標記完成", "callback_data": encode(DecisionSource::Goal, DecisionAct::Done, task_id) },
+                { "text": "回覆", "callback_data": encode(DecisionSource::Goal, DecisionAct::Reply, task_id) }
             ],
             [
                 { "text": "🗑 放棄", "callback_data": encode(DecisionSource::Goal, DecisionAct::Abort, task_id) },
@@ -1048,7 +1049,8 @@ pub fn googlechat_goal_card(task_id: &str) -> Value {
             ] } },
             { "buttonList": { "buttons": [
                 googlechat_button("🗑 放棄", false, encode(DecisionSource::Goal, DecisionAct::Abort, task_id)),
-                googlechat_button("👤 交給我", false, encode(DecisionSource::Goal, DecisionAct::Takeover, task_id))
+                googlechat_button("👤 交給我", false, encode(DecisionSource::Goal, DecisionAct::Takeover, task_id)),
+                googlechat_button("回覆", false, encode(DecisionSource::Goal, DecisionAct::Reply, task_id))
             ] } }
         ] }] }
     }])
@@ -1077,7 +1079,9 @@ pub fn discord_goal_buttons(task_id: &str) -> Value {
                 { "type": 2, "style": 1, "label": "🔄 重試",
                   "custom_id": encode(DecisionSource::Goal, DecisionAct::Retry, task_id) },
                 { "type": 2, "style": 3, "label": "✅ 標記完成",
-                  "custom_id": encode(DecisionSource::Goal, DecisionAct::Done, task_id) }
+                  "custom_id": encode(DecisionSource::Goal, DecisionAct::Done, task_id) },
+                { "type": 2, "style": 2, "label": "回覆",
+                  "custom_id": encode(DecisionSource::Goal, DecisionAct::Reply, task_id) }
             ]
         },
         {
@@ -1119,6 +1123,8 @@ pub fn slack_goal_buttons(task_id: &str) -> Value {
               "action_id": encode(DecisionSource::Goal, DecisionAct::Retry, task_id), "value": task_id },
             { "type": "button", "style": "primary", "text": { "type": "plain_text", "text": "✅ 標記完成" },
               "action_id": encode(DecisionSource::Goal, DecisionAct::Done, task_id), "value": task_id },
+            { "type": "button", "text": { "type": "plain_text", "text": "回覆" },
+              "action_id": encode(DecisionSource::Goal, DecisionAct::Reply, task_id), "value": task_id },
             {
                 "type": "overflow",
                 "action_id": format!("duduclaw:goal_more:{task_id}"),
@@ -1157,7 +1163,9 @@ pub fn line_goal_quick_reply(task_id: &str) -> Value {
             { "type": "action", "action": { "type": "postback", "label": "🔄 重試",
                 "data": encode(DecisionSource::Goal, DecisionAct::Retry, task_id), "displayText": "重試目標任務" } },
             { "type": "action", "action": { "type": "postback", "label": "✅ 標記完成",
-                "data": encode(DecisionSource::Goal, DecisionAct::Done, task_id), "displayText": "標記目標完成" } }
+                "data": encode(DecisionSource::Goal, DecisionAct::Done, task_id), "displayText": "標記目標完成" } },
+            { "type": "action", "action": { "type": "postback", "label": "回覆",
+                "data": encode(DecisionSource::Goal, DecisionAct::Reply, task_id), "displayText": "回覆任務" } }
         ]
     })
 }
@@ -2046,7 +2054,7 @@ mod tests {
             .collect();
         assert_eq!(
             decoded.iter().map(|d| d.act).collect::<Vec<_>>(),
-            vec![DecisionAct::Retry, DecisionAct::Done, DecisionAct::Abort, DecisionAct::Takeover]
+            vec![DecisionAct::Retry, DecisionAct::Done, DecisionAct::Abort, DecisionAct::Takeover, DecisionAct::Reply]
         );
         for d in &decoded {
             assert_eq!(d.source, DecisionSource::Goal);
@@ -2054,7 +2062,7 @@ mod tests {
         }
         // Retry/done are the primary (filled) pair; abort/take-over secondary.
         let kinds: Vec<_> = buttons.iter().map(|b| b["type"].as_str().unwrap()).collect();
-        assert_eq!(kinds, vec!["FILLED", "FILLED", "OUTLINED", "OUTLINED"]);
+        assert_eq!(kinds, vec!["FILLED", "FILLED", "OUTLINED", "OUTLINED", "OUTLINED"]);
         let widgets = markup[0]["card"]["sections"][0]["widgets"].as_array().unwrap();
         assert_eq!(widgets.len(), 2, "primary list + secondary list");
     }
@@ -2094,6 +2102,7 @@ mod tests {
                     DecisionAct::Done,
                     DecisionAct::Abort,
                     DecisionAct::Takeover,
+                    DecisionAct::Reply,
                 ]),
                 "{channel}: all four goal actions must be reachable (primary or secondary tier)"
             );
@@ -2113,7 +2122,7 @@ mod tests {
         let markup = decision_markup("line", DecisionSource::Goal, "t9").unwrap();
         let ids = action_ids("line", &markup);
         let acts: Vec<DecisionAct> = ids.iter().map(|raw| parse(raw).unwrap().act).collect();
-        assert_eq!(acts, vec![DecisionAct::Retry, DecisionAct::Done]);
+        assert_eq!(acts, vec![DecisionAct::Retry, DecisionAct::Done, DecisionAct::Reply]);
     }
 
     #[test]
@@ -2121,7 +2130,7 @@ mod tests {
         let markup = telegram_goal_buttons("t9");
         let rows = markup["inline_keyboard"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "primary row + secondary row");
-        assert_eq!(rows[0].as_array().unwrap().len(), 2);
+        assert_eq!(rows[0].as_array().unwrap().len(), 3);
         assert_eq!(rows[1].as_array().unwrap().len(), 2);
     }
 
@@ -2132,9 +2141,9 @@ mod tests {
             .as_array()
             .expect("discord goal markup is an array of rows");
         assert_eq!(rows.len(), 2);
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
             assert_eq!(row["type"], 1);
-            assert_eq!(row["components"].as_array().unwrap().len(), 2);
+            assert_eq!(row["components"].as_array().unwrap().len(), if index == 0 { 3 } else { 2 });
         }
     }
 
@@ -2142,11 +2151,12 @@ mod tests {
     fn goal_buttons_slack_secondary_tier_rides_an_overflow_menu() {
         let markup = slack_goal_buttons("t9");
         let elements = markup["elements"].as_array().unwrap();
-        assert_eq!(elements.len(), 3, "2 primary buttons + 1 overflow");
+        assert_eq!(elements.len(), 4, "3 primary buttons + 1 overflow");
         assert_eq!(elements[0]["type"], "button");
         assert_eq!(elements[1]["type"], "button");
-        assert_eq!(elements[2]["type"], "overflow");
-        let options = elements[2]["options"].as_array().unwrap();
+        assert_eq!(elements[2]["type"], "button");
+        assert_eq!(elements[3]["type"], "overflow");
+        let options = elements[3]["options"].as_array().unwrap();
         assert_eq!(options.len(), 2);
     }
 

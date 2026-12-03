@@ -1187,15 +1187,21 @@ Observer mode does not automatically close this pause. The task projection
 includes `pending_question` with `question`, `options`, `asked_at` and `expires_at`.
 
 After the round ends, an authorized human can answer through
-`tasks.goal_decide {task_id, action: "answer", answer, expected_updated_at?}`.
+`tasks.goal_decide {task_id, action: "answer", answer, expected_updated_at}`.
 The answer must contain 1–2,000 characters. Only an unexpired `awaiting_reply`
 question accepts it. The next round receives escaped `<human_answer>` data with
 an explicit statement that it changes no permissions. Ordinary `retry` does
 not answer an open question. Expired questions become `blocked_needs_decision`
 and use the existing human-decision workflow.
 
-This backend does not add the dashboard question card, option buttons or a
-channel answer collector; those UI and channel integrations are separate work.
+The originating web conversation shows the question, option buttons and a free
+answer field. Answers carry the displayed task revision; missing or stale revisions
+and replayed answers are refused. Telegram, Discord, Slack, LINE and HTTP Google
+Chat cards offer option buttons. A verified Operator who can read the task can
+also quote the delivered card to answer on transports supporting authenticated
+message replies. Button-less transports and Google Chat Pub/Sub use a web reply
+fallback. Notices deferred during human takeover are informational only.
+Question and decision audits store transition metadata, never full answers.
 ## Live Canvas styles
 
 `canvas.get` returns `canvas.document` for non-empty current and historical

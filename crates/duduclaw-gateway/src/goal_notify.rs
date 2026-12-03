@@ -34,6 +34,8 @@
 //! terminal state. Everything is best-effort and fail-soft: a missing token
 //! or unconfigured destination is logged, never panics.
 
+pub(crate) mod reply;
+
 use std::path::Path;
 
 use tracing::info;
@@ -701,7 +703,7 @@ fn pending_question_text(task: &TaskRow) -> Option<String> {
 fn needs_human_body(task: &TaskRow, trajectory: Option<&str>, channel: &str) -> String {
     if task.status == "needs_human" && task.pause_reason.as_deref() == Some("awaiting_reply") {
         let question = pending_question_text(task).unwrap_or_else(|| "問題內容目前無法顯示".into());
-        return format!("❓ 等你回答\n任務：{}\n問題：{question}\n請至儀表板的任務頁回答；目前無法在此通道回答。\n編號：{}", task.title, task.id);
+        return format!("❓ 等你回答\n任務：{}\n問題：{question}\n可選擇選項，或直接回覆這則問題卡（最多 2000 字）；也可在原本的網頁對話回答。\n編號：{}", task.title, task.id);
     }
     let reason = task
         .judge_feedback
@@ -984,7 +986,8 @@ pub async fn notify_goal_needs_human_detailed(home_dir: &Path, task: &TaskRow) -
         GoalTarget::Send { channel, chat_id, proof } => (channel, chat_id, proof),
         GoalTarget::WebChat { session, .. } => {
             let text = needs_human_body(task, None, "webchat");
-            let outcome = crate::goal_webchat::deliver(home_dir, task, "needs_human", &text).await;
+            let outcome = crate::goal_webchat::deliver(home_dir, task,
+                if task.pause_reason.as_deref() == Some("awaiting_reply") { "goal.question" } else { "needs_human" }, &text).await;
             return NeedsHumanNotice {
                 outcome, destination: Some(("webchat".into(), session)), buttons: false,
             };
@@ -1013,15 +1016,17 @@ pub async fn notify_goal_needs_human_detailed(home_dir: &Path, task: &TaskRow) -
             .await;
         return NeedsHumanNotice { outcome, destination, buttons: false };
     }
-    // Questions are answered on the task page until channel answers exist.
-    // Use the plain-notice path so deferred delivery cannot recreate buttons.
     if task.pause_reason.as_deref() == Some("awaiting_reply") {
-        let mut text = needs_human_body(task, None, &channel);
-        if let Some(link) = crate::deep_link::public_deep_link(
-            home_dir, crate::deep_link::DeepLinkKind::Task, &task.id,
-        ) { text.push_str(&format!("\n{link}")); }
-        let outcome = send_private_notice(home_dir, task, &channel, &chat_id,
-            "goal.question", &text, proof.as_deref()).await;
+        let body = needs_human_body(task, None, &channel);
+        if crate::takeover::is_target_paused(home_dir, &channel, &chat_id) {
+            let text = format!("{}\n請在原本的網頁對話回答；此延後通知不接受回覆。", pending_question_text(task).unwrap_or_default());
+            let outcome = send_private_notice(home_dir, task, &channel, &chat_id, "goal.question", &text, proof.as_deref()).await;
+            return NeedsHumanNotice { outcome, destination, buttons: false };
+        }
+        let link = crate::deep_link::public_deep_link(home_dir, crate::deep_link::DeepLinkKind::Task, &task.id);
+        let card = DecisionCard { source: DecisionSource::Goal, decision_id: &task.id,
+            body: &body, link: link.as_deref(), no_button_hint: "請在原本的網頁對話回答。" };
+        let outcome = push_goal_card(home_dir, &card, &task.assigned_to, channel, chat_id, proof.as_deref()).await;
         return NeedsHumanNotice { outcome, destination, buttons: false };
     }
     // Whether this destination shows the card's buttons (Google Chat: only
@@ -1560,6 +1565,11 @@ pub(crate) async fn apply_needs_human(
     task_id: &str,
     act: DecisionAct,
 ) -> Result<String, String> {
+    if let Some(result) = reply::answer_press(home_dir, channel, channel_user_id, task_id, act).await { return result; }
+    let receipt = reply::checked_press(home_dir, channel, channel_user_id, task_id).await?;
+    let task_id = receipt.0.as_str();
+    let expected_updated_at = Some(receipt.1.as_str());
+    if act == DecisionAct::Reply { return Ok("請直接回覆這則任務卡訊息（最多 2000 字）。".into()); }
     let verb = crate::decision_notify::settled_verb(DecisionSource::Goal, act);
     let store = TaskStore::open(home_dir).map_err(|e| format!("開啟任務資料庫失敗：{e}"))?;
     let task = store.get_task(task_id).await.map_err(|e| e.to_string())?;
@@ -1598,7 +1608,7 @@ pub(crate) async fn apply_needs_human(
     if act == DecisionAct::Takeover {
         let decider_id = format!("channel:{channel}:{channel_user_id}");
         let changed = store
-            .claim_needs_human(task_id, &decider_id)
+            .claim_needs_human_checked(task_id, &decider_id, expected_updated_at)
             .await
             .map_err(|e| e.to_string())?;
         if !changed {
@@ -1642,7 +1652,7 @@ pub(crate) async fn apply_needs_human(
         _ => return Err("不支援的動作".into()),
     };
     let changed = store
-        .resolve_needs_human_with_survival_evidence(task_id, decision, "")
+        .resolve_needs_human_checked(task_id, decision, "", expected_updated_at)
         .await
         .map_err(|e| e.to_string())?;
     if !changed {
@@ -2108,6 +2118,26 @@ mod tests {
         let store = crate::task_store::TaskStore::open(f.home.path()).unwrap();
         store.insert_task(&task).await.unwrap();
         (f, task)
+    }
+
+    #[tokio::test]
+    async fn question_appended_to_webchat_with_task_card_once() {
+        let (f, mut task) = webchat_goal().await;
+        task.pause_reason = Some("awaiting_reply".into());
+        task.pending_question_json = Some(serde_json::json!({"question":"哪份報表？", "options":["月報","週報"],
+            "asked_at":chrono::Utc::now(), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}).to_string());
+        let db = rusqlite::Connection::open(f.home.path().join("tasks.db")).unwrap();
+        db.execute("UPDATE tasks SET pause_reason=?1, pending_question_json=?2 WHERE id=?3",
+            rusqlite::params![task.pause_reason, task.pending_question_json, task.id]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(super::notify_goal_needs_human_detailed(f.home.path(), &task).await.outcome,
+                super::NotifyOutcome::Sent);
+        }
+        let manager = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
+        let rows = manager.webchat_history(&f.session).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].card_ref.as_ref().unwrap().id, task.id);
+        assert!(rows[0].message.content.contains("哪份報表"));
     }
 
     #[tokio::test]
@@ -2669,6 +2699,16 @@ mod tests {
         store
     }
 
+    async fn bound_goal_action(home: &Path, task: &str, act: DecisionAct) -> String {
+        let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let user = db.create_user("card@test.invalid", "Reviewer", "fixture-password", duduclaw_auth::UserRole::Manager).unwrap();
+        db.bind_agent(&user.id, "alice", duduclaw_auth::AccessLevel::Operator).unwrap();
+        db.bind_channel_identity(&user.id, "telegram", "555", true).unwrap();
+        let receipt = reply::prepare(home, task, "telegram", "555", None).await.unwrap();
+        reply::delivered(home, &receipt, "10").unwrap();
+        crate::decision_action::encode(DecisionSource::Goal, act, &receipt)
+    }
+
     #[tokio::test]
     async fn decide_from_channel_ignores_non_goal_actions() {
         let dir = tempfile::tempdir().unwrap();
@@ -2695,7 +2735,7 @@ mod tests {
         seed_notify_target(dir.path(), "alice", "telegram", "555");
         let store = seed_needs_human_task(dir.path(), "g1", "alice").await;
 
-        let action = crate::decision_action::encode(DecisionSource::Goal, DecisionAct::Retry, "g1");
+        let action = bound_goal_action(dir.path(), "g1", DecisionAct::Retry).await;
         let out = decide_from_channel(dir.path(), "telegram", "555", &action)
             .await
             .unwrap();
@@ -2709,7 +2749,7 @@ mod tests {
         let again = decide_from_channel(dir.path(), "telegram", "555", &action)
             .await
             .unwrap();
-        assert!(again.unwrap().contains("已被處理過"));
+        assert!(again.is_err(), "spent revision must be refused");
     }
 
     #[tokio::test]
@@ -2722,7 +2762,7 @@ mod tests {
             dir.path(),
             "telegram",
             "555",
-            &crate::decision_action::encode(DecisionSource::Goal, DecisionAct::Abort, "g2"),
+            &bound_goal_action(dir.path(), "g2", DecisionAct::Abort).await,
         )
         .await
         .unwrap();
@@ -2742,7 +2782,7 @@ mod tests {
         let store = seed_needs_human_task(dir.path(), "g8", "alice").await;
 
         let action =
-            crate::decision_action::encode(DecisionSource::Goal, DecisionAct::Takeover, "g8");
+            bound_goal_action(dir.path(), "g8", DecisionAct::Takeover).await;
         let out = decide_from_channel(dir.path(), "telegram", "555", &action)
             .await
             .unwrap();
@@ -2764,15 +2804,15 @@ mod tests {
         seed_notify_target(dir.path(), "alice", "telegram", "555");
         let store = seed_needs_human_task(dir.path(), "g9", "alice").await;
         let action =
-            crate::decision_action::encode(DecisionSource::Goal, DecisionAct::Takeover, "g9");
+            bound_goal_action(dir.path(), "g9", DecisionAct::Takeover).await;
 
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let out = decide_from_channel(dir.path(), "telegram", "555", &action)
                 .await
                 .unwrap();
             assert!(
-                out.is_ok(),
-                "repeated takeover must stay a no-op success: {out:?}"
+                out.is_ok() == (attempt == 0),
+                "takeover receipt must be single-use: {out:?}"
             );
         }
         assert_eq!(
@@ -2825,15 +2865,14 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            out.is_ok(),
-            "a settled task's takeover press must ack, not error: {out:?}"
+            out.is_err(),
+            "a settled task's old card must be refused: {out:?}"
         );
-        assert!(out.unwrap().contains("已不在待人工決定狀態"));
         assert_eq!(store.get_task("g11").await.unwrap().unwrap().status, "done");
     }
 
     #[tokio::test]
-    async fn a_card_pushed_before_the_encoding_change_still_decides() {
+    async fn a_legacy_card_without_revision_receipt_is_refused() {
         // Cards already sitting in a channel carry the pre-unification
         // encoding; they must keep working through the rotation.
         let dir = tempfile::tempdir().unwrap();
@@ -2843,8 +2882,8 @@ mod tests {
         let out = decide_from_channel(dir.path(), "telegram", "555", "duduclaw:goal_done:g3")
             .await
             .unwrap();
-        assert!(out.is_ok(), "legacy encoding must still decide: {out:?}");
-        assert_eq!(store.get_task("g3").await.unwrap().unwrap().status, "done");
+        assert!(out.is_err(), "legacy card has no revision proof: {out:?}");
+        assert_eq!(store.get_task("g3").await.unwrap().unwrap().status, "needs_human");
     }
 
     #[tokio::test]
@@ -3861,7 +3900,7 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].kind, crate::notify_governance::NoticeKind::Plain);
         assert!(due[0].decision_id.is_none() && due[0].decision_source.is_none());
-        assert!(due[0].text.contains("儀表板的任務頁回答"));
+        assert!(due[0].text.contains("原本的網頁對話回答"));
         assert!(!due[0].text.contains("重試"));
     }
 
@@ -4169,7 +4208,7 @@ mod goal_question_notice_tests {
             "asked_at":"2026-12-02T00:00:00Z", "expires_at":"2026-12-03T00:00:00Z"}).to_string());
         let body = needs_human_body(&task, Some("unrelated trajectory"), "telegram");
         assert!(body.contains("等你回答"));
-        assert!(body.contains("儀表板的任務頁回答"));
+        assert!(body.contains("回覆這則問題卡"));
         assert!(!body.contains("重試") && !body.contains("請選擇"));
         assert!(body.contains("使用哪個版本？") && body.contains("1. 甲") && body.contains("2. 乙"));
         assert!(!body.contains("stale judge") && !body.contains("unrelated trajectory"));
@@ -4178,7 +4217,7 @@ mod goal_question_notice_tests {
         assert!(!private.contains("使用哪個版本") && !private.contains("title"));
         task.pending_question_json = Some("malformed".into());
         let malformed = needs_human_body(&task, None, "telegram");
-        assert!(malformed.contains("儀表板的任務頁回答"));
+        assert!(malformed.contains("回覆這則問題卡"));
         assert!(!malformed.contains("重試") && !malformed.contains("請選擇"));
         task.pause_reason = Some("blocked_needs_decision".into());
         assert!(pending_question_text(&task).is_none());
