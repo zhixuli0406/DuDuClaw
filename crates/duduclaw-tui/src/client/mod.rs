@@ -628,7 +628,7 @@ mod tests {
         use tokio_tungstenite::tungstenite::{Error as WsError, http::Response};
         for (status, expected) in [(401, Error::LoginRequired), (503, Error::Network)] {
             let response = Response::builder().status(status).body(None).unwrap();
-            assert_eq!(connect_error(WsError::Http(response)), expected);
+            assert_eq!(connect_error(WsError::Http(Box::new(response))), expected);
         }
     }
     #[test]

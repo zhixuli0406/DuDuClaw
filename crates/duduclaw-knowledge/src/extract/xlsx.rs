@@ -40,9 +40,8 @@ fn read_xlsx(
     let mut out = Vec::new();
     let mut cells_read = 0usize;
     for name in book.sheet_names() {
-        let Ok(mut reader) = book.worksheet_cells_reader(&name) else {
-            continue;
-        };
+        let mut reader = book.worksheet_cells_reader(&name)
+            .map_err(|_| ExtractError::corrupt(Format::Xlsx))?;
         let mut rows: BTreeMap<u32, BTreeMap<u32, String>> = BTreeMap::new();
         loop {
             let cell = match reader.next_cell() {
@@ -122,9 +121,8 @@ where
 {
     let mut out = Vec::new();
     for name in book.sheet_names() {
-        let Ok(range) = book.worksheet_range(&name) else {
-            continue;
-        };
+        let range = book.worksheet_range(&name)
+            .map_err(|_| ExtractError::corrupt(Format::Xls))?;
         let first_row = range.start().map(|(r, _)| r).unwrap_or(0);
         let mut rows = Vec::new();
         for (i, row) in range.rows().enumerate() {
@@ -204,6 +202,15 @@ mod tests {
         let segs = extract(&bytes, Format::Xlsx, &mut Budget::new(10_000)).unwrap();
         assert_eq!(segs[0].text, "品號\n7");
         assert_eq!(segs[0].line_rows.as_deref(), Some(&[1, 1_048_576][..]));
+    }
+
+    #[test]
+    fn missing_sheet_rejects_the_workbook_instead_of_returning_partial_text() {
+        let bytes = fixtures::xlsx_with_missing_sheet();
+        assert_eq!(
+            extract(&bytes, Format::Xlsx, &mut Budget::new(10_000)).unwrap_err().code,
+            "unsupported_format"
+        );
     }
 
     #[test]
