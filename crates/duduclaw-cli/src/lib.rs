@@ -109,6 +109,8 @@ mod preset_cmd; // WP-6F: `duduclaw preset` — agent preset ("職務組合") CL
 mod isolation_policy_init;
 mod ptc;
 pub mod redaction_verify; // WP2: `duduclaw redaction verify` evidence report
+#[cfg(test)]
+mod redaction_leak_test; // RM-195 P11: loopback fake model; P12 owns CLI integration.
 mod secaudit; // Code security audit MVP: intake + OSS scanner orchestration (`duduclaw secaudit`)
 mod service;
 pub mod weekly_report; // Per-agent weekly usage report
