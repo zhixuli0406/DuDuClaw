@@ -9,7 +9,7 @@ pub(super) fn owns(method: &str) -> bool {
     method.split('.').take(2).eq(["redaction", "keys"])
 }
 
-fn authorize_rotation(
+pub(super) fn authorize_rotation(
     ctx: &UserContext,
     proof: Option<&MigrationConfirmationSession>,
     params: &Value,

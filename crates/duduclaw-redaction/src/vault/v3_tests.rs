@@ -79,8 +79,8 @@ fn hkdf_matches_independent_sha256_vector_and_rejects_negative_generations() {
     // HKDF extract/expand independently calculated with Python hmac/SHA-256.
     let hex: String = derived.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(hex, "af201d77693ef66f992099b638ef58dacf883dd67d81916d0894d749f3d6d075");
-    assert_eq!(key::encryption_key(&root, 0).unwrap(), root);
-    assert_ne!(derived, root);
+    assert_eq!(*key::encryption_key(&root, 0).unwrap(), root);
+    assert_ne!(*derived, root);
     assert!(key::encryption_key(&root, -1).is_err());
     // Positive generations use the same HKDF label with a newly rotated root.
     assert_eq!(key::encryption_key(&root, 2).unwrap(), derived);
@@ -88,7 +88,7 @@ fn hkdf_matches_independent_sha256_vector_and_rejects_negative_generations() {
 }
 
 #[test]
-fn v2_file_upgrade_downgrade_upgrade_preserves_old_rows_and_mixed_keys() {
+fn v2_file_upgrade_preserves_rows_and_rejects_later_legacy_writes() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("vault.db");
     let keys = tmp.path().join("keys");
@@ -110,14 +110,15 @@ fn v2_file_upgrade_downgrade_upgrade_preserves_old_rows_and_mixed_keys() {
     assert_eq!(entry.created_at, 123);
     {
         let conn = store.conn.lock().unwrap();
-        assert_eq!(schema::current_version(&conn).unwrap(), 3);
+        assert_eq!(schema::current_version(&conn).unwrap(), schema::SCHEMA_VERSION);
         assert_eq!(scalar(&conn, "SELECT rootpage FROM sqlite_master WHERE name='redaction_mappings'"), rootpage);
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fixture_rule','fixture_keep')"), 2);
         let (blob, generation, scope): (Vec<u8>, i64, String) = conn.query_row(
             "SELECT original_enc, key_gen, token_scope FROM redaction_mappings", [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
-        assert_eq!(blob, old_ciphertext);
+        assert_ne!(blob, old_ciphertext);
+        assert_eq!(scalar(&conn, "SELECT aead_version FROM redaction_mappings"), 1);
         assert_eq!(generation, 0);
         assert_eq!(scope, "");
     }
@@ -132,22 +133,27 @@ fn v2_file_upgrade_downgrade_upgrade_preserves_old_rows_and_mixed_keys() {
 
     let conn = Connection::open(&path).unwrap();
     legacy_migrate(&conn);
-    assert_eq!(schema::current_version(&conn).unwrap(), 3);
-    assert!(legacy_decrypt(&conn, &root, TOKEN));
-    // A released binary cannot decrypt HKDF ciphertext; it must fail, not
-    // silently return data encrypted under a different generation.
+    assert_eq!(schema::current_version(&conn).unwrap(), schema::SCHEMA_VERSION);
+    assert!(!legacy_decrypt(&conn, &root, TOKEN));
+    // A released binary cannot decrypt AAD-bound ciphertext.
     assert!(!legacy_decrypt(&conn, &root, "new-v3"));
     legacy_insert(&conn, &root, "written-after-downgrade");
     assert_eq!(scalar(&conn, "SELECT key_gen FROM redaction_mappings WHERE token='written-after-downgrade'"), 0);
     assert_eq!(scalar(&conn, "SELECT key_gen FROM redaction_mappings WHERE token='new-v3'"), 1);
     drop(conn);
 
+    // Completion is durable: old binaries must not reintroduce empty AAD.
+    assert!(VaultStore::open(&path, &keys).is_err());
+    let conn = Connection::open(&path).unwrap();
+    assert!(legacy_decrypt(&conn, &root, "written-after-downgrade"));
+    conn.execute("DELETE FROM redaction_mappings WHERE token='written-after-downgrade'", []).unwrap();
+    drop(conn);
     let store = VaultStore::open(&path, &keys).unwrap();
-    for token in ["new-v3", TOKEN, "written-after-downgrade"] {
+    for token in ["new-v3", TOKEN] {
         assert_eq!(store.lookup_mapping(token, "agnes", Some("s1")).unwrap().unwrap()
             .original.as_deref(), Some(ORIGINAL));
     }
-    assert_eq!(store.stats().unwrap().total, 3);
+    assert_eq!(store.stats().unwrap().total, 2);
 }
 
 #[test]
@@ -170,7 +176,7 @@ fn failed_v2_migration_rolls_back_columns_version_and_data() {
 
 #[test]
 fn invalid_or_missing_schema_version_never_rebuilds_data() {
-    for version in ["bogus", "0", "-1", "4"] {
+    for version in ["bogus", "0", "-1", "5"] {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(V2_SQL).unwrap();
         legacy_insert(&conn, &[7; 32], TOKEN);

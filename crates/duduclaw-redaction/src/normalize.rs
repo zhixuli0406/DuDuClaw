@@ -31,8 +31,8 @@ pub fn normalize(category: &str, original: &str) -> String {
             valid.then_some(number)
         }
         "EMAIL" => {
-            let email = trimmed.to_ascii_lowercase();
-            (email.chars().filter(|&c| c == '@').count() == 1).then_some(email)
+            trimmed.split_once('@').filter(|(_, domain)| !domain.contains('@'))
+                .map(|(local, domain)| format!("{local}@{}", domain.to_ascii_lowercase()))
         }
         "TW_ID" => {
             let id: String = trimmed.chars().filter(|c| !c.is_whitespace())
@@ -105,10 +105,11 @@ mod tests {
 
     #[test]
     fn normalize_email_and_id() {
-        assert_eq!(normalize("EMAIL", "\u{3000}Alice@Acme.COM\n"), "alice@acme.com");
+        assert_eq!(normalize("EMAIL", "\u{3000}Alice@Acme.COM\n"), "Alice@acme.com");
         assert_eq!(normalize("EMAIL", "Éric@EXAMPLE.COM"), "Éric@example.com");
+        assert_ne!(normalize("EMAIL", "Admin@corp.example"), normalize("EMAIL", "admin@corp.example"));
         // The contract requires exactly one @, not a deliverability check.
-        assert_eq!(normalize("EMAIL", "A@"), "a@");
+        assert_eq!(normalize("EMAIL", "A@"), "A@");
         assert_eq!(normalize("TW_ID", " a 1２3456789 "), "a 1２3456789");
         assert_eq!(normalize("TW_ID", "\u{3000}a 1234\t56789\n"), "A123456789");
         assert_eq!(normalize("TW_ID", "z223456789"), "Z223456789");

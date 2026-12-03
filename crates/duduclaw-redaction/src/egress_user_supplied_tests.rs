@@ -84,7 +84,7 @@ fn config_egress_defaults_and_validation_fail_closed() {
 
 #[test]
 fn original_normalized_and_every_restore_is_audited_without_plaintext() {
-    for (form, expected) in [(RestoreForm::Original, "Alice@Acme.com"), (RestoreForm::Normalized, "alice@acme.com")] {
+    for (form, expected) in [(RestoreForm::Original, "Alice@Acme.com"), (RestoreForm::Normalized, "Alice@acme.com")] {
         let (tmp, manager) = setup(form);
         let token = mint(&manager, Some("s1"), "Alice@Acme.com", user());
         for _ in 0..2 {
@@ -175,10 +175,9 @@ fn any_and_all_scopes_remain_required() {
         RestoreScope::AllScopes { scopes: vec!["FinanceRead".into(), "CrmRead".into()] }]
     {
         let (tmp, manager) = setup(RestoreForm::Original);
-        let token = mint(&manager, Some("s1"), "Alice@Acme.com", user());
-        let conn = rusqlite::Connection::open(tmp.path().join("redaction/vault.db")).unwrap();
-        conn.execute("UPDATE redaction_mappings SET restore_scope = ?1",
-            [serde_json::to_string(&scope).unwrap()]).unwrap();
+        let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+        manager.vault().insert_mapping_with_provenance(token, "Alice@Acme.com", "agnes", None,
+            "EMAIL", "scope-fixture", &scope, true, 24, "employee", Some("s1")).unwrap();
         denied(decide(&manager, Some("s1"), &json!({"q":token})));
         assert!(restores(&tmp).is_empty());
         let allowed = manager.decide_tool_call("db_select", &json!({"q":token}), "agnes", Some("s1"),

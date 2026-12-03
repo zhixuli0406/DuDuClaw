@@ -2551,6 +2551,7 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+ "zeroize",
  "zip",
 ]
 

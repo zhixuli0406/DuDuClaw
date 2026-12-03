@@ -5,6 +5,7 @@
 //! `(agent_id, session_id)` pair; create a fresh pipeline per conversation
 //! via [`PipelineFactory`] so per-session salts isolate token spaces.
 
+use zeroize::Zeroizing;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -59,9 +60,9 @@ pub struct RedactionPipeline {
 
     agent_id: String,
     session_id: Option<String>,
-    session_salt: [u8; 32],
-    stable_salt: [u8; 32],
-    organization_salt: Option<[u8; 32]>,
+    session_salt: Zeroizing<[u8; 32]>,
+    stable_salt: Zeroizing<[u8; 32]>,
+    organization_salt: Option<Zeroizing<[u8; 32]>>,
     consistency: ConsistencyConfig,
     live_keys: bool,
 
@@ -93,8 +94,8 @@ impl RedactionPipeline {
             audit,
             agent_id: agent_id.into(),
             session_id,
-            session_salt: token::derive_session_salt(agent_key, &session_label),
-            stable_salt: token::derive_stable_salt(agent_key),
+            session_salt: Zeroizing::new(token::derive_session_salt(agent_key, &session_label)),
+            stable_salt: Zeroizing::new(token::derive_stable_salt(agent_key)),
             organization_salt: None,
             consistency: ConsistencyConfig::default(),
             live_keys: false,
@@ -117,7 +118,7 @@ impl RedactionPipeline {
         self.organization_salt = None;
         if config.effective_scope() == ConsistencyScope::Organization {
             let root = organization_key.ok_or_else(|| RedactionError::crypto("organization token key unavailable"))?;
-            self.organization_salt = Some(token::derive_stable_salt(root));
+            self.organization_salt = Some(Zeroizing::new(token::derive_stable_salt(root)));
         } else if config.scope == ConsistencyScope::Organization {
             static NOTICE: std::sync::Once = std::sync::Once::new();
             NOTICE.call_once(|| self.audit.emit(AuditEvent::ConsistencyScopeUnacknowledged));
@@ -236,24 +237,24 @@ impl RedactionPipeline {
         let _guard = self.vault.rotation_guard()?;
         let stable = self.consistency.stable(rule.category(), rule.cross_session_stable());
         let organization = self.organization_salt.is_some();
-        let salt = if self.live_keys {
+        let salt = Zeroizing::new(if self.live_keys {
             if stable && organization {
-                token::derive_stable_salt(&self.vault.organization_key_locked()?)
+                token::derive_stable_salt(&self.vault.organization_key_locked()?[..])
             } else {
                 let root = self.vault.agent_key_locked(&self.agent_id)?;
-                if stable { token::derive_stable_salt(&root) }
-                else { token::derive_session_salt(&root, self.session_id.as_deref().unwrap_or("default")) }
+                if stable { token::derive_stable_salt(&root[..]) }
+                else { token::derive_session_salt(&root[..], self.session_id.as_deref().unwrap_or("default")) }
             }
         } else if stable {
-            self.organization_salt.unwrap_or(self.stable_salt)
-        } else { self.session_salt };
+            **self.organization_salt.as_ref().unwrap_or(&self.stable_salt)
+        } else { *self.session_salt });
         let token_scope = if !stable { "" }
             else if organization { "organization" }
             else { "employee" };
         // Canonicalise only the HMAC input. Keep the existing salt derivation
         // and unprefixed HMAC so already-canonical values retain their tokens.
         let normalized = crate::normalize::normalize(rule.category(), original);
-        let hash = token::session_hash(&salt, normalized.as_bytes());
+        let hash = token::session_hash(&salt[..], normalized.as_bytes());
         let tok = Token::new(rule.category(), &hash)?;
 
         let session_for_vault = if stable {
@@ -927,7 +928,7 @@ mod tests {
                         let salt = if !stable { token::derive_session_salt(&[7; 32], "one") }
                             else if organization { token::derive_stable_salt(&[19; 32]) }
                             else { token::derive_stable_salt(&[7; 32]) };
-                        let expected = Token::new("EMAIL", &token::session_hash(&salt, b"alice@acme.com")).unwrap();
+                        let expected = Token::new("EMAIL", &token::session_hash(&salt[..], b"alice@acme.com")).unwrap();
                         assert_eq!(output.tokens_written, vec![expected]);
                         let other = pipeline.vault.lookup_mapping(&output.redacted_text, "other", Some("two")).unwrap();
                         assert_eq!(other.is_some(), stable && organization);
@@ -949,7 +950,7 @@ mod tests {
             .with_consistency(ConsistencyConfig { categories: vec!["EMAIL".into()], ..Default::default() }, None).unwrap();
         let out = pipeline.redact("alice@acme.com", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         let salt = token::derive_stable_salt(&[7; 32]);
-        assert_eq!(out.tokens_written[0], Token::new("EMAIL", &token::session_hash(&salt, b"alice@acme.com")).unwrap());
+        assert_eq!(out.tokens_written[0], Token::new("EMAIL", &token::session_hash(&salt[..], b"alice@acme.com")).unwrap());
     }
 
     #[test]
@@ -1001,7 +1002,7 @@ mod tests {
                 "04d26fa74ed191a58e7f37505255d68b", "51761e6f18d299a4acf62b6f4068d261"),
             ("TW_LANDLINE", "0223456789", "(02)2345-6789",
                 "15ffa24a5ca3be65e7750ebb4d000e6a", "79b138b6d060fca511d796d8f43053a1"),
-            ("EMAIL", "alice@acme.com", " Alice@Acme.COM ",
+            ("EMAIL", "alice@acme.com", " alice@Acme.COM ",
                 "3c21a887a0dee82d126449d02eb6fbf4", "22851681091702f6aa0bb5858d8149c6"),
             ("TW_ID", "A123456789", " a 123456789 ",
                 "0db231905a6053a968aa4cf3b21e90ce", "3780a4ad8dac393dcea79e9ab3809609"),
@@ -1033,18 +1034,18 @@ mod tests {
                 assert_eq!(canonical_out.redacted_text, expected);
                 let formatted_out = p.redact(formatted, &source).unwrap();
                 assert_eq!(formatted_out.redacted_text, expected);
-                assert_eq!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), formatted);
+                assert!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).err().unwrap().to_string().contains("ambiguous"));
 
                 let mut value = serde_json::json!({"value": canonical});
                 let tokens = p.redact_value(&mut value, &ToolContext::new("x")).unwrap();
                 assert_eq!(tokens, canonical_out.tokens_written);
                 assert_eq!(value["value"], expected);
-                // INSERT OR REPLACE retains the latest original formatting.
-                assert_eq!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), canonical);
+                // Normalization collisions never overwrite the first original.
+                assert!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).is_err());
                 let mut value = serde_json::json!({"value": formatted});
                 assert_eq!(p.redact_value(&mut value, &ToolContext::new("x")).unwrap(), tokens);
                 assert_eq!(value["value"], expected);
-                assert_eq!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), formatted);
+                assert!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).err().unwrap().to_string().contains("ambiguous"));
             }
         }
     }
@@ -1057,7 +1058,7 @@ mod tests {
         let (p, _tmp) = build_pipeline(vec![rule], Some("s1"));
         let source = Source::ToolResult { tool_name: "x".into() };
         let old_original = "0912-345-678";
-        let old_hash = token::session_hash(&p.session_salt, old_original.as_bytes());
+        let old_hash = token::session_hash(&p.session_salt[..], old_original.as_bytes());
         let old_token = Token::new("TW_MOBILE", &old_hash).unwrap();
         p.vault.insert_mapping(old_token.as_str(), old_original, "agnes", Some("s1"),
             "TW_MOBILE", "legacy", &RestoreScope::Owner, false, 24).unwrap();
@@ -1084,9 +1085,9 @@ mod tests {
         let a = p1.redact("Alice@Acme.COM", &source).unwrap();
         let b = p2.redact("alice@acme.com", &source).unwrap();
         let c = p3.redact("alice@acme.com", &source).unwrap();
-        assert_eq!(a.tokens_written, b.tokens_written);
+        assert_ne!(a.tokens_written, b.tokens_written);
         assert_ne!(a.tokens_written, c.tokens_written);
-        assert_eq!(p2.restore(&a.redacted_text, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), "alice@acme.com");
+        assert_eq!(p2.restore(&a.redacted_text, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), "Alice@Acme.COM");
         assert!(p3.vault.lookup_mapping(a.tokens_written[0].as_str(), "bob", Some("s2")).unwrap().is_none());
     }
 
