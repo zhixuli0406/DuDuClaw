@@ -15,12 +15,24 @@ tokio::task_local! { pub(crate) static SAMPLE_GRANT: Grant; }
 #[serde(deny_unknown_fields)]
 struct Request { subject_mode: String, daily_cap: u32, valid_days: Option<u32> }
 
+fn audit_projection(grant: &Grant, salt: &str) -> Value {
+    // The random event-local salt is deliberately not persisted. No address,
+    // sender account, subject, body or MIME routing header enters the audit.
+    json!({"grant_id":grant.grant_id, "owner":grant.owner_user_id, "agent":grant.agent_id,
+        "state":grant.state, "epoch":grant.epoch, "tool":grant.tool.as_str(),
+        "source":{"kind":grant.source_kind.as_str(), "id":grant.source_id},
+        "recipient_counts":{"to":grant.recipients.to.len(), "cc":grant.recipients.cc.len(), "bcc":grant.recipients.bcc.len()},
+        "digest":duduclaw_core::google_identity::google_arguments_digest(&json!([salt, grant]))})
+}
+
 pub(crate) fn event(kind: &str, by: &str, before: Option<&Grant>, after: &Grant, reason: &str) -> AuditEvent {
+    let salt = uuid::Uuid::new_v4().to_string();
     AuditEvent::new(kind, &after.agent_id, Severity::Warning, json!({
         "phase":"intent", "change_id":uuid::Uuid::new_v4().to_string(),
         "grant_id":after.grant_id, "owner":after.owner_user_id, "agent":after.agent_id,
         "tool":after.tool.as_str(), "source":{"kind":after.source_kind.as_str(), "id":after.source_id},
-        "by":by, "reason":reason, "before":before, "after":after, "at":Utc::now().to_rfc3339(),
+        "by":by, "reason":reason, "before":before.map(|g| audit_projection(g, &salt)),
+        "after":audit_projection(after, &salt), "at":Utc::now().to_rfc3339(),
     }))
 }
 
@@ -72,6 +84,8 @@ pub(crate) async fn prepare(home: &Path, rec: &ApprovalRecord, owner: &str, valu
     let grant = Grant { grant_id:uuid::Uuid::new_v4().to_string(), owner_user_id:owner.into(), agent_id:rec.agent_id.clone(),
         tool:Tool::parse(rec.payload["name"].as_str().ok_or("mail tool missing")?)?,
         sender_account:matcher::mailbox(args["account"].as_str().ok_or("sender account missing")?)?,
+        mail_binding:Some(serde_json::from_value(args["mail_binding"].clone()).map_err(|_| "unproven MIME binding")?),
+        employee_incarnation:Some(super::lifecycle::employee_incarnation(home, &rec.agent_id)?),
         source_kind:SourceKind::parse(&source.kind)?, source_id:source.id.clone(), source_revision_hash:source.revision_hash.clone(),
         skill_name, skill_hash, recipients:matcher::recipients(args)?, subject_mode:SubjectMode::parse(&req.subject_mode)?,
         subject_value:args["subject"].as_str().ok_or("subject missing")?.into(), attachments_allowed:false,

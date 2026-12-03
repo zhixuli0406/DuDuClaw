@@ -126,6 +126,14 @@ pub(super) fn match_fields(grant: &Grant, rec: &ApprovalRecord, source: &Executi
     if mailbox(args["account"].as_str().ok_or("sender account missing")?)? != mailbox(&grant.sender_account)? {
         return Err("sender account changed".into());
     }
+    let bound = grant.mail_binding.as_ref().ok_or("MIME binding missing; reauthorize")?;
+    let actual_binding: super::mime::MailBinding = serde_json::from_value(args["mail_binding"].clone())
+        .map_err(|_| "MIME identity or routing unproven")?;
+    if bound != &actual_binding { return Err("MIME identity or routing changed".into()); }
+    if grant.employee_incarnation.as_deref().filter(|s| !s.is_empty())
+        != args["employee_incarnation"].as_str().filter(|s| !s.is_empty())
+        || grant.employee_incarnation.is_none() { return Err("employee incarnation missing or changed".into()); }
+    if args["mime_has_attachments"] != false { return Err("MIME attachments unproven or present".into()); }
     let actual = recipients(args)?;
     if actual != grant.recipients { return Err("recipients changed".into()); }
     // The provider snapshot also covers every occurrence of To/Cc/Bcc in the
@@ -298,12 +306,23 @@ fn consumed(rec: &ApprovalRecord) -> bool {
 
 /// Additional native fence immediately before the provider mutation, after
 /// its account/MIME refresh. It does not spend a second use.
-pub(crate) async fn recheck_consumed(broker: &ApprovalBroker, id: &ApprovalId) -> Result<(), String> {
-    let conn = broker.store.conn.lock().await;
-    let mut rec = crate::approval::store::record_in_connection(&conn, id)?.ok_or("card missing")?;
-    if !is_standing(&rec) { return Ok(()); }
-    if !consumed(&rec) { return Err("standing mail not consumed".into()); }
-    rec.status = ApprovalStatus::Approved;
-    if !accepts(&conn, &rec) { return Err("standing authorization changed before send".into()); }
-    Ok(())
+pub(crate) async fn recheck_consumed(broker: &ApprovalBroker, id: &ApprovalId) -> Result<Option<super::lease::SendLease>, String> {
+    let home = broker.home_dir().ok_or("missing approval home")?;
+    let id = id.clone();
+    let authority = duduclaw_mcp_boundary::io_authority::capture();
+    tokio::task::spawn_blocking(move || authority.run(|| {
+        let mut conn = super::lease::open_ledger(&home)?;
+        let rec = crate::approval::store::record_in_connection(&conn, &id)?.ok_or("card missing")?;
+        if !is_standing(&rec) { return Ok(None); }
+        let lease = super::lease::SendLease::acquire(&home)?;
+        let tx = crate::approval::begin_live_write(&mut conn)?;
+        let mut rec = crate::approval::store::record_in_connection(&tx, &id)?.ok_or("card missing")?;
+        if !is_standing(&rec) || !consumed(&rec) { return Err("standing mail not consumed".into()); }
+        rec.status = ApprovalStatus::Approved;
+        if !accepts(&tx, &rec) { return Err("standing authorization changed before send".into()); }
+        // Consumption already spent the use. Commit this final recheck/mirror
+        // before returning; only the file guard survives across the Gmail POST.
+        crate::approval::commit_live_write(tx)?;
+        Ok(Some(lease))
+    })).await.map_err(|_| "standing lease task failed")?
 }

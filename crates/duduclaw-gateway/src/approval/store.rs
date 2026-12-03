@@ -195,6 +195,20 @@ impl ApprovalStore {
         Self::migrate_workflow_authority(conn)?;
         // M87-A1 / 028-P21: additive standing-send ledger; no schema version.
         Self::migrate_standing_send(conn)?;
+        // L1-B5 security fix: independent, idempotent, nullable bindings.
+        let columns: HashSet<String> = conn.prepare("PRAGMA table_info(standing_send_grants)")
+            .map_err(|e| e.to_string())?.query_map([], |r| r.get(1))
+            .map_err(|e| e.to_string())?.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
+        for name in ["mail_binding_json", "employee_incarnation"] {
+            if !columns.contains(name) {
+                conn.execute_batch(&format!("ALTER TABLE standing_send_grants ADD COLUMN {name} TEXT;"))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS standing_send_b5_binding_immutable
+            BEFORE UPDATE OF mail_binding_json, employee_incarnation ON standing_send_grants
+            BEGIN SELECT RAISE(ABORT, 'standing-send B5 binding is immutable'); END;")
+            .map_err(|e| e.to_string())?;
         // SR5 round 3 N2: pre-SR5 cards of tombstoned / restored employees.
         // Best effort at open (an unreadable lifecycle index must not keep
         // the store closed); consumption refuses those cards regardless.

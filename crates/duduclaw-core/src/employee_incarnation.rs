@@ -41,10 +41,16 @@ pub fn begin_creation(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
     if let Some(home) = conn.path().filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent()) {
         require_cleanup_complete(home, agent).map_err(|_| rusqlite::Error::InvalidQuery)?;
     }
+    let fence = fence_standing_send_connection(conn, agent)?;
+    begin_creation_unfenced(conn, agent)?;
+    finish_standing_fence(fence).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn begin_creation_unfenced(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
     migrate(conn)?;
     conn.execute("INSERT INTO employee_incarnation_heads(agent_id,nonce) VALUES(?1,NULL)
         ON CONFLICT(agent_id) DO UPDATE SET nonce=NULL", [agent])?;
-    retire(conn, agent)
+    retire_unfenced(conn, agent)
 }
 
 /// Only employee creation or an authorized first attestation may call this.
@@ -58,6 +64,12 @@ pub fn ensure(conn: &Connection, agent: &str) -> rusqlite::Result<String> {
 }
 
 pub fn retire(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
+    let fence = fence_standing_send_connection(conn, agent)?;
+    retire_unfenced(conn, agent)?;
+    finish_standing_fence(fence).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn retire_unfenced(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
     migrate(conn)?;
     conn.execute("DELETE FROM google_employee_incarnations WHERE agent_id=?1", [agent])?;
     Ok(())
@@ -172,8 +184,49 @@ fn persist_marker(home: &Path, path: std::path::PathBuf) -> io::Result<std::path
     Ok(path)
 }
 
+// Keep the shared file lease below the gateway so CLI/org/avatar replacements
+// cannot bypass it. Commit suspension before changing the employee identity;
+// only the file guard, never a SQLite transaction, survives this function.
+fn fence_standing_send(home: &Path, agent: &str) -> io::Result<Option<crate::fs_lock::FileLockGuard>> {
+    #[cfg(windows)]
+    let directory = home.join("secure-db");
+    #[cfg(not(windows))]
+    let directory = home.to_path_buf();
+    match std::fs::symlink_metadata(directory.join("approvals.db")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {},
+    }
+    let lease = crate::standing_send_lease::for_revocation(home, crate::standing_send_lease::WAIT);
+    let Some(mut conn) = private_sqlite::open(&directory, "approvals.db", Access::ReadWrite)
+        .map_err(|e| io::Error::other(e.to_string()))? else { return Ok(None); };
+    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(io::Error::other)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(io::Error::other)?;
+    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='standing_send_grants')",
+        [], |r| r.get(0)).map_err(io::Error::other)?;
+    if exists {
+        tx.execute("UPDATE standing_send_grants SET state='suspended', suspend_reason='employee incarnation retired'
+            WHERE agent_id=?1 AND state='active'", [agent]).map_err(io::Error::other)?;
+    }
+    tx.commit().map_err(io::Error::other)?;
+    Ok(lease)
+}
+
+fn finish_standing_fence(fence: Option<crate::fs_lock::FileLockGuard>) -> io::Result<()> {
+    drop(fence);
+    Ok(())
+}
+
+fn fence_standing_send_connection(conn: &Connection, agent: &str) -> rusqlite::Result<Option<crate::fs_lock::FileLockGuard>> {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return Ok(None); };
+    let home = Path::new(path).parent().ok_or(rusqlite::Error::InvalidQuery)?;
+    fence_standing_send(home, agent).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
 fn update(home: &Path, agent: &str, create: bool, replacing: bool) -> io::Result<()> {
     if create || replacing { require_cleanup_complete(home, agent)?; }
+    // Do not turn a failed standing fence into the best-effort nonce fallback.
+    let standing_fence = fence_standing_send(home, agent)?;
     // Never manufacture an incomplete auth database in a CLI-only home.
     match std::fs::symlink_metadata(home.join("users.db")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -188,8 +241,8 @@ fn update(home: &Path, agent: &str, create: bool, replacing: bool) -> io::Result
         migrate(&conn).map_err(io::Error::other)?;
         // Commit retirement separately: a failed insertion cannot roll back
         // to the previous employee's nonce.
-        if replacing { begin_creation(&conn, agent).map_err(io::Error::other)?; }
-        else { retire(&conn, agent).map_err(io::Error::other)?; }
+        if replacing { begin_creation_unfenced(&conn, agent).map_err(io::Error::other)?; }
+        else { retire_unfenced(&conn, agent).map_err(io::Error::other)?; }
         retired = true;
         if create {
             let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -218,7 +271,7 @@ fn update(home: &Path, agent: &str, create: bool, replacing: bool) -> io::Result
             tracing::warn!(%agent, %error, "employee nonce update failed; nonce invalidated");
         },
     }
-    Ok(())
+    finish_standing_fence(standing_fence)
 }
 
 /// Best-effort rotation; no auth database is created. Database failures leave

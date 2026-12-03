@@ -48,6 +48,7 @@ impl MethodHandler {
             warn!(agent, %error, "cannot persist employee cleanup fence");
             return WsFrame::error_response("", "self_create_retry");
         }
+        let mut cleanup_errors = self.invalidate_agent_removal(agent);
         let commit = crate::agent_files::writer::Commit {
             home: &self.home_dir, agent_id: agent, key: crate::agent_files::FileKey::AgentToml,
             expected_hash: None,
@@ -99,20 +100,18 @@ impl MethodHandler {
                 return WsFrame::error_response("", "self_create_retry");
             }
         };
-        let mut pending = outcome.is_some_and(|outcome| outcome.history_warning.is_some());
-        let reloaded = crate::agent_files::writer::rescan_registry_after_delete(&self.registry, agent).await;
-        self.kb_own_offboard(agent).await;
-        if let Err(error) = crate::computer_use_sessions::workspace_admin::admin_sessions(&self.home_dir)
-            .forget_login(agent, "agent_removed").await {
-            warn!(agent, %error, "browser login cleanup pending after deletion");
-            pending = true;
+        if outcome.is_some_and(|outcome| outcome.history_warning.is_some()) {
+            cleanup_errors.push("Employee deleted, but profile history finalization is pending");
         }
-        let cleanup = self.finish_agent_removal(agent.to_owned()).await;
+        let reloaded = crate::agent_files::writer::rescan_registry_after_delete(&self.registry, agent).await;
+        if !reloaded {
+            cleanup_errors.push("Employee deleted, but registry reload is pending");
+        }
+        let cleanup = self.finish_agent_removal(agent.to_owned(), cleanup_errors).await;
         // Re-creation uses this same org lock. Keep the incarnation check and
         // every name-targeted cleanup in one uninterrupted lifecycle operation.
         drop(org);
-        pending |= !reloaded || !matches!(cleanup, WsFrame::Response { ok: true, .. });
-        if pending {
+        if !matches!(cleanup, WsFrame::Response { ok: true, .. }) {
             return WsFrame::ok_response("", json!({"success": true, "agent_id": agent,
                 "status": "deleted", "warning": "self_create_cleanup_pending"}));
         }
@@ -172,8 +171,11 @@ impl MethodHandler {
                         .is_some_and(|role| !matches!(role, duduclaw_core::types::AgentRole::Main))
                     && agent.get("status").and_then(toml::Value::as_str) == Some("deleted")));
             if deleted {
-                crate::agent_files::writer::rescan_registry_after_delete(&self.registry, &agent_id).await;
-                return self.finish_agent_removal(agent_id).await;
+                let mut cleanup_errors = self.invalidate_agent_removal(&agent_id);
+                if !crate::agent_files::writer::rescan_registry_after_delete(&self.registry, &agent_id).await {
+                    cleanup_errors.push("Employee deleted, but registry reload is pending");
+                }
+                return self.finish_agent_removal(agent_id, cleanup_errors).await;
             }
         }
 
@@ -198,22 +200,35 @@ impl MethodHandler {
         if let Err(e) = duduclaw_core::employee_incarnation::mark_cleanup_pending(&self.home_dir, &agent_id) {
             return WsFrame::error_response("", &format!("Failed to fence employee cleanup: {e}"));
         }
+        let cleanup_errors = self.invalidate_agent_removal(&agent_id);
         if let Err(e) = duduclaw_core::employee_incarnation::deleted(&self.home_dir, &agent_id) {
             return WsFrame::error_response("", &format!("Failed to retire employee identity: {e}"));
         }
         if let Err(e) = self.offboard_agent_toml_under(&agent_id, "deleted", admission).await {
             return WsFrame::error_response("", &format!("Failed to soft-delete agent: {e}"));
         }
-        self.finish_agent_removal(agent_id).await
+        self.finish_agent_removal(agent_id, cleanup_errors).await
     }
 
-    async fn finish_agent_removal(&self, agent_id: String) -> WsFrame {
+    // Attempt invalidation before retiring/publishing the identity, but carry
+    // failures through every cleanup step and retain the durable cleanup fence.
+    fn invalidate_agent_removal(&self, agent_id: &str) -> Vec<&'static str> {
         let mut cleanup_errors = Vec::new();
         if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
-            &self.home_dir, "agent", &agent_id, "員工已移除",
+            &self.home_dir, "agent", agent_id, "員工已移除",
         ) {
             warn!(agent = %agent_id, %error, "standing-send cleanup pending after deletion");
             cleanup_errors.push("Employee deleted, but standing-send authorization cleanup is pending");
+        }
+        cleanup_errors
+    }
+
+    async fn finish_agent_removal(&self, agent_id: String, mut cleanup_errors: Vec<&'static str>) -> WsFrame {
+        self.kb_own_offboard(&agent_id).await;
+        if let Err(error) = crate::computer_use_sessions::workspace_admin::admin_sessions(&self.home_dir)
+            .forget_login(&agent_id, "agent_removed").await {
+            warn!(agent = %agent_id, %error, "browser login cleanup pending after deletion");
+            cleanup_errors.push("Employee deleted, but browser login cleanup is pending");
         }
         crate::mcp_start::clear(&self.home_dir, &agent_id, None);
         // RM-134 fourth review (Medium 1): in the same operation, every MCP
@@ -309,6 +324,7 @@ impl MethodHandler {
         let before = duduclaw_core::agent_seats::seat_holders(admission.home()).map_err(|e| e.to_string())?.len();
         let original = std::sync::Arc::new(std::sync::Mutex::new(None));
         let saved = original.clone();
+        let deleting = status == "deleted";
         let status = status.to_string();
         self.update_agent_toml(agent_id, move |table| {
             *saved.lock().unwrap() = Some(table.clone());
@@ -327,6 +343,9 @@ impl MethodHandler {
             self.update_agent_toml(agent_id, move |table| { *table = prior; Ok(()) }).await?;
             return Err(error);
         }
+        // Deletion runs these independent cleanup steps in finish_agent_removal,
+        // where failures retain the cleanup tombstone and can be retried.
+        if deleting { return Ok(()); }
         // Its own knowledge collection (資料來源 tab) is archived with it:
         // nobody reads it through a share until the employee is restored.
         self.kb_own_offboard(agent_id).await;

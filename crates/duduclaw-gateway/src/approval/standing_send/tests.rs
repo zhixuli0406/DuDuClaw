@@ -3,6 +3,11 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use crate::approval::{ApprovalBroker, ApprovalStatus, action_grant::{ActionGrant, verify_and_consume}};
 
+pub(crate) fn mail_binding() -> mime::MailBinding {
+    mime::MailBinding { from:"owner@example.com".into(), reply_to:None, sender:None,
+        in_reply_to:vec![], references:vec![], thread_id:None, shape:"new".into() }
+}
+
 pub(super) struct Fixture {
     pub(super) home: tempfile::TempDir,
     pub(super) agent: String,
@@ -23,6 +28,7 @@ impl Fixture {
         let admin = db.create_user("admin@example.com", "Admin", "test-password", duduclaw_auth::UserRole::Admin).unwrap();
         let owner = db.create_user("owner@example.com", "Owner", "test-password", duduclaw_auth::UserRole::Employee).unwrap().id;
         db.bind_agent(&owner, &agent, duduclaw_auth::AccessLevel::Operator).unwrap();
+        db.ensure_google_employee_nonce(&agent).unwrap();
         std::fs::write(home.path().join("config.toml"), format!(
             "[general]\ncompany_timezone='Asia/Taipei'\n[dashboard]\npublic_url='https://dashboard.example.test'\n[approval.standing_send]\nenabled=true\nenabled_ack={{by='{}',at='{}'}}\n",
             admin.id, Utc::now().to_rfc3339())).unwrap();
@@ -52,6 +58,7 @@ impl Fixture {
     pub(super) fn grant(&self, cap: u32) -> Grant {
         Grant { grant_id:"grant-1".into(), owner_user_id:self.owner.clone(), agent_id:self.agent.clone(),
             tool:Tool::GmailSendDraft, sender_account:"owner@example.com".into(), source_kind:SourceKind::Cron,
+            mail_binding:Some(mail_binding()), employee_incarnation:Some(lifecycle::employee_incarnation(self.home.path(), &self.agent).unwrap()),
             source_id:self.source.id.clone(), source_revision_hash:self.source.revision_hash.clone(),
             skill_name:None, skill_hash:None, recipients:Recipients { to:vec!["recipient@example.com".into()], cc:vec![], bcc:vec![] },
             subject_mode:SubjectMode::Exact, subject_value:"每日報告🙂".into(), attachments_allowed:false,
@@ -64,7 +71,8 @@ impl Fixture {
     pub(super) fn payload(&self) -> serde_json::Value {
         json!({"name":"gmail_send_draft", "native_google_confirmation":true,
             "arguments":{"account":"Owner@Example.com", "to":"Recipient@Example.com", "cc":"", "bcc":"",
-                "subject":"每日報告🙂", "attachments":[], "recipients":["mail:recipient@example.com"],
+                "subject":"每日報告🙂", "attachments":[], "mime_has_attachments":false,
+                "mail_binding":mail_binding(), "employee_incarnation":lifecycle::employee_incarnation(self.home.path(), &self.agent).unwrap(), "recipients":["mail:recipient@example.com"],
                 "content_hash":"b".repeat(64), "draft_id":"draft-1"}})
     }
 
@@ -344,4 +352,268 @@ async fn no_source_or_use_receipt_never_authorizes() {
     assert!(!accepts(&*f.broker.store.conn.lock().await, &other));
     drop(f._turn);
     assert!(!accepts(&*f.broker.store.conn.lock().await, &rec));
+}
+
+
+mismatch!(alias_from_mismatch, |_, r, _| r.payload["arguments"]["mail_binding"]["from"] = json!("alias@example.com"));
+mismatch!(reply_to_added, |_, r, _| r.payload["arguments"]["mail_binding"]["reply_to"] = json!("other@example.com"));
+mismatch!(reply_to_changed, |g, r, _| {
+    g.mail_binding.as_mut().unwrap().reply_to = Some("one@example.com".into());
+    r.payload["arguments"]["mail_binding"]["reply_to"] = json!("two@example.com");
+});
+mismatch!(sender_changed, |_, r, _| r.payload["arguments"]["mail_binding"]["sender"] = json!("other@example.com"));
+mismatch!(reply_shape_changed, |_, r, _| r.payload["arguments"]["mail_binding"]["shape"] = json!("reply"));
+mismatch!(forward_shape_changed, |_, r, _| r.payload["arguments"]["mail_binding"]["shape"] = json!("forward"));
+mismatch!(thread_changed, |_, r, _| r.payload["arguments"]["mail_binding"]["thread_id"] = json!("123abc"));
+mismatch!(reply_target_changed, |_, r, _| r.payload["arguments"]["mail_binding"]["in_reply_to"] = json!(["<reply@example.com>"]));
+mismatch!(references_changed, |_, r, _| r.payload["arguments"]["mail_binding"]["references"] = json!(["<reply@example.com>"]));
+mismatch!(legacy_binding_refused, |g, _, _| g.mail_binding = None);
+mismatch!(legacy_nonce_refused, |g, _, _| g.employee_incarnation = None);
+mismatch!(unproven_raw_headers_refused, |_, r, _| r.payload["arguments"]["mail_binding"] = json!(null));
+mismatch!(unnamed_mime_attachment_refused, |_, r, _| r.payload["arguments"]["mime_has_attachments"] = json!(true));
+
+fn raw_mail(headers: &str) -> (Vec<u8>, serde_json::Value) {
+    let rows: Vec<_> = headers.lines().map(|line| {
+        let (name, value) = line.split_once(':').unwrap();
+        json!({"name":name,"value":value.trim()})
+    }).collect();
+    (format!("{headers}\r\n\r\nReport body").into_bytes(),
+        json!({"payload":{"mimeType":"text/plain","headers":rows}}))
+}
+const RAW_HEADERS: &str = "From: OWNER@Example.com\r\nTo: recipient@example.com\r\nSubject: Report";
+
+#[test]
+fn raw_mime_identity_is_normalized_without_guessing_mailboxes() {
+    let (raw, message) = raw_mail(RAW_HEADERS);
+    assert_eq!(mime::from_raw(&raw, &message).unwrap(), mail_binding());
+    for extra in ["From: second@example.com", "Reply-To: a@example.com\r\nReply-To: b@example.com",
+        "To: hidden@example.com", "Cc: a@example.com\r\nCc: b@example.com",
+        "Bcc: a@example.com\r\nBcc: b@example.com", "Sender: a@example.com\r\nSender: b@example.com",
+        "References: <a@example.com>\r\nReferences: <b@example.com>",
+        "Subject: Different", "Reply-To: Friends: a@example.com;", "Reply-To: malformed",
+        "Resent-From: attacker@example.com", "X-Unknown-Routing: hidden@example.com",
+        "In-Reply-To: unknown"] {
+        let (raw, message) = raw_mail(&format!("{RAW_HEADERS}\r\n{extra}"));
+        assert!(mime::from_raw(&raw, &message).is_err(), "{extra}");
+    }
+    for field in ["From: OWNER@Example.com", "To: recipient@example.com"] {
+        let (raw, message) = raw_mail(&RAW_HEADERS.replace(field, &format!("{}: Group: owner@example.com;", field.split(':').next().unwrap())));
+        assert!(mime::from_raw(&raw, &message).is_err());
+    }
+    let (raw, message) = raw_mail(&format!("{RAW_HEADERS}\r\nReply-To: route@example.com\r\nSender: sender@example.com"));
+    let binding = mime::from_raw(&raw, &message).unwrap();
+    assert_eq!(binding.reply_to.as_deref(), Some("route@example.com"));
+    assert_eq!(binding.sender.as_deref(), Some("sender@example.com"));
+    let (raw, message) = raw_mail(&format!("{RAW_HEADERS}\r\nIn-Reply-To: <a@example.com>\r\nReferences: <b@example.com> <a@example.com>"));
+    let binding = mime::from_raw(&raw, &message).unwrap();
+    assert_eq!(binding.shape, "reply");
+    assert_eq!(binding.references.len(), 2);
+    let (raw, message) = raw_mail(&RAW_HEADERS.replace("Subject: Report", "Subject: Fwd: Report"));
+    assert_eq!(mime::from_raw(&raw, &message).unwrap().shape, "forward");
+}
+
+#[test]
+fn attachment_tree_refuses_unnamed_ids_and_inline_cid_parts() {
+    let text = json!({"mimeType":"text/plain","filename":"","headers":[],"body":{"data":"cmVwb3J0"}});
+    assert!(!mime::has_attachments(&text));
+    let parts = [
+        json!({"mimeType":"application/pdf","filename":"","headers":[]}),
+        json!({"mimeType":"text/plain","headers":[],"body":{"attachmentId":"opaque"}}),
+        json!({"mimeType":"text/plain","headers":[{"name":"Content-Disposition","value":"attachment"}]}),
+        json!({"mimeType":"text/html","headers":[{"name":"Content-Disposition","value":"INLINE"}]}),
+        json!({"mimeType":"image/png","headers":[{"name":"Content-ID","value":"<logo>"}]}),
+        json!({"mimeType":"text/plain","filename":"report.txt","headers":[]}),
+    ];
+    for part in parts {
+        let tree = json!({"mimeType":"multipart/mixed","headers":[],"parts":[text,
+            {"mimeType":"multipart/related","headers":[],"parts":[part]}]});
+        assert!(mime::has_attachments(&tree));
+    }
+}
+
+#[tokio::test]
+async fn audit_projection_never_contains_addresses_subject_or_body() {
+    let f = Fixture::new(2).await;
+    let mut grant = f.grant(2);
+    grant.recipients.cc.push("private-cc@example.com".into());
+    grant.recipients.bcc.push("private-bcc@example.com".into());
+    grant.mail_binding.as_mut().unwrap().reply_to = Some("private-route@example.com".into());
+    for kind in ["standing_send_grant_created", "standing_send_grant_revoked", "standing_send_grant_reauthorized"] {
+        let event = issuance::event(kind, &f.owner, Some(&grant), &grant, "owner_sample");
+        issuance::audit(f.home.path(), &event).unwrap();
+        assert_eq!(event.details["after"]["recipient_counts"], json!({"to":1,"cc":1,"bcc":1}));
+        assert!(event.details["after"]["digest"].as_str().is_some_and(|s| s.len() == 64));
+        let other = issuance::event(kind, &f.owner, Some(&grant), &grant, "owner_sample");
+        assert_ne!(event.details["after"]["digest"], other.details["after"]["digest"]);
+    }
+    let audit = std::fs::read_to_string(f.home.path().join("security_audit.jsonl")).unwrap();
+    for forbidden in ["@", "sender_account", "subject", "body", "每日報告🙂", "private-route", "private-bcc"] {
+        assert!(!audit.contains(forbidden), "audit leaked {forbidden}");
+    }
+}
+
+fn revoke_race_grant(home: &std::path::Path, by: &str) {
+    let mut conn = lease::open_ledger(home).unwrap();
+    let tx = crate::approval::begin_live_write(&mut conn).unwrap();
+    store::revoke(&tx, "grant-1", 1, by, "race", Utc::now()).unwrap();
+    crate::approval::commit_live_write(tx).unwrap();
+}
+
+pub(super) fn independent_approval_write(home: &std::path::Path) {
+    let mut conn = lease::open_ledger(home).unwrap();
+    conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let tx = crate::approval::begin_live_write(&mut conn)
+        .expect("a standing send must not retain the approvals.db writer lock");
+    assert!(tx.execute("UPDATE approvals SET summary=summary", []).unwrap() > 0);
+    crate::approval::commit_live_write(tx).unwrap();
+}
+
+// This callback stands in for the provider POST, immediately after the same
+// consumed-approval gate used by native_confirmed_program. A failed lease or
+// revocation must prevent the callback, not merely hide its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_lease_first_prevents_provider_post() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    let writer = lease::SendLease::acquire(f.home.path()).unwrap();
+    revoke_race_grant(f.home.path(), "owner");
+    let broker = f.broker.clone();
+    let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sent = posts.clone();
+    let send = tokio::spawn(async move {
+        if let Ok(_lease) = matcher::recheck_consumed(&broker, &rec.id).await {
+            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(!send.is_finished());
+    drop(writer);
+    send.await.unwrap();
+    assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_lease_first_revoke_waits_until_provider_submission() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    let sending = matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+    assert!(sending.is_some());
+    assert!(f.home.path().join("locks/standing_send.lock").is_file());
+    independent_approval_write(f.home.path());
+    let home = f.home.path().to_path_buf();
+    let (attempted, waiting) = tokio::sync::oneshot::channel();
+    let revoke = tokio::task::spawn_blocking(move || {
+        // A second file handle contends on the shared advisory lock.
+        let _ = attempted.send(());
+        let writer = lease::SendLease::acquire(&home).unwrap();
+        revoke_race_grant(&home, "owner");
+        drop(writer);
+    });
+    waiting.await.unwrap();
+    assert!(!revoke.is_finished());
+    let provider_posts = std::sync::atomic::AtomicUsize::new(0);
+    let submit = || provider_posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    submit(); // The provider callback runs while the send still owns the lease.
+    drop(sending);
+    revoke.await.unwrap();
+    assert_eq!(provider_posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store::get(&*f.broker.store.conn.lock().await, "grant-1").unwrap().unwrap().state, State::Revoked);
+    assert!(matcher::recheck_consumed(&f.broker, &rec.id).await.is_err());
+}
+
+
+#[test]
+fn cross_process_revoke_worker() {
+    let Some(home) = std::env::var_os("DUDUCLAW_B5_REVOKE_TEST_HOME") else { return; };
+    let home = std::path::PathBuf::from(home);
+    // This approval write must finish while the parent owns the send lease.
+    independent_approval_write(&home);
+    std::fs::write(home.join("revoke-attempted"), "ready").unwrap();
+    let writer = lease::SendLease::acquire(&home).unwrap();
+    // The parent must have submitted while it owned the send lease.
+    assert_eq!(std::fs::read_to_string(home.join("provider-submitted")).unwrap(), "submitted");
+    revoke_race_grant(&home, "process");
+    drop(writer);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_lease_excludes_revoke_in_another_process() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    let sending = matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "approval::standing_send::tests::cross_process_revoke_worker", "--nocapture"])
+        .env("DUDUCLAW_B5_REVOKE_TEST_HOME", f.home.path()).spawn().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !f.home.path().join("revoke-attempted").exists() {
+            assert!(child.try_wait().unwrap().is_none(), "worker did not reach the lease");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    std::fs::write(f.home.path().join("provider-submitted"), "submitted").unwrap();
+    drop(sending);
+    let status = tokio::task::spawn_blocking(move || child.wait().unwrap()).await.unwrap();
+    assert!(status.success());
+    assert_eq!(store::get(&*f.broker.store.conn.lock().await, "grant-1").unwrap().unwrap().state, State::Revoked);
+}
+
+#[tokio::test]
+async fn provider_timeout_releases_send_lease() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    {
+        let _sending = matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(1), std::future::pending::<()>()).await.is_err());
+    }
+    let writer = lease::SendLease::acquire(f.home.path()).unwrap();
+    revoke_race_grant(f.home.path(), &f.owner);
+    drop(writer);
+}
+
+#[tokio::test]
+async fn revoke_lease_timeout_still_persists_and_blocks_later_send() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    let sending = matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+    duduclaw_core::fs_lock::with_lock_deadline(
+        std::time::Instant::now() + std::time::Duration::from_millis(30), || {
+            let revoke = lease::SendLease::for_revocation(f.home.path(), lease::WAIT).unwrap();
+            assert!(revoke.is_none());
+            revoke_race_grant(f.home.path(), &f.owner);
+        });
+    assert_eq!(store::get(&*f.broker.store.conn.lock().await, "grant-1").unwrap().unwrap().state, State::Revoked);
+    drop(sending);
+    assert!(matcher::recheck_consumed(&f.broker, &rec.id).await.is_err());
+}
+
+#[tokio::test]
+async fn unavailable_send_lease_prevents_provider_post() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    // Refuse a malformed lock path instead of falling back to SQLite locking.
+    std::fs::remove_file(f.home.path().join("locks/standing_send.lock")).unwrap();
+    std::fs::create_dir_all(f.home.path().join("locks/standing_send.lock")).unwrap();
+    let posts = std::sync::atomic::AtomicUsize::new(0);
+    if let Ok(_lease) = matcher::recheck_consumed(&f.broker, &rec.id).await {
+        posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn send_lease_wait_is_bounded() {
+    let home = tempfile::tempdir().unwrap();
+    let _held = lease::SendLease::acquire(home.path()).unwrap();
+    let started = std::time::Instant::now();
+    duduclaw_core::fs_lock::with_lock_deadline(started + std::time::Duration::from_millis(30), || {
+        assert!(lease::SendLease::acquire(home.path()).is_err());
+    });
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }

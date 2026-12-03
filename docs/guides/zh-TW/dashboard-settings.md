@@ -15,6 +15,10 @@
 
 `approvals.standing_send.get` 回傳 `settings`、實際生效的 `enabled`、`readable`、`hash` 及風險說明。使用中的管理員登入儀表板後，可呼叫 `approvals.standing_send.set`，帶入 `expected_hash`、`enabled`、`max_daily_per_grant`、`max_grants_per_user`、`max_valid_days` 與 `acknowledge_risk`。儲存開啟的設定時必須帶 `acknowledge_risk: true`，由閘道記錄管理員 ID 與時間；設定雜湊已改變時拒絕覆寫。原始編輯器及 `system.update_config` 不能變更此區塊。
 
+常設授權會綁定原始 MIME 的實際 From 信箱、Reply-To、Sender、In-Reply-To／References、回覆或轉寄類型、完整 Gmail 郵件串代號，以及員工的生命週期 nonce。別名、回覆路由或郵件串改變時，必須逐封確認。重複、群組、未知或無法解析的標頭不符合常設授權；目前保守的信箱格式檢查也會把含顯示名稱的信箱交回逐封確認。整棵 MIME 結構只要出現檔名、附件代號、attachment／inline disposition，或帶 Content-ID 的非文字部分，就不能使用常設授權；附件資訊不完整也不行。缺少這些綁定的舊授權會暫停，須重新確認樣張。還原設定或用相同名稱重建員工，都不會恢復舊授權。
+
+寄送與撤銷共用跨程序的 approvals 資料庫寫入租約。撤銷先取得租約，就不會再依該授權送出；寄送先取得時，撤銷會等待該次有期限的 Google 請求。Google 請求上限為 15 秒，取得租約最多等 20 秒；逾時或結果不明時不會自動重送。設定檔替換完成前也會持續保留租約。授權稽核僅保存識別碼、狀態、來源、原因、收件人數及每次事件加鹽的摘要，不保存完整信箱、寄件帳號、主旨或內文。
+
 | `[approval.standing_send]` 鍵 | 預設 | 允許值 |
 |---|---|---|
 | `enabled` | `false` | 布林值，只能透過管理員專用 RPC 寫入 |
@@ -23,7 +27,7 @@
 | `max_valid_days` | `90` | 整數，1～365，也是授權預設有效天數 |
 | `enabled_ack` | 無 | 閘道寫入 `{ by, at }`；確認風險的管理員須仍為使用中 |
 
-設定缺少、格式錯誤或無法讀取時，不會開啟常設寄信。管理員可用 `approvals.standing_send.list` 查看全部授權，用 `approvals.standing_send.revoke { grant_id }` 撤銷單張，或 `{ all: true }` 撤銷全部有效或暫停的授權。本人使用 `me.standing_sends.list`、`revoke { grant_id }`、`reauthorize { grant_id }` 管理自己的授權。重新授權只把暫停授權標為等待新樣張，狀態仍為暫停；必須再由本人確認新的排程樣張才可寄信。設定、建立、撤銷及重新授權都保留變更前後的稽核資料。以上操作只接受瀏覽器 JWT session，本人 API 金鑰、外部／內部 MCP 金鑰與共用管理 token 均不能使用。設定介面見上節；授權清單與撤銷畫面另包交付。
+設定缺少、格式錯誤或無法讀取時，不會開啟常設寄信。管理員可用 `approvals.standing_send.list` 查看全部授權，用 `approvals.standing_send.revoke { grant_id }` 撤銷單張，或 `{ all: true }` 撤銷全部有效或暫停的授權。本人使用 `me.standing_sends.list`、`revoke { grant_id }`、`reauthorize { grant_id }` 管理自己的授權。重新授權只把暫停授權標為等待新樣張，狀態仍為暫停；必須再由本人確認新的排程樣張才可寄信。設定保留變更前後的設定稽核；建立、撤銷及重新授權則使用上述不含郵件內容的稽核欄位。以上操作只接受瀏覽器 JWT session，本人 API 金鑰、外部／內部 MCP 金鑰與共用管理 token 均不能使用。設定介面見上節；授權清單與撤銷畫面另包交付。
 
 每日日期使用 `[general].company_timezone`；未設定時用 UTC，無效時退回逐封確認。傳送限制見[安全防護說明](../../features/zh-TW/05-security-defense.md)。
 

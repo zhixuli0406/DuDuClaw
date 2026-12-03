@@ -168,12 +168,14 @@ impl HostContext {
         Ok(())
     }
 
-    pub(crate) async fn recheck_mail(&self) -> Result<(), String> {
+    pub(crate) async fn recheck_mail(&self) -> Result<Option<crate::approval::standing_send::lease::SendLease>, String> {
         self.current()?;
         let consumed = self.consumed_approval.lock().await;
         let id = consumed.as_ref().ok_or("缺少本次寄信確認。")?;
         let broker = ApprovalBroker::open(&self.home)?;
-        crate::approval::standing_send::matcher::recheck_consumed(&broker, id).await
+        let lease = crate::approval::standing_send::matcher::recheck_consumed(&broker, id).await?;
+        self.current()?;
+        Ok(lease)
     }
 
     pub(crate) async fn mail_sent(&self, message: &str) -> Result<(), String> {
@@ -261,12 +263,12 @@ pub(crate) fn card(tool: &str, snapshot: &Value) -> Result<String, String> {
     validate_snapshot(snapshot, &[])?;
     let mut text = format!("確認這一次 Google 操作：{tool}\n（核准用過即失效；內容改變須重新確認）\n");
     if let Some(fields) = snapshot.as_object() {
-        let ordered = ["account", "from", "to", "cc", "bcc", "subject", "calendar", "calendar_info", "title", "start", "end", "attendees",
+        let ordered = ["account", "from", "mail_binding", "to", "cc", "bcc", "subject", "calendar", "calendar_info", "title", "start", "end", "attendees",
             "whole_recurring_series", "notify_attendees", "sendUpdates", "body_preview", "attachments", "draft_id", "event_id", "etag", "operation", "content_hash", "recipients"];
         for key in ordered.iter().filter(|key| fields.contains_key(**key)) {
             let value = &fields[*key];
             let label = match *key {
-                "account" => "Google 帳號", "from" => "寄件標頭 From", "to" => "收件人 To", "cc" => "副本 Cc", "bcc" => "密件副本 Bcc",
+                "account" => "Google 帳號", "from" => "寄件標頭 From", "mail_binding" => "寄件與回覆路由", "to" => "收件人 To", "cc" => "副本 Cc", "bcc" => "密件副本 Bcc",
                 "subject" => "主旨", "body_preview" => "內文預覽", "attachments" => "附件（檔名／位元組）",
                 "title" => "活動標題", "start" => "開始（含時區）", "end" => "結束（含時區）",
                 "attendees" => "參加者", "calendar" => "日曆", "calendar_info" => "日曆名稱／時區", "whole_recurring_series" => "刪除整個重複系列",
