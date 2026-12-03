@@ -82,6 +82,199 @@ async fn history(f: &Fixture, id: &str) -> Value {
     payload(f.handler.handle_chat_sessions_history(json!({"session_id":id}), &f.user).await)
 }
 
+const HISTORY_TOKEN: &str = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+const HISTORY_ORIGINAL: &str = "history-owner@example.invalid";
+const HISTORY_MASK: &str = "〔已遮蔽·EMAIL〕";
+
+async fn redacted_history_fixture() -> (Fixture, Arc<duduclaw_redaction::RedactionManager>) {
+    let mut f = fixture(false).await;
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+    std::fs::create_dir_all(f.home.path().join("agents/sales")).unwrap();
+    std::fs::write(f.home.path().join("agents/sales/agent.toml"), "").unwrap();
+    std::fs::write(f.home.path().join("config.toml"), "[redaction]\nenabled=true\n").unwrap();
+    let config = duduclaw_redaction::RedactionConfig { enabled: true, ..Default::default() };
+    let manager = Arc::new(duduclaw_redaction::RedactionManager::open(
+        config, duduclaw_redaction::ManagerPaths::under_home(f.home.path()),
+    ).unwrap());
+    manager.vault().insert_mapping(HISTORY_TOKEN, HISTORY_ORIGINAL, "sales", Some(WEB),
+        "EMAIL", "history-test", &duduclaw_redaction::RestoreScope::Owner, false, 24).unwrap();
+    crate::redaction_sources::set_current(f.home.path(),
+        crate::redaction_sources::RedactionState::Active(manager.clone()));
+    f.sessions.acquire().await.execute("UPDATE session_messages SET content=?1 WHERE session_id=?2",
+        params![HISTORY_TOKEN, WEB]).unwrap();
+    (f, manager)
+}
+
+#[tokio::test]
+async fn chat_sessions_history_restores_only_owner_and_audits_without_originals() {
+    let (f, manager) = redacted_history_fixture().await;
+    let body = history(&f, WEB).await;
+    assert!(body["messages"].as_array().unwrap().iter().all(|m| m["content"] == HISTORY_ORIGINAL));
+    let audit = std::fs::read_to_string(manager.paths().audit_log.as_ref().unwrap()).unwrap();
+    let events: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events.iter().filter(|e| e["event"] == "restore_ok" && e["target"] == "history").count(), 2);
+    assert!(!audit.contains(HISTORY_ORIGINAL));
+    // History display must not change the source subsequently used by the model.
+    let saved: String = f.sessions.acquire().await.query_row(
+        "SELECT content FROM session_messages WHERE session_id=?1 LIMIT 1", [WEB], |r| r.get(0)).unwrap();
+    assert_eq!(saved, HISTORY_TOKEN);
+
+    for role in [UserRole::Employee, UserRole::Admin] {
+        let other = f.db.create_user(&format!("other-{role:?}@test.invalid"), "Other", "Test-Password-12345", role).unwrap();
+        f.db.bind_agent(&other.id, "sales", AccessLevel::Owner).unwrap();
+        let mut viewer = f.db.live_user_context(&other.id).unwrap().unwrap();
+        viewer.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+        let body = payload(f.handler.handle_chat_sessions_history(json!({"session_id":WEB}), &viewer).await);
+        assert!(body["messages"].as_array().unwrap().iter().all(|m| m["content"] == HISTORY_MASK));
+    }
+}
+
+#[tokio::test]
+async fn chat_sessions_history_unavailable_state_key_vault_and_audit_stay_masked() {
+    use crate::redaction_sources::{set_current, RedactionState};
+    let (f, manager) = redacted_history_fixture().await;
+    for state in [RedactionState::Poisoned, RedactionState::Disabled] {
+        set_current(f.home.path(), state);
+        assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    }
+    set_current(f.home.path(), RedactionState::Active(manager.clone()));
+    std::fs::write(f.home.path().join("config.toml"), "[broken").unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    std::fs::write(f.home.path().join("config.toml"), "[redaction]\nenabled=true\n").unwrap();
+    let key = manager.paths().key_dir.join("sales.key");
+    let saved = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    std::fs::write(&key, saved).unwrap();
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let audit = manager.paths().audit_log.as_ref().unwrap();
+    if audit.exists() { std::fs::remove_file(audit).unwrap(); }
+    std::fs::create_dir(audit).unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    std::fs::remove_dir(audit).unwrap();
+    rusqlite::Connection::open(&manager.paths().vault_db).unwrap()
+        .execute_batch("DROP TABLE redaction_mappings").unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+}
+
+#[tokio::test]
+async fn chat_sessions_history_refuses_ambiguous_and_cross_employee_tokens() {
+    let (f, manager) = redacted_history_fixture().await;
+    manager.vault().insert_mapping(HISTORY_TOKEN, "another-value", "sales", Some("other-session"),
+        "EMAIL", "history-test", &duduclaw_redaction::RestoreScope::Owner, true, 24).unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    let token = "<REDACT:EMAIL:abcdef0123456789abcdef0123456789>";
+    manager.vault().insert_mapping(token, HISTORY_ORIGINAL, "another-agent", None,
+        "EMAIL", "history-test", &duduclaw_redaction::RestoreScope::Owner, true, 24).unwrap();
+    f.sessions.acquire().await.execute("UPDATE session_messages SET content=?1 WHERE session_id=?2",
+        params![token, WEB]).unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    manager.vault().insert_mapping_with_scope(token, HISTORY_ORIGINAL, "another-agent", None,
+        "EMAIL", "history-test", &duduclaw_redaction::RestoreScope::Owner, true, 24, "organization").unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_ORIGINAL);
+}
+
+#[tokio::test]
+async fn chat_sessions_history_restore_rechecks_owner_state_and_identity() {
+    for change in ["owner", "state", "identity", "acl", "generation", "key"] {
+        let (f, _) = redacted_history_fixture().await;
+        let mut messages = vec![json!({"content":HISTORY_TOKEN,"timestamp":AFTER})];
+        let pending = f.handler.prepare_history_restore(&f.user, WEB, "sales", &mut messages, None).await;
+        assert!(pending.is_some());
+        match change {
+            "owner" => { f.sessions.acquire().await.execute("UPDATE sessions SET owner_user_id='someone-else' WHERE id=?1", [WEB]).unwrap(); }
+            "state" => crate::redaction_sources::set_current(f.home.path(), crate::redaction_sources::RedactionState::Poisoned),
+            "acl" => f.db.unbind_agent(&f.user.user_id, "sales").unwrap(),
+            "generation" => { f.sessions.acquire().await.execute("UPDATE sessions SET created_at=?1 WHERE id=?2", params![BEFORE, WEB]).unwrap(); }
+            "key" => std::fs::remove_file(f.home.path().join("redaction/keys/sales.key")).unwrap(),
+            _ => { rusqlite::Connection::open(f.home.path().join("users.db")).unwrap().execute("DELETE FROM users WHERE id=?1", [&f.user.user_id]).unwrap(); }
+        }
+        f.handler.finish_history_restore(&f.user, WEB, "sales", &mut messages, pending);
+        assert_eq!(messages[0]["content"], HISTORY_MASK);
+    }
+}
+
+#[tokio::test]
+async fn chat_sessions_history_unknown_owner_and_non_dashboard_callers_stay_masked() {
+    let (mut f, _) = redacted_history_fixture().await;
+    // A usable API identity is still not a human dashboard display boundary.
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::Other;
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::MemberKey;
+    f.user.member_key_id = Some("member-history-key".into());
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    f.user.member_key_id = None;
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+    f.sessions.acquire().await.execute("UPDATE sessions SET owner_user_id=NULL WHERE id=?1", [WEB]).unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+}
+
+#[tokio::test]
+async fn chat_sessions_history_missing_expired_and_scope_denied_mappings_stay_masked() {
+    let (f, manager) = redacted_history_fixture().await;
+    for (scope, ttl) in [
+        (duduclaw_redaction::RestoreScope::Owner, -1),
+        (duduclaw_redaction::RestoreScope::AnyScope { scope: "RestrictedRead".into() }, 24),
+    ] {
+        manager.vault().insert_mapping(HISTORY_TOKEN, HISTORY_ORIGINAL, "sales", Some(WEB),
+            "EMAIL", "history-test", &scope, false, ttl).unwrap();
+        assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    }
+    rusqlite::Connection::open(&manager.paths().vault_db).unwrap()
+        .execute("DELETE FROM redaction_mappings", []).unwrap();
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+}
+
+#[tokio::test]
+async fn chat_sessions_history_restore_does_not_touch_process_or_nested_values() {
+    let (f, _) = redacted_history_fixture().await;
+    let mut messages = vec![json!({"content":HISTORY_TOKEN,"timestamp":AFTER,
+        "process":{"items":[{"text":HISTORY_TOKEN}]},"artifact":{"title":HISTORY_TOKEN}})];
+    let pending = f.handler.prepare_history_restore(&f.user, WEB, "sales", &mut messages, None).await;
+    f.handler.finish_history_restore(&f.user, WEB, "sales", &mut messages, pending);
+    assert_eq!(messages[0]["content"], HISTORY_ORIGINAL);
+    assert_eq!(messages[0]["process"]["items"][0]["text"], HISTORY_TOKEN);
+    assert_eq!(messages[0]["artifact"]["title"], HISTORY_TOKEN);
+}
+
+#[tokio::test]
+async fn chat_sessions_history_channel_restore_obeys_binding_cutoff() {
+    let (f, manager) = redacted_history_fixture().await;
+    manager.vault().insert_mapping(HISTORY_TOKEN, HISTORY_ORIGINAL, "sales", Some(OWN),
+        "EMAIL", "history-test", &duduclaw_redaction::RestoreScope::Owner, false, 24).unwrap();
+    f.sessions.acquire().await.execute("UPDATE session_messages SET content=?1 WHERE session_id=?2",
+        params![HISTORY_TOKEN, OWN]).unwrap();
+    let body = history(&f, OWN).await;
+    assert_eq!(body["messages"][0]["content"], HISTORY_MASK);
+    assert_eq!(body["messages"][1]["content"], HISTORY_ORIGINAL);
+    f.db.bind_agent(&f.user.user_id, "sales", AccessLevel::Viewer).unwrap();
+    let body = history(&f, OWN).await;
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][0]["content"], HISTORY_ORIGINAL);
+    f.sessions.acquire().await.execute("UPDATE session_messages SET content=?1 WHERE session_id=?2",
+        params![HISTORY_TOKEN, OTHER]).unwrap();
+    let external = history(&f, OTHER).await;
+    assert_eq!(external["privacy_mode"], "masked");
+    assert_eq!(external["messages"][0]["content"], HISTORY_MASK);
+    assert!(!external.to_string().contains(HISTORY_ORIGINAL));
+}
+
+#[tokio::test]
+async fn chat_sessions_history_restore_rechecks_channel_binding() {
+    let (f, manager) = redacted_history_fixture().await;
+    manager.vault().insert_mapping(HISTORY_TOKEN, HISTORY_ORIGINAL, "sales", Some(OWN),
+        "EMAIL", "history-test", &duduclaw_redaction::RestoreScope::Owner, false, 24).unwrap();
+    let mut messages = vec![json!({"content":HISTORY_TOKEN,"timestamp":AFTER})];
+    let pending = f.handler.prepare_history_restore(&f.user, OWN, "sales", &mut messages, None).await;
+    assert!(pending.is_some());
+    f.db.unbind_channel_identity("telegram", "123").unwrap();
+    f.handler.finish_history_restore(&f.user, OWN, "sales", &mut messages, pending);
+    assert_eq!(messages[0]["content"], HISTORY_MASK);
+}
+
 #[tokio::test]
 async fn full_channel_admin_and_owner_lists_preserve_rows_and_webchat() {
     for admin in [true, false] {
