@@ -109,14 +109,15 @@ describe('TurnTimeline', () => {
 
   it('announces only fixed lifecycle text and gates animation behind motion-safe', () => {
     const { rerender } = renderWithProviders(<TurnTimeline process={process} live />);
-    expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite');
-    expect(screen.getByRole('status')).toHaveTextContent(/^AI employee is working$/);
+    const liveRegion = screen.getByTestId('turn-timeline');
+    expect(liveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(liveRegion).toHaveTextContent(/^AI employee is working$/);
     expect(screen.getByRole('list')).not.toHaveAttribute('aria-live');
     for (const row of screen.getAllByRole('listitem')) expect(row).toHaveClass('motion-safe:animate-in', 'motion-safe:duration-150');
     rerender(<TurnTimeline process={{ ...process, items: [...items, { ...items[0], id: 'n3', seq: 4, text: 'New token content' }] }} live />);
-    expect(screen.getByRole('status')).toHaveTextContent(/^AI employee is working$/);
+    expect(screen.getByTestId('turn-timeline')).toHaveTextContent(/^AI employee is working$/);
     rerender(<TurnTimeline process={process} />);
-    expect(screen.getByRole('status')).toHaveTextContent(/^Reply complete$/);
+    expect(screen.getByTestId('turn-timeline')).toHaveTextContent(/^Reply complete$/);
   });
 
   it('retains an unfinished turn locally after cancellation', () => {
