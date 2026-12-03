@@ -561,8 +561,8 @@ impl Rule for JsonPathRule {
     /// the pipeline's structured pass. Returning matches here would let a
     /// field rule tokenise arbitrary prose that merely *looked* like the
     /// field's value.
-    fn match_text(&self, _text: &str) -> Vec<Match> {
-        Vec::new()
+    fn match_text(&self, _text: &str) -> Result<Vec<Match>> {
+        Ok(Vec::new())
     }
 }
 
@@ -791,7 +791,7 @@ mod tests {
     #[test]
     fn match_text_is_always_empty() {
         let rule = JsonPathRule::compile(spec(&["$.name"])).unwrap();
-        assert!(rule.match_text("Alice lives at name: Alice").is_empty());
+        assert!(rule.match_text("Alice lives at name: Alice").unwrap().is_empty());
     }
 
     #[test]

@@ -226,13 +226,13 @@ impl Rule for IdentityRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, text: &str) -> Vec<Match> {
+    fn match_text(&self, text: &str) -> Result<Vec<Match>> {
         self.refresh_if_stale();
         let snap = self.read_snapshot();
         if snap.needles.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        match_needles(text, &snap.needles, false)
+        Ok(match_needles(text, &snap.needles, false))
     }
 }
 
@@ -324,11 +324,11 @@ mod tests {
         let rule =
             IdentityRule::compile_with_refresh(spec("wiki"), dir.clone(), Duration::ZERO).unwrap();
         assert_eq!(rule.name_count(), 0);
-        assert!(rule.match_text("王小明 打電話來").is_empty());
+        assert!(rule.match_text("王小明 打電話來").unwrap().is_empty());
 
         write_person(&dir, "ming.md", "p_ming", "王小明");
 
-        let hits = rule.match_text("王小明 打電話來");
+        let hits = rule.match_text("王小明 打電話來").unwrap();
         assert_eq!(hits.len(), 1, "new person must be picked up");
         assert_eq!(hits[0].original, "王小明");
     }
@@ -345,14 +345,14 @@ mod tests {
             Duration::from_secs(3600),
         )
         .unwrap();
-        assert!(rule.match_text("Ruby Lin called").is_empty());
+        assert!(rule.match_text("Ruby Lin called").unwrap().is_empty());
 
         // Make sure the new directory mtime is distinguishable from the one
         // captured at compile time.
         std::thread::sleep(Duration::from_millis(20));
         write_person(&dir, "ruby.md", "p_ruby", "Ruby Lin");
 
-        let hits = rule.match_text("Ruby Lin called");
+        let hits = rule.match_text("Ruby Lin called").unwrap();
         assert_eq!(hits.len(), 1, "mtime change must force a re-scan");
         assert_eq!(hits[0].original, "Ruby Lin");
     }
@@ -366,21 +366,21 @@ mod tests {
         let rule = IdentityRule::compile(spec("wiki"), dir).unwrap();
 
         // ASCII: whole word only.
-        let hits = rule.match_text("Ruby Lin signed off");
+        let hits = rule.match_text("Ruby Lin signed off").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].original, "Ruby Lin");
         assert!(
-            rule.match_text("Ruby Linden signed off").is_empty(),
+            rule.match_text("Ruby Linden signed off").unwrap().is_empty(),
             "ASCII name must not fire inside a longer word"
         );
 
         // Case-insensitive, original casing preserved in the match.
-        let hits = rule.match_text("RUBY LIN signed off");
+        let hits = rule.match_text("RUBY LIN signed off").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].original, "RUBY LIN");
 
         // CJK: substring, no boundary requirement.
-        let hits = rule.match_text("客戶王小明的訂單");
+        let hits = rule.match_text("客戶王小明的訂單").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].original, "王小明");
     }
@@ -394,7 +394,7 @@ mod tests {
         let rule = IdentityRule::compile(spec("wiki"), dir).unwrap();
 
         assert_eq!(rule.name_count(), 1, "same name twice must not double-scan");
-        assert_eq!(rule.match_text("Ruby Lin here").len(), 1);
+        assert_eq!(rule.match_text("Ruby Lin here").unwrap().len(), 1);
     }
 
     #[test]
@@ -406,7 +406,7 @@ mod tests {
         let rule = IdentityRule::compile(spec("wiki"), dir).unwrap();
 
         assert_eq!(rule.name_count(), 1);
-        assert_eq!(rule.match_text("Good Person waited").len(), 1);
+        assert_eq!(rule.match_text("Good Person waited").unwrap().len(), 1);
     }
 
     #[test]

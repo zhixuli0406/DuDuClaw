@@ -185,8 +185,8 @@ impl Rule for KeywordRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, text: &str) -> Vec<Match> {
-        match_needles(text, &self.needles, self.case_sensitive)
+    fn match_text(&self, text: &str) -> Result<Vec<Match>> {
+        Ok(match_needles(text, &self.needles, self.case_sensitive))
     }
 }
 
@@ -216,17 +216,17 @@ mod tests {
     fn ascii_keyword_is_whole_word() {
         let rule = KeywordRule::compile(spec(&["Amazon"], false)).unwrap();
         // Fires on the standalone word...
-        let m = rule.match_text("訂單來自 Amazon 的客戶");
+        let m = rule.match_text("訂單來自 Amazon 的客戶").unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].original, "Amazon");
         // ...but not embedded in a longer word.
-        assert!(rule.match_text("Amazonian tribes").is_empty());
+        assert!(rule.match_text("Amazonian tribes").unwrap().is_empty());
     }
 
     #[test]
     fn cjk_keyword_matches_substring() {
         let rule = KeywordRule::compile(spec(&["台積電"], false)).unwrap();
-        let m = rule.match_text("這是台積電的訂單");
+        let m = rule.match_text("這是台積電的訂單").unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].original, "台積電");
     }
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn case_insensitive_preserves_original_case() {
         let rule = KeywordRule::compile(spec(&["amazon"], false)).unwrap();
-        let m = rule.match_text("From AMAZON today");
+        let m = rule.match_text("From AMAZON today").unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].original, "AMAZON");
     }
@@ -253,7 +253,7 @@ mod tests {
         // panics. The needle must still be found, at the RIGHT offsets.
         let rule = KeywordRule::compile(spec(&["amazon"], false)).unwrap();
         let text = "İstanbul 與 Amazon 開會";
-        let m = rule.match_text(text);
+        let m = rule.match_text(text).unwrap();
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m[0].original, "Amazon");
         // The span must address the same bytes in the ORIGINAL text.
@@ -266,7 +266,7 @@ mod tests {
         // needle, so a one-byte drift would slice into the middle of 台.
         let rule = KeywordRule::compile(spec(&["台積電"], false)).unwrap();
         let text = "İ台積電";
-        let m = rule.match_text(text);
+        let m = rule.match_text(text).unwrap();
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m[0].original, "台積電");
         assert_eq!(&text[m[0].start..m[0].end], "台積電");
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn multiple_occurrences_all_found() {
         let rule = KeywordRule::compile(spec(&["台積電"], false)).unwrap();
-        let m = rule.match_text("台積電與台積電");
+        let m = rule.match_text("台積電與台積電").unwrap();
         assert_eq!(m.len(), 2);
     }
 }

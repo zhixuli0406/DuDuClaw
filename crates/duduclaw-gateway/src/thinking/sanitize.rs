@@ -100,7 +100,9 @@ fn mask_rule_spans(text: &str, engine: &RuleEngine) -> String {
     let source = duduclaw_redaction::Source::ToolResult {
         tool_name: "thinking".to_string(),
     };
-    let spans = engine.apply(text, &source);
+    let Ok(spans) = engine.apply(text, &source) else {
+        return duduclaw_redaction::token::display_placeholder("text");
+    };
     let placeholders = duduclaw_core::secret_redact::redaction_placeholder_ranges(text);
     let spans: Vec<_> = spans.iter().filter(|m| !placeholders.iter().any(|span|
         span.start <= m.span.start && m.span.end <= span.end)).collect();

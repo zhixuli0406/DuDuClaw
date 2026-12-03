@@ -154,14 +154,14 @@ labels = ["private_person"]
         let src = Source::ToolResult { tool_name: "x".into() };
 
         // A clean, delimited national ID still matches.
-        let hits = engine.apply("id is A123456789 thanks", &src);
+        let hits = engine.apply("id is A123456789 thanks", &src).unwrap();
         assert!(
             hits.iter().any(|m| m.span.original == "A123456789"),
             "well-formed national ID must match"
         );
 
         // A longer alnum run must NOT yield a national-ID substring match.
-        let over = engine.apply("XA1234567890", &src);
+        let over = engine.apply("XA1234567890", &src).unwrap();
         assert!(
             !over.iter().any(|m| m.rule.category() == "TW_ID"),
             "national ID must not over-match inside a longer token, got {over:?}"
@@ -175,14 +175,23 @@ labels = ["private_person"]
         masked: &str,
     ) {
         let source = crate::source::Source::ToolResult { tool_name: "golden".into() };
-        let hits = engine.apply(input, &source);
+        let hits = engine.apply(input, &source).unwrap();
+        let checked = engine.apply_checked(input, &source, &mut crate::rules::ScanBudget::default())
+            .expect("golden inputs must not exhaust the scan budget");
+        assert_eq!(
+            hits.iter().map(|hit| (hit.rule.id(), &hit.span)).collect::<Vec<_>>(),
+            checked.iter().map(|hit| (hit.rule.id(), &hit.span)).collect::<Vec<_>>(),
+            "{input}",
+        );
         let actual: Vec<_> = hits.iter()
             .map(|hit| (hit.rule.category(), hit.span.original.as_str()))
             .collect();
         assert_eq!(actual, expected, "{input}");
         let mut output = String::new();
         let mut cursor = 0;
-        for hit in hits {
+        for (hit, (_, value)) in hits.into_iter().zip(expected) {
+            let start = cursor + input.get(cursor..).unwrap().find(*value).unwrap();
+            assert_eq!((hit.span.start, hit.span.end), (start, start + value.len()), "{input}");
             assert_eq!(input.get(hit.span.start..hit.span.end), Some(hit.span.original.as_str()));
             output.push_str(input.get(cursor..hit.span.start).unwrap());
             output.push_str(&format!("[{}]", hit.rule.category()));
@@ -190,6 +199,22 @@ labels = ["private_person"]
         }
         output.push_str(input.get(cursor..).unwrap());
         assert_eq!(output, masked, "{input}");
+    }
+
+    #[test]
+    fn taiwan_profiles_preserve_exact_spans_after_embedded_digit_runs() {
+        for name in ["taiwan_strict", "taiwan_minimal"] {
+            let profile = load_builtin(name).unwrap().unwrap();
+            let engine = crate::engine::RuleEngine::from_specs(profile.into_specs()).unwrap();
+            let input = "訂單1234567890123456789012345。身分證7A1234567890。";
+            assert_taiwan_golden(&engine, input, &[], input);
+            assert_taiwan_golden(
+                &engine,
+                "訂單1234567890123456789012345。身分證A123456789。卡號4111 1111 1111 1111。",
+                &[("TW_ID", "A123456789"), ("CREDIT_CARD", "4111 1111 1111 1111")],
+                "訂單1234567890123456789012345。身分證[TW_ID]。卡號[CREDIT_CARD]。",
+            );
+        }
     }
 
     #[test]
@@ -295,16 +320,16 @@ labels = ["private_person"]
                 };
                 let rule = RegexRule::compile(spec).unwrap();
                 for text in [format!("7{value}"), format!("{value}7")] {
-                    assert!(rule.match_text(&text).is_empty(), "{name}: {text}");
+                    assert!(rule.match_text(&text).unwrap().is_empty(), "{name}: {text}");
                 }
                 if rule.category() == "TW_ID" {
                     for text in ["XA123456789", "A123456789z"] {
-                        assert!(rule.match_text(text).is_empty(), "{name}: {text}");
+                        assert!(rule.match_text(text).unwrap().is_empty(), "{name}: {text}");
                     }
                 }
                 if rule.category() == "CREDIT_CARD" {
                     for text in ["4111111111111112", "1234-5678-9012-3456"] {
-                        assert!(rule.match_text(text).is_empty(), "{name}: {text}");
+                        assert!(rule.match_text(text).unwrap().is_empty(), "{name}: {text}");
                     }
                 }
             }

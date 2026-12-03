@@ -121,18 +121,15 @@ impl Rule for NerRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, text: &str) -> Vec<Match> {
+    fn match_text(&self, text: &str) -> Result<Vec<Match>> {
         if text.chars().count() < self.min_chars {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let spans = match self.engine.spans(text, self.max_chars) {
             Ok(s) => s,
             Err(e) => {
-                // A runtime inference failure must not silently pass text
-                // through as clean. `match_text` cannot return an error, so
-                // the loud part is here; the structural fail-closed guarantee
-                // is at compile time (an uninstalled model never yields a
-                // rule at all).
+                // Propagate inference failures so disclosure callers withhold
+                // the input instead of treating an incomplete scan as clean.
                 tracing::error!(
                     rule = %self.spec.id,
                     label = %self.label,
@@ -140,10 +137,10 @@ impl Rule for NerRule {
                     error = %e,
                     "NER inference failed — this text was not scanned by the model"
                 );
-                return Vec::new();
+                return Err(RedactionError::config("NER inference failed"));
             }
         };
-        spans
+        Ok(spans
             .iter()
             .filter(|s| s.label == self.label)
             .filter_map(|s| {
@@ -157,7 +154,7 @@ impl Rule for NerRule {
                     original: text[start..end].to_string(),
                 })
             })
-            .collect()
+            .collect())
     }
 
     fn engine_kind(&self) -> &'static str {

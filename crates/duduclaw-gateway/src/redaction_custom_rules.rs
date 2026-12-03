@@ -1636,7 +1636,7 @@ mod tests {
             &duduclaw_redaction::Source::ToolResult {
                 tool_name: "x".into(),
             },
-        );
+        ).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].span.original, "EMP-2024-0133");
         assert_eq!(hits[0].rule.category(), "CUSTOM_EMPLOYEE_ID");
