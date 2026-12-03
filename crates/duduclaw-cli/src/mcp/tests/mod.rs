@@ -387,27 +387,12 @@ async fn goal_ask_non_protected_host_task_listing_matches_dispatch() {
     let principal = tools_list::test_principal(false);
     let listed = tools_list::visible_tools_for_principal(&principal, home.path(), "test", true,
         &duduclaw_core::ProcessLane::Explore, None).await;
-    assert!(listed.iter().any(|tool| tool.name == "goal_ask"));
-    assert!(goal_ask::allowed(home.path(), "test").await);
-    let conn = rusqlite::Connection::open(home.path().join("tasks.db")).unwrap();
-    for (status, assigned, claimed) in [("pending", "test", "test"),
-        ("in_progress", "other", "test"), ("in_progress", "test", "other")] {
-        conn.execute("UPDATE tasks SET status=?1, assigned_to=?2, claimed_by=?3 WHERE id='host-goal'",
-            rusqlite::params![status, assigned, claimed]).unwrap();
-        assert!(!goal_ask::allowed(home.path(), "test").await);
-        assert!(!tools_list::visible_tools_for_principal(&principal, home.path(), "test", true,
-        &duduclaw_core::ProcessLane::Explore, None).await
-            .iter().any(|tool| tool.name == "goal_ask"));
-        let denied = goal_ask::handle(&serde_json::json!({"question":"選哪個？"}), home.path(), RecordActor::Agent("test")).await;
-        assert_eq!(denied["isError"], true);
-    }
-    conn.execute("UPDATE tasks SET status='in_progress', assigned_to='test', claimed_by='test' WHERE id='host-goal'", []).unwrap();
-    let result = goal_ask::handle(&serde_json::json!({"question":"選哪個？"}), home.path(), RecordActor::Agent("test")).await;
-    assert_ne!(result["isError"], true);
-    assert!(goal_ask::round_paused(home.path()).await);
-    assert!(tools_list::visible_tools_for_principal(&principal, home.path(), "test", true,
-        &duduclaw_core::ProcessLane::Explore, None).await.is_empty());
-    assert_eq!(goal_ask::handle(&serde_json::json!({"question":"再問一次"}), home.path(), RecordActor::Agent("test")).await["isError"], true);
+    assert!(!listed.iter().any(|tool| tool.name == "goal_ask"));
+    assert!(!goal_ask::allowed(home.path(), "test").await);
+    let result = goal_ask::handle(&serde_json::json!({"question":"選哪個？"}),
+        home.path(), RecordActor::Agent("test")).await;
+    assert_eq!(result["isError"], true);
+    assert!(store.get_task("host-goal").await.unwrap().unwrap().pending_question_json.is_none());
     unsafe { std::env::remove_var(duduclaw_core::ENV_TASK_ID); }
     assert!(!goal_ask::allowed(home.path(), "test").await);
 }

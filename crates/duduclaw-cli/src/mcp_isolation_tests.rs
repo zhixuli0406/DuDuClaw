@@ -319,6 +319,7 @@ fn isolated_round4_inventory_has_no_implicit_resource_fallback() {
     // Includes nine RM-131 Drive writes with explicit routes and intentional refusal.
     // RM-194: both admin settings tools are refused and hidden in protected mode.
     // RM-141: includes four Odoo write-back tools with connector routes.
+    // 060-P10: includes goal_ask, routed to its authenticated goal-round handler.
     assert_eq!(tools.len(), 287, "review every new tool's isolation disposition");
     for tool in tools {
         if intentional_refusal(tool.name).is_some() { continue; }
