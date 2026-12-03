@@ -6,13 +6,13 @@ fn fixture() -> Connection {
         email TEXT, role TEXT, department TEXT, manager_user_id TEXT, status TEXT, avatar_agent_id TEXT);
         CREATE TABLE isolation_personal_agents(agent_name TEXT PRIMARY KEY, owner_user_id TEXT);
         CREATE TABLE user_agent_bindings(user_id TEXT, agent_name TEXT, access_level TEXT);
-        CREATE TABLE member_self_created_agents(agent_name TEXT PRIMARY KEY, deleted_at TEXT);
+        CREATE TABLE member_self_created_agents(agent_name TEXT PRIMARY KEY, deleted_at TEXT, owner_user_id TEXT);
         INSERT INTO users VALUES('self', '本人🐾', 'private@test.invalid', 'employee', 'sales', 'boss', 'active', 'avatar');
         INSERT INTO users VALUES('boss', '主管', 'boss@test.invalid', 'manager', 'other', NULL, 'suspended', NULL);
         INSERT INTO users VALUES('gone', '離職', 'gone@test.invalid', 'employee', NULL, NULL, 'offboarded', NULL);
         INSERT INTO isolation_personal_agents VALUES('avatar', 'self'), ('personal', 'boss');
         INSERT INTO user_agent_bindings VALUES('self', 'avatar', 'owner');
-        INSERT INTO member_self_created_agents VALUES('sc-live', NULL), ('sc-deleted', 'yesterday');")
+        INSERT INTO member_self_created_agents VALUES('sc-live', NULL, 'self'), ('sc-deleted', 'yesterday', 'boss');")
         .unwrap();
     conn
 }
@@ -152,4 +152,78 @@ fn org_chart_people_limit_refuses_instead_of_truncating() {
     assert_eq!(people_chain_stubs(&tx, &["self".into()], 8).unwrap_err(), CHART_TOO_LARGE);
     tx.execute("DELETE FROM users WHERE id='person-0'", []).unwrap();
     assert_eq!(chart_people(&tx).unwrap().len(), MAX_CHART_NODES);
+}
+
+#[test]
+fn org_chart_auxiliary_limits_count_rows_before_deduplication() {
+    for (table, insert, read) in [
+        ("isolation_personal_agents", "INSERT INTO isolation_personal_agents VALUES(?1, 'self')",
+            0),
+        ("users", "INSERT INTO users(id, status, avatar_agent_id) VALUES(?1, 'suspended', 'same-avatar')",
+            1),
+        ("member_self_created_agents", "INSERT INTO member_self_created_agents VALUES(?1, NULL, 'self')",
+            2),
+        ("user_agent_bindings", "INSERT INTO user_agent_bindings VALUES(?1, 'same-agent', 'viewer')",
+            3),
+    ] {
+        let mut conn = fixture();
+        let tx = conn.transaction().unwrap();
+        tx.execute(&format!("DELETE FROM {table}"), []).unwrap();
+        for n in 0..MAX_CHART_NODES {
+            tx.execute(insert, [format!("aux-{n}")]).unwrap();
+        }
+        let read_len = || match read {
+            0 => personal_owner_map_until(&tx, chart_deadline()).map(|v| v.len()),
+            1 => current_avatar_map(&tx).map(|v| v.len()),
+            2 => self_created_owner_map_until(&tx, chart_deadline()).map(|v| v.len()),
+            _ => chart_bindings_until(&tx, chart_deadline()).map(|v| v.len()),
+        };
+        assert!(read_len().is_ok(), "{table} at limit");
+        tx.execute(insert, ["overflow"]).unwrap();
+        assert_eq!(read_len().unwrap_err(), CHART_TOO_LARGE, "{table}");
+    }
+}
+
+#[test]
+fn org_chart_snapshot_and_projection_share_deadline() {
+    let conn = fixture();
+    let deadline = chart_deadline();
+    let people = chart_people_until(&conn, deadline).unwrap();
+    let personal = personal_owner_map_until(&conn, deadline).unwrap();
+    let bindings = chart_bindings_until(&conn, deadline).unwrap();
+    assert_eq!(current_avatar_map_until(&conn, &personal, &bindings, deadline).unwrap().len(), 1);
+    assert_eq!(self_created_owner_map_until(&conn, deadline).unwrap()["sc-live"], "self");
+    // Consume the original budget between stages; subsequent readers must not reset it.
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+    assert_eq!(chart_people_until(&conn, deadline).unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(personal_owner_map_until(&conn, deadline).unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(chart_bindings_until(&conn, deadline).unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(current_avatar_map_until(&conn, &personal, &bindings, deadline).unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(self_created_owner_map_until(&conn, deadline).unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(people_chain_stubs_from_rows_until(&people, &["self".into()], 8, deadline)
+        .unwrap_err(), CHART_TIMEOUT);
+}
+
+#[test]
+fn org_chart_expired_deadline_precedes_database_work() {
+    let conn = Connection::open_in_memory().unwrap();
+    let deadline = Instant::now();
+    assert_eq!(chart_people_until(&conn, deadline).unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(personal_owner_map_until(&conn, deadline).unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(chart_bindings_until(&conn, deadline).unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(self_created_owner_map_until(&conn, deadline).unwrap_err(), CHART_TIMEOUT);
+}
+
+#[test]
+fn org_chart_deadline_is_checked_during_row_iteration() {
+    let conn = fixture();
+    let deadline = chart_deadline();
+    let mut read_count = 0;
+    let result = bounded_rows(&conn, "SELECT id FROM users LIMIT 2001", deadline, |row| {
+        read_count += 1;
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+        row.get::<_, String>(0)
+    });
+    assert_eq!(result.unwrap_err(), CHART_TIMEOUT);
+    assert_eq!(read_count, 1);
 }
