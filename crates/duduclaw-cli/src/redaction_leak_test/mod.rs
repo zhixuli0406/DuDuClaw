@@ -20,8 +20,20 @@ const LIMIT: u64 = 16 * 1024 * 1024;
 
 // Never surface parser, runtime or I/O diagnostics: they can quote originals,
 // user arguments, connection strings or credentials.
+#[track_caller]
 fn failure() -> DuDuClawError {
-    DuDuClawError::Config("redaction leak-test failed; inspect the assertion report if available".into())
+    failure_reason("operation rejected or failed")
+}
+
+// Only code-owned descriptions and source locations may enter errors. Never
+// attach an external error's Display/Debug output, even in test builds.
+#[track_caller]
+fn failure_reason(reason: &'static str) -> DuDuClawError {
+    let location = std::panic::Location::caller();
+    DuDuClawError::Config(format!(
+        "redaction leak-test failed at {}:{}: {}; inspect the assertion report if available",
+        location.file(), location.line(), reason,
+    ))
 }
 
 pub(crate) fn parse_arg(raw: &str) -> std::result::Result<String, String> {
@@ -35,7 +47,7 @@ fn arguments(raw: &[String]) -> Result<Value> {
     let mut result = serde_json::Map::new();
     for item in raw {
         parse_arg(item).map_err(|_| failure())?;
-        let (key, value) = item.split_once('=').ok_or_else(failure)?;
+        let (key, value) = item.split_once('=').ok_or_else(|| failure())?;
         if result.contains_key(key) { return Err(failure()); }
         result.insert(key.into(), serde_json::from_str(value).unwrap_or_else(|_| json!(value)));
     }
@@ -73,15 +85,28 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn temporary_home() -> Result<tempfile::TempDir> {
-    // tempfile creates the directory atomically with mode 0700 on Unix. Never
-    // create it world-readable and chmod after copying deployment secrets.
-    let home = tempfile::Builder::new().prefix("duduclaw-redaction-leak-")
-        .tempdir().map_err(|_| failure())?;
+    // Resolve only the system temporary root (e.g. macOS /var -> /private/var),
+    // never a caller-supplied source or output that must still reject symlinks.
+    let root = std::env::temp_dir().canonicalize()
+        .map_err(|_| failure_reason("cannot resolve temporary root"))?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("duduclaw-redaction-leak-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(home.path()).map_err(|_| failure())?.permissions().mode() & 0o777 != 0o700 {
-            return Err(failure());
+        // tempfile defaults to 0777 & !umask for directories. Request 0700
+        // atomically, before any deployment secrets can be copied.
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let home = builder.tempdir_in(root)
+        .map_err(|_| failure_reason("cannot create private temporary home"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::symlink_metadata(home.path())
+            .map_err(|_| failure_reason("cannot inspect private temporary home"))?
+            .permissions().mode() & 0o777 != 0o700 {
+            return Err(failure_reason("temporary home permissions must be 0700"));
         }
     }
     Ok(home)
@@ -130,7 +155,7 @@ base_url = "{base_url}"
         if let Some(value) = original.get(name) { config.insert(name.into(), value.clone()); }
     }
     if requires_deployment_secret(&toml::Value::Table(config.clone())) { return Err(failure()); }
-    let redaction: RedactionConfig = config.get("redaction").cloned().ok_or_else(failure)?
+    let redaction: RedactionConfig = config.get("redaction").cloned().ok_or_else(|| failure())?
         .try_into().map_err(|_| failure())?;
     // Missing rule resources fail closed; no downloads, real identity records,
     // vaults or keys are copied as a fallback.
@@ -269,7 +294,7 @@ async fn webchat(home: &Path, gateway: &mut Gateway, port: u16, agent: &str, tex
                 sent = true;
             }
             Some("assistant_done") if sent => {
-                return frame["content"].as_str().map(str::to_owned).ok_or_else(failure);
+                return frame["content"].as_str().map(str::to_owned).ok_or_else(|| failure());
             }
             Some("error" | "cancelled" | "no_reply" | "turn_consumed") => return Err(failure()),
             _ => {},
@@ -334,7 +359,7 @@ fn echoed_tokens(value: &Value, out: &mut Vec<String>) {
 
 fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, tool: &str, args: &Value) -> Result<Assertions> {
     let requests: Vec<Value> = capture.lines().map(|s| serde_json::from_str::<Value>(s)
-        .map_err(|_| failure()).and_then(|v| v.get("body").filter(|b| b.is_object()).cloned().ok_or_else(failure)))
+        .map_err(|_| failure()).and_then(|v| v.get("body").filter(|b| b.is_object()).cloned().ok_or_else(|| failure())))
         .collect::<Result<_>>()?;
     if requests.is_empty() { return Err(failure()); }
     let manager = RedactionManager::open(config, ManagerPaths::under_home(home)).map_err(|_| failure())?;
@@ -347,7 +372,7 @@ fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, to
     for row in rows {
         let (token, agent, session) = row.map_err(|_| failure())?;
         let entry = manager.vault().lookup_mapping(&token, &agent, Some(&session)).map_err(|_| failure())?
-            .and_then(|v| v.original).ok_or_else(failure)?;
+            .and_then(|v| v.original).ok_or_else(|| failure())?;
         originals.insert(token, entry);
     }
     let canaries = duduclaw_redaction::model_bound::Canaries::load(&home.join("redaction/canaries.toml"))
@@ -366,7 +391,7 @@ fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, to
         result.residuals_absent &= check.residual.is_empty();
         result.originals_absent &= originals.values().map(String::as_str).chain(PLANTED_VALUES.iter().copied())
             .all(|v| !contains_original(request, v));
-        for message in request["messages"].as_array().ok_or_else(failure)? {
+        for message in request["messages"].as_array().ok_or_else(|| failure())? {
             let source = match message["role"].as_str() {
                 Some("system") => Source::SystemPrompt { component: "leak-test".into() },
                 Some("user") => Source::UserChannelInput { channel_id: "webchat".into() },
@@ -383,7 +408,7 @@ fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, to
     // The fake model echoes only current-turn tool tokens. Check the exact
     // owner-visible restoration, and fail a vacuous/tool-error/withheld run.
     if !echoed.is_empty() {
-        let expected = echoed.iter().map(|t| originals.get(t).cloned().ok_or_else(failure))
+        let expected = echoed.iter().map(|t| originals.get(t).cloned().ok_or_else(|| failure()))
             .collect::<Result<Vec<_>>>()?;
         result.reply_restored = reply == format!("ECHO:{}", expected.join(" "));
     }
@@ -400,10 +425,11 @@ pub(crate) async fn run(agent: String, tool: String, raw_args: Vec<String>, user
     let args = arguments(&raw_args)?;
     // Keep the report boundary outside the trial: setup, capture and cleanup
     // failures must also produce a fixed, value-free FAIL report.
-    let assertions = trial(&agent, &tool, &args, user_text, out.as_deref(), keep)
-        .await.unwrap_or_default();
-    let report = assertions.report();
+    let outcome = trial(&agent, &tool, &args, user_text, out.as_deref(), keep).await;
+    let report = outcome.as_ref().map(Assertions::report)
+        .unwrap_or_else(|_| Assertions::default().report());
     if let Some(path) = out { write_private(&path, report.as_bytes())?; } else { print!("{report}"); }
+    let assertions = outcome?;
     if assertions.passed() { Ok(()) } else { Err(failure()) }
 }
 
@@ -438,16 +464,15 @@ async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>,
     model.shutdown().await.map_err(|_| failure())?;
     let capture = read_private_source(&capture_path)?;
     let evaluation = turn.and_then(|reply| evaluate(home.path(), config, &capture, &reply, tool, args));
-    let assertions = evaluation.unwrap_or_default();
     // Explicit --keep exports only captures, never a home containing DB
     // credentials, vault, keys or logs. Refuse overwrites/symlink destinations.
     if keep {
-        let mut destination = out.ok_or_else(failure)?.as_os_str().to_owned();
+        let mut destination = out.ok_or_else(|| failure())?.as_os_str().to_owned();
         destination.push(".requests.jsonl");
         write_private(Path::new(&destination), capture.as_bytes())?;
     }
     home.close().map_err(|_| failure())?;
-    Ok(assertions)
+    evaluation
 }
 
 #[cfg(unix)]
@@ -516,6 +541,7 @@ mod tests {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                 let home = temporary_home()?;
                 path = home.path().to_owned();
+                assert_eq!(path.parent().unwrap(), std::env::temp_dir().canonicalize().unwrap());
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -662,6 +688,24 @@ db_sources = ["test"]
         write_private(&out, report.as_bytes()).unwrap();
         assert!(write_private(&out, b"overwrite").is_err());
         assert_eq!(std::fs::read_to_string(out).unwrap(), report);
+    }
+
+    #[test]
+    fn redaction_leak_errors_identify_failure_sites_without_input_or_diagnostics() {
+        let invalid = arguments(&[format!("invalid-{}", PLANTED_VALUES[1])]).unwrap_err();
+        let home = temporary_home().unwrap();
+        let missing = read_private_source(&home.path().join(PLANTED_VALUES[0])).unwrap_err();
+        assert_ne!(invalid.to_string(), missing.to_string());
+        for error in [invalid, missing, failure_reason("temporary home permissions must be 0700")] {
+            for rendered in [error.to_string(), format!("{error:?}")] {
+                assert!(rendered.contains("redaction_leak_test/mod.rs:"));
+                assert!(!rendered.contains(&home.path().display().to_string()));
+                for original in PLANTED_VALUES {
+                    assert!(!rendered.contains(original));
+                }
+                assert!(!rendered.contains("No such file"));
+            }
+        }
     }
 
     #[test]
