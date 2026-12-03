@@ -129,7 +129,7 @@ impl Fixture {
             "agents.list" | "chat.sessions.list" | "tasks.list" | "activity.list"
             | "decisions.list" | "skills.list" | "skills.recent" | "memory.browse"
             | "memory.key_facts" | "wiki.pages" => json!({"agent_id": "sales"}),
-            "users.me" | "about.get" | "onboarding.get" | "agents.callable" | "agents.org_chart"
+            "users.me" | "about.get" | "onboarding.get" | "agents.callable" | "agents.org_chart" | "org.chart"
             | "cron.list" | "cron.templates" | "reminders.list" | "assign_schedules.list"
             | "skills.shared" | "skills.leaderboard" | "shared_wiki.pages" | "me.memory.list"
             | "dashboard.layout.get" | "me.status_tokens.list" | "me.google.status" | "me.google.chat_confirmations" | "me.google.write_confirmations" => json!({}),

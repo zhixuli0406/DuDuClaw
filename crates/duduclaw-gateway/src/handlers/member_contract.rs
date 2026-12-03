@@ -69,6 +69,11 @@ pub const MEMBER_CONTRACT_METHODS: &[MemberContractMethod] = &[
         key_fields: &["agents"],
     },
     MemberContractMethod {
+        name: "org.chart", since: "1.87.0", kind: MemberContractKind::Read,
+        summary_en: "Read the scoped people and AI organization chart (Enterprise)",
+        key_fields: &["scope", "people", "agents"],
+    },
+    MemberContractMethod {
         name: "agents.update", since: "1.85.0", kind: MemberContractKind::Write,
         summary_en: "Update an AI employee with a direct Owner binding",
         key_fields: &[],

@@ -837,6 +837,19 @@ impl MethodHandler {
                 &self.home_dir, &ctx.user_id, &agents,
             )).await.unwrap_or(false)
         } else { false };
+        let home = self.home_dir.clone();
+        let org_people_count = match tokio::task::spawn_blocking(move ||
+            super::org_chart_rpc::org_people_count(&home)).await {
+            Ok(Ok(count)) => Some(count),
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "unable to read organization people count for users.me");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "organization people count task failed for users.me");
+                None
+            }
+        };
         let db = match self.user_db.read().await.as_ref() {
             Some(db) => db.clone(),
             None => {
@@ -854,6 +867,7 @@ impl MethodHandler {
                         "bindings": [],
                         "dept_grants": dept_grants,
                         "main_agent_access": main_agent_access,
+                        "org_people_count": org_people_count,
                     }),
                 );
             }
@@ -876,6 +890,7 @@ impl MethodHandler {
                         "bindings": bindings,
                         "dept_grants": dept_grants,
                         "main_agent_access": main_agent_access,
+                        "org_people_count": org_people_count,
                         "email_setup": {
                             "placeholder": setup.placeholder,
                             "password_required": setup.password_required,
@@ -896,6 +911,7 @@ impl MethodHandler {
                     "bindings": [],
                     "dept_grants": dept_grants,
                     "main_agent_access": main_agent_access,
+                    "org_people_count": org_people_count,
                 }),
             ),
         }
