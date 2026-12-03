@@ -227,3 +227,66 @@ fn org_chart_deadline_is_checked_during_row_iteration() {
     assert_eq!(result.unwrap_err(), CHART_TIMEOUT);
     assert_eq!(read_count, 1);
 }
+
+const LONG_CHART_QUERY: &str = "WITH RECURSIVE work(n) AS (
+    VALUES(0) UNION ALL SELECT n + 1 FROM work WHERE n < 1000000000
+) SELECT sum(n) FROM work";
+
+fn assert_org_chart_connection_reusable(conn: &Connection) {
+    // More than 1000 VM steps: SELECT 1 would not detect a lingering hook.
+    let sum: i64 = conn.query_row("WITH RECURSIVE work(n) AS (
+        VALUES(0) UNION ALL SELECT n + 1 FROM work WHERE n < 10000
+    ) SELECT sum(n) FROM work", [], |row| row.get(0)).unwrap();
+    assert_eq!(sum, 50_005_000);
+}
+
+#[test]
+fn org_chart_sqlite_step_is_interrupted_and_handler_is_cleared() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(25);
+    {
+        let mut guard = ChartSqlDeadline::install(&mut conn, deadline).unwrap();
+        let tx = guard.connection().transaction().unwrap();
+        // An aggregate returns no rows until all work is done, so only SQLite's
+        // progress callback (not the between-row checks) can stop this query.
+        let error = tx.query_row::<i64, _, _>(LONG_CHART_QUERY, [], |row| row.get(0))
+            .unwrap_err();
+        assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
+        assert_eq!(chart_sqlite_error(error), CHART_TIMEOUT);
+        assert!(Instant::now() >= deadline);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    assert_org_chart_connection_reusable(&conn);
+}
+
+#[test]
+fn org_chart_bounded_rows_maps_sqlite_interrupt_without_partial_results() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(25);
+    let result = (|| {
+        let mut guard = ChartSqlDeadline::install(&mut conn, deadline)?;
+        let tx = guard.connection().transaction().map_err(chart_sqlite_error)?;
+        // Yield one row before doing expensive work, to cover discarding partial data.
+        bounded_rows(&tx, "WITH RECURSIVE work(n) AS (
+            VALUES(0) UNION ALL SELECT n + 1 FROM work WHERE n < 1000000000
+        ) SELECT 42 UNION ALL SELECT sum(n) FROM work", deadline, |row| row.get::<_, i64>(0))
+    })();
+    assert_eq!(result.unwrap_err(), CHART_TIMEOUT);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_org_chart_connection_reusable(&conn);
+}
+
+#[test]
+fn org_chart_sqlite_handler_is_cleared_during_unwind() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(25);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = ChartSqlDeadline::install(&mut conn, deadline).unwrap();
+        panic!("snapshot failed");
+    }));
+    assert!(result.is_err());
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+    assert_org_chart_connection_reusable(&conn);
+}

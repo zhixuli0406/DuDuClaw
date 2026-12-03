@@ -26,22 +26,65 @@ pub fn check_deadline(deadline: Instant) -> Result<(), String> {
     if Instant::now() >= deadline { Err(CHART_TIMEOUT.into()) } else { Ok(()) }
 }
 
+/// Keep SQLite VM work within the snapshot's existing deadline, including
+/// preparation and sorting before the first row. Install before beginning the
+/// transaction, on an exclusively borrowed connection with no existing hook.
+/// The caller must also disable busy waits on its dedicated snapshot connection:
+/// SQLite does not run progress callbacks while waiting for a database lock.
+pub struct ChartSqlDeadline<'a> {
+    conn: &'a mut Connection,
+}
+
+impl<'a> ChartSqlDeadline<'a> {
+    pub fn install(conn: &'a mut Connection, deadline: Instant) -> Result<Self, String> {
+        check_deadline(deadline)?;
+        // Construct the guard first so even a failed installation clears the hook.
+        let guard = Self { conn };
+        guard.conn.progress_handler(1000, Some(move || Instant::now() >= deadline))
+            .map_err(chart_sqlite_error)?;
+        check_deadline(deadline)?;
+        Ok(guard)
+    }
+
+    pub fn connection(&mut self) -> &mut Connection { self.conn }
+}
+
+impl Drop for ChartSqlDeadline<'_> {
+    fn drop(&mut self) {
+        // rusqlite 0.41 disables the SQLite callback before its fallible
+        // client-data cleanup, so even a cleanup error leaves no active hook.
+        if let Err(error) = self.conn.progress_handler(0, None::<fn() -> bool>) {
+            tracing::warn!(%error, "Failed to clean up organization chart progress handler");
+        }
+    }
+}
+
+/// Interrupts must retain the RPC's stable timeout code, never a partial result.
+pub fn chart_sqlite_error(error: rusqlite::Error) -> String {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+        CHART_TIMEOUT.into()
+    } else {
+        error.to_string()
+    }
+}
+
 /// Each SQL reader must also use LIMIT 2001, including before any deduplication.
+/// Snapshot callers hold ChartSqlDeadline across all readers and the transaction.
 fn bounded_rows<T>(conn: &Connection, sql: &str, deadline: Instant,
     mut read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, String> {
     check_deadline(deadline)?;
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(sql).map_err(chart_sqlite_error)?;
     check_deadline(deadline)?;
-    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(chart_sqlite_error)?;
     let mut values = Vec::new();
     loop {
         check_deadline(deadline)?;
-        let row = rows.next().map_err(|e| e.to_string())?;
+        let row = rows.next().map_err(chart_sqlite_error)?;
         check_deadline(deadline)?;
         let Some(row) = row else { break; };
         if values.len() == MAX_CHART_NODES { return Err(CHART_TOO_LARGE.into()); }
-        values.push(read(row).map_err(|e| e.to_string())?);
+        values.push(read(row).map_err(chart_sqlite_error)?);
     }
     Ok(values)
 }

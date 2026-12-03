@@ -24,7 +24,12 @@ fn chart_snapshot(home: &Path, ctx: &UserContext, deadline: std::time::Instant) 
     use crate::fs_safe::sqlite::{open_existing, Access};
     org_chart::check_deadline(deadline)?;
     let mut conn = open_existing(home, "users.db", Access::ReadOnly)?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    // This is a fresh, unshared connection, closed at the end of this snapshot.
+    // Never wait for locks: the default 5s busy timeout exceeds our total budget,
+    // and progress callbacks do not run during a busy wait. No pool state changes.
+    conn.busy_timeout(std::time::Duration::ZERO).map_err(org_chart::chart_sqlite_error)?;
+    let mut sql_deadline = org_chart::ChartSqlDeadline::install(&mut conn, deadline)?;
+    let tx = sql_deadline.connection().transaction().map_err(org_chart::chart_sqlite_error)?;
     let (live, scope, scope_valid, department, people, people_stubs, visible) =
         visible_people(home, ctx, &tx, deadline)?;
     let mut live = live;
@@ -42,7 +47,7 @@ fn chart_snapshot(home: &Path, ctx: &UserContext, deadline: std::time::Instant) 
         }
     }
     org_chart::check_deadline(deadline)?;
-    tx.commit().map_err(|e| e.to_string())?;
+    tx.commit().map_err(org_chart::chart_sqlite_error)?;
     org_chart::check_deadline(deadline)?;
     Ok(ChartSnapshot { deadline, ctx: live, scope, scope_valid, department, people, people_stubs,
         personal, avatars, self_created, responsible })
@@ -60,7 +65,7 @@ fn visible_people(home: &Path, ctx: &UserContext, tx: &rusqlite::Connection,
     let (must_change, epoch): (bool, u64) = tx.query_row(
         "SELECT must_change_password, credential_epoch FROM users WHERE id=?1",
         [&ctx.user_id], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).map_err(|e| e.to_string())?;
+    ).map_err(org_chart::chart_sqlite_error)?;
     if caller.status != duduclaw_auth::UserStatus::Active || must_change || epoch != ctx.credential_epoch {
         return Err(PERMISSION_DENIED.into());
     }
@@ -119,7 +124,10 @@ pub(super) fn org_people_count(home: &Path, ctx: &UserContext) -> Result<usize, 
     let deadline = org_chart::chart_deadline();
     let mut conn = crate::fs_safe::sqlite::open_existing(home, "users.db",
         crate::fs_safe::sqlite::Access::ReadOnly)?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    // Like chart_snapshot, this owns a dedicated connection; never wait for locks.
+    conn.busy_timeout(std::time::Duration::ZERO).map_err(org_chart::chart_sqlite_error)?;
+    let mut sql_deadline = org_chart::ChartSqlDeadline::install(&mut conn, deadline)?;
+    let tx = sql_deadline.connection().transaction().map_err(org_chart::chart_sqlite_error)?;
     visible_people(home, ctx, &tx, deadline).map(|(_, _, _, _, people, _, _)| people.len())
 }
 
