@@ -4,6 +4,7 @@
 //! ```toml
 //! [thinking]
 //! display = "summary"              # summary | status | off  (gateway ceiling)
+//! persist = true                   # masked WebChat process in history
 //! max_chars = 4000                 # thinking text per turn, all blocks
 //! anthropic_display = "summarized" # summarized | updates (beta, few models)
 //! ```
@@ -50,6 +51,7 @@ pub enum SinkLevel {
 pub struct ThinkingConfig {
     pub display: ShowThinking,
     pub max_chars: usize,
+    pub persist: bool,
     pub anthropic_display: ThinkingDisplay,
 }
 
@@ -58,13 +60,15 @@ impl Default for ThinkingConfig {
         Self {
             display: ShowThinking::Summary,
             max_chars: DEFAULT_MAX_CHARS,
+            persist: true,
             anthropic_display: ThinkingDisplay::Summarized,
         }
     }
 }
 
 impl ThinkingConfig {
-    /// Read per turn. No `config.toml` or no `[thinking]` ⇒ defaults. A file
+    /// Read per turn. An omitted setting defaults to true, but a missing or
+    /// unreadable config disables persistence. No `[thinking]` ⇒ defaults. A file
     /// that exists but cannot be read or parsed, a non-table `[thinking]`, or
     /// an unknown `display` value reads as `status` (no text): a display
     /// setting the gateway cannot understand never shows more.
@@ -72,11 +76,12 @@ impl ThinkingConfig {
         let defaults = Self::default();
         let restricted = Self {
             display: ShowThinking::Status,
+            persist: false,
             ..defaults
         };
         let text = match std::fs::read_to_string(home.join("config.toml")) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return defaults,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self { persist: false, ..defaults },
             Err(e) => {
                 warn!(error = %e, "config.toml unreadable — thinking text off for this turn");
                 return restricted;
@@ -95,6 +100,7 @@ impl ThinkingConfig {
         Self {
             display: read_display(sec.get("display")),
             max_chars: read_max_chars(sec.get("max_chars")),
+            persist: sec.get("persist").map_or(true, |v| v.as_bool().unwrap_or(false)),
             anthropic_display: read_anthropic_display(sec.get("anthropic_display")),
         }
     }

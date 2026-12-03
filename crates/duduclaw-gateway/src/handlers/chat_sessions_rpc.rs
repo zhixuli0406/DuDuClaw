@@ -86,6 +86,32 @@ fn continued_source(
     Ok(ContinuedSource { channel, since, generation, rows })
 }
 
+/// Stored output is display-only and reprojected using today's ceiling.
+fn history_process(home: &std::path::Path, sid: &str, owner: &str, raw: Option<&str>, dashboard: bool) -> Option<Value> {
+    use crate::thinking::{policy, SinkLevel};
+    use crate::webchat::timeline::{filter_for, TimelineItem};
+    if !dashboard || !policy::is_webchat_session(sid) || !policy::ThinkingConfig::from_home(home).persist { return None; }
+    let raw = raw.filter(|s| s.len() <= 32 * 1024)?;
+    #[derive(serde::Deserialize)]
+    struct Process {
+        version: u64,
+        #[serde(default)]
+        agent: Option<String>,
+        items: Vec<TimelineItem>,
+        #[serde(default)]
+        truncated: bool,
+    }
+    let process: Process = serde_json::from_str(raw).ok()?;
+    if process.version != 1 || process.items.len() > 200 { return None; }
+    let agent = process.agent.as_deref().unwrap_or(owner);
+    if !duduclaw_core::is_valid_agent_id(agent) { return None; }
+    let agent_dir = home.join("agents").join(agent);
+    let level = policy::resolve(home, Some(&agent_dir), sid, false).map_or(SinkLevel::Off, |p| p.level);
+    let items = filter_for(level, &process.items);
+    if items.is_empty() { return None; }
+    Some(json!({"version":1,"agent":process.agent,"items":items,"truncated":process.truncated}))
+}
+
 impl MethodHandler {
     // ── WebChat session history + resume handlers (WP3) ─────────
     //
@@ -433,6 +459,12 @@ impl MethodHandler {
                         "role": m.role, "content": content, "timestamp": m.timestamp,
                         "tokens": m.tokens, "attachments": attachments, "id": entry.id,
                     });
+                    if m.role == "assistant" {
+                        if let Some(process) = history_process(&self.home_dir, &session_id, &owner,
+                            entry.process_json.as_deref(), ctx.origin == duduclaw_auth::ContextOrigin::DashboardSession && live.member_key_id.is_none()) {
+                            row["process"] = process;
+                        }
+                    }
                     if let Some(a) = artifact { row["artifact"] = a; }
                     if let Some(cards) = cards.remove(&entry.id) { row["cards"] = json!(cards); }
                     if let Some(id) = &entry.client_msg_id { row["client_msg_id"] = json!(id); }

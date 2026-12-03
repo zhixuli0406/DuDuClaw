@@ -634,6 +634,12 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         if send_result.is_err() {
             return;
         }
+        // Preserve the masked summary snapshot, independently of the viewer's
+        // terminal projection. A refused delivery never reaches this write.
+        guarded.persist_process(&state.ctx.home_dir, &state.ctx.session_manager, sid,
+            is_widget_visitor(&auth_user),
+            progress.process(crate::thinking::SinkLevel::Summary, answering_agent, is_widget_visitor(&auth_user)),
+        ).await;
     } else {
         guarded.refuse_delivery();
         rollback_owned_webchat_archives(&owned_archives).await;
