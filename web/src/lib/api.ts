@@ -10276,7 +10276,7 @@ export const api = {
   },
   redaction: {
     canaries: {
-      list: () => client.call('redaction.canaries.list') as Promise<{ values: string[] }>,
+      list: () => client.call('redaction.canaries.list') as Promise<{ count: number; ids: string[] }>,
       set: (values: string[]) => client.call('redaction.canaries.set', { values }) as Promise<{ ok: boolean; count: number }>,
       acknowledge: (incident_id: string) => client.call('redaction.canaries.acknowledge', { incident_id }) as Promise<{ ok: boolean }>,
     },

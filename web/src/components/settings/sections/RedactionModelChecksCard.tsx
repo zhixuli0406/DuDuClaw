@@ -4,7 +4,7 @@ import { AlertTriangle } from 'lucide-react';
 import { api, type RedactionModelChecks } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth-store';
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
-import { Card, CardHeader, CardTitle, CardContent, Button, Input } from '@/components/mds';
+import { Card, CardHeader, CardTitle, CardContent, Button } from '@/components/mds';
 import { validCanaries, modelCheckResult } from './redactionModelChecks';
 
 export function RedactionModelChecksCard({ enabled }: { enabled: boolean }) {
@@ -19,7 +19,7 @@ function ModelChecks({ enabled }: { enabled: boolean }) {
   const [summary, setSummary] = useState<RedactionModelChecks | null>(null);
   const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [values, setValues] = useState<string[] | null>(null);
+  const [metadata, setMetadata] = useState<{ count: number; ids: string[] } | null>(null);
   const [valuesFailed, setValuesFailed] = useState(false);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -37,7 +37,10 @@ function ModelChecks({ enabled }: { enabled: boolean }) {
   }, []);
   const loadValues = useCallback(async () => {
     setValuesFailed(false);
-    try { setValues((await api.redaction.canaries.list()).values); }
+    try {
+      const { count, ids } = await api.redaction.canaries.list();
+      setMetadata({ count, ids });
+    }
     catch { setValuesFailed(true); }
   }, []);
   useEffect(() => {
@@ -51,7 +54,7 @@ function ModelChecks({ enabled }: { enabled: boolean }) {
     try {
       const result = await api.redaction.canaries.set(next);
       if (!result.ok) throw new Error('Test values not saved');
-      setValues(next); setDraft('');
+      setDraft(''); await loadValues();
     }
     catch { setActionFailed(true); }
     finally { setBusy(false); }
@@ -66,6 +69,7 @@ function ModelChecks({ enabled }: { enabled: boolean }) {
     finally { setBusy(false); }
   };
   const counts = summary?.[period];
+  const replacement = draft.split('\n').map((value) => value.trim()).filter(Boolean);
   return <div className="space-y-4">
     {summary?.banner.active && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
       <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
@@ -88,12 +92,13 @@ function ModelChecks({ enabled }: { enabled: boolean }) {
           </li>)}</ul>}
         </>}
         <div className="space-y-3 border-t border-surface-border pt-4">
-          <h4 className="text-sm font-medium">{t('values')} {values && <span className="tabular-nums">{values.length}/50</span>}</h4>
+          <h4 className="text-sm font-medium">{t('values')} {metadata && <span className="tabular-nums">{metadata.count}/50</span>}</h4>
           <p className="text-xs text-muted-foreground">{t('hint')}</p>
           {valuesFailed && <div role="alert" className="text-sm text-destructive">{t('valuesFailed')} <Button size="sm" variant="outline" onClick={() => void loadValues()}>{t('refresh')}</Button></div>}
-          {values && !valuesFailed && <>
-            <ul className="flex flex-wrap gap-2">{values.map((value, index) => <li key={index} className="flex max-w-full items-center gap-2 rounded-lg bg-muted px-2 py-1 text-xs"><span className="break-all">{value}</span><Button size="xs" variant="ghost" disabled={busy} aria-label={intl.formatMessage({ id: 'redaction.checks.remove' }, { index: index + 1 })} onClick={() => void saveValues(values.filter((_, i) => i !== index))}>{t('delete')}</Button></li>)}</ul>
-            <div className="flex gap-2"><Input value={draft} disabled={busy} aria-label={t('newValue')} placeholder={t('newValue')} onChange={(e) => setDraft(e.target.value)} /><Button variant="outline" disabled={busy || !validCanaries([...values, draft])} onClick={() => void saveValues([...values, draft])}>{t('add')}</Button></div>
+          {metadata && !valuesFailed && <>
+            <ul className="space-y-1">{metadata.ids.map((id, index) => <li key={`${id}-${index}`} className="break-all rounded-lg bg-muted px-2 py-1 font-mono text-xs">{id}</li>)}</ul>
+            <textarea className="min-h-24 w-full rounded-md border border-surface-border bg-background p-2 text-sm" value={draft} disabled={busy} aria-label={t('replacement')} placeholder={t('replacement')} onChange={(e) => setDraft(e.target.value)} />
+            <div className="flex gap-2"><Button variant="outline" disabled={busy || replacement.length === 0 || !validCanaries(replacement)} onClick={() => void saveValues(replacement)}>{t('replaceAll')}</Button><Button variant="outline" disabled={busy || metadata.count === 0} onClick={() => void saveValues([])}>{t('clearAll')}</Button></div>
           </>}
           {actionFailed && <p role="alert" className="text-sm text-destructive">{t('actionFailed')}</p>}
         </div>

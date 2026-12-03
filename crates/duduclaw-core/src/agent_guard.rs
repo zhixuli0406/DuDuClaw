@@ -589,6 +589,27 @@ pub fn check_bash_command(command: &str, _home: &Path) -> GuardDecision {
     }
 }
 
+/// The leak test copies deployment settings and must stay operator-only even
+/// when a child shell removes the AI-session environment markers.
+/// Reuse the operator-command lexer for launchers, quoting and binary aliases.
+pub fn redaction_leak_test_command_decision(
+    command: &str, caller: &crate::HookCaller, powershell: bool,
+) -> Option<GuardDecision> {
+    const COMMANDS: &[crate::OperatorCommand] = &[
+        crate::OperatorCommand { name: "duduclaw redaction leak-test", path: &["redaction", "leak-test"] },
+        crate::OperatorCommand { name: "duduclaw redaction leak-test", path: &["ops", "redaction", "leak-test"] },
+    ];
+    // PowerShell uses backticks for escapes and backslashes for paths.
+    // Normalize those before using the common literal command matcher.
+    let normalized;
+    let command = if powershell {
+        normalized = command.replace("`\r\n", "").replace("`\n", "")
+            .replace('`', "").replace('\\', "/");
+        normalized.as_str()
+    } else { command };
+    crate::bash_operator_command_decision(command, caller, COMMANDS)
+}
+
 /// Refuse mentions of private redaction paths in Bash commands.
 ///
 /// This remains a speed bump: arbitrary Bash can compute paths or create hard
@@ -891,6 +912,36 @@ pub fn lexical_normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn agent_guard_blocks_redaction_leak_test_in_both_shell_lanes() {
+        for powershell in [false, true] {
+            for command in [
+                "duduclaw redaction leak-test --agent a --tool db_select",
+                "env -u X duduclaw redaction leak-test",
+                "env -u DUDUCLAW_AGENT_ID duduclaw redaction leak-test",
+                "'/opt/bin/duduclaw' redaction leak-test",
+                "duduclaw-pro.exe --verbose redaction leak-test",
+                "duduclaw ops redaction leak-test",
+                "duduclaw redac''tion leak-test",
+            ] {
+                for caller in [crate::HookCaller::Agent("a".into()), crate::HookCaller::Untrusted("a".into())] {
+                    assert!(matches!(redaction_leak_test_command_decision(command, &caller, powershell),
+                        Some(GuardDecision::BlockedOperatorCommand { .. })), "{command}");
+                }
+                assert!(redaction_leak_test_command_decision(command, &crate::HookCaller::Absent, powershell).is_none());
+            }
+        }
+        let caller = crate::HookCaller::Agent("a".into());
+        for command in [r#"& 'C:\Program Files\DuDuClaw\duduclaw.exe' redaction leak-test"#,
+            r#"& "C:\Tools\duduclaw-pro.exe" redaction leak-test"#,
+            "duduclaw red`action leak`-test", "env -u X duduclaw redaction leak-test"] {
+            assert!(redaction_leak_test_command_decision(command, &caller, true).is_some(), "{command}");
+        }
+        for command in ["duduclaw redaction audit", "duduclaw redaction leak-test-other", "duduclawx redaction leak-test"] {
+            assert!(redaction_leak_test_command_decision(command, &caller, false).is_none(), "{command}");
+        }
+    }
 
     #[test]
     fn employee_control_paths_include_every_runtime_config_path() {

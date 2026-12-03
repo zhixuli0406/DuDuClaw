@@ -120,6 +120,11 @@ pub fn redact_text(
     let outcome = manager.check_model_bound(
         &serde_json::Value::String(redacted.clone()), source, None, agent_id, session_id,
     ).map_err(|_| "model-bound check unavailable".to_string())?;
+    // Non-tool canary hits are local: keep the conversation alive with a
+    // fixed placeholder, while the manager records metadata without a banner.
+    if !outcome.canary.is_empty() && !matches!(source, Source::ToolResult { .. }) {
+        return Ok(duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER.into());
+    }
     if outcome.action != duduclaw_redaction::model_bound::ModelBoundAction::Audit {
         return Err("model-bound content withheld".into());
     }
@@ -279,14 +284,20 @@ mod tests {
     }
 
     #[test]
-    fn redaction_sources_canary_stops_even_when_input_redaction_is_off() {
+    fn redaction_sources_canary_is_withheld_locally_even_when_input_redaction_is_off() {
         let tmp = tempfile::tempdir().unwrap();
-        let m = manager(tmp.path(), "user_input='off'", "");
+        let m = manager(tmp.path(), "user_input='off'\nsub_agent='on'\noutbound_notice='on'", "");
         std::fs::write(tmp.path().join("redaction/canaries.toml"), "values=['fake-canary']").unwrap();
         for source in [Source::UserChannelInput { channel_id: "webchat".into() },
             Source::SystemPrompt { component: "test".into() }, Source::CronContext] {
-            assert!(redact_text(Some(&m), "main", Some("s"), "fake-canary", &source).is_err());
+            assert_eq!(redact_text(Some(&m), "main", Some("s"), "fake-canary", &source).unwrap(),
+                duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER);
         }
+        assert_eq!(redact_sub_agent_reply(Some(&m), "main", "s", "child", "fake-canary").unwrap(),
+            duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER);
+        assert_eq!(redact_outbound_notice(Some(&m), "main", "s", "child", "fake-canary"),
+            duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER);
+        assert!(!tmp.path().join("redaction/canary-alert.json").exists());
         std::fs::write(tmp.path().join("redaction/canaries.toml"), "broken").unwrap();
         assert!(redact_text(Some(&m), "main", Some("s"), "hello", &Source::CronContext).is_err());
     }

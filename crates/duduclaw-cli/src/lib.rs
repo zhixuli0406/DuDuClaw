@@ -3785,7 +3785,7 @@ enum RedactionCommands {
         user_text: Option<String>,
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Keep raw request captures next to --out; the temporary home is always removed.
+        /// Write only a fixed-schema check summary next to --out; never retain raw requests.
         #[arg(long, requires = "out")]
         keep: bool,
     },
@@ -6976,7 +6976,8 @@ fn agent_file_guard_decision(
                 duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
                 duduclaw_core::HookCaller::Absent => None,
             });
-            duduclaw_core::agent_guard::check_powershell_command_in(command, &home, base.as_deref())
+            command.and_then(|command| duduclaw_core::agent_guard::redaction_leak_test_command_decision(command, caller, true))
+                .unwrap_or_else(|| duduclaw_core::agent_guard::check_powershell_command_in(command, &home, base.as_deref()))
         }
         "Bash" => {
             let Some(command) = envelope
@@ -7009,7 +7010,8 @@ fn agent_file_guard_decision(
                 if !protected.is_allowed() {
                     protected
                 } else {
-                    bash_reserved_agent_create(command, &home, &caller)
+                    duduclaw_core::agent_guard::redaction_leak_test_command_decision(command, caller, false)
+                        .or_else(|| bash_reserved_agent_create(command, &home, &caller))
                         .or_else(|| {
                             duduclaw_core::bash_operator_command_decision(command, &caller, tui_cmd::OPERATOR_COMMANDS)
                         })
@@ -15645,6 +15647,21 @@ mod removed_name_hook_tests {
             }
         }
         assert!(agent_file_guard_decision("Bash", &bash("duduclaw tui"), h.path(), &HookCaller::Absent).unwrap().is_allowed());
+    }
+
+    #[test]
+    fn redaction_leak_test_is_blocked_through_both_hook_lanes() {
+        let h = home_with_trash();
+        for tool in ["Bash", "PowerShell"] {
+            for caller in [agent("ceo"), HookCaller::Untrusted("ceo".into())] {
+                for command in ["duduclaw redaction leak-test", "env -u X duduclaw redaction leak-test",
+                    "'/opt/bin/duduclaw' redaction leak-test", "duduclaw-pro.exe ops redaction leak-test"] {
+                    let envelope = json!({"tool_name":tool,"tool_input":{"command":command}});
+                    let decision = agent_file_guard_decision(tool, &envelope, h.path(), &caller).unwrap();
+                    assert!(!decision.is_allowed(), "{tool}: {command}: {decision:?}");
+                }
+            }
+        }
     }
 
     #[test]

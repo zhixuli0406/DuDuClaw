@@ -152,6 +152,12 @@ impl RedactionPipeline {
     /// inserted into the vault. **Fail-closed**: if any insert fails, the
     /// entire call returns `Err` and the caller MUST drop the LLM request.
     pub fn redact(&self, text: &str, source: &Source) -> Result<RedactionOutput> {
+        self.redact_with_budget(text, source, &mut crate::rules::ScanBudget::default())
+    }
+
+    fn redact_with_budget(&self, text: &str, source: &Source,
+        budget: &mut crate::rules::ScanBudget) -> Result<RedactionOutput>
+    {
         let setting = self.setting_for(source);
         match setting.mode {
             SourceMode::Off | SourceMode::Inherit => {
@@ -187,7 +193,7 @@ impl RedactionPipeline {
         // specific PII categories (only_categories / exclude_categories).
         let matches: Vec<_> = self
             .engine
-            .apply(text, source)
+            .apply_checked(text, source, budget)?
             .into_iter()
             .filter(|m| setting.allows_category(m.rule.category()))
             .filter(|m| !overlaps_any(m.span.start, m.span.end, &protected))
@@ -372,11 +378,12 @@ impl RedactionPipeline {
 
         // ── 3. text pass over every string leaf ──────────────────────────
         let mut text_err: Option<RedactionError> = None;
+        let mut budget = crate::rules::ScanBudget::default();
         walk_strings(value, &mut |s| {
             if text_err.is_some() || s.is_empty() {
                 return;
             }
-            match self.redact(s, &source) {
+            match self.redact_with_budget(s, &source, &mut budget) {
                 Ok(out) => {
                     if !out.tokens_written.is_empty() {
                         *s = out.redacted_text;

@@ -18,6 +18,7 @@ pub struct RegexRule {
     spec: RuleSpec,
     compiled: Regex,
     has_value_capture: bool,
+    overlap_width: Option<usize>,
 }
 
 impl RegexRule {
@@ -46,9 +47,29 @@ impl RegexRule {
         let compiled = Regex::new(&pattern)
             .map_err(|e| RedactionError::rule_compile(&spec.id, e.to_string()))?;
 
+        let hir = regex_syntax::Parser::new().parse(&pattern)
+            .map_err(|e| RedactionError::rule_compile(&spec.id, e.to_string()))?;
+        if hir.properties().minimum_len() == Some(0) {
+            return Err(RedactionError::rule_compile(&spec.id, "empty-matching regex is not allowed"));
+        }
+        // Only short, statically bounded patterns may retry an overlapping
+        // candidate. Greedy/unbounded matches always advance to their end.
+        let overlap_width = hir.properties().maximum_len().filter(|n| *n <= 256);
         let has_value_capture = compiled.capture_names().any(|name| name == Some("v"));
-        Ok(RegexRule { spec, compiled, has_value_capture })
+        Ok(RegexRule { spec, compiled, has_value_capture, overlap_width })
     }
+
+    fn accepted<'h>(&self, captures: &regex::Captures<'h>, text: &str) -> Option<regex::Match<'h>> {
+        let value = if self.has_value_capture { captures.name("v") } else { captures.get(0) };
+        value.filter(|m| {
+            if m.is_empty() { return false; }
+            let before = text.get(..m.start()).and_then(|s| s.chars().next_back());
+            let after = text.get(m.end()..).and_then(|s| s.chars().next());
+            !before.into_iter().chain(after).any(|ch| blocks_boundary(self.spec.boundary, ch))
+                && (self.spec.checksum != Checksum::Luhn || passes_luhn(m.as_str()))
+        })
+    }
+
 }
 
 /// Reject malformed values rather than silently dropping unexpected characters.
@@ -110,38 +131,96 @@ impl Rule for RegexRule {
     }
 
     fn match_text(&self, text: &str) -> Vec<Match> {
+        // Legacy disclosure callers cannot return errors: cover the whole
+        // input on exhaustion. Model-bound callers use the fallible method.
+        self.match_text_checked(text, &mut crate::rules::ScanBudget::default())
+            .unwrap_or_else(|_| vec![Match { start: 0, end: text.len(), original: text.into() }])
+    }
+
+    fn match_text_checked(&self, text: &str, budget: &mut crate::rules::ScanBudget) -> Result<Vec<Match>> {
         let mut matches = Vec::new();
-        let mut offset = 0;
-        while let Some(captures) = self.compiled.captures_at(text, offset) {
-            let whole = captures.get(0).expect("regex captures include the whole match");
-            // A missing/empty named value never falls back to captured context.
-            let value = if self.has_value_capture { captures.name("v") } else { Some(whole) };
-            let accepted = value.filter(|m| {
-                if self.has_value_capture && m.is_empty() { return false; }
-                let before = text.get(..m.start()).and_then(|s| s.chars().next_back());
-                let after = text.get(m.end()..).and_then(|s| s.chars().next());
-                !before.into_iter().chain(after).any(|ch| blocks_boundary(self.spec.boundary, ch))
-                    && (self.spec.checksum != Checksum::Luhn || passes_luhn(m.as_str()))
-            });
-            if let Some(m) = accepted {
+        let mut captures = self.compiled.captures_iter(text);
+        let mut searched_to = 0;
+        let mut covered_to = 0;
+        loop {
+            // Bound regex iteration's own worst-case work before each search.
+            budget.search(text.len() - searched_to)?;
+            let Some(candidate) = captures.next() else { break; };
+            budget.candidate()?;
+            let whole = candidate.get(0).expect("regex captures include the whole match");
+            searched_to = whole.end();
+            if whole.start() < covered_to { continue; }
+            if let Some(m) = self.accepted(&candidate, text) {
                 matches.push(Match { start: m.start(), end: m.end(), original: m.as_str().to_owned() });
-                if !whole.is_empty() {
-                    offset = whole.end();
-                    continue;
-                }
+                covered_to = whole.end();
+                continue;
             }
-            // Rejected candidates may overlap a real value. Advance exactly
-            // one Unicode scalar from the candidate start, never into UTF-8.
-            let Some(ch) = text.get(whole.start()..).and_then(|s| s.chars().next()) else { break; };
-            offset = whole.start() + ch.len_utf8();
+            let Some(width) = self.overlap_width else { continue; };
+            // Preserve useful short overlaps (for example a year preceding a
+            // card). Retry only inside this candidate, with at most 256 extra
+            // bytes of lookahead, never the remaining payload suffix.
+            let mut window_end = whole.end().saturating_add(width).min(text.len());
+            while !text.is_char_boundary(window_end) { window_end -= 1; }
+            let window = text.get(..window_end).expect("window ends at a char boundary");
+            let mut offset = whole.start();
+            while let Some(ch) = text.get(offset..).and_then(|s| s.chars().next()) {
+                offset += ch.len_utf8();
+                if offset >= whole.end() { break; }
+                budget.overlap()?;
+                budget.search(window_end - offset)?;
+                let Some(retry) = self.compiled.captures_at(window, offset) else { break; };
+                let retry_whole = retry.get(0).expect("regex captures include the whole match");
+                if retry_whole.start() >= whole.end() { break; }
+                budget.candidate()?;
+                if let Some(m) = self.accepted(&retry, text) {
+                    matches.push(Match { start: m.start(), end: m.end(), original: m.as_str().to_owned() });
+                    covered_to = retry_whole.end();
+                    break;
+                }
+                offset = retry_whole.start();
+            }
         }
-        matches
+        Ok(matches)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_matching_rules_are_rejected_at_load() {
+        for pattern in ["", "a*", "(?P<v>)", r"\b", "(?:x|)"] {
+            let mut spec = email_spec();
+            spec.kind = RuleKind::Regex { pattern: pattern.into() };
+            assert!(RegexRule::compile(spec).is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn adversarial_rejected_candidate_has_bounded_work() {
+        let rule = configured(r"(?P<v>a).*b", "boundary = 'alnum'");
+        let text = format!("{}b", "a".repeat(2 * 1024 * 1024));
+        let start = std::time::Instant::now();
+        assert!(rule.match_text_checked(&text, &mut crate::rules::ScanBudget::default()).unwrap().is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn expensive_forward_iteration_exhausts_work_budget() {
+        let rule = configured("a.*z|a", "");
+        let text = "a".repeat(32 * 1024);
+        let start = std::time::Instant::now();
+        let error = rule.match_text_checked(&text, &mut crate::rules::ScanBudget::default()).unwrap_err();
+        assert!(error.to_string().contains("work budget"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn match_budget_overflow_is_an_error() {
+        let rule = configured("a", "");
+        assert!(rule.match_text_checked(&"a".repeat(4097), &mut crate::rules::ScanBudget::default()).is_err());
+    }
 
     fn configured(pattern: &str, options: &str) -> RegexRule {
         let spec: RuleSpec = toml::from_str(&format!(
@@ -267,7 +346,6 @@ mod tests {
         // A rejected boundary match must not consume the next bounded value.
         let bounded = configured(r"\d{2} ?\d{2}", "boundary = 'digit'");
         assert_value(&bounded, "123 45 67", "45 67");
-        assert!(configured(r"(?P<v>)", "").match_text("🙂").is_empty());
     }
 
     #[test]

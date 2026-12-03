@@ -327,17 +327,28 @@ impl RuleEngine {
     /// Return every text match before priority-based overlap resolution.
     /// Disclosure views must cover the union: dropping a lower-priority
     /// partial overlap can otherwise expose the rest of its sensitive value.
-    /// This has the same rule error semantics as `apply`; callers requiring
-    /// fail-closed NER must invoke the fallible NER runtime separately.
+    /// Budget exhaustion covers the whole input for legacy disclosure callers.
+    /// Model-bound callers use `all_text_matches_checked` to withhold on error.
+    /// Callers requiring fail-closed NER must invoke its runtime separately.
     pub fn all_text_matches(&self, text: &str, source: &Source) -> Vec<MatchedSpan> {
-        let only_system_prompt_rules = matches!(source, Source::SystemPrompt { .. });
+        self.all_text_matches_checked(text, source, &mut crate::rules::ScanBudget::default())
+            .unwrap_or_else(|_| self.rules.iter()
+                .filter(|rule| !matches!(source, Source::SystemPrompt { .. }) || rule.apply_to_system_prompt())
+                .map(|rule| MatchedSpan {
+                    rule: rule.clone(), span: Match { start: 0, end: text.len(), original: text.into() },
+                }).collect())
+    }
 
+    pub fn all_text_matches_checked(&self, text: &str, source: &Source,
+        budget: &mut crate::rules::ScanBudget) -> Result<Vec<MatchedSpan>>
+    {
+        let only_system_prompt_rules = matches!(source, Source::SystemPrompt { .. });
         let mut all: Vec<MatchedSpan> = Vec::new();
         for rule in &self.rules {
             if only_system_prompt_rules && !rule.apply_to_system_prompt() {
                 continue;
             }
-            for span in rule.match_text(text) {
+            for span in rule.match_text_checked(text, budget)? {
                 all.push(MatchedSpan {
                     rule: rule.clone(),
                     span,
@@ -345,7 +356,13 @@ impl RuleEngine {
             }
         }
 
-        all
+        Ok(all)
+    }
+
+    pub fn apply_checked(&self, text: &str, source: &Source,
+        budget: &mut crate::rules::ScanBudget) -> Result<Vec<MatchedSpan>>
+    {
+        Ok(resolve_overlaps(self.all_text_matches_checked(text, source, budget)?))
     }
 }
 

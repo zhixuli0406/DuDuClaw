@@ -242,7 +242,7 @@ impl RedactionManager {
             source: source.category().into(), tool: tool.clone(), sha256: out.sha256.clone(),
             bytes: out.bytes, tokens: out.tokens, residual: out.residual.len(), canary: out.canary.len(),
         })?;
-        if !out.canary.is_empty() {
+        if !out.canary.is_empty() && matches!(source, crate::Source::ToolResult { .. }) {
             crate::dashboard::record_canary_alert(path.parent()
                 .ok_or_else(|| RedactionError::config("canary directory unavailable"))?)?;
         }
