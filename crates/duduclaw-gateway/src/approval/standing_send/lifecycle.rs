@@ -43,7 +43,21 @@ fn journal(home: &Path, create: bool) -> Result<crate::fs_safe::sqlite::Connecti
                 BEGIN SELECT RAISE(ABORT,'retained standing invalidation'); END;")
             .map_err(|e| e.to_string())?;
     }
+    // L1-B5: append only; an old seal remains unbound until a new sample.
+    if create {
+        let has_nonce: bool = conn.prepare("PRAGMA table_info(seals)").map_err(|e| e.to_string())?
+            .query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+            .iter().any(|name| name == "employee_incarnation");
+        if !has_nonce { conn.execute_batch("ALTER TABLE seals ADD COLUMN employee_incarnation TEXT;").map_err(|e| e.to_string())?; }
+    }
     Ok(conn)
+}
+
+pub(crate) fn employee_incarnation(home: &Path, agent: &str) -> Result<String, String> {
+    if !duduclaw_core::is_valid_agent_id(agent) { return Err("invalid employee".into()); }
+    crate::decision_notify::open_user_db_read_only(home)?.ok_or("identity unavailable")?
+        .google_employee_nonce(agent)?.filter(|s| !s.is_empty()).ok_or_else(|| "employee incarnation unavailable".into())
 }
 
 fn employee_hash(home: &Path, agent: &str) -> Result<String, String> {
@@ -62,12 +76,14 @@ pub(super) fn seal(conn: &Connection, grant: &Grant) -> Result<(), String> {
     let user = db.get_user(&grant.owner_user_id)?.ok_or("standing owner missing")?;
     if user.status != duduclaw_auth::UserStatus::Active { return Err("standing owner inactive".into()); }
     let hash = employee_hash(home, &grant.agent_id)?;
+    let nonce = employee_incarnation(home, &grant.agent_id)?;
+    if grant.employee_incarnation.as_deref() != Some(nonce.as_str()) { return Err("employee incarnation changed".into()); }
     let journal = journal(home, true)?;
     let authority = owner_seal(&db, grant, &user)?;
-    journal.execute("INSERT OR IGNORE INTO seals(grant_id,credential_epoch,employee_hash) VALUES (?1,?2,?3)",
-        params![grant.grant_id, authority, hash]).map_err(|e| e.to_string())?;
-    let exact: bool = journal.query_row("SELECT credential_epoch=?2 AND employee_hash=?3 FROM seals WHERE grant_id=?1",
-        params![grant.grant_id, authority, hash], |r| r.get(0)).map_err(|e| e.to_string())?;
+    journal.execute("INSERT OR IGNORE INTO seals(grant_id,credential_epoch,employee_hash,employee_incarnation) VALUES (?1,?2,?3,?4)",
+        params![grant.grant_id, authority, hash, nonce]).map_err(|e| e.to_string())?;
+    let exact: bool = journal.query_row("SELECT credential_epoch=?2 AND employee_hash=?3 AND employee_incarnation=?4 FROM seals WHERE grant_id=?1",
+        params![grant.grant_id, authority, hash, nonce], |r| r.get(0)).map_err(|e| e.to_string())?;
     if !exact { return Err("standing seal already bound to different identity".into()); }
     Ok(())
 }
@@ -122,6 +138,7 @@ fn live_skill_hash(home: &Path, agent: &str, name: &str) -> Result<String, Strin
 }
 
 fn live_reason(home: &Path, conn: &Connection, grant: &Grant) -> Result<(), String> {
+    if grant.mail_binding.is_none() || grant.employee_incarnation.is_none() { return Err("new sample required for MIME/incarnation binding".into()); }
     super::matcher::settings(home, Utc::now())?;
     // Classify the sealed To/Cc/Bcc against today's internal domains. A change
     // to an unrelated category must not suspend an otherwise valid grant.
@@ -148,6 +165,12 @@ fn live_reason(home: &Path, conn: &Connection, grant: &Grant) -> Result<(), Stri
         |r| Ok((r.get(0)?, r.get(1)?))).map_err(|_| "invalidation seal unavailable")?;
     if epoch != owner_seal(&db, grant, &user)? { return Err("owner credentials or access changed".into()); }
     if hash != employee_hash(home, &grant.agent_id)? { return Err("employee changed".into()); }
+    let sealed_nonce: Option<String> = conn.query_row("SELECT employee_incarnation FROM seals WHERE grant_id=?1",
+        [&grant.grant_id], |r| r.get(0)).map_err(|_| "employee incarnation seal unavailable")?;
+    let nonce = employee_incarnation(home, &grant.agent_id)?;
+    if sealed_nonce.as_deref() != Some(nonce.as_str()) || grant.employee_incarnation != sealed_nonce {
+        return Err("employee incarnation changed".into());
+    }
     if crate::approval::policy_revision(home, &grant.agent_id)? != grant.policy_revision { return Err("policy changed".into()); }
     let source = current_source(home, grant)?;
     if source.owner_user_id != grant.owner_user_id || source.revision_hash != grant.source_revision_hash {
@@ -234,6 +257,22 @@ pub(crate) async fn deliver_pending(home: &Path) -> Result<(), String> {
 /// Mirror durable fences into the approval ledger. The independent journal
 /// remains authoritative even when the caller rolls back this mirror update.
 pub(crate) fn refresh(conn: &Connection, home: &Path) -> Result<(), String> {
+    // A journal invalidation is a revocation too. Legacy transaction callers
+    // (including the sender that already owns the file lease) must never wait
+    // for that lease while holding SQLite's writer lock: try once, then persist
+    // the fence on contention. Later senders recheck it before their POST.
+    let wait = if conn.is_autocommit() { super::lease::WAIT } else { std::time::Duration::ZERO };
+    let _lease = super::lease::SendLease::for_revocation(home, wait)?;
+    if conn.is_autocommit() {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        refresh_locked(&tx, home)?;
+        return tx.commit().map_err(|e| e.to_string());
+    }
+    refresh_locked(conn, home)
+}
+
+fn refresh_locked(conn: &Connection, home: &Path) -> Result<(), String> {
     crate::approval::verify_live_io()?;
     let grants = {
         let mut stmt = conn.prepare("SELECT * FROM standing_send_grants WHERE state IN ('active','suspended')")
@@ -246,7 +285,7 @@ pub(crate) fn refresh(conn: &Connection, home: &Path) -> Result<(), String> {
         if crate::fs_safe::sqlite::database_path(home, JOURNAL).try_exists().map_err(|e| e.to_string())? { dispatch(home); }
         return Ok(());
     }
-    let journal = journal(home, false)?;
+    let journal = journal(home, true)?;
     for grant in grants {
         let existing: Option<(String, String)> = journal.query_row(
             "SELECT state,reason FROM invalidations WHERE grant_id=?1", [&grant.grant_id],
@@ -273,8 +312,13 @@ pub(crate) fn refresh(conn: &Connection, home: &Path) -> Result<(), String> {
 /// refuse the mutation. A later mutation failure may conservatively suspend.
 /// Selectors are exact identifiers, never substring routing.
 pub(crate) fn invalidate(home: &Path, field: &str, id: &str, reason: &str) -> Result<(), String> {
+    drop(invalidate_hold(home, field, id, reason)?);
+    Ok(())
+}
+
+fn invalidate_hold(home: &Path, field: &str, id: &str, reason: &str) -> Result<Option<super::lease::SendLease>, String> {
     crate::approval::verify_live_io()?;
-    if !home.join("approvals.db").try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    if !crate::fs_safe::sqlite::database_path(home, "approvals.db").try_exists().map_err(|e| e.to_string())? { return Ok(None); }
     let predicate = match field {
         "owner" => "owner_user_id=?1", "agent" => "agent_id=?1", "skill" => "skill_name=?1",
         "cron" => "source_kind='cron' AND source_id=?1",
@@ -282,26 +326,33 @@ pub(crate) fn invalidate(home: &Path, field: &str, id: &str, reason: &str) -> Re
         "autopilot_rule" => "source_kind='autopilot_rule' AND source_id=?1",
         "all" => "?1 IS NOT NULL", _ => return Err("unknown invalidation selector".into()),
     };
-    let conn = crate::fs_safe::sqlite::open_existing(home, "approvals.db", crate::fs_safe::sqlite::Access::ReadWrite)?;
+    let lease = super::lease::SendLease::for_revocation(home, super::lease::WAIT)?;
+    let mut connection = super::lease::open_ledger(home)?;
+    let conn = crate::approval::begin_live_write(&mut connection)?;
     let mut stmt = conn.prepare(&format!("SELECT * FROM standing_send_grants WHERE state='active' AND ({predicate})"))
         .map_err(|e| e.to_string())?;
     let grants = stmt.query_map([id], store::read_grant).map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
     if grants.is_empty() {
         if crate::fs_safe::sqlite::database_path(home, JOURNAL).try_exists().map_err(|e| e.to_string())? { dispatch(home); }
-        return Ok(());
+        drop(stmt);
+        crate::approval::commit_live_write(conn)?;
+        return Ok(lease);
     }
     let mut journal = journal(home, true)?;
     let tx = journal.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     for grant in &grants { record(&tx, grant, "suspended", reason)?; }
     tx.commit().map_err(|e| e.to_string())?;
-    conn.busy_timeout(std::time::Duration::from_millis(500)).map_err(|e| e.to_string())?;
     for grant in &grants {
         conn.execute("UPDATE standing_send_grants SET state='suspended',suspend_reason=?2 WHERE grant_id=?1 AND state='active'",
             params![grant.grant_id, reason]).map_err(|e| e.to_string())?;
     }
+    drop(stmt);
+    // Persist fences even after a lease timeout, before publishing the change.
+    // No SQLite transaction is retained by the returned publication guard.
+    crate::approval::commit_live_write(conn)?;
     dispatch(home);
-    Ok(())
+    Ok(lease)
 }
 
 /// Source stores use this before writing, including MCP and dashboard paths.
@@ -312,8 +363,8 @@ pub(crate) fn invalidate_source(conn: &Connection, kind: &str, id: &str) -> Resu
 
 /// Shared publication fence for policy/profile/skill file writers. Invalidation
 /// precedes the replacement so A -> B -> A cannot revive an old authorization.
-pub(crate) fn file_change(path: &Path, before: &str, after: &str) -> Result<(), String> {
-    if before == after { return Ok(()); }
+pub(crate) fn file_change(path: &Path, before: &str, after: &str) -> Result<Option<super::lease::SendLease>, String> {
+    if before == after { return Ok(None); }
     let name = path.file_name().and_then(|n| n.to_str());
     if matches!(name, Some("config.toml" | "org.toml" | "KILLSWITCH.toml" | "preset_bindings.toml")) {
         let Some(home) = path.parent() else { return Err("missing policy home".into()); };
@@ -321,21 +372,21 @@ pub(crate) fn file_change(path: &Path, before: &str, after: &str) -> Result<(), 
             let parse = |s: &str| s.parse::<toml::Table>().map_err(|_| "policy unreadable".to_string());
             if let (Ok(old), Ok(new)) = (parse(before), parse(after)) {
                 let keys = ["approval", "delegation", "acp", "provenance", "integrations", "redaction", "security"];
-                if keys.iter().all(|key| old.get(*key) == new.get(*key)) { return Ok(()); }
+                if keys.iter().all(|key| old.get(*key) == new.get(*key)) { return Ok(None); }
             }
         }
-        return invalidate(home, "all", "*", "政策或常設寄信設定已變更");
+        return invalidate_hold(home, "all", "*", "政策或常設寄信設定已變更");
     }
     // Profile files live directly under agents/<employee>; skills under SKILLS.
-    let Some(parent) = path.parent() else { return Ok(()); };
+    let Some(parent) = path.parent() else { return Ok(None); };
     let dir = if parent.file_name().and_then(|n| n.to_str()) == Some("SKILLS") {
         parent.parent()
     } else { Some(parent) };
-    let Some(dir) = dir else { return Ok(()); };
-    let Some(agents) = dir.parent().filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("agents")) else { return Ok(()); };
+    let Some(dir) = dir else { return Ok(None); };
+    let Some(agents) = dir.parent().filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("agents")) else { return Ok(None); };
     let home = agents.parent().ok_or("missing employee home")?;
     let agent = dir.file_name().and_then(|n| n.to_str()).ok_or("invalid employee")?;
-    invalidate(home, "agent", agent, "員工設定或技能內容已變更")
+    invalidate_hold(home, "agent", agent, "員工設定或技能內容已變更")
 }
 
 #[cfg(test)]

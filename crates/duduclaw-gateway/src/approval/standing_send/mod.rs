@@ -6,6 +6,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod store;
+pub(crate) mod mime;
+pub(crate) mod lease;
 pub(crate) mod lifecycle;
 pub(crate) mod matcher;
 pub(crate) mod issuance;
@@ -72,6 +74,8 @@ pub(crate) struct Grant {
     pub agent_id: String,
     pub tool: Tool,
     pub sender_account: String,
+    pub mail_binding: Option<mime::MailBinding>,
+    pub employee_incarnation: Option<String>,
     pub source_kind: SourceKind,
     pub source_id: String,
     pub source_revision_hash: String,

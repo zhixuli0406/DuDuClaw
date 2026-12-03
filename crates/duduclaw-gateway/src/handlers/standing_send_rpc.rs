@@ -138,9 +138,9 @@ async fn grants(home: &Path, ctx: &UserContext, method: &str, params: Value) -> 
         | "approvals.standing_send.list" | "approvals.standing_send.revoke") { return Err("unknown standing send method".into()); }
     let admin = method.split('.').next() == Some("approvals");
     let ctx = live(home, ctx, minimum_role(method))?;
-    let broker = ApprovalBroker::open(home)?;
     if matches!(method, "me.standing_sends.list" | "approvals.standing_send.list") {
         fields(&params, &[])?;
+        let broker = ApprovalBroker::open(home)?;
         let rows = broker.list_standing_send_grants(if admin { None } else { Some(&ctx.user_id) }).await?;
         return Ok(json!({"grants":rows}));
     }
@@ -149,7 +149,18 @@ async fn grants(home: &Path, ctx: &UserContext, method: &str, params: Value) -> 
     let id = params.get("grant_id").map(|v| v.as_str().filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
         .ok_or("invalid grant_id")).transpose()?;
     if all && (!admin || id.is_some()) || !all && id.is_none() { return Err("choose grant_id or all".into()); }
-    let mut events = broker.with_live_write(|tx| {
+    // Acquire outside the async worker: a send may hold the lease for the
+    // bounded provider request. Recheck browser authority after the wait;
+    // timeout still persists revocation so later sends fail their final check.
+    let lease_home = home.to_path_buf();
+    let authority = duduclaw_mcp_boundary::io_authority::capture();
+    let lease = tokio::task::spawn_blocking(move || authority.run(|| crate::approval::standing_send::lease::SendLease::for_revocation(
+        &lease_home, crate::approval::standing_send::lease::WAIT)))
+        .await.map_err(|_| "standing revoke lease task failed")??;
+    let mut conn = crate::approval::standing_send::lease::open_ledger(home)?;
+    let transaction = crate::approval::begin_live_write(&mut conn)?;
+    let mut events = (|| -> Result<Vec<AuditEvent>, String> {
+        let tx = &transaction;
         let ctx = live(home, &ctx, minimum_role(method))?;
         let rows = if all { store::list_all(tx)?.into_iter().filter(|g| matches!(g.state, State::Active | State::Suspended)).collect() }
             else { vec![store::get(tx, id.ok_or("grant_id required")?)?.ok_or("grant unavailable")?] };
@@ -172,7 +183,9 @@ async fn grants(home: &Path, ctx: &UserContext, method: &str, params: Value) -> 
             events.push(event);
         }
         Ok(events)
-    }).await?;
+    })()?;
+    crate::approval::commit_live_write(transaction)?;
+    drop(lease);
     for event in &mut events { event.details["phase"] = json!("committed"); issuance::audit(home, event)?; }
     Ok(json!({"success":true, "changed":events.len()}))
 }

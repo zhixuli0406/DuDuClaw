@@ -19,6 +19,7 @@ impl Fixture {
         let a = db.create_user("admin@example.com", "Admin", "test-password", UserRole::Admin).unwrap();
         let u = db.create_user("owner@example.com", "Owner", "test-password", UserRole::Employee).unwrap();
         db.bind_agent(&u.id, &agent, duduclaw_auth::AccessLevel::Operator).unwrap();
+        db.ensure_google_employee_nonce(&agent).unwrap();
         let admin = db.live_user_context(&a.id).unwrap().unwrap();
         let owner = db.live_user_context(&u.id).unwrap().unwrap();
         std::fs::write(home.path().join("config.toml"), format!(
@@ -40,7 +41,10 @@ impl Fixture {
     async fn card(&self) -> ApprovalRecord {
         let mut payload = json!({"name":"gmail_send_draft", "native_google_confirmation":true,
             "arguments":{"account":"Owner@Example.com", "to":"Recipient@Example.com", "cc":"", "bcc":"",
-                "subject":"每日報告🙂", "attachments":[], "recipients":["mail:recipient@example.com"],
+                "subject":"每日報告🙂", "attachments":[], "mime_has_attachments":false,
+                "mail_binding":{"from":"owner@example.com","reply_to":null,"sender":null,
+                    "in_reply_to":[],"references":[],"thread_id":null,"shape":"new"},
+                "employee_incarnation":self.db.google_employee_nonce(&self.agent).unwrap().unwrap(), "recipients":["mail:recipient@example.com"],
                 "content_hash":"b".repeat(64), "draft_id":"draft-1"}});
         payload["action_grant"] = ActionGrant::build(&self.agent, "gmail_send_draft", &payload).to_json();
         let id = crate::egress_guard::mail_approval::create_owner_bound(self.home.path(), &self.agent,
@@ -134,6 +138,10 @@ async fn admin_revoke_all_audited() {
     assert_eq!(e["details"]["by"], f.admin.user_id);
     assert_eq!(e["details"]["before"]["state"], "active");
     assert_eq!(e["details"]["after"]["state"], "revoked");
+    let encoded = serde_json::to_string(&events).unwrap();
+    for forbidden in ["owner@example.com", "recipient@example.com", "每日報告🙂", "sender_account", "subject", "body"] {
+        assert!(!encoded.contains(forbidden), "audit leaked {forbidden}");
+    }
 }
 #[test]
 fn raw_editor_cannot_enable() {

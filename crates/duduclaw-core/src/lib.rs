@@ -37,6 +37,7 @@ pub mod docker_probe;
 pub mod error;
 pub mod fs_safety;
 pub mod fs_lock;
+pub mod standing_send_lease;
 #[doc(hidden)]
 pub mod owner_lock;
 pub mod grounding;

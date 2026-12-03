@@ -81,6 +81,9 @@ pub(super) fn read_grant(row: &Row<'_>) -> rusqlite::Result<Grant> {
         agent_id: row.get("agent_id")?,
         tool: Tool::parse(&row.get::<_, String>("tool")?).map_err(decode_error)?,
         sender_account: row.get("sender_account")?,
+        mail_binding: row.get::<_, Option<String>>("mail_binding_json")?
+            .map(|s| serde_json::from_str(&s).map_err(decode_error)).transpose()?,
+        employee_incarnation: row.get("employee_incarnation")?,
         source_kind: SourceKind::parse(&row.get::<_, String>("source_kind")?).map_err(decode_error)?,
         source_id: row.get("source_id")?,
         source_revision_hash: row.get("source_revision_hash")?,
@@ -122,14 +125,16 @@ pub(crate) fn create(tx: &Transaction<'_>, grant: &Grant) -> Result<(), String> 
             grant_id, owner_user_id, agent_id, tool, sender_account, source_kind, source_id,
             source_revision_hash, skill_name, skill_hash, recipients_json, subject_mode,
             subject_value, attachments_allowed, daily_cap, created_from_approval_id,
-            created_at, expires_at, state, epoch, policy_revision
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16,?17,'active',1,?18)",
+            created_at, expires_at, state, epoch, policy_revision, mail_binding_json, employee_incarnation
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16,?17,'active',1,?18,?19,?20)",
         params![grant.grant_id, grant.owner_user_id, grant.agent_id, grant.tool.as_str(),
             grant.sender_account, grant.source_kind.as_str(), grant.source_id,
             grant.source_revision_hash, grant.skill_name, grant.skill_hash, recipients,
             grant.subject_mode.as_str(), grant.subject_value, grant.daily_cap,
             grant.created_from_approval_id, grant.created_at.to_rfc3339(),
-            grant.expires_at.to_rfc3339(), grant.policy_revision],
+            grant.expires_at.to_rfc3339(), grant.policy_revision,
+            grant.mail_binding.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?,
+            grant.employee_incarnation],
     ).map_err(|e| format!("create standing-send grant: {e}"))?;
     super::lifecycle::seal(tx, grant)?;
     Ok(())
@@ -154,10 +159,21 @@ fn changed(count: usize) -> Result<(), String> {
     if count == 1 { Ok(()) } else { Err("standing-send row missing, stale or transition refused".into()) }
 }
 
+// Legacy callers already hold a DB write transaction. Never wait for the file
+// lease in that order (a sender may own it while waiting for this transaction).
+// A single nonblocking try participates in the same lease; on contention,
+// persist revocation immediately, as with a timed-out outer revocation lease.
+fn mutation_lease(conn: &Connection) -> Result<Option<super::lease::SendLease>, String> {
+    let Some(home) = conn.path().filter(|p| !p.is_empty()).map(std::path::Path::new)
+        .and_then(std::path::Path::parent) else { return Ok(None); };
+    super::lease::SendLease::for_revocation(home, std::time::Duration::ZERO)
+}
+
 /// Suspension does not release the live-source uniqueness slot. Restoration
 /// requires a separately verified sample-card flow; CRUD offers no activation.
 pub(crate) fn suspend(tx: &Transaction<'_>, id: &str, epoch: i64, reason: &str) -> Result<(), String> {
     verify_live_io()?;
+    let _lease = mutation_lease(tx)?;
     nonempty(reason)?;
     changed(tx.execute(
         "UPDATE standing_send_grants SET state='suspended', suspend_reason=?3
@@ -169,9 +185,11 @@ pub(crate) fn suspend(tx: &Transaction<'_>, id: &str, epoch: i64, reason: &str) 
 /// Logical delete. The epoch increment invalidates outstanding use evidence.
 /// Repeated revoke is refused and cannot increment the epoch a second time.
 pub(crate) fn revoke(
-    tx: &Transaction<'_>, id: &str, epoch: i64, by: &str, reason: &str, at: DateTime<Utc>,
+    tx: &Connection, id: &str, epoch: i64, by: &str, reason: &str, at: DateTime<Utc>,
 ) -> Result<(), String> {
     verify_live_io()?;
+    if tx.is_autocommit() { return Err("revocation requires a write transaction".into()); }
+    let _lease = mutation_lease(tx)?;
     nonempty(by)?;
     nonempty(reason)?;
     if epoch.checked_add(1).is_none() { return Err("standing-send epoch overflow".into()); }
@@ -185,6 +203,7 @@ pub(crate) fn revoke(
 
 pub(crate) fn expire(tx: &Transaction<'_>, id: &str, epoch: i64, at: DateTime<Utc>) -> Result<(), String> {
     verify_live_io()?;
+    let _lease = mutation_lease(tx)?;
     changed(tx.execute(
         "UPDATE standing_send_grants SET state='expired'
          WHERE grant_id=?1 AND epoch=?2 AND state IN ('active','suspended')
@@ -287,6 +306,7 @@ mod tests {
         Grant {
             grant_id: "grant-1".into(), owner_user_id: "owner-1".into(), agent_id: "assistant".into(),
             tool: Tool::MailSend, sender_account: "owner@example.com".into(),
+            mail_binding: None, employee_incarnation: None,
             source_kind: SourceKind::Cron, source_id: "daily-report".into(),
             source_revision_hash: "source-hash".into(), skill_name: Some("report".into()),
             skill_hash: Some("skill-hash".into()),
@@ -366,12 +386,50 @@ mod tests {
         drop(old);
         let upgraded = ApprovalStore::open(home.path()).unwrap();
         assert_eq!(before, snapshot(&*upgraded.conn.lock().await));
+        {
+            let conn = upgraded.conn.lock().await;
+            let names: Vec<String> = conn.prepare("PRAGMA table_info(standing_send_grants)").unwrap()
+                .query_map([], |r| r.get(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert!(names.ends_with(&["mail_binding_json".into(), "employee_incarnation".into()]));
+        }
         drop(upgraded);
         // A v1.86 connection can still read every old column. Its additive
         // initializer ignores unknown tables; this is a SQL compatibility
         // check, not execution of the old binary.
         let downgraded = Connection::open(home.path().join("approvals.db")).unwrap();
         assert_eq!(before, snapshot(&downgraded));
+    }
+
+    #[tokio::test]
+    async fn b5_upgrade_preserves_legacy_grant_as_unbound_and_repeats_safely() {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let old = crate::fs_safe::sqlite::open(home.path(), "approvals.db").unwrap();
+        old.execute_batch(include_str!("../../../../duduclaw-import/src/approvals-v186.sql")).unwrap();
+        old.execute_batch(include_str!("../../../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
+        old.execute_batch("INSERT INTO standing_send_grants(grant_id,owner_user_id,agent_id,tool,sender_account,
+            source_kind,source_id,source_revision_hash,recipients_json,subject_mode,subject_value,daily_cap,
+            created_from_approval_id,created_at,expires_at,state,policy_revision)
+            VALUES('legacy','owner','assistant','gmail_send_draft','owner@example.com','cron','daily','hash',
+            '{\"to\":[\"recipient@example.com\"],\"cc\":[],\"bcc\":[]}', 'exact','Report',2,'sample',
+            '2026-12-01T00:00:00Z','2099-01-01T00:00:00Z','active','policy');").unwrap();
+        drop(old);
+        let upgraded = ApprovalStore::open(home.path()).unwrap();
+        let schema = {
+            let conn = upgraded.conn.lock().await;
+            let legacy = get(&conn, "legacy").unwrap().unwrap();
+            assert!(legacy.mail_binding.is_none());
+            assert!(legacy.employee_incarnation.is_none());
+            assert!(conn.execute("UPDATE standing_send_grants SET employee_incarnation='backfill' WHERE grant_id='legacy'", []).is_err());
+            assert!(conn.execute("UPDATE standing_send_grants SET mail_binding_json='{}' WHERE grant_id='legacy'", []).is_err());
+            super::super::lifecycle::refresh(&conn, home.path()).unwrap();
+            assert_eq!(get(&conn, "legacy").unwrap().unwrap().state, State::Suspended);
+            catalog(&conn)
+        };
+        drop(upgraded);
+        let reopened = ApprovalStore::open(home.path()).unwrap();
+        let conn = reopened.conn.lock().await;
+        assert_eq!(catalog(&conn), schema);
+        assert_eq!(get(&conn, "legacy").unwrap().unwrap().state, State::Suspended);
     }
 
     #[tokio::test]

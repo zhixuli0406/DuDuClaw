@@ -1500,7 +1500,7 @@ pub(super) fn collect_attachments(payload: &Value) -> Vec<GmailAttachment> {
 
 pub(super) fn collect_attachments_rec(node: &Value, out: &mut Vec<GmailAttachment>) {
     let filename = node.get("filename").and_then(|v| v.as_str()).unwrap_or("");
-    if !filename.is_empty() {
+    if crate::approval::standing_send::mime::part_is_attachment(node) {
         let size = node
             .get("body")
             .and_then(|b| b.get("size"))

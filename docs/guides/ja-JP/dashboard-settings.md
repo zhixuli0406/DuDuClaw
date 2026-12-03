@@ -15,6 +15,10 @@
 
 `approvals.standing_send.get` は `settings`、実効値の `enabled`、`readable`、`hash` とリスク説明を返します。有効な管理者がダッシュボードの JWT セッションから `approvals.standing_send.set` を呼び、`expected_hash`、`enabled`、`max_daily_per_grant`、`max_grants_per_user`、`max_valid_days`、`acknowledge_risk` を渡します。有効な設定を保存するには `acknowledge_risk: true` が必要です。管理者 ID と時刻はゲートウェイが記録します。ハッシュが古い場合は拒否します。生のエディターと `system.update_config` からは変更できません。
 
+常設承認は生の MIME の From、Reply-To、Sender、In-Reply-To／References、返信・転送の種類、Gmail スレッド ID、および従業員の incarnation nonce に結び付けられます。別名・返信先・スレッドが変われば一通ずつ確認します。重複、グループ構文、未知、不正なヘッダーや表示名付きアドレスは常設承認の対象外です。MIME ツリー内のファイル名、attachmentId、attachment／inline disposition、非テキスト部分の Content-ID は、名前がなくても添付として扱います。情報が不完全な場合も個別確認に戻ります。新しい結び付けがない既存の承認は停止され、新しいサンプルの確認が必要です。同名の従業員を再作成しても旧承認は復活しません。
+
+送信と取消はプロセスをまたぐ同じデータベース書込みリースを使います。取消が先なら POST を行わず、送信が先なら取消はその処理を待ちます。Google リクエストは最大 15 秒、リース取得は最大 20 秒で、タイムアウト時に自動再送しません。設定ファイルの置換完了までリースを保持します。監査には ID、状態、ソース、理由、宛先数、イベントごとのソルト付きダイジェストだけを残し、完全なメールアドレス、送信元アカウント、件名、本文は保存しません。
+
 | `[approval.standing_send]` キー | 既定値 | 許可値 |
 |---|---|---|
 | `enabled` | `false` | 真偽値、管理者専用 RPC のみ書き込み可 |
@@ -23,7 +27,7 @@
 | `max_valid_days` | `90` | 整数、1～365。承認の既定有効日数も兼ねる |
 | `enabled_ack` | なし | ゲートウェイが `{ by, at }` を記録。確認した管理者が引き続き有効であること |
 
-設定の欠落、不正、読み取り不能では有効になりません。管理者は `approvals.standing_send.list` で全件を確認し、`approvals.standing_send.revoke { grant_id }` で一件、`{ all: true }` で有効・停止中の全件を取り消せます。本人は `me.standing_sends.list`、`revoke { grant_id }`、`reauthorize { grant_id }` で自分の承認だけを管理します。再承認は停止状態を維持して新しいサンプル待ちとし、本人が次の定期実行サンプルを確認するまで送信できません。設定、作成、取消、再承認には変更前後の監査記録が残ります。すべてブラウザーの JWT セッション限定で、個人 API キー、外部・内部 MCP キー、共有管理トークンは使用できません。設定画面は上記を参照してください。許可一覧と取り消し画面は別パッケージです。
+設定の欠落、不正、読み取り不能では有効になりません。管理者は `approvals.standing_send.list` で全件を確認し、`approvals.standing_send.revoke { grant_id }` で一件、`{ all: true }` で有効・停止中の全件を取り消せます。本人は `me.standing_sends.list`、`revoke { grant_id }`、`reauthorize { grant_id }` で自分の承認だけを管理します。再承認は停止状態を維持して新しいサンプル待ちとし、本人が次の定期実行サンプルを確認するまで送信できません。設定の変更前後は監査に記録し、作成・取消・再承認には上記のメール内容を含まない監査項目を使います。すべてブラウザーの JWT セッション限定で、個人 API キー、外部・内部 MCP キー、共有管理トークンは使用できません。設定画面は上記を参照してください。許可一覧と取り消し画面は別パッケージです。
 
 日次枠は `[general].company_timezone` に従います。未設定は UTC、不正な設定は個別確認に戻ります。伝送上の制限は[セキュリティ説明](../../features/ja-JP/05-security-defense.md)を参照してください。
 

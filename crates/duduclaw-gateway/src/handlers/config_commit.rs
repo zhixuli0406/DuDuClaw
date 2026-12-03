@@ -770,7 +770,7 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
             }
         }
         let write = || {
-            crate::approval::standing_send::lifecycle::file_change(path, &current, &new_content)?;
+            let _standing_lease = crate::approval::standing_send::lifecycle::file_change(path, &current, &new_content)?;
             fence_isolation_policy_path(path).map_err(|e| e.to_string())?;
             #[cfg(test)]
             if mfa_actor.is_some() {
@@ -794,7 +794,11 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
                     verify_live_io().map_err(|e| e.to_string())?;
                     temporary.persist(path).map_err(|e|e.to_string())?;
                     std::fs::File::open(parent).and_then(|f|f.sync_all()).map_err(|e|e.to_string())
-                } else {replace_owner_only(path, &new_content).map_err(|e| e.to_string())}
+                } else {
+                    // The enclosing write already holds the standing lease.
+                    FencedReplacement { path:path.to_path_buf() }.replace_under_standing_lease(&new_content)
+                        .map_err(|e| e.to_string())
+                }
             }
         };
         if let Some(actor) = mfa_actor {
@@ -952,8 +956,12 @@ impl FencedReplacement {
         // This hook writes only approvals.db and its independent lifecycle
         // journal, never users.db. Do not reacquire the users.db epoch fence
         // here: transactional callers already hold its IMMEDIATE write lock.
-        crate::approval::standing_send::lifecycle::file_change(&self.path, &before, content)
+        let _standing_lease = crate::approval::standing_send::lifecycle::file_change(&self.path, &before, content)
             .map_err(std::io::Error::other)?;
+        self.replace_under_standing_lease(content)
+    }
+
+    fn replace_under_standing_lease(&self, content: &str) -> std::io::Result<()> {
         let tmp = tmp_path_for(&self.path);
         write_owner_only(&tmp, content)?;
         if let Err(e) = verify_live_io().and_then(|_| std::fs::rename(&tmp, &self.path)) {

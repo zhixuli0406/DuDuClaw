@@ -471,7 +471,7 @@ fn v186_import_approvals_discards_source_execution_result() {
 
 #[test]
 fn v187_import_approvals_discards_owner_decisions() {
-    for catalog in [APPROVALS_V187, APPROVALS_V187_W6] {
+    for catalog in [APPROVALS_V187, APPROVALS_V187_W6, APPROVALS_V187_B5] {
         assert_eq!(detected(catalog, Store::Approvals, None).version, SchemaVersion::V180);
         let file = store(catalog,
             "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)

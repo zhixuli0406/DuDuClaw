@@ -291,3 +291,137 @@ async fn policy_change_and_malformed_settings_suspend() {
     refresh_fixture(&f).await;
     assert_eq!(state(&f).await, State::Suspended);
 }
+
+
+#[tokio::test]
+async fn nonce_mismatch_or_missing_suspends_even_with_identical_profile() {
+    for missing in [false, true] {
+        let f = Fixture::new(2).await;
+        let rec = f.card(f.payload()).await;
+        let profile = std::fs::read(f.home.path().join("agents").join(&f.agent).join("agent.toml")).unwrap();
+        let db = duduclaw_auth::UserDb::new(&f.home.path().join("users.db")).unwrap();
+        let original = db.google_employee_nonce(&f.agent).unwrap().unwrap();
+        let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+        // Bypass lifecycle writers deliberately: consumption must detect drift.
+        if missing {
+            conn.execute("DELETE FROM google_employee_incarnations WHERE agent_id=?1", [&f.agent]).unwrap();
+        } else {
+            conn.execute("UPDATE google_employee_incarnations SET nonce='new-incarnation' WHERE agent_id=?1", [&f.agent]).unwrap();
+        }
+        assert_eq!(std::fs::read(f.home.path().join("agents").join(&f.agent).join("agent.toml")).unwrap(), profile);
+        assert!(!super::super::accepts(&*f.broker.store.conn.lock().await, &rec));
+        assert_eq!(state(&f).await, State::Suspended);
+        conn.execute("INSERT INTO google_employee_incarnations(agent_id,nonce) VALUES(?1,?2)
+            ON CONFLICT(agent_id) DO UPDATE SET nonce=excluded.nonce", params![f.agent, original]).unwrap();
+        refresh_fixture(&f).await;
+        assert_eq!(state(&f).await, State::Suspended, "restoring bytes/nonce must not revive the grant");
+    }
+}
+
+#[tokio::test]
+async fn core_replace_and_delete_fence_grants_before_identity_changes() {
+    for replace in [false, true] {
+        let f = Fixture::new(2).await;
+        if replace {
+            duduclaw_core::employee_incarnation::replacing(f.home.path(), &f.agent).unwrap();
+        } else {
+            duduclaw_core::employee_incarnation::deleted(f.home.path(), &f.agent).unwrap();
+        }
+        assert_eq!(state(&f).await, State::Suspended);
+        assert!(employee_incarnation(f.home.path(), &f.agent).is_err());
+        duduclaw_core::employee_incarnation::created(f.home.path(), &f.agent).unwrap();
+        refresh_fixture(&f).await;
+        assert_eq!(state(&f).await, State::Suspended);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feature_disable_waits_for_send_and_retains_lease_until_publication() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    let sending = super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+    let home = f.home.path().to_path_buf();
+    let (attempted, waiting) = tokio::sync::oneshot::channel();
+    let disable = tokio::task::spawn_blocking(move || {
+        let path = home.join("config.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let after = before.replace("enabled=true", "enabled=false");
+        let _ = attempted.send(());
+        let _lease = file_change(&path, &before, &after).unwrap();
+        assert!(_lease.is_some());
+        super::super::tests::independent_approval_write(&home);
+        assert!(duduclaw_core::standing_send_lease::acquire(&home, std::time::Duration::ZERO).is_err());
+        // Publication stays inside the lease, just like config_commit.
+        std::fs::write(path, after).unwrap();
+    });
+    waiting.await.unwrap();
+    assert!(!disable.is_finished());
+    drop(sending);
+    disable.await.unwrap();
+    assert_eq!(state(&f).await, State::Suspended);
+    assert!(super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.is_err());
+}
+
+#[tokio::test]
+async fn disable_lease_timeout_commits_fence_before_publication() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    let sending = super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+    let path = f.home.path().join("config.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let after = before.replace("enabled=true", "enabled=false");
+    duduclaw_core::fs_lock::with_lock_deadline(
+        std::time::Instant::now() + std::time::Duration::from_millis(30), || {
+            assert!(file_change(&path, &before, &after).unwrap().is_none());
+        });
+    assert_eq!(state(&f).await, State::Suspended);
+    std::fs::write(&path, after).unwrap();
+    drop(sending);
+    assert!(super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.is_err());
+    std::fs::write(path, before).unwrap();
+    assert!(super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn employee_invalidation_waits_for_send_file_lease() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    let sending = super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+    let home = f.home.path().to_path_buf();
+    let agent = f.agent.clone();
+    let (attempted, waiting) = tokio::sync::oneshot::channel();
+    let invalidate = tokio::task::spawn_blocking(move || {
+        let _ = attempted.send(());
+        duduclaw_core::employee_incarnation::deleted(&home, &agent).unwrap();
+    });
+    waiting.await.unwrap();
+    assert!(!invalidate.is_finished());
+    super::super::tests::independent_approval_write(f.home.path());
+    drop(sending);
+    invalidate.await.unwrap();
+    assert_eq!(state(&f).await, State::Suspended);
+    assert!(employee_incarnation(f.home.path(), &f.agent).is_err());
+    assert!(super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.is_err());
+}
+
+#[tokio::test]
+async fn employee_invalidation_lease_timeout_still_suspends_grant() {
+    let f = Fixture::new(2).await;
+    let rec = f.card(f.payload()).await;
+    verify_and_consume(&f.broker, &rec.id, &ActionGrant::build(&f.agent, "gmail_send_draft", &rec.payload)).await.unwrap();
+    let sending = super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.unwrap();
+    duduclaw_core::fs_lock::with_lock_deadline(
+        std::time::Instant::now() + std::time::Duration::from_millis(30), || {
+            // The connection path exercises core's CLI/auth lifecycle fence
+            // without an unrelated authority-coordinator wait after the timeout.
+            let conn = Connection::open(f.home.path().join("users.db")).unwrap();
+            duduclaw_core::employee_incarnation::retire(&conn, &f.agent).unwrap();
+        });
+    assert_eq!(state(&f).await, State::Suspended);
+    assert!(employee_incarnation(f.home.path(), &f.agent).is_err());
+    drop(sending);
+    assert!(super::super::matcher::recheck_consumed(&f.broker, &rec.id).await.is_err());
+}
