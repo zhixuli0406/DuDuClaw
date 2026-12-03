@@ -168,7 +168,7 @@ describe('task decisions and questions', () => {
         throw new Error(`Unexpected RPC: ${method}`);
       });
       show();
-      expect(await screen.findByText('Task status is unavailable.')).toBeInTheDocument();
+      expect(await screen.findByText('Task status is temporarily unavailable.')).toBeInTheDocument();
       expect(screen.queryByText(task.title)).toBeNull();
       expect(document.querySelector('img')).toBeNull();
       expect(screen.queryByRole('button')).toBeNull();

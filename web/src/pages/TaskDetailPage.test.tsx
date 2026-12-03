@@ -144,6 +144,7 @@ describe('TaskDetailPage — 等你決定 (WP-A §2-6)', () => {
     await waitFor(() =>
       expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
         task_id: 'task-aaaa1111',
+        expected_updated_at: TASK.updated_at,
         action: 'retry',
         note: '',
       }),
@@ -227,6 +228,7 @@ describe('TaskDetailPage — 想一想 plan-first (I-1c)', () => {
     await waitFor(() =>
       expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
         task_id: 'task-aaaa1111',
+        expected_updated_at: TASK.updated_at,
         action: 'retry',
         note: '',
       }),
@@ -346,11 +348,16 @@ describe('TaskDetailPage — I-2c goal-loop merge: needs_human take-over', () =>
     mockWsClient.call.mockResolvedValue({ tasks: [NEEDS_HUMAN_GOAL], agents: AGENTS, events: [], comments: [] });
     useTasksStore.setState({ tasks: [NEEDS_HUMAN_GOAL], comments: {}, activities: [], loading: false });
     renderAt('task-aaaa1111');
-    mockWsClient.call.mockResolvedValueOnce({ ok: true, message: 'taken over', task: NEEDS_HUMAN_GOAL });
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'tasks.list') return { tasks: [NEEDS_HUMAN_GOAL] };
+      if (method === 'tasks.goal_decide') return { ok: true, message: 'taken over', task: NEEDS_HUMAN_GOAL };
+      return { agents: AGENTS, events: [], comments: [] };
+    });
     await user.click(screen.getByRole('button', { name: "I'll take over" }));
     await waitFor(() =>
       expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
         task_id: 'task-aaaa1111',
+        expected_updated_at: NEEDS_HUMAN_GOAL.updated_at,
         action: 'takeover',
         note: '',
       }),

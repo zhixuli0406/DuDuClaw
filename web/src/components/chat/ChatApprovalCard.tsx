@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
 import { Badge, Button, Skeleton, Textarea } from '@/components/mds';
 import { api, type ApprovalItem, type OwnerApprovalCard, type StandingSendRequest } from '@/lib/api';
@@ -156,7 +156,7 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
     </p>
     {card.decided_by_display && <p className="mt-1 text-xs text-muted-foreground">{card.decided_by_display}{card.decided_at && Number.isFinite(Date.parse(card.decided_at)) && <> · {intl.formatDate(card.decided_at, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</>}</p>}
     {active && !terminal && <span className="sr-only" aria-live="polite" aria-atomic="true">{t('minutes', { minutes: Math.max(0, Math.ceil((deadline - now) / 60000)) })}</span>}
-    {view.owner && !terminal && !editing && <ApprovalDisplay display={view.card.display} />}
+    {view.owner && !terminal && !editing && <ApprovalDisplay display={view.card.display} disabled={busy || readFailed} />}
     {error && status === 'pending' && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
     {readFailed && <div className="mt-2 space-y-2"><p role="alert">{t('loadError')}</p><Button variant="outline" className="min-h-11" disabled={busy} onClick={() => void refresh()}>{t('retry')}</Button></div>}
     {!terminal && active && <div className="mt-3 space-y-2">
@@ -174,7 +174,7 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
   </section>;
 }
 
-function ApprovalDisplay({ display }: { display: OwnerApprovalCard['display'] }) {
+function ApprovalDisplay({ display, disabled }: { display: OwnerApprovalCard['display']; disabled: boolean }) {
   const intl = useIntl();
   const t = (key: string, values?: Record<string, string | number>) => intl.formatMessage({ id: `webchat.card.${key}` }, values);
   return <div className="mt-3 space-y-2 text-sm">
@@ -185,13 +185,24 @@ function ApprovalDisplay({ display }: { display: OwnerApprovalCard['display'] })
       if (key === 'fields' && Array.isArray(value)) return <dl key={key} className="space-y-1">{value.map((field, index) => field && typeof field === 'object' && 'label' in field
         ? <div key={index}><dt className="text-muted-foreground">{field.label}</dt><dd className="whitespace-pre-wrap">{field.value}</dd></div> : null)}</dl>;
       if (typeof value !== 'string') return null;
-      if (key === 'body_preview') return <div key={key}><p className="line-clamp-3 whitespace-pre-wrap">{value}</p><details><summary className="cursor-pointer rounded-md focus-visible:ring-3 focus-visible:ring-ring/50">{t('preview')}</summary><p className="mt-2 whitespace-pre-wrap">{value}</p></details></div>;
+      if (key === 'body_preview') return <div key={key}><p className="line-clamp-3 whitespace-pre-wrap">{value}</p><ApprovalDisclosure disabled={disabled} label={t('preview')}><p className="mt-2 whitespace-pre-wrap">{value}</p></ApprovalDisclosure></div>;
       // Render only explicit public labels, never internal payload keys or IDs.
       if (!['account', 'from', 'to', 'cc', 'bcc', 'subject', 'space', 'message', 'text', 'text_display', 'title', 'name', 'path', 'file_name', 'destination_name', 'preview', 'rename_before', 'rename_after', 'model'].includes(key)) return null;
       const recipients = ['to', 'cc', 'bcc'].includes(key) ? value.split('；').filter(Boolean) : [];
       return <div key={key} className="grid grid-cols-1 gap-1 sm:grid-cols-3"><span className="text-muted-foreground">{t(`field.${key}`)}</span><div className="min-w-0 whitespace-pre-wrap sm:col-span-2">{recipients.length > 3 ? <>
-        <span>{recipients.slice(0, 3).join('；')}</span><details><summary className="cursor-pointer rounded-md focus-visible:ring-3 focus-visible:ring-ring/50">{t('moreRecipients', { count: recipients.length - 3 })}</summary>{recipients.slice(3).map((recipient, index) => <p key={index}>{recipient}</p>)}</details>
+        <span>{recipients.slice(0, 3).join('；')}</span><ApprovalDisclosure disabled={disabled} label={t('moreRecipients', { count: recipients.length - 3 })}>{recipients.slice(3).map((recipient, index) => <p key={index}>{recipient}</p>)}</ApprovalDisclosure>
       </> : value}</div></div>;
     })}
+  </div>;
+}
+
+function ApprovalDisclosure({ label, children, disabled }: { label: string; children: ReactNode; disabled: boolean }) {
+  const [open, setOpen] = useState(false);
+  const contentId = useId();
+  return <div>
+    <button type="button" disabled={disabled} aria-expanded={open} aria-controls={contentId}
+      className="cursor-pointer rounded-md focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+      onClick={() => setOpen(value => !value)}>{label}</button>
+    <div id={contentId} hidden={!open}>{children}</div>
   </div>;
 }

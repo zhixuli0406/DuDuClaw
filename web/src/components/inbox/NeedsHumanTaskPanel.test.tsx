@@ -21,7 +21,10 @@ const task = {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mockWsClient.call.mockResolvedValue({});
+  mockWsClient.call.mockImplementation(async (method: string) => {
+    if (method === 'tasks.list') return { tasks: [task] };
+    return {};
+  });
 });
 
 describe('<NeedsHumanTaskPanel> WP-F changes tab', () => {
@@ -102,6 +105,7 @@ describe('<NeedsHumanActions> optional retry note (WP-10B)', () => {
 
     expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
       task_id: 'task-1',
+      expected_updated_at: task.updated_at,
       action: 'retry',
       note: 'please check the API key first',
     });
@@ -116,6 +120,7 @@ describe('<NeedsHumanActions> optional retry note (WP-10B)', () => {
 
     expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
       task_id: 'task-1',
+      expected_updated_at: task.updated_at,
       action: 'retry',
       note: '',
     });
@@ -129,6 +134,7 @@ describe('<NeedsHumanActions> optional retry note (WP-10B)', () => {
 
     expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
       task_id: 'task-1',
+      expected_updated_at: task.updated_at,
       action: 'done',
       note: '',
     });

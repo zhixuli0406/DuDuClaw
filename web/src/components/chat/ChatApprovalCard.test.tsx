@@ -88,8 +88,10 @@ describe('owner confirmation card', () => {
     const user = userEvent.setup();
     show();
     await submit();
-    await user.tab(); // Native preview disclosure.
+    await user.tab(); // Preview disclosure.
     expect(screen.getByText('View message')).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'View message' })).toHaveAttribute('aria-expanded', 'true');
     await user.tab();
     expect(await submit()).toHaveFocus();
     await user.tab();
