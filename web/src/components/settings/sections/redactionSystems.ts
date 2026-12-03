@@ -101,7 +101,7 @@ export function buildEgressPatch(
  *  non-built-in data source's derived key(s). Anything left over is a
  *  leftover from before this registry-driven UI existed. */
 export function attributedEgressKeys(dataSources: readonly RedactionDataSource[]): Set<string> {
-  const keys = new Set<string>([ODOO_EGRESS_KEY, ODOO_LEGACY_EGRESS_KEY]);
+  const keys = new Set<string>([ODOO_EGRESS_KEY, ODOO_LEGACY_EGRESS_KEY, ...QUERY_RESTORE_KEYS.db, ...QUERY_RESTORE_KEYS.odoo]);
   for (const s of dataSources) {
     if (s.builtin) continue;
     for (const k of deriveCustomEgressKeys(s.tools)) keys.add(k);
@@ -355,4 +355,27 @@ export function customSourceSmokeTestParams(
   const tool = (form.tools[0] ?? '').replace(/\*+$/, '');
   const args: Record<string, string> = form.tableMode === 'from_arg' ? { [form.tableArg.trim() || 'table']: '' } : {};
   return { tool, args };
+}
+
+// Exact native read-only tools; keep in sync with USER_SUPPLIED_RESTORE_TOOLS.
+export const QUERY_RESTORE_KEYS = {
+  db: ['db_select', 'db_query'],
+  odoo: ['odoo_search', 'odoo_partner_search', 'odoo_crm_leads', 'odoo_sale_orders', 'odoo_invoice_list'],
+} as const;
+
+export function queryRestoreEnabled(rules: Record<string, RedactionEgressRule>, keys: readonly string[]): boolean {
+  return keys.every((key) => rules[key]?.restore_args === 'user_supplied');
+}
+
+export function buildQueryRestorePatch(keys: readonly string[], enabled: boolean, form: 'original' | 'normalized', rules: Record<string, RedactionEgressRule>) {
+  return Object.fromEntries(keys.map((key) => [key, {
+    restore_args: enabled ? 'user_supplied' as const : 'deny' as const,
+    restore_form: form,
+    audit_reveal: rules[key]?.audit_reveal ?? false,
+  }]));
+}
+
+const COMMON_PRIVATE_FIELDS = new Set(['phone', 'mobile', 'cell', 'tel', 'telephone', '手機', '電話', '行動電話', 'email', 'e_mail', 'mail', '信箱', '電子郵件', 'id_number', 'national_id', '身分證', '身分證字號']);
+export function possiblePrivateColumns(tables: readonly { columns: readonly { name: string }[] }[]): string[] {
+  return [...new Set(tables.flatMap((table) => table.columns.map((column) => column.name).filter((name) => COMMON_PRIVATE_FIELDS.has(name.toLowerCase()))))];
 }

@@ -5280,6 +5280,20 @@ export interface RedactionConsistencyResult {
   consistency: RedactionConsistency;
 }
 
+export interface RedactionCheckCounts {
+  checks: number;
+  residual: number;
+  canary: number;
+  unredacted_tool_results: number;
+}
+export interface RedactionModelChecks {
+  last_24_hours: RedactionCheckCounts;
+  last_7_days: RedactionCheckCounts;
+  recent: Array<{ ts: string; agent_id: string; source: string | null; tool: string | null; event: string; residual: number; canary: number; action: string | null }>;
+  banner: { active: boolean; incident_id: string | null };
+  coverage: 'retained_audit_files';
+}
+
 export type RedactionRestoreArgs = 'restore' | 'user_supplied' | 'passthrough' | 'deny';
 
 export interface RedactionEgressRule {
@@ -10162,6 +10176,17 @@ export const api = {
     kokoroInstall: () => client.call('voice.kokoro_install') as Promise<{ started: boolean }>,
   },
   redaction: {
+    canaries: {
+      list: () => client.call('redaction.canaries.list') as Promise<{ values: string[] }>,
+      set: (values: string[]) => client.call('redaction.canaries.set', { values }) as Promise<{ ok: boolean; count: number }>,
+      acknowledge: (incident_id: string) => client.call('redaction.canaries.acknowledge', { incident_id }) as Promise<{ ok: boolean }>,
+    },
+    modelChecks: {
+      summary: () => client.call('redaction.model_checks.summary') as Promise<RedactionModelChecks>,
+    },
+    keys: {
+      rotate: (subject: string, step_up_csrf: number[]) => client.call('redaction.keys.rotate', { subject, step_up_csrf }) as Promise<{ ok: boolean; subject: string; generation: number }>,
+    },
     consistency: {
       get: () => client.call('redaction.consistency.get') as Promise<RedactionConsistencyState>,
       set: (fields: RedactionConsistencyInput) =>
