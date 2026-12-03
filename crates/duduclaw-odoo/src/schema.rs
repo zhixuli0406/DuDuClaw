@@ -136,6 +136,20 @@ pub struct SchemaScanStatus {
     pub diff: Option<SchemaDiff>,
 }
 impl SchemaSnapshot {
+    /// Human labels only; missing or technical labels must never leak identifiers.
+    pub fn field_label(&self, model: &str, field: &str) -> &str {
+        self.models.iter().find(|m| m.model == model)
+            .and_then(|m| m.fields.iter().find(|f| f.name == field))
+            .filter(|f| !f.label_flagged && !f.label.trim().is_empty() && f.label != f.name)
+            .map(|f| f.label.as_str()).unwrap_or("（欄位名稱無法取得）")
+    }
+
+    pub fn model_label(&self, model: &str) -> &str {
+        self.models.iter().find(|m| m.model == model)
+            .filter(|m| !m.label_flagged && !m.name.trim().is_empty() && m.name != m.model)
+            .map(|m| m.name.as_str()).unwrap_or("（資料表名稱無法取得）")
+    }
+
     pub fn summary(&self) -> SnapshotSummary {
         SnapshotSummary {
             scanned_at: self.scanned_at.clone(),
@@ -1410,6 +1424,21 @@ mod tests {
             truncation_reasons: Vec::new(),
         }
     }
+    #[test]
+    fn schema_card_label_lookup_never_falls_back_to_identifiers() {
+        let mut data = snapshot("19");
+        data.models.push(model("res.partner", &["name"]));
+        data.models[0].name = "聯絡人".into();
+        data.models[0].fields[0].label = "姓名".into();
+        assert_eq!(data.model_label("res.partner"), "聯絡人");
+        assert_eq!(data.field_label("res.partner", "name"), "姓名");
+        assert_eq!(data.field_label("res.partner", "x_secret"), "（欄位名稱無法取得）");
+        data.models[0].fields[0].label = "name".into();
+        assert_eq!(data.field_label("res.partner", "name"), "（欄位名稱無法取得）");
+        data.models[0].label_flagged = true;
+        assert_eq!(data.model_label("res.partner"), "（資料表名稱無法取得）");
+    }
+
     fn test_home() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "odoo-schema-{}-{}",

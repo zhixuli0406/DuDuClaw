@@ -12,6 +12,8 @@ DuDuClaw lets AI employees read and write data in your ERP / CRM directly. The t
 | **Twenty** | Open-source CRM | 📋 Planned | CRM scenarios (leads / opportunities / contacts) | Same as above |
 | Other REST/JSON-RPC ERPs | — | 📋 Under evaluation | Extensible via the planned `ErpConnector` contract (ADR-004, not implemented yet) | Would be built into the contract |
 
+Odoo confirmation cards use field labels (Traditional Chinese when provided by Odoo) and actual record names, summarize relation changes, and show neutral text when a label or name is unavailable.
+
 ## Talking points for sales
 
 **When a prospect says "Odoo only fits small and mid-size companies — we're bigger than that":**
