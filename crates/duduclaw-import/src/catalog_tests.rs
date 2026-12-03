@@ -347,7 +347,7 @@ fn sr5r3_import_refuses_approvals_with_an_extra_column() {
         let file = store(schema, "ALTER TABLE approvals ADD COLUMN planted_column TEXT;");
         assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, v1.87 owner edit replies)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, v1.87 owner edit replies, v1.87 security fixes)"), "{message}");
         assert!(message.contains("changed table approvals"), "{message}");
     }
     // Half-upgraded: v1.80.x plus the incarnation column with a different type.
@@ -471,7 +471,7 @@ fn v186_import_approvals_discards_source_execution_result() {
 
 #[test]
 fn v187_import_approvals_discards_owner_decisions() {
-    for catalog in [APPROVALS_V187, APPROVALS_V187_W6, APPROVALS_V187_B5] {
+    for catalog in [APPROVALS_V187, APPROVALS_V187_W6, APPROVALS_V187_SECURITY] {
         assert_eq!(detected(catalog, Store::Approvals, None).version, SchemaVersion::V180);
         let file = store(catalog,
             "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)
@@ -483,6 +483,12 @@ fn v187_import_approvals_discards_owner_decisions() {
             conn.execute_batch("INSERT INTO approval_turn_origins(approval_id,session_id,turn_id)
                 VALUES ('SECRET-APPROVAL','SECRET-SESSION','SECRET-TURN');
                 PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+        if catalog == APPROVALS_V187_SECURITY {
+            Connection::open(file.path()).unwrap().execute_batch("INSERT INTO chat_admin_cards
+                (card_id,approval_id,purpose,user_id,channel,account,principal,dm,message_id,digest,tier,valid_until,status,sent_at,proof_id)
+                VALUES ('SECRET-CARD','SECRET-APPROVAL','rm028','SECRET-USER','telegram',
+                    'bot','principal','dm','42','digest','owner','later','live','now','SECRET-PROOF');").unwrap();
         }
         let proposals = extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).unwrap();
         assert_eq!(proposals.len(), 1);
@@ -634,7 +640,7 @@ fn migration_v187_chat_link_catalog_matches_auth_migration() {
 
 #[test]
 fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
-    for schema in [include_str!("users-v187.sql"), USERS_V187_W5] {
+    for schema in [include_str!("users-v187.sql"), USERS_V187_SECURITY] {
     assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);
     let file=store(schema,"INSERT INTO users(id,email,display_name,password_hash,role,created_at,updated_at)
         VALUES('owner','owner@example.com','Owner','PASSWORD-CANARY','admin','now','now');
@@ -647,8 +653,13 @@ fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
         INSERT INTO chat_link_handshakes(id,user_id,channel,code_digest,session_hash,status,expires_at,created_at)
         VALUES('HANDSHAKE-CANARY','owner','telegram',X'0102','SESSION-CANARY','waiting',100,1);
         INSERT INTO chat_link_attempts VALUES(X'0304',1,1,0);");
+    if schema == USERS_V187_SECURITY {
+        Connection::open(file.path()).unwrap().execute_batch("INSERT INTO channel_identities
+            (user_id,channel,channel_user_id,verified,created_at,proof_id)
+            VALUES('owner','telegram','123',1,'now','PROOF-CANARY');").unwrap();
+    }
     let proposals=extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).unwrap();
-    assert_eq!(proposals.len(),1);
+    assert_eq!(proposals.len(), if schema == USERS_V187_SECURITY { 2 } else { 1 });
     assert_eq!(proposals[0].category,C::User);
     assert!(!serde_json::to_string(&proposals).unwrap().contains("CANARY"));
     let conn=Connection::open(file.path()).unwrap();

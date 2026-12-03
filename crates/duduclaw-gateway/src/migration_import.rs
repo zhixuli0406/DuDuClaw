@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(conn.query_row("SELECT execution_result FROM approvals WHERE id=?1", [&id],
             |r| r.get::<_, String>(0)).unwrap(), execution_result.to_string());
         conn.execute("INSERT INTO chat_admin_cards VALUES ('card',?1,'rm143',?2,'telegram',
-            'source-bot','123456789','123456789','42','digest','T2','later','consumed','now')", params![id, user]).unwrap();
+            'source-bot','123456789','123456789','42','digest','T2','later','consumed','now','CHAT-PROOF-CANARY')", params![id, user]).unwrap();
         conn.execute("INSERT INTO chat_admin_decisions VALUES (?1,'card',?2,'telegram','totp',1,'digest',1,'now')",
             params![id, user]).unwrap();
         // v1.87 grants/uses are local authority just like the RM-143 ledger.
@@ -604,10 +604,11 @@ mod tests {
         conn.execute_batch("INSERT INTO standing_send_grants(
             grant_id,owner_user_id,agent_id,tool,sender_account,source_kind,source_id,
             source_revision_hash,recipients_json,subject_mode,subject_value,daily_cap,
-            created_from_approval_id,created_at,expires_at,state,policy_revision)
+            created_from_approval_id,created_at,expires_at,state,policy_revision,mail_binding_json,employee_incarnation)
             VALUES('STANDING-GRANT-CANARY','owner','sales','mail_send','sender','cron','job',
                 'revision','[\"private@example.com\"]','exact','subject',1,'approval',
-                '2026-12-02T00:00:00Z','2026-12-03T00:00:00Z','active','policy');
+                '2026-12-02T00:00:00Z','2026-12-03T00:00:00Z','active','policy',
+                'MAIL-BINDING-CANARY','EMPLOYEE-INCARNATION-CANARY');
             INSERT INTO standing_send_uses(use_id,grant_id,epoch,approval_id,run_id,
                 payload_digest,day_bucket,outcome,used_at)
             VALUES('STANDING-USE-CANARY','STANDING-GRANT-CANARY',1,'approval','run',
@@ -629,10 +630,14 @@ mod tests {
         assert!(!encoded.contains("SOURCE-EXECUTION-RESULT"));
         assert!(!encoded.contains("STANDING-GRANT-CANARY"));
         assert!(!encoded.contains("STANDING-USE-CANARY"));
+        assert!(!encoded.contains("MAIL-BINDING-CANARY"));
+        assert!(!encoded.contains("EMPLOYEE-INCARNATION-CANARY"));
         assert!(!encoded.contains("private@example.com"));
         assert!(!encoded.contains("TURN-SESSION-CANARY"));
         assert!(!encoded.contains("TURN-ID-CANARY"));
         assert!(!encoded.contains("approval_turn_origins"));
+        assert!(!encoded.contains("CHAT-PROOF-CANARY"));
+        assert!(!encoded.contains("proof_id"));
         assert!(!encoded.contains("OWNER-EDIT-ACCOUNT-CANARY"));
         assert!(!encoded.contains("owner_edit_replies"));
         let proposals: Vec<duduclaw_migration::import_manifest::PendingProposal> =
@@ -672,6 +677,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
 
         let path=home.path().join("sessions.db");
@@ -701,6 +707,7 @@ mod tests {
         let expected=Connection::open_in_memory().unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/users-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/users-incarnation-v187.sql")).unwrap();
+        expected.execute_batch("ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;").unwrap();
         assert_eq!(schema(&actual),schema(&expected));
         let upgraded_home=tempfile::tempdir().unwrap();
         let upgraded_path=upgraded_home.path().join("users.db");
@@ -751,6 +758,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql")).unwrap();
         assert_eq!(schema(&fresh), schema(&expected));
         for catalog in [include_str!("../../duduclaw-import/src/approvals-v1793.sql"),
             include_str!("../../duduclaw-import/src/approvals-v180.sql"),
