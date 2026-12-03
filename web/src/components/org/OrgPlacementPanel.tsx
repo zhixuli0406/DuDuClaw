@@ -44,6 +44,7 @@ export interface PlacementDraft {
 }
 
 interface Props {
+  selfCreatedOwner?: string;
   agent: PlacementAgent;
   agents: ReadonlyArray<PlacementAgent>;
   isAdmin: boolean;
@@ -75,7 +76,7 @@ type Confirm =
   | { state: 'failed'; code: string | null }
   | { state: 'ready'; placement: OrgPlacement; base: string; review?: ReachReview; reachChanged?: boolean };
 
-export function OrgPlacementPanel({ agent, agents, isAdmin, pending, draft, onChanged, onRefresh }: Props) {
+export function OrgPlacementPanel({ agent, agents, isAdmin, pending, draft, onChanged, onRefresh, selfCreatedOwner }: Props) {
   const intl = useIntl();
   const t = useCallback(
     (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values),
@@ -373,6 +374,8 @@ export function OrgPlacementPanel({ agent, agents, isAdmin, pending, draft, onCh
         {t('orgEdit.title')}
         {showNew && <Badge variant="outline">{t('nav.badge.new')}</Badge>}
       </h4>
+
+      {selfCreatedOwner && <p role="note" className="text-sm text-muted-foreground">{t('org.personEdit.selfCreated', { owner: selfCreatedOwner })}</p>}
 
       <div className="space-y-1.5">
         <label htmlFor={ids.mgr} className="text-xs font-medium text-muted-foreground">
