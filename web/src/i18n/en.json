@@ -13085,6 +13085,7 @@
   "webchat.card.retry": "Retry",
   "webchat.card.unknown": "This card type is not supported yet.",
   "webchat.card.approvalLabel": "Your confirmation is needed: {summary}",
+  "webchat.card.approvalActions": "Confirmation actions",
   "webchat.card.busy": "Submitting…",
   "webchat.card.queued": "Queued to send",
   "webchat.card.approved": "Submitted",
