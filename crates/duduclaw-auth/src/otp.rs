@@ -189,9 +189,17 @@ pub(crate) fn generate_numeric_code() -> String {
 /// Shared by member revoke, admin unbind and binding downgrade/reassignment.
 /// Runs inside the identity write transaction; reuse the normal session epoch.
 fn revoke_channel_authority(conn: &rusqlite::Connection, user: &str, channel: &str, principal: &str) -> Result<(), String> {
-    conn.execute("UPDATE otp_challenges SET consumed=1
-        WHERE user_id=?1 AND channel=?2 AND channel_user_id=?3 AND consumed=0",
-        params![user, channel, principal]).map_err(|e| e.to_string())?;
+    revoke_channels_authority(conn, user, &[(channel, principal)])
+}
+
+/// Revoke multiple exact bindings in one user's write transaction, bumping the
+/// session epoch only once. Single revoke and policy disable share this path.
+pub(crate) fn revoke_channels_authority(conn: &rusqlite::Connection, user: &str, channels: &[(&str, &str)]) -> Result<(), String> {
+    for (channel, principal) in channels {
+        conn.execute("UPDATE otp_challenges SET consumed=1
+            WHERE user_id=?1 AND channel=?2 AND channel_user_id=?3 AND consumed=0",
+            params![user, channel, principal]).map_err(|e| e.to_string())?;
+    }
     conn.execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [user])
         .map_err(|e| e.to_string())?;
     // Pending first-factor and handshake state must not restore revoked trust.
@@ -663,6 +671,17 @@ impl UserDb {
             params![user_id, target.channel, target.channel_user_id, epoch], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         if !current { return Ok(None); }
+        // Recheck provenance and effective policy under the same write lock as
+        // challenge issuance. Legacy/incomplete handshake proofs are included;
+        // admin-prefilled bindings and Admin users do not depend on this toggle.
+        let member_self_linked: bool = tx.query_row("SELECT i.proof_method IS 'chat_handshake' AND u.role != 'admin'
+            FROM channel_identities i JOIN users u ON u.id=i.user_id
+            WHERE i.user_id=?1 AND i.channel=?2 AND i.channel_user_id=?3",
+            params![user_id, target.channel, target.channel_user_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if member_self_linked && !crate::chat_link::read_member_policy(&tx)?.enabled {
+            return Ok(None);
+        }
         tx.execute(
             "INSERT INTO otp_challenges
                 (id, user_id, code_hash, channel, channel_user_id, created_at, expires_at, attempts, consumed)

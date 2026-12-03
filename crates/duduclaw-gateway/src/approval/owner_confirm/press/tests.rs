@@ -315,19 +315,28 @@ async fn owner_eligibility_rechecked_after_decision_lock_wait() {
 async fn revoked_proof_cannot_revive_old_cards_but_new_proof_cards_work() {
     use duduclaw_auth::chat_link;
     for channel in ["telegram", "googlechat"] {
-        for action in ["member", "admin"] {
+        for action in ["member", "admin", "policy"] {
             let mut f = PressFixture::new(channel).await;
             let admin = f.f.db.create_user("admin@example.com", "Admin", "test-password", duduclaw_auth::UserRole::Admin).unwrap();
             chat_link::set_member_policy(&f.f.db, &admin.id, admin.credential_epoch, 0, true, true).unwrap();
             if action == "member" {
                 assert!(f.f.db.clear_approval_proof(&f.f.uid, channel, &f.receipt.principal).unwrap());
-            } else {
+            } else if action == "admin" {
                 assert!(f.f.db.unbind_channel_identity_authorized(&f.f.uid, channel, &f.receipt.principal, &admin.id).unwrap());
+            } else {
+                let update = chat_link::set_member_policy(&f.f.db, &admin.id, admin.credential_epoch, 1, false, false).unwrap();
+                assert_eq!(update.revoked_members, 1);
+                assert_eq!(update.revoked_user_ids, vec![f.f.uid.clone()]);
             }
+            assert!(!super::super::deliver::receipt_identity(f.f.home.path(), &f.row, &f.receipt));
+            for act in ["ok", "no", "edit"] { f.refused(act).await; }
             let home = f.f.home.path().to_path_buf();
             let user = f.f.uid.clone();
             tokio::task::spawn_blocking(move || receipts::retire_revoked_proofs(&home, &user)).await.unwrap().unwrap();
             assert_eq!(receipts::owner_in_connection(&*f.f.broker.store.conn.lock().await, &f.receipt.card_id).unwrap().status, "retired");
+            if action == "policy" {
+                chat_link::set_member_policy(&f.f.db, &admin.id, admin.credential_epoch, 2, true, true).unwrap();
+            }
             let handshake = chat_link::start(&f.f.db, &f.f.uid, channel, "new-session").unwrap();
             assert_eq!(chat_link::match_code(&f.f.db, channel, &chat_link::parse_code(&handshake.code).unwrap(),
                 &f.receipt.principal, &f.receipt.account, &f.receipt.dm, "Member", true).unwrap(), chat_link::MatchOutcome::Matched);
