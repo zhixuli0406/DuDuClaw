@@ -328,6 +328,11 @@ export function GeneralTab() {
                 checked={ownChannelHistory}
                 onChange={setOwnChannelHistory}
               />
+              {ownChannelHistory && (
+                <div className="px-4 py-3 text-sm text-amber-800 dark:text-amber-200" role="status">
+                  {intl.formatMessage({ id: 'settings.general.ownChannelHistory.risk' })}
+                </div>
+              )}
               <RowSwitch
                 label={intl.formatMessage({ id: 'settings.general.persistProcess' })}
                 description={intl.formatMessage({ id: 'settings.general.persistProcess.help' })}

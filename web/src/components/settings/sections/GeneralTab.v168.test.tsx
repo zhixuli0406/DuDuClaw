@@ -106,6 +106,17 @@ describe('<GeneralTab> v1.87 controls', () => {
     expect(screen.queryByRole('switch', { name: 'Show my messaging conversations' })).not.toBeInTheDocument();
     expect(screen.queryByRole('switch', { name: 'Save WebChat work process' })).not.toBeInTheDocument();
   });
+
+  it('shows the own-history risk notice and saves re-enabling through config update', async () => {
+    configMock.mockResolvedValue({ config: '[people]\nown_channel_history = false\n' });
+    renderWithProviders(<GeneralTab />);
+    const historySwitch = await screen.findByRole('switch', { name: 'Show my messaging conversations' });
+    expect(screen.queryByText(/Turning it back on restores eligible employees/)).not.toBeInTheDocument();
+    await userEvent.click(historySwitch);
+    expect(await screen.findByText(/Turning it back on restores eligible employees/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateConfigMock).toHaveBeenCalledWith({ people: { own_channel_history: true } }));
+  });
 });
 
 describe('<GeneralTab> memory language (RM-178)', () => {

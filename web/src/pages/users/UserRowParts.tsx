@@ -220,6 +220,11 @@ export function IdentityChips({
           );
         })
       )}
+      {Array.isArray(state) && state.length > 0 && (
+        <span className="basis-full text-xs text-muted-foreground">
+          {intl.formatMessage({ id: 'users.channelIdentity.historyNotice' })}
+        </span>
+      )}
       <button
         type="button"
         data-stop-row-nav

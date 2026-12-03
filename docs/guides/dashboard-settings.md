@@ -11,6 +11,11 @@ Admins can open **Settings → Advanced → Org chart** to choose what ordinary 
 
 Missing or unreadable settings use `own`. Reload before retrying if another administrator changed the settings. If saving succeeds but the result audit fails, the card shows a warning; notify an administrator to check the audit log.
 
+## Own messaging conversation history (v1.87.0)
+
+In **Settings → General**, Admins can control **Show my messaging conversations**. It is on by default. When enabled, a directly bound employee can read their own one-to-one messaging-app conversation with AI employees in Conversation history, for messages from after the binding, and can continue in WebChat. Group conversations are excluded. Turning it off disables this personal-history view and continuation. Turning it back on restores access for eligible employees; read the risk notice shown with the switch. Missing, unreadable or invalid settings fail closed. Changes are saved through the normal audited configuration commit path.
+
+When binding an employee's chat identity on the Members page, the dialog and bound identity row explain that the employee will be able to read their own post-binding direct messages and continue in WebChat. Confirm that the account belongs to that employee. This does not include group conversations.
 
 ## Actions requiring confirmation (v1.87.0)
 
