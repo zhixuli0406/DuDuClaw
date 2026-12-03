@@ -6850,6 +6850,11 @@ fn agent_file_guard_decision(
                 return None;
             };
             let sentinel = duduclaw_core::check_bash_command(command, &home);
+            let sentinel = if sentinel.is_allowed() {
+                duduclaw_core::agent_guard::check_bash_private_read(command, &home)
+            } else {
+                sentinel
+            };
             if !sentinel.is_allowed() {
                 sentinel
             } else {

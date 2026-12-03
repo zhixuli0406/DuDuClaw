@@ -344,7 +344,7 @@ Unix 子行程仍有自己的行程群組，並限制 CPU 120 秒、單一檔案
 
 ## 守衛 1，`agent-file-guard`（PreToolUse，Rust）
 
-`duduclaw hook agent-file-guard` 是真正的子命令而不是 shell 腳本，所以 macOS／Linux／Windows 行為一致。Gateway 以 matcher `Write|Edit|MultiEdit|NotebookEdit|Bash` 把它註冊進 `<agent_dir>/.claude/settings.json`，每次開機重新註冊（`agent_hook_installer`），並且是合併進操作者既有設定，不是整份覆寫。
+`duduclaw hook agent-file-guard` 是真正的子命令而不是 shell 腳本，所以 macOS／Linux／Windows 行為一致。Gateway 以 matcher `Write|Edit|MultiEdit|NotebookEdit|Read|Bash` 把它註冊進 `<agent_dir>/.claude/settings.json`，每次開機重新註冊（`agent_hook_installer`），並且是合併進操作者既有設定，不是整份覆寫。
 
 Grok 員工的這兩個守門來自另一個檔案。DuDuClaw 啟動 Grok 時會關掉 Grok 的 Claude 相容 hook 讀取（作業系統使用者自己 `~/.claude/settings.json` 的 hook 因此不會在員工的回合裡執行），Grok 也就不再讀 `<agent_dir>/.claude/settings.json`。所以每次啟動 Grok 前，gateway 會把 `agent-file-guard` 與 `data-file-guard` 兩個條目原樣寫進 Grok 的專案 hook 目錄 `<cwd>/.grok/hooks/duduclaw-guards-<員工>.json`；Grok 會把 matcher 裡的 Claude 工具名稱對應到自己的工具，並以 Claude 的 `tool_name`／`tool_input` 欄位把輸入交給 hook。每位員工各一個檔，共用借用工作目錄的團隊成員不會互相蓋掉身分；每位成員都會載入那裡所有的檔，任何一個拒絕就擋下。有員工目錄而檔案寫不進去的那次啟動會被拒絕。在員工自己的目錄裡，`.grok/` 屬於凍結的 runtime 設定目錄，員工改不了；員工目錄之外借用的工作目錄沒有凍結，員工若在那裡有寫入權限，可以自己加 hook 檔。
 
@@ -381,6 +381,8 @@ Hook 依序從這些地方取得資料目錄：`--home`（只認絕對路徑）�
 這是減速帶，不是隔離。真正的隔離是不給 agent Bash；限制列在「這些守衛沒有涵蓋什麼」。
 
 Live fork（`fork_run`）從另一側守住同一批檔案：分支可以讀 agent 的結構檔，但把分支採用回 agent 目錄時，絕不會用分支的版本覆蓋上層的 `SOUL.md`、`CONTRACT.toml`、`agent.toml`、`.mcp.json`、`.claude/` 或其他 agent 結構檔。
+
+**去識別化私有檔案。** 員工 CLI 的 PreToolUse 守門會拒絕 `Read` 讀取 `<home>/redaction/` 下的任何檔案，包含 `keys/`、`org/`、`vault.db`、`audit.jsonl`、`canaries.toml` 與 `profiles/`；自訂規則仍可透過 RPC 管理。守門以路徑元件比對原始路徑與解析後的位置，`.`、`..` 和既有符號連結不能繞過 Read 規則；無法解析或有歧義的路徑會被拒絕，`redaction-notes/x.md` 則不會誤擋。Bash 在寫入檢查之前，會拒絕任何提到 `redaction/keys`、`redaction/org`、`redaction/vault.db` 或 `redaction/canaries`（含 `canaries.toml`）的指令，唯讀指令也一樣。文字檢查會統一路徑分隔符與大小寫，以完整路徑元件比對。這是減速帶：用變數或其他 shell 運算組出的路徑，以及相對路徑的符號連結別名，仍可能繞過；需要強保護的員工請不要開放 Bash。gateway 與 MCP 子行程自己讀取這些檔案不經過員工 hook，因此不受影響。
 
 ## 守衛 2，`data-file-guard`（PreToolUse，Rust，RFC-23 §14.4）
 
@@ -676,7 +678,7 @@ v1.76 之前，dashboard 的 WebSocket 連線一直沿用握手時讀到的角�
 - **Bash 通道也會誤擋一些無害的指令。** 受檢位置上的路徑解析失敗時一律拒絕，即使路徑在資料目錄以外；懸空的符號連結即使指向資料目錄以外也會被拒絕。
 - **只限操作者的記憶指令靠減速帶與核准把關，不是沙箱。** `memory forget-source` 與 `memory migrate-namespace` 的 Bash 規則擋不住子指令前的全域選項、用指令替換組出的執行檔名稱與經管線傳入的指令，AI session 判斷也能靠 unset 變數繞過。真正的關卡是儀表板核准，見[依來源忘記需要管理員核准](#依來源忘記需要管理員核准)。
 - **排程通知的來源對話，對有 Bash 的員工不是邊界。** 排程、提醒或目標預設通知的對話由 gateway 依進行中的回合解析並記錄，MCP 工具沒有讓員工選擇對話的參數，因此沒有 Bash 的員工無法把這些通知導向其他對話。已授予 Bash 的員工與 gateway 以同一個 OS 使用者執行，可讀寫 gateway 的本機資料庫，包括保存的來源紀錄；對這類員工而言，這是減速帶，不是隔離。目前的因應方式：不給不該有 Bash 的員工 Bash、使用任務沙箱，或使用原生 Linux 員工隔離（尚未提供）。規劃中：綁定進行中回合的來源記錄權限，搭配程序隔離。
-- **`agent-file-guard` 不涵蓋 `Read`。** 留出集與稽核紀錄員工仍然讀得到，hook 只擋寫入。
+- **`agent-file-guard` 的 `Read` 限制只涵蓋私有目錄。** `<home>/credentials/`、`secrets/`、`state/` 與 `redaction/` 會被擋；這些目錄以外的留出集與稽核紀錄，員工仍然讀得到，此處只防止寫入。
 - **系統金鑰圈分不開員工與 gateway。** 兩者是同一個作業系統帳號。macOS 上保護金鑰擋得住其他程式讀取，擋不住被換掉；Windows 上同帳號的任何程式都讀得到。Docker 的 person-credentials 模式裡，根金鑰只在 gateway 行程手上，但 gateway 仍是員工的作業系統帳號：員工可以在權限內請它代辦，也可以讓它停止。見[指定人的憑證放系統金鑰圈](#指定人的憑證放系統金鑰圈v1760)。
 - **這些 hook 與 Codex 控制檔鎖是分開的保護。** Unix Codex WorkspaceWrite 會套用上述權限 profile。Grok、其他 CLI runtime 與 Windows 不受該鎖保護；其他 CLI runtime 除非開啟 `native_sandbox`，否則沒有 OS 沙箱。
 - **員工自己目錄裡的狀態檔不在保護範圍**，只有 `SOUL.md`、`CONTRACT.toml`、`INSTRUCTIONS.md`、身分檔（`.mcp.json`、`.claude/settings.json`）與 `agent.toml` 受保護。共用的 `attachments/` 每位員工都能寫。
