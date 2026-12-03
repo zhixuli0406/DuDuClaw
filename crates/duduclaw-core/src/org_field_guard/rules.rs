@@ -491,6 +491,25 @@ pub(super) const FROZEN_FIELDS: &[FrozenField] = &[
         verdict: FrozenVerdict::ProtectedSection,
         callers: FrozenCallers::Everyone,
     },
+    // Q24: employees cannot change the Admin-owned relaxation settings.
+    FrozenField {
+        kind: ProtectedTomlKind::HomeConfigToml,
+        shape: FrozenShape::ValueKeys { section: "thinking", keys: &["persist"] },
+        verdict: FrozenVerdict::ProtectedSection,
+        callers: FrozenCallers::AgentsOnly,
+    },
+    FrozenField {
+        kind: ProtectedTomlKind::HomeConfigToml,
+        shape: FrozenShape::ValueKeys { section: "people", keys: &["own_channel_history"] },
+        verdict: FrozenVerdict::ProtectedSection,
+        callers: FrozenCallers::AgentsOnly,
+    },
+    FrozenField {
+        kind: ProtectedTomlKind::HomeConfigToml,
+        shape: FrozenShape::ValueKeys { section: "dashboard", keys: &["task_webchat_writeback"] },
+        verdict: FrozenVerdict::ProtectedSection,
+        callers: FrozenCallers::AgentsOnly,
+    },
     // G1 round 3: every top-level section that is not on the editable
     // allow-list, so a section added in a later release is frozen the day it
     // lands. `AGENT_SECURITY_SECTIONS` documents why the known ones matter.
