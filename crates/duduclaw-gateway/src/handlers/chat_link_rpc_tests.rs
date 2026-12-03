@@ -140,8 +140,13 @@ async fn chat_link_dispatch_preserves_role_minimums_and_member_policy() {
                 assert!(db.approval_proofs(&ctx.user_id).unwrap().is_empty());
                 if role == UserRole::Admin {
                     assert!(!chat_link::member_policy(&db).unwrap().enabled);
-                    assert!(ok(&handler.handle("me.chat_link.settings.set",
+                    // Revoking the binding invalidates this login, not the policy revision.
+                    assert!(!ok(&handler.handle("me.chat_link.settings.set",
                         json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &ctx).await));
+                    let renewed = db.live_user_context(&ctx.user_id).unwrap().unwrap();
+                    assert_eq!(renewed.credential_epoch, ctx.credential_epoch + 1);
+                    assert!(ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &renewed).await));
                 }
             },
         ).await;
