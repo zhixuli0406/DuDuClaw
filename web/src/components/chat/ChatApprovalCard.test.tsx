@@ -39,7 +39,7 @@ describe('owner confirmation card', () => {
     show();
     expect(screen.getByRole('status')).toHaveTextContent('Loading card');
     await submit();
-    expect(screen.getByRole('group')).toHaveAccessibleName('Your confirmation is needed: Send quotation');
+    expect(screen.getByRole('group', { name: 'Your confirmation is needed: Send quotation' })).toHaveAccessibleName('Your confirmation is needed: Send quotation');
     expect(screen.getByRole('timer')).toHaveAttribute('aria-live', 'off');
     expect(document.body).toHaveFocus();
     expect(screen.queryByText('internal-agent-id')).not.toBeInTheDocument();
@@ -87,12 +87,17 @@ describe('owner confirmation card', () => {
   it('allows keyboard users to reach and activate the actions', async () => {
     const user = userEvent.setup();
     show();
-    await submit();
-    await user.tab(); // Native preview disclosure.
-    expect(screen.getByText('View message')).toHaveFocus();
+    const submitButton = await submit();
+    await waitFor(() => expect(submitButton).toBeEnabled());
+    expect(document.body).toHaveFocus();
+    // user-event's Tab selector omits native summary elements.
     await user.tab();
-    expect(await submit()).toHaveFocus();
+    expect(submitButton).toHaveFocus();
     await user.tab();
+    expect(screen.getByRole('button', { name: 'Request changes' })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await user.tab({ shift: true });
     expect(screen.getByRole('button', { name: 'Request changes' })).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(screen.getByRole('textbox')).toHaveFocus();
