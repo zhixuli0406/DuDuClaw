@@ -138,13 +138,12 @@ fn pdf(bytes: &[u8], slot: u16, out: &mut Output) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn local_name(bytes: &[u8]) -> Result<String, ParseError> {
-    let name = std::str::from_utf8(bytes).map_err(|_| ParseError::InvalidContent)?;
-    Ok(name.rsplit(':').next().unwrap_or(name).to_owned())
+fn local_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_owned()
 }
 
-/// Only visible Office text runs are emitted. DTDs, unresolved entities and
-/// excessive nesting are refused; no external relationship is fetched.
+/// Only visible Office text runs are emitted. DTDs and excessive nesting are
+/// refused; non-predefined entities are dropped and no external data is fetched.
 fn office_xml(xml: &str, limit: usize) -> Result<String, ParseError> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut stack = Vec::<String>::new();
@@ -154,18 +153,18 @@ fn office_xml(xml: &str, limit: usize) -> Result<String, ParseError> {
         match event {
             Event::Start(element) => {
                 for attr in element.attributes() { attr.map_err(|_| ParseError::InvalidContent)?; }
-                stack.push(local_name(element.name().as_ref())?);
+                stack.push(local_name(element.name().as_ref()));
                 if stack.len() > 32 { return Err(ParseError::LimitExceeded); }
             }
             Event::Empty(element) => {
                 if stack.len() >= 32 { return Err(ParseError::LimitExceeded); }
                 for attr in element.attributes() { attr.map_err(|_| ParseError::InvalidContent)?; }
-                let name = local_name(element.name().as_ref())?;
+                let name = local_name(element.name().as_ref());
                 if name == "br" { body.newline()?; }
                 if name == "tab" { body.push("\t")?; }
             }
             Event::End(element) => {
-                let name = local_name(element.name().as_ref())?;
+                let name = local_name(element.name().as_ref());
                 if stack.pop().as_deref() != Some(name.as_str()) { return Err(ParseError::InvalidContent); }
                 if name == "tc" {
                     body.text = body.text.trim_end().to_owned();
@@ -181,22 +180,25 @@ fn office_xml(xml: &str, limit: usize) -> Result<String, ParseError> {
             }
             Event::Text(text) => {
                 if visible_run(&stack) {
-                    body.push(&text.decode().map_err(|_| ParseError::InvalidContent)?)?;
+                    body.push(&text.xml10_content())?;
                 }
             }
             Event::CData(text) => {
                 if visible_run(&stack) {
-                    body.push(&text.decode().map_err(|_| ParseError::InvalidContent)?)?;
+                    body.push(&text.xml10_content())?;
                 }
             }
             Event::GeneralRef(reference) => {
-                let decoded = reference.decode().map_err(|_| ParseError::InvalidContent)?;
-                let value = reference.resolve_char_ref().map_err(|_| ParseError::InvalidContent)?
-                    .or_else(|| match decoded.as_ref() {
+                let value = reference.resolve_char_ref()
+                    .ok()
+                    .flatten()
+                    .or_else(|| match reference.xml10_content().as_ref() {
                         "lt" => Some('<'), "gt" => Some('>'), "amp" => Some('&'),
                         "apos" => Some('\''), "quot" => Some('"'), _ => None,
-                    }).ok_or(ParseError::InvalidContent)?;
-                if visible_run(&stack) { body.push(&value.to_string())?; }
+                    });
+                if visible_run(&stack) {
+                    if let Some(value) = value { body.push(&value.to_string())?; }
+                }
             }
             Event::DocType(_) => return Err(ParseError::InvalidContent),
             Event::Eof => {
@@ -290,13 +292,14 @@ fn metadata_elements(xml: &str) -> Result<Vec<MetadataElement>, ParseError> {
             Event::Start(element) | Event::Empty(element) => {
                 if depth >= 32 { return Err(ParseError::LimitExceeded); }
                 if opens { depth += 1; }
-                let name = local_name(element.name().as_ref())?;
+                let name = local_name(element.name().as_ref());
                 let mut attrs = Vec::new();
                 for attr in element.attributes() {
                     let attr = attr.map_err(|_| ParseError::InvalidContent)?;
-                    let key = local_name(attr.key.as_ref())?;
+                    let key = local_name(attr.key.as_ref());
                     let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map_err(|_| ParseError::InvalidContent)?.into_owned();
+                        .map(|value| value.into_owned())
+                        .unwrap_or_else(|_| attr.value.to_string());
                     attrs.push((key, value));
                     if attrs.len() > 64 { return Err(ParseError::LimitExceeded); }
                 }
