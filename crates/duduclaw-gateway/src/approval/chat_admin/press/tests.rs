@@ -206,11 +206,11 @@ async fn unbound_admin_old_card_refused() {
 }
 
 #[tokio::test]
-async fn proof_revoked_admin_old_card_refused_without_unbinding() {
+async fn proof_revoked_admin_old_card_refused_after_unbinding() {
     let f = Fixture::new().await;
     assert!(f.service.db().clear_approval_proof(&f.service.user, "telegram", &f.context.principal_id).unwrap());
     assert_eq!(f.service.db().find_verified_user_id_by_channel("telegram", &f.context.principal_id).unwrap(),
-        Some(f.service.user.clone()));
+        None);
     f.refused("forbidden").await;
     assert_eq!(f.saved_receipt().await.status, "live");
 }

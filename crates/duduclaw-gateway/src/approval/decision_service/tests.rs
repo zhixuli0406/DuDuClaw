@@ -64,6 +64,7 @@ impl Fixture {
             card_id: uuid::Uuid::new_v4().to_string(), step: Step::Tap,
             digest: crate::approval::decision_digest_at(&self.env.home, &rec) };
         receipts::insert(&self.env.broker.store, &Receipt {
+            proof_id: None,
             card_id: proof.card_id.clone(), approval_id: id.to_string(), purpose: "rm143".into(),
             user_id: proof.user_id.clone(), channel: "telegram".into(), account: proof.account.clone(),
             principal: proof.principal.clone(), dm: proof.dm.clone(), message_id: Some(uuid::Uuid::new_v4().to_string()),

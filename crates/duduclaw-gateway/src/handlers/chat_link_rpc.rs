@@ -269,8 +269,10 @@ impl MethodHandler {
                         .find(|p| p.channel == channel && p.channel_user_id == principal).ok_or(NOT_FOUND)?;
                     if !db.clear_approval_proof(user, &channel, &principal)
                         .map_err(|_| UNAVAILABLE)? { return Err(NOT_FOUND); }
+                    let retired = crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, user);
                     audit(&db, &home, user, "channel_identity_proof_revoked", &channel, &otp::mask_target(&principal),
                         Some(&proof.proof_account))?;
+                    retired.map_err(|_| UNAVAILABLE)?;
                     Ok(json!({"revoked": true}))
                 }
             }

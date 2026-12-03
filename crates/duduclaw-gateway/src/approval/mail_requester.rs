@@ -192,6 +192,7 @@ pub(crate) mod tests {
             digest: crate::approval::decision_digest_at(f.home.path(), &rec),
         };
         receipts::insert(&f.broker.store, &Receipt {
+            proof_id: None,
             card_id: entry.card_id.clone(), approval_id: id.to_string(), purpose: "rm143".into(),
             user_id: admin.id, channel: "telegram".into(), account: "bot".into(),
             principal: "12345".into(), dm: "12345".into(), message_id: Some(id.to_string()),

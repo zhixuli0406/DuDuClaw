@@ -8,6 +8,7 @@ use crate::approval::{ApprovalId, ApprovalStore, begin_live_write, commit_live_w
 /// shared delivery infrastructure, isolated by rm143 / rm028 purpose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Receipt {
+    pub(crate) proof_id: Option<String>,
     pub(crate) card_id: String,
     pub(crate) approval_id: String,
     pub(crate) purpose: String,
@@ -42,7 +43,7 @@ impl TerminalStatus {
 }
 
 const COLUMNS: &str = "card_id, approval_id, purpose, user_id, channel, account, principal,
-    dm, message_id, digest, tier, valid_until, status, sent_at";
+    dm, message_id, digest, tier, valid_until, status, sent_at, proof_id";
 
 pub(crate) async fn by_card_id(store: &ApprovalStore, card_id: &str) -> Result<Option<Receipt>, String> {
     let conn = store.conn.lock().await;
@@ -53,12 +54,46 @@ pub(crate) async fn by_card_id(store: &ApprovalStore, card_id: &str) -> Result<O
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
     Ok(Receipt {
+        proof_id: row.get(14)?,
         card_id: row.get(0)?, approval_id: row.get(1)?, purpose: row.get(2)?,
         user_id: row.get(3)?, channel: row.get(4)?, account: row.get(5)?,
         principal: row.get(6)?, dm: row.get(7)?, message_id: row.get(8)?,
         digest: row.get(9)?, tier: row.get(10)?, valid_until: row.get(11)?,
         status: row.get(12)?, sent_at: row.get(13)?,
     })
+}
+
+pub(crate) fn matches_proof(receipt: &Receipt, proof: &duduclaw_auth::otp::ChatApprovalProof) -> bool {
+    receipt.proof_id.as_deref().is_some_and(|id| !id.is_empty() && Some(id) == proof.proof_id.as_deref())
+        && receipt.channel == proof.channel && receipt.account == proof.proof_account
+        && receipt.principal == proof.channel_user_id && receipt.dm == proof.proof_dm
+}
+
+/// Called synchronously by both revoke endpoints after committing identity
+/// revocation. A crash between databases is fail-closed via the proof id check;
+/// the existing owner-card maintenance sweep also retires such orphaned cards.
+/// Must run on a blocking thread (never across an async mutex guard).
+pub(crate) fn retire_revoked_proofs(home: &std::path::Path, user: &str) -> Result<(), String> {
+    if !home.join("approvals.db").try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    let db = crate::decision_notify::open_user_db_read_only(home)?.ok_or("identity unavailable")?;
+    let proofs = db.approval_proofs(user)?;
+    let store = ApprovalStore::open(home)?;
+    let mut conn = store.conn.blocking_lock();
+    let tx = begin_live_write(&mut conn)?;
+    let cards = {
+        let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM chat_admin_cards
+            WHERE user_id=?1 AND purpose='rm028' AND status='live'")).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([user], from_row).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for receipt in cards {
+        if !proofs.iter().any(|proof| matches_proof(&receipt, proof)) {
+            tx.execute("UPDATE chat_admin_cards SET status='retired'
+                WHERE card_id=?1 AND purpose='rm028' AND status='live'", [&receipt.card_id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    commit_live_write(tx)
 }
 
 /// Only future delivery code may call this, after a successful channel send.
@@ -72,6 +107,7 @@ pub(crate) async fn insert(store: &ApprovalStore, receipt: &Receipt) -> Result<(
     }
     if receipt.purpose == "rm028" && (receipt.tier != "owner"
         || !matches!(receipt.channel.as_str(), "telegram" | "googlechat")
+        || receipt.proof_id.as_deref().is_none_or(str::is_empty)
         || receipt.message_id.as_deref().is_none_or(str::is_empty)
         || uuid::Uuid::parse_str(&receipt.approval_id).ok().is_none_or(|id| id.to_string() != receipt.approval_id)) {
         return Err("invalid owner delivery receipt".into());
@@ -80,10 +116,10 @@ pub(crate) async fn insert(store: &ApprovalStore, receipt: &Receipt) -> Result<(
     let tx = begin_live_write(&mut conn)?;
     tx.execute(
         &format!("INSERT INTO chat_admin_cards ({COLUMNS})
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
         params![receipt.card_id, receipt.approval_id, receipt.purpose, receipt.user_id,
             receipt.channel, receipt.account, receipt.principal, receipt.dm, receipt.message_id,
-            receipt.digest, receipt.tier, receipt.valid_until, receipt.status, receipt.sent_at],
+            receipt.digest, receipt.tier, receipt.valid_until, receipt.status, receipt.sent_at, receipt.proof_id],
     ).map_err(|e| format!("insert chat-admin receipt: {e}"))?;
     commit_live_write(tx)
 }
@@ -272,6 +308,7 @@ mod owner_tests {
         let store = ApprovalStore::open_in_memory().unwrap();
         let id = ApprovalId::new();
         let receipt = Receipt {
+            proof_id: Some(uuid::Uuid::new_v4().to_string()),
             card_id:uuid::Uuid::new_v4().to_string(), approval_id:id.to_string(), purpose:"rm028".into(),
             user_id:uuid::Uuid::new_v4().to_string(), channel:"telegram".into(), account:"telegram".into(),
             principal:"123".into(), dm:"123".into(), message_id:Some("42".into()), digest:"digest".into(),

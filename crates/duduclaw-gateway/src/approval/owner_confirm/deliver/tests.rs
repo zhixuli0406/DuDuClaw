@@ -13,7 +13,7 @@ fn fixture() -> Fixture {
 fn prove(f: &Fixture, uid: &str, channel: &str, principal: &str, dm: &str, account: &str) {
     f.db.bind_channel_identity(uid, channel, principal, true).unwrap();
     rusqlite::Connection::open(f.home.path().join("users.db")).unwrap().execute(
-        "UPDATE channel_identities SET proof_method='chat_handshake',proof_user_id=user_id,
+        "UPDATE channel_identities SET proof_id='fixture-proof',proof_method='chat_handshake',proof_user_id=user_id,
         proof_account=?1,proof_dm=?2,proven_at=?3 WHERE user_id=?4 AND channel=?5 AND channel_user_id=?6",
         rusqlite::params![account,dm,Utc::now().timestamp(),uid,channel,principal]).unwrap();
 }
