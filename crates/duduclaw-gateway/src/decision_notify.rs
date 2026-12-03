@@ -613,6 +613,11 @@ async fn deliver_googlechat_now(
     if let Some(cards) =
         googlechat_card_markup(home_dir, sender, chat_id, card.source, card.decision_id).await
     {
+        let cards = if card.source == DecisionSource::Goal {
+            match crate::goal_notify::reply::question_markup(home_dir, card.decision_id, "googlechat").await {
+                Ok(Some(markup)) => markup, Ok(None) => cards, Err(_) => return false,
+            }
+        } else { cards };
         let body = match card.link {
             Some(url) => format!("{}\n\n👉 {url}", card.body),
             None => card.body.to_string(),
@@ -689,12 +694,14 @@ async fn deliver_now_as_inner(
         chat_id,
         card.decision_id,
     );
-    match crate::channel_format::decision_markup_with_miniapp(
-        channel,
-        card.source,
-        card.decision_id,
-        miniapp_url.as_deref(),
-    ) {
+    let ordinary = crate::channel_format::decision_markup_with_miniapp(
+        channel, card.source, card.decision_id, miniapp_url.as_deref());
+    let markup = if card.source == DecisionSource::Goal && ordinary.is_some() {
+        match crate::goal_notify::reply::question_markup(home_dir, card.decision_id, channel).await {
+            Ok(Some(markup)) => Some(markup), Ok(None) => ordinary, Err(_) => return false,
+        }
+    } else { ordinary };
+    match markup {
         Some(markup) => {
             // Button-capable channels get the link too, as a fallback for
             // when the buttons themselves fail to render or tap.

@@ -479,3 +479,11 @@ Wave-5 integration unifies 060-P6 task write-back on S-P2's `StoredCardRef` (`{k
 - `decision_notify.rs` prepares receipt-bound cards at actual delivery (including deferred sends); `decision_text.rs` intercepts exact quoted task replies before normal chat. Google Chat records the returned message name and handles verified HTTP quotes. Channel replies require the existing press matrix plus live verified identity, Operator access and both dashboard/channel task audience checks. Replies become retry notes through the existing checked transition. Questions (`awaiting_reply`) remain owned by P9–P11.
 - `ChatTaskCard.tsx` adds retry/done/abort and a 2000-codepoint plain-text reply; `tasks.goal_decide` requires a nonempty `expected_updated_at` for retry/done/abort/takeover, without a client-controlled bypass flag. The frontend helper obtains a current task-list snapshot for older action surfaces; conversation cards always pass the displayed revision. Direct RPC callers must supply a revision. The separate continue/answer paths retain their existing contracts. All notes must be strings of at most 2000 codepoints and cannot carry NUL marker prefixes. `goal_loop/enqueue.rs` escapes judge/reply feedback and labels it as data that grants no authority.
 - Validation pending: Rust tests beside `goal_notify::reply`, `handlers::tasks_detail_rpc` and `goal_loop::enqueue`; Vitest `ChatTaskCard.test.tsx`. Per assignment no gateway compilation, cargo fmt or Vitest was run. Channel delivery and browser rendering require reviewer validation; L1-B6 security review remains pending.
+
+
+### RM-060 P11：問題卡與答覆帶入
+
+- `goal_notify/reply.rs` 沿用 P8 的 `goal_card_receipts.db`，問題選項 callback 只攜帶收據 token 與選項索引；實際答案從同一任務版本的 `pending_question_json` 取得。收據綁定送達訊息、通道、bot 帳號、任務與版本，並重查 Active 身分、Operator、audience 及 A2A 存取。
+- `tasks.goal_decide` 的 `answer` 必帶 `expected_updated_at`；原子轉移只接受未逾期的 `awaiting_reply`，清除問題並排回 `pending`。回答最多 2000 個 Unicode 字元，先遮罩再逸出，下一輪明示 `<human_answer>` 是資料，沒有授權效果。稽核不存完整回答。
+- `ChatTaskCard.tsx` 顯示問題、選項與自由回答框。Telegram、Discord、Slack、LINE、HTTP Google Chat 提供選項按鈕；自由回答依既有 transport 的可信引用訊息能力。無按鈕通道與 Google Chat Pub/Sub 導回網頁；人工接手期間延後的通知維持純通知，不接受回答。
+- 本包依交辦限制未執行 gateway／CLI 編譯、Rust 單元測試或 vitest；B7 安全審查及通道活體驗收留待審查者執行。

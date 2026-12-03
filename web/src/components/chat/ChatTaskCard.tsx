@@ -40,13 +40,18 @@ function TaskProgress({ id }: { id: string }) {
     : task.status === 'needs_human' && String(task.pause_reason) === 'awaiting_reply' ? 'answer'
       : task.status === 'needs_human' || task.status === 'pending_approval' ? 'decision'
       : task.status === 'cancelled' ? 'cancelled' : 'running';
-  const decide = async (action: 'retry' | 'done' | 'abort') => {
-    if (sending.current || !task.updated_at || Array.from(note).length > 2000) return;
+  const question = status === 'answer' ? task.pending_question : null;
+  const expired = !question || !Number.isFinite(Date.parse(question.expires_at)) || Date.parse(question.expires_at) <= Date.now();
+  const decide = async (action: 'retry' | 'done' | 'abort' | 'answer', answer = note) => {
+    if (sending.current || !task.updated_at || Array.from(answer).length > 2000
+      || (action === 'answer' && (!answer.trim() || expired))) return;
     sending.current = true; setBusy(true); setFailed(false);
     try {
-      const result = await api.tasks.goalDecide(id, action, note.trim(), noteRevision ?? task.updated_at);
+      const result = action === 'answer'
+        ? await api.tasks.goalAnswer(id, answer.trim(), noteRevision ?? task.updated_at)
+        : await api.tasks.goalDecide(id, action, note.trim(), noteRevision ?? task.updated_at);
       if (!result.ok || !result.task || result.task.status === 'needs_human') throw new Error('stale decision');
-      setSettled(task.updated_at); setNote(''); retry();
+      setSettled(task.updated_at); setNote(''); setNoteRevision(undefined); retry();
     } catch { setFailed(true); }
     finally { sending.current = false; setBusy(false); }
   };
@@ -64,12 +69,28 @@ function TaskProgress({ id }: { id: string }) {
     <Badge variant="secondary">{intl.formatMessage({ id: `webchat.card.task.${status}` })}</Badge><ChevronRight className="size-4 shrink-0" aria-hidden="true" />
   </Link>
   {processed && <p role="status" className="mt-3 text-sm">{intl.formatMessage({ id: 'webchat.card.task.processed' })}</p>}
+  {question && <div className="mt-3 space-y-3">
+    <p className="whitespace-pre-wrap break-words text-sm">{question.question}</p>
+    {expired && <p role="status" className="text-sm text-muted-foreground">{intl.formatMessage({ id: 'webchat.card.task.questionExpired' })}</p>}
+    {canOperate && !processed && <div role="group" aria-label={intl.formatMessage({ id: 'webchat.card.task.answer' })} className="space-y-3">
+      <div className="flex flex-wrap gap-2">{question.options.slice(0, 5).map((option, index) =>
+        <Button key={index} size="sm" variant="outline" className="h-auto whitespace-normal break-words text-left" disabled={busy || expired}
+          onClick={() => void decide('answer', option)}>{option}</Button>)}</div>
+      <Textarea aria-label={intl.formatMessage({ id: 'webchat.card.task.answerLabel' })}
+        placeholder={intl.formatMessage({ id: 'webchat.card.task.replyHint' })}
+        value={note} disabled={busy || expired} onChange={event => { setNoteRevision(noteRevision ?? task.updated_at); setNote(Array.from(event.target.value).slice(0, 2000).join('')); }} />
+      <Button size="sm" disabled={busy || expired || !note.trim()} onClick={() => void decide('answer')}>
+        {intl.formatMessage({ id: busy ? 'webchat.card.task.sending' : 'webchat.card.task.sendAnswer' })}</Button>
+    </div>}
+  </div>}
+  {(decisions || (question && canOperate)) && failed && !processed && <div role="alert" className="mt-3 space-y-2 text-sm text-destructive">
+    <p>{intl.formatMessage({ id: 'webchat.card.task.decisionFailed' })}</p>
+    <Button size="sm" variant="outline" onClick={() => { retry(); setNote(''); setNoteRevision(undefined); setFailed(false); }}>{intl.formatMessage({ id: 'webchat.card.task.reload' })}</Button>
+  </div>}
   {decisions && !processed && <div className="mt-3 space-y-3" role="group" aria-label={intl.formatMessage({ id: 'webchat.card.task.decision' })}>
     <Textarea aria-label={intl.formatMessage({ id: 'webchat.card.task.reply' })}
       placeholder={intl.formatMessage({ id: 'webchat.card.task.replyHint' })}
       value={note} disabled={busy} onChange={event => { setNoteRevision(noteRevision ?? task.updated_at); setNote(Array.from(event.target.value).slice(0, 2000).join('')); }} />
-    {failed && <div role="alert" className="space-y-2 text-sm text-destructive"><p>{intl.formatMessage({ id: 'webchat.card.task.decisionFailed' })}</p>
-      <Button size="sm" variant="outline" onClick={() => { retry(); setNoteRevision(undefined); setFailed(false); }}>{intl.formatMessage({ id: 'webchat.card.task.reload' })}</Button></div>}
     <div className="flex flex-wrap justify-end gap-2">
       <Button size="sm" variant="outline" disabled={busy} onClick={() => void decide('abort')}>{intl.formatMessage({ id: 'webchat.card.task.abort' })}</Button>
       <Button size="sm" variant="outline" disabled={busy} onClick={() => void decide('done')}>{intl.formatMessage({ id: 'webchat.card.task.markDone' })}</Button>

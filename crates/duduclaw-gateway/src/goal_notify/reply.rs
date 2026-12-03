@@ -36,7 +36,7 @@ fn database(home: &Path, create: bool) -> Result<Connection, String> {
 pub(crate) async fn prepare(home: &Path, id: &str, channel: &str, chat: &str, sender: Option<&str>) -> Result<String, String> {
     let store = TaskStore::open(home).map_err(|_| REFUSED)?;
     let task = store.get_task(id).await?.ok_or(REFUSED)?;
-    if task.status != "needs_human" || task.updated_at.is_empty() || task.pause_reason.as_deref() == Some("awaiting_reply") {
+    if task.status != "needs_human" || task.updated_at.is_empty() {
         return Err(REFUSED.into());
     }
     let db = database(home, true)?;
@@ -71,6 +71,7 @@ pub(crate) fn record_delivery(home: &Path, token: &str, channel: &str, chat: &st
 }
 
 fn receipt(home: &Path, token: &str) -> Result<Receipt, String> {
+    let token = token.split_once('.').map_or(token, |(base, _)| base);
     database(home, false)?.query_row("SELECT task,revision,agent,channel,chat,account,message
         FROM goal_cards WHERE token=?1 AND expires>=?2", params![token, chrono::Utc::now().timestamp()], |r|
         Ok(Receipt { task:r.get(0)?, revision:r.get(1)?, agent:r.get(2)?, channel:r.get(3)?,
@@ -101,7 +102,6 @@ async fn validate(home: &Path, receipt: &Receipt, channel: &str, principal: &str
     if receipt.channel != channel || receipt.message.is_none() { return Err(REFUSED.into()); }
     let task = TaskStore::open(home).map_err(|_| REFUSED)?.get_task(&receipt.task).await?.ok_or(REFUSED)?;
     if task.status != "needs_human" || task.updated_at != receipt.revision || task.assigned_to != receipt.agent
-        || task.pause_reason.as_deref() == Some("awaiting_reply")
     { return Err(REFUSED.into()); }
     authorize(home, &task, channel, principal)
 }
@@ -109,6 +109,8 @@ async fn validate(home: &Path, receipt: &Receipt, channel: &str, principal: &str
 pub(crate) async fn checked_press(home: &Path, channel: &str, principal: &str, token: &str) -> Result<(String, String), String> {
     let row = receipt(home, token)?;
     validate(home, &row, channel, principal).await?;
+    let task = TaskStore::open(home)?.get_task(&row.task).await?.ok_or(REFUSED)?;
+    if token.contains('.') || task.pause_reason.as_deref() == Some("awaiting_reply") { return Err(REFUSED.into()); }
     Ok((row.task, row.revision))
 }
 
@@ -145,6 +147,11 @@ pub(crate) async fn intercept(home: &Path, context: &crate::approval::DecisionCo
         let row = receipt(home, &token)?;
         check_origin(home, &token, context, origin)?;
         validate(home, &row, &context.channel, &context.principal_id).await?;
+        let store = TaskStore::open(home)?;
+        let task = store.get_task(&row.task).await?.ok_or(REFUSED)?;
+        if task.pause_reason.as_deref() == Some("awaiting_reply") {
+            return answer(home, &row, &context.channel, &context.principal_id, text).await;
+        }
         // Explicit verdicts keep their meaning; all other quoted text is reply DATA.
         let act = crate::decision_text::parse_decision_verb(text);
         let (act, note) = match act {
@@ -155,6 +162,90 @@ pub(crate) async fn intercept(home: &Path, context: &crate::approval::DecisionCo
             &format!("channel:{}:{}", context.channel, context.principal_id), None,
             &row.task, act, note, Some(&row.revision)).await
     }.await)
+}
+
+/// Callback suffixes are option indexes, never answer text or task selectors.
+pub(crate) async fn answer_press(home: &Path, channel: &str, principal: &str,
+    token: &str, act: DecisionAct,
+) -> Option<Result<String, String>> {
+    let row = match receipt(home, token) { Ok(row) => row, Err(e) => return Some(Err(e)) };
+    let store = match TaskStore::open(home) { Ok(store) => store, Err(e) => return Some(Err(e)) };
+    let task = match store.get_task(&row.task).await {
+        Ok(Some(task)) => task, _ => return Some(Err(REFUSED.into())),
+    };
+    if task.pause_reason.as_deref() != Some("awaiting_reply") { return None; }
+    Some(async {
+        validate(home, &row, channel, principal).await?;
+        if act != DecisionAct::Reply { return Err(REFUSED.into()); }
+        let question = question(&task)?;
+        let Some((_, index)) = token.split_once('.') else {
+            return Ok("請直接回覆這則問題卡訊息（最多 2000 字）。".into());
+        };
+        let index: usize = index.parse().map_err(|_| REFUSED)?;
+        let option = question.options.get(index).ok_or(REFUSED)?;
+        answer(home, &row, channel, principal, option).await
+    }.await)
+}
+
+fn question(task: &TaskRow) -> Result<crate::task_store::PendingQuestion, String> {
+    let question: crate::task_store::PendingQuestion = serde_json::from_str(
+        task.pending_question_json.as_deref().ok_or(REFUSED)?).map_err(|_| REFUSED)?;
+    if question.expires_at <= chrono::Utc::now() || question.options.len() > 5 { return Err(REFUSED.into()); }
+    Ok(question)
+}
+
+async fn answer(home: &Path, row: &Receipt, channel: &str, principal: &str, text: &str) -> Result<String, String> {
+    if crate::dispatcher::goal_turn_active(home, &row.task).await? { return Err("這一輪尚未結束，請稍後回答".into()); }
+    let db = crate::decision_notify::open_user_db_read_only(home)?.ok_or(REFUSED)?;
+    let user = crate::googlechat_identity::verified_user_id(home, &db, channel, principal)?.ok_or(REFUSED)?;
+    let store = TaskStore::open(home)?;
+    if !store.answer_goal_question_checked(&row.task, validate_note(text)?, Some(&row.revision), &user).await? {
+        return Err(REFUSED.into());
+    }
+    super::append_activity(&store, "goal_loop.human_decision.answer", &row.agent, Some(&row.task),
+        "已收到回答，等待下一輪執行").await;
+    super::spawn_goal_task_collapse(home.to_path_buf(), row.task.clone(), "問題已回答".into(),
+        row.agent.clone(), channel.into(), principal.into(), crate::decision_card::DecisionVerb::Retried);
+    Ok("已收到回答，等待下一輪執行".into())
+}
+
+/// Override ordinary goal actions only for a live, revision-bound question.
+/// None retains the existing P7/P8 rendering. Errors must never fall back.
+pub(crate) async fn question_markup(home: &Path, token: &str, channel: &str) -> Result<Option<serde_json::Value>, String> {
+    let row = receipt(home, token)?;
+    let task = TaskStore::open(home)?.get_task(&row.task).await?.ok_or(REFUSED)?;
+    if task.updated_at != row.revision || task.assigned_to != row.agent || task.status != "needs_human" { return Err(REFUSED.into()); }
+    if task.pause_reason.as_deref() != Some("awaiting_reply") { return Ok(None); }
+    let q = question(&task)?;
+    Ok(Some(render_question_markup(channel, token, &q.options).ok_or(REFUSED)?))
+}
+
+fn render_question_markup(channel: &str, token: &str, options: &[String]) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let mut buttons: Vec<(String, String)> = options.iter().enumerate().map(|(i, option)|
+        (format!("{}. {}", i + 1, duduclaw_core::truncate_chars(option, 16)), format!("{token}.{i}"))).collect();
+    buttons.push(("自由回答".into(), token.into()));
+    let actions: Vec<_> = buttons.iter().map(|(label, id)| {
+        let action = crate::decision_action::encode(crate::decision_action::DecisionSource::Goal, DecisionAct::Reply, id);
+        match channel {
+            "telegram" => json!({"text": label, "callback_data": action}),
+            "discord" => json!({"type":2, "style":2, "label":label, "custom_id":action}),
+            "slack" => json!({"type":"button", "text":{"type":"plain_text", "text":label}, "action_id":action, "value":id}),
+            "line" => json!({"type":"action", "action":{"type":"postback", "label":label, "data":action}}),
+            "googlechat" => json!({"text":crate::goal_state::xml_escape(label), "onClick":{"action":{
+                "function":crate::channel_format::GOOGLECHAT_DECISION_FUNCTION,
+                "parameters":[{"key":crate::channel_format::GOOGLECHAT_DECISION_PARAM, "value":action}]}}}),
+            _ => serde_json::Value::Null,
+        }
+    }).collect();
+    Some(match channel {
+        "telegram" => json!({"inline_keyboard":actions.into_iter().map(|a| vec![a]).collect::<Vec<_>>()}),
+        "discord" => json!(actions.chunks(5).map(|row| json!({"type":1,"components":row})).collect::<Vec<_>>()),
+        "slack" => json!({"type":"actions", "elements":actions}),
+        "line" => json!({"items":actions}),
+        "googlechat" => json!([{"cardId":"duduclaw-question", "card":{"sections":[{"widgets":[{"buttonList":{"buttons":actions}}]}]}}]),
+        _ => return None,
+    })
 }
 
 pub(crate) fn validate_note(note: &str) -> Result<&str, String> {
@@ -194,6 +285,58 @@ mod tests {
     fn origin(message: &str) -> crate::approval::chat_admin::press::PressOrigin {
         crate::approval::chat_admin::press::PressOrigin { message_id:Some(message.into()), private:true,
             account:crate::chat_link_intercept::account_label("telegram", None), dm:"42".into() }
+    }
+
+    async fn question_fixture() -> (tempfile::TempDir, TaskStore, String, String) {
+        let (home, store, user, _) = fixture().await;
+        let db = Connection::open(home.path().join("tasks.db")).unwrap();
+        db.execute("UPDATE tasks SET status='in_progress', updated_at='question-round' WHERE id='task'", []).unwrap();
+        store.ask_goal_question("task", "sales", "Which?", &["done".into(), "Monthly".into()], 3600, chrono::Utc::now()).await.unwrap();
+        let token = prepare(home.path(), "task", "telegram", "42", None).await.unwrap();
+        delivered(home.path(), &token, "20").unwrap();
+        (home, store, user, token)
+    }
+
+    #[test]
+    fn question_buttons_use_indexes_and_fit_callback_budget() {
+        let options = vec!["選".repeat(60); 5];
+        let token = format!("g{}", uuid::Uuid::new_v4().simple());
+        for channel in ["telegram", "discord", "slack", "line", "googlechat"] {
+            let markup = render_question_markup(channel, &token, &options).unwrap().to_string();
+            assert!(!markup.contains("goal_done"));
+            assert!(markup.contains(&format!("{token}.4")));
+        }
+        assert!(crate::decision_action::encode(crate::decision_action::DecisionSource::Goal,
+            DecisionAct::Reply, &format!("{token}.4")).len() <= crate::decision_action::MAX_ACTION_ID_BYTES);
+    }
+
+    #[tokio::test]
+    async fn question_reply_is_answer_data_even_for_decision_words() {
+        let (home, store, _, token) = question_fixture().await;
+        assert!(checked_press(home.path(), "telegram", "42", &token).await.is_err());
+        assert!(intercept(home.path(), &context(), &origin("20"), "done").await.unwrap().is_ok());
+        let task = store.get_task("task").await.unwrap().unwrap();
+        assert_eq!(task.status, "pending");
+        assert!(task.judge_feedback.unwrap().contains("<human_answer>\ndone\n</human_answer>"));
+        assert!(intercept(home.path(), &context(), &origin("20"), "again").await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn question_options_require_identity_origin_and_revision() {
+        let (home, store, user, token) = question_fixture().await;
+        let option = format!("{token}.1");
+        assert!(check_origin(home.path(), &option, &context(), &origin("10")).is_err());
+        assert!(check_origin(home.path(), &option, &context(), &origin("20")).is_ok());
+        assert!(answer_press(home.path(), "telegram", "42", &token, DecisionAct::Done).await.unwrap().is_err());
+        assert!(answer_press(home.path(), "telegram", "42", &format!("{token}.5"), DecisionAct::Reply).await.unwrap().is_err());
+        let db = UserDb::new(&home.path().join("users.db")).unwrap();
+        db.bind_agent(&user, "sales", AccessLevel::Viewer).unwrap();
+        assert!(answer_press(home.path(), "telegram", "42", &option, DecisionAct::Reply).await.unwrap().is_err());
+        db.bind_agent(&user, "sales", AccessLevel::Operator).unwrap();
+        assert!(answer_press(home.path(), "telegram", "42", &option, DecisionAct::Reply).await.unwrap().is_ok());
+        assert_eq!(store.get_task("task").await.unwrap().unwrap().status, "pending");
+        assert!(answer_press(home.path(), "telegram", "42", &option, DecisionAct::Reply).await.is_none());
+        assert!(checked_press(home.path(), "telegram", "42", &option).await.is_err());
     }
 
     #[tokio::test]

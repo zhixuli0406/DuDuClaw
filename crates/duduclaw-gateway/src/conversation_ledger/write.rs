@@ -170,7 +170,7 @@ pub(crate) fn append_webchat_goal(
     task: &crate::task_store::TaskRow, event: &str, text: &str, now: &str,
 ) -> Result<bool, String> {
     use rusqlite::OptionalExtension;
-    if !matches!(event, "completed" | "needs_human" | "observer") {
+    if !matches!(event, "completed" | "needs_human" | "observer" | "goal.question") {
         return Err("unknown_goal_notice_event".into());
     }
     // Bookkeeping timestamps do not identify an event. The durable authority

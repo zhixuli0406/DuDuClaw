@@ -662,7 +662,7 @@ impl MethodHandler {
             Some(_) => return WsFrame::error_response("", "expected_updated_at must be a string"),
         };
         let action_str = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        if matches!(action_str, "retry" | "done" | "abort" | "takeover")
+        if matches!(action_str, "retry" | "done" | "abort" | "takeover" | "answer")
             && !expected_updated_at.is_some_and(|revision| !revision.is_empty())
         { return WsFrame::error_response("", "expected_updated_at is required for task decisions"); }
         if let Some(note) = params.get("note") {
@@ -1047,7 +1047,7 @@ mod goal_decide_revision_tests {
 
     #[tokio::test]
     async fn goal_decide_match_mismatch_and_absent_for_every_action() {
-        for action in ["retry", "done", "abort", "takeover", "continue"] {
+        for action in ["retry", "done", "abort", "takeover", "continue", "answer"] {
             for mode in ["match", "mismatch", "absent", "wrong_type"] {
                 let home = tempfile::tempdir().unwrap();
                 let agent_dir = home.path().join("agents/sales");
@@ -1063,9 +1063,14 @@ mod goal_decide_revision_tests {
                 let mut row = TaskRow::new("goal".into(), "Goal".into(), String::new(), "normal".into(), "sales".into(), "system".into());
                 row.goal_mode = true;
                 row.status = if action == "continue" { "done" } else { "needs_human" }.into();
+                if action == "answer" {
+                    row.pause_reason = Some("awaiting_reply".into());
+                    row.pending_question_json = Some(json!({"question":"Which?", "options":[],
+                        "asked_at":chrono::Utc::now(), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}).to_string());
+                }
                 store.insert_task(&row).await.unwrap();
                 let before = task_row_to_json(&store.get_task("goal").await.unwrap().unwrap());
-                let mut params = json!({"task_id":"goal", "action":action, "message":"Follow up"});
+                let mut params = json!({"task_id":"goal", "action":action, "message":"Follow up", "answer":"Monthly"});
                 match mode {
                     "match" => params["expected_updated_at"] = before["updated_at"].clone(),
                     "mismatch" => params["expected_updated_at"] = json!("stale"),
@@ -1083,7 +1088,7 @@ mod goal_decide_revision_tests {
                 } else {
                     assert!(ok, "{action}/{mode}: {error:?}");
                     assert_ne!(before, after);
-                    assert_eq!(after["status"], match action { "retry" | "continue" => "pending", "done" => "done", "abort" => "cancelled", _ => "needs_human" });
+                    assert_eq!(after["status"], match action { "retry" | "continue" | "answer" => "pending", "done" => "done", "abort" => "cancelled", _ => "needs_human" });
                     if action == "takeover" { assert_eq!(after["claimed_by"], format!("dashboard:{}", ctx.user_id)); }
                 }
             }

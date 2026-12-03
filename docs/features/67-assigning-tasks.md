@@ -180,8 +180,12 @@ round with `goal_ask`. The task pauses as `awaiting_reply`; the default answer
 window is one day, capped at the task deadline. An authorized human's answer
 is escaped and carried into the next round as data, without changing tool
 permissions or bypassing approvals. Expired questions return to the existing
-human-decision flow. Dashboard question cards and channel answer collection
-are not included in this backend change. See [the MCP tool reference](../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round).
+human-decision flow. The original web conversation displays the question, up to
+five option buttons and a free answer field (up to 2,000 characters). Answers
+require the displayed task revision and can only be used once. Supported channel
+cards offer option buttons and authenticated replies to the delivered message;
+button-less channels direct you to the web conversation. A delayed notice during
+human takeover does not accept replies. See [the MCP tool reference](../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round).
 
 ### Decide and reply on conversation task cards
 

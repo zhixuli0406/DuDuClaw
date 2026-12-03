@@ -1342,6 +1342,7 @@ export interface TaskInfo {
    *  `'unknown'` rather than absent. Only meaningful while
    *  `status === 'needs_human'`; cleared once a human resolves the pause. */
   pause_reason?: PauseReasonToken;
+  pending_question?: { question: string; options: string[]; asked_at: string; expires_at: string } | null;
   /** I-1c "想一想": a generated execution plan awaiting human approval.
    *  Only meaningful while `status === 'needs_human'` — the server clears it
    *  after the first dispatch that follows approval, and scopes it to
@@ -9879,6 +9880,10 @@ export const api = {
         ok: boolean; message: string; task: TaskInfo | null;
       }>;
     },
+    goalAnswer: (taskId: string, answer: string, expectedUpdatedAt: string) =>
+      client.call('tasks.goal_decide', { task_id: taskId, action: 'answer', answer, expected_updated_at: expectedUpdatedAt }) as Promise<{
+        ok: boolean; task: TaskInfo | null;
+      }>,
     /** I-3a "接著做": reopen a `done`/`failed`/`cancelled` goal task with a
      *  required follow-up message (new round, same acceptance criteria and
      *  risk boundary — still goes through the MAV judge). Separate from

@@ -519,6 +519,9 @@ impl TaskStore {
         &self, id: &str, answer: &str, expected_updated_at: Option<&str>, user: &str,
     ) -> Result<bool, String> {
         if user.is_empty() { return Err("answer requires an authenticated human".into()); }
+        if !expected_updated_at.is_some_and(|revision| !revision.is_empty()) {
+            return Err("expected_updated_at is required for answers".into());
+        }
         self.resolve_needs_human_inner(id, "answer", answer, true, expected_updated_at, Some(user)).await
     }
 
@@ -879,7 +882,8 @@ mod goal_question_tests {
         assert!(store.ask_goal_question("question-goal", "bob", "secret question", &[], 60, now).await.is_err());
         store.ask_goal_question("question-goal", "alice", "secret question", &[], 60, now).await.unwrap();
         assert!(store.answer_goal_question_checked("question-goal", "secret answer", Some("stale"), "human").await.is_err());
-        assert!(store.answer_goal_question_checked("question-goal", "secret answer", None, "human").await.unwrap());
+        let revision = store.get_task("question-goal").await.unwrap().unwrap().updated_at;
+        assert!(store.answer_goal_question_checked("question-goal", "secret answer", Some(&revision), "human").await.unwrap());
         assert!(store.answer_goal_question_checked("question-goal", "secret answer", None, "human").await.is_err());
         {
             let conn = store.conn.lock().await;
@@ -939,7 +943,8 @@ mod goal_question_tests {
         assert_eq!(task.status, "needs_human");
         assert_eq!(task.pause_reason.as_deref(), Some("blocked_needs_decision"));
         assert!(task.pending_question_json.is_none());
-        assert!(store.answer_goal_question_checked("question-goal", "late", None, "human").await.is_err());
+        let revision = store.get_task("question-goal").await.unwrap().unwrap().updated_at;
+        assert!(store.answer_goal_question_checked("question-goal", "late", Some(&revision), "human").await.is_err());
         assert!(store.resolve_needs_human("question-goal", "retry", "decided").await.unwrap());
     }
 
