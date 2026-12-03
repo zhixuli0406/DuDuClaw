@@ -93,6 +93,56 @@ async fn route(
     .await
 }
 
+#[tokio::test]
+async fn committed_delete_with_failed_rescan_refuses_direct_chat_and_channel_dispatch() {
+    use crate::agent_files::{FileKey, writer};
+    use crate::trigger_route::turn::{ChannelTurn, PendingPolicy, TurnDecision};
+    for member_commit in [false, true] {
+        let f = fixture().await;
+        let home = f.state.ctx.home_dir.as_path();
+        // Load an otherwise valid snapshot, then make its scan root unreadable
+        // without affecting the authoritative profile being committed below.
+        let snapshot = tempfile::tempdir().unwrap();
+        let root = snapshot.path().join("agents");
+        write_agent(&root, "finance", "財務小幫手", "@財務小幫手", "specialist", "");
+        write_agent(&root, "finance-other", "Other", "@other", "specialist", "");
+        let mut registry = duduclaw_agent::AgentRegistry::new(root.clone());
+        registry.scan().await.unwrap();
+        std::fs::rename(&root, snapshot.path().join("unavailable")).unwrap();
+        *f.state.ctx.registry.write().await = registry;
+        assert!(f.state.authorize_target(&f.emp, "finance", false).await.is_ok());
+        let access = crate::trigger_route::SenderAccess::unmapped();
+        let turn = ChannelTurn { channel: "telegram", conversation: "delete-test", sender: "sender",
+            text: "@財務小幫手 幫我算帳", fallback: Some("finance"), event: "delete-test",
+            seq: 1, quiet: true, pending: PendingPolicy::Peek };
+        assert!(matches!(crate::trigger_route::turn::decide_channel_turn_with_access(home,
+            &*f.state.ctx.registry.read().await, turn, &access), TurnDecision::Agent { id, .. } if id == "finance"));
+        let render = |text: &str| -> Result<String, String> {
+            let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+            table["agent"].as_table_mut().unwrap().insert("status".into(), "deleted".into());
+            toml::to_string(&table).map_err(|e| e.to_string())
+        };
+        let commit = writer::Commit { home, agent_id: "finance", key: FileKey::AgentToml,
+            expected_hash: None, meta: writer::CommitMeta::new("test", "agents.remove"),
+            baseline: writer::Baseline::Accept };
+        if member_commit {
+            writer::commit_locked(&commit, render, || Ok(())).unwrap();
+            assert!(!writer::rescan_registry_after_delete(&f.state.ctx.registry, "finance").await);
+        } else {
+            let result = writer::commit(&f.state.ctx.registry, commit, render, || Ok(())).await.unwrap();
+            assert!(!result.registry_reloaded);
+        }
+        let registry = f.state.ctx.registry.read().await;
+        assert!(registry.get("finance").is_none());
+        assert!(registry.get("finance-other").is_some(), "eviction uses exact identity");
+        assert!(!matches!(crate::trigger_route::turn::decide_channel_turn_with_access(home,
+            &registry, turn, &access), TurnDecision::Agent { id, .. } if id == "finance"));
+        drop(registry);
+        assert!(f.state.authorize_target(&f.emp, "finance", false).await.is_err());
+        assert!(route(&f, "幫我算帳", Some("finance")).await.is_err());
+    }
+}
+
 fn code(frame: &ChatMessage) -> Option<&str> {
     match frame {
         ChatMessage::Error { code, .. } => code.as_deref(),

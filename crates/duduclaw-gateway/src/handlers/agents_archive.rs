@@ -44,6 +44,10 @@ impl MethodHandler {
             Ok(committed) => committed,
             Err(_) => return WsFrame::error_response("", "self_create_ineligible"),
         };
+        if let Err(error) = duduclaw_core::employee_incarnation::mark_cleanup_pending(&self.home_dir, agent) {
+            warn!(agent, %error, "cannot persist employee cleanup fence");
+            return WsFrame::error_response("", "self_create_retry");
+        }
         let commit = crate::agent_files::writer::Commit {
             home: &self.home_dir, agent_id: agent, key: crate::agent_files::FileKey::AgentToml,
             expected_hash: None,
@@ -96,7 +100,7 @@ impl MethodHandler {
             }
         };
         let mut pending = outcome.is_some_and(|outcome| outcome.history_warning.is_some());
-        let reloaded = crate::agent_files::writer::rescan_registry_reliably(&self.registry, agent).await;
+        let reloaded = crate::agent_files::writer::rescan_registry_after_delete(&self.registry, agent).await;
         self.kb_own_offboard(agent).await;
         if let Err(error) = crate::computer_use_sessions::workspace_admin::admin_sessions(&self.home_dir)
             .forget_login(agent, "agent_removed").await {
@@ -149,6 +153,30 @@ impl MethodHandler {
             }
         }
 
+        // Serialize ordinary Admin deletion and its cleanup retry with every
+        // creation/import, just like the self-created employee path.
+        let _org = match super::org_change_rpc::lock_org(&self.home_dir).await {
+            Ok(lock) => lock,
+            Err(error) => return WsFrame::error_response("", &error.to_string()),
+        };
+        let pending = match duduclaw_core::employee_incarnation::cleanup_pending(&self.home_dir, &agent_id) {
+            Ok(pending) => pending,
+            Err(error) => return WsFrame::error_response("", &error.to_string()),
+        };
+        if pending {
+            let path = self.home_dir.join("agents").join(&agent_id).join("agent.toml");
+            let deleted = std::fs::read_to_string(path).ok().and_then(|text| text.parse::<toml::Table>().ok())
+                .is_some_and(|table| table.get("agent").is_some_and(|agent|
+                    agent.get("name").and_then(toml::Value::as_str) == Some(agent_id.as_str())
+                    && agent.get("role").cloned().and_then(|role| role.try_into::<duduclaw_core::types::AgentRole>().ok())
+                        .is_some_and(|role| !matches!(role, duduclaw_core::types::AgentRole::Main))
+                    && agent.get("status").and_then(toml::Value::as_str) == Some("deleted")));
+            if deleted {
+                crate::agent_files::writer::rescan_registry_after_delete(&self.registry, &agent_id).await;
+                return self.finish_agent_removal(agent_id).await;
+            }
+        }
+
         // Refuse to remove the main / default agent — it anchors routing.
         {
             let reg = self.registry.read().await;
@@ -167,6 +195,9 @@ impl MethodHandler {
             }
         }
 
+        if let Err(e) = duduclaw_core::employee_incarnation::mark_cleanup_pending(&self.home_dir, &agent_id) {
+            return WsFrame::error_response("", &format!("Failed to fence employee cleanup: {e}"));
+        }
         if let Err(e) = duduclaw_core::employee_incarnation::deleted(&self.home_dir, &agent_id) {
             return WsFrame::error_response("", &format!("Failed to retire employee identity: {e}"));
         }
@@ -177,10 +208,13 @@ impl MethodHandler {
     }
 
     async fn finish_agent_removal(&self, agent_id: String) -> WsFrame {
+        let mut cleanup_errors = Vec::new();
         if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
             &self.home_dir, "agent", &agent_id, "員工已移除",
-        ) { return WsFrame::error_response("", &error); }
-        let mut cleanup_error = None;
+        ) {
+            warn!(agent = %agent_id, %error, "standing-send cleanup pending after deletion");
+            cleanup_errors.push("Employee deleted, but standing-send authorization cleanup is pending");
+        }
         crate::mcp_start::clear(&self.home_dir, &agent_id, None);
         // RM-134 fourth review (Medium 1): in the same operation, every MCP
         // key bound to this employee is permanently revoked (tombstoned,
@@ -199,27 +233,33 @@ impl MethodHandler {
             Ok(Ok(count)) => count,
             Ok(Err(error)) => {
                 warn!(agent = %agent_id, %error, "MCP keys of the deleted employee not revoked yet");
-                cleanup_error = Some("Employee deleted, but its MCP keys could not be revoked yet");
+                cleanup_errors.push("Employee deleted, but its MCP keys could not be revoked yet");
                 0
             }
             Err(_) => {
                 warn!(agent = %agent_id, "MCP key revocation for the deleted employee did not finish");
-                cleanup_error = Some("Employee deleted, but its MCP keys could not be revoked yet");
+                cleanup_errors.push("Employee deleted, but its MCP keys could not be revoked yet");
                 0
             }
         };
         if let Err(e) = duduclaw_security::mcp_secret_store::remove_agent(&self.home_dir, &agent_id) {
             warn!(agent = %agent_id, error = %e, "MCP credential cleanup failed after soft-delete");
-            cleanup_error = Some("Employee deleted, but encrypted MCP credential cleanup failed");
+            cleanup_errors.push("Employee deleted, but encrypted MCP credential cleanup failed");
         }
         // The profile file history goes to `agent_file_history/_trash/`
         // (kept, like the rest of the folder; archive keeps it in place).
         if let Err(e) = crate::agent_files::history::retire(&self.home_dir, &agent_id) {
             warn!(agent = %agent_id, error = %e, "profile file history not moved to _trash");
-            cleanup_error = Some("Employee deleted, but profile history cleanup is pending");
+            cleanup_errors.push("Employee deleted, but profile history cleanup is pending");
         }
 
-        if let Some(error) = cleanup_error { return WsFrame::error_response("", error); }
+        if cleanup_errors.is_empty() {
+            if let Err(error) = duduclaw_core::employee_incarnation::complete_cleanup(&self.home_dir, &agent_id) {
+                warn!(agent = %agent_id, %error, "employee cleanup fence remains pending");
+                cleanup_errors.push("Employee deleted, but its cleanup fence could not be cleared");
+            }
+        }
+        if !cleanup_errors.is_empty() { return WsFrame::error_response("", &cleanup_errors.join("; ")); }
 
         crate::security_autopilot::audit_and_emit(
             &self.home_dir,

@@ -67,6 +67,23 @@ fn holder_ids(e: &Value) -> Vec<String> {
 // ── RM-149: seats ────────────────────────────────────────────────
 
 #[tokio::test]
+async fn ordinary_admin_delete_retries_cleanup_after_registry_eviction() {
+    let home = tempfile::tempdir().unwrap();
+    let h = MethodHandler::new(home.path().to_path_buf()).await;
+    h.set_agent_cap_fixture(Some(0)).await;
+    payload(&create(&h, "cleanup-retry").await);
+    let credentials = home.path().join("secrets/mcp/cleanup-retry.enc");
+    std::fs::create_dir_all(&credentials).unwrap(); // remove_file must fail.
+    refusal(&h.handle_agents_remove(json!({"agent_id":"cleanup-retry"})).await);
+    assert_eq!(status_on_disk(home.path(), "cleanup-retry"), "deleted");
+    assert!(h.registry.read().await.get("cleanup-retry").is_none());
+    assert!(duduclaw_core::employee_incarnation::cleanup_pending(home.path(), "cleanup-retry").unwrap());
+    std::fs::remove_dir(&credentials).unwrap();
+    payload(&h.handle_agents_remove(json!({"agent_id":"cleanup-retry"})).await);
+    assert!(!duduclaw_core::employee_incarnation::cleanup_pending(home.path(), "cleanup-retry").unwrap());
+}
+
+#[tokio::test]
 async fn deleted_agents_free_their_seat_and_archived_ones_keep_it() {
     let home = tempfile::tempdir().unwrap();
     let h = MethodHandler::new(home.path().to_path_buf()).await;

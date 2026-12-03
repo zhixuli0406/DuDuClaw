@@ -254,6 +254,105 @@ async fn delete_target(f: &Fixture) -> String {
 }
 
 #[tokio::test]
+async fn self_create_delete_invalid_settings_has_no_side_effects() {
+    for damage in ["missing", "unreadable", "malformed"] {
+        let f = fixture().await;
+        let agent = delete_target(&f).await;
+        let profile = f.home.path().join("agents").join(&agent).join("agent.toml");
+        let before = std::fs::read(&profile).unwrap();
+        let seats = duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap().len();
+        let audits = f.db.query_audit_log(None, None, 1000).unwrap().len();
+        let config = f.home.path().join("config.toml");
+        std::fs::remove_file(&config).unwrap();
+        match damage {
+            "unreadable" => std::fs::create_dir(&config).unwrap(),
+            "malformed" => std::fs::write(&config, "[member_self_create\n").unwrap(),
+            _ => {},
+        }
+        assert_eq!(error(f.h.handle("me.self_create.delete",
+            json!({"agent_name":agent,"confirm":true}), &f.ctx).await)["code"], "self_create_retry");
+        assert_eq!(std::fs::read(&profile).unwrap(), before);
+        assert_eq!(duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap().len(), seats);
+        assert!(f.db.self_created_for(&f.ctx.user_id).unwrap()[0].deleted_at.is_none());
+        assert_eq!(f.db.query_audit_log(None, None, 1000).unwrap().len(), audits);
+        assert!(!duduclaw_core::employee_incarnation::cleanup_pending(f.home.path(), &agent).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn self_create_delete_standing_send_failure_runs_every_cleanup_and_fences_recreation() {
+    for failure in ["corrupt_approvals", "journal"] {
+        let f = fixture().await;
+        let agent = delete_target(&f).await;
+        let (key, credentials) = deletion_credentials(&f, &agent);
+        let history = f.home.path().join("agent_file_history").join(&agent);
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(history.join("retained"), "old incarnation").unwrap();
+        // Reproduce a crash after the file/SQL commit and before cleanup. The
+        // normal file publication already invalidates grants, so inject the
+        // store failure at this post-commit boundary, not before publication.
+        {
+            let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(f.home.path()).unwrap();
+            let _org = duduclaw_core::org_store::lock_org_mutations(f.home.path()).unwrap();
+            duduclaw_core::employee_incarnation::mark_cleanup_pending(f.home.path(), &agent).unwrap();
+            let profile = f.home.path().join("agents").join(&agent).join("agent.toml");
+            let mut table: toml::Table = std::fs::read_to_string(&profile).unwrap().parse().unwrap();
+            super::super::offboard_freeze_table(&mut table, "deleted").unwrap();
+            f.db.delete_self_created_under(duduclaw_auth::self_create::SelfCreateDeleteActor::Member(&f.ctx),
+                &agent, &seat, || std::fs::write(&profile, toml::to_string(&table).unwrap()).map_err(|e| e.to_string()),
+                || panic!("deletion should commit")).unwrap();
+        }
+        let approvals = f.home.path().join("approvals.db");
+        let journal = crate::fs_safe::sqlite::database_path(f.home.path(), "standing_send_lifecycle.db");
+        if failure == "corrupt_approvals" {
+            std::fs::write(&approvals, "corrupt approval ledger").unwrap();
+            duduclaw_core::platform::set_owner_only(&approvals).unwrap();
+        } else {
+            drop(crate::approval::ApprovalBroker::open(f.home.path()).unwrap());
+            let conn = rusqlite::Connection::open(&approvals).unwrap();
+            conn.execute("INSERT INTO standing_send_grants
+                (grant_id,owner_user_id,agent_id,tool,sender_account,source_kind,source_id,source_revision_hash,
+                 recipients_json,subject_mode,subject_value,daily_cap,created_from_approval_id,created_at,
+                 expires_at,state,policy_revision)
+                VALUES ('old-grant',?1,?2,'mail_send','sender@test.invalid','cron','old-cron','hash',
+                 '{\"to\":[\"recipient@test.invalid\"],\"cc\":[],\"bcc\":[]}', 'exact','subject',1,'sample',
+                 '2026-12-01T00:00:00Z','2026-12-31T00:00:00Z','active','revision')",
+                rusqlite::params![f.ctx.user_id, agent]).unwrap();
+            std::fs::create_dir(&journal).unwrap();
+        }
+        let params = json!({"agent_name":agent,"confirm":true});
+        let response = payload(f.h.handle("me.self_create.delete", params.clone(), &f.ctx).await);
+        assert_eq!(response["warning"], "self_create_cleanup_pending");
+        assert!(!credentials.exists());
+        assert!(!history.exists());
+        assert!(duduclaw_auth::mcp_keys::McpKeyStore::open(f.home.path()).unwrap()
+            .get_any(&key).unwrap().deleted_at.is_some());
+        assert!(duduclaw_core::employee_incarnation::cleanup_pending(f.home.path(), &agent).unwrap());
+        // Remove the retained profile from the name's location to prove the
+        // durable fence, rather than an existing directory, blocks creation.
+        let dir = f.home.path().join("agents").join(&agent);
+        let saved = f.home.path().join("deleted-profile");
+        std::fs::rename(&dir, &saved).unwrap();
+        error(f.h.handle_agents_create(json!({"name":agent,"role":"specialist"})).await);
+        assert!(!dir.exists());
+        std::fs::rename(&saved, &dir).unwrap();
+        if failure == "corrupt_approvals" { std::fs::remove_file(&approvals).unwrap(); }
+        else { std::fs::remove_dir(&journal).unwrap(); }
+        assert_eq!(payload(f.h.handle("me.self_create.delete", params, &f.ctx).await), json!({"deleted":true}));
+        assert!(!duduclaw_core::employee_incarnation::cleanup_pending(f.home.path(), &agent).unwrap());
+        if failure == "journal" {
+            let conn = rusqlite::Connection::open(&approvals).unwrap();
+            let state: String = conn.query_row("SELECT state FROM standing_send_grants WHERE grant_id='old-grant'",
+                [], |row| row.get(0)).unwrap();
+            assert_eq!(state, "suspended");
+        }
+        std::fs::rename(&dir, &saved).unwrap();
+        payload(f.h.handle_agents_create(json!({"name":agent,"role":"specialist"})).await);
+        assert!(dir.join("agent.toml").is_file());
+    }
+}
+
+#[tokio::test]
 async fn self_create_delete_confirm_quota_and_disabled_switch() {
     let f = fixture().await;
     let agent = delete_target(&f).await;

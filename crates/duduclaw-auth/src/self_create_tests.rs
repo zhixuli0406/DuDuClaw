@@ -3,6 +3,43 @@ use crate::test_support::test_db;
 use crate::UserRole;
 
 #[test]
+fn cleanup_fence_v186_upgrade_is_additive_durable_and_idempotent() {
+    use duduclaw_core::employee_incarnation as identity;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("users.db");
+    let db = UserDb::new(&path).unwrap();
+    let user = db.create_user("legacy-cleanup@test.invalid", "Legacy", "password123", UserRole::Employee).unwrap();
+    let nonce = identity::ensure(&db.conn(), "old-bot").unwrap();
+    // v1.86-shaped auth store, with its existing employee identities intact.
+    db.conn().execute_batch("DROP TABLE member_template_openings;
+        DROP TABLE member_self_created_agents; DROP TABLE member_self_create_attempts;").unwrap();
+    assert!(!identity::cleanup_pending(home.path(), "old-bot").unwrap());
+    identity::require_cleanup_complete(home.path(), "old-bot").unwrap();
+    identity::mark_cleanup_pending(home.path(), "old-bot").unwrap();
+    identity::mark_cleanup_pending(home.path(), "old-bot").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let db = UserDb::new(&path).unwrap();
+        assert_eq!(db.get_user(&user.id).unwrap().unwrap().email, user.email);
+        assert!(identity::cleanup_pending(home.path(), "old-bot").unwrap());
+        assert!(identity::begin_creation(&db.conn(), "old-bot").is_err());
+        assert!(identity::created(home.path(), "old-bot").is_err());
+        assert_eq!(identity::last_issued(&db.conn(), "old-bot").unwrap().as_deref(), Some(nonce.as_str()));
+        assert_eq!(identity::read(&db.conn(), "old-bot").unwrap().as_deref(), Some(nonce.as_str()));
+        identity::require_cleanup_complete(home.path(), "unrelated").unwrap();
+    }
+    identity::complete_cleanup(home.path(), "old-bot").unwrap();
+    identity::complete_cleanup(home.path(), "old-bot").unwrap();
+    let db = UserDb::new(&path).unwrap();
+    identity::begin_creation(&db.conn(), "old-bot").unwrap();
+    assert_ne!(identity::ensure(&db.conn(), "old-bot").unwrap(), nonce);
+    // A malformed marker directory is an error, never absence/permission.
+    std::fs::remove_dir(home.path().join(".employee-cleanup-pending")).unwrap();
+    std::fs::write(home.path().join(".employee-cleanup-pending"), "not a directory").unwrap();
+    assert!(identity::require_cleanup_complete(home.path(), "old-bot").is_err());
+}
+
+#[test]
 fn self_create_legacy_upgrade_preserves_all_user_columns() {
     let (db, path) = test_db();
     let user = db.create_user("legacy@example.com", "舊成員", "password123", UserRole::Employee).unwrap();
