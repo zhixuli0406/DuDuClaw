@@ -5,6 +5,7 @@ use duduclaw_auth::org_chart::{self, ChartPerson, ChartPersonStub};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 struct ChartSnapshot {
+    deadline: std::time::Instant,
     ctx: UserContext,
     scope: Scope,
     scope_valid: bool,
@@ -19,41 +20,31 @@ struct ChartSnapshot {
 
 /// Role, department, bindings and projection inputs share one read transaction.
 /// Authentication provenance is retained, but never changes chart visibility.
-fn chart_snapshot(home: &Path, ctx: &UserContext) -> Result<ChartSnapshot, String> {
+fn chart_snapshot(home: &Path, ctx: &UserContext, deadline: std::time::Instant) -> Result<ChartSnapshot, String> {
     use crate::fs_safe::sqlite::{open_existing, Access};
+    org_chart::check_deadline(deadline)?;
     let mut conn = open_existing(home, "users.db", Access::ReadOnly)?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let (live, scope, scope_valid, department, people, people_stubs, visible) =
-        visible_people(home, ctx, &tx)?;
+        visible_people(home, ctx, &tx, deadline)?;
     let mut live = live;
-    let personal = org_chart::personal_owner_map(&tx)?;
-    let avatars = org_chart::current_avatar_map(&tx)?;
-    let created = org_chart::self_created_set(&tx)?;
-    let mut self_created = BTreeMap::new();
-    for name in created {
-        let owner: String = tx.query_row(
-            "SELECT owner_user_id FROM member_self_created_agents WHERE agent_name=?1 AND deleted_at IS NULL",
-            [&name], |row| row.get(0),
-        ).map_err(|e| e.to_string())?;
-        self_created.insert(name, owner);
-    }
+    let personal = org_chart::personal_owner_map_until(&tx, deadline)?;
+    let bindings = org_chart::chart_bindings_until(&tx, deadline)?;
+    let avatars = org_chart::current_avatar_map_until(&tx, &personal, &bindings, deadline)?;
+    let self_created = org_chart::self_created_owner_map_until(&tx, deadline)?;
     let mut responsible: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    {
-        let mut stmt = tx.prepare("SELECT user_id, agent_name, access_level FROM user_agent_bindings")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?, row.get::<_, String>(2)?))).map_err(|e| e.to_string())?;
-        for row in rows {
-            let (user, agent, level) = row.map_err(|e| e.to_string())?;
-            let level: AccessLevel = level.parse()?;
-            if user == live.user_id { live.agent_access.insert(agent.clone(), level); }
-            if level == AccessLevel::Owner && visible.contains(&user) {
-                responsible.entry(agent).or_default().insert(user);
-            }
+    for (user, agent, level) in bindings {
+        org_chart::check_deadline(deadline)?;
+        let level: AccessLevel = level.parse()?;
+        if user == live.user_id { live.agent_access.insert(agent.clone(), level); }
+        if level == AccessLevel::Owner && visible.contains(&user) {
+            responsible.entry(agent).or_default().insert(user);
         }
     }
+    org_chart::check_deadline(deadline)?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(ChartSnapshot { ctx: live, scope, scope_valid, department, people, people_stubs,
+    org_chart::check_deadline(deadline)?;
+    Ok(ChartSnapshot { deadline, ctx: live, scope, scope_valid, department, people, people_stubs,
         personal, avatars, self_created, responsible })
 }
 
@@ -61,9 +52,11 @@ type VisiblePeople = (UserContext, Scope, bool, Option<String>, Vec<ChartPerson>
     Vec<ChartPersonStub>, BTreeSet<String>);
 
 /// Shared authority and scope projection for org.chart and users.me.
-fn visible_people(home: &Path, ctx: &UserContext, tx: &rusqlite::Connection) -> Result<VisiblePeople, String> {
-    let people = org_chart::chart_people(&tx)?;
+fn visible_people(home: &Path, ctx: &UserContext, tx: &rusqlite::Connection,
+    deadline: std::time::Instant) -> Result<VisiblePeople, String> {
+    let people = org_chart::chart_people_until(tx, deadline)?;
     let caller = people.iter().find(|p| p.id == ctx.user_id).ok_or(PERMISSION_DENIED)?;
+    org_chart::check_deadline(deadline)?;
     let (must_change, epoch): (bool, u64) = tx.query_row(
         "SELECT must_change_password, credential_epoch FROM users WHERE id=?1",
         [&ctx.user_id], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -71,12 +64,14 @@ fn visible_people(home: &Path, ctx: &UserContext, tx: &rusqlite::Connection) -> 
     if caller.status != duduclaw_auth::UserStatus::Active || must_change || epoch != ctx.credential_epoch {
         return Err(PERMISSION_DENIED.into());
     }
+    org_chart::check_deadline(deadline)?;
     let mut live = ctx.clone();
     live.role = caller.role;
     live.agent_access.clear();
     live.team_access.clear();
     let department = caller.department.clone().filter(|d| !d.is_empty());
     let (scope, scope_valid) = org_chart_scope(home);
+    org_chart::check_deadline(deadline)?;
     let scope = if scope == Scope::Department && department.is_none() { Scope::Own } else { scope };
     let mut visible: BTreeSet<String> = people.iter().filter(|p| live.is_admin()
         || p.id == live.user_id || scope == Scope::Company
@@ -87,10 +82,12 @@ fn visible_people(home: &Path, ctx: &UserContext, tx: &rusqlite::Connection) -> 
         let mut frontier = BTreeSet::from([live.user_id.clone()]);
         let mut visited = frontier.clone();
         for _ in 0..duduclaw_auth::org::MAX_ORG_DEPTH {
+            org_chart::check_deadline(deadline)?;
             let children: Vec<_> = people.iter().filter(|p| !visited.contains(&p.id)
                 && p.manager_id.as_ref().is_some_and(|id| frontier.contains(id))).collect();
             frontier.clear();
             for child in children {
+                org_chart::check_deadline(deadline)?;
                 visible.insert(child.id.clone());
                 visited.insert(child.id.clone());
                 if child.role.at_least(UserRole::Manager) { frontier.insert(child.id.clone()); }
@@ -99,28 +96,31 @@ fn visible_people(home: &Path, ctx: &UserContext, tx: &rusqlite::Connection) -> 
         }
     }
     let ids: Vec<_> = visible.iter().cloned().collect();
-    let people_stubs = org_chart::people_chain_stubs_from_rows(&people, &ids,
-        if scope == Scope::Own { 1 } else { duduclaw_auth::org::MAX_ORG_DEPTH })?;
+    let people_stubs = org_chart::people_chain_stubs_from_rows_until(&people, &ids,
+        if scope == Scope::Own { 1 } else { duduclaw_auth::org::MAX_ORG_DEPTH }, deadline)?;
     let shown: BTreeSet<_> = ids.iter().chain(people_stubs.iter().map(|p| &p.id)).collect();
     let mut people: Vec<ChartPerson> = people.into_iter().filter(|p| visible.contains(&p.id))
         .map(|p| ChartPerson { id: p.id, display_name: p.display_name, role: p.role,
             department: p.department, manager_id: p.manager_id, is_self: false }).collect();
     for person in &mut people {
+        org_chart::check_deadline(deadline)?;
         person.is_self = person.id == live.user_id;
         if person.manager_id.as_ref().is_some_and(|id| !shown.contains(id)) {
             person.manager_id = None;
         }
     }
+    org_chart::check_deadline(deadline)?;
     check_node_count(people.len() + people_stubs.len())?;
     Ok((live, scope, scope_valid, department, people, people_stubs, visible))
 }
 
 /// Count full active people only, never ancestor stubs. Errors become null in users.me.
 pub(super) fn org_people_count(home: &Path, ctx: &UserContext) -> Result<usize, String> {
+    let deadline = org_chart::chart_deadline();
     let mut conn = crate::fs_safe::sqlite::open_existing(home, "users.db",
         crate::fs_safe::sqlite::Access::ReadOnly)?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    visible_people(home, ctx, &tx).map(|(_, _, _, _, people, _, _)| people.len())
+    visible_people(home, ctx, &tx, deadline).map(|(_, _, _, _, people, _, _)| people.len())
 }
 
 fn check_node_count(count: usize) -> Result<(), String> {
@@ -136,6 +136,16 @@ fn chart_error(code: &str) -> WsFrame {
 
 impl MethodHandler {
     pub(crate) async fn handle_org_chart(&self, ctx: &UserContext) -> WsFrame {
+        let deadline = org_chart::chart_deadline();
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
+            self.handle_org_chart_until(ctx, deadline)).await {
+            Ok(_) if org_chart::check_deadline(deadline).is_err() => chart_error(org_chart::CHART_TIMEOUT),
+            Ok(frame) => frame,
+            Err(_) => chart_error(org_chart::CHART_TIMEOUT),
+        }
+    }
+
+    async fn handle_org_chart_until(&self, ctx: &UserContext, deadline: std::time::Instant) -> WsFrame {
         if self.resolve_edition_profile().await.is_personal() {
             return super::gates::enterprise_only_reject_frame();
         }
@@ -143,9 +153,10 @@ impl MethodHandler {
             return WsFrame::error_response("", PERMISSION_DENIED);
         }
         let (home, caller) = (self.home_dir.clone(), ctx.clone());
-        let snapshot = match tokio::task::spawn_blocking(move || chart_snapshot(&home, &caller)).await {
+        let snapshot = match tokio::task::spawn_blocking(move || chart_snapshot(&home, &caller, deadline)).await {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(error)) if error == org_chart::CHART_TOO_LARGE => return chart_error(org_chart::CHART_TOO_LARGE),
+            Ok(Err(error)) if error == org_chart::CHART_TIMEOUT => return chart_error(org_chart::CHART_TIMEOUT),
             _ => return WsFrame::error_response("", PERMISSION_DENIED),
         };
         let hidden = match self.personal_hidden_agents(&snapshot.ctx).await {
@@ -156,31 +167,37 @@ impl MethodHandler {
     }
 
     async fn org_chart_projection(&self, snapshot: ChartSnapshot, hidden: BTreeSet<String>) -> WsFrame {
-        match tokio::time::timeout(std::time::Duration::from_millis(500),
+        let deadline = snapshot.deadline;
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
             self.org_chart_projection_bounded(snapshot, hidden)).await {
+            Ok(_) if org_chart::check_deadline(deadline).is_err() => chart_error(org_chart::CHART_TIMEOUT),
             Ok(frame) => frame,
             Err(_) => chart_error("org_chart_timeout"),
         }
     }
 
     async fn org_chart_projection_bounded(&self, snapshot: ChartSnapshot, hidden: BTreeSet<String>) -> WsFrame {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let deadline = snapshot.deadline;
+        if org_chart::check_deadline(deadline).is_err() { return chart_error(org_chart::CHART_TIMEOUT); }
         let mut reg = self.registry.write().await;
         if reg.scan().await.is_err() {
             return WsFrame::error_response("", "Organization is temporarily unavailable");
         }
+        if org_chart::check_deadline(deadline).is_err() { return chart_error(org_chart::CHART_TIMEOUT); }
         let listed = reg.list();
         // Bound projection work even when every input would be outside the caller's scope.
         if check_node_count(listed.len()).is_err() { return chart_error(org_chart::CHART_TOO_LARGE); }
         if std::time::Instant::now() >= deadline { return chart_error("org_chart_timeout"); }
         let ctx = &snapshot.ctx;
-        let listable: HashMap<&str, _> = listed.iter()
-            .filter(|a| a.config.agent.status.is_listable(false))
-            .filter(|_| std::time::Instant::now() < deadline)
-            .filter(|a| ctx.is_admin() || !crate::machine_employee::requires_admin_for_id(
-                &self.home_dir, &a.config.agent.name,
-            ))
-            .map(|a| (a.config.agent.name.as_str(), a)).collect();
+        let mut listable: HashMap<&str, _> = HashMap::new();
+        for agent in &listed {
+            if org_chart::check_deadline(deadline).is_err() { return chart_error(org_chart::CHART_TIMEOUT); }
+            if agent.config.agent.status.is_listable(false)
+                && (ctx.is_admin() || !crate::machine_employee::requires_admin_for_id(
+                    &self.home_dir, &agent.config.agent.name)) {
+                listable.insert(agent.config.agent.name.as_str(), agent);
+            }
+        }
         let full = super::agents_list_rpc::org_chart_full(&listable, &hidden, |name, a| {
             ctx.is_admin() || snapshot.scope == Scope::Company
                 || ctx.has_agent_access(name, AccessLevel::Viewer)
@@ -190,11 +207,14 @@ impl MethodHandler {
                 || (snapshot.scope == Scope::Department && snapshot.department.as_deref()
                     .is_some_and(|d| d == a.config.agent.department))
         });
+        if org_chart::check_deadline(deadline).is_err() { return chart_error(org_chart::CHART_TIMEOUT); }
         let mut visible = full.clone();
         for name in &full {
+            if org_chart::check_deadline(deadline).is_err() { return chart_error(org_chart::CHART_TIMEOUT); }
             let mut cursor = *name;
             let mut seen = HashSet::new();
             for _ in 0..duduclaw_auth::org::MAX_ORG_DEPTH {
+                if org_chart::check_deadline(deadline).is_err() { return chart_error(org_chart::CHART_TIMEOUT); }
                 if !seen.insert(cursor) { break; }
                 let Some(agent) = listable.get(cursor) else { break; };
                 let parent = agent.config.agent.reports_to.as_str();
@@ -210,6 +230,7 @@ impl MethodHandler {
         let mut agent_stubs = Vec::new();
         // Stable ordering makes browser and own-key responses identical.
         for name in visible.iter().copied().collect::<BTreeSet<_>>() {
+            if org_chart::check_deadline(deadline).is_err() { return chart_error(org_chart::CHART_TIMEOUT); }
             let cfg = &listable[name].config.agent;
             if !full.contains(name) {
                 agent_stubs.push(json!({"name": cfg.name, "role": format!("{:?}", cfg.role).to_lowercase()}));
@@ -504,7 +525,7 @@ macro_reflection = false
         set_scope(&f, "company");
         for who in ["admin", "manager", "employee"] {
             let ctx = context(&f, who);
-            let snapshot = chart_snapshot(f.home.path(), &ctx).unwrap();
+            let snapshot = chart_snapshot(f.home.path(), &ctx, org_chart::chart_deadline()).unwrap();
             // Real protected ownership fixture, without changing process-wide flags.
             let hidden = crate::personal_visibility::hidden_from(f.home.path(), true, &ctx.user_id).unwrap();
             assert!(hidden.contains("personal-other"));
@@ -659,7 +680,7 @@ macro_reflection = false
     #[tokio::test]
     async fn org_chart_rpc_registry_lock_obeys_projection_timeout() {
         let f = fixture().await;
-        let snapshot = chart_snapshot(f.home.path(), &context(&f, "employee")).unwrap();
+        let snapshot = chart_snapshot(f.home.path(), &context(&f, "employee"), org_chart::chart_deadline()).unwrap();
         let _lock = f.handler.registry.write().await;
         let frame = f.handler.org_chart_projection(snapshot, BTreeSet::new()).await;
         match frame {

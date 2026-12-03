@@ -47,7 +47,7 @@ fn read_private_source(path: &Path) -> Result<String> {
     if !meta.is_file() || meta.len() > LIMIT { return Err(failure()); }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[unix]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
@@ -200,8 +200,10 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         // Stop the whole temporary process group, including stdio MCP children,
         // before removing their home. Windows falls back to the direct child.
-        #[unix]
-        unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL); }
+        #[cfg(unix)]
+        {
+            unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL); }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -216,11 +218,13 @@ fn gateway_command(home: &Path, port: u16) -> Result<Command> {
         .env("NO_PROXY", "127.0.0.1,localhost,::1").env("no_proxy", "127.0.0.1,localhost,::1")
         .env("PATH", "/usr/bin:/bin").env("LANG", "C").env("LC_ALL", "C")
         .current_dir(home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[windows]
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        command.env("SystemRoot", &root).env("PATH", Path::new(&root).join("System32"));
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", &root).env("PATH", Path::new(&root).join("System32"));
+        }
     }
-    #[unix]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
@@ -407,11 +411,13 @@ async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>,
     // Install signal handlers before a directory containing deployment secrets
     // exists. Signals received during synchronous setup stay pending until the
     // cancellable turn, where RAII tears down children and the home.
-    #[unix]
+    #[cfg(unix)]
     let mut signals = (
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|_| failure())?,
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_| failure())?,
     );
+    #[cfg(not(unix))]
+    let mut signals = ();
     let home = temporary_home()?;
     let capture_path = home.path().join("requests.jsonl");
     let model = fake_model::FakeModel::start(vec![
@@ -426,12 +432,7 @@ async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>,
     let mut gateway = Gateway(gateway_command(home.path(), port)?.spawn().map_err(|_| failure())?);
     let turn = tokio::select! {
         turn = tokio::time::timeout(Duration::from_secs(120), webchat(home.path(), &mut gateway, port, agent, &text)) => turn.map_err(|_| failure()).and_then(|v| v),
-        _ = async {
-            #[unix]
-            { tokio::select! { _ = signals.0.recv() => {}, _ = signals.1.recv() => {} } }
-            #[not(unix)]
-            { let _ = tokio::signal::ctrl_c().await; }
-        } => Err(failure()),
+        _ = wait_for_shutdown(&mut signals) => Err(failure()),
     };
     drop(gateway);
     model.shutdown().await.map_err(|_| failure())?;
@@ -447,6 +448,24 @@ async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>,
     }
     home.close().map_err(|_| failure())?;
     Ok(assertions)
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown(
+    signals: &mut (
+        tokio::signal::unix::Signal,
+        tokio::signal::unix::Signal,
+    ),
+) {
+    tokio::select! {
+        _ = signals.0.recv() => {},
+        _ = signals.1.recv() => {},
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown(_: &mut ()) {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]
@@ -497,13 +516,13 @@ mod tests {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                 let home = temporary_home()?;
                 path = home.path().to_owned();
-                #[unix]
+                #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
                 }
                 write_private(&path.join("secret"), b"temporary DB connection string")?;
-                #[unix]
+                #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     assert_eq!(std::fs::metadata(path.join("secret")).unwrap().permissions().mode() & 0o777, 0o600);
