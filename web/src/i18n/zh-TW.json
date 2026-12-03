@@ -13183,7 +13183,7 @@
   "orgChartSettings.scope": "組織圖可見範圍",
   "orgChartSettings.own": "只看自己（預設）",
   "orgChartSettings.ownHelp": "本人、自己的 AI 員工與直屬主管。",
-  "orgChartSettings.department": "本部門",
+  "orgChartSettings.department": "同部門",
   "orgChartSettings.departmentHelp": "同部門的人與 AI。",
   "orgChartSettings.company": "全公司",
   "orgChartSettings.companyHelp": "所有人的名稱、角色、部門，不含電子郵件。",

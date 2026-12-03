@@ -152,9 +152,12 @@ function NavRow({ item, count, collapsed }: { item: NavItem; count: number; coll
           <>
             <span className="min-w-0 flex-1 truncate">{label}</span>
             {showNew && (
-              <span className="shrink-0 rounded-full bg-brand/15 px-1.5 py-px text-[10px] font-medium text-brand">
-                {intl.formatMessage({ id: 'nav.badge.new' })}
-              </span>
+              <>
+                {' '}
+                <span className="shrink-0 rounded-full bg-brand/15 px-1.5 py-px text-[10px] font-medium text-brand">
+                  {intl.formatMessage({ id: 'nav.badge.new' })}
+                </span>
+              </>
             )}
             {count > 0 && (
               <SidebarMenuBadge

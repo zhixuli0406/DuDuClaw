@@ -501,7 +501,8 @@ export function employeeNavItems(employeeTasks = false, taskEntries = false): Na
     ...pickItems(['/my-tasks']),
     { to: '/routines', icon: CalendarClock, label: 'nav.automations', desc: 'nav.automations.desc', ownScope: true, newIn: '1.80.0' },
     ...pickItems(['/skills', '/memory', '/world']),
-    { to: '/org', icon: Users2, label: 'nav.org', desc: 'nav.org.desc', ownScope: true, enterprise: true, newIn: '1.87.0' },
+    // RM-215 keeps the current org release badge in the employee sidebar too.
+    { to: '/org', icon: Users2, label: 'nav.team', desc: 'nav.team.desc', ownScope: true, enterprise: true, newIn: '1.87.0' },
     ...((employeeTasks || taskEntries) ? pickItems(['/tasks', '/goals', '/responsibilities', '/foresight']) : []),
   ];
   return filterVisible(items, 'employee', false, { taskEntries }).map((item) => {
