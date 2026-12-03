@@ -699,3 +699,32 @@ describe('employee template navigation', () => {
     }
   });
 });
+
+describe('task entry switch', () => {
+  const taskItems = navGroups.flatMap(group => group.items).filter(item => ['/tasks', '/goals'].includes(item.to));
+
+  it.each(['admin', 'manager', 'employee'] as const)('restores task navigation for %s only with explicit true', role => {
+    for (const personal of [false, true]) {
+      for (const enabled of [true, false, undefined]) {
+        for (const item of taskItems) {
+          expect(isVisible(item, role, personal, { taskEntries: enabled })).toBe(enabled === true);
+        }
+        expect(mobileNavItemsForRole(role, personal, false, enabled).some(item => item.to === '/tasks')).toBe(enabled === true);
+      }
+    }
+  });
+
+  it('restores employee tasks independently of the deprecated switch', () => {
+    for (const legacy of [false, true]) {
+      expect(employeeNavItems(legacy, true).filter(item => ['/tasks', '/goals'].includes(item.to)).map(item => item.to)).toEqual(['/tasks', '/goals']);
+      expect(employeeNavItems(legacy, false).some(item => ['/tasks', '/goals'].includes(item.to))).toBe(false);
+    }
+    expect(employeeNavItems(true, false).some(item => item.to === '/responsibilities')).toBe(true);
+    expect(employeeNavItems(false, false).some(item => item.to === '/responsibilities')).toBe(false);
+  });
+
+  it('preserves role and edition gates while task entries are enabled', () => {
+    expect(isVisible({ to: '/tasks', minRole: 'admin' }, 'employee', false, { taskEntries: true })).toBe(false);
+    expect(isVisible({ to: '/goals', enterprise: true }, 'admin', true, { taskEntries: true })).toBe(false);
+  });
+});

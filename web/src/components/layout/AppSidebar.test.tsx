@@ -500,14 +500,38 @@ it('shows help even when a distributor brand has no support notice', async () =>
 });
 
 
-describe('single desktop new-conversation entry', () => {
-  it.each(['admin', 'manager', 'employee'] as const)('shows one entry and no task links for %s, regardless of employee_tasks', role => {
-    useAuthStore.setState({ user: { id: 'u1', role } as never });
-    useSystemStore.setState({ status: { edition_profile: 'enterprise', employee_tasks: true } as never });
-    const { container } = renderSidebar();
-    expect(screen.getAllByRole('button', { name: 'New chat' })).toHaveLength(1);
-    expect(screen.queryByRole('link', { name: 'New chat' })).not.toBeInTheDocument();
-    expect(container.querySelector('a[href="/tasks"], a[href="/goals"], a[href="/assign"]')).toBeNull();
+describe('task entry switch in desktop navigation', () => {
+  for (const role of ['admin', 'manager', 'employee'] as const) {
+    for (const edition of ['enterprise', 'personal']) {
+      it.each([false, undefined, 'true', null])(`keeps task entries hidden for ${role}/${edition} with task_entries=%s`, taskEntries => {
+        useAuthStore.setState({ user: { id: 'u1', role } as never });
+        useSystemStore.setState({ status: { edition_profile: edition, task_entries: taskEntries, employee_tasks: true } as never });
+        const { container } = renderSidebar();
+        expect(screen.getAllByRole('button', { name: 'New chat' })).toHaveLength(1);
+        expect(screen.queryByRole('link', { name: 'New chat' })).not.toBeInTheDocument();
+        expect(container.querySelector('a[href="/tasks"], a[href="/goals"], a[href="/assign"]')).toBeNull();
+      });
+
+      it(`restores task entries for ${role}/${edition} when enabled`, () => {
+        localStorage.setItem('duduclaw:ui:nav-collapsed', JSON.stringify({ 'navGroup.advanced': false }));
+        useAuthStore.setState({ user: { id: 'u1', role } as never });
+        useSystemStore.setState({ status: { edition_profile: edition, task_entries: true, employee_tasks: false } as never });
+        const { container } = renderSidebar();
+        expect(screen.getByRole('button', { name: 'New task' })).toBeInTheDocument();
+        expect(container.querySelector('a[href="/tasks"]')).not.toBeNull();
+        expect(container.querySelector('a[href="/goals"]')).not.toBeNull();
+      });
+    }
+  }
+
+  it('updates the primary action when the switch changes', () => {
+    useSystemStore.setState({ status: { task_entries: false } as never });
+    renderWithProviders(<SidebarProvider><AppSidebar /><MenuLocation /></SidebarProvider>);
+    act(() => useSystemStore.setState({ status: { task_entries: true } as never }));
+    fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+    expect(screen.getByTestId('menu-location')).toHaveTextContent('/assign');
+    act(() => useSystemStore.setState({ status: null }));
+    expect(screen.getByRole('button', { name: 'New chat' })).toBeInTheDocument();
   });
 });
 

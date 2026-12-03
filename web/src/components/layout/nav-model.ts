@@ -1,4 +1,3 @@
-import { TASK_ENTRY_POINTS_HIDDEN } from '@/lib/task-entry-visibility';
 import {
   Home,
   Inbox,
@@ -497,16 +496,16 @@ export function isEmployeeSidebar(role: UserRole | undefined, isPersonal: boolea
 }
 
 /** Employee destinations; only newly available pages carry the release badge. */
-export function employeeNavItems(employeeTasks = false): NavItem[] {
+export function employeeNavItems(employeeTasks = false, taskEntries = false): NavItem[] {
   const items = [
     ...pickItems(['/']),
     inboxEntry,
     { to: '/routines', icon: CalendarClock, label: 'nav.automations', desc: 'nav.automations.desc', ownScope: true, newIn: '1.80.0' },
     ...pickItems(['/skills', '/memory', '/world']),
     { to: '/org', icon: Users2, label: 'nav.org', desc: 'nav.org.desc', ownScope: true, newIn: '1.80.0' },
-    ...(employeeTasks ? pickItems(['/tasks', '/goals', '/responsibilities', '/foresight']) : []),
+    ...((employeeTasks || taskEntries) ? pickItems(['/tasks', '/goals', '/responsibilities', '/foresight']) : []),
   ];
-  return filterVisible(items, 'employee', false).map((item) => {
+  return filterVisible(items, 'employee', false, { taskEntries }).map((item) => {
     if (item.newIn === '1.80.0') return item;
     const { newIn: _newIn, ...existingPage } = item;
     return existingPage;
@@ -843,10 +842,7 @@ export const mobileNavItems: NavItem[] = [
   // slot so the full conversation list is one tap away on a phone too. The
   // inbox is still reachable from the drawer's notification bell.
   { to: '/conversations', icon: MessagesSquare, label: 'nav.conversations', desc: 'nav.conversations.desc' },
-  // Keep four side slots while task entry points are hidden.
-  ...(TASK_ENTRY_POINTS_HIDDEN
-    ? [{ to: '/skills', icon: Puzzle, label: 'nav.skills', desc: 'nav.skills.desc' }]
-    : [{ to: '/tasks', icon: KanbanSquare, label: 'nav.tasks', desc: 'nav.tasks.desc' }]),
+  { to: '/skills', icon: Puzzle, label: 'nav.skills', desc: 'nav.skills.desc' },
 ];
 
 /** Mobile retains the previous four slots outside the employee enterprise shell. */
@@ -854,10 +850,15 @@ export function mobileNavItemsForRole(
   role: UserRole | undefined,
   isPersonal: boolean,
   employeeTasks = false,
+  taskEntries = false,
 ): NavItem[] {
-  if (!isEmployeeSidebar(role, isPersonal)) return mobileNavItems;
+  if (!isEmployeeSidebar(role, isPersonal)) {
+    return taskEntries ? mobileNavItems.map((item) => item.to === '/skills'
+      ? { to: '/tasks', icon: KanbanSquare, label: 'nav.tasks', desc: 'nav.tasks.desc' }
+      : item) : mobileNavItems;
+  }
   return [
-    ...employeeNavItems(employeeTasks).filter((item) => ['/', '/inbox', '/skills', '/tasks'].includes(item.to)),
+    ...employeeNavItems(employeeTasks, taskEntries).filter((item) => ['/', '/inbox', '/skills', '/tasks'].includes(item.to)),
     conversationsEntry,
   ];
 }

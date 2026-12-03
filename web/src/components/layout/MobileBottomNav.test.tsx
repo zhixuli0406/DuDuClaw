@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen } from '@testing-library/react';
-import { useLocation } from 'react-router';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router';
+import { IntlProvider } from 'react-intl';
+import en from '@/i18n/en.json';
 import '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { useAuthStore } from '@/stores/auth-store';
@@ -23,5 +25,32 @@ describe('mobile new conversation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
     expect(startNew).toHaveBeenCalledOnce();
     expect(screen.getByTestId('location')).toHaveTextContent('/chat');
+  });
+});
+
+describe('mobile task entry switch', () => {
+  for (const role of ['admin', 'manager', 'employee'] as const) {
+    for (const edition of ['enterprise', 'personal']) {
+      it.each([true, false, undefined, 'true'])(`uses task_entries=%s for ${role}/${edition}`, taskEntries => {
+        useAuthStore.setState({ user: { id: 'u1', role } as never });
+        useSystemStore.setState({ status: { edition_profile: edition, task_entries: taskEntries, employee_tasks: false } as never });
+        const { container } = render(<IntlProvider messages={en} locale="en"><MemoryRouter initialEntries={['/assign']}><MobileBottomNav /><Location /></MemoryRouter></IntlProvider>);
+        const enabled = taskEntries === true;
+        expect(!!container.querySelector('a[href="/tasks"]')).toBe(enabled);
+        const button = screen.getByRole('button', { name: enabled ? 'New task' : 'New chat' });
+        expect(button.getAttribute('aria-current')).toBe(enabled ? 'page' : null);
+        fireEvent.click(button);
+        expect(screen.getByTestId('location')).toHaveTextContent(enabled ? '/assign' : '/chat');
+      });
+    }
+  }
+
+  it('hides the board again when status becomes unreadable', () => {
+    useSystemStore.setState({ status: { task_entries: true } as never });
+    const { container } = renderWithProviders(<MobileBottomNav />);
+    expect(container.querySelector('a[href="/tasks"]')).not.toBeNull();
+    act(() => useSystemStore.setState({ status: null }));
+    expect(container.querySelector('a[href="/tasks"]')).toBeNull();
+    expect(screen.getByRole('button', { name: 'New chat' })).toBeInTheDocument();
   });
 });
