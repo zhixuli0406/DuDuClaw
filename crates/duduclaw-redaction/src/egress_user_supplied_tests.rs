@@ -17,7 +17,10 @@ fn setup(form: RestoreForm) -> (TempDir, RedactionManager) {
     (tmp, manager)
 }
 
-fn user() -> Source { Source::UserChannelInput { channel_id: "webchat".into() } }
+fn authority() -> crate::UserInputAuthority {
+    crate::UserInputAuthority { principal_id: "user:alice".into(), conversation_incarnation: "generation-1".into() }
+}
+fn user() -> Source { Source::UserChannelInput { channel_id: "webchat".into(), authority: Some(authority()) } }
 fn db() -> Source { Source::ToolResult { tool_name: "db_select".into() } }
 fn mint(m: &RedactionManager, session: Option<&str>, text: &str, source: Source) -> String {
     let output = m.pipeline("agnes", session.map(str::to_owned)).unwrap().redact(text, &source).unwrap();
@@ -25,7 +28,7 @@ fn mint(m: &RedactionManager, session: Option<&str>, text: &str, source: Source)
     output.tokens_written[0].as_str().to_owned()
 }
 fn decide(m: &RedactionManager, session: Option<&str>, args: &Value) -> EgressDecision {
-    m.decide_tool_call("db_select", args, "agnes", session, &Caller::agent("agnes", vec![])).unwrap()
+    m.decide_tool_call_with_context("db_select", args, "agnes", session, &Caller::agent("agnes", vec![]), Some(&authority())).unwrap()
 }
 fn denied(decision: EgressDecision) {
     assert!(matches!(decision, EgressDecision::Deny { .. }), "{decision:?}");
@@ -104,7 +107,10 @@ fn original_normalized_and_every_restore_is_audited_without_plaintext() {
             assert_eq!(event["session_id"], "s1");
             assert_eq!(event["tool"], "db_select");
             assert_eq!(event["category"], "EMAIL");
-            assert_eq!(event["token"], token);
+            assert!(event.get("token").is_none());
+            assert_eq!(event["token_digest"].as_str().unwrap().len(), 64);
+            assert_eq!(event["count"], 1);
+            assert!(!event.to_string().contains(&token));
             assert_eq!(event["form"], serde_json::to_value(form).unwrap());
             assert!(!event.to_string().contains("Acme.com"));
             assert!(!event.to_string().contains("acme.com"));
@@ -125,7 +131,7 @@ fn missing_fallback_and_cross_conversation_or_agent_are_denied() {
         &Caller::owner("other")).unwrap());
     for session in [None, Some("mcp-session"), Some("")] {
         let token = mint(&manager, session, "Bob@Acme.com", user());
-        assert!(!manager.vault().is_user_supplied(&token, "agnes", session.unwrap_or("")).unwrap());
+        assert!(!manager.vault().is_user_supplied(&token, "agnes", session.unwrap_or(""), &authority()).unwrap());
     }
     assert!(restores(&tmp).is_empty());
 }
@@ -177,11 +183,11 @@ fn any_and_all_scopes_remain_required() {
         let (tmp, manager) = setup(RestoreForm::Original);
         let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
         manager.vault().insert_mapping_with_provenance(token, "Alice@Acme.com", "agnes", None,
-            "EMAIL", "scope-fixture", &scope, true, 24, "employee", Some("s1")).unwrap();
+            "EMAIL", "scope-fixture", &scope, true, 24, "employee", Some(("s1", &authority()))).unwrap();
         denied(decide(&manager, Some("s1"), &json!({"q":token})));
         assert!(restores(&tmp).is_empty());
-        let allowed = manager.decide_tool_call("db_select", &json!({"q":token}), "agnes", Some("s1"),
-            &Caller::agent("agnes", vec!["FinanceRead".into(), "CrmRead".into()])).unwrap();
+        let allowed = manager.decide_tool_call_with_context("db_select", &json!({"q":token}), "agnes", Some("s1"),
+            &Caller::agent("agnes", vec!["FinanceRead".into(), "CrmRead".into()]), Some(&authority())).unwrap();
         assert!(matches!(allowed, EgressDecision::Allow { .. }));
     }
 }
@@ -191,7 +197,7 @@ fn audit_failure_and_untrusted_transport_deny() {
     let (tmp, manager) = setup(RestoreForm::Original);
     let token = mint(&manager, Some("s1"), "Alice@Acme.com", user());
     denied(manager.decide_tool_call_with_context("db_select", &json!({"q":token}), "agnes", Some("s1"),
-        &Caller::owner("agnes"), false).unwrap());
+        &Caller::owner("agnes"), None).unwrap());
     assert!(restores(&tmp).is_empty());
     // A directory at the audit path forces a durable-write error.
     let path = tmp.path().join("redaction/audit.jsonl");
@@ -208,7 +214,7 @@ fn user_provenance_is_atomic_and_has_mapping_ttl() {
     let same: bool = conn.query_row("SELECT u.expires_at = m.expires_at FROM user_supplied u
         JOIN redaction_mappings m ON u.token = m.token AND u.agent_id = m.agent_id", [], |r| r.get(0)).unwrap();
     assert!(same);
-    assert!(manager.vault().is_user_supplied(&token, "agnes", "s1").unwrap());
+    assert!(manager.vault().is_user_supplied(&token, "agnes", "s1", &authority()).unwrap());
     sql(&tmp, "DROP TABLE user_supplied;");
     let before: i64 = conn.query_row("SELECT COUNT(*) FROM redaction_mappings", [], |r| r.get(0)).unwrap();
     assert!(manager.pipeline("agnes", Some("s1".into())).unwrap().redact("Bob@Acme.com", &user()).is_err());
@@ -227,8 +233,8 @@ fn native_allowlist_restores_but_wildcard_and_legacy_owner_restore_do_not() {
             restore_args: RestoreArgsMode::UserSupplied, restore_form: RestoreForm::Original,
             audit_reveal: false,
         })]));
-        assert!(matches!(ev.decide(tool, &args, "agnes", Some("s1"), &caller,
-            manager.vault(), manager.audit_sink().as_ref()).unwrap(), EgressDecision::Allow { .. }));
+        assert!(matches!(ev.decide_with_context(tool, &args, "agnes", Some("s1"), &caller,
+            manager.vault(), manager.audit_sink().as_ref(), Some(&authority())).unwrap(), EgressDecision::Allow { .. }));
     }
     for (key, mode) in [("db_*", RestoreArgsMode::UserSupplied), ("db_select", RestoreArgsMode::Restore)] {
         let ev = EgressEvaluator::new(HashMap::from([(key.into(), ToolEgressRule {
@@ -236,5 +242,51 @@ fn native_allowlist_restores_but_wildcard_and_legacy_owner_restore_do_not() {
         })]));
         denied(ev.decide("db_select", &args, "agnes", Some("s1"), &caller,
             manager.vault(), manager.audit_sink().as_ref()).unwrap());
+    }
+}
+
+#[test]
+fn provenance_binds_exact_principal_and_incarnation_even_for_owner() {
+    let (_tmp, manager) = setup(RestoreForm::Original);
+    let token = mint(&manager, Some("s1"), "Alice@Acme.com", user());
+    let args = json!({"q":token});
+    for identity in [
+        crate::UserInputAuthority { principal_id:"user:bob".into(), ..authority() },
+        crate::UserInputAuthority { conversation_incarnation:"generation-2".into(), ..authority() },
+        crate::UserInputAuthority { principal_id:String::new(), ..authority() },
+        crate::UserInputAuthority { conversation_incarnation:String::new(), ..authority() },
+    ] {
+        for caller in [Caller::owner("agnes"), Caller::agent("agnes", vec!["RedactionAdmin".into()])] {
+            denied(manager.decide_tool_call_with_context("db_select", &args, "agnes", Some("s1"),
+                &caller, Some(&identity)).unwrap());
+        }
+    }
+    // The convenience API does not infer authority from a non-empty session.
+    denied(manager.decide_tool_call("db_select", &args, "agnes", Some("s1"), &Caller::owner("agnes")).unwrap());
+    assert!(matches!(decide(&manager, Some("s1"), &args), EgressDecision::Allow { .. }));
+}
+
+#[test]
+fn legacy_and_unattested_input_never_authorize_restore() {
+    let (tmp, manager) = setup(RestoreForm::Original);
+    let token = mint(&manager, Some("s1"), "Alice@Acme.com", user());
+    sql(&tmp, "UPDATE user_supplied SET principal_id='', conversation_incarnation='';");
+    denied(decide(&manager, Some("s1"), &json!({"q":token})));
+    let token = mint(&manager, Some("s1"), "Bob@Acme.com",
+        Source::UserChannelInput { channel_id:"webchat".into(), authority:None });
+    denied(decide(&manager, Some("s1"), &json!({"q":token})));
+}
+
+#[test]
+fn independent_suppliers_keep_independent_provenance_rows() {
+    let (_tmp, manager) = setup(RestoreForm::Original);
+    let token = mint(&manager, Some("s1"), "Alice@Acme.com", user());
+    let bob = crate::UserInputAuthority { principal_id:"user:bob".into(), ..authority() };
+    assert_eq!(token, mint(&manager, Some("s1"), "Alice@Acme.com",
+        Source::UserChannelInput { channel_id:"webchat".into(), authority:Some(bob.clone()) }));
+    for identity in [authority(), bob] {
+        assert!(matches!(manager.decide_tool_call_with_context("db_select", &json!({"q":token}),
+            "agnes", Some("s1"), &Caller::agent("agnes", vec![]), Some(&identity)).unwrap(),
+            EgressDecision::Allow { .. }));
     }
 }

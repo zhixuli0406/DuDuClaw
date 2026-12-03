@@ -253,7 +253,7 @@ fn user_input_passthrough_does_not_trigger_redact() {
     let red = pipeline
         .redact(
             user_msg,
-            &Source::UserChannelInput { channel_id: "line".into() },
+            &Source::UserChannelInput { channel_id: "line".into(), authority: None },
         )
         .unwrap();
     assert_eq!(red.redacted_text, user_msg);

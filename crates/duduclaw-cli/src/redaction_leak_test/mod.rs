@@ -394,7 +394,7 @@ fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, to
         for message in request["messages"].as_array().ok_or_else(|| failure())? {
             let source = match message["role"].as_str() {
                 Some("system") => Source::SystemPrompt { component: "leak-test".into() },
-                Some("user") => Source::UserChannelInput { channel_id: "webchat".into() },
+                Some("user") => Source::UserChannelInput { channel_id: "webchat".into(), authority: None },
                 _ => Source::ToolResult { tool_name: tool.into() },
             };
             let check = duduclaw_redaction::model_bound::check(&message["content"], &source,
@@ -425,15 +425,33 @@ pub(crate) async fn run(agent: String, tool: String, raw_args: Vec<String>, user
     let args = arguments(&raw_args)?;
     // Keep the report boundary outside the trial: setup, capture and cleanup
     // failures must also produce a fixed, value-free FAIL report.
-    let outcome = trial(&agent, &tool, &args, user_text, out.as_deref(), keep).await;
-    let report = outcome.as_ref().map(Assertions::report)
-        .unwrap_or_else(|_| Assertions::default().report());
-    if let Some(path) = out { write_private(&path, report.as_bytes())?; } else { print!("{report}"); }
+    let outcome = trial(&agent, &tool, &args, user_text).await;
+    write_reports(&outcome, out.as_deref(), keep)?;
     let assertions = outcome?;
     if assertions.passed() { Ok(()) } else { Err(failure()) }
 }
 
-async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>, out: Option<&Path>, keep: bool) -> Result<Assertions> {
+// Persist only typed counts and booleans, including setup/evaluation failures.
+// This boundary deliberately cannot receive a request, argument or user text.
+fn write_reports(outcome: &Result<Assertions>, out: Option<&Path>, keep: bool) -> Result<()> {
+    let fallback = Assertions::default();
+    let checks = outcome.as_ref().unwrap_or(&fallback);
+    let report = checks.report();
+    if keep {
+        let mut destination = out.ok_or_else(|| failure())?.as_os_str().to_owned();
+        destination.push(".summary.json");
+        let summary = json!({"schema_version": 1, "passed": checks.passed(),
+            "requests": checks.requests, "mappings": checks.mappings,
+            "checks": {"canaries_absent": checks.canaries_absent,
+                "originals_absent": checks.originals_absent, "residuals_absent": checks.residuals_absent,
+                "reply_restored": checks.reply_restored}});
+        write_private(Path::new(&destination), &serde_json::to_vec(&summary).map_err(|_| failure())?)?;
+    }
+    if let Some(path) = out { write_private(path, report.as_bytes())?; } else { print!("{report}"); }
+    Ok(())
+}
+
+async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>) -> Result<Assertions> {
     // Install signal handlers before a directory containing deployment secrets
     // exists. Signals received during synchronous setup stay pending until the
     // cancellable turn, where RAII tears down children and the home.
@@ -464,13 +482,6 @@ async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>,
     model.shutdown().await.map_err(|_| failure())?;
     let capture = read_private_source(&capture_path)?;
     let evaluation = turn.and_then(|reply| evaluate(home.path(), config, &capture, &reply, tool, args));
-    // Explicit --keep exports only captures, never a home containing DB
-    // credentials, vault, keys or logs. Refuse overwrites/symlink destinations.
-    if keep {
-        let mut destination = out.ok_or_else(|| failure())?.as_os_str().to_owned();
-        destination.push(".requests.jsonl");
-        write_private(Path::new(&destination), capture.as_bytes())?;
-    }
     home.close().map_err(|_| failure())?;
     evaluation
 }
@@ -740,6 +751,23 @@ db_sources = ["test"]
         let result = evaluate(home.path(), config.clone(), &capture(leaked), &reply, "db_select", &args).unwrap();
         assert!(!result.originals_absent);
         assert!(!result.residuals_absent);
+        let output = tempfile::tempdir().unwrap();
+        let mut user_leak = second.clone();
+        user_leak["messages"][0]["content"] = json!("PRIVATE-USER-TEXT");
+        user_leak["metadata"] = json!({"original": original, "arg": "PRIVATE-ARG-TEXT"});
+        let forced = evaluate(home.path(), config.clone(), &capture(user_leak), &reply, "db_select", &args);
+        assert!(!forced.as_ref().unwrap().passed());
+        write_reports(&forced, Some(&output.path().join("report.md")), true).unwrap();
+        write_reports(&Err(failure()), Some(&output.path().join("failed.md")), true).unwrap();
+        for file in std::fs::read_dir(output.path()).unwrap() {
+            let path = file.unwrap().path();
+            assert!(!path.to_string_lossy().ends_with("requests.jsonl"));
+            let body = std::fs::read_to_string(path).unwrap();
+            for private in [original, "PRIVATE-USER-TEXT", "PRIVATE-ARG-TEXT", token.as_str()] {
+                assert!(!body.contains(private));
+            }
+        }
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 4);
         let mut planted_leak = second.clone();
         planted_leak["metadata"] = json!({"opaque": PLANTED_VALUES[0]});
         let result = evaluate(home.path(), config.clone(), &capture(planted_leak), &reply, "db_select", &args).unwrap();

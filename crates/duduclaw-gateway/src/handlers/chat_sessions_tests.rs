@@ -82,6 +82,46 @@ async fn history(f: &Fixture, id: &str) -> Value {
     payload(f.handler.handle_chat_sessions_history(json!({"session_id":id}), &f.user).await)
 }
 
+#[tokio::test]
+async fn history_question_notice_rechecks_task_audience_before_replaying_body() {
+    let f = fixture(false).await;
+    let store = Arc::new(TaskStore::open(f.home.path()).unwrap());
+    f.handler.set_task_store(store.clone()).await;
+    let mut task = TaskRow::new("question-task".into(), "Question".into(), String::new(),
+        "normal".into(), "sales".into(), "system".into());
+    task.source_channel = Some("webchat".into());
+    task.source_chat_id = Some(WEB.into());
+    store.insert_task(&task).await.unwrap();
+    let packet_dir = f.home.path().join(duduclaw_core::task_packet::TEAM_PACKETS_DIR)
+        .join(&task.id).join("1");
+    std::fs::create_dir_all(&packet_dir).unwrap();
+    let packet = |reader: &str| json!({
+        "packet_id": "p", "goal_id": task.id, "round": 1,
+        "from_role": "executor", "to_role": "verifier", "objective": "Review",
+        "output_format": "files", "audience": [format!("user:{reader}")],
+    }).to_string();
+    std::fs::write(packet_dir.join("p.json"), packet(&f.user.user_id)).unwrap();
+    let card = crate::session::StoredCardRef { kind: crate::webchat::CardKind::Task, id: task.id.clone() };
+    f.sessions.append_message_with_card_ref(WEB, "secret question: secret option A / secret option B",
+        1, Some(&card)).await.unwrap();
+    let allowed = history(&f, WEB).await;
+    assert!(allowed.to_string().contains("secret question"));
+    assert!(allowed.to_string().contains("secret option"));
+    // The conversation still belongs to this reader, but its task no longer does.
+    std::fs::write(packet_dir.join("p.json"), packet("someone-else")).unwrap();
+    let restricted = history(&f, WEB).await;
+    assert!(!restricted.to_string().contains("secret question"));
+    assert!(!restricted.to_string().contains("secret option"));
+    assert!(!restricted.to_string().contains("question-task"));
+    assert!(restricted.to_string().contains("綁定後的全文"), "ordinary history stays visible");
+    std::fs::write(packet_dir.join("p.json"), "{").unwrap();
+    assert!(!history(&f, WEB).await.to_string().contains("secret question"));
+    std::fs::write(packet_dir.join("p.json"), packet(&f.user.user_id)).unwrap();
+    assert!(history(&f, WEB).await.to_string().contains("secret question"));
+    store.remove_task(&task.id).await.unwrap();
+    assert!(!history(&f, WEB).await.to_string().contains("secret question"));
+}
+
 const HISTORY_TOKEN: &str = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
 const HISTORY_ORIGINAL: &str = "history-owner@example.invalid";
 const HISTORY_MASK: &str = "〔已遮蔽·EMAIL〕";
@@ -114,6 +154,7 @@ async fn chat_sessions_history_restores_only_owner_and_audits_without_originals(
     let events: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(events.iter().filter(|e| e["event"] == "restore_ok" && e["target"] == "history").count(), 2);
     assert!(!audit.contains(HISTORY_ORIGINAL));
+    assert!(!audit.contains("<REDACT:"));
     // History display must not change the source subsequently used by the model.
     let saved: String = f.sessions.acquire().await.query_row(
         "SELECT content FROM session_messages WHERE session_id=?1 LIMIT 1", [WEB], |r| r.get(0)).unwrap();
@@ -588,4 +629,28 @@ async fn process_history_redaction_poison_hides_saved_process_and_final_projecti
         assert!(body["messages"][2].get("process").is_none());
         assert_eq!(body["messages"][2]["content"], "answer");
     }
+}
+
+#[tokio::test]
+async fn conversation_search_and_runs_mask_vault_handles_before_matching_and_capping() {
+    let f = fixture(true).await;
+    f.sessions.acquire().await.execute("UPDATE session_messages SET content=?1 WHERE session_id=?2",
+        params![format!("find-me {HISTORY_TOKEN}"), WEB]).unwrap();
+    f.sessions.acquire().await.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES (?1,'assistant',?2,?3)",
+        params![WEB, format!("reply {HISTORY_TOKEN}"), AFTER]).unwrap();
+    let search = payload(f.handler.handle_search_query(json!({"agent_id":"sales","q":"find-me","sources":["conversations"]}), &f.user).await);
+    assert!(!search["hits"].as_array().unwrap().is_empty());
+    assert!(search["hits"].to_string().contains(HISTORY_MASK));
+    assert!(!search["hits"].to_string().contains("<REDACT:"));
+    for q in [HISTORY_TOKEN, "0123456789abcdef", "<REDACT:"] {
+        let result = payload(f.handler.handle_search_query(json!({"agent_id":"sales","q":q,"sources":["conversations"]}), &f.user).await);
+        assert!(result["hits"].as_array().unwrap().is_empty());
+    }
+    let list = payload(f.handler.handle_runs_list(json!({"agent_id":"sales"}), &f.user).await);
+    let run = list["runs"].as_array().unwrap().iter().find(|r| r["session_id"] == WEB).unwrap();
+    assert!(run["preview"].as_str().unwrap().contains(HISTORY_MASK));
+    assert!(!list.to_string().contains("<REDACT:"));
+    let detail = payload(f.handler.handle_runs_get(json!({"run_id":run["id"]}), &f.user).await);
+    assert!(detail.to_string().contains(HISTORY_MASK));
+    assert!(!detail.to_string().contains("<REDACT:"));
 }

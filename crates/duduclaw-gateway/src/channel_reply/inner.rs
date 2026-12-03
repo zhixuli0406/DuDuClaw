@@ -1101,6 +1101,45 @@ async fn build_reply_with_session_inner_impl(
     ).await;
     let text = credential_text.as_str();
 
+    // Establish the conversation incarnation before minting user-input tokens.
+    // Records where this conversation comes from (first stamp wins).
+    // RM-173 race guard: bind this turn's writes to the row it starts in —
+    // its `created_at`, returned by the same transaction that created or
+    // loaded the row, so no `/new` can slip in between. A `/new` while the
+    // turn runs moves that row away; the reply must then be dropped, not
+    // written into (or recreate) the fresh conversation.
+    let mut redaction_incarnation_verified = true;
+    let turn_generation: Option<String> =
+        match crate::session_origin::ensure_turn_session(session_mgr, session_id, &agent_id).await {
+            Ok(session) => Some(session.created_at),
+            Err(e) => {
+                redaction_incarnation_verified = false;
+                warn!(session_id, error = %e, "turn session not ensured");
+                // Previous fallback: read the row's identity separately.
+                // `Some("")` (no row) never matches; a read error (`None`)
+                // falls back to the unbound write rather than losing the reply.
+                match session_mgr.turn_generation(session_id).await {
+                    Ok(generation) => Some(generation.unwrap_or_default()),
+                    Err(e) => {
+                        warn!(session_id, error = %e, "turn generation unavailable; reply persist is unbound");
+                        None
+                    }
+                }
+            }
+        };
+    // The WebChat staged-reply fallback (`GuardedReply::persist_webchat`)
+    // binds its write to the same generation.
+    super::record_turn_generation(turn_generation.as_deref());
+    crate::google_authorization_requests::turn::bind_generation(
+        &ctx.home_dir,&agent_id,&turn_id,turn_generation.clone());
+
+    let redaction_turn = crate::redaction_authority::register(
+        &ctx.home_dir, &agent_id, &turn_id, session_id,
+        turn_generation.as_deref().filter(|_| redaction_incarnation_verified),
+        ctx.session_manager.clone(),
+    );
+    let input_authority = redaction_turn.as_ref().map(|turn| turn.authority());
+
     // RFC-23 `[redaction.sources] user_input` (v1.68.0): the user's own words
     // go through the same pipeline as tool results, ONCE, right after the
     // injection scan — and `text` is rebound to the redacted form so every
@@ -1113,7 +1152,7 @@ async fn build_reply_with_session_inner_impl(
         Some(session_id),
         text,
         &duduclaw_redaction::Source::UserChannelInput {
-            channel_id: session_id.split(':').next().unwrap_or("").to_string(),
+            channel_id: session_id.split(':').next().unwrap_or("").to_string(), authority: input_authority.clone()
         },
     ) {
         Ok(t) => t,
@@ -1135,36 +1174,6 @@ async fn build_reply_with_session_inner_impl(
     }
     let goal_intent_precheck =
         crate::goal_intent::precheck(ctx, session_id, &agent_id, user_id, text).await;
-
-    // ── All pre-filters passed — now create/load session ──
-    // Records where this conversation comes from (first stamp wins).
-    // RM-173 race guard: bind this turn's writes to the row it starts in —
-    // its `created_at`, returned by the same transaction that created or
-    // loaded the row, so no `/new` can slip in between. A `/new` while the
-    // turn runs moves that row away; the reply must then be dropped, not
-    // written into (or recreate) the fresh conversation.
-    let turn_generation: Option<String> =
-        match crate::session_origin::ensure_turn_session(session_mgr, session_id, &agent_id).await {
-            Ok(session) => Some(session.created_at),
-            Err(e) => {
-                warn!(session_id, error = %e, "turn session not ensured");
-                // Previous fallback: read the row's identity separately.
-                // `Some("")` (no row) never matches; a read error (`None`)
-                // falls back to the unbound write rather than losing the reply.
-                match session_mgr.turn_generation(session_id).await {
-                    Ok(generation) => Some(generation.unwrap_or_default()),
-                    Err(e) => {
-                        warn!(session_id, error = %e, "turn generation unavailable; reply persist is unbound");
-                        None
-                    }
-                }
-            }
-        };
-    // The WebChat staged-reply fallback (`GuardedReply::persist_webchat`)
-    // binds its write to the same generation.
-    super::record_turn_generation(turn_generation.as_deref());
-    crate::google_authorization_requests::turn::bind_generation(
-        &ctx.home_dir,&agent_id,&turn_id,turn_generation.clone());
 
     // ── Phase 3: Check if previous trajectory should get feedback ──
     // The current user message may contain feedback (positive/negative) for
@@ -1266,7 +1275,7 @@ async fn build_reply_with_session_inner_impl(
         let original = match crate::redaction_sources::redact_text(
             &crate::redaction_sources::current(&ctx.home_dir), &agent_id, Some(session_id), &credential_text,
             &duduclaw_redaction::Source::UserChannelInput {
-                channel_id: session_id.split(':').next().unwrap_or("").to_string(),
+                channel_id: session_id.split(':').next().unwrap_or("").to_string(), authority: input_authority.clone()
             },
         ) {
             Ok(text) => text,

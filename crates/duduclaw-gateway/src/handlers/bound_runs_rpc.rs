@@ -44,7 +44,7 @@ impl MethodHandler {
                                 "External conversation".into()
                             } else {
                                 duduclaw_core::truncate_chars(
-                                    &r.message.content,
+                                    &duduclaw_redaction::token::mask_tokens_for_display(&r.message.content),
                                     RUN_TEXT_PREVIEW_CHARS,
                                 )
                             },

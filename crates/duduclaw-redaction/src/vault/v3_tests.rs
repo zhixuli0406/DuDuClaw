@@ -267,7 +267,7 @@ fn gc_removes_expired_provenance_and_keeps_active_rows() {
     insert(&store, "active", "employee", 24);
     {
         let conn = store.conn.lock().unwrap();
-        conn.execute_batch("INSERT INTO user_supplied
+        conn.execute_batch("INSERT INTO user_supplied(token, agent_id, session_id, created_at, expires_at)
             SELECT token, agent_id, 'user-session', created_at, expires_at FROM redaction_mappings;").unwrap();
         assert!(conn.execute_batch("INSERT INTO user_supplied SELECT * FROM user_supplied;").is_err());
         conn.execute_batch("INSERT INTO key_rotation VALUES ('agent:agnes', 2, 123);").unwrap();
@@ -279,7 +279,7 @@ fn gc_removes_expired_provenance_and_keeps_active_rows() {
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM user_supplied"), 1);
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM user_supplied WHERE token='active'"), 1);
         // Purge must also clean provenance independently of the mark sweep.
-        conn.execute_batch("INSERT INTO user_supplied VALUES ('stale', 'agnes', 's2', 0, 1);").unwrap();
+        conn.execute_batch("INSERT INTO user_supplied(token, agent_id, session_id, created_at, expires_at) VALUES ('stale', 'agnes', 's2', 0, 1);").unwrap();
     }
     assert_eq!(store.purge_expired(0).unwrap(), 1);
     let conn = store.conn.lock().unwrap();

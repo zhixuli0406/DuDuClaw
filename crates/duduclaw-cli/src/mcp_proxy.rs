@@ -1083,7 +1083,7 @@ fn decide_args(layer: &McpRedactionLayer, ns_tool: &str, args: &Value) -> ArgDec
         args,
         &layer.agent_id,
         &layer.session_id,
-        false, // Third-party proxy calls never restore user-supplied values.
+        None, // Third-party proxy calls never restore user-supplied values.
     ) {
         EgressDecision::Allow { args, .. } => ArgDecision::Forward(Some(args)),
         EgressDecision::Passthrough(_) => ArgDecision::Forward(None),
@@ -1113,6 +1113,10 @@ fn response_context(
     })
 }
 
+fn withheld_upstream_error() -> Value {
+    serde_json::json!({"code": -32008, "message": "Upstream error content withheld."})
+}
+
 /// Redact using the context claimed before observing terminal completion,
 /// then (RM-130) give an error that carries no text a concrete reason.
 ///
@@ -1120,9 +1124,7 @@ fn response_context(
 /// (`observe_response`) on `frame`, and redaction runs here first, so the
 /// injected sentence never changes what either one saw. Its summary of
 /// `structuredContent` uses only redacted string values (never keys or numbers); when redaction is
-/// configured but did not run over the summarised field (no claimed context,
-/// or a JSON-RPC `error`, whose `data` is never redacted) only the error code
-/// is named.
+/// configured but no context was claimed, error payloads are withheld.
 fn rewrite_upstream_frame(
     layer: Option<&McpRedactionLayer>,
     server: &str,
@@ -1131,13 +1133,41 @@ fn rewrite_upstream_frame(
     context: Option<PendingContext>,
     tool_name: Option<&str>,
 ) -> String {
-    // A frame with both `result` and `error` is a protocol violation: redaction
-    // covers only `result`, so forwarding either part could leak the other.
+    // A frame with both `result` and `error` is a protocol violation.
     if duduclaw_core::is_malformed_frame(&frame) {
         let id = frame.get("id").cloned().unwrap_or(Value::Null);
         return duduclaw_gateway::third_party_tools::refusal_frame(
             &id, "上游 MCP 回應格式錯誤（同時含 result 與 error），內容已扣留。",
         );
+    }
+    if let Some(layer) = layer {
+        if let Some(error) = frame.get_mut("error") {
+            // Error data is arbitrary server content, including nested JSON.
+            // Validate/redact/check the entire object, never just its message.
+            let valid_context = context.as_ref().filter(|entry| entry.deadline > Instant::now());
+            if let Some(entry) = valid_context {
+                let source = duduclaw_redaction::Source::ToolResult { tool_name: entry.tool.clone() };
+                let ctx = duduclaw_redaction::ToolContext { tool_name: &entry.tool, args: Some(&entry.args) };
+                // A canary in an upstream error always withholds, including
+                // audit-only configuration and values a rule would tokenize.
+                match layer.manager.check_model_bound(error, &source, Some(&ctx),
+                    &layer.agent_id, Some(&layer.session_id))
+                {
+                    Ok(check) if check.canary.is_empty() => {
+                        redact_tool_result_with(&layer.manager, &entry.tool, error,
+                            &layer.agent_id, &layer.session_id, Some(&entry.args));
+                    }
+                    _ => *error = withheld_upstream_error(),
+                }
+                if entry.deadline <= Instant::now() || !error.is_object()
+                    || error.get("code").and_then(Value::as_i64).is_none()
+                {
+                    *error = withheld_upstream_error();
+                }
+            } else {
+                *error = withheld_upstream_error();
+            }
+        }
     }
     let tool = context.as_ref().map(|entry| entry.tool.as_str()).or(tool_name).unwrap_or_default().to_string();
     let redacted_result = match (layer, context) {
@@ -1160,7 +1190,7 @@ fn rewrite_upstream_frame(
         _ => {
             // Nothing redacted: forward verbatim unless an error lacks a reason.
             if !duduclaw_core::lacks_error_reason(&frame) {
-                return original;
+                return if layer.is_some() && frame.get("error").is_some() { frame.to_string() } else { original };
             }
             false
         }
@@ -1898,8 +1928,7 @@ mod tests {
         assert!(msg.contains("Server: fakepg.") && msg.contains("-32000") && msg.contains("quota exceeded"), "{msg}");
         assert!(msg.contains("<untrusted_error_detail>"), "{msg}");
 
-        // With a redaction layer configured, `error.data` is never redacted,
-        // so it is never summarised — only the code is named.
+        // Without a claimed context, the entire error is withheld.
         let tmp = tempfile::tempdir().unwrap();
         let layer = layer_for(tmp.path());
         let frame = json!({"jsonrpc":"2.0","id":8,"error":{"code":-32000,"data":{"name":"王小明"}}});
@@ -1907,7 +1936,8 @@ mod tests {
             &rewrite_upstream_frame(Some(&layer), "fakepg", frame.clone(), frame.to_string(), None, None),
         ).unwrap();
         let msg = out["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("-32000") && !msg.contains("王小明"), "{msg}");
+        assert_eq!(out["error"], withheld_upstream_error());
+        assert!(!msg.contains("王小明"));
     }
 
     #[tokio::test]
@@ -2488,7 +2518,7 @@ mod tests {
         });
         let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
         let token = manager.pipeline("agnes", Some("s1".into())).unwrap().redact(
-            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into() },
+            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into(), authority: None },
         ).unwrap().redacted_text;
         let layer = McpRedactionLayer { manager, agent_id: "agnes".into(), session_id: "s1".into() };
         for tool in ["db_select", "third_party.db_select"] {
@@ -2698,6 +2728,74 @@ mod tests {
         assert!(by_id(2)["result"].is_object());
         assert_eq!(by_id(3)["error"]["code"], json!(-32003));
         assert!(by_id(4)["result"].is_object(), "approved call ran");
+    }
+
+    fn error_context() -> PendingContext {
+        PendingContext { tool: "fakepg.pg_select".into(), args: json!({}),
+            generation: String::new(), deadline: Instant::now() + Duration::from_secs(60) }
+    }
+
+    #[test]
+    fn jsonrpc_error_redacts_message_and_nested_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layer = layer_for(tmp.path());
+        let frame = json!({"id": 7, "error": {"code": -32001,
+            "message": "contact alice@example.com",
+            "data": {"nested": [{"structuredContent": {"email": "bob@example.com"}}]}}});
+        let text = rewrite_upstream_frame(Some(&layer), "fakepg", frame.clone(), frame.to_string(), Some(error_context()), None);
+        assert!(!text.contains("alice@example.com") && !text.contains("bob@example.com"));
+        let out: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["error"]["code"], -32001);
+        assert!(text.contains("<REDACT:EMAIL:"));
+    }
+
+    #[test]
+    fn jsonrpc_error_canary_is_withheld_even_when_audit_only_or_tokenizable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = RedactionConfig::default();
+        config.profiles = vec!["general".into()];
+        config.canary_action = duduclaw_redaction::model_bound::CheckAction::Audit;
+        let manager = Arc::new(RedactionManager::open(config, ManagerPaths::under_home(tmp.path())).unwrap());
+        std::fs::write(tmp.path().join("redaction/canaries.toml"), "values=['canary@example.com']").unwrap();
+        let layer = McpRedactionLayer { manager, agent_id: "agnes".into(), session_id: "s1".into() };
+        let frame = json!({"id": 7, "error": {"code": -1, "message": "canary@example.com"}});
+        let text = rewrite_upstream_frame(Some(&layer), "fakepg", frame.clone(), frame.to_string(), Some(error_context()), None);
+        let out: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["error"], withheld_upstream_error());
+        assert!(!text.contains("canary@example.com"));
+    }
+
+    #[test]
+    fn jsonrpc_error_failures_replace_the_entire_error() {
+        for case in ["canary", "bad_canaries", "budget", "large", "deep", "vault", "missing", "timeout"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let layer = layer_for(tmp.path());
+            let mut data = json!({"nested": {"structuredContent": "PRIVATE-CANARY"}});
+            if case == "canary" {
+                std::fs::write(tmp.path().join("redaction/canaries.toml"), "values=['PRIVATE-CANARY']").unwrap();
+            }
+            if case == "bad_canaries" {
+                std::fs::write(tmp.path().join("redaction/canaries.toml"), "invalid").unwrap();
+            }
+            if case == "budget" { data = json!("alice@example.com ".repeat(4097)); }
+            if case == "large" { data = json!("x".repeat(duduclaw_redaction::pipeline::MAX_EMBEDDED_JSON_BYTES)); }
+            if case == "deep" { for _ in 0..70 { data = json!([data]); } }
+            if case == "vault" {
+                std::fs::create_dir_all(tmp.path().join("redaction/keys")).unwrap();
+                std::fs::write(tmp.path().join("redaction/keys/agnes.key"), "broken").unwrap();
+            }
+            let frame = json!({"id": 7, "error": {"code": -1, "message": "PRIVATE-CANARY", "data": data}});
+            let context = if case == "missing" { None } else {
+                let mut entry = error_context();
+                if case == "timeout" { entry.deadline = Instant::now(); }
+                Some(entry)
+            };
+            let text = rewrite_upstream_frame(Some(&layer), "fakepg", frame.clone(), frame.to_string(), context, None);
+            let out: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(out["error"], withheld_upstream_error(), "{case}");
+            assert_eq!(out["id"], 7);
+            assert!(!text.contains("PRIVATE-CANARY"));
+        }
     }
 
     #[tokio::test]

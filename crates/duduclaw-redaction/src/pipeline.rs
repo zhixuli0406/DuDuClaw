@@ -152,6 +152,12 @@ impl RedactionPipeline {
     /// inserted into the vault. **Fail-closed**: if any insert fails, the
     /// entire call returns `Err` and the caller MUST drop the LLM request.
     pub fn redact(&self, text: &str, source: &Source) -> Result<RedactionOutput> {
+        self.redact_with_budget(text, source, &mut crate::rules::ScanBudget::default())
+    }
+
+    fn redact_with_budget(&self, text: &str, source: &Source,
+        budget: &mut crate::rules::ScanBudget) -> Result<RedactionOutput>
+    {
         let setting = self.setting_for(source);
         match setting.mode {
             SourceMode::Off | SourceMode::Inherit => {
@@ -187,7 +193,7 @@ impl RedactionPipeline {
         // specific PII categories (only_categories / exclude_categories).
         let matches: Vec<_> = self
             .engine
-            .apply(text, source)
+            .apply_checked(text, source, budget)?
             .into_iter()
             .filter(|m| setting.allows_category(m.rule.category()))
             .filter(|m| !overlaps_any(m.span.start, m.span.end, &protected))
@@ -275,12 +281,11 @@ impl RedactionPipeline {
             stable,
             self.vault_ttl_hours,
             token_scope,
-            if matches!(source, Source::UserChannelInput { .. })
-                && crate::egress::is_real_conversation(self.session_id.as_deref())
-            {
-                self.session_id.as_deref()
-            } else {
-                None
+            match source {
+                Source::UserChannelInput { authority: Some(authority), .. }
+                    if authority.is_valid() && crate::egress::is_real_conversation(self.session_id.as_deref()) =>
+                    self.session_id.as_deref().map(|session| (session, authority)),
+                _ => None,
             },
         )?;
 
@@ -372,11 +377,12 @@ impl RedactionPipeline {
 
         // ── 3. text pass over every string leaf ──────────────────────────
         let mut text_err: Option<RedactionError> = None;
+        let mut budget = crate::rules::ScanBudget::default();
         walk_strings(value, &mut |s| {
             if text_err.is_some() || s.is_empty() {
                 return;
             }
-            match self.redact(s, &source) {
+            match self.redact_with_budget(s, &source, &mut budget) {
                 Ok(out) => {
                     if !out.tokens_written.is_empty() {
                         *s = out.redacted_text;
@@ -781,7 +787,7 @@ fn caller_label(c: &Caller) -> String {
 
 fn source_meta(source: &Source) -> (&'static str, Option<String>) {
     match source {
-        Source::UserChannelInput { channel_id } => ("user_channel_input", Some(channel_id.clone())),
+        Source::UserChannelInput { channel_id, .. } => ("user_channel_input", Some(channel_id.clone())),
         Source::ToolResult { tool_name } => ("tool_result", Some(tool_name.clone())),
         Source::SystemPrompt { component } => ("system_prompt", Some(component.clone())),
         Source::SubAgentReply { agent_id } => ("sub_agent_reply", Some(agent_id.clone())),
@@ -1129,7 +1135,7 @@ mod tests {
         let out = p
             .redact(
                 "send mail to alice@acme.com",
-                &Source::UserChannelInput { channel_id: "line".into() },
+                &Source::UserChannelInput { channel_id: "line".into(), authority: None },
             )
             .unwrap();
         assert_eq!(out.redacted_text, "send mail to alice@acme.com");

@@ -84,7 +84,7 @@ pub use ner::{InstallDirs, NerConfig};
 pub use normalize::normalize;
 pub use pipeline::{RedactionOutput, RedactionPipeline, ToolContext};
 pub use rules::{IdentityRule, JsonPathRule, Match, RestoreScope, Rule, RuleKind, RuleSpec};
-pub use source::{Caller, RestoreTarget, Source};
+pub use source::{Caller, RestoreTarget, Source, UserInputAuthority};
 pub use toggle::{
     ChannelPolicy, CliFlag, EnvSetting, ForceOverrideFlag, ForceOverrideRecord, ToggleDecision,
     ToggleInputs, ToggleReason, compute_effective_enabled, override_banner,

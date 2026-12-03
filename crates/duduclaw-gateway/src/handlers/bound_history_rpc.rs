@@ -75,7 +75,7 @@ impl MethodHandler {
                 // binding. Only the audited history endpoint discloses content.
                 let generic_title = own_channel;
                 let title = if external { Some("External conversation".to_owned()) }
-                    else if generic_title { Some(format!("{channel} conversation")) } else { m.title };
+                    else if generic_title { Some(format!("{channel} conversation")) } else { m.title.map(|title| duduclaw_redaction::token::mask_tokens_for_display(&title)) };
                 let id = if external || own_channel { handles::issue(&home, &user, &m.id)? } else { m.id.clone() };
                 let turns = read::conversation_turns(&c, &m.id, since)?;
                 let mut row = json!({"session_id":id,"agent_id":m.agent,"title":title,"last_active":m.last_active,"turns":turns,"tokens":0,"lineage":null,"channel":channel,"read_only":external || own_channel,"title_masked":external || generic_title,"archived":archived,"own_channel":own_channel,"continue_available":own_channel});

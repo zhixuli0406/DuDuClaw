@@ -6,6 +6,18 @@ The conversation RPCs support verified personal messaging history for directly b
 
 Admin and directly bound Owner readers keep the same conversation list and full transcript access. Stored messaging-channel conversations are marked read-only, including other people's private messages and group conversations. Full reads retain messages from before account linking and keep the original titles. WebChat list rows retain their existing response shape. Continued WebChat history includes the source link described below.
 
+## Vault tokens on read surfaces
+
+Conversation search matches display text after replacing vault tokens with category
+labels such as `〔已遮蔽·EMAIL〕`; token hashes cannot be used to find a stored
+conversation. Run previews, session titles, hidden-message search, conversation
+exports in every privacy mode, and conversation-derived memory/wiki previews use
+the same non-restoring display masker. Fine-tuning conversation exports also mask
+tokens. Stored conversation text and model continuation context are preserved.
+Only the owner-authorized `chat.sessions.history` path may restore original values.
+Redaction audit writes retain a SHA-256 token digest, category and count instead
+of a replayable token. Recent audit reads also mask tokens in legacy rows.
+
 ## Full-mode API fields
 
 `chat.sessions.list` adds these fields to rows whose stored origin is `channel`, in both live and archived lists:

@@ -15,7 +15,7 @@ beforeEach(() => {
   useAuthStore.setState({ user: { role: 'admin' } as never });
   mockWsClient.call.mockImplementation((method: string) => {
     if (method === 'redaction.model_checks.summary') return Promise.resolve(summary);
-    if (method === 'redaction.canaries.list') return Promise.resolve({ values: [] });
+    if (method === 'redaction.canaries.list') return Promise.resolve({ count: 0, ids: [] });
     return Promise.resolve({ ok: true });
   });
 });
@@ -65,19 +65,32 @@ describe('model checks', () => {
     expect(screen.queryByText('Checked payloads')).not.toBeInTheDocument();
     expect(screen.getByText(/De-identification is off/)).toBeInTheDocument();
   });
-  it('adds and removes test values through the current RPC shape', async () => {
+  it('shows only identifiers and replaces write-only values without retaining them', async () => {
+    const id = 'a'.repeat(64);
+    let saved = false;
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'redaction.model_checks.summary') return Promise.resolve(summary);
+      if (method === 'redaction.canaries.list') return Promise.resolve({ count: 1, ids: [id], values: ['PRIVATE-LEGACY-VALUE'] });
+      if (method === 'redaction.canaries.set') { saved = true; return Promise.resolve({ ok: true }); }
+      return Promise.resolve({ ok: true });
+    });
     renderWithProviders(<RedactionModelChecksCard enabled />);
-    const input = await screen.findByRole('textbox', { name: 'New test value (4–128 characters)' });
+    expect(await screen.findByText(id)).toBeInTheDocument();
+    expect(screen.queryByText('PRIVATE-LEGACY-VALUE')).not.toBeInTheDocument();
+    const input = screen.getByRole('textbox', { name: 'Replacement test values, one per line' });
     await userEvent.type(input, 'abc');
-    expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled();
-    await userEvent.type(input, 'd');
-    await userEvent.click(screen.getByRole('button', { name: 'Add' }));
-    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('redaction.canaries.set', { values: ['abcd'] }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Remove test value 1' }));
+    expect(screen.getByRole('button', { name: 'Replace all test values' })).toBeDisabled();
+    await userEvent.type(input, 'd\nnew-canary');
+    await userEvent.click(screen.getByRole('button', { name: 'Replace all test values' }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('redaction.canaries.set', { values: ['abcd', 'new-canary'] }));
+    await waitFor(() => expect(input).toHaveValue(''));
+    expect(saved).toBe(true);
+    expect(screen.queryByText('new-canary')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Clear all test values' }));
     await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('redaction.canaries.set', { values: [] }));
   });
   it('projects only event metadata, never extra original payload fields', async () => {
-    mockWsClient.call.mockImplementation((method: string) => Promise.resolve(method === 'redaction.canaries.list' ? { values: [] } : {
+    mockWsClient.call.mockImplementation((method: string) => Promise.resolve(method === 'redaction.canaries.list' ? { count: 0, ids: [] } : {
       ...summary, recent: [{ ts: '2026-12-03T01:00:00Z', agent_id: 'helper', source: 'user_input', tool: null, event: 'model_bound_check', residual: 1, canary: 0, action: null, original: 'PRIVATE_ORIGINAL_VALUE' }],
     }));
     renderWithProviders(<RedactionModelChecksCard enabled />);

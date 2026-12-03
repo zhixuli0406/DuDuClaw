@@ -316,7 +316,7 @@ async fn malformed_decision_never_dials_even_with_a_company_slot() {
     assert!(!audit.contains("never-log-this"));
     assert_eq!(audit.lines().count(), 2);
     for row in audit.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()) {
-        assert_eq!(row["params_summary"], "identity refused");
+        assert_eq!(row["params_summary"], "Odoo query");
         assert_eq!(row["success"], false);
     }
 }
@@ -596,19 +596,25 @@ async fn follow_sensitive_read_never_persists_values() {
     assert_ne!(person["isError"], true, "{person}");
     let audit = std::fs::read_to_string(home.path().join("tool_calls.jsonl")).unwrap();
     assert!(!audit.contains("smtp-secret-must-not-persist") && !audit.contains("smtp.password"));
-    // One employee call and one person-key call each emit result metadata.
+    // The employee emits a value-free query summary; the person emits result metadata.
     assert_audit_chain(&audit, 2);
     for (row, actor) in audit.lines().map(|l| serde_json::from_str::<Value>(l).unwrap())
         .zip(["bot", "person:alice"]) {
         assert_eq!(row["agent_id"], actor);
         assert_eq!(row["tool_name"], "odoo_search");
-        assert_eq!(row["params_summary"], "Odoo result metadata");
         assert_eq!(row["success"], true);
-        assert_eq!(row["odoo_identity"]["user_id"], "alice");
         assert!(row.get("result_text").is_none());
-        assert_eq!(row["odoo_result"]["model"], "ir.config_parameter");
-        assert_eq!(row["odoo_result"]["record_count"], 1);
-        assert_metadata_fields_only(&row);
+        if actor == "bot" {
+            assert_eq!(row["params_summary"], "Odoo query");
+            assert_eq!(row["arguments"]["field_count"], 2);
+            assert!(row.get("odoo_result").is_none());
+        } else {
+            assert_eq!(row["params_summary"], "Odoo result metadata");
+            assert_eq!(row["odoo_identity"]["user_id"], "alice");
+            assert_eq!(row["odoo_result"]["model"], "ir.config_parameter");
+            assert_eq!(row["odoo_result"]["record_count"], 1);
+            assert_metadata_fields_only(&row);
+        }
     }
 }
 
@@ -626,7 +632,9 @@ fn sensitive_models_are_metadata_only_even_without_follow() {
     assert!(!audit.contains("secret-never-log") && !audit.contains("result_text"));
     assert_audit_chain(&audit, 10);
     for row in audit.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()) {
-        assert_metadata_fields_only(&row);
+        assert_eq!(row["arguments"]["field_count"], 1);
+        assert!(row.get("odoo_result").is_none());
+        assert!(row.get("result_text").is_none());
     }
 }
 

@@ -242,7 +242,7 @@ impl RedactionManager {
             source: source.category().into(), tool: tool.clone(), sha256: out.sha256.clone(),
             bytes: out.bytes, tokens: out.tokens, residual: out.residual.len(), canary: out.canary.len(),
         })?;
-        if !out.canary.is_empty() {
+        if !out.canary.is_empty() && matches!(source, crate::Source::ToolResult { .. }) {
             crate::dashboard::record_canary_alert(path.parent()
                 .ok_or_else(|| RedactionError::config("canary directory unavailable"))?)?;
         }
@@ -313,7 +313,7 @@ impl RedactionManager {
             .decide(tool_name, args, agent_id, session_id, caller, &self.vault, &*self.audit)
     }
 
-    /// Transport-owned context: proxies/interceptors must pass false.
+    /// Host-verified request authority; proxies/interceptors must pass None.
     #[allow(clippy::too_many_arguments)]
     pub fn decide_tool_call_with_context(
         &self,
@@ -322,7 +322,7 @@ impl RedactionManager {
         agent_id: &str,
         session_id: Option<&str>,
         caller: &crate::source::Caller,
-        user_supplied_context: bool,
+        user_supplied_context: Option<&crate::UserInputAuthority>,
     ) -> Result<EgressDecision> {
         self.egress.decide_with_context(
             tool_name, args, agent_id, session_id, caller, &self.vault, &*self.audit,

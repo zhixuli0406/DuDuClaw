@@ -19,7 +19,7 @@ impl MethodHandler {
                 "redaction.canaries.list" => {
                     let canaries = duduclaw_redaction::model_bound::Canaries::load(&root.join("canaries.toml"))
                         .map_err(|_| "無法讀取金絲雀設定。")?;
-                    Ok(json!({"values": canaries.values}))
+                    Ok(canaries.metadata())
                 }
                 "redaction.canaries.set" => {
                     // Deserialize directly without echoing parser errors or values.

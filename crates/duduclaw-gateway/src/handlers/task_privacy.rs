@@ -31,6 +31,7 @@ const CONTENT_FIELDS: &[(&str, fn() -> Value)] = &[
     ("tags", || Value::Array(Vec::new())),
     ("blocked_reason", || Value::Null),
     ("judge_feedback", || Value::Null),
+    ("pending_question", || Value::Null),
     ("acceptance_criteria", || Value::Null),
     ("acceptance_criteria_baseline", || Value::Null),
     ("result_summary", || Value::Null),

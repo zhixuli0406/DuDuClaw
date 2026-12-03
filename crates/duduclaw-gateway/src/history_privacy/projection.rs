@@ -60,7 +60,7 @@ pub fn own(rows: Vec<SessionMessage>, agent: &str) -> mask::Transcript {
                     "You".into()
                 },
                 role: m.role,
-                parts: vec![mask::Part::Text { v: body }],
+                parts: vec![mask::Part::Text { v: duduclaw_redaction::token::mask_tokens_for_display(&body) }],
                 timestamp: m.timestamp,
             }
         })

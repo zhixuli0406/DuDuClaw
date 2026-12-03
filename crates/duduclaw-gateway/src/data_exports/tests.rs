@@ -788,3 +788,29 @@ fn shared_wiki_export_filters_department_pages_and_revokes_existing_downloads() 
     assert_eq!(authorize(dir.path(), &ctx, &req).err().unwrap(), "EXPORT_PERMISSION_DENIED");
     assert!(source::collect(dir.path(), &ctx, &req, || Ok(())).is_err());
 }
+
+#[test]
+fn full_conversation_export_masks_vault_tokens_in_csv_and_xlsx() {
+    let dir = fixture();
+    seed_conversations(dir.path(), 1);
+    let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+    rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap()
+        .execute("UPDATE session_messages SET content=?1", [token]).unwrap();
+    for format in [ExportFormat::Csv, ExportFormat::Xlsx] {
+        let ctx = UserContext::admin_fallback();
+        let req = request(Dataset::Conversations, format);
+        let id = build_now(dir.path(), &ctx, &req);
+        let file = download(dir.path(), &ctx, &id).unwrap();
+        let text = if format == ExportFormat::Csv {
+            String::from_utf8(file.bytes.to_vec()).unwrap()
+        } else {
+            let path = dir.path().join("masked.xlsx");
+            std::fs::write(&path, &file.bytes).unwrap();
+            let mut book: Xlsx<_> = open_workbook(path).unwrap();
+            book.worksheet_range("Sheet1").unwrap().rows().flatten()
+                .map(ToString::to_string).collect::<Vec<_>>().join(" ")
+        };
+        assert!(text.contains("〔已遮蔽·EMAIL〕"));
+        assert!(!text.contains("<REDACT:"));
+    }
+}

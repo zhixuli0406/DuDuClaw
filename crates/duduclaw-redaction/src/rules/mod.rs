@@ -307,6 +307,14 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
     /// spans; the engine resolves overlaps globally.
     fn match_text(&self, text: &str) -> Vec<Match>;
 
+    /// Fallible scan used by model-bound paths. Never discard a scan failure.
+    fn match_text_checked(&self, text: &str, budget: &mut ScanBudget) -> crate::error::Result<Vec<Match>> {
+        budget.search(text.len())?;
+        let hits = self.match_text(text);
+        for _ in &hits { budget.candidate()?; }
+        Ok(hits)
+    }
+
     /// Keys preserved while tokenising a selected structured node.
     fn exclude_keys(&self) -> &[String] {
         &[]
@@ -404,5 +412,37 @@ category = "PERSON"
     #[test]
     fn restore_scope_default_is_owner() {
         assert_eq!(RestoreScope::default(), RestoreScope::Owner);
+    }
+}
+
+/// Shared across all regex rules and string leaves in one payload.
+#[derive(Debug)]
+pub struct ScanBudget {
+    work: usize,
+    candidates: usize,
+    overlap_retries: usize,
+}
+
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self { work: 64 * 1024 * 1024, candidates: 4096, overlap_retries: 32 }
+    }
+}
+
+impl ScanBudget {
+    pub(crate) fn search(&mut self, bytes: usize) -> crate::error::Result<()> {
+        self.work = self.work.checked_sub(bytes.max(1))
+            .ok_or_else(|| crate::error::RedactionError::config("text scan work budget exceeded"))?;
+        Ok(())
+    }
+    pub(crate) fn candidate(&mut self) -> crate::error::Result<()> {
+        self.candidates = self.candidates.checked_sub(1)
+            .ok_or_else(|| crate::error::RedactionError::config("text scan match budget exceeded"))?;
+        Ok(())
+    }
+    pub(crate) fn overlap(&mut self) -> crate::error::Result<()> {
+        self.overlap_retries = self.overlap_retries.checked_sub(1)
+            .ok_or_else(|| crate::error::RedactionError::config("text scan overlap budget exceeded"))?;
+        Ok(())
     }
 }

@@ -427,7 +427,7 @@ impl MethodHandler {
                         let mut row = json!({
                             "session_id": s.id,
                             "agent_id": s.agent_id,
-                            "title": s.title,
+                            "title": duduclaw_redaction::token::mask_tokens_for_display(&s.title),
                             "last_active": s.last_active,
                             "turns": s.turn_count,
                             "tokens": s.total_tokens,
@@ -702,6 +702,9 @@ impl MethodHandler {
                 let mut processes = Vec::new();
                 let protected = crate::runtime_readiness::isolation_active();
                 for (entry, body, candidates) in projected {
+                    if !self.chat_history_task_notice_visible(&live, &session_id, &entry).await {
+                        continue;
+                    }
                     let m = &entry.message;
                     let mut attachments = Vec::new();
                     for attachment in candidates {

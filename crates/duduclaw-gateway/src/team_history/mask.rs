@@ -411,7 +411,8 @@ fn render(
             let count = senders.len() as u32 + 1;
             format!("客戶 {}", senders.entry(sender.to_owned()).or_insert(count))
         };
-        let stripped = crate::channel_reply::strip_sender_prefix(&row.content);
+        let display = duduclaw_redaction::token::mask_tokens_for_display(&row.content);
+        let stripped = crate::channel_reply::strip_sender_prefix(&display);
         let (clean, _) = crate::os_operator::strip_system_operator_pending_tag(stripped);
         let clean = clean
             .split_once("<system_operator_pending>")

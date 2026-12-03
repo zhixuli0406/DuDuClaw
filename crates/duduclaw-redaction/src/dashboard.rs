@@ -236,6 +236,7 @@ pub fn handle_recent_audit(
         .rev()
         .take(limit)
         .filter_map(|l| serde_json::from_str(l).ok())
+        .map(|mut record| { crate::audit::mask_record(&mut record); record })
         .collect();
     Ok(RecentAuditResponse { entries })
 }
@@ -295,7 +296,7 @@ mod tests {
         let (m, tmp) = fresh();
         let root = tmp.path().join("redaction");
         std::fs::write(root.join("canaries.toml"), "values=['fake-canary']").unwrap();
-        let source = Source::UserChannelInput { channel_id: "test".into() };
+        let source = Source::UserChannelInput { channel_id: "test".into(), authority: None };
         m.check_model_bound(&serde_json::json!("fake-canary alice@example.com"), &source, None, "a", Some("s")).unwrap();
         let summary = handle_model_checks_summary(&m).unwrap();
         assert_eq!(summary["last_24_hours"]["checks"], 1);
@@ -411,6 +412,21 @@ mod tests {
         assert!(s.vault.total >= 2);
         assert!(s.config_enabled);
         assert!(s.rule_count > 0);
+    }
+
+    #[test]
+    fn recent_audit_masks_legacy_tokens_in_nested_fields_and_keys() {
+        let (m, _t) = fresh();
+        let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+        let mut row = serde_json::json!({"event":"restore_ok","token":token,"nested":[{"value":token}]});
+        row[token] = serde_json::json!(token);
+        std::fs::write(m.paths().audit_log.as_ref().unwrap(), format!("{row}\n")).unwrap();
+        let response = handle_recent_audit(&m, RecentAuditRequest { limit: 10 }).unwrap();
+        assert_eq!(response.entries.len(), 1);
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(!wire.contains("<REDACT:"));
+        assert!(!wire.contains("0123456789abcdef"));
+        assert!(wire.contains("〔已遮蔽·EMAIL〕"));
     }
 
     #[test]
