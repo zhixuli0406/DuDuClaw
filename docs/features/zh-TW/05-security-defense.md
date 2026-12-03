@@ -344,7 +344,7 @@ Unix 子行程仍有自己的行程群組，並限制 CPU 120 秒、單一檔案
 
 ## 守衛 1，`agent-file-guard`（PreToolUse，Rust）
 
-`duduclaw hook agent-file-guard` 是真正的子命令而不是 shell 腳本，所以 macOS／Linux／Windows 行為一致。Gateway 以 matcher `Write|Edit|MultiEdit|NotebookEdit|Read|Bash` 把它註冊進 `<agent_dir>/.claude/settings.json`，每次開機重新註冊（`agent_hook_installer`），並且是合併進操作者既有設定，不是整份覆寫。
+`duduclaw hook agent-file-guard` 是真正的子命令而不是 shell 腳本，所以 macOS／Linux／Windows 行為一致。Gateway 以 matcher `^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob)$` 把它註冊進 `<agent_dir>/.claude/settings.json`，每次開機重新註冊（`agent_hook_installer`），並且是合併進操作者既有設定，不是整份覆寫。Hook 會拒絕所有未明列的工具名稱；不需檔案防護的工具必須由安裝時的 matcher 排除。
 
 Grok 員工的這兩個守門來自另一個檔案。DuDuClaw 啟動 Grok 時會關掉 Grok 的 Claude 相容 hook 讀取（作業系統使用者自己 `~/.claude/settings.json` 的 hook 因此不會在員工的回合裡執行），Grok 也就不再讀 `<agent_dir>/.claude/settings.json`。所以每次啟動 Grok 前，gateway 會把 `agent-file-guard` 與 `data-file-guard` 兩個條目原樣寫進 Grok 的專案 hook 目錄 `<cwd>/.grok/hooks/duduclaw-guards-<員工>.json`；Grok 會把 matcher 裡的 Claude 工具名稱對應到自己的工具，並以 Claude 的 `tool_name`／`tool_input` 欄位把輸入交給 hook。每位員工各一個檔，共用借用工作目錄的團隊成員不會互相蓋掉身分；每位成員都會載入那裡所有的檔，任何一個拒絕就擋下。有員工目錄而檔案寫不進去的那次啟動會被拒絕。在員工自己的目錄裡，`.grok/` 屬於凍結的 runtime 設定目錄，員工改不了；員工目錄之外借用的工作目錄沒有凍結，員工若在那裡有寫入權限，可以自己加 hook 檔。
 

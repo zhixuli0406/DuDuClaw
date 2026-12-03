@@ -6617,18 +6617,14 @@ async fn cmd_hook_agent_file_guard(
 
     // Claude Code PreToolUse envelope shapes:
     //   Write / Edit / MultiEdit / Read → tool_input.file_path
+    //   NotebookEdit                    → tool_input.notebook_path
     //   Bash                            → tool_input.command
+    //   Grep / Glob                     → tool_input.path / pattern
     let tool_name = envelope
         .get("tool_name")
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    // `Read` is in the installed matcher and judged by the credential /
-    // private-state read rule in `agent_file_guard_decision`; it must not be
-    // dropped here.
-    if !agent_file_guard_manages(tool_name) {
-        return Ok(());
-    }
     let cwd = envelope
         .get("cwd")
         .and_then(|v| v.as_str())
@@ -6655,7 +6651,8 @@ async fn cmd_hook_agent_file_guard(
     let caller = resolve_hook_caller(&home, agent_id_arg);
 
     let Some(decision) = agent_file_guard_decision(tool_name, &envelope, &home, &caller) else {
-        return Ok(());
+        eprintln!("duduclaw hook agent-file-guard: denied: no decision for tool {tool_name:?}");
+        std::process::exit(2);
     };
 
     if let Some(msg) = decision.block_message() {
@@ -6680,6 +6677,9 @@ fn agent_file_guard_manages(tool: &str) -> bool {
 
 fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
     if tool.trim().is_empty() { return Err("missing or invalid tool_name".into()); }
+    if !agent_file_guard_manages(tool) {
+        return Err(format!("unsupported tool_name {tool:?}; agent-file-guard denies unenumerated tools"));
+    }
     let input = envelope.get("tool_input").and_then(|v| v.as_object())
         .ok_or_else(|| "missing or invalid tool_input object".to_string())?;
     let required: &[&str] = match tool {
@@ -6769,9 +6769,8 @@ fn is_hook_command(command: &Commands) -> bool {
 }
 
 /// The decision half of [`cmd_hook_agent_file_guard`], free of stdin and
-/// `process::exit` so every stage can be tested per tool. `None` means the
-/// hook has nothing to judge (an explicitly named unmanaged tool). Invalid
-/// managed input is a refusal, never an absent decision.
+/// `process::exit` so every stage can be tested per tool. Unknown tools and
+/// invalid managed input are refusals, never absent decisions.
 fn agent_file_guard_decision(
     tool_name: &str,
     envelope: &serde_json::Value,
@@ -7019,8 +7018,10 @@ fn agent_file_guard_decision(
                 }
             }
         }
-        // Only explicitly named unmanaged tools are outside this guard.
-        _ => return None,
+        _ => duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+            attempted_path: PathBuf::new(),
+            reason: format!("unsupported tool_name {tool_name:?}; agent-file-guard denies unenumerated tools"),
+        },
     };
     Some(decision)
 }
@@ -15919,12 +15920,52 @@ mod agent_file_guard_input_tests {
     }
 
     #[test]
-    fn agent_file_guard_allows_well_formed_unmanaged_tool() {
-        let envelope = read_agent_file_guard_envelope(
-            br#"{"tool_name":"WebSearch","tool_input":{"query":"Rust"}}"#.as_slice()).unwrap();
-        assert!(!agent_file_guard_manages("WebSearch"));
-        assert!(agent_file_guard_decision("WebSearch", &envelope, std::path::Path::new("/tmp/home"),
-            &HookCaller::Absent).is_none());
+    fn agent_file_guard_denies_well_formed_unknown_tools() {
+        for tool in ["FileRead", "ReadFile", "SearchFiles", "WebSearch", "Task", "TodoWrite", "WebFetch",
+            "mcp__example__read", "mcp__example__Read", "Read\n", " Read", "read"] {
+            let envelope = json!({"tool_name":tool,"tool_input":{"query":"Rust"}});
+            let reason = read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap_err();
+            assert!(reason.contains("unsupported tool_name"), "{tool}: {reason}");
+            assert!(reason.contains(&format!("{tool:?}")), "{reason}");
+            let decision = agent_file_guard_decision(tool, &envelope, std::path::Path::new("/tmp/home"),
+                &HookCaller::Absent).unwrap();
+            assert!(!decision.is_allowed(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_handles_every_managed_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("redaction/private.txt");
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Grep", "Glob"] {
+            let envelope = json!({"tool_name":tool,"tool_input":{
+                "file_path":path,"notebook_path":path,"content":"x","old_string":"a","new_string":"b",
+                "edits":[{"old_string":"a","new_string":"b"}],"new_source":"x",
+                "command":format!("cat '{}'", path.display()),"pattern":"*","path":path
+            }});
+            assert!(agent_file_guard_manages(tool), "{tool}");
+            read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap();
+            assert!(!agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Agent("tester".into()))
+                .unwrap().is_allowed(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_allows_safe_inputs_for_every_managed_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("notes.txt");
+        std::fs::write(&path, "a").unwrap();
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Grep", "Glob"] {
+            let envelope = json!({"tool_name":tool,"cwd":workspace.path(),"tool_input":{
+                "file_path":path,"notebook_path":path,"content":"x","old_string":"a","new_string":"b",
+                "edits":[{"old_string":"a","new_string":"b"}],"new_source":"x",
+                "command":"echo fixture","pattern":"notes.txt","path":workspace.path()
+            }});
+            read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap();
+            let decision = agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Absent).unwrap();
+            assert!(decision.is_allowed(), "{tool}: {decision:?}");
+        }
     }
 
     #[test]
