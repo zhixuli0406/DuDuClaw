@@ -13,7 +13,7 @@ beforeEach(() => {
 describe('query restore controls', () => {
   it('disables the switch while user message protection is off', () => {
     renderWithProviders(<RedactionQueryRestore kind="db" protection={false} rules={{}} onReload={vi.fn()} />);
-    expect(screen.getByRole('switch')).toBeDisabled();
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-disabled', 'true');
     expect(screen.getByText(/Turn on user message protection first/)).toBeInTheDocument();
     expect(mockWsClient.call).not.toHaveBeenCalled();
   });

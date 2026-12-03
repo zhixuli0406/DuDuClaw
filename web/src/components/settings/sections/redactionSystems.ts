@@ -101,7 +101,7 @@ export function buildEgressPatch(
  *  non-built-in data source's derived key(s). Anything left over is a
  *  leftover from before this registry-driven UI existed. */
 export function attributedEgressKeys(dataSources: readonly RedactionDataSource[]): Set<string> {
-  const keys = new Set<string>([ODOO_EGRESS_KEY, ODOO_LEGACY_EGRESS_KEY, ...QUERY_RESTORE_KEYS.db, ...QUERY_RESTORE_KEYS.odoo]);
+  const keys = new Set<string>([ODOO_EGRESS_KEY, ODOO_LEGACY_EGRESS_KEY, ...QUERY_RESTORE_KEYS.odoo]);
   for (const s of dataSources) {
     if (s.builtin) continue;
     for (const k of deriveCustomEgressKeys(s.tools)) keys.add(k);
