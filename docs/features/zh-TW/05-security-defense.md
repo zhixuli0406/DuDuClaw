@@ -1120,7 +1120,7 @@ Odoo 依序選擇身分：分身持有人的本人憑證；開啟 `act_as_reques
 
 ## Live Canvas
 
-畫布寫入前會先經過 HTML 白名單與 CSS token 清理。文件樣式限制在 `.ddc-canvas`，inline style 共用宣告白名單。CSS 外部資源、不支援的選擇器與屬性、動畫及 fixed／absolute 定位會移除；SVG `fill`／`stroke` 只接受顏色、`none` 與本地片段參照。原始輸入與存檔各限 256 KiB，保留的樣式表 CSS 合計限 32 KiB、500 條規則。清理失敗就拒絕寫入。
+畫布寫入前會先經過 HTML 白名單與 CSS token 清理。文件樣式限制在 `.ddc-canvas`，inline style 共用宣告白名單。CSS 外部資源、不支援的選擇器與屬性、動畫及 fixed／absolute 定位會移除；SVG `fill`／`stroke` 只接受顏色、`none` 與本地片段參照。原始輸入與存檔各限 256 KiB。清理前會檢查解析後的輸入，最多 20,000 個節點（含文字與註解）、128 層元素巢狀深度，不計解析器產生的片段根節點；超過任一限制就拒絕整份畫布。保留的樣式表 CSS 合計限 32 KiB、500 條規則。清理失敗就拒絕寫入。
 
 儀表板另以限制性 CSP 與不透明來源的 `<iframe sandbox="">` 提供第二層防護。外部顯示端必須保留這兩層限制，不得加上 `allow-scripts` 或 `allow-same-origin`。HTML 清理器仍接受 HTTPS 圖片，儀表板 CSP 會阻擋它們。既有存檔不會重新清理。撰寫規則與移除回報見 [Live Canvas styles](../../guides/zh-TW/mcp-tools.md#live-canvas-styles)。
 
