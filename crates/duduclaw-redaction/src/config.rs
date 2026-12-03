@@ -70,6 +70,9 @@ pub struct RedactionConfig {
 
     /// Admin-controlled cross-conversation token policy.
     pub consistency: ConsistencyConfig,
+
+    pub residual_action: crate::model_bound::CheckAction,
+    pub canary_action: crate::model_bound::CheckAction,
 }
 
 impl Default for RedactionConfig {
@@ -86,6 +89,8 @@ impl Default for RedactionConfig {
             data_sources: HashMap::new(),
             ner: NerConfig::default(),
             consistency: ConsistencyConfig::default(),
+            residual_action: crate::model_bound::CheckAction::Audit,
+            canary_action: crate::model_bound::CheckAction::Withhold,
         }
     }
 }

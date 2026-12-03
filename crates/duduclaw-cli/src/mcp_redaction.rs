@@ -228,7 +228,7 @@ pub fn decide_tool_args_with(
 }
 
 /// Placeholder substituted for a tool result the pipeline could not redact.
-pub const REDACTION_FAILED_PLACEHOLDER: &str = "[redaction failed — value withheld]";
+pub const REDACTION_FAILED_PLACEHOLDER: &str = duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER;
 
 /// Redact a tool-call result — the pure form taking an explicit
 /// `(manager, agent_id, session_id)`.
@@ -290,6 +290,11 @@ pub fn redact_tool_result_with(
         return;
     }
     restore_image_data(value, images);
+    let source = duduclaw_redaction::Source::ToolResult { tool_name: tool_name.into() };
+    match manager.check_model_bound(value, &source, Some(&ctx), agent_id, Some(session_id)) {
+        Ok(out) if out.action == duduclaw_redaction::model_bound::ModelBoundAction::Audit => {}
+        _ => *value = Value::String(REDACTION_FAILED_PLACEHOLDER.into()),
+    }
 }
 
 /// Remove the `data` of every `{"type":"image"}` block in a tool result's

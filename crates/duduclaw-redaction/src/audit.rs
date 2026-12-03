@@ -17,6 +17,20 @@ use crate::error::{RedactionError, Result};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEvent {
+    /// Metadata only: never store payloads, canary values or object keys.
+    ModelBoundCheck {
+        agent_id: String, session_id: Option<String>, source: String,
+        tool: Option<String>, sha256: String, bytes: usize, tokens: usize,
+        residual: usize, canary: usize,
+    },
+    CanaryLeak {
+        agent_id: String, session_id: Option<String>, source: String,
+        tool: Option<String>, canary_index: usize, path: String,
+        action: crate::model_bound::ModelBoundAction,
+    },
+    UnredactedToolResult {
+        agent_id: String, session_id: Option<String>, tool: Option<String>,
+    },
     /// Authorized policy transition, recorded before config publication.
     ConsistencyChanged { by: String, before: Value, after: Value },
     /// Organization scope without valid consent was narrowed to employee.

@@ -161,6 +161,9 @@ impl RedactionManager {
     /// inline `[redaction.rules.*]` entries. The gateway typically loads
     /// these once at startup and shares the resulting `Arc<RedactionManager>`.
     pub fn open(config: RedactionConfig, paths: ManagerPaths) -> Result<Self> {
+        crate::model_bound::Canaries::load(&paths.key_dir.parent()
+            .ok_or_else(|| RedactionError::config("redaction key directory has no parent"))?
+            .join("canaries.toml"))?;
         let engine = Arc::new(build_engine(&config, &paths)?);
         let vault = Arc::new(VaultStore::open(&paths.vault_db, &paths.key_dir)?);
         let audit: Arc<dyn AuditSink> = match &paths.audit_log {
@@ -222,6 +225,45 @@ impl RedactionManager {
 
     pub fn purge_after_expire_days(&self) -> u32 {
         self.config.purge_after_expire_days
+    }
+
+    /// Check the final payload even when its source's redaction is off.
+    /// Reload canaries for each check so a failed update never silently disables them.
+    pub fn check_model_bound(
+        &self, value: &Value, source: &crate::Source, ctx: Option<&crate::ToolContext<'_>>,
+        agent_id: &str, session_id: Option<&str>,
+    ) -> Result<crate::model_bound::CheckOutcome> {
+        use crate::audit::AuditEvent;
+        let path = self.paths.key_dir.parent()
+            .ok_or_else(|| RedactionError::config("redaction key directory has no parent"))?
+            .join("canaries.toml");
+        let canaries = crate::model_bound::Canaries::load(&path)?;
+        let mut out = crate::model_bound::check(value, source, ctx, &self.engine, &canaries)?;
+        out.action = out.action_for(source, self.config.residual_action, self.config.canary_action);
+        let tool = ctx.map(|c| c.tool_name.to_string()).or_else(|| match source {
+            crate::Source::ToolResult { tool_name } => Some(tool_name.clone()), _ => None,
+        });
+        self.audit.emit(AuditEvent::ModelBoundCheck {
+            agent_id: agent_id.into(), session_id: session_id.map(str::to_string),
+            source: source.category().into(), tool: tool.clone(), sha256: out.sha256.clone(),
+            bytes: out.bytes, tokens: out.tokens, residual: out.residual.len(), canary: out.canary.len(),
+        });
+        for hit in &out.canary {
+            self.audit.emit(AuditEvent::CanaryLeak {
+                agent_id: agent_id.into(), session_id: session_id.map(str::to_string),
+                source: source.category().into(), tool: tool.clone(), canary_index: hit.index,
+                path: hit.path.clone(), action: out.action,
+            });
+        }
+        if matches!(source, crate::Source::ToolResult { .. })
+            && matches!(self.config.sources.tool_results.mode,
+                crate::SourceMode::Off | crate::SourceMode::Inherit | crate::SourceMode::Selective)
+        {
+            self.audit.emit(AuditEvent::UnredactedToolResult {
+                agent_id: agent_id.into(), session_id: session_id.map(str::to_string), tool,
+            });
+        }
+        Ok(out)
     }
 
     /// Load (or generate) the agent's 32-byte key, caching the result.

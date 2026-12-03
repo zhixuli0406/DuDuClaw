@@ -1143,6 +1143,8 @@ fn rewrite_upstream_frame(
     let redacted_result = match (layer, context) {
         (Some(layer), Some(entry)) => match frame.get_mut("result") {
             Some(result) => {
+                // The shared choke point checks the final whole result (including
+                // structuredContent), even with tool-result redaction disabled.
                 redact_tool_result_with(
                     &layer.manager,
                     &entry.tool,
