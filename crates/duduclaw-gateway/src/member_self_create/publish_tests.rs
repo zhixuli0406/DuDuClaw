@@ -59,6 +59,16 @@ async fn publish(f: &Fixture, name: &str, reports: Option<&str>, check: &(dyn Fn
 }
 
 #[tokio::test]
+async fn self_create_publish_refuses_pending_cleanup_until_completed() {
+    let f = fixture().await;
+    duduclaw_core::employee_incarnation::mark_cleanup_pending(f.home.path(), "sc-pending").unwrap();
+    assert!(publish(&f, "sc-pending", None, &|| Ok(1)).await.is_err());
+    absent(&f, "sc-pending");
+    duduclaw_core::employee_incarnation::complete_cleanup(f.home.path(), "sc-pending").unwrap();
+    assert!(publish(&f, "sc-pending", None, &|| Ok(1)).await.is_ok());
+}
+
+#[tokio::test]
 async fn self_create_publish_parallel_limit_one_and_company_full_no_residue() {
     let f = fixture().await;
     let params = request(&f);

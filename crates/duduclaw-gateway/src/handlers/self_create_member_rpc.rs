@@ -102,6 +102,8 @@ impl MethodHandler {
     }
 
     async fn self_create_member_delete(&self, params: &Value, ctx: &UserContext) -> WsFrame {
+        // Disabled is valid for deletion; missing/unreadable policy is not.
+        if !Settings::read(self.home_dir()).valid { return refusal("self_create_retry"); }
         let Some(db) = self.user_db().await else { return refusal("self_create_ineligible"); };
         // Repeated authoritatively in the IMMEDIATE publication transaction.
         if !matches!(db.get_user(&ctx.user_id), Ok(Some(user))

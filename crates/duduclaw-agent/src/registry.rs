@@ -365,6 +365,12 @@ impl AgentRegistry {
         self.agents.get(name)
     }
 
+    /// Remove only the committed deletion's exact identity, even if a disk
+    /// rescan fails. All direct and channel dispatch lookups use this map.
+    pub fn remove_deleted(&mut self, name: &str) {
+        self.agents.remove(name);
+    }
+
     /// Return all loaded agents, ordered by agent name.
     ///
     /// The backing map is a `HashMap`, whose iteration order changes on every

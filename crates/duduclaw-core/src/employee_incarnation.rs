@@ -38,6 +38,9 @@ pub fn last_issued(conn: &Connection, agent: &str) -> rusqlite::Result<Option<St
 
 /// Called under the org lock BEFORE publishing a replacement directory.
 pub fn begin_creation(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
+    if let Some(home) = conn.path().filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent()) {
+        require_cleanup_complete(home, agent).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    }
     let fence = fence_standing_send_connection(conn, agent)?;
     begin_creation_unfenced(conn, agent)?;
     finish_standing_fence(fence).map_err(|_| rusqlite::Error::InvalidQuery)
@@ -79,6 +82,52 @@ fn tombstone(home: &Path, agent: &str) -> std::path::PathBuf {
     home.join(".employee-nonce-revocations").join(key)
 }
 
+fn cleanup_marker(home: &Path, agent: &str) -> std::path::PathBuf {
+    let key: String = agent.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    home.join(".employee-cleanup-pending").join(key)
+}
+
+/// Additive, durable lifecycle fence, independent of users.db/approvals.db.
+/// Call under the org lock before committing deletion. Failed deletions may
+/// conservatively retain it; only a complete authorized cleanup may clear it.
+pub fn mark_cleanup_pending(home: &Path, agent: &str) -> io::Result<()> {
+    persist_marker(home, cleanup_marker(home, agent)).map(|_| ())
+}
+
+pub fn cleanup_pending(home: &Path, agent: &str) -> io::Result<bool> {
+    let path = cleanup_marker(home, agent);
+    match std::fs::symlink_metadata(path.parent().unwrap()) {
+        Ok(meta) if meta.file_type().is_dir() => {},
+        Ok(_) => return Err(io::Error::other("invalid employee cleanup directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Every creation/import checks this under the org lock before publication.
+pub fn require_cleanup_complete(home: &Path, agent: &str) -> io::Result<()> {
+    if cleanup_pending(home, agent)? {
+        return Err(io::Error::other("employee deletion cleanup pending"));
+    }
+    Ok(())
+}
+
+/// Caller holds the org lock and has successfully cleared grants, keys,
+/// credentials and history for the authorized deleted incarnation.
+pub fn complete_cleanup(home: &Path, agent: &str) -> io::Result<()> {
+    if !cleanup_pending(home, agent)? { return Ok(()); }
+    let path = cleanup_marker(home, agent);
+    std::fs::remove_file(&path)?;
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
+
 fn revoked(conn: &Connection, agent: &str) -> rusqlite::Result<bool> {
     let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return Ok(false); };
     let Some(home) = Path::new(path).parent() else { return Err(rusqlite::Error::InvalidQuery); };
@@ -95,6 +144,10 @@ fn revoked(conn: &Connection, agent: &str) -> rusqlite::Result<bool> {
 fn invalidate(home: &Path, agent: Option<&str>) -> io::Result<std::path::PathBuf> {
     let path = agent.map(|a| tombstone(home, a))
         .unwrap_or_else(|| home.join(".employee-nonce-revocations/all"));
+    persist_marker(home, path)
+}
+
+fn persist_marker(home: &Path, path: std::path::PathBuf) -> io::Result<std::path::PathBuf> {
     let parent = path.parent().unwrap();
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -171,6 +224,7 @@ fn fence_standing_send_connection(conn: &Connection, agent: &str) -> rusqlite::R
 }
 
 fn update(home: &Path, agent: &str, create: bool, replacing: bool) -> io::Result<()> {
+    if create || replacing { require_cleanup_complete(home, agent)?; }
     // Do not turn a failed standing fence into the best-effort nonce fallback.
     let standing_fence = fence_standing_send(home, agent)?;
     // Never manufacture an incomplete auth database in a CLI-only home.

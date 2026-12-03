@@ -1,5 +1,13 @@
 # Release implementation notes (developer view)
 
+## Unreleased — 成員刪除安全修補（216-P6 / L4-M2）
+
+- 已提交的刪除由 `rescan_registry_after_delete` 先移除 registry 的精確 agent id，重掃失敗也不保留可執行的舊項目；一般 Admin writer 與成員交易刪除共用此規則。
+- `employee_incarnation` 新增獨立、可重複寫入的 `.employee-cleanup-pending/<hex agent id>` 持久化標記，不改既有 SQL schema。刪除前寫入；standing-send、MCP key、加密憑證與 history 清理各自執行、彙整錯誤。全數成功後才移除標記；重送已授權的刪除 RPC 可完成清理。一般 Admin 重試也持有 seat／org 鎖，且不要求已刪除的 registry 項目仍存在。
+- 標記存在或無法檢查時，`StagedAgentDir`、incarnation 建立、CLI scaffold／匯入均拒絕同名建立。成員重試仍檢查原 incarnation、即時身分與 Personal ownership。
+- 成員刪除必須能讀取有效的 self-create 設定；有效但 `enabled=false` 仍允許刪除。缺檔、無法讀取與解析錯誤不變更 profile、名額或 audit。
+- 已執行 `cargo test -p duduclaw-auth cleanup_fence_v186_upgrade_is_additive_durable_and_idempotent`：1 passed、0 failed。gateway／CLI 新增的路由、清理失敗、重試、建立及設定測試依交辦未編譯／執行，交由 Claude 驗證；未執行 cargo fmt、未提交、未更新 CHANGELOG。
+
 ## Unreleased — 組織圖 auth 讀取函式（215-P1）
 
 `duduclaw-auth::org_chart` 提供唯讀的 `chart_people`、`personal_owner_map`、`current_avatar_map`、`self_created_set` 與 `people_chain_stubs`。人員投影只有 `id`、`display_name`、`role`、`department`、`manager_id`、`status`、`is_self` 七欄，排除離職者、保留停權者；`is_self` 初始為 false，由通過授權的呼叫端依本人 id 設定。上級 stub 僅含 `id`、`display_name`、`role`，不重複回傳已在可見集合的人；own 範圍傳 depth 1，其餘上級鏈最多 8 層，循環不重複走訪，遇離職或不存在的上級停止。
