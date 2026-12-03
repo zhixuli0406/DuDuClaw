@@ -31,6 +31,8 @@ pub enum AuditEvent {
     UnredactedToolResult {
         agent_id: String, session_id: Option<String>, tool: Option<String>,
     },
+    CanariesChanged { by: String, count: usize },
+    CanaryAcknowledged { by: String, incident_id: String },
     /// Authorized policy transition, recorded before config publication.
     ConsistencyChanged { by: String, before: Value, after: Value },
     /// Organization scope without valid consent was narrowed to employee.

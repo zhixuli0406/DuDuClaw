@@ -734,6 +734,12 @@ impl ToolInterceptor for RedactionToolInterceptor {
                 "RFC-23 interceptor: redact failed; withholding the whole result"
             );
             *result = Value::String(REDACTION_FAILED_PLACEHOLDER.to_string());
+            return;
+        }
+        let source = duduclaw_redaction::Source::ToolResult { tool_name: name.clone() };
+        match self.manager.check_model_bound(result, &source, Some(&ctx), &self.agent_id, Some(&self.session_id)) {
+            Ok(out) if out.action == duduclaw_redaction::model_bound::ModelBoundAction::Audit => {}
+            _ => *result = Value::String(REDACTION_FAILED_PLACEHOLDER.to_string()),
         }
     }
 }
@@ -1599,6 +1605,28 @@ mod interceptor_tests {
 
     fn interceptor(home: &Path) -> RedactionToolInterceptor {
         RedactionToolInterceptor::new(manager(home), "agnes".into(), "s1".into())
+    }
+
+    #[test]
+    fn after_call_canary_withholds_whole_result_even_with_redaction_off() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.sources.tool_results.mode = duduclaw_redaction::SourceMode::Off;
+        let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
+        std::fs::write(tmp.path().join("redaction/canaries.toml"), "values=['fake-canary']").unwrap();
+        let interceptor = RedactionToolInterceptor::new(manager, "agnes".into(), "s1".into());
+        let mut result = json!({"structuredContent": {"value": "fake-canary"}, "text": "other"});
+        interceptor.after_call("crm_pg", "pg_select", &json!({}), &mut result);
+        assert_eq!(result, json!(REDACTION_FAILED_PLACEHOLDER));
+        let audit = std::fs::read_to_string(tmp.path().join("redaction/audit.jsonl")).unwrap();
+        assert!(audit.contains("unredacted_tool_result"));
+        assert!(audit.contains("canary_leak"));
+        assert!(!audit.contains("fake-canary"));
+        std::fs::write(tmp.path().join("redaction/canaries.toml"), "broken").unwrap();
+        let mut result = json!({"text": "safe"});
+        interceptor.after_call("crm_pg", "pg_select", &json!({}), &mut result);
+        assert_eq!(result, json!(REDACTION_FAILED_PLACEHOLDER));
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod marketplace_env_install_tests;
 mod outfit_tests;
 mod redaction_config_tests;
 mod redaction_consistency_tests;
+mod redaction_status_tests;
 mod redaction_rpc_tests;
 mod avatar_validation_tests;
 mod archive_restore_tests;

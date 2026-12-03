@@ -607,3 +607,13 @@ priority = 30
 ## 結構化結果限制
 
 啟用工具結果去識別化時，每份結果及解析出的內嵌 JSON 都受 4 MiB 檢查預算限制：計入字串與鍵名的 UTF-8 位元組數，以及每個 JSON 節點 16 位元組。深度必須小於 `MAX_PATH_DEPTH = 64`，根節點為 0，允許 0～63。超過任一限制就拒絕放行：MCP proxy 與直接 API 攔截器會把整份結果換成 `[redaction failed — value withheld]`，不回傳原文或部分遮罩的內容。試跑與驗證會回報錯誤，逐字稿儲存則拒絕寫入。請縮小查詢結果或減少巢狀層數後重試。
+
+## 送出檢查
+
+啟用去識別化後，gateway 會在遮蔽完成後檢查使用者訊息、系統提示、排程脈絡，以及直接 API 與本機模型的工具結果。來源遮蔽開關關閉時仍會檢查。殘留個資預設只記錄；金絲雀命中預設扣留整份工具結果，或停止該輪，不把使用者訊息與系統提示交給模型，並回覆固定的處理失敗訊息。金絲雀設定讀不到、偵測失敗或檢查稽核寫入失敗時，也會擋下內容。
+
+管理員可用 `redaction.canaries.list {}` 與 `redaction.canaries.set { values: [...] }` 管理自己編的假資料：最多 50 筆，每筆 4～128 個 Unicode 字元，建議使用不存在的號碼或 `mail.invalid` 信箱。設定明文存於 `<home>/redaction/canaries.toml`，下次檢查即生效。清單會回傳假資料值，因此也限管理員讀取；稽核只記筆數與操作人，不記值或訊息內容。
+
+`redaction.model_checks.summary {}` 回傳 `last_24_hours`、`last_7_days`、最近 50 筆事件 `recent` 與警示 `banner`。各時段統計檢查筆數、含殘留的內容筆數、含金絲雀的內容筆數與未遮蔽工具結果筆數，涵蓋目前保留的稽核檔與前一份輪替檔（`coverage = "retained_audit_files"`）；已被清除的舊事件無法補算。金絲雀警示另外保存，不會因稽核輪替消失。管理員使用目前 `banner.incident_id` 呼叫 `redaction.canaries.acknowledge { incident_id }` 表示「已處理」，操作會記入稽核；若期間發生新事件，舊代碼無法清除新警示。這些 RPC 都要求目前有效的管理員身分，儀表板卡片由另一工作包提供。
+
+`[redaction] residual_action = "audit"`、`canary_action = "withhold"` 為預設值，兩者僅接受 `audit` 與 `withhold`。管理員明確將金絲雀改成 `audit` 時會允許送出，仍記稽核與顯示警示。檢查涵蓋不到 Claude CLI 內建 Read、Bash、WebFetch 的輸出；摘要沒有命中，只能證明 gateway 檢查過的內容，無法證明外部 CLI 的全部請求。要驗證實際送出的請求，請搭配部署環境的洩漏測試。
