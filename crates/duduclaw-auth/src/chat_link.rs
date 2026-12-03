@@ -71,6 +71,16 @@ pub struct MemberLinkPolicy {
     pub revision: i64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct MemberLinkPolicyUpdate {
+    #[serde(flatten)]
+    pub policy: MemberLinkPolicy,
+    pub revoked_members: usize,
+    /// Gateway-only cleanup input, captured in the committed auth transaction.
+    #[serde(skip)]
+    pub revoked_user_ids: Vec<String>,
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS chat_link_handshakes (
         id TEXT PRIMARY KEY,
@@ -141,7 +151,7 @@ fn global_key(db: &UserDb) -> Vec<u8> {
     hmac::sign(&db.remember_key, b"chat_link_global\0").as_ref().to_vec()
 }
 
-fn read_member_policy(conn: &Connection) -> Result<MemberLinkPolicy> {
+pub(crate) fn read_member_policy(conn: &Connection) -> Result<MemberLinkPolicy> {
     let (enabled, revision, by, at): (i64, i64, Option<String>, Option<i64>) = conn.query_row(
         "SELECT enabled,revision,enabled_by,enabled_at FROM chat_link_policy WHERE id=1",
         [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -161,10 +171,38 @@ pub fn member_policy(db: &UserDb) -> Result<MemberLinkPolicy> {
     read_member_policy(&db.conn())
 }
 
+/// Revoke a user's self-linked identities inside the caller's write transaction.
+/// Provenance alone is sufficient, including legacy or damaged proof fields.
+/// Returns whether bindings were removed (and their session epoch bumped once).
+pub(crate) fn revoke_member_self_links(conn: &Connection, user: &str) -> Result<bool> {
+    let identities = {
+        let mut stmt = conn.prepare("SELECT channel,channel_user_id FROM channel_identities
+            WHERE user_id=?1 AND proof_method='chat_handshake'").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (channel, principal) in &identities {
+        let deleted = conn.execute("DELETE FROM channel_identities
+            WHERE user_id=?1 AND channel=?2 AND channel_user_id=?3 AND proof_method='chat_handshake'",
+            params![user, channel, principal]).map_err(|e| e.to_string())?;
+        if deleted != 1 { return Err(DENIED.into()); }
+    }
+    if identities.is_empty() {
+        // Pending links must also be rejected when no binding has completed yet.
+        conn.execute("UPDATE chat_link_handshakes SET status='rejected'
+            WHERE user_id=?1 AND status IN ('waiting','matched')", [user]).map_err(|e| e.to_string())?;
+        return Ok(false);
+    }
+    let channels: Vec<_> = identities.iter().map(|(c, p)| (c.as_str(), p.as_str())).collect();
+    crate::otp::revoke_channels_authority(conn, user, &channels)?;
+    Ok(true)
+}
+
 /// Only a gateway-authenticated Admin JWT may call this. Recheck the actor and
 /// credential epoch in the transaction; persist the policy and activity together.
 pub fn set_member_policy(db: &UserDb, actor: &str, credential_epoch: u64,
-    expected_revision: i64, enabled: bool, acknowledge_risk: bool) -> Result<MemberLinkPolicy> {
+    expected_revision: i64, enabled: bool, acknowledge_risk: bool) -> Result<MemberLinkPolicyUpdate> {
     if actor.is_empty() || actor == "system" { return Err(DENIED.into()); }
     let mut conn = db.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -178,20 +216,26 @@ pub fn set_member_policy(db: &UserDb, actor: &str, credential_epoch: u64,
     tx.execute("UPDATE chat_link_policy SET enabled=?1,revision=?2,enabled_by=?3,enabled_at=?4 WHERE id=1",
         params![enabled, revision, if enabled { Some(actor) } else { None },
             if enabled { Some(now) } else { None }]).map_err(|e| e.to_string())?;
+    let mut revoked_user_ids = Vec::new();
     if !enabled {
-        // Re-enabling must not resurrect a code issued under the old permission.
-        tx.execute("UPDATE chat_link_handshakes SET status='rejected'
-            WHERE status IN ('waiting','matched') AND user_id NOT IN
-            (SELECT id FROM users WHERE role='admin' AND status='active')", [])
-            .map_err(|e| e.to_string())?;
+        let members = {
+            let mut stmt = tx.prepare("SELECT id FROM users WHERE role != 'admin'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        for user in members {
+            if revoke_member_self_links(&tx, &user)? { revoked_user_ids.push(user); }
+        }
     }
     let after = read_member_policy(&tx)?;
     if after.enabled != enabled || after.revision != revision { return Err(DENIED.into()); }
     crate::signin_members::audit(&tx, actor, "chat_link.member_policy_changed", "chat_link",
-        &serde_json::json!({"before": before, "after": after, "acknowledge_risk": acknowledge_risk}), now)?;
+        &serde_json::json!({"before": before, "after": after, "acknowledge_risk": acknowledge_risk,
+            "revoked_members": revoked_user_ids.len()}), now)?;
     bump_acl_generation(&tx).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(after)
+    Ok(MemberLinkPolicyUpdate { policy: after, revoked_members: revoked_user_ids.len(), revoked_user_ids })
 }
 
 fn require_eligible_member(conn: &Connection, user_id: &str) -> Result<()> {

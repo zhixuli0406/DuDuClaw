@@ -193,6 +193,15 @@ impl MethodHandler {
                         .map_err(|_| "稽核紀錄寫入失敗，設定未儲存。")?;
                     let after = chat_link::set_member_policy(&db, user, ctx.credential_epoch,
                         expected_revision, enabled, acknowledge_risk).map_err(|_| UNAVAILABLE)?;
+                    for revoked_user in &after.revoked_user_ids {
+                        if let Err(error) = crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, revoked_user) {
+                            // Auth revocation is already committed. Owner-card decisions
+                            // require a matching live proof_id, so these cards fail closed
+                            // even if this cleanup fails; the maintenance sweep retries it.
+                            tracing::warn!(user_id = %revoked_user, %error,
+                                "member self-link disabled, but receipt retirement failed");
+                        }
+                    }
                     event.details["phase"] = json!("committed");
                     event.details["after"] = json!(after);
                     duduclaw_security::audit::try_append_audit_event(&home, &event)

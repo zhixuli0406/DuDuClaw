@@ -425,7 +425,16 @@ impl MethodHandler {
                         preview_history_enabled: None,
                     },
                     || crate::team_oversight::configured_checked(&home).map(Some),
-                )
+                ).map(|revoked_user| {
+                    if let Some(user) = revoked_user {
+                        if let Err(error) = crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, &user) {
+                            // Auth committed already; live proof matching fails closed
+                            // until the maintenance sweep retries receipt cleanup.
+                            tracing::warn!(user_id = %user, %error,
+                                "admin demoted and self-link revoked, but receipt retirement failed");
+                        }
+                    }
+                })
             })
             .await
         };
