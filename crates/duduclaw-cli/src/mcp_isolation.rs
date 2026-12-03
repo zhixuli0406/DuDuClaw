@@ -475,8 +475,12 @@ impl IsolationDispatcher {
                     .map(|(_, session)| session.clone());
                 if let (Some(call), Some(layer)) = (current(), dispatcher.redaction.as_ref()) {
                     let run: String = call.context.record().run.0.iter().map(|byte| format!("{byte:02x}")).collect();
+                    // A host-resolved conversation shares its ingress vault scope.
+                    // Background runs retain their isolated bucket and no input authority.
+                    let session_id = duduclaw_gateway::isolation_egress::resolved_identity()
+                        .and_then(|(_, session)| session).unwrap_or_else(|| format!("isolated:{run}"));
                     dispatcher.redaction = Some(Arc::new(crate::mcp_redaction::McpRedactionLayer {
-                        manager: layer.manager.clone(), agent_id: self.agent.clone(), session_id: format!("isolated:{run}"),
+                        manager: layer.manager.clone(), agent_id: self.agent.clone(), session_id,
                     }));
                 }
                 // Bound the request future before it crosses the nested identity scopes.

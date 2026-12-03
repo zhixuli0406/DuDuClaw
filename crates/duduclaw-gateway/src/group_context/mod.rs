@@ -308,7 +308,8 @@ fn capture_message(home: &Path, fallback_manager: Option<std::sync::Arc<duduclaw
     // poisoned/missing manager while configured on is never passthrough.
     let manager = capture_manager(home, fallback_manager)?
         .filter(|m| m.source_policy().user_input.mode == duduclaw_redaction::config::SourceMode::On);
-    let source = duduclaw_redaction::Source::UserChannelInput { channel_id: message.channel.clone() };
+    // Buffered history is not a live sender-authorized query input.
+    let source = duduclaw_redaction::Source::UserChannelInput { channel_id: message.channel.clone(), authority: None };
     let session = format!("{}:{}",message.channel,message.group_id);
     let redact = |value: &str| crate::redaction_sources::redact_text(manager.as_ref(),"group-context",Some(&session),value,&source);
     message.text = duduclaw_core::truncate_chars(&redact(&masked)?,TEXT_LIMIT).to_string();

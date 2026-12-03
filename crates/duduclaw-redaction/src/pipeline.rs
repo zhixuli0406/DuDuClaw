@@ -275,12 +275,11 @@ impl RedactionPipeline {
             stable,
             self.vault_ttl_hours,
             token_scope,
-            if matches!(source, Source::UserChannelInput { .. })
-                && crate::egress::is_real_conversation(self.session_id.as_deref())
-            {
-                self.session_id.as_deref()
-            } else {
-                None
+            match source {
+                Source::UserChannelInput { authority: Some(authority), .. }
+                    if authority.is_valid() && crate::egress::is_real_conversation(self.session_id.as_deref()) =>
+                    self.session_id.as_deref().map(|session| (session, authority)),
+                _ => None,
             },
         )?;
 
@@ -781,7 +780,7 @@ fn caller_label(c: &Caller) -> String {
 
 fn source_meta(source: &Source) -> (&'static str, Option<String>) {
     match source {
-        Source::UserChannelInput { channel_id } => ("user_channel_input", Some(channel_id.clone())),
+        Source::UserChannelInput { channel_id, .. } => ("user_channel_input", Some(channel_id.clone())),
         Source::ToolResult { tool_name } => ("tool_result", Some(tool_name.clone())),
         Source::SystemPrompt { component } => ("system_prompt", Some(component.clone())),
         Source::SubAgentReply { agent_id } => ("sub_agent_reply", Some(agent_id.clone())),
@@ -1129,7 +1128,7 @@ mod tests {
         let out = p
             .redact(
                 "send mail to alice@acme.com",
-                &Source::UserChannelInput { channel_id: "line".into() },
+                &Source::UserChannelInput { channel_id: "line".into(), authority: None },
             )
             .unwrap();
         assert_eq!(out.redacted_text, "send mail to alice@acme.com");

@@ -296,7 +296,7 @@ impl VaultStore {
         cross_session: bool,
         ttl_hours: i64,
         token_scope: &str,
-        user_session: Option<&str>,
+        user_session: Option<(&str, &crate::UserInputAuthority)>,
     ) -> Result<()> {
         let _guard = self.rotation_guard()?;
         self.insert_mapping_locked(token, original, agent_id, session_id, category, rule_id,
@@ -316,9 +316,9 @@ impl VaultStore {
         cross_session: bool,
         ttl_hours: i64,
         token_scope: &str,
-        user_session: Option<&str>,
+        user_session: Option<(&str, &crate::UserInputAuthority)>,
     ) -> Result<()> {
-        if user_session.is_some() && !crate::egress::is_real_conversation(user_session) {
+        if user_session.is_some_and(|(session, authority)| !crate::egress::is_real_conversation(Some(session)) || !authority.is_valid()) {
             return Err(RedactionError::vault("user input requires a real conversation"));
         }
         validate_token_scope(token_scope)?;
@@ -405,11 +405,11 @@ impl VaultStore {
                 WHERE token=?2 AND agent_id=?3 AND session_id=?4 AND ambiguous=0",
                 params![expires_at, token, agent_id, session_key])?;
         }
-        if let Some(user_session) = user_session {
+        if let Some((user_session, authority)) = user_session {
             tx.execute(
                 "INSERT OR REPLACE INTO user_supplied
-                 (token, agent_id, session_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![token, agent_id, user_session, now, expires_at],
+                 (token, agent_id, session_id, principal_id, conversation_incarnation, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![token, agent_id, user_session, authority.principal_id, authority.conversation_incarnation, now, expires_at],
             )?;
         }
         tx.commit()?;
@@ -427,12 +427,14 @@ impl VaultStore {
     }
 
     /// Exact, live provenance only; stable tokens never widen this session gate.
-    pub(crate) fn is_user_supplied(&self, token: &str, agent_id: &str, session_id: &str) -> Result<bool> {
+    pub(crate) fn is_user_supplied(&self, token: &str, agent_id: &str, session_id: &str, authority: &crate::UserInputAuthority) -> Result<bool> {
+        if !authority.is_valid() { return Ok(false); }
         let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM user_supplied
-             WHERE token = ?1 AND agent_id = ?2 AND session_id = ?3 AND expires_at > ?4)",
-            params![token, agent_id, session_id, Utc::now().timestamp()],
+             WHERE token = ?1 AND agent_id = ?2 AND session_id = ?3 AND expires_at > ?4
+             AND principal_id = ?5 AND conversation_incarnation = ?6)",
+            params![token, agent_id, session_id, Utc::now().timestamp(), authority.principal_id, authority.conversation_incarnation],
             |row| row.get(0),
         )?)
     }

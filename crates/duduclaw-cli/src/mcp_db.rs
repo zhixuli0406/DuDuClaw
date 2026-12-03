@@ -291,14 +291,7 @@ pub async fn handle_db_select(arguments: &Value, home_dir: &Path, agent_id: &str
     src.close().await;
     // The audit row records the shape of the read, never the filter values —
     // those are customer data and `tool_calls.jsonl` is not where it belongs.
-    let summary = format!(
-        "source={} table={table} filters={} limit={}",
-        entry.name,
-        req.filter.len(),
-        req.limit
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "default".into())
-    );
+    let summary = duduclaw_redaction::egress::argument_structure(arguments).to_string();
     match result {
         Ok(out) => {
             duduclaw_security::audit::append_tool_call_with_extras(
@@ -308,8 +301,6 @@ pub async fn handle_db_select(arguments: &Value, home_dir: &Path, agent_id: &str
                 &summary,
                 true,
                 &[
-                    ("db_source", json!(entry.name)),
-                    ("db_table", json!(table)),
                     ("row_count", json!(out.row_count)),
                     ("truncated", json!(out.truncated)),
                 ],
@@ -323,7 +314,7 @@ pub async fn handle_db_select(arguments: &Value, home_dir: &Path, agent_id: &str
                 "db_select",
                 &summary,
                 false,
-                &[("db_source", json!(entry.name)), ("db_table", json!(table))],
+                &[],
             );
             db_error(&error_text(&e))
         }
@@ -371,9 +362,8 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
     };
     let result = src.query(sql, limit).await;
     src.close().await;
-    // Statement length, not the statement: a WHERE clause can carry the very
-    // personal data this pipeline exists to keep out of durable logs.
-    let summary = format!("source={} sql_chars={}", entry.name, sql.chars().count());
+    // Keep only structure: statements and identifiers may contain restored values.
+    let summary = duduclaw_redaction::egress::argument_structure(arguments).to_string();
     match result {
         Ok(out) => {
             duduclaw_security::audit::append_tool_call_with_extras(
@@ -383,7 +373,6 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
                 &summary,
                 true,
                 &[
-                    ("db_source", json!(entry.name)),
                     ("row_count", json!(out.row_count)),
                     ("truncated", json!(out.truncated)),
                 ],
@@ -397,7 +386,7 @@ pub async fn handle_db_query(arguments: &Value, home_dir: &Path, agent_id: &str)
                 "db_query",
                 &summary,
                 false,
-                &[("db_source", json!(entry.name))],
+                &[],
             );
             db_error(&error_text(&e))
         }

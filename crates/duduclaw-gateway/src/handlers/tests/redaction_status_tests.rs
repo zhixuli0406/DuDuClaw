@@ -38,7 +38,7 @@ async fn redaction_status_admin_controls_summary_and_live_identity() {
         duduclaw_redaction::ManagerPaths::under_home(home.path())).unwrap());
     handler.swap_redaction_manager(Some(manager.clone())).await;
     assert!(crate::redaction_sources::redact_text(Some(&manager), "a", Some("s"), "fake-canary",
-        &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into() }).is_err());
+        &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into(), authority: None }).is_err());
     let summary = payload(handler.handle("redaction.model_checks.summary", json!({}), &admin).await);
     assert_eq!(summary["last_24_hours"]["canary"], 1);
     assert_eq!(summary["banner"]["active"], true);

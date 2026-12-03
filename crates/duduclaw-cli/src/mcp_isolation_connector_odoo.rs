@@ -73,7 +73,9 @@ impl BoundConnectorExecutor for OdooBoundExecutor {
             }
             prepared.connector.verify_io().map_err(|_| VerificationError::Unavailable)?;
             let connector = prepared.connector.clone();
-            let result = crate::mcp::handle_bound_odoo_tool(call.name(), call.arguments(), self.provider.home(),
+            let execution_arguments = crate::mcp_redaction::execution_arguments(call.name(), call.arguments()).await
+                .map_err(|_| VerificationError::BindingMismatch)?;
+            let result = crate::mcp::handle_bound_odoo_tool(call.name(), execution_arguments.as_ref().unwrap_or(call.arguments()), self.provider.home(),
                 &pool, self.provider.agent(), prepared.connector, attachment).await;
             if connector.verify_io().is_err() {
                 return Ok(serde_json::json!({"isError":true,"content":[{"type":"text", "text":

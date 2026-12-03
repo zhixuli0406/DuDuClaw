@@ -295,7 +295,7 @@ mod tests {
         let (m, tmp) = fresh();
         let root = tmp.path().join("redaction");
         std::fs::write(root.join("canaries.toml"), "values=['fake-canary']").unwrap();
-        let source = Source::UserChannelInput { channel_id: "test".into() };
+        let source = Source::UserChannelInput { channel_id: "test".into(), authority: None };
         m.check_model_bound(&serde_json::json!("fake-canary alice@example.com"), &source, None, "a", Some("s")).unwrap();
         let summary = handle_model_checks_summary(&m).unwrap();
         assert_eq!(summary["last_24_hours"]["checks"], 1);

@@ -270,6 +270,7 @@ pub(crate) use bus_tasks::*;
 pub(crate) use channels::*;
 pub(crate) use codrive_mail::*;
 pub(crate) use computer_use_client::handle_computer_use_tool;
+pub(crate) use computer_use_client::signed_headers as signed_loopback_headers;
 pub use config_read::*;
 pub(crate) use cost::*;
 pub(crate) use cron_tasks::*;

@@ -196,7 +196,7 @@ pub async fn run(
         }
         scanned_lines += 1;
         let source = Source::UserChannelInput {
-            channel_id: "verify".to_string(),
+            channel_id: "verify".to_string(), authority: None
         };
 
         // Detail matches (original + rule id) come from the engine; the pipeline
@@ -618,7 +618,7 @@ mod tests {
             for as_deployed in [true, false] {
                 let (manager, _) = build_verify_manager(tmp.path(), None, as_deployed).unwrap();
                 let pipeline = manager.pipeline("verify-agent", Some("verify-test".into())).unwrap();
-                let source = Source::UserChannelInput { channel_id: "verify".into() };
+                let source = Source::UserChannelInput { channel_id: "verify".into(), authority: None };
                 let output = pipeline.redact("test@example.com", &source).unwrap();
                 assert_eq!(output.tokens_written.is_empty(), as_deployed);
                 let mut value = serde_json::json!({"content": [{"type": "text", "text": "test@example.com"}]});

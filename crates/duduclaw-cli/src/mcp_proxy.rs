@@ -1083,7 +1083,7 @@ fn decide_args(layer: &McpRedactionLayer, ns_tool: &str, args: &Value) -> ArgDec
         args,
         &layer.agent_id,
         &layer.session_id,
-        false, // Third-party proxy calls never restore user-supplied values.
+        None, // Third-party proxy calls never restore user-supplied values.
     ) {
         EgressDecision::Allow { args, .. } => ArgDecision::Forward(Some(args)),
         EgressDecision::Passthrough(_) => ArgDecision::Forward(None),
@@ -2488,7 +2488,7 @@ mod tests {
         });
         let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
         let token = manager.pipeline("agnes", Some("s1".into())).unwrap().redact(
-            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into() },
+            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into(), authority: None },
         ).unwrap().redacted_text;
         let layer = McpRedactionLayer { manager, agent_id: "agnes".into(), session_id: "s1".into() };
         for tool in ["db_select", "third_party.db_select"] {

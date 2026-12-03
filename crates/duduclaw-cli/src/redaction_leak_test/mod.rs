@@ -394,7 +394,7 @@ fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, to
         for message in request["messages"].as_array().ok_or_else(|| failure())? {
             let source = match message["role"].as_str() {
                 Some("system") => Source::SystemPrompt { component: "leak-test".into() },
-                Some("user") => Source::UserChannelInput { channel_id: "webchat".into() },
+                Some("user") => Source::UserChannelInput { channel_id: "webchat".into(), authority: None },
                 _ => Source::ToolResult { tool_name: tool.into() },
             };
             let check = duduclaw_redaction::model_bound::check(&message["content"], &source,

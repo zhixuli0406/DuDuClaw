@@ -690,7 +690,7 @@ impl ToolInterceptor for RedactionToolInterceptor {
             &self.agent_id,
             Some(&self.session_id),
             &caller,
-            false, // Interceptors cannot attest native query-tool identity.
+            None, // Interceptors cannot attest native query-tool identity.
         ) {
             Ok(EgressDecision::Allow { args, .. }) => InterceptDecision::Allow(args),
             Ok(EgressDecision::Passthrough(args)) => InterceptDecision::Allow(args),
@@ -1566,7 +1566,7 @@ mod interceptor_tests {
         });
         let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
         let token = manager.pipeline("agnes", Some("s1".into())).unwrap().redact(
-            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into() },
+            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into(), authority: None },
         ).unwrap().redacted_text;
         let interceptor = RedactionToolInterceptor::new(manager, "agnes".into(), "s1".into());
         for server in ["", "third_party"] {

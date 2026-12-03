@@ -341,6 +341,9 @@ fn meeting_audit_arguments(args: &Value) -> Value {
 /// Meeting tools retain fixed attachment metadata and a validated job prefix;
 /// typing, navigation and workspace tools apply their existing masking rules.
 pub(crate) fn audit_safe_arguments(tool_name: &str, args: &Value) -> Value {
+    if duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool_name) {
+        return duduclaw_redaction::egress::argument_structure(args);
+    }
     if meeting_audit_tool(tool_name) { return meeting_audit_arguments(args); }
     match tool_name {
         "google_chat_spaces" | "google_chat_messages" | "google_chat_send" => {
@@ -393,6 +396,9 @@ fn workspace_args_summary(args: &Value) -> (String, String, usize) {
 }
 
 pub(crate) fn build_params_summary(tool_name: &str, args: &Value) -> String {
+    if duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool_name) {
+        return audit_safe_arguments(tool_name, args).to_string();
+    }
     if meeting_audit_tool(tool_name) { return meeting_audit_arguments(args).to_string(); }
     match tool_name {
         "credential_declare" => "credential declaration (arguments redacted)".into(),

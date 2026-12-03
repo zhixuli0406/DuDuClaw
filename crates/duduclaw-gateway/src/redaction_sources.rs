@@ -283,7 +283,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let m = manager(tmp.path(), "user_input='off'", "");
         std::fs::write(tmp.path().join("redaction/canaries.toml"), "values=['fake-canary']").unwrap();
-        for source in [Source::UserChannelInput { channel_id: "webchat".into() },
+        for source in [Source::UserChannelInput { channel_id: "webchat".into(), authority: None },
             Source::SystemPrompt { component: "test".into() }, Source::CronContext] {
             assert!(redact_text(Some(&m), "main", Some("s"), "fake-canary", &source).is_err());
         }
@@ -302,7 +302,7 @@ mod tests {
             assert!(matches!(state, RedactionState::Poisoned));
             assert_eq!(redact_outbound_notice(&state, "owner", "s", "sender", EMAIL_TEXT), OUTBOUND_NOTICE_WITHHELD);
             assert!(redact_sub_agent_reply(&state, "owner", "s", "child", EMAIL_TEXT).is_err());
-            for source in [Source::CronContext, Source::UserChannelInput { channel_id: "telegram".into() },
+            for source in [Source::CronContext, Source::UserChannelInput { channel_id: "telegram".into(), authority: None },
                 Source::SystemPrompt { component: "test".into() }] {
                 assert!(redact_text(&state, "owner", Some("s"), EMAIL_TEXT, &source).is_err());
             }
@@ -389,7 +389,7 @@ mod tests {
     fn user_input_follows_its_toggle() {
         let tmp = tempfile::tempdir().unwrap();
         let user = Source::UserChannelInput {
-            channel_id: "telegram".into(),
+            channel_id: "telegram".into(), authority: None
         };
         // Default `off` ⇒ unchanged.
         let m = manager(tmp.path(), "", "");
