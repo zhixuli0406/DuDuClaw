@@ -194,6 +194,54 @@ class LinuxReleaseTests(unittest.TestCase):
             self.assertIn(name, [command[i + 1] for i, part in enumerate(command) if part == "--bin"])
         self.assertIn("duduclaw-parse-worker/engine", command[command.index("--features") + 1])
 
+    def test_build_only_restricts_x64_exports_in_single_build_from_workspace(self):
+        rustflags = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+        for target in PACKAGE.TARGETS:
+            for tool in ("cargo", "cross"):
+                with self.subTest(target=target, tool=tool), \
+                        patch.dict(os.environ, {"PATH": "/fixture/bin"}, clear=True), \
+                        patch.object(sys, "argv", [str(SCRIPT), "--target", target,
+                                                  "--build-tool", tool, "--build-only"]), \
+                        patch.object(PACKAGE.subprocess, "run") as run:
+                    PACKAGE.main()
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0], PACKAGE.build_command(target, tool))
+                    self.assertNotIn("rustc", run.call_args.args[0])
+                    expected_env = {"PATH": "/fixture/bin"}
+                    if target == TARGET:
+                        expected_env[rustflags] = (
+                            "-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map")
+                    self.assertEqual(run.call_args.kwargs,
+                                     {"cwd": ROOT, "check": True, "env": expected_env})
+                    self.assertNotIn(rustflags, os.environ)
+        self.assertIn("{ local: *; };", (ROOT / "scripts/linux/duduclaw-exports.map").read_text())
+
+    def test_x64_build_refuses_existing_target_rustflags(self):
+        rustflags = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+        for value in ("", "-C opt-level=2"):
+            with self.subTest(value=value), \
+                    patch.dict(os.environ, {rustflags: value}, clear=True), \
+                    patch.object(sys, "argv", [str(SCRIPT), "--target", TARGET, "--build-only"]), \
+                    patch.object(PACKAGE.subprocess, "run") as run, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    PACKAGE.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"{rustflags} is already set", stderr.getvalue())
+                self.assertIn("unset it", stderr.getvalue())
+                run.assert_not_called()
+                self.assertEqual(os.environ[rustflags], value)
+
+    def test_arm64_build_preserves_existing_x64_target_rustflags(self):
+        rustflags = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+        with patch.dict(os.environ, {rustflags: "-C opt-level=2"}, clear=True), \
+                patch.object(sys, "argv", [str(SCRIPT), "--target", "aarch64-unknown-linux-gnu",
+                                          "--build-only"]), \
+                patch.object(PACKAGE.subprocess, "run") as run:
+            PACKAGE.main()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["env"], {rustflags: "-C opt-level=2"})
+
     def test_f_publication_names_and_packaged_component_ids_agree(self):
         source = (ROOT / "crates/duduclaw-updated/src/publication.rs").read_text()
         variants = {"gateway": "Gateway", "spawnd": "Spawnd", "trampoline": "Trampoline",
