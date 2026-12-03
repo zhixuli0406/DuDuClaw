@@ -1,5 +1,5 @@
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
-import { TASK_ENTRY_POINTS_HIDDEN, chatEntryLabel } from '@/lib/task-entry-visibility';
+import { useTaskEntriesVisible, chatEntryLabel } from '@/lib/task-entry-visibility';
 import { useVisibleAgents } from '@/lib/data-scope';
 import { useEffect, useMemo, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router';
@@ -527,9 +527,11 @@ function EditionCard() {
 export function AppSidebar() {
   const intl = useIntl();
   const openAssign = useOpenAssign();
+  const taskEntries = useTaskEntriesVisible();
+  const navigate = useNavigate();
   // On the 交辦任務 page the primary button reads as the current page.
   const pathname = useLocation().pathname;
-  const onAssign = !TASK_ENTRY_POINTS_HIDDEN && pathname === ASSIGN_PATH;
+  const onAssign = taskEntries && pathname === ASSIGN_PATH;
   const { state, isMobile } = useSidebar();
   const collapsed = state === 'collapsed' && !isMobile;
 
@@ -579,6 +581,7 @@ export function AppSidebar() {
   const protectedMode = useProtectedMode();
   const deptGroups = useDeptGroups();
   const ctx = {
+    taskEntries,
     deptGroups,
     hasOperatorAccess,
     forksExist,
@@ -594,8 +597,8 @@ export function AppSidebar() {
   const orgItems = filterVisible(navGroups[3].items, user?.role, isPersonal, ctx);
   // The daily row is shared by both editions; Personal adds a second flat row
   // BELOW the 對話紀錄 zone so the zone lands where 對話 used to sit.
-  const dailyRow = filterVisible(employee ? employeeNavItems(employeeTasks) : dailyItems, user?.role, isPersonal, ctx)
-    .filter((item) => !TASK_ENTRY_POINTS_HIDDEN || item.action !== 'newConversation');
+  const dailyRow = filterVisible(employee ? employeeNavItems(employeeTasks, taskEntries) : dailyItems, user?.role, isPersonal, ctx)
+    .filter((item) => taskEntries || item.action !== 'newConversation');
   const personalRow = filterVisible(personalPrimaryItems, user?.role, isPersonal, ctx);
   const advancedItems = filterVisible(personalAdvancedGroup.items, user?.role, isPersonal, ctx);
 
@@ -633,10 +636,10 @@ export function AppSidebar() {
             size="icon"
             className={cn('mx-auto', onAssign && 'ring-2 ring-brand/40 ring-offset-1 ring-offset-sidebar')}
             data-tour="nav:/chat"
-            onClick={() => openAssign()}
+            onClick={() => taskEntries ? navigate(ASSIGN_PATH) : openAssign()}
             aria-current={onAssign ? 'page' : undefined}
-            title={intl.formatMessage({ id: chatEntryLabel('sidebar.newTask') })}
-            aria-label={intl.formatMessage({ id: chatEntryLabel('sidebar.newTask') })}
+            title={intl.formatMessage({ id: chatEntryLabel('sidebar.newTask', taskEntries) })}
+            aria-label={intl.formatMessage({ id: chatEntryLabel('sidebar.newTask', taskEntries) })}
           >
             <Plus />
           </Button>
@@ -645,11 +648,11 @@ export function AppSidebar() {
             variant="brand"
             className={cn('w-full', onAssign && 'ring-2 ring-brand/40 ring-offset-1 ring-offset-sidebar')}
             data-tour="nav:/chat"
-            onClick={() => openAssign()}
+            onClick={() => taskEntries ? navigate(ASSIGN_PATH) : openAssign()}
             aria-current={onAssign ? 'page' : undefined}
           >
             <Plus />
-            {intl.formatMessage({ id: chatEntryLabel('sidebar.newTask') })}
+            {intl.formatMessage({ id: chatEntryLabel('sidebar.newTask', taskEntries) })}
           </Button>
         )}
         {!employee && <SearchTrigger collapsed={collapsed} />}

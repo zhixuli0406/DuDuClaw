@@ -89,6 +89,8 @@ export const ORG_CHART_MIN_AGENTS = 3;
 /** Extra context needed to evaluate the finer-grained gates. All optional so
  *  existing call sites keep compiling; omitted facts fail closed. */
 export interface VisibilityContext {
+  /** Only an explicit true restores task entry points. */
+  readonly taskEntries?: boolean;
   readonly deptGroups?: ReadonlySet<GrantGroup>;
   /** True when the viewer holds at least one operator/owner agent binding. */
   readonly hasOperatorAccess?: boolean;
@@ -120,7 +122,7 @@ export function isVisible(
   isPersonal: boolean,
   ctx?: VisibilityContext,
 ): boolean {
-  if (item.to && !isTaskEntryVisible(item.to)) return false;
+  if (item.to && !isTaskEntryVisible(item.to, ctx?.taskEntries)) return false;
   if (!hasMinRole(userRole, item.minRole)
       && !(item.orGrant && ctx?.deptGroups?.has(item.orGrant))) return false;
   if (isPersonal && item.enterprise) return false;

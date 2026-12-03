@@ -1,4 +1,4 @@
-import { TASK_ENTRY_POINTS_HIDDEN } from '@/lib/task-entry-visibility';
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useEffect, useRef, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, useNavigate } from 'react-router';
 import { onPetOpenStudio } from './lib/pet';
@@ -161,6 +161,7 @@ function HomeLanding() {
 }
 
 export function App() {
+  const taskEntries = useTaskEntriesVisible();
   const connectWithAuth = useConnectionStore((s) => s.connectWithAuth);
   const disconnect = useConnectionStore((s) => s.disconnect);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
@@ -281,7 +282,7 @@ export function App() {
               <Route path="tasks/:id" element={<TaskDetailPage />} />
               <Route path="goals" element={<GoalsPage />} />
               {/* Keep assignment bookmarks usable while task entry points are hidden. */}
-              <Route path="assign" element={TASK_ENTRY_POINTS_HIDDEN ? <Navigate to="/chat" replace /> : <AssignPage />} />
+              <Route path="assign" element={taskEntries ? <AssignPage /> : <Navigate to="/chat" replace />} />
               <Route element={<RoleGuard minRole="admin" />}><Route element={<EditionGuard enterprise />}><Route path="setup" element={<SetupChecklistPage />} /></Route></Route>
               {/* P5 持續任務 — every `responsibilities.*` RPC re-checks the
                   caller's binding to the owner employee server-side. */}
