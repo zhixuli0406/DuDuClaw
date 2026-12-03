@@ -876,11 +876,12 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_dashboard_embedding_excludes_vulnerable_zstd_stack(self):
         workspace = (ROOT / "Cargo.toml").read_text()
-        rust_embed_line = next(
+        rust_embed_lines = (
             line for line in workspace.splitlines()
             if line.startswith("rust-embed =")
         )
-        self.assertNotIn("compression", rust_embed_line)
+        for rust_embed_line in rust_embed_lines:
+            self.assertNotIn("compression", rust_embed_line)
 
         lock = (ROOT / "Cargo.lock").read_text()
         for package in (

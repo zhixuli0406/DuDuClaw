@@ -5,5 +5,12 @@ edition.workspace = true
 
 [dependencies]
 axum = { workspace = true }
-rust-embed = { workspace = true }
+flate2 = "=1.1.9"
 mime_guess = { workspace = true }
+
+[build-dependencies]
+flate2 = "=1.1.9"
+
+[dev-dependencies]
+tokio = { workspace = true }
+tower = { version = "0.5", features = ["util"] }

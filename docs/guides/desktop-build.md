@@ -45,7 +45,10 @@ gateway sidecar on launch and shows the window only once it's ready. In
 **release** the window points at the gateway's embedded dashboard instead
 (`#[cfg]` split in `main.rs`). So a web edit shows instantly in dev, but to see
 it through the *embedded* path you must rebuild the dist + re-embed (the gateway
-serves `crates/duduclaw-dashboard/dist` via `rust_embed`, baked at compile time).
+serves `crates/duduclaw-dashboard/dist` via build-time gzip embedding).
+Debug builds also embed assets at compile time: after rebuilding dist, recompile
+the dashboard crate to see changes through the embedded path. Use the Vite dev
+server for daily frontend development.
 
 ## Production build (unsigned, local)
 
