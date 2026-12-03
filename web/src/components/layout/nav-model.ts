@@ -499,7 +499,9 @@ export function employeeNavItems(employeeTasks = false, taskEntries = false): Na
     inboxEntry,
     { to: '/routines', icon: CalendarClock, label: 'nav.automations', desc: 'nav.automations.desc', ownScope: true, newIn: '1.80.0' },
     ...pickItems(['/skills', '/memory', '/world']),
-    { to: '/org', icon: Users2, label: 'nav.org', desc: 'nav.org.desc', ownScope: true, enterprise: true, newIn: '1.87.0' },
+    // Employees use the existing Team destination without a new-page badge;
+    // the manager/admin company-group entry retains the 1.87.0 badge.
+    { to: '/org', icon: Users2, label: 'nav.team', desc: 'nav.team.desc', ownScope: true, enterprise: true },
     ...((employeeTasks || taskEntries) ? pickItems(['/tasks', '/goals', '/responsibilities', '/foresight']) : []),
   ];
   return filterVisible(items, 'employee', false, { taskEntries }).map((item) => {

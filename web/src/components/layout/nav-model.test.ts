@@ -307,7 +307,8 @@ describe('enterprise employee navigation', () => {
       '/', '/inbox', '/routines', '/skills', '/memory', '/world', '/org',
     ]);
     expect(employeeNavItems(false)).toEqual(employeeNavItems());
-    expect(employeeNavItems().filter(item => item.newIn).map(item => [item.to, item.newIn])).toEqual([['/routines', '1.80.0'], ['/org', '1.87.0']]);
+    expect(employeeNavItems().filter(item => item.newIn).map(item => [item.to, item.newIn])).toEqual([['/routines', '1.80.0']]);
+    expect(employeeNavItems().find(item => item.to === '/org')?.label).toBe('nav.team');
     expect(employeeNavItems().find((item) => item.to === '/inbox')?.badge).toBe('inbox');
   });
 
@@ -316,7 +317,7 @@ describe('enterprise employee navigation', () => {
       '/', '/inbox', '/routines', '/skills', '/memory', '/world', '/org', '/responsibilities',
     ]);
     expect(employeeNavItems(true).filter(item => ['/routines', '/org'].includes(item.to))).toHaveLength(2);
-    expect(employeeNavItems(true).filter(item => item.newIn).every(item => ['1.80.0', '1.87.0'].includes(item.newIn!))).toBe(true);
+    expect(employeeNavItems(true).filter(item => item.newIn).every(item => item.newIn === '1.80.0')).toBe(true);
   });
 
   it('applies only to employees outside the Personal edition', () => {
