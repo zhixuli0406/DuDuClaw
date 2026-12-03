@@ -1,3 +1,9 @@
+## 我的任務（060-P12，實作待驗證）
+
+- `web/src/pages/MyTasksPage.tsx`：`/my-tasks`，三個分頁列出本人交辦的未封存目標任務；沿用 `tasks.list_page { on_behalf_of: "me", goal_mode: true }`，讀完後端分頁後分類，畫面每次顯示 20 筆。`task_entries` 必須明確為 `true`，否則轉 `/chat`；一般、同仁、個人版導覽都有 `newIn: '1.87.0'`。
+- `handlers/tasks_rpc.rs::my_task_source_session`：僅本人清單回傳 `source_chat_session`，須通過既有內容權限與 `verify_webchat_goal`，證明擁有者須與即時登入者一致。前端再經 `conversations-store.resume` 重驗歷史權限；`ChatTaskCard` 的 `data-task-id` 配合 `WebChatPage` 導向最新一張任務卡。沒有有效來源就不提供對話按鈕。
+- 未驗證：vitest、gateway 編譯與 Rust 測試依交辦由審查者執行；尚未實際檢視桌面／手機與深淺色渲染。大量歷史任務需讀取所有後端分頁才能得到各分頁的完整數量。
+
 ## 本人通道接續（158-P4；實作待驗證）
 
 - `chat.sessions.continue {session_id}` 經 `history_session_access_in`（含 personal gate），再獨立驗證 `OwnChannels`；Full 的 `Class::Own` 不當成通道擁有權證明。沿用 WebChat resume 的共用目標授權與最終 `TargetPolicy`，成員 API key 不加入合約並統一拒絕。未加入 avatar read 例外。

@@ -1408,6 +1408,8 @@ export interface TaskInfo {
    *  `channel_link.rs`). Render the button ONLY when this is a non-empty
    *  string. */
   channel_link?: string | null;
+  /** Verified originating WebChat session, returned only in the caller's own task list. */
+  source_chat_session?: string | null;
   // ── I-3b task list operations (2026-08-15) ────────────────
   /** Recoverable off-board — hidden from every general listing
    *  (`tasks.list` / `tasks.list_page` with `archived` unset or `false`) by

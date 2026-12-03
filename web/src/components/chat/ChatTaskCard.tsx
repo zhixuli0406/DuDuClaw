@@ -8,7 +8,7 @@ import { ChatCardState, chatCardClass } from './chat-card-state';
 
 export function ChatTaskCard({ id }: { id: string }) {
   const enabled = useSystemStore(state => state.status?.task_entries === true);
-  return enabled ? <TaskProgress id={id} /> : <TaskReceipt id={id} />;
+  return <div data-task-id={id}>{enabled ? <TaskProgress id={id} /> : <TaskReceipt id={id} />}</div>;
 }
 
 function TaskReceipt({ id }: { id: string }) {

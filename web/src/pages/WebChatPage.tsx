@@ -134,6 +134,7 @@ function InteractiveWebChatPage() {
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [pttCapturing, setPttCapturing] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const focusedTaskLocation = useRef<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -215,8 +216,18 @@ function InteractiveWebChatPage() {
 
   // Auto-scroll to bottom on new content.
   useEffect(() => {
+    const focusTaskId = (location.state as { focusTaskId?: unknown } | null)?.focusTaskId;
+    if (typeof focusTaskId === 'string' && focusedTaskLocation.current !== location.key) {
+      const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-task-id]'));
+      const card = cards.filter(el => el.dataset.taskId === focusTaskId).at(-1);
+      if (card) {
+        focusedTaskLocation.current = location.key;
+        card.scrollIntoView({ block: 'center' });
+        return;
+      }
+    }
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isStreaming, stepTree.length]);
+  }, [messages, isStreaming, stepTree.length, location.state, location.key]);
 
   // Auto-grow the composer textarea up to a cap.
   useEffect(() => {

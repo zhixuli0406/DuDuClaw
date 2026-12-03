@@ -297,6 +297,7 @@ export const navGroups: NavGroup[] = [
       // Goal-loop console (2026-08-14) — assign autonomous goals and intervene
       // at the human nodes (kickoff approvals, needs_human escalations).
       { to: '/goals', icon: Crosshair, label: 'nav.goals', desc: 'nav.goals.desc', ownScope: true, newIn: '1.58.0' },
+      { to: '/my-tasks', icon: ListChecks, label: 'nav.myTasks', desc: 'nav.myTasks.desc', ownScope: true, newIn: '1.87.0' },
       // 持續任務 (P5, 2026-10-08) — standing responsibilities: an employee
       // keeps an eye on something on a schedule, within caps. Own scope: the
       // RPCs check the viewer's binding to each owner employee.
@@ -497,6 +498,7 @@ export function employeeNavItems(employeeTasks = false, taskEntries = false): Na
   const items = [
     ...pickItems(['/']),
     inboxEntry,
+    ...pickItems(['/my-tasks']),
     { to: '/routines', icon: CalendarClock, label: 'nav.automations', desc: 'nav.automations.desc', ownScope: true, newIn: '1.80.0' },
     ...pickItems(['/skills', '/memory', '/world']),
     { to: '/org', icon: Users2, label: 'nav.org', desc: 'nav.org.desc', ownScope: true, enterprise: true, newIn: '1.87.0' },
@@ -525,6 +527,7 @@ export const personalPrimaryItems: NavItem[] = pickItems([
   // 2026-08-14 user directive: the two new loop consoles live on the primary
   // rail, not folded into 進階 — assigning/monitoring goals is daily work.
   '/goals',
+  '/my-tasks',
   '/responsibilities',
   '/foresight',
   '/skills',

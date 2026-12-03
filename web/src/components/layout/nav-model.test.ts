@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   navGroups,
+  isNewFeature,
   employeeNavItems,
   isEmployeeSidebar,
   mobileNavItems,
@@ -747,5 +748,34 @@ describe('RM-215 org navigation', () => {
       expect(isVisible(entry, 'admin', personal, { agentCount: 2, orgPeopleCount: 2 })).toBe(!personal);
       expect(isVisible(entry, 'admin', personal, { agentCount: 3 })).toBe(true);
     }
+  });
+});
+
+describe('060-P12 My tasks navigation', () => {
+  it('registers the release badge in all three independent navigation lists', () => {
+    const work = navGroups[0].items;
+    const employee = employeeNavItems(false, true);
+    const personal = personalPrimaryItems;
+    for (const items of [work, employee, personal]) {
+      const entry = items.find(item => item.to === '/my-tasks');
+      expect(entry).toMatchObject({ label: 'nav.myTasks', ownScope: true, newIn: '1.87.0' });
+      expect(isNewFeature(entry?.newIn, '1.87.0')).toBe(true);
+      expect(isNewFeature(entry?.newIn, '1.87.1')).toBe(true);
+      expect(isNewFeature(entry?.newIn, '1.88.0')).toBe(false);
+    }
+    expect(work.findIndex(item => item.to === '/my-tasks')).toBe(work.findIndex(item => item.to === '/goals') + 1);
+    expect(employee.findIndex(item => item.to === '/my-tasks')).toBe(employee.findIndex(item => item.to === '/inbox') + 1);
+    expect(personal.findIndex(item => item.to === '/my-tasks')).toBe(personal.findIndex(item => item.to === '/goals') + 1);
+  });
+
+  it.each([false, undefined])('hides the new entry across editions and roles when taskEntries=%s', taskEntries => {
+    for (const personal of [false, true]) {
+      const entries = [...primaryItemsForEdition(personal), ...navGroupsForEdition(personal).flatMap(group => group.items)];
+      for (const role of ['employee', 'manager', 'admin'] as const) {
+        expect(filterVisible(entries, role, personal, { taskEntries }).some(item => item.to === '/my-tasks')).toBe(false);
+        expect(filterVisible(entries, role, personal, { taskEntries: true }).some(item => item.to === '/my-tasks')).toBe(true);
+      }
+    }
+    expect(employeeNavItems(true, taskEntries).some(item => item.to === '/my-tasks')).toBe(false);
   });
 });
