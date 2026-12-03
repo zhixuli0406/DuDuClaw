@@ -13140,7 +13140,7 @@
   "webchat.card.field.preview": "プレビュー",
   "webchat.card.field.rename_before": "変更前の名前",
   "webchat.card.field.rename_after": "変更後の名前",
-  "webchat.card.task.unavailable": "タスクの状況を取得できません。",
+  "webchat.card.task.unavailable": "タスクの状況を一時的に取得できません。",
   "selfCreate.permissionError": "この設定を変更する権限がありません。",
   "selfCreate.retryError": "変更を保存できませんでした。もう一度お試しください。",
   "security.confirmPolicy.staleError": "設定が変更されています。再読み込みしてから保存してください。",
@@ -13159,5 +13159,7 @@
   "chat.process.show": "全文を表示",
   "chat.process.hide": "全文を閉じる",
   "chat.process.seconds": "{seconds} 秒",
-  "chat.process.steps": "{count} ステップ"
+  "chat.process.steps": "{count} ステップ",
+  "webchat.card.task.receipt": "依頼済み、番号 {id}",
+  "webchat.card.task.denied": "このタスクを表示する権限がありません。"
 }

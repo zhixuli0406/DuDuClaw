@@ -9,6 +9,14 @@
 
 # Subsystem reference (developer view)
 
+## v1.87 對話內任務卡（060-P5，待編譯與測試）
+
+- `webchat/turns/run_cards.rs::TurnCards::tasks` 依任務的來源 session／host-stamped turn 收集 `{kind, id, at}`，重讀帳號、員工 ACL、Personal 員工可見性及任務 audience；與 approval 參照一起放進 `assistant_done.cards`，保留舊 `task` 欄位。任務卡不從模型文字推導，也不加入 500 ms 審批輪詢。
+- `/交辦` 指令路徑由 `trigger_route/assign_create.rs::save_webchat_confirmation` 保存 user／assistant 訊息及 task 參照，沿用 S-P2 歷史授權重驗。寫入帶上建立任務前的 session generation，已清除重建的對話拒絕舊回覆。
+- `ChatTaskCard.tsx` 與 legacy `AssignedTaskCard.tsx` 共用卡片；S-P3 的 `task-card-poll.ts` 共用每 30 秒讀取，關閉 `task_entries` 時不讀取，只顯示編號。標題為純文字；無權限不顯示內容或連結；載入失敗可重試；只公告需要人處理的狀態。
+- 既有 `dashboard.task_webchat_writeback` 後端預設開；目前一般設定頁仍只有說明，沒有獨立切換 UI。060-P5 未獲分派新增此 UI；任務決定／回覆與問題卡仍由 P8／P11 接續。
+- 依交辦未執行 gateway 編譯、Rust 測試、vitest 或畫面驗收；新增相鄰 Rust 單元測試與 `ChatTaskCard.test.tsx`，供 reviewer 執行。
+
 ## v1.87 通道修改意見（028-P19，待編譯與測試）
 
 - `approval/owner_confirm/edit_reply.rs` 在按 edit 時原子新增 `owner_edit_replies`、停用原 `rm028` 收據。紀錄綁 card ID 與驗證後的 transport account；身分、私訊、bot label、摘要沿用原收據。期限為按下後 600 秒與原卡期限的較早者；重按與重啟不延長。時間以 Unix 毫秒比對；Telegram 秒級時間取下界，同一秒內無法證明晚於按鈕的回覆會拒絕，不以四捨五入接受舊訊息。

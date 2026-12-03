@@ -13140,7 +13140,7 @@
   "webchat.card.field.preview": "Preview",
   "webchat.card.field.rename_before": "Previous name",
   "webchat.card.field.rename_after": "New name",
-  "webchat.card.task.unavailable": "Task status is unavailable.",
+  "webchat.card.task.unavailable": "Task status is temporarily unavailable.",
   "selfCreate.permissionError": "You do not have permission to change this setting.",
   "selfCreate.retryError": "Could not save the change. Please try again.",
   "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again.",
@@ -13159,5 +13159,7 @@
   "chat.process.show": "Show full text",
   "chat.process.hide": "Hide full text",
   "chat.process.seconds": "{seconds}s",
-  "chat.process.steps": "{count, plural, one {# step} other {# steps}}"
+  "chat.process.steps": "{count, plural, one {# step} other {# steps}}",
+  "webchat.card.task.receipt": "Assigned, no. {id}",
+  "webchat.card.task.denied": "You do not have permission to view this task."
 }
