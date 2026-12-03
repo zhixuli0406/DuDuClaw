@@ -111,10 +111,7 @@ fn screen_hash_matches(
 }
 
 fn screen_engine_sha256() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_str!("decision_shadow_screen.rs").as_bytes())
-    )
+    crate::source_fingerprints::SHADOW_SCREEN_SHA256.to_owned()
 }
 
 pub(crate) fn screen_shadow_assessment(

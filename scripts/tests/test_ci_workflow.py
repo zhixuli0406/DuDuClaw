@@ -668,6 +668,152 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertNotIn("must not execute head script", result.stderr)
             self.assertEqual(output.read_text(), "")
 
+    def binary_size_workflow(self):
+        return yaml.load((ROOT / ".github/workflows/binary-size-report.yml").read_text(),
+                         Loader=yaml.BaseLoader)
+
+    def test_binary_size_dispatch_matrix(self):
+        workflow = self.binary_size_workflow()
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"variants"})
+        default = "win-fat1,win-thin16,win-fat1-z,win-thin16-z,linux-x64-bloat"
+        self.assertEqual(inputs["variants"]["default"], default)
+        setup = workflow["jobs"]["setup"]
+        step = setup["steps"][0]
+        self.assertEqual(step["env"], {"VARIANTS": "${{ inputs.variants }}"})
+        self.assertNotIn("${{", step["run"])
+        for value, valid in ((default, True), ("linux-x64-release,win-fat1,win-fat1", True),
+                             ("", False), ("unknown", False), ("win-fat1,", False),
+                             ("$(echo injected)", False)):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                result = subprocess.run(["python3", "-c", step["run"]],
+                                        env=dict(os.environ, VARIANTS=value, GITHUB_OUTPUT=str(output)),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+                if not valid:
+                    self.assertFalse(output.exists())
+                    continue
+                matrix = json.loads(output.read_text().removeprefix("matrix="))
+                rows = matrix["include"]
+                self.assertEqual([r["variant"] for r in rows], list(dict.fromkeys(value.split(","))))
+                for row in rows:
+                    windows = row["variant"].startswith("win-")
+                    self.assertEqual(row["os"], "windows-latest" if windows else "ubuntu-latest")
+                    self.assertEqual(row["target"], "x86_64-pc-windows-msvc" if windows
+                                     else "x86_64-unknown-linux-gnu")
+                    fat = row["variant"] in {"win-fat1", "win-fat1-z"}
+                    self.assertEqual((row["lto"], row["codegen_units"]),
+                                     ("fat", "1") if fat else ("thin", "16"))
+        job = workflow["jobs"]["measure"]
+        self.assertEqual(job["needs"], "setup")
+        self.assertEqual(job["strategy"]["matrix"], "${{ fromJSON(needs.setup.outputs.matrix) }}")
+        self.assertEqual(job["strategy"]["fail-fast"], "false")
+        self.assertEqual(job["runs-on"], "${{ matrix.os }}")
+
+    def test_binary_size_action_pins_and_read_only_cache(self):
+        workflow = self.binary_size_workflow()
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        for job in workflow["jobs"].values():
+            self.assertNotIn("permissions", job)
+            for step in job["steps"]:
+                if uses := step.get("uses"):
+                    self.assertRegex(uses, r"^[\w-]+/[\w-]+@[a-f0-9]{40}$")
+        steps = workflow["jobs"]["measure"]["steps"]
+        install = next(s for s in steps if s.get("name") == "Install cargo-bloat")
+        self.assertEqual(install["uses"], "taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b")
+        self.assertEqual(install["with"]["tool"], "cargo-bloat@0.12.1")
+        release = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+        for prefix in ("actions/setup-node@", "Swatinem/rust-cache@"):
+            source = next(s for s in release["jobs"]["build"]["steps"]
+                          if s.get("uses", "").startswith(prefix))
+            actual = next(s for s in steps if s.get("uses", "").startswith(prefix))
+            self.assertEqual(actual, source)
+        frontend = next(s for s in steps if s.get("name") == "Build frontend")
+        self.assertEqual(frontend["run"], "cd web && npm ci --legacy-peer-deps && npm run build")
+
+    def test_binary_size_features_and_build_modes(self):
+        job = self.binary_size_workflow()["jobs"]["measure"]
+        steps = job["steps"]
+        native = next(s for s in steps if s.get("name") == "Build and analyze native binary")
+        release = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+        command = next(s["run"] for s in release["jobs"]["build"]["steps"]
+                       if s.get("name", "").startswith("Build binary (macOS/Windows"))
+        self.assertEqual(native["env"]["WINDOWS_FEATURES"], shlex.split(command)[-1])
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("linux_packager", ROOT / "scripts/package-linux-release.py")
+        packager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packager)
+        args = packager.build_command("x86_64-unknown-linux-gnu", "cross")
+        self.assertEqual(native["env"]["LINUX_FEATURES"], args[args.index("--features") + 1])
+        for fragment in ('["--crates", "-n", "80"]', '["-n", "200"]',
+                         '["cargo", "bloat", *args, *flags]', '["-p", "duduclaw-cli", "--features",',
+                         '["--no-default-features", "--features",',
+                         'subprocess.run(["cargo", "build", *args], check=True)'):
+            self.assertIn(fragment, native["run"])
+        self.assertEqual(job["env"]["CARGO_PROFILE_RELEASE_STRIP"],
+                         "${{ matrix.variant == 'linux-x64-release' && 'symbols' || 'none' }}")
+        self.assertEqual(job["env"]["CARGO_PROFILE_RELEASE_LTO"], "${{ matrix.lto }}")
+        self.assertEqual(job["env"]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "${{ matrix.codegen_units }}")
+        cross = next(s for s in steps if s.get("name") == "Build Linux release with cross")
+        self.assertEqual(cross["run"], "python3 scripts/package-linux-release.py --target ${{ matrix.target }} --build-only")
+        self.assertEqual(cross["env"], {"PKG_CONFIG_ALLOW_CROSS": "1"})
+        symbols = next(s for s in steps if s.get("name") == "Measure stripped Linux release symbols")
+        self.assertIn('strip --strip-all "target/$TARGET/release/duduclaw"', symbols["run"])
+        self.assertIn('readelf --dyn-syms -W "target/$TARGET/release/duduclaw" | wc -l', symbols["run"])
+
+    def test_binary_size_z_overrides_only_append_in_run(self):
+        steps = self.binary_size_workflow()["jobs"]["measure"]["steps"]
+        override = next(s for s in steps if s.get("name") == "Append opt-level overrides for this run only")
+        self.assertEqual(override["if"], "matrix.variant == 'win-fat1-z' || matrix.variant == 'win-thin16-z'")
+        self.assertEqual(override["shell"], "python {0}")
+        self.assertNotIn("profile.release.package.duduclaw-gateway", (ROOT / "Cargo.toml").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "Cargo.toml"
+            original = (ROOT / "Cargo.toml").read_text()
+            manifest.write_text(original)
+            subprocess.run(["python3", "-c", override["run"]], cwd=directory, check=True)
+            self.assertTrue(manifest.read_text().startswith(original))
+            profile = tomllib.loads(manifest.read_text())["profile"]["release"]
+            for package in ("duduclaw-gateway", "duduclaw-cli"):
+                self.assertEqual(profile["package"][package], {"opt-level": "z"})
+        scripts = "\n".join(s.get("run", "") for s in steps)
+        self.assertNotIn("git commit", scripts)
+        self.assertNotIn("git push", scripts)
+
+    def test_binary_size_artifacts_and_summary(self):
+        steps = self.binary_size_workflow()["jobs"]["measure"]["steps"]
+        uploads = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual(uploads[0]["with"], {
+            "name": "size-report-${{ matrix.variant }}", "path": "size-report/",
+            "if-no-files-found": "error", "retention-days": "14"})
+        self.assertEqual(uploads[1]["if"], "runner.os == 'Windows'")
+        self.assertEqual(uploads[1]["with"]["path"], "target/${{ matrix.target }}/release/duduclaw.exe")
+        self.assertEqual(uploads[1]["with"]["retention-days"], "3")
+        summary = next(s for s in steps if s.get("name") == "Write size and full report summary")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "target/test-target/release/duduclaw.exe"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"test binary")
+            report = root / "size-report"
+            report.mkdir()
+            for name in ("bloat-crates.txt", "bloat-fns.txt", "bloat-status.json", "dyn-syms-lines.txt"):
+                (report / name).write_text("test evidence")
+            output = root / "summary"
+            subprocess.run(["python3", "-c", summary["run"]], cwd=root, check=True,
+                           env=dict(os.environ, VARIANT="win-fat1", TARGET="test-target", RUNNER_OS="Windows",
+                                    GITHUB_SHA="a" * 40, GITHUB_STEP_SUMMARY=str(output)))
+            data = json.loads((report / "size.json").read_text())
+            self.assertEqual(data["bytes"], 11)
+            self.assertEqual(data["MiB"], 11 / 1024 / 1024)
+            self.assertEqual(data["distance_to_200_MiB_bytes"], 200 * 1024 * 1024 - 11)
+            for path in report.iterdir():
+                self.assertIn(path.name, output.read_text())
+                self.assertIn(path.read_text(), output.read_text())
+
     def test_release_action_pins_and_cache_write_limits(self):
         for name in ("release", "desktop-release", "docker-image", "computer-use-image", "release-cache-warm", "linux-release-smoke"):
             text = (ROOT / f".github/workflows/{name}.yml").read_text()

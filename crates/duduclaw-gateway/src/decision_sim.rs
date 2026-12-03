@@ -16,10 +16,7 @@ const ENGINE_SCHEMA: &str = "support-queue-v2";
 /// Digest of the numeric transition implementation shipped in this binary.
 /// It changes when the engine source changes, even if callers reuse old IDs.
 pub fn engine_code_sha256() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_str!("decision_sim.rs").as_bytes())
-    )
+    crate::source_fingerprints::SIM_SHA256.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

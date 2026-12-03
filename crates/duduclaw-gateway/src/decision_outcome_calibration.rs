@@ -5,7 +5,6 @@
 //! forecast errors or causal intervention effects.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::decision_calibration::{
     CalibrationError, CapacityFit, ObservedSupportDay, fit_capacity, validate,
@@ -24,10 +23,7 @@ pub struct CapacityHoldoutDiagnostic {
 }
 
 pub fn engine_sha256() -> String {
-    let mut digest = Sha256::new();
-    digest.update(include_str!("decision_calibration.rs").as_bytes());
-    digest.update(include_str!("decision_outcome_calibration.rs").as_bytes());
-    format!("{:x}", digest.finalize())
+    crate::source_fingerprints::OUTCOME_CALIBRATION_SHA256.to_owned()
 }
 
 pub fn fit_and_score(

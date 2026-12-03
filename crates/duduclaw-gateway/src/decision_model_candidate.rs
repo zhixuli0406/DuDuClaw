@@ -108,10 +108,7 @@ pub struct StoredOutcomeModelCandidateScore {
 }
 
 fn candidate_engine_sha256() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_str!("decision_model_candidate.rs").as_bytes())
-    )
+    crate::source_fingerprints::MODEL_CANDIDATE_SHA256.to_owned()
 }
 
 fn comparison_replay_hash(

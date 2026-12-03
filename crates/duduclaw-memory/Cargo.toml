@@ -43,3 +43,6 @@ tempfile = "3"
 # Integration tests (`tests/`) build the library without `cfg(test)`; they get
 # `Provenance::test_only` through the feature.
 duduclaw-memory = { path = ".", features = ["test-hooks"] }
+
+[build-dependencies]
+sha2 = "0.10"

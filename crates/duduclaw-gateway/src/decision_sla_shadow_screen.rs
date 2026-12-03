@@ -15,14 +15,7 @@ use crate::decision_store::{
 };
 
 fn sla_screen_engine_sha256() -> String {
-    let mut hash = Sha256::new();
-    hash.update(include_str!("decision_sla_shadow_screen.rs").as_bytes());
-    // `decision_store.rs` became a directory module in the audit O6 file
-    // split; the fingerprint still covers the whole store.
-    for part in crate::decision_store::ENGINE_SOURCES {
-        hash.update(part.as_bytes());
-    }
-    format!("{:x}", hash.finalize())
+    crate::source_fingerprints::SLA_SHADOW_SCREEN_SHA256.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
