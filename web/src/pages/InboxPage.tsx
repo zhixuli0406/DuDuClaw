@@ -1,3 +1,4 @@
+import { OwnerApprovalSection } from '@/components/inbox/OwnerApprovalSection';
 import { orgErrorCode } from '@/lib/org-change';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
@@ -972,6 +973,7 @@ export function InboxPage() {
 
       {/* List */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+        {prefs.tab === 'all' && <OwnerApprovalSection />}
         {loading ? (
           <div className="space-y-2 p-2">
             {Array.from({ length: 5 }).map((_, i) => (

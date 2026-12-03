@@ -263,3 +263,46 @@ async fn unreadable_config_and_audit_fail_closed() {
     assert_eq!(get(f.home.path())["readable"], false);
     assert!(set(f.home.path(), &f.admin, settings_request(&f)).is_err());
 }
+
+
+#[tokio::test]
+async fn trial_sample_grant_requires_real_owner_confirmation() {
+    let f = Fixture::new().await;
+    let cron = crate::cron_store::CronStore::open(f.home.path()).unwrap();
+    let mut source = crate::execution_source::cron(&cron.get("daily-report").await.unwrap().unwrap()).unwrap();
+    source.trial = true;
+    let _trial_turn = crate::execution_source::scope(&f.agent, Some(source.clone()),
+        duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some("standing-session".into()), async {
+            crate::turn_context::register(&f.agent, "standing-turn", "scheduled:daily-report").unwrap()
+        })).await;
+    let rec = f.card().await;
+    assert_eq!(rec.status, ApprovalStatus::Pending);
+    assert!(f.rows().await.is_empty());
+    f.decide(&rec, request()).await.unwrap();
+    let rows = f.rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_revision_hash, source.revision_hash);
+    assert_eq!(rows[0].created_from_approval_id, rec.id.as_str());
+    assert_eq!(rows[0].employee_incarnation, f.db.google_employee_nonce(&f.agent).unwrap());
+    assert!(rows[0].mail_binding.is_some());
+    assert!(!rows[0].attachments_allowed);
+}
+
+#[tokio::test]
+async fn changed_source_between_prepare_and_decision_cannot_issue() {
+    let f = Fixture::new().await;
+    let rec = f.card().await;
+    let grant = issuance::prepare(f.home.path(), &rec, &f.owner.user_id, request()).await.unwrap();
+    rusqlite::Connection::open(f.home.path().join("cron_tasks.db")).unwrap()
+        .execute("UPDATE cron_tasks SET task='changed after prepare' WHERE id='daily-report'", []).unwrap();
+    let mut conn = f.broker.connection_for_tests().lock().await;
+    let tx = crate::approval::begin_live_write(&mut conn).unwrap();
+    let result = issuance::SAMPLE_GRANT.scope(grant, async {
+        issuance::in_transaction(f.home.path(), &tx, &rec, &f.owner.user_id, true)
+    }).await;
+    assert!(result.is_err());
+    drop(tx);
+    drop(conn);
+    assert!(f.rows().await.is_empty());
+    assert_eq!(f.broker.get(&rec.id).await.unwrap().unwrap().status, ApprovalStatus::Pending);
+}

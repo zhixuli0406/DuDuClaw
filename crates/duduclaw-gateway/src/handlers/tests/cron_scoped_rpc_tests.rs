@@ -256,3 +256,19 @@ async fn cron_scoped_rpc_expression_byte_limit_covers_add_and_update() {
     assert_eq!(store.list_all().await.unwrap().len(), 3);
     assert_eq!(store.get("sales").await.unwrap().unwrap().cron, boundary);
 }
+
+
+#[tokio::test]
+async fn cron_trial_requires_boolean_and_dashboard_user() {
+    let (_home, h, store) = fixture().await;
+    let owner = employee("owner", &[("sales", AccessLevel::Operator)]);
+    for trial in [json!(null), json!("true"), json!(1), json!({})] {
+        denied(h.handle_scoped_cron("cron.run_now", json!({"id":"sales", "trial":trial}), &owner).await);
+    }
+    denied(h.handle_scoped_cron("cron.run_now", json!({"id":"sales", "trial":true}), &owner).await);
+    let mut key = owner.clone();
+    key.member_key_id = Some("key".into());
+    denied(h.handle_scoped_cron("cron.run_now", json!({"id":"sales", "trial":true}), &key).await);
+    denied(h.handle_cron_run_now(json!({"id":"sales", "trial":true})).await);
+    assert_eq!(store.get("sales").await.unwrap().unwrap().run_count, 0);
+}

@@ -84,7 +84,11 @@ const RISK: &str = "常設授權會讓符合指定排程、固定收件人及主
 fn get(home: &Path) -> Value {
     match read(home) {
         Ok((text, _, cfg)) => json!({"settings":cfg, "enabled":matcher::settings(home, chrono::Utc::now()).is_ok(),
-            "readable":true, "hash":config_commit::content_hash(&text), "risk_notice":RISK}),
+            "readable":true, "hash":config_commit::content_hash(&text), "risk_notice":RISK,
+            "enabled_by_display":cfg.enabled_ack.as_ref().and_then(|ack|
+                crate::review_evidence::audience::readonly_db(&home.join("users.db")).ok().and_then(|db|
+                    db.query_row("SELECT display_name FROM users WHERE id=?1", [&ack.by], |r| r.get::<_, String>(0)).ok()))
+                .map(|name| crate::google_workspace::native_confirmation::card_field(&json!(name)))}),
         Err(_) => json!({"enabled":false, "readable":false, "hash":null, "risk_notice":RISK}),
     }
 }
@@ -142,7 +146,10 @@ async fn grants(home: &Path, ctx: &UserContext, method: &str, params: Value) -> 
         fields(&params, &[])?;
         let broker = ApprovalBroker::open(home)?;
         let rows = broker.list_standing_send_grants(if admin { None } else { Some(&ctx.user_id) }).await?;
-        return Ok(json!({"grants":rows}));
+        let mut grants = Vec::new();
+        for row in &rows { grants.push(crate::approval::standing_send::ui::row(home, row)?); }
+        let snapshot = get(home);
+        return Ok(json!({"grants":grants, "enabled":snapshot["enabled"], "readable":snapshot["readable"], "trial_supported":true}));
     }
     fields(&params, if admin { &["grant_id", "all"] } else { &["grant_id"] })?;
     let all = params.get("all").map(|v| v.as_bool().ok_or("all must be boolean")).transpose()?.unwrap_or(false);

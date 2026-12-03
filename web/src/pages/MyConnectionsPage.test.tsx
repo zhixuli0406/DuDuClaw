@@ -5,13 +5,14 @@ import '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { api, type PersonalGoogleStatus } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth-store';
+import { standingSendGrant } from '@/test/standing-send';
 import { MyConnectionsPage } from './MyConnectionsPage';
 
 const status: PersonalGoogleStatus = {
   drive_write: { connected: false, status: null, account_email: null, granted_scopes: [] }, enabled_by_admin: false, connection: { owner_id: 'alice', account_email: 'other@gmail.com', granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'], local_purposes: ['base'], status: 'connected', connected_at: '2026-10-23T00:00:00Z' }, login_email: 'alice@example.com', client_configured: true, integration_enabled: false, requires_login: false,
   requests: [{ agent_id: 'helper', allowed: null, requesters: 'bound_people', bound_people: [{ user_id:'bob', name:'Bob', email:'bob@example.com' }], channels: ['line'], public_visitors_allowed:false }], delegated: [], recent_usage: [] };
 
-beforeEach(() => { useAuthStore.setState({ user: null }); vi.restoreAllMocks(); vi.spyOn(api.chatLink, 'list').mockResolvedValue({ can_link: false, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [] }); vi.spyOn(api.myOdoo, 'status').mockResolvedValue({ member_credentials_enabled: false, connected: false, state: null, login: null, odoo_name: null, server: null, database: null, verified_at: null, last_used_at: null }); vi.spyOn(api.personalGoogle,'status').mockResolvedValue(status); vi.spyOn(api.personalGoogle, 'writeConfirmations').mockResolvedValue({ requests: [] }); });
+beforeEach(() => { useAuthStore.setState({ user: null }); vi.restoreAllMocks(); vi.spyOn(api.standingSend, 'list').mockResolvedValue({ enabled: false, readable: true, grants: [] }); vi.spyOn(api.chatLink, 'list').mockResolvedValue({ can_link: false, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [] }); vi.spyOn(api.myOdoo, 'status').mockResolvedValue({ member_credentials_enabled: false, connected: false, state: null, login: null, odoo_name: null, server: null, database: null, verified_at: null, last_used_at: null }); vi.spyOn(api.personalGoogle,'status').mockResolvedValue(status); vi.spyOn(api.personalGoogle, 'writeConfirmations').mockResolvedValue({ requests: [] }); });
 
 describe('MyConnectionsPage', () => {
   it('renders only the escaped Chat confirmation display text', async () => {
@@ -39,7 +40,7 @@ describe('MyConnectionsPage', () => {
       { id: 1, agent_id: 'helper', actor_id: 'admin', kind: 'google_identity_test', timestamp: '2026-11-25T00:00:00Z' },
     ] });
     renderWithProviders(<MyConnectionsPage />);
-    const notice = await screen.findByRole('status');
+    const notice = await screen.findByText(/administrator requested a Google connection and permission check through helper/);
     expect(notice).toHaveTextContent('administrator requested a Google connection and permission check through helper');
     expect(notice).toHaveTextContent('does not read mail, files or calendars');
   });
@@ -213,4 +214,16 @@ it('keeps the other connections visible when the Odoo card fails', async () => {
   expect(await screen.findByText('other@gmail.com')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
   expect(screen.getByText('Google')).toBeInTheDocument();
+});
+
+
+describe('P26 my mail authorizations', () => {
+  it('uses the member-only list in My connections', async () => {
+    vi.mocked(api.standingSend.list).mockResolvedValue({ enabled: true, readable: true, grants: [standingSendGrant] });
+    renderWithProviders(<MyConnectionsPage />);
+    expect(await screen.findByText('Sales assistant · Weekly quote')).toBeVisible();
+    expect(api.standingSend.list).toHaveBeenCalledWith(false);
+    expect(screen.getByRole('heading', { name: 'My mail authorizations' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Revoke all' })).not.toBeInTheDocument();
+  });
 });

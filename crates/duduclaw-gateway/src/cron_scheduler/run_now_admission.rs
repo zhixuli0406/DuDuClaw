@@ -257,4 +257,58 @@ mod tests {
         assert_eq!(scheduler.run_now_scoped(row, "user:test").await.unwrap_err(), BUSY);
         assert_eq!(scheduler.semaphore.available_permits(), super::super::MAX_CONCURRENT_CRON);
     }
+
+    #[tokio::test]
+    async fn trial_run_stamps_source() {
+        let mut row = crate::cron_store::CronTaskRow::new("trial-source".into(), "Mail".into(),
+            "trial-agent".into(), "0 9 * * *".into(), "Send report".into());
+        row.on_behalf_of = Some("user:trial-owner".into());
+        row.created_by_user_id = Some("trial-owner".into());
+        let normal = super::super::cron_run_source(&row).unwrap();
+        assert!(!normal.trial);
+        let trial = super::super::MAIL_TRIAL.scope(true, async {
+            let source = super::super::cron_run_source(&row).unwrap();
+            let _turn = crate::execution_source::scope(&row.agent_id, Some(source.clone()), async {
+                crate::turn_context::register(&row.agent_id, "trial-stamped-turn", "cron:trial").unwrap()
+            }).await;
+            assert_eq!(crate::turn_context::execution_source_for(&row.agent_id, "trial-stamped-turn"), Some(source.clone()));
+            source
+        }).await;
+        assert!(trial.trial);
+        assert_eq!(normal.revision_hash, trial.revision_hash);
+        assert_eq!(normal.owner_user_id, trial.owner_user_id);
+        assert!(!super::super::cron_run_source(&row).unwrap().trial);
+    }
+
+    #[tokio::test]
+    async fn trial_respects_run_now_admission() {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let owner = db.create_user("trial@example.com", "Trial", "test-password", duduclaw_auth::UserRole::Admin).unwrap();
+        std::fs::write(home.path().join("config.toml"), format!(
+            "[approval.standing_send]\nenabled=true\nenabled_ack={{by='{}',at='{}'}}\n",
+            owner.id, chrono::Utc::now().to_rfc3339())).unwrap();
+        let store = Arc::new(crate::cron_store::CronStore::open(home.path()).unwrap());
+        let mut row = crate::cron_store::CronTaskRow::new("trial-limited".into(), "Mail".into(),
+            "trial-agent".into(), "0 9 * * *".into(), "Send report".into());
+        row.on_behalf_of = Some(format!("user:{}", owner.id));
+        row.created_by_user_id = Some(owner.id.clone());
+        store.insert(&row).await.unwrap();
+        let scheduler = super::super::CronScheduler::new(home.path().into(), store.clone(),
+            Arc::new(tokio::sync::RwLock::new(duduclaw_agent::registry::AgentRegistry::new(home.path().join("agents")))));
+        let principal = format!("user:{}", owner.id);
+        let occupied = scheduler.semaphore.clone().try_acquire_many_owned(super::super::MAX_CONCURRENT_CRON as u32).unwrap();
+        assert_eq!(scheduler.run_now_scoped_mode(row.clone(), &principal, true).await.unwrap_err(), BUSY);
+        assert!(scheduler.run_now_admission.state.lock().unwrap().users.is_empty());
+        drop(occupied);
+        // Existing ordinary-run reservations consume the exact same row window.
+        for _ in 0..MAX_PER_ROW {
+            drop(scheduler.run_now_admission.admit(&owner.id, &row.id, &scheduler.semaphore).unwrap());
+        }
+        assert_eq!(scheduler.run_now_scoped_mode(row.clone(), &principal, true).await.unwrap_err(),
+            "Automation run limit reached (3 per schedule per 10 minutes)");
+        assert_eq!(store.get(&row.id).await.unwrap().unwrap().run_count, 0);
+        assert!(scheduler.run_now_scoped_mode(row, "user:somebody-else", true).await.is_err());
+    }
+
 }

@@ -12,6 +12,7 @@ import { useSystemStore } from '@/stores/system-store';
 /** Shared response shape — satisfies security.status() / auditLog() /
  *  killswitch.get() in one mocked call (see the first test's own note). */
 const SECURITY_RESPONSE = {
+  grants: [],
   enabled: false, channels: ['telegram'], step_up_methods: ['web'], card_valid_hours: 168,
   readable: true, hash: 'chat-hash', enabled_ack: null, kinds: [], t1_kinds: [],
   admins: [], web_link_available: false, unsupported_channels_ignored: false,
@@ -366,6 +367,7 @@ const CONFIRM_SNAPSHOT = {
   fixed_categories: ['external_api', 'delete', 'purchase'],
 };
 const STANDING_SNAPSHOT = {
+  grants: [],
   readable: true, hash: 'standing-hash', enabled: false, risk_notice: 'risk',
   settings: { enabled: false, max_daily_per_grant: 20, max_grants_per_user: 10, max_valid_days: 90 },
 };
@@ -378,6 +380,7 @@ describe('Actions requiring confirmation (P15)', () => {
     mockWsClient.call.mockImplementation(async (method: string) => {
       if (method === 'approvals.confirm_policy.get') return CONFIRM_SNAPSHOT;
       if (method === 'agents.list') return { agents: [{ name: 'assistant', display_name: 'Assistant' }] };
+      if (method === 'approvals.standing_send.list') return { grants: [], enabled: false, readable: true };
       if (method === 'approvals.standing_send.get' || method === 'approvals.standing_send.set') return STANDING_SNAPSHOT;
       return { success: true, hash: 'next-hash' };
     });

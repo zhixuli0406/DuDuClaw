@@ -16,6 +16,9 @@ pub struct ExecutionSource {
     pub revision_hash: String,
     pub skill: Option<(String, String)>,
     pub owner_user_id: String,
+    /// Host-only run intent, persisted in immutable receipts and live turn registrations.
+    #[serde(default)]
+    pub trial: bool,
 }
 
 tokio::task_local! {
@@ -30,6 +33,7 @@ fn valid_hash(value: &str) -> bool {
 impl ExecutionSource {
     fn valid(&self) -> bool {
         matches!(self.kind.as_str(), "cron" | "assign_schedule" | "autopilot_rule")
+            && (!self.trial || self.kind == "cron")
             && crate::turn_context::valid_turn_id(&self.id)
             && valid_hash(&self.revision_hash)
             && duduclaw_core::HumanPrincipal::user(&self.owner_user_id).is_some()
@@ -64,7 +68,7 @@ pub(crate) fn cron(row: &crate::cron_store::CronTaskRow) -> Option<ExecutionSour
     let source = ExecutionSource {
         kind: "cron".into(), id: row.id.clone(),
         revision_hash: crate::approval::payload_hash(&crate::isolation_background::material::cron(row)),
-        skill: None, owner_user_id: owner.into(),
+        skill: None, owner_user_id: owner.into(), trial: false,
     };
     source.valid().then_some(source)
 }
@@ -78,7 +82,7 @@ pub(crate) fn assign_schedule(row: &crate::task_store::AssignScheduleRow) -> Opt
         "created_at":row.created_at});
     let source = ExecutionSource { kind:"assign_schedule".into(), id:row.id.clone(),
         revision_hash:crate::approval::payload_hash(&material), skill:None,
-        owner_user_id:row.creator_user_id.clone() };
+        trial:false, owner_user_id:row.creator_user_id.clone() };
     source.valid().then_some(source)
 }
 
@@ -86,7 +90,7 @@ pub(crate) fn autopilot_rule(row: &crate::autopilot_store::AutopilotRuleRow,
     name: &str, hash: &str) -> Option<ExecutionSource> {
     let source = ExecutionSource { kind:"autopilot_rule".into(), id:row.id.clone(),
         revision_hash:crate::autopilot_approval::rule_revision_hash(row),
-        skill:Some((name.into(), hash.into())), owner_user_id:row.created_by_user_id.clone()? };
+        skill:Some((name.into(), hash.into())), trial:false, owner_user_id:row.created_by_user_id.clone()? };
     source.valid().then_some(source)
 }
 

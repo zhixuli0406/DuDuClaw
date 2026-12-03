@@ -53,7 +53,12 @@ impl MethodHandler {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn handle_cron_list(&self) -> WsFrame {
+        self.handle_cron_list_for_user(None).await
+    }
+
+    pub(super) async fn handle_cron_list_for_user(&self, user: Option<&str>) -> WsFrame {
         let store = match self.cron_store().await {
             Ok(s) => s,
             Err(f) => return f,
@@ -61,12 +66,22 @@ impl MethodHandler {
         match store.list_all().await {
             Ok(rows) => {
                 let mut display = crate::dept_grants::DisplayCreatorAccessCache::load(self).await;
-                let tasks: Vec<Value> = rows.iter().map(|row| {
+                let mut tasks = Vec::new();
+                for row in &rows {
                     let mut value = Self::cron_row_to_json(row);
+                    // Admin controls mirror the existing Admin RPC authority;
+                    // the dispatch response filter removes other owners' Personal rows.
+                    value["can_manage"] = json!(true);
+                    value["can_edit"] = json!(true);
+                    value["can_resume"] = json!(true);
+                    value["can_run"] = json!(true);
+                    let legacy = matches!(store.workflow_binding(&row.id).await, Ok(None));
+                    let target = crate::cron_scheduler::scoped_cron_target_allowed(&*self.registry.read().await, &row.agent_id);
+                    value["can_trial"] = json!(legacy && target && self.cron_mail_trial_available(row, user));
                     value["creator_access_lost"] = json!(display.display_creator_access_lost(
                         row.created_by_user_id.as_deref(), &row.agent_id));
-                    value
-                }).collect();
+                    tasks.push(value);
+                }
                 WsFrame::ok_response("", json!({ "tasks": tasks }))
             }
             Err(e) => WsFrame::error_response("", &format!("list cron tasks: {e}")),
@@ -589,6 +604,9 @@ impl MethodHandler {
     /// Returns immediately; the outcome lands in the task's run history, which
     /// the dashboard picks up on its next `cron.list` refresh.
     pub(crate) async fn handle_cron_run_now(&self, params: Value) -> WsFrame {
+        if params.get("trial").is_some_and(|v| v != &Value::Bool(false)) {
+            return WsFrame::error_response("", "Mail trial requires a scoped dashboard user");
+        }
         let id = match params.get("id").and_then(|v| v.as_str()) {
             Some(s) if !s.is_empty() => s.to_string(),
             _ => return WsFrame::error_response("", "Missing 'id' parameter"),

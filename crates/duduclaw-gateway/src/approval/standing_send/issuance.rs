@@ -62,6 +62,7 @@ async fn current_source(home: &Path, rec: &ApprovalRecord, source: &crate::execu
         }
         _ => None,
     };
+    let actual = actual.map(|mut actual| { actual.trial = source.trial; actual });
     if actual.as_ref() != Some(source) { return Err("scheduled source missing or changed".into()); }
     Ok(())
 }
@@ -121,6 +122,13 @@ pub(crate) fn in_transaction(home: &Path, tx: &Transaction<'_>, rec: &ApprovalRe
         store::revoke(tx, &old.grant_id, old.epoch, owner, "replaced_by_sample", now)?;
         let after = store::get(tx, &old.grant_id)?.ok_or("grant missing")?;
         events.push(event("standing_send_grant_revoked", owner, Some(old), &after, "replaced_by_sample"));
+    }
+    // Recheck the effective source inside the owner decision transaction: an
+    // edit between prepare and decision must never seal the stale sample.
+    super::lifecycle::validate_sample_source(home, &grant)?;
+    if super::lifecycle::employee_incarnation(home, &grant.agent_id)?.as_str()
+        != grant.employee_incarnation.as_deref().ok_or("employee incarnation missing")? {
+        return Err("employee incarnation changed".into());
     }
     store::create(tx, &grant)?;
     events.push(event("standing_send_grant_created", owner, None, &grant, "owner_sample"));
