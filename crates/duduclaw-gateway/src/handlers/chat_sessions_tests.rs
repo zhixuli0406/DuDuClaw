@@ -253,7 +253,7 @@ fn process_history_answering_employee_fallback_and_bad_json() {
 #[tokio::test]
 async fn process_history_rpc_bad_json_preserves_row_and_valid_process_is_projected() {
     let mut f = fixture(false).await;
-    f.user.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
     let agent = f.home.path().join("agents/sales");
     std::fs::create_dir_all(&agent).unwrap();
     {
@@ -269,10 +269,10 @@ async fn process_history_rpc_bad_json_preserves_row_and_valid_process_is_project
     assert_eq!(rows[2]["process"]["items"][1]["text"], "masked summary");
     assert_eq!(rows[3]["content"], "answer");
     assert!(rows[3].get("process").is_none());
-    f.user.origin = duduclaw_auth::ContextOrigin::Other;
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::Other;
     let body = history(&f, WEB).await;
     assert!(body["messages"].as_array().unwrap().iter().all(|r| r.get("process").is_none()));
-    f.user.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
     std::fs::write(f.home.path().join("config.toml"), "[thinking]\npersist=false").unwrap();
     let body = history(&f, WEB).await;
     assert_eq!(body["messages"].as_array().unwrap().len(),4);
