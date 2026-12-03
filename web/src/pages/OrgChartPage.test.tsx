@@ -26,12 +26,12 @@ vi.mock('@/components/OrgChart', () => ({
 }));
 
 const structure = [{ name: 'finance', display_name: 'Finance assistant', department: 'Finance',
-  role: 'specialist', status: 'active', icon: '', reports_to: '' }];
+  role: 'specialist', status: 'active', icon: '', reports_to: '' }] satisfies OrgChartAgent[];
 
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
-  useSystemStore.setState({ status: { edition_profile: 'personal' } as never });
+  useSystemStore.setState({ status: null });
   useOrgChartStore.getState().reset();
   vi.spyOn(api.agents, 'callable').mockResolvedValue({ agents: structure.map(a => ({ ...a, selectable: true, via: 'binding' })), default_agent: null } as never);
   useAuthStore.setState({ user: { id: 'employee-one', email: 'one@test.invalid', display_name: 'Reader',
@@ -203,7 +203,7 @@ describe('enterprise merged organization chart (RM-215)', () => {
     scope: 'department', scope_valid: true, departments: [{ name: 'Finance' }],
     people: [{ id: 'employee-one', display_name: 'Reader', role: 'employee', department: 'Finance', manager_id: 'ancestor', is_self: true }],
     people_stubs: [{ id: 'ancestor', display_name: 'Outside manager', role: 'manager' }],
-    agents: [{ ...structure[0], kind: 'avatar', responsible_user_ids: [] }],
+    agents: [{ ...structure[0], kind: 'avatar', owner_user_id: 'employee-one', responsible_user_ids: [] }],
     agent_stubs: [{ name: 'outside-ai', role: 'main' }],
   };
   beforeEach(() => {
@@ -274,14 +274,19 @@ describe('enterprise merged organization chart (RM-215)', () => {
     const rendered = renderWithProviders(<OrgChartPage />);
     expect(await screen.findByRole('img', { name: 'AI staff organization chart' })).toBeInTheDocument();
     rendered.unmount();
-    const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked'); });
-    const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
-    renderWithProviders(<OrgChartPage />);
-    expect(await screen.findByRole('tree', { name: 'Finance' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('radio', { name: 'AI staff only' }));
-    expect(screen.getByRole('img', { name: 'AI staff organization chart' })).toBeInTheDocument();
-    get.mockRestore();
-    set.mockRestore();
+    const get = vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new Error('blocked'); });
+    const set = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
+    try {
+      renderWithProviders(<OrgChartPage />);
+      expect(await screen.findByRole('tree', { name: 'Finance' })).toBeInTheDocument();
+      expect(get).toHaveBeenCalledWith('duduclaw.org-chart.view');
+      fireEvent.click(screen.getByRole('radio', { name: 'AI staff only' }));
+      expect(screen.getByRole('img', { name: 'AI staff organization chart' })).toBeInTheDocument();
+      expect(set).toHaveBeenCalledWith('duduclaw.org-chart.view', 'ai');
+    } finally {
+      get.mockRestore();
+      set.mockRestore();
+    }
   });
 
   it('navigates and collapses the tree with the keyboard and opens person facts', async () => {

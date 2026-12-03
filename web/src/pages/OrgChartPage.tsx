@@ -30,8 +30,8 @@ import { usePanel } from '@/components/ui';
 
 export function OrgChartPage() {
   const user = useAuthStore(s => s.user);
-  const personal = useSystemStore(s => s.status?.edition_profile === 'personal');
-  if (!personal) return <ManagedOrgChart key={user?.id} enterprise />;
+  const enterprise = useSystemStore(s => s.status?.edition_profile === 'enterprise');
+  if (enterprise) return <ManagedOrgChart key={user?.id} enterprise />;
   return user?.role === 'employee'
     ? <EmployeeOrgChart key={user.id} />
     : <ManagedOrgChart />;
