@@ -1,3 +1,4 @@
+import { useSelfCreateAvailable } from '@/hooks/useSelfCreateAvailable';
 import { canSelectAgent } from '@/stores/callable-agents-store';
 import { useTaskEntriesVisible, isTaskEntryVisible } from '@/lib/task-entry-visibility';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -261,6 +262,7 @@ export function CommandPalette() {
   const decisionEnabled = useDecisionEnabled();
   // v1.81 F5: the 受保護模式 row only exists on protected installs.
   const protectedMode = useProtectedMode();
+  const selfCreateAvailable = useSelfCreateAvailable();
   const setTheme = useThemeStore((s) => s.setTheme);
   const setLocale = useLocaleStore((s) => s.setLocale);
 
@@ -352,7 +354,7 @@ export function CommandPalette() {
     // destination (T1.5). `staffEntry` / `manageEntry` are already inside
     // `navGroups`, so they must NOT be appended again (duplicate route id).
     const navSources: Array<{ item: NavItem; groupLabel: string }> = [
-      ...(isEmployeeSidebar(user?.role, isPersonal) ? employeeNavItems(status?.employee_tasks === true, taskEntries) : primaryItemsForEdition(isPersonal)).map((item) => ({ item, groupLabel: 'navGroup.daily' })),
+      ...(isEmployeeSidebar(user?.role, isPersonal) ? employeeNavItems(status?.employee_tasks === true, taskEntries, selfCreateAvailable) : primaryItemsForEdition(isPersonal)).map((item) => ({ item, groupLabel: 'navGroup.daily' })),
       // 收件匣 and 對話紀錄 left / never joined the standing rail (2026-08-04,
       // D17) — ⌘K is how you reach them by name, so fold them back in here.
       ...(!isEmployeeSidebar(user?.role, isPersonal) ? [{ item: inboxEntry, groupLabel: 'navGroup.daily' }] : []),
@@ -377,6 +379,7 @@ export function CommandPalette() {
       // operator turned off — the palette is the one way into `/manage/*` rows.
       decisionEnabled,
       protectedMode,
+      selfCreateAvailable,
     };
     const navCommands: Command[] = navSources
       .filter(({ item }, index, entries) => entries.findIndex(entry => entry.item.to === item.to) === index)
@@ -494,7 +497,7 @@ export function CommandPalette() {
         }];
 
     return [...navCommands, ...manageCommands, ...agentCommands, ...agentFileCommands, ...taskCommands, ...themeActions, ...localeActions, ...logoutAction];
-  }, [orgPeopleCount, taskEntries, status?.employee_tasks, t, deptGroups, user?.role, hasOperatorAccess, forksExist, isAppliance, decisionEnabled, protectedMode, agents, tasks, isPersonal, navigate, setTheme, setLocale, logout, visibleAgentsForSearch]);
+  }, [orgPeopleCount, taskEntries, status?.employee_tasks, t, deptGroups, user?.role, hasOperatorAccess, forksExist, isAppliance, decisionEnabled, protectedMode, selfCreateAvailable, agents, tasks, isPersonal, navigate, setTheme, setLocale, logout, visibleAgentsForSearch]);
 
   // Empty query → recent routes first, then all commands in natural order.
   const results = useMemo<ScoredCommand[]>(() => {

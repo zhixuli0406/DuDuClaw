@@ -1,3 +1,4 @@
+import { SelfCreatePage } from './pages/SelfCreatePage';
 import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useEffect, useRef, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, useNavigate } from 'react-router';
@@ -380,6 +381,7 @@ export function App() {
                 </Route>
               </Route>
 
+              <Route path="me/self-create" element={<SelfCreatePage />} />
               <Route path="me/account" element={<AccountPage />} />
               <Route path="me/external-access" element={<ExternalAccessPage />} />
               {/* RM-039: self-service view of what AI employees remember about the caller (every role and edition). */}

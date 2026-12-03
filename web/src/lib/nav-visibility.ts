@@ -65,7 +65,7 @@ export interface Gated {
    * reachable by URL — this is presentation, not access control (the real
    * gate is the gateway's own `require_appliance!()`, fail-closed).
    */
-  readonly requiresData?: 'forks' | 'org' | 'appliance' | 'protected';
+  readonly requiresData?: 'forks' | 'org' | 'appliance' | 'protected' | 'selfCreate';
   /**
    * Hidden while the operator has switched the named feature OFF in
    * `config.toml`. `'decision'` = `[decision] enabled = false`, which already
@@ -115,6 +115,7 @@ export interface VisibilityContext {
   /** v1.81 F5: `system.status` reports protected-mode readiness evidence
    *  (`isolation_readiness.required`). Fail-closed: absent counts as false. */
   readonly protectedMode?: boolean;
+  readonly selfCreateAvailable?: boolean;
 }
 
 export function isVisible(
@@ -123,6 +124,7 @@ export function isVisible(
   isPersonal: boolean,
   ctx?: VisibilityContext,
 ): boolean {
+  if (item.requiresData === 'selfCreate' && (isPersonal || !['employee', 'manager'].includes(userRole ?? '') || ctx?.selfCreateAvailable !== true)) return false;
   if (item.to && !isTaskEntryVisible(item.to, ctx?.taskEntries)) return false;
   if (!hasMinRole(userRole, item.minRole)
       && !(item.orGrant && ctx?.deptGroups?.has(item.orGrant))) return false;

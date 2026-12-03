@@ -278,6 +278,11 @@ export const manageEntry: NavItem = {
   minRole: 'manager',
 };
 
+export const selfCreateEntry: NavItem = {
+  to: '/me/self-create', icon: Bot, label: 'memberSelfCreate.title', desc: 'memberSelfCreate.description',
+  enterprise: true, ownScope: true, requiresData: 'selfCreate', newIn: '1.87.0',
+};
+
 export const navGroups: NavGroup[] = [
   {
     // 工作 — the work itself.
@@ -454,6 +459,7 @@ export const navGroups: NavGroup[] = [
       { to: '/team/conversations', icon: MessagesSquare, label: 'nav.teamHistory', desc: 'nav.teamHistory.desc', minRole: 'manager', enterprise: true, newIn: '1.76.0' },
     ],
   },
+  { label: 'navGroup.my', items: [selfCreateEntry] },
 ];
 
 // ── Personal edition IA (2026-07-29 client feedback) ────────────────────────
@@ -494,18 +500,19 @@ export function isEmployeeSidebar(role: UserRole | undefined, isPersonal: boolea
 export const EMPLOYEE_NEW_IN = ['1.80.0', '1.87.0'];
 
 /** Employee destinations; only newly available pages carry the release badge. */
-export function employeeNavItems(employeeTasks = false, taskEntries = false): NavItem[] {
+export function employeeNavItems(employeeTasks = false, taskEntries = false, selfCreateAvailable = false): NavItem[] {
   const items = [
     ...pickItems(['/']),
     inboxEntry,
     ...pickItems(['/my-tasks']),
+    selfCreateEntry,
     { to: '/routines', icon: CalendarClock, label: 'nav.automations', desc: 'nav.automations.desc', ownScope: true, newIn: '1.80.0' },
     ...pickItems(['/skills', '/memory', '/world']),
     // RM-215 keeps the current org release badge in the employee sidebar too.
     { to: '/org', icon: Users2, label: 'nav.team', desc: 'nav.team.desc', ownScope: true, enterprise: true, newIn: '1.87.0' },
     ...((employeeTasks || taskEntries) ? pickItems(['/tasks', '/goals', '/responsibilities', '/foresight']) : []),
   ];
-  return filterVisible(items, 'employee', false, { taskEntries }).map((item) => {
+  return filterVisible(items, 'employee', false, { taskEntries, selfCreateAvailable }).map((item) => {
     if (item.newIn && EMPLOYEE_NEW_IN.includes(item.newIn)) return item;
     const { newIn: _newIn, ...existingPage } = item;
     return existingPage;

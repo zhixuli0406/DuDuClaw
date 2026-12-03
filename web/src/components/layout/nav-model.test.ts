@@ -589,7 +589,11 @@ describe('previous admin, manager and Personal navigation snapshots', () => {
     expect({
       primary: routes(primaryItemsForEdition(personal)),
       groups: navGroupsForEdition(personal).map((group) => routes(group.items)),
-    }).toEqual(previousNavigation[key as keyof typeof previousNavigation]);
+    }).toEqual({
+      ...previousNavigation[key as keyof typeof previousNavigation],
+      // RM-216 adds a My group, empty until the server explicitly opens self-creation.
+      groups: [...previousNavigation[key as keyof typeof previousNavigation].groups, ...(!personal ? [[]] : [])],
+    });
   });
 });
 
@@ -778,5 +782,27 @@ describe('060-P12 My tasks navigation', () => {
       }
     }
     expect(employeeNavItems(true, taskEntries).some(item => item.to === '/my-tasks')).toBe(false);
+  });
+});
+
+describe('RM-216 member self-creation navigation', () => {
+  const entry = navGroups.flatMap(group => group.items).find(item => item.to === '/me/self-create')!;
+  it('requires affirmative availability for enterprise employees and managers', () => {
+    for (const role of ['employee', 'manager'] as const) {
+      expect(isVisible(entry, role, false)).toBe(false);
+      expect(isVisible(entry, role, false, { selfCreateAvailable: false })).toBe(false);
+      expect(isVisible(entry, role, false, { selfCreateAvailable: true })).toBe(true);
+    }
+    expect(isVisible(entry, 'admin', false, { selfCreateAvailable: true })).toBe(false);
+    expect(isVisible(entry, undefined, false, { selfCreateAvailable: true })).toBe(false);
+    expect(isVisible(entry, 'employee', true, { selfCreateAvailable: true })).toBe(false);
+  });
+  it('retains the 1.87 badge in the employee sidebar and registers a manager My group', () => {
+    expect(employeeNavItems(false, false).some(item => item.to === entry.to)).toBe(false);
+    expect(employeeNavItems(false, false, true).find(item => item.to === entry.to)?.newIn).toBe('1.87.0');
+    expect(isNewFeature('1.87.0', '1.87.0')).toBe(true);
+    expect(navGroups.find(group => group.label === 'navGroup.my')?.items).toContain(entry);
+    expect(personalPrimaryItems.some(item => item.to === entry.to)).toBe(false);
+    expect(navGroupsForEdition(true).flatMap(group => group.items).some(item => item.to === entry.to)).toBe(false);
   });
 });

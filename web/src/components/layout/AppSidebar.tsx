@@ -1,3 +1,4 @@
+import { useSelfCreateAvailable } from '@/hooks/useSelfCreateAvailable';
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useTaskEntriesVisible, chatEntryLabel } from '@/lib/task-entry-visibility';
 import { useVisibleAgents } from '@/lib/data-scope';
@@ -583,6 +584,7 @@ export function AppSidebar() {
   // D6: the org chart's progressive-disclosure gate reuses the roster that's
   // already being fetched for the LIVE staff zone — no second RPC.
   const protectedMode = useProtectedMode();
+  const selfCreateAvailable = useSelfCreateAvailable();
   const deptGroups = useDeptGroups();
   const ctx = {
     taskEntries,
@@ -594,15 +596,17 @@ export function AppSidebar() {
     orgPeopleCount,
     isAppliance,
     protectedMode,
+    selfCreateAvailable,
   };
 
   const workItems = filterVisible(navGroups[0].items, user?.role, isPersonal, ctx);
   const companyItems = filterVisible(navGroups[1].items, user?.role, isPersonal, ctx);
   const settingsItems = filterVisible(navGroups[2].items, user?.role, isPersonal, ctx);
+  const myItems = filterVisible(navGroups[4].items, user?.role, isPersonal, ctx);
   const orgItems = filterVisible(navGroups[3].items, user?.role, isPersonal, ctx);
   // The daily row is shared by both editions; Personal adds a second flat row
   // BELOW the 對話紀錄 zone so the zone lands where 對話 used to sit.
-  const dailyRow = filterVisible(employee ? employeeNavItems(employeeTasks, taskEntries) : dailyItems, user?.role, isPersonal, ctx)
+  const dailyRow = filterVisible(employee ? employeeNavItems(employeeTasks, taskEntries, selfCreateAvailable) : dailyItems, user?.role, isPersonal, ctx)
     .filter((item) => taskEntries || item.action !== 'newConversation');
   const personalRow = filterVisible(personalPrimaryItems, user?.role, isPersonal, ctx);
   const advancedItems = filterVisible(personalAdvancedGroup.items, user?.role, isPersonal, ctx);
@@ -712,6 +716,10 @@ export function AppSidebar() {
               sectionCollapsed={isSectionCollapsed(navGroups[1].label)}
               onToggle={() => toggleSection(navGroups[1].label)}
             />
+
+            <NavGroupSection label={navGroups[4].label} items={myItems} badgeFor={badgeFor}
+              collapsed={collapsed} sectionCollapsed={isSectionCollapsed(navGroups[4].label)}
+              onToggle={() => toggleSection(navGroups[4].label)} />
 
             {/* 組織 (1.76.0) — people-side pages; empty (and hidden) for an
                 Employee, since every row is manager+. */}
