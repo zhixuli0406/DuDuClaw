@@ -73,7 +73,7 @@ function MyTasksContent() {
     return () => { cancelled = true; };
   }, [userId, connection, revision]);
 
-  const tasks = result?.owner === userId ? result.tasks : [];
+  const tasks = result && result.owner === userId ? result.tasks : [];
   const busy = loading || !userId || connection !== 'authenticated';
   const openChat = async (task: TaskInfo) => {
     if (!task.source_chat_session || opening) return;
