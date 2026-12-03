@@ -66,8 +66,10 @@ const HOOK_ID: &str = "agent-file-guard";
 
 /// Tools the agent-file-guard hook sees. `NotebookEdit` joined in G1 round 2:
 /// it writes any `.ipynb` path (including through a link), and the hook judges
-/// its `notebook_path` like a Write.
-const AGENT_FILE_GUARD_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|Read|Bash";
+/// its `notebook_path` like a Write. Grep and Glob use the private-read lane.
+/// Anchor the alternatives so MCP tools and names such as FileRead cannot match.
+/// Keep this exact set in sync with the CLI hook; unknown tools are denied.
+const AGENT_FILE_GUARD_MATCHER: &str = "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$";
 
 /// Sentinel for the RFC-23 §14.4 data-file guard entry.
 const DATA_FILE_HOOK_ID: &str = "data-file-guard";
@@ -88,7 +90,7 @@ const LEGACY_DATA_FILE_HOOK_SCRIPT: &str = "data-file-guard.sh";
 /// - No existing settings.json → writes a fresh minimal file.
 /// - Existing settings.json without `hooks` → adds a `hooks` object.
 /// - Existing `hooks.PreToolUse` array with our tagged entry → updates
-///   the command in place if `duduclaw_bin` has changed.
+///   the full descriptor in place if its command or matcher has changed.
 /// - Existing `hooks.PreToolUse` array without our tagged entry → appends.
 /// - Existing user-added hooks (without our tag) → left untouched.
 pub async fn ensure_agent_hook_settings(
@@ -511,6 +513,8 @@ fn pre_tool_use_array(root: &mut Value) -> Option<&mut Vec<Value>> {
 /// it against `desired_entry` for byte-for-byte equality. An old-format
 /// command never equals the new `--agent`-suffixed one, so the existing
 /// "found but different → overwrite in place" branch upgrades it for free.
+/// The comparison includes the matcher, so legacy wildcard/broader matchers
+/// are replaced on the next install/boot pass even when the command is unchanged.
 pub(crate) fn merge_agent_file_guard_hook(
     root: &mut Value,
     duduclaw_bin: &Path,
@@ -725,7 +729,7 @@ mod tests {
         // data-file-guard appended after it.
         assert_eq!(arr.len(), 3);
         assert_eq!(arr[0][HOOK_TAG], HOOK_ID);
-        assert_eq!(arr[0]["matcher"], "Write|Edit|MultiEdit|NotebookEdit|Read|Bash");
+        assert_eq!(arr[0]["matcher"], "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$");
         assert_eq!(arr[1][HOOK_TAG], DATA_FILE_HOOK_ID);
         assert_eq!(arr[1]["matcher"], "Read|Bash");
         let cmd = arr[0]["hooks"][0]["command"].as_str().unwrap();
@@ -733,6 +737,45 @@ mod tests {
         // WP22 T2 — the agent directory's own basename is baked into the
         // command so the hook can self-identify without relying on env.
         assert!(cmd.contains("--agent \"myagent\""), "command: {cmd}");
+    }
+
+    #[test]
+    fn agent_file_guard_matcher_matches_only_managed_tools() {
+        let matcher = regex::Regex::new(AGENT_FILE_GUARD_MATCHER).unwrap();
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
+            assert!(matcher.is_match(tool), "{tool}");
+        }
+        for tool in ["", "FileRead", "ReadFile", "SearchFiles", "WebSearch", "Task", "TodoWrite",
+            "WebFetch", "mcp__example__Read", "mcp__example__Write", "mcp__example__Bash",
+            "read", "Read\n", " Read", "BashExtra"] {
+            assert!(!matcher.is_match(tool), "{tool:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrades_old_agent_file_guard_matchers() {
+        for matcher in ["^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob)$", "*", "", ".*", "Write|Edit|MultiEdit|NotebookEdit|Read|Bash",
+            "Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob",
+            "Read|Write|Bash|mcp__*|Task|TodoWrite|WebFetch"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let agent_dir = tmp.path().join("agents/myagent");
+            ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();
+            let path = agent_dir.join(".claude/settings.json");
+            let mut stale: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            stale["hooks"]["PreToolUse"][0]["matcher"] = json!(matcher);
+            let user_hook = json!({"matcher":"*","hooks":[{"type":"command","command":"echo user"}]});
+            stale["hooks"]["PreToolUse"].as_array_mut().unwrap().push(user_hook.clone());
+            std::fs::write(&path, serde_json::to_string_pretty(&stale).unwrap()).unwrap();
+            ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();
+            let upgraded: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(upgraded["hooks"]["PreToolUse"][0]["matcher"],
+                "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$");
+            assert_eq!(upgraded["hooks"]["PreToolUse"].as_array().unwrap().len(), 4);
+            assert_eq!(upgraded["hooks"]["PreToolUse"][3], user_hook);
+            ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();
+            let repeated: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(repeated, upgraded);
+        }
     }
 
     #[tokio::test]

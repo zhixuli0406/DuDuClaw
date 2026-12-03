@@ -508,7 +508,7 @@ pub fn effect_of_native(tool_name: &str) -> Option<ToolEffect> {
         "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" => Read,
         "TodoWrite" => Draft,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => Modify,
-        "Bash" | "Task" | "Agent" => Admin,
+        "Bash" | "PowerShell" | "Task" | "Agent" => Admin,
         _ => return None,
     })
 }
@@ -527,6 +527,7 @@ pub const CLAUDE_CLI_BUILTIN_TOOLS: &[&str] = &[
     "MultiEdit",
     "NotebookEdit",
     "Bash",
+    "PowerShell",
     "BashOutput",
     "KillShell",
     "Task",
@@ -1199,6 +1200,7 @@ mod tests {
         assert_eq!(effect_of_cli_builtin("TodoWrite"), ToolEffect::Draft);
         assert_eq!(effect_of_cli_builtin("MultiEdit"), ToolEffect::Modify);
         assert_eq!(effect_of_cli_builtin("Bash"), ToolEffect::Admin);
+        assert_eq!(effect_of_cli_builtin("PowerShell"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("Task"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("Agent"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("SomethingNew"), ToolEffect::Admin);

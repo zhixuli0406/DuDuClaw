@@ -344,7 +344,9 @@ Unix 子行程仍有自己的行程群組，並限制 CPU 120 秒、單一檔案
 
 ## 守衛 1，`agent-file-guard`（PreToolUse，Rust）
 
-`duduclaw hook agent-file-guard` 是真正的子命令而不是 shell 腳本，所以 macOS／Linux／Windows 行為一致。Gateway 以 matcher `Write|Edit|MultiEdit|NotebookEdit|Read|Bash` 把它註冊進 `<agent_dir>/.claude/settings.json`，每次開機重新註冊（`agent_hook_installer`），並且是合併進操作者既有設定，不是整份覆寫。
+`duduclaw hook agent-file-guard` 是真正的子命令而不是 shell 腳本，所以 macOS／Linux／Windows 行為一致。Gateway 以 matcher `^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$` 把它註冊進 `<agent_dir>/.claude/settings.json`，每次開機重新註冊（`agent_hook_installer`），並且是合併進操作者既有設定，不是整份覆寫。Hook 會拒絕所有未明列的工具名稱；不需檔案防護的工具必須由安裝時的 matcher 排除。
+
+Windows 上的 Claude Code 未安裝 Git Bash 時會使用 `PowerShell`，同樣由檔案防護攔查。保守掃描會辨識 Windows 路徑分隔符、磁碟機代號、大小寫差異及 home 別名（`$env:USERPROFILE`、`$HOME`、`~`、`$env:DUDUCLAW_HOME`），拒絕提及 DuDuClaw home 目錄樹的指令（包含萬用字元與變數展開）及受保護的控制檔路徑，因此也可能擋住無害的讀取。它與 Bash 一樣只是減速帶，不是作業系統隔離。
 
 Grok 員工的這兩個守門來自另一個檔案。DuDuClaw 啟動 Grok 時會關掉 Grok 的 Claude 相容 hook 讀取（作業系統使用者自己 `~/.claude/settings.json` 的 hook 因此不會在員工的回合裡執行），Grok 也就不再讀 `<agent_dir>/.claude/settings.json`。所以每次啟動 Grok 前，gateway 會把 `agent-file-guard` 與 `data-file-guard` 兩個條目原樣寫進 Grok 的專案 hook 目錄 `<cwd>/.grok/hooks/duduclaw-guards-<員工>.json`；Grok 會把 matcher 裡的 Claude 工具名稱對應到自己的工具，並以 Claude 的 `tool_name`／`tool_input` 欄位把輸入交給 hook。每位員工各一個檔，共用借用工作目錄的團隊成員不會互相蓋掉身分；每位成員都會載入那裡所有的檔，任何一個拒絕就擋下。有員工目錄而檔案寫不進去的那次啟動會被拒絕。在員工自己的目錄裡，`.grok/` 屬於凍結的 runtime 設定目錄，員工改不了；員工目錄之外借用的工作目錄沒有凍結，員工若在那裡有寫入權限，可以自己加 hook 檔。
 
@@ -382,7 +384,7 @@ Hook 依序從這些地方取得資料目錄：`--home`（只認絕對路徑）�
 
 Live fork（`fork_run`）從另一側守住同一批檔案：分支可以讀 agent 的結構檔，但把分支採用回 agent 目錄時，絕不會用分支的版本覆蓋上層的 `SOUL.md`、`CONTRACT.toml`、`agent.toml`、`.mcp.json`、`.claude/` 或其他 agent 結構檔。
 
-**去識別化私有檔案。** 員工 CLI 的 PreToolUse 守門會拒絕 `Read` 讀取 `<home>/redaction/` 下的任何檔案，包含 `keys/`、`org/`、`vault.db`、`audit.jsonl`、`canaries.toml` 與 `profiles/`；自訂規則仍可透過 RPC 管理。守門以路徑元件比對原始路徑與解析後的位置，`.`、`..` 和既有符號連結不能繞過 Read 規則；無法解析或有歧義的路徑會被拒絕，`redaction-notes/x.md` 則不會誤擋。Bash 在寫入檢查之前，會拒絕任何提到 `redaction/keys`、`redaction/org`、`redaction/vault.db` 或 `redaction/canaries`（含 `canaries.toml`）的指令，唯讀指令也一樣。文字檢查會統一路徑分隔符與大小寫，以完整路徑元件比對。這是減速帶：用變數或其他 shell 運算組出的路徑，以及相對路徑的符號連結別名，仍可能繞過；需要強保護的員工請不要開放 Bash。gateway 與 MCP 子行程自己讀取這些檔案不經過員工 hook，因此不受影響。
+**去識別化私有檔案。** 員工 CLI 的 PreToolUse 守門保護整個 `<home>/redaction/` 資料夾，禁止原生工具讀寫，包含金鑰、保管庫、`audit.jsonl`、SQLite 的 `-wal`／`-shm`／journal 檔、金鑰輪替日誌、金絲雀、自訂規則及未來新增的檔案；自訂規則仍可透過 RPC 管理。守門以完整路徑元件比對原始路徑與解析後的位置，涵蓋既有符號連結，以及從已知工作目錄解析的相對路徑；`redaction-notes/x.md` 不會誤擋。原生 Read 也會將有多個硬連結的一般檔案與目前 redaction 目錄內的檔案身分比對，拒絕硬連結別名；目錄無法讀取時拒絕這次讀取。絕對路徑中的字面檔名（例如 `/Users/x/Documents/~$budget.xlsx`）可正常讀取；原生相對路徑開頭的 `~/` 則會拒絕，不猜測其展開結果。Bash 指令只要指向 redaction 資料夾，唯讀也會被擋；指向 DuDuClaw home 且含 shell 展開字元（`*?[]{}`、`$`、反引號或指令替換）的 token 一律拒絕，不嘗試展開，涵蓋絕對路徑、`~/.duduclaw`、`$HOME/.duduclaw`、`$DUDUCLAW_HOME`、`${DUDUCLAW_HOME}`，以及從已知工作目錄解析的相對路徑。hook 輸入格式錯誤、stdin 讀取失敗或受管工具缺少必要欄位，也會拒絕。**Bash 通道仍是減速帶，不是隔離**：任意程式仍能另行組出路徑，或在檢查後建立連結。需要強保護的員工請不要開放 Bash，或使用任務沙箱。gateway 與 MCP 子行程自行讀取檔案不經過員工 hook，因此不受影響。
 
 ## 守衛 2，`data-file-guard`（PreToolUse，Rust，RFC-23 §14.4）
 

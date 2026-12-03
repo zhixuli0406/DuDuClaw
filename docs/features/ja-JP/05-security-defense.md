@@ -346,7 +346,9 @@ Unix の子プロセスは引き続き独自のプロセスグループを持ち
 
 ## ガード1 — `agent-file-guard`（PreToolUse、Rust）
 
-`duduclaw hook agent-file-guard` はシェルスクリプトではなく実際のサブコマンドなので、macOS／Linux／Windows で同一に動作します。gateway は matcher `Write|Edit|MultiEdit|NotebookEdit|Read|Bash` で `<agent_dir>/.claude/settings.json` に登録し、起動のたびに再登録します（`agent_hook_installer`）。登録は運用者の既存設定を上書きせずマージする方式です。
+`duduclaw hook agent-file-guard` はシェルスクリプトではなく実際のサブコマンドなので、macOS／Linux／Windows で同一に動作します。gateway は matcher `^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$` で `<agent_dir>/.claude/settings.json` に登録し、起動のたびに再登録します（`agent_hook_installer`）。登録は運用者の既存設定を上書きせずマージする方式です。フックは列挙されていないツール名をすべて拒否し、ファイル保護が不要なツールはインストール時の matcher で除外します。
+
+Windows の Claude Code は Git Bash がない場合に `PowerShell` を使い、同じファイルガードの対象になります。保守的な走査は Windows の区切り文字、ドライブ文字、大文字小文字の違い、home の別名（`$env:USERPROFILE`、`$HOME`、`~`、`$env:DUDUCLAW_HOME`）を認識し、ワイルドカードや変数展開を含む DuDuClaw home ツリーへの言及と保護された制御ファイルのパスを拒否します。無害な読み取りも拒否される場合があります。Bash と同様、これは減速帯であり OS 隔離ではありません。
 
 Grok の社員は同じ 2 つのガードを別のファイルから受け取ります。DuDuClaw は Grok の起動時に Grok の Claude 互換 hook 読み込みを無効にするため（OS ユーザー自身の `~/.claude/settings.json` の hook が社員のターンで実行されることはありません）、Grok は `<agent_dir>/.claude/settings.json` も読まなくなります。そのため gateway は Grok を起動するたびに、`agent-file-guard` と `data-file-guard` の 2 項目をそのまま Grok のプロジェクト hook ディレクトリ `<cwd>/.grok/hooks/duduclaw-guards-<社員>.json` に書き出します。Grok は matcher 内の Claude のツール名を自身のツールに対応付け、Claude の `tool_name`／`tool_input` キーで hook に入力を渡します。ファイルは社員ごとに 1 つなので、借用した作業ルートを共有するチームメンバー同士が互いの ID を上書きすることはありません。各メンバーはそこにあるすべてのファイルを読み込み、どれか 1 つでも拒否すれば止まります。社員ディレクトリがあってファイルを書き込めない起動は拒否します。社員自身のディレクトリでは `.grok/` は凍結されたランタイム設定ディレクトリなので、社員は編集できません。社員ディレクトリの外の借用した作業ルートは凍結されないため、そこに書き込み権限を持つ社員は独自の hook ファイルを追加できます。
 
@@ -384,7 +386,7 @@ Bash では、自分の `SOUL.md`、自分の `CONTRACT.toml`、自分の `INSTR
 
 ライブフォーク（`fork_run`）は同じファイルを反対側から守ります。ブランチはエージェントの構造ファイルを読めますが、ブランチをエージェントのディレクトリに昇格するとき、`SOUL.md`、`CONTRACT.toml`、`agent.toml`、`.mcp.json`、`.claude/` などのエージェント構造ファイルが親のものを上書きすることはありません。
 
-**匿名化の非公開ファイル。** 社員 CLI の PreToolUse ガードは、`<home>/redaction/` 配下のすべてのファイルへの `Read` を拒否します。`keys/`、`org/`、`vault.db`、`audit.jsonl`、`canaries.toml`、`profiles/` が対象です。カスタムルールは引き続き RPC で管理できます。記述されたパスと解決後のパスを構成要素単位で照合するため、`.`、`..`、既存のシンボリックリンクでは Read 規則を回避できません。解決できない、または曖昧なパスは拒否し、`redaction-notes/x.md` は誤って拒否しません。Bash では書き込み検査より先に、`redaction/keys`、`redaction/org`、`redaction/vault.db`、`redaction/canaries`（`canaries.toml` を含む）に言及するコマンドを、読み取り専用でも拒否します。区切り文字と大文字・小文字を正規化し、パスの構成要素を照合します。これは減速帯です。変数やシェルの計算で組み立てたパス、相対パスのシンボリックリンク別名では回避できるため、強い保護が必要な社員には Bash を与えないでください。gateway と MCP 子プロセス自身の読み取りは社員 hook を通らず、影響を受けません。
+**匿名化の非公開ファイル。** 社員 CLI の PreToolUse ガードは、`<home>/redaction/` フォルダー全体をネイティブツールによる読み書きから保護します。鍵、保管庫、`audit.jsonl`、SQLite の `-wal`／`-shm`／journal ファイル、鍵ローテーションのジャーナル、カナリア、プロファイル、今後追加されるファイルも対象です。カスタムルールは引き続き RPC で管理できます。記述されたパスと解決後のパスを構成要素単位で照合し、既存のシンボリックリンクや既知の作業ディレクトリからの相対パスも検査します。`redaction-notes/x.md` は誤って拒否しません。ネイティブ Read は、複数のハードリンクを持つ通常ファイルの識別情報を現在の redaction ツリーと比較し、別名からの読み取りも拒否します。ツリーを読み取れない場合も拒否します。`/Users/x/Documents/~$budget.xlsx` のような絶対パス内の文字どおりのファイル名は許可し、ネイティブ相対パスの先頭にある `~/` は推測せず拒否します。Bash では redaction フォルダーを指すコマンドを読み取り専用でも拒否します。DuDuClaw home を指し、シェル展開文字（`*?[]{}`、`$`、バッククォート、コマンド置換）を含むトークンも、展開せず拒否します。絶対パス、`~/.duduclaw`、`$HOME/.duduclaw`、`$DUDUCLAW_HOME`、`${DUDUCLAW_HOME}`、既知の作業ディレクトリから解決した相対パスが対象です。不正な hook 入力、stdin の読み取り失敗、管理対象ツールの必須フィールド欠落も拒否します。**Bash レーンは引き続き減速帯であり、隔離ではありません。** 任意のプログラムによる別のパスの組み立てや、検査後のリンク作成は防げません。強い保護が必要な社員には Bash を与えないか、タスクサンドボックスを使用してください。gateway と MCP 子プロセス自身の読み取りは社員 hook を通らず、影響を受けません。
 
 ## ガード2 — `data-file-guard`（PreToolUse、Rust、RFC-23 §14.4）
 
