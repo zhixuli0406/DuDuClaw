@@ -287,7 +287,7 @@ pub(crate) async fn retire_owner(store: &ApprovalStore, card: &str) -> Result<bo
     Ok(n == 1)
 }
 
-pub(in crate::approval) fn owner_in_connection(conn: &rusqlite::Connection, card: &str) -> Option<Receipt> {
+pub(crate) fn owner_in_connection(conn: &rusqlite::Connection, card: &str) -> Option<Receipt> {
     conn.query_row(&format!("SELECT {COLUMNS} FROM chat_admin_cards
         WHERE card_id=?1 AND purpose='rm028'"), [card], from_row).ok()
 }

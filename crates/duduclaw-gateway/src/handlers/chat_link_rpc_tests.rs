@@ -486,7 +486,7 @@ async fn chat_link_policy_disable_retires_receipts_and_survives_cleanup_failure(
         let handler = MethodHandler::new(home.to_path_buf()).await;
         handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"))).await;
         if fail_cleanup {
-            f.f.broker.store.conn.lock().await.execute_batch("CREATE TRIGGER fail_retirement BEFORE UPDATE ON chat_admin_cards
+            f.f.broker.connection_for_tests().lock().await.execute_batch("CREATE TRIGGER fail_retirement BEFORE UPDATE ON chat_admin_cards
                 WHEN NEW.status='retired' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
         }
         let disabled = payload(call(&handler, &admin, SESSION_A, "me.chat_link.settings.set",
@@ -495,9 +495,9 @@ async fn chat_link_policy_disable_retires_receipts_and_survives_cleanup_failure(
         assert!(!chat_link::member_policy(&db).unwrap().enabled);
         assert!(db.channel_identities_for_user(&f.f.uid).unwrap().is_empty());
         if fail_cleanup {
-            f.f.broker.store.conn.lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
+            f.f.broker.connection_for_tests().lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
         }
-        let receipt = receipts::owner_in_connection(&*f.f.broker.store.conn.lock().await, &f.receipt.card_id).unwrap();
+        let receipt = receipts::owner_in_connection(&*f.f.broker.connection_for_tests().lock().await, &f.receipt.card_id).unwrap();
         assert_eq!(receipt.status, if fail_cleanup { "live" } else { "retired" });
         // The same live card cannot authorize a decision when cleanup failed.
         assert!(f.press("ok").await.refused_reason.is_some());
@@ -518,7 +518,7 @@ async fn chat_link_admin_demotion_retires_receipts_and_survives_cleanup_failure(
         let handler = MethodHandler::new(home.to_path_buf()).await;
         handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"))).await;
         if fail_cleanup {
-            f.f.broker.store.conn.lock().await.execute_batch("CREATE TRIGGER fail_retirement BEFORE UPDATE ON chat_admin_cards
+            f.f.broker.connection_for_tests().lock().await.execute_batch("CREATE TRIGGER fail_retirement BEFORE UPDATE ON chat_admin_cards
                 WHEN NEW.status='retired' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
         }
         let updated = payload(handler.handle_users_update(
@@ -527,9 +527,9 @@ async fn chat_link_admin_demotion_retires_receipts_and_survives_cleanup_failure(
         assert!(!chat_link::member_policy(&db).unwrap().enabled);
         assert!(db.channel_identities_for_user(&f.f.uid).unwrap().is_empty());
         if fail_cleanup {
-            f.f.broker.store.conn.lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
+            f.f.broker.connection_for_tests().lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
         }
-        let receipt = receipts::owner_in_connection(&*f.f.broker.store.conn.lock().await, &f.receipt.card_id).unwrap();
+        let receipt = receipts::owner_in_connection(&*f.f.broker.connection_for_tests().lock().await, &f.receipt.card_id).unwrap();
         assert_eq!(receipt.status, if fail_cleanup { "live" } else { "retired" });
         // The same live card cannot authorize a decision when cleanup failed.
         assert!(f.press("ok").await.refused_reason.is_some());
