@@ -190,14 +190,13 @@ fn office_xml(xml: &str, limit: usize) -> Result<String, ParseError> {
             }
             Event::GeneralRef(reference) => {
                 let value = reference.resolve_char_ref()
-                    .ok()
-                    .flatten()
+                    .map_err(|_| ParseError::InvalidContent)?
                     .or_else(|| match reference.xml10_content().as_ref() {
                         "lt" => Some('<'), "gt" => Some('>'), "amp" => Some('&'),
                         "apos" => Some('\''), "quot" => Some('"'), _ => None,
-                    });
+                    }).ok_or(ParseError::InvalidContent)?;
                 if visible_run(&stack) {
-                    if let Some(value) = value { body.push(&value.to_string())?; }
+                    body.push(&value.to_string())?;
                 }
             }
             Event::DocType(_) => return Err(ParseError::InvalidContent),
@@ -298,8 +297,7 @@ fn metadata_elements(xml: &str) -> Result<Vec<MetadataElement>, ParseError> {
                     let attr = attr.map_err(|_| ParseError::InvalidContent)?;
                     let key = local_name(attr.key.as_ref());
                     let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map(|value| value.into_owned())
-                        .unwrap_or_else(|_| attr.value.to_string());
+                        .map_err(|_| ParseError::InvalidContent)?.into_owned();
                     attrs.push((key, value));
                     if attrs.len() > 64 { return Err(ParseError::LimitExceeded); }
                 }
@@ -464,4 +462,26 @@ fn dense_sheets<'a, R: Reader<Cursor<&'a [u8]>>>(mut book: R, slot: u16, out: &m
         out.text(slot, None, &body.text)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn office_xml_rejects_invalid_character_references() {
+        for reference in ["&#0;", "&#xD800;", "&#x110000;", "&#xZZ;", "&unknown;"] {
+            let text = format!("<document><p><t>{reference}</t></p></document>");
+            assert_eq!(office_xml(&text, 1024), Err(ParseError::InvalidContent), "{reference}");
+
+            let attribute = format!("<Relationship TargetMode=\"Extern{reference}al\"/>");
+            assert_eq!(metadata_elements(&attribute), Err(ParseError::InvalidContent), "{reference}");
+        }
+    }
+
+    #[test]
+    fn office_xml_decodes_predefined_and_valid_character_references() {
+        assert_eq!(office_xml("<document><p><t>A&amp;&#x4E2D;&#65;</t></p></document>", 1024).unwrap(), "A&中A");
+        assert!(metadata_elements("<Relationship TargetMode=\"Extern&#x61;l\"/>").is_ok());
+    }
 }
