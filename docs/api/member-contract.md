@@ -142,6 +142,7 @@ cannot use `users.set_primary_agent` to replace it.
 | `agents.list` | Read | List visible AI employees | `agents` | 1.85.0 |
 | `agents.callable` | Read | List AI employees the caller can call | `agents`, `default_agent`, `unrestricted` | 1.85.0 |
 | `agents.org_chart` | Read | Read the visible AI organization chart | `agents` | 1.85.0 |
+| `org.chart` | Read | Read the scoped people and AI organization chart (Enterprise) | `scope`, `people`, `agents` | 1.87.0 |
 | `agents.update` | Write | Update an AI employee with a direct Owner binding | — | 1.85.0 |
 | `chat.sessions.list` | Read | List conversations for a bound AI employee | `sessions` | 1.85.0 |
 | `chat.sessions.history` | Read | Read an authorized conversation | `session_id`, `agent_id`, `messages` | 1.85.0 |
