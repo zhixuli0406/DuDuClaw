@@ -105,6 +105,130 @@ info:
     name: Proprietary
 
 paths:
+  /rpc/org.chart:
+    post:
+      summary: Read the combined people and AI organization chart (Enterprise)
+      description: |
+        RM-215 P3. Employee, Manager and Admin dashboard sessions may call this
+        read-only RPC. Member API keys receive exactly the same projection as
+        the holder's dashboard session. Personal edition refuses with
+        enterprise_edition_required. Parameters cannot widen the scope.
+
+        [org_chart].member_scope selects own, department or company. A readable
+        config without this setting defaults to department; unreadable or
+        invalid config narrows to own with scope_valid=false. Admin sees all
+        eligible people and listable AI employees with scope=admin.
+        Identity, department and direct bindings are re-read from users.db.
+        Missing, inactive or unreadable identity/authority refuses access.
+
+        own includes the caller and a direct-manager stub. department adds
+        people with the caller's exact non-empty department and ancestor stubs
+        up to eight levels; no department behaves as own. company includes all
+        active and suspended people. Managers additionally see their reporting
+        tree, at most eight levels down, as in users.my_team. Offboarded people
+        are omitted. People expose only the seven documented fields, never
+        email, login, credentials, invitation, avatar pointer or binding details.
+
+        own AI rows require a direct Viewer-or-higher binding or ownership of
+        a Personal employee/avatar. department uses agents.org_chart visibility
+        (direct bindings or matching department); company includes all listable
+        AI employees. Archived/deleted agents are omitted. Protected-mode
+        Personal employees owned by someone else never become full rows, even
+        for Admin; they can appear only as ancestor stubs. Machine-operation
+        employees requiring Admin are omitted entirely for other roles.
+        AI ancestors outside scope contain only name and role. Unavailable
+        registry locks (500 ms timeout) or scans refuse rather than use stale rows.
+
+        kind precedence is current valid avatar, undeleted self_created,
+        personal, then shared. owner_user_id is present only for the first
+        three kinds when the owner is a full visible person. Shared agents'
+        responsible_user_ids include only visible people with Owner bindings.
+        departments contains distinct non-empty departments of full visible
+        people/agents. Parent references that have no visible node are cleared.
+        This chart grants no access to conversations, settings or actions.
+
+        users.me also exposes org_people_count: the number of active plus
+        suspended people (no other member data). An unavailable initialized
+        user store refuses that read; an installation without a user DB returns 0.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              description: No parameters are needed; scope is server controlled.
+      responses:
+        '200':
+          description: WsFrame payload on success; permission, edition or temporary-unavailability error on refusal.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [scope, scope_valid, departments, people, people_stubs, agents, agent_stubs]
+                properties:
+                  scope: {type: string, enum: [own, department, company, admin]}
+                  scope_valid: {type: boolean}
+                  departments:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [name]
+                      properties:
+                        name: {type: string}
+                  people:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [id, display_name, role, department, manager_id, status, is_self]
+                      properties:
+                        id: {type: string}
+                        display_name: {type: string}
+                        role: {type: string, enum: [employee, manager, admin]}
+                        department: {type: [string, 'null']}
+                        manager_id: {type: [string, 'null']}
+                        status: {type: string, enum: [active, suspended]}
+                        is_self: {type: boolean}
+                  people_stubs:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [id, display_name, role]
+                      properties:
+                        id: {type: string}
+                        display_name: {type: string}
+                        role: {type: string, enum: [employee, manager, admin]}
+                  agents:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [name, display_name, department, role, status, icon, reports_to, kind, responsible_user_ids]
+                      properties:
+                        name: {type: string}
+                        display_name: {type: string}
+                        department: {type: string}
+                        role: {type: string}
+                        status: {type: string}
+                        icon: {type: string}
+                        reports_to: {type: string}
+                        kind: {type: string, enum: [avatar, self_created, personal, shared]}
+                        owner_user_id: {type: string}
+                        responsible_user_ids:
+                          type: array
+                          items: {type: string}
+                  agent_stubs:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [name, role]
+                      properties:
+                        name: {type: string}
+                        role: {type: string}
   /rpc/users.manager_change_preview:
     post:
       summary: Preview a member's manager or department change (Enterprise, Admin)

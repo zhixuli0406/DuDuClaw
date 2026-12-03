@@ -200,6 +200,7 @@ impl MethodHandler {
                 require_admin!();
                 boxed_frame(|| self.handle_departments_remove(params)).await
             }
+            "org.chart" => boxed_frame(|| self.handle_org_chart(ctx)).await,
             "org.chart_settings.get" | "org.chart_settings.set" => {
                 require_admin!();
                 boxed_frame(|| self.handle_org_chart_settings(method, params, ctx)).await

@@ -157,6 +157,7 @@ mod channel_util;
 mod runtime_models_rpc;
 mod system_update_config;
 mod delegation_rpc;
+mod org_chart_rpc;
 pub(crate) mod org_chart_settings_rpc;
 mod admin_ai_rpc;
 mod task_forward_rpc;

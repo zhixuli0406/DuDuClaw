@@ -138,6 +138,20 @@ async fn owner_without_auto_login_needs_current_password() {
         .is_ok());
 }
 
+#[tokio::test]
+async fn users_me_succeeds_when_org_people_count_db_is_unavailable() {
+    let f = fixture(false).await;
+    let users_db = f._home.path().join("users.db");
+    let unavailable_db = f._home.path().join("users.db.unavailable");
+    std::fs::rename(&users_db, &unavailable_db).unwrap();
+
+    let frame = f.handler.handle("users.me", json!({}), &f.owner).await;
+    std::fs::rename(&unavailable_db, &users_db).unwrap();
+
+    let me = ok_payload(&frame);
+    assert_eq!(me["org_people_count"], Value::Null);
+}
+
 /// The passwordless exception belongs to the bootstrap owner only: any other
 /// account, even an admin on the same Personal install, needs its password.
 #[tokio::test]

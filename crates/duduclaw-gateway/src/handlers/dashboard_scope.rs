@@ -5,6 +5,7 @@ use duduclaw_auth::models::UserRole;
 const EMPLOYEE_METHODS: &[&str] = &[
     "autopilot.affecting_me",
     "agents.org_chart",
+    "org.chart",
     "skills.recent",
     "cron.list",
     "cron.templates",
@@ -99,6 +100,8 @@ mod tests {
         assert_eq!(minimum_role("org.pending_changes"), Some(UserRole::Manager));
         assert_eq!(minimum_role("org.placement"), Some(UserRole::Manager));
         assert_eq!(minimum_role("org.apply_change"), Some(UserRole::Admin));
+        assert_eq!(minimum_role("org.chart"), Some(UserRole::Employee));
+        assert_eq!(minimum_role("org.chart.future"), Some(UserRole::Admin));
         // Fail closed for any member nobody registered.
         assert_eq!(minimum_role("org.future"), Some(UserRole::Admin));
         assert_eq!(minimum_role("org"), Some(UserRole::Admin));

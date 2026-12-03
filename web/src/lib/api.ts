@@ -10538,6 +10538,7 @@ export const api = {
       client.call('users.me') as Promise<MeGrantFields & {
         user: UserInfo;
         bindings: UserAgentBinding[];
+        org_people_count: number | null;
         /** Absent on gateways older than v1.73. */
         email_setup?: EmailSetup;
       }>,
