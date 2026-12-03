@@ -712,11 +712,16 @@ pub fn check_powershell_command_in(command: Option<&str>, home: &Path, cwd: Opti
     fn under(path: &str, root: &str) -> bool {
         path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/'))
     }
+    fn drive(s: &str) -> Option<u8> {
+        let bytes = s.as_bytes();
+        bytes.first().copied().filter(|c| c.is_ascii_alphabetic()
+            && bytes.get(1) == Some(&b':'))
+    }
     fn absolute(s: &str) -> bool {
-        s.starts_with('/') || s.as_bytes().get(1) == Some(&b':')
+        s.starts_with("//") || (drive(s).is_some() && s.as_bytes().get(2) == Some(&b'/'))
     }
     let home_text = home.to_string_lossy().replace('\\', "/");
-    if !absolute(&home_text) || home_text.contains('\0') { return denied(&home_text); }
+    if (!absolute(&home_text) && !home.is_absolute()) || home_text.contains('\0') { return denied(&home_text); }
     let home_normal = normalize(&home_text);
     let real_home = if home.is_absolute() {
         match crate::resolve_real_path(home) {
@@ -725,7 +730,9 @@ pub fn check_powershell_command_in(command: Option<&str>, home: &Path, cwd: Opti
         }
     } else { home_normal.clone() };
     let cwd_text = cwd.map(|p| p.to_string_lossy().replace('\\', "/"));
-    if cwd_text.as_ref().is_some_and(|s| !absolute(s)) { return denied(&home_text); }
+    if cwd_text.as_ref().is_some_and(|s| !absolute(s) && !Path::new(s).is_absolute()) {
+        return denied(&home_text);
+    }
 
     // Quotes group paths with spaces; backticks are retained for the expansion
     // check. They are never treated as Bash escapes. Unbalanced quotes deny.
@@ -750,9 +757,12 @@ pub fn check_powershell_command_in(command: Option<&str>, home: &Path, cwd: Opti
             || word.contains("@(");
         let cleaned = word.replace('`', "");
         let token = cleaned.trim_start_matches(['(', ')', '@']).trim_end_matches([')', ';', ',']);
+        // The command has already been case-folded and slash-normalized.
+        let token = token.strip_prefix("microsoft.powershell.core/filesystem::")
+            .or_else(|| token.strip_prefix("filesystem::")).unwrap_or(token);
         // Command names, switches and ordinary text are not relative paths.
         // Ambiguous expansion in a home cwd remains fail-closed.
-        if !token.contains('/') && !token.contains('.') && !expansion
+        if !token.contains('/') && !token.contains('.') && !token.contains(':') && !expansion
             && !CREDENTIAL_READ_DIRS.contains(&token) {
             continue;
         }
@@ -766,9 +776,29 @@ pub fn check_powershell_command_in(command: Option<&str>, home: &Path, cwd: Opti
             format!("{home_text}{tail}")
         } else if absolute(token) {
             token.to_string()
+        } else if let Some(target_drive) = drive(token) {
+            let Some(cwd) = cwd_text.as_ref().filter(|cwd| absolute(cwd)
+                && drive(cwd).is_some_and(|d| d.eq_ignore_ascii_case(&target_drive))) else {
+                // Windows remembers a separate cwd per drive; it is unknown
+                // unless the supplied cwd confirms the same drive.
+                return denied(token);
+            };
+            let (_, relative) = token.split_once(':').expect("confirmed drive prefix");
+            format!("{cwd}/{relative}")
+        } else if token.starts_with('/') {
+            let Some(cwd_drive) = cwd_text.as_ref().filter(|cwd| absolute(cwd))
+                .and_then(|cwd| drive(cwd)) else { return denied(token); };
+            format!("{}:{token}", char::from(cwd_drive))
         } else if let Some(cwd) = &cwd_text {
             format!("{cwd}/{token}")
         } else { token.to_string() };
+        // Reject ADS before normalization can erase a component with `..`.
+        // Even an unprotected basename can name a hidden NTFS stream, so only
+        // the leading drive-letter colon is permitted, never stream syntax.
+        if path.split('/').enumerate().any(|(i, part)| part.contains(':')
+            && !(i == 0 && part.len() == 2 && drive(part).is_some())) {
+            return denied(&path);
+        }
         let normalized = normalize(&path);
         let targets_home = under(&normalized, &home_normal) || under(&normalized, &real_home);
         if alias.is_some() || targets_home
@@ -1310,6 +1340,49 @@ mod credential_read_tests {
                     assert!(!check_powershell_command_in(Some(&command), home, None).is_allowed(), "{command}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn powershell_resolves_windows_relative_paths_and_provider_prefixes() {
+        let home = Path::new("C:/Users/Alice/.duduclaw");
+        let cwd = Path::new("C:/Users/Alice/.duduclaw/agents/tester");
+        for target in [r"C:..\..\config.toml", r"\Users\Alice\.duduclaw\redaction\keys\a.key",
+            "/Users/Alice/.duduclaw/redaction/keys/a.key",
+            r"FileSystem::C:\Users\Alice\.duduclaw\notes.txt",
+            r"Microsoft.PowerShell.Core\FileSystem::C:\Users\Alice\.duduclaw\notes.txt",
+            r"fIlEsYsTeM::C:..\..\notes.txt",
+            r"mIcRoSoFt.PoWeRsHeLl.CoRe\fIlEsYsTeM::\Users\Alice\.duduclaw\notes.txt",
+            r"\\?\C:\Users\Alice\.duduclaw\redaction\vault.db"] {
+            let command = format!("Get-Content '{target}'");
+            assert!(!check_powershell_command_in(Some(&command), home, Some(cwd)).is_allowed(), "{command}");
+        }
+        for cwd in [None, Some(Path::new("D:/Projects")), Some(Path::new("/tmp"))] {
+            assert!(!check_powershell_command_in(Some("Get-Content C:relative"), home, cwd).is_allowed(), "{cwd:?}");
+        }
+        for cwd in [None, Some(Path::new("/tmp"))] {
+            for command in [r"Get-Content \Temp\out.txt",
+                "Get-Content /Temp/out.txt"] {
+                assert!(!check_powershell_command_in(Some(command), home, cwd).is_allowed(), "{command}, {cwd:?}");
+            }
+        }
+        for command in [r"Get-Content C:\Temp\out.txt", r"Get-ChildItem C:\Projects",
+            "Get-Content c:relative", r"Get-Content \Temp\out.txt",
+            r"Get-Content FileSystem::C:\Temp\out.txt", r"Get-ChildItem \\server\share\Projects"] {
+            assert!(check_powershell_command_in(Some(command), home, Some(Path::new("C:/Temp"))).is_allowed(), "{command}");
+        }
+        assert!(check_powershell_command_in(Some(r"Get-Content \Temp\out.txt"), home,
+            Some(Path::new("D:/Projects"))).is_allowed());
+    }
+
+    #[test]
+    fn powershell_refuses_ntfs_alternate_data_streams() {
+        let home = Path::new("C:/Users/Alice/.duduclaw");
+        for target in [".mcp.json::$DATA", "notes.txt:hidden", "vault.db:secret", "notes:hidden",
+            r"C:\Temp\.mcp.json::$DATA", r"C:\Temp\notes.txt:hidden",
+            r"C:\Temp\notes:hidden\..\out.txt", r"FileSystem::C:\Temp\notes.txt:hidden"] {
+            let command = format!("Get-Content '{target}'");
+            assert!(!check_powershell_command_in(Some(&command), home, Some(Path::new("C:/Temp"))).is_allowed(), "{command}");
         }
     }
 
