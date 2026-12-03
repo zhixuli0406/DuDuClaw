@@ -233,6 +233,7 @@ export function CommandPalette() {
   const recent = useCommandPaletteStore((s) => s.recent);
 
   const status = useSystemStore((s) => s.status);
+  const orgPeopleCount = useAuthStore((s) => s.orgPeopleCount);
   const user = useAuthStore((s) => s.user);
   const deptGroups = useDeptGroups();
   const bindings = useAuthStore((s) => s.bindings);
@@ -370,6 +371,7 @@ export function CommandPalette() {
       forksExist,
       isDesktop: isTauri(),
       agentCount: agents.length,
+      orgPeopleCount,
       isAppliance,
       // X1 (2026-09-29): ⌘K must not offer a page whose whole HTTP surface the
       // operator turned off — the palette is the one way into `/manage/*` rows.
@@ -492,7 +494,7 @@ export function CommandPalette() {
         }];
 
     return [...navCommands, ...manageCommands, ...agentCommands, ...agentFileCommands, ...taskCommands, ...themeActions, ...localeActions, ...logoutAction];
-  }, [taskEntries, status?.employee_tasks, t, deptGroups, user?.role, hasOperatorAccess, forksExist, isAppliance, decisionEnabled, protectedMode, agents, tasks, isPersonal, navigate, setTheme, setLocale, logout, visibleAgentsForSearch]);
+  }, [orgPeopleCount, taskEntries, status?.employee_tasks, t, deptGroups, user?.role, hasOperatorAccess, forksExist, isAppliance, decisionEnabled, protectedMode, agents, tasks, isPersonal, navigate, setTheme, setLocale, logout, visibleAgentsForSearch]);
 
   // Empty query → recent routes first, then all commands in natural order.
   const results = useMemo<ScoredCommand[]>(() => {

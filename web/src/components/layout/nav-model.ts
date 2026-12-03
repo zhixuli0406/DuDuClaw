@@ -387,14 +387,9 @@ export const navGroups: NavGroup[] = [
       // may push down.
       { to: '/growth', icon: Trophy, label: 'nav.growth', desc: 'nav.growth.desc', ownScope: true },
       // — 低頻 tail of 公司, in importance order.
-      // D6 (09-edition-split-features.md §4): this used to be `personalHidden`
-      // — reasoning it drew the agent `reports_to` tree, not a chart of human
-      // reporting lines, so a Personal instance "shouldn't" need it. The
-      // counter-argument that won: a 1-2-agent org chart is genuinely an empty
-      // diagram no matter the edition, so `requiresData: 'org'` (progressive
-      // disclosure, same mechanism as `/forks`) is the honest fix — it shows
-      // up once there is actually something to draw, on EVERY edition.
-      { to: '/org', icon: Users2, label: 'nav.team', desc: 'nav.team.desc', minRole: 'manager', requiresData: 'org' },
+      // Enterprise discloses the combined chart with two people or three AI;
+      // Personal keeps its existing AI-only chart and three-AI threshold.
+      { to: '/org', icon: Users2, label: 'nav.team', desc: 'nav.team.desc', minRole: 'manager', requiresData: 'org', newIn: '1.87.0' },
       // AI 團隊（原「專家包」，P2-a-nav 2026-08-15）— install/manage bundled AI
       // teams. Previously `minRole: 'admin'` kept 22 ready-made industry
       // teams invisible to every non-admin viewer (design doc walkthrough 5,
@@ -495,6 +490,8 @@ export function isEmployeeSidebar(role: UserRole | undefined, isPersonal: boolea
   return role === 'employee' && !isPersonal;
 }
 
+export const EMPLOYEE_NEW_IN = ['1.80.0', '1.87.0'];
+
 /** Employee destinations; only newly available pages carry the release badge. */
 export function employeeNavItems(employeeTasks = false, taskEntries = false): NavItem[] {
   const items = [
@@ -502,11 +499,11 @@ export function employeeNavItems(employeeTasks = false, taskEntries = false): Na
     inboxEntry,
     { to: '/routines', icon: CalendarClock, label: 'nav.automations', desc: 'nav.automations.desc', ownScope: true, newIn: '1.80.0' },
     ...pickItems(['/skills', '/memory', '/world']),
-    { to: '/org', icon: Users2, label: 'nav.org', desc: 'nav.org.desc', ownScope: true, newIn: '1.80.0' },
+    { to: '/org', icon: Users2, label: 'nav.org', desc: 'nav.org.desc', ownScope: true, enterprise: true, newIn: '1.87.0' },
     ...((employeeTasks || taskEntries) ? pickItems(['/tasks', '/goals', '/responsibilities', '/foresight']) : []),
   ];
   return filterVisible(items, 'employee', false, { taskEntries }).map((item) => {
-    if (item.newIn === '1.80.0') return item;
+    if (item.newIn && EMPLOYEE_NEW_IN.includes(item.newIn)) return item;
     const { newIn: _newIn, ...existingPage } = item;
     return existingPage;
   });

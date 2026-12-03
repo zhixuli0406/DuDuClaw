@@ -307,7 +307,7 @@ describe('enterprise employee navigation', () => {
       '/', '/inbox', '/routines', '/skills', '/memory', '/world', '/org',
     ]);
     expect(employeeNavItems(false)).toEqual(employeeNavItems());
-    expect(employeeNavItems().filter(item => item.newIn).map(item => [item.to, item.newIn])).toEqual([['/routines', '1.80.0'], ['/org', '1.80.0']]);
+    expect(employeeNavItems().filter(item => item.newIn).map(item => [item.to, item.newIn])).toEqual([['/routines', '1.80.0'], ['/org', '1.87.0']]);
     expect(employeeNavItems().find((item) => item.to === '/inbox')?.badge).toBe('inbox');
   });
 
@@ -316,7 +316,7 @@ describe('enterprise employee navigation', () => {
       '/', '/inbox', '/routines', '/skills', '/memory', '/world', '/org', '/responsibilities',
     ]);
     expect(employeeNavItems(true).filter(item => ['/routines', '/org'].includes(item.to))).toHaveLength(2);
-    expect(employeeNavItems(true).filter(item => item.newIn).every(item => item.newIn === '1.80.0')).toBe(true);
+    expect(employeeNavItems(true).filter(item => item.newIn).every(item => ['1.80.0', '1.87.0'].includes(item.newIn!))).toBe(true);
   });
 
   it('applies only to employees outside the Personal edition', () => {
@@ -726,5 +726,26 @@ describe('task entry switch', () => {
   it('preserves role and edition gates while task entries are enabled', () => {
     expect(isVisible({ to: '/tasks', minRole: 'admin' }, 'employee', false, { taskEntries: true })).toBe(false);
     expect(isVisible({ to: '/goals', enterprise: true }, 'admin', true, { taskEntries: true })).toBe(false);
+  });
+});
+
+
+describe('RM-215 org navigation', () => {
+  it('retains the current org badge in the employee list and strips older pages', () => {
+    const items = employeeNavItems(true, true);
+    expect(items.find(item => item.to === '/org')?.newIn).toBe('1.87.0');
+    expect(items.find(item => item.to === '/org')?.enterprise).toBe(true);
+    expect(items.find(item => item.to === '/foresight')?.newIn).toBeUndefined();
+    expect(items.find(item => item.to === '/goals')?.newIn).toBeUndefined();
+  });
+
+  it('shares the org release badge across enterprise and personal nav lists', () => {
+    for (const personal of [false, true]) {
+      const entry = navGroupsForEdition(personal).flatMap(group => group.items).find(item => item.to === '/org')!;
+      expect(entry.newIn).toBe('1.87.0');
+      expect(isVisible(entry, 'admin', personal, { agentCount: 0, orgPeopleCount: 2 })).toBe(!personal);
+      expect(isVisible(entry, 'admin', personal, { agentCount: 2, orgPeopleCount: 2 })).toBe(!personal);
+      expect(isVisible(entry, 'admin', personal, { agentCount: 3 })).toBe(true);
+    }
   });
 });

@@ -46,6 +46,18 @@ import type {
   AutopilotUpdateFields,
 } from './autopilot-rules';
 
+export type OrgChartScope = 'own' | 'department' | 'company';
+export interface OrgChartSettings {
+  member_scope: OrgChartScope;
+  valid: boolean;
+  hash: string | null;
+}
+export interface OrgChartSettingsResult {
+  member_scope: OrgChartScope;
+  hash: string;
+  audit_recorded: boolean;
+}
+
 export type ConfirmCategory = 'mail_external' | 'mail_internal' | 'chat_on_behalf' | 'odoo_message' | 'external_api' | 'delete' | 'purchase';
 export type ConfirmMode = 'owner' | 'approver';
 export type ConfirmPolicy = Record<ConfirmCategory, ConfirmMode> & {
@@ -7805,6 +7817,11 @@ export const api = {
   },
   // Org chart editing (RM-027). Manager+: propose / pending; Admin: apply.
   org: {
+    chartSettings: {
+      get: () => client.call('org.chart_settings.get') as Promise<OrgChartSettings>,
+      set: (params: { member_scope: OrgChartScope; expected_hash: string; acknowledge_risk?: true }) =>
+        client.call('org.chart_settings.set', params) as Promise<OrgChartSettingsResult>,
+    },
     /** File a change for an Admin to approve (Manager or above). */
     proposeChange: (agentId: string, fields: OrgChangeFields, reason?: string) =>
       client.call('org.propose_change', {

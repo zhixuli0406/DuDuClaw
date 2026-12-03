@@ -535,6 +535,7 @@ export function AppSidebar() {
   const { state, isMobile } = useSidebar();
   const collapsed = state === 'collapsed' && !isMobile;
 
+  const orgPeopleCount = useAuthStore((s) => s.orgPeopleCount);
   const user = useAuthStore((s) => s.user);
   const isPersonal = useSystemStore((s) => s.status?.edition_profile) === 'personal';
   const employee = isEmployeeSidebar(user?.role, isPersonal);
@@ -587,6 +588,7 @@ export function AppSidebar() {
     forksExist,
     isDesktop: isTauri(),
     agentCount: agents.length,
+    orgPeopleCount,
     isAppliance,
     protectedMode,
   };

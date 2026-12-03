@@ -54,9 +54,8 @@ export interface Gated {
    * Progressive disclosure: hide until the named data actually exists, so
    * never-used features don't occupy nav space with dead pages. `'forks'` =
    * at least one RFC-26 fork record exists (see `useForksExist`). `'org'` =
-   * the AI-staff headcount has reached `ORG_CHART_MIN_AGENTS` (D6,
-   * 09-edition-split-features.md §4) — a 1-2-agent org chart is an empty
-   * diagram, so the entry waits for a roster worth drawing. `'appliance'`
+   * AI headcount has reached `ORG_CHART_MIN_AGENTS`, or Enterprise has
+   * at least two people (RM-215). Personal keeps the AI-only threshold. `'appliance'`
    * (WP-C, 2026-08) = the running gateway IS the DuDuClaw appliance image
    * — the overwhelming majority of installs are a plain desktop/server
    * gateway, so the 「裝置」 hardware-management page (`/device`) only earns a
@@ -100,6 +99,8 @@ export interface VisibilityContext {
    *  disclosure gate (D6). Absent/undefined counts as 0 (fail-closed: hidden
    *  until proven otherwise), matching `forksExist`'s default-hidden posture. */
   readonly agentCount?: number;
+  /** Enterprise member headcount from users.me; absent stays hidden. */
+  readonly orgPeopleCount?: number | null;
   /** True when running inside the desktop app (Tauri). */
   readonly isDesktop?: boolean;
   /** True once a `device.status` probe confirms this gateway is the
@@ -133,7 +134,8 @@ export function isVisible(
   if (item.operatorOnly && !ctx?.hasOperatorAccess) return false;
   // Progressive disclosure: hidden until the backing data exists.
   if (item.requiresData === 'forks' && !ctx?.forksExist) return false;
-  if (item.requiresData === 'org' && (ctx?.agentCount ?? 0) < ORG_CHART_MIN_AGENTS) return false;
+  if (item.requiresData === 'org' && !((ctx?.agentCount ?? 0) >= ORG_CHART_MIN_AGENTS
+    || (!isPersonal && (ctx?.orgPeopleCount ?? 0) >= 2))) return false;
   if (item.requiresData === 'appliance' && !ctx?.isAppliance) return false;
   if (item.requiresData === 'protected' && !ctx?.protectedMode) return false;
   // Operator kill switch — fail OPEN: only an explicit `false` hides the row.
