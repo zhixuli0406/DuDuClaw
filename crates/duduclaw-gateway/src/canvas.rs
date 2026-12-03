@@ -11,7 +11,8 @@
 //!    `ammonia` allowlist): every byte that reaches `canvas.db` has already
 //!    been cleaned — scripts, event handlers, iframes/objects/embeds, form
 //!    elements and non-https/data URLs never get stored. A sanitizer rejection
-//!    (oversize, empty result, post-clean overflow) rejects the whole push.
+//!    (oversize, excessive nodes/depth, empty result, post-clean overflow)
+//!    rejects the whole push.
 //! 2. **Client-side sandboxed rendering**: the dashboard renders the stored
 //!    HTML inside `<iframe srcdoc sandbox="">` — no `allow-scripts`, no
 //!    `allow-same-origin` — so even a sanitizer bypass executes nothing and
@@ -52,6 +53,12 @@ use crate::canvas_css::{self, CssDropReason};
 /// enforced post-sanitization: entity-escaping can only grow the document, and
 /// stored bytes must stay bounded too.
 pub const MAX_CANVAS_BYTES: usize = 256 * 1024;
+
+/// Parsed input nodes, excluding the synthetic fragment root (includes text/comments).
+const MAX_HTML_NODES: usize = 20_000;
+
+/// Element nesting depth, excluding the synthetic fragment root.
+const MAX_HTML_DEPTH: usize = 128;
 
 /// How many versions (including the current one) are kept per agent.
 pub const HISTORY_KEEP: usize = 5;
@@ -142,6 +149,25 @@ pub fn sanitize_canvas_html(raw: &str) -> Result<(String, SanitizeReport), Strin
     let builder = canvas_builder(Arc::clone(&inline_drops));
     let allowed_tags = builder.clone_tags();
     let fragment = scraper::Html::parse_fragment(raw);
+    // Bound work before CSS extraction and ammonia's second parse/ancestor scans.
+    // Use an explicit stack so hostile nesting cannot recurse through this check.
+    let mut stack = vec![(fragment.root_element().children(), 0usize)];
+    let mut node_count = 0usize;
+    while let Some((children, parent_depth)) = stack.last_mut() {
+        let Some(node) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        node_count += 1;
+        if node_count > MAX_HTML_NODES {
+            return Err(format!("canvas HTML has too many nodes (max {MAX_HTML_NODES})"));
+        }
+        let depth = *parent_depth + usize::from(node.value().is_element());
+        if depth > MAX_HTML_DEPTH {
+            return Err(format!("canvas HTML is too deeply nested (max {MAX_HTML_DEPTH} levels)"));
+        }
+        stack.push((node.children(), depth));
+    }
     let mut source_css = String::new();
     let mut removed_elements = BTreeMap::new();
     // This scan supplies feedback only. Ammonia's output is the body authority.
@@ -893,6 +919,63 @@ mod tests {
         let big = format!("<p>{}</p>", "字".repeat(MAX_CANVAS_BYTES / 3 + 1));
         let err = sanitize_canvas_html(&big).unwrap_err();
         assert!(err.contains("too large"), "got: {err}");
+    }
+
+    #[test]
+    fn sanitizer_accepts_depth_limit() {
+        let raw = format!("{}ok{}", "<div>".repeat(MAX_HTML_DEPTH), "</div>".repeat(MAX_HTML_DEPTH));
+        let (out, _) = sanitize_canvas_html(&raw).unwrap();
+        assert_eq!(out, format!("<div class=\"ddc-canvas\">{raw}</div>"));
+    }
+
+    #[test]
+    fn sanitizer_rejects_depth_over_limit() {
+        let depth = MAX_HTML_DEPTH + 1;
+        let raw = format!("{}ok{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        let err = sanitize_canvas_html(&raw).unwrap_err();
+        assert_eq!(err, "canvas HTML is too deeply nested (max 128 levels)");
+    }
+
+    #[test]
+    fn sanitizer_accepts_node_limit() {
+        let raw = "<br>".repeat(MAX_HTML_NODES);
+        assert!(raw.len() < MAX_CANVAS_BYTES);
+        assert!(sanitize_canvas_html(&raw).is_ok());
+    }
+
+    #[test]
+    fn sanitizer_rejects_node_over_limit() {
+        let raw = "<br>".repeat(MAX_HTML_NODES + 1);
+        assert!(raw.len() < MAX_CANVAS_BYTES);
+        let err = sanitize_canvas_html(&raw).unwrap_err();
+        assert_eq!(err, "canvas HTML has too many nodes (max 20000)");
+    }
+
+    #[test]
+    fn sanitizer_counts_comments_toward_node_limit() {
+        let raw = format!("{}<p>ok</p>", "<!--x-->".repeat(MAX_HTML_NODES));
+        assert!(raw.len() < MAX_CANVAS_BYTES);
+        let err = sanitize_canvas_html(&raw).unwrap_err();
+        assert!(err.contains("too many nodes"), "got: {err}");
+    }
+
+    #[test]
+    fn sanitizer_rejects_deep_selectedcontent() {
+        let raw = format!(
+            "{}ok{}",
+            "<div><selectedcontent>".repeat(4_000),
+            "</selectedcontent></div>".repeat(4_000),
+        );
+        assert!(raw.len() < MAX_CANVAS_BYTES);
+        let err = sanitize_canvas_html(&raw).unwrap_err();
+        assert!(err.contains("too deeply nested"), "got: {err}");
+    }
+
+    #[test]
+    fn sanitizer_accepts_normal_canvas_within_structure_limits() {
+        let raw = "<section><h1>報表</h1><p>本週完成 3 件任務 🐾</p></section>";
+        let (out, _) = sanitize_canvas_html(raw).unwrap();
+        assert_eq!(out, format!("<div class=\"ddc-canvas\">{raw}</div>"));
     }
 
     #[test]
