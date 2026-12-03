@@ -11336,6 +11336,10 @@ pub(crate) async fn scaffold_planned_agent_dir(
         return Err(DuDuClawError::Agent("Invalid planned agent id".into()));
     }
     if let Some(e) = reserved_agent_name_error(&s.name) { return Err(e); }
+    // Import owns seat admission. Refuse before publishing any directory or
+    // file, including when a deleted employee's old directory was moved away.
+    duduclaw_core::employee_incarnation::require_cleanup_complete(home, &s.name)
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
     let agent_dir = home.join("agents").join(&s.name);
     let config = files.get("agent.toml").ok_or_else(|| DuDuClawError::Agent("Missing planned settings".into()))?;
     let config = std::str::from_utf8(config).map_err(|e| DuDuClawError::Agent(e.to_string()))?;
@@ -11407,6 +11411,25 @@ pub(crate) async fn scaffold_planned_agent_dir(
 
 #[cfg(test)]
 mod planned_scaffold_tests {
+    #[tokio::test]
+    async fn import_and_scaffold_refuse_cleanup_pending_before_any_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let scaffold = super::AgentScaffold {
+            name: "pending".into(), display_name: "Pending".into(), role: "worker".into(),
+            reports_to: String::new(), icon: "X".into(), trigger: "@Pending".into(),
+            provider: duduclaw_core::types::RuntimeType::Claude, model_preferred: None, soul_body: None,
+        };
+        let files = super::scaffold_agent_files(&scaffold).unwrap();
+        duduclaw_core::employee_incarnation::mark_cleanup_pending(home.path(), "pending").unwrap();
+        assert!(super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await
+            .unwrap_err().to_string().contains("cleanup pending"));
+        assert!(super::scaffold_agent_dir(home.path(), &scaffold).await
+            .unwrap_err().to_string().contains("cleanup pending"));
+        assert!(!home.path().join("agents/pending").exists());
+        duduclaw_core::employee_incarnation::complete_cleanup(home.path(), "pending").unwrap();
+        assert!(super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await.is_ok());
+    }
+
     #[tokio::test]
     async fn initial_onboarding_profile_writer_checks_exact_published_text() {
         let home = tempfile::tempdir().unwrap();
@@ -11486,6 +11509,8 @@ pub(crate) async fn scaffold_agent_dir(
     duduclaw_gateway::handlers::config_commit::refuse_odoo_agent_widening_text_edit("", &agent_toml)
         .map_err(DuDuClawError::Agent)?;
     let admission = duduclaw_core::agent_seats::SeatAdmission::acquire_async(home).await
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    duduclaw_core::employee_incarnation::require_cleanup_complete(home, &s.name)
         .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
     let cap = duduclaw_gateway::license_runtime::agent_cap_from_disk(home).await;
     match admission.decide(cap.max, 1, None) {

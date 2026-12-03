@@ -502,6 +502,15 @@ pub(crate) async fn rescan_registry_reliably(registry: &Arc<RwLock<AgentRegistry
     false
 }
 
+/// A committed deletion must take effect even when the scan cannot complete.
+/// Caller retains the lifecycle locks so this cannot evict a new incarnation.
+pub(crate) async fn rescan_registry_after_delete(registry: &Arc<RwLock<AgentRegistry>>, agent_id: &str) -> bool {
+    registry.write().await.remove_deleted(agent_id);
+    let reloaded = rescan_registry_reliably(registry, agent_id).await;
+    if !reloaded { registry.write().await.remove_deleted(agent_id); }
+    reloaded
+}
+
 /// Run the blocking part (the advisory file lock, `users.db`, file IO) off
 /// the async worker when the runtime allows it (`block_in_place` on a
 /// multi-threaded runtime); on a current-thread runtime it runs inline. The
@@ -613,10 +622,15 @@ async fn commit_within_policy(
     let mut out = run_blocking(|| {
         commit_locked_inner(&c, render, guard, false, file_wait, odoo_access_guard, None)
     })?;
+    let deleted = c.key == FileKey::AgentToml && out.after.parse::<toml::Table>().ok()
+        .and_then(|table| table.get("agent")?.get("status")?.as_str().map(|s| s == "deleted")) == Some(true);
+    if deleted {
+        out.registry_reloaded = rescan_registry_after_delete(registry, c.agent_id).await;
+    }
     if out.unchanged {
         return Ok(out);
     }
-    out.registry_reloaded = rescan_registry_reliably(registry, c.agent_id).await;
+    if !deleted { out.registry_reloaded = rescan_registry_reliably(registry, c.agent_id).await; }
     match c.key {
         FileKey::Contract => crate::pending_agent_notice::mark_contract_changed(c.home, c.agent_id),
         FileKey::AgentToml => {}
