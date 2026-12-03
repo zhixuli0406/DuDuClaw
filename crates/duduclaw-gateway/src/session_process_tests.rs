@@ -106,7 +106,9 @@ async fn process_json_rechecks_redaction_after_waiting_for_database_lock() {
     mgr.get_or_create(sid, "worker").await.unwrap();
     mgr.append_message(sid, "assistant", "answer", 1).await.unwrap();
     let id = mgr.webchat_history(sid).await.unwrap()[0].id;
-    let lock = mgr.acquire().await;
+    // acquire() can use any connection; exhaust the pool to force the wait.
+    let mut locks = Vec::new();
+    for _ in 0..mgr.pool.len() { locks.push(mgr.acquire().await); }
     let called = std::cell::Cell::new(false);
     let write = mgr.set_message_process_checked(sid, id, "{}", || {
         called.set(true);
@@ -121,7 +123,7 @@ async fn process_json_rechecks_redaction_after_waiting_for_database_lock() {
     assert!(!called.get());
     std::fs::write(home.path().join("config.toml"), "[redaction]\nenabled=true").unwrap();
     crate::redaction_sources::set_current(home.path(), crate::redaction_sources::RedactionState::Poisoned);
-    drop(lock);
+    drop(locks);
     assert!(!write.await.unwrap());
     assert!(called.get());
     assert!(mgr.webchat_history(sid).await.unwrap()[0].process_json.is_none());

@@ -174,6 +174,13 @@ async fn chat_sessions_history_refuses_ambiguous_and_cross_employee_tokens() {
     assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
     manager.vault().insert_mapping_with_scope(token, HISTORY_ORIGINAL, "another-agent", None,
         "EMAIL", "history-test", &duduclaw_redaction::RestoreScope::Owner, true, 24, "organization").unwrap();
+    // Changing an existing token's authenticated scope is a collision, not an upgrade.
+    assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
+    let organization_token = "<REDACT:EMAIL:fedcba9876543210fedcba9876543210>";
+    manager.vault().insert_mapping_with_scope(organization_token, HISTORY_ORIGINAL, "another-agent", None,
+        "EMAIL", "history-test", &duduclaw_redaction::RestoreScope::Owner, true, 24, "organization").unwrap();
+    f.sessions.acquire().await.execute("UPDATE session_messages SET content=?1 WHERE session_id=?2",
+        params![organization_token, WEB]).unwrap();
     assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_ORIGINAL);
 }
 
@@ -219,6 +226,10 @@ async fn chat_sessions_history_missing_expired_and_scope_denied_mappings_stay_ma
         (duduclaw_redaction::RestoreScope::Owner, -1),
         (duduclaw_redaction::RestoreScope::AnyScope { scope: "RestrictedRead".into() }, 24),
     ] {
+        // Start with no seed mapping: reinsertion preserves the first policy
+        // and renews expiry with MAX, so it cannot create either negative case.
+        rusqlite::Connection::open(&manager.paths().vault_db).unwrap()
+            .execute("DELETE FROM redaction_mappings", []).unwrap();
         manager.vault().insert_mapping(HISTORY_TOKEN, HISTORY_ORIGINAL, "sales", Some(WEB),
             "EMAIL", "history-test", &scope, false, ttl).unwrap();
         assert_eq!(history(&f, WEB).await["messages"][0]["content"], HISTORY_MASK);
@@ -541,7 +552,9 @@ async fn process_history_personal_answerer_ownership_rechecked_before_return() {
             &f.user, WEB, "sales", Some(&raw), None, true).await.unwrap();
         let other = f.db.create_user("new-owner@test.invalid", "Other", "Test-Password-12345", UserRole::Employee).unwrap();
         let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+        // Simulate an out-of-band mirror change past the immutable-owner guard.
         // Keep the old binding: the Personal gate must override it, including Admin.
+        conn.execute_batch("DROP TRIGGER isolation_personal_agents_no_update").unwrap();
         conn.execute("UPDATE isolation_personal_agents SET owner_user_id=?1 WHERE agent_name='helper'", [&other.id]).unwrap();
         let mut messages = vec![json!({"content":"answer","process":projected})];
         f.handler.recheck_history_processes(&f.user, &mut messages, &[(0, agent, mode)], None, true).await;

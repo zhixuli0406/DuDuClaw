@@ -1063,12 +1063,11 @@ mod goal_decide_revision_tests {
                 let mut row = TaskRow::new("goal".into(), "Goal".into(), String::new(), "normal".into(), "sales".into(), "system".into());
                 row.goal_mode = true;
                 row.status = if action == "continue" { "done" } else { "needs_human" }.into();
-                if action == "answer" {
-                    row.pause_reason = Some("awaiting_reply".into());
-                    row.pending_question_json = Some(json!({"question":"Which?", "options":[],
-                        "asked_at":chrono::Utc::now(), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}).to_string());
-                }
+                if action == "answer" { row.status = "in_progress".into(); }
                 store.insert_task(&row).await.unwrap();
+                if action == "answer" {
+                    store.ask_goal_question("goal", "sales", "Which?", &[], 3600, chrono::Utc::now()).await.unwrap();
+                }
                 let before = task_row_to_json(&store.get_task("goal").await.unwrap().unwrap());
                 let mut params = json!({"task_id":"goal", "action":action, "message":"Follow up", "answer":"Monthly"});
                 match mode {

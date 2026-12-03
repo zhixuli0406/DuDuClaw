@@ -17,9 +17,24 @@ struct Receipt {
 }
 
 fn database(home: &Path, create: bool) -> Result<Connection, String> {
-    let flags = if create { rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE }
-        else { rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY };
-    let db = Connection::open_with_flags(home.join("goal_card_receipts.db"),
+    if !create {
+        return crate::review_evidence::audience::readonly_db(&home.join("goal_card_receipts.db"))
+            .map_err(|_| REFUSED.into());
+    }
+    // Resolve parent aliases (including macOS /var) without following a database
+    // or SQLite sidecar symlink. Keep NOFOLLOW on the final open as well.
+    let home = std::fs::canonicalize(home).map_err(|_| REFUSED)?;
+    let path = home.join("goal_card_receipts.db");
+    for name in ["goal_card_receipts.db", "goal_card_receipts.db-wal", "goal_card_receipts.db-shm"] {
+        match std::fs::symlink_metadata(home.join(name)) {
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => return Err(REFUSED.into()),
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(REFUSED.into()),
+        }
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+    let db = Connection::open_with_flags(path,
         flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|_| REFUSED)?;
     if create {
         db.execute_batch("CREATE TABLE IF NOT EXISTS goal_cards (
@@ -258,6 +273,24 @@ pub(crate) fn validate_note(note: &str) -> Result<&str, String> {
 mod tests {
     use super::*;
     use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_database_resolves_parent_alias_but_refuses_file_symlinks() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let alias_root = tempfile::tempdir().unwrap();
+        let alias = alias_root.path().join("home");
+        symlink(home.path(), &alias).unwrap();
+        database(&alias, true).unwrap();
+        database(&alias, false).unwrap();
+        for name in ["goal_card_receipts.db", "goal_card_receipts.db-wal", "goal_card_receipts.db-shm"] {
+            let refused_home = tempfile::tempdir().unwrap();
+            symlink(home.path().join("goal_card_receipts.db"), refused_home.path().join(name)).unwrap();
+            assert!(database(refused_home.path(), true).is_err(), "{name}");
+            assert!(database(refused_home.path(), false).is_err(), "{name}");
+        }
+    }
 
     async fn fixture() -> (tempfile::TempDir, TaskStore, String, String) {
         let home = tempfile::tempdir().unwrap();
