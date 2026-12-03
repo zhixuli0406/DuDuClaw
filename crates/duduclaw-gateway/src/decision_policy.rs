@@ -430,10 +430,7 @@ impl DecisionStore {
         } else {
             JointRiskScreenChoice::NoCandidate
         };
-        let screen_engine_sha256 = format!(
-            "{:x}",
-            Sha256::digest(include_str!("decision_policy.rs").as_bytes())
-        );
+        let screen_engine_sha256 = crate::source_fingerprints::POLICY_SHA256.to_owned();
         let mut report = JointRiskScreenReport {
             status: "exploratory_review_screen".into(),
             replay_hash: String::new(),
