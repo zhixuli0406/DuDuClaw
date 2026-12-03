@@ -97,7 +97,7 @@ mod redaction_keys {
         let mut ctx = context();
         ctx.role = UserRole::Employee;
         let proof = MigrationConfirmationSession { verified_at: 1000, csrf: [7; 32] };
-        assert!(authorize_rotation(&ctx, Some(&proof), &json!({"step_up_csrf": [7; 32].to_vec()}), 1000).is_err());
+        assert!(authorize_rotation(&ctx, Some(&proof), &json!({"step_up_csrf": ([7u8; 32].to_vec())}), 1000).is_err());
     }
 
     #[test]
@@ -106,10 +106,10 @@ mod redaction_keys {
         let proof = MigrationConfirmationSession { verified_at: 1000, csrf: [7; 32] };
         assert!(authorize_rotation(&ctx, Some(&proof), &json!({}), 1000).is_err());
         assert!(authorize_rotation(&ctx, Some(&proof), &json!({"step_up_csrf": true}), 1000).is_err());
-        let params = json!({"step_up_csrf": [7; 32].to_vec()});
+        let params = json!({"step_up_csrf": ([7u8; 32].to_vec())});
         assert!(authorize_rotation(&ctx, None, &params, 1000).is_err());
         assert!(authorize_rotation(&ctx, Some(&proof), &params, 1301).is_err());
-        assert!(authorize_rotation(&ctx, Some(&proof), &json!({"step_up_csrf": [8; 32].to_vec()}), 1000).is_err());
+        assert!(authorize_rotation(&ctx, Some(&proof), &json!({"step_up_csrf": ([8u8; 32].to_vec())}), 1000).is_err());
         assert!(authorize_rotation(&ctx, Some(&proof), &params, 1000).is_ok());
     }
 
