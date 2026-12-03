@@ -90,8 +90,8 @@ pub(crate) const APPROVALS_V187_OWNER_EDIT: &str = concat!(include_str!("approva
     include_str!("approvals-owner-decisions-v187.sql"),
     include_str!("approvals-turn-origins-v187.sql"),
     include_str!("approvals-owner-edit-replies-v187.sql"));
-// L1-B5 MIME/incarnation bindings are local authority and are never imported.
-pub(crate) const APPROVALS_V187_B5: &str = concat!(include_str!("approvals-v186.sql"),
+// L1-B5 MIME/incarnation bindings and L1-B4 receipt proofs are local authority, never imported.
+pub(crate) const APPROVALS_V187_SECURITY: &str = concat!(include_str!("approvals-v186.sql"),
     "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n",
     include_str!("approvals-standing-send-v187.sql"),
     include_str!("approvals-owner-decisions-v187.sql"),
@@ -123,8 +123,9 @@ pub(crate) const TASKS_V187_UPGRADED: &str = concat!(include_str!("tasks-v181.sq
     include_str!("tasks-employee-created-v186.sql"),
     "ALTER TABLE tasks ADD COLUMN source_turn_id TEXT;\n",
     "ALTER TABLE tasks ADD COLUMN pending_question_json TEXT;\n");
-pub(crate) const USERS_V187_W5: &str = concat!(include_str!("users-v187.sql"),
-    include_str!("users-incarnation-v187.sql"));
+pub(crate) const USERS_V187_SECURITY: &str = concat!(include_str!("users-v187.sql"),
+    include_str!("users-incarnation-v187.sql"),
+    "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n");
 pub(crate) const SESSION_V187_W5: &str = concat!(include_str!("session-v187.sql"),
     include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
     include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"));
@@ -267,7 +268,7 @@ static APPROVALS: [Catalog; 9] = [Catalog::new(SchemaVersion::V1793, APPROVALS_V
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187, label: "v1.87" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_W6, label: "v1.87 wave-6" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_OWNER_EDIT, label: "v1.87 owner edit replies" },
-    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_B5, label: "v1.87 standing send B5" }];
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_SECURITY, label: "v1.87 security fixes" }];
 // Recovery state is fingerprinted for schema inventory, never imported or replayed.
 const GOOGLECHAT_INBOX_V182: &str = include_str!("googlechat-inbox-v182.sql");
 const GOOGLECHAT_INBOX_V183_V1: &str = concat!(include_str!("googlechat-inbox-v182.sql"), include_str!("googlechat-placeholders-v183.sql"));
@@ -285,7 +286,7 @@ static GOOGLECHAT_INBOX: [Catalog; 3] = [
 static USERS: [Catalog; 3] = [
     Catalog::new(SchemaVersion::V1793, include_str!("users-v1793.sql")),
     Catalog { version: SchemaVersion::V1793, sql: include_str!("users-v187.sql"), label: "v1.87" },
-    Catalog { version: SchemaVersion::V1793, sql: USERS_V187_W5, label: "v1.87 wave-5" },
+    Catalog { version: SchemaVersion::V1793, sql: USERS_V187_SECURITY, label: "v1.87 security fixes" },
 ];
 fn catalogs(store: Store) -> &'static [Catalog] {
     match store {
