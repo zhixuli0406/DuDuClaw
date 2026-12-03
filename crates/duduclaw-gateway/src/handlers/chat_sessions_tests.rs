@@ -283,6 +283,8 @@ async fn process_history_rpc_bad_json_preserves_row_and_valid_process_is_project
 async fn process_history_personal_employee_gate_refuses_whole_transcript() {
     let f = fixture(false).await;
     let other = f.db.create_user("other@test.invalid","Other","Test-Password-12345",UserRole::Employee).unwrap();
+    // Remove the fixture's shared binding before assigning another user's personal employee.
+    f.db.unbind_agent(&f.user.user_id, "sales").unwrap();
     crate::personal_visibility::tests::record_personal(f.home.path(), "sales", &other.id);
     f.sessions.acquire().await.execute("INSERT INTO session_messages(session_id,role,content,timestamp,process_json)
         VALUES (?1,'assistant','private answer',?2,?3)",params![WEB,AFTER,process_fixture().to_string()]).unwrap();
