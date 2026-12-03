@@ -18,6 +18,7 @@ pub struct RegexRule {
     spec: RuleSpec,
     compiled: Regex,
     has_value_capture: bool,
+    value_starts_at_match: bool,
     overlap_width: Option<usize>,
 }
 
@@ -56,7 +57,12 @@ impl RegexRule {
         // candidate. Greedy/unbounded matches always advance to their end.
         let overlap_width = hir.properties().maximum_len().filter(|n| *n <= 256);
         let has_value_capture = compiled.capture_names().any(|name| name == Some("v"));
-        Ok(RegexRule { spec, compiled, has_value_capture, overlap_width })
+        // Only skip blocked start positions when the value is statically
+        // known to start with the whole match. Context before `v` must still
+        // be searched; its boundary is checked at the capture, not the context.
+        let value_starts_at_match = !has_value_capture || matches!(hir.kind(),
+            regex_syntax::hir::HirKind::Capture(capture) if capture.name.as_deref() == Some("v"));
+        Ok(RegexRule { spec, compiled, has_value_capture, value_starts_at_match, overlap_width })
     }
 
     fn accepted<'h>(&self, captures: &regex::Captures<'h>, text: &str) -> Option<regex::Match<'h>> {
@@ -130,54 +136,40 @@ impl Rule for RegexRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, text: &str) -> Vec<Match> {
-        // Legacy disclosure callers cannot return errors: cover the whole
-        // input on exhaustion. Model-bound callers use the fallible method.
+    fn match_text(&self, text: &str) -> Result<Vec<Match>> {
         self.match_text_checked(text, &mut crate::rules::ScanBudget::default())
-            .unwrap_or_else(|_| vec![Match { start: 0, end: text.len(), original: text.into() }])
     }
 
     fn match_text_checked(&self, text: &str, budget: &mut crate::rules::ScanBudget) -> Result<Vec<Match>> {
         let mut matches = Vec::new();
-        let mut captures = self.compiled.captures_iter(text);
-        let mut searched_to = 0;
-        let mut covered_to = 0;
+        let mut offset = 0;
         loop {
-            // Bound regex iteration's own worst-case work before each search.
-            budget.search(text.len() - searched_to)?;
-            let Some(candidate) = captures.next() else { break; };
+            // Charge the entire suffix before searching, including retries.
+            // Keep the original haystack so anchors and capture byte offsets
+            // retain their meaning. Every branch advances the cursor.
+            budget.search(text.len() - offset)?;
+            let Some(candidate) = self.compiled.captures_at(text, offset) else { break; };
             budget.candidate()?;
             let whole = candidate.get(0).expect("regex captures include the whole match");
-            searched_to = whole.end();
-            if whole.start() < covered_to { continue; }
             if let Some(m) = self.accepted(&candidate, text) {
                 matches.push(Match { start: m.start(), end: m.end(), original: m.as_str().to_owned() });
-                covered_to = whole.end();
+                offset = whole.end();
                 continue;
             }
-            let Some(width) = self.overlap_width else { continue; };
-            // Preserve useful short overlaps (for example a year preceding a
-            // card). Retry only inside this candidate, with at most 256 extra
-            // bytes of lookahead, never the remaining payload suffix.
-            let mut window_end = whole.end().saturating_add(width).min(text.len());
-            while !text.is_char_boundary(window_end) { window_end -= 1; }
-            let window = text.get(..window_end).expect("window ends at a char boundary");
-            let mut offset = whole.start();
+            offset = whole.end();
+            if self.overlap_width.is_none() { continue; }
+            // Retry short rejected candidates from the next Unicode scalar,
+            // as before the bounded-scan rewrite. Do not spend overlap budget
+            // on starts whose left boundary already makes a match impossible.
+            // This walk is bounded by the pattern's <=256-byte maximum width.
+            offset = whole.start();
             while let Some(ch) = text.get(offset..).and_then(|s| s.chars().next()) {
                 offset += ch.len_utf8();
                 if offset >= whole.end() { break; }
-                budget.overlap()?;
-                budget.search(window_end - offset)?;
-                let Some(retry) = self.compiled.captures_at(window, offset) else { break; };
-                let retry_whole = retry.get(0).expect("regex captures include the whole match");
-                if retry_whole.start() >= whole.end() { break; }
-                budget.candidate()?;
-                if let Some(m) = self.accepted(&retry, text) {
-                    matches.push(Match { start: m.start(), end: m.end(), original: m.as_str().to_owned() });
-                    covered_to = retry_whole.end();
+                if !self.value_starts_at_match || !blocks_boundary(self.spec.boundary, ch) {
+                    budget.overlap()?;
                     break;
                 }
-                offset = retry_whole.start();
             }
         }
         Ok(matches)
@@ -219,7 +211,30 @@ mod tests {
     #[test]
     fn match_budget_overflow_is_an_error() {
         let rule = configured("a", "");
-        assert!(rule.match_text_checked(&"a".repeat(4097), &mut crate::rules::ScanBudget::default()).is_err());
+        let text = "a".repeat(4097);
+        assert!(rule.match_text_checked(&text, &mut crate::rules::ScanBudget::default()).is_err());
+        assert!(rule.match_text(&text).is_err());
+    }
+
+    #[test]
+    fn rejected_overlaps_still_exhaust_the_original_budget() {
+        let rule = configured("aa", "checksum = 'luhn'");
+        let error = rule.match_text(&"a".repeat(35)).unwrap_err();
+        assert!(error.to_string().contains("overlap budget"));
+    }
+
+    #[test]
+    fn overlap_scan_resumes_after_the_accepted_match() {
+        let rule = configured(r"\d{2} ?\d{2}", "boundary = 'digit'");
+        let text = "前123 45 67 89 01後";
+        let hits = rule.match_text_checked(text, &mut crate::rules::ScanBudget::default()).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.original.as_str()).collect::<Vec<_>>(),
+            vec!["45 67", "89 01"]);
+        for (hit, value) in hits.iter().zip(["45 67", "89 01"]) {
+            let start = text.find(value).unwrap();
+            assert_eq!((hit.start, hit.end), (start, start + value.len()));
+            assert_eq!(text.get(hit.start..hit.end), Some(value));
+        }
     }
 
     fn configured(pattern: &str, options: &str) -> RegexRule {
@@ -230,7 +245,7 @@ mod tests {
     }
 
     fn assert_value(rule: &RegexRule, text: &str, value: &str) {
-        let hits = rule.match_text(text);
+        let hits = rule.match_text(text).unwrap();
         assert_eq!(hits.len(), 1, "{text}");
         assert_eq!(hits[0].original, value);
         let start = text.find(value).unwrap();
@@ -248,9 +263,9 @@ mod tests {
     #[test]
     fn missing_named_value_never_falls_back_to_whole_match() {
         let rule = configured(r"(?P<v>\d+)|SECRET", "");
-        assert!(rule.match_text("SECRET").is_empty());
+        assert!(rule.match_text("SECRET").unwrap().is_empty());
         let empty = configured(r"prefix(?P<v>\d*)", "");
-        assert!(empty.match_text("prefix").is_empty());
+        assert!(empty.match_text("prefix").unwrap().is_empty());
     }
 
     #[test]
@@ -258,7 +273,7 @@ mod tests {
         let rule = configured(r"[A-Z][12]\d{8}", "boundary = \"alnum\"");
         assert_value(&rule, "身分證A123456789。", "A123456789");
         for text in ["XA123456789", "A1234567890", "aA123456789", "A123456789z"] {
-            assert!(rule.match_text(text).is_empty(), "{text}");
+            assert!(rule.match_text(text).unwrap().is_empty(), "{text}");
         }
     }
 
@@ -272,8 +287,8 @@ mod tests {
     fn international_mobile_includes_plus() {
         let rule = configured(r"(?:\+?886[-\s]?0?|0)9\d{2}[-\s]?\d{3}[-\s]?\d{3}", "boundary = \"digit\"");
         assert_value(&rule, "手機+886912345678。", "+886912345678");
-        assert_eq!(rule.match_text("0912345678,0923456789").len(), 2);
-        assert!(rule.match_text("109123456789").is_empty());
+        assert_eq!(rule.match_text("0912345678,0923456789").unwrap().len(), 2);
+        assert!(rule.match_text("109123456789").unwrap().is_empty());
     }
 
     #[test]
@@ -297,7 +312,7 @@ mod tests {
             ("統編12345678。", "12345678", "TW_BIZ_ID", "統編[VALUE]。"),
             ("+886912345678", "+886912345678", "TW_MOBILE", "[VALUE]"),
         ] {
-            let hits = engine.apply(text, &crate::source::Source::CronContext);
+            let hits = engine.apply(text, &crate::source::Source::CronContext).unwrap();
             assert_eq!(hits.len(), 1, "{text}");
             let hit = &hits[0];
             assert_eq!(hit.rule.category(), category);
@@ -312,11 +327,11 @@ mod tests {
     fn digit_boundary_checks_value_not_consumed_context() {
         let rule = configured(r".(?P<v>\d{8}).", "boundary = \"digit\"");
         assert_value(&rule, "編12345678。", "12345678");
-        assert!(rule.match_text("1123456789").is_empty());
+        assert!(rule.match_text("1123456789").unwrap().is_empty());
         let rule = configured(r"\d{8}", "boundary = \"digit\"");
         assert_value(&rule, "A12345678z", "12345678");
-        assert_eq!(rule.match_text("12345678,87654321").len(), 2);
-        assert!(rule.match_text("123456789").is_empty());
+        assert_eq!(rule.match_text("12345678,87654321").unwrap().len(), 2);
+        assert!(rule.match_text("123456789").unwrap().is_empty());
     }
 
     #[test]
@@ -325,12 +340,12 @@ mod tests {
         for value in ["4111111111111111", "4111-1111-1111-1111", "4111 1111 1111 1111"] {
             assert_value(&rule, value, value);
         }
-        assert!(rule.match_text("4111111111111112").is_empty());
+        assert!(rule.match_text("4111111111111112").unwrap().is_empty());
         let labeled = configured(r"卡號(?P<v>[0-9-]+)。", "checksum = 'luhn'\nboundary = 'digit'");
         assert_value(&labeled, "卡號4111-1111-1111-1111。", "4111-1111-1111-1111");
         let rule = configured(r".+", "checksum = \"luhn\"");
         for value in ["0", "---", "4111111111111111x"] {
-            assert!(rule.match_text(value).is_empty(), "{value}");
+            assert!(rule.match_text(value).unwrap().is_empty(), "{value}");
         }
     }
 
@@ -341,7 +356,7 @@ mod tests {
         assert_value(&rule, "🙂2026 4111 1111 1111 1111", "4111 1111 1111 1111");
         assert_value(&rule, "２０２６ ４１１１ １１１１ １１１１ １１１１", "４１１１ １１１１ １１１１ １１１１");
         for text in ["１4111111111111111", "4111111111111111１", "١4111111111111111"] {
-            assert!(rule.match_text(text).is_empty(), "{text}");
+            assert!(rule.match_text(text).unwrap().is_empty(), "{text}");
         }
         // A rejected boundary match must not consume the next bounded value.
         let bounded = configured(r"\d{2} ?\d{2}", "boundary = 'digit'");
@@ -386,7 +401,7 @@ mod tests {
     #[test]
     fn compile_then_match_email() {
         let rule = RegexRule::compile(email_spec()).unwrap();
-        let hits = rule.match_text("ping alice@acme.com and bob@example.org plz");
+        let hits = rule.match_text("ping alice@acme.com and bob@example.org plz").unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].original, "alice@acme.com");
         assert_eq!(hits[1].original, "bob@example.org");
@@ -395,7 +410,7 @@ mod tests {
     #[test]
     fn empty_text_yields_no_matches() {
         let rule = RegexRule::compile(email_spec()).unwrap();
-        assert!(rule.match_text("").is_empty());
+        assert!(rule.match_text("").unwrap().is_empty());
     }
 
     #[test]
@@ -458,10 +473,10 @@ mod tests {
             kind: RuleKind::Regex { pattern: r"[A-Z][12]\d{8}".into() },
         };
         let rule = RegexRule::compile(spec).unwrap();
-        assert_eq!(rule.match_text("A123456789").len(), 1);
+        assert_eq!(rule.match_text("A123456789").unwrap().len(), 1);
         // Z987654321 doesn't match (second char must be 1 or 2). B299999999 does.
-        assert_eq!(rule.match_text("Z987654321 plus B299999999").len(), 1);
-        assert_eq!(rule.match_text("A123456789 and B299999999").len(), 2);
-        assert!(rule.match_text("no id here").is_empty());
+        assert_eq!(rule.match_text("Z987654321 plus B299999999").unwrap().len(), 1);
+        assert_eq!(rule.match_text("A123456789 and B299999999").unwrap().len(), 2);
+        assert!(rule.match_text("no id here").unwrap().is_empty());
     }
 }

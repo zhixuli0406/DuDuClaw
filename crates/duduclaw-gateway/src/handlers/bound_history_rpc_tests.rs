@@ -111,13 +111,17 @@ async fn foreign_groups_and_discord_stay_masked_and_manager_classification_stays
 
 #[tokio::test]
 async fn reassignment_revokes_old_handle_and_inflight_binding_proof() {
-    let f = fixture().await;
+    let mut f = fixture().await;
     let handle = history(&f, ID).await["session_id"].as_str().unwrap().to_owned();
     let proof = OwnChannels::load(f.home.path(), &f.reader).unwrap();
     let other = f.db.create_user("other@test.invalid", "Other", "Test-Password-12345", UserRole::Employee).unwrap();
     f.db.unbind_channel_identity("telegram", "123").unwrap();
     f.db.bind_channel_identity(&other.id, "telegram", "123", true).unwrap();
     assert_eq!(proof.recheck(f.home.path(), &f.reader).unwrap_err(), "history authority changed; refresh");
+    assert_eq!(denied(f.handler.handle_chat_sessions_history(json!({"session_id":handle}), &f.reader).await),
+        "session not found");
+    // A new login can resolve the routing handle but cannot recover own-channel access.
+    f.reader = f.db.live_user_context(&f.reader.user_id).unwrap().unwrap();
     let result = history(&f, &handle).await;
     assert_eq!(result["privacy_mode"], "masked");
     assert!(!result.to_string().contains("0912-345-678"));

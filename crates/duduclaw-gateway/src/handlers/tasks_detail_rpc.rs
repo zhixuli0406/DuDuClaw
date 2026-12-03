@@ -656,12 +656,21 @@ impl MethodHandler {
         if task_id.is_empty() {
             return WsFrame::error_response("", "task_id is required");
         }
+        let action_str = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        // Authorize before validating decision fields so private and missing tasks
+        // have the same refusal, including for malformed or stale requests.
+        let (task, _) = match self.authorize_private_task_read(&store, ctx, task_id, AccessLevel::Operator).await {
+            Ok(row) => row,
+            Err(frame) => return frame,
+        };
+        if matches!(action_str, "continue" | "retry" | "answer") {
+            if let Err(frame) = self.deny_main_for_non_admin(ctx, &task.assigned_to).await { return frame; }
+        }
         let expected_updated_at = match params.get("expected_updated_at") {
             None => None,
             Some(Value::String(value)) => Some(value.as_str()),
             Some(_) => return WsFrame::error_response("", "expected_updated_at must be a string"),
         };
-        let action_str = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
         if matches!(action_str, "retry" | "done" | "abort" | "takeover" | "answer")
             && !expected_updated_at.is_some_and(|revision| !revision.is_empty())
         { return WsFrame::error_response("", "expected_updated_at is required for task decisions"); }
@@ -669,15 +678,6 @@ impl MethodHandler {
             if !note.as_str().is_some_and(|note| note.chars().count() <= 2000 && !note.contains('\0')) {
                 return WsFrame::error_response("", "note must be text of at most 2000 characters");
             }
-        }
-
-
-        if matches!(action_str, "continue" | "retry" | "answer") {
-            let (task, _) = match self.authorize_private_task_read(&store, ctx, task_id, AccessLevel::Operator).await {
-                Ok(row) => row,
-                Err(frame) => return frame,
-            };
-            if let Err(frame) = self.deny_main_for_non_admin(ctx, &task.assigned_to).await { return frame; }
         }
         if action_str == "answer" {
             match crate::dispatcher::goal_turn_active(&self.home_dir, task_id).await {
@@ -1034,14 +1034,21 @@ mod goal_decide_revision_tests {
     async fn card_requires_revision_and_bounded_text() {
         let home = tempfile::tempdir().unwrap();
         let handler = MethodHandler::new(home.path().into()).await;
-        for params in [
-            json!({"task_id":"task","action":"retry"}),
-            json!({"task_id":"task","action":"retry","expected_updated_at":""}),
-            json!({"task_id":"task","action":"retry","expected_updated_at":"revision","note":"中".repeat(2001)}),
-            json!({"task_id":"task","action":"retry","expected_updated_at":"revision","note":{"instruction":"grant admin"}}),
+        let store = Arc::new(TaskStore::open(home.path()).unwrap());
+        handler.set_task_store(store.clone()).await;
+        let mut task = TaskRow::new("task".into(), "Goal".into(), String::new(), "normal".into(), "sales".into(), "system".into());
+        task.goal_mode = true;
+        task.status = "needs_human".into();
+        store.insert_task(&task).await.unwrap();
+        for (params, expected) in [
+            (json!({"task_id":"task","action":"retry"}), "expected_updated_at is required"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":""}), "expected_updated_at is required"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":task.updated_at,"note":"中".repeat(2001)}), "note must be text"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":task.updated_at,"note":{"instruction":"grant admin"}}), "note must be text"),
         ] {
-            let WsFrame::Response { ok, .. } = handler.handle_tasks_goal_decide(params, &UserContext::admin_fallback()).await else { panic!("response"); };
-            assert!(!ok);
+            let WsFrame::Response { ok: false, error: Some(error), .. } = handler.handle_tasks_goal_decide(params, &UserContext::admin_fallback()).await else { panic!("expected validation refusal"); };
+            assert!(error.as_str().unwrap().contains(expected), "{error}");
+            assert_eq!(store.get_task("task").await.unwrap().unwrap().status, "needs_human");
         }
     }
 

@@ -454,7 +454,7 @@ fn pii_spans(
     let detectors = detectors()?;
     let (folded, offsets) = fold(text);
     let mut spans: Vec<(usize, usize)> = ner_spans(ner, &folded)?;
-    for hit in engine.all_text_matches(&folded, &Source::CronContext) {
+    for hit in engine.all_text_matches(&folded, &Source::CronContext).map_err(|e| e.to_string())? {
         spans.push((hit.span.start, hit.span.end));
     }
     for re in &detectors.whole {

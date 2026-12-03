@@ -197,13 +197,13 @@ impl ViewMasker {
         render(rows, labels, agent, Some(self))
     }
 
-    fn matches(&self, text: &str) -> Vec<duduclaw_redaction::engine::MatchedSpan> {
+    fn matches(&self, text: &str) -> Result<Vec<duduclaw_redaction::engine::MatchedSpan>, String> {
         let mut hits = self.engine.all_text_matches(
             text,
             &Source::ToolResult {
                 tool_name: "team_history".into(),
             },
-        );
+        ).map_err(|e| e.to_string())?;
         // Config maps and identity dictionaries need not iterate in a stable
         // order. Equal-priority labels must still be identical on refresh;
         // never use the freshly salted value digest as a tie-breaker.
@@ -214,12 +214,12 @@ impl ViewMasker {
                 .then_with(|| a.rule.id().cmp(b.rule.id()))
                 .then_with(|| b.span.end.cmp(&a.span.end))
         });
-        hits
+        Ok(hits)
     }
 
     fn spans(&self, text: &str, salt: &[u8; 32]) -> Result<Vec<SensitiveSpan>, String> {
         let mut spans: Vec<_> = self
-            .matches(text)
+            .matches(text)?
             .into_iter()
             .map(|m| {
                 let cat = category(m.rule.category()).to_string();

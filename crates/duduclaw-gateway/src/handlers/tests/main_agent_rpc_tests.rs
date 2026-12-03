@@ -99,8 +99,9 @@ async fn work_admission_fails_closed_for_unreadable_and_malformed_config() {
             refused(f.handler.handle(method, params, &f.employee).await);
         }
         refused(f.handler.handle("tasks.skill_assign", json!({"skill_name": SKILL}), &f.employee).await);
+        let store = TaskStore::open(&f.home).unwrap();
         for action in ["retry", "continue"] {
-            refused(f.handler.handle("tasks.goal_decide", json!({"task_id": "existing-normal", "action": action, "message": "Continue this work"}), &f.employee).await);
+            refused(f.handler.handle("tasks.goal_decide", json!({"task_id": "existing-normal", "expected_updated_at": store.get_task("existing-normal").await.unwrap().unwrap().updated_at, "action": action, "message": "Continue this work"}), &f.employee).await);
         }
         refused(f.handler.handle("tasks.steer", json!({"task_id": "existing-normal", "body": "Prepare a report", "client_request_id": "unreadable-direction"}), &f.employee).await);
     }
@@ -149,14 +150,19 @@ async fn existing_main_work_cannot_be_retried_continued_or_steered() {
             let status = if action == "retry" { "needs_human" } else { "done" };
             store.update_task("existing-main", &json!({"status": status})).await.unwrap();
             store.update_task("existing-normal", &json!({"status": status})).await.unwrap();
-            refused(f.handler.handle("tasks.goal_decide", json!({"task_id": "existing-main", "action": action, "message": "Continue this work"}), &f.employee).await);
+            for revision in [None, Some(json!(42))] {
+                let mut params = json!({"task_id":"existing-main", "action":action, "message":"Continue this work"});
+                if let Some(revision) = revision { params["expected_updated_at"] = revision; }
+                refused(f.handler.handle("tasks.goal_decide", params, &f.employee).await);
+            }
+            refused(f.handler.handle("tasks.goal_decide", json!({"task_id": "existing-main", "expected_updated_at": store.get_task("existing-main").await.unwrap().unwrap().updated_at, "action": action, "message": "Continue this work"}), &f.employee).await);
             assert_eq!(store.get_task("existing-main").await.unwrap().unwrap().status, status);
-            ok(f.handler.handle("tasks.goal_decide", json!({"task_id": "existing-normal", "action": action, "message": "Continue this work"}), &f.employee).await);
+            ok(f.handler.handle("tasks.goal_decide", json!({"task_id": "existing-normal", "expected_updated_at": store.get_task("existing-normal").await.unwrap().unwrap().updated_at, "action": action, "message": "Continue this work"}), &f.employee).await);
             assert_eq!(store.get_task("existing-normal").await.unwrap().unwrap().status, "pending");
             let fallback = UserContext::admin_fallback();
             for ctx in [&f.admin, &fallback] {
                 store.update_task("existing-main", &json!({"status": status})).await.unwrap();
-                ok(f.handler.handle("tasks.goal_decide", json!({"task_id": "existing-main", "action": action, "message": "Continue this work"}), ctx).await);
+                ok(f.handler.handle("tasks.goal_decide", json!({"task_id": "existing-main", "expected_updated_at": store.get_task("existing-main").await.unwrap().unwrap().updated_at, "action": action, "message": "Continue this work"}), ctx).await);
             }
         }
         refused(f.handler.handle("tasks.steer", json!({"task_id": "existing-main", "body": "Prepare a report", "client_request_id": "main-direction"}), &f.employee).await);

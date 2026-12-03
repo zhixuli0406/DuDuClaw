@@ -31,6 +31,7 @@ impl TextRedactor for EngineRedactor {
         let spans: Vec<(usize, usize, String)> = self
             .engine
             .apply(text, &source)
+            .map_err(|e| e.to_string())?
             .into_iter()
             .map(|m| (m.span.start, m.span.end, m.rule.category().to_string()))
             .collect();

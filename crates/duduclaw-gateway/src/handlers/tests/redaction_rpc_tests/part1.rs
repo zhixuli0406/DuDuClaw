@@ -445,7 +445,7 @@ pub(super) async fn custom_rules_create_list_toggle_remove() {
         &duduclaw_redaction::Source::ToolResult {
             tool_name: "x".into(),
         },
-    );
+    ).unwrap();
     assert!(
         hits.iter()
             .any(|h| h.rule.category() == "CUSTOM_EMPLOYEE_ID"),

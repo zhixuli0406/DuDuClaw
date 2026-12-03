@@ -255,3 +255,11 @@ fn display_sink_masks_context_passwords_without_operator_redaction() {
     assert!(!masked.contains("fixture-thinking"));
     assert!(!mask_text("password: fixture-thinking", None).contains("fixture-thinking"));
 }
+
+#[test]
+fn mask_text_withholds_on_scan_exhaustion() {
+    let spec = toml::from_str("id='test'\ntype='regex'\ncategory='TEST'\npattern='a'").unwrap();
+    let engine = RuleEngine::from_specs(vec![spec]).unwrap();
+    assert_eq!(mask_text(&"a".repeat(4097), Some(&engine)),
+        duduclaw_redaction::token::display_placeholder("text"));
+}

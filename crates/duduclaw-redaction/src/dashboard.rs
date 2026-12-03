@@ -296,7 +296,7 @@ mod tests {
         let (m, tmp) = fresh();
         let root = tmp.path().join("redaction");
         std::fs::write(root.join("canaries.toml"), "values=['fake-canary']").unwrap();
-        let source = Source::UserChannelInput { channel_id: "test".into(), authority: None };
+        let source = Source::ToolResult { tool_name: "test".into() };
         m.check_model_bound(&serde_json::json!("fake-canary alice@example.com"), &source, None, "a", Some("s")).unwrap();
         let summary = handle_model_checks_summary(&m).unwrap();
         assert_eq!(summary["last_24_hours"]["checks"], 1);
@@ -307,6 +307,14 @@ mod tests {
         assert!(acknowledge_canary(&root, "admin", "stale", || Ok(())).is_err());
         acknowledge_canary(&root, "admin", id, || Ok(())).unwrap();
         assert_eq!(handle_model_checks_summary(&m).unwrap()["banner"]["active"], false);
+        let user_source = Source::UserChannelInput { channel_id: "test".into(), authority: None };
+        let user_check = m.check_model_bound(&serde_json::json!("fake-canary"), &user_source, None, "a", Some("s")).unwrap();
+        assert_eq!(user_check.canary.len(), 1);
+        assert_eq!(user_check.action, crate::model_bound::ModelBoundAction::Withhold);
+        let user_summary = handle_model_checks_summary(&m).unwrap();
+        assert_eq!(user_summary["last_24_hours"]["checks"], 2);
+        assert_eq!(user_summary["last_7_days"]["canary"], 2);
+        assert_eq!(user_summary["banner"]["active"], false);
         m.check_model_bound(&serde_json::json!("fake-canary"), &source, None, "a", Some("s")).unwrap();
         assert_eq!(handle_model_checks_summary(&m).unwrap()["banner"]["active"], true);
         let wire = serde_json::to_string(&handle_model_checks_summary(&m).unwrap()).unwrap();

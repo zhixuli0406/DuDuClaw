@@ -79,8 +79,8 @@ impl Rule for FieldNameRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, _text: &str) -> Vec<Match> {
-        Vec::new()
+    fn match_text(&self, _text: &str) -> Result<Vec<Match>> {
+        Ok(Vec::new())
     }
 }
 
@@ -104,7 +104,7 @@ mod tests {
         for pointer in ["/items/0/Email", "/items/0/信箱", "/items/0/a~1b~0c"] {
             assert!(hits.iter().any(|hit| hit == pointer), "{hits:?}");
         }
-        assert!(rule.match_text("Email: x").is_empty());
+        assert!(rule.match_text("Email: x").unwrap().is_empty());
     }
 
     #[test]

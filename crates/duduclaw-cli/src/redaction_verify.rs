@@ -201,7 +201,8 @@ pub async fn run(
 
         // Detail matches (original + rule id) come from the engine; the pipeline
         // redact writes to the vault and returns tokens in the same order.
-        let matches = manager.engine().apply(line, &source);
+        let matches = manager.engine().apply(line, &source)
+            .map_err(|e| DuDuClawError::Config(format!("scan failed on line {line_no}: {e}")))?;
         let output = pipeline
             .redact(line, &source)
             .map_err(|e| DuDuClawError::Config(format!("redact failed on line {line_no}: {e}")))?;

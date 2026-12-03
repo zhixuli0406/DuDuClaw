@@ -304,13 +304,14 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
     fn apply_to_system_prompt(&self) -> bool;
 
     /// Find all matches in `text`. Implementors MAY return overlapping
-    /// spans; the engine resolves overlaps globally.
-    fn match_text(&self, text: &str) -> Vec<Match>;
+    /// spans; the engine resolves overlaps globally. Errors must withhold
+    /// the input, never fabricate a match or treat an incomplete scan as clean.
+    fn match_text(&self, text: &str) -> crate::error::Result<Vec<Match>>;
 
     /// Fallible scan used by model-bound paths. Never discard a scan failure.
     fn match_text_checked(&self, text: &str, budget: &mut ScanBudget) -> crate::error::Result<Vec<Match>> {
         budget.search(text.len())?;
-        let hits = self.match_text(text);
+        let hits = self.match_text(text)?;
         for _ in &hits { budget.candidate()?; }
         Ok(hits)
     }

@@ -37,7 +37,10 @@ async fn owner_reads_owner_projection_only() {
     assert!(!ApprovalVisibility::load_shared(f.home.path(), &rec).may_read(&rec, &ctx, None));
 
     let view = payload(owner_rpc(&handler, &ctx, "me.approvals.get", json!({"id":id.as_str()})).await);
-    assert_eq!(view, owner_confirm::card::project(f.home.path(), &rec));
+    let mut expected = owner_confirm::card::project(f.home.path(), &rec);
+    // This fixture has no eligible standing grant; owner RPCs still carry the slot.
+    expected["standing_offer"] = Value::Null;
+    assert_eq!(view, expected);
     assert_eq!(view["display"]["subject"], "A real subject");
     for key in ["payload", "binding", "action_grant", "on_behalf_of", "simulation",
         "notify_channel", "notify_chat_id", "decided_by", "execution_result"] {
@@ -149,6 +152,7 @@ async fn manager_view_unchanged() {
         assert_eq!(view["count"], 1);
         assert_eq!(view["approvals"][0]["payload"], json!({"ordinary":"visible"}));
         assert!(view["approvals"][0].get("display").is_none());
+        assert!(view["approvals"][0].get("standing_offer").is_none());
         let admin_card = f.broker.get(&restricted).await.unwrap().unwrap();
         assert_eq!(ApprovalVisibility::load(f.home.path(), &admin_card, &ctx).may_read(&admin_card, &ctx, None), role == UserRole::Admin);
         let listed = payload(handler.handle_approvals_list(json!({"id":restricted.as_str()}), &ctx).await);

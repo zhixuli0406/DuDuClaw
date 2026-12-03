@@ -320,23 +320,18 @@ impl RuleEngine {
     /// Pass a `source` so rules can opt out of certain sources (e.g.
     /// only system-prompt-aware rules fire on a `SystemPrompt` source
     /// with `selective` policy).
-    pub fn apply(&self, text: &str, source: &Source) -> Vec<MatchedSpan> {
-        resolve_overlaps(self.all_text_matches(text, source))
+    pub fn apply(&self, text: &str, source: &Source) -> Result<Vec<MatchedSpan>> {
+        Ok(resolve_overlaps(self.all_text_matches(text, source)?))
     }
 
     /// Return every text match before priority-based overlap resolution.
     /// Disclosure views must cover the union: dropping a lower-priority
     /// partial overlap can otherwise expose the rest of its sensitive value.
-    /// Budget exhaustion covers the whole input for legacy disclosure callers.
-    /// Model-bound callers use `all_text_matches_checked` to withhold on error.
+    /// Scan failures are errors, never fabricated whole-input rule matches.
+    /// Disclosure callers must withhold the input on error.
     /// Callers requiring fail-closed NER must invoke its runtime separately.
-    pub fn all_text_matches(&self, text: &str, source: &Source) -> Vec<MatchedSpan> {
+    pub fn all_text_matches(&self, text: &str, source: &Source) -> Result<Vec<MatchedSpan>> {
         self.all_text_matches_checked(text, source, &mut crate::rules::ScanBudget::default())
-            .unwrap_or_else(|_| self.rules.iter()
-                .filter(|rule| !matches!(source, Source::SystemPrompt { .. }) || rule.apply_to_system_prompt())
-                .map(|rule| MatchedSpan {
-                    rule: rule.clone(), span: Match { start: 0, end: text.len(), original: text.into() },
-                }).collect())
     }
 
     pub fn all_text_matches_checked(&self, text: &str, source: &Source,
@@ -419,13 +414,22 @@ mod tests {
     }
 
     #[test]
+    fn scan_exhaustion_returns_error_without_fabricated_spans() {
+        let engine = RuleEngine::from_specs(vec![rspec("small", "a", 50)]).unwrap();
+        let source = Source::ToolResult { tool_name: "test".into() };
+        let text = format!("前{}後", "a".repeat(4097));
+        assert!(engine.apply(&text, &source).is_err());
+        assert!(engine.all_text_matches(&text, &source).is_err());
+    }
+
+    #[test]
     fn raw_text_matches_keep_partial_overlaps_without_changing_apply() {
         let engine=RuleEngine::from_specs(vec![rspec("email",r"[a-z]+@[a-z]+\.[a-z]+",50),rspec("partial","@",200)]).unwrap();
         let source=Source::ToolResult{tool_name:"test".into()};
-        let raw=engine.all_text_matches("alice@example.com",&source);
+        let raw=engine.all_text_matches("alice@example.com",&source).unwrap();
         assert_eq!(raw.len(),2);
         assert!(raw.iter().any(|m|m.span.start==0&&m.span.end==17));
-        let resolved=engine.apply("alice@example.com",&source);
+        let resolved=engine.apply("alice@example.com",&source).unwrap();
         assert_eq!(resolved.len(),1);
         assert_eq!(resolved[0].rule.id(),"partial");
     }
@@ -516,7 +520,7 @@ mod tests {
         let hits = engine.apply(
             "contact alice@acme.com or 0912345678",
             &Source::ToolResult { tool_name: "x".into() },
-        );
+        ).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].span.original, "alice@acme.com");
         assert_eq!(hits[1].span.original, "0912345678");
@@ -530,7 +534,7 @@ mod tests {
             rspec("tw_id", r"[A-Z][12]\d{8}", 100),
         ])
         .unwrap();
-        let hits = engine.apply("A123456789", &Source::ToolResult { tool_name: "x".into() });
+        let hits = engine.apply("A123456789", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule.id(), "tw_id");
     }
@@ -541,7 +545,7 @@ mod tests {
             rspec("digits", r"\d{4}", 50),
         ])
         .unwrap();
-        let hits = engine.apply("1234 abcd 5678", &Source::ToolResult { tool_name: "x".into() });
+        let hits = engine.apply("1234 abcd 5678", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert_eq!(hits.len(), 2);
     }
 
@@ -552,7 +556,7 @@ mod tests {
             rspec("b", r"bar", 50),
         ])
         .unwrap();
-        let hits = engine.apply("bar foo bar", &Source::ToolResult { tool_name: "x".into() });
+        let hits = engine.apply("bar foo bar", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         let starts: Vec<usize> = hits.iter().map(|m| m.span.start).collect();
         let mut sorted = starts.clone();
         sorted.sort();
@@ -567,11 +571,11 @@ mod tests {
 
         let engine = RuleEngine::from_specs(vec![opted_in, opted_out]).unwrap();
 
-        let prompt_hits = engine.apply("X", &Source::SystemPrompt { component: "soul".into() });
+        let prompt_hits = engine.apply("X", &Source::SystemPrompt { component: "soul".into() }).unwrap();
         assert_eq!(prompt_hits.len(), 1);
         assert_eq!(prompt_hits[0].rule.id(), "opt_in");
 
-        let tool_hits = engine.apply("X", &Source::ToolResult { tool_name: "x".into() });
+        let tool_hits = engine.apply("X", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert_eq!(tool_hits.len(), 1);
         // tool-source: which one wins is deterministic by id ordering
     }
@@ -588,11 +592,11 @@ mod tests {
         assert_eq!(engine.rule_count(), 1, "duplicate id must compile to one rule");
 
         // The surviving rule matches "bar", not "foo".
-        let hits_bar = engine.apply("bar", &Source::ToolResult { tool_name: "x".into() });
+        let hits_bar = engine.apply("bar", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert_eq!(hits_bar.len(), 1);
         assert_eq!(hits_bar[0].rule.priority(), 100);
 
-        let hits_foo = engine.apply("foo", &Source::ToolResult { tool_name: "x".into() });
+        let hits_foo = engine.apply("foo", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert!(hits_foo.is_empty(), "overridden rule must no longer fire");
     }
 
@@ -654,7 +658,7 @@ mod tests {
         let hits = engine.apply(
             "Ruby Lin called",
             &Source::ToolResult { tool_name: "x".into() },
-        );
+        ).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].span.original, "Ruby Lin");
     }
@@ -707,7 +711,7 @@ mod tests {
         // It must not participate in the text path.
         assert!(
             engine
-                .apply("name is Alice", &Source::ToolResult { tool_name: "x".into() })
+                .apply("name is Alice", &Source::ToolResult { tool_name: "x".into() }).unwrap()
                 .is_empty()
         );
         assert_eq!(engine.rule_catalogue(), vec![("field".into(), "DB_FIELD".into())]);
@@ -872,7 +876,7 @@ mod tests {
         let hits = engine.apply(
             "contact alice@acme.com",
             &Source::ToolResult { tool_name: "x".into() },
-        );
+        ).unwrap();
         assert!(hits.is_empty(), "a disabled rule must never fire");
     }
 
