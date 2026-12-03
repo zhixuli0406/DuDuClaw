@@ -58,8 +58,8 @@ export function OrgChartSettingsPanel() {
     <fieldset disabled={!ready || busy} className="space-y-3">
       <legend className="mb-3 text-sm font-medium">{t('scope')}</legend>
       {(['own', 'department', 'company'] as const).map(value => <label key={value} className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border border-border p-3 has-[:checked]:bg-surface-selected">
-        <input className="mt-1 size-4 accent-primary" type="radio" name="org-chart-scope" value={value} checked={scope === value} onChange={() => { setScope(value); setSaved(false); }} aria-describedby={`org-chart-${value}-help`} />
-        <span className="space-y-1 text-sm"><span className="block font-medium">{t(value)}</span><span id={`org-chart-${value}-help`} className="block text-muted-foreground">{t(`${value}Help`)}</span></span>
+        <input className="mt-1 size-4 accent-primary" type="radio" name="org-chart-scope" value={value} checked={scope === value} onChange={() => { setScope(value); setSaved(false); }} aria-labelledby={`org-chart-${value}-label`} aria-describedby={`org-chart-${value}-help`} />
+        <span className="space-y-1 text-sm"><span id={`org-chart-${value}-label`} className="block font-medium">{t(value)}</span><span id={`org-chart-${value}-help`} className="block text-muted-foreground">{t(`${value}Help`)}</span></span>
       </label>)}
     </fieldset>
     {stale && <p role="alert" className="text-sm text-destructive">{t('saveError')}</p>}

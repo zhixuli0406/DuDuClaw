@@ -19,6 +19,9 @@ beforeEach(() => {
 async function ready() {
   renderWithProviders(<OrgChartSettingsPanel />);
   await waitFor(() => expect(screen.getByRole('radio', { name: t('own') })).toBeEnabled());
+  for (const scope of ['own', 'department', 'company']) {
+    expect(screen.getByRole('radio', { name: t(scope) })).toHaveAccessibleDescription(t(`${scope}Help`));
+  }
 }
 
 describe('org chart visibility settings', () => {

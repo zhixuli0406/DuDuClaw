@@ -249,7 +249,8 @@ describe('AppSidebar (Multica shell)', () => {
     await screen.findByRole('link', { name: /^Team(?: New)?$/i });
     const order = screen
       .getAllByRole('link')
-      .map((el) => el.textContent?.trim())
+      // Release chips do not change the destination ordering contract.
+      .map((el) => el.textContent?.trim().replace(/ New$/, ''))
       .filter(Boolean) as string[];
     // WP-NAV (2026-08-12) inserts 成長 between 世界 and the 低頻 tail: the
     // matrix grades it 高頻・低重要, so it sits with the daily surfaces but
