@@ -1198,6 +1198,16 @@ This backend does not add the dashboard question card, option buttons or a
 channel answer collector; those UI and channel integrations are separate work.
 ## Live Canvas styles
 
+`canvas.get` returns `canvas.document` for non-empty current and historical
+versions: a complete HTML document with the server's restrictive CSP and base
+styles for headings, paragraphs, lists, tables, captions, quotes and code, with
+light/dark mode support. Zero-specificity defaults let employee CSS override
+them. The saved fragment remains in `canvas.html`; cleared canvases omit
+`document` (and an agent with no canvas returns `canvas: null`). Older gateways
+omit the field, so clients may wrap `html` with equivalent CSP and base styles.
+Use `document` only as iframe `srcdoc` with `sandbox=""`; never add
+`allow-scripts` or `allow-same-origin` or insert it into the host DOM.
+
 `canvas_push` accepts static HTML with document-level `<style>` blocks and inline
 `style` attributes. Write visible body content as well as CSS: CSS alone is
 rejected with an error asking for HTML body content. The raw input and the final

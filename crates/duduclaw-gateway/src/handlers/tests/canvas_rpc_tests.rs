@@ -133,3 +133,33 @@ async fn canvas_get_returns_sanitized_current_and_history() {
         other => panic!("expected ok response, got: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn canvas_doc_present_for_saved_versions_absent_when_cleared() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let ctx = viewer_ctx("alpha");
+    let store = crate::canvas::CanvasStore::open(home.path()).unwrap();
+    let (saved, _) = store.push("alpha", "report", "<h1>週報</h1>").await.unwrap();
+    store.clear("alpha").await.unwrap();
+
+    for seq in [None, Some(saved.seq)] {
+        let mut params = json!({ "agent_id": "alpha" });
+        if let Some(seq) = seq {
+            params["seq"] = json!(seq);
+        }
+        let frame = handler.handle("canvas.get", params, &ctx).await;
+        match frame {
+            WsFrame::Response { ok: true, payload: Some(p), .. } => {
+                let canvas = &p["canvas"];
+                if seq.is_some() {
+                    assert_eq!(canvas["document"].as_str(), Some(crate::canvas_doc::canvas_document(&saved.html).as_str()));
+                } else {
+                    assert_eq!(canvas["html"].as_str(), Some(""));
+                    assert!(canvas.get("document").is_none());
+                }
+            }
+            other => panic!("expected ok response, got: {other:?}"),
+        }
+    }
+}

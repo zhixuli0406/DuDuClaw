@@ -11,11 +11,8 @@
  * iframe element in CanvasPage.
  */
 
-/**
- * Base styles injected by US (not the agent) so a bare-markup canvas looks
- * native to the dashboard: system font stack, Calm Glass-ish neutral colors,
- * readable tables, and `overflow-x: auto` wrappers so wide content scrolls
- * inside the frame instead of blowing out the layout.
+/** Legacy gateway fallback only. Current gateways supply canvas.document from
+ * canvas_doc.rs, the authoritative source of base styles and CSP.
  */
 const BASE_STYLE = `
   :root { color-scheme: light dark; }
@@ -57,6 +54,7 @@ const CANVAS_CSP =
   "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'";
 
 /**
+ * Fallback for older gateways without canvas.document.
  * Wrap sanitized canvas HTML in a minimal self-contained document for
  * `iframe.srcdoc`. The wrapper adds charset, a self-contained CSP (see
  * {@link CANVAS_CSP}), and our own base styles — agent content is embedded

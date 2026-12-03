@@ -1629,6 +1629,10 @@ export interface CanvasInfo {
    * dangerouslySetInnerHTML.
    */
   html: string;
+  /** Complete server document with CSP and base CSS; absent when cleared or on older gateways.
+   * Use only as iframe srcdoc with sandbox="".
+   */
+  document?: string;
   updated_at: string;
 }
 
