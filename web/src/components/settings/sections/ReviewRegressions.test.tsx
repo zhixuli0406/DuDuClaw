@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter } from 'react-router';
@@ -11,7 +11,12 @@ import { RedactionConsistencyCard } from './RedactionConsistencyCard';
 import { ConfirmPolicySection } from './ConfirmPolicySection';
 import { StandingSendSettingsSection } from './StandingSendSettingsSection';
 
+const stepUp = vi.hoisted(() => ({ ensure: vi.fn(), invalidate: vi.fn() }));
+vi.mock('@/components/step-up/useAdminStepUp', () => ({ useAdminStepUp: () => ({ ...stepUp, dialog: null }) }));
+const proof = Array(32).fill(7);
+
 beforeEach(() => {
+  stepUp.ensure.mockResolvedValue(proof);
   mockWsClient.call.mockReset();
   useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never);
 });
@@ -36,7 +41,7 @@ describe('review settings regressions', () => {
     expect(mockWsClient.call.mock.calls.filter(([method]) => method === 'redaction.consistency.get')).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: ja['redaction.consistency.save'] }));
     await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('redaction.consistency.set', {
-      expected_hash: 'original', scope: 'organization', categories: [], acknowledge_risk: snapshot.risk_notice,
+      step_up_csrf: proof, expected_hash: 'original', scope: 'organization', categories: [], acknowledge_risk: snapshot.risk_notice,
     }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });

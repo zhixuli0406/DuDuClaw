@@ -237,31 +237,35 @@ impl RedactionManager {
         let tool = ctx.map(|c| c.tool_name.to_string()).or_else(|| match source {
             crate::Source::ToolResult { tool_name } => Some(tool_name.clone()), _ => None,
         });
-        self.audit.emit(AuditEvent::ModelBoundCheck {
+        self.audit.emit_required(AuditEvent::ModelBoundCheck {
             agent_id: agent_id.into(), session_id: session_id.map(str::to_string),
             source: source.category().into(), tool: tool.clone(), sha256: out.sha256.clone(),
             bytes: out.bytes, tokens: out.tokens, residual: out.residual.len(), canary: out.canary.len(),
-        });
+        })?;
+        if !out.canary.is_empty() && matches!(source, crate::Source::ToolResult { .. }) {
+            crate::dashboard::record_canary_alert(path.parent()
+                .ok_or_else(|| RedactionError::config("canary directory unavailable"))?)?;
+        }
         for hit in &out.canary {
-            self.audit.emit(AuditEvent::CanaryLeak {
+            self.audit.emit_required(AuditEvent::CanaryLeak {
                 agent_id: agent_id.into(), session_id: session_id.map(str::to_string),
                 source: source.category().into(), tool: tool.clone(), canary_index: hit.index,
                 path: hit.path.clone(), action: out.action,
-            });
+            })?;
         }
         if matches!(source, crate::Source::ToolResult { .. })
             && matches!(self.config.sources.tool_results.mode,
                 crate::SourceMode::Off | crate::SourceMode::Inherit | crate::SourceMode::Selective)
         {
-            self.audit.emit(AuditEvent::UnredactedToolResult {
+            self.audit.emit_required(AuditEvent::UnredactedToolResult {
                 agent_id: agent_id.into(), session_id: session_id.map(str::to_string), tool,
-            });
+            })?;
         }
         Ok(out)
     }
 
     /// Read the current root under the cross-process rotation lock.
-    pub fn agent_key(&self, agent_id: &str) -> Result<[u8; 32]> {
+    pub fn agent_key(&self, agent_id: &str) -> Result<crate::vault::key::SecretKey> {
         self.vault.agent_key(agent_id)
     }
 
@@ -289,10 +293,10 @@ impl RedactionManager {
             self.audit.clone(),
             agent_id,
             session_id,
-            &key_bytes,
+            &key_bytes[..],
             self.config.sources.clone(),
             self.config.vault_ttl_hours,
-        ).with_live_keys().with_consistency(self.config.consistency.clone(), organization_key.as_ref())
+        ).with_live_keys().with_consistency(self.config.consistency.clone(), organization_key.as_deref())
     }
 
     /// One-shot egress decision — caller hands us the tool name + arg
@@ -309,7 +313,7 @@ impl RedactionManager {
             .decide(tool_name, args, agent_id, session_id, caller, &self.vault, &*self.audit)
     }
 
-    /// Transport-owned context: proxies/interceptors must pass false.
+    /// Host-verified request authority; proxies/interceptors must pass None.
     #[allow(clippy::too_many_arguments)]
     pub fn decide_tool_call_with_context(
         &self,
@@ -318,7 +322,7 @@ impl RedactionManager {
         agent_id: &str,
         session_id: Option<&str>,
         caller: &crate::source::Caller,
-        user_supplied_context: bool,
+        user_supplied_context: Option<&crate::UserInputAuthority>,
     ) -> Result<EgressDecision> {
         self.egress.decide_with_context(
             tool_name, args, agent_id, session_id, caller, &self.vault, &*self.audit,

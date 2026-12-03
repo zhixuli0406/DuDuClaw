@@ -220,7 +220,7 @@ impl MethodHandler {
             .collect();
         WsFrame::ok_response(
             "",
-            json!({ "query": query, "hits": rows, "truncated": truncated }),
+            json!({ "query": duduclaw_redaction::token::mask_tokens_for_display(query), "hits": rows, "truncated": truncated }),
         )
     }
 }

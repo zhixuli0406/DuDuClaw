@@ -332,7 +332,7 @@ impl MethodHandler {
         // Allow reading reserved files like _index.md, _schema.md
         match store.read_raw(page_path) {
             Ok(content) => {
-                WsFrame::ok_response("", json!({ "content": content, "path": page_path }))
+                WsFrame::ok_response("", json!({ "content": duduclaw_redaction::token::mask_tokens_for_display(&content), "path": page_path }))
             }
             Err(e) => WsFrame::error_response("", &format!("Failed to read page: {e}")),
         }
@@ -380,13 +380,13 @@ impl MethodHandler {
                     .map(|h| {
                         json!({
                             "path": h.path,
-                            "title": h.title,
+                            "title": duduclaw_redaction::token::mask_tokens_for_display(&h.title),
                             "score": h.score,
                             "weighted_score": h.weighted_score,
                             "trust": h.trust,
                             "layer": h.layer.to_string(),
                             "source_type": h.source_type.to_string(),
-                            "context_lines": h.context_lines,
+                            "context_lines": h.context_lines.iter().map(|line| duduclaw_redaction::token::mask_tokens_for_display(line)).collect::<Vec<_>>(),
                         })
                     })
                     .collect();

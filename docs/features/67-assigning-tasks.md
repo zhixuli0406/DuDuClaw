@@ -4,6 +4,16 @@ Type `/交辦 @employee what to do` (or `/assign`, or the full-width `／交辦`
 
 Calling an employee with `@name task` is still an ordinary conversation turn ([Calling AI staff with `@`](62-calling-ai-staff.md)). Only the command creates a task.
 
+## Task cards in WebChat
+
+A WebChat assignment adds a task card below the reply. The card remains after reloading the conversation, including assignments created with `/assign`. When Task features (`[dashboard] task_entries`) is off, it shows only “Assigned, no. …” with no status or link.
+
+When enabled, the card shows the task number, AI employee and current state: in progress, needs your decision, needs your answer, completed, failed or cancelled. It refreshes every 30 seconds; select the row to open `/tasks/:id`. Only transitions to a state needing your decision or answer are announced to screen readers.
+
+Task content is read again with your current permissions. Restricted tasks show a neutral permission notice; references that are no longer readable may be omitted from history. A failed read offers Retry. Titles are plain text, without HTML or Markdown links. Older replies carrying the legacy task field use the same card and permission checks.
+
+Task result write-back is controlled separately by `task_webchat_writeback` (see below). The task-navigation switch does not change it.
+
 ## The command
 
 | You send | What happens |
@@ -180,5 +190,15 @@ round with `goal_ask`. The task pauses as `awaiting_reply`; the default answer
 window is one day, capped at the task deadline. An authorized human's answer
 is escaped and carried into the next round as data, without changing tool
 permissions or bypassing approvals. Expired questions return to the existing
-human-decision flow. Dashboard question cards and channel answer collection
-are not included in this backend change. See [the MCP tool reference](../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round).
+human-decision flow. The original web conversation displays the question, up to
+five option buttons and a free answer field (up to 2,000 characters). Answers
+require the displayed task revision and can only be used once. Supported channel
+cards offer option buttons and authenticated replies to the delivered message;
+button-less channels direct you to the web conversation. A delayed notice during
+human takeover does not accept replies. See [the MCP tool reference](../guides/mcp-tools.md#goal_ask--ask-a-human-during-a-goal-round).
+
+### Decide and reply on conversation task cards
+
+With Task features enabled, a task waiting for a decision offers Retry, Mark complete and Abandon. Enter up to 2000 characters and choose Reply and retry to provide reference data for the next round. A reply grants no additional authority. Failed submissions preserve your text; reload the task before trying again. Every decision rechecks Operator access and the task audience, and rejects changed or spent card revisions.
+
+Channels supporting buttons and quoted replies also offer Reply: quote the original task card with your response. A verified linked identity, Operator access, the existing button decision eligibility and the task audience are all required. Google Chat requires verified HTTP events. Ordinary chat and quotes of unrelated messages do not retry tasks. Old channel cards without revision receipts are refused after upgrading; use the dashboard instead.

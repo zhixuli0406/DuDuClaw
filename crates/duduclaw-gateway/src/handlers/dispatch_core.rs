@@ -301,6 +301,11 @@ impl MethodHandler {
                 require_admin!();
                 boxed_frame(|| self.handle_redaction_get()).await
             }
+            "redaction.canaries.list" | "redaction.canaries.set"
+            | "redaction.model_checks.summary" | "redaction.canaries.acknowledge" => {
+                require_admin!();
+                boxed_frame(|| self.handle_redaction_model_checks(method, params, ctx)).await
+            }
             "redaction.consistency.get" | "redaction.consistency.set" => {
                 require_admin!();
                 boxed_frame(|| self.handle_redaction_consistency(method, params, ctx)).await

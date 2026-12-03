@@ -242,6 +242,11 @@ pub(super) fn sensitive_model(model: &str) -> bool {
 pub(super) fn audit_result(home: &Path, agent: &str, tool: &str, params: &Value,
     success: bool, raw: &str, metadata_only: bool) {
     if PERSON_CALL.try_with(|_| ()).is_ok() { return; }
+    if duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool) {
+        duduclaw_security::audit::append_tool_call_with_extras(home, agent, tool, "Odoo query", success,
+            &[("arguments", duduclaw_redaction::egress::argument_structure(params))]);
+        return;
+    }
     let (_, model, method) = super::odoo_access::operation(tool, Some(params))
         .unwrap_or((duduclaw_odoo::access_policy::ToolClass::Read, None, None));
     if !metadata_only && !model.is_some_and(sensitive_model) {
@@ -268,6 +273,10 @@ pub(super) fn audit_result(home: &Path, agent: &str, tool: &str, params: &Value,
 pub(super) fn audit_call(home: &Path, agent: &str, tool: &str, summary: &str,
     success: bool, result: Option<&str>) {
     if PERSON_CALL.try_with(|_| ()).is_ok() { return; }
+    if duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool) {
+        duduclaw_security::audit::append_tool_call_with_extras(home, agent, tool, "Odoo query", success, &[]);
+        return;
+    }
     let stamp = CALL_IDENTITY.try_with(|cell| cell.borrow().clone()).ok().flatten().unwrap_or(Value::Null);
     let mut extras = vec![("odoo_identity", stamp)];
     if let Some(raw) = result {

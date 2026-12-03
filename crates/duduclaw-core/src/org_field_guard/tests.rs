@@ -149,6 +149,7 @@ fn frozen_table_covers_every_exported_constant() {
 
     let value_keys: Vec<(&str, &[&str])> = FROZEN_FIELDS
         .iter()
+        .filter(|f| f.kind == ProtectedTomlKind::AgentToml)
         .filter_map(|f| match f.shape {
             FrozenShape::ValueKeys { section, keys } => Some((section, keys)),
             _ => None,
@@ -212,4 +213,22 @@ fn frozen_table_order_and_coverage_per_file_kind() {
         ],
         "all three config.toml sections, including [admin_ai], share one verdict so they report together"
     );
+}
+
+#[test]
+fn dashboard_relaxations_are_frozen_for_employee_file_writes() {
+    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+        ("dashboard", "task_webchat_writeback")] {
+        let on = format!("[{section}]\n{key}=true\n");
+        let off = format!("[{section}]\n{key}=false\n");
+        for (before, after) in [("", on.as_str()), (on.as_str(), off.as_str()),
+            (off.as_str(), on.as_str()), (on.as_str(), "")] {
+            assert!(!check_protected_toml_write_as(&home().join("config.toml"), &home(),
+                &agent("agnes"), Some(before), after).is_allowed(), "{section}.{key}");
+        }
+        assert!(!check_protected_toml_write_as(&home().join("config.toml"), &home(),
+            &agent("agnes"), None, &on).is_allowed());
+        assert!(check_protected_toml_write_as(&home().join("config.toml"), &home(),
+            &agent("agnes"), Some(&on), &format!("{on}[general]\nlog_level='debug'\n")).is_allowed());
+    }
 }

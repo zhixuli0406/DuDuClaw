@@ -25,7 +25,7 @@ pub(crate) fn memory_entry_row(
     json!({
         "id": e.id,
         "agent_id": e.agent_id,
-        "content": e.content,
+        "content": duduclaw_redaction::token::mask_tokens_for_display(&e.content),
         "timestamp": e.timestamp.to_rfc3339(),
         "tags": e.tags,
         "layer": e.layer.as_str(),

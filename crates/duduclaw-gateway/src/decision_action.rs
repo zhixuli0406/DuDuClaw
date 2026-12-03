@@ -143,6 +143,8 @@ pub enum DecisionAct {
     Down,
     /// Digest: "needs changes" on a finished item.
     Changes,
+    /// Goal card: prompt for an exact quoted reply.
+    Reply,
 }
 
 impl DecisionAct {
@@ -159,6 +161,7 @@ impl DecisionAct {
             Self::Up => "up",
             Self::Down => "down",
             Self::Changes => "chg",
+            Self::Reply => "reply",
         }
     }
 
@@ -174,6 +177,7 @@ impl DecisionAct {
             "up" => Some(Self::Up),
             "down" => Some(Self::Down),
             "chg" => Some(Self::Changes),
+            "reply" => Some(Self::Reply),
             _ => None,
         }
     }
@@ -187,7 +191,7 @@ impl DecisionAct {
             DecisionSource::Goal => {
                 matches!(
                     self,
-                    Self::Retry | Self::Done | Self::Abort | Self::Takeover
+                    Self::Retry | Self::Done | Self::Abort | Self::Takeover | Self::Reply
                 )
             }
             DecisionSource::Kickoff | DecisionSource::Approval | DecisionSource::Install => {
@@ -356,7 +360,7 @@ mod tests {
         }
         assert_eq!(DecisionSource::from_token("tcc"), Some(DecisionSource::FolderAccess));
     }
-    const ALL_ACTS: [DecisionAct; 10] = [
+    const ALL_ACTS: [DecisionAct; 11] = [
         DecisionAct::Retry,
         DecisionAct::Done,
         DecisionAct::Abort,
@@ -367,6 +371,7 @@ mod tests {
         DecisionAct::Up,
         DecisionAct::Down,
         DecisionAct::Changes,
+        DecisionAct::Reply,
     ];
 
     #[test]

@@ -505,8 +505,12 @@ async fn decision(f: &Fixture, case: Case, entry: Entry, approve: bool) -> Entry
     let task_before = serde_json::to_value(f.store.get_task("existing").await.unwrap().unwrap()).unwrap();
     let mut approval_id = None;
     let result = match entry {
-        Entry::Retry => crate::goal_notify::apply_needs_human(f.home(), "telegram", "42", "existing",
-            if approve { DecisionAct::Retry } else { DecisionAct::Abort }).await,
+        Entry::Retry => {
+            let receipt = crate::goal_notify::reply::prepare(f.home(), "existing", "telegram", "42", None).await.unwrap();
+            crate::goal_notify::reply::delivered(f.home(), &receipt, "10").unwrap();
+            crate::goal_notify::apply_needs_human(f.home(), "telegram", "42", &receipt,
+                if approve { DecisionAct::Retry } else { DecisionAct::Abort }).await
+        }
         Entry::Kickoff => {
             let id = broker.request("main", "goal_kickoff", "Start", json!({"task_id":"existing"}), 600).await.unwrap();
             let result = crate::goal_notify::apply_kickoff(f.home(), "telegram", "42", id.as_str(), approve).await;

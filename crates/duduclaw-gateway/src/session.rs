@@ -970,7 +970,7 @@ impl SessionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn append_delivery_message_with_card_ref(
+    pub(crate) async fn append_delivery_message_with_card_ref(
         &self, session_id: &str, role: &str, content: &str, tokens: u32,
         client_msg_id: Option<&str>, pending: bool, generation: Option<&str>, card_ref: Option<&StoredCardRef>,
     ) -> Result<i64> {
@@ -1296,9 +1296,18 @@ impl SessionManager {
 
     /// Display metadata only. The row/session predicates also fence a clear
     /// between final delivery and this best-effort write; never create a row.
+    #[cfg(test)]
     pub(crate) async fn set_message_process(&self, session_id: &str, row_id: i64, json: &str) -> Result<bool> {
+        self.set_message_process_checked(session_id, row_id, json, || true).await
+    }
+
+    /// Re-confirm display protection after waiting for the database lock.
+    pub(crate) async fn set_message_process_checked(
+        &self, session_id: &str, row_id: i64, json: &str, allowed: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         if !crate::thinking::policy::is_webchat_session(session_id) { return Ok(false); }
         let conn = self.acquire().await;
+        if !allowed() { return Ok(false); }
         let changed = conn.execute(
             "UPDATE session_messages SET process_json=?1
              WHERE id=?2 AND session_id=?3 AND role='assistant'
@@ -2591,12 +2600,7 @@ impl SessionManager {
         limit: usize,
     ) -> Result<Vec<(i64, SessionMessage)>> {
         let conn = self.acquire().await;
-        // Escape LIKE wildcards to prevent wildcard injection
-        let escaped_query = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped_query}%");
+        let query_display = query.to_ascii_lowercase();
         let safe_limit = limit.min(200); // Cap at 200 to prevent memory abuse
 
         let mut stmt = conn
@@ -2604,14 +2608,12 @@ impl SessionManager {
                 "SELECT id, role, content, tokens, timestamp
                  FROM session_messages
                  WHERE session_id = ?1 AND hidden = 1 AND undone_at IS NULL AND (notice_kind IS NULL OR notice_kind IN ('scheduled_result','reminder','proactive','employee_notice','agent_message','continued_from'))
-                   AND content LIKE ?2 ESCAPE '\\'
-                 ORDER BY id DESC
-                 LIMIT ?3",
+                 ORDER BY id DESC",
             )
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
 
         let rows = stmt
-            .query_map(params![session_id, pattern, safe_limit as i64], |row| {
+            .query_map(params![session_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     SessionMessage {
@@ -2626,8 +2628,13 @@ impl SessionManager {
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
 
         let mut out = Vec::new();
+        if safe_limit == 0 { return Ok(out); }
         for r in rows {
-            out.push(r.map_err(|e| DuDuClawError::Gateway(e.to_string()))?);
+            let row = r.map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+            if row.1.content.to_ascii_lowercase().contains(&query_display) {
+                out.push(row);
+                if out.len() >= safe_limit { break; }
+            }
         }
         Ok(out)
     }

@@ -199,6 +199,9 @@ pub(crate) fn decide_in_transaction(tx: &Transaction<'_>, home: &Path, rec: &App
     if rec.status != ApprovalStatus::Pending || Tool::parse(rec.payload["name"].as_str().unwrap_or("")).is_err() { return Ok(()); }
     let Some(binding) = rec.binding.as_ref().filter(|b| b.run_origin_kind == "scheduled") else { return Ok(()); };
     let Some(source) = crate::execution_source::source_for_approval(home, rec) else { return Ok(()); };
+    // Trial intent is read from the host receipt, never payload/tool flags.
+    // Even an existing active grant cannot send the trial sample automatically.
+    if source.trial { return Ok(()); }
     // Select the same named source slot; other employees/tools/owners' grants
     // are never borrowed. A changed revision still leaves refusal evidence.
     let lifecycle = super::lifecycle::refresh(tx, home);
@@ -254,6 +257,7 @@ pub(crate) fn accepts(conn: &Connection, rec: &ApprovalRecord) -> bool {
         let now = Utc::now();
         let settings = settings(home, now)?;
         let source = live(home, rec)?;
+        if source.trial { return Err("trial requires owner confirmation".into()); }
         let mut parts = rec.decided_by.as_deref().ok_or("missing marker")?.split(':');
         if parts.next() != Some("standing") { return Err("not a standing decision".into()); }
         let id = parts.next().ok_or("missing grant")?;

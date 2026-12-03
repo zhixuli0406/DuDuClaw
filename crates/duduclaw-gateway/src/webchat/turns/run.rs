@@ -207,6 +207,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
             // reply turn, so one that creates the session
             // (`/status`) records who owns it (B5 session origin).
             let principal = &crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL;
+            let mut command_generation = None;
             let (reply, task) = match &cmd {
                 crate::chat_commands::ChatCommand::Assign(assign_cmd) => {
                     // Commands bypass the normal reply pipeline. Establish the
@@ -221,6 +222,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                         let _ = state.ctx.session_manager.get_or_create_with_origin(sid, effective_agent_id,
                             &crate::session_origin::SessionOrigin::webchat_user(&auth_user)).await;
                     }
+                    command_generation = state.ctx.session_manager.turn_generation(sid).await.ok().flatten();
                     let ac =
                         caller.assign_caller(&state.ctx.home_dir, sid, Some(effective_agent_id));
                     let r = principal.scope(auth_user.clone(), Box::pin(crate::trigger_route::assign::run(
@@ -261,6 +263,22 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                     None,
                 ),
             };
+            let command_cards = if let Some(task) = &task {
+                cards::TurnCards::new(&auth_user, credential.as_ref()).tasks(
+                    &state.ctx.home_dir, sid, None, Some(&task.id), &ticket.delivery_cancel,
+                ).await
+            } else { Vec::new() };
+            if let (Some(task), Some(generation)) = (&task, command_generation.as_deref()) {
+                if !command_cards.is_empty() {
+                    if let Err(error) = crate::trigger_route::assign_create::save_webchat_confirmation(
+                        &state.ctx.session_manager, sid, generation, &content, &reply, task,
+                    ).await {
+                        tracing::warn!(%error, "WebChat assignment confirmation was not saved");
+                    }
+                }
+            } else if task.is_some() {
+                tracing::warn!("WebChat assignment confirmation has no conversation generation; not saved");
+            }
             let done = ChatMessage::AssistantDone {
                 process: None,
                 content: reply,
@@ -276,7 +294,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 citations: None,
                 thinking: None,
                 task: task.map(|t| serde_json::json!({ "id": t.id, "agent": t.agent })),
-                cards: None,
+                cards: (!command_cards.is_empty()).then_some(command_cards),
             };
             if let Ok(json) = serde_json::to_string(&done) {
                 let _ = sink.send(Message::Text(json.into())).await;
@@ -598,8 +616,10 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     let tokens = crate::cost_telemetry::estimate_tokens(&reply) as u32;
     // Re-read even cards created after the last tick, and recheck authority
     // rather than retaining a reference whose reader access was revoked.
-    let cards = turn_cards.read(&state.ctx.home_dir, state.approvals.as_ref(),
+    let mut cards = turn_cards.read(&state.ctx.home_dir, state.approvals.as_ref(),
         sid, &ticket.id, &ticket.delivery_cancel).await;
+    cards.extend(turn_cards.tasks(&state.ctx.home_dir, sid, Some(&ticket.id), None,
+        &ticket.delivery_cancel).await);
     let process_agent = answering_agent.map(|id| state.ctx.home_dir.join("agents").join(id));
     let process_level = crate::thinking::policy::resolve(
         &state.ctx.home_dir, process_agent.as_deref(), sid, is_widget_visitor(&auth_user),

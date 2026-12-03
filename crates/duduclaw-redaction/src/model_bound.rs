@@ -22,16 +22,25 @@ const CATEGORIES: &[&str] = &["TW_MOBILE", "TW_LANDLINE", "EMAIL", "TW_ID", "CRE
 #[serde(rename_all = "snake_case")]
 pub enum CheckAction { Audit, Withhold }
 
-/// Withhold tools as a whole; stop a turn for other model-bound sources.
+/// Withhold canary-bearing content locally; residual policy may stop a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelBoundAction { Audit, Withhold, Stop }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Canaries { pub values: Vec<String> }
 
 impl Canaries {
+    /// Write-only values: expose only full irreversible SHA-256 digests.
+    pub fn metadata(&self) -> Value {
+        let ids: Vec<String> = self.values.iter().map(|value| {
+            ring::digest::digest(&ring::digest::SHA256, value.as_bytes()).as_ref()
+                .iter().map(|byte| format!("{byte:02x}")).collect()
+        }).collect();
+        serde_json::json!({"count": ids.len(), "ids": ids})
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.values.len() > 50 || self.values.iter().any(|v| !(4..=128).contains(&v.chars().count())) {
             return Err(RedactionError::config("invalid canary count or length"));
@@ -101,6 +110,9 @@ pub struct CheckOutcome {
 
 impl CheckOutcome {
     pub fn action_for(&self, source: &Source, residual: CheckAction, canary: CheckAction) -> ModelBoundAction {
+        if !self.canary.is_empty() && !matches!(source, Source::ToolResult { .. }) {
+            return ModelBoundAction::Withhold;
+        }
         if (!self.canary.is_empty() && canary == CheckAction::Withhold)
             || (!self.residual.is_empty() && residual == CheckAction::Withhold)
         {
@@ -125,7 +137,7 @@ pub fn check(value: &Value, source: &Source, ctx: Option<&ToolContext<'_>>,
         action: ModelBoundAction::Audit,
     };
     let mut scanner = Scanner { engine, canaries, source, ctx, outcome: &mut outcome,
-        remaining: crate::pipeline::MAX_EMBEDDED_JSON_BYTES };
+        remaining: crate::pipeline::MAX_EMBEDDED_JSON_BYTES, budget: crate::rules::ScanBudget::default() };
     scanner.walk(value, "", 0, true)?;
     let mut seen = std::collections::HashSet::new();
     outcome.residual.retain(|hit| seen.insert((hit.rule_id.clone(), hit.category.clone(), hit.path.clone())));
@@ -156,6 +168,7 @@ fn structural_pointer(mut value: &Value, pointer: &str) -> String {
 struct Scanner<'a, 'b> {
     engine: &'a RuleEngine, canaries: &'a Canaries, source: &'a Source,
     ctx: Option<&'a ToolContext<'a>>, outcome: &'b mut CheckOutcome, remaining: usize,
+    budget: crate::rules::ScanBudget,
 }
 
 impl Scanner<'_, '_> {
@@ -169,7 +182,7 @@ impl Scanner<'_, '_> {
     fn text(&mut self, text: &str, path: &str, numeric: bool) -> Result<()> {
         let spans = token_spans(text);
         self.outcome.tokens += spans.len();
-        for hit in self.engine.all_text_matches(text, self.source) {
+        for hit in self.engine.all_text_matches_checked(text, self.source, &mut self.budget)? {
             if spans.iter().any(|(start, end)| hit.span.start < *end && *start < hit.span.end) {
                 continue;
             }
@@ -263,7 +276,54 @@ mod tests {
     }
 
     #[test]
-    fn model_bound_canary_withholds_whole_payload_and_stops_other_sources() {
+    fn canary_metadata_never_returns_values_or_prefixes() {
+        let canaries = Canaries { values: vec!["PRIVATE-CANARY-VALUE".into()] };
+        let metadata = canaries.metadata();
+        assert_eq!(metadata["count"], 1);
+        assert_eq!(metadata["ids"][0].as_str().unwrap().len(), 64);
+        assert!(metadata.get("values").is_none());
+        assert!(!metadata.to_string().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn only_tool_results_create_global_canary_incidents() {
+        for source in [Source::UserChannelInput { channel_id: "webchat".into() },
+            Source::SubAgentReply { agent_id: "child".into() },
+            Source::OutboundNotice { agent_id: "child".into() },
+            Source::SystemPrompt { component: "test".into() }, Source::CronContext,
+            Source::ToolResult { tool_name: "test".into() }]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let m = manager(tmp.path(), RedactionConfig::default());
+            std::fs::write(tmp.path().join("redaction/canaries.toml"), "values=['PRIVATE-CANARY']").unwrap();
+            let out = m.check_model_bound(&json!("PRIVATE-CANARY"), &source, None, "a", None).unwrap();
+            assert_eq!(out.action, ModelBoundAction::Withhold);
+            assert_eq!(tmp.path().join("redaction/canary-alert.json").exists(), matches!(source, Source::ToolResult { .. }));
+            let audit = std::fs::read_to_string(tmp.path().join("redaction/audit.jsonl")).unwrap();
+            assert!(audit.contains("model_bound_check"));
+            assert!(audit.contains("canary_leak"));
+            assert!(!audit.contains("PRIVATE-CANARY"));
+        }
+    }
+
+    #[test]
+    fn scan_budget_is_shared_across_payload_leaves_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = RedactionConfig::default();
+        config.profiles.clear();
+        let spec = toml::from_str("type='regex'\ncategory='X'\npattern='a'").unwrap();
+        config.rules.insert("dense".into(), spec);
+        let m = manager(tmp.path(), config);
+        let source = Source::ToolResult { tool_name: "test".into() };
+        let mut value = json!(["a".repeat(2100), "a".repeat(2100)]);
+        assert!(m.check_model_bound(&value, &source, None, "a", None).is_err());
+        let pipeline = m.pipeline("a", Some("s".into())).unwrap();
+        value = json!("a".repeat(4097));
+        assert!(pipeline.redact_value(&mut value, &ToolContext::new("test")).is_err());
+    }
+
+    #[test]
+    fn model_bound_canary_withholds_whole_payload_and_other_sources_locally() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join("redaction")).unwrap();
         std::fs::write(tmp.path().join("redaction/canaries.toml"),
@@ -278,7 +338,7 @@ mod tests {
         assert_eq!(out.bytes, serde_json::to_vec(&value).unwrap().len());
         assert_eq!(out.sha256.len(), 64);
         let stopped = m.check_model_bound(&json!("0904000123"), &Source::CronContext, None, "a", None).unwrap();
-        assert_eq!(stopped.action, ModelBoundAction::Stop);
+        assert_eq!(stopped.action, ModelBoundAction::Withhold);
         let audit = std::fs::read_to_string(tmp.path().join("redaction/audit.jsonl")).unwrap();
         for secret in ["0904000123", "904000123", "CANARY.HR", "phone", "email", "safe"] {
             assert!(!audit.contains(secret), "audit must not contain payload: {secret}");
@@ -334,7 +394,7 @@ mod tests {
         let engine = RuleEngine::from_specs(Vec::new()).unwrap();
         let canaries = Canaries { values: vec!["only-canary".into()] };
         let out = check(&json!("only-canary"), &Source::CronContext, None, &engine, &canaries).unwrap();
-        assert_eq!(out.action_for(&Source::CronContext, CheckAction::Withhold, CheckAction::Audit), ModelBoundAction::Audit);
+        assert_eq!(out.action_for(&Source::CronContext, CheckAction::Withhold, CheckAction::Audit), ModelBoundAction::Withhold);
     }
 
     #[test]
@@ -369,7 +429,7 @@ mod tests {
         assert!(m.check_model_bound(&deep, &Source::CronContext, None, "a", None).is_err());
         std::fs::write(tmp.path().join("redaction/canaries.toml"), "values=['private-key']").unwrap();
         let out = m.check_model_bound(&json!({"private-key":"safe"}), &Source::CronContext, None, "a", None).unwrap();
-        assert_eq!(out.action, ModelBoundAction::Stop);
+        assert_eq!(out.action, ModelBoundAction::Withhold);
         let audit = std::fs::read_to_string(tmp.path().join("redaction/audit.jsonl")).unwrap();
         assert!(!audit.contains("private-key"));
         assert!(!audit.contains("safe"));

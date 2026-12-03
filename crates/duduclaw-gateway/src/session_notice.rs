@@ -103,7 +103,9 @@ pub(crate) fn notice_name(raw: &str) -> Option<String> {
 /// This never establishes model-context provenance.
 pub(crate) fn display_envelope(raw: &str) -> String {
     let captures = envelope(raw);
-    display_text(raw, captures.as_ref().and_then(|c| c.name("kind")).map(|m| m.as_str()))
+    duduclaw_redaction::token::mask_tokens_for_display(
+        &display_text(raw, captures.as_ref().and_then(|c| c.name("kind")).map(|m| m.as_str())),
+    )
 }
 
 /// Keep the schedule name in display text so restricted projections mask it
@@ -120,6 +122,16 @@ pub(crate) fn display_text(raw: &str, kind: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::runtime::ConversationTurn;
+
+    #[test]
+    fn display_envelope_masks_tokens_before_preview_truncation() {
+        let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+        let display = display_envelope(&format!("{} {token}", "字".repeat(108)));
+        let preview = duduclaw_core::truncate_chars(&display, 120);
+        assert!(preview.contains("〔已遮蔽·EMAIL〕"));
+        assert!(!preview.contains("<REDACT:"));
+        assert!(!preview.contains("0123456789abcdef"));
+    }
 
     #[tokio::test]
     async fn n1sec_round6_prepared_prompt_assembly_and_type_erasure() {

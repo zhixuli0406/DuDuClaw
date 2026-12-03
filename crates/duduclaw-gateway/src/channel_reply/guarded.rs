@@ -234,12 +234,9 @@ async fn arm_thinking(
         let sink_ctx = crate::thinking::SinkCtx {
             home: ctx.home_dir.clone(),
             agent_id,
-            redaction: crate::thinking::redaction_for_display(
-                ctx.redaction_manager.as_ref(),
-                &ctx.home_dir,
-            ),
+            redaction: None,
         };
-        return crate::thinking::install(Some(policy), on_progress, sink_ctx);
+        return crate::thinking::install_for_display(Some(policy), on_progress, sink_ctx);
     }
     let widget_visitor = crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL
         .try_with(|p| crate::webchat::is_widget_visitor(p))
@@ -262,12 +259,9 @@ async fn arm_thinking(
     let sink_ctx = crate::thinking::SinkCtx {
         home: ctx.home_dir.clone(),
         agent_id,
-        redaction: crate::thinking::redaction_for_display(
-            ctx.redaction_manager.as_ref(),
-            &ctx.home_dir,
-        ),
+        redaction: None,
     };
-    crate::thinking::install(policy, on_progress, sink_ctx)
+    crate::thinking::install_for_display(policy, on_progress, sink_ctx)
 }
 
 /// End of turn: the per-turn `run_steps` thinking row (seconds and tokens),

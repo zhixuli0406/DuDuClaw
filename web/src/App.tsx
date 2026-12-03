@@ -1,3 +1,4 @@
+import { SelfCreatePage } from './pages/SelfCreatePage';
 import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useEffect, useRef, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, useNavigate } from 'react-router';
@@ -59,6 +60,7 @@ const CreateAgentPage = lazyPage(() => import('./pages/agent-form/CreateAgentPag
 const EditAgentPage = lazyPage(() => import('./pages/agent-form/EditAgentPage'), 'EditAgentPage');
 const TaskBoardPage = lazyPage(() => import('./pages/TaskBoardPage'), 'TaskBoardPage');
 const PlansPage = lazyPage(() => import('./pages/PlansPage'), 'PlansPage');
+const MyTasksPage = lazyPage(() => import('./pages/MyTasksPage'), 'MyTasksPage');
 const GoalsPage = lazyPage(() => import('./pages/GoalsPage'), 'GoalsPage');
 const AssignPage = lazyPage(() => import('./pages/AssignPage'), 'AssignPage');
 const ResponsibilitiesPage = lazyPage(() => import('./pages/ResponsibilitiesPage'), 'ResponsibilitiesPage');
@@ -281,6 +283,7 @@ export function App() {
               <Route path="tasks" element={<TaskBoardPage />} />
               <Route path="tasks/:id" element={<TaskDetailPage />} />
               <Route path="goals" element={<GoalsPage />} />
+              <Route path="my-tasks" element={<MyTasksPage />} />
               {/* Keep assignment bookmarks usable while task entry points are hidden. */}
               <Route path="assign" element={taskEntries ? <AssignPage /> : <Navigate to="/chat" replace />} />
               <Route element={<RoleGuard minRole="admin" />}><Route element={<EditionGuard enterprise />}><Route path="setup" element={<SetupChecklistPage />} /></Route></Route>
@@ -378,6 +381,7 @@ export function App() {
                 </Route>
               </Route>
 
+              <Route path="me/self-create" element={<SelfCreatePage />} />
               <Route path="me/account" element={<AccountPage />} />
               <Route path="me/external-access" element={<ExternalAccessPage />} />
               {/* RM-039: self-service view of what AI employees remember about the caller (every role and edition). */}

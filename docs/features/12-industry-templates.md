@@ -1,5 +1,7 @@
 # Industry Templates & Odoo ERP Bridge
 
+Members and managers can use administrator-opened templates through [Create your own AI employee](../guides/member-self-create.md). This separate browser flow shows reviewed summaries, narrows capabilities, checks quotas and requires the display name before deletion.
+
 > Out-of-the-box business intelligence — deploy a domain-expert agent in minutes.
 
 ---

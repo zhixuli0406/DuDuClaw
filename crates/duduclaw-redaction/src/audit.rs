@@ -31,6 +31,8 @@ pub enum AuditEvent {
     UnredactedToolResult {
         agent_id: String, session_id: Option<String>, tool: Option<String>,
     },
+    CanariesChanged { by: String, count: usize },
+    CanaryAcknowledged { by: String, incident_id: String },
     /// Authorized policy transition, recorded before config publication.
     ConsistencyChanged { by: String, before: Value, after: Value },
     /// Organization scope without valid consent was narrowed to employee.
@@ -43,6 +45,7 @@ pub enum AuditEvent {
         source_detail: Option<String>,
         rule_id: String,
         category: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
         /// RFC-6901 pointer of the node a structured (field) rule tokenised.
         /// `None` for text-pattern hits — and absent from the wire form, so
@@ -66,6 +69,7 @@ pub enum AuditEvent {
         agent_id: String,
         caller: String,
         target: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
     },
     /// A token was found in the vault but the caller's scope was
@@ -74,6 +78,7 @@ pub enum AuditEvent {
         agent_id: String,
         caller: String,
         target: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
         required_scope: String,
     },
@@ -83,6 +88,7 @@ pub enum AuditEvent {
         agent_id: String,
         caller: String,
         target: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
     },
     /// A tool call was blocked because the tool isn't on the egress
@@ -105,6 +111,7 @@ pub enum AuditEvent {
         session_id: String,
         tool: String,
         category: String,
+        #[serde(rename = "token_digest", alias = "token", serialize_with = "serialize_token_digest")]
         token: String,
         form: crate::config::RestoreForm,
     },
@@ -127,14 +134,50 @@ fn default_engine() -> String {
     "rule".to_string()
 }
 
+/// Audit handles are SHA-256 digests, never replayable vault keys.
+fn serialize_token_digest<S: serde::Serializer>(token: &str, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    serializer.serialize_str(&hex)
+}
+
+/// Sanitize legacy rows and incidental string fields without consulting the vault.
+pub(crate) fn mask_record(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = crate::token::mask_tokens_for_display(text),
+        Value::Array(items) => items.iter_mut().for_each(mask_record),
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (key, mut value) in old {
+                mask_record(&mut value);
+                map.insert(crate::token::mask_tokens_for_display(&key), value);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl AuditEvent {
     /// Wrap with a timestamp and serialise to a single JSON object value.
     pub fn to_record(&self) -> Value {
         let ts = Utc::now().to_rfc3339();
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Value::Object(ref mut map) = v {
+            let raw_token = match self {
+                Self::Redact { token, .. } | Self::RestoreOk { token, .. }
+                | Self::RestoreDenied { token, .. } | Self::RestoreMiss { token, .. }
+                | Self::UserSuppliedRestore { token, .. } => Some(token),
+                _ => None,
+            };
+            if let Some(raw) = raw_token {
+                if let Some(token) = crate::token::Token::parse(raw) {
+                    map.insert("category".into(), Value::String(token.category().to_owned()));
+                }
+                map.insert("count".into(), Value::from(1));
+            }
             map.insert("ts".into(), Value::String(ts));
         }
+        mask_record(&mut v);
         v
     }
 }
@@ -213,8 +256,7 @@ impl JsonlAuditSink {
 
 impl AuditSink for JsonlAuditSink {
     fn emit_required(&self, event: AuditEvent) -> Result<()> {
-        let mut record = serde_json::to_value(event)?;
-        record["ts"] = Value::String(Utc::now().to_rfc3339());
+        let record = event.to_record();
         self.append_line(&serde_json::to_string(&record)?)
     }
 
@@ -463,6 +505,33 @@ mod tests {
                 assert!(model_revision.is_none());
             }
             other => panic!("expected Redact, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod token_privacy_tests {
+    use super::*;
+    #[test]
+    fn both_audit_write_paths_store_digest_category_and_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let sink = JsonlAuditSink::new(path.clone());
+        let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+        let event = AuditEvent::RestoreOk { agent_id: "a".into(), caller: "owner:a".into(), target: "history".into(), token: token.into() };
+        assert!(!serde_json::to_string(&event).unwrap().contains("<REDACT:"));
+        sink.emit_required(event.clone()).unwrap();
+        sink.emit(event);
+        let body = std::fs::read_to_string(path).unwrap();
+        assert!(!body.contains("<REDACT:"));
+        assert!(!body.contains("0123456789abcdef"));
+        for line in body.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["category"], "EMAIL");
+            assert_eq!(row["count"], 1);
+            assert_eq!(row["token_digest"].as_str().unwrap().len(), 64);
+            assert!(row.get("token").is_none());
+            let _: AuditEvent = serde_json::from_value(row).unwrap();
         }
     }
 }

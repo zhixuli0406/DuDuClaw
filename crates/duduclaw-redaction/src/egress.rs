@@ -127,7 +127,7 @@ impl EgressEvaluator {
         vault: &VaultStore,
         audit: &dyn AuditSink,
     ) -> Result<EgressDecision> {
-        self.decide_with_context(tool_name, args, agent_id, session_id, caller, vault, audit, true)
+        self.decide_with_context(tool_name, args, agent_id, session_id, caller, vault, audit, None)
     }
 
     /// Only native dispatch with a real conversation may opt into user restoration.
@@ -141,7 +141,7 @@ impl EgressEvaluator {
         caller: &Caller,
         vault: &VaultStore,
         audit: &dyn AuditSink,
-        user_supplied_context: bool,
+        user_supplied_context: Option<&crate::UserInputAuthority>,
     ) -> Result<EgressDecision> {
         let tokens = collect_tokens(args);
 
@@ -267,7 +267,7 @@ impl EgressEvaluator {
         vault: &VaultStore,
         audit: &dyn AuditSink,
         form: RestoreForm,
-        user_supplied_context: bool,
+        user_supplied_context: Option<&crate::UserInputAuthority>,
         tokens: &[Token],
     ) -> Result<EgressDecision> {
         let deny = |reason: &str| {
@@ -283,24 +283,26 @@ impl EgressEvaluator {
         {
             return deny("user_supplied restore requires a fixed native read-only query tool");
         }
-        if !user_supplied_context || !is_real_conversation(session_id) {
+        if !user_supplied_context.is_some_and(|authority| authority.is_valid()) || !is_real_conversation(session_id) {
             return deny("user_supplied restore requires a real native conversation");
         }
         let Some(session_id) = session_id else {
             return deny("user_supplied restore requires a real native conversation");
         };
+        let authority = user_supplied_context.expect("validated authority");
         let mut replacements = HashMap::new();
         let mut events = Vec::new();
         // Validate the entire call before substituting or recording allowed restores.
         for token in tokens {
             if replacements.contains_key(token.as_str()) { continue; }
+            if !matches!(vault.is_user_supplied(token.as_str(), agent_id, session_id, authority), Ok(true)) {
+                return deny("查詢只能使用使用者在這段對話中提供的值");
+            }
             let entry = match vault.lookup_mapping(token.as_str(), agent_id, Some(session_id)) {
                 Ok(Some(entry)) if !entry.expired_marker && entry.original.is_some() => entry,
                 _ => return deny("查詢只能使用使用者在這段對話中提供的值"),
             };
-            if !matches!(vault.is_user_supplied(token.as_str(), agent_id, session_id), Ok(true)) {
-                return deny("查詢只能使用使用者在這段對話中提供的值");
-            }
+            // Owner scope is permitted only after the exact host principal/incarnation match above.
             if entry.restore_scope != crate::rules::RestoreScope::Owner
                 && !entry.restore_scope.allows(caller)
             {
@@ -426,6 +428,23 @@ fn replace_in_str(s: &str, replace_fn: &mut dyn FnMut(&Token) -> Option<String>)
     }
     out.push_str(rest);
     out
+}
+
+/// Value-free shape for query audit records, including denials before restore.
+/// Object keys are untrusted too; count them instead of copying arbitrary keys.
+pub fn argument_structure(args: &Value) -> Value {
+    fn walk(value: &Value, counts: &mut [usize; 5]) {
+        match value {
+            Value::Object(fields) => { counts[0] += fields.len(); for value in fields.values() { walk(value, counts); } }
+            Value::Array(items) => { counts[1] += 1; counts[2] += items.len(); for value in items { walk(value, counts); } }
+            Value::String(_) => counts[3] += 1,
+            _ => counts[4] += 1,
+        }
+    }
+    let mut counts = [0; 5];
+    walk(args, &mut counts);
+    serde_json::json!({"field_count":counts[0],"array_count":counts[1],"item_count":counts[2],
+        "string_count":counts[3],"scalar_count":counts[4],"token_count":collect_tokens(args).len()})
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ import { useSelectableAgents } from '@/lib/data-scope';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Clock, Play, Pause, Trash2, Plus, Pencil, MoreHorizontal, FlaskConical } from 'lucide-react';
-import { api } from '@/lib/api';
+import { api, type StandingSendList } from '@/lib/api';
 import { DepartmentAutomationTab } from '@/components/tasks/DepartmentAutomationTab';
 import { AffectingRulesTab } from '@/components/tasks/AffectingRulesTab';
 import { CreatorAccessLostBadge } from '@/components/tasks/CreatorAccessLostBadge';
@@ -73,6 +73,7 @@ interface Routine {
   can_edit?: boolean;
   can_resume?: boolean;
   can_run?: boolean;
+  can_trial?: boolean;
   last_run_at?: string | null;
   last_status?: string | null;
   skip_reason?: 'timezone_or_interval' | null;
@@ -143,7 +144,9 @@ function RoutineFormDialog({
   onClose,
   onSaved,
   departmentAgents,
+  hasSendGrant,
 }: {
+  hasSendGrant: boolean;
   departmentAgents: DeptGrantsMineResult['agents'];
   task: Routine | null;
   onClose: () => void;
@@ -282,6 +285,7 @@ function RoutineFormDialog({
             />
           </div>
 
+          {hasSendGrant && <p role="note" className="text-sm text-warning">{intl.formatMessage({ id: 'standingSend.editWarning' })}</p>}
           <AutonomyNote id="routinesEnable" />
         </div>
 
@@ -308,7 +312,13 @@ function RoutineRow({
   onEdit,
   onRemove,
   onRunNow,
+  authorized,
+  onTrial,
+  trialSupported,
 }: {
+  trialSupported: boolean;
+  authorized: boolean;
+  onTrial?: () => void;
   routine: Routine;
   busy: boolean;
   onToggle: () => void;
@@ -325,6 +335,7 @@ function RoutineRow({
           <span className="block truncate text-sm font-medium text-foreground" title={routine.name || routine.id}>
             {routine.name || routine.id}
           </span>
+          {authorized && <Badge variant="secondary">{intl.formatMessage({ id: 'standingSend.badge' })}</Badge>}
           {routine.creator_access_lost === true && <CreatorAccessLostBadge />}
         </div>
       </ListGridCell>
@@ -378,7 +389,7 @@ function RoutineRow({
         )}
       </ListGridCell>
       <ListGridCell className="justify-end">
-        {routine.can_manage === true && <DropdownMenu>
+        {(routine.can_manage === true || routine.can_run === true) && <DropdownMenu>
           <DropdownMenuTrigger
             render={
               <Button
@@ -396,15 +407,16 @@ function RoutineRow({
               <FlaskConical />
               {intl.formatMessage({ id: 'routines.runNow' })}
             </DropdownMenuItem>
+            {onTrial && <DropdownMenuItem title={!trialSupported ? intl.formatMessage({ id: 'standingSend.trialPending' }) : undefined} disabled={busy || routine.can_run !== true || !trialSupported} onClick={onTrial}><FlaskConical />{intl.formatMessage({ id: 'standingSend.trial' })}</DropdownMenuItem>}
             <DropdownMenuItem onClick={onEdit} disabled={busy || routine.can_edit !== true}>
               <Pencil />
               {intl.formatMessage({ id: 'routines.edit' })}
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={onToggle} disabled={busy || (!routine.enabled && routine.can_resume !== true)}>
+            <DropdownMenuItem onClick={onToggle} disabled={busy || routine.can_manage !== true || (!routine.enabled && routine.can_resume !== true)}>
               {routine.enabled ? <Pause /> : <Play />}
               {intl.formatMessage({ id: routine.enabled ? 'routines.pause' : 'routines.resume' })}
             </DropdownMenuItem>
-            <DropdownMenuItem variant="destructive" onClick={onRemove} disabled={busy}>
+            <DropdownMenuItem variant="destructive" onClick={onRemove} disabled={busy || routine.can_manage !== true}>
               <Trash2 />
               {intl.formatMessage({ id: 'routines.remove' })}
             </DropdownMenuItem>
@@ -465,6 +477,7 @@ function RoutinesContent() {
     if (manager && connectionState === 'authenticated') void fetchAgents();
   }, [manager, connectionState, fetchAgents]);
   const canCreate = isAdmin || bindings.some((b) => b.access_level !== 'viewer') || departmentAccess.agents.length > 0;
+  const [standing, setStanding] = useState<StandingSendList>();
   const [routines, setRoutines] = useState<Routine[]>([]);
   const filteredRoutines = manager && department ? routines.filter(r =>
     departmentAccess.agents.some(a => a.id === r.agent_id) &&
@@ -480,6 +493,19 @@ function RoutinesContent() {
   // (phase4 audit C06 Blocker) — gate it behind the shared ConfirmDialog.
   const [toRemove, setToRemove] = useState<Routine | null>(null);
 
+  const loadStanding = useCallback(async () => {
+    try { setStanding(await api.standingSend.list(isAdmin)); } catch { setStanding(undefined); }
+  }, [isAdmin]);
+  useEffect(() => {
+    if (connectionState !== 'authenticated') { setStanding(undefined); return; }
+    void loadStanding();
+    const refresh = () => void loadStanding();
+    const timer = window.setInterval(refresh, 30_000);
+    window.addEventListener('focus', refresh);
+    return () => { window.clearInterval(timer); window.removeEventListener('focus', refresh); };
+  }, [connectionState, loadStanding]);
+  const mailGrants = (id: string) => standing?.enabled === true && standing.readable === true
+    ? (standing.grants ?? []).filter(g => g.source_kind === 'cron' && g.source_id === id && ['active', 'suspended'].includes(g.state) && Date.parse(g.expires_at) > Date.now()) : [];
   const load = useCallback(async () => {
     try {
       const res = await api.cron.list();
@@ -523,11 +549,11 @@ function RoutinesContent() {
   // another one (a routine bound to a workflow requires the id).
   const runNowIds = useRef(createRequestIdKeeper());
   const runNow = useCallback(
-    async (id: string) => {
+    async (id: string, trial = false) => {
       const requestId = runNowIds.current.take(id);
       setBusy((p) => ({ ...p, [id]: true }));
       try {
-        const res = await api.cron.runNow(id, requestId);
+        const res = await api.cron.runNow(id, requestId, trial);
         runNowIds.current.settle(id);
         toast.success(
           res?.run_status
@@ -535,16 +561,22 @@ function RoutinesContent() {
                 { id: 'routines.runNowStatus' },
                 { status: runStatusText(intl, res.run_status) },
               )
-            : intl.formatMessage({ id: 'routines.runNowToast' }),
+            : intl.formatMessage({ id: trial ? 'standingSend.trialStarted' : 'routines.runNowToast' }),
         );
         await load();
       } catch (e) {
         // A stated refusal ends this press; the next one is a new request.
         // A timeout or lost connection keeps the id for the retry.
         if (serverAnswered(e)) runNowIds.current.settle(id);
+        // Only these exact, static admission messages are safe to surface as-is.
+        const admissionMessage = e instanceof Error && [
+          'Automation run limit reached (3 per schedule per 10 minutes)',
+          'Automation run limit reached (10 per user per 10 minutes)',
+          'Automation busy; retry after an active run finishes',
+        ].includes(e.message) ? e.message : errorText(e);
         console.warn('[api]', e);
         toast.error(
-          intl.formatMessage({ id: 'toast.error.actionFailed' }, { message: errorText(e) }),
+          intl.formatMessage({ id: 'toast.error.actionFailed' }, { message: admissionMessage }),
         );
       } finally {
         setBusy((p) => {
@@ -599,9 +631,10 @@ function RoutinesContent() {
       {dialog !== undefined && (
         <RoutineFormDialog
           task={dialog}
+          hasSendGrant={!!dialog && mailGrants(dialog.id).length > 0}
           departmentAgents={departmentAccess.agents}
           onClose={() => setDialog(undefined)}
-          onSaved={load}
+          onSaved={async () => { await load(); await loadStanding(); }}
         />
       )}
 
@@ -663,6 +696,9 @@ function RoutinesContent() {
                 <RoutineRow
                   key={r.id}
                   routine={r}
+                  trialSupported={standing?.trial_supported === true}
+                  authorized={mailGrants(r.id).some(g => g.state === 'active')}
+                  onTrial={standing?.enabled === true && standing.readable === true && r.can_trial === true ? () => void runNow(r.id, true) : undefined}
                   busy={!!busy[r.id]}
                   onToggle={() =>
                     act(

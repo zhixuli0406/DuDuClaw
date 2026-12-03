@@ -102,16 +102,21 @@ impl MethodHandler {
                 "hash": hash, "risk_notice": RISK_NOTICE}));
         }
         if method != "redaction.consistency.set" { return Err("不允許此操作。".into()); }
+        if super::personal_data_gate::peek_step_up(&params).is_none() {
+            return Err("請先以密碼與雙因素驗證確認身分。".into());
+        }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Request {
             expected_hash: String,
+            #[serde(rename = "step_up_csrf")]
+            _step_up_csrf: [u8; 32],
             scope: ConsistencyScope,
             categories: Vec<String>,
             #[serde(default)]
             acknowledge_risk: String,
         }
-        let request: Request = serde_json::from_value(params).map_err(|_| "一致代碼設定格式錯誤。")?;
+        let request: Request = serde_json::from_value(params.clone()).map_err(|_| "一致代碼設定格式錯誤。")?;
         if request.expected_hash != hash { return Err("設定已變更，請重新讀取。".into()); }
         if request.scope == ConsistencyScope::Organization && request.acknowledge_risk != RISK_NOTICE {
             return Err(format!("請先確認風險：{RISK_NOTICE}"));
@@ -144,12 +149,24 @@ impl MethodHandler {
         let details = json!({"by": ctx.user_id, "before": before, "after": after,
             "stage": "authorized_before_commit"});
         let db = self.user_db.read().await.clone().ok_or("無法讀取管理員資料。")?;
+        let session = crate::google_personal::session_for(&ctx.user_id)
+            .map_err(|_| "請先以密碼與雙因素驗證確認身分。")?;
         // Build the exact runtime before publishing. A failed build must not
         // leave a newly narrowed config with the old, wider live manager.
         let manager = tokio::task::spawn_blocking(move || {
+            let authorize = || -> Result<(), String> {
+                super::system_update_config::require_live_admin_at_commit(&home, &actor)?;
+                let now = Utc::now().timestamp();
+                let proof = db.migration_confirmation_session(&actor.user_id, &session, actor.credential_epoch, now)
+                    .map_err(|_| "請先以密碼與雙因素驗證確認身分。")?;
+                super::redaction_keys_rpc::authorize_rotation(&actor, proof.as_ref(), &params, now)
+                    .map_err(str::to_owned)
+            };
+            authorize()?;
             let mut manager = None;
             super::config_commit::commit_redaction_consistency_table(&home, &request.expected_hash, &table, || {
-                super::system_update_config::require_live_admin_at_commit(&home, &actor)?;
+                // Reload the session proof after acquiring the config lock.
+                authorize()?;
                 if organization {
                     if previously_confirmed {
                         duduclaw_redaction::vault::key::load_organization(&home.join("redaction"))
@@ -172,6 +189,8 @@ impl MethodHandler {
                     duduclaw_redaction::audit::AuditEvent::ConsistencyChanged {
                         by: actor.user_id.clone(), before: details["before"].clone(), after: details["after"].clone(),
                     }).map_err(|_| "無法記錄設定變更，這次沒有變更。")?;
+                // Building the manager or writing audit records may take time.
+                authorize()?;
                 Ok(())
             })?;
             Ok::<_, String>(manager)

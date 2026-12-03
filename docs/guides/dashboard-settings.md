@@ -1,6 +1,30 @@
 # Dashboard settings map (v1.86.0)
 
+
+## Org chart visibility (Enterprise)
+
+Admins can open **Settings → Advanced → Org chart** to choose what ordinary members see:
+
+- **Only yourself (`own`, default):** the member, their AI employees, and their direct manager.
+- **Department (`department`):** people and AI in the same department.
+- **Company (`company`):** everyone’s name, role, and department, without email addresses. Saving this option requires explicit risk acknowledgement.
+
+Missing or unreadable settings use `own`. Reload before retrying if another administrator changed the settings. If saving succeeds but the result audit fails, the card shows a warning; notify an administrator to check the audit log.
+
+## Own messaging conversation history (v1.87.0)
+
+In **Settings → General**, Admins can control **Show my messaging conversations**. It is on by default. When enabled, a directly bound employee can read their own one-to-one messaging-app conversation with AI employees in Conversation history, for messages from after the binding, and can continue in WebChat. Group conversations are excluded. Turning it off disables this personal-history view and continuation. Turning it back on restores access for eligible employees; read the risk notice shown with the switch. Missing, unreadable or invalid settings fail closed. Changes are saved through the normal audited configuration commit path.
+
+When binding an employee's chat identity on the Members page, the dialog and bound identity row explain that the employee will be able to read their own post-binding direct messages and continue in WebChat. Confirm that the account belongs to that employee. This does not include group conversations.
+
 ## Actions requiring confirmation (v1.87.0)
+
+Manage your grants in **My connections → My mail authorizations**. The list shows employee and automation names, fixed To/Cc/Bcc, sender, skill, subject and reply rules, daily allowance and usage in the company timezone, expiry and state. Missing usage is shown as unavailable. Suspended grants explain why; **Reauthorize** waits for the next sample and does not resume sending. Revocation requires confirmation and takes effect immediately. Administrators can inspect all grants and revoke one or all in **Security → Standing mail authorization**; revoking all also requires typing the confirmation text. The default-off master switch and risk acknowledgement apply in both editions. Automation rows show an authorization badge and warn before saving edits while the switch is effective; choose **Trial run and authorize mail** on an automation row.
+
+Choose **Trial run and authorize mail** on an automation row to run a cron schedule once immediately. No existing grant is required. The master switch must be effective, the schedule enabled with a verified source owner, and the caller must be that owner with run permission; mail policy must permit owner confirmation. Trial and ordinary manual runs share per-row, per-user and outstanding admission limits and display the existing refusal message when throttled. A free-text schedule may produce no mail; without a real mail sample, no grant is created. Assignment schedules and automation rules have no trial entry yet; wait for their next mail card.
+
+The trial mail sample appears in the inbox and requires owner confirmation even if an existing standing grant matches. Check recipients, sender and reply routing, choose **Send like this next time**, set subject conditions, daily cap and validity, then confirm this sample. Only successful owner confirmation creates a grant bound to the effective source revision and employee incarnation. Changes before confirmation refuse issuance. Starting a trial grants no authority and bypasses no normal mail confirmation, attachment restriction or revocation fence.
+
 
 In **Security → Actions requiring confirmation**, Admins in both editions choose owner confirmation or designated approval for external mail, internal mail, Google Chat sent on a member’s behalf, and Odoo messages. Both mail categories include sending Gmail drafts and default to owner confirmation; switch either back to designated approval to require a manager or administrator. External systems, deletion and payments always require designated approval. Drive writes link to **Integrations → Google → Drive writes**.
 
@@ -8,7 +32,7 @@ Enter company domains separated by spaces or commas. An empty list treats every 
 
 If the legacy mail requester switch is off, mail still requires designated approval. **Manage mail with this table** asks for risk acknowledgement before re-enabling that switch; it preserves the confirmation policy. If self-approval is forbidden, all owner-confirmation categories remain subject to designated approval. Invalid policy data fails closed. A valid configuration hash allows repairing the policy by saving; an unreadable configuration file requires repair before writing.
 
-The adjacent **Standing mail authorization** settings are Admin-only in both editions, off by default, and apply only to mail matching an authorized automation, fixed recipients and subject conditions. Saving enabled settings always requires fresh risk acknowledgement, even when lowering a limit. The body may change and sent mail cannot be recalled; daily limits, per-send notifications and revocation still apply. Turning the switch off pauses grants without deleting them. The controls show the acknowledging administrator and time, effective pause status, and limits from the server. Grant listing and revocation screens belong to the separate standing-grant management package.
+The adjacent **Standing mail authorization** settings are Admin-only in both editions, off by default, and apply only to mail matching an authorized automation, fixed recipients and subject conditions. Saving enabled settings always requires fresh risk acknowledgement, even when lowering a limit. The body may change and sent mail cannot be recalled; daily limits, per-send notifications and revocation still apply. Turning the switch off pauses grants without deleting them. The controls show the acknowledging administrator and time, effective pause status, and limits from the server. Grant listing and revocation are available in the screens described above.
 
 
 ## Conditional standing mail settings (v1.87.0 RPC)
@@ -27,7 +51,7 @@ Send and revoke use the same cross-process approvals database write lease. If re
 | `max_valid_days` | `90` | Integer, 1–365; also the default grant lifetime |
 | `enabled_ack` | absent | Gateway-written `{ by, at }`; the acknowledging Admin must remain active |
 
-Missing, malformed or unreadable settings cannot enable standing mail. Admins can list all grants with `approvals.standing_send.list`, and revoke one with `approvals.standing_send.revoke { grant_id }` or all live grants with `{ all: true }`. Members use `me.standing_sends.list`, `revoke { grant_id }` and `reauthorize { grant_id }` for their own grants. Reauthorization leaves a suspended grant suspended and marks it as awaiting a new sample; it cannot send mail until the owner confirms a fresh scheduled sample. Settings retain before/after configuration evidence; creation, revocation and reauthorization use the redacted audit projection described above. All these operations require a browser JWT session; personal API keys, external/internal MCP keys and shared admin-token fallback cannot use them. The settings UI is described above; grant management screens are delivered separately.
+Missing, malformed or unreadable settings cannot enable standing mail. Admins can list all grants with `approvals.standing_send.list`, and revoke one with `approvals.standing_send.revoke { grant_id }` or all live grants with `{ all: true }`. Members use `me.standing_sends.list`, `revoke { grant_id }` and `reauthorize { grant_id }` for their own grants. Reauthorization leaves a suspended grant suspended and marks it as awaiting a new sample; it cannot send mail until the owner confirms a fresh scheduled sample. Settings retain before/after configuration evidence; creation, revocation and reauthorization use the redacted audit projection described above. All these operations require a browser JWT session; personal API keys, external/internal MCP keys and shared admin-token fallback cannot use them. The settings and grant-management screens are described above.
 
 The daily bucket uses `[general].company_timezone`; unset means UTC, while an invalid timezone sends the request back to individual confirmation. See [conditional standing mail](../features/05-security-defense.md#conditional-standing-mail-authorization-v1870-foundation) for transport limits.
 
@@ -225,7 +249,11 @@ Task board (`/tasks`), Goals (`/goals`) and Assign task (`/assign`) entry points
 
 `config.toml [dashboard] task_entries` is the task-entry preference for all roles and both editions (default `false`). Only a boolean `true` enables it; unreadable or invalid configuration returns `false`. Admins can change it in **Settings → General → Task features** or save it through `system.update_config` as `dashboard.task_entries` (flat or nested); writes are audited and the next `system.status` read reflects the value without a restart. When enabled, task board, goals, My tasks and Assign task navigation is shown to everyone; the setting does not grant permissions or change task data. If the deprecated `[dashboard] employee_tasks` value is true, General settings shows a notice to use the new switch. It does not control task entries.
 
-The General settings page also exposes two Admin-only controls using `[people] own_channel_history` (default `true`) and `[thinking] persist` (default `true`). The first controls whether employees can view their own linked messaging-account direct-message history; the second controls whether WebChat work process is retained and shown on conversation reopen. On this v1.87 wave-6 integration base, only `dashboard.task_entries` has backend support; the other two documented keys are written by the UI but their runtime effect is not verified and requires the corresponding backend package. Task write-back to WebChat follows task functionality and has no separate setting key in this package.
+Admins can change these default-on controls in **Settings → General**, alongside Task features. Switches are saved with **Save**; turning them off or back on needs no confirmation. The existing `system.update_config` path accepts flat or nested boolean keys, preserves configuration formatting, checks concurrent edits under the file lock, and audits changes. AI employees cannot edit these fields through their file tools; MCP has no settings writer for them.
+
+- **Show my messaging conversations** — `[people] own_channel_history`, default `true`: turning it off hides employees' own linked direct-message history and prevents continuing those conversations in WebChat. Existing records are retained; other people's messages and group chats remain excluded.
+- **Save WebChat work process** — `[thinking] persist`, default `true` in a readable, valid configuration, including when the key is omitted: turning it off stops saving new masked process and hides previously saved process when reopening a conversation. It does not delete stored process or change live thinking display. A missing, unreadable or malformed configuration disables persistence.
+- **Write tasks back to WebChat** — `[dashboard] task_webchat_writeback`, default `true`: turning it off stops future task questions and results from being written back to the originating WebChat conversation. Existing messages remain; tasks continue running. This setting is independent of Task features (`task_entries`), which controls navigation.
 
 `employee_tasks` is deprecated since v1.87.0 and remains supported through v1.88.x; removal is scheduled for v1.89.0. Without `task_entries`, its existing effect on employee Responsibilities and Foresight remains. If `task_entries` is present, it takes precedence, including in the compatibility `system.status.employee_tasks` field. Reading `employee_tasks = true` warns once per process; changing the old key in the raw editor records `config_value_deprecated`. Use `task_entries` for new configuration. `system.status` returns both fields during the compatibility window.
 
@@ -1329,7 +1357,7 @@ Scheduled results, reminders, heartbeat checks and eligible employee work notice
 
 ## WebChat task write-back (v1.87.0 backend)
 
-`[dashboard] task_webchat_writeback` defaults to on for a readable configuration without the key. Unreadable or malformed configuration and non-boolean values disable delivery. Admin-only `system.update_config` accepts the boolean key (flat or nested); changes are audited and take effect on the next delivery. `system.status.task_webchat_writeback` exposes the effective value. The toggle UI is not included yet. See [assigning tasks](../features/67-assigning-tasks.md#webchat-task-write-back-setting).
+`[dashboard] task_webchat_writeback` defaults to on for a readable configuration without the key. Unreadable or malformed configuration and non-boolean values disable delivery. Admin-only `system.update_config` accepts the boolean key (flat or nested); changes are audited and take effect on the next delivery. `system.status.task_webchat_writeback` exposes the effective value. Admins can use **Settings → General → Write tasks back to WebChat** and save; no restart is needed. See [assigning tasks](../features/67-assigning-tasks.md#webchat-task-write-back-setting).
 
 ## Mail domain classification (`approval.confirm_policy`)
 
@@ -1397,3 +1425,26 @@ WebChat confirmation cards retain revision notes when a reply finishes streaming
 Account changes and rotator reloads make deferred summaries eligible again. Login/account-configuration failures wait at most one minute before becoming eligible, so a keychain login fix is retried on the next normal ten-minute scheduler pass. Other failures keep the existing escalating backoff. Diagnostics retain a category and canonical, sanitized message; provider text and credentials are never stored in the status view.
 
 Administrators can open **Settings → General → Background job failures** to view each failed summary, compression, history summary or title job, its employee, latest reason, consecutive count and last failure time. The view refreshes every minute and successful retries clear the record. The read-only `system.background_failures` RPC requires a live Admin identity; missing identity data or unreadable status is an error, not an empty healthy result.
+
+
+## Redaction model checks and test values (v1.87)
+
+The **Outgoing checks** card shows the last 24 hours or 7 days of counts and up to 50 recent metadata events. It refreshes every 30 seconds and has a manual refresh button. No original payload values are displayed. Stored test values are write-only: the list shows only their count and full irreversible SHA-256 identifiers, never values or prefixes. Administrators can enter a complete replacement list (one invented value per line) or clear all values, and use **Mark handled** on the red banner at the top of the redaction tab. Read failures remain visible and never become zero counts. Its backend RPCs are Admin-only, including reads: `redaction.canaries.list`, `redaction.canaries.set`, `redaction.model_checks.summary` and `redaction.canaries.acknowledge`. A missing or stale administrator identity refuses access. No member-callable method is added.
+
+| Control | Storage / default | Takes effect |
+| --- | --- | --- |
+| Invented canary values | `<home>/redaction/canaries.toml`, `values = []` when absent; at most 50 values of 4–128 Unicode characters | Next model-bound check, without restarting; write only through `redaction.canaries.set { values }` |
+| Residual action | `[redaction] residual_action = "audit"`; accepts `audit` or `withhold` | Next manager reload after saving redaction settings |
+| Canary action | `[redaction] canary_action = "withhold"`; accepts `audit` or `withhold` | Next manager reload; `audit` explicitly allows delivery but retains warnings |
+| Canary banner acknowledgment | `redaction.canaries.acknowledge { incident_id }`, using the summary's current `banner.incident_id` | Immediate; audited; stale IDs refuse to clear newer incidents |
+
+The summary returns `last_24_hours` / `last_7_days` counters (`checks`, `residual`, `canary`, `unredacted_tool_results`), latest 50 metadata events and persistent `banner`. Residual and canary counts are payload counts, not individual matches. Windows cover retained `audit.jsonl` and `audit.jsonl.1`; `coverage = "retained_audit_files"` states this retention limit. Only tool-result canary hits create the global banner, which persists separately in `redaction/canary-alert.json` until acknowledged, even across audit rotation. Hits in user input or model outputs are withheld locally and audited without a global incident. Unreadable or malformed records return errors rather than zero counts. Changes and acknowledgments record administrator identity without original values. See [model-bound checks](../features/55-data-sources.md#model-bound-checks) for coverage and CLI-tool limits.
+
+
+### Query values, field-name hints and key rotation
+
+On database and Odoo rows, **Use values provided by the user for queries** is off by default. It requires global de-identification and user-message protection (`sources.user_input` set to `on` or `selective`). The control writes `restore_args = "user_supplied"` only for the exact native read-only tools: `db_select`, `db_query`, `odoo_search`, `odoo_partner_search`, `odoo_crm_leads`, `odoo_sale_orders`, and `odoo_invoice_list`. It takes effect after saving and reloading the active settings. Disabling writes `deny`; **As entered** is the default `restore_form = "original"`, while **Standardized** writes `"normalized"`. Database settings apply to all connections. Custom external tools show **Not applicable**; write-back policy remains a separate control.
+
+Step 3 of the data-source wizard checks schema column names after a successful connection test. If it finds names covered by `field_names_tw`, an unchecked opt-in appears. Saving with it checked adds that profile to the current profile selection; protection applies to all sources, including numeric fields, after the active settings reload. Returning to connection details clears the old test and selection. Neither detection nor a successful connection test enables protection by itself. The profile and connection are saved separately; if a later connection save fails, check redaction settings before retrying.
+
+The Admin-only **Keys** card lists AI employees, plus **Company-wide** when organization scope is selected. **Rotate** explains the change, then uses the existing password-and-authenticator confirmation. `redaction.keys.rotate` receives the canonical `agent:<name>` or `organization` subject and session-bound `step_up_csrf`. Without an enrolled authenticator the action is disabled and links to account settings. A refused or uncertain rotation is not reported as success. The current backend has no key-inventory/date RPC: the UI explicitly marks creation and last-rotation dates as unavailable instead of inventing dates. Existing conversations remain restorable after rotation.

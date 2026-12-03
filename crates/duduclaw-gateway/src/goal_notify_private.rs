@@ -164,11 +164,13 @@ mod tests {
             store.insert_task(&t).await.unwrap();
         }
         write_packet(home, &t.id, packet);
+        let receipt = crate::goal_notify::reply::prepare(home, &t.id, channel, "42", None).await.unwrap();
+        crate::goal_notify::reply::delivered(home, &receipt, "10").unwrap();
         crate::goal_notify::apply_needs_human(
             home,
             channel,
             "42",
-            &t.id,
+            &receipt,
             crate::decision_action::DecisionAct::Done,
         )
         .await

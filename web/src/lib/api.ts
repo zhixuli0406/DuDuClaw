@@ -46,6 +46,12 @@ import type {
   AutopilotUpdateFields,
 } from './autopilot-rules';
 
+export type OrgChartScope = 'own' | 'department' | 'company';
+export interface OrgChartSettings {
+  member_scope: OrgChartScope;
+  valid: boolean;
+  hash: string | null;
+}
 export type ConfirmCategory = 'mail_external' | 'mail_internal' | 'chat_on_behalf' | 'odoo_message' | 'external_api' | 'delete' | 'purchase';
 export type ConfirmMode = 'owner' | 'approver';
 export type ConfirmPolicy = Record<ConfirmCategory, ConfirmMode> & {
@@ -69,12 +75,25 @@ export interface StandingSendSettings {
   enabled_ack?: { by: string; at: string };
 }
 export interface StandingSendSnapshot {
+  enabled_by_display?: string | null;
   readable: boolean;
   hash: string | null;
   enabled: boolean;
   settings?: StandingSendSettings;
   risk_notice: string;
 }
+export interface StandingSendRequest { subject_mode: 'exact' | 'prefix'; daily_cap: number; valid_days: number }
+export interface StandingSendOffer { max_daily_per_grant: number; max_valid_days: number; max_grants_per_user: number; limit_reached: boolean }
+export interface StandingSendGrant {
+  grant_id: string; owner_user_id: string; agent_id: string; source_id: string;
+  owner_name: string | null; agent_name: string | null; source_name: string | null;
+  source_kind: 'cron' | 'assign_schedule' | 'autopilot_rule'; skill_name: string | null;
+  sender_account: string; recipients: { to: string[]; cc: string[]; bcc: string[] };
+  mail_binding: { from: string; reply_to: string | null; sender: string | null; shape: string } | null;
+  subject_mode: 'exact' | 'prefix'; subject_value: string; daily_cap: number; uses_today: number | null;
+  expires_at: string; state: 'active' | 'suspended' | 'revoked' | 'expired'; suspend_reason: string | null;
+}
+export interface StandingSendList { grants: StandingSendGrant[]; enabled: boolean; readable: boolean; trial_supported?: boolean }
 export interface BackgroundJobFailure {
   job: 'summary' | 'compression' | 'history_summary' | 'title';
   agent_id: string;
@@ -218,6 +237,61 @@ export interface CallableAgent {
 /** Structural directory data only; listing a node grants no agent access. */
 export type OrgChartAgent = Pick<AgentInfo, 'name' | 'role'> & Partial<Pick<AgentInfo,
   'display_name' | 'status' | 'icon' | 'reports_to' | 'department'>>;
+
+/** RM-215 directory projections. Person rows deliberately have no account status. */
+export interface ChartPersonStub {
+  id: string;
+  display_name: string;
+  role: 'employee' | 'manager' | 'admin';
+}
+export interface ChartPerson extends ChartPersonStub {
+  department: string | null;
+  manager_id: string | null;
+  is_self: boolean;
+}
+export type ChartAgentKind = 'avatar' | 'personal' | 'self_created' | 'shared';
+export interface ChartAgent extends OrgChartAgent {
+  kind: ChartAgentKind;
+  owner_user_id?: string;
+  responsible_user_ids: string[];
+}
+export type ChartAgentStub = Pick<OrgChartAgent, 'name' | 'role'>;
+export interface OrgChartResult {
+  scope: OrgChartScope | 'admin';
+  scope_valid: boolean;
+  departments: { name: string }[];
+  people: ChartPerson[];
+  people_stubs: ChartPersonStub[];
+  agents: ChartAgent[];
+  agent_stubs: ChartAgentStub[];
+}
+export interface OrgChartSettingsResult {
+  member_scope: OrgChartScope;
+  hash: string;
+  audit_recorded: boolean;
+}
+export interface OrgChartSettingsUpdate {
+  member_scope: OrgChartScope;
+  expected_hash: string;
+  acknowledge_risk?: true;
+}
+export type ManagerChangePreviewParams = { user_id: string } & (
+  | { manager_user_id: string | null; department?: string | null }
+  | { manager_user_id?: string | null; department: string | null }
+);
+export interface ManagerChangePreview {
+  digest: string;
+  call_access: {
+    gained: { user_id: string; agent_name: string; level: 'owner' | 'operator' | 'viewer' }[];
+    lost: { user_id: string; agent_name: string; level: 'owner' | 'operator' | 'viewer' }[];
+  };
+  history_oversight: {
+    enabled: boolean;
+    gained: { viewer_user_id: string; user_id: string; agent_name: string }[];
+    lost: { viewer_user_id: string; user_id: string; agent_name: string }[];
+  };
+  department: { before: string | null; after: string | null; approval_routing_note: string };
+}
 
 export interface AgentDetail extends AgentInfo {
   timeout_authorization_ceiling_secs?: number;
@@ -1342,6 +1416,7 @@ export interface TaskInfo {
    *  `'unknown'` rather than absent. Only meaningful while
    *  `status === 'needs_human'`; cleared once a human resolves the pause. */
   pause_reason?: PauseReasonToken;
+  pending_question?: { question: string; options: string[]; asked_at: string; expires_at: string } | null;
   /** I-1c "想一想": a generated execution plan awaiting human approval.
    *  Only meaningful while `status === 'needs_human'` — the server clears it
    *  after the first dispatch that follows approval, and scopes it to
@@ -1396,6 +1471,8 @@ export interface TaskInfo {
    *  `channel_link.rs`). Render the button ONLY when this is a non-empty
    *  string. */
   channel_link?: string | null;
+  /** Verified originating WebChat session, returned only in the caller's own task list. */
+  source_chat_session?: string | null;
   // ── I-3b task list operations (2026-08-15) ────────────────
   /** Recoverable off-board — hidden from every general listing
    *  (`tasks.list` / `tasks.list_page` with `archived` unset or `false`) by
@@ -5280,6 +5357,20 @@ export interface RedactionConsistencyResult {
   consistency: RedactionConsistency;
 }
 
+export interface RedactionCheckCounts {
+  checks: number;
+  residual: number;
+  canary: number;
+  unredacted_tool_results: number;
+}
+export interface RedactionModelChecks {
+  last_24_hours: RedactionCheckCounts;
+  last_7_days: RedactionCheckCounts;
+  recent: Array<{ ts: string; agent_id: string; source: string | null; tool: string | null; event: string; residual: number; canary: number; action: string | null }>;
+  banner: { active: boolean; incident_id: string | null };
+  coverage: 'retained_audit_files';
+}
+
 export type RedactionRestoreArgs = 'restore' | 'user_supplied' | 'passthrough' | 'deny';
 
 export interface RedactionEgressRule {
@@ -6332,12 +6423,14 @@ export interface ApprovalSimulation {
 
 /** Sanitized owner projection returned by me.approvals.get. */
 export interface OwnerApprovalCard {
+  standing_offer?: StandingSendOffer | null;
   id: string;
   agent_id: string;
   summary: string;
   status: string;
   expires_at: string;
-  display: Record<string, string | Array<{ name: string; size: number | null }>>;
+  display: Record<string, string | string[] | Array<{ name: string; size: number | null }> | Array<{ label: string; value: string }>>;
+  invalidated_reason?: string | null;
   answer?: string | null;
   digest: string;
   decided_by_display?: string | null;
@@ -7523,6 +7616,9 @@ export const api = {
       client.call('approvals.confirm_policy.set', params) as Promise<{ success: boolean; hash: string }>,
   },
   standingSend: {
+    list: (admin = false) => client.call(admin ? 'approvals.standing_send.list' : 'me.standing_sends.list', {}) as Promise<StandingSendList>,
+    revoke: (grantId: string | null, admin = false) => client.call(admin ? 'approvals.standing_send.revoke' : 'me.standing_sends.revoke', grantId === null ? { all: true } : { grant_id: grantId }) as Promise<{ success: boolean; changed: number }>,
+    reauthorize: (grantId: string) => client.call('me.standing_sends.reauthorize', { grant_id: grantId }) as Promise<{ success: boolean; changed: number }>,
     get: () => client.call('approvals.standing_send.get', {}) as Promise<StandingSendSnapshot>,
     set: (params: Omit<StandingSendSettings, 'enabled_ack'> & { expected_hash: string; acknowledge_risk?: boolean }) =>
       client.call('approvals.standing_send.set', params) as Promise<StandingSendSnapshot>,
@@ -7805,6 +7901,12 @@ export const api = {
   },
   // Org chart editing (RM-027). Manager+: propose / pending; Admin: apply.
   org: {
+    chart: () => client.call('org.chart', {}) as Promise<OrgChartResult>,
+    chartSettings: {
+      get: () => client.call('org.chart_settings.get') as Promise<OrgChartSettings>,
+      set: (params: OrgChartSettingsUpdate) =>
+        client.call('org.chart_settings.set', { ...params }) as Promise<OrgChartSettingsResult>,
+    },
     /** File a change for an Admin to approve (Manager or above). */
     proposeChange: (agentId: string, fields: OrgChangeFields, reason?: string) =>
       client.call('org.propose_change', {
@@ -8956,6 +9058,7 @@ export const api = {
           cron_timezone?: string | null;
           task?: string;
           enabled: boolean;
+          can_trial?: boolean;
           last_run_at?: string | null;
           last_status?: string | null;
           skip_reason?: 'timezone_or_interval' | null;
@@ -8985,8 +9088,8 @@ export const api = {
      *  `requestId` identifies one press: a retry of the same press sends the
      *  same id and reconnects to the same run (required for a routine bound
      *  to a workflow). */
-    runNow: (id: string, requestId: string) =>
-      client.call('cron.run_now', { id, request_id: requestId }) as Promise<{
+    runNow: (id: string, requestId: string, trial = false) =>
+      client.call('cron.run_now', { id, request_id: requestId, ...(trial ? { trial: true } : {}) }) as Promise<{
         success: boolean;
         id: string;
         name: string;
@@ -9215,11 +9318,13 @@ export const api = {
   // on already-terminal requests or board-kind requests without admin scope.
   me: {
     approvals: {
+      list: () => client.call('me.approvals.list', {}) as Promise<{ approvals: OwnerApprovalCard[] }>,
       get: (id: string) => client.call('me.approvals.get', { id }) as Promise<OwnerApprovalCard>,
-      decide: (id: string, approve: boolean, expectedDigest: string, editNote?: string) =>
+      decide: (id: string, approve: boolean, expectedDigest: string, editNote?: string, standing?: StandingSendRequest) =>
         client.call('me.approvals.decide', {
           id, approve, expected_digest: expectedDigest,
           ...(editNote ? { edit_note: editNote } : {}),
+          ...(standing ? { standing } : {}),
         }) as Promise<{ id: string; decided: 'approved' | 'denied' }>,
     },
   },
@@ -9869,11 +9974,19 @@ export const api = {
       client.call('tasks.timeline', { task_id: taskId }) as Promise<GoalTimeline>,
     /** needs_human intervention through the SAME path as channel buttons
      *  (fail-closed, clears stale claim/lease on retry, collapses cards). */
-    goalDecide: (taskId: string, action: 'retry' | 'done' | 'abort' | 'takeover', note?: string) =>
-      client.call('tasks.goal_decide', { task_id: taskId, action, note: note ?? '' }) as Promise<{
-        ok: boolean;
-        message: string;
-        task: TaskInfo | null;
+    goalDecide: async (taskId: string, action: 'retry' | 'done' | 'abort' | 'takeover', note?: string,
+      expectedUpdatedAt?: string): Promise<{ ok: boolean; message: string; task: TaskInfo | null }> => {
+      // Conversation cards pass the revision actually shown to the user. Older
+      // action surfaces obtain a snapshot before calling the same checked RPC.
+      const revision = expectedUpdatedAt ?? (await api.tasks.list()).tasks.find(task => task.id === taskId)?.updated_at;
+      if (!revision) throw new Error('Task revision unavailable');
+      return client.call('tasks.goal_decide', { task_id: taskId, action, note: note ?? '', expected_updated_at: revision }) as Promise<{
+        ok: boolean; message: string; task: TaskInfo | null;
+      }>;
+    },
+    goalAnswer: (taskId: string, answer: string, expectedUpdatedAt: string) =>
+      client.call('tasks.goal_decide', { task_id: taskId, action: 'answer', answer, expected_updated_at: expectedUpdatedAt }) as Promise<{
+        ok: boolean; task: TaskInfo | null;
       }>,
     /** I-3a "接著做": reopen a `done`/`failed`/`cancelled` goal task with a
      *  required follow-up message (new round, same acceptance criteria and
@@ -10162,10 +10275,21 @@ export const api = {
     kokoroInstall: () => client.call('voice.kokoro_install') as Promise<{ started: boolean }>,
   },
   redaction: {
+    canaries: {
+      list: () => client.call('redaction.canaries.list') as Promise<{ count: number; ids: string[] }>,
+      set: (values: string[]) => client.call('redaction.canaries.set', { values }) as Promise<{ ok: boolean; count: number }>,
+      acknowledge: (incident_id: string) => client.call('redaction.canaries.acknowledge', { incident_id }) as Promise<{ ok: boolean }>,
+    },
+    modelChecks: {
+      summary: () => client.call('redaction.model_checks.summary') as Promise<RedactionModelChecks>,
+    },
+    keys: {
+      rotate: (subject: string, step_up_csrf: number[]) => client.call('redaction.keys.rotate', { subject, step_up_csrf }) as Promise<{ ok: boolean; subject: string; generation: number }>,
+    },
     consistency: {
       get: () => client.call('redaction.consistency.get') as Promise<RedactionConsistencyState>,
-      set: (fields: RedactionConsistencyInput) =>
-        client.call('redaction.consistency.set', { ...fields }) as Promise<RedactionConsistencyResult>,
+      set: (fields: RedactionConsistencyInput, stepUpCsrf: number[]) =>
+        client.call('redaction.consistency.set', { ...fields, step_up_csrf: stepUpCsrf }) as Promise<RedactionConsistencyResult>,
     },
     get: () => client.call('redaction.get') as Promise<RedactionConfig>,
     update: (fields: RedactionUpdate) =>
@@ -10492,10 +10616,13 @@ export const api = {
       password?: string;
       department?: string;
       manager_user_id?: string | null;
+      preview_digest?: string;
     }) =>
       client.call('users.update', params) as Promise<{ status: string }>,
     /** 我的團隊: everyone below the caller (manager+, Enterprise only) and the
      *  AI employees the caller may call through each of them. */
+    managerChangePreview: (params: ManagerChangePreviewParams) =>
+      client.call('users.manager_change_preview', { ...params }) as Promise<ManagerChangePreview>,
     myTeam: () => client.call('users.my_team') as Promise<MyTeam>,
     myHistoryViews: (before?: string) => client.call('users.my_history_views', { before, limit: 50 }) as Promise<{ views: MyHistoryView[]; next_before: string | null }>,
     teamHistory: {

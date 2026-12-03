@@ -1874,6 +1874,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite 0.26.2",
  "toml",
  "toml_edit 0.22.27",
  "tower",
@@ -2551,6 +2552,7 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+ "zeroize",
  "zip",
 ]
 

@@ -54,6 +54,7 @@ export function GeneralTab() {
   const [taskEntries, setTaskEntries] = useState(false);
   const [ownChannelHistory, setOwnChannelHistory] = useState(true);
   const [persistProcess, setPersistProcess] = useState(true);
+  const [taskWriteback, setTaskWriteback] = useState(true);
   const [legacyEmployeeTasks, setLegacyEmployeeTasks] = useState(false);
   const publicUrlValid = isValidPublicUrl(publicUrl);
   // Login/boot autostart — applied immediately via system.autostart.set (it is
@@ -97,10 +98,12 @@ export function GeneralTab() {
         const legacyEmployeeTasksValue = tomlBool(tables, 'dashboard', 'employee_tasks', false);
         const ownChannelHistoryValue = tomlBool(tables, 'people', 'own_channel_history', true);
         const persistProcessValue = tomlBool(tables, 'thinking', 'persist', true);
+        const taskWritebackValue = tomlBool(tables, 'dashboard', 'task_webchat_writeback', true);
         setTaskEntries(taskEntriesValue);
         setLegacyEmployeeTasks(legacyEmployeeTasksValue);
         setOwnChannelHistory(ownChannelHistoryValue);
         setPersistProcess(persistProcessValue);
+        setTaskWriteback(taskWritebackValue);
         const memoryLanguageValue = tomlStr(tables, 'memory', 'language', 'auto');
         setMemoryLanguage(memoryLanguageValue);
         setDefaultLanguage(language);
@@ -110,6 +113,7 @@ export function GeneralTab() {
           company_timezone: timezone, 'memory.language': memoryLanguageValue, default_language: language,
           'dashboard.public_url': publicUrlValue, 'dashboard.task_entries': taskEntriesValue,
           'people.own_channel_history': ownChannelHistoryValue, 'thinking.persist': persistProcessValue,
+          'dashboard.task_webchat_writeback': taskWritebackValue,
         };
       }
     }).catch((e) => {
@@ -155,6 +159,7 @@ export function GeneralTab() {
         'dashboard.task_entries': taskEntries,
         'people.own_channel_history': ownChannelHistory,
         'thinking.persist': persistProcess,
+        'dashboard.task_webchat_writeback': taskWriteback,
       } : {}),
     };
     if (isAdmin && !publicUrlValid) {
@@ -193,6 +198,7 @@ export function GeneralTab() {
       setTaskEntries(initialRef.current['dashboard.task_entries'] as boolean);
       setOwnChannelHistory(initialRef.current['people.own_channel_history'] as boolean);
       setPersistProcess(initialRef.current['thinking.persist'] as boolean);
+      setTaskWriteback(initialRef.current['dashboard.task_webchat_writeback'] as boolean);
       setSaveError(e);
       toast.error(intl.formatMessage({ id: 'toast.error.saveFailed' }, { message: formatError(e) }));
     } finally {
@@ -328,6 +334,11 @@ export function GeneralTab() {
                 checked={ownChannelHistory}
                 onChange={setOwnChannelHistory}
               />
+              {ownChannelHistory && (
+                <div className="px-4 py-3 text-sm text-amber-800 dark:text-amber-200" role="status">
+                  {intl.formatMessage({ id: 'settings.general.ownChannelHistory.risk' })}
+                </div>
+              )}
               <RowSwitch
                 label={intl.formatMessage({ id: 'settings.general.persistProcess' })}
                 description={intl.formatMessage({ id: 'settings.general.persistProcess.help' })}
@@ -335,9 +346,13 @@ export function GeneralTab() {
                 checked={persistProcess}
                 onChange={setPersistProcess}
               />
-              <div className="px-4 py-3 text-sm text-muted-foreground" role="status">
-                {intl.formatMessage({ id: 'settings.general.taskWriteback' })}
-              </div>
+              <RowSwitch
+                label={intl.formatMessage({ id: 'settings.general.taskWriteback' })}
+                description={intl.formatMessage({ id: 'settings.general.taskWriteback.help' })}
+                disabled={configDisabled || saving}
+                checked={taskWriteback}
+                onChange={setTaskWriteback}
+              />
             </>
           )}
           {isAdmin && (

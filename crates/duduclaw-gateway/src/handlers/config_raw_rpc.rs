@@ -549,6 +549,15 @@ pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
         if people.get("manager_team_history").is_some_and(|v|!v.is_bool()) {return Err("people.manager_team_history must be a boolean".into());}
         if people.get("bound_history_privacy").is_some_and(|v|!v.is_bool()) {return Err("people.bound_history_privacy must be a boolean".into());}
     }
+    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+        ("dashboard", "task_webchat_writeback")] {
+        if let Some(value) = table.get(section) {
+            let values = value.as_table().ok_or_else(|| format!("[{section}] must be a table"))?;
+            if values.get(key).is_some_and(|v| !v.is_bool()) {
+                return Err(format!("{section}.{key} must be a boolean"));
+            }
+        }
+    }
     // RM-173: conversation retention. The reader treats an invalid purge value
     // as "never purge"; refuse it here so the editor never saves a silent no-op.
     crate::session_retention::validate_table(table)?;
@@ -703,6 +712,9 @@ const RAW_CONFIG_SENSITIVE_KEYS: &[&str] = &[
     "knowledge.owner_self_add",
     "people.manager_team_history",
     "people.bound_history_privacy",
+    "people.own_channel_history",
+    "thinking.persist",
+    "dashboard.task_webchat_writeback",
     // RM-173: conversation retention (purge deletes content irreversibly).
     "sessions.archive_after_days",
     "sessions.purge_after_days",
@@ -1629,6 +1641,24 @@ mod tests {
         assert_eq!(deprecated.len(), 2);
         assert!(audit.contains("dashboard.task_entries"));
         assert!(audit.contains("1.89.0"));
+    }
+
+    #[test]
+    fn dashboard_relaxations_raw_editor_validates_and_audits() {
+        let empty = toml::Table::new();
+        for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+            ("dashboard", "task_webchat_writeback")] {
+            for value in ["true", "false"] {
+                let table = format!("[{section}]\n{key}={value}\n").parse::<toml::Table>().unwrap();
+                validate_config_table(&table).unwrap();
+                let changes = sensitive_key_changes(&RawFile::Config, &empty, &table).unwrap();
+                assert!(changes.iter().any(|(path, _, _)| path == &format!("{section}.{key}")));
+            }
+            for value in ["'true'", "1", "[]"] {
+                let table = format!("[{section}]\n{key}={value}\n").parse::<toml::Table>().unwrap();
+                assert!(validate_config_table(&table).is_err());
+            }
+        }
     }
 
     #[test]

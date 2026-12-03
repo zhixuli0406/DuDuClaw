@@ -94,6 +94,7 @@ axum = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 futures-util = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite.workspace = true
 async-trait = { workspace = true }
 # WP2.1/WP2.2: expert-pack install/pack (zip read + write). deflate only —
 # matches the gateway's updater dependency; no zip-bomb-prone extra codecs.

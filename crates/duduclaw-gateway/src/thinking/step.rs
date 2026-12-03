@@ -72,6 +72,11 @@ impl ThinkingSink {
     }
 
     pub(super) fn gate_metadata(&self, mut event: StepEvent, agent: Result<String, ()>, cap: usize) -> StepEvent {
+        if !self.process_text_allowed {
+            event.tool = "unknown".into();
+            event.summary = None;
+            return event;
+        }
         let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(String, Option<String>, Vec<String>), ()> {
             let agent = agent.as_ref().map_err(|_| ())?;
             let mut state = self.steps.lock().map_err(|_| ())?;
@@ -160,6 +165,7 @@ pub(crate) fn emit_todos_and_persist(
 
 impl ThinkingSink {
     pub(super) fn gate_todos(&self, todos: Vec<TodoItem>) -> Vec<TodoItem> {
+        if !self.process_text_allowed { return Vec::new(); }
         let mut checked = Vec::new();
         for todo in todos {
             let mut item = TodoItem {
@@ -196,6 +202,11 @@ impl ThinkingSink {
 
     pub(super) fn emit_progress(&self, event: ProgressEvent) {
         let event = match event {
+            ProgressEvent::Narration(_) if !self.process_text_allowed => return,
+            ProgressEvent::Thinking(event) if !self.process_text_allowed => {
+                self.accept(event);
+                return;
+            }
             ProgressEvent::Step(step) => ProgressEvent::Step(self.gate_step(step)),
             ProgressEvent::TodoUpdate { todos } => ProgressEvent::TodoUpdate { todos: self.gate_todos(todos) },
             ProgressEvent::ToolUse { tool, detail } => {

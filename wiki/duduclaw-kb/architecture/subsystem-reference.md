@@ -1,3 +1,9 @@
+## 我的任務（060-P12，實作待驗證）
+
+- `web/src/pages/MyTasksPage.tsx`：`/my-tasks`，三個分頁列出本人交辦的未封存目標任務；沿用 `tasks.list_page { on_behalf_of: "me", goal_mode: true }`，讀完後端分頁後分類，畫面每次顯示 20 筆。`task_entries` 必須明確為 `true`，否則轉 `/chat`；一般、同仁、個人版導覽都有 `newIn: '1.87.0'`。
+- `handlers/tasks_rpc.rs::my_task_source_session`：僅本人清單回傳 `source_chat_session`，須通過既有內容權限與 `verify_webchat_goal`，證明擁有者須與即時登入者一致。前端再經 `conversations-store.resume` 重驗歷史權限；`ChatTaskCard` 的 `data-task-id` 配合 `WebChatPage` 導向最新一張任務卡。沒有有效來源就不提供對話按鈕。
+- 未驗證：vitest、gateway 編譯與 Rust 測試依交辦由審查者執行；尚未實際檢視桌面／手機與深淺色渲染。大量歷史任務需讀取所有後端分頁才能得到各分頁的完整數量。
+
 ## 本人通道接續（158-P4；實作待驗證）
 
 - `chat.sessions.continue {session_id}` 經 `history_session_access_in`（含 personal gate），再獨立驗證 `OwnChannels`；Full 的 `Class::Own` 不當成通道擁有權證明。沿用 WebChat resume 的共用目標授權與最終 `TargetPolicy`，成員 API key 不加入合約並統一拒絕。未加入 avatar read 例外。
@@ -8,6 +14,14 @@
 - 未執行 cargo fmt、gateway／CLI build 或測試；未做自審或安全審查。交 Claude 執行的精確 filters：`cargo test -p duduclaw-gateway --lib handlers::chat_sessions_rpc::continue_tests`、`cargo test -p duduclaw-gateway --lib webchat::tests::owner`。原規格 `handlers::chat_sessions::continue` 與實際模組名稱不符。S2 high、真實 socket resume／跨程序競爭與平台驗收尚未執行。三語 feature 80 與 docs 索引同步；沒有 CHANGELOG、前端、commit 或 release。
 
 # Subsystem reference (developer view)
+
+## v1.87 對話內任務卡（060-P5，待編譯與測試）
+
+- `webchat/turns/run_cards.rs::TurnCards::tasks` 依任務的來源 session／host-stamped turn 收集 `{kind, id, at}`，重讀帳號、員工 ACL、Personal 員工可見性及任務 audience；與 approval 參照一起放進 `assistant_done.cards`，保留舊 `task` 欄位。任務卡不從模型文字推導，也不加入 500 ms 審批輪詢。
+- `/交辦` 指令路徑由 `trigger_route/assign_create.rs::save_webchat_confirmation` 保存 user／assistant 訊息及 task 參照，沿用 S-P2 歷史授權重驗。寫入帶上建立任務前的 session generation，已清除重建的對話拒絕舊回覆。
+- `ChatTaskCard.tsx` 與 legacy `AssignedTaskCard.tsx` 共用卡片；S-P3 的 `task-card-poll.ts` 共用每 30 秒讀取，關閉 `task_entries` 時不讀取，只顯示編號。標題為純文字；無權限不顯示內容或連結；載入失敗可重試；只公告需要人處理的狀態。
+- 既有 `dashboard.task_webchat_writeback` 後端預設開；目前一般設定頁仍只有說明，沒有獨立切換 UI。060-P5 未獲分派新增此 UI；任務決定／回覆與問題卡仍由 P8／P11 接續。
+- 依交辦未執行 gateway 編譯、Rust 測試、vitest 或畫面驗收；新增相鄰 Rust 單元測試與 `ChatTaskCard.test.tsx`，供 reviewer 執行。
 
 ## v1.87 通道修改意見（028-P19，待編譯與測試）
 
@@ -432,7 +446,7 @@ Validation and exact remaining gates: [security follow-up handoff](../../reports
 - `goal_webchat.rs` owns `dashboard.task_webchat_writeback` (readable missing key defaults ON; unreadable/malformed is OFF), proof admission, owner audience checks, masked-session `goal_webchat_writeback` audit and `goal.writeback` activity. The existing live-admin configuration writer persists/audits the boolean; `system.status` exposes its effective value. UI is deferred.
 - `trigger_route/assign_create.rs` mints only from the authenticated principal and full originating session; `webchat/turns/run.rs` stamps a new signed-in command session before assignment. `recipient_guard::origin::verify_webchat_goal` checks exact session, employee and `on_behalf_of` against the gateway proof and live state. Proof failure preserves the task and its refused web source; no fallback or legacy goal backfill.
 - MCP `tasks_create kind=goal` reuses the host schedule context's web target/proof; `goal_create_core.rs` persists the raw session id and validates that proof. The existing channel path is retained. Cross-employee assignments cannot borrow a web conversation's proof.
-- `goal_notify.rs::GoalTarget::WebChat` routes completion, needs-human and observer terminal notices to `scheduled_webchat::deliver_goal`. It uses the RM-165 `employee_notice` envelope with `source="goal"` and the RM-124 session/ACL/edition transaction. The same append persists a typed task `CardRef` in `session_messages.card_ref`; `session.rs`, `chat_attachments.rs` and `chat_sessions_rpc.rs` project it as history `cards`. No socket push or card action UI is added.
+- `goal_notify.rs::GoalTarget::WebChat` routes completion, needs-human and observer terminal notices to `scheduled_webchat::deliver_goal`. It uses the RM-165 `employee_notice` envelope with `source="goal"` and the RM-124 session/ACL/edition transaction. The same append persists a typed task `CardRef` in `session_messages.card_ref`; `session.rs`, `chat_attachments.rs` and `chat_sessions_rpc.rs` project it as history `cards`. No socket push is added; 060-P8 adds revision-checked card actions.
 - 060-P7: `conversation_ledger::write::append_notice` is the shared RM-165 notice persistence boundary for channel history and goal WebChat write-back. `append_webchat_goal` redacts raw result text, bounds it, encodes it once, and persists the host `employee_notice` plus typed card. `trusted_notice` preserves only envelope provenance, never payload authority. WebChat uses its own dashboard gate independently of the optional channel history preference.
 - `session.rs` migrates `goal_webchat_receipts`; the receipt and message commit in the same IMMEDIATE session transaction under the existing ACL/edition fences. Key: task + event + revision (completion timestamp for completed; one legacy completion when absent; task `updated_at` for needs-human/observer). Card and progress needs-human paths share the event. Receipts survive message deletion to prevent retry resurrection. Duplicate delivery is an audited success without a second append.
 - 060-P7 validation pending (gateway/CLI cargo is prohibited in this worktree): `goal_notify`, `scheduled_webchat`, `conversation_ledger`, `goal_webchat`, `handlers::system_update_config_v168`, `handlers::system_status`. Added coverage: completion dedup/reopen/single encoding, shared needs-human receipt, exact-session proof rejection, revoked employee access, transactional receipt rollback, admin-only setting persistence/audit. Runtime tests, UI reload, native Linux write-back and security review remain unverified.
@@ -472,3 +486,18 @@ Wave-5 integration unifies 060-P6 task write-back on S-P2's `StoredCardRef` (`{k
 - `crates/duduclaw-gateway/src/canvas_doc.rs`：`CANVAS_CSP`、`CANVAS_BASE_CSS` 與 `canvas_document` 為完整文件的單一來源。固定 head 先寫入 CSP 與零特異度的元素基本樣式，存檔 HTML 僅放 body；CSP 與原前端逐位元組相同。
 - `handlers/canvas_rpc.rs`：`canvas.get` 的非空目前／歷史版本附 `document`，清空版本省略此欄位。`web/src/pages/CanvasPage.tsx` 優先使用文件，舊 gateway 才走 `web/src/lib/canvas-doc.ts` 的既有退回樣式與 CSP；兩條路徑均使用 `sandbox=""` iframe。
 - 驗證交接：Rust 測試 filter 為 `canvas_doc`；本包依交辦不編譯或測試 gateway。瀏覽器深淺色與安全審查由 Claude 執行。
+
+### Conversation task card decisions (060-P8, 2026-12-03)
+
+- `goal_notify/reply.rs` owns channel card receipts in `goal_card_receipts.db`: opaque callback token, task ID/revision/agent, channel/account/destination, actual delivered message ID and 14-day expiry. Delivery snapshots the task before sending; missing, old, unreadable and replayed receipts deny. Legacy task-ID-only channel cards now require dashboard decisions. `goal_notify.rs` keeps existing activity/collapse behavior with a checked revision.
+- `decision_notify.rs` prepares receipt-bound cards at actual delivery (including deferred sends); `decision_text.rs` intercepts exact quoted task replies before normal chat. Google Chat records the returned message name and handles verified HTTP quotes. Channel replies require the existing press matrix plus live verified identity, Operator access and both dashboard/channel task audience checks. Replies become retry notes through the existing checked transition. Questions (`awaiting_reply`) remain owned by P9–P11.
+- `ChatTaskCard.tsx` adds retry/done/abort and a 2000-codepoint plain-text reply; `tasks.goal_decide` requires a nonempty `expected_updated_at` for retry/done/abort/takeover, without a client-controlled bypass flag. The frontend helper obtains a current task-list snapshot for older action surfaces; conversation cards always pass the displayed revision. Direct RPC callers must supply a revision. The separate continue/answer paths retain their existing contracts. All notes must be strings of at most 2000 codepoints and cannot carry NUL marker prefixes. `goal_loop/enqueue.rs` escapes judge/reply feedback and labels it as data that grants no authority.
+- Validation pending: Rust tests beside `goal_notify::reply`, `handlers::tasks_detail_rpc` and `goal_loop::enqueue`; Vitest `ChatTaskCard.test.tsx`. Per assignment no gateway compilation, cargo fmt or Vitest was run. Channel delivery and browser rendering require reviewer validation; L1-B6 security review remains pending.
+
+
+### RM-060 P11：問題卡與答覆帶入
+
+- `goal_notify/reply.rs` 沿用 P8 的 `goal_card_receipts.db`，問題選項 callback 只攜帶收據 token 與選項索引；實際答案從同一任務版本的 `pending_question_json` 取得。收據綁定送達訊息、通道、bot 帳號、任務與版本，並重查 Active 身分、Operator、audience 及 A2A 存取。
+- `tasks.goal_decide` 的 `answer` 必帶 `expected_updated_at`；原子轉移只接受未逾期的 `awaiting_reply`，清除問題並排回 `pending`。回答最多 2000 個 Unicode 字元，先遮罩再逸出，下一輪明示 `<human_answer>` 是資料，沒有授權效果。稽核不存完整回答。
+- `ChatTaskCard.tsx` 顯示問題、選項與自由回答框。Telegram、Discord、Slack、LINE、HTTP Google Chat 提供選項按鈕；自由回答依既有 transport 的可信引用訊息能力。無按鈕通道與 Google Chat Pub/Sub 導回網頁；人工接手期間延後的通知維持純通知，不接受回答。
+- 本包依交辦限制未執行 gateway／CLI 編譯、Rust 單元測試或 vitest；B7 安全審查及通道活體驗收留待審查者執行。

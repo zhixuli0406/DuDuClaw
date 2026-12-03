@@ -39,6 +39,7 @@ rusqlite = { workspace = true }
 
 # Crypto (HMAC + key generation; AES-256-GCM is reused from duduclaw-security)
 ring = { workspace = true }
+zeroize = { workspace = true }
 base64 = { workspace = true }
 
 # Time

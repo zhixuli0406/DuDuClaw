@@ -44,6 +44,7 @@ pub(super) fn push(table: &mut Table, mut row: LogicalRow, bytes: &mut usize) ->
     }
     for cell in &mut row.cells {
         if let Cell::Text(text) = cell {
+            *text = duduclaw_redaction::token::mask_tokens_for_display(text);
             *text = duduclaw_security::credential_detect::mask_document(text)
                 .map_err(|_| "EXPORT_ENCODE".to_string())?;
         }

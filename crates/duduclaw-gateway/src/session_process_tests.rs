@@ -95,3 +95,36 @@ async fn process_json_excluded_from_model_context_and_handoff() {
     mgr.handoff_session("webchat:source", "telegram:target").await.unwrap();
     assert_eq!(mgr.acquire().await.query_row("SELECT COUNT(*) FROM session_messages WHERE session_id='telegram:target' AND process_json IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
+
+
+#[tokio::test]
+async fn process_json_rechecks_redaction_after_waiting_for_database_lock() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[redaction]\nenabled=false").unwrap();
+    let mgr = SessionManager::new(&home.path().join("sessions.db")).unwrap();
+    let sid = "webchat:poison-lock";
+    mgr.get_or_create(sid, "worker").await.unwrap();
+    mgr.append_message(sid, "assistant", "answer", 1).await.unwrap();
+    let id = mgr.webchat_history(sid).await.unwrap()[0].id;
+    // acquire() can use any connection; exhaust the pool to force the wait.
+    let mut locks = Vec::new();
+    for _ in 0..mgr.pool.len() { locks.push(mgr.acquire().await); }
+    let called = std::cell::Cell::new(false);
+    let write = mgr.set_message_process_checked(sid, id, "{}", || {
+        called.set(true);
+        crate::thinking::redaction_for_display(home.path()).permits_process()
+    });
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        _ = &mut write => panic!("write must wait for database lock"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert!(!called.get());
+    std::fs::write(home.path().join("config.toml"), "[redaction]\nenabled=true").unwrap();
+    crate::redaction_sources::set_current(home.path(), crate::redaction_sources::RedactionState::Poisoned);
+    drop(locks);
+    assert!(!write.await.unwrap());
+    assert!(called.get());
+    assert!(mgr.webchat_history(sid).await.unwrap()[0].process_json.is_none());
+}

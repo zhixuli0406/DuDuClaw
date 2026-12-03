@@ -26,7 +26,7 @@ Detailed introductions to DuDuClaw's standout features, with metaphors and flow 
 | Document | Description |
 |----------|-------------|
 | [features/README.md](features/README.md) | Feature index + full inventory |
-| [Channel conversation records](features/80-channel-conversation-record.md) · [繁體中文](features/zh-TW/80-channel-conversation-record.md) · [日本語](features/ja-JP/80-channel-conversation-record.md) | v1.87 personal-channel reads and continuation RPC; dashboard integration pending |
+| [Channel conversation records](features/80-channel-conversation-record.md) · [繁體中文](features/zh-TW/80-channel-conversation-record.md) · [日本語](features/ja-JP/80-channel-conversation-record.md) | v1.87 personal-channel reads, dashboard history controls and continuation |
 | [features/feature-inventory.md](features/feature-inventory.md) | Complete feature inventory — one table row per shipped capability, grouped by area (also in `zh-TW/` and `ja-JP/`) |
 | [features/01-prediction-driven-evolution.md](features/01-prediction-driven-evolution.md) | Prediction-driven evolution — 90% zero-cost conversations |
 | [features/03-confidence-router.md](features/03-confidence-router.md) | Confidence router & local inference — smart model selection |
@@ -38,6 +38,7 @@ Detailed introductions to DuDuClaw's standout features, with metaphors and flow 
 | [features/10-cognitive-memory.md](features/10-cognitive-memory.md) | Cognitive memory — human-inspired memory with forgetting |
 | [features/11-token-compression.md](features/11-token-compression.md) | Prompt budget enforcement — estimate, three stages, or refuse |
 | [features/12-industry-templates.md](features/12-industry-templates.md) | Industry templates & Odoo ERP bridge |
+| [guides/member-self-create.md](guides/member-self-create.md) · [繁體中文](guides/zh-TW/member-self-create.md) · [日本語](guides/ja-JP/member-self-create.md) | Create and delete your own AI employee (Enterprise members and managers) |
 | [features/13-multi-runtime.md](features/13-multi-runtime.md) | Multi-runtime agent execution — Claude / Codex / Grok / OpenAI-compatible (Gemini CLI removed) |
 | [features/14-voice-pipeline.md](features/14-voice-pipeline.md) | Voice pipeline — STT/TTS over two separately-wired paths |
 | [features/15-skill-lifecycle.md](features/15-skill-lifecycle.md) | Skill lifecycle engine — 6-stage automated extraction |

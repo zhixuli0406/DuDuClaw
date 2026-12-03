@@ -1,3 +1,4 @@
+import { useSelfCreateAvailable } from '@/hooks/useSelfCreateAvailable';
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useTaskEntriesVisible, chatEntryLabel } from '@/lib/task-entry-visibility';
 import { useVisibleAgents } from '@/lib/data-scope';
@@ -152,9 +153,12 @@ function NavRow({ item, count, collapsed }: { item: NavItem; count: number; coll
           <>
             <span className="min-w-0 flex-1 truncate">{label}</span>
             {showNew && (
-              <span className="shrink-0 rounded-full bg-brand/15 px-1.5 py-px text-[10px] font-medium text-brand">
-                {intl.formatMessage({ id: 'nav.badge.new' })}
-              </span>
+              <>
+                {' '}
+                <span className="shrink-0 rounded-full bg-brand/15 px-1.5 py-px text-[10px] font-medium text-brand">
+                  {intl.formatMessage({ id: 'nav.badge.new' })}
+                </span>
+              </>
             )}
             {count > 0 && (
               <SidebarMenuBadge
@@ -535,6 +539,7 @@ export function AppSidebar() {
   const { state, isMobile } = useSidebar();
   const collapsed = state === 'collapsed' && !isMobile;
 
+  const orgPeopleCount = useAuthStore((s) => s.orgPeopleCount);
   const user = useAuthStore((s) => s.user);
   const isPersonal = useSystemStore((s) => s.status?.edition_profile) === 'personal';
   const employee = isEmployeeSidebar(user?.role, isPersonal);
@@ -579,6 +584,7 @@ export function AppSidebar() {
   // D6: the org chart's progressive-disclosure gate reuses the roster that's
   // already being fetched for the LIVE staff zone — no second RPC.
   const protectedMode = useProtectedMode();
+  const selfCreateAvailable = useSelfCreateAvailable();
   const deptGroups = useDeptGroups();
   const ctx = {
     taskEntries,
@@ -587,17 +593,20 @@ export function AppSidebar() {
     forksExist,
     isDesktop: isTauri(),
     agentCount: agents.length,
+    orgPeopleCount,
     isAppliance,
     protectedMode,
+    selfCreateAvailable,
   };
 
   const workItems = filterVisible(navGroups[0].items, user?.role, isPersonal, ctx);
   const companyItems = filterVisible(navGroups[1].items, user?.role, isPersonal, ctx);
   const settingsItems = filterVisible(navGroups[2].items, user?.role, isPersonal, ctx);
+  const myItems = filterVisible(navGroups[4].items, user?.role, isPersonal, ctx);
   const orgItems = filterVisible(navGroups[3].items, user?.role, isPersonal, ctx);
   // The daily row is shared by both editions; Personal adds a second flat row
   // BELOW the 對話紀錄 zone so the zone lands where 對話 used to sit.
-  const dailyRow = filterVisible(employee ? employeeNavItems(employeeTasks, taskEntries) : dailyItems, user?.role, isPersonal, ctx)
+  const dailyRow = filterVisible(employee ? employeeNavItems(employeeTasks, taskEntries, selfCreateAvailable) : dailyItems, user?.role, isPersonal, ctx)
     .filter((item) => taskEntries || item.action !== 'newConversation');
   const personalRow = filterVisible(personalPrimaryItems, user?.role, isPersonal, ctx);
   const advancedItems = filterVisible(personalAdvancedGroup.items, user?.role, isPersonal, ctx);
@@ -707,6 +716,10 @@ export function AppSidebar() {
               sectionCollapsed={isSectionCollapsed(navGroups[1].label)}
               onToggle={() => toggleSection(navGroups[1].label)}
             />
+
+            <NavGroupSection label={navGroups[4].label} items={myItems} badgeFor={badgeFor}
+              collapsed={collapsed} sectionCollapsed={isSectionCollapsed(navGroups[4].label)}
+              onToggle={() => toggleSection(navGroups[4].label)} />
 
             {/* 組織 (1.76.0) — people-side pages; empty (and hidden) for an
                 Employee, since every row is manager+. */}

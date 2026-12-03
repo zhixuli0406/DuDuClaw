@@ -5,6 +5,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { useNavigate } from 'react-router';
 import { useAgentsStore } from '@/stores/agents-store';
+import { CombinedOrgChart } from '@/components/org/CombinedOrgChart';
+import { useOrgChart } from '@/stores/org-chart-store';
+import { useSystemStore } from '@/stores/system-store';
 import { OrgChart } from '@/components/OrgChart';
 import { OrgNodePanel } from '@/components/agent';
 import { OrgPlacementPanel, type PlacementDraft } from '@/components/org/OrgPlacementPanel';
@@ -27,6 +30,8 @@ import { usePanel } from '@/components/ui';
 
 export function OrgChartPage() {
   const user = useAuthStore(s => s.user);
+  const enterprise = useSystemStore(s => s.status?.edition_profile === 'enterprise');
+  if (enterprise) return <ManagedOrgChart key={user?.id} enterprise />;
   return user?.role === 'employee'
     ? <EmployeeOrgChart key={user.id} />
     : <ManagedOrgChart />;
@@ -77,7 +82,8 @@ function EmployeeOrgChart() {
   );
 }
 
-function ManagedOrgChart() {
+function ManagedOrgChart({ enterprise = false }: { enterprise?: boolean }) {
+  const directory = useOrgChart(enterprise);
   const intl = useIntl();
   const navigate = useNavigate();
   const errorText = useErrorMessage();
@@ -93,8 +99,8 @@ function ManagedOrgChart() {
   const { setPanel, clearPanel, setSheetOpen } = usePanel();
 
   useEffect(() => {
-    fetchAgents();
-  }, [fetchAgents]);
+    if (!enterprise || hasMinRole(useAuthStore.getState().user?.role, 'manager')) void fetchAgents();
+  }, [fetchAgents, enterprise]);
 
   // ── RM-027: org editing ──────────────────────────────────────
   const user = useAuthStore((s) => s.user);
@@ -140,7 +146,8 @@ function ManagedOrgChart() {
   const refreshAll = useCallback(async () => {
     await fetchAgents();
     await loadPending();
-  }, [fetchAgents, loadPending]);
+    if (enterprise) await directory.refresh();
+  }, [fetchAgents, loadPending, enterprise, directory.refresh]);
 
   const pendingByAgent = useMemo(() => {
     const m = new Map<string, OrgPendingChange>();
@@ -173,12 +180,16 @@ function ManagedOrgChart() {
   // Clear the right panel when leaving the page.
   useEffect(() => () => clearPanel(), [clearPanel]);
 
+  const handlePersonSelect = useCallback(() => { setSelectedAgent(null); setDraft(null); }, []);
+
   const handleNodeClick = (agentName: string) => {
-    if (!canSelectAgent(agentName)) return;
+    if (!canSelectAgent(agentName)) return false;
     const agent = agents.find((a) => a.name === agentName) ?? null;
+    if (!agent) return false;
     setSelectedAgent(agent);
     setDraft(null);
-    if (agent) setSheetOpen(true); // mobile: open the bottom sheet
+    setSheetOpen(true); // mobile: open the bottom sheet
+    return true;
   };
 
   // Dropping a node onto a manager opens that employee's 「調整位置」 with the
@@ -212,6 +223,9 @@ function ManagedOrgChart() {
           agent={selectedAgent}
           placement={canPropose ? (
             <OrgPlacementPanel
+              selfCreatedOwner={enterprise && directory.data?.agents.find(a => a.name === selectedAgent.name)?.kind === 'self_created'
+                ? directory.data?.people.find(p => p.id === directory.data?.agents.find(a => a.name === selectedAgent.name)?.owner_user_id)?.display_name || directory.data?.agents.find(a => a.name === selectedAgent.name)?.owner_user_id
+                : undefined}
               key={selectedAgent.name}
               agent={selectedAgent}
               agents={agents}
@@ -258,22 +272,28 @@ function ManagedOrgChart() {
       ),
     });
   }, [selectedAgent, selectedAllowed, setPanel, clearPanel, navigate, pauseAgent, resumeAgent, intl, errorText,
-    canPropose, agents, isAdmin, pendingByAgent, draft, refreshAll, clearError, fetchAgents]);
+    canPropose, agents, isAdmin, pendingByAgent, draft, refreshAll, clearError, fetchAgents, enterprise, directory.data]);
 
   return (
     <div className="-mx-4 -mt-4 flex flex-col md:-mx-6 md:-mt-6">
       <CollectionPageHeader
         icon={Users}
-        title={intl.formatMessage({ id: 'nav.org' })}
-        count={visibleAgents.length}
-        description={intl.formatMessage({ id: 'nav.org.desc' })}
+        title={intl.formatMessage({ id: enterprise ? 'org.combined.title' : 'nav.org' })}
+        count={enterprise ? (directory.data?.people.length ?? 0) : visibleAgents.length}
+        description={enterprise ? intl.formatMessage({ id: 'org.combined.counts' }, { people: directory.data?.people.length ?? 0, agents: directory.data?.agents.length ?? 0 }) : intl.formatMessage({ id: 'nav.org.desc' })}
       />
 
       {/* Team page = the org chart itself. The immersive world lives at its own
           /world entry (Sidebar), so this page no longer duplicates it as a tab. */}
       <div className="mx-auto w-full max-w-6xl p-6">
-        {teamAgents.length > 0 && <ul className="mb-4 space-y-2">{teamAgents.map(a => <li key={a.name} className="text-sm"><Link className="text-brand hover:underline" to={`/runs?agent=${encodeURIComponent(a.name)}`}>{a.display_name}</Link><span className="ml-2 text-muted-foreground">{intl.formatMessage({ id: 'agents.teamMember' }, { name: a.teamMember })}</span></li>)}</ul>}
-        {!loaded && loading ? (
+        {!enterprise && teamAgents.length > 0 && <ul className="mb-4 space-y-2">{teamAgents.map(a => <li key={a.name} className="text-sm"><Link className="text-brand hover:underline" to={`/runs?agent=${encodeURIComponent(a.name)}`}>{a.display_name}</Link><span className="ml-2 text-muted-foreground">{intl.formatMessage({ id: 'agents.teamMember' }, { name: a.teamMember })}</span></li>)}</ul>}
+        {enterprise ? (
+          <CombinedOrgChart directory={directory} onPersonSelect={handlePersonSelect}
+            onAgentClick={canPropose ? handleNodeClick : undefined}
+            onReparent={canPropose ? handleReparent : undefined}
+            pendingNames={canPropose ? pendingNames : undefined}
+            selectedName={selectedAgent?.name} />
+        ) : !loaded && loading ? (
           <CollectionPageState state="loading" />
         ) : error != null && agents.length === 0 ? (
           <ErrorState
@@ -315,6 +335,9 @@ function ManagedOrgChart() {
             )}
           </>
         ) : null}
+        {enterprise && canPropose && tableRows.length > 0 && (
+          <div className="mt-5"><OrgPendingTable rows={tableRows} labelOf={labelOf} currentUserId={user?.id} /></div>
+        )}
       </div>
     </div>
   );

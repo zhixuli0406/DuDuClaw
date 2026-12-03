@@ -613,14 +613,23 @@ async fn deliver_googlechat_now(
     if let Some(cards) =
         googlechat_card_markup(home_dir, sender, chat_id, card.source, card.decision_id).await
     {
+        let cards = if card.source == DecisionSource::Goal {
+            match crate::goal_notify::reply::question_markup(home_dir, card.decision_id, "googlechat").await {
+                Ok(Some(markup)) => markup, Ok(None) => cards, Err(_) => return false,
+            }
+        } else { cards };
         let body = match card.link {
             Some(url) => format!("{}\n\n👉 {url}", card.body),
             None => card.body.to_string(),
         };
-        return match crate::googlechat::send_card_to_space_as(home_dir, sender, chat_id, &body, cards)
+        return match crate::googlechat::send_card_to_space_as_with_id(home_dir, sender, chat_id, &body, cards)
             .await
         {
-            Ok(()) => true,
+            Ok(Some(message)) if card.source == DecisionSource::Goal => {
+                crate::goal_notify::reply::record_delivery(home_dir, card.decision_id, "googlechat", chat_id,
+                    &crate::decision_card::PushedMessage { edit_chat_id: chat_id.into(), message_id: message }).is_ok()
+            }
+            Ok(_) => card.source != DecisionSource::Goal,
             Err(e) => {
                 tracing::warn!(
                     decision = %card.decision_id, error = %e,
@@ -641,6 +650,34 @@ pub(crate) async fn deliver_now_as(
     home_dir: &Path, http: &reqwest::Client, channel: &str, token: &str,
     chat_id: &str, card: &DecisionCard<'_>, sender: Option<&str>,
 ) -> bool {
+    if card.source != DecisionSource::Goal {
+        return deliver_now_as_inner(home_dir, http, channel, token, chat_id, card, sender).await;
+    }
+    // Bind to the bot/app that actually sends, including reports_to and shared-app fallback.
+    let account_owner = if channel == "googlechat" {
+        match sender {
+            Some(agent) if crate::agent_channels::store::agent_has_googlechat_section(home_dir, agent) => Some(agent.to_owned()),
+            _ => match crate::agent_channels::gchat_spaces::app_for_space(home_dir, chat_id) {
+                Some(crate::agent_channels::gchat_spaces::SpaceApp::Agent(agent)) => Some(agent),
+                _ => None,
+            },
+        }
+    } else if let Some(agent) = sender {
+        crate::config_crypto::resolve_agent_channel_token_owner_via_reports_to(home_dir, agent, channel).await
+            .and_then(|(owner, secret)| (secret.expose_owned() == token).then_some(owner))
+    } else { None };
+    let Ok(receipt) = crate::goal_notify::reply::prepare(home_dir, card.decision_id, channel, chat_id, account_owner.as_deref()).await else {
+        return false;
+    };
+    let bound = DecisionCard { decision_id: &receipt, source: card.source, body: card.body,
+        link: card.link, no_button_hint: card.no_button_hint };
+    deliver_now_as_inner(home_dir, http, channel, token, chat_id, &bound, sender).await
+}
+
+async fn deliver_now_as_inner(
+    home_dir: &Path, http: &reqwest::Client, channel: &str, token: &str,
+    chat_id: &str, card: &DecisionCard<'_>, sender: Option<&str>,
+) -> bool {
     // RM-192: Google Chat sends goal cards with buttons only over the HTTP
     // transport; every other card (and Pub/Sub) keeps the text form below.
     if channel == "googlechat" {
@@ -657,12 +694,14 @@ pub(crate) async fn deliver_now_as(
         chat_id,
         card.decision_id,
     );
-    match crate::channel_format::decision_markup_with_miniapp(
-        channel,
-        card.source,
-        card.decision_id,
-        miniapp_url.as_deref(),
-    ) {
+    let ordinary = crate::channel_format::decision_markup_with_miniapp(
+        channel, card.source, card.decision_id, miniapp_url.as_deref());
+    let markup = if card.source == DecisionSource::Goal && ordinary.is_some() {
+        match crate::goal_notify::reply::question_markup(home_dir, card.decision_id, channel).await {
+            Ok(Some(markup)) => Some(markup), Ok(None) => ordinary, Err(_) => return false,
+        }
+    } else { ordinary };
+    match markup {
         Some(markup) => {
             // Button-capable channels get the link too, as a fallback for
             // when the buttons themselves fail to render or tap.
@@ -677,6 +716,9 @@ pub(crate) async fn deliver_now_as(
             {
                 Ok(pushed) => {
                     if let Some(p) = &pushed {
+                        if card.source == DecisionSource::Goal {
+                            return crate::goal_notify::reply::record_delivery(home_dir, card.decision_id, channel, chat_id, p).is_ok();
+                        }
                         crate::decision_message_store::record_card_message(
                             home_dir,
                             card.source.namespace(),
@@ -867,7 +909,7 @@ pub(crate) fn settled_verb(
         (_, DecisionAct::Pause) => DecisionVerb::Paused,
         (_, DecisionAct::Approve) => DecisionVerb::Approved,
         (_, DecisionAct::Takeover) => DecisionVerb::TakenOver,
-        (_, DecisionAct::Up | DecisionAct::Down | DecisionAct::Changes) => {
+        (_, DecisionAct::Up | DecisionAct::Down | DecisionAct::Changes | DecisionAct::Reply) => {
             DecisionVerb::FeedbackRecorded
         }
         (DecisionSource::Install, DecisionAct::Deny) => DecisionVerb::DeclinedInstall,
@@ -1538,6 +1580,11 @@ pub(crate) async fn route_verified_bound_press(
         return Some(crate::approval::owner_confirm::press::handle(ctx, context, data, origin, scope).await);
     }
     let action = crate::decision_action::parse(data)?;
+    if action.source == DecisionSource::Goal {
+        let checked = check_trusted_decision_access(ctx, context, scope, data).await
+            .and_then(|_| crate::goal_notify::reply::check_origin(&ctx.home_dir, &action.id, context, origin));
+        if let Err(error) = checked { return Some(PressOutcome::from_result(Err(error))); }
+    }
     if action.source == DecisionSource::Digest {
         // P9: a digest feedback press passes the same channel access check
         // as a bound decision (allowed guilds / channels / users, pairing)

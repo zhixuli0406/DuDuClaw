@@ -184,6 +184,7 @@ impl AgentInvoker for RealAgentInvoker {
 const MAX_CONCURRENT_CRON: usize = 4;
 
 mod run_now_admission;
+tokio::task_local! { static MAIL_TRIAL: bool; }
 
 /// Baseline reload/fire-check interval. Hot reload via [`CronScheduler::reload_now`]
 /// will wake the loop earlier; this interval is the safety net that picks up
@@ -390,6 +391,12 @@ impl CronScheduler {
     /// Admit before spawning; scoped manual work never waits in a semaphore queue.
     /// The dispatched snapshot is checked again immediately before execution.
     pub(crate) async fn run_now_scoped(&self, row: CronTaskRow, principal: &str) -> Result<String, String> {
+        self.run_now_scoped_mode(row, principal, false).await
+    }
+
+    /// Trial runs share manual-run admission; the flag never grants send authority.
+    pub(crate) async fn run_now_scoped_mode(&self, row: CronTaskRow, principal: &str, trial: bool) -> Result<String, String> {
+        if trial { self.validate_mail_trial(&row, principal)?; }
         if self.store.workflow_binding(&row.id).await
             .map_err(|_| "Automation admission unavailable; try again later")?.is_some() {
             return Err("permission denied".into());
@@ -404,9 +411,20 @@ impl CronScheduler {
         let principal = principal.to_string();
         tokio::spawn(async move {
             let _admission = admission;
-            dispatch_cron_task_checked(&home, &store, &registry, &row, &RealAgentInvoker, None, Some(&principal)).await;
+            MAIL_TRIAL.scope(trial,
+                dispatch_cron_task_checked(&home, &store, &registry, &row, &RealAgentInvoker, None, Some(&principal))).await;
         });
         Ok(name)
+    }
+
+    fn validate_mail_trial(&self, row: &CronTaskRow, principal: &str) -> Result<(), String> {
+        crate::approval::standing_send::matcher::settings(&self.home_dir, Utc::now())?;
+        let source = crate::execution_source::cron(row).ok_or("Automation source unavailable")?;
+        if !row.enabled || principal != format!("user:{}", source.owner_user_id)
+            || !crate::approval::owner_confirm::owner_tool_enabled(&self.home_dir, &row.agent_id, "gmail_send_draft") {
+            return Err("Automation mail trial unavailable".into());
+        }
+        Ok(())
     }
 
     async fn run_now_legacy(&self, task_id: &str) -> Result<String, String> {
@@ -766,6 +784,13 @@ async fn dispatch_cron_task_with_slot(
 ) {
     dispatch_cron_task_checked(home_dir, store, registry, task, invoker, slot, None).await;
 }
+fn cron_run_source(task: &CronTaskRow) -> Option<crate::execution_source::ExecutionSource> {
+    crate::execution_source::cron(task).map(|mut source| {
+        source.trial = MAIL_TRIAL.try_with(|trial| *trial).unwrap_or(false);
+        source
+    })
+}
+
 pub(crate) async fn dispatch_cron_task_checked(
     home_dir:&std::path::Path,store:&Arc<CronStore>,registry:&Arc<RwLock<AgentRegistry>>,
     task:&CronTaskRow,invoker:&dyn AgentInvoker,slot:Option<String>, scoped_principal:Option<&str>,
@@ -785,8 +810,11 @@ pub(crate) async fn dispatch_cron_task_checked(
     };
     if let Some(principal) = scoped_principal {
         if !matches!(store.workflow_binding(&task.id).await, Ok(None)) { return; }
-        task.on_behalf_of = Some(principal.into());
-        task.scoped_by_user_id = principal.strip_prefix("user:").map(str::to_string);
+        // A trial must attest the stored revision, not an ephemeral owner rewrite.
+        if !MAIL_TRIAL.try_with(|trial| *trial).unwrap_or(false) {
+            task.on_behalf_of = Some(principal.into());
+            task.scoped_by_user_id = principal.strip_prefix("user:").map(str::to_string);
+        }
     }
     if !scoped_schedule_admitted(home_dir, store, &task).await { return; }
     // v1.81 P1g: fire-time Personal ownership check (covers rows created
@@ -823,7 +851,7 @@ pub(crate) async fn dispatch_cron_task_checked(
         }
     }
     let material = crate::isolation_background::material::cron(&task);
-    let execution_source = crate::execution_source::cron(&effective_task);
+    let execution_source = cron_run_source(&effective_task);
     crate::execution_source::scope(&effective_task.agent_id, execution_source,
     crate::on_behalf_of::scope_first(principal, crate::isolation_background::scope_record(
         home_dir, "cron", &effective_task.id, &effective_task.agent_id,

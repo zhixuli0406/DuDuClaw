@@ -8,7 +8,7 @@ export function useTaskEntriesVisible(): boolean {
 }
 
 export function isTaskEntryVisible(path: string, taskEntries = false): boolean {
-  return taskEntries === true || !['/tasks', '/goals', '/assign'].includes(path);
+  return taskEntries === true || !['/tasks', '/goals', '/assign', '/my-tasks'].includes(path);
 }
 
 export function chatEntryLabel(previous: string, taskEntries = false): string {

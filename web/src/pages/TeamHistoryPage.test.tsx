@@ -212,3 +212,14 @@ it('shows a failed team-history turn as a system notice', async () => {
   expect(notice).toHaveTextContent('This turn received no reply.');
   expect(notice.closest('article')).toHaveClass('text-destructive');
 });
+
+it('labels a scheduled result in team history and retains its schedule name', async () => {
+  const normal = mockWsClient.call.getMockImplementation()!;
+  mockWsClient.call.mockImplementation((method, params) => method === 'users.team_history.get'
+    ? Promise.resolve({ ...detail('a'), messages: [{ role: 'assistant', sender_label: 'Sales', timestamp: '2026-10-23T10:00:00Z', notice_kind: 'scheduled_result', parts: [{ t: 'text', v: 'daily\n\nDelivered report' }] }] })
+    : normal(method, params));
+  renderWithProviders(<TeamHistoryPage />);
+  await userEvent.setup().click(await screen.findByRole('button', { name: /Conversation a/ }));
+  expect(await screen.findByText('Scheduled result：daily')).toBeInTheDocument();
+  expect(screen.getByText(/Delivered report/)).toBeInTheDocument();
+});
