@@ -7818,7 +7818,7 @@ export const api = {
   // Org chart editing (RM-027). Manager+: propose / pending; Admin: apply.
   org: {
     chartSettings: {
-      get: () => client.call('org.chart_settings.get', {}) as Promise<OrgChartSettings>,
+      get: () => client.call('org.chart_settings.get') as Promise<OrgChartSettings>,
       set: (params: { member_scope: OrgChartScope; expected_hash: string; acknowledge_risk?: true }) =>
         client.call('org.chart_settings.set', params) as Promise<OrgChartSettingsResult>,
     },

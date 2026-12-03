@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('@/lib/ws-client', async () => {
+  const m = await import('@/test/mocks');
+  return { client: m.mockWsClient, DuDuClawClient: vi.fn(() => m.mockWsClient) };
+});
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter } from 'react-router';
