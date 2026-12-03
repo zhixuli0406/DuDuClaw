@@ -203,7 +203,7 @@ describe('enterprise merged organization chart (RM-215)', () => {
     scope: 'department', scope_valid: true, departments: [{ name: 'Finance' }],
     people: [{ id: 'employee-one', display_name: 'Reader', role: 'employee', department: 'Finance', manager_id: 'ancestor', is_self: true }],
     people_stubs: [{ id: 'ancestor', display_name: 'Outside manager', role: 'manager' }],
-    agents: [{ ...structure[0], kind: 'avatar', owner_user_id: 'employee-one', responsible_user_ids: [] }],
+    agents: [{ ...structure[0], kind: 'avatar', responsible_user_ids: [] }],
     agent_stubs: [{ name: 'outside-ai', role: 'main' }],
   };
   beforeEach(() => {
