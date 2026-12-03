@@ -789,13 +789,19 @@ impl GuardedReply {
     ) {
         if widget || !crate::thinking::policy::is_webchat_session(sid)
             || !crate::thinking::policy::ThinkingConfig::from_home(home).persist
+            || !crate::thinking::redaction_for_display(home).permits_process()
             || !self.still_valid().await { return; }
         if !self.rollback.as_ref().is_some_and(|r| r.delivery.published.load(std::sync::atomic::Ordering::SeqCst)) { return; }
         let Some((stored_sid, id)) = self.assistant_row() else { return; };
         if stored_sid != sid { return; }
         let Some(process) = process.filter(|p| p["items"].as_array().is_some_and(|items| !items.is_empty())) else { return; };
         let Ok(json) = serde_json::to_string(&process) else { return; };
-        if let Err(error) = sessions.set_message_process(sid, id, &json).await {
+        // The delivery/serialization work above may outlive a hot reload.
+        if !crate::thinking::redaction_for_display(home).permits_process() { return; }
+        if let Err(error) = sessions.set_message_process_checked(sid, id, &json, || {
+            crate::thinking::redaction_for_display(home).permits_process()
+                && crate::thinking::policy::ThinkingConfig::from_home(home).persist
+        }).await {
             warn!(session_id = sid, %error, "WebChat process persistence failed");
         }
     }
@@ -923,7 +929,7 @@ mod process_tests {
         sessions.append_message(sid, "assistant", "answer", 1).await.unwrap();
         let id = sessions.webchat_history(sid).await.unwrap()[0].id;
         let process = serde_json::json!({"version":1,"items":[{"kind":"step"}]});
-        for case in ["widget", "refused", "mismatch", "unpublished", "disabled", "empty", "cleared", "ok"] {
+        for case in ["widget", "refused", "mismatch", "unpublished", "disabled", "poisoned", "missing_manager", "invalid_redaction", "empty", "cleared", "ok"] {
             let delivery = Arc::new(CcrTurnDelivery::default());
             *delivery.assistant_message.lock().unwrap() = Some((if case == "mismatch" { "webchat:other" } else { sid }.into(), id));
             delivery.published.store(case != "unpublished", std::sync::atomic::Ordering::SeqCst);
@@ -931,6 +937,14 @@ mod process_tests {
                 Some(TurnRollback { delivery, session_mgr: sessions.clone() })).await;
             if case == "refused" { reply.refuse_delivery(); }
             std::fs::write(home.path().join("config.toml"), format!("[thinking]\npersist={}", case != "disabled")).unwrap();
+            crate::redaction_sources::set_current(home.path(), if case == "poisoned" {
+                crate::redaction_sources::RedactionState::Poisoned
+            } else { crate::redaction_sources::RedactionState::Disabled });
+            if matches!(case, "poisoned" | "missing_manager" | "invalid_redaction") {
+                let enabled = if case == "invalid_redaction" { "'invalid'" } else { "true" };
+                std::fs::write(home.path().join("config.toml"),
+                    format!("[thinking]\npersist=true\n[redaction]\nenabled={enabled}")).unwrap();
+            }
             if case == "cleared" {
                 sessions.acquire().await.execute("UPDATE sessions SET user_cleared_at='cleared' WHERE id=?1", [sid]).unwrap();
             }

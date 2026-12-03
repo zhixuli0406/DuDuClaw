@@ -256,6 +256,7 @@ async fn process_history_rpc_bad_json_preserves_row_and_valid_process_is_project
     f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
     let agent = f.home.path().join("agents/sales");
     std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("agent.toml"), "").unwrap();
     {
         let c = f.sessions.acquire().await;
         for raw in [process_fixture().to_string(), "invalid json".into()] {
@@ -293,4 +294,92 @@ async fn process_history_personal_employee_gate_refuses_whole_transcript() {
     assert!(f.handler.personal_data_gate_under(&f.user, super::super::personal_data_gate::Target {
         method:"chat.sessions.history", category:crate::personal_visibility::DataCategory::Sessions, agent:"sales",
     }, None, true).await.is_err());
+}
+
+
+#[tokio::test]
+async fn process_history_cross_employee_acl_revoke_omits_only_process() {
+    let mut f = fixture(false).await;
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+    let dir = f.home.path().join("agents/helper");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), "").unwrap();
+    f.db.bind_agent(&f.user.user_id, "helper", AccessLevel::Viewer).unwrap();
+    let mut process = process_fixture();
+    process["agent"] = json!("helper");
+    let raw = process.to_string();
+    f.sessions.acquire().await.execute("INSERT INTO session_messages(session_id,role,content,timestamp,process_json)
+        VALUES (?1,'assistant','answer from helper',?2,?3)", params![WEB,AFTER,raw]).unwrap();
+    let body = history(&f, WEB).await;
+    assert_eq!(body["messages"][2]["process"]["agent"], "helper");
+    let (projected, agent, mode) = f.handler.authorized_history_process(
+        &f.user, WEB, "sales", Some(&raw), None, false).await.unwrap();
+    // Revoke after projection, keeping the cached request identity unchanged.
+    f.db.unbind_agent(&f.user.user_id, "helper").unwrap();
+    let mut messages = vec![json!({"content":"answer from helper","process":projected})];
+    f.handler.recheck_history_processes(&f.user, &mut messages, &[(0, agent, mode)], None, false).await;
+    assert!(messages[0].get("process").is_none());
+    assert_eq!(messages[0]["content"], "answer from helper");
+    let body = history(&f, WEB).await;
+    assert!(body["messages"][2].get("process").is_none());
+    assert_eq!(body["messages"][2]["content"], "answer from helper");
+    // Even Admin cannot disclose an unknown or unreadable answerer.
+    let admin = fixture(true).await;
+    assert!(admin.handler.history_process_access(&admin.user, "ghost", None, false).await.is_none());
+    f.db.bind_agent(&f.user.user_id, "helper", AccessLevel::Viewer).unwrap();
+    std::fs::write(dir.join("agent.toml"), "broken = [").unwrap();
+    assert!(history(&f, WEB).await["messages"][2].get("process").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn process_history_personal_answerer_ownership_rechecked_before_return() {
+    for admin in [false, true] {
+        let mut f = fixture(admin).await;
+        f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+        let dir = f.home.path().join("agents/helper");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "").unwrap();
+        crate::personal_visibility::tests::record_personal(f.home.path(), "helper", &f.user.user_id);
+        let mut process = process_fixture();
+        process["agent"] = json!("helper");
+        let raw = process.to_string();
+        let (projected, agent, mode) = f.handler.authorized_history_process(
+            &f.user, WEB, "sales", Some(&raw), None, true).await.unwrap();
+        let other = f.db.create_user("new-owner@test.invalid", "Other", "Test-Password-12345", UserRole::Employee).unwrap();
+        let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+        // Keep the old binding: the Personal gate must override it, including Admin.
+        conn.execute("UPDATE isolation_personal_agents SET owner_user_id=?1 WHERE agent_name='helper'", [&other.id]).unwrap();
+        let mut messages = vec![json!({"content":"answer","process":projected})];
+        f.handler.recheck_history_processes(&f.user, &mut messages, &[(0, agent, mode)], None, true).await;
+        assert!(messages[0].get("process").is_none());
+        assert_eq!(messages[0]["content"], "answer");
+        assert!(f.handler.authorized_history_process(&f.user, WEB, "sales", Some(&raw), None, true).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn process_history_redaction_poison_hides_saved_process_and_final_projection() {
+    let mut f = fixture(false).await;
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+    let dir = f.home.path().join("agents/sales");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), "").unwrap();
+    let raw = process_fixture().to_string();
+    f.sessions.acquire().await.execute("INSERT INTO session_messages(session_id,role,content,timestamp,process_json)
+        VALUES (?1,'assistant','answer',?2,?3)", params![WEB,AFTER,raw]).unwrap();
+    let (projected, agent, mode) = f.handler.authorized_history_process(
+        &f.user, WEB, "sales", Some(&raw), None, false).await.unwrap();
+    std::fs::write(f.home.path().join("config.toml"), "[redaction]\nenabled=true").unwrap();
+    crate::redaction_sources::set_current(f.home.path(), crate::redaction_sources::RedactionState::Poisoned);
+    let mut messages = vec![json!({"content":"answer","process":projected})];
+    f.handler.recheck_history_processes(&f.user, &mut messages, &[(0, agent, mode)], None, false).await;
+    assert!(messages[0].get("process").is_none());
+    assert_eq!(messages[0]["content"], "answer");
+    for state in [crate::redaction_sources::RedactionState::Poisoned, crate::redaction_sources::RedactionState::Disabled] {
+        crate::redaction_sources::set_current(f.home.path(), state);
+        let body = history(&f, WEB).await;
+        assert!(body["messages"][2].get("process").is_none());
+        assert_eq!(body["messages"][2]["content"], "answer");
+    }
 }
