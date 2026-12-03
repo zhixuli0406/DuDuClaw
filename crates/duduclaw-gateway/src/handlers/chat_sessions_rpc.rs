@@ -461,7 +461,7 @@ impl MethodHandler {
                     });
                     if m.role == "assistant" {
                         if let Some(process) = history_process(&self.home_dir, &session_id, &owner,
-                            entry.process_json.as_deref(), ctx.origin == duduclaw_auth::ContextOrigin::DashboardSession && live.member_key_id.is_none()) {
+                            entry.process_json.as_deref(), ctx.origin == duduclaw_auth::acl::ContextOrigin::DashboardSession && live.member_key_id.is_none()) {
                             row["process"] = process;
                         }
                     }
