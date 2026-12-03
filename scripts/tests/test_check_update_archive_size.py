@@ -22,10 +22,53 @@ class UpdateArchiveSizeTests(unittest.TestCase):
     def test_strict_legacy_boundary(self):
         for name in checker.BINARY_NAMES:
             with self.subTest(name=name):
-                self.assertTrue(checker.check_member(name, 209_715_199, True))
-                for size in (209_715_200, 210_561_920):
-                    with self.assertRaisesRegex(ValueError, "<=1.79.2"):
-                        checker.check_member(name, size, True)
+                with patch.object(checker, "BUDGET_FAIL_BYTES", checker.LEGACY_BINARY_LIMIT):
+                    self.assertTrue(checker.check_member(name, 209_715_199, True))
+                with patch.object(checker, "BUDGET_FAIL_BYTES", checker.LEGACY_BINARY_LIMIT):
+                    for size in (209_715_200, 210_561_920):
+                        with self.assertRaisesRegex(ValueError, "<=1.79.2"):
+                            checker.check_member(name, size, True)
+
+    def test_budget_boundaries(self):
+        warn = checker.BUDGET_WARN_BYTES
+        fail = checker.BUDGET_FAIL_BYTES
+        for size in (warn - 1, warn):
+            with self.subTest(size=size), patch("builtins.print") as output:
+                self.assertTrue(checker.check_member("duduclaw", size, True))
+                self.assertEqual(output.called, size == warn)
+        self.assertTrue(checker.check_member("duduclaw", fail - 1, True))
+        for size in (fail, checker.LEGACY_BINARY_LIMIT):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                checker.check_member("duduclaw", size, True)
+
+    def test_binary_cli_summary_and_linux_tar_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "duduclaw"
+            binary.write_bytes(b"binary")
+            summary = root / "summary.md"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--binary", str(binary), "--summary", str(summary)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("| duduclaw | 6 |", summary.read_text())
+            archive_path = root / "duduclaw-linux-x64.tar.gz"
+            with tarfile.open(archive_path, "w:gz") as archive:
+                for name, data in (("duduclaw", b"main"), ("helper", b"helper"),
+                                   ("python/duduclaw/__init__.py", b"nested")):
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    archive.addfile(entry, io.BytesIO(data))
+                directory_entry = tarfile.TarInfo("python/")
+                directory_entry.type = tarfile.DIRTYPE
+                archive.addfile(directory_entry)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--binary", str(binary), "--archive-name", archive_path.name, "--summary", str(summary)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("| duduclaw-linux-x64.tar.gz | 6 |", summary.read_text())
 
     def test_actual_tar_and_zip_and_missing_binary(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -195,7 +238,7 @@ class UpdateArchiveSizeTests(unittest.TestCase):
         root_release = tomllib.loads((ROOT / "Cargo.toml").read_text())["profile"]["release"]
         self.assertEqual(root_release["lto"], "thin")
 
-        # Windows alone builds with fat LTO and 1 codegen unit to stay under the 200 MiB updater limit (v1.86.0 exe: 210,582,016 bytes); other targets keep the [profile.release] values.
+        # Official Windows releases use fat LTO / 1 codegen unit; other targets use [profile.release] thin/16.
         workflow_paths = ("release.yml", "desktop-release.yml", "release-cache-warm.yml")
         workflows = {
             path: (ROOT / ".github/workflows" / path).read_text()
@@ -205,22 +248,26 @@ class UpdateArchiveSizeTests(unittest.TestCase):
             self.assertNotIn("CARGO_PROFILE_RELEASE_OPT_LEVEL", workflow,
                              f"{path} overrides CARGO_PROFILE_RELEASE_OPT_LEVEL")
 
-        for var in ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_PROFILE_RELEASE_LTO"):
-            self.assertNotIn(var, workflows["desktop-release.yml"],
-                             f"desktop-release.yml overrides {var}")
-
         expected_profiles = {
             "CARGO_PROFILE_RELEASE_CODEGEN_UNITS":
                 "CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ startsWith(matrix.os, 'windows') && '1' || '16' }}",
             "CARGO_PROFILE_RELEASE_LTO":
                 "CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(matrix.os, 'windows') && 'fat' || 'thin' }}",
         }
-        for path in ("release.yml", "release-cache-warm.yml"):
-            lines = workflows[path].splitlines()
-            for var, expected in expected_profiles.items():
-                mentions = [line.strip() for line in lines if var in line]
-                self.assertEqual(mentions, [expected],
-                                 f"{path} must set {var} exactly once to the Windows-only profile")
+        profile_jobs = {
+            "release.yml": ("build",),
+            "release-cache-warm.yml": ("release", "desktop-release"),
+            "desktop-release.yml": ("build",),
+        }
+        for path, job_names in profile_jobs.items():
+            workflow = (ROOT / ".github/workflows" / path).read_text()
+            import yaml
+            parsed = yaml.safe_load(workflow)
+            for job_name in job_names:
+                lines = parsed["jobs"][job_name]["env"]
+                for var, expected in expected_profiles.items():
+                    self.assertEqual(lines[var], expected.split(": ", 1)[1],
+                                     f"{path}:{job_name} must use the official {var} profile")
 
         self.assertNotIn("CARGO_PROFILE_RELEASE_OPT_LEVEL",
                          (ROOT / "scripts/release.sh").read_text())
@@ -230,12 +277,15 @@ class UpdateArchiveSizeTests(unittest.TestCase):
             workflow = (ROOT / ".github/workflows" / path).read_text()
             self.assertIn("startsWith(matrix.os, 'windows') && 'none' || 'symbols'", workflow)
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("check_update_archive_size.py ${{ matrix.artifact }}.tar.gz", workflow)
-        self.assertIn("check_update_archive_size.py ${{ matrix.artifact }}.zip", workflow)
+        self.assertIn("check_update_archive_size.py --binary target/${{ matrix.target }}/release/duduclaw", workflow)
+        self.assertIn("check_update_archive_size.py --summary \"$env:GITHUB_STEP_SUMMARY\" ${{ matrix.artifact }}.zip", workflow)
         release = (ROOT / "scripts/release.sh").read_text()
         self.assertIn('check_update_archive_size.py" "$tar_path" || exit 1', release)
         self.assertIn('"$strip_tool" --strip-all', release)
         self.assertIn("CARGO_PROFILE_RELEASE_STRIP=symbols cargo build", release)
+        linux_smoke = (ROOT / ".github/workflows/linux-release-smoke.yml").read_text()
+        self.assertIn("check_update_archive_size.py --binary target/${{ matrix.target }}/release/duduclaw", linux_smoke)
+        self.assertIn("duduclaw-linux-", linux_smoke)
 
 
 if __name__ == "__main__":

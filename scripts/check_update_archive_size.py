@@ -11,6 +11,8 @@ import zipfile
 # updater has a larger limit. Keep this until upgrades from those versions
 # are no longer supported (or require an explicit manual bridge upgrade).
 LEGACY_BINARY_LIMIT = 209_715_200
+BUDGET_WARN_BYTES = 180 * 1024 * 1024
+BUDGET_FAIL_BYTES = 195 * 1024 * 1024
 BINARY_NAMES = {"duduclaw", "duduclaw.exe", "duduclaw-pro", "duduclaw-pro.exe"}
 
 
@@ -48,7 +50,26 @@ def check_member(name: str, size: int, regular: bool, is_dir: bool = False) -> b
             f"{name}: {size:,} bytes must be < {LEGACY_BINARY_LIMIT:,} bytes "
             "for <=1.79.2 updaters; strip symbols or reduce the binary before release"
         )
+    if size >= BUDGET_FAIL_BYTES:
+        raise ValueError(f"{name}: {size:,} bytes reaches the 195 MiB release budget")
+    if size >= BUDGET_WARN_BYTES:
+        print(f"::warning::{name}: {size:,} bytes reaches the 180 MiB release budget")
     return True
+
+
+def check_binary(path: Path) -> int:
+    size = path.stat().st_size
+    check_member(path.name, size, True)
+    return size
+
+
+def append_summary(path: Path, name: str, size: int) -> None:
+    distance = LEGACY_BINARY_LIMIT - size
+    status = "FAIL" if size >= BUDGET_FAIL_BYTES else "WARN" if size >= BUDGET_WARN_BYTES else "OK"
+    with path.open("a", encoding="utf-8") as summary:
+        summary.write(
+            f"| {name} | {size} | {size / (1024 * 1024):.2f} | {distance} | {status} |\n"
+        )
 
 
 def check_archive(path: Path) -> None:
@@ -81,11 +102,37 @@ def check_archive(path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archives", type=Path, nargs="+")
+    parser.add_argument("archives", type=Path, nargs="*")
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--archive-name", help="label the --binary row as its package archive")
+    parser.add_argument("--summary", type=Path)
     args = parser.parse_args()
     try:
+        if not args.archives and not args.binary:
+            parser.error("provide an archive or --binary")
         for path in args.archives:
             check_archive(path)
+            if args.summary:
+                members = []
+                if path.name.endswith(".tar.gz"):
+                    with tarfile.open(path, "r:gz") as archive:
+                        members = [(entry.name, entry.size) for entry in archive
+                                   if entry.isfile()]
+                else:
+                    with zipfile.ZipFile(path) as archive:
+                        members = [(entry.filename, entry.file_size) for entry in archive.infolist()
+                                   if not entry.is_dir()]
+                for name, size in members:
+                    normalized = name.replace("\\", "/")
+                    if normalized.split("/")[-1] in BINARY_NAMES and (
+                        "/" not in normalized or normalized.startswith("./") and normalized.count("/") == 1
+                    ):
+                        append_summary(args.summary, path.name, size)
+                        break
+        if args.binary:
+            size = check_binary(args.binary)
+            if args.summary:
+                append_summary(args.summary, args.archive_name or args.binary.name, size)
     except (OSError, EOFError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

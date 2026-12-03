@@ -178,14 +178,10 @@ duduclaw-db = { path = "crates/duduclaw-db" }
 duduclaw-knowledge = { path = "crates/duduclaw-knowledge" }
 duduclaw-onnx = { path = "crates/duduclaw-onnx", default-features = false }
 
-# Published CE binaries and desktop gateway sidecars share this profile.
-# Keep panic messages and source locations; only symbol tables are removed.
-# Windows release jobs override this to "none" to preserve separate PDBs.
-# Size/build-time trade-off (RM-100 smaller update package, RM-163 shorter build;
-# owner decision 2026-11-09). Measured on a 32-vCPU Linux builder (16 jobs) with
-# the full dashboard: ~160 MB binary (must stay < 200 MB for updaters <= v1.79.2),
-# release build ~353 s vs ~1186 s with codegen-units = 1; the memory test suite
-# runs ~2-4% slower. Commit fc0b652f7 introduced codegen-units = 1.
+# [profile.release] (thin/16) is the general release profile for non-Windows targets and daily builds.
+# Official Windows releases use fat LTO / 1 codegen unit, set by release.yml and
+# release-cache-warm.yml (RM-230; owner decision 2026-12-02). Thin/16 remains
+# measured by the P1 workflow and must stay below the legacy 200 MiB updater limit.
 [profile.release]
 strip = "symbols"
 lto = "thin"
