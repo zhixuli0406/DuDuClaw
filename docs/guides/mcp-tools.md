@@ -1236,3 +1236,12 @@ Render retrieved HTML only in an `<iframe sandbox="" srcdoc>` without
 `allow-scripts` or `allow-same-origin`, and retain the dashboard's restrictive
 CSP. HTTPS `<img>` sources remain accepted by the HTML sanitizer; the dashboard
 CSP blocks them. CSS sanitization does not replace sandboxing or CSP.
+
+### `goal_ask` execution context
+
+A signed isolation run with its own employee and task resource grants is required
+for both discovery and dispatch. A process task ID (`DUDUCLAW_TASK_ID`) alone
+cannot make this tool available, even when it names an active task assigned to
+the employee. Missing isolation context, a missing task, or an unverified task
+grant hides the tool and refuses calls. The handler uses the same predicate and
+rechecks task ownership and status in the question-write transaction.

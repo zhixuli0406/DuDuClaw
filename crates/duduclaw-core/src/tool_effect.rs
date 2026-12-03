@@ -1064,6 +1064,9 @@ mod tests {
         use super::*;
         assert_eq!(effect_of_builtin("goal_ask"), Some(ToolEffect::Draft));
         assert_eq!(reads_private("goal_ask"), Some(false));
+        // The integration registry already includes goal_ask; do not register it twice.
+        assert_eq!(crate::mcp_tool_defs::tools().count(), 287);
+        assert_eq!(crate::mcp_tool_defs::tools().filter(|tool| tool.name == "goal_ask").count(), 1);
         assert!(ProcessLane::Explore.permits(ToolEffect::Draft));
         assert!(!ProcessLane::Invalid.permits(ToolEffect::Draft));
         assert_eq!(crate::mcp_tool_scope::tool_requires_scope("goal_ask"), Some(crate::mcp_tool_scope::Scope::Admin));

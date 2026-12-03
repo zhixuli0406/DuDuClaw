@@ -6660,4 +6660,6 @@ effect = "forbid"
 
     /// P2-A Q7: the responsibility tools through the real gates.
     mod resp_tests;
+
+    mod goal_ask_tests;
 }

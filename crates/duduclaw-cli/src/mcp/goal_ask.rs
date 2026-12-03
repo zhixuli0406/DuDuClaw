@@ -2,9 +2,8 @@
 use super::*;
 
 fn context(home: &Path, agent: &str) -> Option<String> {
-    let Some(call) = crate::mcp_isolation::current() else {
-        return duduclaw_core::host_task_id();
-    };
+    // A process environment task id is not proof of a verified goal round.
+    let call = crate::mcp_isolation::current()?;
     if call.home != home || call.agent != agent
         || !duduclaw_mcp_boundary::tool_policy::eligible(&call.context, "goal_ask") { return None; }
     call.context.record().task.as_ref().map(|task| task.as_str().to_owned())
@@ -29,15 +28,21 @@ pub(crate) async fn round_paused(home: &Path) -> bool {
     }
 }
 
+async fn permitted_task(home: &Path, agent: &str) -> Option<String> {
+    let task = context(home, agent)?;
+    let store = duduclaw_gateway::task_store::TaskStore::open(home).ok()?;
+    if !store.goal_ask_allowed(&task, agent).await.ok()? { return None; }
+    Some(task)
+}
+
+/// The list, dispatcher and handler use the same fail-closed round predicate.
 pub(crate) async fn allowed(home: &Path, agent: &str) -> bool {
-    let Some(task) = context(home, agent) else { return false; };
-    let Ok(store) = duduclaw_gateway::task_store::TaskStore::open(home) else { return false; };
-    store.goal_ask_allowed(&task, agent).await.unwrap_or(false)
+    permitted_task(home, agent).await.is_some()
 }
 
 pub(crate) async fn handle(args: &Value, home: &Path, actor: RecordActor<'_>) -> Value {
     let Some(agent) = actor.agent() else { return tool_error("goal_ask requires an employee goal round"); };
-    let Some(task) = context(home, agent) else { return tool_error("goal_ask requires your own goal round"); };
+    let Some(task) = permitted_task(home, agent).await else { return tool_error("goal_ask requires your own active goal round"); };
     let Some(fields) = args.as_object() else { return tool_error("invalid goal_ask arguments"); };
     if fields.keys().any(|key| !matches!(key.as_str(), "question" | "options" | "ttl_secs")) {
         return tool_error("unknown goal_ask argument");
