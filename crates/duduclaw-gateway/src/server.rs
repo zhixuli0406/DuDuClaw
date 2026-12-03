@@ -4548,6 +4548,13 @@ async fn handle_channel_unbind(
         &caller.id,
     ) {
         Ok(true) => {
+            let home = state.home_dir.clone();
+            let user = body.user_id.clone();
+            if !matches!(tokio::task::spawn_blocking(move ||
+                crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, &user)).await, Ok(Ok(()))) {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error":"binding revoked; card retirement unavailable"}))).into_response();
+            }
             let _ = state.user_db.log_action(
                 Some(&caller.id),
                 "channel_identity_unbound",

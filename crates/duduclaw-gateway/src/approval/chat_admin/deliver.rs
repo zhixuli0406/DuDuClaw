@@ -185,6 +185,7 @@ async fn run(home: &Path, store: &ApprovalStore, rec: &ApprovalRecord, plan: Pla
                     continue;
                 }
                 let receipt = receipts::Receipt {
+                    proof_id: None,
                     card_id: uuid::Uuid::new_v4().to_string(), approval_id: rec.id.as_str().into(),
                     purpose: "rm143".into(), user_id: target.user_id.clone(), channel: target.proof.channel.clone(),
                     account: target.proof.proof_account.clone(), principal: target.proof.channel_user_id.clone(),

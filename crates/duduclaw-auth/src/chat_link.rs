@@ -414,21 +414,22 @@ pub fn confirm(db: &UserDb, user_id: &str, handshake_id: &str, session_hash: &st
         WHERE channel=?1 AND channel_user_id=?2 AND user_id != ?3 AND verified != 0)",
         params![channel, principal, user_id], |r| r.get(0)).map_err(|e| e.to_string())?;
     if conflict { return Err(DENIED.into()); }
+    let proof_id = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO channel_identities
         (user_id,channel,channel_user_id,verified,created_at,verified_at,
-         proof_method,proof_user_id,proven_at,proof_account,proof_dm)
-        VALUES(?1,?2,?3,1,?4,?5,'chat_handshake',?1,?6,?7,?8)
+         proof_method,proof_user_id,proven_at,proof_account,proof_dm,proof_id)
+        VALUES(?1,?2,?3,1,?4,?5,'chat_handshake',?1,?6,?7,?8,?9)
         ON CONFLICT(channel,channel_user_id) DO UPDATE SET user_id=excluded.user_id,
             verified=1,verified_at=excluded.verified_at,proof_method=excluded.proof_method,
             proof_user_id=excluded.proof_user_id,proven_at=excluded.proven_at,
-            proof_account=excluded.proof_account,proof_dm=excluded.proof_dm",
-        params![user_id, channel, principal, Utc::now().to_rfc3339(), Utc::now().timestamp_micros(), now, account, dm])
+            proof_account=excluded.proof_account,proof_dm=excluded.proof_dm,proof_id=excluded.proof_id",
+        params![user_id, channel, principal, Utc::now().to_rfc3339(), Utc::now().timestamp_micros(), now, account, dm, proof_id])
         .map_err(|e| e.to_string())?;
     bump_acl_generation(&tx).map_err(|e| e.to_string())?;
     tx.execute("UPDATE chat_link_handshakes SET status='confirmed' WHERE id=?1", [handshake_id])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(ChatApprovalProof { channel, channel_user_id: principal, proof_account: account, proof_dm: dm, proven_at: now })
+    Ok(ChatApprovalProof { channel, channel_user_id: principal, proof_account: account, proof_dm: dm, proven_at: now, proof_id: Some(proof_id) })
 }
 
 /// Void the owner's pending handshake. The gateway writes `channel_link_rejected`

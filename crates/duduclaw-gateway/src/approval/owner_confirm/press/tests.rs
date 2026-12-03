@@ -25,12 +25,13 @@ impl PressFixture {
         };
         f.db.bind_channel_identity(&f.uid, channel, principal, true).unwrap();
         rusqlite::Connection::open(f.home.path().join("users.db")).unwrap().execute(
-            "UPDATE channel_identities SET proof_method='chat_handshake',proof_user_id=user_id,
+            "UPDATE channel_identities SET proof_id='fixture-proof',proof_method='chat_handshake',proof_user_id=user_id,
             proof_account=?1,proof_dm=?2,proven_at=?3 WHERE user_id=?4 AND channel=?1",
             params![channel,dm,Utc::now().timestamp(),f.uid]).unwrap();
         let (id, grant) = f.request("mail_send").await;
         let row = f.broker.get(&id).await.unwrap().unwrap();
         let receipt = receipts::Receipt {
+            proof_id: Some("fixture-proof".into()),
             card_id:uuid::Uuid::new_v4().to_string(), approval_id:id.to_string(), purpose:"rm028".into(),
             user_id:f.uid.clone(), channel:channel.into(), account:channel.into(), principal:principal.into(),
             dm:dm.into(), message_id:Some(message.into()), digest:crate::approval::decision_digest_at(f.home.path(), &row),
@@ -308,4 +309,52 @@ async fn owner_eligibility_rechecked_after_decision_lock_wait() {
     drop(guard);
     assert!(decision.await.is_err());
     f.pending().await;
+}
+
+#[tokio::test]
+async fn revoked_proof_cannot_revive_old_cards_but_new_proof_cards_work() {
+    use duduclaw_auth::chat_link;
+    for channel in ["telegram", "googlechat"] {
+        for action in ["member", "admin"] {
+            let mut f = PressFixture::new(channel).await;
+            let admin = f.f.db.create_user("admin@example.com", "Admin", "test-password", duduclaw_auth::UserRole::Admin).unwrap();
+            chat_link::set_member_policy(&f.f.db, &admin.id, admin.credential_epoch, 0, true, true).unwrap();
+            if action == "member" {
+                assert!(f.f.db.clear_approval_proof(&f.f.uid, channel, &f.receipt.principal).unwrap());
+            } else {
+                assert!(f.f.db.unbind_channel_identity_authorized(&f.f.uid, channel, &f.receipt.principal, &admin.id).unwrap());
+            }
+            let home = f.f.home.path().to_path_buf();
+            let user = f.f.uid.clone();
+            tokio::task::spawn_blocking(move || receipts::retire_revoked_proofs(&home, &user)).await.unwrap().unwrap();
+            assert_eq!(receipts::owner_in_connection(&*f.f.broker.store.conn.lock().await, &f.receipt.card_id).unwrap().status, "retired");
+            let handshake = chat_link::start(&f.f.db, &f.f.uid, channel, "new-session").unwrap();
+            assert_eq!(chat_link::match_code(&f.f.db, channel, &chat_link::parse_code(&handshake.code).unwrap(),
+                &f.receipt.principal, &f.receipt.account, &f.receipt.dm, "Member", true).unwrap(), chat_link::MatchOutcome::Matched);
+            let fresh = chat_link::confirm(&f.f.db, &f.f.uid, &handshake.handshake_id, "new-session").unwrap();
+            assert_ne!(fresh.proof_id, f.receipt.proof_id);
+            for act in ["ok", "no", "edit"] { f.refused(act).await; }
+            // Even if retirement was interrupted, a live old receipt cannot match.
+            f.f.broker.store.conn.lock().await.execute("UPDATE chat_admin_cards SET status='live' WHERE card_id=?1",
+                [&f.receipt.card_id]).unwrap();
+            f.refused("ok").await;
+            assert!(!super::super::deliver::receipt_identity(f.f.home.path(), &f.row, &f.receipt));
+            receipts::retire_owner(&f.f.broker.store, &f.receipt.card_id).await.unwrap();
+            f.receipt.card_id = uuid::Uuid::new_v4().to_string();
+            f.receipt.proof_id = fresh.proof_id;
+            let message = if channel == "telegram" { "43" } else { "spaces/dm/messages/43" };
+            f.receipt.message_id = Some(message.into());
+            f.origin.message_id = Some(message.into());
+            receipts::insert(&f.f.broker.store, &f.receipt).await.unwrap();
+            assert!(f.press("ok").await.refused_reason.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_owner_receipt_without_proof_id_is_refused() {
+    let f = PressFixture::new("telegram").await;
+    f.f.broker.store.conn.lock().await.execute("UPDATE chat_admin_cards SET proof_id=NULL WHERE card_id=?1",
+        [&f.receipt.card_id]).unwrap();
+    for act in ["ok", "no", "edit"] { f.refused(act).await; }
 }

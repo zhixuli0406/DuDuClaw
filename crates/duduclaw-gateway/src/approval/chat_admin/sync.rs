@@ -228,7 +228,7 @@ pub(super) fn target(receipt: &Receipt) -> Option<Target> {
     };
     Some(Target { user_id: receipt.user_id.clone(), agent,
         proof: ChatApprovalProof { channel: receipt.channel.clone(), channel_user_id: receipt.principal.clone(),
-            proof_account: receipt.account.clone(), proof_dm: receipt.dm.clone(), proven_at: 0 } })
+            proof_account: receipt.account.clone(), proof_dm: receipt.dm.clone(), proven_at: 0, proof_id: receipt.proof_id.clone() } })
 }
 
 /// A step-up decision consumes its receipt before any provider edit. Re-read the

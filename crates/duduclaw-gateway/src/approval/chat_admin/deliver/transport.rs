@@ -225,7 +225,7 @@ mod tests {
         let network = Network::new(home.path());
         let mut target = Target { user_id:uuid::Uuid::new_v4().to_string(), agent:None,
             proof:duduclaw_auth::otp::ChatApprovalProof { channel:"telegram".into(),
-                channel_user_id:"123".into(), proof_dm:"123".into(), proof_account:"telegram".into(), proven_at:0 } };
+                channel_user_id:"123".into(), proof_dm:"123".into(), proof_account:"telegram".into(), proven_at:0, proof_id:None } };
         assert_eq!(network.token(&target).await.as_deref(), Some("shared-fixture"));
         target.agent = Some("anna".into()); target.proof.proof_account = "telegram:anna".into();
         assert_eq!(network.token(&target).await.as_deref(), Some("own-fixture"));

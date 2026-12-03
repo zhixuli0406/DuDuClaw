@@ -55,14 +55,13 @@ fn prove(db: &UserDb, uid: &str) -> ChatApprovalProof {
 }
 
 #[test]
-fn clear_approval_proof_keeps_binding_and_is_owner_scoped_and_idempotent() {
+fn clear_approval_proof_removes_binding_and_is_owner_scoped_and_idempotent() {
     let (db, _home, owner) = fixture();
     let original = prove(&db, &owner);
     let other = admin(&db, "other@example.com");
     let h = begin(&db, &other);
     assert_eq!(receive(&db, &h.code, "98765432", true), MatchOutcome::Matched);
     let other_proof = confirm(&db, &other, &h.handshake_id, SESSION).unwrap();
-    let before = db.channel_identities_for_user(&owner).unwrap().pop().unwrap();
     let generation = db.acl_generation().unwrap();
     assert!(!db.clear_approval_proof(&other, "telegram", PRINCIPAL).unwrap());
     assert!(!db.clear_approval_proof(&owner, "googlechat", PRINCIPAL).unwrap());
@@ -71,22 +70,10 @@ fn clear_approval_proof_keeps_binding_and_is_owner_scoped_and_idempotent() {
     assert_eq!(db.acl_generation().unwrap(), generation);
     assert!(db.clear_approval_proof(&owner, "telegram", PRINCIPAL).unwrap());
     assert_eq!(db.acl_generation().unwrap(), generation + 1);
-    let rows = db.channel_identities_for_user(&owner).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].verified);
-    assert_eq!(rows[0].user_id, before.user_id);
-    assert_eq!(rows[0].channel_user_id, before.channel_user_id);
-    assert_eq!(rows[0].created_at, before.created_at);
-    assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), Some(owner.clone()));
-    let cleared: bool = db.conn().query_row(
-        "SELECT proof_method IS NULL AND proof_user_id IS NULL AND proven_at IS NULL
-            AND proof_account IS NULL AND proof_dm IS NULL AND verified_at IS NOT NULL
-         FROM channel_identities WHERE user_id=?1 AND channel='telegram' AND channel_user_id=?2",
-        params![owner, PRINCIPAL], |r| r.get(0),
-    ).unwrap();
-    assert!(cleared);
+    assert!(db.channel_identities_for_user(&owner).unwrap().is_empty());
+    assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), None);
     assert!(db.approval_proof(&owner, "telegram").unwrap().is_none());
-    assert_eq!(db.channel_identity_proof_status(&owner, "telegram", PRINCIPAL).unwrap(), Some(ChannelProofStatus::AdminPrefilled));
+    assert_eq!(db.channel_identity_proof_status(&owner, "telegram", PRINCIPAL).unwrap(), None);
     assert_eq!(db.approval_proof(&other, "telegram").unwrap(), Some(other_proof));
     assert!(!db.clear_approval_proof(&owner, "telegram", PRINCIPAL).unwrap());
     assert_eq!(db.acl_generation().unwrap(), generation + 1);
@@ -110,7 +97,7 @@ fn proof_migration_idempotent_on_fresh_and_old_db() {
     drop(db);
     let db = UserDb::new(home.path()).unwrap();
     // Reconstruct the pre-RM-143 identity schema with a populated legacy row.
-    for column in ["proof_method", "proof_user_id", "proven_at", "proof_account", "proof_dm"] {
+    for column in ["proof_method", "proof_user_id", "proven_at", "proof_account", "proof_dm", "proof_id"] {
         db.conn().execute(&format!("ALTER TABLE channel_identities DROP COLUMN {column}"), []).unwrap();
     }
     db.conn().execute_batch("DROP TABLE chat_link_handshakes; DROP TABLE chat_link_attempts;").unwrap();
@@ -119,7 +106,7 @@ fn proof_migration_idempotent_on_fresh_and_old_db() {
         let db = UserDb::new(home.path()).unwrap();
         assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), Some(uid.clone()));
         assert!(db.approval_proof(&uid, "telegram").unwrap().is_none());
-        for column in ["proof_method", "proof_user_id", "proven_at", "proof_account", "proof_dm"] {
+        for column in ["proof_method", "proof_user_id", "proven_at", "proof_account", "proof_dm", "proof_id"] {
             assert!(crate::user_row::has_column(&db.conn(), "channel_identities", column).unwrap());
         }
         migrate(&db.conn()).unwrap();
@@ -575,6 +562,7 @@ fn member_policy_off_invalidates_pending_but_preserves_revocation() {
     assert!(start(&db, &member.id, "telegram", SESSION).is_err());
     assert!(confirm(&db, &member.id, &h.handshake_id, SESSION).is_err());
     assert!(db.clear_approval_proof(&member.id, "telegram", PRINCIPAL).unwrap());
+    assert!(db.request_otp(&member.email).unwrap().is_none());
     enable_members(&db, &actor);
     assert!(confirm(&db, &member.id, &h.handshake_id, SESSION).is_err());
     assert_eq!(status(&db, &member.id, &h.handshake_id).unwrap().unwrap().status, HandshakeStatus::Rejected);
@@ -615,4 +603,78 @@ fn member_policy_unreadable_and_audit_failure_fail_closed() {
     assert!(start(&db, &actor, "telegram", SESSION).is_err());
     assert!(confirm(&db, &actor, &h.handshake_id, SESSION).is_err());
     assert!(db.approval_proofs(&actor).unwrap().is_empty());
+}
+
+#[test]
+fn revoke_and_admin_unbind_invalidate_otp_sessions_and_never_reuse_proof() {
+    for action in ["member", "admin", "unbind", "downgrade"] {
+        let (db, _home, actor) = fixture();
+        enable_members(&db, &actor);
+        let member = db.create_user("member@example.com", "Member", "test-password", UserRole::Employee).unwrap();
+        let original = prove(&db, &member.id);
+        let challenge = db.request_otp(&member.email).unwrap().unwrap();
+        let (family, secret, _) = db.remember_create(&member.id, member.credential_epoch,
+            &uuid::Uuid::new_v4().to_string(), "Browser", None, 180, 1000, false, |_, _, family| Ok(family.to_owned())).unwrap();
+        let pending = begin(&db, &member.id);
+        receive(&db, &pending.code, PRINCIPAL, true);
+        let generation = db.acl_generation().unwrap();
+        match action {
+            "member" => assert!(db.clear_approval_proof(&member.id, "telegram", PRINCIPAL).unwrap()),
+            "admin" => assert!(db.unbind_channel_identity_authorized(&member.id, "telegram", PRINCIPAL, &actor).unwrap()),
+            "unbind" => db.unbind_channel_identity("telegram", PRINCIPAL).unwrap(),
+            "downgrade" => db.bind_channel_identity(&member.id, "telegram", PRINCIPAL, false).unwrap(),
+            _ => unreachable!(),
+        }
+        assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), None, "{action}");
+        assert!(db.request_otp(&member.email).unwrap().is_none(), "{action}");
+        assert!(db.verify_otp(&challenge.challenge_id, &challenge.code).is_err(), "{action}");
+        let current = db.get_user(&member.id).unwrap().unwrap();
+        assert_eq!(current.credential_epoch, member.credential_epoch + 1, "{action}");
+        assert!(!crate::mfa::credential_epoch_matches(member.credential_epoch, current.credential_epoch));
+        assert!(db.acl_generation().unwrap() > generation);
+        assert!(!db.remember_session_valid(Some(&family), &member.id, 1001).unwrap());
+        assert!(db.remember_rotate(&secret, 1001, false, |_, _, _| Ok(())).is_err());
+        assert!(confirm(&db, &member.id, &pending.handshake_id, SESSION).is_err());
+        let fresh = prove(&db, &member.id);
+        assert!(original.proof_id.is_some());
+        assert_ne!(original.proof_id, fresh.proof_id);
+        assert!(db.verify_otp(&challenge.challenge_id, &challenge.code).is_err());
+        let fresh_challenge = db.request_otp(&member.email).unwrap().unwrap();
+        assert_eq!(db.verify_otp(&fresh_challenge.challenge_id, &fresh_challenge.code).unwrap().id, member.id);
+    }
+}
+
+#[test]
+fn proof_id_survives_migration_rerun_without_reissuing_authority() {
+    let (db, home, user) = fixture();
+    let proof = prove(&db, &user);
+    drop(db);
+    for _ in 0..2 {
+        let db = UserDb::new(home.path()).unwrap();
+        assert_eq!(db.approval_proof(&user, "telegram").unwrap(), Some(proof.clone()));
+    }
+}
+
+#[test]
+fn v186_proof_upgrade_preserves_binding_without_inventing_proof_id() {
+    let (db, home, user) = fixture();
+    let original = prove(&db, &user);
+    // v1.86 already stored the handshake fields, but had no proof incarnation.
+    db.conn().execute("ALTER TABLE channel_identities DROP COLUMN proof_id", []).unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let db = UserDb::new(home.path()).unwrap();
+        let legacy = db.approval_proof(&user, "telegram").unwrap().unwrap();
+        assert_eq!(legacy.proof_id, None);
+        assert_eq!(legacy.channel_user_id, original.channel_user_id);
+        assert_eq!(legacy.proof_account, original.proof_account);
+        assert_eq!(legacy.proof_dm, original.proof_dm);
+        assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), Some(user.clone()));
+    }
+    let db = UserDb::new(home.path()).unwrap();
+    assert!(db.clear_approval_proof(&user, "telegram", PRINCIPAL).unwrap());
+    assert!(db.request_otp("admin@example.com").unwrap().is_none());
+    let fresh = prove(&db, &user);
+    assert!(fresh.proof_id.is_some());
+    assert_ne!(fresh.proof_id, original.proof_id);
 }

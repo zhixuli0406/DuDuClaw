@@ -204,6 +204,14 @@ impl ApprovalStore {
             Ok(count) => tracing::warn!(count, "invalidated approval cards without an employee incarnation"),
             Err(error) => tracing::warn!(%error, "could not check approval cards without an employee incarnation"),
         }
+        // L1-B4 chat-proof revocation: NULL legacy receipts never match a proof.
+        let has_proof_id = conn.prepare("PRAGMA table_info(chat_admin_cards)")
+            .map_err(|e| e.to_string())?.query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?.iter().any(|name| name == "proof_id");
+        if !has_proof_id {
+            conn.execute("ALTER TABLE chat_admin_cards ADD COLUMN proof_id TEXT", []).map_err(|e| e.to_string())?;
+        }
         commit_live_write(tx)
     }
 
@@ -1268,6 +1276,30 @@ pub(crate) fn invalidate_unbound_cards(conn: &Connection, home: Option<&Path>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_proof_receipt_migration_upgrades_v186_shape_and_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        // The released approvals schema predates RM-028 receipt proof ids.
+        conn.execute_batch("CREATE TABLE approvals (
+            id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, action_kind TEXT NOT NULL,
+            summary TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL, decided_at TEXT, decided_by TEXT, ttl_seconds INTEGER NOT NULL DEFAULT 3600);").unwrap();
+        ApprovalStore::init_schema(&conn).unwrap();
+        // Also cover an unreleased receipt written before this fix.
+        conn.execute("ALTER TABLE chat_admin_cards DROP COLUMN proof_id", []).unwrap();
+        conn.execute("INSERT INTO chat_admin_cards
+            (card_id,approval_id,purpose,user_id,channel,account,principal,dm,message_id,digest,tier,valid_until,status,sent_at)
+            VALUES('legacy','request','rm028','user','telegram','telegram','123','123','42','digest','owner','2999','live','2026')", []).unwrap();
+        for _ in 0..2 {
+            ApprovalStore::init_schema(&conn).unwrap();
+            let proof: Option<String> = conn.query_row("SELECT proof_id FROM chat_admin_cards WHERE card_id='legacy'", [], |r| r.get(0)).unwrap();
+            assert!(proof.is_none());
+        }
+        conn.execute("UPDATE chat_admin_cards SET proof_id='new-proof' WHERE card_id='legacy'", []).unwrap();
+        ApprovalStore::init_schema(&conn).unwrap();
+        assert_eq!(conn.query_row("SELECT proof_id FROM chat_admin_cards WHERE card_id='legacy'", [], |r| r.get::<_, String>(0)).unwrap(), "new-proof");
+    }
 
     #[test]
     fn migration_adds_nullable_execution_result_to_existing_approvals() {

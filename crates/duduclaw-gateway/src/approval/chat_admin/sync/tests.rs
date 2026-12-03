@@ -13,6 +13,7 @@ async fn fixture() -> (crate::fs_safe::GatewayTestHome, ApprovalStore, ApprovalR
     })).unwrap();
     store.insert(&rec).await.unwrap();
     let receipt = Receipt {
+        proof_id: Some("fixture-proof".into()),
         card_id:uuid::Uuid::new_v4().to_string(), approval_id:rec.id.to_string(), purpose:"rm028".into(),
         user_id:uuid::Uuid::new_v4().to_string(), channel:"telegram".into(), account:"telegram:alice".into(),
         principal:"123".into(), dm:"123".into(), message_id:Some("42".into()),
