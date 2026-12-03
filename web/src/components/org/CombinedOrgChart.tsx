@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
 import { Bot, ChevronDown, ChevronRight, UserRound, Users } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { canSelectAgent, useAgentGrantPresent } from '@/stores/callable-agents-store';
 import { OrgNodePanel } from '@/components/agent';
+import { PersonPlacementPanel, type PersonPlacementDraft } from './PersonPlacementPanel';
+import { useAuthStore } from '@/stores/auth-store';
+import { toast } from '@/lib/toast';
 import { OrgChart } from '@/components/OrgChart';
 import { CollectionPageState, ErrorState } from '@/components/mds';
 import { usePanel } from '@/components/ui';
@@ -37,8 +40,9 @@ function Tree({ label, children }: { label: string; children: ReactNode }) {
     }}>{children}</ul>;
 }
 
-function TreeItem({ label, stub, row, children, ownedAgents, onSelect }: {
+function TreeItem({ label, stub, row, children, ownedAgents, onSelect, drag }: {
   label: string; stub?: boolean; row: ReactNode; children?: ReactNode; ownedAgents?: ReactNode; onSelect?: () => void;
+  drag?: { onDragStart?: (event: DragEvent<HTMLDivElement>) => void; onDragOver?: (event: DragEvent<HTMLDivElement>) => void; onDrop?: (event: DragEvent<HTMLDivElement>) => void };
 }) {
   const [open, setOpen] = useState(true);
   const expandable = !!children || !!ownedAgents;
@@ -60,7 +64,7 @@ function TreeItem({ label, stub, row, children, ownedAgents, onSelect }: {
   }
   return <li role="treeitem" aria-label={label} aria-expanded={expandable ? open : undefined}
     tabIndex={-1} onKeyDown={onKeyDown} className="min-w-0 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring">
-    <div className={`min-w-0 rounded-xl border p-2 text-sm ${stub ? 'border-dashed border-input text-muted-foreground' : 'border-surface-border bg-surface'}`}>
+    <div draggable={!!drag?.onDragStart} {...drag} className={`min-w-0 rounded-xl border p-2 text-sm ${stub ? 'border-dashed border-input text-muted-foreground' : 'border-surface-border bg-surface'}`}>
       <div className="flex min-h-11 min-w-0 items-center gap-2">
       {expandable && <button type="button" tabIndex={-1} aria-label={label} aria-expanded={open}
         className="flex min-h-11 min-w-11 items-center justify-center rounded-lg hover:bg-surface-hover"
@@ -75,15 +79,18 @@ function TreeItem({ label, stub, row, children, ownedAgents, onSelect }: {
   </li>;
 }
 
-export function CombinedOrgChart({ directory, onAgentClick, onReparent, pendingNames, selectedName }: {
+export function CombinedOrgChart({ directory, onAgentClick, onReparent, pendingNames, selectedName, onPersonSelect }: {
   directory: ReturnType<typeof useOrgChart>;
   onAgentClick?: (name: string) => boolean;
   onReparent?: (name: string, manager: string) => void;
   pendingNames?: ReadonlySet<string>;
   selectedName?: string;
+  onPersonSelect?: () => void;
 }) {
   const intl = useIntl();
   const navigate = useNavigate();
+  const isAdmin = useAuthStore(s => s.user?.role === 'admin');
+  const dropNonce = useRef(0);
   const [selectedReadOnly, setSelectedReadOnly] = useState<ChartAgent | null>(null);
   const selectedAllowed = useAgentGrantPresent(selectedReadOnly?.name);
   const message = (id: string) => intl.formatMessage({ id });
@@ -110,17 +117,31 @@ export function CombinedOrgChart({ directory, onAgentClick, onReparent, pendingN
     setSheetOpen(false);
     try { localStorage.setItem(VIEW_KEY, next); } catch { /* Storage may be disabled. */ }
   };
-  function selectPerson(person: ChartPerson) {
+  function selectPerson(person: ChartPerson, draft?: PersonPlacementDraft) {
     if (!data) return;
+    onPersonSelect?.();
     setSelectedReadOnly(null);
-    const manager = [...data.people, ...data.people_stubs].find(p => p.id === person.manager_id);
-    setPanel({ title: person.display_name, content: <dl className="space-y-4 text-sm">
-      {[[message('org.combined.role'), message(`users.org.role.${person.role}`)],
-        [message('org.combined.department'), person.department || message('org.combined.unassigned')],
-        [message('org.combined.manager'), manager?.display_name || message('org.combined.noManager')]].map(([label, value]) =>
-        <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="mt-1 break-words">{value}</dd></div>)}
-    </dl> });
+    setPanel({ title: person.display_name, content: <PersonPlacementPanel
+      key={`${person.id}:${draft?.nonce ?? 0}`} person={person} chart={data} draft={draft}
+      onChanged={() => { clearPanel(); setSheetOpen(false); void refresh(); }} /> });
     setSheetOpen(true);
+  }
+  function startDrag(event: DragEvent<HTMLDivElement>, kind: 'person' | 'agent', id: string) {
+    event.stopPropagation();
+    event.dataTransfer.setData(`application/x-duduclaw-${kind}`, id);
+    event.dataTransfer.effectAllowed = 'move';
+  }
+  function dropOnPerson(event: DragEvent<HTMLDivElement>, person: ChartPerson) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer.getData('application/x-duduclaw-agent')) {
+      toast.info(message('org.personEdit.aiDrop'));
+      return;
+    }
+    if (!isAdmin || useAuthStore.getState().user?.role !== 'admin') return;
+    const source = data?.people.find(p => p.id === event.dataTransfer.getData('application/x-duduclaw-person'));
+    if (!source || source.id === person.id) return;
+    selectPerson(source, { manager: person.id, nonce: ++dropNonce.current });
   }
   function selectAgent(agent: ChartAgent) {
     if (onAgentClick && canSelectAgent(agent.name)) {
@@ -137,6 +158,15 @@ export function CombinedOrgChart({ directory, onAgentClick, onReparent, pendingN
     const responsible = full?.responsible_user_ids.map(id => [...(data?.people ?? []), ...(data?.people_stubs ?? [])].find(p => p.id === id)?.display_name).filter(Boolean).join(', ');
     return <TreeItem key={agent.name} label={name} stub={node.stub}
       onSelect={full ? () => selectAgent(full) : undefined}
+      drag={full && onReparent && canSelectAgent(full.name) ? {
+        onDragStart: event => startDrag(event, 'agent', full.name),
+        onDragOver: event => { if (event.dataTransfer.types.includes('application/x-duduclaw-agent')) { event.preventDefault(); event.stopPropagation(); } },
+        onDrop: event => {
+          event.preventDefault(); event.stopPropagation();
+          const source = event.dataTransfer.getData('application/x-duduclaw-agent');
+          if (source !== full.name && data?.agents.some(a => a.name === source) && canSelectAgent(source)) onReparent(source, full.name);
+        },
+      } : undefined}
       row={<><Bot aria-hidden="true" className="size-4 shrink-0 text-brand" /><span className="min-w-0 break-words">{name}</span>
         <span className={badgeClass}>{full ? message(agentKindBadgeId(full.kind)) : agent.role}</span>
         {responsible && <span className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'org.combined.responsible' }, { name: responsible })}</span>}</>}>
@@ -148,6 +178,15 @@ export function CombinedOrgChart({ directory, onAgentClick, onReparent, pendingN
     return <TreeItem key={person.id} label={person.display_name} stub={node.stub}
       ownedAgents={node.agents.length > 0 ? node.agents.map(renderAgent) : undefined}
       onSelect={'department' in person && !node.stub ? () => selectPerson(person) : undefined}
+      drag={'department' in person && !node.stub ? {
+        onDragStart: isAdmin ? event => startDrag(event, 'person', person.id) : undefined,
+        onDragOver: event => {
+          if ((isAdmin && event.dataTransfer.types.includes('application/x-duduclaw-person')) || event.dataTransfer.types.includes('application/x-duduclaw-agent')) {
+            event.preventDefault(); event.stopPropagation();
+          }
+        },
+        onDrop: event => dropOnPerson(event, person),
+      } : undefined}
       row={<><UserRound aria-hidden="true" className="size-4 shrink-0" /><span className="min-w-0 break-words">{person.display_name}</span>
         <span className={badgeClass}>{message(`users.org.role.${person.role}`)}</span></>}>
       {node.reports.length > 0 ? node.reports.map(renderPerson) : undefined}

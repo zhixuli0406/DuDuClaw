@@ -8,6 +8,7 @@ import type { ReactElement } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { api } from '@/lib/api';
+import { toast } from '@/lib/toast';
 import { renderWithProviders } from '@/test/render';
 import { useAuthStore } from '@/stores/auth-store';
 import { useConnectionStore } from '@/stores/connection-store';
@@ -312,6 +313,79 @@ describe('enterprise merged organization chart (RM-215)', () => {
     renderWithProviders(content);
     expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument();
     expect(mockWsClient.call.mock.calls.some(([method]) => ['agents.list', 'agents.status', 'agents.inspect', 'agents.pause'].includes(String(method)))).toBe(false);
+  });
+
+  it('opens admin person editing through keyboard selection and reloads the tree after confirmation', async () => {
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin', status: 'active' } } as never);
+    vi.spyOn(api.users, 'managerChangePreview').mockResolvedValue({
+      digest: 'a'.repeat(64), call_access: { gained: [], lost: [] },
+      history_oversight: { enabled: false, gained: [], lost: [] },
+      department: { before: 'Finance', after: null, approval_routing_note: '' },
+    });
+    vi.spyOn(api.users, 'update').mockResolvedValue({ status: 'ok' });
+    renderWithProviders(<OrgChartPage />);
+    const person = await screen.findByRole('treeitem', { name: 'Reader' });
+    fireEvent.keyDown(person, { key: 'Enter' });
+    const content = panel.setPanel.mock.calls.at(-1)![0].content as ReactElement;
+    renderWithProviders(content);
+    fireEvent.change(screen.getByLabelText('New department'), { target: { value: '' } });
+    const confirm = screen.getByRole('button', { name: 'Confirm adjustment' });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(api.org.chart).toHaveBeenCalledTimes(2));
+    expect(api.users.update).toHaveBeenCalledWith({ user_id: 'employee-one', department: '', preview_digest: 'a'.repeat(64) });
+  });
+
+  it.each(['employee', 'manager'] as const)('keeps person panels read-only for %s', async role => {
+    useAuthStore.setState({ user: { id: 'employee-one', role, status: 'active' } } as never);
+    renderWithProviders(<OrgChartPage />);
+    const person = await screen.findByRole('treeitem', { name: 'Reader' });
+    expect(person.firstElementChild).toHaveAttribute('draggable', 'false');
+    fireEvent.keyDown(person, { key: 'Enter' });
+    renderWithProviders(panel.setPanel.mock.calls.at(-1)![0].content as ReactElement);
+    expect(screen.queryByLabelText('New direct manager')).not.toBeInTheDocument();
+  });
+
+  it('previews a person dropped on a person without updating before confirmation', async () => {
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin', status: 'active' } } as never);
+    vi.mocked(api.org.chart).mockResolvedValue({ ...result, people: [...result.people,
+      { id: 'new-manager', display_name: 'New manager', role: 'manager', department: 'Finance', manager_id: null, is_self: false }],
+    });
+    vi.spyOn(api.users, 'managerChangePreview').mockResolvedValue({
+      digest: 'a'.repeat(64), call_access: { gained: [], lost: [] },
+      history_oversight: { enabled: false, gained: [], lost: [] },
+      department: { before: 'Finance', after: 'Finance', approval_routing_note: '' },
+    });
+    const update = vi.spyOn(api.users, 'update').mockResolvedValue({ status: 'ok' });
+    update.mockClear();
+    renderWithProviders(<OrgChartPage />);
+    const person = await screen.findByRole('treeitem', { name: 'Reader' });
+    const manager = screen.getByRole('treeitem', { name: 'New manager' });
+    const transfer = { setData: vi.fn(), effectAllowed: '', types: ['application/x-duduclaw-person'],
+      getData: (type: string) => type === 'application/x-duduclaw-person' ? 'employee-one' : '' };
+    fireEvent.dragStart(person.firstElementChild!, { dataTransfer: transfer });
+    expect(transfer.setData).toHaveBeenCalledWith('application/x-duduclaw-person', 'employee-one');
+    fireEvent.drop(manager.firstElementChild!, { dataTransfer: transfer });
+    renderWithProviders(panel.setPanel.mock.calls.at(-1)![0].content as ReactElement);
+    expect(screen.getByLabelText('New direct manager')).toHaveValue('new-manager');
+    await waitFor(() => expect(api.users.managerChangePreview).toHaveBeenCalledWith({ user_id: 'employee-one', manager_user_id: 'new-manager' }));
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('rejects AI drops on people with the Members page guidance', async () => {
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin', status: 'active' } } as never);
+    const notice = vi.spyOn(toast, 'info');
+    const update = vi.spyOn(api.users, 'update');
+    renderWithProviders(<OrgChartPage />);
+    const person = await screen.findByRole('treeitem', { name: 'Reader' });
+    panel.setPanel.mockClear();
+    fireEvent.drop(person.firstElementChild!, { dataTransfer: {
+      getData: (type: string) => type === 'application/x-duduclaw-agent' ? 'finance' : '',
+    } });
+    expect(notice).toHaveBeenCalledWith('To change the responsible person, go to Members.');
+    expect(update).not.toHaveBeenCalled();
+    expect(panel.setPanel).not.toHaveBeenCalled();
+    notice.mockRestore();
   });
 
   it('shows a loading state until the request completes', async () => {
