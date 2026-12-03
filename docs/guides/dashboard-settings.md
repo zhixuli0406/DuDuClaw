@@ -1399,9 +1399,9 @@ Account changes and rotator reloads make deferred summaries eligible again. Logi
 Administrators can open **Settings → General → Background job failures** to view each failed summary, compression, history summary or title job, its employee, latest reason, consecutive count and last failure time. The view refreshes every minute and successful retries clear the record. The read-only `system.background_failures` RPC requires a live Admin identity; missing identity data or unreadable status is an error, not an empty healthy result.
 
 
-## Redaction model checks and canaries (v1.87 backend)
+## Redaction model checks and test values (v1.87)
 
-The model-check dashboard card is delivered separately. Its backend RPCs are Admin-only, including reads: `redaction.canaries.list`, `redaction.canaries.set`, `redaction.model_checks.summary` and `redaction.canaries.acknowledge`. A missing or stale administrator identity refuses access. No member-callable method is added.
+The **Outgoing checks** card shows the last 24 hours or 7 days of counts and up to 50 recent metadata events. It refreshes every 30 seconds and has a manual refresh button. No original payload values are displayed. Administrators can add or remove invented test values, and use **Mark handled** on the red banner at the top of the redaction tab. Read failures remain visible and never become zero counts. Its backend RPCs are Admin-only, including reads: `redaction.canaries.list`, `redaction.canaries.set`, `redaction.model_checks.summary` and `redaction.canaries.acknowledge`. A missing or stale administrator identity refuses access. No member-callable method is added.
 
 | Control | Storage / default | Takes effect |
 | --- | --- | --- |
@@ -1411,3 +1411,12 @@ The model-check dashboard card is delivered separately. Its backend RPCs are Adm
 | Canary banner acknowledgment | `redaction.canaries.acknowledge { incident_id }`, using the summary's current `banner.incident_id` | Immediate; audited; stale IDs refuse to clear newer incidents |
 
 The summary returns `last_24_hours` / `last_7_days` counters (`checks`, `residual`, `canary`, `unredacted_tool_results`), latest 50 metadata events and persistent `banner`. Residual and canary counts are payload counts, not individual matches. Windows cover retained `audit.jsonl` and `audit.jsonl.1`; `coverage = "retained_audit_files"` states this retention limit. The banner persists separately in `redaction/canary-alert.json` until acknowledged, even across audit rotation. Unreadable or malformed records return errors rather than zero counts. Changes and acknowledgments record administrator identity without original values. See [model-bound checks](../features/55-data-sources.md#model-bound-checks) for coverage and CLI-tool limits.
+
+
+### Query values, field-name hints and key rotation
+
+On database and Odoo rows, **Use values provided by the user for queries** is off by default. It requires global de-identification and user-message protection (`sources.user_input` set to `on` or `selective`). The control writes `restore_args = "user_supplied"` only for the exact native read-only tools: `db_select`, `db_query`, `odoo_search`, `odoo_partner_search`, `odoo_crm_leads`, `odoo_sale_orders`, and `odoo_invoice_list`. It takes effect after saving and reloading the active settings. Disabling writes `deny`; **As entered** is the default `restore_form = "original"`, while **Standardized** writes `"normalized"`. Database settings apply to all connections. Custom external tools show **Not applicable**; write-back policy remains a separate control.
+
+Step 3 of the data-source wizard checks schema column names after a successful connection test. If it finds names covered by `field_names_tw`, an unchecked opt-in appears. Saving with it checked adds that profile to the current profile selection; protection applies to all sources, including numeric fields, after the active settings reload. Returning to connection details clears the old test and selection. Neither detection nor a successful connection test enables protection by itself. The profile and connection are saved separately; if a later connection save fails, check redaction settings before retrying.
+
+The Admin-only **Keys** card lists AI employees, plus **Company-wide** when organization scope is selected. **Rotate** explains the change, then uses the existing password-and-authenticator confirmation. `redaction.keys.rotate` receives the canonical `agent:<name>` or `organization` subject and session-bound `step_up_csrf`. Without an enrolled authenticator the action is disabled and links to account settings. A refused or uncertain rotation is not reported as success. The current backend has no key-inventory/date RPC: the UI explicitly marks creation and last-rotation dates as unavailable instead of inventing dates. Existing conversations remain restorable after rotation.

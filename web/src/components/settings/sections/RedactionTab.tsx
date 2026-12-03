@@ -31,6 +31,8 @@ import {
 } from '@/components/mds';
 import { FieldBlock } from '@/pages/agent-form/form-rows';
 import { ConfirmDialog } from '@/components/settings/controls';
+import { RedactionModelChecksCard } from './RedactionModelChecksCard';
+import { RedactionKeysCard } from './RedactionKeysCard';
 import { RedactionConsistencyCard } from './RedactionConsistencyCard';
 import { RedactionFieldRulesCard } from './RedactionFieldRulesCard';
 import { RedactionSystemsCard } from './RedactionSystemsCard';
@@ -420,6 +422,7 @@ export function RedactionTab() {
 
   return (
     <div className="space-y-6">
+      <RedactionModelChecksCard enabled={config.enabled} />
       <Card>
         <CardContent className="space-y-6">
           {/* Poison banner (canvas screen 7) — fixed at the very top, above the
@@ -628,6 +631,7 @@ export function RedactionTab() {
               batched Save button below. */}
           <RedactionSystemsCard
             toolEgress={config.tool_egress}
+            queryProtection={config.enabled && ['on', 'selective'].includes(config.sources.user_input.mode)}
             dataSources={config.data_sources ?? []}
             fieldRules={config.field_rules ?? []}
             onReload={load}
@@ -718,6 +722,7 @@ export function RedactionTab() {
         </CardContent>
       </Card>
 
+      <RedactionKeysCard organization={consistency?.scope === 'organization'} />
       <RedactionAuditSection />
     </div>
   );

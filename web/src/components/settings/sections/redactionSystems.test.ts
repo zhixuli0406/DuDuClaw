@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
+  QUERY_RESTORE_KEYS,
+  buildQueryRestorePatch,
+  queryRestoreEnabled,
+  possiblePrivateColumns,
   ODOO_EGRESS_KEY,
   ODOO_LEGACY_EGRESS_KEY,
   deriveCustomEgressKeys,
@@ -343,5 +347,30 @@ describe('customSourceSmokeTestParams', () => {
   it('omits args entirely for fixed / from_result table modes', () => {
     expect(customSourceSmokeTestParams({ tools: ['pg_query'], tableMode: 'fixed', tableArg: 'table' }).args).toEqual({});
     expect(customSourceSmokeTestParams({ tools: ['pg_query'], tableMode: 'from_result', tableArg: 'table' }).args).toEqual({});
+  });
+});
+
+// RM-195 query restore uses exact read-only tool keys, never the write-back glob.
+
+describe('query restore', () => {
+  it('writes only the native query allowlist and preserves audit choice', () => {
+    const patch = buildQueryRestorePatch(QUERY_RESTORE_KEYS.odoo, true, 'normalized', {
+      odoo_search: { restore_args: 'deny', audit_reveal: true },
+    });
+    expect(Object.keys(patch)).toEqual(['odoo_search', 'odoo_partner_search', 'odoo_crm_leads', 'odoo_sale_orders', 'odoo_invoice_list']);
+    expect(patch.odoo_search).toEqual({ restore_args: 'user_supplied', restore_form: 'normalized', audit_reveal: true });
+    expect(patch['odoo_*']).toBeUndefined();
+    expect(queryRestoreEnabled(patch, QUERY_RESTORE_KEYS.odoo)).toBe(true);
+    expect(queryRestoreEnabled({ odoo_search: patch.odoo_search }, QUERY_RESTORE_KEYS.odoo)).toBe(false);
+  });
+  it('turns off all database query restoration together', () => {
+    const patch = buildQueryRestorePatch(QUERY_RESTORE_KEYS.db, false, 'original', {});
+    expect(patch.db_select.restore_args).toBe('deny');
+    expect(patch.db_query.restore_args).toBe('deny');
+    expect(queryRestoreEnabled(patch, QUERY_RESTORE_KEYS.db)).toBe(false);
+  });
+  it('detects exact common field names, including numeric fields, without reading data', () => {
+    expect(possiblePrivateColumns([{ columns: [{ name: 'PHONE' }, { name: '身分證字號' }, { name: 'phone_notes' }] }, { columns: [{ name: 'PHONE' }] }])).toEqual(['PHONE', '身分證字號']);
+    expect(possiblePrivateColumns([])).toEqual([]);
   });
 });
