@@ -13143,5 +13143,16 @@
   "webchat.card.task.unavailable": "目前無法取得任務狀態。",
   "selfCreate.permissionError": "你沒有權限變更這項設定。",
   "selfCreate.retryError": "無法儲存變更，請再試一次。",
-  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。"
+  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。",
+  "webchat.card.retired": "已失效",
+  "webchat.card.retiredDetail": "這次確認已失效，請看最新的那張卡。",
+  "webchat.card.settled": "已有決定",
+  "webchat.card.settledDetail": "這張卡已經有人處理，更新後會顯示結果。",
+  "webchat.card.submitError": "這次沒能送出，請再試一次。",
+  "webchat.card.loginAgain": "請重新登入，再確認這張卡。",
+  "webchat.card.editCount": "{count}／500",
+  "webchat.card.moreRecipients": "另外 {count} 位",
+  "webchat.card.field.attachments": "附件",
+  "webchat.card.field.model": "資料表",
+  "webchat.card.field.records": "紀錄"
 }

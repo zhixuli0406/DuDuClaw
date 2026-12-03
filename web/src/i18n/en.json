@@ -13143,5 +13143,16 @@
   "webchat.card.task.unavailable": "Task status is unavailable.",
   "selfCreate.permissionError": "You do not have permission to change this setting.",
   "selfCreate.retryError": "Could not save the change. Please try again.",
-  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again."
+  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again.",
+  "webchat.card.retired": "No longer valid",
+  "webchat.card.retiredDetail": "This confirmation is no longer valid. Check the latest card.",
+  "webchat.card.settled": "Already decided",
+  "webchat.card.settledDetail": "A choice has already been made. The result will appear when this card updates.",
+  "webchat.card.submitError": "Could not submit your choice. Please try again.",
+  "webchat.card.loginAgain": "Please sign in again to confirm your choice.",
+  "webchat.card.editCount": "{count}/500",
+  "webchat.card.moreRecipients": "{count, plural, one {# more recipient} other {# more recipients}}",
+  "webchat.card.field.attachments": "Attachments",
+  "webchat.card.field.model": "Table",
+  "webchat.card.field.records": "Records"
 }

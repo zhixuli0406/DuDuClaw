@@ -13143,5 +13143,16 @@
   "webchat.card.task.unavailable": "タスクの状況を取得できません。",
   "selfCreate.permissionError": "この設定を変更する権限がありません。",
   "selfCreate.retryError": "変更を保存できませんでした。もう一度お試しください。",
-  "security.confirmPolicy.staleError": "設定が変更されています。再読み込みしてから保存してください。"
+  "security.confirmPolicy.staleError": "設定が変更されています。再読み込みしてから保存してください。",
+  "webchat.card.retired": "無効",
+  "webchat.card.retiredDetail": "この確認は無効になりました。最新のカードを確認してください。",
+  "webchat.card.settled": "決定済み",
+  "webchat.card.settledDetail": "このカードは処理済みです。更新後に結果が表示されます。",
+  "webchat.card.submitError": "送信できませんでした。もう一度お試しください。",
+  "webchat.card.loginAgain": "もう一度ログインして、このカードを確認してください。",
+  "webchat.card.editCount": "{count}／500",
+  "webchat.card.moreRecipients": "ほか {count} 人",
+  "webchat.card.field.attachments": "添付ファイル",
+  "webchat.card.field.model": "テーブル",
+  "webchat.card.field.records": "レコード"
 }

@@ -6337,7 +6337,8 @@ export interface OwnerApprovalCard {
   summary: string;
   status: string;
   expires_at: string;
-  display: Record<string, string | Array<{ name: string; size: number | null }>>;
+  display: Record<string, string | string[] | Array<{ name: string; size: number | null }> | Array<{ label: string; value: string }>>;
+  invalidated_reason?: string | null;
   answer?: string | null;
   digest: string;
   decided_by_display?: string | null;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Button, Skeleton } from '@/components/mds';
 import { rpcErrorCode, rpcErrorMessage } from '@/lib/rpc-error';
@@ -15,27 +15,32 @@ export function cardReadDenied(error: unknown): boolean {
 
 export function useCardRead<T>(read: () => Promise<T>, interval = 0) {
   const [state, setState] = useState<{ data?: T; error?: unknown; loading: boolean }>({ loading: true });
-  const [attempt, setAttempt] = useState(0);
+  const loader = useRef<() => Promise<void>>(async () => {});
+  const refresh = useCallback(() => loader.current(), []);
   useEffect(() => {
     let active = true;
-    let busy = false;
+    let inflight = 0;
+    let sequence = 0;
     setState({ loading: true });
     const load = async () => {
-      if (busy) return;
-      busy = true;
+      const request = ++sequence;
+      inflight++;
       try {
         const data = await read();
-        if (active) setState({ data, loading: false });
+        if (active && request === sequence) setState({ data, loading: false });
       } catch (error) {
-        // Clear previously visible data when permissions or the read change.
-        if (active) setState({ error, loading: false });
-      } finally { busy = false; }
+        if (active && request === sequence) setState(previous => ({
+          // A temporary outage must not discard an owner's unsent edit.
+          data: cardReadDenied(error) ? undefined : previous.data, error, loading: false,
+        }));
+      } finally { inflight--; }
     };
+    loader.current = load;
     void load();
-    const timer = interval ? setInterval(() => void load(), interval) : undefined;
-    return () => { active = false; clearInterval(timer); };
-  }, [read, interval, attempt]);
-  return { ...state, retry: () => setAttempt(value => value + 1) };
+    const timer = interval ? setInterval(() => { if (!inflight) void load(); }, interval) : undefined;
+    return () => { active = false; loader.current = async () => {}; clearInterval(timer); };
+  }, [read, interval]);
+  return { ...state, retry: refresh, refresh };
 }
 
 export function ChatCardState({ loading, error, retry }: { loading?: boolean; error?: unknown; retry?: () => void }) {
