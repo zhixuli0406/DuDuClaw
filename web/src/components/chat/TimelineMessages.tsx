@@ -19,11 +19,12 @@ export function TimelineMessages({ messages, timeline, thinking, activeMessageId
     const active = isStreaming && !!user?.turnId && user.turnId === activeMessageId;
     const activity = user?.liveActivity;
     const incomplete = user?.delivery === 'failed' || user?.delivery === 'cancelled';
+    const process = message.role === 'assistant' && message.process !== undefined ? message.process
+      : active ? { items: timeline.items, truncated: false }
+        : activity ? { items: activity.timeline.items, truncated: false } : undefined;
     return <TurnTimeline key={`process:${message.turnId ?? message.id}`} compact={compact}
-      live={live || active} incomplete={incomplete}
-      process={message.role === 'assistant' && message.process !== undefined ? message.process
-        : active ? { items: timeline.items, truncated: false }
-          : activity ? { items: activity.timeline.items, truncated: false } : undefined}
+      live={(live || active) && !!process?.items.length} incomplete={incomplete}
+      process={process}
       thinking={active ? thinking : activity?.thinking ?? message.thinking} />;
   };
   return messages.flatMap(message => {
