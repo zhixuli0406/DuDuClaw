@@ -1,3 +1,4 @@
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router';
 import { useIntl } from 'react-intl';
@@ -7,6 +8,7 @@ import { useSetupChecklist } from '@/hooks/useSetupChecklist';
 import { setupProgress } from '@/lib/setup-checklist';
 
 export function SetupChecklistCard() {
+  const taskEntries = useTaskEntriesVisible();
   const intl = useIntl();
   const userId = useAuthStore(s => s.user?.id);
   const storageKey = `duduclaw.setup.dismissed.${userId ?? ''}`;
@@ -17,7 +19,7 @@ export function SetupChecklistCard() {
   }, [storageKey]);
   const dismissed = dismissedKey === storageKey;
   const { allowed, data } = useSetupChecklist(!dismissed);
-  const progress = data ? setupProgress(data) : null;
+  const progress = data ? setupProgress(data, taskEntries) : null;
   if (!allowed || dismissed || !progress || progress.done === progress.total) return null;
   const dismiss = () => {
     setDismissedKey(storageKey);

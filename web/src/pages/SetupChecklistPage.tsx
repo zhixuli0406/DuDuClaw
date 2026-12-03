@@ -1,16 +1,20 @@
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { Link, Navigate } from 'react-router';
 import { useIntl } from 'react-intl';
 import { PageHeader, Card, CardContent, CardHeader, CardTitle, Badge } from '@/components/mds';
 import { useSetupChecklist } from '@/hooks/useSetupChecklist';
-import { setupItems, setupProgress, setupSections } from '@/lib/setup-checklist';
+import { getSetupItems, setupProgress, getSetupSections } from '@/lib/setup-checklist';
 
 export function SetupChecklistPage() {
+  const taskEntries = useTaskEntriesVisible();
+  const setupItems = getSetupItems(taskEntries);
+  const setupSections = getSetupSections(taskEntries);
   const intl = useIntl();
   const t = (id: string) => intl.formatMessage({ id });
   const { allowed, data } = useSetupChecklist();
   if (!allowed) return <Navigate to="/" replace />;
   const hasProgress = data !== null && Object.values(data).some(value => value !== undefined);
-  const progress = hasProgress ? setupProgress(data!) : null;
+  const progress = hasProgress ? setupProgress(data!, taskEntries) : null;
   return <div className="flex h-full flex-col">
     <PageHeader><h1 className="text-lg font-semibold">{t('setup.title')}</h1></PageHeader>
     <main className="mx-auto w-full max-w-3xl space-y-5 overflow-auto p-6">

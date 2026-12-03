@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('@/lib/ws-client', () => ({ client: { call: vi.fn(), subscribe: vi.fn() } }));
 import { client } from '@/lib/ws-client';
-import { loadSetupData, setupItems, setupProgress, type SetupData } from './setup-checklist';
+import { loadSetupData, getSetupItems, getSetupSections, setupItems, setupProgress, type SetupData } from './setup-checklist';
 
 const empty: SetupData = {
   company: '', knowledge: 0, runtime: false, accounts: 0, google: false, odoo: false,
@@ -72,4 +72,11 @@ it('has no hidden task requirement or task destination', () => {
   expect(setupItems.some(item => item.id === 'tasks')).toBe(false);
   expect(setupItems.some(item => ['/tasks', '/goals', '/assign'].includes(item.to))).toBe(false);
   expect(setupProgress({ ...filled, tasks: 0 })).toEqual({ done: 8, total: 8 });
+});
+
+
+it.each([true, false, undefined])('includes task setup and its progress only when enabled: %s', taskEntries => {
+  expect(getSetupItems(taskEntries).some(item => item.id === 'tasks')).toBe(taskEntries === true);
+  expect(getSetupSections(taskEntries).includes('start')).toBe(taskEntries === true);
+  expect(setupProgress({ ...filled, tasks: 0 }, taskEntries)).toEqual({ done: 8, total: taskEntries ? 9 : 8 });
 });

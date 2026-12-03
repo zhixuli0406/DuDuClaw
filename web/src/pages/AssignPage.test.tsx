@@ -612,3 +612,11 @@ describe('company time zone for scheduled assignments', () => {
     expect(toastSuccess).toHaveBeenCalledWith(expect.stringContaining('Server time zone notice'));
   });
 });
+
+
+it.each(['admin', 'manager', 'employee'] as const)('restores complex assignments for %s regardless of employee_tasks', role => {
+  useAuthStore.setState({ user: { role } as never });
+  useSystemStore.setState({ status: { edition_profile: 'enterprise', employee_tasks: false, task_entries: true } as never });
+  renderAt('/assign?tab=complex');
+  expect(screen.getByRole('tab', { name: en['assign.tab.complex'] })).toHaveAttribute('aria-selected', 'true');
+});

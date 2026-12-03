@@ -8,3 +8,9 @@ describe('guided tour task hiding', () => {
     for (const route of ['/tasks', '/goals', '/assign']) expect(routes).not.toContain(route);
   });
 });
+
+
+it.each(['admin', 'manager', 'employee'] as const)('restores the task stop for %s only when enabled', role => {
+  expect(visibleTourSteps(role, true).map(step => step.route)).toContain('/tasks');
+  expect(visibleTourSteps(role, false).map(step => step.route)).not.toContain('/tasks');
+});

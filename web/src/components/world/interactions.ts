@@ -1,4 +1,3 @@
-import { TASK_ENTRY_POINTS_HIDDEN } from '@/lib/task-entry-visibility';
 import type { WorldObjectId } from './types';
 
 /**
@@ -12,6 +11,7 @@ import type { WorldObjectId } from './types';
 export interface WorldNavContext {
   /** Viewer has manager+ role (from `hasMinRole(role, 'manager')`). */
   readonly isManager: boolean;
+  readonly taskEntries?: boolean;
 }
 
 /**
@@ -27,7 +27,7 @@ export function worldObjectRoute(
     case 'bulletin':
       return '/inbox';
     case 'whiteboard':
-      return TASK_ENTRY_POINTS_HIDDEN ? null : '/tasks';
+      return ctx.taskEntries === true ? '/tasks' : null;
     case 'door':
       return ctx.isManager ? '/manage/channels' : null;
     case 'vault':

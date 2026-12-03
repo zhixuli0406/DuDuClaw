@@ -1,5 +1,5 @@
 import { canSelectAgent } from '@/stores/callable-agents-store';
-import { TASK_ENTRY_POINTS_HIDDEN } from '@/lib/task-entry-visibility';
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { PlanReview } from '@/components/task/PlanReview';
 import { TaskWorkflowReview } from '@/components/workflow/TaskWorkflowReview';
 import { TaskAudienceNotice } from '@/components/task/TaskAudienceNotice';
@@ -84,6 +84,7 @@ function taskSource(task: TaskInfo): TaskSource {
 
 /** `/tasks/:id` — the Multica IssueDetail flagship (spec §5.3 式1). */
 export function TaskDetailPage() {
+  const taskEntries = useTaskEntriesVisible();
   const intl = useIntl();
   const navigate = useNavigate();
   const { id } = useParams<{ id: string }>();
@@ -244,8 +245,8 @@ export function TaskDetailPage() {
       return;
     }
     setConfirmRemove(false);
-    navigate(TASK_ENTRY_POINTS_HIDDEN ? '/chat' : '/tasks');
-  }, [task, removeTask, navigate, clearError, intl]);
+    navigate(!taskEntries ? '/chat' : '/tasks');
+  }, [task, removeTask, navigate, clearError, intl, taskEntries]);
 
   // I-3b: pin/archive from the detail page too — the same actions the
   // `/goals` list kebab offers, so a task reached directly (a bookmark, a
@@ -281,7 +282,7 @@ export function TaskDetailPage() {
       <div className="-mx-4 -mt-4 flex flex-col md:-mx-6 md:-mt-6">
         <BreadcrumbHeader
           hideTrigger
-          segments={[{ label: intl.formatMessage({ id: TASK_ENTRY_POINTS_HIDDEN ? 'nav.chat' : 'nav.tasks' }), onClick: () => navigate(TASK_ENTRY_POINTS_HIDDEN ? '/chat' : '/tasks') }]}
+          segments={[{ label: intl.formatMessage({ id: !taskEntries ? 'nav.chat' : 'nav.tasks' }), onClick: () => navigate(!taskEntries ? '/chat' : '/tasks') }]}
         />
         {error != null && !loading ? (
           // "Couldn't load" and "this task doesn't exist" are different answers
@@ -294,9 +295,9 @@ export function TaskDetailPage() {
               void fetchTasks();
             }}
             action={
-              <Button variant="outline" size="sm" onClick={() => navigate(TASK_ENTRY_POINTS_HIDDEN ? '/chat' : '/tasks')}>
+              <Button variant="outline" size="sm" onClick={() => navigate(!taskEntries ? '/chat' : '/tasks')}>
                 <ArrowLeft />
-                {intl.formatMessage({ id: TASK_ENTRY_POINTS_HIDDEN ? 'nav.chat' : 'tasks.detail.backToBoard' })}
+                {intl.formatMessage({ id: !taskEntries ? 'nav.chat' : 'tasks.detail.backToBoard' })}
               </Button>
             }
           />
@@ -305,9 +306,9 @@ export function TaskDetailPage() {
             icon={ClipboardList}
             title={intl.formatMessage({ id: loading ? 'common.loading' : 'tasks.detail.notFound' })}
             action={
-              <Button variant="outline" size="sm" onClick={() => navigate(TASK_ENTRY_POINTS_HIDDEN ? '/chat' : '/tasks')}>
+              <Button variant="outline" size="sm" onClick={() => navigate(!taskEntries ? '/chat' : '/tasks')}>
                 <ArrowLeft />
-                {intl.formatMessage({ id: TASK_ENTRY_POINTS_HIDDEN ? 'nav.chat' : 'tasks.detail.backToBoard' })}
+                {intl.formatMessage({ id: !taskEntries ? 'nav.chat' : 'tasks.detail.backToBoard' })}
               </Button>
             }
           />
@@ -324,7 +325,7 @@ export function TaskDetailPage() {
   const showLive = assigneeAgent?.status === 'active' && !isDone;
 
   const segments: BreadcrumbSegment[] = [
-    { label: intl.formatMessage({ id: TASK_ENTRY_POINTS_HIDDEN ? 'nav.chat' : 'nav.tasks' }), onClick: () => navigate(TASK_ENTRY_POINTS_HIDDEN ? '/chat' : '/tasks') },
+    { label: intl.formatMessage({ id: !taskEntries ? 'nav.chat' : 'nav.tasks' }), onClick: () => navigate(!taskEntries ? '/chat' : '/tasks') },
     { label: `${task.id.slice(0, 8)} · ${task.title}` },
   ];
 
@@ -436,7 +437,7 @@ export function TaskDetailPage() {
           {lifecycleLocked && (
             <p role="note" className="flex flex-wrap items-center gap-x-2 px-1.5 text-xs text-muted-foreground">
               <span>{intl.formatMessage({ id: 'tasks.discovery.locked' })}</span>
-              {!TASK_ENTRY_POINTS_HIDDEN && <Link to="/goals" className="font-medium text-brand underline-offset-2 hover:underline">
+              {taskEntries && <Link to="/goals" className="font-medium text-brand underline-offset-2 hover:underline">
                 {intl.formatMessage({ id: 'tasks.discovery.locked.action' })}
               </Link>}
             </p>

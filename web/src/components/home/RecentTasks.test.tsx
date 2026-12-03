@@ -1,16 +1,19 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { screen } from '@testing-library/react';
 import { mockWsClient } from '@/test/mocks';
+// Load the WebSocket mock before the system store initializes API dependencies.
+import { useSystemStore } from '@/stores/system-store';
 import { renderWithProviders } from '@/test/render';
 import { RecentTasks } from './RecentTasks';
+
+beforeEach(() => {
+  mockWsClient.call.mockReset();
+  useSystemStore.setState({ status: null, loading: false });
+});
 
 // L2 round 4: a discovery task's `pending_approval` status used to resolve to
 // an undefined icon component — React #130 blanked the whole dashboard.
 describe('RecentTasks with discovery statuses', () => {
-  beforeEach(() => {
-    mockWsClient.call.mockReset();
-  });
-
   it('renders a pending_approval / queued discovery task without throwing', async () => {
     mockWsClient.call.mockResolvedValue({
       tasks: [
@@ -22,4 +25,13 @@ describe('RecentTasks with discovery statuses', () => {
     expect(await screen.findByText('Explore parser')).toBeInTheDocument();
     expect(screen.getByText('Queued exploration')).toBeInTheDocument();
   });
+});
+
+
+it.each([true, false, undefined])('shows the board footer only when enabled: %s', async taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never, loading: taskEntries === undefined });
+  mockWsClient.call.mockResolvedValue({ tasks: [{ id: 'p3', title: 'Switch task', status: 'todo', updated_at: '2026-09-30T00:00:00Z' }] });
+  const { container } = renderWithProviders(<RecentTasks agents={[]} enabled />);
+  await screen.findByText('Switch task');
+  expect(container.querySelector('a[href="/tasks"]') !== null).toBe(taskEntries === true);
 });

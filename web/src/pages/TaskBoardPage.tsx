@@ -1,6 +1,6 @@
 import { useAuthStore } from '@/stores/auth-store';
 import { useSelectableAgents, useVisibleAgents } from '@/lib/data-scope';
-import { TASK_ENTRY_POINTS_HIDDEN, chatEntryLabel } from '@/lib/task-entry-visibility';
+import { useTaskEntriesVisible, chatEntryLabel } from '@/lib/task-entry-visibility';
 import { DataExportButton } from '@/components/DataExportButton';
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useIntl } from 'react-intl';
@@ -733,6 +733,7 @@ function DisplayPopover({
 
 // ── Page ────────────────────────────────────────────────────
 export function TaskBoardPage() {
+  const taskEntries = useTaskEntriesVisible();
   const intl = useIntl();
   const navigate = useNavigate();
   const openAssign = useOpenAssign();
@@ -877,14 +878,14 @@ export function TaskBoardPage() {
     (task: TaskInfo): boolean => {
       if (!isDiscoveryTask(task)) return false;
       toast.info(intl.formatMessage({ id: 'tasks.discovery.locked' }), {
-        action: TASK_ENTRY_POINTS_HIDDEN ? undefined : {
+        action: !taskEntries ? undefined : {
           label: intl.formatMessage({ id: 'tasks.discovery.locked.action' }),
           onClick: () => navigate('/goals'),
         },
       });
       return true;
     },
-    [intl, navigate],
+    [intl, navigate, taskEntries],
   );
 
   // One completion path for drag-drop, list StatusIcon, and batch: write via the
@@ -977,13 +978,13 @@ export function TaskBoardPage() {
     (count: number) => {
       if (count === 0) return;
       toast.info(intl.formatMessage({ id: 'tasks.batch.discoverySkipped' }, { count }), {
-        action: TASK_ENTRY_POINTS_HIDDEN ? undefined : {
+        action: !taskEntries ? undefined : {
           label: intl.formatMessage({ id: 'tasks.discovery.locked.action' }),
           onClick: () => navigate('/goals'),
         },
       });
     },
-    [intl, navigate],
+    [intl, navigate, taskEntries],
   );
 
   const handleBatchDone = useCallback(() => {
@@ -1125,7 +1126,7 @@ export function TaskBoardPage() {
           </Button>
           <Button variant="brand" size="sm" onClick={() => openAssign()}>
             <UserRoundPlus />
-            <span className="hidden sm:inline">{intl.formatMessage({ id: chatEntryLabel('assign.submit') })}</span>
+            <span className="hidden sm:inline">{intl.formatMessage({ id: chatEntryLabel('assign.submit', taskEntries) })}</span>
           </Button>
         </div>
       </PageHeader>
@@ -1206,7 +1207,7 @@ export function TaskBoardPage() {
               // something to an AI employee, not file a card for yourself.
               <Button variant="brand" size="sm" onClick={() => openAssign()}>
                 <UserRoundPlus />
-                {intl.formatMessage({ id: chatEntryLabel('assign.submit') })}
+                {intl.formatMessage({ id: chatEntryLabel('assign.submit', taskEntries) })}
               </Button>
             }
           />

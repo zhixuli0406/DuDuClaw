@@ -1,17 +1,18 @@
-import { TASK_ENTRY_POINTS_HIDDEN } from '@/lib/task-entry-visibility';
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useConversationsStore } from '@/stores/conversations-store';
 import { useCallback } from 'react';
 import { useNavigate } from 'react-router';
 import { ASSIGN_PATH, assignState, chatDraftState, type AssignPrefill } from '@/lib/assign-entry';
 
 /**
- * Start a fresh conversation, keeping any supplied text in router state.
+ * Open assignments when enabled, otherwise start a fresh conversation with a draft.
  */
 export function useOpenAssign(): (prefill?: AssignPrefill) => void {
   const navigate = useNavigate();
+  const taskEntries = useTaskEntriesVisible();
   return useCallback(
     (prefill?: AssignPrefill) => {
-      if (TASK_ENTRY_POINTS_HIDDEN) {
+      if (!taskEntries) {
         useConversationsStore.getState().startNew();
         const state = chatDraftState(prefill);
         navigate('/chat', state ? { state } : undefined);
@@ -20,6 +21,6 @@ export function useOpenAssign(): (prefill?: AssignPrefill) => void {
       const state = assignState(prefill);
       navigate(ASSIGN_PATH, state ? { state } : undefined);
     },
-    [navigate],
+    [navigate, taskEntries],
   );
 }

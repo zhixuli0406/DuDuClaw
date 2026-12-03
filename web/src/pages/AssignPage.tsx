@@ -1,3 +1,4 @@
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useAuthStore } from '@/stores/auth-store';
 import { useSystemStore } from '@/stores/system-store';
 import { isEmployeeSidebar } from '@/components/layout/nav-model';
@@ -31,9 +32,10 @@ export function AssignPage() {
     key: location.key,
     tab: initialAssignTab(prefill, searchParams.get('tab')),
   }));
+  const taskEntries = useTaskEntriesVisible();
   const role = useAuthStore(s => s.user?.role);
   const status = useSystemStore(s => s.status);
-  const hideTasks = isEmployeeSidebar(role, status?.edition_profile === 'personal') && status?.employee_tasks !== true;
+  const hideTasks = !taskEntries && isEmployeeSidebar(role, status?.edition_profile === 'personal') && status?.employee_tasks !== true;
   const requestedTab = tabFor.key === location.key ? tabFor.tab : initialAssignTab(prefill, searchParams.get('tab'));
   const tab = hideTasks ? 'general' : requestedTab;
   const setTab = (next: AssignTab) => setTabFor({ key: location.key, tab: next });

@@ -1,4 +1,4 @@
-import { TASK_ENTRY_POINTS_HIDDEN } from '@/lib/task-entry-visibility';
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useMemo } from 'react';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
@@ -41,6 +41,7 @@ export interface RecentTasksProps {
 }
 
 export function RecentTasks({ agents, enabled }: RecentTasksProps) {
+  const taskEntries = useTaskEntriesVisible();
   const intl = useIntl();
   const { data } = useSharedLeaderQuery<TaskInfo[]>('home:recent-tasks', fetchRecent, POLL_MS, enabled);
 
@@ -84,7 +85,7 @@ export function RecentTasks({ agents, enabled }: RecentTasksProps) {
               </Link>
             ))}
           </div>
-          {!TASK_ENTRY_POINTS_HIDDEN && <CardFooter className="justify-end p-0">
+          {taskEntries && <CardFooter className="justify-end p-0">
             <Link
               to="/tasks"
               className="flex items-center gap-1 px-4 py-3 text-xs text-muted-foreground transition-colors hover:text-foreground"

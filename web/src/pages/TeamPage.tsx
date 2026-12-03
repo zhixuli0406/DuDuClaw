@@ -1,5 +1,5 @@
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
-import { TASK_ENTRY_POINTS_HIDDEN, chatEntryLabel } from '@/lib/task-entry-visibility';
+import { useTaskEntriesVisible, chatEntryLabel } from '@/lib/task-entry-visibility';
 import { useOpenAssign } from '@/hooks/useOpenAssign';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useIntl } from 'react-intl';
@@ -51,6 +51,7 @@ export function nestTeam(members: TeamMember[], managerId: string | null): TeamN
  * what is offered here is exactly what will be allowed.
  */
 export function TeamPage() {
+  const taskEntries = useTaskEntriesVisible();
   const intl = useIntl();
   const navigate = useNavigate();
   const openAssign = useOpenAssign();
@@ -139,7 +140,7 @@ export function TeamPage() {
                   onChat={openChat}
                   onAssign={(agent, report) => {
                     if (!canSelectAgent(agent.name)) return;
-                    if (TASK_ENTRY_POINTS_HIDDEN) openAssign({ description: `${agent.call_text} ` });
+                    if (!taskEntries) openAssign({ description: `${agent.call_text} ` });
                     else setAssigning({ agent, report });
                   }}
                   onHistory={(agent, report) => navigate(`/team/conversations?${new URLSearchParams({ agent: agent.name, report })}`)}
@@ -150,7 +151,7 @@ export function TeamPage() {
         </>
       ) : null}
 
-      {!TASK_ENTRY_POINTS_HIDDEN && assigning && (
+      {taskEntries && assigning && (
         <TeamAssignDialog
           agent={assigning.agent}
           reportName={assigning.report}
@@ -254,6 +255,7 @@ function AgentRow({
   onAssign: () => void;
   onHistory: () => void;
 }) {
+  const taskEntries = useTaskEntriesVisible();
   const intl = useIntl();
   return (
     // Stacked on phones (name, then tags, then buttons); one line from `sm`.
@@ -285,9 +287,9 @@ function AgentRow({
           <MessageCircle />
           {intl.formatMessage({ id: 'team.action.chat' })}
         </Button>
-        <Button variant="brand" size="sm" onClick={onAssign} disabled={TASK_ENTRY_POINTS_HIDDEN ? !agent.operational : !agent.assignable}>
+        <Button variant="brand" size="sm" onClick={onAssign} disabled={!taskEntries ? !agent.operational : !agent.assignable}>
           <Send />
-          {intl.formatMessage({ id: chatEntryLabel('team.action.assign') })}
+          {intl.formatMessage({ id: chatEntryLabel('team.action.assign', taskEntries) })}
         </Button>
       </div>
     </div>

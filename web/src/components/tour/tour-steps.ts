@@ -36,6 +36,6 @@ const STEPS: ReadonlyArray<TourStep> = [
 ] as const;
 
 /** The tour stops the given role can actually reach, in order. */
-export function visibleTourSteps(role: UserRole | undefined): TourStep[] {
-  return STEPS.filter((s) => isTaskEntryVisible(s.route) && hasMinRole(role, s.minRole));
+export function visibleTourSteps(role: UserRole | undefined, taskEntries = false): TourStep[] {
+  return STEPS.filter((s) => isTaskEntryVisible(s.route, taskEntries) && hasMinRole(role, s.minRole));
 }
