@@ -545,8 +545,12 @@ priority = 30
 4. **證明它生效。**可以在儀表板的試跑按鈕貼樣本(工具填 `db_select`,引數填 `{"table": "customers"}`),也可以從終端機:
 
    ```bash
-   duduclaw redaction verify sample.json --tool db_select --arg table=customers
+   duduclaw redaction verify --file sample.json --tool db_select --arg table=customers
    ```
+
+   加上 `--as-deployed`，會依部署中的 `config.toml [redaction]` 來源設定檢查：已關閉的來源與總開關維持關閉，也不會補上預設規則集。未加旗標時維持原行為，強制開啟 `user_input`、`tool_results`，未設定規則集時使用 `general`。`--profile` 仍可明確指定要使用的規則集。文字／CSV 樣本走 `user_input`，JSON 樣本走 `tool_results`。
+
+   報告會顯示有效的代碼範圍：`employee`（每位 AI 員工）或 `organization`（全公司，須有有效確認）。此範圍適用於已設定跨對話一致的代碼，其他代碼仍限同一段對話。JSON 樣本可以是含 `content` 與／或 `structuredContent` 的完整 MCP 回傳；驗證會保留外層封裝，對結構化記錄套用欄位規則。單純 JSON 記錄則維持原本包進文字內容的處理方式。
 
    報告會列出每個命中的 JSON pointer、規則 id、遮罩後仍看得出型態的原值(如「王**」)、token、類別,以及一次來回的還原驗證,跟去識別化管線其他地方用的證據格式一致。
 

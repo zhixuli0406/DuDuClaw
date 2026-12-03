@@ -70,32 +70,42 @@ fn mask_display(original: &str) -> String {
 /// Build a manager for the verify run. Prefers the profile the operator names;
 /// otherwise falls back to whatever `config.toml [redaction]` enables, then to
 /// the built-in `general` profile so the tool is useful on a fresh install.
-/// `user_input` is forced to `on` so file rows are actually scanned regardless
-/// of the deployment's channel policy.
-fn build_verify_manager(home: &Path, profile: Option<&str>) -> Result<Arc<RedactionManager>> {
+/// Unless `as_deployed` is set, both sample sources are forced on.
+/// Returns the effective consistency scope alongside the manager.
+fn build_verify_manager(
+    home: &Path,
+    profile: Option<&str>,
+    as_deployed: bool,
+) -> Result<(Arc<RedactionManager>, &'static str)> {
     // A config we cannot parse must NOT silently become "no config" here: the
     // fallback is the built-in `general` profile, so the report would evidence
     // a rule set the deployment does not actually run — the most misleading
     // possible output from a verification command.
     let mut cfg = load_config_from_home(home)?.unwrap_or_default();
-    cfg.enabled = true;
     if let Some(p) = profile {
         cfg.profiles = vec![p.to_string()];
     }
-    if cfg.profiles.is_empty() {
+    if !as_deployed && cfg.profiles.is_empty() {
         cfg.profiles = vec!["general".to_string()];
     }
-    // Force scanning on for the verify run: text/CSV rows arrive as
-    // user-input and the JSON sample as a tool result, and the point of the
-    // command is to evidence the rules regardless of the deployment's
-    // per-source policy.
-    cfg.sources.user_input = SourceMode::On.into();
-    cfg.sources.tool_results = SourceMode::On.into();
+    if !as_deployed {
+        cfg.enabled = true;
+        cfg.sources.user_input = SourceMode::On.into();
+        cfg.sources.tool_results = SourceMode::On.into();
+    } else if !cfg.enabled {
+        // The pipeline applies source policy; its caller owns the master gate.
+        cfg.sources.user_input = SourceMode::Off.into();
+        cfg.sources.tool_results = SourceMode::Off.into();
+    }
+    let token_scope = match cfg.consistency.effective_scope() {
+        duduclaw_redaction::config::ConsistencyScope::Employee => "employee",
+        duduclaw_redaction::config::ConsistencyScope::Organization => "organization",
+    };
 
     let paths = ManagerPaths::under_home(home);
     let manager = RedactionManager::open(cfg, paths)
         .map_err(|e| DuDuClawError::Config(format!("redaction manager init failed: {e}")))?;
-    Ok(Arc::new(manager))
+    Ok((Arc::new(manager), token_scope))
 }
 
 /// Parse `config.toml [redaction]` if present.
@@ -146,6 +156,7 @@ pub async fn run(
     out: Option<PathBuf>,
     tool: Option<String>,
     args: Vec<String>,
+    as_deployed: bool,
 ) -> Result<()> {
     let home = duduclaw_core::duduclaw_home();
 
@@ -158,7 +169,7 @@ pub async fn run(
     };
 
     if is_json_file(&file) {
-        return run_json(&home, &file, &content, profile, &agent_id, out, tool, &args);
+        return run_json(&home, &file, &content, profile, &agent_id, out, tool, &args, as_deployed);
     }
     if tool.is_some() || !args.is_empty() {
         return Err(DuDuClawError::Config(
@@ -166,7 +177,7 @@ pub async fn run(
         ));
     }
 
-    let manager = build_verify_manager(&home, profile.as_deref())?;
+    let (manager, token_scope) = build_verify_manager(&home, profile.as_deref(), as_deployed)?;
     // Dedicated verify session so tokens are namespaced and GC-reclaimable.
     let session_id = "redaction-verify".to_string();
     let pipeline = manager
@@ -228,6 +239,7 @@ pub async fn run(
     let report = render_report(
         &file,
         &agent_id,
+        token_scope,
         manager.engine().rule_count(),
         scanned_lines,
         pass_through_lines,
@@ -298,6 +310,7 @@ fn run_json(
     out: Option<PathBuf>,
     tool: Option<String>,
     args: &[String],
+    as_deployed: bool,
 ) -> Result<()> {
     let parsed: Value = serde_json::from_str(content)
         .map_err(|e| DuDuClawError::Config(format!("{} is not valid JSON: {e}", file.display())))?;
@@ -305,20 +318,23 @@ fn run_json(
     let tool_name = tool.unwrap_or_else(|| DEFAULT_JSON_TOOL.to_string());
     let arg_value = parse_args(args)?;
 
-    let manager = build_verify_manager(home, profile.as_deref())?;
+    let (manager, token_scope) = build_verify_manager(home, profile.as_deref(), as_deployed)?;
     let session_id = "redaction-verify".to_string();
     let pipeline = manager
         .pipeline(agent_id, Some(session_id.clone()))
         .map_err(|e| DuDuClawError::Config(format!("pipeline build failed: {e}")))?;
 
-    // Synthesise the shape an MCP tool actually returns: the records
-    // pretty-printed into `content[0].text`. Exercising that wrapper is the
-    // point — it is where the embedded-JSON pass earns its keep.
-    let pretty = serde_json::to_string_pretty(&parsed)
-        .map_err(|e| DuDuClawError::Config(format!("cannot re-serialise sample: {e}")))?;
-    let mut wrapped = serde_json::json!({
-        "content": [{"type": "text", "text": pretty}]
-    });
+    // Preserve MCP envelopes so structuredContent remains a record root.
+    // Bare record samples keep the original JSON-in-text verification path.
+    let mut wrapped = if parsed.get("content").is_some_and(Value::is_array)
+        || parsed.get("structuredContent").is_some()
+    {
+        parsed
+    } else {
+        let pretty = serde_json::to_string_pretty(&parsed)
+            .map_err(|e| DuDuClawError::Config(format!("cannot re-serialise sample: {e}")))?;
+        serde_json::json!({"content": [{"type": "text", "text": pretty}]})
+    };
 
     let started = std::time::Instant::now();
     let ctx = ToolContext {
@@ -380,6 +396,7 @@ fn run_json(
     let report = render_json_report(
         file,
         agent_id,
+        token_scope,
         &tool_name,
         &arg_value,
         manager.engine().rule_count(),
@@ -412,6 +429,7 @@ fn run_json(
 fn render_json_report(
     file: &Path,
     agent_id: &str,
+    token_scope: &str,
     tool_name: &str,
     args: &Value,
     rule_count: usize,
@@ -426,6 +444,7 @@ fn render_json_report(
     let _ = writeln!(s);
     let _ = writeln!(s, "- 檔案：`{}`", file.display());
     let _ = writeln!(s, "- Agent：`{agent_id}`");
+    let _ = writeln!(s, "- 代碼範圍：`{token_scope}`（employee＝AI 員工；organization＝全公司；跨對話一致代碼適用）");
     let _ = writeln!(s, "- 模擬工具：`{tool_name}`");
     let _ = writeln!(
         s,
@@ -486,6 +505,7 @@ fn render_json_report(
 fn render_report(
     file: &Path,
     agent_id: &str,
+    token_scope: &str,
     rule_count: usize,
     scanned_lines: usize,
     pass_through_lines: usize,
@@ -499,6 +519,7 @@ fn render_report(
     let _ = writeln!(s);
     let _ = writeln!(s, "- 檔案：`{}`", file.display());
     let _ = writeln!(s, "- Agent：`{agent_id}`");
+    let _ = writeln!(s, "- 代碼範圍：`{token_scope}`（employee＝AI 員工；organization＝全公司；跨對話一致代碼適用）");
     let _ = writeln!(s, "- 生效規則數：{rule_count}");
     let _ = writeln!(
         s,
@@ -566,7 +587,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = build_verify_manager(tmp.path(), None)
+        let err = build_verify_manager(tmp.path(), None, false)
             .err()
             .expect("a malformed config must not fall back to `general`");
         assert!(
@@ -579,9 +600,97 @@ mod tests {
     fn missing_config_still_falls_back_to_the_general_profile() {
         // The fresh-install case the fallback exists for stays intact.
         let tmp = tempfile::TempDir::new().unwrap();
-        let manager = build_verify_manager(tmp.path(), None)
+        let (manager, _) = build_verify_manager(tmp.path(), None, false)
             .expect("no config.toml ⇒ built-in general profile");
         assert!(manager.engine().rule_count() > 0);
+    }
+
+    #[test]
+    fn as_deployed_preserves_disabled_sources_and_master_switch() {
+        for (enabled, user_input, tool_results) in [
+            (true, "off", "off"),
+            (false, "on", "on"),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            std::fs::write(tmp.path().join("config.toml"), format!(
+                "[redaction]\nenabled = {enabled}\nprofiles = [\"general\"]\n[redaction.sources]\nuser_input = \"{user_input}\"\ntool_results = \"{tool_results}\"\n"
+            )).unwrap();
+            for as_deployed in [true, false] {
+                let (manager, _) = build_verify_manager(tmp.path(), None, as_deployed).unwrap();
+                let pipeline = manager.pipeline("verify-agent", Some("verify-test".into())).unwrap();
+                let source = Source::UserChannelInput { channel_id: "verify".into() };
+                let output = pipeline.redact("test@example.com", &source).unwrap();
+                assert_eq!(output.tokens_written.is_empty(), as_deployed);
+                let mut value = serde_json::json!({"content": [{"type": "text", "text": "test@example.com"}]});
+                let tokens = pipeline.redact_value(&mut value, &ToolContext {
+                    tool_name: "db_select", args: None,
+                }).unwrap();
+                assert_eq!(tokens.is_empty(), as_deployed);
+            }
+        }
+    }
+
+    #[test]
+    fn as_deployed_does_not_add_a_fallback_profile() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (manager, scope) = build_verify_manager(tmp.path(), None, true).unwrap();
+        assert_eq!(manager.engine().rule_count(), 0);
+        assert!(!manager.config_enabled());
+        assert_eq!(scope, "employee");
+    }
+
+    #[test]
+    fn reports_show_effective_token_scope_even_without_hits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = ManagerPaths::under_home(tmp.path());
+        duduclaw_redaction::vault::key::initialize_organization(
+            paths.key_dir.parent().unwrap(),
+        ).unwrap();
+        for (ack, expected) in [
+            ("", "employee"),
+            ("organization_ack = { by = \"admin\", at = \"2026-12-02T00:00:00Z\" }", "organization"),
+        ] {
+            std::fs::write(tmp.path().join("config.toml"), format!(
+                "[redaction.consistency]\nscope = \"organization\"\n{ack}\n"
+            )).unwrap();
+            let (_, scope) = build_verify_manager(tmp.path(), None, true).unwrap();
+            assert_eq!(scope, expected);
+            let line = format!("- 代碼範圍：`{expected}`");
+            assert!(render_report(Path::new("sample.txt"), "agent", scope, 0, 0, 0, &[], 0, 0).contains(&line));
+            assert!(render_json_report(Path::new("sample.json"), "agent", scope, "db_select", &serde_json::json!({}), 0, 0, &[], 0, 0).contains(&line));
+        }
+    }
+
+    #[test]
+    fn json_sample_handles_structured_content_and_legacy_records() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("config.toml"), r#"
+[redaction]
+enabled = true
+[redaction.sources]
+tool_results = "on"
+[redaction.rules.customer_names]
+type = "db_field"
+source = "duduclaw_db"
+fields = ["customers.name"]
+category = "DB_FIELD"
+restore_scope = { kind = "owner" }
+"#).unwrap();
+        for (sample, pointer) in [
+            (serde_json::json!({"content": [], "structuredContent": {"rows": [{"name": "王小明"}]}}), "/structuredContent/rows/0/name"),
+            (serde_json::json!({"rows": [{"name": "王小明"}]}), "/content/0/text#/rows/0/name"),
+        ] {
+            let out = tmp.path().join("report.md");
+            run_json(tmp.path(), Path::new("sample.json"), &sample.to_string(), None,
+                "verify-agent", Some(out.clone()), Some("db_select".into()),
+                &["table=customers".into()], true).unwrap();
+            let report = std::fs::read_to_string(out).unwrap();
+            assert!(report.contains(pointer), "{report}");
+            assert!(report.contains("customer_names"), "{report}");
+            assert!(report.contains("restore OK 1/1"), "{report}");
+            assert!(report.contains("- 代碼範圍：`employee`"));
+            assert!(!report.contains("王小明"));
+        }
     }
 
     #[test]

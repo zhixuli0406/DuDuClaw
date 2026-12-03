@@ -545,8 +545,12 @@ priority = 30
 4. **実際に効くことを確かめる。** ダッシュボードの「試験実行」ボタンにサンプルを貼る（ツール `db_select`、引数 `{"table": "customers"}`）か、シェルから：
 
    ```bash
-   duduclaw redaction verify sample.json --tool db_select --arg table=customers
+   duduclaw redaction verify --file sample.json --tool db_select --arg table=customers
    ```
+
+   `--as-deployed` を付けると、デプロイ済みの `config.toml [redaction]` のソース設定で検証します。無効なソースとマスタースイッチは無効のままで、既定のプロファイルも追加しません。フラグなしでは従来どおり `user_input` と `tool_results` を強制的に有効にし、プロファイル未設定時は `general` を使います。`--profile` による明示的な指定は引き続き有効です。テキスト／CSV は `user_input`、JSON は `tool_results` を使います。
+
+   レポートには有効なトークン範囲を表示します。`employee` は AI エージェントごと、`organization` は全社共通（有効な確認が必要）です。この範囲は会話間で共通化するトークンに適用し、それ以外は会話内の範囲を維持します。JSON サンプルは `content` や `structuredContent` を含む完全な MCP 応答にも対応し、外側の構造を保持して構造化レコードに項目ルールを適用します。通常の JSON レコードは従来の JSON-in-text 経路で処理します。
 
    レポートには、ヒットごとの JSON pointer、rule id、マスク済みだが判別できる元値（`王**`）、token、category、そして往復の復元確認が並びます。遮蔽パイプラインの他の場所と同じ証跡の形式です。
 

@@ -3786,6 +3786,9 @@ enum RedactionCommands {
         /// Redaction profile to load (default: whatever config.toml enables, else `general`).
         #[arg(long)]
         profile: Option<String>,
+        /// Preserve deployed source settings and the master redaction switch.
+        #[arg(long)]
+        as_deployed: bool,
         /// Agent id whose per-agent key + rules apply (default: default agent).
         #[arg(long)]
         agent: Option<String>,
@@ -5764,13 +5767,14 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         Commands::Ops(OpsCommands::Audit(_)) => RemovedSpelling::Audit.exit(),
         Commands::Ops(OpsCommands::Redaction { command }) => match command {
             RedactionCommands::Verify {
+                as_deployed,
                 file,
                 profile,
                 agent,
                 out,
                 tool,
                 args,
-            } => redaction_verify::run(file, profile, agent, out, tool, args).await,
+            } => redaction_verify::run(file, profile, agent, out, tool, args, as_deployed).await,
         },
         Commands::Ops(OpsCommands::Session { command }) => match command {
             SessionCommands::Replay { id, tools } => cmd_session_replay(id, tools).await,
