@@ -67,8 +67,9 @@ impl Default for ThinkingConfig {
 }
 
 impl ThinkingConfig {
-    /// Read per turn. An omitted setting defaults to true, but a missing or
-    /// unreadable config disables persistence. No `[thinking]` ⇒ defaults. A file
+    /// Read per turn. An omitted `persist` setting in a readable, valid config
+    /// defaults to true, but a missing or unreadable config disables persistence.
+    /// No `[thinking]` in a readable, valid config ⇒ defaults. A file
     /// that exists but cannot be read or parsed, a non-table `[thinking]`, or
     /// an unknown `display` value reads as `status` (no text): a display
     /// setting the gateway cannot understand never shows more.
@@ -348,9 +349,10 @@ mod tests {
     #[test]
     fn config_defaults_and_fail_closed_reads() {
         let dir = tempfile::tempdir().unwrap();
+        // A missing config keeps display/max_chars defaults but disables persistence.
         assert_eq!(
             ThinkingConfig::from_home(dir.path()),
-            ThinkingConfig::default()
+            ThinkingConfig { persist: false, ..ThinkingConfig::default() }
         );
         for (cfg, display) in [
             ("[gateway]\n", Summary),
