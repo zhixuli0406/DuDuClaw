@@ -227,6 +227,8 @@ impl SessionManager {
         }
 
         // Source conversation state (visible = not hidden, not undone).
+        // Display-only process_json is deliberately excluded from portable
+        // conversation state, just like model context and transcript exports.
         let rows: Vec<(String, String, i64, String)> = {
             let mut stmt = tx
                 .prepare(

@@ -370,6 +370,7 @@ impl ChatMessage {
 pub(crate) mod ag_ui;
 mod liveness;
 mod turns;
+pub(crate) use turns::timeline;
 #[cfg(test)]
 pub(crate) use turns::entry_gate_all_helpers;
 

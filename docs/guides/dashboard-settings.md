@@ -813,6 +813,7 @@ No dedicated control yet; set these in the Advanced config editor (below). Both 
 |---|---|---|
 | `config.toml` | `[thinking] display` | `summary` (default: timer, tokens and masked thinking text in WebChat), `status` (timer and tokens only), `off` (no thinking frames; WebChat still shows its own timer) |
 | `config.toml` | `[thinking] max_chars` | thinking text per turn, default 4000, clamped to 200–20000 |
+| `config.toml` | `[thinking] persist` | Save the masked WebChat process with replies; defaults to `true` when omitted from valid config. `false` also hides saved history process immediately (data stays until conversation deletion). Missing/unreadable config, invalid TOML or a non-boolean value means `false`. Dashboard readers only; conversation exports exclude process. |
 | `config.toml` | `[thinking] anthropic_display` | `summarized` (default) or `updates` (beta, only some Claude models) |
 | `agent.toml` | `[model] show_thinking` | `summary` / `status` / `off`; unset follows `[thinking] display`. The stricter of the two wins |
 

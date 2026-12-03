@@ -87,6 +87,7 @@ pub(crate) struct WebChatHistoryMessage {
     pub client_msg_id: Option<String>,
     pub turn_id: Option<String>,
     pub card_ref: Option<StoredCardRef>,
+    pub process_json: Option<String>,
 }
 
 /// One row of `list_title_candidates` — a session the background auto-titler
@@ -516,6 +517,9 @@ impl SessionManager {
         }
         receipt_migration.commit()
             .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 commit: {e}")))?;
+
+        // M87-S3 (174-P8)
+        let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN process_json TEXT NULL", []);
 
         Ok(())
     }
@@ -1290,12 +1294,28 @@ impl SessionManager {
         tx.commit().map_err(|e| DuDuClawError::Gateway(e.to_string()))
     }
 
+    /// Display metadata only. The row/session predicates also fence a clear
+    /// between final delivery and this best-effort write; never create a row.
+    pub(crate) async fn set_message_process(&self, session_id: &str, row_id: i64, json: &str) -> Result<bool> {
+        if !crate::thinking::policy::is_webchat_session(session_id) { return Ok(false); }
+        let conn = self.acquire().await;
+        let changed = conn.execute(
+            "UPDATE session_messages SET process_json=?1
+             WHERE id=?2 AND session_id=?3 AND role='assistant'
+               AND hidden=0 AND undone_at IS NULL AND delivery_pending=0
+               AND EXISTS (SELECT 1 FROM sessions WHERE id=?3
+                   AND archived_at IS NULL AND user_cleared_at IS NULL)",
+            params![json, row_id, session_id],
+        ).map_err(|e| DuDuClawError::Gateway(format!("save message process: {e}")))?;
+        Ok(changed == 1)
+    }
+
     /// Conversation displays may read hidden failure notices; model history,
     /// runs, search and exports continue to exclude them.
     pub(crate) async fn webchat_history(&self, session_id: &str) -> Result<Vec<WebChatHistoryMessage>> {
         let conn = self.acquire().await;
         let mut stmt = conn.prepare(
-            "SELECT id, role, content, tokens, timestamp, notice_kind, client_msg_id, turn_id, card_ref FROM session_messages
+            "SELECT id, role, content, tokens, timestamp, notice_kind, client_msg_id, turn_id, card_ref, CASE WHEN length(CAST(process_json AS BLOB))<=32768 THEN process_json ELSE NULL END FROM session_messages
              WHERE session_id = ?1 AND undone_at IS NULL
                AND (hidden = 0 OR notice_kind = 'turn_failure') ORDER BY id ASC",
         ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
@@ -1308,6 +1328,7 @@ impl SessionManager {
             notice_kind: row.get(5)?,
             client_msg_id: row.get(6)?,
             turn_id: row.get(7)?,
+            process_json: row.get(9)?,
             card_ref: row.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str::<StoredCardRef>(&s).ok()).filter(StoredCardRef::valid),
         })).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2764,6 +2785,8 @@ fn test_users_home() -> tempfile::TempDir {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    include!("session_process_tests.rs");
 
     #[test]
     fn migration_m87_s1_is_idempotent() {

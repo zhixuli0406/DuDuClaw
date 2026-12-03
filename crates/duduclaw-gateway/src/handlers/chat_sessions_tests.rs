@@ -189,3 +189,106 @@ async fn full_channel_origin_read_error_denies_transcript() {
     assert_denied(f.handler.handle_chat_sessions_list(json!({"agent_id":"sales"}), &f.user).await);
     assert_denied(f.handler.handle_chat_sessions_history(json!({"session_id":OWN}), &f.user).await);
 }
+
+fn process_fixture() -> Value {
+    json!({"version":1,"agent":"sales","truncated":false,"items":[
+        {"seq":1,"kind":"narration","id":"n1","started_ts":1,"text":"masked explanation"},
+        {"seq":2,"kind":"thinking","id":"t1","started_ts":2,"text":"masked summary","duration_ms":42,"tokens":7,"kind_detail":"summary"},
+        {"seq":3,"kind":"step","id":"s1","started_ts":3,"tool":"Read","summary":"masked path"},
+        {"seq":4,"kind":"todo","id":"todo","started_ts":4,"text":"todo board"}
+    ]})
+}
+
+#[test]
+fn process_history_current_level_persist_and_dashboard_gate() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = home.path().join("agents/sales");
+    std::fs::create_dir_all(&agent).unwrap();
+    let raw = process_fixture().to_string();
+    for (level, expected) in [("summary",4), ("status",4), ("off",2)] {
+        std::fs::write(home.path().join("config.toml"), format!("[thinking]\ndisplay='{level}'")).unwrap();
+        let process = history_process(home.path(), WEB, "sales", Some(&raw), true).unwrap();
+        let items = process["items"].as_array().unwrap();
+        assert_eq!(items.len(), expected);
+        if level == "summary" { assert_eq!(items[1]["text"], "masked summary"); }
+        if level == "status" {
+            assert!(items[1].get("text").is_none());
+            assert!(items[1].get("kind_detail").is_none());
+            assert_eq!(items[1]["duration_ms"],42);
+            assert_eq!(items[1]["tokens"],7);
+            assert_eq!(items[0]["text"],"masked explanation");
+        }
+        assert!(history_process(home.path(), WEB, "sales", Some(&raw), false).is_none());
+    }
+    std::fs::write(home.path().join("config.toml"), "[thinking]\npersist=false").unwrap();
+    assert!(history_process(home.path(), WEB, "sales", Some(&raw), true).is_none());
+    std::fs::write(home.path().join("config.toml"), "[thinking]\npersist='bad'").unwrap();
+    assert!(history_process(home.path(), WEB, "sales", Some(&raw), true).is_none());
+}
+
+#[test]
+fn process_history_answering_employee_fallback_and_bad_json() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[thinking]\ndisplay='summary'").unwrap();
+    for (agent, ceiling) in [("sales","summary"), ("helper","status")] {
+        let dir = home.path().join("agents").join(agent);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), format!("[model]\nshow_thinking='{ceiling}'")).unwrap();
+    }
+    let mut process = process_fixture();
+    process["agent"] = json!("helper");
+    let projected = history_process(home.path(), WEB, "sales", Some(&process.to_string()), true).unwrap();
+    assert!(projected["items"][1].get("text").is_none());
+    process.as_object_mut().unwrap().remove("agent");
+    let projected = history_process(home.path(), WEB, "sales", Some(&process.to_string()), true).unwrap();
+    assert_eq!(projected["items"][1]["text"],"masked summary");
+    for raw in ["bad json", "{}", "{\"version\":2,\"items\":[]}", "{\"version\":1,\"items\":[{}]}"] {
+        assert!(history_process(home.path(), WEB, "sales", Some(raw), true).is_none());
+    }
+    process["agent"] = json!("../sales");
+    assert!(history_process(home.path(), WEB, "sales", Some(&process.to_string()), true).is_none());
+    assert!(history_process(home.path(), OWN, "sales", Some(&process_fixture().to_string()), true).is_none());
+}
+
+#[tokio::test]
+async fn process_history_rpc_bad_json_preserves_row_and_valid_process_is_projected() {
+    let mut f = fixture(false).await;
+    f.user.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+    let agent = f.home.path().join("agents/sales");
+    std::fs::create_dir_all(&agent).unwrap();
+    {
+        let c = f.sessions.acquire().await;
+        for raw in [process_fixture().to_string(), "invalid json".into()] {
+            c.execute("INSERT INTO session_messages(session_id,role,content,tokens,timestamp,process_json)
+                VALUES (?1,'assistant','answer',1,?2,?3)",params![WEB,AFTER,raw]).unwrap();
+        }
+    }
+    let body = history(&f, WEB).await;
+    let rows = body["messages"].as_array().unwrap();
+    assert_eq!(rows.len(),4);
+    assert_eq!(rows[2]["process"]["items"][1]["text"], "masked summary");
+    assert_eq!(rows[3]["content"], "answer");
+    assert!(rows[3].get("process").is_none());
+    f.user.origin = duduclaw_auth::ContextOrigin::Other;
+    let body = history(&f, WEB).await;
+    assert!(body["messages"].as_array().unwrap().iter().all(|r| r.get("process").is_none()));
+    f.user.origin = duduclaw_auth::ContextOrigin::DashboardSession;
+    std::fs::write(f.home.path().join("config.toml"), "[thinking]\npersist=false").unwrap();
+    let body = history(&f, WEB).await;
+    assert_eq!(body["messages"].as_array().unwrap().len(),4);
+    assert!(body["messages"].as_array().unwrap().iter().all(|r| r.get("process").is_none()));
+}
+
+#[tokio::test]
+async fn process_history_personal_employee_gate_refuses_whole_transcript() {
+    let f = fixture(false).await;
+    let other = f.db.create_user("other@test.invalid","Other","Test-Password-12345",UserRole::Employee).unwrap();
+    crate::personal_visibility::tests::record_personal(f.home.path(), "sales", &other.id);
+    f.sessions.acquire().await.execute("INSERT INTO session_messages(session_id,role,content,timestamp,process_json)
+        VALUES (?1,'assistant','private answer',?2,?3)",params![WEB,AFTER,process_fixture().to_string()]).unwrap();
+    // Exercise the exact gate called before any history rows are loaded,
+    // with explicit protected mode (no process-global runtime flag changes).
+    assert!(f.handler.personal_data_gate_under(&f.user, super::super::personal_data_gate::Target {
+        method:"chat.sessions.history", category:crate::personal_visibility::DataCategory::Sessions, agent:"sales",
+    }, None, true).await.is_err());
+}

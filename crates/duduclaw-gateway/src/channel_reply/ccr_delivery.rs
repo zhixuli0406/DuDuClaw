@@ -775,6 +775,31 @@ impl GuardedReply {
         Ok(())
     }
 
+    /// Read the delivery-owned row, including a row staged by persist_webchat.
+    /// The earlier stored_message_id snapshot may predate that fallback.
+    pub(crate) fn assistant_row(&self) -> Option<(String, i64)> {
+        if self.refused || self.revoked.load(std::sync::atomic::Ordering::SeqCst) { return None; }
+        self.rollback.as_ref()?.delivery.assistant_message.lock().ok()?.clone()
+    }
+
+    /// Persist only a successfully published, authenticated WebChat turn.
+    pub(crate) async fn persist_process(
+        &self, home: &std::path::Path, sessions: &SessionManager, sid: &str,
+        widget: bool, process: Option<serde_json::Value>,
+    ) {
+        if widget || !crate::thinking::policy::is_webchat_session(sid)
+            || !crate::thinking::policy::ThinkingConfig::from_home(home).persist
+            || !self.still_valid().await { return; }
+        if !self.rollback.as_ref().is_some_and(|r| r.delivery.published.load(std::sync::atomic::Ordering::SeqCst)) { return; }
+        let Some((stored_sid, id)) = self.assistant_row() else { return; };
+        if stored_sid != sid { return; }
+        let Some(process) = process.filter(|p| p["items"].as_array().is_some_and(|items| !items.is_empty())) else { return; };
+        let Ok(json) = serde_json::to_string(&process) else { return; };
+        if let Err(error) = sessions.set_message_process(sid, id, &json).await {
+            warn!(session_id = sid, %error, "WebChat process persistence failed");
+        }
+    }
+
     /// Complete durable delivery after live fan-out and every authority fence.
     /// A failed scrub can never reveal the staged row. Successful publication
     /// settles the turn here so later Drop cannot reinterpret its verdict.
@@ -883,3 +908,42 @@ pub async fn guard_lost(guarded: Option<&GuardedReply>) -> bool {
     }
 }
 
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn process_json_widget_refusal_session_mismatch_and_unpublished_never_write() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[thinking]\npersist=true").unwrap();
+        let sessions = Arc::new(SessionManager::new(&home.path().join("sessions.db")).unwrap());
+        let sid = "webchat:process";
+        sessions.get_or_create(sid, "worker").await.unwrap();
+        sessions.append_message(sid, "assistant", "answer", 1).await.unwrap();
+        let id = sessions.webchat_history(sid).await.unwrap()[0].id;
+        let process = serde_json::json!({"version":1,"items":[{"kind":"step"}]});
+        for case in ["widget", "refused", "mismatch", "unpublished", "disabled", "empty", "cleared", "ok"] {
+            let delivery = Arc::new(CcrTurnDelivery::default());
+            *delivery.assistant_message.lock().unwrap() = Some((if case == "mismatch" { "webchat:other" } else { sid }.into(), id));
+            delivery.published.store(case != "unpublished", std::sync::atomic::Ordering::SeqCst);
+            let reply = GuardedReply::new("answer".into(), None, Vec::new(),
+                Some(TurnRollback { delivery, session_mgr: sessions.clone() })).await;
+            if case == "refused" { reply.refuse_delivery(); }
+            std::fs::write(home.path().join("config.toml"), format!("[thinking]\npersist={}", case != "disabled")).unwrap();
+            if case == "cleared" {
+                sessions.acquire().await.execute("UPDATE sessions SET user_cleared_at='cleared' WHERE id=?1", [sid]).unwrap();
+            }
+            reply.persist_process(home.path(), &sessions, sid, case == "widget",
+                if case == "empty" { None } else { Some(process.clone()) }).await;
+            let saved: Option<String> = sessions.acquire().await.query_row(
+                "SELECT process_json FROM session_messages WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            assert_eq!(saved.is_some(), case == "ok", "{case}");
+            // Keep the test's manually staged row independent of Drop rollback.
+            if let Some(rollback) = &reply.rollback {
+                rollback.delivery.settled.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            sessions.acquire().await.execute("UPDATE sessions SET user_cleared_at=NULL WHERE id=?1", [sid]).unwrap();
+        }
+    }
+}

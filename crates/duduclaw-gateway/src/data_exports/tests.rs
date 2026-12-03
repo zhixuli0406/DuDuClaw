@@ -720,9 +720,14 @@ fn bound_conversation_exports_scope_mask_and_recollect_on_privilege_downgrade() 
     for sid in ["mine", "whatsapp:+886912345678"] {
         conn.execute("INSERT INTO session_messages(session_id,role,content,timestamp,hidden,notice_kind) VALUES (?1,'assistant','FAILURE_NOTICE_SENTINEL','2026-10-10T02:00:01Z',1,'turn_failure')", [sid]).unwrap();
     }
+    // 174-P8: stored work process is display-only, never export content.
+    conn.execute("ALTER TABLE session_messages ADD COLUMN process_json TEXT", []).unwrap();
+    conn.execute("UPDATE session_messages SET process_json=?1", ["PROCESS_EXPORT_SENTINEL"]).unwrap();
     let req=request(Dataset::Conversations,ExportFormat::Csv);
     let table=source::collect(dir.path(),&user,&req,||Ok(())).unwrap();
     assert_eq!(table.rows.len(),2);
+    assert!(table.headers.iter().all(|name| !name.contains("process")));
+    assert!(table.rows.iter().all(|row| !format!("{:?}", row.cells).contains("PROCESS_EXPORT_SENTINEL")));
     assert!(table.rows.iter().all(|row| !format!("{:?}", row.cells).contains("FAILURE_NOTICE_SENTINEL")));
     let own=table.rows.iter().find(|r|matches!(&r.cells[1],Cell::Text(s) if s=="mine")).unwrap();
     assert!(matches!(&own.cells[5],Cell::Text(s) if s.contains("0912-345-678")));
