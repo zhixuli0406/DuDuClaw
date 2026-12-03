@@ -69,7 +69,7 @@ const HOOK_ID: &str = "agent-file-guard";
 /// its `notebook_path` like a Write. Grep and Glob use the private-read lane.
 /// Anchor the alternatives so MCP tools and names such as FileRead cannot match.
 /// Keep this exact set in sync with the CLI hook; unknown tools are denied.
-const AGENT_FILE_GUARD_MATCHER: &str = "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob)$";
+const AGENT_FILE_GUARD_MATCHER: &str = "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$";
 
 /// Sentinel for the RFC-23 §14.4 data-file guard entry.
 const DATA_FILE_HOOK_ID: &str = "data-file-guard";
@@ -729,7 +729,7 @@ mod tests {
         // data-file-guard appended after it.
         assert_eq!(arr.len(), 3);
         assert_eq!(arr[0][HOOK_TAG], HOOK_ID);
-        assert_eq!(arr[0]["matcher"], "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob)$");
+        assert_eq!(arr[0]["matcher"], "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$");
         assert_eq!(arr[1][HOOK_TAG], DATA_FILE_HOOK_ID);
         assert_eq!(arr[1]["matcher"], "Read|Bash");
         let cmd = arr[0]["hooks"][0]["command"].as_str().unwrap();
@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn agent_file_guard_matcher_matches_only_managed_tools() {
         let matcher = regex::Regex::new(AGENT_FILE_GUARD_MATCHER).unwrap();
-        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Grep", "Glob"] {
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
             assert!(matcher.is_match(tool), "{tool}");
         }
         for tool in ["", "FileRead", "ReadFile", "SearchFiles", "WebSearch", "Task", "TodoWrite",
@@ -754,7 +754,7 @@ mod tests {
 
     #[tokio::test]
     async fn upgrades_old_agent_file_guard_matchers() {
-        for matcher in ["*", "", ".*", "Write|Edit|MultiEdit|NotebookEdit|Read|Bash",
+        for matcher in ["^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob)$", "*", "", ".*", "Write|Edit|MultiEdit|NotebookEdit|Read|Bash",
             "Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob",
             "Read|Write|Bash|mcp__*|Task|TodoWrite|WebFetch"] {
             let tmp = tempfile::tempdir().unwrap();
@@ -769,7 +769,7 @@ mod tests {
             ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();
             let upgraded: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert_eq!(upgraded["hooks"]["PreToolUse"][0]["matcher"],
-                "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|Grep|Glob)$");
+                "^(Write|Edit|MultiEdit|NotebookEdit|Read|Bash|PowerShell|Grep|Glob)$");
             assert_eq!(upgraded["hooks"]["PreToolUse"].as_array().unwrap().len(), 4);
             assert_eq!(upgraded["hooks"]["PreToolUse"][3], user_hook);
             ensure_agent_hook_settings(&agent_dir, &fake_bin()).await.unwrap();

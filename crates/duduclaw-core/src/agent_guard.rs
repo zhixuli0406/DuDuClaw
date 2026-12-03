@@ -678,6 +678,134 @@ pub fn check_bash_private_read_in(command: &str, home: &Path, cwd: Option<&Path>
     GuardDecision::NotAgentFile
 }
 
+/// Conservative PowerShell file lane, independent of Bash quoting/escape rules.
+///
+/// This is a speed bump, not containment: computed paths, hard links and races
+/// still require a task sandbox or withholding shell access. We refuse mentions
+/// of the home tree (including reads) rather than infer PowerShell cmdlet/alias
+/// write semantics. Protected control basenames are also refused outside home.
+/// Home aliases are recognized but never evaluated; expansion targeting home
+/// is refused even when it would otherwise name an ordinary working file.
+pub fn check_powershell_command_in(command: Option<&str>, home: &Path, cwd: Option<&Path>) -> GuardDecision {
+    let denied = |path: &str| GuardDecision::BlockedUnresolvablePath {
+        attempted_path: PathBuf::from(path),
+        reason: "PowerShell 指令涉及受保護路徑或無法確認的路徑展開".into(),
+    };
+    let Some(command) = command.filter(|s| !s.trim().is_empty() && !s.contains('\0')) else {
+        return denied("");
+    };
+    // String components deliberately recognize drive letters on Unix too, so
+    // Windows spellings do not depend on the platform running the hook/tests.
+    fn normalize(s: &str) -> String {
+        let slashed = s.replace('\\', "/").to_ascii_lowercase();
+        let mut parts: Vec<&str> = Vec::new();
+        for part in slashed.split('/') {
+            match part {
+                "" | "." => {},
+                ".." if parts.last().is_some_and(|p| *p != ".." && !p.ends_with(':')) => { parts.pop(); },
+                _ => parts.push(part),
+            }
+        }
+        let prefix = if slashed.starts_with('/') { "/" } else { "" };
+        format!("{prefix}{}", parts.join("/"))
+    }
+    fn under(path: &str, root: &str) -> bool {
+        path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/'))
+    }
+    fn absolute(s: &str) -> bool {
+        s.starts_with('/') || s.as_bytes().get(1) == Some(&b':')
+    }
+    let home_text = home.to_string_lossy().replace('\\', "/");
+    if !absolute(&home_text) || home_text.contains('\0') { return denied(&home_text); }
+    let home_normal = normalize(&home_text);
+    let real_home = if home.is_absolute() {
+        match crate::resolve_real_path(home) {
+            Ok(p) => normalize(&p.to_string_lossy()),
+            Err(_) => return denied(&home_text),
+        }
+    } else { home_normal.clone() };
+    let cwd_text = cwd.map(|p| p.to_string_lossy().replace('\\', "/"));
+    if cwd_text.as_ref().is_some_and(|s| !absolute(s)) { return denied(&home_text); }
+
+    // Quotes group paths with spaces; backticks are retained for the expansion
+    // check. They are never treated as Bash escapes. Unbalanced quotes deny.
+    let slashed = command.replace('\\', "/").to_ascii_lowercase();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for c in slashed.chars() {
+        if quote == Some(c) { quote = None; }
+        else if quote.is_none() && matches!(c, '\'' | '"') { quote = Some(c); }
+        else if quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '|' | '&' | '=' | ',' | '<' | '>')) {
+            if !word.is_empty() { words.push(std::mem::take(&mut word)); }
+        } else { word.push(c); }
+    }
+    if quote.is_some() { return denied(&home_text); }
+    if !word.is_empty() { words.push(word); }
+    // Also inspect quoted command bodies (e.g. powershell -Command "...").
+    let unquoted = slashed.replace(['\'', '"'], "");
+    words.extend(unquoted.split_whitespace().map(str::to_string));
+    for word in words {
+        let expansion = word.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '$' | '`'))
+            || word.contains("@(");
+        let cleaned = word.replace('`', "");
+        let token = cleaned.trim_start_matches(['(', ')', '@']).trim_end_matches([')', ';', ',']);
+        // Command names, switches and ordinary text are not relative paths.
+        // Ambiguous expansion in a home cwd remains fail-closed.
+        if !token.contains('/') && !token.contains('.') && !expansion
+            && !CREDENTIAL_READ_DIRS.contains(&token) {
+            continue;
+        }
+        let expansion_tail = |tail: &str| tail.starts_with(['*', '?', '[', ']', '$', '`']) || tail.starts_with("@(");
+        let alias = ["$env:duduclaw_home", "${env:duduclaw_home}",
+            "$env:userprofile/.duduclaw", "${env:userprofile}/.duduclaw",
+            "$home/.duduclaw", "${home}/.duduclaw", "~/.duduclaw"]
+            .into_iter().find_map(|prefix| token.strip_prefix(prefix)
+                .filter(|tail| tail.is_empty() || tail.starts_with('/') || expansion_tail(tail)));
+        let path = if let Some(tail) = alias {
+            format!("{home_text}{tail}")
+        } else if absolute(token) {
+            token.to_string()
+        } else if let Some(cwd) = &cwd_text {
+            format!("{cwd}/{token}")
+        } else { token.to_string() };
+        let normalized = normalize(&path);
+        let targets_home = under(&normalized, &home_normal) || under(&normalized, &real_home);
+        if alias.is_some() || targets_home
+            || (expansion && (under(&path.to_ascii_lowercase(), &home_normal)
+                || under(&path.to_ascii_lowercase(), &real_home)
+                || [&home_normal, &real_home].into_iter().any(|root|
+                    path.to_ascii_lowercase().strip_prefix(root.as_str()).is_some_and(expansion_tail)))) {
+            // Includes PowerShell wildcard, variable, subexpression and array
+            // syntax without evaluating any of it. Literal home mentions are
+            // deliberately refused too: aliases can read, replace or recurse.
+            return denied(&path);
+        }
+        let components: Vec<_> = normalized.split('/').collect();
+        if components.windows(2).any(|p| p == [".claude", "agents"])
+            || components.iter().any(|part| CREDENTIAL_READ_DIRS.contains(part)
+                || employee_control_paths().any(|name| part.eq_ignore_ascii_case(name))
+                || ["identity.key", "identity-transition.json"].contains(part)) {
+            return denied(&path);
+        }
+        // Native resolution catches existing symlink aliases into home. Do
+        // not hand a foreign drive spelling to Unix filesystem resolution.
+        let native = Path::new(&path);
+        if native.is_absolute() {
+            match crate::resolve_real_path(native) {
+                Ok(real) => {
+                    let real = normalize(&real.to_string_lossy());
+                    if under(&real, &real_home) || (expansion && under(&real, &home_normal)) {
+                        return denied(&path);
+                    }
+                }
+                Err(_) => return denied(&path),
+            }
+        }
+    }
+    GuardDecision::NotAgentFile
+}
+
 /// Case-insensitive component-wise prefix check.
 ///
 /// Returns `Some(suffix_component_count)` when `path` is `prefix` followed by
@@ -1164,6 +1292,68 @@ mod credential_read_tests {
             home.path().join("notes\0.md")] {
             assert!(matches!(check_credential_read(&path, home.path()),
                 GuardDecision::BlockedUnresolvablePath { .. }), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn powershell_refuses_private_paths_and_windows_spellings() {
+        let home = Path::new("C:/Users/Alice/.duduclaw");
+        for root in ["C:/Users/Alice/.duduclaw", r"c:\USERS\alice\.DuDuClAw",
+            "$env:USERPROFILE/.duduclaw", r"$env:USERPROFILE\.duduclaw",
+            "$HOME/.duduclaw", "~/.duduclaw", "$env:DUDUCLAW_HOME"] {
+            for target in ["redaction/keys/hr-a.key", "REDACTION/KEYS/hr-a.key",
+                r"redaction\keys\hr-a.key", "redaction/vault.db", "redaction/future/file",
+                "credentials/token", "secrets/key", "state/installation.key",
+                "agents/tester/SOUL.md", "agents/tester/CONTRACT.toml", "agents/tester/.mcp.json"] {
+                for verb in ["Get-Content", "Set-Content", "Copy-Item"] {
+                    let command = format!("{verb} '{root}/{target}'");
+                    assert!(!check_powershell_command_in(Some(&command), home, None).is_allowed(), "{command}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_refuses_home_expansion_and_missing_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        for root in [home.path().display().to_string(), "$env:DUDUCLAW_HOME".into(),
+            "$env:USERPROFILE/.duduclaw".into(), "$HOME/.duduclaw".into(), "~/.duduclaw".into(),
+            "../..".into()] {
+            for suffix in ["*", "notes?.txt", "notes[12].txt", "$FILE", "`$FILE",
+                "$(Get-Variable FILE)", "@(Get-ChildItem)", "redact`ion/keys/a.key"] {
+                let command = format!("Get-Content \"{root}/{suffix}\"");
+                assert!(!check_powershell_command_in(Some(&command), home.path(), Some(&cwd)).is_allowed(), "{command}");
+            }
+        }
+        for root in [home.path().display().to_string(), "$env:DUDUCLAW_HOME".into()] {
+            for suffix in ["*", "?", "[$i]", "$(Get-Date)", "@(Get-Date)"] {
+                let command = format!("Get-Content {root}{suffix}");
+                assert!(!check_powershell_command_in(Some(&command), home.path(), None).is_allowed(), "{command}");
+            }
+        }
+        for command in [None, Some(""), Some("  "), Some("echo \"unterminated"), Some("echo \0")] {
+            assert!(!check_powershell_command_in(command, home.path(), None).is_allowed());
+        }
+        let spaced = home.path().join("home with spaces");
+        let command = format!("Get-Content '{}/*'", spaced.display());
+        assert!(!check_powershell_command_in(Some(&command), &spaced, None).is_allowed());
+    }
+
+    #[test]
+    fn powershell_allows_harmless_commands_and_unrelated_paths() {
+        let home = Path::new("C:/Users/Alice/.duduclaw");
+        for command in ["Write-Output 'hello world'", "Get-Date", "Get-Content C:/work/notes.txt",
+            "Get-ChildItem C:/work/*.rs", "Get-Content C:/Users/Alice/.duduclaw-other/notes.txt"] {
+            assert!(check_powershell_command_in(Some(command), home, None).is_allowed(), "{command}");
+        }
+        let native_home = tempfile::tempdir().unwrap();
+        let cwd = native_home.path().join("agents/tester");
+        for command in ["Write-Output 'hello world'", "Get-Date"] {
+            assert!(check_powershell_command_in(Some(command), native_home.path(), Some(&cwd)).is_allowed());
+        }
+        for command in ["Set-Content SOUL.md x", "Set-Content .mcp.json x", "Set-Content .claude/settings.json x"] {
+            assert!(!check_powershell_command_in(Some(command), home, None).is_allowed(), "{command}");
         }
     }
 

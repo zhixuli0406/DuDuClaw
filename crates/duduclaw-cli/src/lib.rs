@@ -6618,7 +6618,7 @@ async fn cmd_hook_agent_file_guard(
     // Claude Code PreToolUse envelope shapes:
     //   Write / Edit / MultiEdit / Read → tool_input.file_path
     //   NotebookEdit                    → tool_input.notebook_path
-    //   Bash                            → tool_input.command
+    //   Bash / PowerShell               → tool_input.command
     //   Grep / Glob                     → tool_input.path / pattern
     let tool_name = envelope
         .get("tool_name")
@@ -6672,7 +6672,7 @@ async fn cmd_hook_agent_file_guard(
 }
 
 fn agent_file_guard_manages(tool: &str) -> bool {
-    matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "Grep" | "Glob")
+    matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "PowerShell" | "Grep" | "Glob")
 }
 
 fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
@@ -6687,7 +6687,7 @@ fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> 
         "Write" => &["file_path", "content"],
         "Edit" => &["file_path", "old_string", "new_string"],
         "NotebookEdit" => &["notebook_path", "new_source"],
-        "Bash" => &["command"],
+        "Bash" | "PowerShell" => &["command"],
         "Grep" | "Glob" => &["pattern"],
         _ => &[],
     };
@@ -6933,6 +6933,14 @@ fn agent_file_guard_decision(
                     }
                 }
             }
+        }
+        "PowerShell" => {
+            let command = envelope.pointer("/tool_input/command").and_then(|v| v.as_str());
+            let base = cwd.clone().or_else(|| match caller {
+                duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
+                duduclaw_core::HookCaller::Absent => None,
+            });
+            duduclaw_core::agent_guard::check_powershell_command_in(command, &home, base.as_deref())
         }
         "Bash" => {
             let Some(command) = envelope
@@ -15899,7 +15907,7 @@ mod agent_file_guard_input_tests {
     #[test]
     fn agent_file_guard_denies_missing_or_invalid_managed_fields() {
         let home = tempfile::tempdir().unwrap();
-        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Grep", "Glob"] {
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
             for input in [json!({}), json!({"file_path":42, "command":null, "pattern":false}),
                 json!({"file_path":"", "command":"", "notebook_path":""})] {
                 let envelope = json!({"tool_name":tool, "tool_input":input});
@@ -15937,7 +15945,7 @@ mod agent_file_guard_input_tests {
     fn agent_file_guard_handles_every_managed_tool() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("redaction/private.txt");
-        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Grep", "Glob"] {
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
             let envelope = json!({"tool_name":tool,"tool_input":{
                 "file_path":path,"notebook_path":path,"content":"x","old_string":"a","new_string":"b",
                 "edits":[{"old_string":"a","new_string":"b"}],"new_source":"x",
@@ -15956,7 +15964,7 @@ mod agent_file_guard_input_tests {
         let workspace = tempfile::tempdir().unwrap();
         let path = workspace.path().join("notes.txt");
         std::fs::write(&path, "a").unwrap();
-        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Grep", "Glob"] {
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
             let envelope = json!({"tool_name":tool,"cwd":workspace.path(),"tool_input":{
                 "file_path":path,"notebook_path":path,"content":"x","old_string":"a","new_string":"b",
                 "edits":[{"old_string":"a","new_string":"b"}],"new_source":"x",
