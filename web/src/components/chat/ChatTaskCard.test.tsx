@@ -68,9 +68,28 @@ describe('task card decisions', () => {
     expect(screen.queryByRole('button')).toBeNull();
     expect(mockWsClient.call).not.toHaveBeenCalled();
   });
-  it('does not offer decisions to a viewer', async () => {
+  it('shows a neutral placeholder to a viewer without task access', async () => {
     useAuthStore.setState({ user: { id: 'viewer', email: 'v@example.com', display_name: 'Viewer', role: 'employee', status: 'active' }, bindings: [] });
-    show(); await screen.findByText(task.title);
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'tasks.list') return { tasks: [] };
+      throw new Error(`Unexpected RPC: ${method}`);
+    });
+    show();
+    expect(await screen.findByText('Task status is unavailable.')).toBeInTheDocument();
+    expect(screen.queryByText(task.title)).toBeNull();
+    expect(document.querySelector('img')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+  });
+  it('shows task text but no decisions to a viewer with read access', async () => {
+    useAuthStore.setState({
+      user: { id: 'viewer', email: 'v@example.com', display_name: 'Viewer', role: 'employee', status: 'active' },
+      bindings: [{ user_id: 'viewer', agent_name: 'Mei', access_level: 'viewer', bound_at: '' }],
+    });
+    show();
+    expect(await screen.findByText(task.title)).toBeInTheDocument();
+    expect(document.querySelector('img')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
   });
 });
