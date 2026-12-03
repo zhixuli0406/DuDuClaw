@@ -2078,7 +2078,7 @@ impl McpDispatcher {
                 return crate::mcp::egress_gate::cancel_before_dispatch(private_read.take(), jsonrpc_error(id, -32003, &message)).await;
             }
         }
-        let google_approval_payload = if let Some(lane) = google_lane.as_mut() {
+        let mut google_approval_payload = if let Some(lane) = google_lane.as_mut() {
             match lane
                 .final_approval_payload(&self.home_dir, &params_owned, self.redaction.as_deref())
                 .await
@@ -2089,6 +2089,20 @@ impl McpDispatcher {
         } else {
             params_owned.clone()
         };
+        // Host-built presentation metadata; executable arguments stay unchanged.
+        if workflow.is_none() {
+            if let Some(payload) = google_approval_payload.as_object_mut() { payload.remove("odoo_display"); }
+        }
+        // Workflow payloads are immutable, exact-bound artifacts. Their card
+        // uses the gateway's neutral fallback rather than changing that proof.
+        if workflow.is_none() {
+            if let Some(display) = crate::mcp::odoo_confirmation_display(
+                &self.home_dir, &self.odoo, gate_agent, tool_name,
+                params_owned.get("arguments").unwrap_or(&Value::Null),
+            ).await {
+                google_approval_payload["odoo_display"] = display;
+            }
+        }
         // RM-103 S3: a role member's intrinsic skips this gate's inherited
         // approval lists / action-rule `ask`; an egress-guard ask still runs.
         if (employee_policy_applies && !intrinsic_exempt)

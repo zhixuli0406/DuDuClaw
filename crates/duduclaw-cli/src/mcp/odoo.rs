@@ -1174,3 +1174,173 @@ pub(crate) fn schema_fields_metadata(report: &duduclaw_odoo::connector::SchemaFi
         "fields": report.fields,
     })
 }
+
+/// Build display data separately from executable arguments. Never trust a
+/// caller-supplied display object or use remote metadata as an instruction.
+pub(crate) async fn odoo_confirmation_display(
+    home: &Path, pool: &OdooState, agent: &str, tool: &str, args: &Value,
+) -> Option<Value> {
+    let (_, model, method) = super::odoo_access::operation(tool, Some(args))?;
+    if method.is_some_and(|m| duduclaw_odoo::access_policy::method_verb(m) == duduclaw_odoo::access_policy::Verb::Read) {
+        return None;
+    }
+    let model = model?;
+    let mut values = args.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
+    if values.is_empty() {
+        if let Some(arguments) = args.as_object() {
+            for (key, value) in arguments {
+                if !matches!(key.as_str(), "model" | "res_id" | "id" | "ids" | "profile") {
+                    values.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    let mut ids: Vec<i64> = args["ids"].as_array().into_iter().flatten()
+        .filter_map(Value::as_i64).filter(|id| *id > 0).take(50).collect();
+    for key in ["res_id", "id"] {
+        if let Some(id) = args[key].as_i64().filter(|id| *id > 0) { ids.push(id); }
+    }
+    let mut snapshot = None;
+    let mut names = std::collections::BTreeMap::new();
+    // Protected execution must never fall back to a pool connector. Until a
+    // bound read is available, the neutral projection is still safe to show.
+    if crate::mcp_isolation::current().is_none() {
+        let lookup = async {
+            let policy = super::odoo_access::ToolPolicy::load(home, agent).ok()?;
+            // Only read authority is requested here. The write's full gates
+            // still run at execution, including the personal-account mode.
+            policy.common(model, method?).ok()?;
+            let read_args = serde_json::json!({"model":model});
+            let (conn, identity) = connect_odoo_pool_checked(home, pool, agent, "odoo_search", &read_args).await.ok()?;
+            policy.check_call(tool, args, Some(&identity)).ok()?;
+            let profile = pool.key_for_identity(agent, &identity).await.ok()?.1;
+            snapshot = duduclaw_odoo::schema::load_snapshot(home, &conn.schema_profile(&profile)).ok().flatten()
+                .filter(|s| s.connection_identity == conn.connection_identity());
+            let mut targets = std::collections::BTreeSet::new();
+            for id in &ids { targets.insert((model.to_owned(), *id)); }
+            if let Some(data) = &snapshot {
+                if let Some(scanned) = data.models.iter().find(|m| m.model == model) {
+                    for field in &scanned.fields {
+                        if field.ttype == "many2one" {
+                            if let (Some(related), Some(id)) = (field.relation.as_ref(), values.get(&field.name).and_then(Value::as_i64)) {
+                                if id > 0 { targets.insert((related.clone(), id)); }
+                            }
+                        }
+                    }
+                }
+            }
+            for (related, id) in targets.into_iter().take(50) {
+                let related_args = serde_json::json!({"model":related});
+                if policy.check_call("odoo_search", &related_args, Some(&identity)).is_err() { continue; }
+                if let Ok(rows) = conn.search_read(&related, vec![serde_json::json!(["id", "=", id])], &["display_name"], 1).await {
+                    if let Some(name) = rows.as_array().and_then(|r| r.first())
+                        .filter(|row| row["id"].as_i64() == Some(id))
+                        .and_then(|row| row["display_name"].as_str()).filter(|name| !name.trim().is_empty()) {
+                        names.insert((related, id), name.to_owned());
+                    }
+                }
+            }
+            Some(())
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), lookup).await;
+    }
+    Some(odoo_card_content(snapshot.as_ref(), &model, &values, &ids, &names))
+}
+
+fn odoo_card_content(
+    snapshot: Option<&duduclaw_odoo::schema::SchemaSnapshot>, model: &str,
+    values: &serde_json::Map<String, Value>, ids: &[i64],
+    names: &std::collections::BTreeMap<(String, i64), String>,
+) -> Value {
+    let record_name = |related: &str, id: i64| names.get(&(related.to_owned(), id))
+        .cloned().unwrap_or_else(|| format!("編號 {id} 的紀錄"));
+    let scanned = snapshot.and_then(|s| s.models.iter().find(|m| m.model == model));
+    let fields: Vec<_> = values.iter().take(100).map(|(key, value)| {
+        let field = scanned.and_then(|m| m.fields.iter().find(|f| f.name == *key));
+        let text = match field.map(|f| f.ttype.as_str()) {
+            Some("many2one") => match value.as_i64() {
+                Some(id) if id > 0 => record_name(field.and_then(|f| f.relation.as_deref()).unwrap_or(""), id),
+                _ => "未設定關聯紀錄".into(),
+            },
+            Some("one2many" | "many2many") => super::odoo_generic_write::card_x2many_summary(value),
+            Some(_) => match value {
+                Value::String(text) => text.clone(),
+                Value::Bool(flag) => if *flag { "是" } else { "否" }.into(),
+                Value::Number(number) => number.to_string(),
+                Value::Null => "未設定".into(),
+                _ => "（內容無法預覽）".into(),
+            },
+            None => "（內容無法預覽）".into(),
+        };
+        serde_json::json!({"label":snapshot.map(|s| s.field_label(model, key)).unwrap_or("（欄位名稱無法取得）"), "value":text})
+    }).collect();
+    serde_json::json!({"model":snapshot.map(|s| s.model_label(model)).unwrap_or("（資料表名稱無法取得）"),
+        "records":ids.iter().take(50).map(|id| record_name(model, *id)).collect::<Vec<_>>(), "fields":fields})
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn snapshot() -> duduclaw_odoo::schema::SchemaSnapshot {
+        serde_json::from_value(json!({
+            "schema_version":1,"scanned_at":"","server_version":"19","connection_identity":"test",
+            "modules":[],"total_models":1,"truncated":false,"truncation_reasons":[],
+            "models":[{"model":"crm.lead","name":"商機","transient":false,"custom":false,
+                "total_fields":3,"truncated":false,"fields":[
+                    {"name":"name","label":"商機名稱","ttype":"char","relation":null,
+                        "required":false,"readonly":false,"store":true,"custom":false},
+                    {"name":"partner_id","label":"客戶","ttype":"many2one","relation":"res.partner",
+                        "required":false,"readonly":false,"store":true,"custom":false},
+                    {"name":"tag_ids","label":"標籤","ttype":"many2many","relation":"crm.tag",
+                        "required":false,"readonly":false,"store":true,"custom":false}
+                ]}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn odoo_card_uses_field_labels() {
+        let values = json!({"name":"十二月報價"}).as_object().unwrap().clone();
+        let card = odoo_card_content(Some(&snapshot()), "crm.lead", &values, &[], &BTreeMap::new());
+        assert_eq!(card["model"], "商機");
+        assert_eq!(card["fields"][0], json!({"label":"商機名稱","value":"十二月報價"}));
+        assert!(!card.to_string().contains("crm.lead"));
+    }
+
+    #[test]
+    fn many2one_shows_display_name() {
+        let values = json!({"partner_id":42}).as_object().unwrap().clone();
+        let names = BTreeMap::from([(("res.partner".into(), 42), "嘟嘟數位".into()),
+            (("crm.lead".into(), 7), "年度合約".into())]);
+        let card = odoo_card_content(Some(&snapshot()), "crm.lead", &values, &[7], &names);
+        assert_eq!(card["fields"][0]["value"], "嘟嘟數位");
+        assert_eq!(card["records"][0], "年度合約");
+        let fallback = odoo_card_content(Some(&snapshot()), "crm.lead", &values, &[], &BTreeMap::new());
+        assert_eq!(fallback["fields"][0]["value"], "編號 42 的紀錄");
+        assert!(!fallback.to_string().contains("partner_id"));
+    }
+
+    #[test]
+    fn x2many_commands_summarized() {
+        let values = json!({"tag_ids":[[0,0,{"x_secret":"hidden"}],[4,2,0],[3,1,0]]}).as_object().unwrap().clone();
+        let card = odoo_card_content(Some(&snapshot()), "crm.lead", &values, &[], &BTreeMap::new());
+        assert_eq!(card["fields"][0], json!({"label":"標籤","value":"新增 2 筆、移除 1 筆"}));
+        assert!(!card.to_string().contains("x_secret"));
+        assert_eq!(super::super::odoo_generic_write::card_x2many_summary(&json!([[5,0,0],[6,0,[1,2]],[1,1,{}],[2,3,0]])),
+            "移除 1 筆、更新 1 筆、清除全部關聯、改為關聯 2 筆");
+    }
+
+    #[test]
+    fn missing_snapshot_never_shows_technical_name() {
+        let values = json!({"x_private_field":{"partner_id":42}}).as_object().unwrap().clone();
+        let card = odoo_card_content(None, "x_private_model", &values, &[7], &BTreeMap::new());
+        assert_eq!(card["model"], "（資料表名稱無法取得）");
+        assert_eq!(card["fields"][0]["label"], "（欄位名稱無法取得）");
+        assert_eq!(card["records"][0], "編號 7 的紀錄");
+        for technical in ["x_private_field", "partner_id", "x_private_model"] {
+            assert!(!card.to_string().contains(technical));
+        }
+    }
+}
