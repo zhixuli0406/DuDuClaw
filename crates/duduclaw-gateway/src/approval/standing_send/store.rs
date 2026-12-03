@@ -412,6 +412,7 @@ mod tests {
             VALUES('legacy','owner','assistant','gmail_send_draft','owner@example.com','cron','daily','hash',
             '{\"to\":[\"recipient@example.com\"],\"cc\":[],\"bcc\":[]}', 'exact','Report',2,'sample',
             '2026-12-01T00:00:00Z','2099-01-01T00:00:00Z','active','policy');").unwrap();
+        super::super::lifecycle::ensure_journal_for_tests(home.path()).unwrap();
         drop(old);
         let upgraded = ApprovalStore::open(home.path()).unwrap();
         let schema = {
