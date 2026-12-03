@@ -46,6 +46,18 @@ import type {
   AutopilotUpdateFields,
 } from './autopilot-rules';
 
+export type OrgChartScope = 'own' | 'department' | 'company';
+export interface OrgChartSettings {
+  member_scope: OrgChartScope;
+  valid: boolean;
+  hash: string | null;
+}
+export interface OrgChartSettingsResult {
+  member_scope: OrgChartScope;
+  hash: string;
+  audit_recorded: boolean;
+}
+
 export type ConfirmCategory = 'mail_external' | 'mail_internal' | 'chat_on_behalf' | 'odoo_message' | 'external_api' | 'delete' | 'purchase';
 export type ConfirmMode = 'owner' | 'approver';
 export type ConfirmPolicy = Record<ConfirmCategory, ConfirmMode> & {
@@ -1452,6 +1464,8 @@ export interface TaskInfo {
    *  `channel_link.rs`). Render the button ONLY when this is a non-empty
    *  string. */
   channel_link?: string | null;
+  /** Verified originating WebChat session, returned only in the caller's own task list. */
+  source_chat_session?: string | null;
   // ── I-3b task list operations (2026-08-15) ────────────────
   /** Recoverable off-board — hidden from every general listing
    *  (`tasks.list` / `tasks.list_page` with `archived` unset or `false`) by
@@ -7877,9 +7891,9 @@ export const api = {
   org: {
     chart: () => client.call('org.chart', {}) as Promise<OrgChartResult>,
     chartSettings: {
-      get: () => client.call('org.chart_settings.get', {}) as Promise<OrgChartSettings>,
-      set: (params: OrgChartSettingsUpdate) =>
-        client.call('org.chart_settings.set', { ...params }) as Promise<{ member_scope: OrgChartScope; hash: string }>,
+      get: () => client.call('org.chart_settings.get') as Promise<OrgChartSettings>,
+      set: (params: { member_scope: OrgChartScope; expected_hash: string; acknowledge_risk?: true }) =>
+        client.call('org.chart_settings.set', params) as Promise<OrgChartSettingsResult>,
     },
     /** File a change for an Admin to approve (Manager or above). */
     proposeChange: (agentId: string, fields: OrgChangeFields, reason?: string) =>

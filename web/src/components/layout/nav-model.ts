@@ -278,6 +278,11 @@ export const manageEntry: NavItem = {
   minRole: 'manager',
 };
 
+export const selfCreateEntry: NavItem = {
+  to: '/me/self-create', icon: Bot, label: 'memberSelfCreate.title', desc: 'memberSelfCreate.description',
+  enterprise: true, ownScope: true, requiresData: 'selfCreate', newIn: '1.87.0',
+};
+
 export const navGroups: NavGroup[] = [
   {
     // 工作 — the work itself.
@@ -297,6 +302,7 @@ export const navGroups: NavGroup[] = [
       // Goal-loop console (2026-08-14) — assign autonomous goals and intervene
       // at the human nodes (kickoff approvals, needs_human escalations).
       { to: '/goals', icon: Crosshair, label: 'nav.goals', desc: 'nav.goals.desc', ownScope: true, newIn: '1.58.0' },
+      { to: '/my-tasks', icon: ListChecks, label: 'nav.myTasks', desc: 'nav.myTasks.desc', ownScope: true, newIn: '1.87.0' },
       // 持續任務 (P5, 2026-10-08) — standing responsibilities: an employee
       // keeps an eye on something on a schedule, within caps. Own scope: the
       // RPCs check the viewer's binding to each owner employee.
@@ -387,14 +393,9 @@ export const navGroups: NavGroup[] = [
       // may push down.
       { to: '/growth', icon: Trophy, label: 'nav.growth', desc: 'nav.growth.desc', ownScope: true },
       // — 低頻 tail of 公司, in importance order.
-      // D6 (09-edition-split-features.md §4): this used to be `personalHidden`
-      // — reasoning it drew the agent `reports_to` tree, not a chart of human
-      // reporting lines, so a Personal instance "shouldn't" need it. The
-      // counter-argument that won: a 1-2-agent org chart is genuinely an empty
-      // diagram no matter the edition, so `requiresData: 'org'` (progressive
-      // disclosure, same mechanism as `/forks`) is the honest fix — it shows
-      // up once there is actually something to draw, on EVERY edition.
-      { to: '/org', icon: Users2, label: 'nav.team', desc: 'nav.team.desc', minRole: 'manager', requiresData: 'org' },
+      // Enterprise discloses the combined chart with two people or three AI;
+      // Personal keeps its existing AI-only chart and three-AI threshold.
+      { to: '/org', icon: Users2, label: 'nav.team', desc: 'nav.team.desc', minRole: 'manager', requiresData: 'org', newIn: '1.87.0' },
       // AI 團隊（原「專家包」，P2-a-nav 2026-08-15）— install/manage bundled AI
       // teams. Previously `minRole: 'admin'` kept 22 ready-made industry
       // teams invisible to every non-admin viewer (design doc walkthrough 5,
@@ -458,6 +459,7 @@ export const navGroups: NavGroup[] = [
       { to: '/team/conversations', icon: MessagesSquare, label: 'nav.teamHistory', desc: 'nav.teamHistory.desc', minRole: 'manager', enterprise: true, newIn: '1.76.0' },
     ],
   },
+  { label: 'navGroup.my', items: [selfCreateEntry] },
 ];
 
 // ── Personal edition IA (2026-07-29 client feedback) ────────────────────────
@@ -495,18 +497,23 @@ export function isEmployeeSidebar(role: UserRole | undefined, isPersonal: boolea
   return role === 'employee' && !isPersonal;
 }
 
+export const EMPLOYEE_NEW_IN = ['1.80.0', '1.87.0'];
+
 /** Employee destinations; only newly available pages carry the release badge. */
-export function employeeNavItems(employeeTasks = false, taskEntries = false): NavItem[] {
+export function employeeNavItems(employeeTasks = false, taskEntries = false, selfCreateAvailable = false): NavItem[] {
   const items = [
     ...pickItems(['/']),
     inboxEntry,
+    ...pickItems(['/my-tasks']),
+    selfCreateEntry,
     { to: '/routines', icon: CalendarClock, label: 'nav.automations', desc: 'nav.automations.desc', ownScope: true, newIn: '1.80.0' },
     ...pickItems(['/skills', '/memory', '/world']),
-    { to: '/org', icon: Users2, label: 'nav.org', desc: 'nav.org.desc', ownScope: true, newIn: '1.80.0' },
+    // RM-215 keeps the current org release badge in the employee sidebar too.
+    { to: '/org', icon: Users2, label: 'nav.team', desc: 'nav.team.desc', ownScope: true, enterprise: true, newIn: '1.87.0' },
     ...((employeeTasks || taskEntries) ? pickItems(['/tasks', '/goals', '/responsibilities', '/foresight']) : []),
   ];
-  return filterVisible(items, 'employee', false, { taskEntries }).map((item) => {
-    if (item.newIn === '1.80.0') return item;
+  return filterVisible(items, 'employee', false, { taskEntries, selfCreateAvailable }).map((item) => {
+    if (item.newIn && EMPLOYEE_NEW_IN.includes(item.newIn)) return item;
     const { newIn: _newIn, ...existingPage } = item;
     return existingPage;
   });
@@ -528,6 +535,7 @@ export const personalPrimaryItems: NavItem[] = pickItems([
   // 2026-08-14 user directive: the two new loop consoles live on the primary
   // rail, not folded into 進階 — assigning/monitoring goals is daily work.
   '/goals',
+  '/my-tasks',
   '/responsibilities',
   '/foresight',
   '/skills',

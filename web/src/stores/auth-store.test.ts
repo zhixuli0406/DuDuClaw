@@ -444,3 +444,14 @@ describe('department grant state', () => {
     expect(useAuthStore.getState().mainAgentAccess).toBe(false);
   });
 });
+
+
+it('retains users.me org headcount and clears missing or malformed values', () => {
+  const user = { id: 'org-admin', role: 'admin' } as never;
+  useAuthStore.getState().setUser(user, [], { org_people_count: 2 });
+  expect(useAuthStore.getState().orgPeopleCount).toBe(2);
+  for (const org_people_count of [undefined, null, -1, 1.5, NaN]) {
+    useAuthStore.getState().setUser(user, [], { org_people_count });
+    expect(useAuthStore.getState().orgPeopleCount).toBeNull();
+  }
+});

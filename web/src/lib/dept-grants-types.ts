@@ -8,6 +8,7 @@ export interface DepartmentGrant {
 
 /** Wire fields are optional for older gateways; unknown groups are ignored. */
 export interface MeGrantFields {
+  org_people_count?: number | null;
   dept_grants?: { department: string; groups: string[] }[];
   main_agent_access?: boolean;
 }

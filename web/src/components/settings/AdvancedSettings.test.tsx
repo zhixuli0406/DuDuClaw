@@ -1,8 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('@/lib/ws-client', async () => {
+  const m = await import('@/test/mocks');
+  return { client: m.mockWsClient, DuDuClawClient: vi.fn(() => m.mockWsClient) };
+});
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter } from 'react-router';
 import en from '@/i18n/en.json';
+import { useSystemStore } from '@/stores/system-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { mockWsClient } from '@/test/mocks';
 import { AdvancedSettings } from './AdvancedSettings';
@@ -14,6 +19,7 @@ function renderAdvanced(path = '/app/system/settings/advanced') {
 }
 
 beforeEach(() => {
+  useSystemStore.setState({ status: { edition_profile: 'enterprise' } as never });
   useAuthStore.setState({ user: { id: 'admin', username: 'admin', display_name: 'Admin', role: 'admin' } } as never);
   mockWsClient.call.mockResolvedValue({});
 });
@@ -44,4 +50,21 @@ describe('AdvancedSettings', () => {
     expect(container).toBeEmptyDOMElement();
     expect(mockWsClient.call).not.toHaveBeenCalled();
   });
+});
+
+
+it('opens the enterprise org settings card from its anchor', async () => {
+  mockWsClient.call.mockResolvedValue({ member_scope: 'own', valid: true, hash: 'snapshot' });
+  renderAdvanced('/app/system/settings/advanced#orgChart');
+  await waitFor(() => expect(screen.getByRole('button', { name: en['orgChartSettings.title'] })).toHaveAttribute('aria-expanded', 'true'));
+  expect(await screen.findByRole('radio', { name: en['orgChartSettings.own'] })).toBeChecked();
+  expect(mockWsClient.call).toHaveBeenCalledWith('org.chart_settings.get');
+});
+
+it('does not mount enterprise org settings on personal even through a deep link', async () => {
+  useSystemStore.setState({ status: { edition_profile: 'personal' } as never });
+  mockWsClient.call.mockClear();
+  renderAdvanced('/app/system/settings/advanced#orgChart');
+  await waitFor(() => expect(screen.queryByRole('button', { name: en['orgChartSettings.title'] })).not.toBeInTheDocument());
+  expect(mockWsClient.call).not.toHaveBeenCalledWith('org.chart_settings.get');
 });

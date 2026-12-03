@@ -1,3 +1,4 @@
+import { OrgChartSettingsPanel } from './OrgChartSettingsPanel';
 import { useSystemStore } from '@/stores/system-store';
 import { SelfCreateSettingsPanel } from '@/components/self-create/SelfCreateSettingsPanel';
 import { useEffect, useState } from 'react';
@@ -26,6 +27,7 @@ import { ADVANCED_GROUPS, ADVANCED_SETTINGS, filterAdvancedSettings } from './ad
 function SettingPanel({ id }: { id: string }) {
   const intl = useIntl();
   switch (id) {
+    case 'orgChart': return <OrgChartSettingsPanel />;
     case 'memberSelfCreate': return <SelfCreateSettingsPanel />;
     case 'system': return <SystemTab section="system" />;
     case 'security': return <SystemTab section="security" />;
@@ -70,7 +72,7 @@ export function AdvancedSettings() {
 
   // Keep direct component use fail-closed as well as the router's Admin guard.
   if (!isAdmin) return null;
-  const results = filterAdvancedSettings(query, intl.messages).filter(entry => entry.id !== 'memberSelfCreate' || enterprise);
+  const results = filterAdvancedSettings(query, intl.messages).filter(entry => !['memberSelfCreate', 'orgChart'].includes(entry.id) || enterprise);
   const visible = new Set(results.map((entry) => entry.id));
   return (
     <div className="space-y-8">
@@ -100,7 +102,7 @@ export function AdvancedSettings() {
                   </CardTitle>
                   <CardDescription>{t(entry.description)}</CardDescription>
                 </CardHeader>
-                {opened.has(entry.id) && <CardContent id={`advanced-panel-${entry.id}`}><SettingPanel id={entry.id} /></CardContent>}
+                {(!['memberSelfCreate', 'orgChart'].includes(entry.id) || enterprise) && opened.has(entry.id) && <CardContent id={`advanced-panel-${entry.id}`}><SettingPanel id={entry.id} /></CardContent>}
               </Card>
             </div>
           ))}

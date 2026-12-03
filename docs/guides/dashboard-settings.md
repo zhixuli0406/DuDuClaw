@@ -1,5 +1,17 @@
 # Dashboard settings map (v1.86.0)
 
+
+## Org chart visibility (Enterprise)
+
+Admins can open **Settings → Advanced → Org chart** to choose what ordinary members see:
+
+- **Only yourself (`own`, default):** the member, their AI employees, and their direct manager.
+- **Department (`department`):** people and AI in the same department.
+- **Company (`company`):** everyone’s name, role, and department, without email addresses. Saving this option requires explicit risk acknowledgement.
+
+Missing or unreadable settings use `own`. Reload before retrying if another administrator changed the settings. If saving succeeds but the result audit fails, the card shows a warning; notify an administrator to check the audit log.
+
+
 ## Actions requiring confirmation (v1.87.0)
 
 In **Security → Actions requiring confirmation**, Admins in both editions choose owner confirmation or designated approval for external mail, internal mail, Google Chat sent on a member’s behalf, and Odoo messages. Both mail categories include sending Gmail drafts and default to owner confirmation; switch either back to designated approval to require a manager or administrator. External systems, deletion and payments always require designated approval. Drive writes link to **Integrations → Google → Drive writes**.

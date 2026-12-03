@@ -918,6 +918,9 @@ impl MethodHandler {
                 let mut tasks: Vec<Value> = Vec::with_capacity(rows.len());
                 for r in &rows {
                     let mut v = reader.task_json(r);
+                    v["source_chat_session"] = json!(my_task_source_session(
+                        &self.home_dir, r, &reader.live().user_id, reader.can_read_row(r),
+                    ));
                     v["archived"] = json!(r.archived);
                     v["pinned"] = json!(r.pinned);
                     self.set_channel_fields(&reader, r, &mut v).await;
@@ -1211,5 +1214,36 @@ mod main_assignment_tests {
             }
         }
         assert!(store.list_tasks(None, None, None).await.unwrap().is_empty());
+    }
+}
+
+// Source references are private conversation data, even for administrators.
+fn my_task_source_session(home: &std::path::Path, task: &TaskRow, user: &str, readable: bool) -> Option<String> {
+    if !readable { return None; }
+    let proof = crate::recipient_guard::origin::verify_webchat_goal(home, task).ok()?;
+    (proof.user_id == user).then_some(proof.session)
+}
+
+#[cfg(test)]
+mod my_task_source_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn source_session_requires_live_proof_owner_and_content_access() {
+        let f = crate::scheduled_webchat::tests::fixture("sales").await;
+        let mut task = TaskRow::new("goal".into(), "Goal".into(), "Work".into(),
+            "medium".into(), "sales".into(), "test".into());
+        task.source_channel = Some("webchat".into());
+        task.source_chat_id = Some(f.session.clone());
+        task.source_origin_proof = Some(f.proof.clone());
+        task.on_behalf_of = Some(format!("user:{}", f.user));
+        assert_eq!(my_task_source_session(f.home.path(), &task, &f.user, true), Some(f.session.clone()));
+        assert_eq!(my_task_source_session(f.home.path(), &task, "other", true), None);
+        assert_eq!(my_task_source_session(f.home.path(), &task, &f.user, false), None);
+        task.source_origin_proof = None;
+        assert_eq!(my_task_source_session(f.home.path(), &task, &f.user, true), None);
+        task.source_origin_proof = Some(f.proof.clone());
+        task.source_chat_id = Some("webchat:visitor".into());
+        assert_eq!(my_task_source_session(f.home.path(), &task, &f.user, true), None);
     }
 }
