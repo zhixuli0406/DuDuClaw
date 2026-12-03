@@ -226,3 +226,56 @@ fn chat_attachment_reference_neutralizes_markdown_and_redacts_legacy_injection()
         assert!(!text.contains("/private/"), "{text}");
     }
 }
+
+
+#[tokio::test]
+async fn history_process_bytes_share_sql_and_memory_budget() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    let sessions = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
+    let process = "思".repeat(10_000); // UTF-8 bytes, not characters.
+    {
+        let conn = sessions.acquire().await;
+        conn.execute("INSERT INTO sessions(id,agent_id,created_at,last_active) VALUES ('budget','alice','now','now')", []).unwrap();
+        for _ in 0..30 {
+            conn.execute("INSERT INTO session_messages(session_id,role,content,timestamp,process_json) VALUES ('budget','assistant','answer','now',?1)", [&process]).unwrap();
+        }
+    }
+    let rows = history_rows(home.path(), "budget", 2000).unwrap();
+    assert_eq!(rows.len(), 30, "process exhaustion keeps message text");
+    let admitted = limits::MAX_HISTORY_PROCESS_BYTES / process.len();
+    assert_eq!(rows.iter().filter(|row| row.process_json.is_some()).count(), admitted);
+    assert!(rows[..30-admitted].iter().all(|row| row.process_json.is_none()));
+    {
+        let conn = sessions.acquire().await;
+        // Newest oversized process is never loaded; older eligible processes
+        // retain their budget. Message size is exactly half the shared cap.
+        for raw in [&process, &"x".repeat(32 * 1024 + 1)] {
+            conn.execute("INSERT INTO session_messages(session_id,role,content,timestamp,process_json) VALUES ('budget','assistant',?1,'now',?2)",
+                rusqlite::params!["x".repeat(limits::MAX_MESSAGE),raw]).unwrap();
+        }
+    }
+    let rows = history_rows(home.path(), "budget", 2000).unwrap();
+    assert_eq!(rows.len(), 1, "second message plus its process exceeds 2 MiB");
+    assert!(rows[0].process_json.is_none());
+    assert!(rows.iter().map(|row| row.message.content.len() + row.process_json.as_ref().map_or(0, String::len)).sum::<usize>() <= limits::MAX_HISTORY_BYTES);
+}
+
+#[test]
+fn history_final_json_including_escaping_and_process_stays_within_read_budget() {
+    let mut response = serde_json::json!({"session_id":"webchat:test","messages":
+        (0..30).map(|id| serde_json::json!({"id":id,"content":"answer",
+            "process":{"text":"思".repeat(10_000)}})).collect::<Vec<_>>()});
+    bound_history_response(&mut response).unwrap();
+    let rows = response["messages"].as_array().unwrap();
+    assert_eq!(rows.len(),30);
+    assert!(rows[0].get("process").is_none());
+    assert!(rows[29].get("process").is_some());
+    assert!(rows.iter().filter_map(|row| row.get("process")).map(|p| serde_json::to_vec(p).unwrap().len()).sum::<usize>() <= limits::MAX_HISTORY_PROCESS_BYTES);
+    let mut response = serde_json::json!({"messages":[
+        {"content":"x".repeat(limits::MAX_MESSAGE)},
+        {"content":"\n".repeat(limits::MAX_MESSAGE / 2),"process":{"text":"masked"}}
+    ]});
+    bound_history_response(&mut response).unwrap();
+    assert_eq!(response["messages"].as_array().unwrap().len(),1);
+    assert!(serde_json::to_vec(&response).unwrap().len() <= limits::MAX_HISTORY_BYTES);
+}

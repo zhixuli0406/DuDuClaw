@@ -6,6 +6,7 @@ pub(crate) const MAX_DOWNLOAD: u64 = 20 * 1024 * 1024;
 pub(crate) const MAX_PREVIEW: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_MESSAGE: usize = 1024 * 1024;
 pub(crate) const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_HISTORY_PROCESS_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_ATTACHMENTS: usize = 32;
 pub(crate) const MAX_REFERENCES: usize = 256;
 const WINDOW: Duration = Duration::from_secs(60);

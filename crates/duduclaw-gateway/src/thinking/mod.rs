@@ -190,6 +190,7 @@ struct SinkState {
 /// One turn's thinking sink.
 pub struct ThinkingSink {
     policy: ThinkingPolicy,
+    process_text_allowed: bool,
     forward: Option<Arc<ProgressCallback>>,
     ctx: SinkCtx,
     state: Mutex<SinkState>,
@@ -240,6 +241,7 @@ impl ThinkingSink {
             narration: Mutex::new(narration::NarrationState::default()),
             steps: Mutex::new(step::StepState::default()),
             policy,
+            process_text_allowed: true,
             forward,
             ctx,
             rules: Mutex::new(HashMap::new()),
@@ -372,22 +374,57 @@ impl ThinkingSink {
     }
 }
 
-/// The redaction manager to mask thinking text with, or `None` when
-/// redaction is not in effect (no manager, globally disabled, the emergency
-/// force-disable flag, or `DUDUCLAW_REDACTION=off`). Raw open-model reasoning
-/// is only shown when this is `Some`.
-pub fn redaction_for_display(
-    manager: Option<&Arc<duduclaw_redaction::RedactionManager>>,
-    home: &std::path::Path,
-) -> Option<Arc<duduclaw_redaction::RedactionManager>> {
-    let manager = manager?;
-    if !manager.config_enabled()
-        || crate::redaction_integration::force_disable_active(home)
-        || duduclaw_redaction::EnvSetting::from_env() == duduclaw_redaction::EnvSetting::Off
-    {
-        return None;
+/// Display must distinguish an intentional opt-out from unavailable protection.
+pub enum DisplayRedaction {
+    Disabled,
+    Ready(Arc<duduclaw_redaction::RedactionManager>),
+    Poisoned,
+}
+
+impl DisplayRedaction {
+    pub fn permits_process(&self) -> bool { !matches!(self, Self::Poisoned) }
+}
+
+/// Re-read config as well as the live manager: a stale Disabled snapshot must
+/// not authorize text after redaction was enabled. Unreadable state fails closed.
+pub fn redaction_for_display(home: &std::path::Path) -> DisplayRedaction {
+    use crate::redaction_integration::{classify_redaction_boot, BootOutcome};
+    use crate::redaction_sources::{current, RedactionState};
+    let Ok(raw) = std::fs::read_to_string(home.join("config.toml")) else {
+        return DisplayRedaction::Poisoned;
+    };
+    match classify_redaction_boot(Some(&raw)) {
+        BootOutcome::Disabled => DisplayRedaction::Disabled,
+        BootOutcome::Poisoned(_) => DisplayRedaction::Poisoned,
+        BootOutcome::Enabled(_) => match current(home) {
+            RedactionState::Active(manager) if manager.config_enabled()
+                && !crate::redaction_integration::force_disable_active(home)
+                && duduclaw_redaction::EnvSetting::from_env() != duduclaw_redaction::EnvSetting::Off => {
+                    DisplayRedaction::Ready(manager)
+                }
+            _ => DisplayRedaction::Poisoned,
+        },
     }
-    Some(Arc::clone(manager))
+}
+
+/// Production boundary: narrow before constructing the gate, and separately
+/// suppress step/TODO text, which ordinary Status/Off policies still allow.
+pub fn install_for_display(
+    policy: Option<ThinkingPolicy>,
+    on_progress: Option<ProgressCallback>,
+    mut ctx: SinkCtx,
+) -> (Option<ProgressCallback>, Option<Arc<ThinkingSink>>) {
+    let state = redaction_for_display(&ctx.home);
+    let text_allowed = state.permits_process();
+    ctx.redaction = match state { DisplayRedaction::Ready(manager) => Some(manager), _ => None };
+    let policy = policy.map(|mut policy| {
+        if !text_allowed {
+            policy.level = policy.level.min(SinkLevel::Status);
+            policy.narration_allowed = false;
+        }
+        policy
+    });
+    install_with_text(policy, on_progress, ctx, text_allowed)
 }
 
 /// Wrap a turn's progress callback with a thinking sink, or `None` when no
@@ -398,11 +435,20 @@ pub fn install(
     on_progress: Option<ProgressCallback>,
     ctx: SinkCtx,
 ) -> (Option<ProgressCallback>, Option<Arc<ThinkingSink>>) {
+    install_with_text(policy, on_progress, ctx, true)
+}
+
+fn install_with_text(
+    policy: Option<ThinkingPolicy>, on_progress: Option<ProgressCallback>, ctx: SinkCtx,
+    text_allowed: bool,
+) -> (Option<ProgressCallback>, Option<Arc<ThinkingSink>>) {
     let Some(policy) = policy else {
         return (on_progress, None);
     };
     let forward = on_progress.map(Arc::new);
-    let sink = Arc::new(ThinkingSink::new(policy, forward.clone(), ctx));
+    let mut sink = ThinkingSink::new(policy, forward.clone(), ctx);
+    sink.process_text_allowed = text_allowed;
+    let sink = Arc::new(sink);
     let inner = forward.map(|_forward| {
         let sink = Arc::clone(&sink);
         Box::new(move |ev| sink.emit_progress(ev)) as ProgressCallback

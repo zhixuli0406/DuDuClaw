@@ -174,6 +174,9 @@ impl MethodHandler {
         .map_err(|_| "history unavailable")??;
         let notices: Vec<_> = rows.iter().map(|r| r.notice_kind.clone()).collect();
         let messages = rows.into_iter().map(|mut r| {
+            // Preserve the display category without consulting the vault.
+            // Other people's external conversations never enter owner restore.
+            r.message.content = duduclaw_redaction::token::mask_tokens_for_display(&r.message.content);
             if r.notice_kind.as_deref() == Some("turn_failure") {
                 r.message.role = "turn_failure".into();
             }

@@ -529,3 +529,68 @@ fn progress_title_outbound_gate_checks_before_truncation_and_without_turn_sink()
     std::fs::write(dir.join("CONTRACT.toml"), "[boundaries]\nmust_not = 42").unwrap();
     assert!(gate_progress_title(home.path(), "agnes", "PRIVATE-CONTEXT").is_none());
 }
+
+
+#[tokio::test]
+async fn poisoned_display_installs_status_only_and_drops_all_process_text() {
+    for config in [Some("[redaction]\nenabled=true"), Some("[redaction]\nenabled='bad'"), None] {
+        let home = tempfile::tempdir().unwrap();
+        if let Some(config) = config { std::fs::write(home.path().join("config.toml"), config).unwrap(); }
+        let dir = home.path().join("agents/agnes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "").unwrap();
+        crate::redaction_sources::set_current(home.path(), crate::redaction_sources::RedactionState::Poisoned);
+        let (cb, got) = capture();
+        let (inner, sink) = install_for_display(Some(ThinkingPolicy {
+            narration_allowed: true, ..summary_policy()
+        }), Some(cb), sink_ctx(home.path()));
+        let sink = sink.unwrap();
+        assert_eq!(sink.policy().level, SinkLevel::Status);
+        assert!(!sink.policy().wants_text());
+        assert!(!sink.policy().shows_narration());
+        scope_turn(Some(sink), async {
+            set_step_tools(["Read", "TodoWrite"]);
+            Recorder::new("test").oneshot(ThinkingKind::Summary, Some("PRIVATE-THINKING"), Some(42));
+            emit_narration("PRIVATE-NARRATION", "test");
+            emit_step(crate::channel_reply::StepEvent {
+                phase: crate::channel_reply::StepPhase::Start, tool: "Read".into(),
+                summary: Some("PRIVATE-STEP".into()), depth: 0, ts_ms: 1,
+            });
+            inner.unwrap()(ProgressEvent::TodoUpdate { todos: vec![crate::channel_reply::TodoItem {
+                content: "PRIVATE-TODO".into(), status: "pending".into(), active_form: Some("PRIVATE-ACTIVE".into()),
+            }] });
+        }).await;
+        let events = got.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(e, ProgressEvent::Thinking(_))));
+        for event in events.iter() {
+            match event {
+                ProgressEvent::Thinking(t) => { assert!(t.text.is_none()); assert!(t.line.is_none()); }
+                ProgressEvent::Step(step) => { assert_eq!(step.tool,"unknown"); assert!(step.summary.is_none()); }
+                ProgressEvent::TodoUpdate { todos } => assert!(todos.is_empty()),
+                ProgressEvent::Narration(_) => panic!("poisoned narration must be withheld"),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn display_redaction_requires_live_ready_manager_or_disabled_config() {
+    use crate::redaction_sources::{set_current, RedactionState};
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.toml");
+    std::fs::write(&config, "[redaction]\nenabled=false").unwrap();
+    assert!(matches!(redaction_for_display(home.path()), DisplayRedaction::Disabled));
+    std::fs::write(&config, "[redaction]\nenabled=true").unwrap();
+    set_current(home.path(), RedactionState::Disabled);
+    assert!(matches!(redaction_for_display(home.path()), DisplayRedaction::Poisoned));
+    let cfg = toml::from_str("enabled=true\nprofiles=['general']").unwrap();
+    let manager = Arc::new(duduclaw_redaction::RedactionManager::open(cfg,
+        duduclaw_redaction::ManagerPaths::under_home(home.path())).unwrap());
+    set_current(home.path(), RedactionState::Active(manager));
+    assert!(matches!(redaction_for_display(home.path()), DisplayRedaction::Ready(_)));
+    set_current(home.path(), RedactionState::Poisoned);
+    assert!(matches!(redaction_for_display(home.path()), DisplayRedaction::Poisoned));
+    std::fs::write(&config, "invalid = [").unwrap();
+    assert!(!redaction_for_display(home.path()).permits_process());
+}

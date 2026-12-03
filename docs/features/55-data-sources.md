@@ -320,6 +320,12 @@ Every consistency change requires a session-bound password and MFA step-up proof
 
 The vault and employee roots initialize only on first use. Durable first-use markers, stored generation metadata and retained keys prevent a lost artifact from being treated as a new installation. If a previously used key or vault is missing or unreadable, redaction stops: an administrator must restore the vault and matching keys from backup and check file permissions. Do not delete the first-use markers to bypass recovery. Schema v4 retains legacy rows with empty AAD (`aead_version = 0`); new rows authenticate their token, employee, session, category, rule, restore scope, cross-session flag, key generation, token scope and ambiguity flag. Employee key rotation upgrades its rows to AAD version 1 in one transaction.
 
+### Originals in chat history
+
+When you reopen your own conversation in the dashboard, redaction tokens in message text are restored to their original values. Ownership comes from the conversation's stored user ID, not an AI employee's access level. For a verified messaging-app private conversation, restoration applies only to messages within your binding's readable period. Other readers, including administrators viewing someone else's conversation, see `〔已遮蔽·CATEGORY〕` instead.
+
+Restoration requires a current identity and ownership check, available redaction state, keys and vault, and a successful audit write. Unavailable, expired, ambiguous or out-of-scope mappings stay masked. Employee and organization token scopes still apply. Each restored occurrence records `RestoreOk` with `target = "history"`, without the original value. This affects only dashboard message display: process timelines, exports, API-key reads and model context do not gain restored values, and stored history is unchanged.
+
 ### User-supplied query values
 
 `restore_args = "user_supplied"` lets read-only queries use values the user typed in this conversation while the model sees only tokens. It is off by default; the setting UI is not included yet. Use the Admin-only `redaction.update` RPC to configure the tool:

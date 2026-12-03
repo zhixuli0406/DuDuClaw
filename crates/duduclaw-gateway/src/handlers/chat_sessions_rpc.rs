@@ -86,23 +86,30 @@ fn continued_source(
     Ok(ContinuedSource { channel, since, generation, rows })
 }
 
+#[derive(serde::Deserialize)]
+struct StoredProcess {
+    version: u64,
+    #[serde(default)]
+    agent: Option<String>,
+    items: Vec<crate::webchat::timeline::TimelineItem>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+fn parse_history_process(raw: Option<&str>) -> Option<StoredProcess> {
+    let raw = raw.filter(|s| s.len() <= 32 * 1024)?;
+    let process: StoredProcess = serde_json::from_str(raw).ok()?;
+    (process.version == 1 && process.items.len() <= 200).then_some(process)
+}
+
 /// Stored output is display-only and reprojected using today's ceiling.
+/// The RPC must authorize the parsed answerer before calling this projection.
 fn history_process(home: &std::path::Path, sid: &str, owner: &str, raw: Option<&str>, dashboard: bool) -> Option<Value> {
     use crate::thinking::{policy, SinkLevel};
-    use crate::webchat::timeline::{filter_for, TimelineItem};
-    if !dashboard || !policy::is_webchat_session(sid) || !policy::ThinkingConfig::from_home(home).persist { return None; }
-    let raw = raw.filter(|s| s.len() <= 32 * 1024)?;
-    #[derive(serde::Deserialize)]
-    struct Process {
-        version: u64,
-        #[serde(default)]
-        agent: Option<String>,
-        items: Vec<TimelineItem>,
-        #[serde(default)]
-        truncated: bool,
-    }
-    let process: Process = serde_json::from_str(raw).ok()?;
-    if process.version != 1 || process.items.len() > 200 { return None; }
+    use crate::webchat::timeline::filter_for;
+    if !dashboard || !policy::is_webchat_session(sid) || !policy::ThinkingConfig::from_home(home).persist
+        || !crate::thinking::redaction_for_display(home).permits_process() { return None; }
+    let process = parse_history_process(raw)?;
     let agent = process.agent.as_deref().unwrap_or(owner);
     if !duduclaw_core::is_valid_agent_id(agent) { return None; }
     let agent_dir = home.join("agents").join(agent);
@@ -112,7 +119,234 @@ fn history_process(home: &std::path::Path, sid: &str, owner: &str, raw: Option<&
     Some(json!({"version":1,"agent":process.agent,"items":items,"truncated":process.truncated}))
 }
 
+struct ProcessAuthority {
+    mode: Mode,
+    personal_owner: Option<String>,
+}
+
+/// Full history access is not proof of being the person in the conversation.
+/// Pin the stored origin, incarnation and (for DMs) verified binding cutoff.
+#[derive(PartialEq, Eq)]
+struct HistoryRestoreProof {
+    class: Class,
+    generation: String,
+    channels: Option<privacy::own_channel::OwnChannels>,
+}
+
+impl HistoryRestoreProof {
+    fn load(home: &std::path::Path, ctx: &UserContext, id: &str, agent: &str) -> Option<Self> {
+        // Credential provenance is checked on the original request by the
+        // caller; refreshed accounts intentionally carry ContextOrigin::Other.
+        if ctx.member_key_id.is_some() || ctx.user_id.is_empty() { return None; }
+        let conn = read::open(home).ok()?;
+        conn.execute_batch("BEGIN DEFERRED").ok()?;
+        let mut metadata = read::metadata(&conn, &ctx.user_id, id).ok()??;
+        if metadata.agent != agent { return None; }
+        let channels = if matches!(metadata.class, Class::External { .. }) {
+            let channels = privacy::own_channel::OwnChannels::load(home, ctx).ok()?;
+            read::upgrade_own_channel(&conn, &mut metadata, &channels).ok()?;
+            Some(channels)
+        } else { None };
+        if !matches!(metadata.class, Class::Own | Class::OwnChannel { .. }) { return None; }
+        let generation = conn.query_row("SELECT created_at FROM sessions WHERE id=?1", [id], |r| r.get(0)).ok()?;
+        Some(Self { class: metadata.class, generation, channels })
+    }
+
+    fn permits_row(&self, row: &Value) -> bool {
+        match &self.class {
+            Class::Own => true,
+            Class::OwnChannel { since, .. } => {
+                let parse = |raw: &str| chrono::DateTime::parse_from_rfc3339(raw)
+                    .map(|t| t.with_timezone(&chrono::Utc))
+                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
+                        .map(|t| t.and_utc()));
+                row.get("timestamp").and_then(Value::as_str).and_then(|raw| parse(raw).ok())
+                    .zip(parse(since).ok()).is_some_and(|(stamp, cutoff)| stamp >= cutoff)
+            }
+            _ => false,
+        }
+    }
+}
+
+struct HistoryRestoration {
+    proof: HistoryRestoreProof,
+    authority: ProcessAuthority,
+    manager: Arc<duduclaw_redaction::RedactionManager>,
+    contents: Vec<(usize, String)>,
+}
+
+/// Display-only owner restoration. Use the vault's scoped, ambiguity-refusing
+/// lookup and require a durable history audit before releasing each original.
+/// Never call restore_for_user here: it fixes the target to user_channel and
+/// treats audit writes as best effort. No error detail may reach logs or UI.
+fn restore_history_content(manager: &duduclaw_redaction::RedactionManager, agent: &str, id: &str, text: &str) -> String {
+    use duduclaw_redaction::{AuditEvent, Caller, Token, token};
+    let masked = || token::mask_tokens_for_display(text);
+    // History reads must not generate replacement keys when a key is missing.
+    if duduclaw_redaction::vault::key::load(agent, &manager.paths().key_dir).is_err() { return masked(); }
+    let caller = Caller::owner(agent);
+    let mut rest = text;
+    let mut output = String::new();
+    for raw in duduclaw_redaction::scan_tokens(text) {
+        let Some((prefix, suffix)) = rest.split_once(raw.as_str()) else { return masked(); };
+        output.push_str(prefix);
+        let Some(token) = Token::parse(&raw) else { return masked(); };
+        let entry = match manager.vault().lookup_mapping(&raw, agent, Some(id)) {
+            Ok(entry) => entry,
+            Err(_) => return masked(),
+        };
+        let original = entry.as_ref().filter(|e| e.restore_scope.allows(&caller))
+            .and_then(|e| e.original.as_deref());
+        if let (Some(original), Some(entry)) = (original, entry.as_ref()) {
+            if manager.vault().record_reveal(&raw, &entry.agent_id, entry.session_id.as_deref()).is_err()
+                || manager.audit_sink().emit_required(AuditEvent::RestoreOk {
+                    agent_id: agent.to_owned(), caller: format!("owner:{agent}"),
+                    target: "history".into(), token: raw,
+                }).is_err() { return masked(); }
+            output.push_str(original);
+        } else {
+            output.push_str(&token::display_placeholder(token.category()));
+        }
+        rest = suffix;
+    }
+    output.push_str(rest);
+    output
+}
+
 impl MethodHandler {
+    /// Keep the response masked throughout asynchronous projection. Only the
+    /// synchronous return fence below may publish this pending display copy.
+    async fn prepare_history_restore(
+        &self, ctx: &UserContext, id: &str, agent: &str, messages: &mut [Value], step_up: Option<[u8; 32]>,
+    ) -> Option<HistoryRestoration> {
+        let mut contents = Vec::new();
+        for (index, row) in messages.iter_mut().enumerate() {
+            if let Some(content) = row.get("content").and_then(Value::as_str) {
+                let original = content.to_owned();
+                row["content"] = json!(duduclaw_redaction::token::mask_tokens_for_display(&original));
+                if !duduclaw_redaction::scan_tokens(&original).is_empty() { contents.push((index, original)); }
+            }
+        }
+        if contents.is_empty() { return None; }
+        // The live account refresh supplies authority, not credential provenance.
+        if ctx.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession
+            || ctx.member_key_id.is_some() { return None; }
+        let live = self.bound_history_live(ctx).ok()?;
+        let proof = HistoryRestoreProof::load(&self.home_dir, &live, id, agent)?;
+        contents.retain(|(index, _)| proof.permits_row(&messages[*index]));
+        if contents.is_empty() { return None; }
+        let authority = self.history_process_access(&live, agent, step_up,
+            crate::runtime_readiness::isolation_active()).await?;
+        let crate::thinking::DisplayRedaction::Ready(manager) = crate::thinking::redaction_for_display(&self.home_dir)
+            else { return None; };
+        let worker_manager = manager.clone();
+        let (id, agent) = (id.to_owned(), agent.to_owned());
+        let permit = read::permit().ok()?;
+        let contents = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            contents.into_iter().map(|(index, content)|
+                (index, restore_history_content(&worker_manager, &agent, &id, &content))).collect()
+        }).await.ok()?;
+        Some(HistoryRestoration { proof, authority, manager, contents })
+    }
+
+    /// No await from this fence to the response. Revoked identity, ownership,
+    /// binding, Personal access or redaction state leaves the masked copy intact.
+    fn finish_history_restore(
+        &self, ctx: &UserContext, id: &str, agent: &str, messages: &mut [Value], pending: Option<HistoryRestoration>,
+    ) {
+        let Some(pending) = pending else { return; };
+        if ctx.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession
+            || ctx.member_key_id.is_some() { return; }
+        let Ok(live) = self.bound_history_live(ctx) else { return; };
+        if HistoryRestoreProof::load(&self.home_dir, &live, id, agent).as_ref() != Some(&pending.proof)
+            || self.bound_history_recheck(&live, agent, pending.authority.mode).is_err()
+            || self.process_owner_now(agent, crate::runtime_readiness::isolation_active())
+                != Some(pending.authority.personal_owner) { return; }
+        let readable = std::fs::read_to_string(self.home_dir.join("agents").join(agent).join("agent.toml"))
+            .ok().and_then(|raw| raw.parse::<toml::Table>().ok()).is_some();
+        let crate::thinking::DisplayRedaction::Ready(current) = crate::thinking::redaction_for_display(&self.home_dir)
+            else { return; };
+        if !readable || !Arc::ptr_eq(&current, &pending.manager)
+            || duduclaw_redaction::vault::key::load(agent, &current.paths().key_dir).is_err() { return; }
+        for (index, content) in pending.contents { messages[index]["content"] = json!(content); }
+    }
+
+    /// Read outside any request-local ownership snapshot at the return fence.
+    fn process_owner_now(&self, agent: &str, protected: bool) -> Option<Option<String>> {
+        if !protected { return Some(None); }
+        crate::personal_visibility::invalidate_owner_cache(&self.home_dir);
+        crate::personal_visibility::personal_owner(&self.home_dir, agent).ok()
+    }
+
+    /// A process belongs to its answerer, even when stored in another employee's
+    /// session. Use the same live identity, Personal step-up and Viewer gates.
+    async fn history_process_access(
+        &self, ctx: &UserContext, agent: &str, step_up: Option<[u8; 32]>, protected: bool,
+    ) -> Option<ProcessAuthority> {
+        if !duduclaw_core::is_valid_agent_id(agent) { return None; }
+        // Unknown, removed or unreadable employees must not inherit an Admin
+        // shortcut or the session owner's permission.
+        let path = self.home_dir.join("agents").join(agent).join("agent.toml");
+        std::fs::read_to_string(path).ok()?.parse::<toml::Table>().ok()?;
+        let personal_owner = self.process_owner_now(agent, protected)?;
+        let live = self.bound_history_live(ctx).ok()?;
+        self.personal_data_gate_under(&live, super::personal_data_gate::Target {
+            method: "chat.sessions.history",
+            category: crate::personal_visibility::DataCategory::Sessions,
+            agent,
+        }, step_up, protected).await.ok()?;
+        let mode = privacy::mode(&self.home_dir, &self.bound_history_live(&live).ok()?, agent).ok()?;
+        self.bound_history_recheck(&live, agent, mode).ok()?;
+        if self.process_owner_now(agent, protected)? != personal_owner { return None; }
+        Some(ProcessAuthority { mode, personal_owner })
+    }
+
+    async fn authorized_history_process(
+        &self, ctx: &UserContext, sid: &str, owner: &str, raw: Option<&str>,
+        step_up: Option<[u8; 32]>, protected: bool,
+    ) -> Option<(Value, String, ProcessAuthority)> {
+        if ctx.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession || ctx.member_key_id.is_some() {
+            return None;
+        }
+        let parsed = parse_history_process(raw)?;
+        let agent = parsed.agent.as_deref().unwrap_or(owner);
+        let mode = self.history_process_access(ctx, agent, step_up, protected).await?;
+        let projected = history_process(&self.home_dir, sid, owner, raw, true)?;
+        Some((projected, agent.to_owned(), mode))
+    }
+
+    /// Recheck after every other asynchronous history projection. Refusal only
+    /// removes process metadata; the independently authorized message survives.
+    async fn recheck_history_processes(
+        &self, ctx: &UserContext, messages: &mut [Value],
+        processes: &[(usize, String, ProcessAuthority)], step_up: Option<[u8; 32]>, protected: bool,
+    ) {
+        let mut refreshed = Vec::new();
+        for (index, agent, initial) in processes {
+            match self.history_process_access(ctx, agent, step_up, protected).await {
+                Some(current) if initial.mode != Mode::Full || current.mode == Mode::Full => {
+                    refreshed.push((*index, agent, current));
+                }
+                _ => { messages[*index].as_object_mut().unwrap().remove("process"); }
+            }
+        }
+        // No await between these fences and returning. In particular, a later
+        // answerer's asynchronous gate cannot leave an earlier owner's snapshot stale.
+        let redaction_ok = crate::thinking::redaction_for_display(&self.home_dir).permits_process();
+        let persist = crate::thinking::policy::ThinkingConfig::from_home(&self.home_dir).persist;
+        for (index, agent, authority) in refreshed {
+            let owner_unchanged = self.process_owner_now(agent, protected)
+                .is_some_and(|owner| owner == authority.personal_owner);
+            let employee_readable = std::fs::read_to_string(self.home_dir.join("agents").join(agent).join("agent.toml"))
+                .ok().and_then(|raw| raw.parse::<toml::Table>().ok()).is_some();
+            if !redaction_ok || !persist || !owner_unchanged || !employee_readable
+                || self.bound_history_recheck(ctx, agent, authority.mode).is_err() {
+                messages[index].as_object_mut().unwrap().remove("process");
+            }
+        }
+    }
+
     // ── WebChat session history + resume handlers (WP3) ─────────
     //
     // These back the dashboard's "past conversations" picker and resume flow.
@@ -405,8 +639,29 @@ impl MethodHandler {
             };
         }
         if let Class::OwnChannel { channel, since } = &class {
+            let binding = match privacy::own_channel::OwnChannels::load(&self.home_dir, &live) {
+                Ok(binding) => binding, Err(e) => return WsFrame::error_response("", &e),
+            };
             return match self.bound_own_channel_history(&live, &session_id, &owner, channel, since, limit).await {
-                Ok(value) => WsFrame::ok_response("", value), Err(e) => WsFrame::error_response("", &e),
+                Ok(mut value) => {
+                    let messages = value["messages"].as_array_mut().unwrap();
+                    let pending = self.prepare_history_restore(ctx, &session_id, &owner, messages, step_up).await;
+                    if let Err(e) = self.bound_history_recheck(&live, &owner, initial) {
+                        return WsFrame::error_response("", &e);
+                    }
+                    self.finish_history_restore(ctx, &session_id, &owner, messages, pending);
+                    // The added restore worker is another await after the
+                    // channel reader's fence: recheck its binding again too.
+                    if let Err(e) = self.bound_history_live(&live)
+                        .and_then(|current| binding.recheck(&self.home_dir, &current)) {
+                        return WsFrame::error_response("", &e);
+                    }
+                    if let Err(e) = crate::chat_attachments::bound_history_response(&mut value) {
+                        return WsFrame::error_response("", &e);
+                    }
+                    WsFrame::ok_response("", value)
+                }
+                Err(e) => WsFrame::error_response("", &e),
             };
         }
         // External and cutoff-aware OwnChannel readers return above.
@@ -444,6 +699,8 @@ impl MethodHandler {
                 let entries: Vec<_> = projected.iter().map(|(entry, _, _)| entry).collect();
                 let mut cards = self.chat_history_cards(&live, &session_id, &entries).await;
                 let mut messages = Vec::new();
+                let mut processes = Vec::new();
+                let protected = crate::runtime_readiness::isolation_active();
                 for (entry, body, candidates) in projected {
                     let m = &entry.message;
                     let mut attachments = Vec::new();
@@ -460,8 +717,10 @@ impl MethodHandler {
                         "tokens": m.tokens, "attachments": attachments, "id": entry.id,
                     });
                     if m.role == "assistant" {
-                        if let Some(process) = history_process(&self.home_dir, &session_id, &owner,
-                            entry.process_json.as_deref(), ctx.origin == duduclaw_auth::acl::ContextOrigin::DashboardSession && live.member_key_id.is_none()) {
+                        if let Some((process, agent, mode)) = self.authorized_history_process(
+                            ctx, &session_id, &owner, entry.process_json.as_deref(), step_up, protected,
+                        ).await {
+                            processes.push((messages.len(), agent, mode));
                             row["process"] = process;
                         }
                     }
@@ -480,15 +739,21 @@ impl MethodHandler {
                 let continued_from = match self.continued_history_link(&live, &session_id, &owner).await {
                     Ok(link) => link, Err(e) => return WsFrame::error_response("", &e),
                 };
+                let restoration = self.prepare_history_restore(ctx, &session_id, &owner, &mut messages, step_up).await;
+                self.recheck_history_processes(&live, &mut messages, &processes, step_up, protected).await;
                 if let Err(e) = self.bound_history_recheck(&live, &owner, initial) {
                     return WsFrame::error_response("", &e);
                 }
+                self.finish_history_restore(ctx, &session_id, &owner, &mut messages, restoration);
                 let mut response=json!({"session_id":session_id,"agent_id":owner,"messages":messages});
                 if let Some(link) = continued_from { response["continued_from"] = link; }
                 if initial==Mode::Filtered {response["privacy_mode"]=json!("own");response["channel"]=json!("webchat");}
                 if let Some(channel) = channels.get(&session_id) {
                     channel.apply(&mut response);
                     response["privacy_mode"] = json!("full_channel");
+                }
+                if let Err(e) = crate::chat_attachments::bound_history_response(&mut response) {
+                    return WsFrame::error_response("", &e);
                 }
                 WsFrame::ok_response("",response)
             }

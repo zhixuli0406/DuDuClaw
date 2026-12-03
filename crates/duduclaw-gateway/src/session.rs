@@ -1296,9 +1296,18 @@ impl SessionManager {
 
     /// Display metadata only. The row/session predicates also fence a clear
     /// between final delivery and this best-effort write; never create a row.
+    #[cfg(test)]
     pub(crate) async fn set_message_process(&self, session_id: &str, row_id: i64, json: &str) -> Result<bool> {
+        self.set_message_process_checked(session_id, row_id, json, || true).await
+    }
+
+    /// Re-confirm display protection after waiting for the database lock.
+    pub(crate) async fn set_message_process_checked(
+        &self, session_id: &str, row_id: i64, json: &str, allowed: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         if !crate::thinking::policy::is_webchat_session(session_id) { return Ok(false); }
         let conn = self.acquire().await;
+        if !allowed() { return Ok(false); }
         let changed = conn.execute(
             "UPDATE session_messages SET process_json=?1
              WHERE id=?2 AND session_id=?3 AND role='assistant'
