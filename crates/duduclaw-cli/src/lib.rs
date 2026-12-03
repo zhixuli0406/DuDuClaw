@@ -6711,7 +6711,7 @@ fn agent_file_guard_manages(tool: &str) -> bool {
     matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "PowerShell" | "Grep" | "Glob")
 }
 
-fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
+fn validate_agent_file_guard_target(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
     if tool.trim().is_empty() { return Err("missing or invalid tool_name".into()); }
     if !agent_file_guard_manages(tool) {
         return Err(format!("unsupported tool_name {tool:?}; agent-file-guard denies unenumerated tools"));
@@ -6719,10 +6719,8 @@ fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> 
     let input = envelope.get("tool_input").and_then(|v| v.as_object())
         .ok_or_else(|| "missing or invalid tool_input object".to_string())?;
     let required: &[&str] = match tool {
-        "Read" | "MultiEdit" => &["file_path"],
-        "Write" => &["file_path", "content"],
-        "Edit" => &["file_path", "old_string", "new_string"],
-        "NotebookEdit" => &["notebook_path", "new_source"],
+        "Read" | "Write" | "Edit" | "MultiEdit" => &["file_path"],
+        "NotebookEdit" => &["notebook_path"],
         "Bash" | "PowerShell" => &["command"],
         "Grep" | "Glob" => &["pattern"],
         _ => &[],
@@ -6734,14 +6732,6 @@ fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> 
             return Err(format!("{tool}: empty {field}"));
         }
     }
-    if tool == "MultiEdit" && !input.get("edits").and_then(|v| v.as_array()).is_some_and(|edits| {
-        !edits.is_empty() && edits.iter().all(|edit| {
-            edit.get("old_string").is_some_and(|v| v.is_string())
-                && edit.get("new_string").is_some_and(|v| v.is_string())
-        })
-    }) {
-        return Err("MultiEdit: missing or invalid edits".into());
-    }
     if matches!(tool, "Grep" | "Glob") && input.get("path").is_some_and(|v| {
         v.as_str().is_none_or(|s| s.trim().is_empty())
     }) {
@@ -6751,6 +6741,31 @@ fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> 
         v.as_str().is_none_or(|s| !std::path::Path::new(s).is_absolute())
     }) {
         return Err("invalid cwd".into());
+    }
+    Ok(())
+}
+
+fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
+    validate_agent_file_guard_target(tool, envelope)?;
+    let input = &envelope["tool_input"];
+    let required: &[&str] = match tool {
+        "Write" => &["content"],
+        "Edit" => &["old_string", "new_string"],
+        "NotebookEdit" => &["new_source"],
+        _ => &[],
+    };
+    for field in required {
+        if !input.get(*field).is_some_and(|v| v.is_string()) {
+            return Err(format!("{tool}: missing or invalid {field}"));
+        }
+    }
+    if tool == "MultiEdit" && !input.get("edits").and_then(|v| v.as_array()).is_some_and(|edits| {
+        !edits.is_empty() && edits.iter().all(|edit| {
+            edit.get("old_string").is_some_and(|v| v.is_string())
+                && edit.get("new_string").is_some_and(|v| v.is_string())
+        })
+    }) {
+        return Err("MultiEdit: missing or invalid edits".into());
     }
     Ok(())
 }
@@ -6814,7 +6829,9 @@ fn agent_file_guard_decision(
     caller: &duduclaw_core::HookCaller,
 ) -> Option<duduclaw_core::GuardDecision> {
     use std::path::PathBuf;
-    if let Err(reason) = validate_agent_file_guard_input(tool_name, envelope) {
+    // Resolve the target before payload checks so path locks retain their
+    // specific refusal even when a write's content is missing or malformed.
+    if let Err(reason) = validate_agent_file_guard_target(tool_name, envelope) {
         return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
             attempted_path: PathBuf::new(), reason,
         });
@@ -6883,10 +6900,11 @@ fn agent_file_guard_decision(
             } else { decision }
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            // NotebookEdit names its target `notebook_path`.
+            // Use the tool's actual target; a decoy file_path must not shadow
+            // NotebookEdit's notebook_path.
+            let target = if tool_name == "NotebookEdit" { "notebook_path" } else { "file_path" };
             let Some(file_path_str) = envelope
-                .pointer("/tool_input/file_path")
-                .or_else(|| envelope.pointer("/tool_input/notebook_path"))
+                .get("tool_input").and_then(|input| input.get(target))
                 .and_then(|v| v.as_str())
             else {
                 return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
@@ -7092,6 +7110,12 @@ fn content_stages(
     home: &std::path::Path,
     caller: &duduclaw_core::HookCaller,
 ) -> duduclaw_core::GuardDecision {
+    // A path allowed by the scope locks still needs a complete write payload.
+    if let Err(reason) = validate_agent_file_guard_input(tool_name, envelope) {
+        return duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+            attempted_path: file_path.to_path_buf(), reason,
+        };
+    }
     // Stage 1 — location guard (is this agent-structure file allowed to live
     // here at all?).
     let located = duduclaw_core::check_agent_file_write(file_path, home);
@@ -15191,6 +15215,13 @@ mod contract_lock_hook_tests {
             }
             let env = json!({"tool_name": "NotebookEdit", "tool_input": {"notebook_path": path.to_string_lossy()}});
             assert!(blocked(&decide("NotebookEdit", &env, &agent("sales-rep"))), "NotebookEdit {rel:?}");
+            for payload in [json!("x"), json!(null)] {
+                let env = json!({"tool_name": "NotebookEdit", "tool_input": {
+                    "notebook_path": path.to_string_lossy(), "new_source": payload,
+                    "file_path": wiki.join("concepts/decoy.ipynb").to_string_lossy()}});
+                let d = decide("NotebookEdit", &env, &agent("sales-rep"));
+                assert!(blocked(&d), "NotebookEdit {rel:?}: {d:?}");
+            }
             assert!(decide("Write", &file_envelope("Write", &path), &HookCaller::Absent).is_allowed(), "{rel:?}");
         }
         let d = decide("Write", &file_envelope("Write", &wiki.join("auto/sop/x.md")), &agent("sales-rep"));
@@ -15977,6 +16008,8 @@ mod agent_file_guard_input_tests {
         ] {
             let envelope = json!({"tool_name":tool, "tool_input":input});
             assert!(read_agent_file_guard_envelope(envelope.to_string().as_bytes()).is_err());
+            let decision = agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Absent).unwrap();
+            assert!(!decision.is_allowed(), "{tool}: {decision:?}");
         }
     }
 

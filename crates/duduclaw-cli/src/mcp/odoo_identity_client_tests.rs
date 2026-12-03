@@ -596,7 +596,7 @@ async fn follow_sensitive_read_never_persists_values() {
     assert_ne!(person["isError"], true, "{person}");
     let audit = std::fs::read_to_string(home.path().join("tool_calls.jsonl")).unwrap();
     assert!(!audit.contains("smtp-secret-must-not-persist") && !audit.contains("smtp.password"));
-    // One employee call and one person-key call each emit result metadata.
+    // The employee emits a value-free query summary; the person emits result metadata.
     assert_audit_chain(&audit, 2);
     for (row, actor) in audit.lines().map(|l| serde_json::from_str::<Value>(l).unwrap())
         .zip(["bot", "person:alice"]) {

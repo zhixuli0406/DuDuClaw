@@ -461,16 +461,25 @@ mod tests {
     #[tokio::test]
     async fn survival_real_authorized_channel_receipt_reaches_strong_subset_without_a_judge_acceptance(
     ) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use duduclaw_auth::{AccessLevel, UserDb, UserRole};
         use duduclaw_gateway::task_store::{ActivityRow, IterationDispatchLedger};
-        let home = tempfile::tempdir().unwrap();
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let output = tempfile::NamedTempFile::new().unwrap();
         let agent_dir = home.path().join("agents/agnes");
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
             agent_dir.join("agent.toml"),
-            "[proactive]\nnotify_channel = \"telegram\"\nnotify_chat_id = \"123\"\n",
+            "[agent]\nname='agnes'\nstatus='active'\n[model]\npreferred='claude-sonnet-4-6'\n[proactive]\nnotify_channel = \"telegram\"\nnotify_chat_id = \"123\"\n",
         )
         .unwrap();
+        let users = UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = users.create_user("reviewer@test.invalid", "Reviewer", "fixture-password", UserRole::Manager).unwrap();
+        users.bind_agent(&user.id, "agnes", AccessLevel::Operator).unwrap();
+        users.bind_channel_identity(&user.id, "telegram", "123", true).unwrap();
+        drop(users);
         let store = TaskStore::open(home.path()).unwrap();
         let mut task = TaskRow::new(
             "trusted-goal".into(),
@@ -514,12 +523,35 @@ mod tests {
         assert!(duduclaw_gateway::goal_notify::decide_from_channel(
             home.path(),
             "telegram",
-            "attacker",
+            "123",
             "duduclaw:goal_done:trusted-goal"
         )
         .await
         .unwrap()
         .is_err());
+        assert!(!home.path().join("goal_card_receipts.db").exists());
+        // Seed the delivered-card fixture used by the channel boundary. The
+        // gateway's prepare/delivered helpers are private to that crate.
+        let current = store.get_task(&task.id).await.unwrap().unwrap();
+        let token = "gtrustedcardreceipt";
+        let receipts_path = home.path().join("goal_card_receipts.db");
+        drop(std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(&receipts_path).unwrap());
+        let receipts = rusqlite::Connection::open(&receipts_path).unwrap();
+        receipts.execute_batch("CREATE TABLE goal_cards (
+            token TEXT PRIMARY KEY, task TEXT NOT NULL, revision TEXT NOT NULL,
+            agent TEXT NOT NULL, channel TEXT NOT NULL, chat TEXT NOT NULL,
+            account TEXT NOT NULL, message TEXT, expires INTEGER NOT NULL);
+            CREATE INDEX goal_card_message ON goal_cards(channel, chat, message);").unwrap();
+        receipts.execute("INSERT INTO goal_cards VALUES (?1,?2,?3,?4,'telegram','123','telegram','10',?5)",
+            rusqlite::params![token, current.id, current.updated_at, current.assigned_to,
+                Utc::now().timestamp() + 3600]).unwrap();
+        drop(receipts);
+        let action = format!("duduclaw:goal_done:{token}");
+        // A valid receipt alone does not grant an unverified sender access.
+        assert!(duduclaw_gateway::goal_notify::decide_from_channel(
+            home.path(), "telegram", "attacker", &action,
+        ).await.unwrap().is_err());
         drop(store);
         run(home.path(), 7, None, Some(output.path()), "json")
             .await
@@ -531,7 +563,7 @@ mod tests {
             home.path(),
             "telegram",
             "123",
-            "duduclaw:goal_done:trusted-goal",
+            &action,
         )
         .await
         .unwrap()

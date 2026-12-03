@@ -247,12 +247,22 @@ pub(super) fn audit_result(home: &Path, agent: &str, tool: &str, params: &Value,
             &[("arguments", duduclaw_redaction::egress::argument_structure(params))]);
         return;
     }
-    let (_, model, method) = super::odoo_access::operation(tool, Some(params))
+    let (_, model, _) = super::odoo_access::operation(tool, Some(params))
         .unwrap_or((duduclaw_odoo::access_policy::ToolClass::Read, None, None));
     if !metadata_only && !model.is_some_and(sensitive_model) {
         audit_call(home, agent, tool, "Odoo call", success, Some(raw));
         return;
     }
+    audit_result_metadata(home, agent, tool, params, success, raw);
+}
+
+// The person-key boundary always emits result metadata, including for tools
+// whose employee audit uses a value-free argument summary.
+pub(super) fn audit_result_metadata(home: &Path, agent: &str, tool: &str, params: &Value,
+    success: bool, raw: &str) {
+    if PERSON_CALL.try_with(|_| ()).is_ok() { return; }
+    let (_, model, method) = super::odoo_access::operation(tool, Some(params))
+        .unwrap_or((duduclaw_odoo::access_policy::ToolClass::Read, None, None));
     let model = model.filter(|m| duduclaw_odoo::schema::valid_model_name(m));
     let method = method.filter(|m| !m.is_empty() && m.len() <= 128
         && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));

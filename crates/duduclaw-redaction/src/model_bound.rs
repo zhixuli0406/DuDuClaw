@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn only_tool_results_create_global_canary_incidents() {
-        for source in [Source::UserChannelInput { channel_id: "webchat".into() },
+        for source in [Source::UserChannelInput { channel_id: "webchat".into(), authority: None },
             Source::SubAgentReply { agent_id: "child".into() },
             Source::OutboundNotice { agent_id: "child".into() },
             Source::SystemPrompt { component: "test".into() }, Source::CronContext,
