@@ -463,6 +463,7 @@ describe('department automation tab', () => {
 
 describe('P26 automation mail authorization', () => {
   it.each([false, true])('hides all three additions unless the master switch is effective (%s)', async enabled => {
+    const user = userEvent.setup();
     useConnectionStore.setState({ state: 'authenticated' });
     useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
     mockWsClient.call.mockImplementation(async (method: string) => {
@@ -476,10 +477,11 @@ describe('P26 automation mail authorization', () => {
     await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('approvals.standing_send.list', {}));
     if (enabled) expect(await screen.findByText('Mail authorized')).toBeVisible();
     else expect(screen.queryByText('Mail authorized')).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    const edit = await screen.findByRole('menuitem', { name: 'Edit' });
     if (enabled) expect(screen.getByRole('menuitem', { name: 'Trial run and authorize mail' })).toBeVisible();
     else expect(screen.queryByRole('menuitem', { name: 'Trial run and authorize mail' })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('menuitem', { name: 'Edit' }));
+    await user.click(edit);
     const warning = 'Saving will suspend this automation’s mail authorization. The next email needs a new confirmation.';
     if (enabled) expect(await screen.findByText(warning)).toBeVisible();
     else expect(screen.queryByText(warning)).not.toBeInTheDocument();

@@ -25,7 +25,7 @@ export function OwnerApprovalSection() {
   return <section className="space-y-3 border-b border-border p-3" aria-label={t('inboxTitle')}>
     <h2 className="font-medium">{t('inboxTitle')}</h2>
     {error ? <div role="alert"><p>{t('cardsError')}</p><Button variant="outline" onClick={() => void load()}>{t('retry')}</Button></div>
-      : !cards ? <p role="status">{t('loading')}</p> : cards.length === 0 ? <p className="text-sm text-muted-foreground">{t('cardsEmpty')}</p>
+      : !cards ? <p aria-live="polite">{t('loading')}</p> : cards.length === 0 ? <p className="text-sm text-muted-foreground">{t('cardsEmpty')}</p>
         : cards.map(card => <ChatApprovalCard key={card.id} id={card.id} />)}
   </section>;
 }

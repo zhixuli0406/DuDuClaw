@@ -90,5 +90,5 @@ export function StandingSendGrants({ admin = false, revision = '' }: { admin?: b
     </Dialog>
   </>;
   return admin ? <section className="space-y-4 border-t pt-4" aria-label={t('allTitle')}><h3 className="min-w-0 break-words font-medium">{t('allTitle')}</h3>{content}</section>
-    : <Card><CardHeader><CardTitle>{t('title')}</CardTitle><p className="text-sm text-muted-foreground">{t('intro')}</p></CardHeader><CardContent className="space-y-4">{content}</CardContent></Card>;
+    : <Card><CardHeader><CardTitle role="heading" aria-level={2}>{t('title')}</CardTitle><p className="text-sm text-muted-foreground">{t('intro')}</p></CardHeader><CardContent className="space-y-4">{content}</CardContent></Card>;
 }
