@@ -247,7 +247,11 @@ no_success_hours = 6    # 1..168
 
 `config.toml [dashboard] task_entries` 是所有角色、兩種版本共用的任務入口設定，預設 `false`。只有布林值 `true` 才啟用；設定讀不到或格式錯誤時回傳 `false`。管理員可在「設定 → 一般設定 → 任務功能」操作，也可透過 `system.update_config` 寫入 `dashboard.task_entries`（平面或巢狀參數）；寫入會留下稽核紀錄，下次讀取 `system.status` 即反映新值，不必重啟。開啟後所有人都會看到任務看板、目標任務、我的任務與交辦任務入口；此設定不授予權限，也不改動任務資料。若舊的 `[dashboard] employee_tasks` 為 true，一般設定會顯示提示，請改用新開關；舊值不控制任務入口。
 
-一般設定也提供管理員專用的 `[people] own_channel_history`（預設 `true`）與 `[thinking] persist`（預設 `true`）開關。前者控制同仁能否在對話紀錄查看自己已連結通訊帳號的私訊；後者控制網頁對話工作過程是否保存，供重新開啟時查看。在 v1.87 wave-6 整合分支上，只有 `dashboard.task_entries` 已有後端支援；另外兩個設定鍵由畫面寫入，但其執行效果尚未驗證，需搭配對應後端工作包。任務寫回網頁對話目前隨任務功能運作，沒有獨立設定鍵。
+管理員可在「系統設定 → 一般設定」的「任務功能」附近調整以下預設開啟的開關，按「儲存」後生效。關閉或重新開啟都不需要確認對話框。寫入沿用 `system.update_config`，接受平面或巢狀布林參數，保留設定格式，在檔案鎖內檢查並行變更並留下稽核。AI 員工的檔案工具無法修改這些欄位，MCP 也沒有可修改它們的設定工具。
+
+- **顯示本人通訊軟體對話**：`[people] own_channel_history`，預設 `true`。關閉後，同仁看不到本人已綁定通訊帳號的私訊紀錄，也無法從這些紀錄接到網頁繼續聊。既有紀錄仍保留；其他人的私訊與群組對話仍不開放。
+- **保存網頁對話工作過程**：`[thinking] persist`，設定檔可讀且有效時預設 `true`，缺少此鍵也開啟。關閉後停止保存新的已遮蔽過程，重新開啟對話時也不顯示先前保存的過程；不會刪除已存資料，也不改變即時思考顯示。整份設定檔缺失、無法讀取或格式錯誤時停止保存。
+- **將任務寫回網頁對話**：`[dashboard] task_webchat_writeback`，預設 `true`。關閉後，後續任務問題與結果不再寫回原本的網頁對話；已寫入的訊息保留，任務仍繼續執行。此設定獨立於控制導覽入口的「任務功能」（`task_entries`）。
 
 `employee_tasks` 自 v1.87.0 起棄用，保留至 v1.88.x，預計 v1.89.0 移除。未設定 `task_entries` 時，舊鍵對一般同仁「責任」「預見」的影響照舊；設定新鍵後以新鍵為準，相容欄位 `system.status.employee_tasks` 也跟隨新值。讀到 `employee_tasks = true` 時每個行程警告一次；透過原始編輯器變更舊鍵時記錄 `config_value_deprecated`。新設定請使用 `task_entries`，相容期間 `system.status` 同時回傳兩個欄位。
 
@@ -1272,7 +1276,7 @@ outbound_notice = "on"
 
 ## 網頁對話任務寫回（v1.87.0 後端）
 
-`[dashboard] task_webchat_writeback` 在設定可讀且缺少此鍵時預設開啟。設定無法讀取、格式錯誤或值非布林時停止寫回。僅管理員可透過 `system.update_config` 寫入此布林鍵（支援平面或巢狀參數）；變更會留下稽核，下一次送達時生效。`system.status.task_webchat_writeback` 提供生效值，切換介面尚未包含在本包。詳見[交辦任務](../../features/zh-TW/67-assigning-tasks.md#網頁對話任務寫回設定)。
+`[dashboard] task_webchat_writeback` 在設定可讀且缺少此鍵時預設開啟。設定無法讀取、格式錯誤或值非布林時停止寫回。僅管理員可透過 `system.update_config` 寫入此布林鍵（支援平面或巢狀參數）；變更會留下稽核，下一次送達時生效。`system.status.task_webchat_writeback` 提供生效值，管理員可在「系統設定 → 一般設定 → 將任務寫回網頁對話」切換並儲存，不需重新啟動。詳見[交辦任務](../../features/zh-TW/67-assigning-tasks.md#網頁對話任務寫回設定)。
 
 ## 寄信網域分類（`approval.confirm_policy`）
 

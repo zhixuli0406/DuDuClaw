@@ -213,9 +213,12 @@ fn protected_toml_write(
         }
     };
 
-    // Brand-new file: no prior organisational state to protect.
-    let Some(existing) = existing else {
-        return GuardDecision::AllowedAgentWrite;
+    // Employees cannot create a Home config that enables frozen settings.
+    // Treat an absent Home config as an empty table for the same field diff.
+    let existing = match existing {
+        Some(existing) => existing,
+        None if agent_caller && kind == ProtectedTomlKind::HomeConfigToml => "",
+        None => return GuardDecision::AllowedAgentWrite,
     };
 
     let old_table = match existing.parse::<toml::Table>() {
