@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -23,7 +23,7 @@ use crate::error::{RedactionError, Result};
 use crate::pipeline::RedactionPipeline;
 use crate::profiles;
 use crate::rules::RuleSpec;
-use crate::vault::{VaultStore, key};
+use crate::vault::VaultStore;
 
 /// Paths the manager needs on disk.
 #[derive(Debug, Clone)]
@@ -75,10 +75,7 @@ pub struct RedactionManager {
     vault: Arc<VaultStore>,
     audit: Arc<dyn AuditSink>,
     paths: ManagerPaths,
-    /// Cached per-agent key bytes — loaded once per agent.
-    agent_keys: Mutex<HashMap<String, [u8; 32]>>,
     egress: Arc<EgressEvaluator>,
-    organization_key: Option<[u8; 32]>,
 }
 
 /// Materialise the data-source registry a config resolves to: the built-in
@@ -167,10 +164,9 @@ impl RedactionManager {
             Some(p) => Arc::new(JsonlAuditSink::new(p.clone())),
             None => Arc::new(NullAuditSink),
         };
-        let organization_key = if config.consistency.effective_scope() == crate::config::ConsistencyScope::Organization {
-            let base = paths.key_dir.parent().ok_or_else(|| RedactionError::config("redaction key directory has no parent"))?;
-            Some(key::load_organization(base)?)
-        } else { None };
+        if config.consistency.effective_scope() == crate::config::ConsistencyScope::Organization {
+            vault.organization_key()?;
+        }
         let egress = Arc::new(EgressEvaluator::new(config.tool_egress.clone()));
 
         Ok(Self {
@@ -179,9 +175,7 @@ impl RedactionManager {
             vault,
             audit,
             paths,
-            agent_keys: Mutex::new(HashMap::new()),
             egress,
-            organization_key,
         })
     }
 
@@ -224,24 +218,13 @@ impl RedactionManager {
         self.config.purge_after_expire_days
     }
 
-    /// Load (or generate) the agent's 32-byte key, caching the result.
+    /// Read the current root under the cross-process rotation lock.
     pub fn agent_key(&self, agent_id: &str) -> Result<[u8; 32]> {
-        {
-            let cache = self
-                .agent_keys
-                .lock()
-                .map_err(|e| RedactionError::vault(e.to_string()))?;
-            if let Some(k) = cache.get(agent_id) {
-                return Ok(*k);
-            }
-        }
-        let k = key::load_or_generate(agent_id, &self.paths.key_dir)?;
-        let mut cache = self
-            .agent_keys
-            .lock()
-            .map_err(|e| RedactionError::vault(e.to_string()))?;
-        cache.insert(agent_id.to_string(), k);
-        Ok(k)
+        self.vault.agent_key(agent_id)
+    }
+
+    pub fn rotate_key(&self, subject: &str) -> Result<i64> {
+        self.vault.rotate_key(subject)
     }
 
     /// Mint a fresh [`RedactionPipeline`] for a `(agent_id, session_id)` pair.
@@ -255,6 +238,9 @@ impl RedactionManager {
         session_id: Option<String>,
     ) -> Result<RedactionPipeline> {
         let key_bytes = self.agent_key(agent_id)?;
+        let organization_key = if self.config.consistency.effective_scope() == crate::config::ConsistencyScope::Organization {
+            Some(self.vault.organization_key()?)
+        } else { None };
         RedactionPipeline::new(
             self.engine.clone(),
             self.vault.clone(),
@@ -264,7 +250,7 @@ impl RedactionManager {
             &key_bytes,
             self.config.sources.clone(),
             self.config.vault_ttl_hours,
-        ).with_consistency(self.config.consistency.clone(), self.organization_key.as_ref())
+        ).with_live_keys().with_consistency(self.config.consistency.clone(), organization_key.as_ref())
     }
 
     /// One-shot egress decision — caller hands us the tool name + arg
@@ -362,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_key_is_cached() {
+    fn agent_key_is_persistent() {
         let tmp = TempDir::new().unwrap();
         let m = RedactionManager::open(cfg_with("general"), paths(&tmp)).unwrap();
         let k1 = m.agent_key("agnes").unwrap();

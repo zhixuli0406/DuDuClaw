@@ -293,6 +293,10 @@ impl MethodHandler {
             }
 
             // ── Redaction / privacy (global config.toml [redaction], RED.1–RED.4) ──
+            "redaction.keys.rotate" => {
+                require_admin!();
+                boxed_frame(|| self.handle_redaction_keys(method, params, ctx)).await
+            }
             "redaction.get" => {
                 require_admin!();
                 boxed_frame(|| self.handle_redaction_get()).await

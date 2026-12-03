@@ -63,6 +63,7 @@ pub struct RedactionPipeline {
     stable_salt: [u8; 32],
     organization_salt: Option<[u8; 32]>,
     consistency: ConsistencyConfig,
+    live_keys: bool,
 
     source_policy: SourcePolicy,
     vault_ttl_hours: i64,
@@ -96,9 +97,17 @@ impl RedactionPipeline {
             stable_salt: token::derive_stable_salt(agent_key),
             organization_salt: None,
             consistency: ConsistencyConfig::default(),
+            live_keys: false,
             source_policy,
             vault_ttl_hours,
         }
+    }
+
+    /// Manager-created pipelines refresh keys on every mint, including pipelines
+    /// held by already-running MCP processes. Explicit test keys remain supported.
+    pub(crate) fn with_live_keys(mut self) -> Self {
+        self.live_keys = true;
+        self
     }
 
     /// Apply validated company policy. A confirmed organization scope without
@@ -224,19 +233,27 @@ impl RedactionPipeline {
         source: &Source,
         path: Option<String>,
     ) -> Result<Token> {
+        let _guard = self.vault.rotation_guard()?;
         let stable = self.consistency.stable(rule.category(), rule.cross_session_stable());
-        let salt = if stable {
-            self.organization_salt.as_ref().unwrap_or(&self.stable_salt)
-        } else {
-            &self.session_salt
-        };
+        let organization = self.organization_salt.is_some();
+        let salt = if self.live_keys {
+            if stable && organization {
+                token::derive_stable_salt(&self.vault.organization_key_locked()?)
+            } else {
+                let root = self.vault.agent_key_locked(&self.agent_id)?;
+                if stable { token::derive_stable_salt(&root) }
+                else { token::derive_session_salt(&root, self.session_id.as_deref().unwrap_or("default")) }
+            }
+        } else if stable {
+            self.organization_salt.unwrap_or(self.stable_salt)
+        } else { self.session_salt };
         let token_scope = if !stable { "" }
-            else if self.organization_salt.is_some() { "organization" }
+            else if organization { "organization" }
             else { "employee" };
         // Canonicalise only the HMAC input. Keep the existing salt derivation
         // and unprefixed HMAC so already-canonical values retain their tokens.
         let normalized = crate::normalize::normalize(rule.category(), original);
-        let hash = token::session_hash(salt, normalized.as_bytes());
+        let hash = token::session_hash(&salt, normalized.as_bytes());
         let tok = Token::new(rule.category(), &hash)?;
 
         let session_for_vault = if stable {
@@ -246,7 +263,7 @@ impl RedactionPipeline {
         };
 
         // Persist mapping (fail-closed: the caller must drop the payload).
-        self.vault.insert_mapping_with_provenance(
+        self.vault.insert_mapping_locked(
             tok.as_str(),
             original,
             &self.agent_id,
@@ -1010,7 +1027,7 @@ mod tests {
                 field_rule.category = category.into();
                 field_rule.cross_session_stable = stable;
                 let (p, tmp) = build_pipeline(vec![text_rule, field_rule], Some("s1"));
-                std::fs::write(tmp.path().join("agnes.key"), [7u8; 32]).unwrap();
+                crate::vault::key::write_key_secure(&tmp.path().join("agnes.key"), &[7u8; 32]).unwrap();
                 let expected = format!("<REDACT:{category}:{}>", if stable { stable_hash } else { session_hash });
                 let canonical_out = p.redact(canonical, &source).unwrap();
                 assert_eq!(canonical_out.redacted_text, expected);

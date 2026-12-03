@@ -77,6 +77,7 @@ pub(crate) mod agents_update;
 mod contract_rpc;
 mod redaction_rpc;
 mod redaction_consistency_rpc;
+mod redaction_keys_rpc;
 mod identity_rpc;
 mod inference_rpc;
 mod mcp_keys_rpc;
@@ -860,6 +861,11 @@ impl MethodHandler {
             if let Err(e) = acl::require_role(ctx, role) {
                 return WsFrame::error_response("", &e);
             }
+        }
+
+        // Key operations are gateway-owned: extensions cannot bypass step-up.
+        if redaction_keys_rpc::owns(method) {
+            return boxed_frame(|| self.handle_redaction_keys(method, params, ctx)).await;
         }
 
         // Gateway-owned member creation: unknown methods cannot fall through

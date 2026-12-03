@@ -1,12 +1,11 @@
 //! VaultStore — encrypted, TTL-aware, per-agent-keyed mapping store.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Utc;
 use duduclaw_security::crypto::CryptoEngine;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{RedactionError, Result};
@@ -70,9 +69,8 @@ pub struct VaultStats {
 /// instance (shared via `Arc`); the inner `Connection` is serialised
 /// behind a `Mutex` for write safety. WAL mode is enabled at open.
 pub struct VaultStore {
-    conn: Mutex<Connection>,
-    key_dir: PathBuf,
-    engines: Mutex<HashMap<(String, i64), CryptoEngine>>,
+    pub(super) conn: Mutex<Connection>,
+    pub(super) key_dir: PathBuf,
 }
 
 impl VaultStore {
@@ -88,14 +86,12 @@ impl VaultStore {
 
         let conn = Connection::open(&db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         schema::migrate(&conn)?;
 
-        Ok(VaultStore {
-            conn: Mutex::new(conn),
-            key_dir,
-            engines: Mutex::new(HashMap::new()),
-        })
+        let store = VaultStore { conn: Mutex::new(conn), key_dir };
+        let _guard = store.rotation_guard()?;
+        Ok(store)
     }
 
     /// In-memory vault for tests.
@@ -104,11 +100,9 @@ impl VaultStore {
         let conn = Connection::open_in_memory()?;
         schema::migrate(&conn)?;
         std::fs::create_dir_all(&key_dir)?;
-        Ok(VaultStore {
-            conn: Mutex::new(conn),
-            key_dir,
-            engines: Mutex::new(HashMap::new()),
-        })
+        let store = VaultStore { conn: Mutex::new(conn), key_dir };
+        let _guard = store.rotation_guard()?;
+        Ok(store)
     }
 
     fn with_engine<R>(
@@ -118,26 +112,27 @@ impl VaultStore {
         generate: bool,
         f: impl FnOnce(&CryptoEngine) -> Result<R>,
     ) -> Result<R> {
-        let cache_key = (agent_id.to_string(), key_gen);
-        // Hot path: try to read existing engine.
-        {
-            let engines = self.engines.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-            if let Some(eng) = engines.get(&cache_key) {
-                return f(eng);
-            }
-        }
-        // Slow path: load key, create engine, insert.
-        let root = if generate {
+        let subject = format!("agent:{agent_id}");
+        let current = self.current_generation(&subject)?;
+        let root_generation = key_gen.max(1);
+        let root = if root_generation < current {
+            key::read_secure(&key::generation_path(&key::subject_path(&subject, &self.key_dir)?, root_generation))?
+        } else if root_generation != current {
+            return Err(RedactionError::crypto("unknown key generation"));
+        } else if generate {
             key::load_or_generate(agent_id, &self.key_dir)?
         } else {
             key::load(agent_id, &self.key_dir)?
         };
         let key_bytes = key::encryption_key(&root, key_gen)?;
         let engine = CryptoEngine::new(&key_bytes)
-            .map_err(|e| RedactionError::crypto(format!("CryptoEngine init failed: {e}")))?;
-        let mut engines = self.engines.lock().map_err(|e| RedactionError::vault(e.to_string()))?;
-        let entry = engines.entry(cache_key).or_insert(engine);
-        f(entry)
+            .map_err(|_| RedactionError::crypto("encryption engine unavailable"))?;
+        f(&engine)
+    }
+
+    pub(super) fn current_generation(&self, subject: &str) -> Result<i64> {
+        let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
+        generation(&conn, subject)
     }
 
     /// Insert a new (token → original) mapping. Returns `Err` and writes
@@ -201,6 +196,26 @@ impl VaultStore {
         token_scope: &str,
         user_session: Option<&str>,
     ) -> Result<()> {
+        let _guard = self.rotation_guard()?;
+        self.insert_mapping_locked(token, original, agent_id, session_id, category, rule_id,
+            restore_scope, cross_session, ttl_hours, token_scope, user_session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_mapping_locked(
+        &self,
+        token: &str,
+        original: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        category: &str,
+        rule_id: &str,
+        restore_scope: &RestoreScope,
+        cross_session: bool,
+        ttl_hours: i64,
+        token_scope: &str,
+        user_session: Option<&str>,
+    ) -> Result<()> {
         if user_session.is_some() && !crate::egress::is_real_conversation(user_session) {
             return Err(RedactionError::vault("user input requires a real conversation"));
         }
@@ -208,7 +223,8 @@ impl VaultStore {
         if !token_scope.is_empty() && !cross_session {
             return Err(RedactionError::vault("stable token scope requires cross_session"));
         }
-        let encrypted = self.with_engine(agent_id, key::CURRENT_KEY_GEN, true, |eng| {
+        let key_gen = self.current_generation(&format!("agent:{agent_id}"))?;
+        let encrypted = self.with_engine(agent_id, key_gen, true, |eng| {
             eng.encrypt(original.as_bytes())
                 .map_err(|e| RedactionError::crypto(format!("encrypt failed: {e}")))
         })?;
@@ -241,7 +257,7 @@ impl VaultStore {
                 cross_session as i64,
                 now,
                 expires_at,
-                key::CURRENT_KEY_GEN,
+                key_gen,
                 token_scope,
             ],
         )?;
@@ -279,6 +295,7 @@ impl VaultStore {
         agent_id: &str,
         session_id: Option<&str>,
     ) -> Result<Option<VaultEntry>> {
+        let _guard = self.rotation_guard()?;
         let row_opt = {
             let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
             matching_rows(&conn, token, agent_id, session_id, false)?.into_iter().next()
@@ -456,6 +473,18 @@ impl VaultStore {
     }
 }
 
+pub(super) fn generation(conn: &Connection, subject: &str) -> Result<i64> {
+    let value: Option<String> = conn.query_row(
+        "SELECT value FROM vault_meta WHERE key = ?1", [format!("key_generation:{subject}")],
+        |row| row.get(0),
+    ).optional()?;
+    match value {
+        None => Ok(key::CURRENT_KEY_GEN),
+        Some(value) => value.parse::<i64>().ok().filter(|generation| *generation >= 1)
+            .ok_or_else(|| RedactionError::vault("invalid key generation")),
+    }
+}
+
 /// One selection contract for restoration, receipts and reveal counters.
 /// Multiple rows are legitimate only for the same organization token with
 /// identical category and restore policy, stored once per employee (no session).
@@ -483,7 +512,7 @@ fn matching_rows(conn: &Connection, token: &str, agent_id: &str, session_id: Opt
     for row in &rows {
         validate_token_scope(&row.token_scope)?;
         let _: RestoreScope = serde_json::from_str(&row.restore_scope)?;
-        if !(0..=key::CURRENT_KEY_GEN).contains(&row.key_gen) {
+        if row.key_gen < 0 || row.key_gen > generation(conn, &format!("agent:{}", row.agent_id))? {
             return Err(RedactionError::vault("unsupported encryption key generation"));
         }
         if row.token_scope == "organization"
