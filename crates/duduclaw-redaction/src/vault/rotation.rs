@@ -153,7 +153,7 @@ impl VaultStore {
         Ok(next)
     }
 
-    fn recover_rotations(&self) -> Result<()> {
+    pub(super) fn recover_rotations(&self) -> Result<()> {
         let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
         let pending = {
             let mut stmt = conn.prepare("SELECT subject, next_gen FROM key_rotation")?;
@@ -354,6 +354,12 @@ mod tests {
         let engine = CryptoEngine::new(&m.agent_key("agnes").unwrap()).unwrap();
         let ciphertext = engine.encrypt(b"alice@example.com").unwrap();
         m.vault().conn.lock().unwrap().execute("UPDATE redaction_mappings SET key_gen = 0, aead_version = 0, original_enc = ?1", [ciphertext]).unwrap();
+        // Simulate a vault that has never completed the one-time AEAD upgrade.
+        m.vault().conn.lock().unwrap().execute("DELETE FROM vault_meta WHERE key='aead_upgrade_version'", []).unwrap();
+        drop(pipe);
+        drop(m);
+        let m = manager(&tmp, false);
+        let pipe = m.pipeline("agnes", Some("s1".into())).unwrap();
         restore(&pipe, &old);
         m.rotate_key("agent:agnes").unwrap();
         assert_eq!(m.vault().conn.lock().unwrap().query_row("SELECT aead_version FROM redaction_mappings", [], |r| r.get::<_, i64>(0)).unwrap(), 1);

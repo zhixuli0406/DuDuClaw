@@ -88,7 +88,7 @@ fn hkdf_matches_independent_sha256_vector_and_rejects_negative_generations() {
 }
 
 #[test]
-fn v2_file_upgrade_downgrade_upgrade_preserves_old_rows_and_mixed_keys() {
+fn v2_file_upgrade_preserves_rows_and_rejects_later_legacy_writes() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("vault.db");
     let keys = tmp.path().join("keys");
@@ -117,7 +117,8 @@ fn v2_file_upgrade_downgrade_upgrade_preserves_old_rows_and_mixed_keys() {
             "SELECT original_enc, key_gen, token_scope FROM redaction_mappings", [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
-        assert_eq!(blob, old_ciphertext);
+        assert_ne!(blob, old_ciphertext);
+        assert_eq!(scalar(&conn, "SELECT aead_version FROM redaction_mappings"), 1);
         assert_eq!(generation, 0);
         assert_eq!(scope, "");
     }
@@ -133,21 +134,26 @@ fn v2_file_upgrade_downgrade_upgrade_preserves_old_rows_and_mixed_keys() {
     let conn = Connection::open(&path).unwrap();
     legacy_migrate(&conn);
     assert_eq!(schema::current_version(&conn).unwrap(), schema::SCHEMA_VERSION);
-    assert!(legacy_decrypt(&conn, &root, TOKEN));
-    // A released binary cannot decrypt HKDF ciphertext; it must fail, not
-    // silently return data encrypted under a different generation.
+    assert!(!legacy_decrypt(&conn, &root, TOKEN));
+    // A released binary cannot decrypt AAD-bound ciphertext.
     assert!(!legacy_decrypt(&conn, &root, "new-v3"));
     legacy_insert(&conn, &root, "written-after-downgrade");
     assert_eq!(scalar(&conn, "SELECT key_gen FROM redaction_mappings WHERE token='written-after-downgrade'"), 0);
     assert_eq!(scalar(&conn, "SELECT key_gen FROM redaction_mappings WHERE token='new-v3'"), 1);
     drop(conn);
 
+    // Completion is durable: old binaries must not reintroduce empty AAD.
+    assert!(VaultStore::open(&path, &keys).is_err());
+    let conn = Connection::open(&path).unwrap();
+    assert!(legacy_decrypt(&conn, &root, "written-after-downgrade"));
+    conn.execute("DELETE FROM redaction_mappings WHERE token='written-after-downgrade'", []).unwrap();
+    drop(conn);
     let store = VaultStore::open(&path, &keys).unwrap();
-    for token in ["new-v3", TOKEN, "written-after-downgrade"] {
+    for token in ["new-v3", TOKEN] {
         assert_eq!(store.lookup_mapping(token, "agnes", Some("s1")).unwrap().unwrap()
             .original.as_deref(), Some(ORIGINAL));
     }
-    assert_eq!(store.stats().unwrap().total, 3);
+    assert_eq!(store.stats().unwrap().total, 2);
 }
 
 #[test]

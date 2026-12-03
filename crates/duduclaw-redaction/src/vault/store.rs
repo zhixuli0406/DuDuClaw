@@ -36,7 +36,6 @@ pub(super) fn row_aad(version: i64, token: &str, agent: &str, session: &str,
     category: &str, rule: &str, scope: &str, cross: bool, generation: i64,
     token_scope: &str, ambiguous: bool) -> Result<Vec<u8>>
 {
-    if version == 0 { return Ok(Vec::new()); }
     if version != 1 { return Err(RedactionError::vault("unsupported AEAD version")); }
     let mut aad = b"duduclaw-redaction-row-v1".to_vec();
     for field in [token.as_bytes(), agent.as_bytes(), session.as_bytes(), category.as_bytes(),
@@ -134,8 +133,9 @@ impl VaultStore {
         key::mark_used(&marker)?;
         key::sync_parent(&db_path)?;
         let store = VaultStore { conn: Mutex::new(conn), key_dir, db_path: Some(db_path) };
+        store.recover_rotations()?;
+        store.upgrade_legacy_aead()?;
         drop(guard);
-        let _guard = store.rotation_guard()?;
         Ok(store)
     }
 
@@ -147,7 +147,64 @@ impl VaultStore {
         std::fs::create_dir_all(&key_dir)?;
         let store = VaultStore { conn: Mutex::new(conn), key_dir, db_path: None };
         let _guard = store.rotation_guard()?;
+        store.upgrade_legacy_aead()?;
         Ok(store)
+    }
+
+    /// Called only during open, under the rotation lock and after recovery.
+    /// Ciphertext and completion commit together; any missing key or decrypt
+    /// failure rolls back every row. Once completed, v0 is a downgrade, even
+    /// on a later open (including writes made by an unsupported old binary).
+    fn upgrade_legacy_aead(&self) -> Result<()> {
+        let mut conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let completed: Option<String> = tx.query_row(
+            "SELECT value FROM vault_meta WHERE key='aead_upgrade_version'", [], |row| row.get(0),
+        ).optional()?;
+        let invalid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM redaction_mappings WHERE aead_version NOT IN (0,1))",
+            [], |row| row.get(0),
+        )?;
+        if invalid || completed.as_deref().is_some_and(|version| version != "1") {
+            return Err(RedactionError::vault("unsupported AEAD version"));
+        }
+        let rows = {
+            let mut stmt = tx.prepare(&format!("{ROW_SELECT} WHERE aead_version=0 ORDER BY token, agent_id, session_id"))?;
+            stmt.query_map([], read_row)?.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if completed.is_some() && !rows.is_empty() {
+            return Err(RedactionError::vault("AEAD downgrade; administrator recovery required"));
+        }
+        for row in rows {
+            validate_token_scope(&row.token_scope)?;
+            let _: RestoreScope = serde_json::from_str(&row.restore_scope)?;
+            let subject = format!("agent:{}", row.agent_id);
+            let current = generation(&tx, &subject)?;
+            let root_gen = row.key_gen.max(1);
+            let path = key::subject_path(&subject, &self.key_dir)?;
+            let root = if root_gen == current {
+                key::read_secure(&path)?
+            } else if root_gen < current {
+                key::read_secure(&key::generation_path(&path, root_gen))?
+            } else { return Err(RedactionError::crypto("unknown key generation")); };
+            let key_bytes = key::encryption_key(&root, row.key_gen)?;
+            let engine = CryptoEngine::new(&key_bytes)
+                .map_err(|_| RedactionError::crypto("upgrade encryption unavailable"))?;
+            // Empty AAD is confined to this one-time migration boundary.
+            let plain = Zeroizing::new(engine.decrypt_with_aad(&row.original_enc, &[])
+                .map_err(|_| RedactionError::crypto("upgrade decryption failed"))?);
+            let aad = row_aad(1, &row.token, &row.agent_id, session_key_of(&row), &row.category,
+                &row.rule_id, &row.restore_scope, row.cross_session, row.key_gen,
+                &row.token_scope, row.ambiguous)?;
+            let encrypted = engine.encrypt_with_aad(&plain, &aad)
+                .map_err(|_| RedactionError::crypto("upgrade encryption failed"))?;
+            tx.execute("UPDATE redaction_mappings SET original_enc=?1, aead_version=1
+                WHERE token=?2 AND agent_id=?3 AND session_id=?4",
+                params![encrypted, row.token, row.agent_id, session_key_of(&row)])?;
+        }
+        tx.execute("INSERT OR IGNORE INTO vault_meta(key,value) VALUES ('aead_upgrade_version','1')", [])?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn with_engine<R>(
@@ -599,7 +656,7 @@ fn matching_rows(conn: &Connection, token: &str, agent_id: &str, session_id: Opt
     if rows.len() > 1024 { return Err(RedactionError::vault("too many organization bindings")); }
     for row in &rows {
         if row.ambiguous { return Err(RedactionError::vault("[ambiguous redaction token: restore refused]")); }
-        if !(0..=1).contains(&row.aead_version) { return Err(RedactionError::vault("unsupported AEAD version")); }
+        if row.aead_version != 1 { return Err(RedactionError::vault("unsupported AEAD version")); }
         validate_token_scope(&row.token_scope)?;
         let _: RestoreScope = serde_json::from_str(&row.restore_scope)?;
         if row.key_gen < 0 || row.key_gen > generation(conn, &format!("agent:{}", row.agent_id))? {
@@ -1107,7 +1164,7 @@ mod tests {
         let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
         // Deliberately invalid ciphertext: a metadata receipt must not try to
         // decrypt it or create an agent key merely to pin the mapping.
-        store.conn.lock().unwrap().execute("INSERT INTO redaction_mappings(token,original_enc,category,rule_id,agent_id,session_id,restore_scope,cross_session,created_at,expires_at,expired_marker) VALUES(?1,?2,'EMAIL','unit','external','s1',?4,0,1,?3,0)",params![token,vec![1u8,2,3],Utc::now().timestamp()+3600,serde_json::to_string(&RestoreScope::AllScopes {scopes:vec![]}).unwrap()]).unwrap();
+        store.conn.lock().unwrap().execute("INSERT INTO redaction_mappings(token,original_enc,category,rule_id,agent_id,session_id,restore_scope,cross_session,created_at,expires_at,expired_marker,aead_version) VALUES(?1,?2,'EMAIL','unit','external','s1',?4,0,1,?3,0,1)",params![token,vec![1u8,2,3],Utc::now().timestamp()+3600,serde_json::to_string(&RestoreScope::AllScopes {scopes:vec![]}).unwrap()]).unwrap();
         let args = serde_json::json!({"message_id":token});
         let receipt = store
             .mapping_receipt(&args, "external", Some("s1"))

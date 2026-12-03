@@ -7,6 +7,162 @@ fn insert(store: &VaultStore, token: &str, original: &str) {
         &RestoreScope::Owner, false, 24).unwrap();
 }
 
+// Model an on-disk vault written before the one-time AEAD upgrade existed.
+fn legacy_row(store: &VaultStore, token: &str, agent: &str, generation: i64) -> Vec<u8> {
+    store.insert_mapping(token, token, agent, Some("s1"), "EMAIL", "email",
+        &RestoreScope::Owner, false, 24).unwrap();
+    let root = store.agent_key(agent).unwrap();
+    let engine = CryptoEngine::new(&key::encryption_key(&root, generation).unwrap()).unwrap();
+    let blob = engine.encrypt(token.as_bytes()).unwrap();
+    let conn = store.conn.lock().unwrap();
+    conn.execute("UPDATE redaction_mappings SET original_enc=?1,key_gen=?2,aead_version=0 WHERE token=?3",
+        params![blob, generation, token]).unwrap();
+    conn.execute("DELETE FROM vault_meta WHERE key='aead_upgrade_version'", []).unwrap();
+    blob
+}
+
+fn encrypted_rows(conn: &Connection) -> Vec<(String, Vec<u8>, i64)> {
+    conn.prepare("SELECT token,original_enc,aead_version FROM redaction_mappings ORDER BY token")
+        .unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+}
+
+#[test]
+fn mixed_aead_open_upgrades_all_rows_once_and_rejects_swaps() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("vault.db");
+    let keys = tmp.path().join("keys");
+    let store = VaultStore::open(&db, &keys).unwrap();
+    let legacy = legacy_row(&store, "legacy-root", "agnes", 0);
+    legacy_row(&store, "legacy-hkdf", "agnes", 1);
+    insert(&store, "modern", "modern");
+    let before = encrypted_rows(&store.conn.lock().unwrap());
+    drop(store);
+
+    let store = VaultStore::open(&db, &keys).unwrap();
+    let upgraded = encrypted_rows(&store.conn.lock().unwrap());
+    assert!(upgraded.iter().all(|row| row.2 == 1));
+    assert_ne!(before[0].1, upgraded[0].1);
+    assert_ne!(before[1].1, upgraded[1].1);
+    assert_eq!(before[2], upgraded[2]);
+    for token in ["legacy-root", "legacy-hkdf", "modern"] {
+        assert_eq!(store.lookup_mapping(token, "agnes", Some("s1")).unwrap().unwrap()
+            .original.as_deref(), Some(token));
+    }
+    assert_eq!(store.conn.lock().unwrap().query_row(
+        "SELECT value FROM vault_meta WHERE key='aead_upgrade_version'", [], |r| r.get::<_, String>(0)).unwrap(), "1");
+    drop(store);
+    let store = VaultStore::open(&db, &keys).unwrap();
+    assert_eq!(encrypted_rows(&store.conn.lock().unwrap()), upgraded);
+    store.conn.lock().unwrap().execute("UPDATE redaction_mappings SET original_enc=
+        (SELECT original_enc FROM redaction_mappings WHERE token='legacy-root') WHERE token='modern'", []).unwrap();
+    assert!(store.lookup_mapping("modern", "agnes", Some("s1")).is_err());
+
+    // The attack uses a genuine empty-AAD ciphertext and widens its context.
+    store.conn.lock().unwrap().execute("UPDATE redaction_mappings SET original_enc=?1,key_gen=0,
+        aead_version=0,session_id='',cross_session=1,token_scope='organization' WHERE token='modern'", [legacy]).unwrap();
+    assert!(store.lookup_mapping("modern", "bob", Some("other")).is_err());
+    let token = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
+    store.conn.lock().unwrap().execute("UPDATE redaction_mappings SET token=?1 WHERE token='modern'", [token]).unwrap();
+    assert!(store.mapping_receipt(&serde_json::json!({"value":token}), "bob", Some("other")).is_err());
+    let row = store.conn.lock().unwrap().query_row(
+        &format!("{ROW_SELECT} WHERE token=?1"), [token], read_row).unwrap();
+    assert!(store.decrypt_row(&row).is_err());
+    assert!(store.rotate_key("agent:agnes").is_err());
+    drop(store);
+    assert!(VaultStore::open(&db, &keys).is_err());
+}
+
+#[test]
+fn aead_upgrade_failure_rolls_back_all_rows_and_completion() {
+    for failure in ["missing-key", "corrupt-key", "write-failure", "corrupt-ciphertext"] {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("vault.db");
+        let keys = tmp.path().join("keys");
+        let store = VaultStore::open(&db, &keys).unwrap();
+        legacy_row(&store, "a-first", "agnes", 0);
+        legacy_row(&store, "z-last", "bob", 1);
+        let bob_path = key::key_path("bob", &keys);
+        let bob_root = key::read_secure(&bob_path).unwrap();
+        match failure {
+            "missing-key" => std::fs::remove_file(&bob_path).unwrap(),
+            "corrupt-key" => std::fs::write(&bob_path, b"corrupt").unwrap(),
+            "write-failure" => store.conn.lock().unwrap().execute_batch(
+                "CREATE TRIGGER fail_upgrade BEFORE UPDATE ON redaction_mappings WHEN OLD.token='z-last'
+                 BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap(),
+            _ => { store.conn.lock().unwrap().execute(
+                "UPDATE redaction_mappings SET original_enc=x'01' WHERE token='z-last'", []).unwrap(); }
+        }
+        let before = encrypted_rows(&store.conn.lock().unwrap());
+        drop(store);
+        assert!(VaultStore::open(&db, &keys).is_err(), "{failure}");
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(encrypted_rows(&conn), before, "{failure}");
+        assert_eq!(conn.query_row("SELECT count(*) FROM vault_meta WHERE key='aead_upgrade_version'",
+            [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        if failure == "missing-key" {
+            assert!(!bob_path.exists());
+            key::write_key_secure(&bob_path, &bob_root[..]).unwrap();
+            let store = VaultStore::open(&db, &keys).unwrap();
+            assert!(encrypted_rows(&store.conn.lock().unwrap()).iter().all(|row| row.2 == 1));
+        } else if failure == "corrupt-key" {
+            assert_eq!(std::fs::read(&bob_path).unwrap(), b"corrupt");
+        }
+    }
+}
+
+#[test]
+fn aead_upgrade_requires_retained_generation_key() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("vault.db");
+    let keys = tmp.path().join("keys");
+    let store = VaultStore::open(&db, &keys).unwrap();
+    insert(&store, "old", "old");
+    let old_root = store.agent_key("agnes").unwrap();
+    store.rotate_key("agent:agnes").unwrap();
+    let archive = key::generation_path(&key::key_path("agnes", &keys), 1);
+    let blob = CryptoEngine::new(&key::encryption_key(&old_root, 1).unwrap()).unwrap().encrypt(b"old").unwrap();
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute("UPDATE redaction_mappings SET key_gen=1,aead_version=0,original_enc=?1", [blob]).unwrap();
+        conn.execute("DELETE FROM vault_meta WHERE key='aead_upgrade_version'", []).unwrap();
+    }
+    let before = encrypted_rows(&store.conn.lock().unwrap());
+    drop(store);
+    std::fs::remove_file(&archive).unwrap();
+    assert!(VaultStore::open(&db, &keys).is_err());
+    assert_eq!(encrypted_rows(&Connection::open(&db).unwrap()), before);
+    key::write_key_secure(&archive, &old_root[..]).unwrap();
+    let store = VaultStore::open(&db, &keys).unwrap();
+    assert_eq!(store.lookup_mapping("old", "agnes", Some("s1")).unwrap().unwrap().original.as_deref(), Some("old"));
+    assert_eq!(store.current_generation("agent:agnes").unwrap(), 2);
+}
+
+#[test]
+fn schema_version_downgrade_refuses_open_without_changing_table() {
+    for version in ["1", "2", "3"] {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("vault.db");
+        let keys = tmp.path().join("keys");
+        let store = VaultStore::open(&db, &keys).unwrap();
+        insert(&store, "first", "secret");
+        let before = encrypted_rows(&store.conn.lock().unwrap());
+        drop(store);
+        let conn = Connection::open(&db).unwrap();
+        let ddl: String = conn.query_row("SELECT sql FROM sqlite_master WHERE name='redaction_mappings'",
+            [], |r| r.get(0)).unwrap();
+        conn.execute("UPDATE vault_meta SET value=?1 WHERE key='schema_version'", [version]).unwrap();
+        assert!(VaultStore::open(&db, &keys).is_err(), "{version}");
+        assert_eq!(encrypted_rows(&conn), before);
+        assert_eq!(conn.query_row("SELECT sql FROM sqlite_master WHERE name='redaction_mappings'",
+            [], |r| r.get::<_, String>(0)).unwrap(), ddl);
+        assert_eq!(schema::current_version(&conn).unwrap().to_string(), version);
+        conn.execute("UPDATE vault_meta SET value='4' WHERE key='schema_version'", []).unwrap();
+        let store = VaultStore::open(&db, &keys).unwrap();
+        assert_eq!(store.lookup_mapping("first", "agnes", Some("s1")).unwrap().unwrap().original.as_deref(), Some("secret"));
+    }
+}
+
 #[test]
 fn first_use_initializes_and_lost_key_or_vault_requires_recovery() {
     for missing in ["key", "vault", "both"] {
@@ -139,7 +295,7 @@ fn collision_remains_ambiguous_after_reinsert_and_rotation() {
 }
 
 #[test]
-fn v3_migration_preserves_empty_aad_and_upgrades_on_rotation() {
+fn v3_migration_upgrades_empty_aad_before_lookup_and_rotation() {
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("vault.db");
     let keys = tmp.path().join("keys");
@@ -155,6 +311,7 @@ fn v3_migration_preserves_empty_aad_and_upgrades_on_rotation() {
         params![blob, Utc::now().timestamp()+3600, serde_json::to_string(&RestoreScope::Owner).unwrap()]).unwrap();
     drop(conn);
     let store = VaultStore::open(&db, &keys).unwrap();
+    assert_eq!(store.conn.lock().unwrap().query_row("SELECT aead_version FROM redaction_mappings", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(store.lookup_mapping("old", "agnes", Some("s1")).unwrap().unwrap().original.as_deref(), Some("legacy"));
     store.rotate_key("agent:agnes").unwrap();
     assert_eq!(store.conn.lock().unwrap().query_row("SELECT aead_version FROM redaction_mappings", [], |r| r.get::<_, i64>(0)).unwrap(), 1);

@@ -102,7 +102,8 @@ pub fn current_version(conn: &Connection) -> Result<i32> {
 /// migration framework here, an existing v1 table is rebuilt: vault rows are
 /// ephemeral, TTL-bounded token↔PII mappings, so dropping and recreating the
 /// table (losing in-flight mappings, which would simply be re-created on the
-/// next redaction) is the safe, simple choice.
+/// next redaction) retains the released migration behavior. This is permitted
+/// only for the exact v1 layout shipped in v1.14.0 (v1.22.0 shipped schema v2).
 /// v2 to v3 only appends columns and creates auxiliary tables in one
 /// transaction; mapping rows, ciphertext, counters and indexes are retained.
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -116,6 +117,9 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     let version = if existing { current_version(&tx)? } else { 0 };
     if existing && !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(RedactionError::vault("unsupported schema version"));
+    }
+    if existing && version < SCHEMA_VERSION {
+        validate_legacy_shape(&tx, version)?;
     }
 
     // Pre-v2 table with the legacy single-column primary key: rebuild it.
@@ -150,6 +154,69 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         [SCHEMA_VERSION.to_string()],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Metadata is untrusted: a version downgrade must never authorize a rebuild.
+/// Compare all PRAGMA column attributes, including PK position and defaults.
+fn validate_legacy_shape(conn: &Connection, version: i32) -> Result<()> {
+    let mut expected = vec![
+        ("token", "TEXT", 1, None, 1),
+        ("original_enc", "BLOB", 1, None, 0),
+        ("category", "TEXT", 1, None, 0),
+        ("rule_id", "TEXT", 1, None, 0),
+        ("agent_id", "TEXT", 1, None, 2),
+        ("session_id", "TEXT", 1, Some("''"), 3),
+        ("restore_scope", "TEXT", 1, None, 0),
+        ("cross_session", "INTEGER", 1, Some("0"), 0),
+        ("created_at", "INTEGER", 1, None, 0),
+        ("expires_at", "INTEGER", 1, None, 0),
+        ("reveal_count", "INTEGER", 1, Some("0"), 0),
+        ("last_reveal_at", "INTEGER", 0, None, 0),
+        ("expired_marker", "INTEGER", 1, Some("0"), 0),
+    ];
+    if version == 1 {
+        expected[0] = ("token", "TEXT", 0, None, 1);
+        expected[4] = ("agent_id", "TEXT", 1, None, 0);
+        expected[5] = ("session_id", "TEXT", 0, None, 0);
+    } else if version == 3 {
+        expected.push(("key_gen", "INTEGER", 1, Some("0"), 0));
+        expected.push(("token_scope", "TEXT", 1, Some("''"), 0));
+    }
+    let columns = conn.prepare("PRAGMA table_info(redaction_mappings)")?
+        .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+            row.get::<_, i32>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, i32>(5)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if columns.len() != expected.len() || columns.iter().zip(&expected).any(|(actual, expected)|
+        (actual.0.as_str(), actual.1.as_str(), actual.2, actual.3.as_deref(), actual.4) != *expected)
+    {
+        return Err(RedactionError::vault("schema version does not match table shape"));
+    }
+    if version == 1 {
+        if table_exists(conn, "user_supplied")? || table_exists(conn, "key_rotation")? {
+            return Err(RedactionError::vault("newer tables in legacy vault"));
+        }
+        let indexes = conn.prepare("PRAGMA index_list(redaction_mappings)")?
+            .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i32>(2)?,
+                row.get::<_, String>(3)?, row.get::<_, i32>(4)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if indexes.len() != 4 { return Err(RedactionError::vault("invalid legacy indexes")); }
+        for (name, unique, origin, partial) in indexes {
+            let (expected_columns, expected_unique, expected_origin) = match name.as_str() {
+                "sqlite_autoindex_redaction_mappings_1" => (vec!["token"], 1, "pk"),
+                "idx_session" => (vec!["agent_id", "session_id"], 0, "c"),
+                "idx_expires" => (vec!["expires_at"], 0, "c"),
+                "idx_category" => (vec!["category"], 0, "c"),
+                _ => return Err(RedactionError::vault("invalid legacy index")),
+            };
+            let columns = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?
+                .query_map([name], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if columns != expected_columns || unique != expected_unique
+                || origin != expected_origin || partial != 0
+            { return Err(RedactionError::vault("invalid legacy index shape")); }
+        }
+    }
     Ok(())
 }
 
@@ -197,8 +264,7 @@ mod tests {
         assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
     }
 
-    #[test]
-    fn migrate_rebuilds_legacy_v1_table() {
+    fn legacy_v1() -> Connection {
         // Simulate a pre-v2 DB: single-column `token` primary key + v1 meta.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -219,11 +285,19 @@ mod tests {
                 expired_marker INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE INDEX idx_session ON redaction_mappings(agent_id, session_id);
+            CREATE INDEX idx_expires ON redaction_mappings(expires_at);
+            CREATE INDEX idx_category ON redaction_mappings(category);
             INSERT INTO vault_meta(key, value) VALUES ('schema_version', '1');
             "#,
         )
         .unwrap();
+        conn
+    }
 
+    #[test]
+    fn migrate_rebuilds_legacy_v1_table() {
+        let conn = legacy_v1();
         migrate(&conn).unwrap();
 
         // The primary key is the composite form and all migrations ran.
@@ -236,5 +310,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pk_cols, 3, "composite PK must span 3 columns");
+    }
+
+    #[test]
+    fn legacy_rebuild_requires_exact_columns_primary_key_and_indexes() {
+        for mutation in [
+            "ALTER TABLE redaction_mappings ADD COLUMN key_gen INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE redaction_mappings ADD COLUMN ambiguous INTEGER NOT NULL DEFAULT 0",
+            "DROP INDEX idx_session",
+            "DROP INDEX idx_session; CREATE INDEX idx_session ON redaction_mappings(session_id,agent_id)",
+            "DROP INDEX idx_category; CREATE UNIQUE INDEX idx_category ON redaction_mappings(category)",
+            "DROP INDEX idx_category; CREATE INDEX idx_category ON redaction_mappings(category) WHERE expired_marker=0",
+            "CREATE INDEX extra_index ON redaction_mappings(rule_id)",
+            "CREATE TABLE key_rotation(subject TEXT PRIMARY KEY)",
+            // Same column names, but the composite PK proves this is not v1.
+            "ALTER TABLE redaction_mappings RENAME TO saved;
+             CREATE TABLE redaction_mappings (
+                token TEXT NOT NULL, original_enc BLOB NOT NULL, category TEXT NOT NULL,
+                rule_id TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+                restore_scope TEXT NOT NULL, cross_session INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                reveal_count INTEGER NOT NULL DEFAULT 0, last_reveal_at INTEGER,
+                expired_marker INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(token,agent_id,session_id));
+             INSERT INTO redaction_mappings SELECT * FROM saved; DROP TABLE saved;",
+        ] {
+            let conn = legacy_v1();
+            conn.execute("INSERT INTO redaction_mappings(token,original_enc,category,rule_id,
+                agent_id,session_id,restore_scope,created_at,expires_at)
+                VALUES('old',x'010203','EMAIL','r','agnes','s1','\"owner\"',1,2)", []).unwrap();
+            conn.execute_batch(mutation).unwrap();
+            assert!(migrate(&conn).is_err(), "{mutation}");
+            assert_eq!(current_version(&conn).unwrap(), 1);
+            assert_eq!(conn.query_row("SELECT original_enc FROM redaction_mappings WHERE token='old'",
+                [], |r| r.get::<_, Vec<u8>>(0)).unwrap(), vec![1, 2, 3]);
+        }
     }
 }
