@@ -493,7 +493,13 @@ async fn chat_link_policy_disable_retires_receipts_and_survives_cleanup_failure(
             json!({"enabled":false,"expected_revision":1})).await);
         assert_eq!(disabled["revoked_members"], 1);
         assert!(!chat_link::member_policy(&db).unwrap().enabled);
-        assert!(db.channel_identities_for_user(&f.f.uid).unwrap().is_empty());
+        let identities = db.channel_identities_for_user(&f.f.uid).unwrap();
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].channel, "line");
+        assert_eq!(identities[0].channel_user_id, "human");
+        assert!(!identities.iter().any(|identity| {
+            identity.channel == "telegram" && identity.channel_user_id == "123"
+        }));
         if fail_cleanup {
             f.f.broker.connection_for_tests().lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
         }
@@ -525,7 +531,13 @@ async fn chat_link_admin_demotion_retires_receipts_and_survives_cleanup_failure(
             json!({"user_id":f.f.uid,"role":"employee"}), &admin).await);
         assert_eq!(updated["status"], "updated");
         assert!(!chat_link::member_policy(&db).unwrap().enabled);
-        assert!(db.channel_identities_for_user(&f.f.uid).unwrap().is_empty());
+        let identities = db.channel_identities_for_user(&f.f.uid).unwrap();
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].channel, "line");
+        assert_eq!(identities[0].channel_user_id, "human");
+        assert!(!identities.iter().any(|identity| {
+            identity.channel == "telegram" && identity.channel_user_id == "123"
+        }));
         if fail_cleanup {
             f.f.broker.connection_for_tests().lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
         }
