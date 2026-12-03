@@ -75,7 +75,7 @@ impl MethodHandler {
             }
         }).await;
         match result {
-            Ok(Ok(value)) => WsFrame::success_response("", value),
+            Ok(Ok(value)) => WsFrame::ok_response("", value),
             Ok(Err(message)) => WsFrame::error_response("", &message),
             Err(_) => WsFrame::error_response("", "無法完成金鑰輪替，請確認狀態。"),
         }
