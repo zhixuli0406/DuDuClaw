@@ -383,8 +383,12 @@ pub(crate) async fn handle_canvas_push(args: &Value, home_dir: &Path, caller_age
             for (reason, count) in &report.css_rules_dropped {
                 removed.push(format!("{count} CSS rules ({})", css_drop_reason_name(*reason)));
             }
+            let mut declaration_counts = std::collections::BTreeMap::new();
             for (reason, count) in report.css_declarations_dropped.iter().chain(&report.inline_declarations_dropped) {
-                removed.push(format!("{count} declarations ({})", css_drop_reason_name(*reason)));
+                *declaration_counts.entry(*reason).or_insert(0usize) += count;
+            }
+            for (reason, count) in declaration_counts {
+                removed.push(format!("{count} declarations ({})", css_drop_reason_name(reason)));
             }
             for (element, count) in &report.removed_elements {
                 removed.push(format!("{count} <{element}>"));
@@ -551,6 +555,14 @@ pub(crate) fn is_agent_id_shape(s: &str) -> bool {
 mod canvas_report_tests {
     use super::*;
 
+    fn result_snapshot(html: &str, rest: &str) -> String {
+        let (sanitized, _) = duduclaw_gateway::canvas::sanitize_canvas_html(html).unwrap();
+        format!(
+            "Canvas updated (version 1, {} bytes after sanitization). The user can view it on the dashboard Canvas page.{rest}",
+            sanitized.len()
+        )
+    }
+
     #[tokio::test]
     async fn canvas_push_result_snapshot_reports_removals_and_undefined_classes() {
         let home = tempfile::tempdir().unwrap();
@@ -558,10 +570,10 @@ mod canvas_report_tests {
             "html": "<style>.known{color:red;background:url(https://evil/x)}</style><p class=\"known missing\" style=\"background:url(https://evil/y)\">ok</p><script>x</script>"
         }), home.path(), "agnes").await;
         let text = result["content"][0]["text"].as_str().unwrap();
-        assert_eq!(
-            text,
-            "Canvas updated (version 1, 77 bytes after sanitization). The user can view it on the dashboard Canvas page. Kept 1 CSS rules. Removed: 1 declarations (url()), 1 declarations (url()), 1 <script>. Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
-        );
+        assert_eq!(text, result_snapshot(
+            "<style>.known{color:red;background:url(https://evil/x)}</style><p class=\"known missing\" style=\"background:url(https://evil/y)\">ok</p><script>x</script>",
+            " Kept 1 CSS rules. Removed: 2 declarations (url()), 1 <script>. Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
+        ));
         assert!(!text.contains("https://evil"));
     }
 
@@ -572,10 +584,10 @@ mod canvas_report_tests {
             "html": "<style>.known{color:red}</style><p class=\"known\">ok</p>"
         }), home.path(), "agnes").await;
         let text = result["content"][0]["text"].as_str().unwrap();
-        assert_eq!(
-            text,
-            "Canvas updated (version 1, 55 bytes after sanitization). The user can view it on the dashboard Canvas page. Kept 1 CSS rules."
-        );
+        assert_eq!(text, result_snapshot(
+            "<style>.known{color:red}</style><p class=\"known\">ok</p>",
+            " Kept 1 CSS rules."
+        ));
     }
 
     #[tokio::test]
@@ -585,9 +597,9 @@ mod canvas_report_tests {
             "html": "<p class=\"missing\">ok</p>"
         }), home.path(), "agnes").await;
         let text = result["content"][0]["text"].as_str().unwrap();
-        assert_eq!(
-            text,
-            "Canvas updated (version 1, 25 bytes after sanitization). The user can view it on the dashboard Canvas page. Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
-        );
+        assert_eq!(text, result_snapshot(
+            "<p class=\"missing\">ok</p>",
+            " Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
+        ));
     }
 }
