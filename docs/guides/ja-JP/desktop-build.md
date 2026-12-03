@@ -34,7 +34,7 @@ scripts/desktop/stage-sidecar.sh                        # copies into binaries/ 
 cd src-tauri && cargo tauri dev
 ```
 
-**dev**モードではウィンドウはVite dev server（`127.0.0.1:5173`）に留まり、リアルタイムHMRを利用できます。Viteが`/ws`と`/api`をgatewayにプロキシします。アプリは起動時に変わらずgateway sidecarをspawnし、準備が整うまでウィンドウを表示しません。**release**モードでは、ウィンドウはgatewayに組み込まれたdashboardを指すようになります（`main.rs`内の`#[cfg]`で分岐）。そのため、web側のコード編集はdevモードでは即座に反映されますが、*組み込み*経路で確認するにはdistを再ビルドして再度組み込む必要があります（gatewayは`rust_embed`経由で`crates/duduclaw-dashboard/dist`を配信しており、これはコンパイル時に焼き込まれます）。
+**dev**モードではウィンドウはVite dev server（`127.0.0.1:5173`）に留まり、リアルタイムHMRを利用できます。Viteが`/ws`と`/api`をgatewayにプロキシします。アプリは起動時に変わらずgateway sidecarをspawnし、準備が整うまでウィンドウを表示しません。**release**モードでは、ウィンドウはgatewayに組み込まれたdashboardを指すようになります（`main.rs`内の`#[cfg]`で分岐）。そのため、web側のコード編集はdevモードでは即座に反映されますが、*組み込み*経路で確認するにはdistを再ビルドして再度組み込む必要があります（gatewayはビルド時にgzip圧縮して組み込んだ`crates/duduclaw-dashboard/dist`を配信します）。Debugビルドでもアセットはコンパイル時に組み込まれるため、distの再ビルド後にdashboard crateを再コンパイルしてください。日常のフロントエンド開発にはVite dev serverを使用してください。
 
 ## Production build (unsigned, local)
 

@@ -25,7 +25,7 @@ DuDuClaw 採用 **Apache License 2.0** 開源授權。
 | `duduclaw-cli` | CLI 入口、MCP Server、安全測試 |
 | `duduclaw-cli-runtime` | 一次性 PTY 呼叫（給需要終端機的 CLI） |
 | `duduclaw-llm` | 統一 LLM API 層與 MCP 用戶端 |
-| `duduclaw-dashboard` | rust-embed 靜態資源容器 |
+| `duduclaw-dashboard` | 建置時 gzip 壓縮的靜態資源容器 |
 | `duduclaw-odoo` | Odoo ERP JSON-RPC 橋接 |
 | `duduclaw-db` | 唯讀資料庫連接器（PostgreSQL / MySQL / SQLite） |
 | `duduclaw-redaction` | 敏感資料去識別化 |
