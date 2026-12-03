@@ -262,11 +262,11 @@ pub(super) const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "canvas_push",
-        description: "Push an HTML Live Canvas the user views on the dashboard: reports, tables, diagrams. Sanitized server-side and rendered sandboxed, so keep it static and self-contained. Max 256 KB; replaces current.",
+        description: "Push a dashboard canvas. Scripts and external resources are removed; scoped <style> CSS is kept only when safe. Result lists removals. Max 256 KB; replaces current.",
         params: &[
             ParamDef {
                 name: "html",
-                description: "Self-contained static HTML body (max 256 KB; no scripts — they are stripped)",
+                description: "Static HTML; scripts, external resources and unsupported CSS are removed. Scoped safe CSS is kept (max 256 KB)",
                 required: true,
             },
             ParamDef {

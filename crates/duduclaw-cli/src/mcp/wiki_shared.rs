@@ -376,17 +376,48 @@ pub(crate) async fn handle_canvas_push(args: &Value, home_dir: &Path, caller_age
                 row.seq,
                 row.html.len()
             );
+            if report.css_rules_kept > 0 {
+                text.push_str(&format!(" Kept {} CSS rules.", report.css_rules_kept));
+            }
+            let mut removed = Vec::new();
+            for (reason, count) in &report.css_rules_dropped {
+                removed.push(format!("{count} CSS rules ({})", css_drop_reason_name(*reason)));
+            }
+            for (reason, count) in report.css_declarations_dropped.iter().chain(&report.inline_declarations_dropped) {
+                removed.push(format!("{count} declarations ({})", css_drop_reason_name(*reason)));
+            }
+            for (element, count) in &report.removed_elements {
+                removed.push(format!("{count} <{element}>"));
+            }
+            if !removed.is_empty() {
+                text.push_str(&format!(" Removed: {}.", removed.join(", ")));
+            }
+            if !report.unstyled_classes.is_empty() {
+                text.push_str(&format!(" Classes with no style: {}.", report.unstyled_classes.join(", ")));
+            }
             if report.has_warnings() {
-                // P2 exposes the typed feedback; P3 supplies the prose formatter.
-                text.push_str(" Sanitization report (removed counts by reason): ");
-                text.push_str(&serde_json::json!(report).to_string());
-                text.push_str(". Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles");
+                text.push_str(" Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles");
             }
             tool_text(&text)
         }
         // Fail-closed: oversize / empty-after-sanitization pushes are
         // rejected with the sanitizer's reason so the agent can fix and retry.
         Err(e) => tool_error(&format!("Canvas push rejected: {e}")),
+    }
+}
+
+fn css_drop_reason_name(reason: duduclaw_gateway::canvas_css::CssDropReason) -> &'static str {
+    use duduclaw_gateway::canvas_css::CssDropReason;
+    match reason {
+        CssDropReason::Url => "url()",
+        CssDropReason::Import => "@import",
+        CssDropReason::FontFace => "@font-face",
+        CssDropReason::OtherAtRule => "unsupported at-rule",
+        CssDropReason::Property => "unsupported property/value",
+        CssDropReason::Selector => "unsupported selector",
+        CssDropReason::OverLimit => "size/rule limit",
+        CssDropReason::Syntax => "invalid CSS syntax",
+        CssDropReason::Value => "unsupported CSS value",
     }
 }
 
@@ -521,32 +552,42 @@ mod canvas_report_tests {
     use super::*;
 
     #[tokio::test]
-    async fn canvas_push_reports_removals_and_undefined_classes() {
+    async fn canvas_push_result_snapshot_reports_removals_and_undefined_classes() {
         let home = tempfile::tempdir().unwrap();
         let result = handle_canvas_push(&serde_json::json!({
             "html": "<style>.known{color:red;background:url(https://evil/x)}</style><p class=\"known missing\" style=\"background:url(https://evil/y)\">ok</p><script>x</script>"
         }), home.path(), "agnes").await;
         let text = result["content"][0]["text"].as_str().unwrap();
-        let report_text = text.split_once("Sanitization report (removed counts by reason): ").unwrap().1
-            .strip_suffix(". Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles").unwrap();
-        let report: Value = serde_json::from_str(report_text).unwrap();
-        assert_eq!(report["css_rules_kept"], 1);
-        assert_eq!(report["css_declarations_dropped"]["url"], 1);
-        assert_eq!(report["inline_declarations_dropped"]["url"], 1);
-        assert_eq!(report["removed_elements"]["script"], 1);
-        assert_eq!(report["unstyled_classes"], serde_json::json!(["missing"]));
+        assert_eq!(
+            text,
+            "Canvas updated (version 1, 77 bytes after sanitization). The user can view it on the dashboard Canvas page. Kept 1 CSS rules. Removed: 1 declarations (url()), 1 declarations (url()), 1 <script>. Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
+        );
         assert!(!text.contains("https://evil"));
     }
 
     #[tokio::test]
-    async fn canvas_push_without_warnings_keeps_original_result_line() {
+    async fn canvas_push_result_snapshot_reports_all_styles_kept() {
         let home = tempfile::tempdir().unwrap();
         let result = handle_canvas_push(&serde_json::json!({
             "html": "<style>.known{color:red}</style><p class=\"known\">ok</p>"
         }), home.path(), "agnes").await;
         let text = result["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("Canvas updated (version "));
-        assert!(text.ends_with("The user can view it on the dashboard Canvas page."));
-        assert!(!text.contains("Sanitization report"));
+        assert_eq!(
+            text,
+            "Canvas updated (version 1, 55 bytes after sanitization). The user can view it on the dashboard Canvas page. Kept 1 CSS rules."
+        );
+    }
+
+    #[tokio::test]
+    async fn canvas_push_result_snapshot_reports_undefined_classes() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<p class=\"missing\">ok</p>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            "Canvas updated (version 1, 25 bytes after sanitization). The user can view it on the dashboard Canvas page. Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
+        );
     }
 }
