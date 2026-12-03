@@ -5,7 +5,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useSystemStore } from '@/stores/system-store';
 import { useConnectionStore } from '@/stores/connection-store';
 import { useSelfCreateAvailable } from './useSelfCreateAvailable';
-vi.mock('@/lib/ws-client', () => ({ client: { call: vi.fn() } }));
+vi.mock('@/lib/ws-client', () => ({ client: { call: vi.fn(), subscribe: vi.fn() } }));
 beforeEach(() => {
   vi.clearAllMocks();
   useAuthStore.setState({ user: { id: 'member', role: 'employee' } as never });
