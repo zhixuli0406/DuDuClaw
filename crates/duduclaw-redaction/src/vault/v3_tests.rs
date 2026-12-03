@@ -73,7 +73,7 @@ fn insert(store: &VaultStore, token: &str, scope: &str, ttl: i64) {
 }
 
 #[test]
-fn hkdf_matches_independent_sha256_vector_and_rejects_unknown_generations() {
+fn hkdf_matches_independent_sha256_vector_and_rejects_negative_generations() {
     let root = std::array::from_fn(|i| i as u8);
     let derived = key::encryption_key(&root, 1).unwrap();
     // HKDF extract/expand independently calculated with Python hmac/SHA-256.
@@ -82,7 +82,9 @@ fn hkdf_matches_independent_sha256_vector_and_rejects_unknown_generations() {
     assert_eq!(key::encryption_key(&root, 0).unwrap(), root);
     assert_ne!(derived, root);
     assert!(key::encryption_key(&root, -1).is_err());
-    assert!(key::encryption_key(&root, 2).is_err());
+    // Positive generations use the same HKDF label with a newly rotated root.
+    assert_eq!(key::encryption_key(&root, 2).unwrap(), derived);
+    assert_ne!(key::encryption_key(&[42; 32], 2).unwrap(), derived);
 }
 
 #[test]
@@ -231,7 +233,6 @@ fn missing_owner_key_fails_without_generating_replacement() {
     let tmp = TempDir::new().unwrap();
     let store = VaultStore::in_memory(tmp.path().to_path_buf()).unwrap();
     insert(&store, TOKEN, "organization", 24);
-    store.engines.lock().unwrap().clear();
     std::fs::remove_file(key::key_path("agnes", tmp.path())).unwrap();
     assert!(store.lookup_mapping(TOKEN, "bobby", None).is_err());
     assert!(!key::key_path("agnes", tmp.path()).exists());

@@ -13,14 +13,14 @@ use crate::error::{RedactionError, Result};
 /// Raw key length (32 bytes for AES-256-GCM).
 pub const KEY_LEN: usize = 32;
 
-/// Generation written by this version. Rotation will manage later roots.
+/// Initial HKDF generation; later generations use newly rotated roots.
 pub const CURRENT_KEY_GEN: i64 = 1;
 
 /// Derive the encryption-only sub-key without changing token HMAC salts.
 pub fn encryption_key(root: &[u8; KEY_LEN], key_gen: i64) -> Result<[u8; KEY_LEN]> {
     match key_gen {
         0 => Ok(*root),
-        CURRENT_KEY_GEN => {
+        1.. => {
             let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"duduclaw-redaction-v3");
             let prk = salt.extract(root);
             let okm = prk.expand(&[b"enc"], hkdf::HKDF_SHA256)
@@ -39,7 +39,22 @@ pub fn load(agent_id: &str, key_dir: &Path) -> Result<[u8; KEY_LEN]> {
     if !is_safe_agent_id(agent_id) {
         return Err(RedactionError::crypto("unsafe agent id"));
     }
-    let bytes = fs::read(key_path(agent_id, key_dir))?;
+    read_secure(&key_path(agent_id, key_dir))
+}
+
+pub(crate) fn read_secure(path: &Path) -> Result<[u8; KEY_LEN]> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(RedactionError::crypto("invalid key file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            return Err(RedactionError::crypto("key file requires mode 0600"));
+        }
+    }
+    let bytes = fs::read(path)?;
     let mut key = [0u8; KEY_LEN];
     if bytes.len() != KEY_LEN {
         return Err(RedactionError::crypto("invalid root key length"));
@@ -124,6 +139,37 @@ pub fn initialize_organization(redaction_dir: &Path) -> Result<()> {
     })()))?
 }
 
+/// Resolve only canonical subjects; organization keys never share the agent namespace.
+pub fn subject_path(subject: &str, key_dir: &Path) -> Result<PathBuf> {
+    if subject == "organization" {
+        let base = key_dir.parent().ok_or_else(|| RedactionError::crypto("missing redaction directory"))?;
+        return Ok(base.join("org/token.key"));
+    }
+    if let Some(agent) = subject.strip_prefix("agent:") {
+        if is_safe_agent_id(agent) { return Ok(key_path(agent, key_dir)); }
+    }
+    Err(RedactionError::crypto("invalid rotation subject"))
+}
+
+pub(crate) fn generation_path(path: &Path, generation: i64) -> PathBuf {
+    path.with_extension(format!("key.gen-{generation}"))
+}
+
+pub(crate) fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path.parent().ok_or_else(|| RedactionError::crypto("missing key directory"))?)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn generate_next(path: &Path) -> Result<[u8; KEY_LEN]> {
+    let mut root = [0; KEY_LEN];
+    SystemRandom::new().fill(&mut root)
+        .map_err(|_| RedactionError::crypto("key generation failed"))?;
+    write_key_secure(&path.with_extension("key.next"), &root)?;
+    sync_parent(path)?;
+    Ok(root)
+}
+
 /// Compute the key file path for an agent.
 pub fn key_path(agent_id: &str, key_dir: &Path) -> PathBuf {
     key_dir.join(format!("{agent_id}.key"))
@@ -147,7 +193,7 @@ fn is_safe_agent_id(agent_id: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn write_key_secure(path: &Path, key: &[u8]) -> Result<()> {
+pub(crate) fn write_key_secure(path: &Path, key: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut f = fs::OpenOptions::new()
@@ -161,7 +207,7 @@ fn write_key_secure(path: &Path, key: &[u8]) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_key_secure(path: &Path, key: &[u8]) -> Result<()> {
+pub(crate) fn write_key_secure(path: &Path, key: &[u8]) -> Result<()> {
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
