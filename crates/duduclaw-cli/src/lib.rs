@@ -109,8 +109,7 @@ mod preset_cmd; // WP-6F: `duduclaw preset` — agent preset ("職務組合") CL
 mod isolation_policy_init;
 mod ptc;
 pub mod redaction_verify; // WP2: `duduclaw redaction verify` evidence report
-#[cfg(test)]
-mod redaction_leak_test; // RM-195 P11: loopback fake model; P12 owns CLI integration.
+mod redaction_leak_test; // RM-195 P11/P12: loopback fake model and isolated operator command.
 mod secaudit; // Code security audit MVP: intake + OSS scanner orchestration (`duduclaw secaudit`)
 mod service;
 pub mod weekly_report; // Per-agent weekly usage report
@@ -3773,6 +3772,23 @@ enum SessionCommands {
 
 #[derive(Subcommand)]
 enum RedactionCommands {
+    /// Capture a real WebChat turn using an isolated home and a loopback fake model.
+    LeakTest {
+        #[arg(long)]
+        agent: String,
+        /// Read-only built-in data tool (db_select, db_query, csv_read, xlsx_read).
+        #[arg(long)]
+        tool: String,
+        #[arg(long = "arg", value_name = "KEY=VALUE", value_parser = redaction_leak_test::parse_arg)]
+        args: Vec<String>,
+        #[arg(long)]
+        user_text: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Keep raw request captures next to --out; the temporary home is always removed.
+        #[arg(long, requires = "out")]
+        keep: bool,
+    },
     /// Run a file through the REAL redaction pipeline and emit an evidence
     /// report: every hit (masked original × rule id × token × category), plus
     /// a reversibility check that restores each token and asserts it round-trips.
@@ -4224,6 +4240,23 @@ pub fn entry_point_blocking() {
 
 pub async fn entry_point() {
     let cli = Cli::parse();
+    // Operator-only evidence commands must not initialize the real home's logs,
+    // vault, credentials or persistent CLI overrides.
+    if let Commands::Ops(OpsCommands::Redaction { command: RedactionCommands::LeakTest {
+        agent, tool, args, user_text, out, keep,
+    } }) = &cli.command {
+        if ai_session_guard::refuse_redaction_leak_test().is_err() {
+            eprintln!("redaction leak-test is unavailable inside an AI session");
+            std::process::exit(1);
+        }
+        let result = redaction_leak_test::run(agent.clone(), tool.clone(), args.clone(),
+            user_text.clone(), out.clone(), *keep).await;
+        if result.is_err() {
+            eprintln!("redaction leak-test failed; no sensitive diagnostics are printed");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Import must precede even CLI logging/OTLP and redaction initialization.
     // An explicit import environment never falls through to another command.
     let import_requested = std::env::var_os(duduclaw_gateway::migration_startup::IMPORT_ONLY_ENV).is_some();
@@ -5768,6 +5801,9 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         },
         Commands::Ops(OpsCommands::Audit(_)) => RemovedSpelling::Audit.exit(),
         Commands::Ops(OpsCommands::Redaction { command }) => match command {
+            RedactionCommands::LeakTest { agent, tool, args, user_text, out, keep } => {
+                redaction_leak_test::run(agent, tool, args, user_text, out, keep).await
+            }
             RedactionCommands::Verify {
                 as_deployed,
                 file,
