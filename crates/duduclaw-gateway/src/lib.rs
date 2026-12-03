@@ -30,6 +30,14 @@
 #![allow(clippy::sliced_string_as_bytes)]
 #![allow(clippy::if_same_then_else)]
 
+// Release builds embed only the build-time hex digests.
+mod source_fingerprints {
+    include!(concat!(env!("OUT_DIR"), "/source_fingerprints.rs"));
+}
+#[cfg(test)]
+#[path = "source_fingerprints.rs"]
+mod source_fingerprint_inputs;
+
 pub mod company_timezone_init;
 pub mod isolation_mcp;
 pub mod isolation_background;

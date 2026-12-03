@@ -32,18 +32,7 @@ fn valid_outcome_value(kind: &str, value: f64) -> bool {
 }
 
 fn estimator_code_digest() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            [
-                include_str!("causal_effect.rs"),
-                include_str!("causal_identify.rs"),
-                include_str!("causal_negative_control.rs"),
-            ]
-            .concat()
-            .as_bytes()
-        )
-    )
+    crate::source_fingerprints::CAUSAL_SHA256.to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

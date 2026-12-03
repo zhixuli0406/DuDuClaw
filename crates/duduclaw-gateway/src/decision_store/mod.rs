@@ -247,46 +247,6 @@ impl DecisionStore {
 
 }
 
-/// Every source file of this module, for the engine fingerprints that used to
-/// read `include_str!("decision_store.rs")` before the audit O6 file split.
-///
-/// The fingerprint's contract is "hash the whole store", so a file added under
-/// `decision_store/` MUST be added here too — otherwise a change to it would
-/// silently leave stored records looking current.
-pub(crate) const ENGINE_SOURCES: &[&str] = &[
-    include_str!("mod.rs"),
-    include_str!("assess.rs"),
-    include_str!("blob.rs"),
-    include_str!("dashboard.rs"),
-    include_str!("empirical.rs"),
-    include_str!("forecast.rs"),
-    include_str!("outcome.rs"),
-    include_str!("replay.rs"),
-    include_str!("retention.rs"),
-    include_str!("review.rs"),
-    include_str!("run.rs"),
-    include_str!("schema.rs"),
-    include_str!("score.rs"),
-    include_str!("shadow_policy.rs"),
-    include_str!("shadow_validate.rs"),
-    include_str!("sla_forecast.rs"),
-    include_str!("sla_score.rs"),
-    include_str!("snapshot.rs"),
-    include_str!("test_support.rs"),
-    include_str!("types.rs"),
-    include_str!("types_run.rs"),
-    include_str!("validation.rs"),
-    include_str!("tests/mod.rs"),
-    include_str!("tests/causal.rs"),
-    include_str!("tests/observed.rs"),
-    include_str!("tests/outcome.rs"),
-    include_str!("tests/replay.rs"),
-    include_str!("tests/shadow_forecast.rs"),
-    include_str!("tests/shadow_reserve.rs"),
-    include_str!("tests/shadow_screen.rs"),
-    include_str!("tests/shadow_window.rs"),
-    include_str!("tests/store_basics.rs"),
-];
 
 #[cfg(test)]
 mod test_support;

@@ -376,7 +376,18 @@ def main():
     if bool(args.bootstrap_root) != bool(args.bootstrap_root_signatures) or (args.bootstrap_root and not args.signing_key):
         parser.error("bootstrap inbox requires both root metadata files and the offline target signing key")
     if not args.skip_build:
-        subprocess.run(build_command(args.target, args.build_tool), cwd=ROOT, check=True)
+        build_env = os.environ.copy()
+        if args.target == "x86_64-unknown-linux-gnu":
+            rustflags = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+            if rustflags in build_env:
+                parser.error(f"{rustflags} is already set; unset it before building the Linux x64 release")
+            # Restrict all x64 release binaries in this single build; no workspace
+            # crate is a cdylib. With --target, target-scoped flags do not affect
+            # host build scripts/proc-macros. Cargo runs rustc/linker for workspace
+            # members from the workspace root, so the relative map path resolves.
+            # Cross.toml forwards this variable into cross's default container.
+            build_env[rustflags] = "-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map"
+        subprocess.run(build_command(args.target, args.build_tool), cwd=ROOT, check=True, env=build_env)
     if args.build_only:
         return
     binary_dir = release_binary_dir(args.target)

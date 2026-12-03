@@ -1,3 +1,11 @@
+// Release builds embed only the build-time hex digests.
+mod source_fingerprints {
+    include!(concat!(env!("OUT_DIR"), "/source_fingerprints.rs"));
+}
+#[cfg(test)]
+#[path = "source_fingerprints.rs"]
+mod source_fingerprint_inputs;
+
 mod isolation_io;
 // F6h: namespace write gate installed by the gateway (protected mode).
 pub mod label_gate;

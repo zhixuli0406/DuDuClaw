@@ -1,0 +1,2 @@
+# RM-230: the executable does not provide a dynamic symbol API.
+{ local: *; };

@@ -563,10 +563,7 @@ pub fn simulate_empirical_sensitivity(
     let replay_bytes = serde_json::to_vec(&(
         "support-empirical-splitmix64-v1",
         engine_code_sha256(),
-        format!(
-            "{:x}",
-            Sha256::digest(include_str!("decision_empirical.rs").as_bytes())
-        ),
+        crate::source_fingerprints::EMPIRICAL_SHA256.to_owned(),
         snapshot,
         model,
         baseline,

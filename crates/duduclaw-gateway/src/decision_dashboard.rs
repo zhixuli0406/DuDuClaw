@@ -661,14 +661,8 @@ impl DecisionStore {
         let simulation_engine_sha256 = crate::decision_sim::engine_code_sha256();
         let calibration_engine_sha256 = crate::decision_calibration::calibration_engine_sha256();
         let ticket_engine_sha256 = ticket_sla_label_engine_sha256();
-        let dashboard_source_sha256 = format!(
-            "{:x}",
-            Sha256::digest(include_str!("decision_dashboard.rs").as_bytes())
-        );
-        let import_source_sha256 = format!(
-            "{:x}",
-            Sha256::digest(include_str!("decision_operator_import.rs").as_bytes())
-        );
+        let dashboard_source_sha256 = crate::source_fingerprints::DASHBOARD_SHA256.to_owned();
+        let import_source_sha256 = crate::source_fingerprints::OPERATOR_IMPORT_SHA256.to_owned();
         let engineering_engine_sha256 = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(
@@ -871,14 +865,8 @@ impl DecisionStore {
         let simulation_engine_sha256 = crate::decision_sim::engine_code_sha256();
         let calibration_engine_sha256 = crate::decision_calibration::calibration_engine_sha256();
         let ticket_engine_sha256 = ticket_sla_label_engine_sha256();
-        let dashboard_source_sha256 = format!(
-            "{:x}",
-            Sha256::digest(include_str!("decision_dashboard.rs").as_bytes())
-        );
-        let synthetic_source_sha256 = format!(
-            "{:x}",
-            Sha256::digest(include_str!("decision_synthetic.rs").as_bytes())
-        );
+        let dashboard_source_sha256 = crate::source_fingerprints::DASHBOARD_SHA256.to_owned();
+        let synthetic_source_sha256 = crate::source_fingerprints::SYNTHETIC_SHA256.to_owned();
         let engineering_engine_sha256 = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(
@@ -1224,10 +1212,7 @@ impl DecisionStore {
             self.get_with_digest(scope, "event_run", &expected.baseline.replay_hash)?;
         let (stored_alternative, alternative_digest): (StoredEventRun, String) =
             self.get_with_digest(scope, "event_run", &expected.alternative.replay_hash)?;
-        let current_event_engine = format!(
-            "{:x}",
-            Sha256::digest(include_str!("decision_event.rs").as_bytes())
-        );
+        let current_event_engine = crate::source_fingerprints::EVENT_SHA256.to_owned();
         let valid_run = |run: &StoredEventRun, scenario_id: &str| {
             run.snapshot_id == snapshot_id
                 && run.model_version == model_version
