@@ -44,17 +44,17 @@ impl Scope {
 }
 
 fn scope_from_table(table: &toml::Table) -> (Scope, bool) {
-    let Some(section) = table.get("org_chart") else { return (Scope::Department, true); };
+    let Some(section) = table.get("org_chart") else { return (Scope::Own, false); };
     let Some(section) = section.as_table() else { return (Scope::Own, false); };
     match section.get("member_scope") {
-        None => (Scope::Department, true),
+        None => (Scope::Own, false),
         Some(value) => value.as_str().and_then(Scope::parse)
             .map(|scope| (scope, true)).unwrap_or((Scope::Own, false)),
     }
 }
 
 /// Missing/unreadable files and malformed values fail closed; a readable
-/// legacy config without the setting uses the department default.
+/// config without an explicit valid setting uses own with valid=false.
 pub(crate) fn org_chart_scope(home: &Path) -> (Scope, bool) {
     std::fs::read_to_string(home.join("config.toml")).ok()
         .and_then(|text| text.parse::<toml::Table>().ok())
@@ -71,6 +71,13 @@ fn settings_payload(home: &Path) -> Value {
 }
 
 async fn set_settings(home: &Path, db: Arc<UserDb>, ctx: &UserContext, params: &Value) -> Result<Value, String> {
+    set_settings_with_audit(home, db, ctx, params, crate::security_autopilot::try_audit_and_emit).await
+}
+
+async fn set_settings_with_audit(
+    home: &Path, db: Arc<UserDb>, ctx: &UserContext, params: &Value,
+    mut audit: impl FnMut(&Path, &duduclaw_security::audit::AuditEvent) -> Result<(), String>,
+) -> Result<Value, String> {
     acl::require_role(ctx, UserRole::Admin)?;
     crate::mfa::require_admin(&db, &ctx.user_id)?;
     let scope = params.get("member_scope").and_then(Value::as_str).and_then(Scope::parse)
@@ -93,9 +100,6 @@ async fn set_settings(home: &Path, db: Arc<UserDb>, ctx: &UserContext, params: &
         .as_table_mut().ok_or("組織圖設定區段格式錯誤。")?;
     section.insert("member_scope".into(), toml::Value::String(scope.as_str().into()));
     let hash = content_hash(&render_preserving(&original, &table)?);
-    let actor = ctx.user_id.clone();
-    super::config_commit::commit_org_chart_scope_table(home, expected.to_owned(), &table,
-        move || crate::mfa::require_admin(&db, &actor)).await?;
     let mut details = json!({"actor_user_id": ctx.user_id,
         "before": {"member_scope": before.as_str(), "valid": before_valid},
         "after": {"member_scope": scope.as_str(), "valid": true}});
@@ -103,10 +107,32 @@ async fn set_settings(home: &Path, db: Arc<UserDb>, ctx: &UserContext, params: &
         details["acknowledged_by"] = json!(ctx.user_id);
         details["acknowledged_at"] = json!(chrono::Utc::now().to_rfc3339());
     }
-    crate::security_autopilot::audit_and_emit(home,
-        &duduclaw_security::audit::AuditEvent::new("org_chart_settings_changed", "dashboard",
-            duduclaw_security::audit::Severity::Warning, details));
-    Ok(json!({"member_scope": scope.as_str(), "hash": hash}))
+    let change_id = uuid::Uuid::new_v4().to_string();
+    details["change_id"] = json!(change_id);
+    audit(home,
+        &duduclaw_security::audit::AuditEvent::new("org_chart_settings_change_intent", "dashboard",
+            duduclaw_security::audit::Severity::Warning, details.clone()))
+        .map_err(|_| "無法寫入變更意圖稽核，這次沒有變更。")?;
+    let actor = ctx.user_id.clone();
+    let result = super::config_commit::commit_org_chart_scope_table(home, expected.to_owned(), &table,
+        move || crate::mfa::require_admin(&db, &actor)).await;
+    details["committed"] = json!(result.is_ok());
+    let audit_result = audit(home,
+        &duduclaw_security::audit::AuditEvent::new(
+            if result.is_ok() { "org_chart_settings_changed" } else { "org_chart_settings_change_failed" },
+            "dashboard", duduclaw_security::audit::Severity::Warning, details));
+    result?;
+    Ok(settings_result(scope, hash, audit_result))
+}
+
+fn settings_result(scope: Scope, hash: String, audit_result: Result<(), String>) -> Value {
+    let mut result = json!({"member_scope": scope.as_str(), "hash": hash,
+        "audit_recorded": audit_result.is_ok()});
+    if audit_result.is_err() {
+        result["warning_code"] = json!("org_chart_audit_failed");
+        result["warning"] = json!("設定已儲存，但結果稽核寫入失敗，請通知管理員確認。");
+    }
+    result
 }
 
 impl MethodHandler {
@@ -145,7 +171,7 @@ mod tests {
         assert_eq!(settings_payload(home.path()), json!({"member_scope": "own", "valid": false, "hash": null}));
         for text in ["", "[gateway]\nport=18789\n", "[org_chart]\n"] {
             std::fs::write(&path, text).unwrap();
-            assert_eq!(org_chart_scope(home.path()), (Scope::Department, true));
+            assert_eq!(org_chart_scope(home.path()), (Scope::Own, false));
             assert_eq!(settings_payload(home.path())["hash"], content_hash(text));
         }
         for (value, scope) in [("own", Scope::Own), ("department", Scope::Department), ("company", Scope::Company)] {
@@ -219,6 +245,11 @@ mod tests {
         let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
         let event: Value = audit.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
             .find(|event| event["event_type"] == "org_chart_settings_changed").unwrap();
+        assert_eq!(result["audit_recorded"], true);
+        let intent: Value = audit.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["event_type"] == "org_chart_settings_change_intent").unwrap();
+        assert_eq!(intent["details"]["change_id"], event["details"]["change_id"]);
+        assert_eq!(event["details"]["committed"], true);
         assert_eq!(event["details"]["actor_user_id"], ctx.user_id);
         assert_eq!(event["details"]["acknowledged_by"], ctx.user_id);
         assert!(event["details"]["acknowledged_at"].as_str().is_some());
@@ -227,6 +258,46 @@ mod tests {
         // Narrowing does not need acknowledgement.
         let narrowed = set_settings(home.path(), db, &ctx, &json!({"member_scope": "own", "expected_hash": result["hash"]})).await.unwrap();
         assert_eq!(narrowed["member_scope"], "own");
+    }
+
+    #[tokio::test]
+    async fn org_chart_settings_intent_audit_failure_refuses_commit() {
+        let (home, db, ctx, _) = fixture().await;
+        let path = home.path().join("config.toml");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let audit_path = home.path().join("security_audit.jsonl");
+        if audit_path.exists() { std::fs::remove_file(&audit_path).unwrap(); }
+        std::fs::create_dir(audit_path).unwrap();
+        let result = set_settings(home.path(), db, &ctx,
+            &json!({"member_scope": "own", "expected_hash": content_hash(&original)})).await;
+        assert!(result.unwrap_err().contains("這次沒有變更"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn org_chart_settings_post_commit_audit_failure_is_explicit() {
+        let (home, db, ctx, _) = fixture().await;
+        let original = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        let mut calls = 0;
+        let result = set_settings_with_audit(home.path(), db, &ctx,
+            &json!({"member_scope": "own", "expected_hash": content_hash(&original)}),
+            |home, event| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(org_chart_scope(home), (Scope::Department, true));
+                    assert_eq!(event.event_type, "org_chart_settings_change_intent");
+                    crate::security_autopilot::try_audit_and_emit(home, event)
+                } else {
+                    assert_eq!(org_chart_scope(home), (Scope::Own, true));
+                    assert_eq!(event.event_type, "org_chart_settings_changed");
+                    Err("injected result audit failure".into())
+                }
+            }).await.unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result["member_scope"], "own");
+        assert_eq!(result["audit_recorded"], false);
+        assert_eq!(result["warning_code"], "org_chart_audit_failed");
+        assert!(result["warning"].as_str().unwrap().contains("設定已儲存"));
     }
 
     #[tokio::test]

@@ -23,54 +23,9 @@ fn chart_snapshot(home: &Path, ctx: &UserContext) -> Result<ChartSnapshot, Strin
     use crate::fs_safe::sqlite::{open_existing, Access};
     let mut conn = open_existing(home, "users.db", Access::ReadOnly)?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let mut people = org_chart::chart_people(&tx)?;
-    let caller = people.iter().find(|p| p.id == ctx.user_id).ok_or(PERMISSION_DENIED)?;
-    let (must_change, epoch): (bool, u64) = tx.query_row(
-        "SELECT must_change_password, credential_epoch FROM users WHERE id=?1",
-        [&ctx.user_id], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).map_err(|e| e.to_string())?;
-    if caller.status != duduclaw_auth::UserStatus::Active || must_change || epoch != ctx.credential_epoch {
-        return Err(PERMISSION_DENIED.into());
-    }
-    let mut live = ctx.clone();
-    live.role = caller.role;
-    live.agent_access.clear();
-    live.team_access.clear();
-    let department = caller.department.clone().filter(|d| !d.is_empty());
-    let (scope, scope_valid) = org_chart_scope(home);
-    let scope = if scope == Scope::Department && department.is_none() { Scope::Own } else { scope };
-    let mut visible: BTreeSet<String> = people.iter().filter(|p| live.is_admin()
-        || p.id == live.user_id || scope == Scope::Company
-        || (scope == Scope::Department && p.department.as_ref() == department.as_ref()))
-        .map(|p| p.id.clone()).collect();
-    if live.role == UserRole::Manager {
-        // Same bounded tree as users.my_team: offboarded people are absent,
-        // suspended managers relay reports, stray Employee parents do not.
-        let mut frontier = BTreeSet::from([live.user_id.clone()]);
-        let mut visited = frontier.clone();
-        for _ in 0..duduclaw_auth::org::MAX_ORG_DEPTH {
-            let children: Vec<_> = people.iter().filter(|p| !visited.contains(&p.id)
-                && p.manager_id.as_ref().is_some_and(|id| frontier.contains(id))).collect();
-            frontier.clear();
-            for child in children {
-                visible.insert(child.id.clone());
-                visited.insert(child.id.clone());
-                if child.role.at_least(UserRole::Manager) { frontier.insert(child.id.clone()); }
-            }
-            if frontier.is_empty() { break; }
-        }
-    }
-    people.retain(|p| visible.contains(&p.id));
-    let ids: Vec<_> = visible.iter().cloned().collect();
-    let people_stubs = org_chart::people_chain_stubs(&tx, &ids,
-        if scope == Scope::Own { 1 } else { duduclaw_auth::org::MAX_ORG_DEPTH })?;
-    let shown: BTreeSet<_> = ids.iter().chain(people_stubs.iter().map(|p| &p.id)).collect();
-    for person in &mut people {
-        person.is_self = person.id == live.user_id;
-        if person.manager_id.as_ref().is_some_and(|id| !shown.contains(id)) {
-            person.manager_id = None;
-        }
-    }
+    let (live, scope, scope_valid, department, people, people_stubs, visible) =
+        visible_people(home, ctx, &tx)?;
+    let mut live = live;
     let personal = org_chart::personal_owner_map(&tx)?;
     let avatars = org_chart::current_avatar_map(&tx)?;
     let created = org_chart::self_created_set(&tx)?;
@@ -102,11 +57,81 @@ fn chart_snapshot(home: &Path, ctx: &UserContext) -> Result<ChartSnapshot, Strin
         personal, avatars, self_created, responsible })
 }
 
-/// Only the count is added to users.me; no other person's data is returned.
-pub(super) fn org_people_count(home: &Path) -> Result<usize, String> {
-    let conn = crate::fs_safe::sqlite::open_existing(home, "users.db",
+type VisiblePeople = (UserContext, Scope, bool, Option<String>, Vec<ChartPerson>,
+    Vec<ChartPersonStub>, BTreeSet<String>);
+
+/// Shared authority and scope projection for org.chart and users.me.
+fn visible_people(home: &Path, ctx: &UserContext, tx: &rusqlite::Connection) -> Result<VisiblePeople, String> {
+    let people = org_chart::chart_people(&tx)?;
+    let caller = people.iter().find(|p| p.id == ctx.user_id).ok_or(PERMISSION_DENIED)?;
+    let (must_change, epoch): (bool, u64) = tx.query_row(
+        "SELECT must_change_password, credential_epoch FROM users WHERE id=?1",
+        [&ctx.user_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|e| e.to_string())?;
+    if caller.status != duduclaw_auth::UserStatus::Active || must_change || epoch != ctx.credential_epoch {
+        return Err(PERMISSION_DENIED.into());
+    }
+    let mut live = ctx.clone();
+    live.role = caller.role;
+    live.agent_access.clear();
+    live.team_access.clear();
+    let department = caller.department.clone().filter(|d| !d.is_empty());
+    let (scope, scope_valid) = org_chart_scope(home);
+    let scope = if scope == Scope::Department && department.is_none() { Scope::Own } else { scope };
+    let mut visible: BTreeSet<String> = people.iter().filter(|p| live.is_admin()
+        || p.id == live.user_id || scope == Scope::Company
+        || (scope == Scope::Department && p.department.as_ref() == department.as_ref()))
+        .map(|p| p.id.clone()).collect();
+    if live.role == UserRole::Manager {
+        // Only active managers relay active reports, bounded by MAX_ORG_DEPTH.
+        let mut frontier = BTreeSet::from([live.user_id.clone()]);
+        let mut visited = frontier.clone();
+        for _ in 0..duduclaw_auth::org::MAX_ORG_DEPTH {
+            let children: Vec<_> = people.iter().filter(|p| !visited.contains(&p.id)
+                && p.manager_id.as_ref().is_some_and(|id| frontier.contains(id))).collect();
+            frontier.clear();
+            for child in children {
+                visible.insert(child.id.clone());
+                visited.insert(child.id.clone());
+                if child.role.at_least(UserRole::Manager) { frontier.insert(child.id.clone()); }
+            }
+            if frontier.is_empty() { break; }
+        }
+    }
+    let ids: Vec<_> = visible.iter().cloned().collect();
+    let people_stubs = org_chart::people_chain_stubs_from_rows(&people, &ids,
+        if scope == Scope::Own { 1 } else { duduclaw_auth::org::MAX_ORG_DEPTH })?;
+    let shown: BTreeSet<_> = ids.iter().chain(people_stubs.iter().map(|p| &p.id)).collect();
+    let mut people: Vec<ChartPerson> = people.into_iter().filter(|p| visible.contains(&p.id))
+        .map(|p| ChartPerson { id: p.id, display_name: p.display_name, role: p.role,
+            department: p.department, manager_id: p.manager_id, is_self: false }).collect();
+    for person in &mut people {
+        person.is_self = person.id == live.user_id;
+        if person.manager_id.as_ref().is_some_and(|id| !shown.contains(id)) {
+            person.manager_id = None;
+        }
+    }
+    check_node_count(people.len() + people_stubs.len())?;
+    Ok((live, scope, scope_valid, department, people, people_stubs, visible))
+}
+
+/// Count full active people only, never ancestor stubs. Errors become null in users.me.
+pub(super) fn org_people_count(home: &Path, ctx: &UserContext) -> Result<usize, String> {
+    let mut conn = crate::fs_safe::sqlite::open_existing(home, "users.db",
         crate::fs_safe::sqlite::Access::ReadOnly)?;
-    org_chart::chart_people(&conn).map(|people| people.len())
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    visible_people(home, ctx, &tx).map(|(_, _, _, _, people, _, _)| people.len())
+}
+
+fn check_node_count(count: usize) -> Result<(), String> {
+    if count > org_chart::MAX_CHART_NODES { Err(org_chart::CHART_TOO_LARGE.into()) } else { Ok(()) }
+}
+
+fn chart_error(code: &str) -> WsFrame {
+    WsFrame::Response { id: String::new(), ok: false, payload: None,
+        error: Some(json!({"code": code, "message": if code == org_chart::CHART_TOO_LARGE {
+            "組織圖超過 2000 個節點，請縮小可見範圍後再試。"
+        } else { "組織圖暫時無法讀取，請稍後再試。" }})) }
 }
 
 impl MethodHandler {
@@ -120,6 +145,7 @@ impl MethodHandler {
         let (home, caller) = (self.home_dir.clone(), ctx.clone());
         let snapshot = match tokio::task::spawn_blocking(move || chart_snapshot(&home, &caller)).await {
             Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(error)) if error == org_chart::CHART_TOO_LARGE => return chart_error(org_chart::CHART_TOO_LARGE),
             _ => return WsFrame::error_response("", PERMISSION_DENIED),
         };
         let hidden = match self.personal_hidden_agents(&snapshot.ctx).await {
@@ -130,19 +156,27 @@ impl MethodHandler {
     }
 
     async fn org_chart_projection(&self, snapshot: ChartSnapshot, hidden: BTreeSet<String>) -> WsFrame {
-        let mut reg = match tokio::time::timeout(
-            std::time::Duration::from_millis(500), self.registry.write(),
-        ).await {
-            Ok(reg) => reg,
-            Err(_) => return WsFrame::error_response("", "Organization is temporarily unavailable"),
-        };
+        match tokio::time::timeout(std::time::Duration::from_millis(500),
+            self.org_chart_projection_bounded(snapshot, hidden)).await {
+            Ok(frame) => frame,
+            Err(_) => chart_error("org_chart_timeout"),
+        }
+    }
+
+    async fn org_chart_projection_bounded(&self, snapshot: ChartSnapshot, hidden: BTreeSet<String>) -> WsFrame {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut reg = self.registry.write().await;
         if reg.scan().await.is_err() {
             return WsFrame::error_response("", "Organization is temporarily unavailable");
         }
         let listed = reg.list();
+        // Bound projection work even when every input would be outside the caller's scope.
+        if check_node_count(listed.len()).is_err() { return chart_error(org_chart::CHART_TOO_LARGE); }
+        if std::time::Instant::now() >= deadline { return chart_error("org_chart_timeout"); }
         let ctx = &snapshot.ctx;
         let listable: HashMap<&str, _> = listed.iter()
             .filter(|a| a.config.agent.status.is_listable(false))
+            .filter(|_| std::time::Instant::now() < deadline)
             .filter(|a| ctx.is_admin() || !crate::machine_employee::requires_admin_for_id(
                 &self.home_dir, &a.config.agent.name,
             ))
@@ -160,7 +194,8 @@ impl MethodHandler {
         for name in &full {
             let mut cursor = *name;
             let mut seen = HashSet::new();
-            while seen.insert(cursor) {
+            for _ in 0..duduclaw_auth::org::MAX_ORG_DEPTH {
+                if !seen.insert(cursor) { break; }
                 let Some(agent) = listable.get(cursor) else { break; };
                 let parent = agent.config.agent.reports_to.as_str();
                 if !listable.contains_key(parent) { break; }
@@ -203,6 +238,11 @@ impl MethodHandler {
             if !cfg.department.is_empty() { departments.insert(cfg.department.clone()); }
             agents.push(row);
         }
+        if check_node_count(snapshot.people.len() + snapshot.people_stubs.len()
+            + agents.len() + agent_stubs.len() + departments.len()).is_err() {
+            return chart_error(org_chart::CHART_TOO_LARGE);
+        }
+        if std::time::Instant::now() >= deadline { return chart_error("org_chart_timeout"); }
         WsFrame::ok_response("", json!({
             "scope": if ctx.is_admin() { "admin" } else { snapshot.scope.as_str() },
             "scope_valid": snapshot.scope_valid,
@@ -360,11 +400,11 @@ macro_reflection = false
                 let value = payload(f.handler.handle("org.chart", json!({"scope":"company", "department":"other"}), &context(&f, who)).await);
                 assert_eq!(value["scope"], if who == "admin" { "admin" } else { scope });
                 assert_eq!(value["scope_valid"], true);
-                let all = &["admin", "manager", "employee", "peer", "report", "outside"][..];
+                let all = &["admin", "manager", "employee", "peer", "outside"][..];
                 let expected = match (who, scope) {
                     ("admin", _) | (_, "company") => all,
-                    ("manager", "own") => &["manager", "employee", "report"],
-                    ("manager", "department") => &["manager", "employee", "peer", "report"],
+                    ("manager", "own") => &["manager", "employee"],
+                    ("manager", "department") => &["manager", "employee", "peer"],
                     ("employee", "department") => &["manager", "employee", "peer"],
                     _ => &["employee"],
                 };
@@ -379,9 +419,9 @@ macro_reflection = false
                 assert_eq!(names(&value, "agents", "name"), expected_agents, "{who}/{scope}");
                 for row in value["people"].as_array().unwrap() {
                     assert_eq!(row.as_object().unwrap().keys().cloned().collect::<BTreeSet<_>>(),
-                        strings(&["id", "display_name", "role", "department", "manager_id", "status", "is_self"]));
+                        strings(&["id", "display_name", "role", "department", "manager_id", "is_self"]));
                     assert_eq!(row["is_self"], row["id"] == f.ids[who]);
-                    if row["id"] == f.ids["report"] { assert_eq!(row["status"], "suspended"); }
+                    assert!(row.get("status").is_none());
                 }
                 let visible = names(&value, "people", "id");
                 for row in value["people_stubs"].as_array().unwrap() {
@@ -424,7 +464,7 @@ macro_reflection = false
         assert_eq!(names(&value, "people", "display_name"), strings(&["peer"]));
         conn.execute("UPDATE users SET department='sales' WHERE id=?1", [&f.ids["peer"]]).unwrap();
         let path = f.home.path().join("config.toml");
-        for text in ["[broken", "[org_chart]\nmember_scope='everything'"] {
+        for text in ["", "[org_chart]\n", "[broken", "[org_chart]\nmember_scope='everything'"] {
             std::fs::write(&path, text).unwrap();
             let value = payload(f.handler.handle("org.chart", json!({}), &stale).await);
             assert_eq!(value["scope"], "own");
@@ -546,13 +586,85 @@ macro_reflection = false
     }
 
     #[tokio::test]
-    async fn org_chart_rpc_users_me_counts_active_and_suspended_only() {
+    async fn org_chart_rpc_users_me_count_matches_active_scoped_people() {
         let f = fixture().await;
-        assert_eq!(org_people_count(f.home.path()).unwrap(), 6);
-        // users.me itself intentionally includes the caller's existing profile.
+        for who in ["employee", "manager", "admin"] {
+            for scope in ["own", "department", "company"] {
+                set_scope(&f, scope);
+                let ctx = context(&f, who);
+                let chart = payload(f.handler.handle_org_chart(&ctx).await);
+                let expected = chart["people"].as_array().unwrap().len();
+                let count = match (who, scope) {
+                    ("admin", _) | (_, "company") => 5,
+                    (_, "department") => 3,
+                    ("manager", "own") => 2,
+                    _ => 1,
+                };
+                assert_eq!(expected, count);
+                assert_eq!(org_people_count(f.home.path(), &ctx).unwrap(), expected);
+                match f.handler.handle_users_me(&ctx).await {
+                    WsFrame::Response { ok: true, payload: Some(value), .. } => assert_eq!(value["org_people_count"], expected),
+                    other => panic!("expected users.me success: {other:?}"),
+                }
+            }
+        }
+        std::fs::write(f.home.path().join("config.toml"), "").unwrap();
+        assert_eq!(org_people_count(f.home.path(), &context(&f, "employee")).unwrap(), 1);
+        // Count failure is explicitly null while the user's existing profile remains usable.
+        let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+        conn.execute("UPDATE users SET role='unknown' WHERE id=?1", [&f.ids["peer"]]).unwrap();
         match f.handler.handle_users_me(&context(&f, "employee")).await {
-            WsFrame::Response { ok: true, payload: Some(value), .. } => assert_eq!(value["org_people_count"], 6),
+            WsFrame::Response { ok: true, payload: Some(value), .. } => assert!(value["org_people_count"].is_null()),
             other => panic!("expected users.me success: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn org_chart_rpc_suspended_manager_is_not_an_ancestor_stub() {
+        let f = fixture().await;
+        set_scope(&f, "own");
+        let ctx = context(&f, "employee");
+        let conn = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+        conn.execute("UPDATE users SET status='suspended' WHERE id=?1", [&f.ids["manager"]]).unwrap();
+        let chart = payload(f.handler.handle_org_chart(&ctx).await);
+        assert!(chart["people_stubs"].as_array().unwrap().is_empty());
+        assert!(chart["people"][0]["manager_id"].is_null());
+        assert_eq!(org_people_count(f.home.path(), &ctx).unwrap(), 1);
+    }
+
+    #[test]
+    fn org_chart_rpc_node_limit_has_a_stable_error_code() {
+        assert!(check_node_count(2000).is_ok());
+        assert_eq!(check_node_count(2001).unwrap_err(), org_chart::CHART_TOO_LARGE);
+        match chart_error(org_chart::CHART_TOO_LARGE) {
+            WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error["code"], "org_chart_too_large"),
+            other => panic!("expected limit error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn org_chart_rpc_ai_ancestors_stop_at_max_depth() {
+        let f = fixture().await;
+        set_scope(&f, "own");
+        for n in 0..12 {
+            seed_agent(f.home.path(), &format!("chain-{n}"), "other", &format!("chain-{}", n + 1));
+        }
+        f.db.bind_agent(&f.ids["employee"], "chain-0", AccessLevel::Viewer).unwrap();
+        let chart = payload(f.handler.handle_org_chart(&context(&f, "employee")).await);
+        let stubs = names(&chart, "agent_stubs", "name");
+        assert!(stubs.contains("chain-8"));
+        assert!(!stubs.contains("chain-9"));
+    }
+
+    #[tokio::test]
+    async fn org_chart_rpc_registry_lock_obeys_projection_timeout() {
+        let f = fixture().await;
+        let snapshot = chart_snapshot(f.home.path(), &context(&f, "employee")).unwrap();
+        let _lock = f.handler.registry.write().await;
+        let frame = f.handler.org_chart_projection(snapshot, BTreeSet::new()).await;
+        match frame {
+            WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error["code"], "org_chart_timeout"),
+            other => panic!("expected timeout: {other:?}"),
         }
     }
 }

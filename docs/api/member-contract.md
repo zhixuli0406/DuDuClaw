@@ -131,10 +131,25 @@ not the `brand_revision_only` projection.
 Setting an avatar remains an Admin operation. A member with an assigned avatar
 cannot use `users.set_primary_agent` to replace it.
 
+`users.me.org_people_count` is a number or `null`: it counts the full active
+people visible to the caller using the same effective scope and live identity
+as `org.chart`, excluding ancestor stubs. A read/projection error returns `null`.
+Missing or invalid chart settings narrow visibility to `own` (`scope_valid=false`);
+only an explicit valid `[org_chart].member_scope` opts in to broader visibility.
+Managers also see their active reporting tree, up to eight levels. Non-active
+accounts never appear or relay ancestor stubs. People have six structural fields
+and do not expose account `status`.
+
+`org.chart` caps all response nodes (people, AI employees, stubs and departments)
+at 2000. Its input snapshots also cap active people and registry entries at 2000.
+Exceeding a cap returns `org_chart_too_large` with no partial result. People and AI
+ancestor walks stop at eight levels; the registry lock, scan and projection share
+a 500 ms budget (`org_chart_timeout`).
+
 <!-- member-contract-methods:start -->
 | Method | Kind | Purpose | Key response fields | Since |
 |---|---|---|---|---|
-| `users.me` | Read | Read the signed-in account and direct bindings | `user`, `bindings`, `email_setup` | 1.85.0 |
+| `users.me` | Read | Read the signed-in account and direct bindings | `user`, `bindings`, `email_setup`, `dept_grants`, `org_people_count` | 1.85.0 |
 | `about.get` | Read | Read product and vendor information | `product_name`, `vendor`, `version`, `tier`, `brand_revision` | 1.85.0 |
 | `onboarding.get` | Read | Read personal first-login progress | `enabled`, `dismissed`, `password_done`, `steps`, `examples` | 1.85.0 |
 | `onboarding.update` | Write | Update personal first-login progress | — | 1.85.0 |

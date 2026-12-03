@@ -115,8 +115,9 @@ paths:
         enterprise_edition_required. Parameters cannot widen the scope.
 
         [org_chart].member_scope selects own, department or company. A readable
-        config without this setting defaults to department; unreadable or
-        invalid config narrows to own with scope_valid=false. Admin sees all
+        config without this setting defaults to own with scope_valid=false;
+        unreadable or invalid config also narrows to own. Only an explicit valid
+        value has scope_valid=true; an Admin must opt in to department/company. Admin sees all
         eligible people and listable AI employees with scope=admin.
         Identity, department and direct bindings are re-read from users.db.
         Missing, inactive or unreadable identity/authority refuses access.
@@ -124,9 +125,11 @@ paths:
         own includes the caller and a direct-manager stub. department adds
         people with the caller's exact non-empty department and ancestor stubs
         up to eight levels; no department behaves as own. company includes all
-        active and suspended people. Managers additionally see their reporting
-        tree, at most eight levels down, as in users.my_team. Offboarded people
-        are omitted. People expose only the seven documented fields, never
+        active people. Managers additionally see their active reporting tree,
+        at most eight levels down. Non-active people (including suspended,
+        offboarded, unknown and null statuses) are omitted and terminate ancestor
+        and reporting-tree walks. People expose only the six documented fields,
+        without account status, never
         email, login, credentials, invitation, avatar pointer or binding details.
 
         own AI rows require a direct Viewer-or-higher binding or ownership of
@@ -136,8 +139,13 @@ paths:
         Personal employees owned by someone else never become full rows, even
         for Admin; they can appear only as ancestor stubs. Machine-operation
         employees requiring Admin are omitted entirely for other roles.
-        AI ancestors outside scope contain only name and role. Unavailable
-        registry locks (500 ms timeout) or scans refuse rather than use stale rows.
+        AI ancestors outside scope contain only name and role, up to eight levels.
+        The registry lock, scan and projection share a 500 ms budget; expiry
+        returns org_chart_timeout. Scan failures refuse rather than use stale rows.
+        Responses have at most 2000 nodes in total (people, people_stubs, agents,
+        agent_stubs and departments). Input snapshots are also capped at 2000
+        active people and 2000 registry entries; exceeding any cap returns
+        org_chart_too_large, with no partial chart. Ancestors use a prebuilt map.
 
         kind precedence is current valid avatar, undeleted self_created,
         personal, then shared. owner_user_id is present only for the first
@@ -147,9 +155,18 @@ paths:
         people/agents. Parent references that have no visible node are cleared.
         This chart grants no access to conversations, settings or actions.
 
-        users.me also exposes org_people_count: the number of active plus
-        suspended people (no other member data). An unavailable initialized
-        user store refuses that read; an installation without a user DB returns 0.
+        users.me also exposes org_people_count: the number of full active people
+        visible to this caller under the same effective scope as org.chart,
+        excluding ancestor stubs. Any identity, database or projection
+        error returns null for this field; unreadable settings use the same own
+        fallback as org.chart. No other member data is included in the count.
+
+        org.chart_settings.set records a durable change-intent audit before
+        committing the setting and a correlated result audit afterwards.
+        Intent audit failure refuses the change. If the setting was committed but
+        the result audit fails, the success payload explicitly includes
+        audit_recorded=false, warning_code=org_chart_audit_failed and warning;
+        otherwise audit_recorded=true. Do not retry blindly after this warning.
       requestBody:
         required: false
         content:
@@ -182,14 +199,13 @@ paths:
                     items:
                       type: object
                       additionalProperties: false
-                      required: [id, display_name, role, department, manager_id, status, is_self]
+                      required: [id, display_name, role, department, manager_id, is_self]
                       properties:
                         id: {type: string}
                         display_name: {type: string}
                         role: {type: string, enum: [employee, manager, admin]}
                         department: {type: [string, 'null']}
                         manager_id: {type: [string, 'null']}
-                        status: {type: string, enum: [active, suspended]}
                         is_self: {type: boolean}
                   people_stubs:
                     type: array

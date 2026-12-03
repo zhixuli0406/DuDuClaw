@@ -847,8 +847,9 @@ impl MethodHandler {
             )).await.unwrap_or(false)
         } else { false };
         let home = self.home_dir.clone();
+        let org_caller = ctx.clone();
         let org_people_count = match tokio::task::spawn_blocking(move ||
-            super::org_chart_rpc::org_people_count(&home)).await {
+            super::org_chart_rpc::org_people_count(&home, &org_caller)).await {
             Ok(Ok(count)) => Some(count),
             Ok(Err(error)) => {
                 tracing::warn!(error = %error, "unable to read organization people count for users.me");

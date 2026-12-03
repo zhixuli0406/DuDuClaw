@@ -18,22 +18,24 @@ fn fixture() -> Connection {
 }
 
 #[test]
-fn org_chart_people_projection_has_exactly_seven_fields_and_no_email() {
+fn org_chart_people_projection_has_exactly_six_fields_and_no_status_or_email() {
     let conn = fixture();
     let people = chart_people(&conn).unwrap();
-    assert_eq!(people.len(), 2);
+    assert_eq!(people.len(), 1);
     assert!(!people.iter().any(|p| p.id == "gone"));
-    assert_eq!(people[0].status, UserStatus::Suspended);
+    assert!(!people.iter().any(|p| p.id == "boss"));
     let person = people.iter().find(|p| p.id == "self").unwrap();
     assert_eq!(person.display_name, "本人🐾");
     assert_eq!(person.department.as_deref(), Some("sales"));
     assert_eq!(person.manager_id.as_deref(), Some("boss"));
-    assert!(!person.is_self);
-    let value = serde_json::to_value(person).unwrap();
+
+    let dto = ChartPerson { id: person.id.clone(), display_name: person.display_name.clone(),
+        role: person.role, department: person.department.clone(), manager_id: person.manager_id.clone(), is_self: true };
+    let value = serde_json::to_value(&dto).unwrap();
     let keys: BTreeSet<_> = value.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, BTreeSet::from(["id", "display_name", "role", "department", "manager_id", "status", "is_self"]));
-    assert!(!serde_json::to_string(&people).unwrap().contains("email"));
-    assert!(!serde_json::to_string(&people).unwrap().contains("@test.invalid"));
+    assert_eq!(keys, BTreeSet::from(["id", "display_name", "role", "department", "manager_id", "is_self"]));
+    assert!(!serde_json::to_string(&dto).unwrap().contains("email"));
+    assert!(!serde_json::to_string(&dto).unwrap().contains("@test.invalid"));
 }
 
 #[test]
@@ -69,6 +71,8 @@ fn org_chart_chain_projects_only_out_of_scope_ancestors() {
     let conn = fixture();
     let ids = vec!["self".into()];
     assert!(people_chain_stubs(&conn, &ids, 0).unwrap().is_empty());
+    assert!(people_chain_stubs(&conn, &ids, 8).unwrap().is_empty());
+    conn.execute_batch("UPDATE users SET status='active' WHERE id='boss'").unwrap();
     let stubs = people_chain_stubs(&conn, &ids, 1).unwrap();
     assert_eq!(stubs, vec![ChartPersonStub { id: "boss".into(), display_name: "主管".into(), role: UserRole::Manager }]);
     let value = serde_json::to_value(&stubs[0]).unwrap();
@@ -93,7 +97,7 @@ fn org_chart_hand_written_cycles_stop_at_eight_levels() {
     assert_eq!(stubs[0].id, "u01");
     assert_eq!(stubs[7].id, "u08");
     assert_eq!(people_chain_stubs(&conn, &["u00".into()], u8::MAX).unwrap(), stubs);
-    conn.execute_batch("UPDATE users SET manager_user_id='self' WHERE id='boss'").unwrap();
+    conn.execute_batch("UPDATE users SET status='active', manager_user_id='self' WHERE id='boss'").unwrap();
     assert_eq!(people_chain_stubs(&conn, &["self".into()], 8).unwrap().len(), 1);
 }
 
@@ -115,9 +119,8 @@ fn org_chart_unreadable_state_fails_closed() {
     conn.execute_batch("DROP TABLE member_self_created_agents").unwrap();
     assert!(self_created_set(&conn).is_err());
     for mutation in [
-        "UPDATE users SET role='unknown' WHERE id='boss'",
-        "UPDATE users SET status='unknown' WHERE id='boss'",
-        "UPDATE users SET display_name=NULL WHERE id='boss'",
+        "UPDATE users SET role='unknown' WHERE id='self'",
+        "UPDATE users SET display_name=NULL WHERE id='self'",
     ] {
         let conn = fixture();
         conn.execute_batch(mutation).unwrap();
@@ -127,14 +130,26 @@ fn org_chart_unreadable_state_fails_closed() {
 }
 
 #[test]
-fn org_chart_null_legacy_status_defaults_to_active() {
-    let conn = fixture();
-    conn.execute("UPDATE users SET status=NULL WHERE id='boss'", []).unwrap();
-    let people = chart_people(&conn).unwrap();
-    assert_eq!(people.iter().find(|p| p.id == "boss").unwrap().status, UserStatus::Active);
-    let stubs = people_chain_stubs(&conn, &["self".into()], 1).unwrap();
-    assert_eq!(stubs.len(), 1);
-    assert_eq!(stubs[0].id, "boss");
-    conn.execute("UPDATE users SET status='unknown' WHERE id='boss'", []).unwrap();
-    assert!(chart_people(&conn).is_err());
+fn org_chart_non_active_status_never_projects_or_relays_ancestors() {
+    for status in [None, Some("suspended"), Some("offboarded"), Some("unknown")] {
+        let conn = fixture();
+        conn.execute("UPDATE users SET status=?1 WHERE id='boss'", [status]).unwrap();
+        let people = chart_people(&conn).unwrap();
+        assert_eq!(people.len(), 1);
+        assert!(people_chain_stubs(&conn, &["self".into()], 8).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn org_chart_people_limit_refuses_instead_of_truncating() {
+    let mut conn = fixture();
+    let tx = conn.transaction().unwrap();
+    for n in 0..MAX_CHART_NODES {
+        tx.execute("INSERT INTO users(id, display_name, role, status) VALUES(?1, ?1, 'employee', 'active')",
+            [format!("person-{n}")]).unwrap();
+    }
+    assert_eq!(chart_people(&tx).unwrap_err(), CHART_TOO_LARGE);
+    assert_eq!(people_chain_stubs(&tx, &["self".into()], 8).unwrap_err(), CHART_TOO_LARGE);
+    tx.execute("DELETE FROM users WHERE id='person-0'", []).unwrap();
+    assert_eq!(chart_people(&tx).unwrap().len(), MAX_CHART_NODES);
 }

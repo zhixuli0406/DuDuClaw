@@ -31,7 +31,7 @@ pub const MEMBER_CONTRACT_METHODS: &[MemberContractMethod] = &[
         name: "users.me", since: "1.85.0", kind: MemberContractKind::Read,
         summary_en: "Read the signed-in account and direct bindings",
         // Department grants are always empty for member-key authentication.
-        key_fields: &["user", "bindings", "email_setup", "dept_grants"],
+        key_fields: &["user", "bindings", "email_setup", "dept_grants", "org_people_count"],
     },
     MemberContractMethod {
         name: "about.get", since: "1.85.0", kind: MemberContractKind::Read,

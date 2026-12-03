@@ -8,13 +8,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::models::{UserRole, UserStatus};
 use crate::org::MAX_ORG_DEPTH;
 
-/// The complete person projection: no email, credentials or binding details.
+pub const MAX_CHART_NODES: usize = 2000;
+pub const CHART_TOO_LARGE: &str = "org_chart_too_large";
+
+/// Internal database row; never serialized into a member response.
+#[derive(Debug, Clone)]
+pub struct ChartPersonRow {
+    pub id: String,
+    pub display_name: String,
+    pub role: UserRole,
+    pub department: Option<String>,
+    pub manager_id: Option<String>,
+    pub status: UserStatus,
+}
+
+/// Public person projection: no account status or private account details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChartPerson {
     pub id: String,
@@ -22,7 +36,6 @@ pub struct ChartPerson {
     pub role: UserRole,
     pub department: Option<String>,
     pub manager_id: Option<String>,
-    pub status: UserStatus,
     /// Initially false; the authorized caller marks its own id after filtering.
     pub is_self: bool,
 }
@@ -35,21 +48,23 @@ pub struct ChartPersonStub {
     pub role: UserRole,
 }
 
-/// All non-offboarded people; scope selection belongs to the chart RPC.
-/// Unknown roles/statuses and unreadable rows fail the entire read closed.
-pub fn chart_people(conn: &Connection) -> Result<Vec<ChartPerson>, String> {
+/// Active people only; scope selection belongs to the chart RPC.
+/// Non-active statuses are excluded; malformed active rows fail the read closed.
+pub fn chart_people(conn: &Connection) -> Result<Vec<ChartPersonRow>, String> {
     let mut stmt = conn.prepare("SELECT id, display_name, role, department,
-        manager_user_id, COALESCE(status, 'active') FROM users WHERE status <> 'offboarded' OR status IS NULL
-        ORDER BY id").map_err(|e| e.to_string())?;
+        manager_user_id, status FROM users WHERE status = 'active'
+        ORDER BY id LIMIT 2001").map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| Ok((
         r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
         r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?,
     ))).map_err(|e| e.to_string())?;
-    rows.map(|row| {
+    let people: Vec<_> = rows.map(|row| {
         let (id, display_name, role, department, manager_id, status) = row.map_err(|e| e.to_string())?;
-        Ok(ChartPerson { id, display_name, role: role.parse()?, department, manager_id,
-            status: status.parse()?, is_self: false })
-    }).collect()
+        Ok(ChartPersonRow { id, display_name, role: role.parse()?, department, manager_id,
+            status: status.parse()? })
+    }).collect::<Result<_, String>>()?;
+    if people.len() > MAX_CHART_NODES { return Err(CHART_TOO_LARGE.into()); }
+    Ok(people)
 }
 
 /// Agent name -> Personal owner id, in every runtime mode. These ids are
@@ -95,35 +110,40 @@ pub fn self_created_set(conn: &Connection) -> Result<BTreeSet<String>, String> {
 
 /// Follow the ancestors of already-authorized person ids, excluding those ids
 /// from the result. Use depth 1 for own scope's direct manager, MAX_ORG_DEPTH
-/// for department scope; larger requests are capped at 8. Missing/offboarded
+/// for department scope; larger requests are capped at 8. Missing/non-active
 /// ancestors terminate a branch. Cycles terminate without repeating a person.
 pub fn people_chain_stubs(
     conn: &Connection,
     ids: &[String],
     depth: u8,
 ) -> Result<Vec<ChartPersonStub>, String> {
+    let people = chart_people(conn)?;
+    people_chain_stubs_from_rows(&people, ids, depth)
+}
+
+/// Walk a single prebuilt active-person map, with no per-person SQL queries.
+pub fn people_chain_stubs_from_rows(
+    people: &[ChartPersonRow], ids: &[String], depth: u8,
+) -> Result<Vec<ChartPersonStub>, String> {
+    if people.len() > MAX_CHART_NODES || ids.len() > MAX_CHART_NODES {
+        return Err(CHART_TOO_LARGE.into());
+    }
+    let parents: BTreeMap<_, _> = people.iter().filter(|p| p.status == UserStatus::Active)
+        .map(|p| (p.id.as_str(), p)).collect();
     let visible: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
     let mut stubs = BTreeMap::new();
-    let mut stmt = conn.prepare("SELECT display_name, role, manager_user_id, COALESCE(status, 'active') FROM users
-        WHERE id = ?1").map_err(|e| e.to_string())?;
     for id in ids {
-        let mut next = Some(id.clone());
+        let mut next = Some(id.as_str());
         let mut visited = BTreeSet::new();
         for level in 0..=depth.min(MAX_ORG_DEPTH) {
             let Some(current) = next.take() else { break; };
-            if !visited.insert(current.clone()) { break; }
-            let row = stmt.query_row([&current], |r| Ok((
-                r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?,
-            ))).optional().map_err(|e| e.to_string())?;
-            let Some((display_name, role, manager, status)) = row else { break; };
-            let status: UserStatus = status.parse()?;
-            if status == UserStatus::Offboarded { break; }
-            let role = role.parse()?;
-            if level > 0 && !visible.contains(current.as_str()) {
-                stubs.insert(current.clone(), ChartPersonStub { id: current, display_name, role });
+            if !visited.insert(current) { break; }
+            let Some(person) = parents.get(current) else { break; };
+            if level > 0 && !visible.contains(current) {
+                stubs.insert(current, ChartPersonStub { id: person.id.clone(),
+                    display_name: person.display_name.clone(), role: person.role });
             }
-            next = manager;
+            next = person.manager_id.as_deref();
         }
     }
     Ok(stubs.into_values().collect())

@@ -179,6 +179,14 @@ pub fn audit_and_emit(home_dir: &std::path::Path, event: &AuditEvent) {
     );
 }
 
+/// Strict audit path for security-sensitive mutations. Emit only after durable audit.
+pub fn try_audit_and_emit(home_dir: &std::path::Path, event: &AuditEvent) -> Result<(), String> {
+    duduclaw_security::audit::try_append_audit_event(home_dir, event)?;
+    emit_security_autopilot_event(&event.severity, &event.event_type,
+        Some(event.agent_id.as_str()), SOURCE_AUDIT);
+    Ok(())
+}
+
 /// Severity `log_injection_detected` itself computes (`blocked` ⇒ Critical,
 /// else Warning) — duplicated here (not imported; the audit crate doesn't
 /// expose it standalone) so [`emit_injection_detected`]'s bus severity is
