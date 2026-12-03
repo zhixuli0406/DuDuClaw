@@ -171,6 +171,34 @@ pub fn member_policy(db: &UserDb) -> Result<MemberLinkPolicy> {
     read_member_policy(&db.conn())
 }
 
+/// Revoke a user's self-linked identities inside the caller's write transaction.
+/// Provenance alone is sufficient, including legacy or damaged proof fields.
+/// Returns whether bindings were removed (and their session epoch bumped once).
+pub(crate) fn revoke_member_self_links(conn: &Connection, user: &str) -> Result<bool> {
+    let identities = {
+        let mut stmt = conn.prepare("SELECT channel,channel_user_id FROM channel_identities
+            WHERE user_id=?1 AND proof_method='chat_handshake'").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (channel, principal) in &identities {
+        let deleted = conn.execute("DELETE FROM channel_identities
+            WHERE user_id=?1 AND channel=?2 AND channel_user_id=?3 AND proof_method='chat_handshake'",
+            params![user, channel, principal]).map_err(|e| e.to_string())?;
+        if deleted != 1 { return Err(DENIED.into()); }
+    }
+    if identities.is_empty() {
+        // Pending links must also be rejected when no binding has completed yet.
+        conn.execute("UPDATE chat_link_handshakes SET status='rejected'
+            WHERE user_id=?1 AND status IN ('waiting','matched')", [user]).map_err(|e| e.to_string())?;
+        return Ok(false);
+    }
+    let channels: Vec<_> = identities.iter().map(|(c, p)| (c.as_str(), p.as_str())).collect();
+    crate::otp::revoke_channels_authority(conn, user, &channels)?;
+    Ok(true)
+}
+
 /// Only a gateway-authenticated Admin JWT may call this. Recheck the actor and
 /// credential epoch in the transaction; persist the policy and activity together.
 pub fn set_member_policy(db: &UserDb, actor: &str, credential_epoch: u64,
@@ -190,38 +218,15 @@ pub fn set_member_policy(db: &UserDb, actor: &str, credential_epoch: u64,
             if enabled { Some(now) } else { None }]).map_err(|e| e.to_string())?;
     let mut revoked_user_ids = Vec::new();
     if !enabled {
-        // chat_handshake is durable provenance written by confirm, including
-        // pre-proof_id rows. Do not require complete/valid proof fields: even a
-        // damaged handshake proof must lose its login binding on disable.
-        let mut members = std::collections::BTreeMap::<String, Vec<(String, String)>>::new();
-        {
-            let mut stmt = tx.prepare("SELECT i.user_id,i.channel,i.channel_user_id
-                FROM channel_identities i JOIN users u ON u.id=i.user_id
-                WHERE i.proof_method='chat_handshake' AND u.role != 'admin'")
+        let members = {
+            let mut stmt = tx.prepare("SELECT id FROM users WHERE role != 'admin'")
                 .map_err(|e| e.to_string())?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?;
-            for row in rows {
-                let (user, channel, principal) = row.map_err(|e| e.to_string())?;
-                members.entry(user).or_default().push((channel, principal));
-            }
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        for user in members {
+            if revoke_member_self_links(&tx, &user)? { revoked_user_ids.push(user); }
         }
-        for (user, identities) in members {
-            for (channel, principal) in &identities {
-                let deleted = tx.execute("DELETE FROM channel_identities
-                    WHERE user_id=?1 AND channel=?2 AND channel_user_id=?3 AND proof_method='chat_handshake'",
-                    params![user, channel, principal]).map_err(|e| e.to_string())?;
-                if deleted != 1 { return Err(DENIED.into()); }
-            }
-            let channels: Vec<_> = identities.iter().map(|(c, p)| (c.as_str(), p.as_str())).collect();
-            crate::otp::revoke_channels_authority(&tx, &user, &channels)?;
-            revoked_user_ids.push(user);
-        }
-        // Re-enabling must not resurrect a code issued under the old permission.
-        tx.execute("UPDATE chat_link_handshakes SET status='rejected'
-            WHERE status IN ('waiting','matched') AND user_id NOT IN
-            (SELECT id FROM users WHERE role='admin')", [])
-            .map_err(|e| e.to_string())?;
     }
     let after = read_member_policy(&tx)?;
     if after.enabled != enabled || after.revision != revision { return Err(DENIED.into()); }

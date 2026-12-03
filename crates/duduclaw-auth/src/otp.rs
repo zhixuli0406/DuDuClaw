@@ -773,6 +773,18 @@ impl UserDb {
         let mut connection = self.conn();
         let conn = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| OtpError::Internal)?;
         if code_ok {
+            // Recheck current authority under the consume write lock. A challenge
+            // issued before a policy/role change cannot retain self-link access.
+            let member_self_linked: bool = conn.query_row("SELECT EXISTS(
+                SELECT 1 FROM otp_challenges o JOIN channel_identities i
+                    ON i.user_id=o.user_id AND i.channel=o.channel AND i.channel_user_id=o.channel_user_id
+                JOIN users u ON u.id=i.user_id
+                WHERE o.id=?1 AND i.proof_method='chat_handshake' AND u.role != 'admin')",
+                [challenge_id], |r| r.get(0)).map_err(|_| OtpError::Internal)?;
+            if member_self_linked
+                && !crate::chat_link::read_member_policy(&conn).is_ok_and(|policy| policy.enabled) {
+                return Err(OtpError::Consumed);
+            }
             // Atomic compare-and-swap consume (Haiku review #1): guard on
             // `consumed = 0` so two concurrent verifications on the pooled
             // connections cannot both succeed — exactly one UPDATE flips the row.
@@ -966,6 +978,34 @@ mod tests {
     fn make_user(db: &UserDb) -> User {
         db.create_user("boss@example.com", "Boss", "pw-unused-123456", UserRole::Admin)
             .unwrap()
+    }
+
+    #[test]
+    fn otp_consume_rechecks_current_role_and_member_policy() {
+        for unreadable in [false, true] {
+            for (self_linked, demoted) in [(true, true), (true, false), (false, true)] {
+                let (db, _path) = db();
+                let user = make_user(&db);
+                db.bind_channel_identity(&user.id, "telegram", "123", true).unwrap();
+                if self_linked {
+                    // Legacy proof provenance also requires the policy gate.
+                    db.conn().execute("UPDATE channel_identities SET proof_method='chat_handshake'
+                        WHERE user_id=?1", [&user.id]).unwrap();
+                }
+                let challenge = db.request_otp(&user.email).unwrap().unwrap();
+                // Bypass the role writer to simulate an old surviving binding.
+                if demoted {
+                    db.conn().execute("UPDATE users SET role='employee' WHERE id=?1", [&user.id]).unwrap();
+                }
+                if unreadable { db.conn().execute("DROP TABLE chat_link_policy", []).unwrap(); }
+                let result = db.verify_otp(&challenge.challenge_id, &challenge.code);
+                let denied = self_linked && demoted;
+                assert_eq!(result.is_err(), denied);
+                let consumed: bool = db.conn().query_row("SELECT consumed FROM otp_challenges WHERE id=?1",
+                    [&challenge.challenge_id], |r| r.get(0)).unwrap();
+                assert_eq!(consumed, !denied);
+            }
+        }
     }
 
     #[test]

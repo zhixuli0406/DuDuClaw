@@ -504,3 +504,35 @@ async fn chat_link_policy_disable_retires_receipts_and_survives_cleanup_failure(
         f.pending().await;
     }
 }
+
+#[tokio::test]
+async fn chat_link_admin_demotion_retires_receipts_and_survives_cleanup_failure() {
+    use crate::approval::{chat_admin::receipts, owner_confirm::press::tests::PressFixture};
+    for fail_cleanup in [false, true] {
+        let f = PressFixture::new("telegram").await;
+        let home = f.f.home.path();
+        let db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
+        let actor = db.create_user("admin@example.test", "Admin", "test-password", UserRole::Admin).unwrap();
+        let admin = db.live_user_context(&actor.id).unwrap().unwrap();
+        db.update_user(&f.f.uid, None, Some(UserRole::Admin), None).unwrap();
+        let handler = MethodHandler::new(home.to_path_buf()).await;
+        handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"))).await;
+        if fail_cleanup {
+            f.f.broker.store.conn.lock().await.execute_batch("CREATE TRIGGER fail_retirement BEFORE UPDATE ON chat_admin_cards
+                WHEN NEW.status='retired' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
+        }
+        let updated = payload(handler.handle_users_update(
+            json!({"user_id":f.f.uid,"role":"employee"}), &admin).await);
+        assert_eq!(updated["status"], "updated");
+        assert!(!chat_link::member_policy(&db).unwrap().enabled);
+        assert!(db.channel_identities_for_user(&f.f.uid).unwrap().is_empty());
+        if fail_cleanup {
+            f.f.broker.store.conn.lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
+        }
+        let receipt = receipts::owner_in_connection(&*f.f.broker.store.conn.lock().await, &f.receipt.card_id).unwrap();
+        assert_eq!(receipt.status, if fail_cleanup { "live" } else { "retired" });
+        // The same live card cannot authorize a decision when cleanup failed.
+        assert!(f.press("ok").await.refused_reason.is_some());
+        f.pending().await;
+    }
+}

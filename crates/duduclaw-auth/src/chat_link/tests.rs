@@ -796,6 +796,7 @@ fn member_self_link_otp_fails_closed_when_policy_disabled_or_unreadable() {
         enable_members(&db, &actor);
         let member = db.create_user("member@example.com", "Member", "test-password", UserRole::Employee).unwrap();
         prove(&db, &member.id);
+        let issued = db.request_otp(&member.email).unwrap().unwrap();
         // Simulate a leftover verified binding without going through bulk revoke.
         match policy_state {
             "disabled" => { db.conn().execute("UPDATE chat_link_policy SET enabled=0", []).unwrap(); }
@@ -808,7 +809,10 @@ fn member_self_link_otp_fails_closed_when_policy_disabled_or_unreadable() {
         } else {
             assert!(db.request_otp(&member.email).unwrap().is_none());
         }
-        assert_eq!(db.conn().query_row("SELECT COUNT(*) FROM otp_challenges", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(db.verify_otp(&issued.challenge_id, &issued.code).is_err());
+        assert_eq!(db.conn().query_row("SELECT COUNT(*) FROM otp_challenges", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert!(!db.conn().query_row("SELECT consumed FROM otp_challenges WHERE id=?1",
+            [&issued.challenge_id], |r| r.get::<_, bool>(0)).unwrap());
         assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), Some(member.id));
     }
 }
