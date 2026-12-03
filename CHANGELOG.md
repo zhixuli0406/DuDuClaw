@@ -59,6 +59,8 @@
 ### Changed
 
 - 決策實驗室與因果估計的原始碼指紋改在建置時計算，發行版只內嵌 SHA-256 字串，減少執行檔中的原始碼；雜湊仍依原檔案順序串接位元組，不加分隔符（RM-230）。
+- `duduclaw redaction verify` 新增 `--as-deployed`，依部署實際的來源設定檢查。
+
 ### Security
 
 - 儀表板的路由套件 `react-router` 升到 7.18.7，修補 7.18.4 以前的高風險公告（GHSA-2rq8-3rm6-2w8f、GHSA-qhgm-jj2j-75wj、GHSA-mjj8-rxh9-q8f5）。

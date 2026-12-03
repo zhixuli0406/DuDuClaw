@@ -545,8 +545,12 @@ All four sit behind the same admin gate as the rest of `redaction.*`.
 4. **Prove it fires** — either paste a sample through the dashboard's 試跑 button (tool `db_select`, args `{"table": "customers"}`), or from a shell:
 
    ```bash
-   duduclaw redaction verify sample.json --tool db_select --arg table=customers
+   duduclaw redaction verify --file sample.json --tool db_select --arg table=customers
    ```
+
+   Add `--as-deployed` to check the deployed `config.toml [redaction]` source settings: disabled sources and the master switch stay disabled, and no fallback profile is added. Without the flag, verification keeps forcing both `user_input` and `tool_results` on and uses `general` when no profile is configured. `--profile` still explicitly overrides the profile. Text/CSV samples use `user_input`; JSON samples use `tool_results`.
+
+   The report shows the effective token scope: `employee` (per AI employee) or `organization` (company-wide, only after valid confirmation). This scope applies to tokens configured for cross-conversation consistency; other tokens remain session-scoped. JSON samples may contain a complete MCP result with `content` and/or `structuredContent`; the envelope is preserved and field rules apply to the structured records. Bare JSON records continue to use the JSON-in-text path.
 
    The report lists every hit's JSON pointer, rule id, masked-but-visible original (`王**`), token, category, and a round-trip restore check — the same evidence format used everywhere else in the redaction pipeline.
 
