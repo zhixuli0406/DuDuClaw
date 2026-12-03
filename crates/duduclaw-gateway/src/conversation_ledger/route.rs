@@ -67,6 +67,14 @@ async fn handle(State(state): State<Arc<RouteState>>, ConnectInfo(peer): Connect
     let Ok(caller) = auth::authenticate(&state.home, peer, &headers, &body, now) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // Valid credentials alone do not establish a current employee identity.
+    if duduclaw_core::is_reserved_agent_id(&caller.agent_id)
+        || duduclaw_core::is_system_sender(&caller.agent_id)
+        || !duduclaw_core::org_change::agent_exists(&state.home, &caller.agent_id)
+        || std::fs::read_to_string(state.home.join("agents").join(&caller.agent_id).join("agent.toml")).is_err()
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if !state.rate.allow(&caller.agent_id, Instant::now()) || !state.replay.record(&caller.nonce, Instant::now()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
