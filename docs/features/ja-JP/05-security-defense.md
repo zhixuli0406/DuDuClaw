@@ -346,7 +346,7 @@ Unix の子プロセスは引き続き独自のプロセスグループを持ち
 
 ## ガード1 — `agent-file-guard`（PreToolUse、Rust）
 
-`duduclaw hook agent-file-guard` はシェルスクリプトではなく実際のサブコマンドなので、macOS／Linux／Windows で同一に動作します。gateway は matcher `Write|Edit|MultiEdit|NotebookEdit|Bash` で `<agent_dir>/.claude/settings.json` に登録し、起動のたびに再登録します（`agent_hook_installer`）。登録は運用者の既存設定を上書きせずマージする方式です。
+`duduclaw hook agent-file-guard` はシェルスクリプトではなく実際のサブコマンドなので、macOS／Linux／Windows で同一に動作します。gateway は matcher `Write|Edit|MultiEdit|NotebookEdit|Read|Bash` で `<agent_dir>/.claude/settings.json` に登録し、起動のたびに再登録します（`agent_hook_installer`）。登録は運用者の既存設定を上書きせずマージする方式です。
 
 Grok の社員は同じ 2 つのガードを別のファイルから受け取ります。DuDuClaw は Grok の起動時に Grok の Claude 互換 hook 読み込みを無効にするため（OS ユーザー自身の `~/.claude/settings.json` の hook が社員のターンで実行されることはありません）、Grok は `<agent_dir>/.claude/settings.json` も読まなくなります。そのため gateway は Grok を起動するたびに、`agent-file-guard` と `data-file-guard` の 2 項目をそのまま Grok のプロジェクト hook ディレクトリ `<cwd>/.grok/hooks/duduclaw-guards-<社員>.json` に書き出します。Grok は matcher 内の Claude のツール名を自身のツールに対応付け、Claude の `tool_name`／`tool_input` キーで hook に入力を渡します。ファイルは社員ごとに 1 つなので、借用した作業ルートを共有するチームメンバー同士が互いの ID を上書きすることはありません。各メンバーはそこにあるすべてのファイルを読み込み、どれか 1 つでも拒否すれば止まります。社員ディレクトリがあってファイルを書き込めない起動は拒否します。社員自身のディレクトリでは `.grok/` は凍結されたランタイム設定ディレクトリなので、社員は編集できません。社員ディレクトリの外の借用した作業ルートは凍結されないため、そこに書き込み権限を持つ社員は独自の hook ファイルを追加できます。
 
@@ -383,6 +383,8 @@ Bash では、自分の `SOUL.md`、自分の `CONTRACT.toml`、自分の `INSTR
 これは減速帯であって隔離ではありません。本当の隔離は、エージェントに Bash を与えないことです。制約は「これらのガードがカバーしないもの」に記載しています。
 
 ライブフォーク（`fork_run`）は同じファイルを反対側から守ります。ブランチはエージェントの構造ファイルを読めますが、ブランチをエージェントのディレクトリに昇格するとき、`SOUL.md`、`CONTRACT.toml`、`agent.toml`、`.mcp.json`、`.claude/` などのエージェント構造ファイルが親のものを上書きすることはありません。
+
+**匿名化の非公開ファイル。** 社員 CLI の PreToolUse ガードは、`<home>/redaction/` 配下のすべてのファイルへの `Read` を拒否します。`keys/`、`org/`、`vault.db`、`audit.jsonl`、`canaries.toml`、`profiles/` が対象です。カスタムルールは引き続き RPC で管理できます。記述されたパスと解決後のパスを構成要素単位で照合するため、`.`、`..`、既存のシンボリックリンクでは Read 規則を回避できません。解決できない、または曖昧なパスは拒否し、`redaction-notes/x.md` は誤って拒否しません。Bash では書き込み検査より先に、`redaction/keys`、`redaction/org`、`redaction/vault.db`、`redaction/canaries`（`canaries.toml` を含む）に言及するコマンドを、読み取り専用でも拒否します。区切り文字と大文字・小文字を正規化し、パスの構成要素を照合します。これは減速帯です。変数やシェルの計算で組み立てたパス、相対パスのシンボリックリンク別名では回避できるため、強い保護が必要な社員には Bash を与えないでください。gateway と MCP 子プロセス自身の読み取りは社員 hook を通らず、影響を受けません。
 
 ## ガード2 — `data-file-guard`（PreToolUse、Rust、RFC-23 §14.4）
 
@@ -677,7 +679,7 @@ AI 社員が特定の人（例：同僚の Google アカウント）として動
 - **Bash 側は無害なコマンドを誤って止めることもあります。** 検査対象の位置にあるパスの解決に失敗すると、ホームの外のパスでも拒否します。宙に浮いたシンボリックリンクも、ホームの外を指していても拒否します。
 - **オペレーター専用のメモリコマンドは、減速帯と承認で守られており、サンドボックスではありません。** `memory forget-source` と `memory migrate-namespace` の Bash ルールは、サブコマンドの前のグローバルオプション、コマンド置換で組み立てた実行ファイル名、パイプで渡したコマンドを防げず、AI セッション判定も変数の unset で回避できます。関門はダッシュボード承認です。[出典単位の忘却には管理者の承認が必要](#出典単位の忘却には管理者の承認が必要)を参照してください。
 - **スケジュール通知の作成元の会話は、Bash を持つ従業員に対する境界ではありません。** スケジュール、リマインダー、目標が既定で通知する会話は gateway が進行中のターンから解決して記録し、MCP ツールには従業員が会話を選ぶパラメーターがないため、Bash を持たない従業員はこれらの通知を別の会話に向けられません。Bash を付与された従業員は gateway と同じ OS ユーザーで動作し、保存された作成元の記録を含む gateway のローカルデータベースを読み書きできるため、その従業員に対しては減速帯であって隔離ではありません。現在の対策：Bash が不要な従業員に Bash を付与しない、タスク sandbox を使う、またはネイティブ Linux の従業員隔離（まだ提供されていません）を使う。予定：進行中のターンに結び付いた作成元の記録権限と、プロセス隔離の組み合わせ。
-- **`agent-file-guard` は `Read` を対象にしません。** ホールドアウトセットと監査ログは社員から読めたままで、フックが止めるのは書き込みだけです。
+- **`agent-file-guard` の `Read` 制限は非公開ディレクトリだけが対象です。** `<home>/credentials/`、`secrets/`、`state/`、`redaction/` は拒否します。それ以外のホールドアウトセットや監査ログは社員が読めるままで、ここでは書き込みだけを防ぎます。
 - **システムのキーチェーンは社員と gateway を分離しません。** どちらも同じ OS ユーザーで動きます。macOS では保護キーはほかのプログラムからの読み取りには耐えますが、置き換えには耐えません。Windows では同じユーザーのどのプログラムも読めます。Docker の person-credentials モードではルートキーを持つのは gateway プロセスだけですが、gateway は社員と同じ OS ユーザーのままです。社員は許可された範囲で gateway に代行を頼めますし、止めることもできます。[特定の人の認証情報をシステムのキーチェーンに置く](#特定の人の認証情報をシステムのキーチェーンに置くv1760)を参照。
 - **これらの hook と Codex の制御ファイルのロックは別の保護です。** Unix の Codex WorkspaceWrite は上記の権限 profile を使います。Grok、その他の CLI runtime、Windows はこのロックの対象外で、その他の CLI runtime は `native_sandbox` を有効にしない限り OS サンドボックスを持ちません。
 - **社員自身のディレクトリ内の状態ファイルは保護されません。** 保護されるのは `SOUL.md`、`CONTRACT.toml`、`INSTRUCTIONS.md`、識別ファイル（`.mcp.json`、`.claude/settings.json`）と `agent.toml` だけです。共有の `attachments/` はどの社員も書き込めます。
