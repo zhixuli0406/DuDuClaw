@@ -54,6 +54,12 @@ fn journal(home: &Path, create: bool) -> Result<crate::fs_safe::sqlite::Connecti
     Ok(conn)
 }
 
+#[cfg(test)]
+pub(crate) fn ensure_journal_for_tests(home: &Path) -> Result<(), String> {
+    drop(journal(home, true)?);
+    Ok(())
+}
+
 pub(crate) fn employee_incarnation(home: &Path, agent: &str) -> Result<String, String> {
     if !duduclaw_core::is_valid_agent_id(agent) { return Err("invalid employee".into()); }
     crate::decision_notify::open_user_db_read_only(home)?.ok_or("identity unavailable")?
@@ -285,7 +291,7 @@ fn refresh_locked(conn: &Connection, home: &Path) -> Result<(), String> {
         if crate::fs_safe::sqlite::database_path(home, JOURNAL).try_exists().map_err(|e| e.to_string())? { dispatch(home); }
         return Ok(());
     }
-    let journal = journal(home, true)?;
+    let journal = journal(home, false)?;
     for grant in grants {
         let existing: Option<(String, String)> = journal.query_row(
             "SELECT state,reason FROM invalidations WHERE grant_id=?1", [&grant.grant_id],
