@@ -93,6 +93,51 @@ async fn authenticates_employee_body_peer_and_replay_before_delivery() {
 }
 
 #[tokio::test]
+async fn signed_callers_require_nonreserved_readable_employee_records() {
+    for mode in ["cron", "autopilot", duduclaw_core::UNTRUSTED_AGENT_ID, "workflow", "CRON",
+        "missing_directory", "missing_record", "unreadable_record", "employee"] {
+        let (home, state, provider) = fixture().await;
+        let agent = if matches!(mode, "missing_directory" | "missing_record") { "orphan" }
+            else if matches!(mode, "unreadable_record" | "employee") { "bot" }
+            else { mode };
+        let dir = home.path().join("agents").join(agent);
+        match mode {
+            "missing_directory" => {},
+            "missing_record" => std::fs::create_dir_all(&dir).unwrap(),
+            "unreadable_record" => std::fs::write(dir.join("agent.toml"), [0xff]).unwrap(),
+            "employee" => {},
+            _ => {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::copy(home.path().join("agents/bot/agent.toml"), dir.join("agent.toml")).unwrap();
+            }
+        }
+        let identity = duduclaw_core::ensure_identity_key(home.path()).unwrap();
+        let key = crate::mcp_internal_key::ensure_internal_mcp_key_for_gateway(home.path(), "127.0.0.1:18789".parse().unwrap(), true, None).unwrap();
+        let token = duduclaw_core::current_agent_token(home.path(), &identity, agent).unwrap();
+        let body = serde_json::to_vec(&request()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let timestamp = now.to_string();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let signature = duduclaw_core::internal_request_signature(key.as_bytes(), agent, &token, &timestamp, &nonce, &body);
+        let mut headers = HeaderMap::new();
+        for (name, value) in [(auth::AGENT_ID_HEADER, agent), (auth::TIMESTAMP_HEADER, timestamp.as_str()),
+            (auth::NONCE_HEADER, nonce.as_str()), (auth::SIGNATURE_HEADER, signature.as_str())] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        assert!(auth::authenticate(home.path(), peer, &headers, &body, now).is_ok(), "{mode}");
+        let response = handle(State(Arc::new(state)), ConnectInfo(peer), headers, Bytes::from(body)).await;
+        assert_eq!(response.status(), if mode == "employee" { StatusCode::OK } else { StatusCode::UNAUTHORIZED }, "{mode}");
+        if mode == "employee" {
+            let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["ok"], true);
+        }
+        assert_eq!(provider.requests().len(), usize::from(mode == "employee"), "{mode}");
+        assert_eq!(notices(home.path()).len(), usize::from(mode == "employee"), "{mode}");
+    }
+}
+
+#[tokio::test]
 async fn success_records_once_failure_denied_and_current_chat_do_not() {
     for mode in ["success", "failure", "denied", "current", "disabled", "cleared"] {
         let (home, state, provider) = fixture().await;
