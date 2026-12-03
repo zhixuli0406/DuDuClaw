@@ -11,6 +11,7 @@ pub(crate) mod lease;
 pub(crate) mod lifecycle;
 pub(crate) mod matcher;
 pub(crate) mod issuance;
+pub(crate) mod ui;
 pub(crate) use matcher::accepts;
 
 #[cfg(test)]

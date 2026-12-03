@@ -69,12 +69,25 @@ export interface StandingSendSettings {
   enabled_ack?: { by: string; at: string };
 }
 export interface StandingSendSnapshot {
+  enabled_by_display?: string | null;
   readable: boolean;
   hash: string | null;
   enabled: boolean;
   settings?: StandingSendSettings;
   risk_notice: string;
 }
+export interface StandingSendRequest { subject_mode: 'exact' | 'prefix'; daily_cap: number; valid_days: number }
+export interface StandingSendOffer { max_daily_per_grant: number; max_valid_days: number; max_grants_per_user: number; limit_reached: boolean }
+export interface StandingSendGrant {
+  grant_id: string; owner_user_id: string; agent_id: string; source_id: string;
+  owner_name: string | null; agent_name: string | null; source_name: string | null;
+  source_kind: 'cron' | 'assign_schedule' | 'autopilot_rule'; skill_name: string | null;
+  sender_account: string; recipients: { to: string[]; cc: string[]; bcc: string[] };
+  mail_binding: { from: string; reply_to: string | null; sender: string | null; shape: string } | null;
+  subject_mode: 'exact' | 'prefix'; subject_value: string; daily_cap: number; uses_today: number | null;
+  expires_at: string; state: 'active' | 'suspended' | 'revoked' | 'expired'; suspend_reason: string | null;
+}
+export interface StandingSendList { grants: StandingSendGrant[]; enabled: boolean; readable: boolean; trial_supported?: boolean }
 export interface BackgroundJobFailure {
   job: 'summary' | 'compression' | 'history_summary' | 'title';
   agent_id: string;
@@ -6332,6 +6345,7 @@ export interface ApprovalSimulation {
 
 /** Sanitized owner projection returned by me.approvals.get. */
 export interface OwnerApprovalCard {
+  standing_offer?: StandingSendOffer | null;
   id: string;
   agent_id: string;
   summary: string;
@@ -7524,6 +7538,9 @@ export const api = {
       client.call('approvals.confirm_policy.set', params) as Promise<{ success: boolean; hash: string }>,
   },
   standingSend: {
+    list: (admin = false) => client.call(admin ? 'approvals.standing_send.list' : 'me.standing_sends.list', {}) as Promise<StandingSendList>,
+    revoke: (grantId: string | null, admin = false) => client.call(admin ? 'approvals.standing_send.revoke' : 'me.standing_sends.revoke', grantId === null ? { all: true } : { grant_id: grantId }) as Promise<{ success: boolean; changed: number }>,
+    reauthorize: (grantId: string) => client.call('me.standing_sends.reauthorize', { grant_id: grantId }) as Promise<{ success: boolean; changed: number }>,
     get: () => client.call('approvals.standing_send.get', {}) as Promise<StandingSendSnapshot>,
     set: (params: Omit<StandingSendSettings, 'enabled_ack'> & { expected_hash: string; acknowledge_risk?: boolean }) =>
       client.call('approvals.standing_send.set', params) as Promise<StandingSendSnapshot>,
@@ -8986,8 +9003,8 @@ export const api = {
      *  `requestId` identifies one press: a retry of the same press sends the
      *  same id and reconnects to the same run (required for a routine bound
      *  to a workflow). */
-    runNow: (id: string, requestId: string) =>
-      client.call('cron.run_now', { id, request_id: requestId }) as Promise<{
+    runNow: (id: string, requestId: string, trial = false) =>
+      client.call('cron.run_now', { id, request_id: requestId, ...(trial ? { trial: true } : {}) }) as Promise<{
         success: boolean;
         id: string;
         name: string;
@@ -9216,11 +9233,13 @@ export const api = {
   // on already-terminal requests or board-kind requests without admin scope.
   me: {
     approvals: {
+      list: () => client.call('me.approvals.list', {}) as Promise<{ approvals: OwnerApprovalCard[] }>,
       get: (id: string) => client.call('me.approvals.get', { id }) as Promise<OwnerApprovalCard>,
-      decide: (id: string, approve: boolean, expectedDigest: string, editNote?: string) =>
+      decide: (id: string, approve: boolean, expectedDigest: string, editNote?: string, standing?: StandingSendRequest) =>
         client.call('me.approvals.decide', {
           id, approve, expected_digest: expectedDigest,
           ...(editNote ? { edit_note: editNote } : {}),
+          ...(standing ? { standing } : {}),
         }) as Promise<{ id: string; decided: 'approved' | 'denied' }>,
     },
   },

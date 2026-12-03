@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Badge, Button, Skeleton, Textarea } from '@/components/mds';
-import { api, type ApprovalItem, type OwnerApprovalCard } from '@/lib/api';
+import { api, type ApprovalItem, type OwnerApprovalCard, type StandingSendRequest } from '@/lib/api';
 import { rpcErrorCode, rpcErrorMessage } from '@/lib/rpc-error';
 import { cardReadDenied, chatCardClass, useCardRead } from './chat-card-state';
+
+import { StandingSendFields } from './StandingSendFields';
 
 type ApprovalView = { owner: true; card: OwnerApprovalCard } | { owner: false; card: ApprovalItem };
 type Result = 'queued' | 'approved' | 'cancelled' | 'rewritten' | 'expired' | 'changed' | 'retired' | 'denied' | 'settled';
@@ -54,6 +56,11 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
   const mounted = useRef(true);
   const initialDigest = useRef(view.owner ? view.card.digest : undefined);
   const [editing, setEditing] = useState(false);
+  const [standing, setStanding] = useState<StandingSendRequest>();
+  const [standingSaved, setStandingSaved] = useState(false);
+  const offer = view.owner ? view.card.standing_offer : null;
+  const standingAvailable = !!offer && !offer.limit_reached;
+  const standingValid = !standing || (!!offer && !offer.limit_reached && Number.isInteger(standing.daily_cap) && standing.daily_cap >= 1 && standing.daily_cap <= offer.max_daily_per_grant && Number.isInteger(standing.valid_days) && standing.valid_days >= 1 && standing.valid_days <= offer.max_valid_days);
   const [note, setNote] = useState('');
   const [result, setResult] = useState<Result>();
   const [error, setError] = useState<string>();
@@ -79,6 +86,7 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
       : status === 'denied' ? (view.owner && view.card.answer ? 'rewritten' : 'cancelled')
         : status !== 'pending' ? 'unavailable' : !view.owner ? 'waiting' : result ?? (expired ? 'expired' : !active ? 'unavailable' : undefined);
 
+  useEffect(() => { if (!standingAvailable) setStanding(undefined); }, [standingAvailable]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
     if (status !== 'pending' || !expires) return;
@@ -100,7 +108,7 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
     editButton.current?.focus();
   };
   const decide = async (approve: boolean, editNote?: string) => {
-    if (!view.owner || !active || result || readFailed || pending.current) return;
+    if (!view.owner || !active || result || readFailed || pending.current || (approve && !standingValid)) return;
     if (Date.now() >= deadline) { setNow(Date.now()); return; }
     if (editNote !== undefined && (!editNote.trim() || Array.from(editNote).length > 500)) return;
     pending.current = true;
@@ -108,9 +116,10 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
     setError(undefined);
     actionFocused.current = true;
     try {
-      const outcome = await api.me.approvals.decide(card.id, approve, view.card.digest, editNote);
+      const outcome = await api.me.approvals.decide(card.id, approve, view.card.digest, editNote, approve && !editing && offer && !offer.limit_reached ? standing : undefined);
       if (!mounted.current) return;
       if (outcome.id !== card.id || outcome.decided !== (approve ? 'approved' : 'denied')) throw new Error('Invalid decision response');
+      setStandingSaved(approve && !editing && !!standing && !!offer);
       setResult(editNote ? 'rewritten' : approve ? ('to' in view.card.display ? 'queued' : 'approved') : 'cancelled');
       setEditing(false);
     } catch (failure) {
@@ -143,7 +152,7 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
         </span>}
     </div>
     <p role="status" aria-live="polite" aria-atomic="true" tabIndex={-1} ref={resultLine} className="mt-2 text-sm focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
-      {showBusy ? t('busy') : terminal ? t(`${terminal}Detail`) : t('confirmDetail')}
+      {standingSaved && terminal === 'queued' ? intl.formatMessage({ id: 'standingSend.created' }) : showBusy ? t('busy') : terminal ? t(`${terminal}Detail`) : t('confirmDetail')}
     </p>
     {card.decided_by_display && <p className="mt-1 text-xs text-muted-foreground">{card.decided_by_display}{card.decided_at && Number.isFinite(Date.parse(card.decided_at)) && <> · {intl.formatDate(card.decided_at, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</>}</p>}
     {active && !terminal && <span className="sr-only" aria-live="polite" aria-atomic="true">{t('minutes', { minutes: Math.max(0, Math.ceil((deadline - now) / 60000)) })}</span>}
@@ -151,12 +160,13 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
     {error && status === 'pending' && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
     {readFailed && <div className="mt-2 space-y-2"><p role="alert">{t('loadError')}</p><Button variant="outline" className="min-h-11" disabled={busy} onClick={() => void refresh()}>{t('retry')}</Button></div>}
     {!terminal && active && <div className="mt-3 space-y-2">
+      {!editing && offer && <StandingSendFields offer={offer} value={standing} onChange={setStanding} disabled={busy || readFailed} />}
       {editing && <div id={`${fieldId}-editor`} className="space-y-1" onKeyDown={event => {
         if (event.key === 'Escape' && !busy) { event.preventDefault(); event.stopPropagation(); closeEditor(); }
       }}><label htmlFor={fieldId}>{t('editLabel')}</label><Textarea id={fieldId} ref={input} value={note} disabled={busy} onChange={event => setNote(event.target.value)} placeholder={t('editPlaceholder')} aria-describedby={`${fieldId}-count`} aria-invalid={noteLength > 500} />
         <p id={`${fieldId}-count`} className="text-right text-xs text-muted-foreground">{t('editCount', { count: noteLength })}</p></div>}
       <div className="flex flex-col gap-2 sm:flex-row-reverse [&>button]:min-h-11">
-        <Button type="button" variant="brand" size="lg" disabled={busy || readFailed || (editing && invalidNote)} onClick={() => void decide(!editing, editing ? note.trim() : undefined)}>{t(busy ? 'busy' : editing ? 'submitEdit' : 'submit')}</Button>
+        <Button type="button" variant="brand" size="lg" disabled={busy || readFailed || (editing ? invalidNote : !standingValid)} onClick={() => void decide(!editing, editing ? note.trim() : undefined)}>{t(busy ? 'busy' : editing ? 'submitEdit' : 'submit')}</Button>
         <Button type="button" ref={editButton} variant="outline" size="lg" disabled={busy || readFailed} aria-expanded={editing} aria-controls={`${fieldId}-editor`} onClick={() => editing ? closeEditor() : setEditing(true)}>{t(editing ? 'back' : 'edit')}</Button>
         {!editing && <Button type="button" variant="outline" size="lg" disabled={busy || readFailed} onClick={() => void decide(false)}>{t('cancel')}</Button>}
       </div>

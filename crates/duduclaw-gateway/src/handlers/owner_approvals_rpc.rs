@@ -29,6 +29,12 @@ fn owned(home: &Path, rec: &ApprovalRecord, ctx: &UserContext) -> Option<owner_c
     (proof.user_id() == ctx.user_id).then_some(proof)
 }
 
+async fn project_card(home: &Path, rec: &ApprovalRecord, owner: &str) -> Value {
+    let mut card = owner_confirm::card::project(home, rec);
+    card["standing_offer"] = crate::approval::standing_send::ui::offer(home, rec, owner).await.unwrap_or(Value::Null);
+    card
+}
+
 async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserContext) -> Result<Value, String> {
     session(ctx)?;
     let live = crate::review_evidence::audience::fresh_dashboard_context(&env.home, ctx).map_err(|_| LOGIN)?;
@@ -37,8 +43,10 @@ async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserCon
         "me.approvals.list" => {
             fields(&params, &[])?;
             let rows = env.broker.list_pending(None).await?;
-            let approvals: Vec<_> = rows.iter().filter(|rec| !rec.is_stale(chrono::Utc::now())
-                && owned(&env.home, rec, &live).is_some()).map(|rec| owner_confirm::card::project(&env.home, rec)).collect();
+            let mut approvals = Vec::new();
+            for rec in rows.iter().filter(|rec| !rec.is_stale(chrono::Utc::now()) && owned(&env.home, rec, &live).is_some()) {
+                approvals.push(project_card(&env.home, rec, &live.user_id).await);
+            }
             Ok(json!({"approvals":approvals}))
         }
         "me.approvals.get" | "me.approvals.decide" => {
@@ -49,7 +57,7 @@ async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserCon
             let rec = env.broker.get(&id).await?.ok_or(FORBIDDEN)?;
             if method == "me.approvals.get" {
                 owned(&env.home, &rec, &live).ok_or(FORBIDDEN)?;
-                return Ok(owner_confirm::card::project(&env.home, &rec));
+                return Ok(project_card(&env.home, &rec, &live.user_id).await);
             }
             let approve = params["approve"].as_bool().ok_or("approve must be a boolean")?;
             let digest = params.get("expected_digest").map(|v| v.as_str().ok_or("expected_digest must be text")).transpose()?;

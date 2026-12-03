@@ -1,3 +1,4 @@
+import { standingSendGrant } from '@/test/standing-send';
 import { useLocation, useNavigate } from 'react-router';
 import { useCompanyTimeStore } from '@/lib/company-time';
 import { toast } from '@/lib/toast';
@@ -456,5 +457,31 @@ describe('department automation tab', () => {
     expect(screen.queryByText('Sales rule')).not.toBeInTheDocument();
     expect(mockWsClient.call).toHaveBeenCalledWith('users.dept_grants.mine', { group: 'automation' });
     expect(mockWsClient.call).toHaveBeenCalledWith('autopilot.notify_destinations', { owner_department: 'Support' });
+  });
+});
+
+
+describe('P26 automation mail authorization', () => {
+  it.each([false, true])('hides all three additions unless the master switch is effective (%s)', async enabled => {
+    useConnectionStore.setState({ state: 'authenticated' });
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'cron.list') return { tasks: [{ id: standingSendGrant.source_id, name: 'Weekly quote', agent_id: 'sales', cron: '0 9 * * *', enabled: true, can_manage: true, can_edit: true, can_run: true }] };
+      if (method === 'approvals.standing_send.list') return { grants: [standingSendGrant], enabled, readable: true, trial_supported: true };
+      if (method === 'agents.list') return { agents: [] };
+      return {};
+    });
+    renderWithProviders(<RoutinesPage />);
+    await screen.findByText('Weekly quote');
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('approvals.standing_send.list', {}));
+    if (enabled) expect(await screen.findByText('Mail authorized')).toBeVisible();
+    else expect(screen.queryByText('Mail authorized')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    if (enabled) expect(screen.getByRole('menuitem', { name: 'Trial run and authorize mail' })).toBeVisible();
+    else expect(screen.queryByRole('menuitem', { name: 'Trial run and authorize mail' })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Edit' }));
+    const warning = 'Saving will suspend this automation’s mail authorization. The next email needs a new confirmation.';
+    if (enabled) expect(await screen.findByText(warning)).toBeVisible();
+    else expect(screen.queryByText(warning)).not.toBeInTheDocument();
   });
 });

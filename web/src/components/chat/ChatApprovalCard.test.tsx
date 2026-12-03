@@ -258,3 +258,34 @@ describe('owner confirmation card', () => {
     expect(document.querySelector('script')).toBeNull();
   });
 });
+
+
+describe('P26 standing mail choice', () => {
+  it('hides the choice without a server-issued offer (off or ineligible)', async () => {
+    show(); await submit();
+    expect(screen.queryByRole('checkbox', { name: 'Send like this from now on' })).not.toBeInTheDocument();
+  });
+  it('sends the selected conditions with the digest-bound owner decision', async () => {
+    current = owner({ standing_offer: { max_daily_per_grant: 10, max_valid_days: 30, max_grants_per_user: 5, limit_reached: false } });
+    show(); await submit();
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Send like this from now on' }));
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Daily email cap' }), { target: { value: '3' } });
+    await userEvent.click(await submit());
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('me.approvals.decide', { id, approve: true, expected_digest: digest, standing: { subject_mode: 'exact', daily_cap: 3, valid_days: 30 } }));
+    expect(await screen.findByText(/Review or revoke it in My connections/)).toBeVisible();
+  });
+  it('disables the choice at the grant limit, while retaining one-message confirmation', async () => {
+    current = owner({ standing_offer: { max_daily_per_grant: 10, max_valid_days: 30, max_grants_per_user: 5, limit_reached: true } });
+    show(); await submit();
+    expect(screen.getByRole('checkbox', { name: 'Send like this from now on' })).toBeDisabled();
+    expect(await submit()).toBeEnabled();
+  });
+  it('rejects out-of-range daily caps before sending a decision', async () => {
+    current = owner({ standing_offer: { max_daily_per_grant: 10, max_valid_days: 30, max_grants_per_user: 5, limit_reached: false } });
+    show(); await submit();
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Send like this from now on' }));
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Daily email cap' }), { target: { value: '11' } });
+    expect(await submit()).toBeDisabled();
+    expect(mockWsClient.call.mock.calls.some(call => call[0] === 'me.approvals.decide')).toBe(false);
+  });
+});

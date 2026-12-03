@@ -7,6 +7,7 @@ import { DriveWriteMemberCard } from '@/components/connections/DriveWriteMemberC
 import { DriveWriteConfirmations } from '@/components/connections/DriveWriteConfirmationCard';
 import { OdooConnectionCard } from '@/components/connections/OdooConnectionCard';
 import { GoogleSigninCard } from '@/components/connections/GoogleSigninCard';
+import { StandingSendGrants } from '@/components/connections/StandingSendGrants';
 import { ChatLinkCard } from '@/components/connections/ChatLinkCard';
 import { useAuthStore } from '@/stores/auth-store';
 import { toast } from '@/lib/toast';
@@ -125,6 +126,7 @@ export function MyConnectionsPage() {
       </>}
     </CardContent></Card>
     {status && !error && <DriveWriteMemberCard status={status} onRefresh={load} onStarted={started => { setRedirectUri(started.redirect_uri); setPaste(started.completion === 'paste'); }} />}
+    <StandingSendGrants />
     <OdooConnectionCard />
     <GoogleSigninCard />
     <DriveWriteConfirmations />
