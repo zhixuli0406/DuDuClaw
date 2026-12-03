@@ -65,8 +65,9 @@ pub(crate) fn validate_snapshot(snapshot: &Value, recipients: &[String]) -> Resu
 }
 
 pub(crate) fn body_preview(body: &str) -> String {
-    if body.len() <= MAX_BODY_PREVIEW_BYTES { return body.to_owned(); }
-    format!("{}{BODY_PREVIEW_TRUNCATED}", duduclaw_core::truncate_bytes(body, MAX_BODY_PREVIEW_BYTES - BODY_PREVIEW_TRUNCATED.len()))
+    let text = super::html_to_text(body);
+    if text.len() <= MAX_BODY_PREVIEW_BYTES { return text; }
+    format!("{}{BODY_PREVIEW_TRUNCATED}", duduclaw_core::truncate_bytes(&text, MAX_BODY_PREVIEW_BYTES - BODY_PREVIEW_TRUNCATED.len()))
 }
 
 pub(crate) struct HostContext {
@@ -197,21 +198,65 @@ async fn request_confirmation(
     broker.request(agent, "mcp_call", summary, payload, 90).await
 }
 
-pub(crate) fn escaped(value: &Value) -> String {
-    // Escape controls in strings before JSON quoting, including nested
-    // attendee/attachment data. Reuse the shared core diagnostic boundary.
+/// Project structured provider data as readable text, never serialized JSON.
+fn readable(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Bool(value) => if *value { "是" } else { "否" }.into(),
+        Value::Number(value) => value.to_string(),
+        Value::Array(values) => values.iter().map(readable).collect::<Vec<_>>().join("；"),
+        Value::Object(fields) => fields.iter().map(|(key, value)| {
+            let label = match key.as_str() {
+                "filename" | "name" => "名稱", "size" => "位元組", "email" => "信箱",
+                "displayName" => "顯示名稱", "timeZone" => "時區", _ => key,
+            };
+            format!("{label}：{}", readable(value))
+        }).collect::<Vec<_>>().join("，"),
+    }
+}
+
+fn render_field(value: &Value, markdown: bool) -> String {
     let safe = duduclaw_security::credential_protection::sanitize_output_value(value.clone());
-    let text = safe.to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let text = readable(&safe);
     let mut out = String::new();
-    for ch in text.chars() {
-        if matches!(ch, '*' | '_' | '`' | '[' | ']' | '#' | '!') { out.push('\\'); }
-        out.push(ch);
+    // Bound the final escaped bytes, without splitting an entity or a visible
+    // control escape. Truncate through the shared UTF-8 boundary helper.
+    let mut units = text.chars().peekable();
+    while let Some(ch) = units.next() {
+        let unit = if ch == '\\' && units.clone().take(2).collect::<String>() == "u{" {
+            let mut escape = String::from(ch);
+            for next in units.by_ref() {
+                escape.push(next);
+                if next == '}' { break; }
+            }
+            escape
+        } else {
+            match ch {
+                '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(),
+                '"' => "&quot;".into(), '\'' => "&#39;".into(),
+                '*' | '_' | '`' | '[' | ']' | '#' | '!' if markdown => format!("\\{ch}"),
+                _ => ch.to_string(),
+            }
+        };
+        if out.len() + unit.len() > MAX_BODY_PREVIEW_BYTES - "…".len() {
+            out.push('…');
+            break;
+        }
+        out.push_str(duduclaw_core::truncate_bytes(&unit, MAX_BODY_PREVIEW_BYTES - out.len()));
     }
     out
 }
 
-/// Escape all untrusted card data, including Markdown and line controls.
-/// Each value is quoted JSON, so provider text cannot impersonate a card label.
+pub(crate) fn card_field(value: &Value) -> String {
+    render_field(value, false)
+}
+
+pub(crate) fn escaped(value: &Value) -> String {
+    render_field(value, true)
+}
+
+/// Escape and bound untrusted card data, including Markdown and line controls.
 pub(crate) fn card(tool: &str, snapshot: &Value) -> Result<String, String> {
     validate_snapshot(snapshot, &[])?;
     let mut text = format!("確認這一次 Google 操作：{tool}\n（核准用過即失效；內容改變須重新確認）\n");
@@ -227,7 +272,9 @@ pub(crate) fn card(tool: &str, snapshot: &Value) -> Result<String, String> {
                 "attendees" => "參加者", "calendar" => "日曆", "calendar_info" => "日曆名稱／時區", "whole_recurring_series" => "刪除整個重複系列",
                 "notify_attendees" => "通知參加者", "content_hash" => "內容指紋", _ => *key,
             };
-            text.push_str(&format!("{label}: {}\n", escaped(value)));
+            text.push_str(&format!("{label}: {}\n", escaped(&if *key == "body_preview" {
+                value.as_str().map(body_preview).map(Value::String).unwrap_or_else(|| value.clone())
+            } else { value.clone() })));
             if text.len() > MAX_CONFIRMATION_BYTES { return Err(size_error()); }
         }
     }
@@ -661,7 +708,7 @@ mod tests {
         assert!(card("gmail_send_draft", &json!({"subject":"a".repeat(MAX_CONFIRMATION_BYTES)})).is_err());
         let snapshot = json!({"subject":"\u{202e}".repeat(5000)});
         ensure_json_size(&snapshot).unwrap();
-        assert!(card("gmail_send_draft", &snapshot).is_err(), "escape expansion must be bounded");
+        assert!(card("gmail_send_draft", &snapshot).unwrap().len() <= MAX_CONFIRMATION_BYTES, "escape expansion must be bounded");
         let payload = json!({"fact":"a".repeat(MAX_CONFIRMATION_BYTES / 2)});
         assert!(ensure_approval_size(&payload, &"b".repeat(MAX_CONFIRMATION_BYTES / 2)).is_err());
         ensure_approval_size(&payload, "small card").unwrap();
