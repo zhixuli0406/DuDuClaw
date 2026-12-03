@@ -82,6 +82,46 @@ async fn history(f: &Fixture, id: &str) -> Value {
     payload(f.handler.handle_chat_sessions_history(json!({"session_id":id}), &f.user).await)
 }
 
+#[tokio::test]
+async fn history_question_notice_rechecks_task_audience_before_replaying_body() {
+    let f = fixture(false).await;
+    let store = Arc::new(TaskStore::open(f.home.path()).unwrap());
+    f.handler.set_task_store(store.clone()).await;
+    let mut task = TaskRow::new("question-task".into(), "Question".into(), String::new(),
+        "normal".into(), "sales".into(), "system".into());
+    task.source_channel = Some("webchat".into());
+    task.source_chat_id = Some(WEB.into());
+    store.insert_task(&task).await.unwrap();
+    let packet_dir = f.home.path().join(duduclaw_core::task_packet::TEAM_PACKETS_DIR)
+        .join(&task.id).join("1");
+    std::fs::create_dir_all(&packet_dir).unwrap();
+    let packet = |reader: &str| json!({
+        "packet_id": "p", "goal_id": task.id, "round": 1,
+        "from_role": "executor", "to_role": "verifier", "objective": "Review",
+        "output_format": "files", "audience": [format!("user:{reader}")],
+    }).to_string();
+    std::fs::write(packet_dir.join("p.json"), packet(&f.user.user_id)).unwrap();
+    let card = crate::session::StoredCardRef { kind: crate::webchat::CardKind::Task, id: task.id.clone() };
+    f.sessions.append_message_with_card_ref(WEB, "secret question: secret option A / secret option B",
+        1, Some(&card)).await.unwrap();
+    let allowed = history(&f, WEB).await;
+    assert!(allowed.to_string().contains("secret question"));
+    assert!(allowed.to_string().contains("secret option"));
+    // The conversation still belongs to this reader, but its task no longer does.
+    std::fs::write(packet_dir.join("p.json"), packet("someone-else")).unwrap();
+    let restricted = history(&f, WEB).await;
+    assert!(!restricted.to_string().contains("secret question"));
+    assert!(!restricted.to_string().contains("secret option"));
+    assert!(!restricted.to_string().contains("question-task"));
+    assert!(restricted.to_string().contains("綁定後的全文"), "ordinary history stays visible");
+    std::fs::write(packet_dir.join("p.json"), "{").unwrap();
+    assert!(!history(&f, WEB).await.to_string().contains("secret question"));
+    std::fs::write(packet_dir.join("p.json"), packet(&f.user.user_id)).unwrap();
+    assert!(history(&f, WEB).await.to_string().contains("secret question"));
+    store.remove_task(&task.id).await.unwrap();
+    assert!(!history(&f, WEB).await.to_string().contains("secret question"));
+}
+
 const HISTORY_TOKEN: &str = "<REDACT:EMAIL:0123456789abcdef0123456789abcdef>";
 const HISTORY_ORIGINAL: &str = "history-owner@example.invalid";
 const HISTORY_MASK: &str = "〔已遮蔽·EMAIL〕";

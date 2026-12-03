@@ -94,6 +94,22 @@ pub(crate) fn chat_history_card_candidates(
 }
 
 impl MethodHandler {
+    /// A task notice stores content (including questions), not just a card ref.
+    /// Recheck its task before replaying the body after an audience change.
+    pub(crate) async fn chat_history_task_notice_visible(
+        &self, ctx: &UserContext, session: &str, entry: &crate::session::WebChatHistoryMessage,
+    ) -> bool {
+        let Some(card) = entry.card_ref.as_ref()
+            .filter(|card| matches!(card.kind, crate::webchat::CardKind::Task))
+        else { return true; };
+        if !card.valid() { return false; }
+        let Ok(store) = self.task_store().await else { return false; };
+        let Ok((task, _)) = self.authorize_private_task_read(&store, ctx, &card.id, AccessLevel::Viewer).await
+        else { return false; };
+        task.source_channel.as_deref() == Some("webchat")
+            && task.source_chat_id.as_deref() == Some(session)
+    }
+
     /// Loading a conversation is not authority to read its referenced cards.
     /// Missing identity, origin, record or ACL always omits the reference.
     pub(crate) async fn chat_history_cards(

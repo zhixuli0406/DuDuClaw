@@ -1,10 +1,12 @@
 //! Revision-bound channel task cards. Missing receipts never authorize a decision.
 use std::path::Path;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use crate::decision_action::DecisionAct;
+use crate::fs_safe::sqlite::{self, Access, Connection};
 use crate::task_store::{TaskRow, TaskStore};
 
 const REFUSED: &str = "這張任務卡已失效或你沒有權限，請重新載入任務。";
+const RECEIPTS_DB: &str = "goal_card_receipts.db";
 
 struct Receipt {
     task: String,
@@ -18,32 +20,19 @@ struct Receipt {
 
 fn database(home: &Path, create: bool) -> Result<Connection, String> {
     if !create {
-        return crate::review_evidence::audience::readonly_db(&home.join("goal_card_receipts.db"))
+        // open_existing takes the actual directory; open uses secure-db on Windows.
+        let path = sqlite::database_path(home, RECEIPTS_DB);
+        let directory = path.parent().ok_or(REFUSED)?;
+        return sqlite::open_existing(directory, RECEIPTS_DB, Access::ReadOnly)
             .map_err(|_| REFUSED.into());
     }
-    // Resolve parent aliases (including macOS /var) without following a database
-    // or SQLite sidecar symlink. Keep NOFOLLOW on the final open as well.
-    let home = std::fs::canonicalize(home).map_err(|_| REFUSED)?;
-    let path = home.join("goal_card_receipts.db");
-    for name in ["goal_card_receipts.db", "goal_card_receipts.db-wal", "goal_card_receipts.db-shm"] {
-        match std::fs::symlink_metadata(home.join(name)) {
-            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => return Err(REFUSED.into()),
-            Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(_) => return Err(REFUSED.into()),
-        }
-    }
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
-    let db = Connection::open_with_flags(path,
-        flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|_| REFUSED)?;
-    if create {
-        db.execute_batch("CREATE TABLE IF NOT EXISTS goal_cards (
-            token TEXT PRIMARY KEY, task TEXT NOT NULL, revision TEXT NOT NULL,
-            agent TEXT NOT NULL, channel TEXT NOT NULL, chat TEXT NOT NULL,
-            account TEXT NOT NULL, message TEXT, expires INTEGER NOT NULL);
-            CREATE INDEX IF NOT EXISTS goal_card_message ON goal_cards(channel, chat, message);")
-            .map_err(|_| REFUSED)?;
-    }
+    let db = sqlite::open(home, RECEIPTS_DB).map_err(|_| REFUSED)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS goal_cards (
+        token TEXT PRIMARY KEY, task TEXT NOT NULL, revision TEXT NOT NULL,
+        agent TEXT NOT NULL, channel TEXT NOT NULL, chat TEXT NOT NULL,
+        account TEXT NOT NULL, message TEXT, expires INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS goal_card_message ON goal_cards(channel, chat, message);")
+        .map_err(|_| REFUSED)?;
     Ok(db)
 }
 
@@ -272,28 +261,94 @@ pub(crate) fn validate_note(note: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection as RawConnection;
     use duduclaw_auth::{AccessLevel, UserDb, UserRole};
 
     #[cfg(unix)]
     #[test]
-    fn receipt_database_resolves_parent_alias_but_refuses_file_symlinks() {
+    fn receipt_database_refuses_non_system_parent_alias() {
         use std::os::unix::fs::symlink;
-        let home = tempfile::tempdir().unwrap();
-        let alias_root = tempfile::tempdir().unwrap();
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let alias_root = crate::fs_safe::private_test_home().unwrap();
         let alias = alias_root.path().join("home");
+        database(home.path(), true).unwrap();
         symlink(home.path(), &alias).unwrap();
-        database(&alias, true).unwrap();
-        database(&alias, false).unwrap();
-        for name in ["goal_card_receipts.db", "goal_card_receipts.db-wal", "goal_card_receipts.db-shm"] {
-            let refused_home = tempfile::tempdir().unwrap();
-            symlink(home.path().join("goal_card_receipts.db"), refused_home.path().join(name)).unwrap();
-            assert!(database(refused_home.path(), true).is_err(), "{name}");
-            assert!(database(refused_home.path(), false).is_err(), "{name}");
+        assert_eq!(database(&alias, true).err().as_deref(), Some(REFUSED));
+        assert_eq!(database(&alias, false).err().as_deref(), Some(REFUSED));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn receipt_database_resolves_system_temp_root_aliases() {
+        use std::os::unix::fs::PermissionsExt;
+        for root in ["/var/tmp", "/tmp"] {
+            let home = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(root).unwrap();
+            let canonical = home.path().canonicalize().unwrap();
+            assert_ne!(home.path(), canonical.as_path());
+            database(home.path(), true).unwrap().execute_batch(
+                "INSERT INTO goal_cards VALUES ('alias', 'task', 'revision', 'sales', 'telegram', '42', 'bot', '10', 1)").unwrap();
+            for path in [home.path(), canonical.as_path()] {
+                let count: i64 = database(path, false).unwrap()
+                    .query_row("SELECT count(*) FROM goal_cards WHERE token='alias'", [], |r| r.get(0)).unwrap();
+                assert_eq!(count, 1);
+            }
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn receipt_database_refuses_file_and_sidecar_symlinks_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let outside = crate::fs_safe::private_test_home().unwrap();
+        let target = outside.path().join("untouched");
+        std::fs::write(&target, b"outside sentinel").unwrap();
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            for existing in [false, true] {
+                let home = crate::fs_safe::private_test_home().unwrap();
+                if existing {
+                    database(home.path(), true).unwrap();
+                    if suffix.is_empty() {
+                        std::fs::remove_file(sqlite::database_path(home.path(), RECEIPTS_DB)).unwrap();
+                    }
+                }
+                let link = home.path().join(format!("{RECEIPTS_DB}{suffix}"));
+                symlink(&target, &link).unwrap();
+                for create in [true, false] {
+                    assert_eq!(database(home.path(), create).err().as_deref(), Some(REFUSED),
+                        "suffix={suffix}, existing={existing}, create={create}");
+                    assert_eq!(std::fs::read(&target).unwrap(), b"outside sentinel");
+                    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_database_missing_read_refuses_without_creating_store() {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        assert_eq!(database(home.path(), false).err().as_deref(), Some(REFUSED));
+        assert_eq!(receipt(home.path(), "missing").err().as_deref(), Some(REFUSED));
+        assert!(!sqlite::database_path(home.path(), RECEIPTS_DB).exists());
+    }
+
+    #[test]
+    fn receipt_database_read_uses_the_created_store_and_is_read_only() {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        database(home.path(), true).unwrap().execute_batch(
+            "INSERT INTO goal_cards VALUES ('token', 'task', 'revision', 'sales', 'telegram', '42', 'bot', '10', 1)").unwrap();
+        assert!(sqlite::database_path(home.path(), RECEIPTS_DB).is_file());
+        let db = database(home.path(), false).unwrap();
+        let task: String = db.query_row("SELECT task FROM goal_cards WHERE token='token'", [], |r| r.get(0)).unwrap();
+        assert_eq!(task, "task");
+        assert!(db.is_readonly("main").unwrap());
+        assert!(db.execute("DELETE FROM goal_cards", []).is_err());
+        #[cfg(windows)]
+        assert!(!home.path().join(RECEIPTS_DB).exists());
+    }
+
     async fn fixture() -> (tempfile::TempDir, TaskStore, String, String) {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::fs_safe::private_test_home().unwrap();
         let agent = home.path().join("agents/sales");
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::write(agent.join("agent.toml"), "[agent]\nname='sales'\nstatus='active'\n[model]\npreferred='claude-sonnet-4-6'\n[proactive]\nnotify_channel='telegram'\nnotify_chat_id='42'\n").unwrap();
@@ -322,7 +377,7 @@ mod tests {
 
     async fn question_fixture() -> (tempfile::TempDir, TaskStore, String, String) {
         let (home, store, user, _) = fixture().await;
-        let db = Connection::open(home.path().join("tasks.db")).unwrap();
+        let db = RawConnection::open(home.path().join("tasks.db")).unwrap();
         db.execute("UPDATE tasks SET status='in_progress', updated_at='question-round' WHERE id='task'", []).unwrap();
         store.ask_goal_question("task", "sales", "Which?", &["done".into(), "Monthly".into()], 3600, chrono::Utc::now()).await.unwrap();
         let token = prepare(home.path(), "task", "telegram", "42", None).await.unwrap();
@@ -417,7 +472,7 @@ mod tests {
         assert!(store.resolve_needs_human_checked("task", "retry", "", Some(&revision)).await.unwrap());
         database(home.path(), false).unwrap();
         // Reproduce a later goal pause without a timing-dependent sleep.
-        let db = Connection::open(home.path().join("tasks.db")).unwrap();
+        let db = RawConnection::open(home.path().join("tasks.db")).unwrap();
         db.execute("UPDATE tasks SET status='needs_human', updated_at='2099-01-01T00:00:00Z' WHERE id='task'", []).unwrap();
         assert!(checked_press(home.path(), "telegram", "42", &token).await.is_err());
         assert!(checked_press(home.path(), "telegram", "42", "task").await.is_err(), "legacy cards have no revision proof");
