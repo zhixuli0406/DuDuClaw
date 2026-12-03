@@ -461,6 +461,12 @@ impl UserDb {
         crate::mfa::bootstrap::migrate(&conn)?;
         // M87-U1 / 216-P1: additive member self-create tables (after department grants).
         crate::self_create::migrate(&conn)?;
+        // L1-B4 chat-proof revocation: a fresh, non-reusable id per handshake.
+        // Legacy proofs stay NULL; they cannot match an RM-028 receipt.
+        if !has_column(&conn, "channel_identities", "proof_id")? {
+            conn.execute("ALTER TABLE channel_identities ADD COLUMN proof_id TEXT", [])
+                .map_err(|e| format!("migrate chat proof id: {e}"))?;
+        }
         Ok(())
     }
 

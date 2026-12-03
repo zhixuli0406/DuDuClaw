@@ -169,6 +169,7 @@ async fn rm143_receipt_never_owner() {
     let rec = bound(&f, "gmail_send_draft").await;
     assert!(eligible(f.home.path(), &rec).is_some());
     receipts::insert(&f.broker.store, &Receipt {
+        proof_id: None,
         card_id:uuid::Uuid::new_v4().to_string(), approval_id:rec.id.to_string(), purpose:"rm143".into(),
         user_id:f.uid.clone(), channel:"telegram".into(), account:"bot".into(), principal:"human".into(),
         dm:"human".into(), message_id:Some("message".into()), digest:"digest".into(), tier:"T2".into(),

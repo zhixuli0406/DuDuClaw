@@ -12,6 +12,7 @@ async fn entry_for(broker: &ApprovalBroker, id: &ApprovalId) -> LedgerEntry {
         digest: decision_digest_at(&broker.home_dir().unwrap(), &rec),
     };
     receipts::insert(&broker.store, &Receipt {
+        proof_id: None,
         card_id: entry.card_id.clone(), approval_id: id.to_string(), purpose: "rm143".into(),
         user_id: USER.into(), channel: "telegram".into(), account: "bot".into(),
         principal: "12345".into(), dm: "12345".into(), message_id: Some(id.to_string()),

@@ -208,12 +208,19 @@ async fn continue_audit_failure_rolls_back_session_and_first_notice() {
 
 #[tokio::test]
 async fn continue_binding_recheck_revokes_handles_and_history_link() {
-    let f = fixture(UserRole::Employee, AccessLevel::Operator).await;
+    let mut f = fixture(UserRole::Employee, AccessLevel::Operator).await;
     let channels = OwnChannels::load(f.home.path(), &f.reader).unwrap();
     let handle = handles::issue(f.home.path(), &f.reader.user_id, SOURCE).unwrap();
     let response = payload(call(&f, SOURCE).await);
     f.db.unbind_channel_identity("telegram", "123").unwrap();
     assert_eq!(channels.recheck(f.home.path(), &f.reader).unwrap_err(), "history authority changed; refresh");
+    assert_eq!(error(call(&f, &handle).await), "session not found");
+    assert_eq!(error(f.handler.handle_chat_sessions_history(json!({"session_id":response["session_id"]}), &f.reader).await), "session not found");
+    // Unbinding invalidates the old login. A new login keeps the copied WebChat,
+    // but cannot continue the unbound source or recover its history link.
+    let renewed = f.db.live_user_context(&f.reader.user_id).unwrap().unwrap();
+    assert_eq!(renewed.credential_epoch, f.reader.credential_epoch + 1);
+    f.reader = renewed;
     assert_eq!(error(call(&f, &handle).await), "session not found");
     let history = payload(f.handler.handle_chat_sessions_history(json!({"session_id":response["session_id"]}), &f.reader).await);
     assert!(history.get("continued_from").is_none());

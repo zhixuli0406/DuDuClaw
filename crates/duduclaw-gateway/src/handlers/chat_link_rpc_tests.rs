@@ -140,8 +140,13 @@ async fn chat_link_dispatch_preserves_role_minimums_and_member_policy() {
                 assert!(db.approval_proofs(&ctx.user_id).unwrap().is_empty());
                 if role == UserRole::Admin {
                     assert!(!chat_link::member_policy(&db).unwrap().enabled);
-                    assert!(ok(&handler.handle("me.chat_link.settings.set",
+                    // Revoking the binding invalidates this login, not the policy revision.
+                    assert!(!ok(&handler.handle("me.chat_link.settings.set",
                         json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &ctx).await));
+                    let renewed = db.live_user_context(&ctx.user_id).unwrap().unwrap();
+                    assert_eq!(renewed.credential_epoch, ctx.credential_epoch + 1);
+                    assert!(ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &renewed).await));
                 }
             },
         ).await;
@@ -261,10 +266,11 @@ async fn chat_link_status_list_and_remove_keep_owner_scope() {
         json!({"revoked": true}));
     let repeat = call(&handler, &ctx, SESSION_A, "me.chat_link.remove", remove).await;
     assert!(!ok(&repeat));
-    assert!(serde_json::to_string(&repeat).unwrap().contains(NOT_FOUND));
+    assert!(serde_json::to_string(&repeat).unwrap().contains(LOGIN_REQUIRED));
+    let ctx = db.live_user_context(&ctx.user_id).unwrap().unwrap();
     let rows = db.channel_identities_for_user(&ctx.user_id).unwrap();
-    assert!(rows.iter().any(|row| row.channel == "telegram" && row.channel_user_id == PRINCIPAL && row.verified));
-    assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), Some(ctx.user_id.clone()));
+    assert!(!rows.iter().any(|row| row.channel == "telegram" && row.channel_user_id == PRINCIPAL));
+    assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), None);
     let unproven = call(&handler, &ctx, SESSION_A, "me.chat_link.remove",
         json!({"channel": "googlechat", "channel_user_id": "users/12"})).await;
     assert!(!ok(&unproven));

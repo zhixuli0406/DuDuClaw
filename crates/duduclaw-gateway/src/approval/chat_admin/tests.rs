@@ -539,13 +539,18 @@ async fn rejected_handshake_never_grants_card_authority() {
 
 #[tokio::test]
 async fn prefilled_manager_group_and_revoked_proof_flows_refused() {
-    // §7.7,12 plus the owner's proof-only revocation rule.
+    // §7.7,12: revocation removes the identity; a prefilled replacement has no proof.
     for case in ["prefilled", "manager", "group", "demoted", "unbound", "proof_revoked"] {
         let mut f = linked_card("expert_skills_enable", true).await;
         match case {
             "prefilled" | "proof_revoked" => {
                 assert!(f.service.db().clear_approval_proof(&f.service.user, "telegram", &f.context.principal_id).unwrap());
-                assert_eq!(f.service.db().find_verified_user_id_by_channel("telegram", &f.context.principal_id).unwrap(), Some(f.service.user.clone()));
+                assert_eq!(f.service.db().find_verified_user_id_by_channel("telegram", &f.context.principal_id).unwrap(), None);
+                if case == "prefilled" {
+                    f.service.db().bind_channel_identity(&f.service.user, "telegram", &f.context.principal_id, true).unwrap();
+                    assert_eq!(f.service.db().find_verified_user_id_by_channel("telegram", &f.context.principal_id).unwrap(), Some(f.service.user.clone()));
+                }
+                assert!(f.service.db().approval_proofs(&f.service.user).unwrap().is_empty());
             }
             "manager" | "demoted" => f.service.db().update_user(&f.service.user, None, Some(UserRole::Manager), None).unwrap(),
             "group" => f.origin.private = false,

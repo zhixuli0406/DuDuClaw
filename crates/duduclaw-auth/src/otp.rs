@@ -97,6 +97,7 @@ pub struct ChatApprovalProof {
     pub proof_account: String,
     pub proof_dm: String,
     pub proven_at: i64,
+    pub proof_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -185,6 +186,21 @@ pub(crate) fn generate_numeric_code() -> String {
     }
 }
 
+/// Shared by member revoke, admin unbind and binding downgrade/reassignment.
+/// Runs inside the identity write transaction; reuse the normal session epoch.
+fn revoke_channel_authority(conn: &rusqlite::Connection, user: &str, channel: &str, principal: &str) -> Result<(), String> {
+    conn.execute("UPDATE otp_challenges SET consumed=1
+        WHERE user_id=?1 AND channel=?2 AND channel_user_id=?3 AND consumed=0",
+        params![user, channel, principal]).map_err(|e| e.to_string())?;
+    conn.execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [user])
+        .map_err(|e| e.to_string())?;
+    // Pending first-factor and handshake state must not restore revoked trust.
+    conn.execute("DELETE FROM mfa_challenges WHERE user_id=?1", [user]).map_err(|e| e.to_string())?;
+    conn.execute("UPDATE chat_link_handshakes SET status='rejected'
+        WHERE user_id=?1 AND status IN ('waiting','matched')", [user]).map_err(|e| e.to_string())?;
+    bump_acl_generation(conn).map_err(|e| e.to_string())
+}
+
 impl UserDb {
     /// All of the caller's bindings, including unverified admin-prefilled rows.
     /// The gateway supplies the authenticated owner, never a request parameter.
@@ -213,7 +229,7 @@ impl UserDb {
     pub fn approval_proofs(&self, user_id: &str) -> Result<Vec<ChatApprovalProof>, String> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT channel, channel_user_id, proof_account, proof_dm, proven_at
+            "SELECT channel, channel_user_id, proof_account, proof_dm, proven_at, proof_id
              FROM channel_identities WHERE user_id = ?1 AND verified = 1
                 AND proof_method = 'chat_handshake' AND proof_user_id = user_id
                 AND proof_account IS NOT NULL AND proof_account != ''
@@ -222,13 +238,13 @@ impl UserDb {
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([user_id], |r| Ok(ChatApprovalProof {
             channel: r.get(0)?, channel_user_id: r.get(1)?, proof_account: r.get(2)?,
-            proof_dm: r.get(3)?, proven_at: r.get(4)?,
+            proof_dm: r.get(3)?, proven_at: r.get(4)?, proof_id: r.get(5)?,
         })).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    /// Revoke only the authenticated caller's self-proof for this exact binding.
-    /// Keep the verified binding for notifications and channel login codes.
+    /// Revoke the authenticated caller's exact self-proven binding, including
+    /// its login authority, outstanding challenges and existing sessions.
     /// Returns false for an absent, unproven, or differently owned row.
     pub fn clear_approval_proof(
         &self, user_id: &str, channel: &str, channel_user_id: &str,
@@ -237,16 +253,14 @@ impl UserDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("revoke approval proof failed: {e}"))?;
         let changed = tx.execute(
-            "UPDATE channel_identities SET proof_method = NULL, proof_user_id = NULL,
-                proven_at = NULL, proof_account = NULL, proof_dm = NULL
-             WHERE user_id = ?1 AND channel = ?2 AND channel_user_id = ?3
+            "DELETE FROM channel_identities WHERE user_id = ?1 AND channel = ?2 AND channel_user_id = ?3
                 AND verified = 1 AND proof_method = 'chat_handshake' AND proof_user_id = user_id
                 AND proof_account IS NOT NULL AND proof_account != ''
                 AND proof_dm IS NOT NULL AND proof_dm != '' AND proven_at IS NOT NULL",
             params![user_id, channel, channel_user_id],
         ).map_err(|e| format!("revoke approval proof failed: {e}"))?;
         if changed == 0 { return Ok(false); }
-        bump_acl_generation(&tx).map_err(|e| format!("revoke approval proof failed: {e}"))?;
+        revoke_channel_authority(&tx, user_id, channel, channel_user_id)?;
         tx.commit().map_err(|e| format!("revoke approval proof failed: {e}"))?;
         Ok(true)
     }
@@ -353,16 +367,23 @@ impl UserDb {
             return Err("channel already bound to another user".to_string());
         }
 
+        if let Some((owner, was_verified)) = &existing {
+            if owner != user_id || (*was_verified != 0 && !verified) {
+                revoke_channel_authority(&tx, owner, channel, channel_user_id)?;
+            }
+        }
+
         tx.execute(
             "INSERT INTO channel_identities (user_id, channel, channel_user_id, verified, created_at, verified_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(channel, channel_user_id)
              DO UPDATE SET user_id = ?1, verified = ?4, verified_at = ?6,
-                proof_method = CASE WHEN channel_identities.user_id = ?1 THEN proof_method ELSE NULL END,
-                proof_user_id = CASE WHEN channel_identities.user_id = ?1 THEN proof_user_id ELSE NULL END,
-                proven_at = CASE WHEN channel_identities.user_id = ?1 THEN proven_at ELSE NULL END,
-                proof_account = CASE WHEN channel_identities.user_id = ?1 THEN proof_account ELSE NULL END,
-                proof_dm = CASE WHEN channel_identities.user_id = ?1 THEN proof_dm ELSE NULL END",
+                proof_method = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_method ELSE NULL END,
+                proof_user_id = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_user_id ELSE NULL END,
+                proven_at = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proven_at ELSE NULL END,
+                proof_account = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_account ELSE NULL END,
+                proof_dm = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_dm ELSE NULL END,
+                proof_id = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_id ELSE NULL END",
             params![user_id, channel, channel_user_id, verified as i64, now, verified.then(|| Utc::now().timestamp_micros())],
         )
         .map_err(|e| format!("bind channel identity failed: {e}"))?;
@@ -376,12 +397,15 @@ impl UserDb {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("unbind failed: {e}"))?;
+        let owner: Option<String> = tx.query_row(
+            "SELECT user_id FROM channel_identities WHERE channel=?1 AND channel_user_id=?2",
+            params![channel, channel_user_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
         tx.execute(
             "DELETE FROM channel_identities WHERE channel = ?1 AND channel_user_id = ?2",
             params![channel, channel_user_id],
         )
         .map_err(|e| format!("unbind failed: {e}"))?;
-        bump_acl_generation(&tx).map_err(|e| format!("unbind failed: {e}"))?;
+        if let Some(owner) = owner { revoke_channel_authority(&tx, &owner, channel, channel_user_id)?; }
         tx.commit().map_err(|e| format!("unbind failed: {e}"))
     }
 
@@ -416,7 +440,7 @@ impl UserDb {
         if removed == 0 {
             return Ok(false);
         }
-        bump_acl_generation(&tx).map_err(|e| format!("unbind failed: {e}"))?;
+        revoke_channel_authority(&tx, user_id, channel, channel_user_id)?;
         tx.commit().map_err(|e| format!("unbind failed: {e}"))?;
         Ok(true)
     }
@@ -604,6 +628,7 @@ impl UserDb {
                 return Ok(None);
             }
         };
+        let epoch = self.get_user(&user_id)?.ok_or("user unavailable")?.credential_epoch;
         // Only a channel a code can actually be delivered through is a login
         // target: a bindable-only identity (Google Chat) must never be picked
         // ahead of the person's Telegram / LINE / Discord / Slack DM.
@@ -630,8 +655,15 @@ impl UserDb {
         let now = Utc::now();
         let expires = now + Duration::seconds(OTP_TTL_SECS);
 
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_identities i
+            JOIN users u ON u.id=i.user_id WHERE i.user_id=?1 AND i.channel=?2 AND i.channel_user_id=?3
+            AND i.verified=1 AND u.status='active' AND u.credential_epoch=?4)",
+            params![user_id, target.channel, target.channel_user_id, epoch], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if !current { return Ok(None); }
+        tx.execute(
             "INSERT INTO otp_challenges
                 (id, user_id, code_hash, channel, channel_user_id, created_at, expires_at, attempts, consumed)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)",
@@ -646,6 +678,7 @@ impl UserDb {
             ],
         )
         .map_err(|e| format!("otp insert failed: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
 
         Ok(Some(OtpChallenge {
             challenge_id,
@@ -718,14 +751,18 @@ impl UserDb {
         // consume below is a compare-and-swap, so nothing relies on holding it.
         drop(conn);
         let code_ok = verify_password_hash(code, &code_hash).is_ok();
-        let conn = self.conn();
+        let mut connection = self.conn();
+        let conn = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| OtpError::Internal)?;
         if code_ok {
             // Atomic compare-and-swap consume (Haiku review #1): guard on
             // `consumed = 0` so two concurrent verifications on the pooled
             // connections cannot both succeed — exactly one UPDATE flips the row.
             let affected = conn
                 .execute(
-                    "UPDATE otp_challenges SET consumed = 1 WHERE id = ?1 AND consumed = 0",
+                    "UPDATE otp_challenges SET consumed = 1 WHERE id = ?1 AND consumed = 0
+                        AND EXISTS(SELECT 1 FROM channel_identities i JOIN users u ON u.id=i.user_id
+                            WHERE i.user_id=otp_challenges.user_id AND i.channel=otp_challenges.channel
+                            AND i.channel_user_id=otp_challenges.channel_user_id AND i.verified=1 AND u.status='active')",
                     params![challenge_id],
                 )
                 .map_err(|_| OtpError::Internal)?;
@@ -733,9 +770,11 @@ impl UserDb {
                 // Lost the race — another verify already consumed it.
                 return Err(OtpError::Consumed);
             }
-            drop(conn);
+            let user = crate::user_row::load_user(&conn, &user_id).map_err(|_| OtpError::Internal)?.ok_or(OtpError::Internal)?;
+            conn.commit().map_err(|_| OtpError::Internal)?;
+            drop(connection);
             let _ = self.update_last_login(&user_id);
-            return self.get_user(&user_id).map_err(|_| OtpError::Internal)?.ok_or(OtpError::Internal);
+            return Ok(user);
         }
 
         // Record the wrong guess. On the Nth wrong guess (N = cap) the challenge
@@ -757,8 +796,10 @@ impl UserDb {
                 params![challenge_id],
             )
             .map_err(|_| OtpError::Internal)?;
+            conn.commit().map_err(|_| OtpError::Internal)?;
             return Err(OtpError::TooManyAttempts);
         }
+        conn.commit().map_err(|_| OtpError::Internal)?;
         Err(OtpError::BadCode)
     }
 

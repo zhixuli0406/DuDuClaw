@@ -23,6 +23,7 @@ struct Plan {
 }
 
 fn private_proof(proof: &ChatApprovalProof) -> bool {
+    if proof.proof_id.as_deref().is_none_or(str::is_empty) { return false; }
     match proof.channel.as_str() {
         "telegram" => proof.proof_dm == proof.channel_user_id
             && proof.proof_dm.parse::<i64>().is_ok_and(|id| id > 0)
@@ -75,8 +76,7 @@ fn targets(home: &Path, rec: &ApprovalRecord, owner: &str) -> Result<Vec<Target>
 /// Recheck the exact currently proven user, bot account and private destination.
 pub(in crate::approval) fn receipt_identity(home: &Path, rec: &ApprovalRecord, receipt: &receipts::Receipt) -> bool {
     targets(home, rec, &receipt.user_id).is_ok_and(|targets| targets.iter().any(|target|
-        target.proof.channel == receipt.channel && target.proof.proof_account == receipt.account
-        && target.proof.channel_user_id == receipt.principal && target.proof.proof_dm == receipt.dm))
+        receipts::matches_proof(receipt, &target.proof)))
 }
 
 /// Only the receipt-bound press handler may replace a retired snapshot.
@@ -89,7 +89,7 @@ pub(super) async fn resend(home: &Path, broker: &ApprovalBroker, rec: &ApprovalR
         Ok(mut plan) => {
             plan.targets.retain(|t| t.user_id == receipt.user_id && t.proof.channel == receipt.channel
                 && t.proof.proof_account == receipt.account && t.proof.proof_dm == receipt.dm
-                && t.proof.channel_user_id == receipt.principal);
+                && t.proof.channel_user_id == receipt.principal && receipts::matches_proof(receipt, &t.proof));
             run(home, &broker.store, rec, plan, &Network::new(home)).await
         }
         Err(reason) => DeliveryResult { first:None, failure:Some(reason) },
@@ -248,6 +248,7 @@ async fn run(home: &Path, store: &ApprovalStore, rec: &ApprovalRecord, plan: Pla
             Err(()) => { reason = "send_failed"; continue; }
         };
         let receipt = receipts::Receipt {
+            proof_id: target.proof.proof_id.clone(),
             card_id:uuid::Uuid::new_v4().to_string(), approval_id:rec.id.to_string(), purpose:"rm028".into(),
             user_id:plan.owner.clone(), channel:target.proof.channel.clone(), account:target.proof.proof_account.clone(),
             principal:target.proof.channel_user_id.clone(), dm:target.proof.proof_dm.clone(), message_id:Some(message.message_id.clone()),
@@ -256,6 +257,13 @@ async fn run(home: &Path, store: &ApprovalStore, rec: &ApprovalRecord, plan: Pla
         if receipts::insert(store, &receipt).await.is_err() {
             if !sender.replace_owner(target, Some(&message)).await { tracing::warn!("owner card replacement failed; receipt unavailable"); }
             return DeliveryResult { first:None, failure:Some("receipt_write_failed") };
+        }
+        if !check() {
+            if receipts::retire_owner(store, &receipt.card_id).await.is_err() {
+                tracing::warn!("owner receipt retirement failed after authority changed");
+            }
+            if !sender.replace_owner(target, Some(&message)).await { tracing::warn!("owner card replacement failed"); }
+            return DeliveryResult { first:None, failure:Some("authority_changed") };
         }
         return DeliveryResult { first:Some((receipt.channel, receipt.dm)), failure:None };
     }
