@@ -13143,5 +13143,13 @@
   "webchat.card.task.unavailable": "Task status is unavailable.",
   "selfCreate.permissionError": "You do not have permission to change this setting.",
   "selfCreate.retryError": "Could not save the change. Please try again.",
-  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again."
+  "security.confirmPolicy.staleError": "These settings have changed. Reload before saving again.",
+  "org.combined.unassigned": "No department",
+  "org.combined.sharedAgents": "Shared AI employees",
+  "org.combined.stub": "Outside your visibility scope",
+  "org.combined.tooLarge": "The organization chart exceeds the display limit. Ask an administrator to narrow the visibility scope and try again.",
+  "org.combined.kind.avatar": "Avatar",
+  "org.combined.kind.personal": "Personal",
+  "org.combined.kind.self_created": "Self-created",
+  "org.combined.kind.shared": "Shared"
 }

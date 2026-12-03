@@ -17,7 +17,8 @@ export const MAX_ORG_DEPTH = 8;
 export interface OrgPerson {
   id: string;
   role: string;
-  status: string;
+  /** Omitted by privacy-preserving org.chart projections. */
+  status?: string;
   manager_user_id?: string | null;
 }
 

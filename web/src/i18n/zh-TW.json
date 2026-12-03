@@ -13143,5 +13143,13 @@
   "webchat.card.task.unavailable": "目前無法取得任務狀態。",
   "selfCreate.permissionError": "你沒有權限變更這項設定。",
   "selfCreate.retryError": "無法儲存變更，請再試一次。",
-  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。"
+  "security.confirmPolicy.staleError": "設定已變更，請重新載入後再儲存。",
+  "org.combined.unassigned": "未分部門",
+  "org.combined.sharedAgents": "共用 AI 員工",
+  "org.combined.stub": "範圍外成員",
+  "org.combined.tooLarge": "組織圖超過顯示上限，請聯絡管理員縮小可見範圍後再試。",
+  "org.combined.kind.avatar": "分身",
+  "org.combined.kind.personal": "個人專屬",
+  "org.combined.kind.self_created": "自建",
+  "org.combined.kind.shared": "共用"
 }

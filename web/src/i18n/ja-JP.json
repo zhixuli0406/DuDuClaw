@@ -13143,5 +13143,13 @@
   "webchat.card.task.unavailable": "タスクの状況を取得できません。",
   "selfCreate.permissionError": "この設定を変更する権限がありません。",
   "selfCreate.retryError": "変更を保存できませんでした。もう一度お試しください。",
-  "security.confirmPolicy.staleError": "設定が変更されています。再読み込みしてから保存してください。"
+  "security.confirmPolicy.staleError": "設定が変更されています。再読み込みしてから保存してください。",
+  "org.combined.unassigned": "部署未設定",
+  "org.combined.sharedAgents": "共有 AI 社員",
+  "org.combined.stub": "表示範囲外のメンバー",
+  "org.combined.tooLarge": "組織図の表示上限を超えています。管理者に表示範囲の縮小を依頼してから、もう一度お試しください。",
+  "org.combined.kind.avatar": "分身",
+  "org.combined.kind.personal": "個人専用",
+  "org.combined.kind.self_created": "自分で作成",
+  "org.combined.kind.shared": "共有"
 }

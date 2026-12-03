@@ -219,6 +219,62 @@ export interface CallableAgent {
 export type OrgChartAgent = Pick<AgentInfo, 'name' | 'role'> & Partial<Pick<AgentInfo,
   'display_name' | 'status' | 'icon' | 'reports_to' | 'department'>>;
 
+/** RM-215 directory projections. Person rows deliberately have no account status. */
+export type OrgChartScope = 'own' | 'department' | 'company';
+export interface ChartPersonStub {
+  id: string;
+  display_name: string;
+  role: 'employee' | 'manager' | 'admin';
+}
+export interface ChartPerson extends ChartPersonStub {
+  department: string | null;
+  manager_id: string | null;
+  is_self: boolean;
+}
+export type ChartAgentKind = 'avatar' | 'personal' | 'self_created' | 'shared';
+export interface ChartAgent extends OrgChartAgent {
+  kind: ChartAgentKind;
+  owner_user_id?: string;
+  responsible_user_ids: string[];
+}
+export type ChartAgentStub = Pick<OrgChartAgent, 'name' | 'role'>;
+export interface OrgChartResult {
+  scope: OrgChartScope | 'admin';
+  scope_valid: boolean;
+  departments: { name: string }[];
+  people: ChartPerson[];
+  people_stubs: ChartPersonStub[];
+  agents: ChartAgent[];
+  agent_stubs: ChartAgentStub[];
+}
+export interface OrgChartSettings {
+  member_scope: OrgChartScope;
+  valid: boolean;
+  hash: string | null;
+}
+export interface OrgChartSettingsUpdate {
+  member_scope: OrgChartScope;
+  expected_hash: string;
+  acknowledge_risk?: boolean;
+}
+export type ManagerChangePreviewParams = { user_id: string } & (
+  | { manager_user_id: string | null; department?: string | null }
+  | { manager_user_id?: string | null; department: string | null }
+);
+export interface ManagerChangePreview {
+  digest: string;
+  call_access: {
+    gained: { user_id: string; agent_name: string; level: 'owner' | 'operator' | 'viewer' }[];
+    lost: { user_id: string; agent_name: string; level: 'owner' | 'operator' | 'viewer' }[];
+  };
+  history_oversight: {
+    enabled: boolean;
+    gained: { viewer_user_id: string; user_id: string; agent_name: string }[];
+    lost: { viewer_user_id: string; user_id: string; agent_name: string }[];
+  };
+  department: { before: string | null; after: string | null; approval_routing_note: string };
+}
+
 export interface AgentDetail extends AgentInfo {
   timeout_authorization_ceiling_secs?: number;
   effective_max_turns?: number;
@@ -7805,6 +7861,12 @@ export const api = {
   },
   // Org chart editing (RM-027). Manager+: propose / pending; Admin: apply.
   org: {
+    chart: () => client.call('org.chart', {}) as Promise<OrgChartResult>,
+    chartSettings: {
+      get: () => client.call('org.chart_settings.get', {}) as Promise<OrgChartSettings>,
+      set: (params: OrgChartSettingsUpdate) =>
+        client.call('org.chart_settings.set', { ...params }) as Promise<{ member_scope: OrgChartScope; hash: string }>,
+    },
     /** File a change for an Admin to approve (Manager or above). */
     proposeChange: (agentId: string, fields: OrgChangeFields, reason?: string) =>
       client.call('org.propose_change', {
@@ -10492,10 +10554,13 @@ export const api = {
       password?: string;
       department?: string;
       manager_user_id?: string | null;
+      preview_digest?: string;
     }) =>
       client.call('users.update', params) as Promise<{ status: string }>,
     /** 我的團隊: everyone below the caller (manager+, Enterprise only) and the
      *  AI employees the caller may call through each of them. */
+    managerChangePreview: (params: ManagerChangePreviewParams) =>
+      client.call('users.manager_change_preview', { ...params }) as Promise<ManagerChangePreview>,
     myTeam: () => client.call('users.my_team') as Promise<MyTeam>,
     myHistoryViews: (before?: string) => client.call('users.my_history_views', { before, limit: 50 }) as Promise<{ views: MyHistoryView[]; next_before: string | null }>,
     teamHistory: {
