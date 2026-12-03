@@ -10164,8 +10164,8 @@ export const api = {
   redaction: {
     consistency: {
       get: () => client.call('redaction.consistency.get') as Promise<RedactionConsistencyState>,
-      set: (fields: RedactionConsistencyInput) =>
-        client.call('redaction.consistency.set', { ...fields }) as Promise<RedactionConsistencyResult>,
+      set: (fields: RedactionConsistencyInput, stepUpCsrf: number[]) =>
+        client.call('redaction.consistency.set', { ...fields, step_up_csrf: stepUpCsrf }) as Promise<RedactionConsistencyResult>,
     },
     get: () => client.call('redaction.get') as Promise<RedactionConfig>,
     update: (fields: RedactionUpdate) =>

@@ -261,7 +261,7 @@ impl RedactionManager {
     }
 
     /// Read the current root under the cross-process rotation lock.
-    pub fn agent_key(&self, agent_id: &str) -> Result<[u8; 32]> {
+    pub fn agent_key(&self, agent_id: &str) -> Result<crate::vault::key::SecretKey> {
         self.vault.agent_key(agent_id)
     }
 
@@ -289,10 +289,10 @@ impl RedactionManager {
             self.audit.clone(),
             agent_id,
             session_id,
-            &key_bytes,
+            &key_bytes[..],
             self.config.sources.clone(),
             self.config.vault_ttl_hours,
-        ).with_live_keys().with_consistency(self.config.consistency.clone(), organization_key.as_ref())
+        ).with_live_keys().with_consistency(self.config.consistency.clone(), organization_key.as_deref())
     }
 
     /// One-shot egress decision — caller hands us the tool name + arg

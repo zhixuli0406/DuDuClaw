@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { AlertTriangle } from 'lucide-react';
 import { api, type RedactionConsistency, type RedactionConsistencyScope, type RedactionConsistencyState, type RedactionFieldRule, type RedactionProfileInfo } from '@/lib/api';
+import { useAdminStepUp } from '@/components/step-up/useAdminStepUp';
 import { useAuthStore } from '@/stores/auth-store';
 import { formatError } from '@/lib/toast';
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
@@ -24,6 +25,7 @@ export function RedactionConsistencyCard(props: Props) {
 
 function ConsistencySettings({ enabled, fieldRules, profiles, categoryLabels, onLoaded }: Props) {
   const intl = useIntl();
+  const stepUp = useAdminStepUp();
   useCompanyTimeZone();
   const scopeId = useId();
   const t = (key: string, values?: Record<string, string | number>) => intl.formatMessage({ id: `redaction.consistency.${key}` }, values);
@@ -92,21 +94,24 @@ function ConsistencySettings({ enabled, fieldRules, profiles, categoryLabels, on
     setError(null);
     setSaved(false);
     try {
+      const proof = await stepUp.ensure();
+      if (!proof) return;
       const result = await api.redaction.consistency.set({
         expected_hash: state.hash, scope: draft.scope, categories: draft.categories,
         ...(draft.scope === 'organization' ? { acknowledge_risk: state.risk_notice } : {}),
-      });
+      }, proof);
       if (!result.success || !result.applied || !result.hash || !result.consistency) throw new Error(t('notApplied'));
       setState({ ...state, hash: result.hash, consistency: result.consistency, effective_scope: result.consistency.scope });
       setDraft(result.consistency);
       onLoaded(result.consistency);
       setSaved(true);
-    } catch (e) { setError(formatError(e)); }
+    } catch (e) { stepUp.invalidate(); setError(formatError(e)); }
     finally { setSaving(false); setConsent(false); }
   };
 
   return (
     <section className="space-y-4 border-t border-surface-border pt-4" aria-labelledby={`${scopeId}-title`}>
+      {stepUp.dialog}
       <div className="space-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
           <h4 id={`${scopeId}-title`} className="text-base font-medium">{t('title')}</h4>

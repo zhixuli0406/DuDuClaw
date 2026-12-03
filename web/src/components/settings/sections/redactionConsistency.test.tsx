@@ -7,6 +7,10 @@ import { useAuthStore } from '@/stores/auth-store';
 import { RedactionConsistencyCard } from './RedactionConsistencyCard';
 import { fieldRuleCategoryDefault } from './redactionConsistency';
 
+const stepUp = vi.hoisted(() => ({ ensure: vi.fn(), invalidate: vi.fn() }));
+vi.mock('@/components/step-up/useAdminStepUp', () => ({ useAdminStepUp: () => ({ ...stepUp, dialog: null }) }));
+const proof = Array(32).fill(7);
+
 const risk = 'Exact backend risk notice';
 const state = { consistency: { categories: [], scope: 'employee', organization_ack: null }, effective_scope: 'employee', hash: 'revision-1', risk_notice: risk };
 const loaded = vi.fn();
@@ -14,6 +18,7 @@ function renderCard(enabled = true) {
   return renderWithProviders(<RedactionConsistencyCard enabled={enabled} fieldRules={[{ id: 'mobile', category: 'TW_MOBILE', cross_session_stable: true } as never]} profiles={[]} onLoaded={loaded} />);
 }
 beforeEach(() => {
+  stepUp.ensure.mockResolvedValue(proof);
   vi.clearAllMocks();
   useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
   mockWsClient.call.mockImplementation((method: string, params: any) => {
@@ -48,13 +53,13 @@ describe('redactionConsistency', () => {
     expect(await screen.findByText('Enable redaction first.')).toBeInTheDocument();
     expect(screen.getByRole('switch', { name: 'Mobile number' })).toHaveAttribute('aria-disabled', 'true');
   });
-  it('aligns field and text tokens and saves employee scope without a dialog', async () => {
+  it('aligns field and text tokens and saves employee scope with a step-up proof', async () => {
     const user = userEvent.setup();
     renderCard();
     expect(await screen.findByText(/will receive different tokens/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Enable together' }));
     await user.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('redaction.consistency.set', { expected_hash: 'revision-1', scope: 'employee', categories: ['TW_MOBILE'] }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('redaction.consistency.set', { step_up_csrf: proof, expected_hash: 'revision-1', scope: 'employee', categories: ['TW_MOBILE'] }));
   });
   it('requires consent and sends exact server ack and hash for every organization save', async () => {
     const user = userEvent.setup();
@@ -66,7 +71,7 @@ describe('redactionConsistency', () => {
     await user.click(within(dialog).getByRole('checkbox'));
     await user.click(within(dialog).getByRole('button', { name: 'Confirm' }));
     await user.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('redaction.consistency.set', { expected_hash: 'revision-1', scope: 'organization', categories: [], acknowledge_risk: risk }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('redaction.consistency.set', { step_up_csrf: proof, expected_hash: 'revision-1', scope: 'organization', categories: [], acknowledge_risk: risk }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled());
     await user.click(screen.getByRole('switch', { name: 'Mobile number' }));
     await user.click(screen.getByRole('button', { name: 'Save' }));
@@ -74,7 +79,7 @@ describe('redactionConsistency', () => {
     expect(within(dialog).getByRole('checkbox')).not.toBeChecked();
     await user.click(within(dialog).getByRole('checkbox'));
     await user.click(within(dialog).getByRole('button', { name: 'Confirm' }));
-    await waitFor(() => expect(mockWsClient.call).toHaveBeenLastCalledWith('redaction.consistency.set', { expected_hash: 'revision-2', scope: 'organization', categories: ['TW_MOBILE'], acknowledge_risk: risk }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenLastCalledWith('redaction.consistency.set', { step_up_csrf: proof, expected_hash: 'revision-2', scope: 'organization', categories: ['TW_MOBILE'], acknowledge_risk: risk }));
   });
   it('cancels organization changes and displays failed writes', async () => {
     const user = userEvent.setup();
@@ -87,4 +92,22 @@ describe('redactionConsistency', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('stale hash');
   });
+});
+
+it('does not save when step-up is cancelled', async () => {
+  stepUp.ensure.mockResolvedValueOnce(null);
+  renderCard();
+  await userEvent.click(await screen.findByRole('switch', { name: 'Mobile number' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(stepUp.ensure).toHaveBeenCalled());
+  expect(mockWsClient.call.mock.calls.some(([method]) => method === 'redaction.consistency.set')).toBe(false);
+});
+
+it('invalidates a refused proof so the next save authenticates again', async () => {
+  renderCard();
+  await userEvent.click(await screen.findByRole('switch', { name: 'Mobile number' }));
+  mockWsClient.call.mockRejectedValueOnce(new Error('stale step-up'));
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('stale step-up');
+  expect(stepUp.invalidate).toHaveBeenCalled();
 });

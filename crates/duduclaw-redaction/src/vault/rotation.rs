@@ -4,8 +4,9 @@ use std::fs;
 
 use duduclaw_security::crypto::CryptoEngine;
 use rusqlite::{OptionalExtension, params};
+use zeroize::Zeroizing;
 
-use super::{key, store::{VaultStore, generation}};
+use super::{key, store::{VaultStore, generation, ROW_SELECT, read_row, row_aad, session_key_of}};
 use crate::error::{RedactionError, Result};
 
 fn digest(root: &[u8; 32]) -> String {
@@ -18,25 +19,44 @@ impl VaultStore {
     /// Recovery is also run on live operations after another process crashes.
     pub(crate) fn rotation_guard(&self) -> Result<duduclaw_core::fs_lock::FileLockGuard> {
         let guard = duduclaw_core::fs_lock::lock_exclusive(&self.key_dir.join("rotation"))?;
+        if let Some(path) = &self.db_path {
+            let meta = fs::symlink_metadata(path).map_err(|_| RedactionError::vault(key::RECOVERY_REQUIRED))?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(RedactionError::vault(key::RECOVERY_REQUIRED));
+            }
+            fs::File::open(path).map_err(|_| RedactionError::vault(key::RECOVERY_REQUIRED))?;
+        }
         self.recover_rotations()?;
         Ok(guard)
     }
 
-    pub fn agent_key(&self, agent: &str) -> Result<[u8; 32]> {
+    pub fn agent_key(&self, agent: &str) -> Result<key::SecretKey> {
         let _guard = self.rotation_guard()?;
-        key::load_or_generate(agent, &self.key_dir)
+        self.agent_key_locked(agent)
     }
 
-    pub fn organization_key(&self) -> Result<[u8; 32]> {
+    pub fn organization_key(&self) -> Result<key::SecretKey> {
         let _guard = self.rotation_guard()?;
         self.organization_key_locked()
     }
 
-    pub(crate) fn agent_key_locked(&self, agent: &str) -> Result<[u8; 32]> {
-        key::load_or_generate(agent, &self.key_dir)
+    pub(crate) fn agent_key_locked(&self, agent: &str) -> Result<key::SecretKey> {
+        let subject = format!("agent:{agent}");
+        let path = key::subject_path(&subject, &self.key_dir)?;
+        let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
+        let used: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM redaction_mappings WHERE agent_id=?1)
+            OR EXISTS(SELECT 1 FROM vault_meta WHERE key=?2 OR key=?3)
+            OR EXISTS(SELECT 1 FROM key_rotation WHERE subject=?4)",
+            params![agent, format!("key_generation:{subject}"), format!("key_used:{subject}"), subject],
+            |row| row.get(0))?;
+        if used && !key::exists(&path)? { return Err(RedactionError::crypto(key::RECOVERY_REQUIRED)); }
+        let root = key::load_or_generate(agent, &self.key_dir)?;
+        conn.execute("INSERT OR IGNORE INTO vault_meta(key, value) VALUES (?1, '1')",
+            [format!("key_used:{subject}")])?;
+        Ok(root)
     }
 
-    pub(crate) fn organization_key_locked(&self) -> Result<[u8; 32]> {
+    pub(crate) fn organization_key_locked(&self) -> Result<key::SecretKey> {
         let base = self.key_dir.parent().ok_or_else(|| RedactionError::crypto("missing redaction directory"))?;
         key::load_organization(base)
     }
@@ -76,7 +96,7 @@ impl VaultStore {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                key::write_key_secure(&archive, &old_root)?;
+                key::write_key_secure(&archive, &old_root[..])?;
                 key::sync_parent(&archive)?;
             }
             Err(e) => return Err(e.into()),
@@ -89,27 +109,32 @@ impl VaultStore {
         let tx = conn.transaction()?;
         if let Some(agent) = subject.strip_prefix("agent:") {
             let rows = {
-                let mut stmt = tx.prepare("SELECT token, session_id, original_enc, key_gen FROM redaction_mappings WHERE agent_id = ?1")?;
-                stmt.query_map([agent], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?)))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
+                let mut stmt = tx.prepare(&format!("{ROW_SELECT} WHERE agent_id=?1"))?;
+                stmt.query_map([agent], read_row)?.collect::<std::result::Result<Vec<_>, _>>()?
             };
-            let new_engine = CryptoEngine::new(&key::encryption_key(&new_root, next)?)
+            let new_key = key::encryption_key(&new_root, next)?;
+            let new_engine = CryptoEngine::new(&new_key)
                 .map_err(|_| RedactionError::crypto("rotation encryption unavailable"))?;
-            for (token, session, ciphertext, old_gen) in rows {
-                let root = if old_gen.max(1) == current { old_root }
+            for row in rows {
+                let old_gen = row.key_gen;
+                let root = if old_gen.max(1) == current { old_root.clone() }
                     else if old_gen >= 0 && old_gen.max(1) < current {
                         key::read_secure(&key::generation_path(&path, old_gen.max(1)))?
                     } else { return Err(RedactionError::crypto("unknown key generation")); };
-                let engine = CryptoEngine::new(&key::encryption_key(&root, old_gen)?)
+                let old_key = key::encryption_key(&root, old_gen)?;
+                let engine = CryptoEngine::new(&old_key)
                     .map_err(|_| RedactionError::crypto("rotation decryption unavailable"))?;
-                let plain = engine.decrypt(&ciphertext)
-                    .map_err(|_| RedactionError::crypto("rotation decryption failed"))?;
-                let encrypted = new_engine.encrypt(&plain)
+                let aad = row_aad(row.aead_version, &row.token, agent, session_key_of(&row), &row.category,
+                    &row.rule_id, &row.restore_scope, row.cross_session, old_gen, &row.token_scope, row.ambiguous)?;
+                let plain = Zeroizing::new(engine.decrypt_with_aad(&row.original_enc, &aad)
+                    .map_err(|_| RedactionError::crypto("rotation decryption failed"))?);
+                let aad = row_aad(1, &row.token, agent, session_key_of(&row), &row.category,
+                    &row.rule_id, &row.restore_scope, row.cross_session, next, &row.token_scope, row.ambiguous)?;
+                let encrypted = new_engine.encrypt_with_aad(&plain, &aad)
                     .map_err(|_| RedactionError::crypto("rotation encryption failed"))?;
-                tx.execute("UPDATE redaction_mappings SET original_enc = ?1, key_gen = ?2
+                tx.execute("UPDATE redaction_mappings SET original_enc = ?1, key_gen = ?2, aead_version = 1
                     WHERE token = ?3 AND agent_id = ?4 AND session_id = ?5",
-                    params![encrypted, next, token, agent, session])?;
+                    params![encrypted, next, row.token, agent, session_key_of(&row)])?;
             }
         }
         // Organization roots mint only; their mappings remain encrypted with
@@ -328,8 +353,10 @@ mod tests {
         let old = mint(&pipe);
         let engine = CryptoEngine::new(&m.agent_key("agnes").unwrap()).unwrap();
         let ciphertext = engine.encrypt(b"alice@example.com").unwrap();
-        m.vault().conn.lock().unwrap().execute("UPDATE redaction_mappings SET key_gen = 0, original_enc = ?1", [ciphertext]).unwrap();
+        m.vault().conn.lock().unwrap().execute("UPDATE redaction_mappings SET key_gen = 0, aead_version = 0, original_enc = ?1", [ciphertext]).unwrap();
+        restore(&pipe, &old);
         m.rotate_key("agent:agnes").unwrap();
+        assert_eq!(m.vault().conn.lock().unwrap().query_row("SELECT aead_version FROM redaction_mappings", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         restore(&pipe, &old);
         assert_ne!(old, mint(&pipe));
     }

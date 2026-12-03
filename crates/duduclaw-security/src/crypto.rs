@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use duduclaw_core::error::{DuDuClawError, Result};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
+use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
@@ -34,6 +35,11 @@ impl CryptoEngine {
 
     /// Encrypt plaintext. The returned `Vec` has the 12-byte nonce prepended.
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_with_aad(plaintext, &[])
+    }
+
+    /// Encrypt with caller-supplied authenticated context.
+    pub fn encrypt_with_aad(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         self.rng
             .fill(&mut nonce_bytes)
@@ -42,9 +48,9 @@ impl CryptoEngine {
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
         // ring encrypts in-place and appends a tag, so we need room for the tag.
-        let mut in_out = plaintext.to_vec();
+        let mut in_out = Zeroizing::new(plaintext.to_vec());
         self.key
-            .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+            .seal_in_place_append_tag(nonce, Aad::from(aad), &mut *in_out)
             .map_err(|e| DuDuClawError::Security(format!("encryption failed: {e}")))?;
 
         // Prepend the nonce.
@@ -56,6 +62,11 @@ impl CryptoEngine {
 
     /// Decrypt ciphertext that was produced by [`Self::encrypt`].
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_with_aad(ciphertext, &[])
+    }
+
+    /// Decrypt only when the authenticated context matches exactly.
+    pub fn decrypt_with_aad(&self, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         if ciphertext.len() < NONCE_LEN + aead::AES_256_GCM.tag_len() {
             return Err(DuDuClawError::Security(
                 "ciphertext too short".to_string(),
@@ -66,10 +77,10 @@ impl CryptoEngine {
         let nonce = Nonce::try_assume_unique_for_key(nonce_bytes)
             .map_err(|e| DuDuClawError::Security(format!("invalid nonce: {e}")))?;
 
-        let mut in_out = encrypted.to_vec();
+        let mut in_out = Zeroizing::new(encrypted.to_vec());
         let plaintext = self
             .key
-            .open_in_place(nonce, Aad::empty(), &mut in_out)
+            .open_in_place(nonce, Aad::from(aad), &mut *in_out)
             .map_err(|e| DuDuClawError::Security(format!("decryption failed: {e}")))?;
 
         Ok(plaintext.to_vec())
@@ -95,6 +106,16 @@ impl CryptoEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aad_is_required_and_cannot_be_changed() {
+        let engine = CryptoEngine::new(&[7; 32]).unwrap();
+        let encrypted = engine.encrypt_with_aad(b"secret", b"row-one").unwrap();
+        assert_eq!(engine.decrypt_with_aad(&encrypted, b"row-one").unwrap(), b"secret");
+        assert!(engine.decrypt_with_aad(&encrypted, b"row-two").is_err());
+        assert!(engine.decrypt(&encrypted).is_err());
+        assert!(engine.decrypt_with_aad(&engine.encrypt(b"legacy").unwrap(), b"row-one").is_err());
+    }
 
     #[test]
     fn round_trip_bytes() {

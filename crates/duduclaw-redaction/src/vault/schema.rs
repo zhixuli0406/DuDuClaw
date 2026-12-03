@@ -15,7 +15,8 @@ use crate::error::{RedactionError, Result};
 /// rows); the store normalises `None` ↔ `''` at its boundary.
 /// v3: additive key-generation and token-scope columns, user-supplied
 /// provenance, and a rotation journal. Existing ciphertext is not rewritten.
-pub const SCHEMA_VERSION: i32 = 3;
+/// v4: authenticated row context and permanent collision tombstones.
+pub const SCHEMA_VERSION: i32 = 4;
 
 const INIT_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS redaction_mappings (
@@ -34,6 +35,8 @@ CREATE TABLE IF NOT EXISTS redaction_mappings (
     expired_marker   INTEGER NOT NULL DEFAULT 0,
     key_gen          INTEGER NOT NULL DEFAULT 0,
     token_scope      TEXT NOT NULL DEFAULT '',
+    aead_version     INTEGER NOT NULL DEFAULT 0,
+    ambiguous        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (token, agent_id, session_id)
 );
 
@@ -107,6 +110,9 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     // Any failed DDL or validation rolls back both schema and version.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let existing = table_exists(&tx, "redaction_mappings")?;
+    if !existing && table_exists(&tx, "vault_meta")? {
+        return Err(RedactionError::vault("vault mapping table missing; administrator recovery required"));
+    }
     let version = if existing { current_version(&tx)? } else { 0 };
     if existing && !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(RedactionError::vault("unsupported schema version"));
@@ -127,10 +133,16 @@ pub fn migrate(conn: &Connection) -> Result<()> {
              ALTER TABLE redaction_mappings ADD COLUMN token_scope TEXT NOT NULL DEFAULT '';",
         )?;
     }
+    if existing && (2..=3).contains(&version) {
+        tx.execute_batch(
+            "ALTER TABLE redaction_mappings ADD COLUMN aead_version INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE redaction_mappings ADD COLUMN ambiguous INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     // Refuse incomplete schemas instead of opening a partially usable vault.
     tx.prepare("SELECT token, original_enc, category, rule_id, agent_id, session_id,
         restore_scope, cross_session, created_at, expires_at, reveal_count,
-        last_reveal_at, expired_marker, key_gen, token_scope FROM redaction_mappings LIMIT 0")?;
+        last_reveal_at, expired_marker, key_gen, token_scope, aead_version, ambiguous FROM redaction_mappings LIMIT 0")?;
     tx.prepare("SELECT token, agent_id, session_id, created_at, expires_at FROM user_supplied LIMIT 0")?;
     tx.prepare("SELECT subject, next_gen, started_at FROM key_rotation LIMIT 0")?;
     tx.execute(

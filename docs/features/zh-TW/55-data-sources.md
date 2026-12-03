@@ -310,11 +310,15 @@ enabled = true
 
 內建個資類別預設仍是每段對話各自一組代碼。管理員可以透過 `redaction.consistency.set` 逐類別開啟跨對話一致，預設範圍為 `employee`，不同 AI 員工仍使用不同代碼。既有規則的 `cross_session_stable = true` 保持原有行為；有效條件是規則已開啟，或類別列在 `consistency.categories` 中。
 
-`redaction.consistency.get` 回傳 `consistency`、`effective_scope`、目前設定的 `hash` 與 `risk_notice`。設定操作以 `{ expected_hash, scope: "employee" | "organization", categories: [...], acknowledge_risk?: string }` 取代整份一致性設定。類別代號須符合 `[A-Z0-9_]{1,32}`，最多 32 項。每次儲存全公司範圍，`acknowledge_risk` 都須完整符合 get 回傳的 `risk_notice` 文字；布林值或一般確認字句會被拒絕。伺服器會把已驗證的管理員 ID 與 RFC3339 時間寫入 `organization_ack`，不接受呼叫端自行提供紀錄。原始編輯器、`system.update_config`、`redaction.update` 與一般設定寫入器均拒絕變更此區塊。本工作包尚未包含設定畫面。專用寫入器在設定鎖內比對原始雜湊並重查管理員身分。`log_action` 在發布前記錄 `consistency_changed` 的 `by`、`before`、`after`；稽核失敗就不寫入。這筆紀錄代表授權，安全稽核中的 `redaction_consistency_changed` 才代表發布成功。
+`redaction.consistency.get` 回傳 `consistency`、`effective_scope`、目前設定的 `hash` 與 `risk_notice`。設定操作以 `{ expected_hash, step_up_csrf, scope: "employee" | "organization", categories: [...], acknowledge_risk?: string }` 取代整份一致性設定。類別代號須符合 `[A-Z0-9_]{1,32}`，最多 32 項。每次儲存全公司範圍，`acknowledge_risk` 都須完整符合 get 回傳的 `risk_notice` 文字；布林值或一般確認字句會被拒絕。伺服器會把已驗證的管理員 ID 與 RFC3339 時間寫入 `organization_ack`，不接受呼叫端自行提供紀錄。原始編輯器、`system.update_config`、`redaction.update` 與一般設定寫入器均拒絕變更此區塊。設定畫面使用這個專用操作。專用寫入器在設定鎖內比對原始雜湊並重查管理員身分。`log_action` 在發布前記錄 `consistency_changed` 的 `by`、`before`、`after`；稽核失敗就不寫入。這筆紀錄代表授權，安全稽核中的 `redaction_consistency_changed` 才代表發布成功。
 
 全公司範圍讓不同員工能辨識同一筆資料，也能在既有還原權限允許時還原共用代碼。代碼金鑰位於 `<home>/redaction/org/token.key`（Unix 權限 0600），與各員工的加密金鑰分開。執行期讀不到金鑰或金鑰無效時會失敗關閉。確認紀錄缺漏或格式錯誤時，範圍退回員工，並在每個行程記一次 `consistency_scope_unacknowledged`。設定影響新產生的代碼；既有保管庫紀錄保留原範圍直到到期。 從全公司範圍切回逐員工範圍，不會回溯解除既有全公司範圍紀錄的關聯，也不會撤銷這些紀錄原有的跨員工辨識與還原能力；既有紀錄仍保留原範圍，直到 TTL 到期。
 
-文字規則與欄位規則須同時啟用跨對話一致，且類別與正規化後的值相同，才會產生同一代碼。保管庫保存原文，不是用來計算 HMAC 的正規化值。同一員工重複寫入同一筆對照時保留最後一次的原文格式；全公司查找依固定順序選取符合條件的紀錄，可能還原成另一位員工曾保存的格式。
+文字規則與欄位規則須同時啟用跨對話一致，且類別與正規化後的值相同，才會產生同一代碼。Email 只將網域轉成小寫，保留 `@` 前帳號的大小寫，因此 `Admin@corp.example` 與 `admin@corp.example` 會產生不同代碼。保管庫保留第一筆原文；若還原範圍內的同一代碼對應到不同原文（包含格式差異），會標記為歧義，並以 `[ambiguous redaction token: restore refused]` 拒絕還原。再次寫入或輪替金鑰都不會清除歧義標記。
+
+每次變更一致代碼設定，都必須和金鑰輪替一樣，提供綁定目前登入工作階段的密碼與雙因素驗證證明 `step_up_csrf`。設定畫面會在儲存前要求驗證；伺服器取得設定鎖後，以及正式寫入前，都會重新讀取並驗證證明。證明過期、撤銷、不符或缺漏時，這次設定不會生效。
+
+保管庫與員工金鑰只在首次使用時初始化。系統會保存首次使用標記，並檢查資料庫中的金鑰世代紀錄與保留的歷史金鑰，避免把檔案遺失當成新安裝。使用過的金鑰或保管庫遺失、無法讀取時，去識別化會停止；請管理員從備份還原保管庫及對應金鑰，並確認檔案權限，不要刪除使用標記來略過復原。Schema v4 保留沒有 AAD 的舊紀錄（`aead_version = 0`）；新紀錄會驗證代碼、員工、對話、類別、規則、還原範圍、跨對話旗標、金鑰世代、代碼範圍與歧義標記。輪替員工金鑰時，該員工的紀錄會在同一交易內升級為 AAD 第 1 版。
 
 ### 使用者提供的查詢值
 
