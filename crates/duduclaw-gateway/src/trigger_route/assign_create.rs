@@ -13,6 +13,20 @@ use crate::goal_create_core::{GoalCreateRequest, GoalCreateError, create_goal_ta
 use crate::goal_loop::{CHAT_ASSIGN_WINDOW_MINUTES, chat_assign_caps};
 use crate::task_store::TaskStore;
 
+/// Chat commands bypass the model reply pipeline, so save their card explicitly.
+/// The captured incarnation prevents a slow assignment from reviving a cleared chat.
+pub(crate) async fn save_webchat_confirmation(
+    sessions: &crate::session::SessionManager, session: &str, generation: &str,
+    request: &str, reply: &str, task: &AssignedTask,
+) -> duduclaw_core::Result<()> {
+    sessions.append_delivery_message_in(session, "user", request, 0, None, false, Some(generation)).await?;
+    let card = crate::session::StoredCardRef { kind: crate::webchat::CardKind::Task, id: task.id.clone() };
+    sessions.append_delivery_message_with_card_ref(
+        session, "assistant", reply, 0, None, false, Some(generation), Some(&card),
+    ).await?;
+    Ok(())
+}
+
 /// A task id derived from the incoming message, so the same message (LINE
 /// redelivers webhooks; durable ingress may run an event again after a
 /// restart) never creates a second task. Shaped like a UUID (version nibble
@@ -338,6 +352,42 @@ fn agent_names(home: &Path, rows: &[crate::task_store::TaskRow]) -> Vec<(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn webchat_confirmation_persists_host_card_and_survives_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("sessions.db");
+        let sessions = crate::session::SessionManager::new(&path).unwrap();
+        sessions.get_or_create("webchat:test", "alice").await.unwrap();
+        let generation = sessions.turn_generation("webchat:test").await.unwrap().unwrap();
+        let task = AssignedTask { id: "assigned-task".into(), agent: "alice".into() };
+        save_webchat_confirmation(&sessions, "webchat:test", &generation,
+            "/assign @alice quotation", "Assigned", &task).await.unwrap();
+        drop(sessions);
+        let sessions = crate::session::SessionManager::new(&path).unwrap();
+        let rows = sessions.webchat_history("webchat:test").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].message.role, "user");
+        assert!(rows[0].card_ref.is_none());
+        assert_eq!(rows[1].message.role, "assistant");
+        let card = rows[1].card_ref.as_ref().unwrap();
+        assert!(matches!(card.kind, crate::webchat::CardKind::Task));
+        assert_eq!(card.id, task.id);
+    }
+
+    #[tokio::test]
+    async fn webchat_confirmation_refuses_a_replaced_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
+        sessions.get_or_create("webchat:test", "alice").await.unwrap();
+        let generation = sessions.turn_generation("webchat:test").await.unwrap().unwrap();
+        sessions.clear_for_user("webchat:test").await.unwrap();
+        sessions.get_or_create("webchat:test", "alice").await.unwrap();
+        let task = AssignedTask { id: "assigned-task".into(), agent: "alice".into() };
+        assert!(save_webchat_confirmation(&sessions, "webchat:test", &generation,
+            "old request", "old confirmation", &task).await.is_err());
+        assert!(sessions.webchat_history("webchat:test").await.unwrap().is_empty());
+    }
 
     #[test]
     fn event_task_ids_are_stable_uuid_shaped_and_distinct() {

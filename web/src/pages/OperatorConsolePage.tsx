@@ -8,12 +8,9 @@ import { LayoutGrid } from 'lucide-react';
 import { Button, SubmitButton } from '@/components/mds';
 import {
   MessageBubble,
-  ThinkingSection,
-  ThinkingStatus,
-  TaskInsights,
-  splitTurnMessages,
   useChatFace,
 } from '@/components/chat';
+import { TimelineMessages } from '@/components/chat/TimelineMessages';
 import { ProductMascot as DuDu } from '@/components/brand/ProductLogo';
 import { ChatArtifactCard } from '@/components/console';
 
@@ -62,8 +59,8 @@ export function OperatorConsolePage() {
   const navigate = useNavigate();
   const {
     messages,
-    steps,
-    stepTree,
+    timeline,
+    activeMessageId,
     thinking,
     isStreaming,
     phase,
@@ -84,8 +81,8 @@ export function OperatorConsolePage() {
   }, []);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isStreaming, stepTree.length]);
+    messagesEndRef.current?.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  }, [messages, isStreaming, timeline.items]);
 
   // Auto-grow the composer textarea up to a cap (mirrors WebChatPage).
   useEffect(() => {
@@ -97,10 +94,6 @@ export function OperatorConsolePage() {
 
   const face = useChatFace(phase, input.trim().length > 0, messages.length > 0);
   const empty = messages.length === 0;
-  // The current turn's reply (streaming, or finished with its thinking) sits
-  // below the step tree and thinking line.
-  const { prior: priorMessages, streamingAssistant, turnReply } = splitTurnMessages(messages, isStreaming);
-  const insightsVisible = stepTree.length > 0 || steps.length > 0 || turnReply !== null;
 
   const leadingAvatar = <DuDu face="idle" size={26} animated={false} label="DuDu" />;
 
@@ -199,37 +192,12 @@ export function OperatorConsolePage() {
             </div>
           ) : (
             <>
-              {priorMessages.map((msg) => (
-                <div key={msg.id} className="space-y-2">
-                  {msg.role === 'assistant' && msg.thinking && (
-                    <div className="pl-[34px]">
-                      <ThinkingSection thinking={msg.thinking} compact />
-                    </div>
-                  )}
+              <TimelineMessages messages={messages} timeline={timeline} thinking={thinking}
+                isStreaming={isStreaming} activeMessageId={activeMessageId} compact
+                renderMessage={msg => <div className="space-y-2">
                   <MessageBubble message={msg} leading={msg.role === 'assistant' ? leadingAvatar : undefined} />
                   {msg.artifact && <ChatArtifactCard artifact={msg.artifact} />}
-                </div>
-              ))}
-
-              {insightsVisible && (
-                <TaskInsights
-                  tree={stepTree}
-                  todos={steps}
-                  streaming={isStreaming}
-                  thinking={turnReply?.thinking ?? null}
-                />
-              )}
-
-              {streamingAssistant && <MessageBubble message={streamingAssistant} leading={leadingAvatar} />}
-
-              {turnReply && (
-                <div className="space-y-2">
-                  <MessageBubble message={turnReply} leading={leadingAvatar} />
-                  {turnReply.artifact && <ChatArtifactCard artifact={turnReply.artifact} />}
-                </div>
-              )}
-
-              {isStreaming && !streamingAssistant && <ThinkingStatus thinking={thinking} stepTree={stepTree} />}
+                </div>} />
             </>
           )}
 

@@ -191,7 +191,7 @@ describe('task cards', () => {
   it('hides restricted task content', async () => {
     mockWsClient.call.mockResolvedValue({ tasks: [task({ restricted: true, title: 'secret' })] });
     renderWithProviders(<ChatCard card={ref('task')} />);
-    expect(await screen.findByText('You do not have permission to view this card.')).toBeInTheDocument();
+    expect(await screen.findByText('You do not have permission to view this task.')).toBeInTheDocument();
     expect(screen.queryByText('secret')).not.toBeInTheDocument();
   });
   it('polls at 30 seconds and clears stale content on denial', async () => {
@@ -202,10 +202,10 @@ describe('task cards', () => {
     const callback = interval.mock.calls.find(([, delay]) => delay === 30_000)?.[0];
     expect(callback).toBeDefined();
     await act(async () => { (callback as () => void)(); await Promise.resolve(); });
-    expect(screen.getByText('You do not have permission to view this card.')).toBeInTheDocument();
+    expect(screen.getByText('You do not have permission to view this task.')).toBeInTheDocument();
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
     expect(screen.queryByText('Follow quotation')).not.toBeInTheDocument();
-    expect(screen.getByText('You do not have permission to view this card.')).toBeInTheDocument();
+    expect(screen.getByText('You do not have permission to view this task.')).toBeInTheDocument();
   });
   it('offers retry for a task read failure', async () => {
     mockWsClient.call.mockRejectedValue(new Error('offline'));
@@ -220,8 +220,8 @@ it('shares one task poll across cards and distinguishes absent from restricted t
   mockWsClient.call.mockResolvedValue({ tasks: [task()] });
   renderWithProviders(<ChatCards cards={[ref('task'), { kind: 'task', id: 'missing', at: '2026-12-02T00:00:00Z' }]} />);
   await screen.findByText('Follow quotation');
-  expect(screen.getByText('Task status is unavailable.')).toBeInTheDocument();
-  expect(screen.queryByText('You do not have permission to view this card.')).not.toBeInTheDocument();
+  expect(screen.getByText('Task status is temporarily unavailable.')).toBeInTheDocument();
+  expect(screen.queryByText('You do not have permission to view this task.')).not.toBeInTheDocument();
   expect(mockWsClient.call.mock.calls.filter(([method]) => method === 'tasks.list')).toHaveLength(1);
   const polls = interval.mock.calls.filter(([, delay]) => delay === 30_000);
   expect(polls).toHaveLength(1);

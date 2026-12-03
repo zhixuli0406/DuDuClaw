@@ -4,6 +4,16 @@ Type `/交辦 @employee what to do` (or `/assign`, or the full-width `／交辦`
 
 Calling an employee with `@name task` is still an ordinary conversation turn ([Calling AI staff with `@`](62-calling-ai-staff.md)). Only the command creates a task.
 
+## Task cards in WebChat
+
+A WebChat assignment adds a task card below the reply. The card remains after reloading the conversation, including assignments created with `/assign`. When Task features (`[dashboard] task_entries`) is off, it shows only “Assigned, no. …” with no status or link.
+
+When enabled, the card shows the task number, AI employee and current state: in progress, needs your decision, needs your answer, completed, failed or cancelled. It refreshes every 30 seconds; select the row to open `/tasks/:id`. Only transitions to a state needing your decision or answer are announced to screen readers.
+
+Task content is read again with your current permissions. Restricted tasks show a neutral permission notice; references that are no longer readable may be omitted from history. A failed read offers Retry. Titles are plain text, without HTML or Markdown links. Older replies carrying the legacy task field use the same card and permission checks.
+
+Task result write-back is controlled separately by `task_webchat_writeback` (see below). The task-navigation switch does not change it.
+
 ## The command
 
 | You send | What happens |

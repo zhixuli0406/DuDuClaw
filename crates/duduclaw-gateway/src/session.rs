@@ -970,7 +970,7 @@ impl SessionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn append_delivery_message_with_card_ref(
+    pub(crate) async fn append_delivery_message_with_card_ref(
         &self, session_id: &str, role: &str, content: &str, tokens: u32,
         client_msg_id: Option<&str>, pending: bool, generation: Option<&str>, card_ref: Option<&StoredCardRef>,
     ) -> Result<i64> {

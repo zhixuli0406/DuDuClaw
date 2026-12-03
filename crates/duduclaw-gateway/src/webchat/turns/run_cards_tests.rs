@@ -1,6 +1,38 @@
 use super::*;
 use crate::approval::mail_requester::tests::Fixture;
 
+#[tokio::test]
+async fn task_refs_match_host_turn_and_recheck_live_access() {
+    let f = Fixture::new();
+    let store = crate::task_store::TaskStore::open(f.home.path()).unwrap();
+    let mut task = crate::task_store::TaskRow::new(
+        "assigned-task".into(), "Private title".into(), "Private body".into(),
+        "normal".into(), "alice".into(), "assign:webchat".into(),
+    );
+    task.source_channel = Some("webchat".into());
+    task.source_chat_id = Some("session".into());
+    crate::approval::scope_turn("session", "turn", store.insert_task(&task)).await.unwrap();
+    let reader = cards(&f);
+    let cancel = CancellationToken::new();
+    let refs = reader.tasks(f.home.path(), "session", Some("turn"), None, &cancel).await;
+    assert_eq!(refs.len(), 1);
+    assert!(matches!(refs[0].kind, CardKind::Task));
+    let value = serde_json::to_value(&refs[0]).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 3);
+    assert!(!value.to_string().contains("Private"));
+    assert!(reader.tasks(f.home.path(), "other", Some("turn"), None, &cancel).await.is_empty());
+    assert!(reader.tasks(f.home.path(), "session", Some("other"), None, &cancel).await.is_empty());
+    assert!(reader.tasks(f.home.path(), "session", None, Some("forged"), &cancel).await.is_empty());
+    // A redelivered command may reference its existing task from an older turn.
+    assert_eq!(reader.tasks(f.home.path(), "session", None, Some(&task.id), &cancel).await.len(), 1);
+    let anonymous = TurnCards { reader: None, sent: Default::default() };
+    assert!(anonymous.tasks(f.home.path(), "session", Some("turn"), None, &cancel).await.is_empty());
+    cancel.cancel();
+    assert!(reader.tasks(f.home.path(), "session", Some("turn"), None, &cancel).await.is_empty());
+    f.db.unbind_agent(&f.uid, "alice").unwrap();
+    assert!(reader.tasks(f.home.path(), "session", Some("turn"), None, &CancellationToken::new()).await.is_empty());
+}
+
 fn cards(f: &Fixture) -> TurnCards {
     let mut reader = f.db.live_user_context(&f.uid).unwrap().unwrap();
     reader.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;

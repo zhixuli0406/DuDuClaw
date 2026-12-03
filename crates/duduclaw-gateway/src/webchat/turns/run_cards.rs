@@ -1,4 +1,4 @@
-//! Host-correlated approval references only; model output is never an input.
+//! Host-correlated card references only; model output is never an input.
 use super::*;
 use crate::handlers::approval_visibility::{ApprovalVisibility, fresh_reader};
 use crate::session::StoredCardRef;
@@ -25,6 +25,34 @@ impl TurnCards {
     }
 
     pub(super) fn enabled(&self) -> bool { self.reader.is_some() }
+
+    /// Tasks are read at turn completion, separately from the live approval poll.
+    /// A command may return an existing assignment, whose original turn differs.
+    pub(super) async fn tasks(
+        &self, home: &std::path::Path, sid: &str, turn: Option<&str>,
+        id: Option<&str>, cancel: &CancellationToken,
+    ) -> Vec<CardRef> {
+        let Some(reader) = &self.reader else { return Vec::new(); };
+        if cancel.is_cancelled() { return Vec::new(); }
+        let Ok(store) = crate::task_store::TaskStore::open(home) else { return Vec::new(); };
+        let Ok(rows) = store.cards_for_session(sid).await else { return Vec::new(); };
+        let mut refs = Vec::new();
+        for (source_turn, task) in rows {
+            if cancel.is_cancelled() { return Vec::new(); }
+            if turn.is_some_and(|turn| source_turn.as_deref() != Some(turn))
+                || id.is_some_and(|id| task.id != id) { continue; }
+            let card = StoredCardRef { kind: CardKind::Task, id: task.id.clone() };
+            if !card.valid() { continue; }
+            let Some((fresh, _)) = fresh_reader(home, reader) else { return Vec::new(); };
+            let Ok(task_reader) = crate::handlers::task_privacy::TaskReader::new(home, &fresh) else { continue; };
+            if task_reader.hides(&task.assigned_to)
+                || !crate::handlers::task_privacy::task_content_visible(home, &fresh, &task.id, &task.assigned_to)
+            { continue; }
+            let Ok(at) = chrono::DateTime::parse_from_rfc3339(&task.created_at) else { continue; };
+            refs.push(CardRef { kind: card.kind, id: card.id, at: at.with_timezone(&chrono::Utc) });
+        }
+        if cancel.is_cancelled() { Vec::new() } else { refs }
+    }
 
     pub(super) async fn read(
         &self, home: &std::path::Path, broker: Option<&crate::approval::ApprovalBroker>,
