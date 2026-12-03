@@ -427,7 +427,7 @@ impl MethodHandler {
                         let mut row = json!({
                             "session_id": s.id,
                             "agent_id": s.agent_id,
-                            "title": s.title,
+                            "title": duduclaw_redaction::token::mask_tokens_for_display(&s.title),
                             "last_active": s.last_active,
                             "turns": s.turn_count,
                             "tokens": s.total_tokens,

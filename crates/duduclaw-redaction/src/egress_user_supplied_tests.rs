@@ -104,7 +104,10 @@ fn original_normalized_and_every_restore_is_audited_without_plaintext() {
             assert_eq!(event["session_id"], "s1");
             assert_eq!(event["tool"], "db_select");
             assert_eq!(event["category"], "EMAIL");
-            assert_eq!(event["token"], token);
+            assert!(event.get("token").is_none());
+            assert_eq!(event["token_digest"].as_str().unwrap().len(), 64);
+            assert_eq!(event["count"], 1);
+            assert!(!event.to_string().contains(&token));
             assert_eq!(event["form"], serde_json::to_value(form).unwrap());
             assert!(!event.to_string().contains("Acme.com"));
             assert!(!event.to_string().contains("acme.com"));

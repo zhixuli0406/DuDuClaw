@@ -114,6 +114,7 @@ async fn chat_sessions_history_restores_only_owner_and_audits_without_originals(
     let events: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(events.iter().filter(|e| e["event"] == "restore_ok" && e["target"] == "history").count(), 2);
     assert!(!audit.contains(HISTORY_ORIGINAL));
+    assert!(!audit.contains("<REDACT:"));
     // History display must not change the source subsequently used by the model.
     let saved: String = f.sessions.acquire().await.query_row(
         "SELECT content FROM session_messages WHERE session_id=?1 LIMIT 1", [WEB], |r| r.get(0)).unwrap();
@@ -588,4 +589,28 @@ async fn process_history_redaction_poison_hides_saved_process_and_final_projecti
         assert!(body["messages"][2].get("process").is_none());
         assert_eq!(body["messages"][2]["content"], "answer");
     }
+}
+
+#[tokio::test]
+async fn conversation_search_and_runs_mask_vault_handles_before_matching_and_capping() {
+    let f = fixture(true).await;
+    f.sessions.acquire().await.execute("UPDATE session_messages SET content=?1 WHERE session_id=?2",
+        params![format!("find-me {HISTORY_TOKEN}"), WEB]).unwrap();
+    f.sessions.acquire().await.execute("INSERT INTO session_messages(session_id,role,content,timestamp) VALUES (?1,'assistant',?2,?3)",
+        params![WEB, format!("reply {HISTORY_TOKEN}"), AFTER]).unwrap();
+    let search = payload(f.handler.handle_search_query(json!({"agent_id":"sales","q":"find-me","sources":["conversations"]}), &f.user).await);
+    assert!(!search["hits"].as_array().unwrap().is_empty());
+    assert!(search["hits"].to_string().contains(HISTORY_MASK));
+    assert!(!search["hits"].to_string().contains("<REDACT:"));
+    for q in [HISTORY_TOKEN, "0123456789abcdef", "<REDACT:"] {
+        let result = payload(f.handler.handle_search_query(json!({"agent_id":"sales","q":q,"sources":["conversations"]}), &f.user).await);
+        assert!(result["hits"].as_array().unwrap().is_empty());
+    }
+    let list = payload(f.handler.handle_runs_list(json!({"agent_id":"sales"}), &f.user).await);
+    let run = list["runs"].as_array().unwrap().iter().find(|r| r["session_id"] == WEB).unwrap();
+    assert!(run["preview"].as_str().unwrap().contains(HISTORY_MASK));
+    assert!(!list.to_string().contains("<REDACT:"));
+    let detail = payload(f.handler.handle_runs_get(json!({"run_id":run["id"]}), &f.user).await);
+    assert!(detail.to_string().contains(HISTORY_MASK));
+    assert!(!detail.to_string().contains("<REDACT:"));
 }

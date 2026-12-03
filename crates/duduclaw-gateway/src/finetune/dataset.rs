@@ -498,7 +498,7 @@ pub fn collect_conversations(
     for (id, agent_id, last_active, system) in heads {
         let turns: Vec<(String, String)> = msgs
             .query_map([&id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((r.get::<_, String>(0)?, duduclaw_redaction::token::mask_tokens_for_display(&r.get::<_, String>(1)?)))
             })
             .map_err(|e| io_err(sessions_db, e))?
             .filter_map(std::result::Result::ok)
