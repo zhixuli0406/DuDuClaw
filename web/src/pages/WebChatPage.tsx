@@ -30,6 +30,7 @@ import {
   MENTION_LISTBOX_ID,
   mentionOptionId,
   EmployeeRow,
+  ThinkingStatus,
   type EmployeeRowAgent,
   useChatFace,
   MicButton,
@@ -682,6 +683,7 @@ function InteractiveWebChatPage() {
             <>
               <TimelineMessages messages={messages} timeline={timeline} thinking={thinking}
                 isStreaming={isStreaming} activeMessageId={activeMessageId} renderMessage={renderMessage} />
+              {isStreaming && <ThinkingStatus thinking={thinking} stepTree={[]} />}
 
             </>
           )}

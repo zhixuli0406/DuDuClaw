@@ -78,8 +78,7 @@ export function TurnTimeline({ process, live = false, incomplete = false, compac
   const t = (name: string) => intl.formatMessage({ id: `chat.process.${name}` });
   if (!items.length && !live) return null;
 
-  return <section data-testid="turn-timeline" className={cn('min-w-0 rounded-xl border border-surface-border bg-surface text-muted-foreground', compact ? 'px-3 py-1' : 'px-3 py-2')}>
-    <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{t(live ? 'working' : incomplete ? 'incomplete' : 'complete')}</span>
+  return <section data-testid="turn-timeline" aria-live="polite" className={cn('min-w-0 rounded-xl border border-surface-border bg-surface text-muted-foreground', compact ? 'px-3 py-1' : 'px-3 py-2')}>
     {items.length > 0 && <>
       <button type="button" aria-expanded={open} aria-controls={panelId}
         onClick={() => setManualOpen(!open)}
