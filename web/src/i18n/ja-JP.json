@@ -13085,6 +13085,7 @@
   "webchat.card.retry": "再試行",
   "webchat.card.unknown": "この種類のカードはまだ表示できません。",
   "webchat.card.approvalLabel": "確認が必要です：{summary}",
+  "webchat.card.approvalActions": "確認操作",
   "webchat.card.busy": "送信中…",
   "webchat.card.queued": "送信待ち",
   "webchat.card.approved": "送信済み",

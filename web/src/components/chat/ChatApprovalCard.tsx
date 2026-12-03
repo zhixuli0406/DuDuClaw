@@ -38,8 +38,8 @@ export function ChatApprovalCard({ id }: { id: string }) {
   }, [id]);
   const { data, loading, error, retry, refresh } = useCardRead(read, 30_000);
   const intl = useIntl();
-  if (!data) return <div className={chatCardClass} role="status">
-    {loading ? <div className="space-y-2"><span>{intl.formatMessage({ id: 'webchat.card.loading' })}</span><Skeleton className="h-3 w-3/5 motion-reduce:animate-none" /><Skeleton className="h-3 w-4/5 motion-reduce:animate-none" /></div> : <>
+  if (!data) return <div className={chatCardClass}>
+    {loading ? <div role="status" aria-live="polite" className="space-y-2"><span>{intl.formatMessage({ id: 'webchat.card.loading' })}</span><Skeleton className="h-3 w-3/5 motion-reduce:animate-none" /><Skeleton className="h-3 w-4/5 motion-reduce:animate-none" /></div> : <>
       <p>{intl.formatMessage({ id: cardReadDenied(error) ? 'webchat.card.denied' : 'webchat.card.loadError' })}</p>
       {!cardReadDenied(error) && <Button className="mt-2 min-h-11" variant="outline" onClick={() => void retry()}>{intl.formatMessage({ id: 'webchat.card.retry' })}</Button>}
     </>}
@@ -165,7 +165,7 @@ function ApprovalContent({ view, readFailed, refresh }: { view: ApprovalView; re
         if (event.key === 'Escape' && !busy) { event.preventDefault(); event.stopPropagation(); closeEditor(); }
       }}><label htmlFor={fieldId}>{t('editLabel')}</label><Textarea id={fieldId} ref={input} value={note} disabled={busy} onChange={event => setNote(event.target.value)} placeholder={t('editPlaceholder')} aria-describedby={`${fieldId}-count`} aria-invalid={noteLength > 500} />
         <p id={`${fieldId}-count`} className="text-right text-xs text-muted-foreground">{t('editCount', { count: noteLength })}</p></div>}
-      <div className="flex flex-col gap-2 sm:flex-row-reverse [&>button]:min-h-11">
+      <div aria-label={t('approvalActions')} className="flex flex-col gap-2 sm:flex-row-reverse [&>button]:min-h-11">
         <Button type="button" variant="brand" size="lg" disabled={busy || readFailed || (editing ? invalidNote : !standingValid)} onClick={() => void decide(!editing, editing ? note.trim() : undefined)}>{t(busy ? 'busy' : editing ? 'submitEdit' : 'submit')}</Button>
         <Button type="button" ref={editButton} variant="outline" size="lg" disabled={busy || readFailed} aria-expanded={editing} aria-controls={`${fieldId}-editor`} onClick={() => editing ? closeEditor() : setEditing(true)}>{t(editing ? 'back' : 'edit')}</Button>
         {!editing && <Button type="button" variant="outline" size="lg" disabled={busy || readFailed} onClick={() => void decide(false)}>{t('cancel')}</Button>}
