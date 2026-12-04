@@ -131,7 +131,7 @@ For direct keyword searches, the system uses full-text search capabilities built
 User: "Find everything about the billing bug"
      |
      v
-Full-text search index scans all memory content
+Search index selects matching memory candidates
      |
      v
 Returns matches ranked by relevance

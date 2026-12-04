@@ -141,17 +141,17 @@ impl MethodHandler {
             && let Some(a) = agent_id
         {
             let db_path = self.agent_memory_db_path(a);
-            if db_path.exists()
-                && let Ok(mut engine) = SqliteMemoryEngine::new(&db_path)
-            {
+            if db_path.exists() {
+                let mut engine = match SqliteMemoryEngine::new(&db_path) {
+                    Ok(engine) => engine,
+                    Err(e) => return WsFrame::error_response("", &format!("Failed to open memory db: {e}")),
+                };
                 engine.retrieval_weights = self.memory_retrieval_weights();
-                if let Ok(entries) = engine.search_display(a, query, per_source_limit, duduclaw_redaction::token::text_for_display_search).await {
-                    hits.extend(crate::search_index::memory_hits(
-                        a,
-                        &entries,
-                        per_source_limit,
-                    ));
-                }
+                let entries = match engine.search_display(a, query, per_source_limit).await {
+                    Ok(entries) => entries,
+                    Err(e) => return WsFrame::error_response("", &format!("Memory search failed: {e}")),
+                };
+                hits.extend(crate::search_index::memory_hits(a, &entries, per_source_limit));
             }
         }
 

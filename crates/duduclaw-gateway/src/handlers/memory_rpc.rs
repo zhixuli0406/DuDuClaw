@@ -77,7 +77,7 @@ impl MethodHandler {
         // D3 wiring: config-driven graph seeding weights (default ⇒ unchanged).
         engine.retrieval_weights = self.memory_retrieval_weights();
 
-        match engine.search_display(agent_id, query, limit, duduclaw_redaction::token::text_for_display_search).await {
+        match engine.search_display(agent_id, query, limit).await {
             Ok(entries) => {
                 // WP15: same split as `memory.browse` so a search never drops
                 // the user back into a telemetry-flooded list. Search already

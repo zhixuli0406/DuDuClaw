@@ -17,14 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{RedactionError, Result};
 
-/// Token wire prefix.
-pub const TOKEN_PREFIX: &str = "<REDACT:";
-/// Token wire suffix.
-pub const TOKEN_SUFFIX: &str = ">";
-/// Hash length in hex chars (== 16 bytes / 128 bits of HMAC output).
-pub const TOKEN_HASH_LEN: usize = 32;
-/// Maximum category string length.
-pub const CATEGORY_MAX_LEN: usize = 32;
+pub use duduclaw_core::redaction_text::{
+    CATEGORY_MAX_LEN, TOKEN_HASH_LEN, TOKEN_PREFIX, TOKEN_SUFFIX,
+};
 
 /// A redaction token.
 ///
@@ -48,10 +43,7 @@ impl Token {
     /// does not look like a token; returns `Err` if the prefix/suffix match
     /// but the body is malformed.
     pub fn parse(s: &str) -> Option<Self> {
-        let body = s.strip_prefix(TOKEN_PREFIX)?.strip_suffix(TOKEN_SUFFIX)?;
-        let (category, hash) = body.split_once(':')?;
-        validate_category(category).ok()?;
-        validate_hash(hash).ok()?;
+        duduclaw_core::redaction_text::token_parts(s)?;
         Some(Token(s.to_string()))
     }
 
@@ -208,9 +200,7 @@ pub fn mask_json_tokens_for_display(value: &mut serde_json::Value) {
 /// Search has no reason to match even a token's category. Remove the entire
 /// span before matching/ranking; display projections still use the placeholder.
 pub fn text_for_display_search(text: &str) -> String {
-    crate::pipeline::rewrite_tokens(text, |_| {
-        crate::pipeline::TokenAction::Replace(" ".to_string())
-    })
+    duduclaw_core::redaction_text::text_for_display_search(text)
 }
 
 /// The placeholder [`mask_tokens_for_display`] uses for one category.
@@ -244,6 +234,32 @@ mod tests {
         assert_eq!(value["〔已遮蔽·EMAIL〕"][1]["nested"], "〔已遮蔽·EMAIL〕");
         assert_eq!(text_for_display_search(&format!("before {token} after")), "before   after");
         assert_eq!(text_for_display_search("public EMAIL fragment"), "public EMAIL fragment");
+    }
+
+    #[test]
+    fn display_search_core_projection_matches_pipeline_bytes() {
+        let token = format!("<REDACT:EMAIL:{H32}>");
+        let cases = vec![
+            format!("{token}{token}"),
+            format!("前綴{token}後綴 東京🦀"),
+            format!("<REDACT:outer:{token}>tail{token}"),
+            format!("<REDACT:{token}"),
+            "<REDACT:EMAIL:unfinished".into(),
+            format!("<REDACT:EMAIL:short>{token}"),
+            format!("<REDACT:email:{H32}>"),
+            format!("<REDACT:EMAIL:{}>", H32.to_uppercase()),
+            format!("<REDACT:{}:{H32}>", "A".repeat(33)),
+            format!("<REDACT::中>{token}"),
+            "ordinary CJK 中文\0text".into(),
+        ];
+        for text in cases {
+            let old = crate::pipeline::rewrite_tokens(&text, |_| {
+                crate::pipeline::TokenAction::Replace(" ".into())
+            });
+            assert_eq!(text_for_display_search(&text).as_bytes(), old.as_bytes(), "{text}");
+        }
+        assert_eq!(text_for_display_search(&format!("前{token}{token}後")), "前  後");
+        assert_eq!(text_for_display_search("<REDACT:EMAIL:short>"), "<REDACT:EMAIL:short>");
     }
 
     // A valid 32-hex-char hash literal for tests.

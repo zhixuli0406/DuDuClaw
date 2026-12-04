@@ -26,6 +26,7 @@ pub mod causal_revision;
 pub mod causal_memory;
 pub mod causal_wiki;
 pub mod decay;
+pub mod display_index;
 pub mod embedding;
 pub mod engine;
 pub mod feedback;

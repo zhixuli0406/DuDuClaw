@@ -405,6 +405,7 @@ pub async fn gdpr_erase(
                 )
             })
             .map_err(|e| format!("tombstone insert failed: {e}"))?;
+            crate::display_index::sync_row(&conn, &tid).map_err(|e| e.to_string())?;
             conn.execute(
                 "INSERT INTO memories_fts (content, agent_id, memory_id) VALUES (?1, ?2, ?3)",
                 rusqlite::params![content, agent_id, tid],
