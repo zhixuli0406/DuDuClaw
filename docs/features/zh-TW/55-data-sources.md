@@ -150,7 +150,7 @@ MCP 派發節流點每次呼叫都重讀這份設定,所以不管走哪條路,�
 
 `table` 一律是檔名本身含副檔名,`customers.csv`,不是 `customers`。每個路徑在讀一個位元組之前都先過同一道圍欄:canonicalize,然後要求落在 agent 自己的目錄、`<agent_dir>/attachments`、`<home>/attachments`,或 operator 在 `config.toml [files] allowed_roots` 額外宣告的目錄之一。`..` 或逃出圍欄的 symlink 在 canonicalize 之前就先被拒絕,錯誤訊息才能點到真正的問題,而不是含糊的「不在允許範圍內」。這道圍欄上面沒有額外的 per-agent capability 關卡(跟 `db_sources` 不同),因為圍欄本身已經回答了「這是誰的資料」,所以三個工具一律列在 `tools/list` 裡,只受 `files:read` scope(`Scope::FilesRead`,第 24 個 MCP scope)把關。
 
-`csv_read` 用 workspace 既有的 `csv` crate 讀取,沒有表頭時退回 `c1..cN` 欄位名。`xlsx_read` 用 `calamine`(新依賴,pure Rust,只開 `dates` feature)讀 xlsx／xlsm／xls／ods,cell 依序映射成 JSON 數字、布林、null(空值)、ISO-8601 字串(日期時間)、字串。兩個工具的稽核紀錄都不帶 cell 內容,只留 `path`／`table`／`row_count`,是「讀了什麼形狀」的紀錄,跟 `mcp_db.rs` 對 filter 值的規矩一樣。
+`csv_read` 用 workspace 既有的 `csv` crate 讀取,沒有表頭時退回 `c1..cN` 欄位名。`xlsx_read` 一律透過隔離的解析程序讀取 xlsx／xlsm／xls／ods，先檢查壓縮檔限制，再用 `calamine` 解析；解析程序無法使用時會拒絕讀取，不會退回主程序解析。cell 依序映射成 JSON 數字、布林、null(空值)、ISO-8601 字串(日期時間)、字串。兩個工具的稽核紀錄都不帶 cell 內容,只留 `path`／`table`／`row_count`,是「讀了什麼形狀」的紀錄,跟 `mcp_db.rs` 對 filter 值的規矩一樣。
 
 ### 內建的 `duduclaw_files` 來源
 

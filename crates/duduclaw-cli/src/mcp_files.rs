@@ -46,8 +46,8 @@
 //! Native isolation uses a separate path below: immutable request identity,
 //! granted workspace dirfds and openat2. CSV/workbook bytes go only to E's
 //! fd-only parser adapter; an absent adapter refuses without a legacy fallback.
-//! The canonicalized path and in-process parsers described above remain legacy
-//! transport behavior only.
+//! Canonicalized paths remain legacy transport behavior; workbook parsing
+//! always uses the isolated worker, including on legacy transports.
 //!
 //! Package H (H11): the `employee-work` workspace has no gateway dirfd. The
 //! boundary's `authorize_file_with_refusal` asks root's work broker for the
@@ -1441,112 +1441,9 @@ pub fn handle_xlsx_read(arguments: &Value, home_dir: &Path, agent_id: &str) -> V
     if crate::mcp_isolation::current().is_some() {
         return files_error("隔離執行必須透過授權的資料解析服務。");
     }
-    use calamine::Reader;
-
-    if duduclaw_parse_worker::client::required() {
-        return read_isolated_table(arguments, home_dir, agent_id, true);
-    }
-
-    let raw_path = arg_str(arguments, "path");
-    let path = match vet_path(raw_path, home_dir, agent_id) {
-        Ok(p) => p,
-        Err(msg) => {
-            audit_refusal(home_dir, agent_id, "xlsx_read", raw_path);
-            return files_error(&msg);
-        }
-    };
-    let len = file_len(&path);
-    if len > XLSX_MAX_FILE_BYTES {
-        audit_refusal(home_dir, agent_id, "xlsx_read", raw_path);
-        return files_error(&too_large(raw_path, len, XLSX_MAX_FILE_BYTES));
-    }
-    let limit = resolve_limit(arguments);
-    let offset = resolve_offset(arguments);
-
-    let mut workbook = match calamine::open_workbook_auto(&path) {
-        Ok(w) => w,
-        Err(e) => {
-            return files_error(&format!(
-                "無法開啟「{raw_path}」：{e}。支援 xlsx／xlsm／xls／ods。"
-            ));
-        }
-    };
-    let sheets = workbook.sheet_names().to_vec();
-    if sheets.is_empty() {
-        return files_error(&format!("「{raw_path}」沒有任何工作表。"));
-    }
-    let requested = arg_str(arguments, "sheet").trim().to_string();
-    let sheet = if requested.is_empty() {
-        sheets[0].clone()
-    } else {
-        match sheets.iter().find(|s| s.as_str() == requested) {
-            Some(s) => s.clone(),
-            None => {
-                return files_error(&format!(
-                    "「{raw_path}」沒有名為「{requested}」的工作表。可用的工作表：{}。",
-                    sheets.join("、")
-                ));
-            }
-        }
-    };
-    let range = match workbook.worksheet_range(&sheet) {
-        Ok(r) => r,
-        Err(e) => return files_error(&format!("讀取工作表「{sheet}」失敗：{e}")),
-    };
-
-    let mut iter = range.rows();
-    let header = match iter.next() {
-        Some(h) => h,
-        None => {
-            return empty_table_result(
-                home_dir,
-                agent_id,
-                "xlsx_read",
-                &path,
-                Some((&sheet, sheets)),
-            );
-        }
-    };
-    let columns = normalize_columns(&header.iter().map(cell_to_header_string).collect::<Vec<_>>());
-
-    let mut rows: Vec<Value> = Vec::new();
-    let mut truncated = false;
-    let mut skipped = 0usize;
-    for record in iter {
-        if skipped < offset {
-            skipped += 1;
-            continue;
-        }
-        if rows.len() >= limit {
-            truncated = true;
-            break;
-        }
-        let cells: Vec<Value> = record.iter().map(cell_to_json).collect();
-        rows.push(row_object(&columns, cells, json_null));
-    }
-
-    let table = table_name(&path);
-    let row_count = rows.len();
-    let payload = json!({
-        "path": path.to_string_lossy(),
-        "table": table,
-        "sheet": sheet,
-        "sheets": sheets,
-        "columns": columns,
-        "rows": rows,
-        "row_count": row_count,
-        "truncated": truncated,
-    });
-    audit(
-        home_dir,
-        agent_id,
-        "xlsx_read",
-        &path,
-        &table,
-        Some(row_count),
-        true,
-    );
-    files_json(&payload)
+    // Workbook parsers materialize sheets before applying the row limit. Even
+    // legacy transports must use the bounded worker and fail closed if absent.
+    read_isolated_table(arguments, home_dir, agent_id, true)
 }
 
 /// Package D authorizes the path before this adapter snapshots the file. The
@@ -1668,16 +1565,6 @@ pub fn cell_to_json(cell: &calamine::Data) -> Value {
             None => json!(dt.as_f64()),
         },
         Data::Error(e) => json!(format!("#ERROR:{e:?}")),
-    }
-}
-
-/// Header cells are always rendered as text — a numeric header is still a
-/// column name, and `normalize_columns` needs a `String`.
-fn cell_to_header_string(cell: &calamine::Data) -> String {
-    match cell_to_json(cell) {
-        Value::String(s) => s,
-        Value::Null => String::new(),
-        other => other.to_string(),
     }
 }
 
@@ -2784,7 +2671,86 @@ mod tests {
             "sales",
         );
         assert!(is_error(&out));
-        assert!(err_text(&out).contains("無法開啟"), "{}", err_text(&out));
+        assert_eq!(err_text(&out), "隔離解析服務無法讀取這份表格，請確認格式及大小後重試。");
+    }
+
+    #[test]
+    fn xlsx_read_refuses_valid_workbook_without_a_worker() {
+        use std::io::Write;
+        use calamine::Reader;
+
+        // Unit tests have no isolated worker. Do not enable required(): the
+        // regression is specifically the legacy transport's optional mode.
+        assert!(!duduclaw_parse_worker::client::required());
+        assert!(!duduclaw_parse_worker::client::launcher_installed());
+        let home = tmp_home();
+        let dir = agent_dir(home.path(), "sales");
+        let file = dir.join("customers.xlsx");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+        for (name, xml) in [
+            ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#),
+            ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+            ("xl/workbook.xml", r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Customers" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            ("xl/worksheets/sheet1.xml", r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A2"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Amy</t></is></c></row></sheetData></worksheet>"#),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        // Only trusted, generated fixture bytes are parsed in this test to
+        // prove that the former in-process fallback would have succeeded.
+        let mut workbook = calamine::open_workbook_auto(&file).unwrap();
+        assert_eq!(workbook.worksheet_range("Customers").unwrap().height(), 2);
+        let out = handle_xlsx_read(&json!({ "path": file }), home.path(), "sales");
+        assert!(is_error(&out));
+        assert_eq!(err_text(&out), "隔離解析服務無法讀取這份表格，請確認格式及大小後重試。");
+        let rows = audit_rows(home.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["tool_name"], "xlsx_read");
+        assert_eq!(rows[0]["success"], false);
+        assert_eq!(rows[0]["refused"], true);
+    }
+
+    #[test]
+    fn xlsx_read_never_falls_back_for_other_spreadsheet_formats() {
+        let home = tmp_home();
+        let dir = agent_dir(home.path(), "sales");
+        for (name, bytes) in [
+            ("legacy.xls", &b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"[..]),
+            ("open.ods", &b"PK\x03\x04"[..]),
+            ("macros.xlsm", &b"PK\x03\x04"[..]),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, bytes).unwrap();
+            let out = handle_xlsx_read(&json!({ "path": file }), home.path(), "sales");
+            assert!(is_error(&out));
+            assert_eq!(err_text(&out), "隔離解析服務無法讀取這份表格，請確認格式及大小後重試。");
+        }
+    }
+
+    #[test]
+    fn isolated_spreadsheet_rows_preserve_cell_types_and_missing_nulls() {
+        use duduclaw_parse_worker::bounded::{List, Text};
+        use duduclaw_parse_worker::worker::{TableCell, TableOutput};
+
+        let output = TableOutput {
+            columns: List::new(["name", "count", "active", "empty", "missing"]
+                .into_iter().map(|name| Text::new(name.to_string()).unwrap()).collect()).unwrap(),
+            rows: List::new(vec![List::new(vec![
+                TableCell::String(Text::new("台北".into()).unwrap()),
+                TableCell::Number(7.into()),
+                TableCell::Bool(true),
+                TableCell::Null,
+            ]).unwrap()]).unwrap(),
+            truncated: true,
+            sheet: Some(Text::new("Customers".into()).unwrap()),
+            sheets: List::new(vec![Text::new("Customers".into()).unwrap()]).unwrap(),
+        };
+        let (columns, rows) = isolated_table_rows(&output, true);
+        assert_eq!(columns, ["name", "count", "active", "empty", "missing"]);
+        assert_eq!(rows, vec![json!({ "name": "台北", "count": 7,
+            "active": true, "empty": null, "missing": null })]);
     }
 
     // ── Audit ───────────────────────────────────────────────────────────────
