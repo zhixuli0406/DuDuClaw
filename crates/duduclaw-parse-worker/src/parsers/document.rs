@@ -138,13 +138,12 @@ fn pdf(bytes: &[u8], slot: u16, out: &mut Output) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn local_name(bytes: &[u8]) -> Result<String, ParseError> {
-    let name = std::str::from_utf8(bytes).map_err(|_| ParseError::InvalidContent)?;
-    Ok(name.rsplit(':').next().unwrap_or(name).to_owned())
+fn local_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_owned()
 }
 
-/// Only visible Office text runs are emitted. DTDs, unresolved entities and
-/// excessive nesting are refused; no external relationship is fetched.
+/// Only visible Office text runs are emitted. DTDs and excessive nesting are
+/// refused; non-predefined entities are dropped and no external data is fetched.
 fn office_xml(xml: &str, limit: usize) -> Result<String, ParseError> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut stack = Vec::<String>::new();
@@ -154,18 +153,18 @@ fn office_xml(xml: &str, limit: usize) -> Result<String, ParseError> {
         match event {
             Event::Start(element) => {
                 for attr in element.attributes() { attr.map_err(|_| ParseError::InvalidContent)?; }
-                stack.push(local_name(element.name().as_ref())?);
+                stack.push(local_name(element.name().as_ref()));
                 if stack.len() > 32 { return Err(ParseError::LimitExceeded); }
             }
             Event::Empty(element) => {
                 if stack.len() >= 32 { return Err(ParseError::LimitExceeded); }
                 for attr in element.attributes() { attr.map_err(|_| ParseError::InvalidContent)?; }
-                let name = local_name(element.name().as_ref())?;
+                let name = local_name(element.name().as_ref());
                 if name == "br" { body.newline()?; }
                 if name == "tab" { body.push("\t")?; }
             }
             Event::End(element) => {
-                let name = local_name(element.name().as_ref())?;
+                let name = local_name(element.name().as_ref());
                 if stack.pop().as_deref() != Some(name.as_str()) { return Err(ParseError::InvalidContent); }
                 if name == "tc" {
                     body.text = body.text.trim_end().to_owned();
@@ -181,22 +180,24 @@ fn office_xml(xml: &str, limit: usize) -> Result<String, ParseError> {
             }
             Event::Text(text) => {
                 if visible_run(&stack) {
-                    body.push(&text.decode().map_err(|_| ParseError::InvalidContent)?)?;
+                    body.push(&text.xml10_content())?;
                 }
             }
             Event::CData(text) => {
                 if visible_run(&stack) {
-                    body.push(&text.decode().map_err(|_| ParseError::InvalidContent)?)?;
+                    body.push(&text.xml10_content())?;
                 }
             }
             Event::GeneralRef(reference) => {
-                let decoded = reference.decode().map_err(|_| ParseError::InvalidContent)?;
-                let value = reference.resolve_char_ref().map_err(|_| ParseError::InvalidContent)?
-                    .or_else(|| match decoded.as_ref() {
+                let value = reference.resolve_char_ref()
+                    .map_err(|_| ParseError::InvalidContent)?
+                    .or_else(|| match reference.xml10_content().as_ref() {
                         "lt" => Some('<'), "gt" => Some('>'), "amp" => Some('&'),
                         "apos" => Some('\''), "quot" => Some('"'), _ => None,
                     }).ok_or(ParseError::InvalidContent)?;
-                if visible_run(&stack) { body.push(&value.to_string())?; }
+                if visible_run(&stack) {
+                    body.push(&value.to_string())?;
+                }
             }
             Event::DocType(_) => return Err(ParseError::InvalidContent),
             Event::Eof => {
@@ -290,11 +291,11 @@ fn metadata_elements(xml: &str) -> Result<Vec<MetadataElement>, ParseError> {
             Event::Start(element) | Event::Empty(element) => {
                 if depth >= 32 { return Err(ParseError::LimitExceeded); }
                 if opens { depth += 1; }
-                let name = local_name(element.name().as_ref())?;
+                let name = local_name(element.name().as_ref());
                 let mut attrs = Vec::new();
                 for attr in element.attributes() {
                     let attr = attr.map_err(|_| ParseError::InvalidContent)?;
-                    let key = local_name(attr.key.as_ref())?;
+                    let key = local_name(attr.key.as_ref());
                     let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map_err(|_| ParseError::InvalidContent)?.into_owned();
                     attrs.push((key, value));
@@ -461,4 +462,26 @@ fn dense_sheets<'a, R: Reader<Cursor<&'a [u8]>>>(mut book: R, slot: u16, out: &m
         out.text(slot, None, &body.text)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn office_xml_rejects_invalid_character_references() {
+        for reference in ["&#0;", "&#xD800;", "&#x110000;", "&#xZZ;", "&unknown;"] {
+            let text = format!("<document><p><t>{reference}</t></p></document>");
+            assert_eq!(office_xml(&text, 1024), Err(ParseError::InvalidContent), "{reference}");
+
+            let attribute = format!("<Relationship TargetMode=\"Extern{reference}al\"/>");
+            assert_eq!(metadata_elements(&attribute), Err(ParseError::InvalidContent), "{reference}");
+        }
+    }
+
+    #[test]
+    fn office_xml_decodes_predefined_and_valid_character_references() {
+        assert_eq!(office_xml("<document><p><t>A&amp;&#x4E2D;&#65;</t></p></document>", 1024).unwrap(), "A&中A");
+        assert!(metadata_elements("<Relationship TargetMode=\"Extern&#x61;l\"/>").is_ok());
+    }
 }

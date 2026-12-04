@@ -34,25 +34,25 @@ pub(crate) enum XEvent {
     Text(String),
 }
 
-fn local(name: &[u8]) -> String {
-    let name = match name.iter().rposition(|&b| b == b':') {
-        Some(i) => &name[i + 1..],
-        None => name,
-    };
-    String::from_utf8_lossy(name).into_owned()
+fn local(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_string()
 }
 
-fn attrs(e: &BytesStart<'_>) -> Vec<(String, String)> {
+fn attrs(e: &BytesStart<'_>) -> Result<Vec<(String, String)>, ExtractError> {
     e.attributes()
-        .flatten()
         .map(|a| {
+            let a = a.map_err(|_| xml_error())?;
             let value = a
                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map(|v| v.into_owned())
-                .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
-            (local(a.key.as_ref()), value)
+                .map_err(|_| xml_error())?
+                .into_owned();
+            Ok((local(a.key.as_ref()), value))
         })
         .collect()
+}
+
+fn xml_error() -> ExtractError {
+    ExtractError::new("unsupported_format", "文件內容的 XML 格式有誤，檔案可能已損毀。")
 }
 
 fn predefined(name: &str) -> Option<char> {
@@ -80,33 +80,26 @@ pub(crate) fn events(xml: &str) -> Result<Vec<XEvent>, ExtractError> {
         match ev {
             Event::Start(e) => out.push(XEvent::Start {
                 name: local(e.name().as_ref()),
-                attrs: attrs(&e),
+                attrs: attrs(&e)?,
             }),
             Event::Empty(e) => out.push(XEvent::Empty {
                 name: local(e.name().as_ref()),
-                attrs: attrs(&e),
+                attrs: attrs(&e)?,
             }),
             Event::End(e) => out.push(XEvent::End {
                 name: local(e.name().as_ref()),
             }),
             Event::Text(t) => {
-                if let Ok(s) = t.decode() {
-                    out.push(XEvent::Text(s.into_owned()));
-                }
+                out.push(XEvent::Text(t.xml10_content().into_owned()));
             }
             Event::CData(t) => {
-                if let Ok(s) = t.decode() {
-                    out.push(XEvent::Text(s.into_owned()));
-                }
+                out.push(XEvent::Text(t.xml10_content().into_owned()));
             }
             Event::GeneralRef(r) => {
-                let ch = match r.resolve_char_ref() {
-                    Ok(Some(c)) => Some(c),
-                    _ => r.decode().ok().and_then(|n| predefined(&n)),
-                };
-                if let Some(c) = ch {
-                    out.push(XEvent::Text(c.to_string()));
-                }
+                let ch = r.resolve_char_ref().map_err(|_| xml_error())?
+                    .or_else(|| predefined(r.xml10_content().as_ref()))
+                    .ok_or_else(xml_error)?;
+                out.push(XEvent::Text(ch.to_string()));
             }
             Event::Eof => break,
             _ => {}
@@ -214,7 +207,9 @@ mod tests {
 
     #[test]
     fn entities_and_names() {
-        let ev = events("<w:p><w:t>A&amp;B&#x4E2D;&unknown;</w:t></w:p>").unwrap();
+        let ev = events("<w:p><w:t>A&amp;B&#x4E2D;&unknown;</w:t></w:p>").unwrap_err();
+        assert_eq!(ev.code, "unsupported_format");
+        let ev = events("<w:p><w:t>A&amp;B&#x4E2D;</w:t></w:p>").unwrap();
         let text: String = ev
             .iter()
             .filter_map(|e| {
@@ -227,6 +222,21 @@ mod tests {
             .collect();
         assert_eq!(text, "A&B中");
         assert!(matches!(&ev[0], XEvent::Start { name, .. } if name == "p"));
+    }
+
+    #[test]
+    fn invalid_character_references_are_rejected() {
+        for reference in ["&#0;", "&#xD800;", "&#x110000;", "&#xZZ;"] {
+            assert!(events(&format!("<w:t>{reference}</w:t>")).is_err(), "{reference}");
+            assert!(events(&format!("<w:t a=\"{reference}\"/>")).is_err(), "{reference}");
+        }
+    }
+
+    #[test]
+    fn malformed_and_unknown_attribute_references_are_rejected() {
+        assert!(events("<Relationship TargetMode=\"Extern&#0;al\"/>").is_err());
+        assert!(events("<w:t a=\"&unknown;\"/>").is_err());
+        assert!(events("<w:t a=\"&amp;&#65;\"/>").is_ok());
     }
 
     #[test]
