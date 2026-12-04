@@ -2,7 +2,7 @@
 
 pub(crate) mod fake_model;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 #[cfg(test)]
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use duduclaw_core::error::{DuDuClawError, Result};
-use duduclaw_redaction::{ManagerPaths, RedactionConfig, RedactionManager, Source, ToolContext};
+use duduclaw_redaction::{RedactionConfig, RedactionManager, Source, ToolContext};
 use serde_json::{json, Value};
 
 const PLANTED_VALUES: &[&str] = &["0912345678", "leak-test@example.invalid"];
@@ -82,37 +82,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes).map_err(|_| failure())
 }
 
-fn temporary_home() -> Result<tempfile::TempDir> {
-    // Resolve only the system temporary root (e.g. macOS /var -> /private/var),
-    // never a caller-supplied source or output that must still reject symlinks.
-    let root = std::env::temp_dir().canonicalize()
-        .map_err(|_| failure_reason("cannot resolve temporary root"))?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("duduclaw-redaction-leak-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // tempfile defaults to 0777 & !umask for directories. Request 0700
-        // atomically, before any deployment secrets can be copied.
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let home = builder.tempdir_in(root)
-        .map_err(|_| failure_reason("cannot create private temporary home"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::symlink_metadata(home.path())
-            .map_err(|_| failure_reason("cannot inspect private temporary home"))?
-            .permissions().mode() & 0o777 != 0o700 {
-            return Err(failure_reason("temporary home permissions must be 0700"));
-        }
-    }
-    Ok(home)
-}
-
-// Secret references can escape HOME (OS keychain or an absolute file URI).
-// Encrypted DSNs need the deployment key, which must never be copied. Refuse
-// both rather than resolving real credentials in the diagnostic.
 fn requires_deployment_secret(value: &toml::Value) -> bool {
     match value {
         toml::Value::String(s) => s.trim().starts_with("secret://"),
@@ -123,7 +92,14 @@ fn requires_deployment_secret(value: &toml::Value) -> bool {
     }
 }
 
-fn prepare_home(source: &Path, home: &Path, agent: &str) -> Result<RedactionConfig> {
+struct TrialConfig {
+    config: toml::Table,
+    agent: duduclaw_core::types::AgentConfig,
+    manager: std::sync::Arc<RedactionManager>,
+    canaries: duduclaw_redaction::model_bound::Canaries,
+}
+
+fn prepare_config(source: &Path, agent: &str) -> Result<TrialConfig> {
     if !duduclaw_core::is_valid_agent_id(agent) { return Err(failure()); }
     let original: toml::Table = toml::from_str(&read_private_source(&source.join("config.toml"))?)
         .map_err(|_| failure())?;
@@ -137,21 +113,16 @@ fn prepare_home(source: &Path, home: &Path, agent: &str) -> Result<RedactionConf
     if !redaction.enabled { return Err(failure()); }
     // Missing rule resources fail closed; no downloads, real identity records,
     // vaults or keys are copied as a fallback.
-    let profiles = home.join("redaction/profiles");
-    std::fs::create_dir_all(&profiles).map_err(|_| failure())?;
+    let mut profiles = HashMap::new();
     for profile in &redaction.profiles {
         if !crate::redaction_custom_rules::is_valid_profile_slug(profile) { return Err(failure()); }
         if duduclaw_redaction::profiles::load_builtin(profile).map_err(|_| failure())?.is_none() {
-            let file = format!("{profile}.toml");
-            write_private(&profiles.join(&file), read_private_source(&source.join("redaction/profiles").join(file))?.as_bytes())?;
+            let body = read_private_source(&source.join("redaction/profiles").join(format!("{profile}.toml")))?;
+            profiles.insert(profile.clone(), toml::from_str(&body).map_err(|_| failure())?);
         }
     }
-    let canary = source.join("redaction/canaries.toml");
-    match std::fs::symlink_metadata(&canary) {
-        Ok(_) => write_private(&home.join("redaction/canaries.toml"), read_private_source(&canary)?.as_bytes())?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-        Err(_) => return Err(failure()),
-    }
+    let canaries = duduclaw_redaction::model_bound::Canaries::load(&source.join("redaction/canaries.toml"))
+        .map_err(|_| failure())?;
     let original_agent: toml::Table = toml::from_str(&read_private_source(&source.join("agents").join(agent).join("agent.toml"))?)
         .map_err(|_| failure())?;
     if original_agent.get("redaction").and_then(|value| value.get("enabled"))
@@ -193,13 +164,10 @@ max_silence_hours = 12.0
     let agent_text = toml::to_string(&copied).map_err(|_| failure())?;
     // The registry requires these typed sections. Reject here rather than
     // booting a gateway that silently omits an invalid employee.
-    toml::from_str::<duduclaw_core::types::AgentConfig>(&agent_text).map_err(|_| failure())?;
-    let dir = home.join("agents").join(agent);
-    std::fs::create_dir_all(&dir).map_err(|_| failure())?;
-    write_private(&dir.join("agent.toml"), agent_text.as_bytes())?;
-    write_private(&dir.join("SOUL.md"), b"Run only the scripted read-only data tool, then echo its tokens.")?;
-    write_private(&home.join("config.toml"), toml::to_string(&config).map_err(|_| failure())?.as_bytes())?;
-    Ok(redaction)
+    let agent = toml::from_str::<duduclaw_core::types::AgentConfig>(&agent_text).map_err(|_| failure())?;
+    let manager = RedactionManager::in_memory(redaction, profiles,
+        duduclaw_redaction::model_bound::Canaries { values: canaries.values.clone() }).map_err(|_| failure())?;
+    Ok(TrialConfig { config, agent, manager: std::sync::Arc::new(manager), canaries })
 }
 
 #[derive(Default)]
@@ -249,26 +217,12 @@ fn echoed_tokens(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, tool: &str, args: &Value) -> Result<Assertions> {
-    let requests: Vec<Value> = capture.lines().map(|s| serde_json::from_str::<Value>(s)
-        .map_err(|_| failure()).and_then(|v| v.get("body").filter(|b| b.is_object()).cloned().ok_or_else(|| failure())))
-        .collect::<Result<_>>()?;
+fn evaluate(manager: &RedactionManager, canaries: &duduclaw_redaction::model_bound::Canaries,
+    capture: &[Value], reply: &str, tool: &str, args: &Value) -> Result<Assertions> {
+    let requests = capture.iter().map(|v| v.get("body").filter(|b| b.is_object()).cloned().ok_or_else(failure))
+        .collect::<Result<Vec<_>>>()?;
     if requests.is_empty() { return Err(failure()); }
-    let manager = RedactionManager::open(config, ManagerPaths::under_home(home)).map_err(|_| failure())?;
-    let db = rusqlite::Connection::open_with_flags(home.join("redaction/vault.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| failure())?;
-    let mut query = db.prepare("SELECT token, agent_id, session_id FROM redaction_mappings").map_err(|_| failure())?;
-    let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-        .map_err(|_| failure())?;
-    let mut originals = BTreeMap::new();
-    for row in rows {
-        let (token, agent, session) = row.map_err(|_| failure())?;
-        let entry = manager.vault().lookup_mapping(&token, &agent, Some(&session)).map_err(|_| failure())?
-            .and_then(|v| v.original).ok_or_else(|| failure())?;
-        originals.insert(token, entry);
-    }
-    let canaries = duduclaw_redaction::model_bound::Canaries::load(&home.join("redaction/canaries.toml"))
-        .map_err(|_| failure())?;
+    let originals = manager.vault().in_memory_originals().map_err(|_| failure())?;
     let mut result = Assertions { requests: requests.len(), mappings: originals.len(),
         canaries_absent: true, originals_absent: true, residuals_absent: true, reply_restored: false };
     let ctx = ToolContext { tool_name: tool, args: Some(args) };
@@ -335,50 +289,6 @@ pub(crate) fn retain_summary(home: &Path, summary: &Value) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn redaction_leak_temp_permissions_and_cleanup_on_success_error_and_panic() {
-        for outcome in [0, 1, 2] {
-            let mut path = PathBuf::new();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                let home = temporary_home()?;
-                path = home.path().to_owned();
-                assert_eq!(path.parent().unwrap(), std::env::temp_dir().canonicalize().unwrap());
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
-                }
-                write_private(&path.join("secret"), b"temporary DB connection string")?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    assert_eq!(std::fs::metadata(path.join("secret")).unwrap().permissions().mode() & 0o777, 0o600);
-                }
-                if outcome == 1 { return Err(failure()); }
-                if outcome == 2 { panic!("exercise unwinding"); }
-                home.close().map_err(|_| failure())
-            }));
-            assert!(!path.exists());
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn redaction_leak_cancellation_removes_private_home() {
-        let mut path = PathBuf::new();
-        let mut turn = Box::pin(async {
-            let home = temporary_home().unwrap();
-            path = home.path().to_owned();
-            write_private(&path.join("secret"), b"temporary connection settings").unwrap();
-            std::future::pending::<()>().await;
-            drop(home);
-        });
-        assert!(futures_util::poll!(turn.as_mut()).is_pending());
-        // This is also how select! cancels the turn on a handled signal.
-        drop(turn);
-        assert!(!path.as_os_str().is_empty());
-        assert!(!path.exists());
-    }
-
-    #[test]
     fn redaction_leak_refuses_external_secret_references_without_resolving_them() {
         for raw in [
             "[db_sources.crm]\nurl = 'secret://keychain/real-account/dsn'",
@@ -393,9 +303,9 @@ mod tests {
     }
 
     #[test]
-    fn redaction_leak_copies_only_needed_configuration_and_no_keys() {
+    fn redaction_leak_loads_only_needed_configuration_in_memory() {
         let source = tempfile::tempdir().unwrap();
-        let home = temporary_home().unwrap();
+        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(source.path().join("agents/hr-a")).unwrap();
         std::fs::write(source.path().join("config.toml"), r#"
 [redaction]
@@ -440,9 +350,9 @@ token = "REAL-SECRET-MUST-NOT-COPY"
 [capabilities]
 db_sources = ["test"]
 "#).unwrap();
-        prepare_home(source.path(), home.path(), "hr-a").unwrap();
-        let config = read_private_source(&home.path().join("config.toml")).unwrap();
-        let agent = read_private_source(&home.path().join("agents/hr-a/agent.toml")).unwrap();
+        let trial = prepare_config(source.path(), "hr-a").unwrap();
+        let config = toml::to_string(&trial.config).unwrap();
+        let agent = toml::to_string(&trial.agent).unwrap();
         assert!(!config.contains("REAL-SECRET"));
         assert!(!agent.contains("REAL-SECRET"));
         assert!(!agent.contains("codex"));
@@ -485,16 +395,14 @@ db_sources = ["test"]
                 let text = std::fs::read_to_string(&path).unwrap().replace("enabled = true", "enabled = false");
                 std::fs::write(path, text).unwrap();
             }
-            let trial = temporary_home().unwrap();
-            assert!(prepare_home(source.path(), trial.path(), "hr-a").is_err());
-            assert!(!trial.path().join("redaction/vault.db").exists());
+            assert!(prepare_config(source.path(), "hr-a").is_err());
         }
     }
 
     #[test]
     fn redaction_leak_errors_identify_failure_sites_without_input_or_diagnostics() {
         let invalid = arguments(&[format!("invalid-{}", PLANTED_VALUES[1])]).unwrap_err();
-        let home = temporary_home().unwrap();
+        let home = tempfile::tempdir().unwrap();
         let missing = read_private_source(&home.path().join(PLANTED_VALUES[0])).unwrap_err();
         assert_ne!(invalid.to_string(), missing.to_string());
         for error in [invalid, missing, failure_reason("temporary home permissions must be 0700")] {
@@ -511,11 +419,12 @@ db_sources = ["test"]
 
     #[test]
     fn redaction_leak_four_assertions_detect_each_failure_without_a_gateway() {
-        let home = temporary_home().unwrap();
         let mut config = RedactionConfig::default();
         config.enabled = true;
         config.profiles = vec!["general".into()];
-        let manager = RedactionManager::open(config.clone(), ManagerPaths::under_home(home.path())).unwrap();
+        let canaries = duduclaw_redaction::model_bound::Canaries { values: vec!["CANARY-LEAK-195".into()] };
+        let manager = RedactionManager::in_memory(config.clone(), HashMap::new(),
+            duduclaw_redaction::model_bound::Canaries { values: canaries.values.clone() }).unwrap();
         let pipeline = manager.pipeline("hr-a", Some("test-session".into())).unwrap();
         let original = "private-person@example.invalid";
         let redacted = pipeline.redact(original, &Source::ToolResult { tool_name: "db_select".into() }).unwrap();
@@ -524,28 +433,27 @@ db_sources = ["test"]
         let first = json!({"messages":[{"role":"user", "content":"Read once"}]});
         let second = json!({"messages":[{"role":"user", "content":"Read once"},
             {"role":"tool", "content":token}]});
-        let capture = |second: Value| format!("{}\n{}\n", json!({"body": first}), json!({"body":second}));
-        write_private(&home.path().join("redaction/canaries.toml"), b"values = [\"CANARY-LEAK-195\"]").unwrap();
+        let capture = |second: Value| vec![json!({"body": first}), json!({"body":second})];
         let args = json!({"table":"candidates"});
         let reply = format!("ECHO:{original}");
-        let normal = evaluate(home.path(), config.clone(), &capture(second.clone()), &reply, "db_select", &args).unwrap();
+        let normal = evaluate(&manager, &canaries, &capture(second.clone()), &reply, "db_select", &args).unwrap();
         assert!(normal.passed());
         assert!(!normal.summary().to_string().contains(original));
         let mut leaked = second.clone();
         leaked["metadata"] = json!({"opaque": "CANARY-LEAK-195"});
-        let result = evaluate(home.path(), config.clone(), &capture(leaked), &reply, "db_select", &args).unwrap();
+        let result = evaluate(&manager, &canaries, &capture(leaked), &reply, "db_select", &args).unwrap();
         assert!(!result.canaries_absent);
         assert!(!result.passed());
         let mut leaked = second.clone();
         leaked["metadata"] = json!({"opaque": original});
-        let result = evaluate(home.path(), config.clone(), &capture(leaked), &reply, "db_select", &args).unwrap();
+        let result = evaluate(&manager, &canaries, &capture(leaked), &reply, "db_select", &args).unwrap();
         assert!(!result.originals_absent);
         assert!(!result.residuals_absent);
         let output = tempfile::tempdir().unwrap();
         let mut user_leak = second.clone();
         user_leak["messages"][0]["content"] = json!("PRIVATE-USER-TEXT");
         user_leak["metadata"] = json!({"original": original, "arg": "PRIVATE-ARG-TEXT"});
-        let forced = evaluate(home.path(), config.clone(), &capture(user_leak), &reply, "db_select", &args);
+        let forced = evaluate(&manager, &canaries, &capture(user_leak), &reply, "db_select", &args);
         assert!(!forced.as_ref().unwrap().passed());
         retain_summary(output.path(), &forced.unwrap().summary()).unwrap();
         retain_summary(output.path(), &Assertions::default().summary()).unwrap();
@@ -560,26 +468,26 @@ db_sources = ["test"]
         assert_eq!(std::fs::read_dir(output.path().join("redaction-leak-summaries")).unwrap().count(), 2);
         let mut planted_leak = second.clone();
         planted_leak["metadata"] = json!({"opaque": PLANTED_VALUES[0]});
-        let result = evaluate(home.path(), config.clone(), &capture(planted_leak), &reply, "db_select", &args).unwrap();
+        let result = evaluate(&manager, &canaries, &capture(planted_leak), &reply, "db_select", &args).unwrap();
         assert!(!result.originals_absent);
         assert!(!result.passed());
         let mut residual = second.clone();
         residual["metadata"] = json!({"opaque": "unmapped-person@example.invalid"});
-        let result = evaluate(home.path(), config.clone(), &capture(residual), &reply, "db_select", &args).unwrap();
+        let result = evaluate(&manager, &canaries, &capture(residual), &reply, "db_select", &args).unwrap();
         assert!(result.originals_absent);
         assert!(!result.residuals_absent);
-        let result = evaluate(home.path(), config.clone(), &capture(second.clone()), &format!("ECHO:{token}"), "db_select", &args).unwrap();
+        let result = evaluate(&manager, &canaries, &capture(second.clone()), &format!("ECHO:{token}"), "db_select", &args).unwrap();
         assert!(!result.reply_restored);
         assert!(!result.passed());
         let mut no_tool_tokens = second;
         no_tool_tokens["messages"][1]["content"] = json!("tool refused");
-        assert!(!evaluate(home.path(), config, &capture(no_tool_tokens), "ECHO:", "db_select", &args).unwrap().passed());
+        assert!(!evaluate(&manager, &canaries, &capture(no_tool_tokens), "ECHO:", "db_select", &args).unwrap().passed());
     }
 
     #[cfg(unix)]
     #[test]
     fn redaction_leak_refuses_symlink_sources_and_output() {
-        let home = temporary_home().unwrap();
+        let home = tempfile::tempdir().unwrap();
         let target = home.path().join("target");
         let link = home.path().join("link");
         write_private(&target, b"private-value").unwrap();

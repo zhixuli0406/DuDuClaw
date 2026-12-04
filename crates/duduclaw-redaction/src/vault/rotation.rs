@@ -14,10 +14,19 @@ fn digest(root: &[u8; 32]) -> String {
         .map(|byte| format!("{byte:02x}")).collect()
 }
 
+pub(crate) struct RotationGuard<'a> {
+    _file: Option<duduclaw_core::fs_lock::FileLockGuard>,
+    _memory: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
 impl VaultStore {
     /// All processes use this lock across mint+insert, restore and rotation.
     /// Recovery is also run on live operations after another process crashes.
-    pub(crate) fn rotation_guard(&self) -> Result<duduclaw_core::fs_lock::FileLockGuard> {
+    pub(crate) fn rotation_guard(&self) -> Result<RotationGuard<'_>> {
+        if self.memory_keys.is_some() {
+            return Ok(RotationGuard { _file: None, _memory: Some(self.memory_operation.lock()
+                .map_err(|_| RedactionError::vault("vault lock unavailable"))?) });
+        }
         let guard = duduclaw_core::fs_lock::lock_exclusive(&self.key_dir.join("rotation"))?;
         if let Some(path) = &self.db_path {
             let meta = fs::symlink_metadata(path).map_err(|_| RedactionError::vault(key::RECOVERY_REQUIRED))?;
@@ -27,7 +36,7 @@ impl VaultStore {
             fs::File::open(path).map_err(|_| RedactionError::vault(key::RECOVERY_REQUIRED))?;
         }
         self.recover_rotations()?;
-        Ok(guard)
+        Ok(RotationGuard { _file: Some(guard), _memory: None })
     }
 
     pub fn agent_key(&self, agent: &str) -> Result<key::SecretKey> {
@@ -41,6 +50,10 @@ impl VaultStore {
     }
 
     pub(crate) fn agent_key_locked(&self, agent: &str) -> Result<key::SecretKey> {
+        if self.memory_keys.is_some() {
+            if !duduclaw_core::is_valid_agent_id(agent) { return Err(RedactionError::crypto("invalid agent")); }
+            return self.memory_key(&format!("agent:{agent}"), true);
+        }
         let subject = format!("agent:{agent}");
         let path = key::subject_path(&subject, &self.key_dir)?;
         let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
@@ -57,6 +70,7 @@ impl VaultStore {
     }
 
     pub(crate) fn organization_key_locked(&self) -> Result<key::SecretKey> {
+        if self.memory_keys.is_some() { return self.memory_key("organization", true); }
         let base = self.key_dir.parent().ok_or_else(|| RedactionError::crypto("missing redaction directory"))?;
         key::load_organization(base)
     }
@@ -70,6 +84,7 @@ impl VaultStore {
     /// The gateway uses this to keep an expired step-up from authorizing a
     /// rotation that was queued behind another process.
     pub fn rotate_key_authorized(&self, subject: &str, authorize: impl FnOnce() -> Result<()>) -> Result<i64> {
+        if self.memory_keys.is_some() { return Err(RedactionError::vault("ephemeral keys cannot rotate")); }
         let _guard = self.rotation_guard()?;
         authorize()?;
         let result = self.rotate_locked(subject, |_| Ok(()));

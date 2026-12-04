@@ -1352,3 +1352,6 @@ WebChat 回覆串流結束後，確認卡仍會保留修改說明。本人每次
 清單讀取、儲存、摘要與警示確認皆要求目前有效的管理員身分。只有工具結果的金絲雀命中會建立全域警示；使用者輸入與模型輸出的命中只局部扣留並記錄稽核。警示須以目前事件代碼標示「已處理」，讀取失敗會顯示錯誤。詳見[送出檢查](../../features/zh-TW/55-data-sources.md#送出檢查)。
 
 「執行洩漏測試」位於既有去識別化設定頁（`/app/system/settings/advanced#redaction`），只對 Admin 顯示。填入員工、唯讀工具、KEY=VALUE 參數與選填文字，確認後完成密碼＋TOTP 驗證。`redaction.leak_test.run` 由 gateway 執行，開始前重驗目前 Admin 身分、拒絕並行測試，結果只回傳數量與布林檢查。勾選保留時，只保存 gateway 命名的 `.summary.json`，不保存原始請求。`duduclaw redaction leak-test` CLI 指令與待辦核准類型已移除。前置條件與涵蓋範圍見[實際模型請求驗證](../../features/zh-TW/55-data-sources.md#驗證實際模型請求)。
+
+
+診斷只允許共用員工或呼叫者自己的 Personal 員工，全程重新檢查歸屬，不接受 break-glass。它不建立暫存 home，原文、對照、金鑰與請求都留在記憶體。來源 handle 驗證支援 Linux／macOS，其他平台拒絕；SQLite 必須沒有並行寫入、採 rollback journal 模式、無側錄檔且不超過 64 MiB。檔案允許根目錄若涵蓋部署 home 或位於其中，也會拒絕。

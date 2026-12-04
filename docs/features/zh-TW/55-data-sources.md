@@ -640,14 +640,18 @@ priority = 30
 
 Dashboard 呼叫 `redaction.leak_test.run`，參數為 `{ agent, tool, args: string[], user_text?: string, keep: boolean, step_up_csrf: number[32] }`。必須具備已驗證的 Dashboard 工作階段、目前有效的 Admin 身分，以及五分鐘內、綁定該工作階段與憑證版本的密碼＋TOTP 驗證。gateway 在排程後、開始執行前再次檢查授權。會員金鑰、員工 token、舊式 Admin token 與未登入呼叫者均無法執行；擴充套件也無法接管這組 RPC。尚未發布的 `duduclaw redaction leak-test` 子命令與 operator-CLI 核准路徑已移除。
 
-gateway 在程序內執行 harness，不啟動 CLI。它將部署中的規則、誘餌值、資料庫／檔案設定與所選員工的授權複製到私人暫存 home。本機、僅綁定 loopback 的假 OpenAI 相容模型會呼叫一次所選工具，再回傳其 token。測試沿用正式的模型請求序列化、工具迴圈、來源遮蔽、工具攔截與回覆還原，以及 gateway 自有的唯讀資料庫與有上限的檔案讀取 adapter，不註冊 CLI callback；範圍是這個隔離工具迴圈，不涵蓋完整 WebChat 路由／傳輸或外部頻道。模型連線不讀取 proxy 環境設定，也不接受重新導向。假模型每次使用僅存於記憶體的隨機憑證，其他 loopback 請求會在擷取前被拒絕。不使用真實模型、供應商憑證、部署保管庫或原本的 SOUL。
+接受請求、排程後、每次讀取來源前、讀取後，以及回傳或保存結果前，gateway 都會重新讀取目前的 Admin 與 Personal 歸屬證據。只允許共用員工或呼叫者自己的 Personal 員工；屬於他人、歸屬無法讀取或執行途中歸屬變更時均拒絕。本診斷不提供 break-glass 例外。
+
+gateway 在程序內執行 harness，不啟動 CLI。它將部署中的規則、誘餌值、資料庫／檔案設定與所選員工的授權讀入記憶體，不建立暫存 home。原文對照、暫用金鑰與擷取的模型請求只存在記憶體，使用記憶體 SQLite 保管庫，SQLite 暫存資料也不落盤。本機、僅綁定 loopback 的假 OpenAI 相容模型會呼叫一次所選工具，再回傳其 token。測試沿用正式的模型請求序列化、工具迴圈、來源遮蔽、工具攔截與回覆還原，以及 gateway 自有的唯讀資料庫與有上限的檔案讀取 adapter，不註冊 CLI callback；範圍是這個隔離工具迴圈，不涵蓋完整 WebChat 路由／傳輸或外部頻道。模型連線不讀取 proxy 環境設定，也不接受重新導向。假模型每次使用僅存於記憶體的隨機憑證，其他 loopback 請求會在擷取前被拒絕。不使用真實模型、供應商憑證、部署保管庫或原本的 SOUL。
+
+本機來源只開啟一次，以已開啟 handle 的身分與實際路徑驗證，再從同一 handle 讀取。檔案允許根目錄若涵蓋部署 home，或位於 home 內，即使執行資料庫測試也會拒絕。目前支援 Linux／macOS 的 handle 路徑驗證，其他平台直接拒絕。SQLite 診斷從已驗證 handle 讀取最多 64 MiB 的快照，交給唯讀記憶體連線，保留資料表授權、查詢限制、筆數與時間上限。請使用沒有並行寫入、採 rollback journal 模式的 SQLite；WAL 模式標頭或任何 `-wal`、`-shm`、`-journal` 側錄檔都會被拒絕。
 
 使用者文字會附加測試用電話與 Email；關閉輸入保護或缺少對應規則時，檢查會失敗。請自行準備合適的測試資料。全域或員工保護停用、`secret://`、加密 DSN、缺少規則資源，以及指向部署 home 內的檔案／SQLite 來源都會被拒絕；Unix 也會拒絕具有硬連結的本機來源。本機路徑必須為絕對路徑，SQLite 不接受 URI 選項。檔案測試使用有資源與時間上限的隔離解析服務；服務不可用就失敗。若員工設有 scoped／需核准／不可逆工具政策，測試會保守拒絕，不額外授權，也不沿用環境變數中的還原權限。
 
 同時只允許一項測試。harness 的期限為 120 秒，RPC 最多等待 125 秒；若檔案系統工作仍卡住，會持續佔用單次執行名額，直到工作實際離開。稽核記錄操作人、時間、是否完成與固定格式摘要，不記錄請求本文、查詢值或使用者文字。
 
-結果包含 `schema_version`、`passed`、`requests`、`mappings`，以及四個布林檢查：`canaries_absent`、`originals_absent`、`residuals_absent`、`reply_restored`。它檢查擷取的實際請求中是否出現誘餌值、暫存保管庫原值、植入測試值、token 以外的殘留命中，並驗證回覆能精確還原。沒有請求或工具 token 也算失敗。設定、傳輸或清理失敗只回傳固定錯誤，不顯示敏感診斷內容。
+結果包含 `schema_version`、`passed`、`requests`、`mappings`，以及四個布林檢查：`canaries_absent`、`originals_absent`、`residuals_absent`、`reply_restored`。它檢查擷取的實際請求中是否出現誘餌值、記憶體保管庫原值、植入測試值、token 以外的殘留命中，並驗證回覆能精確還原。沒有請求或工具 token 也算失敗。設定、傳輸或清理失敗只回傳固定錯誤，不顯示敏感診斷內容。
 
-勾選「在 gateway 保留摘要」時，會在最後一次授權檢查後，保存已完成的檢查（包含檢查未通過的結果）；設定失敗或授權遭撤銷不保存。只會寫入由 gateway 命名的 `<home>/redaction-leak-summaries/<uuid>.summary.json`；呼叫者不能指定輸出路徑。該檔案與 Dashboard 結果只含數量與布林值，不含請求本文、參數、使用者文字或 token。Unix 暫存目錄權限為 0700，保存的摘要為 0600。成功、錯誤、非同步取消或 panic 展開時，RAII 會移除暫存請求、連線設定、保管庫與金鑰；程序被強制終止時無法執行清理。
+勾選「在 gateway 保留摘要」時，會在最後一次授權檢查後，保存已完成的檢查（包含檢查未通過的結果）；設定失敗或授權遭撤銷不保存。只會寫入由 gateway 命名的 `<home>/redaction-leak-summaries/<uuid>.summary.json`；呼叫者不能指定輸出路徑。該檔案與 Dashboard 結果只含數量與布林值，不含請求本文、參數、使用者文字或 token。Unix 保存的摘要權限為 0600。harness 不建立含有原文、對照、金鑰或請求的暫存檔，執行結束後釋放記憶體；這不涵蓋作業系統 swap、core dump 或可直接讀取 gateway 程序記憶體的攻擊者。
 
 `verify`、Dashboard 試跑與 `verify --as-deployed` 仍用於樣本遮蔽驗證。洩漏測試只提供所選員工與工具這一輪的證據，不代表所有未來資料、CLI 內建工具或外部頻道顯示都受保護。

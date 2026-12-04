@@ -6,13 +6,13 @@ use duduclaw_llm::{ChatMessage, ChatRequest, ToolDef, ToolExecutor, ToolOutcome}
 // Private test seam; production always uses the gateway-owned reader.
 #[async_trait::async_trait]
 trait DataReader: Send + Sync {
-    async fn read(&self, home: &Path, agent: &str, tool: &str, args: Value) -> std::result::Result<Value, ()>;
+    async fn read(&self, home: &Path, config: &TrialConfig, tool: &str, args: Value) -> std::result::Result<Value, ()>;
 }
 struct GatewayReader;
 #[async_trait::async_trait]
 impl DataReader for GatewayReader {
-    async fn read(&self, home: &Path, agent: &str, tool: &str, args: Value) -> std::result::Result<Value, ()> {
-        super::readers::read(home, agent, tool, &args).await.map_err(|_| ())
+    async fn read(&self, home: &Path, config: &TrialConfig, tool: &str, args: Value) -> std::result::Result<Value, ()> {
+        super::readers::read(home, config, tool, &args).await.map_err(|_| ())
     }
 }
 
@@ -42,8 +42,7 @@ pub(crate) fn validate(input: &Input) -> Result<Value> {
 
 struct ReaderExecutor<'a> {
     source: &'a Path,
-    home: &'a Path,
-    agent: &'a str,
+    config: &'a TrialConfig,
     tool: &'a str,
     reader: &'a dyn DataReader,
     authorized: &'a (dyn Fn() -> bool + Sync),
@@ -56,10 +55,9 @@ impl ToolExecutor for ReaderExecutor<'_> {
     }
     async fn call(&self, name: &str, args: Value) -> std::result::Result<ToolOutcome, String> {
         if name != self.tool || !(self.authorized)() { return Err("read refused".into()); }
-        refuse_live_home_sources(self.source, self.home, name, &args).map_err(|_| "read refused")?;
-        let value = self.reader.read(self.home, self.agent, name, args).await
+        let value = self.reader.read(self.source, self.config, name, args).await
             .map_err(|_| "read failed")?;
-        if value["isError"] == true { return Err("read failed".into()); }
+        if !(self.authorized)() || value["isError"] == true { return Err("read failed".into()); }
         Ok(ToolOutcome::ok(value.to_string()))
     }
     fn server_of(&self, _: &str) -> Option<String> { Some("duduclaw".into()) }
@@ -71,19 +69,15 @@ pub(crate) async fn run(source: &Path, input: &Input, authorized: &(dyn Fn() -> 
 
 async fn run_with_reader(source: &Path, input: &Input, reader: &dyn DataReader, authorized: &(dyn Fn() -> bool + Sync)) -> Result<Assertions> {
     let args = validate(input)?;
-    let home = temporary_home()?;
-    let capture_path = home.path().join("requests.jsonl");
+    if !authorized() { return Err(failure()); }
+    let trial = prepare_config(source, &input.agent)?;
+    super::readers::validate_roots(source, &trial.config)?;
     let model = fake_model::FakeModel::start(vec![
         fake_model::Step::ToolCall { tool_suffix: input.tool.clone(), arguments: args.clone() },
         fake_model::Step::EchoTokens,
-    ], &capture_path).await.map_err(|_| failure())?;
-    if !authorized() { return Err(failure()); }
-    let config = prepare_home(source, home.path(), &input.agent)?;
-    refuse_live_home_sources(source, home.path(), &input.tool, &args)?;
-    let agent_path = home.path().join("agents").join(&input.agent).join("agent.toml");
-    let agent: duduclaw_core::types::AgentConfig = toml::from_str(&read_private_source(&agent_path)?)
-        .map_err(|_| failure())?;
-    let executor = ReaderExecutor { source, home: home.path(), agent: &input.agent, tool: &input.tool, reader, authorized };
+    ]).await.map_err(|_| failure())?;
+    let agent = &trial.agent;
+    let executor = ReaderExecutor { source, config: &trial, tool: &input.tool, reader, authorized };
     // The diagnostic cannot grant approvals or scoped capabilities. Reject
     // these policies rather than silently weakening the deployed tool gate.
     if !agent.capabilities.scoped_tools.is_empty() || !agent.capabilities.approval_required_tools.is_empty()
@@ -92,8 +86,7 @@ async fn run_with_reader(source: &Path, input: &Input, reader: &dyn DataReader, 
     }
     let tools = crate::claude_runner::filter_tool_defs(executor.defs(), Some(&agent.capabilities));
     if tools.len() != 1 { return Err(failure()); }
-    let manager = std::sync::Arc::new(RedactionManager::open(config.clone(), ManagerPaths::under_home(home.path()))
-        .map_err(|_| failure())?);
+    let manager = trial.manager.clone();
     let session = "redaction-leak-test";
     let text = format!("{}\n{}", input.user_text.as_deref().unwrap_or("Run the selected read-only data tool once."), PLANTED_VALUES.join(" "));
     let text = crate::redaction_sources::redact_text(Some(&manager), &input.agent, Some(session), &text,
@@ -120,45 +113,9 @@ async fn run_with_reader(source: &Path, input: &Input, reader: &dyn DataReader, 
     let reply = manager.pipeline(&input.agent, Some(session.into())).map_err(|_| failure())?
         .restore(&result.response.text(), &duduclaw_redaction::Caller::owner(&input.agent),
             duduclaw_redaction::RestoreTarget::UserChannel).map_err(|_| failure())?;
-    drop(manager);
-    model.shutdown().await.map_err(|_| failure())?;
-    let capture = read_private_source(&capture_path)?;
+    let capture = model.shutdown().await.map_err(|_| failure())?;
     if !authorized() { return Err(failure()); }
-    let checks = evaluate(home.path(), config, &capture, &reply, &input.tool, &args)?;
-    home.close().map_err(|_| failure())?;
-    Ok(checks)
-}
-
-// A configured root or SQLite source must not turn this diagnostic into a
-// reader of the deployment's vault, keys or originals. Resolve symlinks too.
-fn refuse_live_home_sources(source: &Path, home: &Path, tool: &str, args: &Value) -> Result<()> {
-    let source = source.canonicalize().map_err(|_| failure())?;
-    let config: toml::Value = toml::from_str(&read_private_source(&home.join("config.toml"))?)
-        .map_err(|_| failure())?;
-    let path = if matches!(tool, "csv_read" | "xlsx_read") {
-        args.get("path").and_then(Value::as_str).ok_or_else(failure)?
-    } else {
-        let name = args.get("source").and_then(Value::as_str).ok_or_else(failure)?;
-        let entry = config.get("db_sources").and_then(|v| v.get(name)).ok_or_else(failure)?;
-        let driver = entry.get("driver").and_then(toml::Value::as_str).ok_or_else(failure)?;
-        if driver != "sqlite" { return Ok(()); }
-        let url = entry.get("url").and_then(toml::Value::as_str).ok_or_else(failure)?;
-        // Keep SQLite paths unambiguous; URI options and in-memory aliases are
-        // not needed for a diagnostic against an existing data source.
-        if url.contains('?') || url.starts_with("file:") { return Err(failure()); }
-        url.strip_prefix("sqlite://").or_else(|| url.strip_prefix("sqlite:")).unwrap_or(url)
-    };
-    let path = Path::new(path);
-    if !path.is_absolute() { return Err(failure()); }
-    let real = path.canonicalize().map_err(|_| failure())?;
-    let meta = std::fs::metadata(&real).map_err(|_| failure())?;
-    if !meta.is_file() || real.starts_with(source) { return Err(failure()); }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 { return Err(failure()); }
-    }
-    Ok(())
+    evaluate(&manager, &trial.canaries, &capture, &reply, &input.tool, &args)
 }
 
 #[cfg(test)]
@@ -224,15 +181,19 @@ allowed_tools = ["mcp__duduclaw__*"]
     struct FixtureReader { homes: Mutex<Vec<PathBuf>> }
     #[async_trait::async_trait]
     impl DataReader for FixtureReader {
-        async fn read(&self, home: &Path, _: &str, tool: &str, _: Value) -> std::result::Result<Value, ()> {
+        async fn read(&self, home: &Path, config: &TrialConfig, tool: &str, args: Value) -> std::result::Result<Value, ()> {
             assert_eq!(tool, "csv_read");
-            assert!(!home.join("redaction/keys/original.key").exists());
+            let path = Path::new(args.get("path").and_then(Value::as_str).ok_or(())?);
+            super::super::readers::open_data_file(home, &config.config, path, true, LIMIT).map_err(|_| ())?;
+            assert!(config.manager.paths().key_dir.as_os_str().is_empty());
+            assert!(config.manager.paths().vault_db.as_os_str().is_empty());
             self.homes.lock().unwrap().push(home.to_owned());
             Ok(json!({"content":[{"type":"text","text":
                 json!({"rows":[{"email":"fixture@example.invalid"}]}).to_string()}]}))
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn redaction_leak_harness_captures_real_requests_without_touching_live_vault() {
         let (source, _data, input) = fixture();
@@ -246,8 +207,7 @@ allowed_tools = ["mcp__duduclaw__*"]
         }
         let homes = reader.homes.lock().unwrap();
         assert_eq!(homes.len(), 1);
-        assert_ne!(homes[0], source.path());
-        assert!(!homes[0].exists());
+        assert_eq!(homes[0], source.path());
         assert_eq!(std::fs::read_to_string(source.path().join("redaction/vault.db")).unwrap(), "REAL-VAULT-MUST-NOT-OPEN");
         assert_eq!(std::fs::read_to_string(source.path().join("redaction/keys/original.key")).unwrap(), "REAL-KEY-MUST-NOT-READ");
     }
@@ -265,30 +225,62 @@ allowed_tools = ["mcp__duduclaw__*"]
     #[test]
     fn redaction_leak_harness_refuses_symlink_and_hardlink_aliases_of_live_vault() {
         let (source, data, _) = fixture();
-        let home = temporary_home().unwrap();
-        prepare_home(source.path(), home.path(), "hr-a").unwrap();
+        let trial = prepare_config(source.path(), "hr-a").unwrap();
         let vault = source.path().join("redaction/vault.db");
         let symlink = data.path().join("alias.csv");
         let hardlink = data.path().join("alias.db");
         std::os::unix::fs::symlink(&vault, &symlink).unwrap();
         std::fs::hard_link(&vault, &hardlink).unwrap();
         for path in [&vault, &symlink, &hardlink] {
-            assert!(refuse_live_home_sources(source.path(), home.path(), "csv_read", &json!({"path":path})).is_err());
+            assert!(super::super::readers::open_data_file(source.path(), &trial.config, path, true, LIMIT).is_err());
         }
+    }
+
+    fn trial_homes() -> std::collections::BTreeSet<PathBuf> {
+        std::fs::read_dir(std::env::temp_dir()).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("duduclaw-redaction-leak-"))
+            .collect()
+    }
+
+    struct MemoryOnlyReader { before: std::collections::BTreeSet<PathBuf> }
+    #[async_trait::async_trait]
+    impl DataReader for MemoryOnlyReader {
+        async fn read(&self, _: &Path, trial: &TrialConfig, _: &str, _: Value) -> std::result::Result<Value, ()> {
+            assert_eq!(trial_homes(), self.before, "no temporary home during a run");
+            assert!(trial.manager.paths().vault_db.as_os_str().is_empty());
+            assert!(trial.manager.paths().key_dir.as_os_str().is_empty());
+            assert!(trial.manager.vault().in_memory_originals().unwrap().values()
+                .any(|value| value == "sentinel-memory-only@example.invalid"));
+            Ok(json!({"content":[{"type":"text","text":"sentinel-tool-only@example.invalid"}]}))
+        }
+    }
+
+    #[tokio::test]
+    async fn redaction_leak_harness_has_no_temp_home_during_or_after_run() {
+        let (home, _data, mut input) = fixture();
+        input.user_text = Some("sentinel-memory-only@example.invalid".into());
+        let reader = MemoryOnlyReader { before: trial_homes() };
+        let result = run_with_reader(home.path(), &input, &reader, &|| true).await.unwrap();
+        assert!(result.passed());
+        assert_eq!(trial_homes(), reader.before, "no temporary home after a run");
+        assert!(!home.path().join("requests.jsonl").exists());
+        assert_eq!(std::fs::read_dir(home.path().join("redaction/keys")).unwrap().count(), 1);
+        assert_eq!(std::fs::read(home.path().join("redaction/vault.db")).unwrap(), b"REAL-VAULT-MUST-NOT-OPEN");
     }
 
     struct WaitingReader { home: Mutex<Option<PathBuf>>, entered: tokio::sync::Notify }
     #[async_trait::async_trait]
     impl DataReader for WaitingReader {
-        async fn read(&self, home: &Path, _: &str, _: &str, _: Value) -> std::result::Result<Value, ()> {
+        async fn read(&self, home: &Path, _: &TrialConfig, _: &str, _: Value) -> std::result::Result<Value, ()> {
             *self.home.lock().unwrap() = Some(home.to_owned());
             self.entered.notify_one();
             std::future::pending().await
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn redaction_leak_harness_timeout_cleans_the_actual_trial_home() {
+    async fn redaction_leak_harness_timeout_never_creates_trial_home() {
         let (source, _data, input) = fixture();
         let reader = WaitingReader { home: Mutex::new(None), entered: tokio::sync::Notify::new() };
         let authorized = || true;
@@ -300,10 +292,11 @@ allowed_tools = ["mcp__duduclaw__*"]
         }
         assert!(tokio::time::timeout(Duration::from_millis(1), run).await.is_err());
         let home = reader.home.lock().unwrap().clone().unwrap();
-        assert!(!home.exists());
+        assert_eq!(home, source.path());
         assert_eq!(std::fs::read_to_string(source.path().join("redaction/vault.db")).unwrap(), "REAL-VAULT-MUST-NOT-OPEN");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn redaction_leak_harness_rechecks_authority_before_read_and_result() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -315,7 +308,7 @@ allowed_tools = ["mcp__duduclaw__*"]
             assert!(run_with_reader(source.path(), &input, &reader, &authorized).await.is_err());
             let homes = reader.homes.lock().unwrap();
             assert_eq!(homes.len(), usize::from(allowed_checks == 2));
-            assert!(homes.iter().all(|home| !home.exists()));
+            assert!(homes.iter().all(|home| home == source.path()));
         }
     }
 

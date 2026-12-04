@@ -27,6 +27,14 @@ impl std::fmt::Debug for SecretKey {
     }
 }
 
+/// Ephemeral root material; never reads or writes a key file.
+pub(crate) fn generate_in_memory() -> Result<SecretKey> {
+    let mut root = Zeroizing::new([0u8; KEY_LEN]);
+    SystemRandom::new().fill(root.as_mut())
+        .map_err(|_| RedactionError::crypto("random key generation failed"))?;
+    Ok(SecretKey(root))
+}
+
 pub(crate) const RECOVERY_REQUIRED: &str = "redaction key or vault missing/unreadable; administrator must restore the vault and matching keys from backup";
 
 /// Inspect existence without treating permission errors or dangling links as absence.
