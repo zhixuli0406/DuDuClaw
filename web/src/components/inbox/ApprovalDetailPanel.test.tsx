@@ -26,6 +26,7 @@ import { ApprovalDetailPanel, parseActionGrant } from './ApprovalDetailPanel';
 import { diffRows } from './AgentFileChangeFacts';
 import { client } from '@/lib/ws-client';
 import type { ApprovalItem } from '@/lib/api';
+import { parseDiscoveryApproval } from './discovery-approval-payload';
 
 describe('disconnect memory approval', () => {
   it('shows per-employee counts and the completion boundary for a disconnect batch', () => {
@@ -429,10 +430,6 @@ describe('<ApprovalDetailPanel> TTL countdown', () => {
 });
 
 // ── L7: Discovery approvals get a label + a plain-language spec summary ──
-import zhTW from '@/i18n/zh-TW.json';
-import jaJP from '@/i18n/ja-JP.json';
-import { parseDiscoveryApproval } from './discovery-approval-payload';
-
 const DISCOVERY_PAYLOAD = {
   task_id: 't-1',
   run_id: 'r-1',
