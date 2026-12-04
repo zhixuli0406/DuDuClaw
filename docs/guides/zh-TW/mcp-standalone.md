@@ -56,6 +56,7 @@ npx duduclaw mcp init --client cursor
 - 執行時有設定 `DUDUCLAW_HOME`，印出的設定會帶同一個 `DUDUCLAW_HOME`，server 才會開同一個資料目錄。
 - 金鑰只顯示一次，DuDuClaw 在 `~/.duduclaw/mcp_tokens.db` 只存雜湊。用戶端則把金鑰以明文存在自己的設定檔（`~/.claude.json`、`~/.codex/config.toml`、`~/.cursor/mcp.json`），讀得到那個檔案的人都能用這把金鑰，直到它過期或被撤銷。效期 90 天；到期再跑一次 `mcp init` 拿新的，確認可用後用 `duduclaw mcp revoke-token <jti>` 撤銷舊的（指令會列出同一個用戶端還有效的舊金鑰）。`duduclaw mcp list-tokens` 列出全部金鑰。
 - 在 DuDuClaw AI 員工的工作階段裡執行會被拒絕，訊息會列出是哪個環境變數。你自己的 shell 若 export 了 `DUDUCLAW_MCP_API_KEY` 也算，unset 後再執行即可。
+  `duduclaw mcp issue-refresh-token` 和 `duduclaw mcp revoke-token` 也會在 AI 員工的工作階段中拒絕執行，不會簽發或撤銷金鑰；`duduclaw mcp list-tokens` 仍可使用。
 
 ## 拿到哪些工具
 

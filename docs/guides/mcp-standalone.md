@@ -93,6 +93,9 @@ servers, copy only the `duduclaw` object into its `mcpServers`.
 - The command refuses to run inside a DuDuClaw AI employee's session, and
   names the variable that gave it away. A `DUDUCLAW_MCP_API_KEY` exported in
   your own shell counts too: unset it and run the command again.
+  `duduclaw mcp issue-refresh-token` and `duduclaw mcp revoke-token` also
+  refuse to run inside an AI employee's session, before issuing or revoking
+  a token. `duduclaw mcp list-tokens` remains available.
 
 ## What you get
 

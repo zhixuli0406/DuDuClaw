@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use duduclaw_core::error::{DuDuClawError, Result};
 
+use crate::ai_session_guard::refuse_mcp_credentials_in_ai_session;
 use crate::mcp_auth::{EXTERNALLY_GRANTABLE_SCOPES, Scope, parse_scopes};
 
 /// The default standalone scope set: memory and wiki, read and write.
@@ -46,14 +47,6 @@ pub(crate) const SERVER_NAME: &str = "duduclaw";
 
 /// Environment label embedded in the issued token (`ddc_refresh_<label>_…`).
 const TOKEN_ENV_LABEL: &str = "prod";
-
-/// English first: a standalone user arriving from an MCP directory may not
-/// read Chinese.
-const AI_SESSION_REFUSAL: &str = "duduclaw mcp init refused: this looks like a DuDuClaw AI \
-     employee's session, and an AI employee may not issue MCP keys for itself. \
-     If this is your own terminal, unset the variable(s) named below and run it again.\n\
-     duduclaw mcp init 只能由操作者在自己的終端機執行，AI 員工的工作階段不能為自己簽發 MCP 金鑰。\
-     若這是你自己的終端機，請先 unset 下列變數再執行。";
 
 /// The AI client to configure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -319,7 +312,7 @@ pub(crate) fn prepare(
     custom_home: Option<&Path>,
     ai_markers: &[&str],
 ) -> Result<InitPlan> {
-    refuse_in_ai_session(ai_markers)?;
+    refuse_mcp_credentials_in_ai_session("duduclaw mcp init", ai_markers)?;
     let scopes = validate_scopes(&opts.scopes).map_err(DuDuClawError::Config)?;
     ensure_home(home)?;
     let client_id = opts.client.client_id();
@@ -374,17 +367,6 @@ fn earlier_active_jtis(home: &Path, client_id: &str, new_jti: &str) -> Vec<Strin
         .collect()
 }
 
-/// Refuse inside an AI employee's session (any marker variable present).
-fn refuse_in_ai_session(ai_markers: &[&str]) -> Result<()> {
-    if ai_markers.is_empty() {
-        return Ok(());
-    }
-    Err(DuDuClawError::Config(format!(
-        "{AI_SESSION_REFUSAL}\nVariables found / 偵測到的變數: {}",
-        ai_markers.join(", ")
-    )))
-}
-
 /// The path this binary was started from, as the client should start it.
 ///
 /// Not canonicalized: a Homebrew `bin/` link would turn into a versioned
@@ -405,7 +387,7 @@ pub(crate) fn client_exe_path(exe: PathBuf) -> PathBuf {
 /// `duduclaw mcp init`.
 pub(crate) fn run(home: &Path, opts: InitOptions) -> Result<()> {
     let markers = crate::ai_session_guard::markers();
-    refuse_in_ai_session(&markers)?;
+    refuse_mcp_credentials_in_ai_session("duduclaw mcp init", &markers)?;
 
     let exe = std::env::current_exe()
         .map(client_exe_path)

@@ -12686,8 +12686,7 @@ async fn cmd_mcp_server() -> duduclaw_core::error::Result<()> {
 
 /// `duduclaw mcp <subcommand>` — refresh-token management (v1.16.0).
 async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::error::Result<()> {
-    use mcp_auth::parse_scopes;
-    use mcp_refresh::{issue_refresh_token, list_tokens, revoke_token};
+    use mcp_refresh::{issue_refresh_token_with_markers, list_tokens, revoke_token_with_markers};
 
     match cmd {
         McpCommands::Init {
@@ -12711,16 +12710,14 @@ async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::err
             scopes,
             external,
         } => {
-            let scope_set = parse_scopes(&scopes).map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!("invalid --scopes: {e}"))
-            })?;
-
-            let (token, meta) = issue_refresh_token(home, &env, &client_id, &scope_set, external)
-                .map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!(
-                    "issue refresh token failed: {e}"
-                ))
-            })?;
+            let (token, meta) = issue_refresh_token_with_markers(
+                home,
+                &env,
+                &client_id,
+                &scopes,
+                external,
+                &crate::ai_session_guard::markers(),
+            )?;
 
             println!();
             eprintln!("Warning: {}", mcp_refresh::STDIO_ONLY_NOTICE);
@@ -12750,9 +12747,7 @@ async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::err
         }
 
         McpCommands::RevokeToken { jti } => {
-            let revoked = revoke_token(home, &jti).map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!("revoke failed: {e}"))
-            })?;
+            let revoked = revoke_token_with_markers(home, &jti, &crate::ai_session_guard::markers())?;
             if revoked {
                 println!("✔ Token {jti} revoked.");
             } else {

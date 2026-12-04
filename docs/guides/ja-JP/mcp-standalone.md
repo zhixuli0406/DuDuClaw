@@ -56,6 +56,7 @@ npx duduclaw mcp init --client cursor
 - `DUDUCLAW_HOME` を設定して実行した場合、表示される設定にも同じ `DUDUCLAW_HOME` が入り、サーバーは同じデータディレクトリを開きます。
 - キーは一度だけ表示され、DuDuClaw は `~/.duduclaw/mcp_tokens.db` にハッシュだけを保存します。クライアントはキーを自分の設定ファイル（`~/.claude.json`、`~/.codex/config.toml`、`~/.cursor/mcp.json`）に平文で保存します。そのファイルを読める人は、キーが期限切れになるか失効するまで使えます。有効期間は 90 日です。新しいキーは `mcp init` を再実行して取得し、動作を確認してから `duduclaw mcp revoke-token <jti>` で古いキーを失効させてください（同じクライアントの有効な古いキーはコマンドが一覧表示します）。`duduclaw mcp list-tokens` で全キーを確認できます。
 - DuDuClaw の AI 社員のセッション内では実行を拒否し、原因の環境変数名を表示します。自分のシェルで `DUDUCLAW_MCP_API_KEY` を export している場合も該当するので、unset してから再実行してください。
+  `duduclaw mcp issue-refresh-token` と `duduclaw mcp revoke-token` も AI 社員のセッション内では実行を拒否し、キーの発行や失効は行いません。`duduclaw mcp list-tokens` は引き続き利用できます。
 
 ## 使えるツール
 
