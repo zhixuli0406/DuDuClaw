@@ -4348,12 +4348,11 @@ effect = "forbid"
     }
 
     #[tokio::test]
-    async fn rm195_approval_persists_tokens_then_approved_dispatch_restores() {
+    async fn rm195_approval_persists_structure_then_approved_dispatch_restores() {
         let tmp = tempfile::tempdir().unwrap();
         let (dispatcher, params, authority) = rm195_fixture(&tmp).await;
         write_acting_agent_toml(&tmp,
             "[capabilities]\ndb_sources=['crm']\napproval_required_tools=['db_select']\n");
-        let expected = params.clone();
         let task = tokio::spawn(async move { rm195_dispatch(&dispatcher, &params, authority).await });
         let broker = duduclaw_gateway::approval::ApprovalBroker::open(tmp.path()).unwrap();
         let mut filed = None;
@@ -4365,8 +4364,13 @@ effect = "forbid"
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let Some(record) = filed else { panic!("no approval: {}", task.await.unwrap()); };
-        assert_eq!(record.payload["arguments"], expected["arguments"]);
-        assert!(record.payload.to_string().contains("<REDACT:"));
+        assert_eq!(record.payload["arguments"], json!({
+            "array_count":2, "field_count":7, "item_count":2,
+            "scalar_count":0, "string_count":6, "token_count":1,
+        }));
+        assert!(record.payload["action_grant"]["args_digest"].as_str()
+            .is_some_and(|digest| duduclaw_core::google_identity::google_digest_well_formed(digest)));
+        assert!(!record.payload.to_string().contains("<REDACT:"));
         assert!(!record.payload.to_string().contains("alice@acme.com"));
         broker.decide(&record.id, true, "test-approver").await.unwrap();
         let response = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
@@ -4374,6 +4378,7 @@ effect = "forbid"
         assert_ne!(response["result"]["isError"], true, "{response}");
         assert!(reply_text(&response).contains("195"), "{response}");
         let persisted = broker.get(&record.id).await.unwrap().unwrap();
+        assert!(!persisted.payload.to_string().contains("<REDACT:"));
         assert!(!persisted.payload.to_string().contains("alice@acme.com"));
     }
 

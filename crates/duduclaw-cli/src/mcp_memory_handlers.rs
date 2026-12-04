@@ -2440,8 +2440,8 @@ mod tests {
         let ns = internal_ns("a1");
         let token = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
         for n in 0..32 {
-            mem.store("a1", MemoryEntry {
-                id: format!("hidden-{n}"), agent_id: "a1".into(), content: format!("{token} publicneedle {n}"),
+            mem.store(&ns.write_namespace, MemoryEntry {
+                id: format!("hidden-{n}"), agent_id: ns.write_namespace.clone(), content: format!("{token} publicneedle {n}"),
                 timestamp: chrono::Utc::now(), tags: vec![], embedding: None, layer: Default::default(),
                 importance: 5.0, access_count: 0, last_accessed: None, source_event: "import".into(),
             }).await.unwrap();
