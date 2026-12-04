@@ -249,6 +249,7 @@ allowed_tools = ["mcp__duduclaw__*"]
             assert_eq!(trial_homes(), self.before, "no temporary home during a run");
             assert!(trial.manager.paths().vault_db.as_os_str().is_empty());
             assert!(trial.manager.paths().key_dir.as_os_str().is_empty());
+            assert!(trial.manager.paths().audit_log.is_none());
             assert!(trial.manager.vault().in_memory_originals().unwrap().values()
                 .any(|value| value == "sentinel-memory-only@example.invalid"));
             Ok(json!({"content":[{"type":"text","text":"sentinel-tool-only@example.invalid"}]}))
@@ -262,8 +263,11 @@ allowed_tools = ["mcp__duduclaw__*"]
         let reader = MemoryOnlyReader { before: trial_homes() };
         let result = run_with_reader(home.path(), &input, &reader, &|| true).await.unwrap();
         assert!(result.passed());
+        assert!(result.reply_restored);
         assert_eq!(trial_homes(), reader.before, "no temporary home after a run");
         assert!(!home.path().join("requests.jsonl").exists());
+        assert!(!home.path().join("redaction/audit.jsonl").exists());
+        assert!(!home.path().join("redaction/audit.jsonl.lock").exists());
         assert_eq!(std::fs::read_dir(home.path().join("redaction/keys")).unwrap().count(), 1);
         assert_eq!(std::fs::read(home.path().join("redaction/vault.db")).unwrap(), b"REAL-VAULT-MUST-NOT-OPEN");
     }
