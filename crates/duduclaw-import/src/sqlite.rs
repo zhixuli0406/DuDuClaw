@@ -67,12 +67,12 @@ pub(crate) fn harden(conn: &mut Connection) -> Result<()> {
             AuthAction::Pragma { pragma_name: "quick_check" | "user_version" | "data_version", pragma_value: None } => Authorization::Allow,
             AuthAction::Read { table_name: "sqlite_master" | "sqlite_schema", column_name: "type" | "name" | "tbl_name" | "sql" }
                 if context.database_name == Some("main") => Authorization::Allow,
-            AuthAction::Read { table_name: "memories_fts_config" | "key_facts_fts_config", column_name: "k" | "v" }
+            AuthAction::Read { table_name: "memories_fts_config" | "key_facts_fts_config" | "memories_display_fts_config", column_name: "k" | "v" }
                 if context.database_name == Some("main") => Authorization::Allow,
-            AuthAction::Read { table_name: "memories_fts_content" | "key_facts_fts_content", column_name: "" | "id" | "c0" | "c1" | "c2" }
-            | AuthAction::Read { table_name: "memories_fts_data" | "key_facts_fts_data", column_name: "id" | "block" }
-            | AuthAction::Read { table_name: "memories_fts_idx" | "key_facts_fts_idx", column_name: "segid" | "term" | "pgno" }
-            | AuthAction::Read { table_name: "memories_fts_docsize" | "key_facts_fts_docsize", column_name: "" | "id" | "sz" }
+            AuthAction::Read { table_name: "memories_fts_content" | "key_facts_fts_content" | "memories_display_fts_content", column_name: "" | "id" | "c0" | "c1" | "c2" }
+            | AuthAction::Read { table_name: "memories_fts_data" | "key_facts_fts_data" | "memories_display_fts_data", column_name: "id" | "block" }
+            | AuthAction::Read { table_name: "memories_fts_idx" | "key_facts_fts_idx" | "memories_display_fts_idx", column_name: "segid" | "term" | "pgno" }
+            | AuthAction::Read { table_name: "memories_fts_docsize" | "key_facts_fts_docsize" | "memories_display_fts_docsize", column_name: "" | "id" | "sz" }
                 if context.database_name == Some("main") => Authorization::Allow,
             // SQLite quick_check invokes FTS5's built-in integrity path, which
             // counts its fixed shadow rows. No application query gets this grant.
@@ -325,7 +325,7 @@ mod tests {
     }
 }
 
-/// Exact fresh memory engine schema of a known version (v1.79.3 or v1.80.x).
+/// Exact fresh memory engine schema of a known version (v1.79.3, v1.80.x or v1.87).
 /// Other historical variants are refused.
 pub(crate) fn memories<R: Read,W: Write>(input:R,wal:Option<&mut dyn Read>,emitter:&mut Emitter<'_,W>)->Result<()> {
     let temp=tempfile::tempdir()?;let main=temp.path().join("source.db");copy_bounded(input,&main)?;
@@ -334,7 +334,8 @@ pub(crate) fn memories<R: Read,W: Write>(input:R,wal:Option<&mut dyn Read>,emitt
     harden(&mut conn)?;
     if conn.query_row("PRAGMA user_version",[],|r|r.get::<_,u32>(0))? != 0 {return Err(Error::Schema);}
     if conn.query_row("PRAGMA quick_check",[],|r|r.get::<_,String>(0))? != "ok" {return Err(Error::Content);}
-    // All versions share the column mapping below: v1.80 only adds an index
+    // All versions share the column mapping below: v1.80 adds an index,
+    // v1.87 adds local display/erasure tables that are never emitted
     // (there is no v1.81 memory catalog; only sessions.db yields V181, refused
     // here: fail closed).
     match catalog::detect(&conn,Store::Memory,None)?.version {
@@ -352,7 +353,8 @@ pub(crate) fn memories<R: Read,W: Write>(input:R,wal:Option<&mut dyn Read>,emitt
         }
     }))?;
     let agent=emitter.request.legacy_agent.as_deref().ok_or(Error::InvalidRequest)?.to_owned();
-    // Tags, roles, trust, provenance, embeddings and executable metadata are never imported.
+    // Tags, roles, trust, provenance, embeddings, executable metadata and
+    // memories_display* rows are never imported. The target projects its own text.
     for (query,label) in [("SELECT id,content FROM main.memories WHERE agent_id=?1 AND valid_until IS NULL AND quarantined=0 ORDER BY id","memory"),
         ("SELECT id,fact FROM main.key_facts WHERE agent_id=?1 ORDER BY id","fact")] {
         let mut statement=conn.prepare(query)?;let mut rows=statement.query([&agent])?;
@@ -384,7 +386,7 @@ mod memory_tests {
     }
     #[test]
     fn memory_import_only_content_never_authority_or_old_trust() {
-        for catalog_sql in [catalog::MEMORY_V1793,catalog::MEMORY_V180] {
+        for catalog_sql in [catalog::MEMORY_V1793,catalog::MEMORY_V180,catalog::MEMORY_V187] {
             let file=database_with(catalog_sql,"");let mut out=Vec::new();
             assert_eq!(import(&request(),std::fs::File::open(file.path()).unwrap(),None,&mut out),Ok(2));
             let text=String::from_utf8(out).unwrap();assert!(text.contains("legacy text"));assert!(text.contains("legacy fact"));
@@ -393,7 +395,7 @@ mod memory_tests {
     }
     #[test]
     fn memory_import_detects_each_version_exactly() {
-        for (catalog_sql,version) in [(catalog::MEMORY_V1793,SchemaVersion::V1793),(catalog::MEMORY_V180,SchemaVersion::V180)] {
+        for (catalog_sql,version) in [(catalog::MEMORY_V1793,SchemaVersion::V1793),(catalog::MEMORY_V180,SchemaVersion::V180),(catalog::MEMORY_V187,SchemaVersion::V180)] {
             let conn=Connection::open_in_memory().unwrap();conn.execute_batch(catalog_sql).unwrap();
             assert_eq!(catalog::detect(&conn,Store::Memory,None).unwrap().version,version);
         }

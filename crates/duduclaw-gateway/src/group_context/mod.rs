@@ -266,6 +266,8 @@ fn insert(home: &Path, scope: &str, message: &BufferedMessage) -> Result<bool, S
     prune_group(&tx,&config,chrono::Utc::now().timestamp())?;
     tx.commit().map_err(|_| UNAVAILABLE)?;
     checkpoint(&db);
+    // Close (and possibly unlink WAL sidecars) before another writer can inspect them.
+    drop(db);
     lock.commit().map_err(|_| UNAVAILABLE)?;
     Ok(true)
 }
@@ -402,6 +404,8 @@ pub fn maintenance(home: &Path) -> Result<(),String> {
     }
     tx.commit().map_err(|_| UNAVAILABLE)?;
     checkpoint(&db);
+    // Close (and possibly unlink WAL sidecars) before another writer can inspect them.
+    drop(db);
     lock.commit().map_err(|_| UNAVAILABLE.into())
 }
 
