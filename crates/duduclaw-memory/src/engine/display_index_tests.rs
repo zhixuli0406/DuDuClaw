@@ -480,7 +480,97 @@ async fn legacy_cleanup_rejects_busy_checkpoint_and_retries() {
     reader.execute_batch("BEGIN; SELECT * FROM memories").unwrap();
     conn.busy_timeout(std::time::Duration::ZERO).unwrap();
     assert!(crate::secure_delete::cleanup_legacy(&conn).is_err());
-    assert_eq!(conn.query_row("SELECT count(*) FROM memory_fts_erasure_state", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(conn.query_row("SELECT version FROM memory_fts_erasure_state", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert!(crate::secure_delete::cleanup_pending(&conn).unwrap());
     reader.execute_batch("ROLLBACK").unwrap();
     crate::secure_delete::cleanup_legacy(&conn).unwrap();
+}
+
+fn assert_canary_absent_from_files(path: &std::path::Path, canary: &str) {
+    for file in [path.to_path_buf(), std::path::PathBuf::from(format!("{}-wal", path.display()))] {
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && file.as_path() != path => continue,
+            Err(e) => panic!("cannot read {}: {e}", file.display()),
+        };
+        assert!(!bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+            "canary remains in {}", file.display());
+    }
+}
+
+#[tokio::test]
+async fn erasure_removes_canary_from_database_and_wal_or_reports_pending() {
+    for forget_source in [false, true] {
+        for busy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("erasure.db");
+            let engine = SqliteMemoryEngine::new(&path).unwrap();
+            let canary = "physicalerasurecanaryqzx987654321";
+            fixture::put(&engine, canary, fixture::triple("erase-user", "likes", "privacy"),
+                fixture::src(fixture::msg("erase-session", 1))).await;
+            let plan = if forget_source {
+                Some(fixture::plan(&engine, &fixture::by_message("erase-session", &["m:1"])).await)
+            } else { None };
+            {
+                let conn = engine.conn.lock().await;
+                assert_eq!(conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "wal");
+                conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+                conn.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA secure_delete = OFF;
+                                    PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            }
+            // Prove the fixture really reached disk before erasing it.
+            assert!(std::fs::read(&path).unwrap().windows(canary.len()).any(|w| w == canary.as_bytes()));
+            let reader = Connection::open(&path).unwrap();
+            if busy { reader.execute_batch("BEGIN; SELECT * FROM memories").unwrap(); }
+            let pending = if let Some(plan) = &plan {
+                let report = fixture::apply(&engine, &plan.plan_id).await;
+                assert_eq!(report.memories_deleted, 1);
+                assert_eq!(engine.get_forget_apply_report(&plan.plan_id).await.unwrap().unwrap().cleanup_pending, busy);
+                report.cleanup_pending
+            } else {
+                let report = crate::gdpr::gdpr_erase(&engine, fixture::AGENT, canary, true).await.unwrap();
+                assert_eq!(report.memories_deleted, 1);
+                report.cleanup_pending
+            };
+            assert_eq!(pending, busy);
+            assert_eq!(engine.erasure_cleanup_pending().await.unwrap(), busy);
+            {
+                let conn = engine.conn.lock().await;
+                assert_eq!(conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0)).unwrap(), i64::from(busy));
+            }
+            if busy {
+                reader.execute_batch("ROLLBACK").unwrap();
+                // Keep the old engine alive: closing its last connection must not
+                // perform the checkpoint on behalf of the new opener under test.
+                let reopened = SqliteMemoryEngine::new(&path).unwrap();
+                assert!(!reopened.erasure_cleanup_pending().await.unwrap());
+                if let Some(plan) = &plan {
+                    assert!(!reopened.get_forget_apply_report(&plan.plan_id).await.unwrap().unwrap().cleanup_pending);
+                }
+                assert_canary_absent_from_files(&path, canary);
+            } else {
+                assert_canary_absent_from_files(&path, canary);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn next_erasure_retries_pending_cleanup_even_when_plan_was_already_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retry-erasure.db");
+    let engine = SqliteMemoryEngine::new(&path).unwrap();
+    let canary = "nexterasureretrycanary87654321";
+    fixture::put(&engine, canary, fixture::triple("erase-user", "likes", "privacy"),
+        fixture::src(fixture::msg("erase-session", 1))).await;
+    let plan = fixture::plan(&engine, &fixture::by_message("erase-session", &["m:1"])).await;
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN; SELECT * FROM memories").unwrap();
+    engine.conn.lock().await.busy_timeout(std::time::Duration::ZERO).unwrap();
+    assert!(fixture::apply(&engine, &plan.plan_id).await.cleanup_pending);
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert!(matches!(engine.apply_forget_plan(&plan.plan_id, &Default::default()).await.unwrap(),
+        crate::ApplyOutcome::AlreadyApplied));
+    assert!(!engine.erasure_cleanup_pending().await.unwrap());
+    assert_canary_absent_from_files(&path, canary);
 }

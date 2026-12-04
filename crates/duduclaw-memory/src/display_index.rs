@@ -95,6 +95,8 @@ fn sync_row_in(conn: &Connection, id: &str, schema: &str) -> Result<()> {
 /// its own: interrupted backfills resume by inspecting missing rows/FTS rows.
 /// Any failure aborts engine opening; ready stays false until recovery succeeds.
 pub(crate) fn initialize(conn: &Connection) -> Result<()> {
+    crate::secure_delete::initialize_state(conn)?;
+    crate::secure_delete::retry_pending(conn)?;
     // Reprojection deletes the old, potentially leaky projection as well.
     crate::secure_delete::with_secure_delete(conn, || initialize_projection(conn))?;
     crate::secure_delete::cleanup_legacy(conn)

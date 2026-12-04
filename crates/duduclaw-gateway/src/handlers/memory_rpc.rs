@@ -71,7 +71,7 @@ impl MethodHandler {
         let mut engine = match SqliteMemoryEngine::new(&db_path) {
             Ok(e) => e,
             Err(e) => {
-                return WsFrame::error_response("", &format!("Failed to open memory db: {e}"));
+                return super::search_rpc::memory_search_error(agent_id, &e);
             }
         };
         // D3 wiring: config-driven graph seeding weights (default ⇒ unchanged).

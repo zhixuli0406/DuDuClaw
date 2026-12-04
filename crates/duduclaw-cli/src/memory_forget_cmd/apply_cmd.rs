@@ -48,7 +48,8 @@ pub(super) async fn apply(home: &Path, plan_id: &str, confirm: bool) -> Result<C
         return Err(refused(home, &agent, Some(plan_id), &reason, msg));
     }
     let (outcome, followup) = duduclaw_gateway::memory_forget_apply::apply(home, &engine, &plan).await?;
-    apply_outcome(home, &plan, outcome, followup).await
+    let cleanup_pending = engine.erasure_cleanup_pending().await?;
+    apply_outcome(home, &plan, outcome, followup, cleanup_pending).await
 }
 
 async fn apply_outcome(
@@ -56,6 +57,7 @@ async fn apply_outcome(
     plan: &ForgetPlan,
     outcome: ApplyOutcome,
     followup: Option<steps::StepsReport>,
+    cleanup_pending: bool,
 ) -> Result<CmdOutput> {
     let agent = plan.document.agent_id.as_str();
     let pid = plan.plan_id.as_str();
@@ -117,14 +119,18 @@ async fn apply_outcome(
         }
     }
     let report = followup.ok_or_else(|| DuDuClawError::Memory("missing follow-up result".into()))?;
-    o.push_str(&render_steps(pid, &report));
+    o.push_str(&render_steps(pid, &report, cleanup_pending));
     Ok(CmdOutput {
         text: o,
-        complete: report.complete(),
+        complete: report.complete() && !cleanup_pending,
     })
 }
 
-fn render_steps(plan_id: &str, r: &steps::StepsReport) -> String {
+fn render_steps(plan_id: &str, r: &steps::StepsReport, cleanup_pending: bool) -> String {
+    if cleanup_pending {
+        let followup = if r.complete() { String::new() } else { render_steps(plan_id, r, false) };
+        return format!("已刪除；實體清除尚未完成，稍後會自動重試（下次開啟記憶資料庫或刪除時）。結果：DEGRADED\n{followup}");
+    }
     if r.complete() {
         if r.done == 0 {
             return "沒有需要補跑的後續步驟（先前都已完成）。結果：COMPLETE\n".to_string();
@@ -159,8 +165,9 @@ pub(super) async fn resume(home: &Path, plan_id: &str) -> Result<CmdOutput> {
     let report = steps::run_forget_steps(&engine, home, plan_id)
         .await
         .map_err(DuDuClawError::Memory)?;
+    let cleanup_pending = engine.erasure_cleanup_pending().await?;
     Ok(CmdOutput {
-        text: render_steps(plan_id, &report),
-        complete: report.complete(),
+        text: render_steps(plan_id, &report, cleanup_pending),
+        complete: report.complete() && !cleanup_pending,
     })
 }

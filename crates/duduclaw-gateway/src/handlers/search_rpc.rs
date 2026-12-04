@@ -244,10 +244,12 @@ mod memory_search_error_tests {
     use super::*;
 
     #[test]
-    fn storage_diagnostics_do_not_reach_clients() {
+    fn open_and_search_errors_map_to_stable_codes_without_raw_text() {
         for (error, code, message) in [
             (duduclaw_core::error::DuDuClawError::MemoryIndexNotReady,
              "memory_index_not_ready", "記憶搜尋索引正在整理，請稍後再試"),
+            (duduclaw_core::error::DuDuClawError::Memory("Failed to open memory db: /private/canary.db SQLite diagnostic".into()),
+             "memory_search_unavailable", "記憶搜尋暫時無法使用"),
             (duduclaw_core::error::DuDuClawError::Memory("private SQLite path and index".into()),
              "memory_search_unavailable", "記憶搜尋暫時無法使用"),
         ] {
@@ -256,6 +258,8 @@ mod memory_search_error_tests {
             };
             assert!(!ok);
             assert_eq!(payload, json!({ "code": code, "message": message }));
+            assert!(!payload.to_string().contains("private"));
+            assert!(!payload.to_string().contains("SQLite"));
         }
     }
 }

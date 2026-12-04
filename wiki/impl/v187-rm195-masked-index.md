@@ -73,9 +73,9 @@
 
 - `memories_fts`、`key_facts_fts`、`memories_display_fts` 在各自 schema init 執行持久的 `secure-delete=1`。key-facts FTS 建表失敗不再忽略。另有 `wiki_fts` 位於 wiki DB，不是本次 memory.db 的 GDPR／forget-source FTS。
 - 依 [SQLite 官方文件](https://sqlite.org/fts5.html#the_secure_delete_configuration_option)，FTS5 secure-delete 自 3.42.0 提供；core `PRAGMA secure_delete` 仍須另外開啟。Cargo.lock 的 libsqlite3-sys 0.39.1 本機 bundled 標頭為 SQLite 3.54.1，支援此功能。程式檢查 runtime version，設定失敗帶明確錯誤停止開庫，不退回未保護模式。使用這項 FTS 格式後不支援 SQLite <3.42.0 直接降版讀寫。
-- GDPR 刪除在交易前開啟 core secure_delete，成功與 rollback 後都還原原值。forget-source 原有同樣保護，這次將讀取／還原 pragma 失敗改為回報錯誤，不再用預設值或忽略錯誤。
+- GDPR 與 forget-source 刪除在交易前開啟 core secure_delete。第二輪修正後，成功必須等 finalize 完成才還原原值；pending 保留 ON，rollback 且沒有其他 pending 才還原。讀取／還原 pragma 失敗會回報錯誤，不使用預設值或忽略錯誤。
 - 顯示投影升級亦在 core secure_delete ON 下執行，移除舊版可能含 hash 的投影。
-- 顯示 backfill 完成後，`secure_delete::cleanup_legacy` 以獨立 immediate transaction 對三張 FTS 執行 optimize。WAL 模式再執行 TRUNCATE checkpoint，檢查回傳 busy/log/checkpointed，不能只看 SQL 有無報錯。
+- 顯示 backfill 完成後，`secure_delete::cleanup_legacy` 先在 immediate transaction 內領取工作，再以獨立 immediate transaction 對三張 FTS 執行 optimize。WAL 模式再執行 TRUNCATE checkpoint，檢查回傳 busy/log/checkpointed，不能只看 SQL 有無報錯。
 - `memory_fts_erasure_state(singleton=1, version=1)` 只在 optimize 與 checkpoint 全部成功後記錄；失敗向上傳至 engine open，中斷可重跑，完成後每次開庫只檢查 marker，不重做 optimize。這不承諾清除外部備份、快照或其他儲存副本。
 
 ### 3. 搜尋錯誤不洩漏索引資訊
@@ -83,7 +83,7 @@
 - core 新增 `DuDuClawError::MemoryIndexNotReady`，memory 公開 `display_index::is_not_ready` 以型別判斷，沒有比對 SQLite 訊息。
 - gateway `search_rpc::memory_search_error` 用 `tracing::warn!` 記錄 agent id 與完整 error，不附 query 或記憶本文。
 - WS error 使用 `{code, message}`：未就緒為 `memory_index_not_ready`／「記憶搜尋索引正在整理，請稍後再試」；其餘為 `memory_search_unavailable`／「記憶搜尋暫時無法使用」。
-- `search.query` 的 engine open 與 search_display 錯誤使用此回應；`memory.search` 只替換 search_display 錯誤分支，其他 handler 與開庫分支依交辦未重構。
+- `search.query` 與 `memory.search` 的 engine open、search_display 錯誤都使用此回應；`memory.search` 的開庫分支於第二輪補齊。其他 handler 未重構。
 
 ### 本輪變更檔案（相對 cf115dc80）
 
@@ -274,3 +274,29 @@ redaction `token.rs` 的 `display_search_core_projection_matches_pipeline_bytes`
 - `crates/duduclaw-memory/src/engine/display_index_tests.rs`
 - `crates/duduclaw-memory/src/engine/display_search.rs`
 - `wiki/impl/v187-rm195-masked-index.md`
+
+
+## NO-GO 第二輪修正（2026-12-04）
+
+### 實體清除與回傳狀態
+
+- GDPR 與 forget-by-source 共用 `secure_delete::finalize_erasure`。刪除交易提交前，在既有 `memory_fts_erasure_state` 寫入隨機 `cleanup_token`，與刪除一起提交；即使提交後程序中斷，下一次開啟仍能重試。
+- 提交後保持 core `secure_delete=ON`，執行 `wal_checkpoint(TRUNCATE)` 並檢查回傳列：WAL 模式必須 `busy == 0`、`log >= 0` 且 `log == checkpointed`；非 WAL 模式不需 checkpoint。只有成功後才清除相同 token 的標記；並行刪除換了 token 時，不能清掉後來那筆的工作。
+- checkpoint 或清標記失敗會保留 pending，回傳 `cleanup_pending=true` 並在伺服器記錄細節。正常成功才還原原本 OFF／ON／FAST；pending 時選擇保留 ON。重試成功後也可能繼續 ON，採較安全的連線政策，不持久化跨連線的舊 pragma 模式。
+- 引擎開啟時先檢查標記並重試；GDPR 與來源刪除進入前也重試，包括已套用的來源計畫。每次刪除不再 optimize：三張 FTS 已啟用 FTS5 secure-delete。
+- `GdprEraseSummary`、`ApplyReport` 新增 `cleanup_pending`；持久化 apply report 在提交前記為 pending，讀取報告時依目前 DB 標記覆寫，避免歷史狀態誤導。此狀態保守地涵蓋整個 memory DB。
+- CLI `memory forget-source apply/resume` 顯示「已刪除；實體清除尚未完成，稍後會自動重試」與 DEGRADED（沿用結束碼 3）；GDPR 把該訊息加入未完成項目，後續 review/session 清除照常執行，最終非零結束。gateway apply 稽核帶 cleanup_pending；斷線忘記流程在 pending 時保留未完成狀態，不寫完成收據。重試時機是引擎開啟／下一次刪除，並未新增定時清除服務。
+
+### 舊索引清理狀態機
+
+既有 singleton 表保留 version，補上 state、claimed_at、claim_id、cleanup_token。欄位升級與領取各在 `BEGIN IMMEDIATE` 下執行；領取鎖內重新檢查 version 與 running 時間，version=1 直接略過，十分鐘內的 running 略過，pending／過期 running 才換新 claim_id 並提交。接著另開寫入交易確認 claim 所有權、optimize 三張 FTS、寫 pending 標記、提交，再執行共用 finalize；成功後才將相同 claim 標為 completed／version=1。失敗設回 pending，程序直接死亡則留下可在十分鐘後重新領取的 running。第二個 opener 不等第一個 optimize 完成。
+
+### 搜尋錯誤
+
+`memory.search` 的 engine open 錯誤改走 `memory_search_error`；`search.query` 的 open 與 search 原本已走同一 helper。用戶端只得到 `memory_index_not_ready` 或 `memory_search_unavailable` 與固定繁體中文訊息；原始錯誤只記在伺服器。mapping 測試加上含私有路徑的 open 錯誤案例。
+
+### 測試與驗證限制
+
+新增檔案型 WAL 測試，GDPR／forget-source 各覆蓋正常與 busy：先證明 canary 已落在主 DB，刪除後掃描主 DB 與 -wal；busy 時保留第二連線的讀取交易，確認結果、標記與 ON，關閉 reader 後保留原引擎再開新引擎，驗證標記清除與 canary 消失。另測已套用來源計畫重試、兩個連線並行領取僅執行一次 optimize 路徑、過期 claim 恢復、舊兩欄表升級、清標記出錯時維持 pending／ON。既有 legacy busy 測試改檢查可恢復狀態。
+
+本輪只嘗試指定指令 `CARGO_INCREMENTAL=0 cargo test --locked -p duduclaw-memory --lib -j 2`。Cargo 在開啟 `/Volumes/Build/cargo-build/0f/7bcb885adb926a/debug/.cargo-build-lock` 時被沙箱拒絕（Operation not permitted），尚未編譯或執行測試；未重試或改 target。gateway／CLI 建置與其測試留給 Claude。本輪未執行 cargo fmt，未 commit；此記錄不代表測試通過或安全放行。
