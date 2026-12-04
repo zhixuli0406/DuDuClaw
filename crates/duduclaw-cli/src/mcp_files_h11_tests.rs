@@ -278,9 +278,11 @@ async fn h11_unprotected_behaviour_unchanged() {
     assert_eq!(body(&table)["rows"][0]["id"], "1");
     assert_eq!(body(&table)["rows"][0]["name"], "王小明");
     assert_eq!(body(&table)["path"], customers.canonicalize().unwrap().to_string_lossy().into_owned());
-    // xlsx_read: legacy calamine error text.
+    // xlsx_read: always uses the isolated worker, even without an isolation
+    // context; unit tests have no worker, so the read fails closed.
     let xlsx = crate::mcp_files::handle_xlsx_read(&json!({"path": dir.join("not-a-workbook.xlsx")}), home.path(), "main");
-    assert!(message(&xlsx).contains("無法開啟"), "{xlsx}");
+    assert_eq!(xlsx["isError"], true, "{xlsx}");
+    assert_eq!(message(&xlsx), "隔離解析服務無法讀取這份表格，請確認格式及大小後重試。", "{xlsx}");
     // The legacy fence still names its roots and still records the request.
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("payroll.csv"), "salary\n999\n").unwrap();
