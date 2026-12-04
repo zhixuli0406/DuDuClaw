@@ -75,6 +75,7 @@ pub struct RedactionManager {
     vault: Arc<VaultStore>,
     audit: Arc<dyn AuditSink>,
     paths: ManagerPaths,
+    memory_canaries: Option<crate::model_bound::Canaries>,
     egress: Arc<EgressEvaluator>,
 }
 
@@ -178,8 +179,41 @@ impl RedactionManager {
             vault,
             audit,
             paths,
+            memory_canaries: None,
             egress,
         })
+    }
+
+    /// Construct a diagnostic manager without filesystem resources. Custom
+    /// profiles must already be parsed; identity/NER resources fail closed.
+    pub fn in_memory(config: RedactionConfig, custom: HashMap<String, Profile>,
+        canaries: crate::model_bound::Canaries) -> Result<Self> {
+        config.validate()?;
+        canaries.validate()?;
+        let mut specs = Vec::new();
+        for name in &config.profiles {
+            let profile = profiles::load_builtin(name)?.or_else(|| custom.get(name).cloned())
+                .ok_or_else(|| RedactionError::config("missing diagnostic profile"))?;
+            specs.extend(profile.into_specs());
+        }
+        for (id, mut spec) in config.rules.clone() {
+            spec.id = id;
+            specs.retain(|s| s.id != spec.id);
+            specs.push(spec);
+        }
+        let engine = Arc::new(RuleEngine::from_specs_with(specs, &EngineOptions {
+            identity_people_dir: None, ner_dirs: None, ner: config.ner.clone(),
+            data_sources: resolve_data_sources(&config)?,
+        })?);
+        let vault = Arc::new(VaultStore::open_in_memory()?);
+        if config.consistency.effective_scope() == crate::config::ConsistencyScope::Organization {
+            vault.organization_key()?;
+        }
+        let egress = Arc::new(EgressEvaluator::new(config.tool_egress.clone()));
+        Ok(Self { config, engine, vault, audit: Arc::new(NullAuditSink), egress,
+            memory_canaries: Some(canaries),
+            paths: ManagerPaths { key_dir: PathBuf::new(), vault_db: PathBuf::new(),
+                audit_log: None, override_flag: PathBuf::new(), identity_people_dir: None, ner_dirs: None } })
     }
 
     /// Whether redaction is enabled at this manager's config layer. Multi-layer
@@ -228,10 +262,14 @@ impl RedactionManager {
         agent_id: &str, session_id: Option<&str>,
     ) -> Result<crate::model_bound::CheckOutcome> {
         use crate::audit::AuditEvent;
-        let path = self.paths.key_dir.parent()
-            .ok_or_else(|| RedactionError::config("redaction key directory has no parent"))?
-            .join("canaries.toml");
-        let canaries = crate::model_bound::Canaries::load(&path)?;
+        let loaded;
+        let canaries = if let Some(canaries) = &self.memory_canaries { canaries } else {
+            let path = self.paths.key_dir.parent()
+                .ok_or_else(|| RedactionError::config("redaction key directory has no parent"))?
+                .join("canaries.toml");
+            loaded = crate::model_bound::Canaries::load(&path)?;
+            &loaded
+        };
         let mut out = crate::model_bound::check(value, source, ctx, &self.engine, &canaries)?;
         out.action = out.action_for(source, self.config.residual_action, self.config.canary_action);
         let tool = ctx.map(|c| c.tool_name.to_string()).or_else(|| match source {
@@ -502,4 +540,28 @@ mod tests {
             red.redacted_text
         );
     }
+    #[test]
+    fn in_memory_manager_never_uses_paths_and_restores_with_ephemeral_keys() {
+        let manager = RedactionManager::in_memory(cfg_with("general"), HashMap::new(),
+            crate::model_bound::Canaries::default()).unwrap();
+        assert!(manager.paths().key_dir.as_os_str().is_empty());
+        assert!(manager.paths().vault_db.as_os_str().is_empty());
+        assert!(manager.paths().audit_log.is_none());
+        let pipeline = manager.pipeline("alice", Some("diagnostic".into())).unwrap();
+        let source = crate::Source::ToolResult { tool_name: "db_select".into() };
+        let original = "memory-only-sentinel@example.invalid";
+        let result = pipeline.redact(original, &source).unwrap();
+        assert_ne!(result.redacted_text, original);
+        assert_eq!(pipeline.restore(&result.redacted_text, &crate::Caller::owner("alice"),
+            crate::RestoreTarget::UserChannel).unwrap(), original);
+        assert!(manager.vault().in_memory_originals().unwrap().values().any(|value| value == original));
+        assert_eq!(manager.agent_key("alice").unwrap(), manager.agent_key("alice").unwrap());
+        assert!(manager.rotate_key("agent:alice").is_err());
+        manager.check_model_bound(&serde_json::json!({"content":result.redacted_text}),
+            &source, None, "alice", Some("diagnostic")).unwrap();
+        let other = RedactionManager::in_memory(cfg_with("general"), HashMap::new(),
+            crate::model_bound::Canaries::default()).unwrap();
+        assert_ne!(manager.agent_key("alice").unwrap(), other.agent_key("alice").unwrap());
+    }
+
 }

@@ -20,14 +20,18 @@ fn dashboard_actor(ctx: &UserContext) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn authorize_execution(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, input: &Input) -> Result<(), String> {
+fn authorize_execution(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, input: &Input) -> Result<Option<String>, String> {
     dashboard_actor(ctx)?;
     super::system_update_config::require_live_admin_at_commit(home, ctx)?;
+    let owner = crate::personal_visibility::live_personal_owner(home, &input.agent)
+        .map_err(|_| REFUSED)?;
+    if owner.as_deref().is_some_and(|owner| owner != ctx.user_id) { return Err(REFUSED.into()); }
     let now = chrono::Utc::now().timestamp();
     let proof = db.migration_confirmation_session(&ctx.user_id, session, ctx.credential_epoch, now)
         .map_err(|_| REFUSED)?.ok_or(REFUSED)?;
     super::isolation_connectors_rpc::authorize_step_up(Some(&proof), &ctx.user_id, &input.step_up_csrf, now)
-        .map_err(str::to_owned)
+        .map_err(str::to_owned)?;
+    Ok(owner)
 }
 
 impl MethodHandler {
@@ -49,9 +53,10 @@ impl MethodHandler {
         let Some(db) = self.user_db.read().await.clone() else {
             return WsFrame::error_response("", REFUSED);
         };
-        if authorize_execution(&self.home_dir, &db, ctx, &session, &input).is_err() {
-            return WsFrame::error_response("", REFUSED);
-        }
+        let owner = match authorize_execution(&self.home_dir, &db, ctx, &session, &input) {
+            Ok(owner) => owner,
+            Err(_) => return WsFrame::error_response("", REFUSED),
+        };
         let permit = match RUN.try_acquire() {
             Ok(permit) => permit,
             Err(_) => return WsFrame::error_response("", "A leak test is already running."),
@@ -68,7 +73,7 @@ impl MethodHandler {
             // Driver/provider diagnostics can contain SQL or parser excerpts.
             // Only the explicit, fixed-schema database audit may survive.
             tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || runtime.block_on(async move {
-                execute(&home, &db, &ctx, &session, &input).await
+                execute(&home, &db, &ctx, &session, &input, owner).await
             }))
         });
         match tokio::time::timeout(std::time::Duration::from_secs(125), work).await {
@@ -80,16 +85,16 @@ impl MethodHandler {
 
 // Kept separate so tests can revoke authority after admission but before the
 // scheduled worker enters. Never trust the connection's cached Admin role.
-async fn execute(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, input: &Input) -> Result<Value, String> {
+async fn execute(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, input: &Input, admitted_owner: Option<String>) -> Result<Value, String> {
     use futures_util::FutureExt;
-    authorize_execution(home, db, ctx, session, input)?;
+    if authorize_execution(home, db, ctx, session, input)? != admitted_owner { return Err(REFUSED.into()); }
     db.log_action(Some(&ctx.user_id), "redaction.leak_test.requested", None, None, None)
         .map_err(|_| FAILED.to_string())?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     // A blocked synchronous reader cannot be forcibly cancelled. Keep the
     // permit and stop subsequent work as soon as it returns after the deadline.
     let authorized = || std::time::Instant::now() < deadline
-        && authorize_execution(home, db, ctx, session, input).is_ok();
+        && authorize_execution(home, db, ctx, session, input).is_ok_and(|owner| owner == admitted_owner);
     let outcome = std::panic::AssertUnwindSafe(tokio::time::timeout(
         std::time::Duration::from_secs(120), harness::run(home, input, &authorized)))
         .catch_unwind().await;
@@ -98,7 +103,7 @@ async fn execute(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, inp
         Ok(Ok(Ok(checks))) if completed => checks.summary(),
         _ => harness::Assertions::default().summary(),
     };
-    let retained = input.keep && completed && harness::retain_summary(home, &summary).is_ok();
+    let retained = input.keep && completed && authorized() && harness::retain_summary(home, &summary).is_ok();
     // Fixed schema only: no agent input, query, user text, diagnostic or capture.
     db.log_action(Some(&ctx.user_id), METHOD, None,
         Some(&json!({"completed": completed, "retained": retained, "summary": summary}).to_string()), None)

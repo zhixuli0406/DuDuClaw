@@ -144,6 +144,24 @@ fn wildcard_warned() -> &'static Mutex<HashSet<String>> {
 }
 
 impl DbSource {
+    /// Read-only diagnostic snapshot supplied by an already verified handle.
+    /// No source path, sidecar or temporary database is ever opened here.
+    pub fn from_sqlite_snapshot(cfg: DbSourceConfig, bytes: Vec<u8>) -> Result<Self, DbError> {
+        if cfg.driver != Driver::Sqlite || !cfg.url.is_empty() || bytes.len() < 100
+            || bytes.len() > 64 * 1024 * 1024 || !bytes.starts_with(b"SQLite format 3\0")
+            || bytes[18] != 1 || bytes[19] != 1 {
+            return Err(DbError::Config("invalid diagnostic snapshot".into()));
+        }
+        let engine = SqliteEngine {
+            opts: SqliteOptions { target: String::new(), flags: OpenFlags::SQLITE_OPEN_READ_ONLY },
+            snapshot: Some(Arc::new(bytes)), timeout: Duration::from_millis(cfg.timeout_ms),
+            slots: Arc::new(tokio::sync::Semaphore::new(1)), idle: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        };
+        Ok(Self { cfg, pool: Pool::Sqlite(Arc::new(engine)),
+            authority: Arc::new(|| true), exact_table_names: false })
+    }
+
     /// Open a pool for `cfg`.
     ///
     /// SQLite is opened with a read-only file handle (rusqlite, see
@@ -564,6 +582,7 @@ pub(crate) struct SqliteOptions {
 
 pub(crate) struct SqliteEngine {
     opts: SqliteOptions,
+    snapshot: Option<Arc<Vec<u8>>>,
     /// Acquire timeout *and* per-statement deadline (both are `timeout_ms`).
     timeout: Duration,
     slots: Arc<tokio::sync::Semaphore>,
@@ -575,6 +594,7 @@ impl SqliteEngine {
     fn new(opts: SqliteOptions, timeout: Duration) -> Self {
         SqliteEngine {
             opts,
+            snapshot: None,
             timeout,
             slots: Arc::new(tokio::sync::Semaphore::new(POOL_MAX_CONNECTIONS as usize)),
             idle: Mutex::new(Vec::new()),
@@ -583,7 +603,14 @@ impl SqliteEngine {
     }
 
     fn open(&self) -> rusqlite::Result<rusqlite::Connection> {
-        let conn = rusqlite::Connection::open_with_flags(&self.opts.target, self.opts.flags)?;
+        let conn = if let Some(bytes) = &self.snapshot {
+            let mut conn = rusqlite::Connection::open_in_memory()?;
+            conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+            conn.deserialize_read_exact(rusqlite::MAIN_DB, bytes.as_slice(), bytes.len(), true)?;
+            conn
+        } else {
+            rusqlite::Connection::open_with_flags(&self.opts.target, self.opts.flags)?
+        };
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
         Ok(conn)
@@ -1889,4 +1916,37 @@ mod tests {
         source.close().await;
     }
 
+}
+
+#[cfg(test)]
+mod diagnostic_snapshot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_diagnostic_snapshot_keeps_read_only_grants_and_caps() {
+        let mut original = rusqlite::Connection::open_in_memory().unwrap();
+        original.execute_batch("CREATE TABLE customers(email TEXT); CREATE TABLE private(value TEXT);
+            INSERT INTO customers VALUES('memory@example.invalid'), ('second@example.invalid');").unwrap();
+        let bytes = original.serialize(rusqlite::MAIN_DB).unwrap().to_vec();
+        drop(original);
+        let cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "", vec!["customers".into()]).with_max_rows(1);
+        let source = DbSource::from_sqlite_snapshot(cfg, bytes.clone()).unwrap();
+        let rows = source.select(&SelectRequest { table: "customers".into(), ..Default::default() }).await.unwrap();
+        assert_eq!(rows.row_count, 1);
+        assert!(rows.truncated);
+        assert!(source.select(&SelectRequest { table: "private".into(), ..Default::default() }).await.is_err());
+        assert!(source.query("SELECT * FROM customers", None).await.is_err());
+        source.close().await;
+        let cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "", vec!["*".into()]);
+        let source = DbSource::from_sqlite_snapshot(cfg, bytes.clone()).unwrap();
+        assert!(source.query("DELETE FROM customers", None).await.is_err());
+        assert_eq!(source.query("SELECT * FROM customers", None).await.unwrap().row_count, 2);
+        source.close().await;
+        let path_cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "/tmp/never-open.db", vec!["*".into()]);
+        assert!(DbSource::from_sqlite_snapshot(path_cfg, bytes.clone()).is_err());
+        let mut wal = bytes;
+        wal[18] = 2;
+        let cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "", vec!["*".into()]);
+        assert!(DbSource::from_sqlite_snapshot(cfg, wal).is_err());
+    }
 }

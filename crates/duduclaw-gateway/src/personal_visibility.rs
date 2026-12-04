@@ -546,6 +546,12 @@ pub fn personal_owner(home: &Path, agent: &str) -> Result<Option<String>, Unavai
     Ok(owner_map(home)?.get(agent).cloned())
 }
 
+/// Fresh owner evidence for long-running diagnostics. Bypass both request
+/// snapshots and process caches, including open Personal quarantine rows.
+pub(crate) fn live_personal_owner(home: &Path, agent: &str) -> Result<Option<String>, Unavailable> {
+    Ok(read_owner_map(home)?.get(agent).cloned())
+}
+
 /// P1g: every Personal employee → its recorded owner (list metadata).
 pub fn personal_owners(home: &Path) -> Result<OwnerMap, Unavailable> {
     Ok(owner_map(home)?.as_ref().clone())

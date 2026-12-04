@@ -92,6 +92,8 @@ pub struct VaultStore {
     pub(super) conn: Mutex<Connection>,
     pub(super) key_dir: PathBuf,
     pub(super) db_path: Option<PathBuf>,
+    pub(super) memory_keys: Option<Mutex<std::collections::HashMap<String, key::SecretKey>>>,
+    pub(super) memory_operation: Mutex<()>,
 }
 
 impl VaultStore {
@@ -132,22 +134,63 @@ impl VaultStore {
         schema::migrate(&conn)?;
         key::mark_used(&marker)?;
         key::sync_parent(&db_path)?;
-        let store = VaultStore { conn: Mutex::new(conn), key_dir, db_path: Some(db_path) };
+        let store = VaultStore { conn: Mutex::new(conn), key_dir, db_path: Some(db_path), memory_keys: None, memory_operation: Mutex::new(()) };
         store.recover_rotations()?;
         store.upgrade_legacy_aead()?;
         drop(guard);
         Ok(store)
     }
 
-    /// In-memory vault for tests.
+    /// Ephemeral vault and key provider. No path can be supplied and SQLite
+    /// temporary storage is memory-only, including sorting and journals.
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=MEMORY;")?;
+        schema::migrate(&conn)?;
+        conn.execute("INSERT OR REPLACE INTO vault_meta(key,value) VALUES ('aead_upgrade_version','1')", [])?;
+        Ok(Self { conn: Mutex::new(conn), key_dir: PathBuf::new(), db_path: None,
+            memory_keys: Some(Mutex::new(std::collections::HashMap::new())),
+            memory_operation: Mutex::new(()) })
+    }
+
+    pub(super) fn memory_key(&self, subject: &str, generate: bool) -> Result<key::SecretKey> {
+        let mut keys = self.memory_keys.as_ref()
+            .ok_or_else(|| RedactionError::crypto("not an ephemeral vault"))?
+            .lock().map_err(|_| RedactionError::crypto("key lock unavailable"))?;
+        if !keys.contains_key(subject) && generate {
+            keys.insert(subject.to_owned(), key::generate_in_memory()?);
+        }
+        keys.get(subject).cloned().ok_or_else(|| RedactionError::crypto("missing ephemeral key"))
+    }
+
+    /// Diagnostic enumeration is deliberately limited to ephemeral vaults.
+    pub fn in_memory_originals(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        if self.memory_keys.is_none() { return Err(RedactionError::vault("not an ephemeral vault")); }
+        let _guard = self.rotation_guard()?;
+        let rows = {
+            let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
+            let mut stmt = conn.prepare(ROW_SELECT)?;
+            stmt.query_map([], read_row)?.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut originals = std::collections::BTreeMap::new();
+        for row in rows {
+            let plain = self.decrypt_row(&row)?;
+            let plain = std::str::from_utf8(&plain).map_err(|_| RedactionError::crypto("invalid utf-8"))?;
+            originals.insert(row.token, plain.to_owned());
+        }
+        Ok(originals)
+    }
+
+    /// In-memory SQLite with disk-backed keys, for persistence tests only.
     #[cfg(test)]
     pub fn in_memory(key_dir: PathBuf) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         schema::migrate(&conn)?;
         std::fs::create_dir_all(&key_dir)?;
-        let store = VaultStore { conn: Mutex::new(conn), key_dir, db_path: None };
-        let _guard = store.rotation_guard()?;
+        let store = VaultStore { conn: Mutex::new(conn), key_dir, db_path: None, memory_keys: None, memory_operation: Mutex::new(()) };
+        let guard = store.rotation_guard()?;
         store.upgrade_legacy_aead()?;
+        drop(guard);
         Ok(store)
     }
 
@@ -217,7 +260,10 @@ impl VaultStore {
         let subject = format!("agent:{agent_id}");
         let current = self.current_generation(&subject)?;
         let root_generation = key_gen.max(1);
-        let root = if root_generation < current {
+        let root = if self.memory_keys.is_some() {
+            if root_generation != 1 { return Err(RedactionError::crypto("unknown ephemeral generation")); }
+            self.memory_key(&subject, generate)?
+        } else if root_generation < current {
             key::read_secure(&key::generation_path(&key::subject_path(&subject, &self.key_dir)?, root_generation))?
         } else if root_generation != current {
             return Err(RedactionError::crypto("unknown key generation"));

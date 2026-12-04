@@ -68,7 +68,7 @@ async fn redaction_leak_rpc_demoted_admin_refused_at_execution() {
     raw.execute("UPDATE users SET role='employee' WHERE id=?1", [&ctx.user_id]).unwrap();
     // The queued job still holds the old Admin snapshot; the commit gate
     // must consult the current database before invoking the harness.
-    assert!(execute(home.path(), &db, &ctx, SESSION, &input).await.is_err());
+    assert!(execute(home.path(), &db, &ctx, SESSION, &input, None).await.is_err());
     assert!(db.query_audit_log(Some(&ctx.user_id), Some("redaction.leak_test.requested"), 10).unwrap().is_empty());
     assert!(!home.path().join("redaction").exists());
 }
@@ -114,6 +114,7 @@ async fn redaction_leak_rpc_rejects_output_paths_unknown_methods_and_invalid_arg
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn redaction_leak_rpc_success_and_keep_have_summary_only_audit_and_result() {
     let _serial = RUN_TEST.lock().await;
@@ -178,7 +179,62 @@ async fn redaction_leak_rpc_revoked_epoch_or_password_change_refused() {
         authorize_execution(home.path(), &db, &ctx, SESSION, &parsed).unwrap();
         let raw = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
         raw.execute(&format!("UPDATE users SET {mutation} WHERE id=?1"), [&ctx.user_id]).unwrap();
-        assert!(execute(home.path(), &db, &ctx, SESSION, &parsed).await.is_err());
+        assert!(execute(home.path(), &db, &ctx, SESSION, &parsed, None).await.is_err());
         assert!(!home.path().join("redaction").exists());
+    }
+}
+
+#[tokio::test]
+async fn redaction_leak_rpc_personal_owner_is_live_and_never_break_glass() {
+    let (home, _, db, ctx) = fixture().await;
+    let parsed: Input = serde_json::from_value(input()).unwrap();
+    let raw = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+    // Shared employees are admitted before a Personal owner is recorded.
+    authorize_execution(home.path(), &db, &ctx, SESSION, &parsed).unwrap();
+    raw.execute("INSERT INTO isolation_personal_agents(agent_name,owner_user_id,created_at) VALUES('hr-a',?1,'now')",
+        [&ctx.user_id]).unwrap();
+    authorize_execution(home.path(), &db, &ctx, SESSION, &parsed).unwrap();
+    assert!(execute(home.path(), &db, &ctx, SESSION, &parsed, None).await.is_err());
+    crate::personal_visibility::with_break_glass_scope(async {
+        // Populate the request cache deliberately; diagnostics must bypass it.
+        assert_eq!(crate::personal_visibility::personal_owner(home.path(), "hr-a").unwrap(), Some(ctx.user_id.clone()));
+        // Simulate a lifecycle owner change without invalidating either cache.
+        raw.execute_batch("DROP TRIGGER isolation_personal_agents_no_update;
+            UPDATE isolation_personal_agents SET owner_user_id='another-owner' WHERE agent_name='hr-a';").unwrap();
+        crate::personal_visibility::record_break_glass(&ctx.user_id, "hr-a");
+        assert!(authorize_execution(home.path(), &db, &ctx, SESSION, &parsed).is_err());
+        assert!(execute(home.path(), &db, &ctx, SESSION, &parsed, Some(ctx.user_id.clone())).await.is_err());
+    }).await;
+    raw.execute_batch("UPDATE isolation_personal_agents SET owner_user_id='another-owner';
+        DROP TABLE isolation_personal_agents;").unwrap();
+    assert!(authorize_execution(home.path(), &db, &ctx, SESSION, &parsed).is_err());
+    assert!(execute(home.path(), &db, &ctx, SESSION, &parsed, Some(ctx.user_id.clone())).await.is_err());
+    assert!(!home.path().join("redaction-leak-summaries").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn redaction_leak_rpc_owner_change_or_unreadable_mid_run_refuses_result() {
+    for unreadable in [false, true] {
+        let (home, _data, mut input) = harness::test_fixture();
+        input.tool = "db_select".into();
+        input.args = vec!["source=test".into(), "table=customers".into()];
+        let (home, _, db, ctx) = fixture_in(home).await;
+        let raw = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        raw.execute("INSERT INTO isolation_personal_agents(agent_name,owner_user_id,created_at) VALUES('hr-a',?1,'now')",
+            [&ctx.user_id]).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let authorized = || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                let raw = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+                if unreadable { raw.execute_batch("DROP TABLE isolation_personal_agents;").unwrap(); }
+                else { raw.execute_batch("DROP TRIGGER isolation_personal_agents_no_update;
+                    UPDATE isolation_personal_agents SET owner_user_id='new-owner';").unwrap(); }
+            }
+            authorize_execution(home.path(), &db, &ctx, SESSION, &input).is_ok()
+        };
+        assert!(harness::run(home.path(), &input, &authorized).await.is_err());
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+        assert!(!home.path().join("redaction-leak-summaries").exists());
     }
 }
