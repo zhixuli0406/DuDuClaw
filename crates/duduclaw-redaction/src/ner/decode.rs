@@ -268,64 +268,83 @@ pub struct RawSpan {
 /// same function serves a constrained and an unconstrained decode. Adjacent
 /// same-entity spans are NOT merged — that is the model's own segmentation
 /// and merging it would widen masks the model did not ask for.
+/// Returns an error before pushing a span beyond `span_cap`; partial results
+/// must never be treated as a complete scan or cached.
 pub fn path_to_spans(
     path: &[usize],
     labels: &[LabelInfo],
     offsets: &[(usize, usize)],
-) -> Vec<RawSpan> {
-    let mut spans: Vec<RawSpan> = Vec::new();
-    let mut open: Option<(String, usize, usize)> = None;
+    span_cap: usize,
+) -> Result<Vec<RawSpan>, String> {
+    path_to_spans_iter(path.iter().copied(), labels, offsets, span_cap)
+}
 
-    fn flush(open: &mut Option<(String, usize, usize)>, spans: &mut Vec<RawSpan>) {
-        if let Some((label, start, end)) = open.take() {
-            spans.push(RawSpan { label, start, end });
+fn path_to_spans_iter(
+    path: impl IntoIterator<Item = usize>,
+    labels: &[LabelInfo],
+    offsets: &[(usize, usize)],
+    span_cap: usize,
+) -> Result<Vec<RawSpan>, String> {
+    let mut spans: Vec<RawSpan> = Vec::new();
+    let mut open: Option<(&str, usize, usize)> = None;
+
+    fn flush(
+        open: &mut Option<(&str, usize, usize)>,
+        spans: &mut Vec<RawSpan>,
+        span_cap: usize,
+    ) -> Result<(), String> {
+        if let Some((label, start, end)) = open.take()
+            && end > start
+        {
+            if spans.len() >= span_cap {
+                return Err("NER span budget exceeded".into());
+            }
+            spans.push(RawSpan { label: label.to_string(), start, end });
         }
+        Ok(())
     }
 
-    for (t, &k) in path.iter().enumerate() {
+    for (t, k) in path.into_iter().enumerate() {
         let Some(li) = labels.get(k) else { continue };
         let Some(&(os, oe)) = offsets.get(t) else { continue };
         match li.tag {
-            Tag::O => flush(&mut open, &mut spans),
+            Tag::O => flush(&mut open, &mut spans, span_cap)?,
             Tag::S => {
-                flush(&mut open, &mut spans);
-                spans.push(RawSpan {
-                    label: li.entity.clone(),
-                    start: os,
-                    end: oe,
-                });
+                flush(&mut open, &mut spans, span_cap)?;
+                open = Some((&li.entity, os, oe));
+                flush(&mut open, &mut spans, span_cap)?;
             }
             Tag::B => {
-                flush(&mut open, &mut spans);
-                open = Some((li.entity.clone(), os, oe));
+                flush(&mut open, &mut spans, span_cap)?;
+                open = Some((&li.entity, os, oe));
             }
             Tag::I => match open.as_mut() {
                 Some((ent, _, end)) if *ent == li.entity => *end = oe,
                 _ => {
-                    flush(&mut open, &mut spans);
-                    open = Some((li.entity.clone(), os, oe));
+                    flush(&mut open, &mut spans, span_cap)?;
+                    open = Some((&li.entity, os, oe));
                 }
             },
             Tag::E => {
                 match open.as_mut() {
                     Some((ent, _, end)) if *ent == li.entity => *end = oe,
                     _ => {
-                        flush(&mut open, &mut spans);
-                        open = Some((li.entity.clone(), os, oe));
+                        flush(&mut open, &mut spans, span_cap)?;
+                        open = Some((&li.entity, os, oe));
                     }
                 }
-                flush(&mut open, &mut spans);
+                flush(&mut open, &mut spans, span_cap)?;
             }
         }
     }
-    flush(&mut open, &mut spans);
-    spans.retain(|s| s.end > s.start);
-    spans
+    flush(&mut open, &mut spans, span_cap)?;
+    Ok(spans)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::ScanBudget;
 
     /// The real 33-label table, abbreviated to three entity types so the
     /// synthetic logits stay readable. Layout matches the model's:
@@ -516,10 +535,52 @@ mod tests {
     }
 
     #[test]
+    fn span_cap_stops_at_the_first_excess_entity() {
+        let labels = labels_for(&["private_person"]);
+        let cap = ScanBudget::MAX_CANDIDATES;
+        let offsets: Vec<_> = (0..cap * 2).map(|i| (i, i + 1)).collect();
+        let mut visited = 0;
+        let path = std::iter::repeat_n(4, offsets.len()).inspect(|_| visited += 1);
+        let error = path_to_spans_iter(path, &labels, &offsets, cap).unwrap_err();
+        assert!(error.contains("span budget"));
+        // Each visited S tag can create at most one span. No suffix is decoded.
+        assert_eq!(visited, cap + 1);
+    }
+
+    #[test]
+    fn span_cap_covers_every_flush_path() {
+        let labels = labels_for(&["a", "b"]);
+        let offsets = [(0, 1), (1, 2), (2, 3), (3, 4)];
+        for path in [
+            vec![4, 4],       // Single-token push.
+            vec![4, 1, 0],    // Outside closes an open span.
+            vec![4, 1, 4],    // Single-token tag closes an open span.
+            vec![4, 1, 1],    // Begin closes an open span.
+            vec![4, 1, 6],    // Inside switches entity.
+            vec![4, 1, 7],    // End switches entity.
+            vec![4, 1, 3],    // End closes the same entity.
+            vec![4, 1, 2],    // Final flush closes an unterminated entity.
+        ] {
+            assert!(path_to_spans(&path, &labels, &offsets, 1).is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn span_cap_accepts_exact_limit_and_empty_results() {
+        let labels = labels_for(&["a"]);
+        let offsets = [(0, 1), (1, 2)];
+        assert_eq!(path_to_spans(&[4, 4], &labels, &offsets, 2).unwrap().len(), 2);
+        assert!(path_to_spans(&[4], &labels, &offsets, 0).is_err());
+        assert!(path_to_spans(&[0, 0], &labels, &offsets, 0).unwrap().is_empty());
+        assert!(path_to_spans(&[4], &labels, &[(1, 1)], 0).unwrap().is_empty());
+        assert!(path_to_spans(&[], &labels, &[], 0).unwrap().is_empty());
+    }
+
+    #[test]
     fn single_token_entity_becomes_one_span() {
         let l = labels_for(&["private_phone"]);
         let offsets = [(0, 3), (3, 15), (15, 16)];
-        let spans = path_to_spans(&[0, 4, 0], &l, &offsets);
+        let spans = path_to_spans(&[0, 4, 0], &l, &offsets, ScanBudget::MAX_CANDIDATES).unwrap();
         assert_eq!(
             spans,
             vec![RawSpan { label: "private_phone".into(), start: 3, end: 15 }]
@@ -530,7 +591,8 @@ mod tests {
     fn b_i_e_sequence_becomes_one_span_covering_all_three_tokens() {
         let l = labels_for(&["private_person"]);
         let offsets = [(0, 2), (2, 5), (5, 11), (11, 14), (14, 20)];
-        let spans = path_to_spans(&[0, 1, 2, 3, 0], &l, &offsets);
+        let spans = path_to_spans(&[0, 1, 2, 3, 0], &l, &offsets, ScanBudget::MAX_CANDIDATES)
+            .unwrap();
         assert_eq!(
             spans,
             vec![RawSpan { label: "private_person".into(), start: 2, end: 14 }]
@@ -541,7 +603,7 @@ mod tests {
     fn adjacent_same_entity_spans_are_not_merged() {
         let l = labels_for(&["private_person"]);
         let offsets = [(0, 3), (3, 6)];
-        let spans = path_to_spans(&[4, 4], &l, &offsets);
+        let spans = path_to_spans(&[4, 4], &l, &offsets, ScanBudget::MAX_CANDIDATES).unwrap();
         assert_eq!(spans.len(), 2, "model segmentation must be preserved: {spans:?}");
         assert_eq!(spans[0].end, 3);
         assert_eq!(spans[1].start, 3);
@@ -551,7 +613,7 @@ mod tests {
     fn unterminated_entity_at_the_end_still_yields_a_span() {
         let l = labels_for(&["secret"]);
         let offsets = [(0, 1), (1, 4), (4, 9)];
-        let spans = path_to_spans(&[0, 1, 2], &l, &offsets);
+        let spans = path_to_spans(&[0, 1, 2], &l, &offsets, ScanBudget::MAX_CANDIDATES).unwrap();
         assert_eq!(spans, vec![RawSpan { label: "secret".into(), start: 1, end: 9 }]);
     }
 
@@ -561,7 +623,8 @@ mod tests {
         // silently glue two entity types into one span.
         let l = labels_for(&["a", "b"]);
         let offsets = [(0, 2), (2, 4)];
-        let spans = path_to_spans(&[1, 6], &l, &offsets); // B-a then I-b
+        // B-a then I-b.
+        let spans = path_to_spans(&[1, 6], &l, &offsets, ScanBudget::MAX_CANDIDATES).unwrap();
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].label, "a");
         assert_eq!(spans[1].label, "b");
@@ -571,14 +634,14 @@ mod tests {
     fn zero_width_offsets_are_dropped() {
         let l = labels_for(&["a"]);
         let offsets = [(5, 5)];
-        assert!(path_to_spans(&[4], &l, &offsets).is_empty());
+        assert!(path_to_spans(&[4], &l, &offsets, ScanBudget::MAX_CANDIDATES).unwrap().is_empty());
     }
 
     #[test]
     fn path_longer_than_offsets_is_ignored_not_panicked() {
         let l = labels_for(&["a"]);
         let offsets = [(0, 2)];
-        let spans = path_to_spans(&[4, 4, 4], &l, &offsets);
+        let spans = path_to_spans(&[4, 4, 4], &l, &offsets, ScanBudget::MAX_CANDIDATES).unwrap();
         assert_eq!(spans.len(), 1);
     }
 }
