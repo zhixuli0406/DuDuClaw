@@ -426,11 +426,14 @@ pub struct ScanBudget {
 
 impl Default for ScanBudget {
     fn default() -> Self {
-        Self { work: 64 * 1024 * 1024, candidates: 4096, overlap_retries: 32 }
+        Self { work: 64 * 1024 * 1024, candidates: Self::MAX_CANDIDATES, overlap_retries: 32 }
     }
 }
 
 impl ScanBudget {
+    /// Also bounds model spans before rule matching can charge candidates.
+    pub(crate) const MAX_CANDIDATES: usize = 4096;
+
     #[cfg(test)]
     pub(crate) fn remaining_work(&self) -> usize {
         self.work

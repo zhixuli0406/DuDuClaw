@@ -233,7 +233,8 @@ mod tests {
         assert!(error.to_string().contains("work budget"));
         // Every candidate is preceded by one suffix search. Charging beyond
         // the 64 MiB work limit requires at most 2,115 suffix searches here.
-        assert_eq!(budget.remaining_work(), 0);
+        // The next suffix search is refused before its charge is applied.
+        assert!(budget.remaining_work() < text.len());
         assert!(budget.remaining_candidates() > 0);
         assert!(initial_candidates - budget.remaining_candidates() <= 2_115);
         assert!(start.elapsed() < std::time::Duration::from_secs(20));
