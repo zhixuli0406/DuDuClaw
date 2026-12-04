@@ -114,6 +114,14 @@
       "rationale": "Isolated fake CLI stream fixture for terminal step-budget errors; no provider calls."
     },
     {
+      "symbol": "crates/duduclaw-agent/src/account_rotator/host_inheritance_tests.rs::resolved_secret_revision_isolated",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only current-executable child isolates secret environment changes while checking resolved credential revisions."
+    },
+    {
       "symbol": "crates/duduclaw-agent/src/account_rotator/host_inheritance_tests.rs::run_ambient_child",
       "apis": {
         "command_constructor": 1,
@@ -149,6 +157,14 @@
       "identity": "test",
       "migration": "test_only",
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
+    },
+    {
+      "symbol": "crates/duduclaw-agent/src/account_rotator/select_env_tests.rs::default_pool_account_replaces_ambient_profile",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builder is never spawned; inspects removal of ambient credential selectors for the default pool account."
     },
     {
       "symbol": "crates/duduclaw-agent/src/heartbeat.rs::execute_proactive_check",
@@ -199,7 +215,7 @@
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
     },
     {
-      "symbol": "crates/duduclaw-agent/src/runner.rs::execution_backend_equivalence_tests::agent_runner_backend_command_keeps_legacy_tokens_and_env_removals",
+      "symbol": "crates/duduclaw-agent/src/runner.rs::execution_backend_equivalence_tests::agent_runner_backend_command_scrubs_all_account_selectors",
       "apis": {
         "platform_command_factory": 1
       },
@@ -245,6 +261,14 @@
       "identity": "test",
       "migration": "test_only",
       "rationale": "Regression test uses two scoped Rust threads to check atomic invitation identity creation; no OS child process."
+    },
+    {
+      "symbol": "crates/duduclaw-auth/src/self_create_tests.rs::self_create_publish_parallel_member_limit_one",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["side_effect"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped threads race self-create publication and verify the member limit admits exactly one employee."
     },
     {
       "symbol": "crates/duduclaw-cli-runtime/src/oneshot.rs::oneshot_pty_invoke",
@@ -653,6 +677,14 @@
       "identity": "test",
       "migration": "test_only",
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
+    },
+    {
+      "symbol": "crates/duduclaw-cli/src/mcp/tests/mod.rs::goal_ask_non_protected_host_task_listing_matches_dispatch",
+      "apis": { "command_constructor": 1, "terminal_status": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only current-executable child isolates host task environment while checking goal_ask listing and dispatch parity."
     },
     {
       "symbol": "crates/duduclaw-cli/src/mcp/wiki_namespace_tests/part1.rs::role_member_tools_list_uses_ephemeral_capabilities",
@@ -1758,6 +1790,22 @@
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
     },
     {
+      "symbol": "crates/duduclaw-core/src/spawn_env.rs::claude_account_env_tests::host_fallback_preserves_ambient_profile",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builder is never spawned; inspects preservation of the ambient host profile when no account is selected."
+    },
+    {
+      "symbol": "crates/duduclaw-core/src/spawn_env.rs::claude_account_env_tests::rotated_credentials_remove_all_ambient_selectors",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builder is never spawned; inspects removal of ambient selectors and preservation of the selected credential."
+    },
+    {
       "symbol": "crates/duduclaw-core/src/spawn_env.rs::tests::apply_to_command_clears_then_seeds_allowlist_only",
       "apis": {
         "command_constructor": 1
@@ -2372,6 +2420,22 @@
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
     },
     {
+      "symbol": "crates/duduclaw-gateway/src/approval/standing_send/lifecycle.rs::dispatch",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["side_effect"],
+      "identity": "gateway",
+      "migration": "not_process",
+      "rationale": "Tokio runtime task delivers pending standing-authorization audit events and owner notices; no OS child process is created."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/approval/standing_send/tests.rs::send_lease_excludes_revoke_in_another_process",
+      "apis": { "command_constructor": 1, "terminal_spawn": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only current-executable worker checks that the send lease excludes cross-process revocation until submission."
+    },
+    {
       "symbol": "crates/duduclaw-gateway/src/approval/tests/bound_cases.rs::subprocess_provider_succeeded_receipt_not_committed_stays_uncertain_until_readback",
       "apis": {
         "command_constructor": 1,
@@ -2475,16 +2539,16 @@
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/channel_reply/cli_spawn.rs::call_claude_cli_lightweight",
+      "symbol": "crates/duduclaw-gateway/src/channel_reply/cli_spawn.rs::spawn_claude_utility",
       "apis": {
-        "platform_command_factory": 1
+        "platform_command_factory": 2
       },
       "effects": [
         "process_spawn"
       ],
       "identity": "employee",
       "migration": "backend",
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+      "rationale": "Utility and default-login probe commands apply the shared CLI environment allowlist, then pass through process_group::output_for_model and the typed execution backend; utility context is required before either launch."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/channel_reply/cli_spawn.rs::utility_profile_tests::claude_utility_env_removes_other_vendor_and_platform_credentials",
@@ -2739,6 +2803,14 @@
       "identity": "employee",
       "migration": "backend",
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/credential_fingerprint.rs::resolved_backoff_tests::external_secret_rotation_releases_summary_and_title_backoff",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only current-executable child isolates secret rotation while checking summary and title retry backoff invalidation."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/decision_notify.rs::BoundedChannelExecutor::new",
@@ -3254,6 +3326,14 @@
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
     },
     {
+      "symbol": "crates/duduclaw-gateway/src/discovery/tests_agent_spawn.rs::selected_default_keychain_removes_every_ambient_selector",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builder is never spawned; inspects discovery default-keychain removal of ambient credential selectors."
+    },
+    {
       "symbol": "crates/duduclaw-gateway/src/discovery/tests_attempt_container.rs::mock",
       "apis": {
         "command_constructor": 1
@@ -3685,6 +3765,14 @@
       "identity": "gateway",
       "migration": "not_process",
       "rationale": "The lexical spawn match starts a Rust thread or Tokio task/JoinSet worker in this function; it does not create an OS child process."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/execution_source/tests.rs::env_var_never_sets_source",
+      "apis": { "command_constructor": 1, "terminal_status": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only current-executable child verifies forged source environment variables cannot establish execution provenance."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/expert_replace_journal.rs::tests::dead_pid",
@@ -4376,6 +4464,18 @@
         "process_spawn"
       ],
       "rationale": "Independent legacy runtime command oracle: asserts original argv, explicit environment overlay/removals and cwd against the production builder before LocalBackend registration; test only."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/runtime/grok.rs::AgentRuntimeforGrokRuntime::execute_prepared",
+      "apis": {
+        "backend_output_for_model_bound": 1
+      },
+      "effects": [
+        "process_spawn"
+      ],
+      "identity": "employee",
+      "migration": "backend",
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/runtime/grok.rs::AgentRuntimeforGrokRuntime::is_available",
@@ -5553,6 +5653,14 @@
       "rationale": "Test-only self-exec applies production seccomp in a dedicated child so the test runner remains usable; no production worker bypass."
     },
     {
+      "symbol": "crates/duduclaw-redaction/src/manager.rs::tests::in_memory_manager_canary_withholds_without_creating_files",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only current-executable child uses an isolated working directory to verify in-memory canary handling creates no files."
+    },
+    {
       "symbol": "crates/duduclaw-redaction/src/ner/runtime.rs::NerEngine::spawn_idle_watchdog",
       "apis": {
         "terminal_spawn": 1
@@ -5576,6 +5684,22 @@
       "identity": "test",
       "migration": "test_only",
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
+    },
+    {
+      "symbol": "crates/duduclaw-redaction/src/pipeline.rs::tests::cross_session_unacknowledged_audit_once_per_process",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only current-executable child verifies unacknowledged cross-session consistency emits one audit event per process."
+    },
+    {
+      "symbol": "crates/duduclaw-redaction/src/vault/key.rs::tests::organization_key_concurrent_initialization",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["side_effect"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped threads concurrently initialize the organization key and verify it remains readable."
     },
     {
       "symbol": "crates/duduclaw-run/src/bin/root-fixture.rs::linux::Child::spawn",
@@ -7832,18 +7956,6 @@
     },
     {
       "symbol": "crates/duduclaw-gateway/src/runtime/generic_cli.rs::GenericCliRuntime::run",
-      "apis": {
-        "backend_output_for_model_bound": 1
-      },
-      "effects": [
-        "process_spawn"
-      ],
-      "identity": "employee",
-      "migration": "backend",
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
-    },
-    {
-      "symbol": "crates/duduclaw-gateway/src/runtime/grok.rs::AgentRuntimeforGrokRuntime::execute",
       "apis": {
         "backend_output_for_model_bound": 1
       },
