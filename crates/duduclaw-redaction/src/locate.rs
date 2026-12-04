@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 
-use crate::token::{TOKEN_PREFIX, TOKEN_SUFFIX, Token};
+
 
 /// Escape one RFC-6901 reference token (`~` → `~0`, `/` → `~1`).
 pub fn escape_pointer(token: &str) -> String {
@@ -18,25 +18,12 @@ pub fn escape_pointer(token: &str) -> String {
 
 /// Every well-formed redaction token inside `s`, in order of appearance.
 ///
-/// Candidates that carry the delimiters but fail [`Token::parse`] (wrong
+/// Candidates that carry the delimiters but fail [`crate::token::Token::parse`] (wrong
 /// category charset, bad hash length) are skipped — the scan reports what the
 /// pipeline would actually recognise, never what merely looks token-shaped.
 pub fn scan_tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = s;
-    while let Some(start) = rest.find(TOKEN_PREFIX) {
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(TOKEN_SUFFIX) else {
-            break;
-        };
-        let len = end_rel + TOKEN_SUFFIX.len();
-        let candidate = &from[..len];
-        if Token::parse(candidate).is_some() {
-            out.push(candidate.to_string());
-        }
-        rest = &from[len..];
-    }
-    out
+    duduclaw_core::redaction_text::token_spans(s)
+        .map(|(range, _, _)| s.get(range).expect("scanner boundary").to_string()).collect()
 }
 
 /// Locate every token in a redacted document as `(pointer, token)`.
@@ -85,6 +72,7 @@ mod tests {
         assert!(scan_tokens("<REDACT:X:short>").is_empty());
         assert!(scan_tokens("nothing here").is_empty());
         assert_eq!(scan_tokens(&format!("{TOK}{TOK}")).len(), 2);
+        assert_eq!(scan_tokens(&format!("<REDACT:OUTER:{TOK}>")), vec![TOK.to_string()]);
     }
 
     #[test]

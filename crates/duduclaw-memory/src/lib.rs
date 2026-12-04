@@ -107,3 +107,5 @@ pub use night::{
 };
 
 pub mod wiki_scan;
+
+mod secure_delete;

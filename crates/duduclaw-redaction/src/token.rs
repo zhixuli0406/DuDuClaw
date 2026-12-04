@@ -169,8 +169,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// For text that is shown to a person but must never carry the original
 /// value — for example an employee's thinking summary in the dashboard chat.
 /// Unlike [`crate::RedactionPipeline::restore`] this never restores
-/// anything, whoever the viewer is; malformed look-alikes are left verbatim
-/// (they carry no vault key either way).
+/// anything, whoever the viewer is. Malformed wrappers stay verbatim, but any
+/// valid tokens inside them are masked too.
 pub fn mask_tokens_for_display(text: &str) -> String {
     if !text.contains(TOKEN_PREFIX) {
         return text.to_string();
@@ -237,29 +237,30 @@ mod tests {
     }
 
     #[test]
-    fn display_search_core_projection_matches_pipeline_bytes() {
+    fn display_search_masks_nested_and_adjacent_tokens() {
         let token = format!("<REDACT:EMAIL:{H32}>");
-        let cases = vec![
-            format!("{token}{token}"),
-            format!("前綴{token}後綴 東京🦀"),
-            format!("<REDACT:outer:{token}>tail{token}"),
-            format!("<REDACT:{token}"),
-            "<REDACT:EMAIL:unfinished".into(),
-            format!("<REDACT:EMAIL:short>{token}"),
-            format!("<REDACT:email:{H32}>"),
-            format!("<REDACT:EMAIL:{}>", H32.to_uppercase()),
-            format!("<REDACT:{}:{H32}>", "A".repeat(33)),
-            format!("<REDACT::中>{token}"),
-            "ordinary CJK 中文\0text".into(),
-        ];
-        for text in cases {
-            let old = crate::pipeline::rewrite_tokens(&text, |_| {
-                crate::pipeline::TokenAction::Replace(" ".into())
-            });
-            assert_eq!(text_for_display_search(&text).as_bytes(), old.as_bytes(), "{text}");
+        for (text, expected) in [
+            (format!("{token}{token}"), "  "),
+            (format!("前綴{token}後綴 東京🦀"), "前綴 後綴 東京🦀"),
+            (format!("<REDACT:OUTER:{token}>tail{token}"), "<REDACT:OUTER: >tail "),
+            (format!("<REDACT:{token}"), "<REDACT: "),
+            (format!("<REDACT:broken>{token}"), "<REDACT:broken> "),
+        ] {
+            let projected = text_for_display_search(&text);
+            assert_eq!(projected, expected);
+            assert!(!projected.contains("EMAIL"));
+            assert!(!projected.contains(H32));
+            let masked = mask_tokens_for_display(&text);
+            assert!(masked.contains("〔已遮蔽·EMAIL〕"));
+            assert!(!masked.contains(H32));
         }
-        assert_eq!(text_for_display_search(&format!("前{token}{token}後")), "前  後");
+        assert_eq!(mask_tokens_for_display(&format!("<REDACT:OUTER:{token}>")),
+            "<REDACT:OUTER:〔已遮蔽·EMAIL〕>");
         assert_eq!(text_for_display_search("<REDACT:EMAIL:short>"), "<REDACT:EMAIL:short>");
+        assert_eq!(text_for_display_search("<REDACT:EMAIL:unfinished"), "<REDACT:EMAIL:unfinished");
+        let mut json = serde_json::json!({"nested":format!("<REDACT:OUTER:{token}>")});
+        mask_json_tokens_for_display(&mut json);
+        assert_eq!(json["nested"], "<REDACT:OUTER:〔已遮蔽·EMAIL〕>");
     }
 
     // A valid 32-hex-char hash literal for tests.

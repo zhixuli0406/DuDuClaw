@@ -94,7 +94,7 @@ impl MethodHandler {
                     }),
                 )
             }
-            Err(e) => WsFrame::error_response("", &format!("Memory search failed: {e}")),
+            Err(e) => super::search_rpc::memory_search_error(agent_id, &e),
         }
     }
 

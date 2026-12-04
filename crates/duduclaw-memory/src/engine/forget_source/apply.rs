@@ -131,13 +131,13 @@ pub(super) fn apply_locked(
     engine.hooks.fire_apply(ApplyHookPoint::BeforeBegin)?;
     let prev_secure: i64 = conn
         .query_row("PRAGMA secure_delete", [], |r| r.get(0))
-        .unwrap_or(0);
+        .map_err(e)?;
     conn.execute_batch("PRAGMA secure_delete = ON").map_err(e)?;
     let restore = |conn: &Connection| {
-        let _ = conn.execute_batch(&format!("PRAGMA secure_delete = {prev_secure}"));
+        crate::secure_delete::restore_secure_delete(conn, prev_secure).map_err(e)
     };
     if let Err(err) = conn.execute_batch("BEGIN IMMEDIATE") {
-        restore(conn);
+        restore(conn)?;
         return Err(e(format!("forget apply could not start: {err}")));
     }
 
@@ -190,10 +190,10 @@ pub(super) fn apply_locked(
                 .and_then(|()| conn.execute_batch("COMMIT").map_err(e))
             {
                 let _ = conn.execute_batch("ROLLBACK");
-                restore(conn);
+                restore(conn)?;
                 return Err(err);
             }
-            restore(conn);
+            restore(conn)?;
             engine.hooks.fire_apply(ApplyHookPoint::AfterCommit)?;
             housekeeping(conn);
             report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -201,13 +201,13 @@ pub(super) fn apply_locked(
         }
         Ok(Err(reason)) => {
             let _ = conn.execute_batch("ROLLBACK");
-            restore(conn);
+            restore(conn)?;
             set_status(conn, plan_id, "stale")?;
             return Ok((ApplyOutcome::Stale(reason), None));
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
-            restore(conn);
+            restore(conn)?;
             return Err(err);
         }
     };

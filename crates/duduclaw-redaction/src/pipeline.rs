@@ -18,7 +18,9 @@ use crate::error::{RedactionError, Result};
 use crate::rules::json_path::MAX_PATH_DEPTH;
 use crate::rules::{RestoreScope, Rule};
 use crate::source::{Caller, RestoreTarget, Source};
-use crate::token::{self, TOKEN_PREFIX, TOKEN_SUFFIX, Token};
+use crate::token::{self, Token};
+#[cfg(test)]
+use crate::token::TOKEN_PREFIX;
 use crate::vault::VaultStore;
 
 /// Maximum structured input budget (keys, strings and per-node overhead).
@@ -617,27 +619,13 @@ pub(crate) fn rewrite_tokens(
     text: &str,
     mut decide: impl FnMut(&Token) -> TokenAction,
 ) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(TOKEN_PREFIX) {
-        out.push_str(&rest[..start]);
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(TOKEN_SUFFIX) else {
-            out.push_str(from);
-            return out;
-        };
-        let candidate = &from[..end_rel + TOKEN_SUFFIX.len()];
-        match Token::parse(candidate) {
-            Some(tok) => match decide(&tok) {
-                TokenAction::Replace(plain) => out.push_str(&plain),
-                TokenAction::Keep => out.push_str(candidate),
-            },
-            None => out.push_str(candidate),
+    duduclaw_core::redaction_text::rewrite_tokens(text, |candidate, _, _| {
+        let tok = Token::parse(candidate).expect("shared scanner emits canonical tokens");
+        match decide(&tok) {
+            TokenAction::Replace(plain) => plain,
+            TokenAction::Keep => candidate.to_string(),
         }
-        rest = &from[end_rel + TOKEN_SUFFIX.len()..];
-    }
-    out.push_str(rest);
-    out
+    })
 }
 
 /// Tokenise everything beneath a node a structured rule selected.
@@ -753,22 +741,8 @@ pub(crate) fn walk_strings(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
 /// parse as a token are protected, since a malformed look-alike is not
 /// vault-backed and re-redacting it costs nothing.
 pub(crate) fn token_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut offset = 0usize;
-    let mut rest = text;
-    while let Some(start) = rest.find(TOKEN_PREFIX) {
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(TOKEN_SUFFIX) else {
-            break;
-        };
-        let len = end_rel + TOKEN_SUFFIX.len();
-        if Token::parse(&from[..len]).is_some() {
-            spans.push((offset + start, offset + start + len));
-        }
-        offset += start + len;
-        rest = &from[len..];
-    }
-    spans
+    duduclaw_core::redaction_text::token_spans(text)
+        .map(|(range, _, _)| (range.start, range.end)).collect()
 }
 
 fn overlaps_any(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
@@ -881,6 +855,16 @@ mod tests {
             24,
         );
         (pipeline, tmp)
+    }
+
+    #[test]
+    fn nested_valid_token_is_restored_and_protected() {
+        let (pipeline, _tmp) = build_pipeline(vec![email_rule(50)], Some("s1"));
+        let redacted = pipeline.redact("alice@acme.com", &Source::ToolResult { tool_name: "test".into() }).unwrap();
+        let nested = format!("前<REDACT:OUTER:{}>後", redacted.redacted_text);
+        assert_eq!(token_spans(&nested).len(), 1);
+        assert_eq!(pipeline.restore(&nested, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(),
+            "前<REDACT:OUTER:alice@acme.com>後");
     }
 
     #[test]

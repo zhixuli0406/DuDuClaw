@@ -295,6 +295,10 @@ pub async fn gdpr_erase(
         None
     };
 
+    let previous_secure: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+    conn.pragma_update(None, "secure_delete", "ON")
+        .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
     let txn: std::result::Result<(u64, u64, u64), String> = (|| {
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("BEGIN failed: {e}"))?;
@@ -418,6 +422,11 @@ pub async fn gdpr_erase(
         Ok((mem_deleted, kf_deleted, arch_deleted))
     })();
 
+    if txn.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    crate::secure_delete::restore_secure_delete(&conn, previous_secure)?;
+
     match txn {
         Ok((memories_deleted, key_facts_deleted, archived_memories_deleted)) => {
             // D3.1: erasure deletes rows (and may insert a tombstone triple) —
@@ -439,10 +448,7 @@ pub async fn gdpr_erase(
                 erased_memory_ids,
             })
         }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(DuDuClawError::Memory(format!("gdpr erase failed: {e}")))
-        }
+        Err(e) => Err(DuDuClawError::Memory(format!("gdpr erase failed: {e}"))),
     }
 }
 

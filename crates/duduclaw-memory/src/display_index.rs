@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS memories_display_state (
     version INTEGER NOT NULL,
     ready INTEGER NOT NULL
 );
-INSERT INTO memories_display_state VALUES (1, 1, 0)
+INSERT INTO memories_display_state VALUES (1, 2, 0)
     ON CONFLICT(singleton) DO NOTHING;
 CREATE TRIGGER IF NOT EXISTS memories_display_project_insert AFTER INSERT ON memories_display BEGIN
     -- A newly allocated projection key may have an orphan from a partial index.
@@ -95,14 +95,29 @@ fn sync_row_in(conn: &Connection, id: &str, schema: &str) -> Result<()> {
 /// its own: interrupted backfills resume by inspecting missing rows/FTS rows.
 /// Any failure aborts engine opening; ready stays false until recovery succeeds.
 pub(crate) fn initialize(conn: &Connection) -> Result<()> {
+    // Reprojection deletes the old, potentially leaky projection as well.
+    crate::secure_delete::with_secure_delete(conn, || initialize_projection(conn))?;
+    crate::secure_delete::cleanup_legacy(conn)
+}
+
+fn initialize_projection(conn: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(error)?;
     tx.execute_batch(SCHEMA).map_err(error)?;
+    crate::secure_delete::enable_fts(&tx, &["memories_display_fts"])?;
+    // Version 1 skipped nested valid tokens. Queue every old projection once;
+    // version 2 + dirty ids persist across interrupted, bounded backfills.
+    tx.execute("INSERT INTO memories_display_dirty(memory_id)
+                SELECT id FROM memories WHERE EXISTS (
+                    SELECT 1 FROM memories_display_state WHERE singleton = 1 AND version < 2)
+                ON CONFLICT(memory_id) DO NOTHING", []).map_err(error)?;
+    tx.execute("UPDATE memories_display_state SET version = 2, ready = 0
+                WHERE singleton = 1 AND version < 2", []).map_err(error)?;
     // RPC callers may open an engine per search. A completed index must not
     // walk/project all content again on every open. Counts detect missing or
     // partially copied tables; normal writes are covered by persistent triggers.
     let healthy: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM memories_display_state
-                       WHERE singleton = 1 AND version = 1 AND ready = 1)
+                       WHERE singleton = 1 AND version = 2 AND ready = 1)
          AND NOT EXISTS(SELECT 1 FROM memories_display_dirty)
          AND (SELECT count(*) FROM memories) = (SELECT count(*) FROM memories_display)
          AND (SELECT count(*) FROM memories_display) = (SELECT count(*) FROM memories_display_fts)",
@@ -159,7 +174,7 @@ pub(crate) fn initialize(conn: &Connection) -> Result<()> {
     drain_pending(conn)?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(error)?;
     // A concurrent ordinary writer is safe: its pending ids are checked by search.
-    tx.execute("UPDATE memories_display_state SET version = 1, ready = 1 WHERE singleton = 1", [])
+    tx.execute("UPDATE memories_display_state SET version = 2, ready = 1 WHERE singleton = 1", [])
         .map_err(error)?;
     tx.commit().map_err(error)
 }
@@ -187,10 +202,10 @@ pub(crate) fn drain_pending(conn: &Connection) -> Result<()> {
 pub(crate) fn require_ready(conn: &Connection) -> Result<()> {
     let ready: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM memories_display_state
-                       WHERE singleton = 1 AND version = 1 AND ready = 1)
+                       WHERE singleton = 1 AND version = 2 AND ready = 1)
          AND NOT EXISTS(SELECT 1 FROM memories_display_dirty)", [], |r| r.get(0),
     ).map_err(error)?;
-    if !ready { return Err(error("index is not ready; retry after initialization/pending writes")); }
+    if !ready { return Err(DuDuClawError::MemoryIndexNotReady); }
     Ok(())
 }
 
@@ -199,4 +214,9 @@ pub(crate) fn match_expression(terms: &[&str]) -> String {
     terms.iter().filter(|term| term.chars().count() >= 3 && !term.contains('\0'))
         .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect::<Vec<_>>().join(" AND ")
+}
+
+/// Typed readiness classification for callers; SQL messages are never inspected.
+pub fn is_not_ready(error: &DuDuClawError) -> bool {
+    matches!(error, DuDuClawError::MemoryIndexNotReady)
 }

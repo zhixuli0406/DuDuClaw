@@ -307,3 +307,180 @@ async fn masked_index_survives_memory_rowid_renumbering_and_vacuum() {
     }
     assert_synced(&engine).await;
 }
+
+#[tokio::test]
+async fn nested_tokens_are_not_searchable_in_display_index() {
+    let engine = SqliteMemoryEngine::in_memory().unwrap();
+    engine.store(AGENT, entry("nested", &format!("beforeword <REDACT:OUTER:<REDACT:EMAIL:{HASH}>> afterword")))
+        .await.unwrap();
+    for query in ["email", HASH, "a3f9b2c1", "a3"] {
+        assert!(engine.search_display(AGENT, query, 10).await.unwrap().is_empty(), "{query}");
+    }
+    for query in ["beforeword", "afterword", "beforeword afterword"] {
+        assert_eq!(ids(engine.search_display(AGENT, query, 10).await.unwrap()), ["nested"]);
+    }
+}
+
+fn shadow_has_bytes(conn: &Connection, table: &str, needle: &[u8]) -> bool {
+    for suffix in ["data", "content", "docsize"] {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table}_{suffix}")).unwrap();
+        let count = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for column in 0..count {
+                let bytes = match row.get_ref(column).unwrap() {
+                    rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => bytes,
+                    _ => continue,
+                };
+                if bytes.windows(needle.len()).any(|window| window == needle) { return true; }
+            }
+        }
+    }
+    false
+}
+
+fn assert_fts_erased(conn: &Connection, needle: &str) {
+    for table in crate::secure_delete::FTS_TABLES {
+        let secure: i64 = conn.query_row(&format!("SELECT v FROM {table}_config WHERE k = 'secure-delete'"),
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(secure, 1, "{table}");
+        assert!(!shadow_has_bytes(conn, table, needle.as_bytes()), "residue in {table}");
+    }
+}
+
+#[tokio::test]
+async fn gdpr_and_source_forget_erase_fts_shadow_bytes_and_restore_pragma() {
+    let needle = "distinctiveerasurecanaryqzx";
+    for previous in [0, 2] {
+        let engine = SqliteMemoryEngine::in_memory().unwrap();
+        engine.store(AGENT, entry("erase", &format!("{needle} user:alice"))).await.unwrap();
+        {
+            let conn = engine.conn.lock().await;
+            conn.execute("INSERT INTO key_facts(id, agent_id, fact, timestamp) VALUES ('fact', ?1, ?2, 'now')",
+                params![AGENT, format!("{needle} user:alice")]).unwrap();
+            conn.execute("INSERT INTO key_facts_fts(rowid, fact) SELECT rowid, fact FROM key_facts", []).unwrap();
+            if previous == 2 {
+                conn.pragma_update(None, "secure_delete", "FAST").unwrap();
+            } else {
+                conn.pragma_update(None, "secure_delete", previous).unwrap();
+            }
+            assert_eq!(conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0)).unwrap(), previous);
+            for table in crate::secure_delete::FTS_TABLES {
+                assert!(shadow_has_bytes(&conn, table, needle.as_bytes()), "fixture missing in {table}");
+            }
+        }
+        let erased = crate::gdpr::gdpr_erase(&engine, AGENT, "user:alice", false).await.unwrap();
+        assert_eq!((erased.memories_deleted, erased.key_facts_deleted), (1, 1));
+        {
+            let conn = engine.conn.lock().await;
+            assert_fts_erased(&conn, needle);
+            assert_eq!(conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0)).unwrap(), previous);
+        }
+        fixture::put(&engine, needle, fixture::triple("user", "likes", "erase"),
+            fixture::src(fixture::msg("erase-chat", 1))).await;
+        {
+            let conn = engine.conn.lock().await;
+            for table in ["memories_fts", "memories_display_fts"] {
+                assert!(shadow_has_bytes(&conn, table, needle.as_bytes()));
+            }
+        }
+        fixture::forget(&engine, &fixture::by_message("erase-chat", &["m:1"])).await;
+        let conn = engine.conn.lock().await;
+        assert_fts_erased(&conn, needle);
+        assert_eq!(conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0)).unwrap(), previous);
+    }
+}
+
+#[tokio::test]
+async fn legacy_projection_and_deleted_fts_segments_are_cleaned_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-secure.db");
+    let needle = "historicalerasurecanaryqzx";
+    {
+        let engine = SqliteMemoryEngine::new(&path).unwrap();
+        engine.store(AGENT, entry("legacy", &format!("surrounding <REDACT:OUTER:<REDACT:EMAIL:{HASH}>>")))
+            .await.unwrap();
+        let conn = engine.conn.lock().await;
+        conn.execute_batch("DELETE FROM memory_fts_erasure_state;
+                            UPDATE memories_display_state SET version = 1;
+                            PRAGMA secure_delete = OFF;").unwrap();
+        for table in crate::secure_delete::FTS_TABLES {
+            conn.execute(&format!("INSERT INTO {table}({table}, rank) VALUES('secure-delete', 0)"), []).unwrap();
+            let column = match *table { "memories_fts" => "content", "key_facts_fts" => "fact", _ => "masked_text" };
+            conn.execute(&format!("INSERT INTO {table}(rowid, {column}) VALUES (987654, ?1)"), [needle]).unwrap();
+            conn.execute(&format!("DELETE FROM {table} WHERE rowid = 987654"), []).unwrap();
+        }
+        // Version 1 had indexed the inner token verbatim.
+        conn.execute("UPDATE memories_display SET masked_text = ?1", [format!("surrounding <redact:outer:<redact:email:{HASH}>>")]).unwrap();
+        conn.execute("UPDATE memories_display_fts SET masked_text = ?1", [format!("surrounding <redact:outer:<redact:email:{HASH}>>")]).unwrap();
+        assert!(shadow_has_bytes(&conn, "memories_fts", needle.as_bytes()));
+    }
+    let engine = SqliteMemoryEngine::new(&path).unwrap();
+    assert!(engine.search_display(AGENT, "email", 10).await.unwrap().is_empty());
+    assert_eq!(engine.search_display(AGENT, "surrounding", 10).await.unwrap().len(), 1);
+    assert_synced(&engine).await;
+    let conn = engine.conn.lock().await;
+    assert_fts_erased(&conn, needle);
+    conn.execute_batch("CREATE TRIGGER no_repeat_erasure_marker BEFORE UPDATE ON memory_fts_erasure_state
+                        BEGIN SELECT RAISE(ABORT, 'cleanup repeated'); END;").unwrap();
+    display_index::initialize(&conn).unwrap();
+    assert_eq!(conn.query_row("SELECT version FROM memory_fts_erasure_state", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn readiness_error_is_typed_and_gdpr_failure_restores_policy() {
+    let engine = SqliteMemoryEngine::in_memory().unwrap();
+    engine.store(AGENT, entry("keep", "user:alice retained")).await.unwrap();
+    {
+        let conn = engine.conn.lock().await;
+        conn.execute_batch("UPDATE memories_display_state SET ready = 0;
+            PRAGMA secure_delete = OFF;
+            CREATE TRIGGER fail_erase BEFORE DELETE ON memories
+            BEGIN SELECT RAISE(ABORT, 'erase failure'); END;").unwrap();
+        assert!(display_index::is_not_ready(&display_index::require_ready(&conn).unwrap_err()));
+        assert!(!display_index::is_not_ready(&display_index::error("private SQL diagnostic")));
+    }
+    assert!(crate::gdpr::gdpr_erase(&engine, AGENT, "user:alice", false).await.is_err());
+    let conn = engine.conn.lock().await;
+    assert!(conn.is_autocommit());
+    assert_eq!(conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(conn.query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn cleanup_failure_aborts_open_and_retries_without_a_success_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cleanup-failure.db");
+    {
+        let engine = SqliteMemoryEngine::new(&path).unwrap();
+        let conn = engine.conn.lock().await;
+        conn.execute_batch("DELETE FROM memory_fts_erasure_state;
+            CREATE TRIGGER fail_cleanup_marker BEFORE INSERT ON memory_fts_erasure_state
+            BEGIN SELECT RAISE(ABORT, 'cleanup marker failure'); END;").unwrap();
+    }
+    assert!(SqliteMemoryEngine::new(&path).is_err());
+    {
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM memory_fts_erasure_state", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER fail_cleanup_marker").unwrap();
+    }
+    let engine = SqliteMemoryEngine::new(&path).unwrap();
+    let conn = engine.conn.lock().await;
+    assert_eq!(conn.query_row("SELECT version FROM memory_fts_erasure_state", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn legacy_cleanup_rejects_busy_checkpoint_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy-cleanup.db");
+    let engine = SqliteMemoryEngine::new(&path).unwrap();
+    let conn = engine.conn.lock().await;
+    conn.execute("DELETE FROM memory_fts_erasure_state", []).unwrap();
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN; SELECT * FROM memories").unwrap();
+    conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    assert!(crate::secure_delete::cleanup_legacy(&conn).is_err());
+    assert_eq!(conn.query_row("SELECT count(*) FROM memory_fts_erasure_state", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    reader.execute_batch("ROLLBACK").unwrap();
+    crate::secure_delete::cleanup_legacy(&conn).unwrap();
+}

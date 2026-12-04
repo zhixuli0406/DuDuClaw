@@ -1,14 +1,14 @@
 # v1.87 RM-195 遮罩記憶索引實作交接
 
-狀態：程式與測試已撰寫，第一輪審查的 rowid 耦合缺陷已修正，未提交。已嘗試 `CARGO_INCREMENTAL=0 cargo test --locked -p duduclaw-memory --lib -j 2 display`，因沙箱無權開啟 `/Volumes/Build/cargo-build/0f/7bcb885adb926a/debug/.cargo-build-lock`（Operation not permitted）而停止，尚未編譯或執行測試；未執行 cargo fmt。測試與審查由 Claude 接手。
+狀態：三項 NO-GO 修正的程式、測試與文件已撰寫，未提交。此次嘗試 `CARGO_INCREMENTAL=0 cargo test --locked -p duduclaw-core --lib -j 2 redaction_text`，在編譯前因沙箱無權開啟 `/Volumes/Build/cargo-build/0f/7bcb885adb926a/debug/.cargo-build-lock`（Operation not permitted）而停止；未重試、未改 target 路徑，redaction／memory 測試也未執行。gateway／CLI 建置依交辦留給 Claude，未執行 cargo fmt。以下是實作交接，不能作為測試通過或安全審查放行的證據。
 
 ## Schema 與搜尋
 
 - `memories_display(rowid INTEGER PRIMARY KEY, memory_id TEXT UNIQUE NOT NULL, masked_text TEXT NOT NULL)`：rowid 為 SQLite 自動配發的投影主鍵，以 memory_id 關聯原始記憶 id，不依賴可能因 VACUUM／重建而改變的 memories.rowid，內容為 core 投影後的 Rust `to_lowercase()`。
 - `memories_display_fts(masked_text)`：獨立 FTS5 表，`tokenize='trigram case_sensitive 1'`，只保存遮罩小寫文字；不使用原本的 `memories_fts`。
 - `memories_display_dirty(memory_id TEXT PRIMARY KEY)`：僅保存待重建 id，不存原文。
-- `memories_display_state(singleton, version, ready)`：目前 version 1（本輪不變更表定義），回填完成才 ready。
-- core `redaction_text::text_for_display_search` 與 redaction 共用 token grammar；每個有效 token 替換為一個 ASCII 空白。維持原有「第一個 `>` 結束候選」的 traversal，格式錯誤、巢狀／未閉合候選保留原文。**有效 token** 的類別與 hash 不入索引；格式錯誤的文字依舊可搜尋，這是既有語意。完全不讀取 vault、不還原原值。
+- `memories_display_state(singleton, version, ready)`：目前 version 2，舊版投影全數排入 dirty 後分批重建，回填完成才 ready；中斷後沿 dirty 清單續跑。
+- core `redaction_text::token_spans` 是唯一有效 token 掃描器。候選以第一個 `>` 結束；有效就輸出 range/category/hash 並跳到結尾，無效只越過 ASCII `<`，繼續尋找內層 token。候選檢查受最大 canonical token 長度限制，巢狀輸入維持線性掃描；range 來自 ASCII delimiter，保證 UTF-8 boundary。core rewrite helper 保留 span 以外的原文、不重掃替代文字，搜尋投影把每個有效 token 換成一個 ASCII 空白，完全不讀 vault。格式錯誤的外層仍可搜尋，但內層有效 token 的類別／hash 不入投影。
 - query 先取 500 個字元，再 Rust 小寫與 `split_whitespace`；limit 0、空詞與含 `<redact:` 回傳空結果。3 字以上的詞各自以 FTS 字串引用（雙引號加倍），AND 組合；短詞用儲存欄位 `instr()`。含 NUL 的例外詞不能放進 FTS 查詢字串，改用 `instr()`，避免 FTS parser 在 NUL 截斷而改變舊語意。
 - 所有候選由 Rust 再做全部詞的 substring 驗證，沿用 `base_relevance_score`、id tie-break、top limit；沒有候選 cap。agent、quarantined、valid_until、RowScope 的判斷仍在原始列上，不複製進索引。wiki 搜尋未更動。
 
@@ -46,6 +46,61 @@
 
 測試中的原生 SQL 若建在完整引擎 DB 上，沿用 SQL trigger 與 dirty catch-up；若是自行建立的最小 schema，會在首次引擎開啟時回填。沒有其他正式 `INSERT OR REPLACE INTO memories` 路徑；新測試另覆蓋原生連線的 REPLACE。
 
+## NO-GO 修正（2026-12-04）
+
+### 1. 巢狀 token 與掃描點盤點
+
+| 原掃描點 | 處理 |
+|---|---|
+| core `redaction_text::text_for_display_search` | 經 core rewrite helper 使用共用 scanner |
+| redaction `pipeline::rewrite_tokens` | 刪除自有 traversal，委派 core；display、JSON mask、restore 一起生效 |
+| redaction `pipeline::token_spans` | 改收集共用 scanner 的 ranges，保護內層有效 token 不被重複去識別化 |
+| redaction `locate::scan_tokens` | 改用共用 scanner，定位／驗證不漏內層 token |
+| redaction `egress::extract_tokens_from_str` | 改用共用 scanner，egress 核准與 scope 檢查納入內層 token |
+| redaction `egress::replace_in_str` | 委派 pipeline rewrite，保留原先 Keep／Replace 決策 |
+| gateway `thinking/narration::mask_tokens` | 原本 split／rsplit traversal 已能找內層，仍收斂為 core helper，維持無類別的 `〔已遮蔽〕` |
+| redaction `token::mask_tokens_for_display` 的 `contains` | 保留無 prefix 的快速返回；有 prefix 一律交共用 rewrite，不會跳過內層 |
+| CLI `mcp_redaction::args_contain_tokens`、gateway `redaction_proxy::args_contain_tokens` | 保留寬鬆 prefix 快篩，遇到 malformed 外層仍進入 egress；實際辨識已收斂 |
+| gateway `redaction_sources::restore_for_user`、`channel_reply/entry.rs` | 保留無 prefix 的快速返回；實際還原使用 pipeline |
+| CLI `mcp_dispatch.rs` workflow prefix 檢查 | 保留更嚴格的拒絕規則：任何 token-shaped prefix 都拒絕，無跳過有效 token 的遍歷 |
+| gateway `team_history/mask.rs` 的 `<REDACT:[^>\r\n]*(?:>|$)` regex | 保留故意較寬的遮罩：整段（包含 malformed／內層 hash）被覆蓋；跨換行時 regex 會另找內層，不是保留候選的漏洞 traversal |
+| core `token_parts`、redaction `Token` 建構／accessors | 單一 canonical token 的 grammar／已驗證欄位讀取，非任意字串遍歷，保留 |
+| 其他字面值與 prefix 命中 | 測試 fixtures／assertions；auth status、OAuth、refresh、credential prefix 是不同協定，未變更 |
+
+盤點使用 `TOKEN_PREFIX`、`"<REDACT:"` 與 `find("<REDACT` 搜尋 `crates/`。restore 的行為刻意改變：malformed wrapper 內的有效 token 會經既有 vault、scope 與 target 檢查後還原，顯示則遮罩。不改授權規則。新增真實 pipeline round-trip 與 egress 替換測試；沒有找到需要維持「跳過內層」的 restore 測試，唯一撤換的是上述 byte-parity 測試。
+
+### 2. FTS5 實體刪除與舊資料清理
+
+- `memories_fts`、`key_facts_fts`、`memories_display_fts` 在各自 schema init 執行持久的 `secure-delete=1`。key-facts FTS 建表失敗不再忽略。另有 `wiki_fts` 位於 wiki DB，不是本次 memory.db 的 GDPR／forget-source FTS。
+- 依 [SQLite 官方文件](https://sqlite.org/fts5.html#the_secure_delete_configuration_option)，FTS5 secure-delete 自 3.42.0 提供；core `PRAGMA secure_delete` 仍須另外開啟。Cargo.lock 的 libsqlite3-sys 0.39.1 本機 bundled 標頭為 SQLite 3.54.1，支援此功能。程式檢查 runtime version，設定失敗帶明確錯誤停止開庫，不退回未保護模式。使用這項 FTS 格式後不支援 SQLite <3.42.0 直接降版讀寫。
+- GDPR 刪除在交易前開啟 core secure_delete，成功與 rollback 後都還原原值。forget-source 原有同樣保護，這次將讀取／還原 pragma 失敗改為回報錯誤，不再用預設值或忽略錯誤。
+- 顯示投影升級亦在 core secure_delete ON 下執行，移除舊版可能含 hash 的投影。
+- 顯示 backfill 完成後，`secure_delete::cleanup_legacy` 以獨立 immediate transaction 對三張 FTS 執行 optimize。WAL 模式再執行 TRUNCATE checkpoint，檢查回傳 busy/log/checkpointed，不能只看 SQL 有無報錯。
+- `memory_fts_erasure_state(singleton=1, version=1)` 只在 optimize 與 checkpoint 全部成功後記錄；失敗向上傳至 engine open，中斷可重跑，完成後每次開庫只檢查 marker，不重做 optimize。這不承諾清除外部備份、快照或其他儲存副本。
+
+### 3. 搜尋錯誤不洩漏索引資訊
+
+- core 新增 `DuDuClawError::MemoryIndexNotReady`，memory 公開 `display_index::is_not_ready` 以型別判斷，沒有比對 SQLite 訊息。
+- gateway `search_rpc::memory_search_error` 用 `tracing::warn!` 記錄 agent id 與完整 error，不附 query 或記憶本文。
+- WS error 使用 `{code, message}`：未就緒為 `memory_index_not_ready`／「記憶搜尋索引正在整理，請稍後再試」；其餘為 `memory_search_unavailable`／「記憶搜尋暫時無法使用」。
+- `search.query` 的 engine open 與 search_display 錯誤使用此回應；`memory.search` 只替換 search_display 錯誤分支，其他 handler 與開庫分支依交辦未重構。
+
+### 本輪變更檔案（相對 cf115dc80）
+
+- core：`src/redaction_text.rs`、`src/error.rs`。
+- redaction：`src/pipeline.rs`、`src/token.rs`、`src/locate.rs`、`src/egress.rs`。
+- memory：`src/secure_delete.rs`（新增）、`src/display_index.rs`、`src/engine.rs`、`src/engine/display_index_tests.rs`、`src/engine/forget_source/apply.rs`、`src/gdpr.rs`、`src/lib.rs`。
+- gateway：`src/handlers/search_rpc.rs`、`src/handlers/memory_rpc.rs`、`src/thinking/narration.rs`。
+- 文件：本檔、`CHANGELOG.md`、`docs/features/{,zh-TW/,ja-JP/}{10-cognitive-memory,55-data-sources}.md` 六份。55-data-sources 原本沒有 GDPR／來源遺忘保證，本次補的是 nested token 搜尋／遮罩語意；10-cognitive-memory 三語補上實體移除索引及範圍限制。
+
+### 本輪新增驗證（尚未執行）
+
+- core：nested／adjacent／malformed、UTF-8 ranges、grammar 邊界。
+- redaction：明確投影輸出、nested placeholder、JSON mask、locate、保護 span、pipeline restore、egress 收集／還原。
+- memory：nested 的 email／完整 hash／長短 hash 片段零命中、前後文字仍命中；三表 `_config` secure-delete=1；GDPR／forget-source 前先確認 canary 存在，刪後掃描 `_data`／`_content`／`_docsize` 每個 text/blob 欄位確認無 canary，pragma OFF／FAST 還原。
+- memory：v1 含 hash 的投影重建、歷史刪除 segment 清理、成功 marker 一次性、marker 寫入失敗使開庫失敗並可重試、busy checkpoint 不標成功並可重試、typed not-ready、GDPR rollback 還原 pragma。
+- gateway：固定 code/message 與 private SQL 訊息不入回應的單元測試；依交辦未建置或執行。
+
 ## 測試交接（全部未執行）
 
 新增於 `crates/duduclaw-memory/src/engine/display_index_tests.rs`：
@@ -57,7 +112,7 @@
 - `masked_index_survives_memory_rowid_renumbering_and_vacuum`：刪除部分記憶、原生連線明確重編 rowid 並執行 VACUUM，再新增會重用原表 rowid 的記憶，逐筆與 reference scan 比對並驗證投影／FTS 同步。
 - `masked_index_raw_connection_invalidates_without_sql_functions`：另一個未註冊函式的原生連線更新／REPLACE／刪除，ready 拒絕 dirty、搜尋補建。
 
-新增於 redaction `token.rs`：`display_search_core_projection_matches_pipeline_bytes`，與 pipeline `rewrite_tokens` 逐 byte 比對相鄰 token、malformed／大小寫／長度、CJK、巢狀及未閉合候選。
+redaction `token.rs` 的 `display_search_core_projection_matches_pipeline_bytes` 已移除，改成 `display_search_masks_nested_and_adjacent_tokens` 的行為斷言。舊測試比較兩個具有相同缺陷的 traversal，不能證明保密性；新測試明確斷言內層 token 消失、顯示 placeholder、搜尋投影不含類別／hash，並保留 malformed／未閉合文字的斷言。大小寫／類別長度／Unicode 等 grammar 行為也由 core 新測試涵蓋。
 
 既有 `mcp_memory_handlers.rs` 的 `vault_search_conversation_imports_match_miss_including_total` 與 `rm195_*` 未更改，須由 Claude 執行。gateway `memory_rpc.rs` 約 573 行是 **wiki** 測試，依範圍保留 `project` 參數；只有 engine 呼叫移除參數。
 

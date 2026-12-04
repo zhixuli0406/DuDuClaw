@@ -119,6 +119,8 @@ Decay removes memories that nobody uses. Sometimes you need the opposite: remove
 
 An operator can run `duduclaw memory forget-source` to plan the removal of one source (one message, a whole conversation, one run, one imported file), have an Admin approve it in the dashboard, and apply it. Apply hard-deletes the memories that source produced, directly or through derivation, and records a block so the same source cannot be learned again. It does not delete the conversation text, sent messages or backups, and some places that can feed content back to the employee are outside its reach. Memories written before this feature have no recorded source and are not deleted. This has not yet been verified on a live gateway with real channels.
 
+GDPR erasure and forgetting by source also physically remove the corresponding entries from the memory, key-fact, and masked-display search indexes. Existing databases receive a one-time cleanup after display-index backfill; cleanup or WAL checkpoint failure prevents the database from opening until a later attempt succeeds. This does not erase backups or copies outside these indexes.
+
 How the record and the block work: [Memory Intelligence](20-memory-intelligence.md#source-lineage-and-forgetting-by-source). Steps: [Forgetting a conversation, a scheduled run or an imported file](../guides/memory-and-knowledge.md#45-forgetting-a-conversation-a-scheduled-run-or-an-imported-file).
 
 ---

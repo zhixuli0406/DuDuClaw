@@ -4985,13 +4985,14 @@ impl SqliteMemoryEngine {
         )
         .map_err(|e| DuDuClawError::Memory(format!("key_facts table: {e}")))?;
 
-        // FTS5 for key facts — separate virtual table for fact search
-        let _ = conn.execute_batch(
+        // FTS5 for key facts — separate virtual table for fact search.
+        conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS key_facts_fts USING fts5(
                 fact,
                 tokenize='unicode61'
             );",
-        );
+        ).map_err(|e| DuDuClawError::Memory(format!("key_facts FTS schema: {e}")))?;
+        crate::secure_delete::enable_fts(conn, &["memories_fts", "key_facts_fts"])?;
 
         // Migration: add cognitive memory columns to existing databases (idempotent).
         // Each ALTER is run individually so that "duplicate column" errors on one
