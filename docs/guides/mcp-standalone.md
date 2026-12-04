@@ -90,7 +90,7 @@ servers, copy only the `duduclaw` object into its `mcpServers`.
   for a new one, then revoke the old one with
   `duduclaw mcp revoke-token <jti>` (the command lists earlier active keys
   for the same client). `duduclaw mcp list-tokens` shows all keys.
-- The command refuses to run inside a DuDuClaw AI employee's session, and
+- `mcp init` refuses to run inside a DuDuClaw AI employee's session, and
   names the variable that gave it away. A `DUDUCLAW_MCP_API_KEY` exported in
   your own shell counts too: unset it and run the command again.
   `duduclaw mcp issue-refresh-token` and `duduclaw mcp revoke-token` also

@@ -432,8 +432,10 @@ impl GuardDecision {
                     "duduclaw computer-profiles" => {
                         "瀏覽器登入狀態只能由管理者在自己的終端機查詢。"
                     }
-                    "duduclaw mcp init" | "duduclaw mcp issue-refresh-token" => {
-                        "MCP 金鑰只能由管理者簽發，AI 員工不可為自己簽發金鑰。"
+                    "duduclaw mcp init"
+                    | "duduclaw mcp issue-refresh-token"
+                    | "duduclaw mcp revoke-token" => {
+                        "MCP 金鑰只能由管理者簽發或撤銷，AI 員工不可自行管理金鑰。"
                     }
                     _ => "這項操作請由管理者處理。",
                 }
