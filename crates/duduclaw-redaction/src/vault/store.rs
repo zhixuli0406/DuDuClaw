@@ -170,7 +170,8 @@ impl VaultStore {
         let rows = {
             let conn = self.conn.lock().map_err(|_| RedactionError::vault("vault lock unavailable"))?;
             let mut stmt = conn.prepare(ROW_SELECT)?;
-            stmt.query_map([], read_row)?.collect::<std::result::Result<Vec<_>, _>>()?
+            let rows = stmt.query_map([], read_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
         };
         let mut originals = std::collections::BTreeMap::new();
         for row in rows {

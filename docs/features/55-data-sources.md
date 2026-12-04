@@ -128,6 +128,8 @@ Two gates, both required: `Scope::DbRead` (`db:read` — the twenty-third MCP sc
 
 Row values map deliberately, not by whatever the driver happens to decode: booleans stay booleans; integers and floats become JSON numbers; `NUMERIC`/`DECIMAL` becomes a **string** (a float would round money); timestamps become ISO-8601 strings; `bytea`/`BLOB` becomes base64; JSON columns come back parsed rather than double-encoded. A type nothing here knows how to decode becomes the honest placeholder `"<unsupported type: NAME>"` rather than being guessed at or silently dropped — a dropped key would make a redaction rule targeting that column match nothing without anyone knowing.
 
+SQLite queries, including diagnostic snapshots, limit each TEXT/BLOB and SQLite-encoded row to 1 MiB, SQL text to 64 KiB, columns to 128, expression depth to 64 and function arguments to 32. Each query result has a 4 MiB budget that includes column names, JSON escaping, base64 expansion and conservative per-row/value overhead. Cells are checked before conversion, and exceeding a byte budget returns an error for the entire query. Existing row caps (with `truncated`) and timeouts still apply.
+
 A pool is opened fresh per call rather than cached, so a rotated credential or an edited `[db_sources.…]` block takes effect on the very next call, not after a restart.
 
 ### The built-in `duduclaw_db` registry source
