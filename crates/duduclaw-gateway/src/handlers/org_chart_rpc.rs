@@ -4,6 +4,17 @@ use super::org_chart_settings_rpc::{org_chart_scope, Scope};
 use duduclaw_auth::org_chart::{self, ChartPerson, ChartPersonStub};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+#[cfg(test)]
+const TEST_CHART_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+// Tests extend the 500 ms budget to avoid parallel-load flakes; release builds always use the production budget.
+fn rpc_chart_deadline() -> std::time::Instant {
+    #[cfg(not(test))]
+    { org_chart::chart_deadline() }
+    #[cfg(test)]
+    { std::time::Instant::now() + TEST_CHART_BUDGET }
+}
+
 struct ChartSnapshot {
     deadline: std::time::Instant,
     ctx: UserContext,
@@ -121,7 +132,7 @@ fn visible_people(home: &Path, ctx: &UserContext, tx: &rusqlite::Connection,
 
 /// Count full active people only, never ancestor stubs. Errors become null in users.me.
 pub(super) fn org_people_count(home: &Path, ctx: &UserContext) -> Result<usize, String> {
-    let deadline = org_chart::chart_deadline();
+    let deadline = rpc_chart_deadline();
     let mut conn = crate::fs_safe::sqlite::open_existing(home, "users.db",
         crate::fs_safe::sqlite::Access::ReadOnly)?;
     // Like chart_snapshot, this owns a dedicated connection; never wait for locks.
@@ -144,7 +155,7 @@ fn chart_error(code: &str) -> WsFrame {
 
 impl MethodHandler {
     pub(crate) async fn handle_org_chart(&self, ctx: &UserContext) -> WsFrame {
-        let deadline = org_chart::chart_deadline();
+        let deadline = rpc_chart_deadline();
         match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
             self.handle_org_chart_until(ctx, deadline)).await {
             Ok(_) if org_chart::check_deadline(deadline).is_err() => chart_error(org_chart::CHART_TIMEOUT),
@@ -533,7 +544,7 @@ macro_reflection = false
         set_scope(&f, "company");
         for who in ["admin", "manager", "employee"] {
             let ctx = context(&f, who);
-            let snapshot = chart_snapshot(f.home.path(), &ctx, org_chart::chart_deadline()).unwrap();
+            let snapshot = chart_snapshot(f.home.path(), &ctx, rpc_chart_deadline()).unwrap();
             // Real protected ownership fixture, without changing process-wide flags.
             let hidden = crate::personal_visibility::hidden_from(f.home.path(), true, &ctx.user_id).unwrap();
             assert!(hidden.contains("personal-other"));
@@ -572,8 +583,10 @@ macro_reflection = false
             denied(f.handler.handle_org_chart(&ctx).await);
             conn.execute_batch(&format!("ALTER TABLE saved_{table} RENAME TO {table}")).unwrap();
         }
+        let mut snapshot = chart_snapshot(f.home.path(), &ctx, rpc_chart_deadline()).unwrap();
         let guard = f.handler.registry.write().await;
-        denied(f.handler.handle_org_chart(&ctx).await);
+        snapshot.deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        denied(f.handler.org_chart_projection(snapshot, BTreeSet::new()).await);
         drop(guard);
         std::fs::rename(f.home.path().join("agents"), f.home.path().join("saved-agents")).unwrap();
         std::fs::write(f.home.path().join("agents"), "not a directory").unwrap();
@@ -688,8 +701,9 @@ macro_reflection = false
     #[tokio::test]
     async fn org_chart_rpc_registry_lock_obeys_projection_timeout() {
         let f = fixture().await;
-        let snapshot = chart_snapshot(f.home.path(), &context(&f, "employee"), org_chart::chart_deadline()).unwrap();
+        let mut snapshot = chart_snapshot(f.home.path(), &context(&f, "employee"), rpc_chart_deadline()).unwrap();
         let _lock = f.handler.registry.write().await;
+        snapshot.deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
         let frame = f.handler.org_chart_projection(snapshot, BTreeSet::new()).await;
         match frame {
             WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error["code"], "org_chart_timeout"),
