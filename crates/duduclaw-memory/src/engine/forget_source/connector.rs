@@ -270,7 +270,12 @@ impl SqliteMemoryEngine {
             "SELECT report_json FROM memory_forget_apply_reports WHERE plan_id=?1",
             params![plan_id], |r| r.get(0),
         ).optional().map_err(err)?;
-        json.map(|text| serde_json::from_str(&text).map_err(err)).transpose()
+        json.map(|text| {
+            let mut report: ApplyReport = serde_json::from_str(&text).map_err(err)?;
+            // The durable report precedes checkpoint; expose current database status.
+            report.cleanup_pending = crate::secure_delete::cleanup_pending(&conn)?;
+            Ok(report)
+        }).transpose()
     }
 }
 

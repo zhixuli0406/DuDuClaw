@@ -778,8 +778,7 @@ pub(crate) async fn handle_memory_search_in(
     // Conversation reads also include explicitly stored/imported rows from
     // other people. Do not let their hidden handles affect search results.
     let search = if matches!(scope, ReadScope::Conversation(_)) {
-        memory.search_display_scoped(namespace, query, limit * 4, scope.rows(),
-            duduclaw_redaction::token::text_for_display_search).await
+        memory.search_display_scoped(namespace, query, limit * 4, scope.rows()).await
     } else {
         memory.search_scoped(namespace, query, limit * 4, scope.rows()).await
     };

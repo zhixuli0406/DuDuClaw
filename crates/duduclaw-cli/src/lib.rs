@@ -12378,6 +12378,9 @@ async fn cmd_gdpr_erase(
     // rows are already gone, so the rest must not be skipped); failures are
     // collected and reported together with a non-zero exit at the end.
     let mut failures: Vec<String> = Vec::new();
+    if summary.cleanup_pending {
+        failures.push("已刪除；實體清除尚未完成，稍後會自動重試（下次開啟記憶資料庫或刪除時）".into());
+    }
 
     // R-M3: the person's text must not survive in the review store either —
     // withdraw pending knowledge-review cards that cover an erased row, scrub

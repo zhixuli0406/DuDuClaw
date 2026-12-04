@@ -148,6 +148,8 @@ fn copy_all_tables(conn: &mut Connection) -> Result<(usize, usize), String> {
         insert_pending(&tx, "memories", &cols)?;
         copy_lineage(&tx, "memories")?;
         for id in &new_memory_ids {
+            duduclaw_memory::display_index::sync_row(&tx, id)
+                .map_err(|e| format!("masked memory index: {e}"))?;
             tx.execute(
                 "INSERT INTO memories_fts (content, agent_id, memory_id)
                  SELECT content, agent_id, id FROM main.memories WHERE id = ?1",

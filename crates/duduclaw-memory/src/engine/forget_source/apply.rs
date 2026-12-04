@@ -109,6 +109,7 @@ pub(super) fn apply_locked(
     external: &ExternalInputs,
     started: std::time::Instant,
 ) -> Result<(ApplyOutcome, Option<String>)> {
+    crate::secure_delete::retry_pending(conn)?;
     let Some(plan) = SqliteMemoryEngine::load_plan(conn, plan_id)? else {
         return Ok((ApplyOutcome::NotFound, None));
     };
@@ -131,13 +132,14 @@ pub(super) fn apply_locked(
     engine.hooks.fire_apply(ApplyHookPoint::BeforeBegin)?;
     let prev_secure: i64 = conn
         .query_row("PRAGMA secure_delete", [], |r| r.get(0))
-        .unwrap_or(0);
+        .map_err(e)?;
     conn.execute_batch("PRAGMA secure_delete = ON").map_err(e)?;
     let restore = |conn: &Connection| {
-        let _ = conn.execute_batch(&format!("PRAGMA secure_delete = {prev_secure}"));
+        if crate::secure_delete::cleanup_pending(conn)? { return Ok(()); }
+        crate::secure_delete::restore_secure_delete(conn, prev_secure).map_err(e)
     };
     if let Err(err) = conn.execute_batch("BEGIN IMMEDIATE") {
-        restore(conn);
+        restore(conn)?;
         return Err(e(format!("forget apply could not start: {err}")));
     }
 
@@ -179,6 +181,7 @@ pub(super) fn apply_locked(
             _ => return Ok(Err(combine(reasons))),
         };
         let report = write_apply(engine, conn, &plan, &computed)?;
+        crate::secure_delete::mark_pending(conn)?;
         Ok(Ok(report))
     })();
 
@@ -190,44 +193,28 @@ pub(super) fn apply_locked(
                 .and_then(|()| conn.execute_batch("COMMIT").map_err(e))
             {
                 let _ = conn.execute_batch("ROLLBACK");
-                restore(conn);
+                restore(conn)?;
                 return Err(err);
             }
-            restore(conn);
+            report.cleanup_pending = crate::secure_delete::finalize_erasure(conn)?;
+            if !report.cleanup_pending { restore(conn)?; }
             engine.hooks.fire_apply(ApplyHookPoint::AfterCommit)?;
-            housekeeping(conn);
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             ApplyOutcome::Applied(report)
         }
         Ok(Err(reason)) => {
             let _ = conn.execute_batch("ROLLBACK");
-            restore(conn);
+            restore(conn)?;
             set_status(conn, plan_id, "stale")?;
             return Ok((ApplyOutcome::Stale(reason), None));
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
-            restore(conn);
+            restore(conn)?;
             return Err(err);
         }
     };
     Ok((outcome, Some(doc.agent_id.clone())))
-}
-
-/// Best effort after commit: merge FTS segments and truncate the WAL so the
-/// deleted text leaves the files sooner. Failures are only logged.
-fn housekeeping(conn: &Connection) {
-    for sql in [
-        "INSERT INTO memories_fts(memories_fts) VALUES('optimize')",
-        "INSERT INTO key_facts_fts(key_facts_fts) VALUES('optimize')",
-    ] {
-        if let Err(err) = conn.execute_batch(sql) {
-            warn!("forget apply housekeeping failed: {err}");
-        }
-    }
-    if let Err(err) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
-        warn!("forget apply WAL checkpoint failed: {err}");
-    }
 }
 
 fn load_ids(conn: &Connection, c: &Computed) -> Result<()> {
@@ -263,6 +250,7 @@ fn write_apply(
     let agent = doc.agent_id.as_str();
     let now = format_ts(Utc::now());
     let mut report = ApplyReport {
+        cleanup_pending: true,
         plan_id: plan.plan_id.clone(),
         agent_id: agent.to_string(),
         plan_hash: plan.plan_hash.clone(),
