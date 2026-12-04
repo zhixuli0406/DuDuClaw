@@ -186,7 +186,8 @@ impl AuditEvent {
 pub trait AuditSink: Send + Sync {
     fn emit(&self, event: AuditEvent);
 
-    /// Required audit: sinks without durable acknowledgment fail closed.
+    /// Required audit: sinks without acknowledgment fail closed. File-backed
+    /// managers require durable writes; isolated diagnostics retain records in memory.
     fn emit_required(&self, _event: AuditEvent) -> Result<()> {
         Err(RedactionError::vault("required audit sink unavailable"))
     }
@@ -289,6 +290,29 @@ impl AuditSink for JsonlAuditSink {
     }
 }
 
+/// Ephemeral audit for the path-free diagnostic manager only. Not exported or
+/// selectable through config: file-backed managers must use durable audit.
+#[derive(Default)]
+pub(crate) struct InMemoryAuditSink {
+    records: Mutex<Vec<Value>>,
+}
+
+impl AuditSink for InMemoryAuditSink {
+    fn emit(&self, event: AuditEvent) {
+        // Best-effort events have no acknowledgment; never forward diagnostic
+        // records to tracing, whose subscribers may write to disk.
+        let _ = self.emit_required(event);
+    }
+
+    fn emit_required(&self, event: AuditEvent) -> Result<()> {
+        let record = event.to_record();
+        let mut records = self.records.lock()
+            .map_err(|_| RedactionError::vault("in-memory audit sink unavailable"))?;
+        records.push(record);
+        Ok(())
+    }
+}
+
 /// No-op sink used in tests.
 #[derive(Debug, Default)]
 pub struct NullAuditSink;
@@ -301,6 +325,37 @@ impl AuditSink for NullAuditSink {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn in_memory_manager_audit_retains_required_and_best_effort_records() {
+        let sink = InMemoryAuditSink::default();
+        let token = "<REDACT:EMAIL:abcdef01abcdef01abcdef01abcdef01>";
+        sink.emit(AuditEvent::VaultGc { expired_marked: 1, purged: 0 });
+        sink.emit_required(AuditEvent::RestoreOk {
+            agent_id: "alice".into(), caller: "owner".into(),
+            target: "user_channel".into(), token: token.into(),
+        }).unwrap();
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["event"], "vault_gc");
+        assert_eq!(records[1]["event"], "restore_ok");
+        assert!(records[1]["ts"].is_string());
+        assert_eq!(records[1]["token_digest"].as_str().unwrap().len(), 64);
+        assert!(!serde_json::to_string(&*records).unwrap().contains(token));
+        assert!(InMemoryAuditSink::default().records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn in_memory_manager_audit_fails_closed_when_poisoned() {
+        let sink = InMemoryAuditSink::default();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = sink.records.lock().unwrap();
+            panic!("poison diagnostic audit");
+        });
+        assert!(sink.emit_required(AuditEvent::VaultGc {
+            expired_marked: 0, purged: 0,
+        }).is_err());
+    }
 
     #[test]
     fn jsonl_cross_process_writer_child() {

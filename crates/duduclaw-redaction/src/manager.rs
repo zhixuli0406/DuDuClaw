@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::audit::{AuditSink, JsonlAuditSink, NullAuditSink};
+use crate::audit::{AuditSink, InMemoryAuditSink, JsonlAuditSink, NullAuditSink};
 use crate::config::{Profile, RedactionConfig, SourcePolicy};
 use crate::data_source::{DataSource, registry};
 use crate::egress::{EgressDecision, EgressEvaluator};
@@ -32,7 +32,7 @@ pub struct ManagerPaths {
     pub key_dir: PathBuf,
     /// Path to the SQLite vault file.
     pub vault_db: PathBuf,
-    /// Path to the JSONL audit log file (None = log to tracing only).
+    /// Path to the JSONL audit log file (None = required audit fails closed).
     pub audit_log: Option<PathBuf>,
     /// Path to the force-override flag file.
     pub override_flag: PathBuf,
@@ -189,6 +189,7 @@ impl RedactionManager {
 
     /// Construct a diagnostic manager without filesystem resources. Custom
     /// profiles must already be parsed; identity/NER resources fail closed.
+    /// Audit records are acknowledged in memory only, without tracing output.
     pub fn in_memory(config: RedactionConfig, custom: HashMap<String, Profile>,
         canaries: crate::model_bound::Canaries) -> Result<Self> {
         config.validate()?;
@@ -213,7 +214,7 @@ impl RedactionManager {
             vault.organization_key()?;
         }
         let egress = Arc::new(EgressEvaluator::new(config.tool_egress.clone()));
-        Ok(Self { config, engine, vault, audit: Arc::new(NullAuditSink), egress,
+        Ok(Self { config, engine, vault, audit: Arc::new(InMemoryAuditSink::default()), egress,
             canary_root: None, memory_canaries: canaries,
             paths: ManagerPaths { key_dir: PathBuf::new(), vault_db: PathBuf::new(),
                 audit_log: None, override_flag: PathBuf::new(), identity_people_dir: None, ner_dirs: None } })
@@ -550,12 +551,14 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             // Isolate relative writes without changing the test runner's cwd.
             let dir = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "manager::tests::in_memory_manager_canary_withholds_without_creating_files", "--nocapture"])
                 .env(CHILD, "1")
                 .current_dir(dir.path())
-                .status().unwrap();
-            assert!(status.success());
+                .output().unwrap();
+            assert!(output.status.success(), "child failed: {}\nstdout:\n{}\nstderr:\n{}",
+                output.status, String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr));
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
             return;
         }
@@ -567,7 +570,42 @@ mod tests {
             "alice", Some("diagnostic")).unwrap();
         assert_eq!(out.action, crate::model_bound::ModelBoundAction::Withhold);
         assert_eq!(out.canary.len(), 1);
+        let pipeline = manager.pipeline("alice", Some("diagnostic".into())).unwrap();
+        let original = "memory-only-sentinel@example.invalid";
+        let redacted = pipeline.redact(original,
+            &Source::ToolResult { tool_name: "db_select".into() }).unwrap();
+        assert_ne!(redacted.redacted_text, original);
+        assert_eq!(pipeline.restore(&redacted.redacted_text, &Caller::owner("alice"),
+            RestoreTarget::UserChannel).unwrap(), original);
         assert_eq!(std::fs::read_dir(".").unwrap().count(), 0);
+    }
+
+    #[test]
+    fn in_memory_manager_sink_is_not_used_by_file_backed_managers() {
+        for enabled in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let mut paths = paths(&dir);
+            let audit_path = paths.audit_log.clone().unwrap();
+            if !enabled { paths.audit_log = None; }
+            let manager = RedactionManager::open(cfg_with("general"), paths).unwrap();
+            let pipeline = manager.pipeline("alice", Some("test".into())).unwrap();
+            let original = "file-backed@example.invalid";
+            let redacted = pipeline.redact(original,
+                &Source::ToolResult { tool_name: "db_select".into() }).unwrap();
+            assert_ne!(redacted.redacted_text, original);
+            let checked = manager.check_model_bound(&serde_json::json!({"content":"safe"}),
+                &Source::ToolResult { tool_name: "db_select".into() }, None,
+                "alice", Some("test"));
+            if enabled {
+                checked.unwrap();
+                assert_eq!(pipeline.restore(&redacted.redacted_text, &Caller::owner("alice"),
+                    RestoreTarget::UserChannel).unwrap(), original);
+                assert!(std::fs::read_to_string(audit_path).unwrap().contains("restore_ok"));
+            } else {
+                assert!(checked.unwrap_err().to_string().contains("required audit sink unavailable"));
+                assert!(!audit_path.exists());
+            }
+        }
     }
 
     #[test]

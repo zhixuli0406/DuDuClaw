@@ -165,6 +165,8 @@ max_silence_hours = 12.0
     // The registry requires these typed sections. Reject here rather than
     // booting a gateway that silently omits an invalid employee.
     let agent = toml::from_str::<duduclaw_core::types::AgentConfig>(&agent_text).map_err(|_| failure())?;
+    // Required audit for model checks and restoration stays in this manager's
+    // memory sink. The fixed summary never includes individual audit records.
     let manager = RedactionManager::in_memory(redaction, profiles,
         duduclaw_redaction::model_bound::Canaries { values: canaries.values.clone() }).map_err(|_| failure())?;
     Ok(TrialConfig { config, agent, manager: std::sync::Arc::new(manager), canaries })
