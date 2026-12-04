@@ -78,6 +78,7 @@ mod contract_rpc;
 mod redaction_rpc;
 mod redaction_consistency_rpc;
 mod redaction_keys_rpc;
+mod redaction_leak_test_rpc;
 mod identity_rpc;
 mod inference_rpc;
 mod mcp_keys_rpc;
@@ -862,6 +863,11 @@ impl MethodHandler {
             if let Err(e) = acl::require_role(ctx, role) {
                 return WsFrame::error_response("", &e);
             }
+        }
+
+        // Diagnostic inputs stay in core dispatch, never in extension hooks.
+        if redaction_leak_test_rpc::owns(method) {
+            return boxed_frame(|| self.handle_redaction_leak_test(method, params, ctx)).await;
         }
 
         // Key operations are gateway-owned: extensions cannot bypass step-up.

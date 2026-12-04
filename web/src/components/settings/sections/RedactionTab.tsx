@@ -32,6 +32,7 @@ import {
 import { FieldBlock } from '@/pages/agent-form/form-rows';
 import { ConfirmDialog } from '@/components/settings/controls';
 import { RedactionModelChecksCard } from './RedactionModelChecksCard';
+import { RedactionLeakTestCard } from './RedactionLeakTestCard';
 import { RedactionKeysCard } from './RedactionKeysCard';
 import { RedactionConsistencyCard } from './RedactionConsistencyCard';
 import { RedactionFieldRulesCard } from './RedactionFieldRulesCard';
@@ -423,6 +424,7 @@ export function RedactionTab() {
   return (
     <div className="space-y-6">
       <RedactionModelChecksCard enabled={config.enabled} />
+      <RedactionLeakTestCard />
       <Card>
         <CardContent className="space-y-6">
           {/* Poison banner (canvas screen 7) — fixed at the very top, above the

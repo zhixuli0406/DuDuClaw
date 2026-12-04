@@ -10275,6 +10275,10 @@ export const api = {
     kokoroInstall: () => client.call('voice.kokoro_install') as Promise<{ started: boolean }>,
   },
   redaction: {
+    leakTest: {
+      run: (input: { agent: string; tool: string; args: string[]; user_text: string | null; keep: boolean }, step_up_csrf: number[]) =>
+        client.call('redaction.leak_test.run', { ...input, step_up_csrf }, false, 135000) as Promise<RedactionLeakTestSummary>,
+    },
     canaries: {
       list: () => client.call('redaction.canaries.list') as Promise<{ count: number; ids: string[] }>,
       set: (values: string[]) => client.call('redaction.canaries.set', { values }) as Promise<{ ok: boolean; count: number }>,
@@ -11012,4 +11016,17 @@ export interface DeptGrantEntry {
 export interface DeptGrantOptions {
   departments: { name: string; agent_count: number }[];
   mirror_mismatch_count: number;
+}
+
+export interface RedactionLeakTestSummary {
+  schema_version: number;
+  passed: boolean;
+  requests: number;
+  mappings: number;
+  checks: {
+    canaries_absent: boolean;
+    originals_absent: boolean;
+    residuals_absent: boolean;
+    reply_restored: boolean;
+  };
 }

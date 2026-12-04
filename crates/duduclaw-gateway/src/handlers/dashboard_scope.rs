@@ -39,7 +39,7 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if super::standing_send_rpc::owns(method) {
         return Some(super::standing_send_rpc::minimum_role(method));
     }
-    if super::redaction_keys_rpc::owns(method) {
+    if super::redaction_keys_rpc::owns(method) || super::redaction_leak_test_rpc::owns(method) {
         return Some(UserRole::Admin);
     }
     if method.split('.').take(2).eq(["redaction", "canaries"])
