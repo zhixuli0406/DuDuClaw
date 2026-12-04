@@ -4,6 +4,8 @@ import { renderWithProviders } from '@/test/render';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import en from '@/i18n/en.json';
+import zhTW from '@/i18n/zh-TW.json';
+import jaJP from '@/i18n/ja-JP.json';
 import { useAuthStore } from '@/stores/auth-store';
 import { formatDateTime, resetCompanyTimeZone, useCompanyTimeStore } from '@/lib/company-time';
 
@@ -1151,5 +1153,27 @@ describe('processed execution receipts', () => {
   it.each([undefined, null])('omits the decision time when absent (%s)', decided_at => {
     renderWithProviders(<ApprovalDetailPanel approval={genericApproval({ status: 'approved', decided_at })} onApprove={vi.fn()} onReject={vi.fn()} />);
     expect(screen.queryByText('Decision time')).not.toBeInTheDocument();
+  });
+});
+
+
+describe('redaction leak-test operator approval', () => {
+  it.each([
+    ['en', en], ['zh-TW', zhTW], ['ja-JP', jaJP],
+  ] as const)('renders the kind and approval boundary in %s', (locale, messages) => {
+    const approval: ApprovalItem = {
+      id: 'leak-test-approval', agent_id: 'hr-a', kind: 'redaction_leak_test',
+      summary: 'Isolated redaction test', created_at: new Date().toISOString(), ttl_seconds: 300,
+      payload: { agent: 'hr-a', tool: 'db_select', arguments_digest: 'a'.repeat(64), keep: false },
+    };
+    render(
+      <IntlProvider locale={locale} messages={messages}>
+        <MemoryRouter>
+          <ApprovalDetailPanel approval={approval} onApprove={vi.fn()} onReject={vi.fn()} />
+        </MemoryRouter>
+      </IntlProvider>,
+    );
+    expect(screen.getByText(messages['approvals.kind.redaction_leak_test'])).toBeInTheDocument();
+    expect(screen.getByText(messages['approval.plan.kind.redaction_leak_test'])).toBeInTheDocument();
   });
 });

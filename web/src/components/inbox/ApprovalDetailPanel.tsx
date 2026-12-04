@@ -110,6 +110,7 @@ const DESCRIBED_KINDS = new Set([
   'channel_ingress_admin',
   'responsibility_operator_change',
   'computer_workspace_admin',
+  'redaction_leak_test',
   'agent_file_change',
   'org_change',
 ]);

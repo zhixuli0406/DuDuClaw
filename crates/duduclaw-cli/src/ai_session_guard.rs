@@ -11,7 +11,7 @@
 //! carries none, and operator-only commands fail closed.
 //! This is a first line only — an employee with Bash can unset variables —
 //! so the Bash lane also refuses these commands for employees. Destructive
-//! memory operations additionally need dashboard approval; employee status
+//! memory operations and redaction leak tests additionally need dashboard approval; employee status
 //! and evolution switches remain directly available in an operator's terminal.
 
 /// Variables that mark a DuDuClaw-spawned employee process.
