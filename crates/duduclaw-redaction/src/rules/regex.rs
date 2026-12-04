@@ -65,15 +65,24 @@ impl RegexRule {
         Ok(RegexRule { spec, compiled, has_value_capture, value_starts_at_match, overlap_width })
     }
 
-    fn accepted<'h>(&self, captures: &regex::Captures<'h>, text: &str) -> Option<regex::Match<'h>> {
+    fn accepted<'h>(&self, captures: &regex::Captures<'h>, text: &str,
+        budget: &mut crate::rules::ScanBudget) -> Result<Option<regex::Match<'h>>>
+    {
+        budget.search(1)?;
         let value = if self.has_value_capture { captures.name("v") } else { captures.get(0) };
-        value.filter(|m| {
-            if m.is_empty() { return false; }
-            let before = text.get(..m.start()).and_then(|s| s.chars().next_back());
-            let after = text.get(m.end()..).and_then(|s| s.chars().next());
-            !before.into_iter().chain(after).any(|ch| blocks_boundary(self.spec.boundary, ch))
-                && (self.spec.checksum != Checksum::Luhn || passes_luhn(m.as_str()))
-        })
+        let Some(m) = value.filter(|m| !m.is_empty()) else { return Ok(None); };
+        // Each neighboring Unicode scalar takes at most four bytes to inspect.
+        budget.search(8)?;
+        let before = text.get(..m.start()).and_then(|s| s.chars().next_back());
+        let after = text.get(m.end()..).and_then(|s| s.chars().next());
+        if before.into_iter().chain(after).any(|ch| blocks_boundary(self.spec.boundary, ch)) {
+            return Ok(None);
+        }
+        if self.spec.checksum == Checksum::Luhn {
+            budget.search(m.len())?;
+            if !passes_luhn(m.as_str()) { return Ok(None); }
+        }
+        Ok(Some(m))
     }
 
 }
@@ -143,34 +152,45 @@ impl Rule for RegexRule {
     fn match_text_checked(&self, text: &str, budget: &mut crate::rules::ScanBudget) -> Result<Vec<Match>> {
         let mut matches = Vec::new();
         let mut offset = 0;
+        // Retain the iterator's capture storage and regex engine cache during
+        // ordinary forward scans. Only abandon it when boundary/overlap work
+        // moves the cursor somewhere other than the previous match's end.
+        let mut forward = Some(self.compiled.captures_iter(text));
         loop {
             // Charge the entire suffix before searching, including retries.
             // Keep the original haystack so anchors and capture byte offsets
             // retain their meaning. Every branch advances the cursor.
             budget.search(text.len() - offset)?;
-            let Some(candidate) = self.compiled.captures_at(text, offset) else { break; };
+            let candidate = match forward.as_mut() {
+                Some(captures) => captures.next(),
+                None => self.compiled.captures_at(text, offset),
+            };
+            let Some(candidate) = candidate else { break; };
             budget.candidate()?;
             let whole = candidate.get(0).expect("regex captures include the whole match");
-            if let Some(m) = self.accepted(&candidate, text) {
+            if let Some(m) = self.accepted(&candidate, text, budget)? {
                 matches.push(Match { start: m.start(), end: m.end(), original: m.as_str().to_owned() });
                 offset = whole.end();
                 continue;
             }
             offset = whole.end();
             if self.overlap_width.is_none() { continue; }
-            // Retry short rejected candidates from the next Unicode scalar,
-            // as before the bounded-scan rewrite. Do not spend overlap budget
-            // on starts whose left boundary already makes a match impossible.
-            // This walk is bounded by the pattern's <=256-byte maximum width.
+            // Advance at least one Unicode scalar. When the value starts with
+            // the whole match, skip the entire blocking run, even beyond the
+            // rejected candidate's end. Each step costs work, but impossible
+            // starts do not consume overlap retries or trigger regex searches.
             offset = whole.start();
-            while let Some(ch) = text.get(offset..).and_then(|s| s.chars().next()) {
+            while offset < text.len() {
+                budget.search(4)?;
+                let ch = text.get(offset..).and_then(|s| s.chars().next())
+                    .expect("match offsets and scalar steps are UTF-8 boundaries");
                 offset += ch.len_utf8();
-                if offset >= whole.end() { break; }
                 if !self.value_starts_at_match || !blocks_boundary(self.spec.boundary, ch) {
-                    budget.overlap()?;
                     break;
                 }
             }
+            if offset < whole.end() { budget.overlap()?; }
+            if offset != whole.end() { forward = None; }
         }
         Ok(matches)
     }
@@ -206,6 +226,35 @@ mod tests {
         let error = rule.match_text_checked(&text, &mut crate::rules::ScanBudget::default()).unwrap_err();
         assert!(error.to_string().contains("work budget"));
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn blocked_runs_skip_to_the_next_value_without_exhausting_budget() {
+        for pattern in [r"\d{4}", r"(?P<v>\d{4})"] {
+            let rule = configured(pattern, "boundary = 'digit'");
+            let text = format!("訂單{}。1234。", "１".repeat(32 * 1024));
+            assert_value(&rule, &text, "1234");
+        }
+        let rule = configured(r"[A-Z][12][0-9]{8}", "boundary = 'alnum'");
+        let text = format!("訂單{}。身分證B223456789。", "XA123456789".repeat(4097));
+        assert_value(&rule, &text, "B223456789");
+    }
+
+    #[test]
+    fn boundary_walk_and_luhn_validation_charge_work_budget() {
+        for (pattern, options, text) in [
+            (r"\d{4}", "boundary = 'digit'", "1".repeat(1024)),
+            (r"(?P<v>[0-9]+)", "checksum = 'luhn'", "0".repeat(1024)),
+        ] {
+            let rule = configured(pattern, options);
+            let mut budget = crate::rules::ScanBudget {
+                work: text.len() + text.len() / 2,
+                ..Default::default()
+            };
+            let error = rule.match_text_checked(&text, &mut budget).unwrap_err();
+            assert!(error.to_string().contains("work budget"), "{pattern}");
+            assert!(rule.match_text(&text).is_ok(), "{pattern}");
+        }
     }
 
     #[test]

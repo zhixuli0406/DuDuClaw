@@ -306,15 +306,15 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
     /// Find all matches in `text`. Implementors MAY return overlapping
     /// spans; the engine resolves overlaps globally. Errors must withhold
     /// the input, never fabricate a match or treat an incomplete scan as clean.
-    fn match_text(&self, text: &str) -> crate::error::Result<Vec<Match>>;
-
-    /// Fallible scan used by model-bound paths. Never discard a scan failure.
-    fn match_text_checked(&self, text: &str, budget: &mut ScanBudget) -> crate::error::Result<Vec<Match>> {
-        budget.search(text.len())?;
-        let hits = self.match_text(text)?;
-        for _ in &hits { budget.candidate()?; }
-        Ok(hits)
+    fn match_text(&self, text: &str) -> crate::error::Result<Vec<Match>> {
+        self.match_text_checked(text, &mut ScanBudget::default())
     }
+
+    /// Scan with the payload's shared budget. Implementors must charge work
+    /// before each search and a candidate before allocating each result,
+    /// including its owned original text. Exhaustion must return immediately.
+    /// There is no post-hoc counting fallback: it cannot bound allocations.
+    fn match_text_checked(&self, text: &str, budget: &mut ScanBudget) -> crate::error::Result<Vec<Match>>;
 
     /// Keys preserved while tokenising a selected structured node.
     fn exclude_keys(&self) -> &[String] {
@@ -416,7 +416,7 @@ category = "PERSON"
     }
 }
 
-/// Shared across all regex rules and string leaves in one payload.
+/// Shared across all text rules and string leaves in one payload.
 #[derive(Debug)]
 pub struct ScanBudget {
     work: usize,
