@@ -186,6 +186,13 @@ impl OpenAiCompatProvider {
         self
     }
 
+    /// Supply a transport with explicit proxy/redirect policy (for example,
+    /// a loopback-only diagnostic). Other callers keep the shared client.
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.client = Some(client);
+        self
+    }
+
     /// Override each completion request's deadline, including tool-loop rounds,
     /// without replacing the shared client's connection timeout or pool.
     pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {

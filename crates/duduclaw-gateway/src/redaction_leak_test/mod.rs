@@ -1,19 +1,17 @@
-//! Isolated, operator-only evidence from actual model-bound WebChat requests.
+//! Gateway-owned isolated evidence from actual model-bound tool-loop requests.
 
 pub(crate) mod fake_model;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use duduclaw_core::error::{DuDuClawError, Result};
 use duduclaw_redaction::{ManagerPaths, RedactionConfig, RedactionManager, Source, ToolContext};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::Message;
 
 const PLANTED_VALUES: &[&str] = &["0912345678", "leak-test@example.invalid"];
 const LIMIT: u64 = 16 * 1024 * 1024;
@@ -114,7 +112,7 @@ fn temporary_home() -> Result<tempfile::TempDir> {
 
 // Secret references can escape HOME (OS keychain or an absolute file URI).
 // Encrypted DSNs need the deployment key, which must never be copied. Refuse
-// both rather than asking the spawned gateway to resolve real credentials.
+// both rather than resolving real credentials in the diagnostic.
 fn requires_deployment_secret(value: &toml::Value) -> bool {
     match value {
         toml::Value::String(s) => s.trim().starts_with("secret://"),
@@ -125,44 +123,24 @@ fn requires_deployment_secret(value: &toml::Value) -> bool {
     }
 }
 
-fn prepare_home(source: &Path, home: &Path, agent: &str, base_url: &str, port: u16) -> Result<RedactionConfig> {
+fn prepare_home(source: &Path, home: &Path, agent: &str) -> Result<RedactionConfig> {
     if !duduclaw_core::is_valid_agent_id(agent) { return Err(failure()); }
     let original: toml::Table = toml::from_str(&read_private_source(&source.join("config.toml"))?)
         .map_err(|_| failure())?;
-    let mut config: toml::Table = toml::from_str(&format!(r#"
-[gateway]
-bind = "127.0.0.1"
-port = {port}
-[runtime]
-utility_provider = "openai_compat"
-utility_model = "leak-test-fixture"
-[dashboard]
-local_auto_login = true
-[dispatch]
-enabled = false
-[tick]
-enabled = false
-[proactive]
-enabled = false
-[responsibilities]
-enabled = false
-[[accounts]]
-provider = "openai"
-api_key = "local-leak-test-fixture"
-base_url = "{base_url}"
-"#)).map_err(|_| failure())?;
+    let mut config = toml::Table::new();
     for name in ["redaction", "db_sources", "files"] {
         if let Some(value) = original.get(name) { config.insert(name.into(), value.clone()); }
     }
     if requires_deployment_secret(&toml::Value::Table(config.clone())) { return Err(failure()); }
     let redaction: RedactionConfig = config.get("redaction").cloned().ok_or_else(|| failure())?
         .try_into().map_err(|_| failure())?;
+    if !redaction.enabled { return Err(failure()); }
     // Missing rule resources fail closed; no downloads, real identity records,
     // vaults or keys are copied as a fallback.
     let profiles = home.join("redaction/profiles");
     std::fs::create_dir_all(&profiles).map_err(|_| failure())?;
     for profile in &redaction.profiles {
-        if !duduclaw_gateway::redaction_custom_rules::is_valid_profile_slug(profile) { return Err(failure()); }
+        if !crate::redaction_custom_rules::is_valid_profile_slug(profile) { return Err(failure()); }
         if duduclaw_redaction::profiles::load_builtin(profile).map_err(|_| failure())?.is_none() {
             let file = format!("{profile}.toml");
             write_private(&profiles.join(&file), read_private_source(&source.join("redaction/profiles").join(file))?.as_bytes())?;
@@ -176,6 +154,10 @@ base_url = "{base_url}"
     }
     let original_agent: toml::Table = toml::from_str(&read_private_source(&source.join("agents").join(agent).join("agent.toml"))?)
         .map_err(|_| failure())?;
+    if original_agent.get("redaction").and_then(|value| value.get("enabled"))
+        .is_some_and(|value| value.as_bool() != Some(true)) {
+        return Err(failure());
+    }
     // Preserve data grants and tool gates. Do not inherit channels, account
     // pools, mounts, fallback runtimes, hooks or other credential-bearing data.
     let mut copied: toml::Table = toml::from_str(r#"
@@ -220,91 +202,8 @@ max_silence_hours = 12.0
     Ok(redaction)
 }
 
-struct Gateway(Child);
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        // Stop the whole temporary process group, including stdio MCP children,
-        // before removing their home. Windows falls back to the direct child.
-        #[cfg(unix)]
-        {
-            unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL); }
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn gateway_command(home: &Path, port: u16) -> Result<Command> {
-    let mut command = Command::new(std::env::current_exe().map_err(|_| failure())?);
-    command.arg("run").arg("--yes").env_clear()
-        .env("HOME", home).env("DUDUCLAW_HOME", home)
-        .env("USERPROFILE", home).env("APPDATA", home.join(".config")).env("LOCALAPPDATA", home.join(".local"))
-        .env("DUDUCLAW_BIND", "127.0.0.1").env("DUDUCLAW_PORT", port.to_string())
-        .env("NO_PROXY", "127.0.0.1,localhost,::1").env("no_proxy", "127.0.0.1,localhost,::1")
-        .env("PATH", "/usr/bin:/bin").env("LANG", "C").env("LC_ALL", "C")
-        .current_dir(home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", &root).env("PATH", Path::new(&root).join("System32"));
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    Ok(command)
-}
-
-async fn webchat(home: &Path, gateway: &mut Gateway, port: u16, agent: &str, text: &str) -> Result<String> {
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2)).build().map_err(|_| failure())?;
-    let url = format!("http://127.0.0.1:{port}/api/session/local");
-    let token = loop {
-        if gateway.0.try_wait().map_err(|_| failure())?.is_some() { return Err(failure()); }
-        if let Ok(response) = client.post(&url).header("x-duduclaw-local", "1").json(&json!({})).send().await {
-            if response.status().is_success() {
-                let body: Value = response.json().await.map_err(|_| failure())?;
-                if let Some(token) = body["access_token"].as_str() { break token.to_owned(); }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    // A port chosen before exec can race another local listener. Authenticate
-    // the returned token against THIS temporary gateway's freshly generated
-    // secret before sending any user data, even if that listener answered first.
-    let secret = std::fs::read(home.join("jwt_secret")).map_err(|_| failure())?;
-    duduclaw_auth::JwtConfig::new(&secret).verify_access_token(&token).map_err(|_| failure())?;
-    if gateway.0.try_wait().map_err(|_| failure())?.is_some() { return Err(failure()); }
-    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws/chat"))
-        .await.map_err(|_| failure())?;
-    socket.send(Message::Text(json!({"type":"auth", "token":token}).to_string().into()))
-        .await.map_err(|_| failure())?;
-    let mut sent = false;
-    while let Some(frame) = socket.next().await {
-        let frame = frame.map_err(|_| failure())?;
-        let Message::Text(frame) = frame else { continue; };
-        let frame: Value = serde_json::from_str(&frame).map_err(|_| failure())?;
-        match frame["type"].as_str() {
-            Some("session_info") if !sent => {
-                socket.send(Message::Text(json!({"type":"user_message", "agent":agent,
-                    "content":text, "conv":"redaction-leak-test",
-                    "msg_id":"redaction-leak-test"}).to_string().into())).await.map_err(|_| failure())?;
-                sent = true;
-            }
-            Some("assistant_done") if sent => {
-                return frame["content"].as_str().map(str::to_owned).ok_or_else(|| failure());
-            }
-            Some("error" | "cancelled" | "no_reply" | "turn_consumed") => return Err(failure()),
-            _ => {},
-        }
-    }
-    Err(failure())
-}
-
 #[derive(Default)]
-struct Assertions {
+pub(crate) struct Assertions {
     requests: usize,
     mappings: usize,
     canaries_absent: bool,
@@ -317,20 +216,13 @@ impl Assertions {
         self.requests >= 2 && self.mappings > 0 && self.canaries_absent && self.originals_absent
             && self.residuals_absent && self.reply_restored
     }
-    fn report(&self) -> String {
-        let status = |ok| if ok { "PASS" } else { "FAIL" };
-        // No untrusted strings, identifiers, paths, originals, tokens or error
-        // messages enter this report. Counts give stronger privacy than masking.
-        format!("# Redaction leak-test\n\nResult: {}\n\nValidated requests: {}\nChecked vault mappings: {}\n\n\
-| Assertion | Result |\n| --- | --- |\n\
-| Canaries absent from every request | {} |\n\
-| Temporary vault originals and planted values absent | {} |\n\
-| No enabled-rule residual outside tokens | {} |\n\
-| User reply restored from tool tokens | {} |\n\n\
-Scope: one WebChat turn, openai-compat with a local fake model and copied deployed rules/data grants. \
-Does not verify Claude CLI built-in tools or external channels. No original values are included.\n",
-            status(self.passed()), self.requests, self.mappings, status(self.canaries_absent),
-            status(self.originals_absent), status(self.residuals_absent), status(self.reply_restored))
+    pub(crate) fn summary(&self) -> Value {
+        json!({"schema_version": 1, "passed": self.passed(),
+            "requests": self.requests, "mappings": self.mappings,
+            "checks": {"canaries_absent": self.canaries_absent,
+                "originals_absent": self.originals_absent,
+                "residuals_absent": self.residuals_absent,
+                "reply_restored": self.reply_restored}})
     }
 }
 
@@ -415,231 +307,33 @@ fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, to
     Ok(result)
 }
 
-pub(crate) async fn run(agent: String, tool: String, raw_args: Vec<String>, user_text: Option<String>, out: Option<PathBuf>, keep: bool) -> Result<()> {
-    crate::ai_session_guard::refuse_redaction_leak_test()?;
-    run_in_home(&duduclaw_core::duduclaw_home(), agent, tool, raw_args, user_text, out, keep).await
-}
+mod execution;
+mod readers;
+#[cfg(test)]
+pub(crate) use execution::tests::fixture as test_fixture;
+pub(crate) use execution::{run, validate, Input};
 
-async fn run_in_home(source_home: &Path, agent: String, tool: String, raw_args: Vec<String>, user_text: Option<String>, out: Option<PathBuf>, keep: bool) -> Result<()> {
-    crate::ai_session_guard::refuse_redaction_leak_test()?;
-    // Only the explicitly read-only built-ins; never accept an arbitrary MCP
-    // function, Bash, mutation tool or a prefix/suffix lookalike.
-    if !matches!(tool.as_str(), "db_select" | "db_query" | "csv_read" | "xlsx_read") || (keep && out.is_none()) {
-        return Err(failure());
+// The caller chooses only whether to retain a summary, never a destination.
+pub(crate) fn retain_summary(home: &Path, summary: &Value) -> Result<()> {
+    let directory = home.join("redaction-leak-summaries");
+    match std::fs::symlink_metadata(&directory) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {},
+        Ok(_) => return Err(failure()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+            builder.create(&directory).map_err(|_| failure())?;
+        },
+        Err(_) => return Err(failure()),
     }
-    let args = arguments(&raw_args)?;
-    let source_home = source_home.canonicalize().map_err(|_| failure())?;
-    let cwd = std::env::current_dir().map_err(|_| failure())?;
-    let request = approval_request(&source_home, &cwd, &agent, &tool, &raw_args, &user_text, &out, keep)?;
-    // Before deployment reads, temporary homes, model listeners or reports.
-    // Only fixed gate messages are printed; remote diagnostics never escape.
-    if let Err(message) = duduclaw_gateway::redaction_leak_approval::require_approval(&source_home, &request).await {
-        eprintln!("{message}");
-        eprintln!("redaction leak-test 參數摘要：{}", request.arguments_digest);
-        return Err(failure_reason("dashboard approval required"));
-    }
-    let out = out.map(|path| cwd.join(path));
-    // Keep the report boundary outside the trial: setup, capture and cleanup
-    // failures must also produce a fixed, value-free FAIL report.
-    let outcome = trial(&source_home, &agent, &tool, &args, user_text).await;
-    write_reports(&outcome, out.as_deref(), keep)?;
-    let assertions = outcome?;
-    if assertions.passed() { Ok(()) } else { Err(failure()) }
-}
-
-// Bind raw arguments (including order and spelling), optional values, the
-// deployment home and working directory. Paths must be lossless UTF-8; never
-// let lossy conversion make distinct paths share an approval.
-fn approval_request(home: &Path, cwd: &Path, agent: &str, tool: &str, raw_args: &[String], user_text: &Option<String>, out: &Option<PathBuf>, keep: bool) -> Result<duduclaw_gateway::redaction_leak_approval::Request> {
-    let exact = serde_json::to_string(&(home, cwd, agent, tool, raw_args, user_text, out, keep)).map_err(|_| failure())?;
-    Ok(duduclaw_gateway::redaction_leak_approval::Request {
-        agent: agent.into(), tool: tool.into(), keep,
-        arguments_digest: duduclaw_gateway::approval::operator_cli_gate::digest(&["redaction-leak-test-v1", &exact]),
-    })
-}
-
-// Persist only typed counts and booleans, including setup/evaluation failures.
-// This boundary deliberately cannot receive a request, argument or user text.
-fn write_reports(outcome: &Result<Assertions>, out: Option<&Path>, keep: bool) -> Result<()> {
-    let fallback = Assertions::default();
-    let checks = outcome.as_ref().unwrap_or(&fallback);
-    let report = checks.report();
-    if keep {
-        let mut destination = out.ok_or_else(|| failure())?.as_os_str().to_owned();
-        destination.push(".summary.json");
-        let summary = json!({"schema_version": 1, "passed": checks.passed(),
-            "requests": checks.requests, "mappings": checks.mappings,
-            "checks": {"canaries_absent": checks.canaries_absent,
-                "originals_absent": checks.originals_absent, "residuals_absent": checks.residuals_absent,
-                "reply_restored": checks.reply_restored}});
-        write_private(Path::new(&destination), &serde_json::to_vec(&summary).map_err(|_| failure())?)?;
-    }
-    if let Some(path) = out { write_private(path, report.as_bytes())?; } else { print!("{report}"); }
-    Ok(())
-}
-
-async fn trial(source_home: &Path, agent: &str, tool: &str, args: &Value, user_text: Option<String>) -> Result<Assertions> {
-    // Install signal handlers before a directory containing deployment secrets
-    // exists. Signals received during synchronous setup stay pending until the
-    // cancellable turn, where RAII tears down children and the home.
-    #[cfg(unix)]
-    let mut signals = (
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|_| failure())?,
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_| failure())?,
-    );
-    #[cfg(not(unix))]
-    let mut signals = ();
-    let home = temporary_home()?;
-    let capture_path = home.path().join("requests.jsonl");
-    let model = fake_model::FakeModel::start(vec![
-        fake_model::Step::ToolCall { tool_suffix: tool.into(), arguments: args.clone() },
-        fake_model::Step::EchoTokens,
-    ], &capture_path).await.map_err(|_| failure())?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| failure())?;
-    let port = listener.local_addr().map_err(|_| failure())?.port();
-    let config = prepare_home(source_home, home.path(), agent, &model.base_url(), port)?;
-    let text = format!("{}\n{}", user_text.unwrap_or_else(|| "Run the selected read-only data tool once.".into()), PLANTED_VALUES.join(" "));
-    drop(listener);
-    let mut gateway = Gateway(gateway_command(home.path(), port)?.spawn().map_err(|_| failure())?);
-    let turn = tokio::select! {
-        turn = tokio::time::timeout(Duration::from_secs(120), webchat(home.path(), &mut gateway, port, agent, &text)) => turn.map_err(|_| failure()).and_then(|v| v),
-        _ = wait_for_shutdown(&mut signals) => Err(failure()),
-    };
-    drop(gateway);
-    model.shutdown().await.map_err(|_| failure())?;
-    let capture = read_private_source(&capture_path)?;
-    let evaluation = turn.and_then(|reply| evaluate(home.path(), config, &capture, &reply, tool, args));
-    home.close().map_err(|_| failure())?;
-    evaluation
-}
-
-#[cfg(unix)]
-async fn wait_for_shutdown(
-    signals: &mut (
-        tokio::signal::unix::Signal,
-        tokio::signal::unix::Signal,
-    ),
-) {
-    tokio::select! {
-        _ = signals.0.recv() => {},
-        _ = signals.1.recv() => {},
-    }
-}
-
-#[cfg(not(unix))]
-async fn wait_for_shutdown(_: &mut ()) {
-    let _ = tokio::signal::ctrl_c().await;
+    let name = format!("{}.summary.json", uuid::Uuid::new_v4());
+    write_private(&directory.join(name), &serde_json::to_vec(summary).map_err(|_| failure())?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
-
-    #[test]
-    fn redaction_leak_argument_parsing() {
-        crate::test_support::run_on_big_stack(redaction_leak_argument_parsing_body);
-    }
-
-    fn redaction_leak_argument_parsing_body() {
-        let cli = crate::Cli::try_parse_from(["duduclaw", "redaction", "leak-test",
-            "--agent", "hr-a", "--tool", "db_select", "--arg", "table=candidates",
-            "--arg", "limit=2", "--user-text", "test", "--out", "report.md", "--keep"]).unwrap();
-        let crate::Commands::Ops(crate::OpsCommands::Redaction {
-            command: crate::RedactionCommands::LeakTest { agent, tool, args, user_text, out, keep },
-        }) = cli.command else { panic!("wrong command"); };
-        assert_eq!(agent, "hr-a");
-        assert_eq!(tool, "db_select");
-        assert_eq!(arguments(&args).unwrap(), json!({"table":"candidates", "limit":2}));
-        assert_eq!(user_text.as_deref(), Some("test"));
-        assert_eq!(out, Some(PathBuf::from("report.md")));
-        assert!(keep);
-        for tail in [vec!["--keep"], vec!["--arg", "broken"], vec!["--arg", "=value"]] {
-            let mut argv = vec!["duduclaw", "redaction", "leak-test", "--agent", "hr-a", "--tool", "db_select"];
-            argv.extend(tail);
-            assert!(crate::Cli::try_parse_from(argv).is_err());
-        }
-        assert!(arguments(&["table=a".into(), "table=b".into()]).is_err());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn redaction_leak_refuses_every_ai_session_marker_before_io() {
-        for marker in crate::ai_session_guard::AI_SESSION_ENV_VARS {
-            let _session = crate::ai_session_guard::test_session(&[(*marker, "")]);
-            let error = run("../invalid".into(), "mutation".into(), vec![], None, None, false)
-                .await.unwrap_err().to_string();
-            assert!(error.contains("AI session"));
-        }
-    }
-
-    #[test]
-    fn redaction_leak_approval_binds_every_effective_argument() {
-        let home = Path::new("/deployment");
-        let cwd = Path::new("/reports");
-        let raw = vec!["table=candidates".into(), "limit=2".into()];
-        let text = Some("test".into());
-        let out = Some(PathBuf::from("report.md"));
-        let baseline = approval_request(home, cwd, "hr-a", "db_select", &raw, &text, &out, true).unwrap();
-        let changed = [
-            approval_request(Path::new("/other"), cwd, "hr-a", "db_select", &raw, &text, &out, true),
-            approval_request(home, Path::new("/other"), "hr-a", "db_select", &raw, &text, &out, true),
-            approval_request(home, cwd, "hr-b", "db_select", &raw, &text, &out, true),
-            approval_request(home, cwd, "hr-a", "db_query", &raw, &text, &out, true),
-            approval_request(home, cwd, "hr-a", "db_select", &["table=other".into()], &text, &out, true),
-            approval_request(home, cwd, "hr-a", "db_select", &[raw[1].clone(), raw[0].clone()], &text, &out, true),
-            approval_request(home, cwd, "hr-a", "db_select", &raw, &None, &out, true),
-            approval_request(home, cwd, "hr-a", "db_select", &raw, &Some("changed".into()), &out, true),
-            approval_request(home, cwd, "hr-a", "db_select", &raw, &text, &Some(PathBuf::from("other.md")), true),
-            approval_request(home, cwd, "hr-a", "db_select", &raw, &text, &None, false),
-            approval_request(home, cwd, "hr-a", "db_select", &raw, &text, &out, false),
-        ];
-        for request in changed {
-            assert_ne!(baseline.arguments_digest, request.unwrap().arguments_digest);
-        }
-        let card = serde_json::to_string(&baseline).unwrap();
-        for private in ["candidates", "report.md", "/deployment", "/reports"] {
-            assert!(!card.contains(private));
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn redaction_leak_unreachable_gateway_refuses_before_trial_or_report() {
-        let home = temporary_home().unwrap();
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-        duduclaw_core::ensure_identity_key(home.path()).unwrap();
-        std::fs::write(home.path().join("config.toml"), format!("[gateway]\nport = {port}\n")).unwrap();
-        let out = home.path().join("must-not-exist.md");
-        let result = run_in_home(home.path(), "hr-a".into(), "db_select".into(),
-            vec!["table=candidates".into()], None, Some(out.clone()), true).await;
-        assert!(result.unwrap_err().to_string().contains("dashboard approval required"));
-        assert!(!out.exists());
-        assert!(!home.path().join("must-not-exist.md.summary.json").exists());
-        assert!(!home.path().join("approvals.db").exists(), "CLI must not file or consume approvals locally");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn redaction_leak_missing_approval_files_request_without_running_trial() {
-        let home = temporary_home().unwrap();
-        duduclaw_core::ensure_identity_key(home.path()).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::fs::write(home.path().join("config.toml"), format!("[gateway]\nport = {port}\n")).unwrap();
-        let app = duduclaw_gateway::redaction_leak_approval::router(home.path().to_owned());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
-        });
-        let out = home.path().join("must-not-exist.md");
-        assert!(run_in_home(home.path(), "hr-a".into(), "db_select".into(),
-            vec!["table=candidates".into()], None, Some(out.clone()), true).await.is_err());
-        let broker = duduclaw_gateway::approval::ApprovalBroker::open(home.path()).unwrap();
-        let cards = broker.list_by_kind(duduclaw_gateway::redaction_leak_approval::ACTION_KIND).await.unwrap();
-        assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].status, duduclaw_gateway::approval::ApprovalStatus::Pending);
-        assert!(!out.exists());
-        assert!(!home.path().join("must-not-exist.md.summary.json").exists());
-        server.abort();
-    }
-
     #[test]
     fn redaction_leak_temp_permissions_and_cleanup_on_success_error_and_panic() {
         for outcome in [0, 1, 2] {
@@ -682,19 +376,6 @@ mod tests {
         drop(turn);
         assert!(!path.as_os_str().is_empty());
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn redaction_leak_gateway_environment_is_isolated_and_loopback_only() {
-        let home = temporary_home().unwrap();
-        let command = gateway_command(home.path(), 12345).unwrap();
-        let env: BTreeMap<_, _> = command.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_owned())).collect();
-        assert_eq!(env["HOME"], home.path().as_os_str());
-        assert_eq!(env["DUDUCLAW_HOME"], home.path().as_os_str());
-        assert_eq!(env["DUDUCLAW_BIND"], "127.0.0.1");
-        assert!(!env.contains_key("OPENAI_API_KEY"));
-        assert!(!env.contains_key("HTTPS_PROXY"));
-        assert_eq!(command.get_current_dir(), Some(home.path()));
     }
 
     #[test]
@@ -759,7 +440,7 @@ token = "REAL-SECRET-MUST-NOT-COPY"
 [capabilities]
 db_sources = ["test"]
 "#).unwrap();
-        prepare_home(source.path(), home.path(), "hr-a", "http://127.0.0.1:1234/v1", 12345).unwrap();
+        prepare_home(source.path(), home.path(), "hr-a").unwrap();
         let config = read_private_source(&home.path().join("config.toml")).unwrap();
         let agent = read_private_source(&home.path().join("agents/hr-a/agent.toml")).unwrap();
         assert!(!config.contains("REAL-SECRET"));
@@ -770,9 +451,8 @@ db_sources = ["test"]
         assert!(!home.path().join("redaction/keys").exists());
         assert!(!home.path().join("redaction/vault.db").exists());
         let parsed: toml::Table = toml::from_str(&config).unwrap();
-        assert_eq!(parsed["gateway"]["bind"].as_str(), Some("127.0.0.1"));
-        assert_eq!(parsed["accounts"][0]["base_url"].as_str(), Some("http://127.0.0.1:1234/v1"));
-        assert_eq!(parsed["runtime"]["utility_provider"].as_str(), Some("openai_compat"));
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains_key("db_sources") && parsed.contains_key("redaction"));
         let parsed: duduclaw_core::types::AgentConfig = toml::from_str(&agent).unwrap();
         assert!(!parsed.evolution.enabled);
         assert!(!parsed.heartbeat.enabled);
@@ -780,20 +460,35 @@ db_sources = ["test"]
     }
 
     #[test]
-    fn redaction_leak_reports_never_render_originals_or_diagnostics() {
-        let report = Assertions { requests: 2, mappings: 3, canaries_absent: true,
-            originals_absent: true, residuals_absent: true, reply_restored: true }.report();
-        assert!(report.contains("Result: PASS"));
-        for original in ["王小明", "0912345678", "leak-test@example.invalid", "postgres://secret"] {
-            assert!(!report.contains(original));
+    fn redaction_leak_summary_only_counts_and_booleans() {
+        let summary = Assertions { requests: 2, mappings: 3, canaries_absent: true,
+            originals_absent: true, residuals_absent: true, reply_restored: true }.summary();
+        assert_eq!(summary["passed"], true);
+        assert_eq!(summary["requests"], 2);
+        assert_eq!(summary["mappings"], 3);
+        assert!(summary.as_object().unwrap().values().all(|v| v.is_number() || v.is_boolean() ||
+            v.as_object().is_some_and(|o| o.values().all(Value::is_boolean))));
+        assert_eq!(Assertions::default().summary()["passed"], false);
+    }
+
+    #[test]
+    fn redaction_leak_refuses_disabled_global_or_employee_protection() {
+        for employee in [false, true] {
+            let (source, _data, _) = super::test_fixture();
+            if employee {
+                let path = source.path().join("agents/hr-a/agent.toml");
+                let mut text = std::fs::read_to_string(&path).unwrap();
+                text.push_str("\n[redaction]\nenabled = false\n");
+                std::fs::write(path, text).unwrap();
+            } else {
+                let path = source.path().join("config.toml");
+                let text = std::fs::read_to_string(&path).unwrap().replace("enabled = true", "enabled = false");
+                std::fs::write(path, text).unwrap();
+            }
+            let trial = temporary_home().unwrap();
+            assert!(prepare_home(source.path(), trial.path(), "hr-a").is_err());
+            assert!(!trial.path().join("redaction/vault.db").exists());
         }
-        assert!(!Assertions::default().passed());
-        assert!(Assertions::default().report().contains("Result: FAIL"));
-        let home = temporary_home().unwrap();
-        let out = home.path().join("report.md");
-        write_private(&out, report.as_bytes()).unwrap();
-        assert!(write_private(&out, b"overwrite").is_err());
-        assert_eq!(std::fs::read_to_string(out).unwrap(), report);
     }
 
     #[test]
@@ -835,7 +530,7 @@ db_sources = ["test"]
         let reply = format!("ECHO:{original}");
         let normal = evaluate(home.path(), config.clone(), &capture(second.clone()), &reply, "db_select", &args).unwrap();
         assert!(normal.passed());
-        assert!(!normal.report().contains(original));
+        assert!(!normal.summary().to_string().contains(original));
         let mut leaked = second.clone();
         leaked["metadata"] = json!({"opaque": "CANARY-LEAK-195"});
         let result = evaluate(home.path(), config.clone(), &capture(leaked), &reply, "db_select", &args).unwrap();
@@ -852,9 +547,9 @@ db_sources = ["test"]
         user_leak["metadata"] = json!({"original": original, "arg": "PRIVATE-ARG-TEXT"});
         let forced = evaluate(home.path(), config.clone(), &capture(user_leak), &reply, "db_select", &args);
         assert!(!forced.as_ref().unwrap().passed());
-        write_reports(&forced, Some(&output.path().join("report.md")), true).unwrap();
-        write_reports(&Err(failure()), Some(&output.path().join("failed.md")), true).unwrap();
-        for file in std::fs::read_dir(output.path()).unwrap() {
+        retain_summary(output.path(), &forced.unwrap().summary()).unwrap();
+        retain_summary(output.path(), &Assertions::default().summary()).unwrap();
+        for file in std::fs::read_dir(output.path().join("redaction-leak-summaries")).unwrap() {
             let path = file.unwrap().path();
             assert!(!path.to_string_lossy().ends_with("requests.jsonl"));
             let body = std::fs::read_to_string(path).unwrap();
@@ -862,7 +557,7 @@ db_sources = ["test"]
                 assert!(!body.contains(private));
             }
         }
-        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 4);
+        assert_eq!(std::fs::read_dir(output.path().join("redaction-leak-summaries")).unwrap().count(), 2);
         let mut planted_leak = second.clone();
         planted_leak["metadata"] = json!({"opaque": PLANTED_VALUES[0]});
         let result = evaluate(home.path(), config.clone(), &capture(planted_leak), &reply, "db_select", &args).unwrap();

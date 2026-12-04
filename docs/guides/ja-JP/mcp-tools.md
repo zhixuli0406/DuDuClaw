@@ -683,3 +683,9 @@ Engine モードでは、`odoo_execute` とボタン操作（`odoo_sale_confirm`
 削除が発生した場合、または保持された class セレクターがない場合、ツール結果に検査レポートを付けます。保持ルール数、理由別の削除ルール・宣言数、インライン宣言／SVG 色の削除数、削除したタグと件数、未定義 class 名（最大十件）を返します。class の通知は参考情報で、要素セレクターやインラインスタイルは適用される場合があります。レポートを基に HTML を修正してください。警告がなければ通常の成功メッセージのみを返します。
 
 外部表示では取得した HTML を `<iframe sandbox="" srcdoc>` に入れ、`allow-scripts` と `allow-same-origin` を追加せず、ダッシュボードと同じ制限的な CSP を維持してください。HTML 検査は引き続き HTTPS の `<img>` を許可しますが、ダッシュボードの CSP はそれをブロックします。CSS 検査は sandbox や CSP の代わりにはなりません。
+
+## Dashboard 漏えいテスト
+
+「漏えいテストを実行」は既存の匿名化設定（`/app/system/settings/advanced#redaction`）で Admin のみに表示されます。従業員、読み取り専用ツール、KEY=VALUE 引数、任意の本文を入力し、確認後にパスワード＋TOTP で認証します。`redaction.leak_test.run` は gateway 内で実行され、開始直前に現在の Admin 権限を再確認し、同時実行を拒否します。結果は件数と真偽値だけです。保存を選ぶと gateway が生成した `.summary.json` のみを残し、リクエスト本文は保存しません。`duduclaw redaction leak-test` CLI コマンドと承認一覧の種類は削除されました。条件と範囲は[実リクエストの検証](../../features/ja-JP/55-data-sources.md#実際のモデルリクエストを検証)を参照してください。
+
+これは Dashboard RPC であり MCP ツールではありません。従業員 token とメンバー API キーは使用できません。

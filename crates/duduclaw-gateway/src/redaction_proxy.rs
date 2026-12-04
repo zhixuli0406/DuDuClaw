@@ -661,6 +661,7 @@ pub struct RedactionToolInterceptor {
     manager: Arc<RedactionManager>,
     agent_id: String,
     session_id: String,
+    restore_scopes: Option<Vec<String>>,
 }
 
 impl RedactionToolInterceptor {
@@ -669,7 +670,13 @@ impl RedactionToolInterceptor {
             manager,
             agent_id,
             session_id,
+            restore_scopes: None,
         }
+    }
+    /// Isolated diagnostics cannot inherit the gateway process's env grants.
+    pub(crate) fn without_restore_scopes(mut self) -> Self {
+        self.restore_scopes = Some(Vec::new());
+        self
     }
 }
 
@@ -683,7 +690,7 @@ impl ToolInterceptor for RedactionToolInterceptor {
         // C3: the caller is modelled as the *agent*, never the channel
         // end-user, so Owner-scoped PII is never exfiltrated to a tool.
         let caller =
-            duduclaw_redaction::Caller::agent(self.agent_id.clone(), redaction_scopes_from_env());
+            duduclaw_redaction::Caller::agent(self.agent_id.clone(), self.restore_scopes.clone().unwrap_or_else(redaction_scopes_from_env));
         match self.manager.decide_tool_call_with_context(
             &name,
             &args,

@@ -41,11 +41,13 @@ struct ScriptState {
     steps: VecDeque<Step>,
     capture_path: PathBuf,
     seq: u64,
+    authorization: String,
 }
 
 /// Owns the ephemeral listener. Dropping it also stops the fixture task.
 pub(crate) struct FakeModel {
     address: SocketAddr,
+    api_key: String,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<io::Result<()>>>,
 }
@@ -55,14 +57,20 @@ impl FakeModel {
         if let Some(parent) = capture_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        OpenOptions::new().create(true).append(true).open(capture_path)?;
+        let mut capture = OpenOptions::new();
+        capture.create_new(true).write(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; capture.mode(0o600); }
+        capture.open(capture_path)?;
         // No bind-address argument: callers cannot accidentally expose the fixture.
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
+        let api_key = uuid::Uuid::new_v4().to_string();
         let state = Arc::new(Mutex::new(ScriptState {
             steps: steps.into(),
             capture_path: capture_path.to_owned(),
             seq: 0,
+            authorization: format!("Bearer {api_key}"),
         }));
         let app = Router::new()
             .route("/v1/chat/completions", post(complete))
@@ -74,9 +82,12 @@ impl FakeModel {
                 .with_graceful_shutdown(async { let _ = stopped.await; })
                 .await
         });
-        Ok(Self { address, stop: Some(stop), task: Some(task) })
+        Ok(Self { address, api_key, stop: Some(stop), task: Some(task) })
     }
 
+    pub(crate) fn api_key(&self) -> &str { &self.api_key }
+
+    #[cfg(test)]
     pub(crate) fn address(&self) -> SocketAddr {
         self.address
     }
@@ -89,9 +100,10 @@ impl FakeModel {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(task) = self.task.take() {
+        if let Some(task) = self.task.as_mut() {
             task.await.map_err(io::Error::other)??;
         }
+        self.task.take();
         Ok(())
     }
 }
@@ -119,6 +131,11 @@ async fn complete(
 ) -> Response {
     let parsed = serde_json::from_slice::<Value>(&bytes);
     let mut state = state.lock().await;
+    // Only this in-process harness may advance or inject captured requests.
+    // The random bearer stays in memory, never in copied config or capture.
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(state.authorization.as_str()) {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized fixture request");
+    }
     state.seq += 1;
     let seq = state.seq;
     // Capture before script validation, including malformed JSON. Never persist
@@ -198,7 +215,7 @@ fn render(step: &Step, body: &Value, seq: u64) -> Result<Value, &'static str> {
             let names: Vec<&str> = tools.iter()
                 .filter(|tool| tool.get("type").and_then(Value::as_str) == Some("function"))
                 .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
-                .filter(|name| name.ends_with(tool_suffix.as_str()))
+                .filter(|name| name.rsplit("__").next() == Some(tool_suffix.as_str()))
                 .collect();
             if names.len() != 1 {
                 return Err("tool suffix must match exactly one advertised function");
@@ -303,7 +320,7 @@ mod tests {
             "messages": [
                 {"role": "user", "content": OTHER},
                 {"role": "assistant", "content": "old turn"},
-                {"role": "user", "content": format!("查詢 {MOBILE} 然後 {OTHER}")}
+                {"role": "user", "content": format!("Find {MOBILE} then {OTHER}")}
             ],
             "tools": [{"type": "function", "function": {
                 "name": "mcp__duduclaw__db_select", "parameters": {"type": "object"}
@@ -313,7 +330,7 @@ mod tests {
 
     async fn post(client: &reqwest::Client, model: &FakeModel, body: &Value) -> reqwest::Response {
         client.post(format!("{}/chat/completions", model.base_url()))
-            .bearer_auth("secret-test-key").json(body).send().await.unwrap()
+            .bearer_auth(model.api_key()).json(body).send().await.unwrap()
     }
 
     fn chunks(text: &str) -> Vec<Value> {
@@ -353,7 +370,7 @@ mod tests {
         messages.push(json!({"role": "assistant", "content": null, "tool_calls": [call.clone()]}));
         messages.push(json!({
             "role": "tool", "tool_call_id": call["id"],
-            "content": format!("私人文字不應回顯 {MOBILE} {EMAIL} {MOBILE}")
+            "content": format!("Private text must not be echoed {MOBILE} {EMAIL} {MOBILE}")
         }));
         let response = post(&client, &model, &body).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -367,9 +384,10 @@ mod tests {
             assert_eq!(completion["choices"][0]["message"]["content"], expected);
             assert_eq!(completion["choices"][0]["finish_reason"], "stop");
         }
+        let api_key = model.api_key().to_owned();
         model.shutdown().await.unwrap();
         let text = std::fs::read_to_string(capture).unwrap();
-        assert!(!text.contains("secret-test-key"));
+        assert!(!text.contains(&api_key));
         let records: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0]["seq"], 1);
@@ -429,6 +447,23 @@ mod tests {
         assert_ne!(model.address().port(), 0);
         assert_eq!(model.base_url(), format!("http://127.0.0.1:{}/v1", model.address().port()));
         model.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_model_rejects_unrelated_loopback_callers_without_capturing_body() {
+        let temp = tempfile::tempdir().unwrap();
+        let capture = temp.path().join("requests.jsonl");
+        let model = FakeModel::start(script(), &capture).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for key in ["", "local-leak-test-fixture"] {
+            let response = client.post(format!("{}/chat/completions", model.base_url()))
+                .bearer_auth(key).json(&request(false)).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(std::fs::read_to_string(&capture).unwrap().is_empty());
+        assert_eq!(post(&client, &model, &request(false)).await.status(), StatusCode::OK);
+        model.shutdown().await.unwrap();
+        assert_eq!(std::fs::read_to_string(capture).unwrap().lines().count(), 1);
     }
 
     #[tokio::test]

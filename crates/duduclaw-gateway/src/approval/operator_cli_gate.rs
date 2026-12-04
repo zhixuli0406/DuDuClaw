@@ -117,7 +117,6 @@ pub static OPERATOR_CLI_KINDS: &[&KindSpec] = &[
     &crate::memory_forget_approval::SPEC,
     &crate::computer_workspaces::cli_approval::SPEC,
     &PUBLISHERS_SPEC,
-    &crate::redaction_leak_approval::SPEC,
     &crate::isolation_background::APPROVAL_SPEC,
     &crate::skill_lifecycle::isolated::SPEC,
 ];

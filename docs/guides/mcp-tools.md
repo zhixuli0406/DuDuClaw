@@ -1263,6 +1263,8 @@ grant hides the tool and refuses calls. The handler uses the same predicate and
 rechecks task ownership and status in the question-write transaction.
 
 
-## Operator-only redaction leak test
+## Dashboard redaction leak test
 
-`duduclaw redaction leak-test` is a terminal command, not an MCP tool. It requires a running deployment gateway and a dashboard-only `redaction_leak_test` approval by a current Admin. The first invocation files a request and exits with status 1; after approval, rerun the exact command from the same directory and deployment home within 5 minutes of the request's creation. The gateway binds all arguments, checks the Admin's current identity and consumes the approval once. An unreachable gateway, missing/expired/used approval, changed arguments or an unverifiable response refuses execution before the test starts or a report is written. AI-session environment and shell-hook checks are additional defences, not authorization. See [actual model-request verification](../features/55-data-sources.md#verify-actual-model-requests) for arguments, evidence limits and cleanup.
+**Run leak test** is available only to Admins in the existing redaction settings (`/app/system/settings/advanced#redaction`). Fill in employee, read-only tool, KEY=VALUE arguments and optional user text; confirm the inputs and complete password + TOTP step-up. `redaction.leak_test.run` executes in the gateway, rechecks live Admin authority before starting, rejects concurrent runs and returns only counts/boolean checks. The optional Keep control stores a gateway-named `.summary.json`, never raw captures. The `duduclaw redaction leak-test` CLI command and approval-inbox kind have been removed. See [actual model-request verification](../features/55-data-sources.md#verify-actual-model-requests) for limits and prerequisites.
+
+This is a dashboard RPC, not an MCP tool; no agent token or member API key can invoke it.

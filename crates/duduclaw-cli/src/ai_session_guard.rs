@@ -1,5 +1,5 @@
 //! "Is this process running inside an AI employee's turn?" for operator-only
-//! commands: `redaction leak-test`, `meeting`, `egress-leases`, `memory forget-source`, `memory migrate-namespace`,
+//! commands: `meeting`, `egress-leases`, `memory forget-source`, `memory migrate-namespace`,
 //! `responsibility …` and `agent pause|resume|freeze|unfreeze` (present
 //! even when empty counts), and
 //! `channel-ingress` / `computer-workspaces` (same list, non-empty
@@ -11,7 +11,7 @@
 //! carries none, and operator-only commands fail closed.
 //! This is a first line only — an employee with Bash can unset variables —
 //! so the Bash lane also refuses these commands for employees. Destructive
-//! memory operations and redaction leak tests additionally need dashboard approval; employee status
+//! memory operations additionally need dashboard approval; employee status
 //! and evolution switches remain directly available in an operator's terminal.
 
 /// Variables that mark a DuDuClaw-spawned employee process.
@@ -60,16 +60,6 @@ pub(crate) fn markers_with(is_set: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
 /// The marker variables present in this process.
 pub(crate) fn markers() -> Vec<&'static str> {
     markers_with(&|k| std::env::var_os(k).is_some())
-}
-
-/// Leak tests may read deployment data and must run only in an operator terminal.
-pub(crate) fn refuse_redaction_leak_test() -> duduclaw_core::error::Result<()> {
-    if !command_markers().is_empty() {
-        return Err(duduclaw_core::error::DuDuClawError::Config(
-            "redaction leak-test is unavailable inside an AI session".into(),
-        ));
-    }
-    Ok(())
 }
 
 // Unit tests share process env with unrelated identity tests. Only these

@@ -109,7 +109,6 @@ mod preset_cmd; // WP-6F: `duduclaw preset` — agent preset ("職務組合") CL
 mod isolation_policy_init;
 mod ptc;
 pub mod redaction_verify; // WP2: `duduclaw redaction verify` evidence report
-mod redaction_leak_test; // RM-195 P11/P12: loopback fake model and isolated operator command.
 mod secaudit; // Code security audit MVP: intake + OSS scanner orchestration (`duduclaw secaudit`)
 mod service;
 pub mod weekly_report; // Per-agent weekly usage report
@@ -3772,23 +3771,6 @@ enum SessionCommands {
 
 #[derive(Subcommand)]
 enum RedactionCommands {
-    /// Capture a real WebChat turn using an isolated home and a loopback fake model.
-    LeakTest {
-        #[arg(long)]
-        agent: String,
-        /// Read-only built-in data tool (db_select, db_query, csv_read, xlsx_read).
-        #[arg(long)]
-        tool: String,
-        #[arg(long = "arg", value_name = "KEY=VALUE", value_parser = redaction_leak_test::parse_arg)]
-        args: Vec<String>,
-        #[arg(long)]
-        user_text: Option<String>,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Write only a fixed-schema check summary next to --out; never retain raw requests.
-        #[arg(long, requires = "out")]
-        keep: bool,
-    },
     /// Run a file through the REAL redaction pipeline and emit an evidence
     /// report: every hit (masked original × rule id × token × category), plus
     /// a reversibility check that restores each token and asserts it round-trips.
@@ -4240,23 +4222,6 @@ pub fn entry_point_blocking() {
 
 pub async fn entry_point() {
     let cli = Cli::parse();
-    // Operator-only evidence commands must not initialize the real home's logs,
-    // vault, credentials or persistent CLI overrides.
-    if let Commands::Ops(OpsCommands::Redaction { command: RedactionCommands::LeakTest {
-        agent, tool, args, user_text, out, keep,
-    } }) = &cli.command {
-        if ai_session_guard::refuse_redaction_leak_test().is_err() {
-            eprintln!("redaction leak-test is unavailable inside an AI session");
-            std::process::exit(1);
-        }
-        let result = redaction_leak_test::run(agent.clone(), tool.clone(), args.clone(),
-            user_text.clone(), out.clone(), *keep).await;
-        if result.is_err() {
-            eprintln!("redaction leak-test failed; no sensitive diagnostics are printed");
-            std::process::exit(1);
-        }
-        return;
-    }
     // Import must precede even CLI logging/OTLP and redaction initialization.
     // An explicit import environment never falls through to another command.
     let import_requested = std::env::var_os(duduclaw_gateway::migration_startup::IMPORT_ONLY_ENV).is_some();
@@ -5801,9 +5766,6 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         },
         Commands::Ops(OpsCommands::Audit(_)) => RemovedSpelling::Audit.exit(),
         Commands::Ops(OpsCommands::Redaction { command }) => match command {
-            RedactionCommands::LeakTest { agent, tool, args, user_text, out, keep } => {
-                redaction_leak_test::run(agent, tool, args, user_text, out, keep).await
-            }
             RedactionCommands::Verify {
                 as_deployed,
                 file,
@@ -6994,8 +6956,7 @@ fn agent_file_guard_decision(
                 duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
                 duduclaw_core::HookCaller::Absent => None,
             });
-            command.and_then(|command| duduclaw_core::agent_guard::redaction_leak_test_command_decision(command, caller, true))
-                .unwrap_or_else(|| duduclaw_core::agent_guard::check_powershell_command_in(command, &home, base.as_deref()))
+            duduclaw_core::agent_guard::check_powershell_command_in(command, &home, base.as_deref())
         }
         "Bash" => {
             let Some(command) = envelope
@@ -7028,8 +6989,7 @@ fn agent_file_guard_decision(
                 if !protected.is_allowed() {
                     protected
                 } else {
-                    duduclaw_core::agent_guard::redaction_leak_test_command_decision(command, caller, false)
-                        .or_else(|| bash_reserved_agent_create(command, &home, &caller))
+                    bash_reserved_agent_create(command, &home, &caller)
                         .or_else(|| {
                             duduclaw_core::bash_operator_command_decision(command, &caller, tui_cmd::OPERATOR_COMMANDS)
                         })
@@ -15681,21 +15641,6 @@ mod removed_name_hook_tests {
     }
 
     #[test]
-    fn redaction_leak_test_is_blocked_through_both_hook_lanes() {
-        let h = home_with_trash();
-        for tool in ["Bash", "PowerShell"] {
-            for caller in [agent("ceo"), HookCaller::Untrusted("ceo".into())] {
-                for command in ["duduclaw redaction leak-test", "env -u X duduclaw redaction leak-test",
-                    "'/opt/bin/duduclaw' redaction leak-test", "duduclaw-pro.exe ops redaction leak-test"] {
-                    let envelope = json!({"tool_name":tool,"tool_input":{"command":command}});
-                    let decision = agent_file_guard_decision(tool, &envelope, h.path(), &caller).unwrap();
-                    assert!(!decision.is_allowed(), "{tool}: {command}: {decision:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn bash_responsibility_is_blocked_through_the_hook() {
         let h = home_with_trash();
         let untrusted = HookCaller::Untrusted("ceo".into());
@@ -16281,3 +16226,19 @@ mod third_party_mcp_tests;
 
 #[cfg(test)]
 mod org_sync_reach_tests;
+
+#[cfg(test)]
+mod removed_redaction_leak_test_tests {
+    use super::*;
+
+    #[test]
+    fn redaction_leak_cli_command_is_removed() {
+        crate::test_support::run_on_big_stack(|| {
+            for prefix in [vec!["duduclaw", "redaction"], vec!["duduclaw", "ops", "redaction"]] {
+                let mut args = prefix;
+                args.extend(["leak-test", "--agent", "hr-a", "--tool", "db_select"]);
+                assert!(Cli::try_parse_from(args).is_err());
+            }
+        });
+    }
+}

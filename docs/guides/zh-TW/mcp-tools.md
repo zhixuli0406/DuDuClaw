@@ -662,3 +662,9 @@ ID 也可使用支援的 Google 檔案或資料夾網址。建立時省略 `pare
 有內容被移除，或 class 沒有對應的保留選擇器時，工具結果會附上清理報告：保留的 CSS 規則數、依原因分組的移除規則與宣告、inline 宣告與 SVG 顏色移除數、移除的標籤名稱與次數，以及最多十個沒有定義的 class。class 提示僅供參考，元素選擇器或 inline style 仍可能影響它們。請依報告修改 HTML；沒有警告時維持原本的成功訊息。
 
 外部顯示端只能以 `<iframe sandbox="" srcdoc>` 顯示取得的 HTML，不得加入 `allow-scripts` 或 `allow-same-origin`，並須維持儀表板的限制性 CSP。HTML 清理器仍接受 HTTPS `<img>`，儀表板 CSP 會阻擋這些圖片。CSS 清理不能取代 sandbox 或 CSP。
+
+## Dashboard 洩漏測試
+
+「執行洩漏測試」位於既有去識別化設定頁（`/app/system/settings/advanced#redaction`），只對 Admin 顯示。填入員工、唯讀工具、KEY=VALUE 參數與選填文字，確認後完成密碼＋TOTP 驗證。`redaction.leak_test.run` 由 gateway 執行，開始前重驗目前 Admin 身分、拒絕並行測試，結果只回傳數量與布林檢查。勾選保留時，只保存 gateway 命名的 `.summary.json`，不保存原始請求。`duduclaw redaction leak-test` CLI 指令與待辦核准類型已移除。前置條件與涵蓋範圍見[實際模型請求驗證](../../features/zh-TW/55-data-sources.md#驗證實際模型請求)。
+
+這是 Dashboard RPC，不是 MCP 工具；員工 token 與會員 API 金鑰都無法呼叫。
