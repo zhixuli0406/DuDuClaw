@@ -110,6 +110,11 @@ async fn run_with_reader(source: &Path, input: &Input, reader: &dyn DataReader, 
     let result = duduclaw_llm::run_tool_loop_with_provenance(&provider, request, &guarded, 2,
         duduclaw_llm::ProvenanceConfig::default(), Some(interceptor)).await.map_err(|_| failure())?;
     if !authorized() { return Err(failure()); }
+    // The general tool loop feeds dispatch refusals back to the model and can
+    // still return Ok. A diagnostic requires the selected read to succeed.
+    if result.tool_calls.len() != 1 || !result.tool_calls[0].success {
+        return Err(failure());
+    }
     let reply = manager.pipeline(&input.agent, Some(session.into())).map_err(|_| failure())?
         .restore(&result.response.text(), &duduclaw_redaction::Caller::owner(&input.agent),
             duduclaw_redaction::RestoreTarget::UserChannel).map_err(|_| failure())?;
@@ -137,7 +142,7 @@ pub(crate) mod tests {
         std::fs::write(source.path().join("config.toml"), r#"
 [redaction]
 enabled = true
-profiles = ["general"]
+profiles = ["general", "taiwan_strict"]
 [redaction.sources.user_input]
 mode = "on"
 [redaction.sources.tool_results]
@@ -210,6 +215,32 @@ allowed_tools = ["mcp__duduclaw__*"]
         assert_eq!(homes[0], source.path());
         assert_eq!(std::fs::read_to_string(source.path().join("redaction/vault.db")).unwrap(), "REAL-VAULT-MUST-NOT-OPEN");
         assert_eq!(std::fs::read_to_string(source.path().join("redaction/keys/original.key")).unwrap(), "REAL-KEY-MUST-NOT-READ");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn redaction_leak_harness_reports_uncovered_planted_phone_in_user_message() {
+        let (source, _data, input) = fixture();
+        let config_path = source.path().join("config.toml");
+        let config = std::fs::read_to_string(&config_path).unwrap()
+            .replace("profiles = [\"general\", \"taiwan_strict\"]", "profiles = [\"general\"]");
+        std::fs::write(config_path, config).unwrap();
+        let trial = prepare_config(source.path(), &input.agent).unwrap();
+        let text = format!("{}\n{}", input.user_text.as_deref().unwrap(), PLANTED_VALUES.join(" "));
+        let user_message = crate::redaction_sources::redact_text(Some(&trial.manager), &input.agent,
+            Some("redaction-leak-test"), &text,
+            &Source::UserChannelInput { channel_id: "webchat".into(), authority: None }).unwrap();
+        // General covers email, but has no Taiwan mobile rule. Keep the full
+        // request assertion strict: a missing rule must remain a failed trial.
+        assert!(user_message.contains(PLANTED_VALUES[0]));
+        assert!(!user_message.contains(PLANTED_VALUES[1]));
+        let reader = FixtureReader { homes: Mutex::new(Vec::new()) };
+        let checks = run_with_reader(source.path(), &input, &reader, &|| true).await.unwrap();
+        assert_eq!(checks.requests, 2);
+        assert_eq!(checks.mappings, 2);
+        assert!(!checks.originals_absent);
+        assert!(checks.residuals_absent);
+        assert!(!checks.passed());
     }
 
     #[tokio::test]

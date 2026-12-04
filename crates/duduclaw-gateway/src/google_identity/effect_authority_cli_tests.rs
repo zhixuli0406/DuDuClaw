@@ -344,7 +344,8 @@ impl Composed {
             }
         );
         assert_eq!(record.agent_id, "bot");
-        assert_eq!(record.payload["arguments"]["message_id"], ALIAS);
+        assert_eq!(record.payload["arguments"]["message_id"], "〔已遮蔽·EMAIL〕");
+        assert!(!record.payload.to_string().contains(ALIAS));
         assert!(!record.payload.to_string().contains(ORIGINAL_ID));
         assert!(
             !record

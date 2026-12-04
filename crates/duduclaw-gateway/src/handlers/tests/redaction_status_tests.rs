@@ -41,10 +41,18 @@ async fn redaction_status_admin_controls_summary_and_live_identity() {
     let manager = Arc::new(duduclaw_redaction::RedactionManager::open(cfg,
         duduclaw_redaction::ManagerPaths::under_home(home.path())).unwrap());
     handler.swap_redaction_manager(Some(manager.clone())).await;
-    assert!(crate::redaction_sources::redact_text(Some(&manager), "a", Some("s"), "fake-canary",
-        &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into(), authority: None }).is_err());
+    assert_eq!(crate::redaction_sources::redact_text(Some(&manager), "a", Some("s"), "fake-canary",
+        &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into(), authority: None }).unwrap(),
+        duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER);
     let summary = payload(handler.handle("redaction.model_checks.summary", json!({}), &admin).await);
     assert_eq!(summary["last_24_hours"]["canary"], 1);
+    assert_eq!(summary["banner"]["active"], false);
+    // User input is withheld locally. Only tool-result canaries create the
+    // global incident that an administrator can acknowledge.
+    assert!(crate::redaction_sources::redact_text(Some(&manager), "a", Some("s"), "fake-canary",
+        &duduclaw_redaction::Source::ToolResult { tool_name: "db_select".into() }).is_err());
+    let summary = payload(handler.handle("redaction.model_checks.summary", json!({}), &admin).await);
+    assert_eq!(summary["last_24_hours"]["canary"], 2);
     assert_eq!(summary["banner"]["active"], true);
     payload(handler.handle("redaction.canaries.acknowledge", json!({"incident_id":summary["banner"]["incident_id"]}), &admin).await);
     assert_eq!(payload(handler.handle("redaction.model_checks.summary", json!({}), &admin).await)["banner"]["active"], false);

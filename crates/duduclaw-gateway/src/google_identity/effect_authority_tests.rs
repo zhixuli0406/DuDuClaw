@@ -1990,26 +1990,33 @@ async fn d1_invalid_args_and_missing_owned_fixture_never_resolve_material() {
 #[tokio::test]
 async fn d1_cancellation_drops_the_only_effect_lease_without_a_detached_sender() {
     let f = d1_fixture(false);
-    let wire = d1_wire(|_, _| D1Reply {
-        status: 200,
-        body: "{}".into(),
-        location: None,
-        delay_ms: 10000,
-        disconnect: false,
+    let received = Arc::new(tokio::sync::Notify::new());
+    let signal = received.clone();
+    let wire = d1_wire(move |_, _| {
+        signal.notify_one();
+        D1Reply {
+            status: 200,
+            body: "{}".into(),
+            location: None,
+            delay_ms: 10000,
+            disconnect: false,
+        }
     })
     .await;
     let _fixture =
         crate::google_workspace::native_call::testing::install(f.home.path(), &wire.endpoint);
     let args = serde_json::json!({"message_id":"abc"});
     let pending = d1_pending(&f, "gmail_read", &args);
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            pending.execute_native(args)
-        )
-        .await
-        .is_err()
-    );
+    let mut execution = Box::pin(pending.execute_native(args));
+    // Cancel only after the owned wire has received the request. Startup and
+    // authority validation can exceed 200 ms without any effect being sent.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            _ = received.notified() => {},
+            _ = &mut execution => panic!("native call ended before cancellation"),
+        }
+    }).await.expect("native request did not reach the owned wire");
+    drop(execution);
     assert_eq!(wire.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     let lease = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -2019,6 +2026,7 @@ async fn d1_cancellation_drops_the_only_effect_lease_without_a_detached_sender()
     .unwrap()
     .unwrap();
     drop(lease);
+    assert_eq!(wire.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(crate::google_workspace::native_call::testing::observations(f.home.path()).is_empty());
 }
 
