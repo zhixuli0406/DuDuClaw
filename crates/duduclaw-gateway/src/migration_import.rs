@@ -561,12 +561,60 @@ mod tests {
         assert!(resumed.materialization.begin(&grant,&record,&changed).is_err());
     }
 
+    // The source's projection is untrusted, even if its schema and ready flag are valid.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_import_memory_reprojects_tampered_source_display_index() {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        {
+            let conn = Connection::open(source.path()).unwrap();
+            conn.execute_batch(include_str!("../../duduclaw-import/src/memory-v187.sql")).unwrap();
+            conn.execute_batch("INSERT INTO memories(id,agent_id,content,timestamp)
+                VALUES('m','sales','Locally derived memory','2026-12-05T00:00:00Z');
+                INSERT INTO memories_display(memory_id,masked_text) VALUES('m','forgedprojectionneedle zx');
+                DELETE FROM memories_display_dirty;
+                INSERT INTO memories_display_dirty VALUES('forged-dirty-id');
+                UPDATE memories_display_state SET ready=1;").unwrap();
+        }
+        let request = duduclaw_import::ImportRequest {
+            version:1, migration_id:RequestId([1;16]), employee:Some(EmployeeId([2;16])),
+            source_id:"memory".into(), kind:duduclaw_import::SourceKind::MemorySqlite,
+            title:String::new(), legacy_agent:Some("sales".into()), has_wal:false, blob_handle:None,
+        };
+        let mut bytes = Vec::new();
+        let records = duduclaw_import::import(&request, std::fs::File::open(source.path()).unwrap(), None, &mut bytes).unwrap();
+        assert_eq!(records, 1);
+        let stream = std::str::from_utf8(&bytes).unwrap();
+        assert!(!stream.contains("forged"));
+        let grant = ImportGrant {
+            migration_id:request.migration_id, employee:request.employee, source_id:request.source_id,
+            class:ContentClass::Memory, stream_bytes:bytes.len() as u64, records,
+            stream_sha256:Sha256Digest(Sha256::digest(&bytes).into()),
+        };
+        let staged = StagedImport::receive(grant.clone(), bytes.as_slice(), true).unwrap();
+        let gate = Gate(grant);
+        let home = tempfile::tempdir().unwrap();
+        let mut writer = GatewayImportWriter::open(home.path(), &gate).unwrap();
+        writer.apply(&staged, &gate).await.unwrap();
+        {
+            let conn = writer.memory.conn_for_maintenance().await;
+            let projected: Vec<String> = conn.prepare("SELECT masked_text FROM memories_display").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!(projected, vec!["locally derived memory".to_owned()]);
+            assert_eq!(conn.query_row("SELECT count(*) FROM memories_display_dirty", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        }
+        assert_eq!(writer.memory.search_display("sales", "derived", 10).await.unwrap().len(), 1);
+        for query in ["forgedprojectionneedle", "zx"] {
+            assert!(writer.memory.search_display("sales", query, 10).await.unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn migration_import_schema_catalog_matches_fresh_memory_engine() {
         let engine=SqliteMemoryEngine::in_memory().unwrap();let actual=engine.conn_for_maintenance().await;
         let expected=Connection::open_in_memory().unwrap();
-        // A fresh engine is the newest known catalog; memory-v1793.sql pins the older release.
-        expected.execute_batch(include_str!("../../duduclaw-import/src/memory-v180.sql")).unwrap();
+        // A fresh v1.87 engine includes local display/erasure tables; older catalogs stay pinned.
+        expected.execute_batch(include_str!("../../duduclaw-import/src/memory-v187.sql")).unwrap();
         fn schema(conn:&Connection)->Vec<(String,String,String,Option<String>)> {
             conn.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name,sql").unwrap()
                 .query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().map(Result::unwrap).collect()

@@ -583,6 +583,8 @@ macro_reflection = false
             denied(f.handler.handle_org_chart(&ctx).await);
             conn.execute_batch(&format!("ALTER TABLE saved_{table} RENAME TO {table}")).unwrap();
         }
+        // Suspension invalidated the earlier credential epoch; test the registry timeout with a live caller.
+        let ctx = context(&f, "employee");
         let mut snapshot = chart_snapshot(f.home.path(), &ctx, rpc_chart_deadline()).unwrap();
         let guard = f.handler.registry.write().await;
         snapshot.deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);

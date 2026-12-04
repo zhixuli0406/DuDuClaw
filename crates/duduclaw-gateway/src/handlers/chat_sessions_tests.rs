@@ -525,6 +525,7 @@ async fn process_history_rpc_bad_json_preserves_row_and_valid_process_is_project
     assert!(body["messages"].as_array().unwrap().iter().all(|r| r.get("process").is_none()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn process_history_personal_employee_gate_refuses_whole_transcript() {
     let f = fixture(false).await;

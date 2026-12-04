@@ -47,7 +47,7 @@ Supported source versions: `sessions.db`, `tasks.db`, `cron_tasks.db`, `memory.d
 and `approvals.db` are accepted from **v1.79.3** and **v1.80.x** (1.80.0/1.80.1 share
 one catalog). Each version has its own pinned catalog (`session-v1793.sql` / `session-v180.sql`,
 `tasks-v1793.sql` / `tasks-v180.sql`, `cron-v1793.sql` / `cron-v180.sql`,
-`memory-v1793.sql` / `memory-v180.sql`, `approvals-v1793.sql` / `approvals-v180.sql`) and its
+`memory-v1793.sql` / `memory-v180.sql` / `memory-v187.sql`, `approvals-v1793.sql` / `approvals-v180.sql`) and its
 own column mapping (`src/catalog.rs` detects the version). Detection is exact: the
 source's whole `sqlite_schema` must equal one catalog row for row (sessions also
 with the exact reviewed `channel_settings` extension); the closest catalog is used
@@ -144,11 +144,16 @@ addresses included) are local diagnostics, not authority: they are not imported.
 A fingerprint is never evidence of authority in the new installation: every key that is not
 deleted becomes a `Connector` re-issue obligation named `mcp_key:<name>` with
 `requires_reentry`; only `name` and `deleted_at` are authorized for reading.
-`memory-v180.sql` is reproducible from the reviewed fresh engine SQL with
+`memory-v187.sql` additionally accepts the v1.87 masked display index and FTS erasure state;
+the v1.79.3 and v1.80 catalogs remain accepted and unchanged. The v1.87 catalog
+is reproducible from the reviewed fresh engine SQL with
 `scripts/capture_memory_schema.py` (and `approvals-v181.sql` with
 `scripts/capture_approval_schema.py`); the gateway regression tests compare these
 fixtures against an actual fresh `SqliteMemoryEngine` / `ApprovalStore`. Memory emits only live,
-non-quarantined memory text and key-fact text, never old trust or provenance. No best-effort schema guessing is performed.
+non-quarantined memory text and key-fact text, never old trust or provenance.
+Display projections, dirty queues and readiness state are never copied: the target
+engine derives its own masked display text and search index from imported content.
+FTS shadow rows are authorized only during SQLite integrity checks, not content extraction. No best-effort schema guessing is performed.
 
 Records are provisional until exit succeeds: a consumer must stage the complete
 stream before publishing, and discard it if a later row fails validation.
