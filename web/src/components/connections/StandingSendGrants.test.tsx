@@ -46,7 +46,7 @@ describe('standing mail grant management', () => {
     renderWithProviders(<StandingSendGrants />);
     await userEvent.click(await screen.findByRole('button', { name: 'Revoke' }));
     expect(api.standingSend.revoke).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus());
     vi.mocked(api.standingSend.list).mockResolvedValue({ enabled: true, readable: true, grants: [{ ...grant, state: 'revoked' }] });
     await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revoke' }));
     await screen.findByText('Revoked');
@@ -56,7 +56,7 @@ describe('standing mail grant management', () => {
     renderWithProviders(<StandingSendGrants admin />);
     await userEvent.click(await screen.findByRole('button', { name: 'Revoke all' }));
     const dialog = within(screen.getByRole('dialog'));
-    expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await waitFor(() => expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveFocus());
     expect(dialog.getByRole('button', { name: 'Revoke all' })).toBeDisabled();
     await userEvent.type(dialog.getByRole('textbox'), 'Revoke all');
     await userEvent.click(dialog.getByRole('button', { name: 'Revoke all' }));
