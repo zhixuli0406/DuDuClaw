@@ -71,13 +71,13 @@ impl MethodHandler {
         let mut engine = match SqliteMemoryEngine::new(&db_path) {
             Ok(e) => e,
             Err(e) => {
-                return WsFrame::error_response("", &format!("Failed to open memory db: {e}"));
+                return super::search_rpc::memory_search_error(agent_id, &e);
             }
         };
         // D3 wiring: config-driven graph seeding weights (default ⇒ unchanged).
         engine.retrieval_weights = self.memory_retrieval_weights();
 
-        match engine.search_display(agent_id, query, limit, duduclaw_redaction::token::text_for_display_search).await {
+        match engine.search_display(agent_id, query, limit).await {
             Ok(entries) => {
                 // WP15: same split as `memory.browse` so a search never drops
                 // the user back into a telemetry-flooded list. Search already
@@ -94,7 +94,7 @@ impl MethodHandler {
                     }),
                 )
             }
-            Err(e) => WsFrame::error_response("", &format!("Memory search failed: {e}")),
+            Err(e) => super::search_rpc::memory_search_error(agent_id, &e),
         }
     }
 

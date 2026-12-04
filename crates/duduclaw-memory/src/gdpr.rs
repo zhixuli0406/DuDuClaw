@@ -86,6 +86,8 @@ const ARCHIVE_CONTACT_MATCH: &str = "agent_id = ?1 AND content LIKE ?2 ESCAPE '\
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GdprEraseSummary {
     pub contact: String,
+    /// Rows are deleted, but physical cleanup must still be retried.
+    pub cleanup_pending: bool,
     pub memories_deleted: u64,
     pub key_facts_deleted: u64,
     /// Decay/forget archive copies removed from `memories_archive`.
@@ -247,6 +249,7 @@ pub async fn gdpr_erase(
 ) -> Result<GdprEraseSummary> {
     let contact = validate_contact(contact)?;
     let conn = engine.conn_for_maintenance().await;
+    crate::secure_delete::retry_pending(&conn)?;
     let like = format!("%{}%", like_escape(contact));
 
     // Collect the exact ids/rowids first so the FTS delete and the base-table
@@ -295,6 +298,10 @@ pub async fn gdpr_erase(
         None
     };
 
+    let previous_secure: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+    conn.pragma_update(None, "secure_delete", "ON")
+        .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
     let txn: std::result::Result<(u64, u64, u64), String> = (|| {
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("BEGIN failed: {e}"))?;
@@ -405,6 +412,7 @@ pub async fn gdpr_erase(
                 )
             })
             .map_err(|e| format!("tombstone insert failed: {e}"))?;
+            crate::display_index::sync_row(&conn, &tid).map_err(|e| e.to_string())?;
             conn.execute(
                 "INSERT INTO memories_fts (content, agent_id, memory_id) VALUES (?1, ?2, ?3)",
                 rusqlite::params![content, agent_id, tid],
@@ -412,10 +420,23 @@ pub async fn gdpr_erase(
             .map_err(|e| format!("tombstone fts insert failed: {e}"))?;
         }
 
+        crate::secure_delete::mark_pending(&conn).map_err(|e| e.to_string())?;
         conn.execute_batch("COMMIT")
             .map_err(|e| format!("COMMIT failed: {e}"))?;
         Ok((mem_deleted, kf_deleted, arch_deleted))
     })();
+
+    if txn.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    let cleanup_pending = if txn.is_ok() {
+        crate::secure_delete::finalize_erasure(&conn)?
+    } else {
+        crate::secure_delete::cleanup_pending(&conn)?
+    };
+    if !cleanup_pending {
+        crate::secure_delete::restore_secure_delete(&conn, previous_secure)?;
+    }
 
     match txn {
         Ok((memories_deleted, key_facts_deleted, archived_memories_deleted)) => {
@@ -431,6 +452,7 @@ pub async fn gdpr_erase(
             erased_memory_ids.extend(archive_ids.into_iter().filter(|id| !live.contains(id)));
             Ok(GdprEraseSummary {
                 contact: contact.to_string(),
+                cleanup_pending,
                 memories_deleted,
                 key_facts_deleted,
                 archived_memories_deleted,
@@ -438,10 +460,7 @@ pub async fn gdpr_erase(
                 erased_memory_ids,
             })
         }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(DuDuClawError::Memory(format!("gdpr erase failed: {e}")))
-        }
+        Err(e) => Err(DuDuClawError::Memory(format!("gdpr erase failed: {e}"))),
     }
 }
 

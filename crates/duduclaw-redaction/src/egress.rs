@@ -365,20 +365,9 @@ pub(crate) fn collect_tokens(v: &Value) -> Vec<Token> {
 /// Visit every `<REDACT:...>` substring in a string and yield parsed
 /// [`Token`]s. Unparseable matches are ignored.
 fn extract_tokens_from_str(s: &str) -> Vec<Token> {
-    let mut out = Vec::new();
-    let mut rest = s;
-    while let Some(start) = rest.find(crate::token::TOKEN_PREFIX) {
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(crate::token::TOKEN_SUFFIX) else {
-            break;
-        };
-        let candidate = &from[..end_rel + crate::token::TOKEN_SUFFIX.len()];
-        if let Some(tok) = Token::parse(candidate) {
-            out.push(tok);
-        }
-        rest = &from[end_rel + crate::token::TOKEN_SUFFIX.len()..];
-    }
-    out
+    duduclaw_core::redaction_text::token_spans(s)
+        .map(|(range, _, _)| Token::parse(s.get(range).expect("scanner boundary"))
+            .expect("shared scanner emits canonical tokens")).collect()
 }
 
 /// In-place substitution. `replace_fn` is called for every parseable
@@ -407,27 +396,10 @@ fn substitute_tokens(v: &mut Value, replace_fn: &mut dyn FnMut(&Token) -> Option
 }
 
 fn replace_in_str(s: &str, replace_fn: &mut dyn FnMut(&Token) -> Option<String>) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find(crate::token::TOKEN_PREFIX) {
-        out.push_str(&rest[..start]);
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(crate::token::TOKEN_SUFFIX) else {
-            out.push_str(from);
-            return out;
-        };
-        let candidate = &from[..end_rel + crate::token::TOKEN_SUFFIX.len()];
-        match Token::parse(candidate) {
-            Some(tok) => match replace_fn(&tok) {
-                Some(plain) => out.push_str(&plain),
-                None => out.push_str(candidate),
-            },
-            None => out.push_str(candidate),
-        }
-        rest = &from[end_rel + crate::token::TOKEN_SUFFIX.len()..];
-    }
-    out.push_str(rest);
-    out
+    crate::pipeline::rewrite_tokens(s, |tok| match replace_fn(tok) {
+        Some(plain) => crate::pipeline::TokenAction::Replace(plain),
+        None => crate::pipeline::TokenAction::Keep,
+    })
 }
 
 /// Value-free shape for query audit records, including denials before restore.
@@ -445,6 +417,15 @@ pub fn argument_structure(args: &Value) -> Value {
     walk(args, &mut counts);
     serde_json::json!({"field_count":counts[0],"array_count":counts[1],"item_count":counts[2],
         "string_count":counts[3],"scalar_count":counts[4],"token_count":collect_tokens(args).len()})
+}
+
+#[cfg(test)]
+#[test]
+fn nested_tokens_are_collected_and_substituted() {
+    let token = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
+    let nested = format!("<REDACT:OUTER:{token}>");
+    assert_eq!(extract_tokens_from_str(&nested).len(), 1);
+    assert_eq!(replace_in_str(&nested, &mut |_| Some("restored".into())), "<REDACT:OUTER:restored>");
 }
 
 #[cfg(test)]

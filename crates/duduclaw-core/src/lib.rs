@@ -1687,3 +1687,6 @@ pub mod authority_coordinator;
 pub mod trusted_home;
 
 pub mod prepared_prompt;
+
+/// Vault-free redaction token grammar and display-search projection.
+pub mod redaction_text;

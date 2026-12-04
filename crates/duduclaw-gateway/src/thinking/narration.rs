@@ -48,19 +48,7 @@ fn read_table(path: &Path) -> Result<toml::Table, ()> {
 /// Use the owner's plain placeholder for vault tokens, without any lookup.
 /// The shared sanitizer still applies rule-engine and secret masking next.
 fn mask_tokens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for part in text.split_inclusive('>') {
-        if let Some((before, tail)) = part.rsplit_once(duduclaw_redaction::token::TOKEN_PREFIX) {
-            let candidate = format!("{}{tail}", duduclaw_redaction::token::TOKEN_PREFIX);
-            if duduclaw_redaction::token::Token::parse(&candidate).is_some() {
-                out.push_str(before);
-                out.push_str("〔已遮蔽〕");
-                continue;
-            }
-        }
-        out.push_str(part);
-    }
-    out
+    duduclaw_core::redaction_text::rewrite_tokens(text, |_, _, _| "〔已遮蔽〕".into())
 }
 
 pub(super) fn load_rules(home: &Path, agent_id: &str) -> Result<DisplayRules, ()> {

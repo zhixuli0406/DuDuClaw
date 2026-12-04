@@ -640,6 +640,7 @@ impl SqliteMemoryEngine {
             .map_err(|e| DuDuClawError::Memory(format!("busy_timeout: {e}")))?;
         Self::enable_wal(&conn, db_path);
         Self::init_tables(&conn)?;
+        crate::display_index::initialize(&conn)?;
         // F6fb item 2: every write carrying a label goes through the gate.
         crate::label_gate::install_on_engine(&conn).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         info!(?db_path, "SQLite memory engine initialised");
@@ -666,6 +667,7 @@ impl SqliteMemoryEngine {
         let conn =
             Connection::open_in_memory().map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         Self::init_tables(&conn)?;
+        crate::display_index::initialize(&conn)?;
         crate::label_gate::install_on_engine(&conn).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         info!("SQLite in-memory memory engine initialised");
         Ok(Self {
@@ -1695,8 +1697,8 @@ impl SqliteMemoryEngine {
     /// revised row until the next full re-index. Playbook selection never
     /// goes through FTS (`list_valid_by_source_event` reads the `memories`
     /// table directly), so this has no effect on playbook injection — it
-    /// only matters for an operator manually searching memory and finding an
-    /// outdated snippet for a revised entry. Returns `Ok(true)` when a row
+    /// only affects those raw search APIs. The masked display index is refreshed
+    /// in the same transaction as this update. Returns `Ok(true)` when a row
     /// was updated, `Ok(false)` when the id does not exist or belongs to
     /// another agent.
     pub async fn update_content(
@@ -1708,12 +1710,13 @@ impl SqliteMemoryEngine {
         let conn = self.conn.lock().await;
         crate::isolation_io::verify()?;
         let n = Self::in_immediate_txn(&conn, || {
-            conn
-            .execute(
+            let n = conn.execute(
                 "UPDATE memories SET content = ?1 WHERE id = ?2 AND agent_id = ?3",
                 params![duduclaw_security::credential_detect::mask(content), memory_id, agent_id],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            if n > 0 { crate::display_index::sync_row(&conn, memory_id)?; }
+            Ok(n)
         })?;
         Ok(n > 0)
     }
@@ -2710,6 +2713,7 @@ impl SqliteMemoryEngine {
         )
         .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
 
+        crate::display_index::sync_row(conn, &entry.id)?;
         crate::lineage::db::insert_origins(
             conn,
             crate::lineage::db::STORE_MEMORIES,
@@ -4402,63 +4406,6 @@ impl SqliteMemoryEngine {
         }))
     }
 
-    /// Human-facing lexical search. Project every eligible row BEFORE matching
-    /// or limiting, so raw FTS rank, graph seeds and hidden matches cannot affect
-    /// results. One finite table scan; no query-dependent candidate cap/refill.
-    /// Keep only the best `limit` visible matches in memory.
-    pub async fn search_display(
-        &self,
-        agent_id: &str,
-        query: &str,
-        limit: usize,
-        project: fn(&str) -> String,
-    ) -> Result<Vec<MemoryEntry>> {
-        self.search_display_scoped(agent_id, query, limit, RowScope::All, project).await
-    }
-
-    /// Display-safe search with the same lineage visibility as agent retrieval.
-    pub async fn search_display_scoped(
-        &self,
-        agent_id: &str,
-        query: &str,
-        limit: usize,
-        scope: RowScope<'_>,
-        project: fn(&str) -> String,
-    ) -> Result<Vec<MemoryEntry>> {
-        let query: String = query.chars().take(500).collect::<String>().to_lowercase();
-        let terms: Vec<_> = query.split_whitespace().collect();
-        if limit == 0 || terms.is_empty() || query.contains("<redact:") {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn.lock().await;
-        crate::isolation_io::verify()?;
-        let now = Utc::now();
-        let sql = format!(
-            "SELECT {} FROM memories AS m WHERE m.agent_id = ?1 AND m.quarantined = 0
-             AND (m.valid_until IS NULL OR m.valid_until > ?2){} ORDER BY m.id",
-            Self::SELECT_COLS, scope.and_visible("m", "?3"),
-        );
-        let mut stmt = conn.prepare(&sql)
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-        let now_rfc = now.to_rfc3339();
-        let session = scope.session();
-        let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&agent_id, &now_rfc];
-        if scope.is_scoped() { bound.push(&session); }
-        let rows = stmt.query_map(bound.as_slice(), Self::row_to_entry)
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-        let mut best: Vec<(f64, MemoryEntry)> = Vec::new();
-        for row in rows {
-            let entry = row.map_err(|e| DuDuClawError::Memory(e.to_string()))?;
-            let text = project(&entry.content).to_lowercase();
-            if !terms.iter().all(|term| text.contains(*term)) { continue; }
-            let score = Self::base_relevance_score(&entry, now, &self.retrieval_weights);
-            best.push((score, entry));
-            best.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
-            best.truncate(limit);
-        }
-        Ok(best.into_iter().map(|(_, entry)| entry).collect())
-    }
-
     /// `MemoryEngine::search` over the rows of `scope` only (v1.84.0).
     ///
     /// With [`RowScope::All`] this is exactly the trait's `search`. With a
@@ -5038,13 +4985,14 @@ impl SqliteMemoryEngine {
         )
         .map_err(|e| DuDuClawError::Memory(format!("key_facts table: {e}")))?;
 
-        // FTS5 for key facts — separate virtual table for fact search
-        let _ = conn.execute_batch(
+        // FTS5 for key facts — separate virtual table for fact search.
+        conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS key_facts_fts USING fts5(
                 fact,
                 tokenize='unicode61'
             );",
-        );
+        ).map_err(|e| DuDuClawError::Memory(format!("key_facts FTS schema: {e}")))?;
+        crate::secure_delete::enable_fts(conn, &["memories_fts", "key_facts_fts"])?;
 
         // Migration: add cognitive memory columns to existing databases (idempotent).
         // Each ALTER is run individually so that "duplicate column" errors on one
@@ -5302,6 +5250,7 @@ impl MemoryEngine for SqliteMemoryEngine {
                 params![entry.content, agent_id, entry.id],
             )
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            crate::display_index::sync_row(&conn, &entry.id)?;
             crate::lineage::db::insert_origins(
                 &conn,
                 crate::lineage::db::STORE_MEMORIES,
@@ -5782,6 +5731,9 @@ pub fn word_jaccard(a: &str, b: &str) -> f64 {
 }
 
 mod script_conversion;
+mod display_search;
+#[cfg(test)]
+mod display_index_tests;
 pub use script_conversion::ScriptConversionReport;
 mod namespace_migration;
 pub use namespace_migration::{MigrationDisposition, NamespaceRow, OnRefused};

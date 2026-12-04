@@ -63,6 +63,7 @@ impl SqliteMemoryEngine {
             "SELECT embedding IS NOT NULL, embedding_model FROM memories WHERE id = ?1 AND agent_id = ?2",
             params![id, agent], |r| Ok((r.get(0)?, r.get(1)?))).map_err(conversion_error)?;
         conn.execute("UPDATE memories SET content = ?1, embedding = NULL WHERE id = ?2 AND agent_id = ?3", params![text, id, agent]).map_err(conversion_error)?;
+        crate::display_index::sync_row(conn, id)?;
         let matching = self.embedder.as_ref().filter(|e| Some(e.id()) == model.as_deref());
         if let Some(embedder) = matching {
             crate::vector::store_embedding(conn, agent, id, embedder.id(), &embedder.embed(text)?)?;
