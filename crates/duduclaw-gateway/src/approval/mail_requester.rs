@@ -69,7 +69,8 @@ pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> bool {
 /// Render directly from final bound arguments. Recipients and subject are
 /// never truncated by the generic summary cap; only the body is summarized.
 pub(crate) fn card_body(rec: &ApprovalRecord) -> String {
-    let args = &rec.payload["arguments"];
+    let display = super::masked_approval_value(&rec.payload);
+    let args = &display["arguments"];
     let quoted = |key: &str| serde_json::to_string(&args[key]).unwrap_or_else(|_| "null".into());
     let mut body = format!("請確認這封郵件（僅限本次寄送）\n收件人：{}\n", quoted("to"));
     for (key, label) in [("cc", "副本"), ("bcc", "密件副本")] {

@@ -26,7 +26,7 @@ fn words(lang: Lang, zh: &'static str, en: &'static str, ja: &'static str) -> &'
 /// Neutralize syntax before any adapter sees it. Sanitize credentials before
 /// punctuation changes could hide their shape; cap again after sanitization.
 fn field(text: &str, max: usize) -> String {
-    let clean = sanitize_output_text(text);
+    let clean = sanitize_output_text(&duduclaw_redaction::token::mask_tokens_for_display(text));
     let preview = crate::markdown_render::untrusted_preview("telegram", &clean, max);
     duduclaw_core::plain_line(&preview, max)
 }
@@ -139,7 +139,7 @@ pub(crate) fn build(home: &Path, rec: &ApprovalRecord, valid_until: DateTime<Utc
                                 for row in rows.iter().filter_map(Value::as_str) {
                                     if preview.chars().count() >= 300 { break; }
                                     preview.push_str(prefix);
-                                    preview.push_str(&duduclaw_core::truncate_chars(row, 300 - preview.chars().count()));
+                                    preview.push_str(&duduclaw_core::truncate_chars(&duduclaw_redaction::token::mask_tokens_for_display(row), 300 - preview.chars().count()));
                                     preview.push(' ');
                                 }
                             }
@@ -203,7 +203,8 @@ pub(crate) fn render_telegram_html(card: &ChatCard) -> String {
 /// parsers refuse every owner action, including when receipt persistence fails.
 pub(crate) fn owner_card(id: &str, body: String) -> Option<ChatCard> {
     if uuid::Uuid::parse_str(id).ok()?.to_string() != id { return None; }
-    Some(ChatCard { title: "需要你確認".into(), body,
+    Some(ChatCard { title: "需要你確認".into(),
+        body: duduclaw_redaction::token::mask_tokens_for_display(&body),
         approve_data: format!("duduclaw:decide:own:ok:{id}"),
         deny_data: format!("duduclaw:decide:own:no:{id}"),
         edit_data: Some(format!("duduclaw:decide:own:edit:{id}")) })

@@ -369,9 +369,9 @@ impl MethodHandler {
         let result = match conversation_id {
             Some(conv_id) => {
                 let tracker = duduclaw_memory::feedback::global_tracker();
-                store.search_with_citation(query, limit, agent_id, conv_id, None, &tracker)
+                store.search_display_with_citation(query, limit, agent_id, conv_id, &tracker, duduclaw_redaction::token::text_for_display_search)
             }
-            None => store.search(query, limit),
+            None => store.search_display(query, limit, duduclaw_redaction::token::text_for_display_search),
         };
         match result {
             Ok(hits) => {

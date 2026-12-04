@@ -446,7 +446,14 @@ impl ApprovalStore {
         if let Some(answer) = &rec.answer {
             require_credential_free_payload(answer)?;
         }
-        let payload_text = rec.payload.to_string();
+        let mut stored_payload = rec.payload.clone();
+        duduclaw_redaction::token::mask_json_tokens_for_display(&mut stored_payload);
+        // A bound execution artifact cannot be rewritten without invalidating
+        // its proof. Refuse instead of persisting tokens or rebinding an action.
+        if rec.binding.is_some() && stored_payload != rec.payload {
+            return Err("vault tokens are not accepted in persisted execution bindings".into());
+        }
+        let payload_text = stored_payload.to_string();
         let simulation_text = rec.simulation.as_ref().map(|v| masked_approval_value(v).to_string());
         // SR5 item 3: bind the card to its employee's current incarnation.
         let incarnation = card_incarnation(self.db_path.as_deref().and_then(Path::parent), &rec.agent_id)?;
@@ -533,7 +540,7 @@ impl ApprovalStore {
                     rec.id.as_str(),
                     rec.agent_id,
                     rec.action_kind,
-                    duduclaw_security::credential_detect::mask(&rec.summary),
+                    duduclaw_security::credential_detect::mask(&duduclaw_redaction::token::mask_tokens_for_display(&rec.summary)),
                     payload_text,
                     rec.status.as_str(),
                     rec.created_at,
@@ -546,7 +553,7 @@ impl ApprovalStore {
                     simulation_text,
                     rec.request_kind.as_str(),
                     rec.binding.as_ref().map(|v| serde_json::to_string(v).unwrap()),
-                    rec.answer.as_ref().map(Value::to_string),
+                    rec.answer.as_ref().map(|v| masked_approval_value(v).to_string()),
                     rec.invalidated_reason.as_deref().map(duduclaw_security::credential_detect::mask),
                     rec.on_behalf_of,
                     origin.as_ref().map(|(session, _)| session),
@@ -1001,7 +1008,7 @@ impl ApprovalStore {
                  status = CASE WHEN binding_json IS NOT NULL THEN 'invalidated' ELSE status END,
                  invalidated_reason = CASE WHEN binding_json IS NOT NULL THEN 'payload_scrubbed' ELSE invalidated_reason
                     END WHERE id = ?3",
-                params![duduclaw_security::credential_detect::mask(summary), payload.to_string(), id.as_str()],
+                params![duduclaw_security::credential_detect::mask(&duduclaw_redaction::token::mask_tokens_for_display(summary)), masked_approval_value(payload).to_string(), id.as_str()],
             )
             .map_err(|e| format!("scrub approval: {e}"))?;
             commit_live_write(conn)?;

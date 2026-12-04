@@ -145,7 +145,7 @@ impl MethodHandler {
                 && let Ok(mut engine) = SqliteMemoryEngine::new(&db_path)
             {
                 engine.retrieval_weights = self.memory_retrieval_weights();
-                if let Ok(entries) = engine.search(a, query, per_source_limit).await {
+                if let Ok(entries) = engine.search_display(a, query, per_source_limit, duduclaw_redaction::token::text_for_display_search).await {
                     hits.extend(crate::search_index::memory_hits(
                         a,
                         &entries,
@@ -160,7 +160,7 @@ impl MethodHandler {
                 let wiki_dir = self.home_dir.join("agents").join(a).join("wiki");
                 if wiki_dir.exists() {
                     let store = duduclaw_memory::WikiStore::new(wiki_dir);
-                    if let Ok(wh) = store.search(query, per_source_limit) {
+                    if let Ok(wh) = store.search_display(query, per_source_limit, duduclaw_redaction::token::text_for_display_search) {
                         hits.extend(crate::search_index::wiki_hits(
                             crate::search_index::SOURCE_WIKI,
                             Some(a),
@@ -173,7 +173,7 @@ impl MethodHandler {
             let shared_dir = self.home_dir.join("shared").join("wiki");
             if shared_dir.exists() {
                 let shared = duduclaw_memory::WikiStore::new_shared(&self.home_dir);
-                if let Ok(wh) = shared.search(query, usize::MAX) {
+                if let Ok(wh) = shared.search_display(query, usize::MAX, duduclaw_redaction::token::text_for_display_search) {
                     let wh: Vec<_> = wh.into_iter()
                         .filter(|hit| shared_reader.as_ref().is_some_and(|r| r.page_visible(&hit.path)))
                         .take(per_source_limit)
