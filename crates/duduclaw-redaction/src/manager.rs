@@ -75,7 +75,8 @@ pub struct RedactionManager {
     vault: Arc<VaultStore>,
     audit: Arc<dyn AuditSink>,
     paths: ManagerPaths,
-    memory_canaries: Option<crate::model_bound::Canaries>,
+    canary_root: Option<PathBuf>,
+    memory_canaries: crate::model_bound::Canaries,
     egress: Arc<EgressEvaluator>,
 }
 
@@ -159,9 +160,10 @@ impl RedactionManager {
     /// inline `[redaction.rules.*]` entries. The gateway typically loads
     /// these once at startup and shares the resulting `Arc<RedactionManager>`.
     pub fn open(config: RedactionConfig, paths: ManagerPaths) -> Result<Self> {
-        crate::model_bound::Canaries::load(&paths.key_dir.parent()
+        let canary_root = paths.key_dir.parent()
             .ok_or_else(|| RedactionError::config("redaction key directory has no parent"))?
-            .join("canaries.toml"))?;
+            .to_path_buf();
+        crate::model_bound::Canaries::load(&canary_root.join("canaries.toml"))?;
         let engine = Arc::new(build_engine(&config, &paths)?);
         let vault = Arc::new(VaultStore::open(&paths.vault_db, &paths.key_dir)?);
         let audit: Arc<dyn AuditSink> = match &paths.audit_log {
@@ -179,7 +181,8 @@ impl RedactionManager {
             vault,
             audit,
             paths,
-            memory_canaries: None,
+            canary_root: Some(canary_root),
+            memory_canaries: crate::model_bound::Canaries::default(),
             egress,
         })
     }
@@ -211,7 +214,7 @@ impl RedactionManager {
         }
         let egress = Arc::new(EgressEvaluator::new(config.tool_egress.clone()));
         Ok(Self { config, engine, vault, audit: Arc::new(NullAuditSink), egress,
-            memory_canaries: Some(canaries),
+            canary_root: None, memory_canaries: canaries,
             paths: ManagerPaths { key_dir: PathBuf::new(), vault_db: PathBuf::new(),
                 audit_log: None, override_flag: PathBuf::new(), identity_people_dir: None, ner_dirs: None } })
     }
@@ -256,21 +259,21 @@ impl RedactionManager {
     }
 
     /// Check the final payload even when its source's redaction is off.
-    /// Reload canaries for each check so a failed update never silently disables them.
+    /// File-backed managers reload canaries on each check; diagnostics use only
+    /// the canaries supplied at construction and never publish disk alerts.
     pub fn check_model_bound(
         &self, value: &Value, source: &crate::Source, ctx: Option<&crate::ToolContext<'_>>,
         agent_id: &str, session_id: Option<&str>,
     ) -> Result<crate::model_bound::CheckOutcome> {
         use crate::audit::AuditEvent;
         let loaded;
-        let canaries = if let Some(canaries) = &self.memory_canaries { canaries } else {
-            let path = self.paths.key_dir.parent()
-                .ok_or_else(|| RedactionError::config("redaction key directory has no parent"))?
-                .join("canaries.toml");
-            loaded = crate::model_bound::Canaries::load(&path)?;
+        let canaries = if let Some(root) = &self.canary_root {
+            loaded = crate::model_bound::Canaries::load(&root.join("canaries.toml"))?;
             &loaded
+        } else {
+            &self.memory_canaries
         };
-        let mut out = crate::model_bound::check(value, source, ctx, &self.engine, &canaries)?;
+        let mut out = crate::model_bound::check(value, source, ctx, &self.engine, canaries)?;
         out.action = out.action_for(source, self.config.residual_action, self.config.canary_action);
         let tool = ctx.map(|c| c.tool_name.to_string()).or_else(|| match source {
             crate::Source::ToolResult { tool_name } => Some(tool_name.clone()), _ => None,
@@ -281,8 +284,9 @@ impl RedactionManager {
             bytes: out.bytes, tokens: out.tokens, residual: out.residual.len(), canary: out.canary.len(),
         })?;
         if !out.canary.is_empty() && matches!(source, crate::Source::ToolResult { .. }) {
-            crate::dashboard::record_canary_alert(path.parent()
-                .ok_or_else(|| RedactionError::config("canary directory unavailable"))?)?;
+            if let Some(root) = &self.canary_root {
+                crate::dashboard::record_canary_alert(root)?;
+            }
         }
         for hit in &out.canary {
             self.audit.emit_required(AuditEvent::CanaryLeak {
@@ -540,6 +544,32 @@ mod tests {
             red.redacted_text
         );
     }
+    #[test]
+    fn in_memory_manager_canary_withholds_without_creating_files() {
+        const CHILD: &str = "DUDUCLAW_MEMORY_CANARY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate relative writes without changing the test runner's cwd.
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "manager::tests::in_memory_manager_canary_withholds_without_creating_files", "--nocapture"])
+                .env(CHILD, "1")
+                .current_dir(dir.path())
+                .status().unwrap();
+            assert!(status.success());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            return;
+        }
+        let manager = RedactionManager::in_memory(cfg_with("general"), HashMap::new(),
+            crate::model_bound::Canaries { values: vec!["PRIVATE-CANARY".into()] }).unwrap();
+        assert!(manager.canary_root.is_none());
+        let out = manager.check_model_bound(&serde_json::json!({"value": "PRIVATE-CANARY"}),
+            &crate::Source::ToolResult { tool_name: "db_select".into() }, None,
+            "alice", Some("diagnostic")).unwrap();
+        assert_eq!(out.action, crate::model_bound::ModelBoundAction::Withhold);
+        assert_eq!(out.canary.len(), 1);
+        assert_eq!(std::fs::read_dir(".").unwrap().count(), 0);
+    }
+
     #[test]
     fn in_memory_manager_never_uses_paths_and_restores_with_ephemeral_keys() {
         let manager = RedactionManager::in_memory(cfg_with("general"), HashMap::new(),

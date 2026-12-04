@@ -65,7 +65,7 @@ sqlx = { version = "0.8.6", default-features = false, features = [
 
 # SQLite driver. `hooks` provides `Connection::progress_handler`, which is how
 # a runaway statement is stopped at the source's `timeout_ms`.
-rusqlite = { workspace = true, features = ["hooks", "serialize"] }
+rusqlite = { workspace = true, features = ["hooks", "serialize", "limits"] }
 
 [dev-dependencies]
 tempfile = "3"
