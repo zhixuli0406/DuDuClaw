@@ -38,7 +38,7 @@ use duduclaw_identity::providers::WikiCacheIdentityProvider;
 
 use crate::error::{RedactionError, Result};
 use crate::rules::keyword::match_needles;
-use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec};
+use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec, ScanBudget};
 
 /// The only `source` value this build understands. Compared with exact
 /// equality — a substring test would accept `"wiki-but-actually-notion"`.
@@ -226,13 +226,14 @@ impl Rule for IdentityRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, text: &str) -> Result<Vec<Match>> {
+    fn match_text_checked(&self, text: &str, budget: &mut ScanBudget) -> Result<Vec<Match>> {
+        budget.search(1)?;
         self.refresh_if_stale();
         let snap = self.read_snapshot();
         if snap.needles.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(match_needles(text, &snap.needles, false))
+        match_needles(text, &snap.needles, false, budget)
     }
 }
 
@@ -271,6 +272,53 @@ mod tests {
             format!("---\nperson_id: {person_id}\ndisplay_name: {display_name}\n---\n\nnotes\n"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn repeated_identity_stops_at_shared_budget() {
+        let tmp = TempDir::new().unwrap();
+        let dir = people_dir(&tmp);
+        write_person(&dir, "ming.md", "p_ming", "王小明");
+        let rule = IdentityRule::compile(spec("wiki"), dir).unwrap();
+        let text = "王小明".repeat(4 * 1024 * 1024 / "王小明".len() + 1);
+        let mut budget = ScanBudget::default();
+        let limit = budget.candidates;
+        let error = rule.match_text_checked(&text, &mut budget).unwrap_err();
+        assert!(error.to_string().contains("work budget"));
+        assert!(budget.candidates > 0 && budget.candidates < limit);
+        assert!(rule.match_text(&text).is_err());
+
+        let mut budget = ScanBudget { candidates: 3, ..Default::default() };
+        let work = budget.work;
+        let error = rule.match_text_checked(&text, &mut budget).unwrap_err();
+        assert!(error.to_string().contains("match budget"));
+        assert_eq!(budget.candidates, 0);
+        let searched: usize = (0..=3).map(|i| text.len() - i * "王小明".len()).sum();
+        assert_eq!(budget.work, work - 1 - text.len() - "王小明".len() - searched);
+    }
+
+    #[test]
+    fn checked_identity_preserves_case_boundaries_and_byte_offsets() {
+        let tmp = TempDir::new().unwrap();
+        let dir = people_dir(&tmp);
+        write_person(&dir, "ruby.md", "p_ruby", "Ruby Lin");
+        write_person(&dir, "ming.md", "p_ming", "王小明");
+        let rule = IdentityRule::compile(spec("wiki"), dir).unwrap();
+        let text = "İ王小明 RUBY LIN Ruby Linden _Ruby Lin_ 王小明";
+        // Identity needles are sorted, so ASCII hits precede CJK hits even
+        // when their byte offsets are later in the input.
+        let expected: Vec<Match> = [
+            (text.find("RUBY LIN").unwrap(), "RUBY LIN"),
+            (text.find("王小明").unwrap(), "王小明"),
+            (text.rfind("王小明").unwrap(), "王小明"),
+        ].into_iter().map(|(start, original)| Match {
+            start, end: start + original.len(), original: original.into(),
+        }).collect();
+        let mut budget = ScanBudget { candidates: expected.len(), ..Default::default() };
+        assert_eq!(rule.match_text_checked(text, &mut budget).unwrap(), expected);
+        assert_eq!(budget.candidates, 0);
+        assert_eq!(rule.match_text(text).unwrap(), expected);
+        assert!(rule.match_text_checked("Ruby Lin", &mut budget).is_err());
     }
 
     #[test]

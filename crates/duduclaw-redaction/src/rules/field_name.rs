@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use serde_json::Value;
 use crate::error::{RedactionError, Result};
-use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec};
+use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec, ScanBudget};
 use crate::rules::json_path::{push_token, MAX_PATH_DEPTH};
 
 #[derive(Debug)]
@@ -79,7 +79,9 @@ impl Rule for FieldNameRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, _text: &str) -> Result<Vec<Match>> {
+    fn match_text_checked(&self, _text: &str, budget: &mut ScanBudget) -> Result<Vec<Match>> {
+        // No text search or result allocation: only charge the dispatch.
+        budget.search(1)?;
         Ok(Vec::new())
     }
 }

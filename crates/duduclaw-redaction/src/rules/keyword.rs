@@ -10,7 +10,7 @@
 //!   Chinese has no inter-word whitespace and a boundary check would never fire.
 
 use crate::error::{RedactionError, Result};
-use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec};
+use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec, ScanBudget};
 
 /// Compiled keyword rule.
 #[derive(Debug)]
@@ -127,31 +127,47 @@ pub(crate) fn lowercase_preserving_byte_offsets(text: &str) -> String {
 /// `false` the caller folds each needle once at compile time with
 /// [`lowercase_preserving_byte_offsets`] (the same fold applied to the
 /// haystack here), so the hot path only folds the haystack.
-pub(crate) fn match_needles(text: &str, needles: &[String], case_sensitive: bool) -> Vec<Match> {
+pub(crate) fn match_needles(
+    text: &str,
+    needles: &[String],
+    case_sensitive: bool,
+    budget: &mut ScanBudget,
+) -> Result<Vec<Match>> {
+    // Bound preparation before allocating the folded haystack.
+    budget.search(text.len())?;
     let mut matches = Vec::new();
     // For case-insensitive scans, lowercase once — with a fold that cannot
     // move a byte offset, so `text[start..end]` below is always sliced on char
     // boundaries. See [`lowercase_preserving_byte_offsets`].
+    let folded;
     let hay = if case_sensitive {
-        text.to_string()
+        text
     } else {
-        lowercase_preserving_byte_offsets(text)
+        folded = lowercase_preserving_byte_offsets(text);
+        &folded
     };
     let hay_bytes = hay.as_bytes();
 
     for needle in needles {
+        budget.search(needle.len())?;
         let boundary = use_word_boundary(needle);
         let nlen = needle.len();
         let mut from = 0usize;
-        while let Some(rel) = hay[from..].find(needle.as_str()) {
+        loop {
+            // Charge the full suffix before searching, even on a miss or a
+            // boundary rejection, just as the regex scanner does.
+            budget.search(hay.len() - from)?;
+            let Some(rel) = hay[from..].find(needle.as_str()) else { break; };
             let start = from + rel;
             let end = start + nlen;
             let ok = if boundary {
+                budget.search(2)?;
                 !is_word_byte(hay_bytes, start.wrapping_sub(1)) && !is_word_byte(hay_bytes, end)
             } else {
                 true
             };
             if ok {
+                budget.candidate()?;
                 // Return the ORIGINAL-cased slice from `text`, not `hay`.
                 matches.push(Match {
                     start,
@@ -162,7 +178,7 @@ pub(crate) fn match_needles(text: &str, needles: &[String], case_sensitive: bool
             from = end.max(start + 1);
         }
     }
-    matches
+    Ok(matches)
 }
 
 impl Rule for KeywordRule {
@@ -185,8 +201,8 @@ impl Rule for KeywordRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, text: &str) -> Result<Vec<Match>> {
-        Ok(match_needles(text, &self.needles, self.case_sensitive))
+    fn match_text_checked(&self, text: &str, budget: &mut ScanBudget) -> Result<Vec<Match>> {
+        match_needles(text, &self.needles, self.case_sensitive, budget)
     }
 }
 
@@ -210,6 +226,100 @@ mod tests {
                 case_sensitive,
             },
         }
+    }
+
+    #[test]
+    fn cjk_match_flood_stops_at_shared_budget() {
+        let text = "台".repeat(4 * 1024 * 1024 / "台".len() + 1);
+        for case_sensitive in [true, false] {
+            let rule = KeywordRule::compile(spec(&["台"], case_sensitive)).unwrap();
+            let mut budget = ScanBudget::default();
+            let limit = budget.candidates;
+            let error = rule.match_text_checked(&text, &mut budget).unwrap_err();
+            assert!(error.to_string().contains("work budget"));
+            assert!(budget.candidates > 0 && budget.candidates < limit);
+            assert!(rule.match_text(&text).is_err());
+
+            // A small candidate allowance reaches that gate before the work
+            // gate. Exactly four searches are charged, never the full flood.
+            let mut budget = ScanBudget { candidates: 3, ..Default::default() };
+            let work = budget.work;
+            let error = rule.match_text_checked(&text, &mut budget).unwrap_err();
+            assert!(error.to_string().contains("match budget"));
+            assert_eq!(budget.candidates, 0);
+            let searched: usize = (0..=3).map(|i| text.len() - i * "台".len()).sum();
+            assert_eq!(budget.work, work - text.len() - "台".len() - searched);
+        }
+    }
+
+    #[test]
+    fn candidate_limit_is_charged_before_each_cjk_match() {
+        let rule = KeywordRule::compile(spec(&["台"], true)).unwrap();
+        let mut budget = ScanBudget::default();
+        let text = "台".repeat(budget.candidates + 1);
+        let error = rule.match_text_checked(&text, &mut budget).unwrap_err();
+        assert!(error.to_string().contains("match budget"));
+        assert_eq!(budget.candidates, 0);
+        assert!(budget.work > 0);
+    }
+
+    #[test]
+    fn preparation_and_rejected_searches_charge_work() {
+        let rule = KeywordRule::compile(spec(&["Amazon"], false)).unwrap();
+        let text = "Amazonian Amazon";
+        // Preparation must fail before folding or constructing any matches.
+        let mut budget = ScanBudget { work: text.len() - 1, ..Default::default() };
+        let limit = budget.candidates;
+        assert!(rule.match_text_checked(text, &mut budget).is_err());
+        assert_eq!(budget.candidates, limit);
+
+        // Enough for preparation and the first (rejected) search, but not
+        // the next search. Rejected boundaries must not bypass work charging.
+        let mut budget = ScanBudget {
+            work: text.len() * 2 + "Amazon".len() + 2,
+            ..Default::default()
+        };
+        let error = rule.match_text_checked(text, &mut budget).unwrap_err();
+        assert!(error.to_string().contains("work budget"));
+        assert_eq!(budget.work, 0);
+        assert_eq!(budget.candidates, limit);
+    }
+
+    #[test]
+    fn checked_scan_preserves_offsets_boundaries_and_overlaps() {
+        let text = "İ台台台 AMAZON Amazonian _Amazon_ Amazon";
+        for case_sensitive in [true, false] {
+            let rule = KeywordRule::compile(spec(&["台台", "台", "Amazon"], case_sensitive)).unwrap();
+            let mut expected = vec![
+                Match { start: 2, end: 8, original: "台台".into() },
+                Match { start: 2, end: 5, original: "台".into() },
+                Match { start: 5, end: 8, original: "台".into() },
+                Match { start: 8, end: 11, original: "台".into() },
+            ];
+            if !case_sensitive {
+                let start = text.find("AMAZON").unwrap();
+                expected.push(Match { start, end: start + 6, original: "AMAZON".into() });
+            }
+            let start = text.rfind("Amazon").unwrap();
+            expected.push(Match { start, end: start + 6, original: "Amazon".into() });
+            let mut budget = ScanBudget::default();
+            let limit = budget.candidates;
+            assert_eq!(rule.match_text_checked(text, &mut budget).unwrap(), expected);
+            assert_eq!(budget.candidates, limit - expected.len());
+            assert_eq!(rule.match_text(text).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn candidate_budget_is_shared_across_rules_and_calls() {
+        let first = KeywordRule::compile(spec(&["台"], true)).unwrap();
+        let second = KeywordRule::compile(spec(&["灣"], false)).unwrap();
+        let mut budget = ScanBudget { candidates: 1, ..Default::default() };
+        assert_eq!(first.match_text_checked("台", &mut budget).unwrap().len(), 1);
+        assert_eq!(budget.candidates, 0);
+        let error = second.match_text_checked("灣", &mut budget).unwrap_err();
+        assert!(error.to_string().contains("match budget"));
+        assert_eq!(budget.candidates, 0);
     }
 
     #[test]

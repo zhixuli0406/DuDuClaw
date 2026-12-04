@@ -36,7 +36,7 @@
 use serde_json::Value;
 
 use crate::error::{RedactionError, Result};
-use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec};
+use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec, ScanBudget};
 
 /// Maximum node depth visited during resolution (recursive descent and
 /// object expansion included). Bounds `..key` / `.*` against adversarial or
@@ -561,7 +561,9 @@ impl Rule for JsonPathRule {
     /// the pipeline's structured pass. Returning matches here would let a
     /// field rule tokenise arbitrary prose that merely *looked* like the
     /// field's value.
-    fn match_text(&self, _text: &str) -> Result<Vec<Match>> {
+    fn match_text_checked(&self, _text: &str, budget: &mut ScanBudget) -> Result<Vec<Match>> {
+        // No text search or result allocation: only charge the dispatch.
+        budget.search(1)?;
         Ok(Vec::new())
     }
 }
