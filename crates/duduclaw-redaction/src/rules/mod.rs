@@ -431,6 +431,16 @@ impl Default for ScanBudget {
 }
 
 impl ScanBudget {
+    #[cfg(test)]
+    pub(crate) fn remaining_work(&self) -> usize {
+        self.work
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_candidates(&self) -> usize {
+        self.candidates
+    }
+
     pub(crate) fn search(&mut self, bytes: usize) -> crate::error::Result<()> {
         self.work = self.work.checked_sub(bytes.max(1))
             .ok_or_else(|| crate::error::RedactionError::config("text scan work budget exceeded"))?;

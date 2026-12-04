@@ -32,7 +32,7 @@ fn owned(home: &Path, rec: &ApprovalRecord, ctx: &UserContext) -> Option<owner_c
 async fn project_card(home: &Path, rec: &ApprovalRecord, owner: &str) -> Value {
     let mut card = owner_confirm::card::project(home, rec);
     card["standing_offer"] = crate::approval::standing_send::ui::offer(home, rec, owner).await.unwrap_or(Value::Null);
-    card
+    crate::approval::masked_approval_value(&card)
 }
 
 async fn run_inner(env: &DecisionEnv, method: &str, params: Value, ctx: &UserContext) -> Result<Value, String> {
@@ -116,7 +116,7 @@ impl MethodHandler {
         let env = DecisionEnv { home:self.home_dir.clone(), registry:Some(self.registry.clone()),
             broker, users:self.user_db.read().await.clone() };
         match run(&env, method, params, ctx).await {
-            Ok(value) => WsFrame::ok_response("", value),
+            Ok(value) => WsFrame::ok_response("", crate::approval::masked_approval_value(&value)),
             Err(error) => refusal_frame(&error),
         }
     }

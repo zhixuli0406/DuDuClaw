@@ -188,6 +188,31 @@ pub fn mask_tokens_for_display(text: &str) -> String {
     })
 }
 
+/// Recursively mask display strings, including untrusted JSON object keys.
+pub fn mask_json_tokens_for_display(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => *text = mask_tokens_for_display(text),
+        Value::Array(items) => items.iter_mut().for_each(mask_json_tokens_for_display),
+        Value::Object(fields) => {
+            let old = std::mem::take(fields);
+            for (key, mut value) in old {
+                mask_json_tokens_for_display(&mut value);
+                fields.insert(mask_tokens_for_display(&key), value);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Search has no reason to match even a token's category. Remove the entire
+/// span before matching/ranking; display projections still use the placeholder.
+pub fn text_for_display_search(text: &str) -> String {
+    crate::pipeline::rewrite_tokens(text, |_| {
+        crate::pipeline::TokenAction::Replace(" ".to_string())
+    })
+}
+
 /// The placeholder [`mask_tokens_for_display`] uses for one category.
 pub fn display_placeholder(category: &str) -> String {
     format!("〔已遮蔽·{category}〕")
@@ -208,6 +233,17 @@ mod tests {
         assert_eq!(mask_tokens_for_display("plain 文字"), "plain 文字");
         let bad = "<REDACT:EMAIL:short> and <REDACT:EMAIL:";
         assert_eq!(mask_tokens_for_display(bad), bad);
+    }
+
+    #[test]
+    fn vault_display_json_and_search_remove_handles_recursively() {
+        let token = format!("<REDACT:EMAIL:{H32}>");
+        let mut value = serde_json::json!({(token.clone()): [token.clone(), {"nested":token.clone()}]});
+        mask_json_tokens_for_display(&mut value);
+        assert!(!value.to_string().contains(H32));
+        assert_eq!(value["〔已遮蔽·EMAIL〕"][1]["nested"], "〔已遮蔽·EMAIL〕");
+        assert_eq!(text_for_display_search(&format!("before {token} after")), "before   after");
+        assert_eq!(text_for_display_search("public EMAIL fragment"), "public EMAIL fragment");
     }
 
     // A valid 32-hex-char hash literal for tests.

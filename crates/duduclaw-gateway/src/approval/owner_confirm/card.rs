@@ -7,7 +7,7 @@ use crate::approval::{ApprovalRecord, decision_digest_at, owner_confirm};
 /// channel identities, source receipts, grants, or the unrestricted payload.
 pub(crate) fn project(home: &Path, rec: &ApprovalRecord) -> Value {
     use crate::google_workspace::native_confirmation::{body_preview, card_field};
-    let safe = card_field;
+    let safe = |value: &Value| card_field(&crate::approval::masked_approval_value(value));
     let args = &rec.payload["arguments"];
     let mut display = json!({});
     let is_odoo = matches!(rec.payload["name"].as_str(), Some(

@@ -417,18 +417,45 @@ fn evaluate(home: &Path, config: RedactionConfig, capture: &str, reply: &str, to
 
 pub(crate) async fn run(agent: String, tool: String, raw_args: Vec<String>, user_text: Option<String>, out: Option<PathBuf>, keep: bool) -> Result<()> {
     crate::ai_session_guard::refuse_redaction_leak_test()?;
+    run_in_home(&duduclaw_core::duduclaw_home(), agent, tool, raw_args, user_text, out, keep).await
+}
+
+async fn run_in_home(source_home: &Path, agent: String, tool: String, raw_args: Vec<String>, user_text: Option<String>, out: Option<PathBuf>, keep: bool) -> Result<()> {
+    crate::ai_session_guard::refuse_redaction_leak_test()?;
     // Only the explicitly read-only built-ins; never accept an arbitrary MCP
     // function, Bash, mutation tool or a prefix/suffix lookalike.
     if !matches!(tool.as_str(), "db_select" | "db_query" | "csv_read" | "xlsx_read") || (keep && out.is_none()) {
         return Err(failure());
     }
     let args = arguments(&raw_args)?;
+    let source_home = source_home.canonicalize().map_err(|_| failure())?;
+    let cwd = std::env::current_dir().map_err(|_| failure())?;
+    let request = approval_request(&source_home, &cwd, &agent, &tool, &raw_args, &user_text, &out, keep)?;
+    // Before deployment reads, temporary homes, model listeners or reports.
+    // Only fixed gate messages are printed; remote diagnostics never escape.
+    if let Err(message) = duduclaw_gateway::redaction_leak_approval::require_approval(&source_home, &request).await {
+        eprintln!("{message}");
+        eprintln!("redaction leak-test 參數摘要：{}", request.arguments_digest);
+        return Err(failure_reason("dashboard approval required"));
+    }
+    let out = out.map(|path| cwd.join(path));
     // Keep the report boundary outside the trial: setup, capture and cleanup
     // failures must also produce a fixed, value-free FAIL report.
-    let outcome = trial(&agent, &tool, &args, user_text).await;
+    let outcome = trial(&source_home, &agent, &tool, &args, user_text).await;
     write_reports(&outcome, out.as_deref(), keep)?;
     let assertions = outcome?;
     if assertions.passed() { Ok(()) } else { Err(failure()) }
+}
+
+// Bind raw arguments (including order and spelling), optional values, the
+// deployment home and working directory. Paths must be lossless UTF-8; never
+// let lossy conversion make distinct paths share an approval.
+fn approval_request(home: &Path, cwd: &Path, agent: &str, tool: &str, raw_args: &[String], user_text: &Option<String>, out: &Option<PathBuf>, keep: bool) -> Result<duduclaw_gateway::redaction_leak_approval::Request> {
+    let exact = serde_json::to_string(&(home, cwd, agent, tool, raw_args, user_text, out, keep)).map_err(|_| failure())?;
+    Ok(duduclaw_gateway::redaction_leak_approval::Request {
+        agent: agent.into(), tool: tool.into(), keep,
+        arguments_digest: duduclaw_gateway::approval::operator_cli_gate::digest(&["redaction-leak-test-v1", &exact]),
+    })
 }
 
 // Persist only typed counts and booleans, including setup/evaluation failures.
@@ -451,7 +478,7 @@ fn write_reports(outcome: &Result<Assertions>, out: Option<&Path>, keep: bool) -
     Ok(())
 }
 
-async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>) -> Result<Assertions> {
+async fn trial(source_home: &Path, agent: &str, tool: &str, args: &Value, user_text: Option<String>) -> Result<Assertions> {
     // Install signal handlers before a directory containing deployment secrets
     // exists. Signals received during synchronous setup stay pending until the
     // cancellable turn, where RAII tears down children and the home.
@@ -470,7 +497,7 @@ async fn trial(agent: &str, tool: &str, args: &Value, user_text: Option<String>)
     ], &capture_path).await.map_err(|_| failure())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| failure())?;
     let port = listener.local_addr().map_err(|_| failure())?.port();
-    let config = prepare_home(&duduclaw_core::duduclaw_home(), home.path(), agent, &model.base_url(), port)?;
+    let config = prepare_home(source_home, home.path(), agent, &model.base_url(), port)?;
     let text = format!("{}\n{}", user_text.unwrap_or_else(|| "Run the selected read-only data tool once.".into()), PLANTED_VALUES.join(" "));
     drop(listener);
     let mut gateway = Gateway(gateway_command(home.path(), port)?.spawn().map_err(|_| failure())?);
@@ -543,6 +570,74 @@ mod tests {
                 .await.unwrap_err().to_string();
             assert!(error.contains("AI session"));
         }
+    }
+
+    #[test]
+    fn redaction_leak_approval_binds_every_effective_argument() {
+        let home = Path::new("/deployment");
+        let cwd = Path::new("/reports");
+        let raw = vec!["table=candidates".into(), "limit=2".into()];
+        let text = Some("test".into());
+        let out = Some(PathBuf::from("report.md"));
+        let baseline = approval_request(home, cwd, "hr-a", "db_select", &raw, &text, &out, true).unwrap();
+        let changed = [
+            approval_request(Path::new("/other"), cwd, "hr-a", "db_select", &raw, &text, &out, true),
+            approval_request(home, Path::new("/other"), "hr-a", "db_select", &raw, &text, &out, true),
+            approval_request(home, cwd, "hr-b", "db_select", &raw, &text, &out, true),
+            approval_request(home, cwd, "hr-a", "db_query", &raw, &text, &out, true),
+            approval_request(home, cwd, "hr-a", "db_select", &["table=other".into()], &text, &out, true),
+            approval_request(home, cwd, "hr-a", "db_select", &[raw[1].clone(), raw[0].clone()], &text, &out, true),
+            approval_request(home, cwd, "hr-a", "db_select", &raw, &None, &out, true),
+            approval_request(home, cwd, "hr-a", "db_select", &raw, &Some("changed".into()), &out, true),
+            approval_request(home, cwd, "hr-a", "db_select", &raw, &text, &Some(PathBuf::from("other.md")), true),
+            approval_request(home, cwd, "hr-a", "db_select", &raw, &text, &None, false),
+            approval_request(home, cwd, "hr-a", "db_select", &raw, &text, &out, false),
+        ];
+        for request in changed {
+            assert_ne!(baseline.arguments_digest, request.unwrap().arguments_digest);
+        }
+        let card = serde_json::to_string(&baseline).unwrap();
+        for private in ["candidates", "report.md", "/deployment", "/reports"] {
+            assert!(!card.contains(private));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn redaction_leak_unreachable_gateway_refuses_before_trial_or_report() {
+        let home = temporary_home().unwrap();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        duduclaw_core::ensure_identity_key(home.path()).unwrap();
+        std::fs::write(home.path().join("config.toml"), format!("[gateway]\nport = {port}\n")).unwrap();
+        let out = home.path().join("must-not-exist.md");
+        let result = run_in_home(home.path(), "hr-a".into(), "db_select".into(),
+            vec!["table=candidates".into()], None, Some(out.clone()), true).await;
+        assert!(result.unwrap_err().to_string().contains("dashboard approval required"));
+        assert!(!out.exists());
+        assert!(!home.path().join("must-not-exist.md.summary.json").exists());
+        assert!(!home.path().join("approvals.db").exists(), "CLI must not file or consume approvals locally");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn redaction_leak_missing_approval_files_request_without_running_trial() {
+        let home = temporary_home().unwrap();
+        duduclaw_core::ensure_identity_key(home.path()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(home.path().join("config.toml"), format!("[gateway]\nport = {port}\n")).unwrap();
+        let app = duduclaw_gateway::redaction_leak_approval::router(home.path().to_owned());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        });
+        let out = home.path().join("must-not-exist.md");
+        assert!(run_in_home(home.path(), "hr-a".into(), "db_select".into(),
+            vec!["table=candidates".into()], None, Some(out.clone()), true).await.is_err());
+        let broker = duduclaw_gateway::approval::ApprovalBroker::open(home.path()).unwrap();
+        let cards = broker.list_by_kind(duduclaw_gateway::redaction_leak_approval::ACTION_KIND).await.unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].status, duduclaw_gateway::approval::ApprovalStatus::Pending);
+        assert!(!out.exists());
+        assert!(!home.path().join("must-not-exist.md.summary.json").exists());
+        server.abort();
     }
 
     #[test]

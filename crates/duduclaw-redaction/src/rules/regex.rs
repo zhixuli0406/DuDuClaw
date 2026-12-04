@@ -213,19 +213,30 @@ mod tests {
     fn adversarial_rejected_candidate_has_bounded_work() {
         let rule = configured(r"(?P<v>a).*b", "boundary = 'alnum'");
         let text = format!("{}b", "a".repeat(2 * 1024 * 1024));
+        let mut budget = crate::rules::ScanBudget::default();
+        let initial_work = budget.remaining_work();
         let start = std::time::Instant::now();
-        assert!(rule.match_text_checked(&text, &mut crate::rules::ScanBudget::default()).unwrap().is_empty());
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(rule.match_text_checked(&text, &mut budget).unwrap().is_empty());
+        let charged_work = initial_work - budget.remaining_work();
+        assert!(charged_work <= text.len() * 6, "charged {charged_work} bytes for {} input bytes", text.len());
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]
     fn expensive_forward_iteration_exhausts_work_budget() {
         let rule = configured("a.*z|a", "");
         let text = "a".repeat(32 * 1024);
+        let mut budget = crate::rules::ScanBudget::default();
+        let initial_candidates = budget.remaining_candidates();
         let start = std::time::Instant::now();
-        let error = rule.match_text_checked(&text, &mut crate::rules::ScanBudget::default()).unwrap_err();
+        let error = rule.match_text_checked(&text, &mut budget).unwrap_err();
         assert!(error.to_string().contains("work budget"));
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // Every candidate is preceded by one suffix search. Charging beyond
+        // the 64 MiB work limit requires at most 2,115 suffix searches here.
+        assert_eq!(budget.remaining_work(), 0);
+        assert!(budget.remaining_candidates() > 0);
+        assert!(initial_candidates - budget.remaining_candidates() <= 2_115);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]

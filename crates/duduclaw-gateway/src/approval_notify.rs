@@ -158,10 +158,10 @@ pub(crate) fn approval_body_with(
             .unwrap_or_default(),
         kind = zh_action_kind(&rec.action_kind),
         summary = crate::goal_state::xml_escape(&duduclaw_core::truncate_chars(
-            &rec.summary,
+            &duduclaw_redaction::token::mask_tokens_for_display(&rec.summary),
             SUMMARY_MAX_CHARS
         )),
-        trajectory = crate::goal_state::xml_escape(&trajectory_line(rec)),
+        trajectory = crate::goal_state::xml_escape(&duduclaw_redaction::token::mask_tokens_for_display(&trajectory_line(rec))),
         deadline = deadline_phrase(home, rec),
         id = rec.id.as_str(),
     )
@@ -942,7 +942,7 @@ fn approval_collapse_summary(rec: &ApprovalRecord) -> String {
     format!(
         "🔔 {}：{}",
         zh_action_kind(&rec.action_kind),
-        duduclaw_core::truncate_chars(&rec.summary, SUMMARY_MAX_CHARS),
+        duduclaw_core::truncate_chars(&duduclaw_redaction::token::mask_tokens_for_display(&rec.summary), SUMMARY_MAX_CHARS),
     )
 }
 

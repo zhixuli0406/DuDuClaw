@@ -264,6 +264,7 @@ pub mod person_credentials;
 pub mod website_credentials;
 pub mod rate_limit_watch;
 pub mod redaction_sources;
+pub mod redaction_leak_approval;
 pub mod redaction_authority;
 pub(crate) mod synthetic_connector_adapter;
 #[cfg(test)]

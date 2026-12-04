@@ -358,6 +358,13 @@ pub fn preference_row(p: &PreferencePair, format: DatasetFormat) -> Option<Value
     })
 }
 
+/// Last boundary shared by every training format and row source.
+fn serialize_training_row(mut row: Value) -> String {
+    duduclaw_redaction::token::mask_json_tokens_for_display(&mut row);
+    duduclaw_security::credential_detect::mask_json(&mut row);
+    row.to_string()
+}
+
 /// Every SFT row for one build, as JSONL lines.
 pub fn build_sft_lines(
     conversations: &[ConversationRecord],
@@ -370,9 +377,8 @@ pub fn build_sft_lines(
             DatasetFormat::ShareGpt => sharegpt_row_from_conversation(c),
             DatasetFormat::Alpaca => alpaca_row_from_conversation(c),
         };
-        if let Some(mut v) = row {
-            duduclaw_security::credential_detect::mask_json(&mut v);
-            lines.push(v.to_string());
+        if let Some(v) = row {
+            lines.push(serialize_training_row(v));
         }
     }
     for t in tasks {
@@ -380,9 +386,8 @@ pub fn build_sft_lines(
             DatasetFormat::ShareGpt => sharegpt_row_from_task(t),
             DatasetFormat::Alpaca => alpaca_row_from_task(t),
         };
-        if let Some(mut v) = row {
-            duduclaw_security::credential_detect::mask_json(&mut v);
-            lines.push(v.to_string());
+        if let Some(v) = row {
+            lines.push(serialize_training_row(v));
         }
     }
     lines
@@ -393,10 +398,7 @@ pub fn build_preference_lines(pairs: &[PreferencePair], format: DatasetFormat) -
     pairs
         .iter()
         .filter_map(|p| preference_row(p, format))
-        .map(|mut v| {
-            duduclaw_security::credential_detect::mask_json(&mut v);
-            v.to_string()
-        })
+        .map(serialize_training_row)
         .collect()
 }
 
@@ -1048,6 +1050,57 @@ mod tests {
             for line in lines {
                 assert!(!line.contains("fixture-"));
                 assert!(serde_json::from_str::<Value>(&line).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn vault_tokens_masked_in_every_training_string_field() {
+        const TOKEN: &str = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
+        let mut conversation = conv(&[("user", TOKEN), ("assistant", TOKEN),
+            ("user", TOKEN), ("assistant", TOKEN)]);
+        conversation.system = Some(TOKEN.into()); // pinned_instructions
+        let mut task = task("task", TOKEN);
+        task.title = TOKEN.into();
+        task.description = TOKEN.into();
+        let pair = PreferencePair {
+            source: TOKEN.into(), prompt: TOKEN.into(),
+            chosen: format!("chosen {TOKEN}"), rejected: format!("rejected {TOKEN}"),
+        };
+        fn inject_every_string(value: &mut Value) {
+            match value {
+                Value::String(s) => s.push_str(TOKEN),
+                Value::Array(a) => a.iter_mut().for_each(inject_every_string),
+                Value::Object(o) => o.values_mut().for_each(inject_every_string),
+                _ => {}
+            }
+        }
+        fn assert_every_string_masked(value: &Value) {
+            match value {
+                Value::String(s) => {
+                    assert!(!s.contains(TOKEN));
+                    assert!(s.contains("〔已遮蔽·EMAIL〕"));
+                }
+                Value::Array(a) => a.iter().for_each(assert_every_string_masked),
+                Value::Object(o) => o.values().for_each(assert_every_string_masked),
+                _ => {}
+            }
+        }
+        for format in [DatasetFormat::ShareGpt, DatasetFormat::Alpaca] {
+            let mut lines = build_sft_lines(&[conversation.clone()], &[task.clone()], format);
+            lines.extend(build_preference_lines(&[pair.clone()], format));
+            assert_eq!(lines.len(), 3);
+            for line in &lines {
+                assert!(!line.contains(TOKEN));
+                assert!(line.contains("〔已遮蔽·EMAIL〕"));
+            }
+            // Also cover empty/static string fields and nested role/history
+            // fields at the actual final serializer, not just known inputs.
+            for line in lines {
+                let mut row: Value = serde_json::from_str(&line).unwrap();
+                inject_every_string(&mut row);
+                let serialized = serialize_training_row(row);
+                assert_every_string_masked(&serde_json::from_str(&serialized).unwrap());
             }
         }
     }

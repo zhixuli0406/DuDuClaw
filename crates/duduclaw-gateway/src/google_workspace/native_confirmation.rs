@@ -65,7 +65,7 @@ pub(crate) fn validate_snapshot(snapshot: &Value, recipients: &[String]) -> Resu
 }
 
 pub(crate) fn body_preview(body: &str) -> String {
-    let text = super::html_to_text(body);
+    let text = super::html_to_text(&duduclaw_redaction::token::mask_tokens_for_display(body));
     if text.len() <= MAX_BODY_PREVIEW_BYTES { return text; }
     format!("{}{BODY_PREVIEW_TRUNCATED}", duduclaw_core::truncate_bytes(&text, MAX_BODY_PREVIEW_BYTES - BODY_PREVIEW_TRUNCATED.len()))
 }
@@ -219,6 +219,8 @@ fn readable(value: &Value) -> String {
 }
 
 fn render_field(value: &Value, markdown: bool) -> String {
+    let masked = crate::approval::masked_approval_value(value);
+    let value = &masked;
     let safe = duduclaw_security::credential_protection::sanitize_output_value(value.clone());
     let text = readable(&safe);
     let mut out = String::new();

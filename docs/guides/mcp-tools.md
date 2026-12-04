@@ -1261,3 +1261,8 @@ cannot make this tool available, even when it names an active task assigned to
 the employee. Missing isolation context, a missing task, or an unverified task
 grant hides the tool and refuses calls. The handler uses the same predicate and
 rechecks task ownership and status in the question-write transaction.
+
+
+## Operator-only redaction leak test
+
+`duduclaw redaction leak-test` is a terminal command, not an MCP tool. It requires a running deployment gateway and a dashboard-only `redaction_leak_test` approval by a current Admin. The first invocation files a request and exits with status 1; after approval, rerun the exact command from the same directory and deployment home within 5 minutes of the request's creation. The gateway binds all arguments, checks the Admin's current identity and consumes the approval once. An unreachable gateway, missing/expired/used approval, changed arguments or an unverifiable response refuses execution before the test starts or a report is written. AI-session environment and shell-hook checks are additional defences, not authorization. See [actual model-request verification](../features/55-data-sources.md#verify-actual-model-requests) for arguments, evidence limits and cleanup.

@@ -3632,6 +3632,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         crate::egress_guard::RouteState::new(home_dir.clone()),
     )));
     app = app.merge(crate::credential_declaration::router(home_dir.clone()));
+    app = app.merge(crate::redaction_leak_approval::router(home_dir.clone()));
     app = app.merge(crate::conversation_ledger::route::router(
         home_dir.clone(), state.handler.registry().clone(),
     ));

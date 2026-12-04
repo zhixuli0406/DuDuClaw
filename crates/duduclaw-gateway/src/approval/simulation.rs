@@ -346,7 +346,7 @@ pub fn pending_summary_for_channel(home: &Path, record: &ApprovalRecord) -> Stri
     let agent = xml_escape(&record.agent_id);
     let kind = xml_escape(&record.action_kind);
     let summary = xml_escape(&duduclaw_core::truncate_chars(
-        &record.summary,
+        &duduclaw_redaction::token::mask_tokens_for_display(&record.summary),
         CHANNEL_SUMMARY_MAX_CHARS,
     ));
     format!(

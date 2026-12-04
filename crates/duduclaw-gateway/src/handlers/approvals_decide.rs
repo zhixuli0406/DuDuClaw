@@ -218,7 +218,7 @@ impl MethodHandler {
                     &env, &approval_id, approve, &reason,
                     &crate::approval::decision_service::Decider::Dashboard(decider),
                 )).await {
-                    Ok(outcome) => WsFrame::ok_response("", outcome.value),
+                    Ok(outcome) => WsFrame::ok_response("", crate::approval::masked_approval_value(&outcome.value)),
                     Err(error) => error.dashboard_frame(),
                 };
             }
@@ -277,7 +277,7 @@ impl MethodHandler {
                 &crate::approval::decision_service::Decider::Dashboard(ctx.clone()),
                 params["reach_digest"].as_str(),
             )).await {
-                Ok(outcome) => WsFrame::ok_response("", outcome.value),
+                Ok(outcome) => WsFrame::ok_response("", crate::approval::masked_approval_value(&outcome.value)),
                 Err(error) => error.dashboard_frame(),
             };
         }
@@ -532,7 +532,7 @@ impl MethodHandler {
             }
             if let Some(id) = params["operation_id"].as_str() {
                 return match broker.inspect_operation(id).await {
-                    Ok(Some(row)) => WsFrame::ok_response("", json!({"operation":row})),
+                    Ok(Some(row)) => WsFrame::ok_response("", crate::approval::masked_approval_value(&json!({"operation":row}))),
                     Ok(None) => WsFrame::error_response("", "operation not found"),
                     Err(e) => WsFrame::error_response("", &e),
                 };
@@ -545,7 +545,7 @@ impl MethodHandler {
                 .await
             {
                 Ok((rows, next)) => {
-                    WsFrame::ok_response("", json!({"operations":rows,"next_cursor":next}))
+                    WsFrame::ok_response("", crate::approval::masked_approval_value(&json!({"operations":rows,"next_cursor":next})))
                 }
                 Err(e) => WsFrame::error_response("", &e),
             };

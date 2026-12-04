@@ -892,7 +892,15 @@ impl WikiStore {
     /// otherwise falls back to the frontmatter snapshot.
     /// Pages whose live state has `do_not_inject = true` are silently dropped.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        self.search_matching(query, limit, None)
+        self.search_matching(query, limit, None, None)
+    }
+
+    /// Search a human-facing projection, before scoring and the result limit.
+    pub fn search_display(
+        &self, query: &str, limit: usize, project: fn(&str) -> String,
+    ) -> Result<Vec<SearchHit>> {
+        if query.to_lowercase().contains("<redact:") { return Ok(Vec::new()); }
+        self.search_matching(query, limit, None, Some(project))
     }
 
     /// [`search`](Self::search); with `visible`, a matching page is a hit only
@@ -905,6 +913,7 @@ impl WikiStore {
         query: &str,
         limit: usize,
         visible: Option<&dyn Fn(&str, &str) -> bool>,
+        project: Option<fn(&str) -> String>,
     ) -> Result<Vec<SearchHit>> {
         let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
         if terms.is_empty() {
@@ -938,7 +947,8 @@ impl WikiStore {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let content_lower = content.to_lowercase();
+            let searchable = project.map(|project| project(&content)).unwrap_or_else(|| content.clone());
+            let content_lower = searchable.to_lowercase();
             let score: usize = terms.iter().filter(|t| content_lower.contains(t.as_str())).count();
             if score == 0 {
                 continue;
@@ -959,8 +969,8 @@ impl WikiStore {
                     continue;
                 }
             }
-            let title = extract_title(&content)
-                .unwrap_or_else(|| rel.to_string());
+            let title = extract_title(&searchable)
+                .unwrap_or_else(|| project.map(|project| project(rel)).unwrap_or_else(|| rel.to_string()));
             let frontmatter_trust = extract_field(&content, "trust")
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(default_trust());
@@ -990,7 +1000,7 @@ impl WikiStore {
             let weighted_score =
                 score as f64 * (0.5 + trust as f64) * source_type.ranking_factor();
 
-            let context_lines: Vec<String> = content
+            let context_lines: Vec<String> = searchable
                 .lines()
                 .filter(|line| {
                     let ll = line.to_lowercase();
@@ -1044,6 +1054,23 @@ impl WikiStore {
         tracker: &crate::feedback::CitationTracker,
     ) -> Result<Vec<SearchHit>> {
         let hits = self.search(query, limit)?;
+        Self::record_search_citations(&hits, agent_id, conversation_id, session_id, tracker);
+        Ok(hits)
+    }
+
+    pub fn search_display_with_citation(
+        &self, query: &str, limit: usize, agent_id: &str, conversation_id: &str,
+        tracker: &crate::feedback::CitationTracker, project: fn(&str) -> String,
+    ) -> Result<Vec<SearchHit>> {
+        let hits = self.search_display(query, limit, project)?;
+        Self::record_search_citations(&hits, agent_id, conversation_id, None, tracker);
+        Ok(hits)
+    }
+
+    fn record_search_citations(
+        hits: &[SearchHit], agent_id: &str, conversation_id: &str, session_id: Option<&str>,
+        tracker: &crate::feedback::CitationTracker,
+    ) {
         let now = Utc::now();
         let citations: Vec<crate::feedback::WikiCitation> = hits
             .iter()
@@ -1060,7 +1087,6 @@ impl WikiStore {
         if !citations.is_empty() {
             tracker.record_many(citations);
         }
-        Ok(hits)
     }
 
     /// Search with optional filters: minimum trust, layer filter, and 1-hop expand.
@@ -1101,7 +1127,7 @@ impl WikiStore {
         expand: bool,
         visible: Option<&dyn Fn(&str, &str) -> bool>,
     ) -> Result<Vec<SearchHit>> {
-        let mut hits = self.search_matching(query, limit * 2, visible)?; // over-fetch for filtering
+        let mut hits = self.search_matching(query, limit * 2, visible, None)?; // over-fetch for filtering
 
         // Apply filters
         if let Some(mt) = min_trust {
