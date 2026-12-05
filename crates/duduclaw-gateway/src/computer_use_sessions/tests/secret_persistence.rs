@@ -120,8 +120,9 @@ fn scan_database(conn: &rusqlite::Connection, home: &Path, marker: &str) {
             }
         }
     }
+    let approvals = duduclaw_core::private_sqlite::approvals_db_path(home);
     for name in ["approvals.db", "approvals.db-wal", "approvals.db-shm"] {
-        let path = home.join(name);
+        let path = approvals.parent().unwrap().join(name);
         assert!(path.is_file(), "live SQLite medium must exist: {name}");
         clean(&std::fs::read(path).unwrap(), marker, name);
     }

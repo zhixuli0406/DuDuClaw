@@ -352,6 +352,7 @@ async fn queued_cancel_keeps_fifo_and_never_creates_session() {
     finish_cancel(home.path(), None, &sessions, "s", "bot", &queued,
         &TurnSink::new(tx, "s", None, "2"), cleanup).await;
     assert!(sessions.session_agent("s").await.unwrap().is_none());
+    crate::fs_safe::sqlite::ensure_private_directory_for_tests(home.path());
     let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cancelled_approval_turns')", [], |r| r.get(0)).unwrap();
     assert!(!exists, "never-started cancellation must not even open the approval store");

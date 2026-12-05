@@ -817,6 +817,7 @@ mod tests {
         let bad_db = duduclaw_core::private_sqlite::approvals_db_path(home);
         // Only create the blocker if it doesn't already exist as a file.
         if !bad_db.exists() {
+            crate::fs_safe::sqlite::ensure_private_directory_for_tests(home);
             std::fs::create_dir_all(&bad_db).unwrap();
         }
         let disallow = scoped_disallow_for_agent_dir(&dir);

@@ -1216,6 +1216,7 @@ async fn downstream_bus_admission_and_fence_errors_reply_instead_of_disappearing
         if registration_failure {
             model_call_probe::fail_downstream_registration(Some(home));
         } else {
+            crate::fs_safe::sqlite::ensure_private_directory_for_tests(home);
             std::fs::write(duduclaw_core::private_sqlite::approvals_db_path(home), "not a database").unwrap();
         }
         let id = uuid::Uuid::new_v4().to_string();

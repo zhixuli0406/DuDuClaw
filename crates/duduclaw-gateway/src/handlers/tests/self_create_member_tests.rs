@@ -305,6 +305,7 @@ async fn self_create_delete_standing_send_failure_runs_every_cleanup_and_fences_
         let approvals = duduclaw_core::private_sqlite::approvals_db_path(f.home.path());
         let journal = crate::fs_safe::sqlite::database_path(f.home.path(), "standing_send_lifecycle.db");
         if failure == "corrupt_approvals" {
+            crate::fs_safe::sqlite::ensure_private_directory_for_tests(f.home.path());
             std::fs::write(&approvals, "corrupt approval ledger").unwrap();
             duduclaw_core::platform::set_owner_only(&approvals).unwrap();
         } else {

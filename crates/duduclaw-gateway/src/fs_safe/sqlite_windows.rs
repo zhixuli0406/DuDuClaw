@@ -192,6 +192,11 @@ fn private_directory(home: &Path) -> io::Result<(PathBuf, SafeDir, UserToken)> {
     Ok((home, directory, user))
 }
 
+#[cfg(test)]
+pub(super) fn ensure_private_directory_for_tests(home: &Path) {
+    private_directory(home).expect("test private database directory must be protected");
+}
+
 pub(super) fn private_exists(home: &Path, name: &str) -> io::Result<bool> {
     duduclaw_core::private_sqlite::private_store_status(home, name).exists().map_err(io::Error::other)
 }

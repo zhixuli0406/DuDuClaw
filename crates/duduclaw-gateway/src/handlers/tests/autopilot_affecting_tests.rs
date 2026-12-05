@@ -164,7 +164,14 @@ async fn affecting_me_read_errors_never_become_empty_success() {
             "conditions" => ("autopilot.db", "UPDATE autopilot_rules SET conditions='invalid JSON' WHERE id='company'"),
             _ => ("", ""),
         };
-        if !sql.is_empty() { rusqlite::Connection::open(f.home.join(db)).unwrap().execute_batch(sql).unwrap(); }
+        if !sql.is_empty() {
+            let path = match db {
+                "autopilot.db" => duduclaw_core::private_sqlite::private_db_path(&f.home, "autopilot.db"),
+                "approvals.db" => duduclaw_core::private_sqlite::approvals_db_path(&f.home),
+                _ => f.home.join(db),
+            };
+            rusqlite::Connection::open(path).unwrap().execute_batch(sql).unwrap();
+        }
         let frame = Box::pin(f.h.handle(METHOD, json!({}), &f.emp)).await;
         assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{broken}: {frame:?}");
     }

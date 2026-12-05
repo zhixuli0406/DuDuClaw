@@ -25,6 +25,14 @@ pub fn database_path(home: &Path, name: &str) -> std::path::PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) fn ensure_private_directory_for_tests(home: &Path) {
+    #[cfg(windows)]
+    windows::ensure_private_directory_for_tests(home);
+    #[cfg(not(windows))]
+    let _ = home;
+}
+
+#[cfg(test)]
 #[test]
 fn approval_path_matches_core_layout() {
     let home = Path::new("installation-home");
