@@ -258,7 +258,7 @@ pub(crate) const RULE_SELECT: &str = "SELECT id, name, enabled, trigger_event, c
 // ── Store ───────────────────────────────────────────────────
 
 pub struct AutopilotStore {
-    conn: Mutex<Connection>,
+    conn: Mutex<crate::approval::PrivateConnection>,
     #[allow(dead_code)]
     db_path: PathBuf,
 }
@@ -277,7 +277,7 @@ pub struct AutopilotStore {
 /// dropping it rolls back. Never call another store method while holding
 /// one — it would wait on the same connection.
 pub struct RuleFence<'a> {
-    conn: tokio::sync::MutexGuard<'a, Connection>,
+    conn: tokio::sync::MutexGuard<'a, crate::approval::PrivateConnection>,
     open: bool,
 }
 

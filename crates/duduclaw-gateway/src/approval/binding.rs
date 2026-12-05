@@ -704,7 +704,7 @@ impl ApprovalBroker {
     /// unreadable lifecycle) it is invalidated in the same transaction and
     /// the claim is refused with an error.
     pub async fn consume_approved(&self, id: &ApprovalId, reason: &str) -> Result<bool, String> {
-        let home = self.store.db_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        let home = self.store.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home).map(Path::to_path_buf);
         let mut connection = self.store.conn.lock().await;
         let conn = begin_live_write(&mut connection)?;
         let bound: Option<(String, Option<i64>)> = conn

@@ -188,16 +188,26 @@ fn persist_marker(home: &Path, path: std::path::PathBuf) -> io::Result<std::path
 // cannot bypass it. Commit suspension before changing the employee identity;
 // only the file guard, never a SQLite transaction, survives this function.
 fn fence_standing_send(home: &Path, agent: &str) -> io::Result<Option<crate::fs_lock::FileLockGuard>> {
-    let path = private_sqlite::approvals_db_path(home);
-    let directory = path.parent().ok_or_else(|| io::Error::other("missing approvals directory"))?;
-    match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(_) => {},
-    }
-    let lease = crate::standing_send_lease::for_revocation(home, crate::standing_send_lease::WAIT);
-    let Some(mut conn) = private_sqlite::open(directory, private_sqlite::APPROVALS_DB, Access::ReadWrite)
-        .map_err(|e| io::Error::other(e.to_string()))? else { return Ok(None); };
+    #[cfg(not(windows))]
+    let (lease, mut conn) = {
+        let path = private_sqlite::approvals_db_path(home);
+        let directory = path.parent().ok_or_else(|| io::Error::other("missing approvals directory"))?;
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) => {},
+        }
+        let lease = crate::standing_send_lease::for_revocation(home, crate::standing_send_lease::WAIT);
+        let Some(conn) = private_sqlite::open(directory, private_sqlite::APPROVALS_DB, Access::ReadWrite)
+            .map_err(|e| io::Error::other(e.to_string()))? else { return Ok(None); };
+        (lease, conn)
+    };
+    #[cfg(windows)]
+    let (lease, mut conn) = {
+        let lease = crate::standing_send_lease::for_revocation(home, crate::standing_send_lease::WAIT);
+        let Some(conn) = private_sqlite::windows::open_approvals(home)? else { return Ok(None); };
+        (lease, conn)
+    };
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(io::Error::other)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(io::Error::other)?;
     let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='standing_send_grants')",
@@ -213,6 +223,15 @@ fn fence_standing_send(home: &Path, agent: &str) -> io::Result<Option<crate::fs_
 fn finish_standing_fence(fence: Option<crate::fs_lock::FileLockGuard>) -> io::Result<()> {
     drop(fence);
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn standing_fence_skips_only_absent_ledger_and_refuses_invalid_private_directory() {
+    let home = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    assert!(fence_standing_send(home.path(), "alice").unwrap().is_none());
+    std::fs::write(home.path().join(private_sqlite::PRIVATE_DIRECTORY), b"not a directory").unwrap();
+    assert!(fence_standing_send(home.path(), "alice").is_err());
 }
 
 fn fence_standing_send_connection(conn: &Connection, agent: &str) -> rusqlite::Result<Option<crate::fs_lock::FileLockGuard>> {

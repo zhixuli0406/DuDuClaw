@@ -165,7 +165,7 @@ fn changed(count: usize) -> Result<(), String> {
 // persist revocation immediately, as with a timed-out outer revocation lease.
 fn mutation_lease(conn: &Connection) -> Result<Option<super::lease::SendLease>, String> {
     let Some(home) = conn.path().filter(|p| !p.is_empty()).map(std::path::Path::new)
-        .and_then(std::path::Path::parent) else { return Ok(None); };
+        .and_then(duduclaw_core::private_sqlite::database_home) else { return Ok(None); };
     super::lease::SendLease::for_revocation(home, std::time::Duration::ZERO)
 }
 
@@ -396,14 +396,14 @@ mod tests {
         // A v1.86 connection can still read every old column. Its additive
         // initializer ignores unknown tables; this is a SQL compatibility
         // check, not execution of the old binary.
-        let downgraded = Connection::open(home.path().join("approvals.db")).unwrap();
+        let downgraded = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         assert_eq!(before, snapshot(&downgraded));
     }
 
     #[tokio::test]
     async fn b5_upgrade_preserves_legacy_grant_as_unbound_and_repeats_safely() {
         let home = crate::fs_safe::gateway_test_home();
-        // Seed the real ApprovalStore location, not the secure-db layout.
+        // Seed the platform-specific ApprovalStore location.
         let (old, _) = crate::approval::open_private_sqlite(home.path(),
             duduclaw_core::private_sqlite::APPROVALS_DB, "approval").unwrap();
         old.execute_batch(include_str!("../../../../duduclaw-import/src/approvals-v186.sql")).unwrap();

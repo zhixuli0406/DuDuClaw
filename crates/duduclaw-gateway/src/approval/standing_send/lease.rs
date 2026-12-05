@@ -26,8 +26,8 @@ impl SendLease {
 
 pub(crate) fn open_ledger(home: &Path) -> Result<Connection, String> {
     crate::approval::verify_live_io()?;
-    // ApprovalStore uses the home root, including on Windows. Keep the
-    // existing-store opener's pinned ancestor/ACL and sidecar validation.
+    // Windows resolves to home/secure-db; open_existing takes that exact
+    // directory and retains its pinned ancestor/ACL and sidecar validation.
     let path = duduclaw_core::private_sqlite::approvals_db_path(home);
     let conn = sqlite::open_existing(path.parent().ok_or("missing approvals directory")?,
         duduclaw_core::private_sqlite::APPROVALS_DB, Access::ReadWrite)?;

@@ -457,12 +457,20 @@ pub(crate) fn fresh_dashboard_context(
 /// containing directory is resolved first, the same way `ApprovalStore::open`
 /// does; a symlink at the database file itself or at its `-wal`/`-shm`
 /// sidecars is still refused, and `NOFOLLOW` stays on the final open.
-pub(crate) fn readonly_db(path: &Path) -> Result<rusqlite::Connection, String> {
+pub(crate) fn readonly_db(path: &Path) -> Result<crate::approval::PrivateConnection, String> {
     let name = path.file_name().ok_or("authority database unavailable")?;
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    #[cfg(windows)]
+    if matches!(name.to_str(), Some("approvals.db" | "autopilot.db")) {
+        if duduclaw_core::private_sqlite::database_home(path).is_none() {
+            return Err("authority database is outside secure-db".into());
+        }
+        return crate::fs_safe::sqlite::open_existing(dir, name.to_str().ok_or("invalid database name")?,
+            crate::fs_safe::sqlite::Access::ReadOnly).map(crate::approval::PrivateConnection::Disk);
+    }
     let dir = std::fs::canonicalize(dir).map_err(|_| "authority database unavailable")?;
     let path = dir.join(name);
     let sidecar = |suffix: &str| std::path::PathBuf::from(format!("{}{suffix}", path.display()));
@@ -480,6 +488,7 @@ pub(crate) fn readonly_db(path: &Path) -> Result<rusqlite::Connection, String> {
         &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
+    .map(Into::into)
     .map_err(|_| "authority database unavailable".into())
 }
 /// Resolve a server-persisted principal with read-only SQLite connections.

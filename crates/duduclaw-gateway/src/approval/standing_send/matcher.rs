@@ -252,7 +252,7 @@ pub(crate) fn accepts(conn: &Connection, rec: &ApprovalRecord) -> bool {
     fn check(conn: &Connection, rec: &ApprovalRecord) -> Result<(), String> {
         crate::approval::verify_live_io()?;
         if rec.status != ApprovalStatus::Approved { return Err("not approved".into()); }
-        let home = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(Path::parent).ok_or("no policy home")?;
+        let home = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(duduclaw_core::private_sqlite::database_home).ok_or("no policy home")?;
         super::lifecycle::refresh(conn, home)?;
         let now = Utc::now();
         let settings = settings(home, now)?;

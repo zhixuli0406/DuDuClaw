@@ -93,7 +93,7 @@ fn outside_chat_admin(conn: &rusqlite::Connection, rec: &ApprovalRecord) -> Opti
 }
 
 pub(crate) fn eligible(home: &Path, rec: &ApprovalRecord) -> Option<OwnerProof> {
-    let conn = crate::review_evidence::audience::readonly_db(&home.join("approvals.db")).ok()?;
+    let conn = crate::review_evidence::audience::readonly_db(&duduclaw_core::private_sqlite::approvals_db_path(&home)).ok()?;
     eligible_in_connection(home, &conn, rec)
 }
 

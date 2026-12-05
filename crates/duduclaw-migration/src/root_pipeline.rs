@@ -134,7 +134,7 @@ fn worker_shape(source:&Source)->Result<(String,String),Error>{
     if matches!(tail,["cron_tasks.db"]){return Ok(("authority_cron_sqlite".into(),"cron_tasks.db".into()));}
     if matches!(tail,["cron_tasks.jsonl"]){return Ok(("authority_cron_jsonl".into(),"cron_tasks.jsonl".into()));}
     if matches!(tail,["workflow.db"]){return Ok(("authority_workflow_sqlite".into(),basename.into()));}
-    if matches!(tail,["autopilot.db"]){return Ok(("authority_autopilot_sqlite".into(),basename.into()));}
+    if matches!(tail,["autopilot.db"] | ["secure-db", "autopilot.db"]){return Ok(("authority_autopilot_sqlite".into(),basename.into()));}
     if matches!(tail,["reminders.jsonl"]){return Ok(("authority_reminders_jsonl".into(),basename.into()));}
     if matches!(tail,["KILLSWITCH.toml"|"USER.md"]|["redaction","profiles",..]|["shared","wiki",".scope.toml"]|["shared","wiki","departments",_,".scope.toml"]){
         return Ok(("authority_notice".into(),"notice:policy".into()));
@@ -384,6 +384,8 @@ mod tests {
     fn migration_pipeline_routes_authority_by_exact_components() {
         for (path,agent,kind,title) in [
             ("approvals.db",None,"authority_approvals_sqlite","approvals.db"),
+            ("secure-db/approvals.db",None,"authority_approvals_sqlite","approvals.db"),
+            ("secure-db/autopilot.db",None,"authority_autopilot_sqlite","autopilot.db"),
             ("mcp_keys.db",None,"authority_mcp_keys_sqlite","mcp_keys.db"),
             ("remote_mcp/servers.json",None,"authority_json","remote_mcp/servers.json"),
             ("person_credentials/store.json",None,"authority_json","person_credentials/store.json"),

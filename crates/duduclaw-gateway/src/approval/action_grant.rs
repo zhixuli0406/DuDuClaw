@@ -356,7 +356,7 @@ pub async fn verify_and_consume(
         rusqlite::params![id.as_str()], |row| row.get(0),
     )).map_err(|e| GrantRefusal::Store(e.to_string()))?;
     let Some(stored) = stored else { return Err(GrantRefusal::AlreadyUsed) };
-    let home = broker.store.db_path.as_deref().and_then(std::path::Path::parent);
+    let home = broker.store.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home);
     if let Err((reason, refusal)) = super::store::card_consumable(home, &rec.agent_id, stored) {
         tx.execute(
             "UPDATE approvals SET status='invalidated', invalidated_reason=?1 WHERE id=?2 AND status='approved'",

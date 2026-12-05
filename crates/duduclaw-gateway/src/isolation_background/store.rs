@@ -78,6 +78,8 @@ const APPROVALS: &str = "approvals.db";
 /// on the database and its sidecars, `SQLITE_OPEN_NOFOLLOW`). `None` when the
 /// database does not exist; any other refusal is `Unavailable`.
 fn open_read_only(home: &Path, name: &str) -> Result<Option<crate::fs_safe::sqlite::Connection>, VerificationError> {
+    let approval_path = duduclaw_core::private_sqlite::approvals_db_path(home);
+    let home = if name == APPROVALS { approval_path.parent().ok_or_else(unavailable)? } else { home };
     match std::fs::symlink_metadata(home.join(name)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(unavailable()),

@@ -14,7 +14,7 @@ impl ApprovalBroker {
     }
 
     #[cfg(test)]
-    pub(crate) fn connection_for_tests(&self) -> &Mutex<Connection> {
+    pub(crate) fn connection_for_tests(&self) -> &Mutex<PrivateConnection> {
         &self.store.conn
     }
 
@@ -224,7 +224,7 @@ impl ApprovalBroker {
         self.store
             .db_path
             .as_ref()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .and_then(|p| duduclaw_core::private_sqlite::database_home(p).map(Path::to_path_buf))
     }
 
     /// WP20: push the freshly-filed approval to a channel and record where it

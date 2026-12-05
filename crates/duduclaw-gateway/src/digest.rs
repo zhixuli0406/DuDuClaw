@@ -323,7 +323,7 @@ pub async fn assemble(
     } else {
         None
     };
-    let broker = if home.join("approvals.db").exists() {
+    let broker = if duduclaw_core::private_sqlite::approvals_db_path(&home).exists() {
         crate::approval::ApprovalBroker::open(home).ok()
     } else {
         None

@@ -15,16 +15,26 @@ pub(crate) use windows::tests::{home as existing_test_home, TestHome as Existing
 // Windows databases created by open() and their sidecars live below this
 // protected DACL boundary, so later home ACL inheritance cannot expose them.
 #[cfg(windows)]
-pub(super) const PRIVATE_DIRECTORY: &str = "secure-db";
+pub(super) const PRIVATE_DIRECTORY: &str = duduclaw_core::private_sqlite::PRIVATE_DIRECTORY;
 
 /// Resolve the platform layout for diagnostics and cross-crate tests only.
 /// This does not validate the path or replace the secure open operation.
 #[doc(hidden)]
 pub fn database_path(home: &Path, name: &str) -> std::path::PathBuf {
+    duduclaw_core::private_sqlite::private_db_path(home, name)
+}
+
+#[cfg(test)]
+#[test]
+fn approval_path_matches_core_layout() {
+    let home = Path::new("installation-home");
+    let path = database_path(home, duduclaw_core::private_sqlite::APPROVALS_DB);
+    assert_eq!(path, duduclaw_core::private_sqlite::approvals_db_path(home));
+    #[cfg(unix)]
+    assert_eq!(path, home.join("approvals.db"));
     #[cfg(windows)]
-    { home.join(PRIVATE_DIRECTORY).join(name) }
-    #[cfg(not(windows))]
-    { home.join(name) }
+    assert_eq!(path, home.join("secure-db").join("approvals.db"));
+    assert_eq!(duduclaw_core::private_sqlite::database_home(&path), Some(home));
 }
 
 pub(crate) fn open(home: &Path, name: &str) -> Result<Connection, String> {
@@ -34,6 +44,18 @@ pub(crate) fn open(home: &Path, name: &str) -> Result<Connection, String> {
     { windows::open(home, name) }
     #[cfg(not(any(unix, windows)))]
     { let _ = (home, name); Err("secure database open unavailable".into()) }
+}
+
+/// Serialize the Windows legacy migration and the secure open across processes.
+#[cfg(windows)]
+pub(crate) fn open_migrating(home: &Path, name: &str) -> Result<Connection, String> {
+    windows::open_migrating(home, name)
+}
+
+/// Security fences must distinguish genuine absence from invalid path/ACL state.
+#[cfg(windows)]
+pub(crate) fn private_exists(home: &Path, name: &str) -> Result<bool, String> {
+    windows::private_exists(home, name).map_err(|e| e.to_string())
 }
 
 /// SQLite access for [`open_existing`].

@@ -88,7 +88,7 @@ url = "2"
 scraper = "0.22"
 # Canvas CSS tokenization; reuse ammonia's locked version.
 cssparser = "0.37"
-rusqlite = { workspace = true, features = ["functions"] }
+rusqlite = { workspace = true, features = ["functions", "backup"] }
 hmac = "0.12"
 sha2 = "0.10"
 csv = "1.3"

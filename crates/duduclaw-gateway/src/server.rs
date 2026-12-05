@@ -1350,7 +1350,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                if !duduclaw_core::gateway_instance::held(&home) || !home.join("approvals.db").exists() {
+                if !duduclaw_core::gateway_instance::held(&home) || !duduclaw_core::private_sqlite::approvals_db_path(&home).exists() {
                     continue;
                 }
                 if let Ok(broker) = crate::approval::ApprovalBroker::open(&home) {
@@ -1422,7 +1422,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 interval.tick().await;
                 // Reuse this hourly maintenance timer. Only the gateway lock
                 // holder sweeps fences, even when no dashboard is connected.
-                if duduclaw_core::gateway_instance::held(&hd) && hd.join("approvals.db").exists() {
+                if duduclaw_core::gateway_instance::held(&hd) && duduclaw_core::private_sqlite::approvals_db_path(&hd).exists() {
                     let home = hd.clone();
                     match tokio::task::spawn_blocking(move || crate::approval::ApprovalBroker::open(&home)).await {
                         Ok(Ok(broker)) => {

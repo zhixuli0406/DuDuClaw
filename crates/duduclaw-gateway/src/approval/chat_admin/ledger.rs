@@ -126,7 +126,7 @@ pub(crate) fn accepts(conn: &Connection, rec: &ApprovalRecord) -> bool {
 /// Blocking read-only lookup, with the same opening policy as get_readonly.
 /// Async callers must use spawn_blocking; missing databases never get created.
 pub(crate) fn accepts_readonly(home: &Path, rec: &ApprovalRecord) -> bool {
-    match crate::review_evidence::audience::readonly_db(&home.join("approvals.db")) {
+    match crate::review_evidence::audience::readonly_db(&duduclaw_core::private_sqlite::approvals_db_path(home)) {
         Ok(conn) => accepts(&conn, rec),
         Err(_) => false,
     }

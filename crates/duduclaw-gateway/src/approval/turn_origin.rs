@@ -37,11 +37,20 @@ pub(crate) async fn scope_turn<F: std::future::Future>(
 /// Read without creating or migrating an unused approval store. Unreadable
 /// fences refuse dispatch; a later stale-queue retry can check again.
 pub(crate) async fn is_turn_cancelled(home: &Path, session: &str, turn: &str) -> Result<bool, String> {
-    let path = home.join("approvals.db");
+    let path = duduclaw_core::private_sqlite::approvals_db_path(home);
+    #[cfg(windows)]
+    let home = home.to_path_buf();
     let (session, turn) = (session.to_owned(), turn.to_owned());
     tokio::task::spawn_blocking(move || {
+        #[cfg(not(windows))]
         if !path.try_exists().map_err(|e| format!("check approval store: {e}"))? { return Ok(false); }
+        #[cfg(windows)]
+        if !crate::fs_safe::sqlite::private_exists(&home, duduclaw_core::private_sqlite::APPROVALS_DB)? { return Ok(false); }
+        #[cfg(not(windows))]
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open cancellation fence: {e}"))?;
+        #[cfg(windows)]
+        let conn = crate::review_evidence::audience::readonly_db(&path)
             .map_err(|e| format!("open cancellation fence: {e}"))?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
         conn.query_row(

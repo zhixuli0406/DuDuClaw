@@ -99,7 +99,7 @@ pub(super) fn id_employee(home: &Path, kind: IdKind, id: &str) -> Result<Option<
         }
         IdKind::Mail => Ok(crate::mail::get_inbox_item(home, id).map(|item| item.agent_id)),
         IdKind::Approval => {
-            if !home.join("approvals.db").exists() {
+            if !duduclaw_core::private_sqlite::approvals_db_path(&home).exists() {
                 return Ok(None);
             }
             let record = crate::approval::ApprovalStore::get_readonly(home, &crate::approval::ApprovalId::from(id.to_owned()))

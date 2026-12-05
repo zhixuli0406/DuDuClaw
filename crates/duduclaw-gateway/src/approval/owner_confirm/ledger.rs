@@ -217,7 +217,7 @@ pub(in crate::approval) fn insert(tx: &rusqlite::Transaction<'_>, id: &ApprovalI
 pub(crate) fn accepts(conn: &Connection, rec: &ApprovalRecord) -> bool {
     if crate::approval::verify_live_io().is_err()
         || rec.expires_at().is_none_or(|expires| chrono::Utc::now() >= expires) { return false; }
-    let Some(home) = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(Path::parent) else { return false; };
+    let Some(home) = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(duduclaw_core::private_sqlite::database_home) else { return false; };
     let Some(by) = rec.decided_by.as_deref().and_then(|s| s.parse::<DecidedBy>().ok()) else { return false; };
     let approve = match rec.status {
         ApprovalStatus::Approved => true, ApprovalStatus::Denied => false, _ => return false,

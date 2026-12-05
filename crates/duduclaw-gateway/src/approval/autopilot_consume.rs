@@ -45,7 +45,7 @@ impl ApprovalBroker {
             .optional()
             .map_err(|e| e.to_string())?;
         let Some(stored) = stored else { return Ok(false) };
-        let home = self.store.db_path.as_deref().and_then(Path::parent);
+        let home = self.store.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home);
         if let Err((why, message)) = super::store::card_consumable(home, &rec.agent_id, stored) {
             tx.execute(
                 "UPDATE approvals SET status='invalidated', invalidated_reason=?1 WHERE id=?2 AND status='approved'",

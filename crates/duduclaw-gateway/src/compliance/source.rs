@@ -1,7 +1,11 @@
 //! Bounded, read-only projections of existing evidence; never infer a sent message.
 use super::{Report, Request, Row};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::params;
+#[cfg(not(windows))]
+use rusqlite::Connection;
+#[cfg(not(windows))]
+use rusqlite::OpenFlags;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -82,18 +86,21 @@ fn check_rows(report: &Report) -> Result<(), String> {
 }
 
 fn approvals(home: &Path, request: &Request, report: &mut Report, scanned: &mut u64) -> Result<(), String> {
-    let path = home.join("approvals.db");
+    let path = duduclaw_core::private_sqlite::approvals_db_path(&home);
     let Some(meta) = existing_regular(&path)? else {
         report.notes.push("approvals_missing".into());
         return Ok(());
     };
     add_bytes(scanned, meta.len())?;
     for suffix in ["approvals.db-wal", "approvals.db-shm"] {
-        if let Some(meta) = existing_regular(&home.join(suffix))? { add_bytes(scanned, meta.len())?; }
+        if let Some(meta) = existing_regular(&path.with_file_name(suffix))? { add_bytes(scanned, meta.len())?; }
     }
+    #[cfg(not(windows))]
     let conn = Connection::open_with_flags(&path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .map_err(|_| UNREADABLE.to_string())?;
+    #[cfg(windows)]
+    let conn = crate::review_evidence::audience::readonly_db(&path).map_err(|_| UNREADABLE.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(2)).map_err(|_| UNREADABLE.to_string())?;
     // A corrupt timestamp must not silently disappear through SQL's NULL comparisons.
     let invalid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE julianday(created_at) IS NULL OR (decided_at IS NOT NULL AND julianday(decided_at) IS NULL))", [], |r| r.get(0))
@@ -390,7 +397,10 @@ mod tests {
     #[test]
     fn compliance_sources_project_existing_evidence_and_utc_range() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(not(windows))]
         let conn = Connection::open(dir.path().join("approvals.db")).unwrap();
+        #[cfg(windows)]
+        let conn = crate::approval::open_private_sqlite(dir.path(), "approvals.db", "test").unwrap().0;
         conn.execute_batch("CREATE TABLE approvals(id TEXT,agent_id TEXT,action_kind TEXT,status TEXT,created_at TEXT,decided_at TEXT,decided_by TEXT,payload TEXT,invalidated_reason TEXT,on_behalf_of TEXT);").unwrap();
         conn.execute("INSERT INTO approvals VALUES('a','sales','cli_egress','approved','2026-10-30T00:00:00Z','2026-11-01T03:00:00Z','dashboard:owner',?1,NULL,'user:owner')",
             [r#"{"arguments":{"url":"https://alice:password@example.com/path?secret=token","channel":"email"},"egress_guard":{"sources":["memory_read"],"reason":"egress_guard"}}"#]).unwrap();
@@ -416,7 +426,10 @@ mod tests {
     #[test]
     fn compliance_sources_do_not_backdate_later_approval_decisions() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(not(windows))]
         let conn = Connection::open(dir.path().join("approvals.db")).unwrap();
+        #[cfg(windows)]
+        let conn = crate::approval::open_private_sqlite(dir.path(), "approvals.db", "test").unwrap().0;
         conn.execute_batch("CREATE TABLE approvals(id TEXT,agent_id TEXT,action_kind TEXT,status TEXT,created_at TEXT,decided_at TEXT,decided_by TEXT,payload TEXT,invalidated_reason TEXT,on_behalf_of TEXT);
             INSERT INTO approvals VALUES('future','sales','mcp_call','approved','2026-11-01T01:00:00Z','2026-11-03T01:00:00Z','dashboard:owner','{}','later reason',NULL);").unwrap();
         let report = collect(dir.path(), &request()).unwrap();

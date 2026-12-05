@@ -52,7 +52,7 @@ impl MethodHandler {
                             binding["request_id"].as_str(),
                             binding["context_hash"].as_str(),
                         ) {
-                            if self.home_dir.join("approvals.db").exists() {
+                            if duduclaw_core::private_sqlite::approvals_db_path(&self.home_dir).exists() {
                                 if let Ok(broker) =
                                     crate::approval::ApprovalBroker::open(&self.home_dir)
                                 {
