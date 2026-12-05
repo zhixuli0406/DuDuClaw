@@ -188,17 +188,15 @@ fn persist_marker(home: &Path, path: std::path::PathBuf) -> io::Result<std::path
 // cannot bypass it. Commit suspension before changing the employee identity;
 // only the file guard, never a SQLite transaction, survives this function.
 fn fence_standing_send(home: &Path, agent: &str) -> io::Result<Option<crate::fs_lock::FileLockGuard>> {
-    #[cfg(windows)]
-    let directory = home.join("secure-db");
-    #[cfg(not(windows))]
-    let directory = home.to_path_buf();
-    match std::fs::symlink_metadata(directory.join("approvals.db")) {
+    let path = private_sqlite::approvals_db_path(home);
+    let directory = path.parent().ok_or_else(|| io::Error::other("missing approvals directory"))?;
+    match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
         Ok(_) => {},
     }
     let lease = crate::standing_send_lease::for_revocation(home, crate::standing_send_lease::WAIT);
-    let Some(mut conn) = private_sqlite::open(&directory, "approvals.db", Access::ReadWrite)
+    let Some(mut conn) = private_sqlite::open(directory, private_sqlite::APPROVALS_DB, Access::ReadWrite)
         .map_err(|e| io::Error::other(e.to_string()))? else { return Ok(None); };
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(io::Error::other)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(io::Error::other)?;

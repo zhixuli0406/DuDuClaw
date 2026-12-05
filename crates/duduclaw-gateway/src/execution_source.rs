@@ -146,7 +146,8 @@ fn save(home: &Path, kind: &str, id: &str, agent: &str, material: &Value,
 }
 
 fn load(home: &Path, kind: &str, id: &str, agent: &str, material: &Value) -> Option<ExecutionSource> {
-    let conn = crate::fs_safe::sqlite::open_existing(home, STORE,
+    let path = crate::fs_safe::sqlite::database_path(home, STORE);
+    let conn = crate::fs_safe::sqlite::open_existing(path.parent()?, STORE,
         crate::fs_safe::sqlite::Access::ReadOnly).ok()?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).ok()?;
     if version != 1 { return None; }

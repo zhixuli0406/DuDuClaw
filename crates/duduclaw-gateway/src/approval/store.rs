@@ -23,6 +23,10 @@ pub(crate) fn open_private_sqlite(
     let db_path = std::fs::canonicalize(home_dir)
         .map_err(|e| format!("resolve {label} home: {e}"))?
         .join(file_name);
+    open_private_sqlite_at(db_path, label)
+}
+
+fn open_private_sqlite_at(db_path: PathBuf, label: &str) -> Result<(Connection, PathBuf), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -91,7 +95,9 @@ impl ApprovalStore {
     /// Open (or create) the store at `<home>/approvals.db`.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
         verify_live_io()?;
-        let (conn, db_path) = open_private_sqlite(home_dir, "approvals.db", "approval")?;
+        let home = std::fs::canonicalize(home_dir).map_err(|e| format!("resolve approval home: {e}"))?;
+        let (conn, db_path) = open_private_sqlite_at(
+            duduclaw_core::private_sqlite::approvals_db_path(&home), "approval")?;
         Self::init_schema(&conn)?;
         secure_private_sidecars(&db_path, "approval")?;
         debug!(?db_path, "ApprovalStore initialized");

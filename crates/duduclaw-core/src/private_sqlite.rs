@@ -34,6 +34,15 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
+/// ApprovalStore keeps its ledger at the home root on every platform.
+pub const APPROVALS_DB: &str = "approvals.db";
+
+/// Shared layout for the gateway approval store and lifecycle fences.
+/// Resolving this path does not replace the caller's secure open checks.
+pub fn approvals_db_path(home: &Path) -> PathBuf {
+    home.join(APPROVALS_DB)
+}
+
 /// How to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {

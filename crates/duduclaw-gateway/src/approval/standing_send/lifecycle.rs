@@ -333,7 +333,7 @@ pub(crate) fn invalidate(home: &Path, field: &str, id: &str, reason: &str) -> Re
 
 fn invalidate_hold(home: &Path, field: &str, id: &str, reason: &str) -> Result<Option<super::lease::SendLease>, String> {
     crate::approval::verify_live_io()?;
-    if !crate::fs_safe::sqlite::database_path(home, "approvals.db").try_exists().map_err(|e| e.to_string())? { return Ok(None); }
+    if !duduclaw_core::private_sqlite::approvals_db_path(home).try_exists().map_err(|e| e.to_string())? { return Ok(None); }
     let predicate = match field {
         "owner" => "owner_user_id=?1", "agent" => "agent_id=?1", "skill" => "skill_name=?1",
         "cron" => "source_kind='cron' AND source_id=?1",
