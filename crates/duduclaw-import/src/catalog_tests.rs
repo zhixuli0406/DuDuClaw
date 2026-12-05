@@ -557,12 +557,12 @@ fn rm143_import_users_requires_reentry_and_refuses_unpinned_proofs() {
     // Only complete pinned shapes are accepted. A partial RM-143 upgrade
     // matches neither v1.79.3 nor v1.87 and must refuse the whole source.
     let chat_link = include_str!("../../duduclaw-auth/src/chat_link.rs");
-    let ddl = chat_link.split("conn.execute_batch(\"").nth(1).unwrap().split("\")").next().unwrap();
+    let ddl = chat_link.split("conn.execute_batch(\"").nth(1).unwrap().split("\")").next().unwrap().replace("\r\n", "\n");
     for extra in ["ALTER TABLE channel_identities ADD COLUMN proof_method TEXT;",
         "ALTER TABLE channel_identities ADD COLUMN proof_user_id TEXT;",
         "ALTER TABLE channel_identities ADD COLUMN proven_at INTEGER;",
         "ALTER TABLE channel_identities ADD COLUMN proof_account TEXT;",
-        "ALTER TABLE channel_identities ADD COLUMN proof_dm TEXT;", ddl] {
+        "ALTER TABLE channel_identities ADD COLUMN proof_dm TEXT;", ddl.as_str()] {
         let file = store(include_str!("users-v1793.sql"), &format!("{rows} {extra}"));
         assert_eq!(extract(&request(SourceKind::AuthorityUsersSqlite, "users.db"), source(&file), None).err(), Some(Error::Schema));
     }
@@ -624,10 +624,10 @@ fn migration_v187_chat_link_catalog_matches_auth_migration() {
     // Compare SQLite's stored SQL, including autoindexes and exact index names.
     // Recognizing these objects must not authorize importing their contents.
     let chat_link = include_str!("../../duduclaw-auth/src/chat_link.rs");
-    let ddl = chat_link.split("conn.execute_batch(\"").nth(1).unwrap().split("\")").next().unwrap();
+    let ddl = chat_link.split("conn.execute_batch(\"").nth(1).unwrap().split("\")").next().unwrap().replace("\r\n", "\n");
     let actual = Connection::open_in_memory().unwrap();
     actual.execute_batch("CREATE TABLE users(id TEXT PRIMARY KEY);").unwrap();
-    actual.execute_batch(ddl).unwrap();
+    actual.execute_batch(&ddl).unwrap();
     let expected = Connection::open_in_memory().unwrap();
     expected.execute_batch(include_str!("users-v187.sql")).unwrap();
     let chat_link_schema = |conn: &Connection| {

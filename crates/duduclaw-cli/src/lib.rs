@@ -15029,7 +15029,7 @@ mod contract_lock_hook_tests {
     use serde_json::json;
 
     fn home() -> std::path::PathBuf {
-        std::path::PathBuf::from("/Users/alice/.duduclaw")
+        std::env::temp_dir().join("duduclaw-contract-lock-hook-test/.duduclaw")
     }
 
     fn agent(id: &str) -> HookCaller {
@@ -15071,7 +15071,7 @@ mod contract_lock_hook_tests {
             "echo '' > CONTRACT.toml",
             "rm CONTRACT.toml",
             "sed -i '' '/must_not/d' contract.toml",
-            "cat x > /Users/alice/.duduclaw/agents/sales-rep/CONTRACT.toml",
+            &format!("cat x > '{}'", home().join("agents/sales-rep/CONTRACT.toml").display()),
         ] {
             let env = json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             let d = decide("Bash", &env, &agent("sales-rep"));
@@ -15090,7 +15090,7 @@ mod contract_lock_hook_tests {
             assert!(matches!(d, GuardDecision::BlockedForeignAgentDir { ref owner, .. } if owner == "ceo"), "{tool}: {d:?}");
         }
         let env = json!({"tool_name": "Bash", "tool_input": {
-            "command": "echo x > /Users/alice/.duduclaw/agents/ceo/CONTRACT.toml"}});
+            "command": format!("echo x > '{}'", path.display())}});
         assert!(matches!(
             decide("Bash", &env, &agent("sales-rep")),
             GuardDecision::BlockedForeignAgentDir { .. }
@@ -15126,7 +15126,7 @@ mod contract_lock_hook_tests {
             "echo '' > INSTRUCTIONS.md",
             "rm ./instructions.md",
             "sed -i '' 's/a/b/' INSTRUCTIONS.md",
-            "cat x > /Users/alice/.duduclaw/agents/sales-rep/INSTRUCTIONS.md",
+            &format!("cat x > '{}'", home().join("agents/sales-rep/INSTRUCTIONS.md").display()),
         ] {
             let env = json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             let d = decide("Bash", &env, &agent("sales-rep"));
@@ -15192,12 +15192,12 @@ mod contract_lock_hook_tests {
             "echo forged > wiki/auto/sop/refunds.md",
             "cat x > ./wiki/AUTO/sop/refunds.md",
             "sed -i '' 's/a/b/' wiki/auto/sop/refunds.md",
-            "mv /tmp/forged.md wiki/auto/sop/refunds.md",
-            "cp notes.md /Users/alice/.duduclaw/agents/sales-rep/wiki/auto/sop/x.md",
+            &format!("mv '{}' wiki/auto/sop/refunds.md", std::env::temp_dir().join("forged.md").display()),
+            &format!("cp notes.md '{}'", wiki.join("auto/sop/x.md").display()),
             "rm wiki/auto/sop/refunds.md",
             "rm -rf wiki/auto",
             "rm wiki/.auto-pages.lock",
-            "ln -s /tmp/x wiki/.auto-pages.lock",
+            &format!("ln -s '{}' wiki/.auto-pages.lock", std::env::temp_dir().join("x").display()),
         ] {
             let env = json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
             let d = decide("Bash", &env, &agent("sales-rep"));
@@ -15958,13 +15958,14 @@ mod agent_file_guard_input_tests {
 
     #[test]
     fn agent_file_guard_denies_well_formed_unknown_tools() {
+        let home = tempfile::tempdir().unwrap();
         for tool in ["FileRead", "ReadFile", "SearchFiles", "WebSearch", "Task", "TodoWrite", "WebFetch",
             "mcp__example__read", "mcp__example__Read", "Read\n", " Read", "read"] {
             let envelope = json!({"tool_name":tool,"tool_input":{"query":"Rust"}});
             let reason = read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap_err();
             assert!(reason.contains("unsupported tool_name"), "{tool}: {reason}");
             assert!(reason.contains(&format!("{tool:?}")), "{reason}");
-            let decision = agent_file_guard_decision(tool, &envelope, std::path::Path::new("/tmp/home"),
+            let decision = agent_file_guard_decision(tool, &envelope, home.path(),
                 &HookCaller::Absent).unwrap();
             assert!(!decision.is_allowed(), "{tool}");
         }
