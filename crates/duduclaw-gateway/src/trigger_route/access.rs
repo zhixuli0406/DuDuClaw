@@ -415,7 +415,7 @@ fn lookup_cache() -> std::sync::MutexGuard<'static, LookupCache> {
 /// home and reopened after any error), or `None` when the identity store is
 /// absent or unreadable (the cache is then bypassed, never trusted).
 pub(crate) fn read_generation(home: &Path) -> Option<u64> {
-    type Conns = HashMap<PathBuf, rusqlite::Connection>;
+    type Conns = HashMap<PathBuf, crate::approval::PrivateConnection>;
     static CONNS: OnceLock<Mutex<Conns>> = OnceLock::new();
     let mut conns = CONNS
         .get_or_init(|| Mutex::new(HashMap::new()))
