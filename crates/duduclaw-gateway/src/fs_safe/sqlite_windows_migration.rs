@@ -12,11 +12,19 @@ const CHANGED: &str = "legacy database changed during migration; stop legacy pro
 struct Verified {
     version: u32,
     staging: [u8; 32],
-    legacy: [u8; 32],
-    // Once dispositions may have been set, changed legacy bytes can be a
-    // partial deletion, not a newer complete ledger. Never rebuild from it.
-    #[serde(default)]
+    // Fixed order: main, WAL, SHM, journal. None records absence.
+    legacy: [Option<LegacyMember>; 4],
+    // Once dispositions may have been set, missing members can be a partial
+    // deletion, not a newer complete ledger. Never rebuild from that set.
     deleting: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct LegacyMember {
+    length: u64,
+    sha256: [u8; 32],
+    identity: (u32, u32, u32),
 }
 
 struct LegacyFile { suffix: &'static str, file: File }
@@ -88,7 +96,7 @@ fn secure_digest(directory: &SafeDir, name: &str, user: &UserToken) -> io::Resul
     hash_file(&file)
 }
 
-fn pin_legacy(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<Vec<LegacyFile>> {
+fn pin_legacy(directory: &SafeDir, name: &str, user: &UserToken, deleting: bool) -> io::Result<Vec<LegacyFile>> {
     let mut boundary = false;
     for ancestor in directory.pinned_directories() {
         validate_entry(ancestor, true)?;
@@ -99,7 +107,7 @@ fn pin_legacy(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<V
     for suffix in SUFFIXES {
         let file = match directory.migration_pin(&format!("{name}{suffix}")) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !suffix.is_empty() => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && (deleting || !suffix.is_empty()) => continue,
             Err(e) => return Err(e),
         };
         validate_entry(&file, false)?;
@@ -112,24 +120,35 @@ fn pin_legacy(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<V
 // Hash every byte and encode absence as well. Pins deny rename/delete and
 // writes, while an entry probe also detects newly created, formerly absent
 // sidecars. A probe error (including a sharing violation) denies deletion.
-fn legacy_digest(directory: &SafeDir, name: &str, files: &[LegacyFile]) -> io::Result<[u8; 32]> {
-    let mut hash = Sha256::new();
-    for suffix in SUFFIXES {
-        hash.update(suffix.as_bytes());
+fn legacy_members(directory: &SafeDir, name: &str, files: &[LegacyFile]) -> io::Result<[Option<LegacyMember>; 4]> {
+    let mut members = [None, None, None, None];
+    for (index, suffix) in SUFFIXES.into_iter().enumerate() {
         let pin = files.iter().find(|file| file.suffix == suffix);
         if directory.entry(&format!("{name}{suffix}"))?.is_some() != pin.is_some() {
             return Err(io::Error::other(CHANGED));
         }
-        match pin {
-            Some(pin) => {
-                hash.update([1]);
-                hash.update(pin.file.metadata()?.len().to_le_bytes());
-                hash.update(hash_file(&pin.file)?);
-            }
-            None => hash.update([0]),
+        if let Some(pin) = pin {
+            members[index] = Some(LegacyMember { length: pin.file.metadata()?.len(),
+                sha256: hash_file(&pin.file)?, identity: identity(&pin.file)? });
         }
     }
-    Ok(hash.finalize().into())
+    Ok(members)
+}
+
+fn remaining_match(recorded: &[Option<LegacyMember>; 4], current: &[Option<LegacyMember>; 4]) -> bool {
+    recorded.iter().zip(current).all(|(recorded, current)| match (recorded, current) {
+        (_, None) => true,
+        (Some(recorded), Some(current)) => recorded.length == current.length && recorded.sha256 == current.sha256,
+        (None, Some(_)) => false,
+    })
+}
+
+fn same_identities(recorded: &[Option<LegacyMember>; 4], current: &[Option<LegacyMember>; 4]) -> bool {
+    recorded.iter().zip(current).all(|(recorded, current)| match (recorded, current) {
+        (None, None) => true,
+        (Some(recorded), Some(current)) => recorded.identity == current.identity,
+        _ => false,
+    })
 }
 
 fn create_secure(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<File> {
@@ -215,23 +234,21 @@ fn delete_legacy(files: &[LegacyFile]) -> Result<(), DeleteError> {
 fn read_marker(directory: &SafeDir, marker: &str, user: &UserToken) -> io::Result<Option<Verified>> {
     let Some(file) = secure_file(directory, marker, user)? else { return Ok(None); };
     validate_security(&file, user, true)?;
-    if file.metadata()?.len() > 4096 { return Err(denied()); }
-    let value: Verified = serde_json::from_reader(file.take(4097)).map_err(io::Error::other)?;
-    if value.version != 1 { return Err(denied()); }
+    if file.metadata()?.len() > 4096 { return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized migration marker")); }
+    let value: Verified = serde_json::from_reader(file.take(4097))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if value.version != 2 || value.legacy[0].is_none() { return Err(denied()); }
     Ok(Some(value))
 }
 
-fn write_marker(directory: &SafeDir, marker: &str, value: &Verified, user: &UserToken) -> io::Result<()> {
-    let mut file = create_secure(directory, marker, user)?;
-    file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
-    file.sync_all()
-}
-
-fn replace_marker(home: &Path, directory: &SafeDir, marker: &str, value: &Verified, user: &UserToken) -> io::Result<()> {
+fn write_marker(home: &Path, directory: &SafeDir, marker: &str, value: &Verified, user: &UserToken) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let next = format!("{marker}.next");
     remove_if_present(directory, &next, user)?;
-    write_marker(directory, &next, value, user)?;
+    let mut file = create_secure(directory, &next, user)?;
+    file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
+    file.sync_all()?;
+    drop(file);
     let wide = |name: &str| -> Vec<u16> {
         super::super::database_path(home, name).as_os_str().encode_wide().chain(Some(0)).collect()
     };
@@ -247,12 +264,19 @@ fn discard(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<()> 
     // valid-looking marker referring to a partially removed staging set.
     remove_if_present(directory, &format!("{name}.migrating.verified"), user)?;
     remove_if_present(directory, &format!("{name}.migrating.verified.next"), user)?;
+    remove_if_present(directory, &format!("{name}.migrating.identity"), user)?;
+    remove_if_present(directory, &format!("{name}.migrating.identity.next"), user)?;
     remove_database(directory, &format!("{name}.migrating"), user)?;
     remove_database(directory, &format!("{name}.migrating.source"), user)
 }
 
 fn publish(home: &Path, directory: &SafeDir, legacy: &SafeDir, name: &str, user: &UserToken)
     -> Result<Connection, String> {
+    let verified = read_marker(directory, &format!("{name}.migrating.verified"), user)
+        .map_err(|e| e.to_string())?.ok_or("missing verified migration marker")?;
+    if secure_digest(directory, &format!("{name}.migrating"), user).map_err(|e| e.to_string())? != verified.staging {
+        return Err("verified migration staging digest mismatch; administrator recovery required".into());
+    }
     for suffix in SUFFIXES {
         if legacy.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
             return Err(CHANGED.into());
@@ -273,6 +297,7 @@ fn publish(home: &Path, directory: &SafeDir, legacy: &SafeDir, name: &str, user:
         return Err(duduclaw_core::private_sqlite::windows::split_state(name).to_string());
     }
     remove_if_present(directory, &format!("{name}.migrating.verified"), user).map_err(|e| e.to_string())?;
+    remove_if_present(directory, &format!("{name}.migrating.identity"), user).map_err(|e| e.to_string())?;
     open(home, name)
 }
 
@@ -298,7 +323,33 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
         }
         let staging = format!("{name}.migrating");
         let marker = format!("{staging}.verified");
-        let verified = read_marker(&directory, &marker, &user).map_err(|e| e.to_string())?;
+        let witness = format!("{staging}.identity");
+        // A .next file has never been committed and is never recovery authority.
+        for next in [format!("{marker}.next"), format!("{witness}.next")] {
+            remove_if_present(&directory, &next, &user).map_err(|e| e.to_string())?;
+        }
+        let mut recovery_pins = None;
+        let verified = match read_marker(&directory, &marker, &user) {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData && legacy_exists && !final_exists => {
+                // The damaged marker cannot tell us whether a sidecar was
+                // deleted. Require the independent pre-deletion identity
+                // record and the same complete set of file identities. Bytes
+                // may have changed in place; the snapshot will be rebuilt.
+                let original = read_marker(&directory, &witness, &user).map_err(|e| e.to_string())?
+                    .ok_or("unparsable migration marker without legacy identity record; administrator recovery required")?;
+                let pins = pin_legacy(&legacy_directory, name, &user, false).map_err(|e| e.to_string())?;
+                let current = legacy_members(&legacy_directory, name, &pins).map_err(|e| e.to_string())?;
+                if original.deleting || !same_identities(&original.legacy, &current) {
+                    return Err("unparsable migration marker with changed or incomplete legacy; administrator recovery required".into());
+                }
+                recovery_pins = Some(pins);
+                None
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(format!(
+                "unparsable migration marker without intact legacy; administrator recovery required: {error}")),
+            Err(error) => return Err(error.to_string()),
+        };
         if final_exists {
             if let Some(verified) = verified {
                 if directory.entry(&staging).map_err(|e| e.to_string())?.is_some()
@@ -314,6 +365,29 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
                 }
             }
             return open(&home, name);
+        }
+        if let Some(ref verified) = verified {
+            if verified.deleting {
+                if secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())? != verified.staging {
+                    return Err("verified migration staging digest mismatch; administrator recovery required".into());
+                }
+                let pins = pin_legacy(&legacy_directory, name, &user, true).map_err(|e| e.to_string())?;
+                before_delete();
+                let current = legacy_members(&legacy_directory, name, &pins).map_err(|e| e.to_string())?;
+                if !remaining_match(&verified.legacy, &current) {
+                    return Err("legacy file set changed after deletion began; verified staging retained for administrator recovery".into());
+                }
+                // Check the entire remaining set before setting any disposition.
+                // Even a successful rollback cannot restore previously lost
+                // members, so every error here retains staging and the marker.
+                match delete_legacy(&pins) {
+                    Ok(()) => {}
+                    Err(DeleteError::Unchanged(error) | DeleteError::RollbackFailed(error)) =>
+                        return Err(format!("{error}; verified staging retained for administrator recovery")),
+                }
+                drop(pins);
+                return publish(&home, &directory, &legacy_directory, name, &user);
+            }
         }
         if !legacy_exists {
             for suffix in ["-wal", "-shm", "-journal"] {
@@ -331,20 +405,20 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
             // refuse this invocation instead of creating an empty ledger.
             for suffix in [".migrating", ".migrating-wal", ".migrating-shm", ".migrating-journal",
                 ".migrating.source", ".migrating.source-wal", ".migrating.source-shm", ".migrating.source-journal",
-                ".migrating.verified.next", "-wal", "-shm", "-journal"] {
+                ".migrating.identity", "-wal", "-shm", "-journal"] {
                 if directory.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
                     return Err("unverified staging or sidecar without legacy database; administrator recovery required".into());
                 }
             }
             return open(&home, name);
         }
-        let pins = pin_legacy(&legacy_directory, name, &user).map_err(|e| e.to_string())?;
-        let digest = legacy_digest(&legacy_directory, name, &pins).map_err(|e| e.to_string())?;
-        if verified.as_ref().is_some_and(|verified| verified.deleting && verified.legacy != digest) {
-            return Err("legacy file set changed after deletion began; verified staging retained for administrator recovery".into());
-        }
+        let pins = match recovery_pins {
+            Some(pins) => pins,
+            None => pin_legacy(&legacy_directory, name, &user, false).map_err(|e| e.to_string())?,
+        };
+        let members = legacy_members(&legacy_directory, name, &pins).map_err(|e| e.to_string())?;
         let reusable = match verified {
-            Some(ref verified) if verified.legacy == digest => {
+            Some(ref verified) if verified.legacy == members => {
                 secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())? == verified.staging
             }
             _ => false,
@@ -353,9 +427,14 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
             discard(&directory, name, &user).map_err(|e| e.to_string())?;
             let prepare = (|| -> Result<(), String> {
                 snapshot(&home, &directory, name, &pins, &user)?;
-                let verified = Verified { version: 1,
-                    staging: secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())?, legacy: digest, deleting: false };
-                write_marker(&directory, &marker, &verified, &user).map_err(|e| e.to_string())
+                let verified = Verified { version: 2,
+                    staging: secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())?,
+                    legacy: legacy_members(&legacy_directory, name, &pins).map_err(|e| e.to_string())?, deleting: false };
+                // This independent, durable record permits safe recovery even
+                // if the final marker later becomes unreadable. Never update it
+                // during deletion: it must describe the complete original set.
+                write_marker(&home, &directory, &witness, &verified, &user).map_err(|e| e.to_string())?;
+                write_marker(&home, &directory, &marker, &verified, &user).map_err(|e| e.to_string())
             })();
             if let Err(error) = prepare {
                 discard(&directory, name, &user).map_err(|e| format!("{error}; cleanup: {e}"))?;
@@ -363,17 +442,16 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
             }
         }
         before_delete();
-        if legacy_digest(&legacy_directory, name, &pins).map_or(true, |current| current != digest) {
+        if legacy_members(&legacy_directory, name, &pins).map_or(true, |current| current != members) {
             discard(&directory, name, &user).map_err(|e| format!("{CHANGED}; cleanup: {e}"))?;
             return Err(CHANGED.into());
         }
         // Commit the deletion phase atomically. If the process dies between
-        // dispositions, a changed remaining legacy set is not trusted as a
-        // newer snapshot on restart (it may have lost a WAL).
-        let deleting = Verified { version: 1, legacy: digest, deleting: true,
+        // dispositions, restart verifies each remaining member independently.
+        let deleting = Verified { version: 2, legacy: members, deleting: true,
             staging: secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())? };
-        replace_marker(&home, &directory, &marker, &deleting, &user).map_err(|e| e.to_string())?;
-        if legacy_digest(&legacy_directory, name, &pins).map_or(true, |current| current != digest) {
+        write_marker(&home, &directory, &marker, &deleting, &user).map_err(|e| e.to_string())?;
+        if legacy_members(&legacy_directory, name, &pins).map_or(true, |current| current != deleting.legacy) {
             discard(&directory, name, &user).map_err(|e| format!("{CHANGED}; cleanup: {e}"))?;
             return Err(CHANGED.into());
         }

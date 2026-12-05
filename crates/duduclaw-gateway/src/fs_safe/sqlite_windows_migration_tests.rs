@@ -13,13 +13,14 @@ fn state(conn: &rusqlite::Connection) -> String {
 fn prepared(home: &Path, name: &str) -> (SafeDir, SafeDir, UserToken, Vec<LegacyFile>) {
     let (home, directory, user) = private_directory(home).unwrap();
     let legacy = SafeDir::open_nofollow(&home, false).unwrap();
-    let pins = pin_legacy(&legacy, name, &user).unwrap();
-    let digest = legacy_digest(&legacy, name, &pins).unwrap();
+    let pins = pin_legacy(&legacy, name, &user, false).unwrap();
+    let members = legacy_members(&legacy, name, &pins).unwrap();
     snapshot(&home, &directory, name, &pins, &user).unwrap();
     let staging = format!("{name}.migrating");
-    let verified = Verified { version: 1, legacy: digest, deleting: false,
+    let verified = Verified { version: 2, legacy: members, deleting: false,
         staging: secure_digest(&directory, &staging, &user).unwrap() };
-    write_marker(&directory, &format!("{staging}.verified"), &verified, &user).unwrap();
+    write_marker(&home, &directory, &format!("{staging}.identity"), &verified, &user).unwrap();
+    write_marker(&home, &directory, &format!("{staging}.verified"), &verified, &user).unwrap();
     (directory, legacy, user, pins)
 }
 
@@ -194,7 +195,7 @@ fn interrupted_deletion_never_rebuilds_from_a_partial_legacy_set() {
     drop(pins);
     let mut marker = read_marker(&directory, "approvals.db.migrating.verified", &user).unwrap().unwrap();
     marker.deleting = true;
-    replace_marker(home.path(), &directory, "approvals.db.migrating.verified", &marker, &user).unwrap();
+    write_marker(home.path(), &directory, "approvals.db.migrating.verified", &marker, &user).unwrap();
     // A changed file set after the deletion commitment is ambiguous: it
     // could be an incomplete rollback, so preserve both sources for recovery.
     std::fs::write(home.path().join("approvals.db-wal"), []).unwrap();
@@ -203,4 +204,202 @@ fn interrupted_deletion_never_rebuilds_from_a_partial_legacy_set() {
     assert!(home.path().join("approvals.db").is_file());
     assert!(directory.entry("approvals.db.migrating").unwrap().is_some());
     assert!(directory.entry("approvals.db").unwrap().is_none());
+}
+
+fn deleting(home: &Path) -> (SafeDir, SafeDir, UserToken, Vec<LegacyFile>) {
+    legacy(home, "approvals.db");
+    for suffix in ["-wal", "-journal"] {
+        std::fs::write(home.join(format!("approvals.db{suffix}")), []).unwrap();
+    }
+    let prepared = prepared(home, "approvals.db");
+    let (directory, _, user, _) = &prepared;
+    let mut marker = read_marker(directory, "approvals.db.migrating.verified", user).unwrap().unwrap();
+    marker.deleting = true;
+    write_marker(home, directory, "approvals.db.migrating.verified", &marker, user).unwrap();
+    prepared
+}
+
+fn crash_after_deleting(pins: Vec<LegacyFile>, suffix: &str) {
+    let (deleted, remaining): (Vec<_>, Vec<_>) = pins.into_iter().partition(|pin| pin.suffix == suffix);
+    assert_eq!(deleted.len(), 1);
+    assert!(delete_legacy(&deleted).is_ok());
+    drop(deleted);
+    drop(remaining);
+}
+
+fn assert_published(home: &Path, directory: &SafeDir) {
+    let conn = open_migrating(home, "approvals.db").unwrap();
+    assert_eq!(state(&conn), "active");
+    for suffix in SUFFIXES {
+        assert!(!home.join(format!("approvals.db{suffix}")).exists());
+    }
+    for suffix in [".migrating", ".migrating.verified", ".migrating.identity", ".migrating.verified.next"] {
+        assert!(directory.entry(&format!("approvals.db{suffix}")).unwrap().is_none());
+    }
+}
+
+#[test]
+fn crash_after_main_deletion_resumes_with_sidecars_remaining() {
+    let home = super::super::tests::home();
+    let (directory, _, _, pins) = deleting(home.path());
+    crash_after_deleting(pins, "");
+    assert!(!home.path().join("approvals.db").exists());
+    assert!(home.path().join("approvals.db-wal").exists());
+    assert_published(home.path(), &directory);
+}
+
+#[test]
+fn crash_after_partial_sidecar_deletion_resumes_with_main_remaining() {
+    let home = super::super::tests::home();
+    let (directory, _, _, pins) = deleting(home.path());
+    crash_after_deleting(pins, "-wal");
+    assert!(home.path().join("approvals.db").exists());
+    assert!(!home.path().join("approvals.db-wal").exists());
+    assert_published(home.path(), &directory);
+}
+
+#[test]
+fn unexpected_or_tampered_member_after_partial_deletion_preserves_every_remaining_file() {
+    for suffix in ["-shm", "-journal"] {
+        let home = super::super::tests::home();
+        let (directory, _, user, pins) = deleting(home.path());
+        crash_after_deleting(pins, "-wal");
+        std::fs::write(home.path().join(format!("approvals.db{suffix}")), b"tampered").unwrap();
+        let original = std::fs::read(home.path().join("approvals.db")).unwrap();
+        let staging = secure_digest(&directory, "approvals.db.migrating", &user).unwrap();
+        let error = open_migrating(home.path(), "approvals.db").err().unwrap();
+        assert!(error.contains("changed after deletion began"), "{error}");
+        assert_eq!(std::fs::read(home.path().join("approvals.db")).unwrap(), original);
+        assert_eq!(std::fs::read(home.path().join(format!("approvals.db{suffix}"))).unwrap(), b"tampered");
+        assert!(home.path().join("approvals.db-journal").exists());
+        assert_eq!(secure_digest(&directory, "approvals.db.migrating", &user).unwrap(), staging);
+        assert!(directory.entry("approvals.db.migrating.verified").unwrap().is_some());
+        assert!(directory.entry("approvals.db.migrating.identity").unwrap().is_some());
+        assert!(directory.entry("approvals.db").unwrap().is_none());
+    }
+}
+
+fn damage_marker(home: &Path, bytes: &[u8]) {
+    std::fs::write(super::super::super::database_path(home, "approvals.db.migrating.verified"), bytes).unwrap();
+}
+
+#[test]
+fn unparsable_marker_with_intact_legacy_is_discarded_and_rebuilt() {
+    for bytes in [b"{\"version\":2,".as_slice(), b"not JSON".as_slice()] {
+        let home = super::super::tests::home();
+        legacy(home.path(), "approvals.db");
+        let (directory, _, _, pins) = prepared(home.path(), "approvals.db");
+        drop(pins);
+        damage_marker(home.path(), bytes);
+        // Prove recovery rebuilds from the intact legacy, not the old staging.
+        let staging = open(home.path(), "approvals.db.migrating").unwrap();
+        staging.execute("UPDATE grants SET state='corrupt'", []).unwrap();
+        drop(staging);
+        assert_published(home.path(), &directory);
+    }
+}
+
+#[test]
+fn unparsable_marker_rebuilds_updated_bytes_with_unchanged_legacy_identities() {
+    let home = super::super::tests::home();
+    legacy(home.path(), "approvals.db");
+    drop(prepared(home.path(), "approvals.db"));
+    let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    conn.execute("UPDATE grants SET state='revoked'", []).unwrap();
+    drop(conn);
+    damage_marker(home.path(), b"{");
+    let conn = open_migrating(home.path(), "approvals.db").unwrap();
+    assert_eq!(state(&conn), "revoked");
+}
+
+#[test]
+fn unparsable_marker_with_missing_legacy_members_refuses_without_further_deletion() {
+    for suffix in ["", "-wal"] {
+        let home = super::super::tests::home();
+        let (directory, _, _, pins) = deleting(home.path());
+        crash_after_deleting(pins, suffix);
+        damage_marker(home.path(), b"{");
+        assert!(open_migrating(home.path(), "approvals.db").is_err());
+        assert!(home.path().join("approvals.db-journal").exists());
+        assert!(directory.entry("approvals.db.migrating").unwrap().is_some());
+        assert!(directory.entry("approvals.db.migrating.verified").unwrap().is_some());
+        assert!(directory.entry("approvals.db").unwrap().is_none());
+    }
+    let home = super::super::tests::home();
+    let (directory, _, _, pins) = deleting(home.path());
+    assert!(delete_legacy(&pins).is_ok());
+    drop(pins);
+    damage_marker(home.path(), b"{");
+    assert!(open_migrating(home.path(), "approvals.db").is_err());
+    assert!(directory.entry("approvals.db.migrating").unwrap().is_some());
+    assert!(directory.entry("approvals.db.migrating.verified").unwrap().is_some());
+    assert!(directory.entry("approvals.db").unwrap().is_none());
+}
+
+#[test]
+fn unparsable_marker_with_replaced_legacy_identity_refuses() {
+    let home = super::super::tests::home();
+    legacy(home.path(), "approvals.db");
+    let (directory, _, _, pins) = prepared(home.path(), "approvals.db");
+    drop(pins);
+    let path = home.path().join("approvals.db");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::rename(&path, home.path().join("original.db")).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    damage_marker(home.path(), b"{");
+    assert!(open_migrating(home.path(), "approvals.db").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert!(directory.entry("approvals.db.migrating").unwrap().is_some());
+    assert!(directory.entry("approvals.db").unwrap().is_none());
+}
+
+#[test]
+fn unparsable_marker_without_identity_evidence_refuses() {
+    let home = super::super::tests::home();
+    legacy(home.path(), "approvals.db");
+    let (directory, _, user, pins) = prepared(home.path(), "approvals.db");
+    drop(pins);
+    remove_if_present(&directory, "approvals.db.migrating.identity", &user).unwrap();
+    damage_marker(home.path(), b"{");
+    assert!(open_migrating(home.path(), "approvals.db").is_err());
+    assert!(home.path().join("approvals.db").exists());
+    assert!(directory.entry("approvals.db.migrating").unwrap().is_some());
+    assert!(directory.entry("approvals.db.migrating.verified").unwrap().is_some());
+    assert!(directory.entry("approvals.db").unwrap().is_none());
+}
+
+#[test]
+fn leftover_next_is_ignored_with_or_without_a_committed_marker() {
+    for committed in [false, true] {
+        let home = super::super::tests::home();
+        let (directory, _, user, pins) = deleting(home.path());
+        if committed {
+            crash_after_deleting(pins, "");
+        } else {
+            drop(pins);
+            remove_if_present(&directory, "approvals.db.migrating.verified", &user).unwrap();
+        }
+        let mut next = create_secure(&directory, "approvals.db.migrating.verified.next", &user).unwrap();
+        next.write_all(b"{\"version\":").unwrap();
+        next.sync_all().unwrap();
+        drop(next);
+        assert_published(home.path(), &directory);
+    }
+}
+
+#[test]
+fn status_does_not_wait_for_migration_lock() {
+    for name in ["approvals.db", "autopilot.db"] {
+        let home = super::super::tests::home();
+        drop(open(home.path(), name).unwrap());
+        let path = super::super::super::database_path(home.path(), name);
+        let (_home, _directory, _user) = private_directory(home.path()).unwrap();
+        let lock = duduclaw_core::private_sqlite::windows::migration_lock(path.parent().unwrap(), name).unwrap();
+        let start = std::time::Instant::now();
+        let status = private_store_status(home.path(), name);
+        assert!(start.elapsed() < std::time::Duration::from_millis(250));
+        assert_eq!(status, StoreStatus::Unavailable("migration in progress".into()));
+        drop(lock);
+        assert_eq!(private_store_status(home.path(), name), StoreStatus::Present);
+    }
 }

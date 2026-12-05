@@ -121,6 +121,11 @@ fn checked_file(path: &Path, user: &UserToken, protected: bool) -> io::Result<Op
 /// Caller must retain the validated directory pins for this lock's lifetime.
 /// Creation uses a protected descriptor, identical to the gateway lock.
 pub fn migration_lock(directory: &Path, name: &str) -> io::Result<crate::fs_lock::FileLockGuard> {
+    migration_lock_within(directory, name, std::time::Duration::from_secs(30))
+}
+
+fn migration_lock_within(directory: &Path, name: &str, wait: std::time::Duration)
+    -> io::Result<crate::fs_lock::FileLockGuard> {
     use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
     use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Security::SECURITY_ATTRIBUTES};
     check_name(name)?;
@@ -140,7 +145,7 @@ pub fn migration_lock(directory: &Path, name: &str) -> io::Result<crate::fs_lock
     let file = unsafe { File::from_raw_handle(raw) };
     validate_entry(&file, false)?;
     validate_security(&file, &user, true)?;
-    crate::fs_lock::lock_handle_within(file, std::time::Duration::from_secs(30))
+    crate::fs_lock::lock_handle_within(file, wait)
 }
 
 pub fn split_state(name: &str) -> io::Error {
@@ -165,7 +170,7 @@ struct CheckedStore {
 
 // Shared by status and the lifecycle opener. Every decision is made under
 // the migration lock when secure-db exists; absent homes are never created.
-fn checked_store(home: &Path, name: &str) -> io::Result<Option<CheckedStore>> {
+fn checked_store(home: &Path, name: &str, wait: std::time::Duration) -> io::Result<Option<CheckedStore>> {
     if !matches!(name, "approvals.db" | "autopilot.db") { return Err(denied()); }
     let home = local_home(home)?;
     let Some(mut directories) = pin_directories(&home)? else { return Ok(None); };
@@ -183,7 +188,7 @@ fn checked_store(home: &Path, name: &str) -> io::Result<Option<CheckedStore>> {
         validate_entry(&private, true)?;
         validate_security(&private, &user, true)?;
         directories.push(private);
-        Some(migration_lock(directory_path, name)?)
+        Some(migration_lock_within(directory_path, name, wait)?)
     } else { None };
     let legacy = present(&home.join(name))?;
     let secure = lock.is_some() && present(&path)?;
@@ -194,6 +199,7 @@ fn checked_store(home: &Path, name: &str) -> io::Result<Option<CheckedStore>> {
     }
     let Some(lock) = lock else { return Ok(None); };
     for suffix in [".migrating", ".migrating.verified", ".migrating.verified.next", ".migrating.source",
+        ".migrating.identity", ".migrating.identity.next",
         ".migrating-wal", ".migrating-shm", ".migrating-journal",
         ".migrating.source-wal", ".migrating.source-shm", ".migrating.source-journal"] {
         if present(&directory_path.join(format!("{name}{suffix}")))? {
@@ -209,9 +215,12 @@ fn checked_store(home: &Path, name: &str) -> io::Result<Option<CheckedStore>> {
 }
 
 pub fn store_status(home: &Path, name: &str) -> super::StoreStatus {
-    match checked_store(home, name) {
+    // Status is also called on async workers: never wait for a migration.
+    match checked_store(home, name, std::time::Duration::ZERO) {
         Ok(Some(_)) => super::StoreStatus::Present,
         Ok(None) => super::StoreStatus::Absent,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut =>
+            super::StoreStatus::Unavailable("migration in progress".into()),
         Err(error) => super::StoreStatus::Unavailable(error.to_string()),
     }
 }
@@ -219,14 +228,15 @@ pub fn store_status(home: &Path, name: &str) -> super::StoreStatus {
 /// Gateway existing-only readers share the same state check and keep its
 /// migration lock and pins until their own secure SQLite open finishes.
 pub fn with_existing_store<T>(home: &Path, name: &str, open: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let _store = checked_store(home, name)?.ok_or_else(denied)?;
+    let _store = checked_store(home, name, std::time::Duration::from_secs(30))?.ok_or_else(denied)?;
     open()
 }
 
 /// Only verified absence returns None. Retain the migration lock through the
 /// SQLite open and both identity/sidecar checks.
 pub fn open_approvals(home: &Path) -> io::Result<Option<Connection>> {
-    let Some(store) = checked_store(home, super::APPROVALS_DB)? else { return Ok(None); };
+    let Some(store) = checked_store(home, super::APPROVALS_DB, std::time::Duration::from_secs(30))?
+        else { return Ok(None); };
     let user = token_information(TokenUser)?;
     let connection = rusqlite::Connection::open_with_flags(&store.path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
