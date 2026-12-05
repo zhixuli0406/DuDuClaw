@@ -61,7 +61,7 @@ async fn workflow_rule_card_executes_once(mode: &str) {
     assert_eq!(reply.state, "succeeded");
     assert_eq!(cron.get(&id).await.unwrap().unwrap().task, args["task"].as_str().unwrap());
     assert!(alice.client.execute_workflow_call(call, ticket).await.is_err());
-    let requests: i64 = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap()
+    let requests: i64 = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap()
         .query_row("SELECT COUNT(*) FROM approvals", [], |row| row.get(0)).unwrap();
     assert_eq!(requests, 1, "one bound request serves the egress gate and workflow");
 }
@@ -435,7 +435,7 @@ async fn workflow_stdio_native_gates_block_prepare_without_effect_or_operation()
                 .is_err()
         );
         // Prepare cannot create a durable effect authority or touch a target store.
-        if home.path().join("approvals.db").exists() {
+        if duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists() {
             let broker = ApprovalBroker::open(home.path()).unwrap();
             assert!(broker.list_operations().await.unwrap().is_empty());
         }

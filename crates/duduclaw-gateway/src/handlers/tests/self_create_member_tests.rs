@@ -302,7 +302,7 @@ async fn self_create_delete_standing_send_failure_runs_every_cleanup_and_fences_
                 &agent, &seat, || std::fs::write(&profile, toml::to_string(&table).unwrap()).map_err(|e| e.to_string()),
                 || panic!("deletion should commit")).unwrap();
         }
-        let approvals = f.home.path().join("approvals.db");
+        let approvals = duduclaw_core::private_sqlite::approvals_db_path(f.home.path());
         let journal = crate::fs_safe::sqlite::database_path(f.home.path(), "standing_send_lifecycle.db");
         if failure == "corrupt_approvals" {
             std::fs::write(&approvals, "corrupt approval ledger").unwrap();

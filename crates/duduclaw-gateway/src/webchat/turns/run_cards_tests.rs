@@ -74,7 +74,7 @@ async fn done_frame_lists_turn_cards() {
     let refs = cards.read(f.home.path(), Some(&f.broker), "session", "turn", &cancel).await;
     assert_eq!(cards.frames(refs, None).len(), 1);
     // A completed card is still a reference; status/content are fetched by RPC.
-    let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
     conn.execute("UPDATE approvals SET status='denied' WHERE id=?1", [first.as_str()]).unwrap();
     let late = request(&f, "session", "turn").await;
     let refs = cards.read(f.home.path(), Some(&f.broker), "session", "turn", &cancel).await;

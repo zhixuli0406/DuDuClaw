@@ -165,7 +165,7 @@ async fn dispatch_gate_skips_the_computer_tools_the_gateway_gates() {
             super::gate_tool_approval_dispatch(home.path(), "dudu", tool, serde_json::json!({})).await;
         assert!(out.is_ok(), "{tool} is gated in the gateway, not here");
     }
-    assert!(!home.path().join("approvals.db").exists(), "no broker was opened");
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists(), "no broker was opened");
 }
 
 #[tokio::test]

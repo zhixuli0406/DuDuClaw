@@ -327,7 +327,7 @@ async fn an_approval_older_than_the_validity_window_is_refused() {
     rig.create_cmd(file.clone()).await;
     rig.approve_pending().await;
     // Backdate the decision past the window.
-    let conn = rusqlite::Connection::open(rig.home().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(rig.home())).unwrap();
     let old = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
     conn.execute("UPDATE approvals SET decided_at = ?1", [old])
         .unwrap();

@@ -215,7 +215,7 @@ async fn edit_note_returned_to_blocking_tool_as_data() {
         };
         // Fixture only: install the exact persisted denial and ledger that the
         // JWT service writes. Gateway tests exercise authorization itself.
-        let mut conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+        let mut conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
         let tx = conn.transaction().unwrap();
         let at = chrono::Utc::now().to_rfc3339();
         let answer = json!(encoded);

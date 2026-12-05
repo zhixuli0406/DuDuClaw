@@ -37,7 +37,7 @@ fn queue_msg(id: &str, task_id: &str) -> QueueMessage {
 /// (the P0-B binding machinery is exercised by its own tests; here only the
 /// stop report's reading of operation states matters).
 fn insert_operation(home: &Path, task_id: &str, state: &str, lease_until: Option<i64>) {
-    let conn = rusqlite::Connection::open(home.join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home)).unwrap();
     conn.execute(
         "INSERT INTO approval_operations(operation_id, run_id, step_key, approval_id, binding_json,
                 payload_json, state, lease_owner, lease_until)

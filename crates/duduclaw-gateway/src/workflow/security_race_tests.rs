@@ -127,7 +127,7 @@ async fn assert_fenced(
             assert_eq!(reference.epoch, 3, "prepare 1, activate 2, revoke 3");
         }
     }
-    let ledger = rusqlite::Connection::open(pilot.home.path().join("approvals.db")).unwrap();
+    let ledger = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(pilot.home.path())).unwrap();
     let counts: (i64, i64) = ledger
         .query_row(
             "SELECT COUNT(*),COALESCE(SUM(state='active'),0) FROM workflow_revision_grants WHERE activation_id=?1",

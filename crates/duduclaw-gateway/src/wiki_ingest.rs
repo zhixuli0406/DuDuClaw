@@ -5506,7 +5506,7 @@ mod tests {
             .unwrap();
         drop(engine);
         // approvals.db is a directory: the broker cannot open it.
-        std::fs::create_dir_all(home.path().join("approvals.db")).unwrap();
+        std::fs::create_dir_all(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         let future = Utc::now() + chrono::Duration::seconds(5);
         assert!(sweep_unreviewed_quarantine_before(home.path(), &db, future).await.is_err());
         let engine = SqliteMemoryEngine::new(&db).unwrap();

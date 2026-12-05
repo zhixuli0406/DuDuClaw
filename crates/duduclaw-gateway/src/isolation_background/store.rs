@@ -226,7 +226,7 @@ mod tests {
             let id = broker.request("alice", APPROVAL_KIND, "background", payload, 86400).await.unwrap();
             broker.decide(&id, true, "dashboard:admin").await.unwrap();
             assert!(check_approval(&receipt, id.as_str()).is_ok());
-            let conn = Connection::open(home.path().join("approvals.db")).unwrap();
+            let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
             consumer_test_support::install(&conn, id.as_str(), evidence);
             assert_eq!(check_approval(&receipt, id.as_str()), Err(VerificationError::Revoked), "{evidence:?}");
         }
@@ -245,7 +245,7 @@ mod tests {
             let id = broker.request("alice", APPROVAL_KIND, "background", payload, 86400).await.unwrap();
             broker.decide(&id, true, "dashboard:admin").await.unwrap();
             assert!(check_approval(&receipt, id.as_str()).is_ok());
-            let conn = Connection::open(home.path().join("approvals.db")).unwrap();
+            let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
             consumer_test_support::install(&conn, id.as_str(), evidence);
             assert_eq!(check_approval(&receipt, id.as_str()), Err(VerificationError::Revoked), "{evidence:?}");
         }
@@ -294,7 +294,7 @@ mod tests {
     fn background_approval_requires_exact_payload_admin_decision_and_decision_window() {
         let home = crate::fs_safe::private_test_home().unwrap();
         let receipt = super::super::tests::receipt(home.path());
-        let conn = Connection::open(home.path().join("approvals.db")).unwrap();
+        let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         conn.execute_batch("CREATE TABLE approvals(id TEXT,action_kind TEXT,agent_id TEXT,status TEXT,
             payload TEXT,decided_by TEXT,invalidated_reason TEXT,created_at TEXT,decided_at TEXT,ttl_seconds INTEGER);").unwrap();
         let mut pending = receipt.clone(); pending.approval = None;

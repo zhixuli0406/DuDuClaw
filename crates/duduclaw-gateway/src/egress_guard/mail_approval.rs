@@ -278,7 +278,7 @@ mod tests {
                 else { owner_request_for(&agent, "ended-owner", tool) };
             assert!(create_owner_bound(home.path(), &agent, request).await.unwrap().is_none());
         }
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
 
     #[tokio::test]
@@ -300,7 +300,7 @@ mod tests {
                 assert!(create_owner_bound(home.path(), &agent, request).await.is_err(), "{tool}: {mutation}");
             }
         }
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
 
     #[tokio::test]
@@ -346,7 +346,7 @@ mod tests {
             assert!(create_owner_bound(home.path(), &agent,
                 owner_request_for(&agent, "policy-owner", "gmail_send_draft")).await.unwrap().is_none());
         }
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
         // An empty P12 table uses factory defaults, including Odoo approver.
         std::fs::write(home.path().join("config.toml"), "[approval]\nconfirm_policy={}").unwrap();
         for tool in ["gmail_send_draft", "google_chat_send", "odoo_message_send"] {
@@ -714,7 +714,7 @@ mod tests {
             std::fs::write(home.path().join("config.toml"), config).unwrap();
             assert!(create_owner_bound(home.path(), &agent, request_for(&agent, "live")).await.unwrap().is_none());
         }
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
 
     #[tokio::test]

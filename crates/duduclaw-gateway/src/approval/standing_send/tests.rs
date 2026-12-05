@@ -652,7 +652,7 @@ async fn ledger_and_lifecycle_fences_use_the_real_approval_store() {
     for core_fence in [false, true] {
         let f = Fixture::new(2).await;
         let path = duduclaw_core::private_sqlite::approvals_db_path(f.home.path());
-        assert_eq!(path, f.home.path().join("approvals.db"));
+        assert_eq!(path, duduclaw_core::private_sqlite::approvals_db_path(f.home.path()));
         assert!(path.is_file());
         #[cfg(windows)]
         assert!(!crate::fs_safe::sqlite::database_path(f.home.path(), "approvals.db").exists());

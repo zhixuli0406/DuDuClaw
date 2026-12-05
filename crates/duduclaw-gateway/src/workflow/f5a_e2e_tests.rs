@@ -40,7 +40,7 @@ fn rewrite_run(r: &Resume, run: &str, path: &str, value: &str) {
 }
 
 fn age_card(r: &Resume, card: &str) {
-    rusqlite::Connection::open(r.pilot.home.path().join("approvals.db"))
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(r.pilot.home.path()))
         .unwrap()
         .execute(
             "UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",

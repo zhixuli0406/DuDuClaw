@@ -527,7 +527,7 @@ mod fresh_authority_tests {
             )
             .is_ok()
         );
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
         let mut fake = system.clone();
         fake.user_id = "claimed-admin".into();
         assert!(
@@ -538,7 +538,7 @@ mod fresh_authority_tests {
             )
             .is_err()
         );
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
         std::fs::write(home.path().join("users.db"), "corrupt").unwrap();
         assert!(
             crate::approval::require_current_dashboard_role_in_home(

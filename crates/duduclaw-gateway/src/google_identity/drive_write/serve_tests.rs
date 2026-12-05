@@ -546,7 +546,7 @@ async fn member_card_expiry_in_executor_makes_zero_writes() {
             loop {
                 if let Some(rec) = broker.list_by_kind("bound_action").await.unwrap().into_iter()
                     .find(|r| r.payload["drive_write_member_confirmation"] == true) {
-                    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap().execute(
+                    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap().execute(
                         "UPDATE approvals SET created_at=?1 WHERE id=?2",
                         rusqlite::params![(chrono::Utc::now()-chrono::Duration::minutes(10)).to_rfc3339(), rec.id.as_str()],
                     ).unwrap();

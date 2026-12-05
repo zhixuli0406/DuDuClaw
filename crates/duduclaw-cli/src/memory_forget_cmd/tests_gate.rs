@@ -179,7 +179,7 @@ async fn an_expired_approval_request_is_refused_and_an_approved_one_applies() {
         .unwrap()
         .text,
     );
-    let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     conn.execute(
         "UPDATE approvals SET created_at = '2000-01-01T00:00:00+00:00'",
         [],

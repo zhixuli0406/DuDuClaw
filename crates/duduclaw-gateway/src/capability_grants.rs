@@ -814,7 +814,7 @@ mod tests {
         .unwrap();
         // Make <home>/approvals.db a directory so open() fails.
         let home = dir.parent().unwrap();
-        let bad_db = home.join("approvals.db");
+        let bad_db = duduclaw_core::private_sqlite::approvals_db_path(home);
         // Only create the blocker if it doesn't already exist as a file.
         if !bad_db.exists() {
             std::fs::create_dir_all(&bad_db).unwrap();

@@ -15,7 +15,7 @@ fn callback(id: &str) -> TgCallbackQuery {
 
 async fn assert_pending(f: &Fixture, id: &crate::approval::ApprovalId) {
     assert_eq!(f.status(id).await, ApprovalStatus::Pending);
-    let count: i64 = rusqlite::Connection::open(f.env.home.join("approvals.db")).unwrap().query_row(
+    let count: i64 = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.env.home)).unwrap().query_row(
         "SELECT count(*) FROM chat_admin_decisions WHERE approval_id=?1",
         [id.as_str()], |row| row.get(0),
     ).unwrap();
@@ -93,7 +93,7 @@ async fn expired_card_text_edits_pressed_message_with_receiving_bot_and_no_keybo
     let f = Fixture::new();
     let id = f.simple(crate::expert_skills::SKILLS_ACTION_KIND).await;
     let proof = f.proof(&id).await;
-    rusqlite::Connection::open(f.env.home.join("approvals.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.env.home)).unwrap().execute(
         "UPDATE chat_admin_cards SET message_id='42', valid_until='2000-01-01T00:00:00Z' WHERE card_id=?1",
         [&proof.card_id],
     ).unwrap();

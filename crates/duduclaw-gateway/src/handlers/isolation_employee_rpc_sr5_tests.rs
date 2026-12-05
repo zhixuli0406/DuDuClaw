@@ -177,7 +177,7 @@ fn approve(home: &Path, id: &crate::approval::ApprovalId) {
 }
 
 fn stored_incarnation(home: &Path, id: &crate::approval::ApprovalId) -> Option<i64> {
-    Connection::open(home.join("approvals.db")).unwrap()
+    Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home)).unwrap()
         .query_row("SELECT employee_incarnation FROM approvals WHERE id=?1", [id.as_str()], |row| row.get(0)).unwrap()
 }
 

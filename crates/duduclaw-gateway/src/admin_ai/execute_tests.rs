@@ -217,7 +217,7 @@ async fn expired_card_voids_without_writing() {
     let f = Fixture::new().await;
     let rec = f.card(vec![field("worker", "icon", json!("🦊"))]).await;
     let before = f.profile("worker");
-    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap().execute(
         "UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1", [rec.id.as_str()]).unwrap();
     let result = wait(f.home.path(), &f.handler, &rec).await.unwrap();
     assert_eq!(result["reason"], "expired");
@@ -726,7 +726,7 @@ async fn result_store_failure_does_not_change_outcome_or_reexecute() {
     let f = Fixture::new().await;
     let rec = f.card(vec![schedule("once-only")]).await;
     f.decide(&rec, true).await;
-    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap().execute_batch(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap().execute_batch(
         "CREATE TRIGGER refuse_execution_result BEFORE UPDATE OF execution_result ON approvals
          BEGIN SELECT RAISE(FAIL, 'test result store unavailable'); END;").unwrap();
     let result = f.run(&rec).await.unwrap();

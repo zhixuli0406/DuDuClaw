@@ -647,7 +647,7 @@ async fn a_file_changed_while_waiting_is_denied_and_other_endings_clean_up() {
     assert_ne!(first.status, crate::approval::ApprovalStatus::Pending);
     assert!(f.home.join("agent_file_pending").join(format!("{id5}.txt")).exists());
     // Expiry: the sweep removes the sidecar of a lapsed request.
-    rusqlite::Connection::open(f.home.join("approvals.db"))
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home))
         .unwrap()
         .execute("UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1", [id5.as_str()])
         .unwrap();

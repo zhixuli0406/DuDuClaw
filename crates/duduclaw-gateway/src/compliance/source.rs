@@ -407,7 +407,7 @@ mod tests {
     fn compliance_sources_project_existing_evidence_and_utc_range() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(not(windows))]
-        let conn = Connection::open(dir.path().join("approvals.db")).unwrap();
+        let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(dir.path())).unwrap();
         #[cfg(windows)]
         let conn = crate::approval::open_private_sqlite(dir.path(), "approvals.db", "test").unwrap().0;
         conn.execute_batch("CREATE TABLE approvals(id TEXT,agent_id TEXT,action_kind TEXT,status TEXT,created_at TEXT,decided_at TEXT,decided_by TEXT,payload TEXT,invalidated_reason TEXT,on_behalf_of TEXT);").unwrap();
@@ -436,7 +436,7 @@ mod tests {
     fn compliance_sources_do_not_backdate_later_approval_decisions() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(not(windows))]
-        let conn = Connection::open(dir.path().join("approvals.db")).unwrap();
+        let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(dir.path())).unwrap();
         #[cfg(windows)]
         let conn = crate::approval::open_private_sqlite(dir.path(), "approvals.db", "test").unwrap().0;
         conn.execute_batch("CREATE TABLE approvals(id TEXT,agent_id TEXT,action_kind TEXT,status TEXT,created_at TEXT,decided_at TEXT,decided_by TEXT,payload TEXT,invalidated_reason TEXT,on_behalf_of TEXT);
@@ -492,7 +492,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let report = collect(dir.path(), &request()).unwrap();
         assert_eq!(report.notes.len(), 3);
-        assert!(!dir.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(dir.path()).exists());
         std::fs::write(dir.path().join("tool_calls.jsonl"), "broken\n").unwrap();
         assert_eq!(collect(dir.path(), &request()).err().as_deref(), Some(UNREADABLE));
         std::fs::write(dir.path().join("tool_calls.jsonl"), "{\"timestamp\":\"invalid\"}\n").unwrap();
@@ -514,7 +514,7 @@ mod tests {
     fn compliance_sources_refuse_symlinked_evidence() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("elsewhere"), "{}").unwrap();
-        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("approvals.db")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), duduclaw_core::private_sqlite::approvals_db_path(dir.path())).unwrap();
         assert_eq!(collect(dir.path(), &request()).err().as_deref(), Some(UNREADABLE));
     }
 }

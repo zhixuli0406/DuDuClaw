@@ -338,7 +338,7 @@ mod tests {
         assert!(unadapted_effect(home.path(), "bot", "crm.send", ToolEffect::Publish, true).is_none());
         let audit = std::fs::read_to_string(home.path().join("tool_calls.jsonl")).unwrap();
         assert!(audit.contains("recipient_would_ask"));
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
         std::fs::write(home.path().join("config.toml"), "[security]\nrecipient_guard=42\n").unwrap();
         assert!(unadapted_effect(home.path(), "bot", "crm.send", ToolEffect::Send, false).is_some());
     }
@@ -485,7 +485,7 @@ recipient_guard = "ask"
         std::fs::write(h.join("agents/sales/agent.toml"), "[capabilities]\nrecipients=[]\n").unwrap();
         let stored = StoredOrigin { recipient: Some(&f.target), proof: Some(&f.proof) };
         admit_scheduled_session(h, "sales", stored, &f.target).await.unwrap();
-        assert!(!h.join("approvals.db").exists(), "no approval card for the user's own conversation");
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(h).exists(), "no approval card for the user's own conversation");
         let origin_denial = |result: Result<(), ScheduledRefusal>| match result {
             Err(ScheduledRefusal::Origin(denial)) => Some(denial),
             _ => None,
@@ -587,7 +587,7 @@ mod schedule_origin_tests {
             assert!(refusal.to_string().starts_with("origin_unproven"));
             assert_eq!(origin_source(h, "sales", legacy, &other).unwrap(), None, "{mode}: not the origin");
         }
-        assert!(!h.join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(h).exists());
         std::fs::write(h.join("config.toml"), "[security]\nrecipient_guard='off'\n").unwrap();
         admit_scheduled_from_origin(h, "sales", legacy, &other, json!({})).await.unwrap();
         std::fs::write(h.join("config.toml"), "[security]\nrecipient_guard='ask'\n").unwrap();
@@ -607,6 +607,6 @@ mod schedule_origin_tests {
         let refusal = admit_scheduled_from_origin(h, "sales", stored, &[RECIPIENT.to_string()], json!({}))
             .await.unwrap_err();
         assert!(matches!(refusal, ScheduledRefusal::Origin(origin::OriginDenial::AccountInactive)), "{refusal}");
-        assert!(!h.join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(h).exists());
     }
 }

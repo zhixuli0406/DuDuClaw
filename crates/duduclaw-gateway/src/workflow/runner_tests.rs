@@ -301,7 +301,7 @@ async fn same_runner_process_artifact_commit_is_durable_and_not_human_approval()
             .await
             .is_err()
     );
-    let approvals = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    let approvals = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     assert_eq!(
         approvals
             .query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get::<_, i64>(0))

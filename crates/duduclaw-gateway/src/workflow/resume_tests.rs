@@ -276,7 +276,7 @@ impl Resume {
     }
 
     pub(super) fn operations(&self, run: &str) -> Vec<(String, String)> {
-        let conn = rusqlite::Connection::open(self.pilot.home.path().join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(self.pilot.home.path())).unwrap();
         let mut q = conn
             .prepare(
                 "SELECT step_key,state FROM approval_operations WHERE run_id=?1 ORDER BY rowid",
@@ -289,7 +289,7 @@ impl Resume {
     }
 
     pub(super) fn cards(&self, run: &str) -> i64 {
-        rusqlite::Connection::open(self.pilot.home.path().join("approvals.db"))
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(self.pilot.home.path()))
             .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM approvals WHERE json_extract(binding_json,'$.run_id')=?1",
@@ -551,7 +551,7 @@ async fn resume_after_refusals_and_expiry_ends_the_run_without_an_effect() {
     let run = r.trigger("expired-step").await;
     r.dispatch(&format!("workflow:{run}")).await;
     let card = r.step(&run, "confirm").await.approval_id.unwrap();
-    rusqlite::Connection::open(r.pilot.home.path().join("approvals.db"))
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(r.pilot.home.path()))
         .unwrap()
         .execute(
             "UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",

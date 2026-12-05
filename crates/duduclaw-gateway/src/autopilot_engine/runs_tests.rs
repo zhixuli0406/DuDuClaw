@@ -127,7 +127,7 @@ impl Harness {
             "fields_json" => "UPDATE autopilot_runs SET fields_json=?1 WHERE run_id=?2",
             _ => panic!("unsupported test column"),
         };
-        rusqlite::Connection::open(self.home.join("autopilot.db")).unwrap()
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&self.home, "autopilot.db")).unwrap()
             .execute(sql, rusqlite::params![value, id]).unwrap();
     }
 }
@@ -552,7 +552,7 @@ async fn rule_change_after_render_prevents_step_start() {
         ]})).await;
         let home = h.home.clone();
         *engine.after_claim_hook.lock().unwrap() = Some(Box::new(move || {
-            let conn = rusqlite::Connection::open(home.join("autopilot.db")).unwrap();
+            let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&home, "autopilot.db")).unwrap();
             match outcome {
                 "rule_disabled" => { conn.execute("UPDATE autopilot_rules SET enabled=0 WHERE id='r'", []).unwrap(); }
                 "stale_rule_changed" => {
@@ -589,7 +589,7 @@ async fn running_wait_recovery_restores_deadline_or_settles_late() {
         let run = h.run().await;
         assert!(h.store.claim_run(&run.run_id, "crashed", now()).await.unwrap());
         assert!(h.store.mark_step_running(&run.run_id, 0, "crashed", now()).await.unwrap());
-        rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap()
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap()
             .execute("UPDATE autopilot_runs SET next_at=?1 WHERE run_id=?2",
                 rusqlite::params![run_ts(now() - ChronoDuration::hours(3)), run.run_id]).unwrap();
         h.acquire();
@@ -632,7 +632,7 @@ async fn settlement_outbox_survives_restart_and_duplicate_audit_writes() {
     restarted.announce_run_notices_once(now()).await.unwrap();
     assert!(!h.run().await.notice_pending);
     // Also simulate a crash after both audit inserts but before clearing the flag.
-    rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap()
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap()
         .execute("UPDATE autopilot_runs SET notice_pending=1 WHERE run_id=?1",
             rusqlite::params![run.run_id]).unwrap();
     restarted.announce_run_notices_once(now()).await.unwrap();
@@ -852,7 +852,7 @@ async fn gated_step_denied_or_expired_settles_run() {
         let engine = h.approval_engine();
         let (run, id) = h.pending_approval(&engine, false, true).await;
         if expire {
-            rusqlite::Connection::open(h.home.join("approvals.db")).unwrap().execute(
+            rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&h.home)).unwrap().execute(
                 "UPDATE approvals SET created_at='2000-01-01T00:00:00+00:00' WHERE id=?1", [id.as_str()]).unwrap();
             engine.resume_approvals_once().await;
         } else {
@@ -931,7 +931,7 @@ async fn duplicate_step_filing_reuses_one_card() {
         let original = h.step_dispatch(&run).await;
         let at = Utc::now();
         {
-            let conn = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+            let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap();
             if old {
                 conn.execute("UPDATE autopilot_approval_dispatch SET created_at='2000-01-01T00:00:00+00:00' WHERE dispatch_id=?1",
                     [&original.dispatch_id]).unwrap();
@@ -979,7 +979,7 @@ async fn approved_run_step_scope_denied_under_fence() {
     }).await.unwrap().unwrap();
     // Construct a bound ledger directly: admission must not be the check that
     // prevents execution in this test.
-    rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap().execute(
         "UPDATE autopilot_runs SET owner_department='sales', rule_hash=?1 WHERE rule_id='r'",
         [gate::rule_revision_hash(&rule)],
     ).unwrap();
@@ -1026,7 +1026,7 @@ async fn step_ledger_recovery_preserves_requesting_and_executing_protocol() {
             let (run, id) = h.pending_approval(&engine, false, false).await;
             let row = h.step_dispatch(&run).await;
             if state == DISPATCH_REQUESTING {
-                let conn = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+                let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap();
                 conn.execute(
                     "UPDATE autopilot_approval_dispatch SET state='requesting', approval_id=NULL WHERE dispatch_id=?1",
                     [&row.dispatch_id]).unwrap();
@@ -1086,7 +1086,7 @@ async fn approval_run_reconciliation_maps_outcomes_and_missing_dispatch() {
             // increment a run's fire counter a second time.
             assert!(h.store.settle_dispatch(&row.dispatch_id, DISPATCH_AWAITING, outcome, detail, false, true).await.unwrap());
         } else {
-            rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap().execute(
+            rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap().execute(
                 "DELETE FROM autopilot_approval_dispatch WHERE dispatch_id=?1", [&row.dispatch_id]).unwrap();
         }
         engine.resume_runs_once(Utc::now()).await.unwrap();
@@ -1219,7 +1219,7 @@ async fn atomic_step_bind_rolls_back_all_writes_on_error() {
     let at = Utc::now();
     let (run, row, id) = h.filed_step_before_bind(&engine, "owner", at).await;
     let before_steps = h.store.list_run_steps(&run.run_id).await.unwrap();
-    let conn = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap();
     conn.execute_batch("CREATE TRIGGER reject_approval_bind BEFORE UPDATE OF state ON autopilot_runs
         WHEN NEW.state='awaiting_approval' BEGIN SELECT RAISE(ABORT, 'injected bind failure'); END;").unwrap();
     assert!(h.store.bind_step_dispatch_awaiting(&row.dispatch_id, id.as_str(), &run.run_id,
@@ -1399,7 +1399,7 @@ async fn persisted_runs_with_changed_department_settle_stale() {
         engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), now()).await.unwrap();
         let run = h.run().await;
         if frozen {
-            rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap().execute(
+            rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap().execute(
                 "UPDATE autopilot_runs SET owner_department='sales' WHERE run_id=?1", [&run.run_id],
             ).unwrap();
         } else {
@@ -1430,7 +1430,7 @@ async fn department_flow(h: &Harness, action: Value) -> AutopilotRuleRow {
     let owner = db.create_user("owner@example.invalid", "owner", "isolated-test-password",
         duduclaw_auth::UserRole::Admin).unwrap();
     h.rule(action).await;
-    rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap().execute(
         "UPDATE autopilot_rules SET created_by_user_id=?1 WHERE id='r'", [&owner.id]).unwrap();
     h.store.set_rule_extensions("r", &RuleExtensionsPatch {
         owner_department: Some(Some("sales".into())), active_window: None, run_policy: None,
@@ -1567,7 +1567,7 @@ async fn legacy_department_run_without_gateway_provenance_cannot_resume() {
     let engine = h.engine();
     let rule = department_flow(&h, flow()).await;
     engine.start_run(EventOrigin::gateway(), &rule, "task_created", &department_fields(), now()).await.unwrap();
-    rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap().execute(
         "UPDATE autopilot_runs SET gateway_origin=0", []).unwrap();
     h.acquire();
     engine.resume_runs_once(now()).await.unwrap();

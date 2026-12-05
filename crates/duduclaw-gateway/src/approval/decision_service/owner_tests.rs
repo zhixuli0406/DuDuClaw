@@ -16,7 +16,7 @@ fn proof(f: &Fixture, rec: &ApprovalRecord) -> Decider {
         .for_web_decision(rec, &ctx, true, Some(&super::super::decision_digest_at(f.home.path(), rec)), None).unwrap())
 }
 fn conn(f: &Fixture) -> rusqlite::Connection {
-    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap()
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap()
 }
 fn count(f: &Fixture, id: &ApprovalId) -> i64 {
     conn(f).query_row("SELECT count(*) FROM owner_decisions WHERE approval_id=?1",

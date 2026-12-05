@@ -579,7 +579,7 @@ async fn structural_payload_fields_and_context_only_values_keep_exact_authority(
 #[tokio::test]
 async fn fresh_and_existing_store_reopen_and_decide() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(!dir.path().join("approvals.db").exists());
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(dir.path()).exists());
     let first = ApprovalBroker::open(dir.path()).unwrap();
     let second = ApprovalBroker::open(dir.path()).unwrap();
     let id = first.request("alice", "mcp_tool", "test", json!({}), 60).await.unwrap();

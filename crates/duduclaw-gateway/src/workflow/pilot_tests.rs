@@ -416,7 +416,7 @@ async fn three_page_pilot_same_service_five_host_fixtures_real_artifact_and_rest
         "revoked_activation": revoked,
         "blocked_after_revoke": blocked
     }));
-    let ledger = rusqlite::Connection::open(pilot.home.path().join("approvals.db")).unwrap();
+    let ledger = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(pilot.home.path())).unwrap();
     assert_eq!(
         ledger
             .query_row(

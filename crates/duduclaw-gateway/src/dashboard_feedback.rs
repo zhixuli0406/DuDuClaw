@@ -856,7 +856,7 @@ mod tests {
         assert_eq!(cursor, 3);
         assert!(take(&mut rx).is_empty());
 
-        std::fs::create_dir(home.path().join("approvals.db")).unwrap();
+        std::fs::create_dir(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         bridge_tick(
             home.path(),
             &[row(

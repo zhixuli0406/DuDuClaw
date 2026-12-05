@@ -1216,7 +1216,7 @@ async fn downstream_bus_admission_and_fence_errors_reply_instead_of_disappearing
         if registration_failure {
             model_call_probe::fail_downstream_registration(Some(home));
         } else {
-            std::fs::write(home.join("approvals.db"), "not a database").unwrap();
+            std::fs::write(duduclaw_core::private_sqlite::approvals_db_path(home), "not a database").unwrap();
         }
         let id = uuid::Uuid::new_v4().to_string();
         let row = serde_json::json!({"type":"agent_message", "message_id":id, "agent_id":"alice",
@@ -1503,7 +1503,7 @@ async fn queued_department_work_is_checked_again_before_dispatch() {
             _ => {}
         }
         rig.registry.write().await.scan().await.unwrap();
-        let conn = rusqlite::Connection::open(rig.dir.path().join("autopilot.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(rig.dir.path(), "autopilot.db")).unwrap();
         match case {
             "disabled" => { conn.execute("UPDATE autopilot_rules SET enabled=0", []).unwrap(); }
             "removed" => { conn.execute("DELETE FROM autopilot_rules", []).unwrap(); }

@@ -744,7 +744,7 @@ mod tests {
     #[tokio::test]
     async fn webchat_cancel_quota_upgrades_legacy_tombstones_without_losing_fences() {
         let home = tempfile::tempdir().unwrap();
-        let conn = Connection::open(home.path().join("approvals.db")).unwrap();
+        let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         conn.execute_batch("CREATE TABLE cancelled_approval_turns (
             session_id TEXT NOT NULL, turn_id TEXT NOT NULL, cancelled_at TEXT NOT NULL,
             PRIMARY KEY(session_id,turn_id));

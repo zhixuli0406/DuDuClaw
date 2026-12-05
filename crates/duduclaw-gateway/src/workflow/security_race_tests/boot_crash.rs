@@ -231,7 +231,7 @@ async fn boot_crash_outbox_with_revoked_authority_blocks_run() {
     let message = queue.get_by_id(&format!("workflow:{run_id}")).await.unwrap().unwrap();
     let after = c.service.dispatch_queue_message(&message).await.unwrap();
     assert_eq!(after.status, RunStatus::Blocked);
-    let effects: i64 = rusqlite::Connection::open(c.home.join("approvals.db"))
+    let effects: i64 = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&c.home))
         .unwrap()
         .query_row("SELECT COUNT(*) FROM approval_operations WHERE run_id=?1", [&run_id], |r| r.get(0))
         .unwrap();

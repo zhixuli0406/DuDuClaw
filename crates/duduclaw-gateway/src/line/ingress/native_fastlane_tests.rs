@@ -444,7 +444,7 @@ async fn signed_line_legacy_postback_keeps_original_domain_auth_and_corrupt_bind
         .set_notify_target_for_test(&id, "line", "human-1")
         .await
         .unwrap();
-    let conn = rusqlite::Connection::open(fixture.home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(fixture.home.path())).unwrap();
     conn.execute(
         "UPDATE approvals SET binding_json='{corrupt' WHERE id=?1",
         rusqlite::params![id.as_str()],

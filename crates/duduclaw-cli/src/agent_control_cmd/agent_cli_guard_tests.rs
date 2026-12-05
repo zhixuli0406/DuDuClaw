@@ -130,7 +130,7 @@ fn operator_actions_update_only_their_fields_keep_comments_and_audit() {
         assert_eq!(versions.len(), 2, "initial content and the CLI change");
         assert!(versions.iter().any(|v| v["source"] == "cli"));
         assert!(
-            !home.join("approvals.db").exists(),
+            !duduclaw_core::private_sqlite::approvals_db_path(&home).exists(),
             "operator commands must stay direct"
         );
     }

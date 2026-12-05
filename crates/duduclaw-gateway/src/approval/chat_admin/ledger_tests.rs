@@ -299,5 +299,5 @@ async fn chat_admin_egress_requires_the_new_actor_path() {
 fn readonly_acceptance_missing_database_fails_closed_without_creating_it() {
     let home = tempfile::tempdir().unwrap();
     assert!(!accepts_readonly(home.path(), &record("expert_skills_enable")));
-    assert!(!home.path().join("approvals.db").exists());
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
 }

@@ -129,7 +129,7 @@ impl Fx {
         let created = (chrono::Utc::now()
             - chrono::Duration::seconds(crate::org_change_approval::TTL_SECS - secs_left))
         .to_rfc3339();
-        rusqlite::Connection::open(self.home.join("approvals.db"))
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&self.home))
             .unwrap()
             .execute("UPDATE approvals SET created_at=?1 WHERE id=?2", rusqlite::params![created, id])
             .unwrap();
@@ -385,7 +385,7 @@ async fn rejection_leaves_the_org_chart_as_it_was() {
 async fn expiry_is_a_denial() {
     let f = fixture().await;
     let id = f.propose().await;
-    rusqlite::Connection::open(f.home.join("approvals.db"))
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home))
         .unwrap()
         .execute("UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1", [id.as_str()])
         .unwrap();
@@ -681,7 +681,7 @@ async fn forbid_self_approval_covers_org_change_proposals() {
     assert_eq!(f.status(&own).await, ApprovalStatus::Pending);
     assert_eq!(f.authority("lead").department, "業務");
     // Without the stamp the payload's proposer still decides it.
-    rusqlite::Connection::open(f.home.join("approvals.db"))
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home))
         .unwrap()
         .execute("UPDATE approvals SET on_behalf_of=NULL WHERE id=?1", [own.as_str()])
         .unwrap();
@@ -914,7 +914,7 @@ async fn journal_recovery_records_the_decision_under_a_lease() {
     let d = ok(&f.call("approvals.decide", json!({ "id": id, "approve": true }), &f.admin).await);
     assert_eq!(d["decided"], "approved", "{d}");
     assert_eq!(f.status(&id).await, ApprovalStatus::Approved);
-    let lease: Option<String> = rusqlite::Connection::open(f.home.join("approvals.db"))
+    let lease: Option<String> = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home))
         .unwrap()
         .query_row("SELECT lease_token FROM approvals WHERE id=?1", [id.as_str()], |r| r.get(0))
         .unwrap();
@@ -948,7 +948,7 @@ async fn an_approval_in_time_applies_under_the_lease_and_releases_it() {
     let d = ok(&f.call("approvals.decide", json!({ "id": id, "approve": true }), &f.admin).await);
     assert_eq!(d["decided"], "approved", "{d}");
     assert_eq!(f.authority("rep"), OrgEntry::new("other", "業務"));
-    let lease: Option<String> = rusqlite::Connection::open(f.home.join("approvals.db"))
+    let lease: Option<String> = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home))
         .unwrap()
         .query_row("SELECT lease_token FROM approvals WHERE id=?1", [id.as_str()], |r| r.get(0))
         .unwrap();
