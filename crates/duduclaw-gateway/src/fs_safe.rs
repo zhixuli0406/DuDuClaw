@@ -71,6 +71,15 @@ pub(crate) fn gateway_test_home() -> GatewayTestHome {
     GatewayTestHome { inner }
 }
 
+#[cfg(test)]
+pub(crate) fn gateway_private_test_home() -> GatewayTestHome {
+    #[cfg(windows)]
+    let inner = sqlite::existing_test_home();
+    #[cfg(not(windows))]
+    let inner = private_test_home().unwrap();
+    GatewayTestHome { inner }
+}
+
 pub(crate) fn refused(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, msg.into())
 }

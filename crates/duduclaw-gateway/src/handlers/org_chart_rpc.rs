@@ -356,7 +356,7 @@ macro_reflection = false
     }
 
     async fn fixture() -> Fixture {
-        let home = crate::fs_safe::gateway_test_home();
+        let home = crate::fs_safe::gateway_private_test_home();
         for (name, dept, parent) in [
             ("root", "other", ""), ("dept", "sales", "root"),
             ("bound", "other", "root"), ("outside", "other", ""),

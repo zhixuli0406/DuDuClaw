@@ -402,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn b5_upgrade_preserves_legacy_grant_as_unbound_and_repeats_safely() {
-        let home = crate::fs_safe::gateway_test_home();
+        let home = crate::fs_safe::gateway_private_test_home();
         // Seed the platform-specific ApprovalStore location.
         let (old, _) = crate::approval::open_private_sqlite(home.path(),
             duduclaw_core::private_sqlite::APPROVALS_DB, "approval").unwrap();

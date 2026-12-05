@@ -19,7 +19,7 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) async fn new(cap: u32) -> Self {
-        let home = crate::fs_safe::gateway_test_home();
+        let home = crate::fs_safe::gateway_private_test_home();
         let agent = format!("standing-{}", uuid::Uuid::new_v4().simple());
         let dir = home.path().join("agents").join(&agent);
         std::fs::create_dir_all(&dir).unwrap();
