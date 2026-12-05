@@ -179,12 +179,16 @@ fn first_use_initializes_and_lost_key_or_vault_requires_recovery() {
                 &RestoreScope::Owner, false, 24).is_err());
             assert!(!keys.join("agnes.key").exists());
         }
+        // Unix permits unlinking an open SQLite database; Windows does not.
+        #[cfg(unix)]
         if missing != "key" {
             std::fs::remove_file(&db).unwrap();
             assert!(store.agent_key("new-agent").is_err());
         }
         drop(store);
         if missing != "key" {
+            #[cfg(not(unix))]
+            std::fs::remove_file(&db).unwrap();
             assert!(VaultStore::open(&db, &keys).is_err());
             assert!(!db.exists());
         } else {

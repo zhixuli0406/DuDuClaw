@@ -1578,7 +1578,8 @@ mod credential_read_tests {
 
     #[test]
     fn read_guard_blocks_only_credential_directory_components() {
-        let home = Path::new("/tmp/duduclaw-credential-guard-test");
+        let home = std::env::temp_dir().join("duduclaw-credential-guard-test");
+        let home = home.as_path();
         assert!(!check_credential_read(&home.join("credentials/ledger.db"), home).is_allowed());
         assert!(!check_credential_read(&home.join("Credentials/ledger.db"), home).is_allowed());
         assert!(!check_credential_read(&home.join("secrets/mcp/alice.enc"), home).is_allowed());
@@ -1589,14 +1590,15 @@ mod credential_read_tests {
 
     #[test]
     fn read_guard_blocks_private_state_and_installation_key() {
-        let home = Path::new("/tmp/duduclaw-credential-guard-test");
+        let home = std::env::temp_dir().join("duduclaw-credential-guard-test");
+        let home = home.as_path();
         for rel in ["state/installation.key", "State/Installation.KEY", "state/mfa-relay.json",
             "state/mfa-relay-state.json", "state", "agents/x/../../state/installation.key"] {
             assert!(!check_credential_read(&home.join(rel), home).is_allowed(), "{rel}");
         }
         assert!(check_credential_read(&home.join("statements/a.md"), home).is_allowed());
         assert!(check_credential_read(&home.join("agents/x/state/notes.md"), home).is_allowed());
-        assert!(check_credential_read(Path::new("/tmp/elsewhere/state/installation.key"), home).is_allowed());
+        assert!(check_credential_read(&std::env::temp_dir().join("elsewhere/state/installation.key"), home).is_allowed());
     }
 
     #[cfg(unix)]

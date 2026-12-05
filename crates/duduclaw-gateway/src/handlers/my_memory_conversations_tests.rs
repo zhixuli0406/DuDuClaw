@@ -210,8 +210,13 @@ async fn conversation_memory_missing_stores_do_not_return_partial_facts() {
     assert!(!f.home.path().join("memory.db").exists());
     std::fs::write(f.home.path().join("memory.db"), "broken").unwrap();
     denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
-    std::fs::remove_file(f.home.path().join("users.db")).unwrap();
-    denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
+    // The fixture and handler retain UserDb connections. Only Unix can
+    // simulate losing this database while those connections remain open.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(f.home.path().join("users.db")).unwrap();
+        denied(f.handler.handle_my_memory_rpc(METHOD, json!({}), &f.reader).await);
+    }
 }
 
 #[tokio::test]
