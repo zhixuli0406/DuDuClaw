@@ -943,3 +943,29 @@ async fn check_follow_relations(
     }
     Ok(())
 }
+
+/// Present command effects without exposing nested field keys or command JSON.
+pub(super) fn card_x2many_summary(value: &Value) -> String {
+    let Some(commands) = value.as_array() else { return "（關聯變更無法取得）".into(); };
+    let (mut added, mut removed, mut updated) = (0usize, 0usize, 0usize);
+    let mut notes = Vec::new();
+    for command in commands {
+        match command.get(0).and_then(Value::as_u64) {
+            Some(0 | 4) => added += 1,
+            Some(1) => updated += 1,
+            Some(2 | 3) => removed += 1,
+            Some(5) => notes.push("清除全部關聯".to_owned()),
+            Some(6) => match command.get(2).and_then(Value::as_array) {
+                Some(ids) => notes.push(format!("改為關聯 {} 筆", ids.len())),
+                None => return "（關聯變更無法取得）".into(),
+            },
+            _ => return "（關聯變更無法取得）".into(),
+        }
+    }
+    let mut parts = Vec::new();
+    if added > 0 { parts.push(format!("新增 {added} 筆")); }
+    if removed > 0 { parts.push(format!("移除 {removed} 筆")); }
+    if updated > 0 { parts.push(format!("更新 {updated} 筆")); }
+    parts.extend(notes);
+    if parts.is_empty() { "無關聯變更".into() } else { parts.join("、") }
+}

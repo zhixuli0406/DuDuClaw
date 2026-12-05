@@ -46,13 +46,17 @@ async fn needs_human_retry_checks_assignee_but_done_and_abort_do_not() {
         for id in ["retry", "done", "abort"] { task(&store, id, "needs_human").await; }
         break_worker(home.path(), kind);
         let before = crate::model_call_probe::calls();
-        let result = crate::goal_notify::apply_needs_human(home.path(), "telegram", "42", "retry", DecisionAct::Retry).await;
+        let token = crate::goal_notify::reply::prepare(home.path(), "retry", "telegram", "42", None).await.unwrap();
+        crate::goal_notify::reply::delivered(home.path(), &token, "retry-card").unwrap();
+        let result = crate::goal_notify::apply_needs_human(home.path(), "telegram", "42", &token, DecisionAct::Retry).await;
         if kind == "healthy" { assert!(result.is_ok(), "{result:?}"); }
         else { assert_refused(result, kind); }
         assert_eq!(store.get_task("retry").await.unwrap().unwrap().status,
             if kind == "healthy" { "pending" } else { "needs_human" });
         for (id, act, status) in [("done", DecisionAct::Done, "done"), ("abort", DecisionAct::Abort, "cancelled")] {
-            assert!(crate::goal_notify::apply_needs_human(home.path(), "telegram", "42", id, act).await.is_ok());
+            let token = crate::goal_notify::reply::prepare(home.path(), id, "telegram", "42", None).await.unwrap();
+            crate::goal_notify::reply::delivered(home.path(), &token, id).unwrap();
+            assert!(crate::goal_notify::apply_needs_human(home.path(), "telegram", "42", &token, act).await.is_ok());
             assert_eq!(store.get_task(id).await.unwrap().unwrap().status, status);
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);

@@ -105,6 +105,254 @@ info:
     name: Proprietary
 
 paths:
+  /rpc/org.chart:
+    post:
+      summary: Read the combined people and AI organization chart (Enterprise)
+      description: |
+        RM-215 P3. Employee, Manager and Admin dashboard sessions may call this
+        read-only RPC. Member API keys receive exactly the same projection as
+        the holder's dashboard session. Personal edition refuses with
+        enterprise_edition_required. Parameters cannot widen the scope.
+
+        [org_chart].member_scope selects own, department or company. A readable
+        config without this setting defaults to own with scope_valid=false;
+        unreadable or invalid config also narrows to own. Only an explicit valid
+        value has scope_valid=true; an Admin must opt in to department/company. Admin sees all
+        eligible people and listable AI employees with scope=admin.
+        Identity, department and direct bindings are re-read from users.db.
+        Missing, inactive or unreadable identity/authority refuses access.
+
+        own includes the caller and a direct-manager stub. department adds
+        people with the caller's exact non-empty department and ancestor stubs
+        up to eight levels; no department behaves as own. company includes all
+        active people. Managers additionally see their active reporting tree,
+        at most eight levels down. Non-active people (including suspended,
+        offboarded, unknown and null statuses) are omitted and terminate ancestor
+        and reporting-tree walks. People expose only the six documented fields,
+        without account status, never
+        email, login, credentials, invitation, avatar pointer or binding details.
+
+        own AI rows require a direct Viewer-or-higher binding or ownership of
+        a Personal employee/avatar. department uses agents.org_chart visibility
+        (direct bindings or matching department); company includes all listable
+        AI employees. Archived/deleted agents are omitted. Protected-mode
+        Personal employees owned by someone else never become full rows, even
+        for Admin; they can appear only as ancestor stubs. Machine-operation
+        employees requiring Admin are omitted entirely for other roles.
+        AI ancestors outside scope contain only name and role, up to eight levels.
+        The registry lock, scan and projection share a 500 ms budget; expiry
+        returns org_chart_timeout. Scan failures refuse rather than use stale rows.
+        Responses have at most 2000 nodes in total (people, people_stubs, agents,
+        agent_stubs and departments). Input snapshots are also capped at 2000
+        active people and 2000 registry entries; exceeding any cap returns
+        org_chart_too_large, with no partial chart. Ancestors use a prebuilt map.
+
+        kind precedence is current valid avatar, undeleted self_created,
+        personal, then shared. owner_user_id is present only for the first
+        three kinds when the owner is a full visible person. Shared agents'
+        responsible_user_ids include only visible people with Owner bindings.
+        departments contains distinct non-empty departments of full visible
+        people/agents. Parent references that have no visible node are cleared.
+        This chart grants no access to conversations, settings or actions.
+
+        users.me also exposes org_people_count: the number of full active people
+        visible to this caller under the same effective scope as org.chart,
+        excluding ancestor stubs. Any identity, database or projection
+        error returns null for this field; unreadable settings use the same own
+        fallback as org.chart. No other member data is included in the count.
+
+        org.chart_settings.set records a durable change-intent audit before
+        committing the setting and a correlated result audit afterwards.
+        Intent audit failure refuses the change. If the setting was committed but
+        the result audit fails, the success payload explicitly includes
+        audit_recorded=false, warning_code=org_chart_audit_failed and warning;
+        otherwise audit_recorded=true. Do not retry blindly after this warning.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              description: No parameters are needed; scope is server controlled.
+      responses:
+        '200':
+          description: WsFrame payload on success; permission, edition or temporary-unavailability error on refusal.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [scope, scope_valid, departments, people, people_stubs, agents, agent_stubs]
+                properties:
+                  scope: {type: string, enum: [own, department, company, admin]}
+                  scope_valid: {type: boolean}
+                  departments:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [name]
+                      properties:
+                        name: {type: string}
+                  people:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [id, display_name, role, department, manager_id, is_self]
+                      properties:
+                        id: {type: string}
+                        display_name: {type: string}
+                        role: {type: string, enum: [employee, manager, admin]}
+                        department: {type: [string, 'null']}
+                        manager_id: {type: [string, 'null']}
+                        is_self: {type: boolean}
+                  people_stubs:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [id, display_name, role]
+                      properties:
+                        id: {type: string}
+                        display_name: {type: string}
+                        role: {type: string, enum: [employee, manager, admin]}
+                  agents:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [name, display_name, department, role, status, icon, reports_to, kind, responsible_user_ids]
+                      properties:
+                        name: {type: string}
+                        display_name: {type: string}
+                        department: {type: string}
+                        role: {type: string}
+                        status: {type: string}
+                        icon: {type: string}
+                        reports_to: {type: string}
+                        kind: {type: string, enum: [avatar, self_created, personal, shared]}
+                        owner_user_id: {type: string}
+                        responsible_user_ids:
+                          type: array
+                          items: {type: string}
+                  agent_stubs:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [name, role]
+                      properties:
+                        name: {type: string}
+                        role: {type: string}
+  /rpc/users.manager_change_preview:
+    post:
+      summary: Preview a member's manager or department change (Enterprise, Admin)
+      description: |
+        RM-215 P4. Dashboard RPC only; member API keys are not allowed.
+        Supply at least one of manager_user_id and department. An absent key
+        leaves the field unchanged; null or an empty string clears it. Strings
+        are trimmed. Uses the same manager validation as users.update (active
+        Manager/Admin, no cycles, at most eight people in a reporting chain).
+        Simulates the change in one SQLite transaction and rolls back; users,
+        timestamps, audit records and acl_generation are unchanged.
+        call_access compares derived team grants for the old and new manager
+        chains. A level change appears as a lost old level and a gained new
+        level; a change of via-user/depth alone is not an access change.
+        Personal AI employees are excluded. history_oversight lists only
+        viewer/member/AI relationships, never conversation content. When the
+        team-history setting is disabled, both history arrays are empty.
+        Missing, unreadable or malformed settings/database state refuse the
+        preview; a valid config with no people.manager_team_history key uses
+        the existing enabled default.
+        The SHA-256 digest binds the user, normalized target fields (including
+        which fields were supplied), updated_at and acl_generation. Submit
+        the same placement fields and this digest to users.update.
+        Person placement does not change AI reports_to, AI department,
+        delegation_policy, ownership or frozen agent configuration fields.
+        AI placement continues through org.apply_change (Admin) or
+        org.propose_change (Manager); drag-to-transfer ownership is unsupported.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id]
+              anyOf:
+                - required: [manager_user_id]
+                - required: [department]
+              properties:
+                user_id: {type: string, minLength: 1, maxLength: 256}
+                manager_user_id: {type: [string, 'null'], maxLength: 128}
+                department: {type: [string, 'null'], description: 'Non-empty department names use the existing 64-byte validation.'}
+      responses:
+        '200':
+          description: WsFrame payload on success; coded error on refusal (manager_cycle, manager_too_deep, manager_role, manager_inactive, manager_not_found, user_not_found, invalid_setting, internal_error).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [digest, call_access, history_oversight, department]
+                properties:
+                  digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+                  call_access:
+                    type: object
+                    required: [gained, lost]
+                    properties:
+                      gained: {type: array, items: {$ref: '#/components/schemas/ManagerPreviewCallAccess'}}
+                      lost: {type: array, items: {$ref: '#/components/schemas/ManagerPreviewCallAccess'}}
+                  history_oversight:
+                    type: object
+                    required: [enabled, gained, lost]
+                    properties:
+                      enabled: {type: boolean}
+                      gained: {type: array, items: {$ref: '#/components/schemas/ManagerPreviewHistoryAccess'}}
+                      lost: {type: array, items: {$ref: '#/components/schemas/ManagerPreviewHistoryAccess'}}
+                  department:
+                    type: object
+                    required: [before, after, approval_routing_note]
+                    properties:
+                      before: {type: [string, 'null']}
+                      after: {type: [string, 'null']}
+                      approval_routing_note: {type: string, description: 'Department changes affect installation approval routing, not department-manager grants or AI delegation.'}
+  /rpc/users.update:
+    post:
+      summary: Update a member atomically (Enterprise, Admin)
+      description: |
+        All supplied fields commit together or none do. Graph placement edits
+        must first call users.manager_change_preview and carry preview_digest;
+        legacy member-page updates may omit it. With a digest, at least one
+        placement field is required and role must be changed separately.
+        Digest comparison runs inside the write transaction before any field
+        is changed. A changed target, updated_at or acl_generation returns
+        manager_preview_stale and leaves the entire request unapplied. Refresh
+        the preview before confirming again. Unreadable history settings also
+        refuse a preview-backed submit. Department writes increment the ACL
+        generation as well as manager writes. user.update and, when supplied,
+        user.set_manager audit entries commit in the same transaction, including
+        the placement before/after values and preview_digest (null for legacy
+        requests). An audit failure rolls back the update.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id]
+              properties:
+                user_id: {type: string, minLength: 1, maxLength: 256}
+                display_name: {type: string}
+                role: {type: string, enum: [employee, manager, admin]}
+                password: {type: string, writeOnly: true}
+                manager_user_id: {type: [string, 'null']}
+                department: {type: [string, 'null']}
+                preview_digest: {type: string, pattern: '^[0-9a-fA-F]{64}$'}
+      responses:
+        '200':
+          description: 'WsFrame payload {status: updated}, or a coded error including manager_preview_stale. No partial writes.'
   /api/login:
     post:
       summary: 密碼登入（MFA 第一階段）
@@ -2145,6 +2393,207 @@ paths:
                 type: object
                 description: Full config.toml as JSON
 
+  /rpc/templates.self_create.get:
+    post:
+      tags: [templates]
+      summary: Read member self-create settings and openings (Enterprise Admin)
+      description: >
+        Dashboard WebSocket RPC; personal API keys are refused. Requires a current
+        active Admin. Returns settings (enabled, per_member_limit, hourly_create_limit,
+        account_pool, valid), nullable config hash, openings, usage and risk_notice.
+        Unreadable or invalid settings disable the feature. Openings include template_key,
+        revision, current_revision, status (open, lapsed or invalid), kept_permissions,
+        opened_by and opened_at. Usage entries contain user_id and count.
+        Members use the separate me.self_create methods through a dashboard JWT session.
+      responses:
+        '200': {description: RPC result or refusal; success contains settings, hash, openings, usage and risk_notice}
+  /rpc/templates.self_create.set_settings:
+    post:
+      tags: [templates]
+      summary: Change member self-create policy (Enterprise Admin)
+      description: >
+        Dashboard-only current active Admin; personal API keys are refused. Partial
+        update with config-file SHA-256 CAS under a file lock. A stale hash refuses
+        the write. Enabling, raising either limit or widening the account pool requires
+        acknowledge_risk=true. Disabling and narrowing do not. Pool IDs must be configured
+        company accounts; an empty pool means the company-wide pool. It is a preference,
+        not an isolation boundary. Invalid or unreadable settings fail closed.
+        Successful changes emit member_self_create_settings_changed; widening includes
+        acknowledged_by and acknowledged_at. Generic writers refuse any section change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_hash]
+              properties:
+                expected_hash: {type: string}
+                enabled: {type: boolean, default: false}
+                per_member_limit: {type: integer, minimum: 1, maximum: 20, default: 1}
+                hourly_create_limit: {type: integer, minimum: 1, maximum: 20, default: 3}
+                account_pool: {type: array, items: {type: string}, default: []}
+                acknowledge_risk: {type: boolean}
+      responses:
+        '200': {description: RPC result or refusal; success contains hash}
+  /rpc/templates.self_create.preview:
+    post:
+      tags: [templates]
+      summary: Assess a company template for member creation (Enterprise Admin)
+      description: >
+        Dashboard-only current active Admin; personal API keys are refused. No write.
+        Rejects unbounded tools, team and premium templates. Returns eligible, refusals,
+        forced_off, forced_denied_tools_count, kept_permissions, budget_monthly_limit_cents,
+        revision and risk_notice. Review these before opening the exact revision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id]
+              properties:
+                template_id: {type: string, description: 'company:<key>'}
+                kept_permissions: {type: array, items: {type: string}}
+      responses:
+        '200': {description: RPC assessment or refusal}
+  /rpc/templates.self_create.open:
+    post:
+      tags: [templates]
+      summary: Open a reviewed company template revision (Enterprise Admin)
+      description: >
+        Dashboard-only current active Admin; personal API keys are refused. Reassesses
+        the current template while holding its file lock and refuses a revision mismatch.
+        Pins the opening to that revision. Later edits lapse the opening until reviewed
+        again. The SQLite transaction rechecks Admin status and records the opening,
+        ACL generation and self_create.template_opened audit together. Audit includes
+        kept_permissions, forced_off, acknowledged_by and acknowledged_at.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id, revision, kept_permissions, acknowledge_risk]
+              properties:
+                template_id: {type: string, description: 'company:<key>'}
+                revision: {type: integer, minimum: 1}
+                kept_permissions: {type: array, items: {type: string}}
+                acknowledge_risk: {type: boolean, const: true}
+      responses:
+        '200': {description: RPC result or refusal; success contains template_key and revision}
+  /rpc/templates.self_create.close:
+    post:
+      tags: [templates]
+      summary: Close a company template opening (Enterprise Admin)
+      description: >
+        Dashboard-only current active Admin; personal API keys are refused. No risk
+        acknowledgement required. Rechecks Admin status inside the SQLite transaction;
+        closing and its self_create.template_closed audit commit together.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id]
+              properties:
+                template_id: {type: string, description: 'company:<key>'}
+      responses:
+        '200': {description: RPC result or refusal; success contains closed=true}
+  /rpc/me.self_create.status:
+    post:
+      tags: [templates]
+      summary: Read my self-create availability and quotas (Enterprise member)
+      description: >
+        Dashboard JWT session only; member API keys, Admin tokens, system and AI
+        identities are refused. Requires a current active Employee or Manager with
+        the initial password changed. Returns available, optional reason/alternative,
+        limit, used, remaining and company_seats_full. Quotas count archived and
+        unreadable employees consistently with creation. No seat holders or other
+        members' names are returned. A full quota leaves available=true so the
+        member can still reach their existing employee list; remaining and
+        company_seats_full disable creation. Invalid/unreadable or disabled settings
+        return available=false and reason=self_create_disabled. In protected mode,
+        available=false, reason=self_create_protected_mode and
+        alternative=me.isolation.request_personal_employee; ordinary-mode quotas
+        are not evaluated (limit/used/remaining=0, company_seats_full=false).
+      responses:
+        '200': {description: RPC status or structured refusal}
+  /rpc/me.self_create.templates:
+    post:
+      tags: [templates]
+      summary: List and preview company templates opened to me (Enterprise member)
+      description: >
+        Same dashboard JWT and current member checks as me.self_create.status.
+        Requires valid enabled settings. Returns an array of template_id, revision,
+        name, description, skills (names only), tools_summary (allowed_count and
+        denied_count after narrowing) and disabled (forced-off policy keys).
+        The existing policy assessment is used; only valid, eligible openings whose
+        pinned revision matches the current company template appear. Closed, lapsed,
+        unreadable, invalid, premium, team and unbounded-tool templates are omitted.
+        No agent.toml, SOUL.md, skill content, tool names or opening actors are exposed.
+        Protected mode refuses with code=self_create_protected_mode and
+        alternative=me.isolation.request_personal_employee.
+      responses:
+        '200': {description: RPC summary array or structured refusal}
+  /rpc/me.self_create.create:
+    post:
+      tags: [templates]
+      summary: Create my AI employee from an opened revision (Enterprise member)
+      description: >
+        Dashboard JWT session only; member API keys and all other authentication
+        origins are refused. Requires a current active Employee or Manager who has
+        changed the initial password. Uses the single verified staging creation path,
+        rechecking enabled settings, opening revision, member identity, avatar,
+        per-member and company quotas during publication. The server generates a
+        fresh sc- identifier with eight lowercase hexadecimal digits and atomically
+        records Personal ownership, Owner binding and self_create.agent_created audit.
+        After the browser/edition/protected-mode/member/settings gates, each creation
+        attempt is committed before name/template validation. Failures count too;
+        exceeding hourly_create_limit returns self_create_rate_limited and retains
+        the attempt. Refusals from name validation onward emit self_create.refused;
+        browser, protected-mode and rate-limit failures do not emit refusal audits.
+        display_name is trimmed, 1-64 Unicode characters, free of control characters
+        and must pass the input guard. Protected mode returns
+        self_create_protected_mode with alternative=me.isolation.request_personal_employee.
+        Other errors include self_create_browser_only, self_create_ineligible,
+        self_create_disabled, self_create_name_invalid, self_create_template_unavailable,
+        self_create_template_changed, self_create_tools_unbounded,
+        self_create_policy_violation, self_create_member_limit, self_create_company_full
+        and self_create_retry. Errors have fixed code/message fields and never include
+        seat_holders, other employees' names or source documents. Returns only
+        agent_name and display_name on success. Member-supplied owner, agent name,
+        permissions and configuration overrides are never used.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id, revision, display_name]
+              properties:
+                template_id: {type: string, description: 'company:<key>'}
+                revision: {type: integer, minimum: 1}
+                display_name: {type: string, minLength: 1, maxLength: 64}
+      responses:
+        '200': {description: RPC result containing agent_name and display_name or structured refusal}
+  /rpc/me.self_create.list:
+    post:
+      tags: [templates]
+      summary: List my self-created AI employees (Enterprise member)
+      description: >
+        Same dashboard JWT and current member checks as me.self_create.status.
+        Ownership comes exclusively from the authenticated user, never request params.
+        Returns an array of agent_name, display_name, template_name, created_at and
+        status. Remains readable when self-create settings are disabled or unreadable.
+        Deleted records have status=deleted; a missing employee has status=unavailable.
+        If a template no longer exists or cannot be read, template_name is its key.
+        Protected mode refuses with code=self_create_protected_mode and
+        alternative=me.isolation.request_personal_employee. Unknown me.self_create
+        methods fail closed; member deletion is not implemented by this package.
+      responses:
+        '200': {description: RPC member-owned array or structured refusal}
   /rpc/system.update_config:
     post:
       tags: [system]
@@ -3332,6 +3781,20 @@ paths:
 
 components:
   schemas:
+    ManagerPreviewCallAccess:
+      type: object
+      required: [user_id, agent_name, level]
+      properties:
+        user_id: {type: string, description: Manager or Admin on an affected reporting chain.}
+        agent_name: {type: string}
+        level: {type: string, enum: [viewer, operator]}
+    ManagerPreviewHistoryAccess:
+      type: object
+      required: [viewer_user_id, user_id, agent_name]
+      properties:
+        viewer_user_id: {type: string}
+        user_id: {type: string, description: Active subordinate whose conversation history can be overseen.}
+        agent_name: {type: string}
     EmptyParams:
       type: object
       description: No parameters required

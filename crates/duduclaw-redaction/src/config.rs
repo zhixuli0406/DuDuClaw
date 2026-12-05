@@ -67,6 +67,12 @@ pub struct RedactionConfig {
     /// Inert unless a `type = "ner"` rule is active, so the default costs
     /// nothing; see [`crate::ner`].
     pub ner: NerConfig,
+
+    /// Admin-controlled cross-conversation token policy.
+    pub consistency: ConsistencyConfig,
+
+    pub residual_action: crate::model_bound::CheckAction,
+    pub canary_action: crate::model_bound::CheckAction,
 }
 
 impl Default for RedactionConfig {
@@ -82,6 +88,9 @@ impl Default for RedactionConfig {
             rules: HashMap::new(),
             data_sources: HashMap::new(),
             ner: NerConfig::default(),
+            consistency: ConsistencyConfig::default(),
+            residual_action: crate::model_bound::CheckAction::Audit,
+            canary_action: crate::model_bound::CheckAction::Withhold,
         }
     }
 }
@@ -89,6 +98,16 @@ impl Default for RedactionConfig {
 impl RedactionConfig {
     /// Validate config invariants. Called after loading.
     pub fn validate(&self) -> Result<()> {
+        self.consistency.validate()?;
+        for (tool, rule) in &self.tool_egress {
+            if rule.restore_args == RestoreArgsMode::UserSupplied
+                && !crate::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool.as_str())
+            {
+                return Err(RedactionError::config(format!(
+                    "user_supplied restore is not permitted for tool '{tool}'"
+                )));
+            }
+        }
         if self.fail_mode != "closed" {
             return Err(RedactionError::config(format!(
                 "fail_mode must be 'closed' in MVP, got '{}'",
@@ -105,6 +124,83 @@ impl RedactionConfig {
     }
 }
 
+/// Requested stable-token domain. Missing or malformed consent only narrows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsistencyScope {
+    #[default]
+    Employee,
+    Organization,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationAck {
+    pub by: String,
+    pub at: String,
+}
+
+impl OrganizationAck {
+    pub fn is_valid(&self) -> bool {
+        !self.by.trim().is_empty() && self.by.len() <= 256
+            && !self.by.chars().any(char::is_control)
+            && chrono::DateTime::parse_from_rfc3339(&self.at).is_ok()
+    }
+}
+
+/// Invalid acknowledgments are deliberately treated as absent, not consent.
+fn deserialize_ack<'de, D: serde::Deserializer<'de>>(d: D)
+    -> std::result::Result<Option<OrganizationAck>, D::Error>
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<OrganizationAck>(value).ok().filter(OrganizationAck::is_valid))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConsistencyConfig {
+    #[serde(deserialize_with = "deserialize_consistency_categories")]
+    pub categories: Vec<String>,
+    pub scope: ConsistencyScope,
+    #[serde(deserialize_with = "deserialize_ack", skip_serializing_if = "Option::is_none")]
+    pub organization_ack: Option<OrganizationAck>,
+}
+
+fn deserialize_consistency_categories<'de, D: serde::Deserializer<'de>>(d: D)
+    -> std::result::Result<Vec<String>, D::Error>
+{
+    let categories = Vec::<String>::deserialize(d)?;
+    if categories.len() > 32 || categories.iter().any(|c| !crate::custom_rules::is_valid_category(c)) {
+        return Err(serde::de::Error::custom("invalid consistency categories"));
+    }
+    Ok(categories)
+}
+
+impl ConsistencyConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.categories.len() > 32
+            || self.categories.iter().any(|c| !crate::custom_rules::is_valid_category(c))
+        {
+            return Err(RedactionError::config("consistency.categories requires at most 32 category IDs (A-Z0-9_, 1-32 characters)"));
+        }
+        Ok(())
+    }
+
+    pub fn effective_scope(&self) -> ConsistencyScope {
+        if self.scope == ConsistencyScope::Organization
+            && self.organization_ack.as_ref().is_some_and(OrganizationAck::is_valid)
+        {
+            ConsistencyScope::Organization
+        } else {
+            ConsistencyScope::Employee
+        }
+    }
+
+    pub fn stable(&self, category: &str, rule_stable: bool) -> bool {
+        rule_stable || self.categories.iter().any(|c| c == category)
+    }
+}
+
 /// Per-source policy ("on" / "off" / "selective" / "inherit"), optionally
 /// narrowed to specific PII categories per source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +211,7 @@ pub struct SourcePolicy {
     pub system_prompt: SourceSetting,
     pub sub_agent: SourceSetting,
     pub cron_context: SourceSetting,
+    pub outbound_notice: SourceSetting,
 }
 
 impl Default for SourcePolicy {
@@ -125,6 +222,7 @@ impl Default for SourcePolicy {
             system_prompt: SourceMode::Selective.into(),
             sub_agent: SourceMode::Inherit.into(),
             cron_context: SourceMode::On.into(),
+            outbound_notice: SourceMode::On.into(),
         }
     }
 }
@@ -254,6 +352,10 @@ pub struct ToolEgressRule {
     #[serde(default)]
     pub restore_args: RestoreArgsMode,
 
+    /// Representation used by user-supplied query restoration.
+    #[serde(default)]
+    pub restore_form: RestoreForm,
+
     /// If true, log a separate `egress_allow` audit each time real
     /// values are revealed to this tool.
     #[serde(default)]
@@ -266,11 +368,21 @@ pub struct ToolEgressRule {
 pub enum RestoreArgsMode {
     /// Restore tokens to real values before executing the tool.
     Restore,
+    /// Restore only values supplied by this conversation's user to fixed read tools.
+    UserSupplied,
     /// Pass tokens through unchanged (tool doesn't need the real value).
     Passthrough,
     /// Refuse to execute the tool when any token-shaped arg is present.
     #[default]
     Deny,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreForm {
+    #[default]
+    Original,
+    Normalized,
 }
 
 // Allow operators to write `restore_args = true` / `false` / `"deny"`
@@ -281,9 +393,12 @@ impl<'de> serde::Deserialize<'de> for ToolEgressRule {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Raw {
             #[serde(default)]
             restore_args: Option<RawRestoreArgs>,
+            #[serde(default)]
+            restore_form: RestoreForm,
             #[serde(default)]
             audit_reveal: bool,
         }
@@ -302,6 +417,7 @@ impl<'de> serde::Deserialize<'de> for ToolEgressRule {
                 "restore" | "true" => RestoreArgsMode::Restore,
                 "passthrough" | "false" => RestoreArgsMode::Passthrough,
                 "deny" => RestoreArgsMode::Deny,
+                "user_supplied" => RestoreArgsMode::UserSupplied,
                 other => {
                     return Err(serde::de::Error::custom(format!(
                         "unknown restore_args value: {other}"
@@ -311,6 +427,7 @@ impl<'de> serde::Deserialize<'de> for ToolEgressRule {
         };
         Ok(ToolEgressRule {
             restore_args: mode,
+            restore_form: raw.restore_form,
             audit_reveal: raw.audit_reveal,
         })
     }
@@ -423,6 +540,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn consistency_config_defaults_and_strict_values() {
+        let c: RedactionConfig = toml::from_str("").unwrap();
+        assert_eq!(c.consistency.effective_scope(), ConsistencyScope::Employee);
+        assert!(c.consistency.categories.is_empty());
+        for body in ["scope='tenant'", "scope=true", "categories='EMAIL'",
+            "categories=['email']", "categories=['']", "categories=['身分證']",
+            "categories=['EMAIL-X']", "extra=true"] {
+            assert!(toml::from_str::<RedactionConfig>(&format!("[consistency]\n{body}")).is_err(), "{body}");
+        }
+        let categories = vec!["EMAIL"; 33];
+        assert!(serde_json::from_value::<ConsistencyConfig>(serde_json::json!({"categories":categories})).is_err());
+        assert!(serde_json::from_value::<ConsistencyConfig>(serde_json::json!({"categories":["A".repeat(33)]})).is_err());
+        let cfg: RedactionConfig = toml::from_str("[consistency]\ncategories=['EMAIL','TW_MOBILE']").unwrap();
+        assert!(cfg.consistency.stable("EMAIL", false));
+        assert!(!cfg.consistency.stable("TW_ID", false));
+        assert!(cfg.consistency.stable("CUSTOM", true));
+    }
+
+    #[test]
+    fn consistency_config_ack_malformed_narrows_and_round_trips() {
+        for ack in ["", "organization_ack='yes'", "organization_ack=true",
+            "organization_ack={by='admin'}", "organization_ack={by='',at='2026-12-02T00:00:00Z'}",
+            "organization_ack={by='admin',at='yesterday'}",
+            "organization_ack={by='admin',at='2026-12-02T00:00:00Z',extra=true}"] {
+            let c: RedactionConfig = toml::from_str(&format!("[consistency]\nscope='organization'\n{ack}")).unwrap();
+            assert_eq!(c.consistency.effective_scope(), ConsistencyScope::Employee, "{ack}");
+        }
+        let c: RedactionConfig = toml::from_str("[consistency]\nscope='organization'\ncategories=['EMAIL']\norganization_ack={by='admin',at='2026-12-02T00:00:00+08:00'}").unwrap();
+        let round: RedactionConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(round.consistency.effective_scope(), ConsistencyScope::Organization);
+        assert_eq!(round.consistency.organization_ack, c.consistency.organization_ack);
+    }
+
+    #[test]
     fn default_config_is_disabled_with_safe_defaults() {
         let c = RedactionConfig::default();
         assert!(!c.enabled);
@@ -444,7 +595,36 @@ mod tests {
         assert_eq!(p.user_input.mode, SourceMode::Off);
         assert_eq!(p.tool_results.mode, SourceMode::On);
         assert_eq!(p.system_prompt.mode, SourceMode::Selective);
+        assert_eq!(p.outbound_notice.mode, SourceMode::On);
         assert!(p.tool_results.is_mode_only());
+    }
+
+    #[test]
+    fn outbound_notice_config_defaults_and_modes() {
+        let cfg: RedactionConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.sources.outbound_notice.mode, SourceMode::On);
+        for (name, mode) in [
+            ("on", SourceMode::On), ("off", SourceMode::Off),
+            ("selective", SourceMode::Selective), ("inherit", SourceMode::Inherit),
+        ] {
+            let cfg: RedactionConfig = toml::from_str(&format!(
+                "[sources]\noutbound_notice = \"{name}\""
+            )).unwrap();
+            assert_eq!(cfg.sources.outbound_notice.mode, mode);
+            let encoded = toml::to_string(&cfg).unwrap();
+            let decoded: RedactionConfig = toml::from_str(&encoded).unwrap();
+            assert_eq!(decoded.sources.outbound_notice.mode, mode);
+        }
+        for value in ["\"unknown\"", "true", "{ mode = \"unknown\" }"] {
+            assert!(toml::from_str::<RedactionConfig>(&format!(
+                "[sources]\noutbound_notice = {value}"
+            )).is_err());
+        }
+        let cfg: RedactionConfig = toml::from_str(
+            "[sources.outbound_notice]\nmode = \"on\"\nonly_categories = [\"EMAIL\"]"
+        ).unwrap();
+        assert!(cfg.sources.outbound_notice.allows_category("EMAIL"));
+        assert!(!cfg.sources.outbound_notice.allows_category("TW_ID"));
     }
 
     #[test]

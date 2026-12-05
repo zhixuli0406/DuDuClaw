@@ -187,7 +187,7 @@ impl DispatchEngine {
             // the cheap first-stage evaluator reads this plus its own
             // transcript, so it never inherits panel-only additions.
             let task_text = format!("{}\n{}", task.title, task.description);
-            let mut task_desc = task_text.clone();
+            let mut task_desc = crate::session_notice::PreparedPrompt::data(&task_text);
             // This round's tool-evidence body, shared between the panel's
             // `<tool_activity>` block and the H1 evaluator transcript.
             let mut tool_activity_body: Option<String> = None;
@@ -195,7 +195,7 @@ impl DispatchEngine {
             // declared artifact, with the sha256 of the bytes on disk), shared
             // by the same two consumers. `None` when the round declared no
             // artifacts — both consumers then look exactly as they did before.
-            let mut artifact_receipts_block: Option<String> = None;
+            let mut artifact_receipts_block: Option<crate::session_notice::PreparedPrompt> = None;
 
             // ── H5 follow-up (WP-B judge-input line, harness-borrowings
             // design §WP-B): fold the bail-pattern hint captured by
@@ -535,7 +535,11 @@ impl DispatchEngine {
                     }
 
                     if let Some(block) = format_tool_activity(&records, native_slice) {
-                        task_desc = format!("{task_desc}\n\n{block}");
+                        task_desc = duduclaw_core::prepared_prompt!(
+                            "{task_desc}\n\n{block}",
+                            task_desc = task_desc,
+                            block = block
+                        );
                     }
                     // Live round 8: the deterministic half of the evidence.
                     // Built from the SAME `records` read above (the composer
@@ -551,14 +555,20 @@ impl DispatchEngine {
                         task_desc = match self.home_dir.as_deref() {
                             Some(home) => {
                                 let workspace = home.join("agents").join(&task.assigned_to);
-                                format!(
-                                    "{task_desc}\n\n<workspace>\n{}\n</workspace>\n(receipt \
+                                duduclaw_core::prepared_prompt!(
+                                    "{task_desc}\n\n<workspace>\n{arg0}\n</workspace>\n(receipt \
                                      paths are relative to this directory, which is the \
                                      assignee's working directory)\n{block}",
-                                    workspace.display()
+                                    task_desc = task_desc,
+                                    arg0 = (&workspace.display().to_string()).to_string(),
+                                    block = block
                                 )
                             }
-                            None => format!("{task_desc}\n\n{block}"),
+                            None => duduclaw_core::prepared_prompt!(
+                                "{task_desc}\n\n{block}",
+                                task_desc = task_desc,
+                                block = block
+                            ),
                         };
                     }
                     // H1: the same evidence, un-wrapped, for the first-stage
@@ -575,7 +585,11 @@ impl DispatchEngine {
             // the zero-cost check already verified.
             if let Some(note) = &deterministic_note {
                 task_desc =
-                    format!("{task_desc}\n\n<deterministic_check>{note}</deterministic_check>");
+                    duduclaw_core::prepared_prompt!(
+                        "{task_desc}\n\n<deterministic_check>{note}</deterministic_check>",
+                        task_desc = task_desc,
+                        note = note
+                    );
             }
 
             // ── G2 per-goal risk boundary (design §6, market-belief-loop
@@ -602,14 +616,23 @@ impl DispatchEngine {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| crate::goal_loop::DEFAULT_BASELINE_BOUNDARY.to_string()),
             };
+
             task_desc =
-                format!("{task_desc}\n\n<risk_boundary>\n{risk_boundary}\n</risk_boundary>");
+                duduclaw_core::prepared_prompt!(
+                    "{task_desc}\n\n<risk_boundary>\n{risk_boundary}\n</risk_boundary>",
+                    task_desc = task_desc,
+                    risk_boundary = risk_boundary
+                );
 
             // H5 follow-up: fold the bail-pattern hint (computed above) into
             // the MAV panel's task block — same neutral note the H1
             // transcript item below carries.
             if let Some(note) = &bail_hint_note {
-                task_desc = format!("{task_desc}\n\n<bail_hint>\n{note}\n</bail_hint>");
+                task_desc = duduclaw_core::prepared_prompt!(
+                    "{task_desc}\n\n<bail_hint>\n{note}\n</bail_hint>",
+                    task_desc = task_desc,
+                    note = note
+                );
             }
 
             // System-provided fact (every mode, independent of the ledger):
@@ -624,15 +647,20 @@ impl DispatchEngine {
                     .map(|h| h.join("agents").join(&task.assigned_to))
                     .as_deref(),
             ) {
-                task_desc = format!("{task_desc}\n\n{block}");
+                task_desc = duduclaw_core::prepared_prompt!(
+                    "{task_desc}\n\n{block}",
+                    task_desc = task_desc,
+                    block = block
+                );
             }
 
             // WP-G2: the worker's self-reported ledger as a reference block
             // (report + enforce). Marked as self-report, never evidence.
             if let Some(ledger) = &ledger_after {
-                task_desc = format!(
-                    "{task_desc}\n\n{}",
-                    crate::goal_loop::criteria_ledger::render_judge_reference(&ledger.units)
+                task_desc = duduclaw_core::prepared_prompt!(
+                    "{task_desc}\n\n{arg0}",
+                    task_desc = task_desc,
+                    arg0 = crate::goal_loop::criteria_ledger::render_judge_reference(&ledger.units)
                 );
             }
 
@@ -684,9 +712,9 @@ impl DispatchEngine {
                             })
                             .unwrap_or_default();
                         let transcript = build_evaluator_transcript(&[
-                            ("workspace", workspace_item.as_str()),
-                            ("worker_result", result.as_str()),
-                            ("tool_activity", tool_activity_body.as_deref().unwrap_or("")),
+                            ("workspace", crate::session_notice::PromptPart::Untrusted(workspace_item.as_str())),
+                            ("worker_result", crate::session_notice::PromptPart::Untrusted(result.as_str())),
+                            ("tool_activity", crate::session_notice::PromptPart::Untrusted(tool_activity_body.as_deref().unwrap_or(""))),
                             // Live round 8: the evaluator's single failure mode
                             // is trusting a confident narrator, and the round it
                             // wrongly rejected had real files on disk. This item
@@ -696,11 +724,12 @@ impl DispatchEngine {
                             // item entirely.
                             (
                                 "artifact_receipts",
-                                artifact_receipts_block.as_deref().unwrap_or(""),
+                                artifact_receipts_block.as_ref().map(crate::session_notice::PromptPart::Prepared)
+                                    .unwrap_or(crate::session_notice::PromptPart::Untrusted("")),
                             ),
                             (
                                 "previous_round_feedback",
-                                task.judge_feedback.as_deref().unwrap_or(""),
+                                crate::session_notice::PromptPart::Untrusted(task.judge_feedback.as_deref().unwrap_or("")),
                             ),
                             // H5 follow-up: `build_evaluator_transcript`
                             // already truncates each item to
@@ -708,8 +737,9 @@ impl DispatchEngine {
                             // `duduclaw_core::truncate_bytes` and drops empty
                             // items entirely, so an absent hint contributes
                             // nothing to the transcript.
-                            ("bail_hint", bail_hint_note.as_deref().unwrap_or("")),
+                            ("bail_hint", crate::session_notice::PromptPart::Untrusted(bail_hint_note.as_deref().unwrap_or(""))),
                         ]);
+
                         match self.admit_review_model(&task).await? {
                             ReviewAdmission::Allowed => (),
                             ReviewAdmission::Paused => return Ok::<(), String>(()),
@@ -1185,16 +1215,15 @@ impl DispatchEngine {
 async fn call_mav(
     judge: &Arc<dyn AcceptanceJudge>,
     criteria: &str,
-    task_desc: &str,
+    task_desc: &crate::session_notice::PreparedPrompt,
     result: &str,
     handles: &[String],
 ) -> Result<AcceptanceVerdict, String> {
+    // task_desc was composed here from encoded fields and host evidence blocks.
     if handles.is_empty() {
         judge.judge(criteria, task_desc, result).await
     } else {
-        judge
-            .judge_with_criteria(criteria, task_desc, result, handles)
-            .await
+        judge.judge_with_criteria(criteria, task_desc, result, handles).await
     }
 }
 
@@ -1317,7 +1346,7 @@ mod survival_snapshot_tests {
     struct Accept;
     #[async_trait]
     impl AcceptanceJudge for Accept {
-        async fn judge(&self, _: &str, _: &str, _: &str) -> Result<AcceptanceVerdict, String> {
+        async fn judge(&self, _: &str, _: &crate::session_notice::PreparedPrompt, _: &str) -> Result<AcceptanceVerdict, String> {
             Ok(AcceptanceVerdict { passed: true, feedback: "PASS".into(), aspects: None })
         }
     }

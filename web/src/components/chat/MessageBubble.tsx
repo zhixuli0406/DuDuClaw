@@ -3,9 +3,11 @@ import { Link } from 'react-router';
 import { useIntl } from 'react-intl';
 import { AlertTriangle } from 'lucide-react';
 import { useChatStore, type ChatMessage } from '@/stores/chat-store';
+import { noticeLabelId, noticeName } from '@/lib/session-notice';
 import { cn } from '@/lib/utils';
 import { AttachmentChip } from './AttachmentChip';
 import { HistoryAttachmentCard } from './HistoryAttachmentCard';
+import { ChatCards } from './ChatCard';
 import { AssignedTaskCard } from './AssignedTaskCard';
 import { CitationSourceList } from './CitationChips';
 import { MarkdownContent } from './MarkdownContent';
@@ -21,6 +23,7 @@ export function MessageBubble({
   leading,
   label,
   onRetry,
+  hideCards = false,
 }: {
   message: ChatMessage;
   leading?: ReactNode;
@@ -28,9 +31,11 @@ export function MessageBubble({
    *  message called another AI staff member by `@`. */
   label?: string;
   onRetry?: () => void;
+  hideCards?: boolean;
 }) {
   const intl = useIntl();
   const cancel = useChatStore(s => s.cancel);
+  const noticeId = noticeLabelId(message.noticeKind);
   const isUser = message.role === 'user';
   const isSystem = message.role === 'system';
   const citations = !isUser && !isSystem ? message.citations : undefined;
@@ -50,6 +55,7 @@ export function MessageBubble({
               : 'bg-surface text-surface-foreground ring-1 ring-surface-border',
         )}
       >
+        {noticeId && <div className="mb-1 text-xs font-medium text-muted-foreground">{intl.formatMessage({ id: noticeId })}{noticeName(message.noticeKind, message.content) && <>：{noticeName(message.noticeKind, message.content)}</>}</div>}
         {label && !isUser && <div className="mb-1 text-xs font-medium text-muted-foreground">{label}</div>}
         {message.attachments && message.attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-1.5">
@@ -83,7 +89,8 @@ export function MessageBubble({
             </button>}
           </div>
         )}
-        {message.task && !isUser && <AssignedTaskCard task={message.task} />}
+        {!hideCards && message.role === 'assistant' && message.cards?.length ? <ChatCards cards={message.cards} /> : null}
+        {message.task && !isUser && !message.cards?.some(card => card.kind === 'task' && card.id === message.task?.id) && <AssignedTaskCard task={message.task} />}
         {message.computerWatch && !isUser && (
           <Link to={message.computerWatch.href} target="_blank" rel="noreferrer"
             className="mt-2 inline-flex rounded-md border border-surface-border px-3 py-2 text-sm font-medium text-primary hover:bg-secondary">

@@ -145,6 +145,7 @@ impl McpRedactionLayer {
             args,
             &self.agent_id,
             &self.session_id,
+            None, // No request-local host authority in this convenience wrapper.
         )
     }
 
@@ -198,20 +199,21 @@ pub(crate) fn redaction_scopes_snapshot() -> Vec<String> {
 /// Fail-closed (I5): a redaction error resolves to `Deny`, never a silent
 /// passthrough.
 ///
-/// C3: the caller is always modelled as the *agent*, never the channel
-/// end-user (`owner`), so Owner-scoped PII is never exfiltrated to external
-/// tools. Operators widen this via `DUDUCLAW_REDACTION_SCOPES`.
+/// The caller stays an agent. Only UserSupplied permits Owner-scoped tokens,
+/// after all native-tool, conversation, provenance and audit checks.
+/// Only the verified live gateway turn may supply `authority`.
 pub fn decide_tool_args_with(
     manager: &RedactionManager,
     tool_name: &str,
     args: &Value,
     agent_id: &str,
     session_id: &str,
+    authority: Option<&duduclaw_redaction::UserInputAuthority>,
 ) -> EgressDecision {
     let caller =
         duduclaw_redaction::Caller::agent(agent_id.to_string(), redaction_scopes_from_env());
     manager
-        .decide_tool_call(tool_name, args, agent_id, Some(session_id), &caller)
+        .decide_tool_call_with_context(tool_name, args, agent_id, Some(session_id), &caller, authority)
         .unwrap_or_else(|e| {
             tracing::error!(
                 target: "duduclaw_cli::mcp_redaction",
@@ -226,7 +228,7 @@ pub fn decide_tool_args_with(
 }
 
 /// Placeholder substituted for a tool result the pipeline could not redact.
-pub const REDACTION_FAILED_PLACEHOLDER: &str = "[redaction failed — value withheld]";
+pub const REDACTION_FAILED_PLACEHOLDER: &str = duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER;
 
 /// Redact a tool-call result — the pure form taking an explicit
 /// `(manager, agent_id, session_id)`.
@@ -288,6 +290,11 @@ pub fn redact_tool_result_with(
         return;
     }
     restore_image_data(value, images);
+    let source = duduclaw_redaction::Source::ToolResult { tool_name: tool_name.into() };
+    match manager.check_model_bound(value, &source, Some(&ctx), agent_id, Some(session_id)) {
+        Ok(out) if out.action == duduclaw_redaction::model_bound::ModelBoundAction::Audit => {}
+        _ => *value = Value::String(REDACTION_FAILED_PLACEHOLDER.into()),
+    }
 }
 
 /// Remove the `data` of every `{"type":"image"}` block in a tool result's
@@ -345,9 +352,149 @@ pub fn egress_deny_response(id: &Value, tool: &str, reason: &str, tokens_seen: u
 #[allow(dead_code)]
 fn _scope_marker(_s: &RestoreScope) {}
 
+/// Resolve the request-local human and session generation from the live host.
+/// The environment carries selectors, never authority; the response to the
+/// signed loopback request must agree with this request's verified human.
+pub(crate) async fn input_authority(
+    home: &std::path::Path, agent: &str, session: &str, human: Option<&str>,
+) -> Option<duduclaw_redaction::UserInputAuthority> {
+    let human = human?;
+    #[cfg(test)]
+    if let Ok((expected_home, expected_agent, expected_session, authority)) = TEST_INPUT_AUTHORITY.try_with(Clone::clone) {
+        return (home == expected_home.as_path() && agent == expected_agent && session == expected_session
+            && human == authority.principal_id && authority.is_valid()).then_some(authority);
+    }
+    let turn = crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_TURN_ID).ok()?;
+    if crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_SESSION_ID).ok()?.as_str() != session {
+        return None;
+    }
+    let key = crate::mcp_isolation_identity::var(duduclaw_core::ENV_MCP_API_KEY).ok()?;
+    let token = crate::mcp_isolation_identity::var(duduclaw_core::ENV_AGENT_TOKEN).ok()?;
+    let body = serde_json::to_vec(&serde_json::json!({"turn":turn,"session":session})).ok()?;
+    let (port, _) = duduclaw_core::gateway_port_for_home(home);
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10)).build().ok()?;
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let nonce: [u8; 16] = rand::random();
+    let mut request = client.post(format!("http://127.0.0.1:{port}{}",
+        duduclaw_gateway::on_behalf_of::route::REDACTION_AUTHORITY_ROUTE))
+        .header("Content-Type", "application/json");
+    for (name, value) in crate::mcp::signed_loopback_headers(&key, agent, &token, timestamp, &nonce, &body) {
+        request = request.header(name, value);
+    }
+    let mut response = request.body(body).send().await.ok()?;
+    if response.status() != reqwest::StatusCode::OK { return None; }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > 4096 { return None; }
+        bytes.extend_from_slice(&chunk);
+    }
+    let authority: duduclaw_redaction::UserInputAuthority = serde_json::from_slice(&bytes).ok()?;
+    (authority.is_valid() && authority.principal_id == human).then_some(authority)
+}
+
+/// Only encrypted identities and masked arguments survive an approval wait.
+#[derive(Clone)]
+pub(crate) struct DeferredQueryRestore {
+    args: Value,
+    receipt: duduclaw_redaction::vault::MappingReceipt,
+    authority: Option<duduclaw_redaction::UserInputAuthority>,
+}
+impl DeferredQueryRestore {
+    pub(crate) fn pin(layer: &McpRedactionLayer, agent: &str, args: &Value,
+        authority: Option<duduclaw_redaction::UserInputAuthority>) -> Result<Self, &'static str> {
+        let receipt = layer.manager.vault().mapping_receipt(args, agent, Some(&layer.session_id))
+            .map_err(|_| "query redaction mapping unavailable")?;
+        Ok(Self { args: args.clone(), receipt, authority })
+    }
+
+    pub(crate) fn restore(&self, layer: &McpRedactionLayer, tool: &str, agent: &str, args: &Value,
+        authority: Option<&duduclaw_redaction::UserInputAuthority>) -> Result<Value, &'static str> {
+        if args != &self.args || authority != self.authority.as_ref() {
+            return Err("query redaction authority changed");
+        }
+        let receipt = layer.manager.vault().mapping_receipt(args, agent, Some(&layer.session_id))
+            .map_err(|_| "query redaction mapping unavailable")?;
+        if receipt != self.receipt { return Err("query redaction mapping changed"); }
+        match decide_tool_args_with(&layer.manager, tool, args, agent, &layer.session_id, authority) {
+            EgressDecision::Allow { args, .. } | EgressDecision::Passthrough(args) => Ok(args),
+            EgressDecision::Deny { .. } => Err("query redaction refused"),
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    // Test-only replacement for the signed host response, never model input.
+    pub(crate) static TEST_INPUT_AUTHORITY: (std::path::PathBuf, String, String, duduclaw_redaction::UserInputAuthority);
+}
+
+/// Carries only tokens across handler-side resource/connector policy checks.
+#[derive(Clone)]
+pub(crate) struct PreparedQueryRestore {
+    pub(crate) home: std::path::PathBuf,
+    pub(crate) agent: String,
+    pub(crate) tool: String,
+    pub(crate) session: String,
+    pub(crate) human: Option<String>,
+    pub(crate) binding: DeferredQueryRestore,
+}
+tokio::task_local! {
+    pub(crate) static QUERY_RESTORE: Option<PreparedQueryRestore>;
+}
+
+/// Called at the native handler boundary, after resource/account authorization.
+/// No plaintext is written back to the accepted call, audit inputs or approvals.
+pub(crate) async fn execution_arguments(tool: &str, args: &Value) -> Result<Option<Value>, &'static str> {
+    let Some(call) = QUERY_RESTORE.try_with(Clone::clone).ok().flatten() else { return Ok(None); };
+    if tool != call.tool { return Err("query redaction tool changed"); }
+    let authority = input_authority(&call.home, &call.agent, &call.session, call.human.as_deref()).await;
+    let layer = McpRedactionLayer::try_init_for_identity(&call.home, &call.agent, &call.session)
+        .map_err(|_| "query redaction policy unavailable")?
+        .ok_or("query redaction policy unavailable")?;
+    call.binding.restore(&layer, tool, &call.agent, args, authority.as_ref()).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_supplied_requires_native_real_session_and_user_input() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.profiles = vec!["general".into()];
+        cfg.sources.user_input.mode = duduclaw_redaction::SourceMode::On;
+        cfg.tool_egress.insert("db_select".into(), duduclaw_redaction::ToolEgressRule {
+            restore_args: duduclaw_redaction::RestoreArgsMode::UserSupplied,
+            restore_form: Default::default(), audit_reveal: false,
+        });
+        let manager = RedactionManager::open(cfg, duduclaw_redaction::ManagerPaths::under_home(tmp.path())).unwrap();
+        let authority = duduclaw_redaction::UserInputAuthority {
+            principal_id: "user:alice".into(), conversation_incarnation: "generation-1".into(),
+        };
+        let pipe = manager.pipeline("agnes", Some("s1".into())).unwrap();
+        let user_token = pipe.redact("alice@acme.com", &duduclaw_redaction::Source::UserChannelInput {
+            channel_id: "webchat".into(), authority: Some(authority.clone())
+        }).unwrap().redacted_text;
+        let args = serde_json::json!({"q": user_token});
+        assert!(matches!(decide_tool_args_with(&manager, "db_select", &args, "agnes", "s1", Some(&authority)),
+            EgressDecision::Allow { .. }));
+        for (tool, session, real) in [
+            ("db_select", "s1", false), ("db_select", "mcp-session", true),
+            ("db_select", "", true), ("db_select", "s2", true),
+            ("third_party.db_select", "s1", true),
+        ] {
+            assert!(matches!(decide_tool_args_with(&manager, tool, &args, "agnes", session, real.then_some(&authority)),
+                EgressDecision::Deny { .. }), "{tool} {session} {real}");
+        }
+        let db_token = pipe.redact("bob@acme.com", &duduclaw_redaction::Source::ToolResult {
+            tool_name: "db_select".into(),
+        }).unwrap().redacted_text;
+        assert!(matches!(decide_tool_args_with(&manager, "db_select", &serde_json::json!({"q":db_token}),
+            "agnes", "s1", Some(&authority)), EgressDecision::Deny { .. }));
+    }
 
     /// Build a manager with one `db_field` rule over `res.partner.name`.
     fn db_field_manager(home: &std::path::Path) -> RedactionManager {
@@ -363,6 +510,8 @@ mod tests {
                 cross_session_stable: false,
                 apply_to_system_prompt: false,
                 enabled: true,
+                boundary: Default::default(),
+                checksum: Default::default(),
                 kind: duduclaw_redaction::RuleKind::DbField {
                     source: Some("odoo".into()),
                     connector: None,
@@ -442,6 +591,19 @@ mod tests {
         let text = value["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("王小明"), "{text}");
         assert!(text.contains("<REDACT:DB_FIELD:"), "{text}");
+    }
+
+    #[test]
+    fn oversized_or_deep_tool_result_is_withheld() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let manager = db_field_manager(tmp.path());
+        let oversized = serde_json::json!({"secret": "x".repeat(duduclaw_redaction::pipeline::MAX_EMBEDDED_JSON_BYTES)});
+        let mut deep = serde_json::json!("private@example.com");
+        for _ in 0..64 { deep = serde_json::json!([deep]); }
+        for mut value in [oversized, deep] {
+            redact_tool_result_with(&manager, "odoo_search", &mut value, "agnes", "s1", None);
+            assert_eq!(value, Value::String(REDACTION_FAILED_PLACEHOLDER.into()));
+        }
     }
 
     #[test]

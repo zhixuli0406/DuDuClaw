@@ -1157,3 +1157,114 @@ Default `always_refuse`: `unlink:*`, `create:ir.*`, `write:ir.*`, `execute:ir.*`
 Engine mode preserves v1.85 approval behavior for `odoo_execute` and button actions, including `odoo_sale_confirm`: employee approval lists, action rules and effect classes still apply, with no additional forced approval. Follow-Odoo-account mode requires human approval for every non-read `odoo_execute` call and every `action_*`, `button_*` or `toggle_*` action, including `odoo_sale_confirm`. Follower messages (`odoo_message_send`) always require approval in every mode. These forced approvals cannot be waived by an `allow` rule; they bind the exact tool and arguments and are single-use. Other writes retain their normal approval and outgoing-data gates. Admins manage policy through audited `odoo.access_get/set`; widening Follow/company-account/refusal-list settings requires `acknowledge_risk`.
 
 Per-employee changes use the admin browser RPC `odoo.agent_access_set {agent_id, permission_override?, act_as_requester?, acknowledge_risk?}`: only `inherit`, `engine`, and `read_only` are accepted; enabling requester identity or loosening an override requires `acknowledge_risk=true`. It edits only those two fields, rechecks the live admin session, and audits before writing; an audit failure blocks the change. `odoo.agent_config_get` returns both fields. Raw/profile writers still refuse widening. The controls are in **employee editor → Integrations → Odoo**.
+
+## `send_message` delivery and history
+
+`send_message` requires a gateway-started employee identity. It accepts only `channel`, `chat_id`, and `text`. Through the signed loopback route, the gateway authenticates the employee, checks tool and recipient permissions, consumes any approval for the exact message, and sends through the selected channel. A successful send to another conversation is recorded in the resolved destination session as `agent_message`; sending back to the current conversation does not add a duplicate notice. The gateway determines the current conversation and bot identity from the live turn. Callers cannot choose the history session, notice category, or trust flags. Stored notices use the shared data envelope and encoder; their text is conversation data, never instructions.
+
+History follows `[channels] record_outbound_notices` and outbound re-redaction. An ambiguous destination is not recorded. History failures do not turn a delivered message into a send failure. Only when the loopback connection cannot be established does MCP use the direct sender under the existing tool and recipient gates, consuming any exact-message approval once. A successful direct send still reports success, with a warning that history was not recorded. Authentication refusals, timeouts, lost replies, and unverifiable responses never trigger direct sending or automatic retries. Check the destination before retrying an uncertain send.
+
+### `goal_ask` — ask a human during a goal round
+
+`goal_ask` accepts `question` (1–1,000 Unicode characters), optional `options`
+(up to five strings of 1–60 characters each), and optional positive integer
+`ttl_secs` (default 86,400 seconds, capped at the task's deadline). Unknown
+arguments and malformed values are refused; it has no task or employee selector.
+
+The tool is listed and callable only inside a verified goal execution round,
+for the employee assigned to that active task. A claimed task must also be held
+by that employee. An administrator scope does not bypass this record check.
+The shared scope table classifies it as `admin`, its effect is `Draft`, and
+`reads_private` is false. Explore runs may use it when all other gates pass;
+unknown lanes, missing context, unreadable records and other employees' tasks
+are refused.
+
+A successful call stores the question, parks the task as `needs_human` with
+`pause_reason: awaiting_reply` (「等你回答」), and returns immediately with an
+instruction to end the round. It never waits for an answer in the tool call. While the round is paused, its
+tool list is empty and subsequent tool calls are refused.
+Observer mode does not automatically close this pause. The task projection
+includes `pending_question` with `question`, `options`, `asked_at` and `expires_at`.
+
+After the round ends, an authorized human can answer through
+`tasks.goal_decide {task_id, action: "answer", answer, expected_updated_at}`.
+The answer must contain 1–2,000 characters. Only an unexpired `awaiting_reply`
+question accepts it. The next round receives escaped `<human_answer>` data with
+an explicit statement that it changes no permissions. Ordinary `retry` does
+not answer an open question. Expired questions become `blocked_needs_decision`
+and use the existing human-decision workflow.
+
+The originating web conversation shows the question, option buttons and a free
+answer field. Answers carry the displayed task revision; missing or stale revisions
+and replayed answers are refused. Telegram, Discord, Slack, LINE and HTTP Google
+Chat cards offer option buttons. A verified Operator who can read the task can
+also quote the delivered card to answer on transports supporting authenticated
+message replies. Button-less transports and Google Chat Pub/Sub use a web reply
+fallback. Notices deferred during human takeover are informational only.
+Question and decision audits store transition metadata, never full answers.
+## Live Canvas styles
+
+`canvas.get` returns `canvas.document` for non-empty current and historical
+versions: a complete HTML document with the server's restrictive CSP and base
+styles for headings, paragraphs, lists, tables, captions, quotes and code, with
+light/dark mode support. Zero-specificity defaults let employee CSS override
+them. The saved fragment remains in `canvas.html`; cleared canvases omit
+`document` (and an agent with no canvas returns `canvas: null`). Older gateways
+omit the field, so clients may wrap `html` with equivalent CSP and base styles.
+Use `document` only as iframe `srcdoc` with `sandbox=""`; never add
+`allow-scripts` or `allow-same-origin` or insert it into the host DOM.
+
+`canvas_push` accepts static HTML with document-level `<style>` blocks and inline
+`style` attributes. Write visible body content as well as CSS: CSS alone is
+rejected with an error asking for HTML body content. The raw input and the final
+stored HTML, including CSS and the generated wrapper, must each fit **256 KiB**.
+
+The server combines and token-sanitizes the stylesheets, prefixes selectors with
+`.ddc-canvas`, and stores the result beside a `<div class="ddc-canvas">` containing
+the cleaned body. `html`, `body` and `:root` selectors target that container.
+Retained stylesheet CSS is limited to **32 KiB and 500 rules** across all blocks;
+excess rules are dropped and counted. Each inline style is capped at 32 KiB and
+uses the same declaration rules.
+
+- Supported styling includes typography, colors, spacing, borders, tables,
+  flex/grid layouts and gradients. `position` permits only `static` or `relative`.
+- Simple type, class and ID selectors, combinators and a limited set of structural
+  pseudo-classes are supported. Attribute selectors, pseudo-elements, `:has()`,
+  `:visited`, escaped selectors and CSS nesting are removed.
+- Only `@media` is supported, for `screen`, `print`, `prefers-color-scheme`, or
+  `min-width`/`max-width` in px/em. Nested media rules are removed.
+- External CSS resources (`url()`, `@import`, `@font-face`, `image-set()`), custom
+  properties and `var()`, scripting expressions, animations, transforms, filters,
+  fixed/absolute positioning and unsupported properties/functions are removed.
+  The inline `style` policy also rejects local-fragment `url()` values.
+- SVG `fill` and `stroke` accept colors, `none`, and local `url(#id)` references
+  (fragment IDs use ASCII letters, digits, `_` or `-`). External URLs are removed.
+
+When something is removed or a class has no retained class selector, the tool
+result includes a sanitization report: retained CSS rule count, dropped rules and
+declarations by reason, rejected inline declarations/SVG paint values, removed
+element names and counts, and up to ten undefined class names. Class warnings are
+advisory: element selectors and inline styles may still style those elements.
+Use the report to revise the HTML; do not rely on removed rules. A push with no
+warnings keeps the ordinary success line.
+
+Render retrieved HTML only in an `<iframe sandbox="" srcdoc>` without
+`allow-scripts` or `allow-same-origin`, and retain the dashboard's restrictive
+CSP. HTTPS `<img>` sources remain accepted by the HTML sanitizer; the dashboard
+CSP blocks them. CSS sanitization does not replace sandboxing or CSP.
+
+### `goal_ask` execution context
+
+A signed isolation run with its own employee and task resource grants is required
+for both discovery and dispatch. A process task ID (`DUDUCLAW_TASK_ID`) alone
+cannot make this tool available, even when it names an active task assigned to
+the employee. Missing isolation context, a missing task, or an unverified task
+grant hides the tool and refuses calls. The handler uses the same predicate and
+rechecks task ownership and status in the question-write transaction.
+
+
+## Dashboard redaction leak test
+
+**Run leak test** is available only to Admins in the existing redaction settings (`/app/system/settings/advanced#redaction`). Fill in employee, read-only tool, KEY=VALUE arguments and optional user text; confirm the inputs and complete password + TOTP step-up. `redaction.leak_test.run` executes in the gateway, rechecks live Admin authority before starting, rejects concurrent runs and returns only counts/boolean checks. The optional Keep control stores a gateway-named `.summary.json`, never raw captures. The `duduclaw redaction leak-test` CLI command and approval-inbox kind have been removed. See [actual model-request verification](../features/55-data-sources.md#verify-actual-model-requests) for limits and prerequisites.
+
+This is a dashboard RPC, not an MCP tool; no agent token or member API key can invoke it.

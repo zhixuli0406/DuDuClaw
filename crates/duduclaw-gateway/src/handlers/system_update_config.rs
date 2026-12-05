@@ -27,6 +27,16 @@ impl MethodHandler {
     /// Only allows safe, non-sensitive fields: `log_level`, `rotation_strategy`.
     /// Uses atomic write (temp + rename) and never touches token/key fields.
     pub(crate) async fn handle_system_update_config(&self, mut params: Value, ctx: &UserContext) -> WsFrame {
+        if params.as_object().is_some_and(|fields| fields.keys().any(|key|
+            key.split('.').next() == Some("org_chart") || key == "member_scope")) {
+            return WsFrame::error_response("", super::org_chart_settings_rpc::SETTINGS_ONLY);
+        }
+        if let Err(error) = super::redaction_consistency_rpc::refuse_generic_change(&params) {
+            return WsFrame::error_response("", &error);
+        }
+        if params.as_object().is_some_and(|fields| fields.keys().any(|key| key.split('.').next() == Some("member_self_create"))) {
+            return WsFrame::error_response("", super::self_create_admin_rpc::SETTINGS_ONLY);
+        }
         if params.as_object().is_some_and(|fields| fields.keys().any(|key| key.split('.').next() == Some("skill_trust"))) {
             return WsFrame::error_response("", "請到「AI 團隊」頁的「自家技能來源」變更自動放行清單。");
         }
@@ -39,6 +49,12 @@ impl MethodHandler {
         // v1.68: the contract names parameters after their TOML path and may
         // send them nested; map those onto the flat names this handler reads.
         let params = super::system_update_config_v168::normalize_legacy_aliases(params);
+        if let Err(error) = crate::approval::confirm_policy::refuse_generic_change(&params) {
+            return WsFrame::error_response("", &error);
+        }
+        if let Err(error) = super::standing_send_rpc::refuse_generic_change(&params) {
+            return WsFrame::error_response("", &error);
+        }
         let config_path = self.home_dir.join("config.toml");
         // Read the text (not just the table) so the commit below can refuse
         // to overwrite a file another writer changed in the meantime. A

@@ -1,5 +1,6 @@
+import { useSystemStore } from '@/stores/system-store';
 import { render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter } from 'react-router';
 import { SetupChecklistPage } from './SetupChecklistPage';
@@ -24,6 +25,7 @@ function show() {
   return render(<IntlProvider locale="zh-TW" messages={messages} onError={() => {}}><MemoryRouter><SetupChecklistPage /></MemoryRouter></IntlProvider>);
 }
 describe('SetupChecklistPage', () => {
+  beforeEach(() => useSystemStore.setState({ status: null }));
   it('shows failed reads as 無法確認 without crediting progress', () => {
     state.allowed = true;
     state.data = { company: null, knowledge: null, runtime: null, accounts: null, google: null, odoo: null, agents: null, users: null, channels: null, skills: null, routines: null, tasks: null };
@@ -39,4 +41,14 @@ describe('SetupChecklistPage', () => {
     show();
     expect(screen.queryByText('設定清單')).not.toBeInTheDocument();
   });
+});
+
+
+it.each([true, false, undefined])('shows the task setup section only when enabled: %s', taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never });
+  state.allowed = true;
+  state.data = null;
+  show();
+  expect(screen.queryByRole('heading', { name: '開始' }) !== null).toBe(taskEntries === true);
+  expect(screen.queryByRole('link', { name: 'setup.tasks' }) !== null).toBe(taskEntries === true);
 });

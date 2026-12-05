@@ -188,6 +188,8 @@ fn a_ner_rule_produces_matches_for_its_own_label_only() {
         cross_session_stable: false,
         apply_to_system_prompt: false,
         enabled: true,
+        boundary: Default::default(),
+        checksum: Default::default(),
         kind: RuleKind::Ner {
             labels: vec!["private_person".into(), "private_phone".into()],
             min_chars: Some(8),
@@ -204,7 +206,7 @@ fn a_ner_rule_produces_matches_for_its_own_label_only() {
         .map(|r| {
             (
                 r.category(),
-                r.match_text(text).into_iter().map(|m| m.original).collect(),
+                r.match_text(text).unwrap().into_iter().map(|m| m.original).collect(),
             )
         })
         .collect();
@@ -232,6 +234,8 @@ fn min_chars_keeps_short_strings_away_from_the_model() {
         cross_session_stable: false,
         apply_to_system_prompt: false,
         enabled: true,
+        boundary: Default::default(),
+        checksum: Default::default(),
         kind: RuleKind::Ner {
             labels: vec!["private_person".into()],
             min_chars: Some(40),
@@ -241,7 +245,7 @@ fn min_chars_keeps_short_strings_away_from_the_model() {
     let rules =
         duduclaw_redaction::rules::ner::NerRule::compile(spec, &dirs, &NerConfig::default()).unwrap();
     assert!(
-        rules[0].match_text("王小明").is_empty(),
+        rules[0].match_text("王小明").unwrap().is_empty(),
         "text under min_chars must not reach the model"
     );
 }

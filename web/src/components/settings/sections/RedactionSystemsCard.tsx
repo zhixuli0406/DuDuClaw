@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
+import { useAuthStore } from '@/stores/auth-store';
+import { RedactionQueryRestore } from './RedactionQueryRestore';
 import { useNavigate } from 'react-router';
 import { Database, Plus, ChevronDown, AlertTriangle, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -139,12 +141,14 @@ function CustomSourceReadIn({ source }: { source: RedactionDataSource }) {
 
 export function RedactionSystemsCard({
   toolEgress,
+  queryProtection = false,
   dataSources,
   fieldRules,
   onReload,
   onJumpToRules,
 }: {
   toolEgress: Record<string, RedactionEgressRule>;
+  queryProtection?: boolean;
   dataSources: RedactionDataSource[];
   fieldRules: RedactionFieldRule[];
   onReload: () => Promise<RedactionConfig | null>;
@@ -152,6 +156,7 @@ export function RedactionSystemsCard({
 }) {
   const intl = useIntl();
   const navigate = useNavigate();
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const t = (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values);
 
   const [odooStatus, setOdooStatus] = useState<OdooStatus | null>(null);
@@ -304,6 +309,7 @@ export function RedactionSystemsCard({
           <SystemRowView
             key={i}
             row={row}
+            queryControl={isAdmin ? <RedactionQueryRestore kind={row.kind} protection={queryProtection} rules={toolEgress} onReload={onReload} /> : null}
             grantsResult={grantsResult}
             onEditDb={(db) => setWizardTarget({ mode: 'edit', type: 'db', row: db })}
             onEditCustom={(s) => setWizardTarget({ mode: 'edit', type: 'custom', row: s })}
@@ -431,6 +437,7 @@ export function RedactionSystemsCard({
 
 function SystemRowView({
   row,
+  queryControl,
   grantsResult,
   onEditDb,
   onEditCustom,
@@ -442,6 +449,7 @@ function SystemRowView({
   onOpenGrants,
 }: {
   row: SystemRow;
+  queryControl: ReactNode;
   /** `null` hides the grant badge entirely (not loaded yet, or the operator
    *  isn't an admin — same fail-quiet convention as `dbSources`/`dbSourceErrors`). */
   grantsResult: DbSourceGrantsListResult | null;
@@ -497,6 +505,7 @@ function SystemRowView({
             />
           }
         />
+        {queryControl}
       </div>
     );
   }
@@ -541,6 +550,7 @@ function SystemRowView({
           }
           writeBack={<NotApplicable hint={t('redaction.systems.notApplicable.readOnlyHint') as string} />}
         />
+        {queryControl}
       </div>
     );
   }
@@ -571,6 +581,7 @@ function SystemRowView({
             />
           }
         />
+        {queryControl}
       </div>
     );
   }

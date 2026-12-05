@@ -296,7 +296,9 @@ pub(super) fn pii_redact(engine: Option<&RuleEngine>, text: &str) -> String {
     let source = Source::ToolResult {
         tool_name: "claude-code-transcript".to_string(),
     };
-    let matches = engine.apply(text, &source);
+    let Ok(matches) = engine.apply(text, &source) else {
+        return duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER.to_string();
+    };
     if matches.is_empty() {
         return text.to_string();
     }
@@ -555,6 +557,14 @@ mod tests {
     }
 
     // ── redaction ─────────────────────────────────────────────────────
+
+    #[test]
+    fn pii_redact_withholds_on_scan_exhaustion() {
+        let spec = toml::from_str("id='test'\ntype='regex'\ncategory='TEST'\npattern='a'").unwrap();
+        let engine = RuleEngine::from_specs(vec![spec]).unwrap();
+        assert_eq!(pii_redact(Some(&engine), &"a".repeat(4097)),
+            duduclaw_redaction::model_bound::WITHHELD_PLACEHOLDER);
+    }
 
     #[test]
     fn pii_redact_masks_email_leaves_other_text_untouched() {

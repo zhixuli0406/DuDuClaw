@@ -435,13 +435,14 @@ impl MethodHandler {
             let settle_note = note
                 .clone()
                 .unwrap_or_else(|| "已由人工拒絕，未寄出。".to_string());
-            crate::mail::record_outbox_settled(
+            if let Err(error) = crate::mail::record_outbox_rejected_checked(
                 &self.home_dir,
                 &mail_id,
                 &draft.agent_id,
-                crate::mail::OutboxStatus::Rejected,
                 &settle_note,
-            );
+            ) {
+                return WsFrame::error_response("", &format!("決定已拒絕，但草稿狀態尚未寫入：{error}"));
+            }
         }
         // The worker performs (or refuses) the transmission on its next tick.
         // Saying "已寄出" here would be exactly the kind of self-reported

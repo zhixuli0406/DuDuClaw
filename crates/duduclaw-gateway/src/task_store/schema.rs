@@ -335,6 +335,7 @@ impl TaskStore {
             // P5 goal-loop source write-back (v1.37).
             ("source_channel", "source_channel TEXT"),
             ("source_chat_id", "source_chat_id TEXT"),
+            ("source_turn_id", "source_turn_id TEXT"),
             // Iterative Kanban (v1.45): revision-round cache columns.
             (
                 "revision_round",
@@ -372,6 +373,7 @@ impl TaskStore {
             // approval, surviving `resolve_needs_human`'s retry write (which
             // overwrites `judge_feedback`) so the approved plan reaches the
             // first execution round.
+            ("pending_question_json", "pending_question_json TEXT"),
             ("plan_pending", "plan_pending TEXT"),
             ("plan_review", "plan_review TEXT"),
             // I-3b task list operations (dashboard-ux-workbuddy 2026-08):

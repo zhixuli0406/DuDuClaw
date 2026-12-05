@@ -394,6 +394,19 @@ pub async fn reassign_agent_cross_db(
             )
             .map_err(|e| format!("memories copy failed: {e}"))? as u64;
 
+        // Project copied content on this attached connection before commit.
+        let copied_ids: Vec<String> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id FROM main.memories WHERE agent_id = ?1{nf_mem}"
+            )).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![from_agent], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+        };
+        for id in copied_ids {
+            crate::display_index::sync_attached_row(&conn, &id).map_err(|e| e.to_string())?;
+        }
+
         // Destination FTS for exactly the copied rows.
         verify_live_io()?;
         conn.execute(

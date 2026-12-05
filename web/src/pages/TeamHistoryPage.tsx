@@ -7,6 +7,7 @@ import { AlertTriangle, ArchiveRestore, Eye, Loader2, RefreshCw, ShieldCheck } f
 import { api, type MyTeam, type TeamHistoryClass, type TeamHistoryList, type TeamHistoryTranscript } from '@/lib/api';
 import { Button } from '@/components/mds';
 import { HistoryPart, historyCategoryLabel as categoryLabel } from '@/components/chat/HistoryPart';
+import { noticeLabelId, noticeNameParts } from '@/lib/session-notice';
 import { cn } from '@/lib/utils';
 
 /** Content is rendered as plain React text. No Markdown renderer, embedded
@@ -182,6 +183,7 @@ export function TeamHistoryPage() {
             {detailLoading && selected && <Loader2 aria-label={msg('loading')} className="mx-auto my-8 size-5 animate-spin" />}
             {!selected && <p className="py-10 text-center text-sm text-muted-foreground">{msg('choose')}</p>}
             {currentDetail?.messages.map((message, i) => <article key={i} className={cn('max-w-full space-y-1 rounded-xl p-3', message.role === 'system' ? 'bg-destructive/10 text-destructive ring-1 ring-inset ring-destructive/20' : message.role === 'assistant' ? 'bg-muted' : 'bg-background')}>
+              {noticeLabelId(message.notice_kind) && <div className="text-xs font-medium text-muted-foreground">{intl.formatMessage({ id: noticeLabelId(message.notice_kind)! })}{noticeNameParts(message.notice_kind, message.parts ?? []).length > 0 && <>：{noticeNameParts(message.notice_kind, message.parts ?? []).map((part, n) => <HistoryPart key={n} part={part} showAttachmentNames={false} />)}</>}</div>}
               <header className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground"><span>{message.role === 'system' ? msg('systemNotice') : message.sender_label}</span><time dateTime={message.timestamp}>{formatDate(message.timestamp, intl.locale)}</time></header>
               <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{message.role === 'system' && <AlertTriangle className="mr-1 inline size-3.5" aria-hidden="true" />}{message.parts.map((part, n) => <HistoryPart key={n} part={part} />)}</p>
             </article>)}

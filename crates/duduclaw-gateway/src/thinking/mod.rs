@@ -29,10 +29,15 @@ pub mod done_meta;
 pub mod event;
 pub mod gate;
 pub mod llm_tap;
+mod narration;
 pub mod policy;
 pub mod producers;
 pub mod recorder;
 pub mod sanitize;
+mod step;
+pub(crate) use step::{emit_step_and_persist, emit_todos_and_persist, emit_tool_progress, gate_progress_title};
+mod dispatch_step;
+pub(crate) use dispatch_step::{DispatchStepGate, DISPATCH_STEP_GATE, note_dispatch_tool};
 pub mod think_tags;
 
 use std::collections::HashMap;
@@ -65,6 +70,24 @@ pub fn now_ms() -> u64 {
 /// Report one thinking event to the current turn. No scope ⇒ no-op.
 pub fn emit(ev: ThinkingEvent) {
     let _ = THINKING_SINK.try_with(|sink| sink.accept(ev));
+}
+
+/// Report between-tool text through the outbound gate. No scope ⇒ no-op.
+pub fn emit_narration(text: &str, source: &'static str) {
+    let _ = THINKING_SINK.try_with(|sink| sink.accept_narration(text, source));
+}
+
+/// Report a tool boundary through the current turn's callback. No scope ⇒ no-op.
+pub fn emit_step(ev: crate::channel_reply::StepEvent) {
+    let _ = THINKING_SINK.try_with(|sink| sink.emit_step(ev));
+}
+
+/// Replace the current employee's advertised inventory, never from a ToolCall.
+/// CLI producers use runtime inventory; API producers use the outgoing request.
+pub(crate) fn set_step_tools<'a>(tools: impl IntoIterator<Item = &'a str>) {
+    let tools: Vec<_> = tools.into_iter().collect();
+    let _ = DISPATCH_STEP_GATE.try_with(|gate| gate.set_tools(tools.iter().copied()));
+    let _ = THINKING_SINK.try_with(|sink| sink.set_step_tools(tools));
 }
 
 /// The next block number of the current turn, or `None` outside one.
@@ -167,9 +190,12 @@ struct SinkState {
 /// One turn's thinking sink.
 pub struct ThinkingSink {
     policy: ThinkingPolicy,
+    process_text_allowed: bool,
     forward: Option<Arc<ProgressCallback>>,
     ctx: SinkCtx,
     state: Mutex<SinkState>,
+    narration: Mutex<narration::NarrationState>,
+    steps: Mutex<step::StepState>,
     /// Per-turn cache of outbound rules by employee id.
     rules: Mutex<HashMap<String, Arc<crate::channel_reply::OutboundRules>>>,
     /// Per-turn cache of display ceilings by employee id.
@@ -212,7 +238,10 @@ impl ThinkingSink {
                 gate: gate::Gate::new(policy.level, policy.max_chars, redaction_on),
                 stats: TurnStats::default(),
             }),
+            narration: Mutex::new(narration::NarrationState::default()),
+            steps: Mutex::new(step::StepState::default()),
             policy,
+            process_text_allowed: true,
             forward,
             ctx,
             rules: Mutex::new(HashMap::new()),
@@ -345,45 +374,85 @@ impl ThinkingSink {
     }
 }
 
-/// The redaction manager to mask thinking text with, or `None` when
-/// redaction is not in effect (no manager, globally disabled, the emergency
-/// force-disable flag, or `DUDUCLAW_REDACTION=off`). Raw open-model reasoning
-/// is only shown when this is `Some`.
-pub fn redaction_for_display(
-    manager: Option<&Arc<duduclaw_redaction::RedactionManager>>,
-    home: &std::path::Path,
-) -> Option<Arc<duduclaw_redaction::RedactionManager>> {
-    let manager = manager?;
-    if !manager.config_enabled()
-        || crate::redaction_integration::force_disable_active(home)
-        || duduclaw_redaction::EnvSetting::from_env() == duduclaw_redaction::EnvSetting::Off
-    {
-        return None;
+/// Display must distinguish an intentional opt-out from unavailable protection.
+pub enum DisplayRedaction {
+    Disabled,
+    Ready(Arc<duduclaw_redaction::RedactionManager>),
+    Poisoned,
+}
+
+impl DisplayRedaction {
+    pub fn permits_process(&self) -> bool { !matches!(self, Self::Poisoned) }
+}
+
+/// Re-read config as well as the live manager: a stale Disabled snapshot must
+/// not authorize text after redaction was enabled. Unreadable state fails closed.
+pub fn redaction_for_display(home: &std::path::Path) -> DisplayRedaction {
+    use crate::redaction_integration::{classify_redaction_boot, BootOutcome};
+    use crate::redaction_sources::{current, RedactionState};
+    let Ok(raw) = std::fs::read_to_string(home.join("config.toml")) else {
+        return DisplayRedaction::Poisoned;
+    };
+    match classify_redaction_boot(Some(&raw)) {
+        BootOutcome::Disabled => DisplayRedaction::Disabled,
+        BootOutcome::Poisoned(_) => DisplayRedaction::Poisoned,
+        BootOutcome::Enabled(_) => match current(home) {
+            RedactionState::Active(manager) if manager.config_enabled()
+                && !crate::redaction_integration::force_disable_active(home)
+                && duduclaw_redaction::EnvSetting::from_env() != duduclaw_redaction::EnvSetting::Off => {
+                    DisplayRedaction::Ready(manager)
+                }
+            _ => DisplayRedaction::Poisoned,
+        },
     }
-    Some(Arc::clone(manager))
+}
+
+/// Production boundary: narrow before constructing the gate, and separately
+/// suppress step/TODO text, which ordinary Status/Off policies still allow.
+pub fn install_for_display(
+    policy: Option<ThinkingPolicy>,
+    on_progress: Option<ProgressCallback>,
+    mut ctx: SinkCtx,
+) -> (Option<ProgressCallback>, Option<Arc<ThinkingSink>>) {
+    let state = redaction_for_display(&ctx.home);
+    let text_allowed = state.permits_process();
+    ctx.redaction = match state { DisplayRedaction::Ready(manager) => Some(manager), _ => None };
+    let policy = policy.map(|mut policy| {
+        if !text_allowed {
+            policy.level = policy.level.min(SinkLevel::Status);
+            policy.narration_allowed = false;
+        }
+        policy
+    });
+    install_with_text(policy, on_progress, ctx, text_allowed)
 }
 
 /// Wrap a turn's progress callback with a thinking sink, or `None` when no
 /// sink may be installed (public visitors). Returns the callback to hand to
-/// the reply pipeline (same events, unchanged) and the sink.
+/// the reply pipeline (step summaries masked) and the sink.
 pub fn install(
     policy: Option<ThinkingPolicy>,
     on_progress: Option<ProgressCallback>,
     ctx: SinkCtx,
 ) -> (Option<ProgressCallback>, Option<Arc<ThinkingSink>>) {
+    install_with_text(policy, on_progress, ctx, true)
+}
+
+fn install_with_text(
+    policy: Option<ThinkingPolicy>, on_progress: Option<ProgressCallback>, ctx: SinkCtx,
+    text_allowed: bool,
+) -> (Option<ProgressCallback>, Option<Arc<ThinkingSink>>) {
     let Some(policy) = policy else {
         return (on_progress, None);
     };
-    let (inner, forward) = match on_progress {
-        Some(cb) => {
-            let shared: Arc<ProgressCallback> = Arc::new(cb);
-            let for_inner = Arc::clone(&shared);
-            let inner: ProgressCallback = Box::new(move |ev| for_inner(ev));
-            (Some(inner), Some(shared))
-        }
-        None => (None, None),
-    };
-    let sink = Arc::new(ThinkingSink::new(policy, forward, ctx));
+    let forward = on_progress.map(Arc::new);
+    let mut sink = ThinkingSink::new(policy, forward.clone(), ctx);
+    sink.process_text_allowed = text_allowed;
+    let sink = Arc::new(sink);
+    let inner = forward.map(|_forward| {
+        let sink = Arc::clone(&sink);
+        Box::new(move |ev| sink.emit_progress(ev)) as ProgressCallback
+    });
     (inner, Some(sink))
 }
 
@@ -401,3 +470,13 @@ pub async fn scope_turn<T>(
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn split_narration_fixtures() -> [(&'static str, &'static str); 4] {
+    [
+        ("reveal api ", "keys PRIVATE-CONTEXT"),
+        ("sk-", "ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefABCDEF-QQ"),
+        ("eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"),
+        ("<REDACT:EMAIL:", "0123456789abcdef0123456789abcdef>"),
+    ]
+}

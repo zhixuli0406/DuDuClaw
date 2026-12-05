@@ -302,6 +302,13 @@ pub trait ChannelSender: Send + Sync {
         self.send_text(text).await
     }
 
+    /// Return ledger receipt keys after successful delivery, when supported.
+    /// LINE and WhatsApp keys include the sending account scope.
+    async fn send_text_receipt(&self, text: &str, kind: &str, ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
+        self.send_text_context(text, kind, ref_id).await?;
+        Ok(Vec::new())
+    }
+
     /// Send a photo (PNG bytes) with an optional caption.
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError>;
 
@@ -1054,6 +1061,10 @@ pub struct LineSender {
 #[async_trait]
 impl ChannelSender for LineSender {
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
+        self.send_text_receipt(text, "notify", "").await.map(|_| ())
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
         let resp = self
             .http
             .post(crate::line::line_api_url("/message/push"))
@@ -1065,8 +1076,11 @@ impl ChannelSender for LineSender {
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("LINE push: {e}")))?;
-        require_api_success("LINE", resp).await?;
-        Ok(())
+        let body = require_api_success("LINE", resp).await?;
+        let ids: Vec<String> = text_receipt_ids("line", &body).into_iter().map(|id|
+            crate::conversation_ledger::quote::account_message_id("line", &self.access_token, &id)).collect();
+        crate::conversation_ledger::delivery::note_receipts(&ids);
+        Ok(ids)
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -1317,6 +1331,7 @@ impl ChannelSender for SlackSender {
             .map_err(|e| ChannelSendError(format!("Slack postMessage: {e}")))?;
         let body = require_api_success("Slack", resp).await?;
         require_slack_ok(&body)?;
+        crate::conversation_ledger::delivery::note_receipts(&text_receipt_ids("slack", &body));
         Ok(())
     }
 
@@ -1468,6 +1483,10 @@ pub struct WhatsAppSender {
 #[async_trait]
 impl ChannelSender for WhatsAppSender {
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
+        self.send_text_receipt(text, "notify", "").await.map(|_| ())
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
         let url = format!(
             "https://graph.facebook.com/v20.0/{}/messages",
             self.phone_number_id
@@ -1485,8 +1504,11 @@ impl ChannelSender for WhatsAppSender {
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("WhatsApp send: {e}")))?;
-        require_api_success("WhatsApp", resp).await?;
-        Ok(())
+        let body = require_api_success("WhatsApp", resp).await?;
+        let ids: Vec<String> = text_receipt_ids("whatsapp", &body).into_iter().map(|id|
+            crate::conversation_ledger::quote::account_message_id("whatsapp", &self.phone_number_id, &id)).collect();
+        crate::conversation_ledger::delivery::note_receipts(&ids);
+        Ok(ids)
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -1650,6 +1672,7 @@ impl ChannelSender for FeishuSender {
             .map_err(|e| ChannelSendError(format!("Feishu send: {e}")))?;
         let body = require_api_success("Feishu", resp).await?;
         require_feishu_code_zero(&body)?;
+        crate::conversation_ledger::delivery::note_receipts(&text_receipt_ids("feishu", &body));
         Ok(())
     }
 
@@ -1843,6 +1866,11 @@ impl ChannelSender for GoogleChatSender {
         crate::googlechat::send_text_to_space_as(&self.home_dir, self.agent.as_deref(), &self.space, text)
             .await
             .map_err(|e| ChannelSendError(e.user_message(&self.home_dir)))
+    }
+
+    async fn send_text_receipt(&self, text: &str, _kind: &str, _ref_id: &str) -> Result<Vec<String>, ChannelSendError> {
+        crate::googlechat::send_text_to_space_receipt_as(&self.home_dir, self.agent.as_deref(), &self.space, text)
+            .await.map_err(|e| ChannelSendError(e.user_message(&self.home_dir)))
     }
 
     async fn send_photo(&self, _png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
@@ -2712,4 +2740,121 @@ impl ChannelSender for PolicyBlockedSender {
     async fn send_photo(&self, _: &[u8], _: &str) -> Result<(), ChannelSendError> { Err(ChannelSendError(self.message.clone())) }
     async fn request_confirmation(&self, _: &str, _: Option<&[u8]>, _: u64) -> Result<bool, ChannelSendError> { Err(ChannelSendError(self.message.clone())) }
     fn channel_type(&self) -> &'static str { "policy_blocked" }
+}
+
+/// A successful send without a parseable receipt must never be retried.
+pub(crate) fn text_receipt_ids(channel: &str, body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { return Vec::new(); };
+    // Thread quotes require the complete provider scope, never a bare ts/id.
+    // Reuse ingress validation so send and quote receipt keys cannot diverge.
+    if channel == "slack" {
+        if value["ok"] != true { return Vec::new(); }
+        let Some(team) = value["message"]["team"].as_str() else { return Vec::new(); };
+        let payload = serde_json::json!({"team_id":team,"event":{
+            "team":team,"channel":value["channel"],"ts":value["ts"],
+            "thread_ts":value["message"]["thread_ts"]}});
+        return crate::slack::slack_thread_receipt(&payload, team).into_iter().collect();
+    }
+    if channel == "feishu" {
+        if value["code"] != 0 { return Vec::new(); }
+        let event = serde_json::json!({"sender":value["data"]["sender"],"message":value["data"]});
+        return crate::feishu::feishu_thread_receipt(&event).into_iter().collect();
+    }
+    if channel == "googlechat" {
+        return value.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()]).unwrap_or_default();
+    }
+    let field = match channel { "line" => "sentMessages", "whatsapp" => "messages", _ => return Vec::new() };
+    value.get(field).and_then(|v| v.as_array()).into_iter().flatten()
+        .filter_map(|v| v.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned)).collect()
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    struct ContextSender(std::sync::Mutex<Vec<String>>);
+    #[async_trait]
+    impl ChannelSender for ContextSender {
+        async fn send_text(&self, _: &str) -> Result<(), ChannelSendError> { panic!("context override must be used") }
+        async fn send_text_context(&self, text: &str, kind: &str, reference: &str) -> Result<(), ChannelSendError> {
+            self.0.lock().unwrap().push(format!("{kind}:{reference}:{text}"));
+            if text == "fail" { return Err(ChannelSendError("failed".into())); }
+            Ok(())
+        }
+        async fn send_photo(&self, _: &[u8], _: &str) -> Result<(), ChannelSendError> { Ok(()) }
+        async fn request_confirmation(&self, _: &str, _: Option<&[u8]>, _: u64) -> Result<bool, ChannelSendError> { Ok(false) }
+        fn channel_type(&self) -> &'static str { "test" }
+    }
+    #[tokio::test]
+    async fn default_receipt_preserves_context_and_send_errors() {
+        let sender = ContextSender(std::sync::Mutex::new(Vec::new()));
+        assert!(sender.send_text_receipt("hello", "cron", "job").await.unwrap().is_empty());
+        assert!(sender.send_text_receipt("fail", "cron", "job").await.is_err());
+        assert_eq!(*sender.0.lock().unwrap(), vec!["cron:job:hello", "cron:job:fail"]);
+    }
+
+    #[test]
+    fn text_receipts_three_platforms_and_missing_ids() {
+        for (platform, body, expected) in [
+            ("line", r#"{"sentMessages":[{"id":"1"},{"id":"2"}]}"#, vec!["1", "2"]),
+            ("whatsapp", r#"{"messages":[{"id":"wamid.1"}]}"#, vec!["wamid.1"]),
+            ("googlechat", r#"{"name":"spaces/a/messages/b"}"#, vec!["spaces/a/messages/b"]),
+            ("line", "invalid", vec![]), ("line", r#"{"sentMessages":[{}, {"id":""}]}"#, vec![]),
+            ("unknown", r#"{"messages":[{"id":"1"}]}"#, vec![]),
+        ] { assert_eq!(text_receipt_ids(platform, body), expected); }
+    }
+
+    #[test]
+    fn slack_and_feishu_text_receipts_preserve_quote_scope() {
+        let slack = serde_json::json!({"ok":true,"channel":"C123","ts":"1760000000.000001",
+            "message":{"team":"T123","text":"notice"}});
+        let feishu = serde_json::json!({"code":0,"data":{"message_id":"om_notice","chat_id":"oc_chat",
+            "sender":{"tenant_key":"tenant1","sender_type":"app","id":"app1"}}});
+        assert_eq!(text_receipt_ids("slack", &slack.to_string()),
+            [serde_json::json!(["T123","C123","1760000000.000001","1760000000.000001"]).to_string()]);
+        assert_eq!(text_receipt_ids("feishu", &feishu.to_string()),
+            [serde_json::json!(["tenant1","oc_chat","om_notice","","om_notice"]).to_string()]);
+        for (platform, original, changes) in [
+            ("slack", slack, vec![("/ok", serde_json::json!(false)),
+                ("/message/team", serde_json::Value::Null), ("/channel", serde_json::json!("C123:other")),
+                ("/ts", serde_json::json!(""))]),
+            ("feishu", feishu, vec![("/code", serde_json::json!(999)),
+                ("/data/sender/tenant_key", serde_json::Value::Null),
+                ("/data/chat_id", serde_json::json!("oc_chat:other")), ("/data/message_id", serde_json::json!(""))]),
+        ] {
+            for (path, value) in changes {
+                let mut response = original.clone();
+                *response.pointer_mut(path).unwrap() = value;
+                assert!(text_receipt_ids(platform, &response.to_string()).is_empty(), "{platform}/{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_and_feishu_notice_receipts_reach_thread_quote_ledger() {
+        use crate::conversation_ledger::{delivery, quote, resolve_landing};
+        use crate::session_notice::NoticeKind;
+        for (channel, chat, session, response) in [
+            ("slack", "C123", "slack:group:C123#agent:bot", serde_json::json!({"ok":true,
+                "channel":"C123","ts":"1760000000.000001","message":{"team":"T123"}})),
+            ("feishu", "oc_chat", "feishu:oc_chat#agent:bot", serde_json::json!({"code":0,
+                "data":{"message_id":"om_notice","chat_id":"oc_chat","sender":{"tenant_key":"tenant1"}}})),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            delivery::tests::seed(home.path(), "bot", session).await;
+            let landing = resolve_landing(home.path(), channel, chat, None, Some("bot"), "bot", None).await.unwrap();
+            let ids = text_receipt_ids(channel, &response.to_string());
+            assert_eq!(ids.len(), 1);
+            delivery::record_delivery(home.path(), Some(&landing), channel, NoticeKind::Reminder, "reminder", "", async {
+                delivery::note_receipts(&ids);
+                Ok::<_, ()>("已送出的提醒".into())
+            }).await.unwrap();
+            let context = quote::THREAD_QUOTE.scope(Some(quote::ThreadQuote {
+                session: quote::base_conversation(session).into(), channel,
+                receipt_id: ids[0].clone(), row: None, unavailable: true,
+            }), quote::thread_context(home.path(), session)).await;
+            assert!(context.contains("已送出的提醒"));
+            assert!(context.contains(crate::channel_format::QUOTED_SELF_LABEL));
+        }
+    }
 }

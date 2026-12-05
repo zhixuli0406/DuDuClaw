@@ -51,7 +51,8 @@ fn confirmation_attachments(payload: &Value) -> Result<Vec<GmailAttachment>, Goo
     // Count and bound borrowed filenames before the existing collector copies
     // metadata. Nested MIME parts share the same budget.
     fn visit<'a>(node: &'a Value, names: &mut Vec<&'a str>) -> Result<(), GoogleApiError> {
-        if let Some(name) = node["filename"].as_str().filter(|s| !s.is_empty()) {
+        if crate::approval::standing_send::mime::part_is_attachment(node) {
+            let name = node["filename"].as_str().unwrap_or("");
             confirmation_limits::check_attachment_count(names.len() + 1).map_err(confirmation_error)?;
             names.push(name);
             confirmation_limits::ensure_json_size(names).map_err(confirmation_error)?;
@@ -99,7 +100,11 @@ async fn confirmed_effect<I: LocalIo>(io: &mut I, template: &NativeCallTemplate)
             let headers = &full["message"]["payload"]["headers"];
             let recipients = mail_targets(headers)?;
             let hash = duduclaw_core::google_identity::google_arguments_digest(&json!({"draft":draft,"raw":raw}));
-            let snapshot = json!({"operation":"gmail_send_draft", "account":account, "draft_id":draft,
+            let mime_bytes = decode_b64url(&raw).ok_or_else(changed_snapshot)?;
+            let mail_binding = crate::approval::standing_send::mime::from_raw(&mime_bytes, &full["message"]).ok();
+            let snapshot = json!({"mail_binding":mail_binding,
+                "mime_has_attachments":crate::approval::standing_send::mime::has_attachments(&full["message"]["payload"]),
+                "operation":"gmail_send_draft", "account":account, "draft_id":draft,
                 "content_hash":hash, "from":header_value(headers,"From").unwrap_or_default(), "to":header_value(headers,"To").unwrap_or_default(),
                 "cc":header_value(headers,"Cc").unwrap_or_default(), "bcc":header_value(headers,"Bcc").unwrap_or_default(),
                 "subject":header_value(headers,"Subject").unwrap_or_default(),
@@ -114,9 +119,20 @@ async fn confirmed_effect<I: LocalIo>(io: &mut I, template: &NativeCallTemplate)
             if current_account != account || current_raw != raw || current_full["message"]["id"] != full["message"]["id"] {
                 return Err(changed_snapshot());
             }
-            let result = google_request(io, template, reqwest::Method::POST, &format!("{GMAIL_BASE}/drafts/send"), &[],
-                Some(&json!({"id":draft,"message":{"raw":raw}}))).await.map_err(unconfirmed_effect)?;
+            let lease = if let Ok(context) = template.confirmation() {
+                context.recheck_mail().await.map_err(confirmation_error)?
+            } else { None };
+            // Only the standing-send file lease spans this network await;
+            // approvals.db has no transaction open during the provider POST.
+            let result = tokio::time::timeout(crate::approval::standing_send::lease::PROVIDER_TIMEOUT,
+                google_request(io, template, reqwest::Method::POST, &format!("{GMAIL_BASE}/drafts/send"), &[],
+                    Some(&json!({"id":draft,"message":{"raw":raw}}))))
+                .await.map_err(|_| unconfirmed_effect(changed_snapshot()))?.map_err(unconfirmed_effect)?;
+            drop(lease);
             let id = response_id(io, &result, "id").map_err(unconfirmed_effect)?;
+            if let Ok(context) = template.confirmation() {
+                context.mail_sent(&id).await.map_err(confirmation_error).map_err(unconfirmed_effect)?;
+            }
             Ok(json!({"status":"sent","id":id,"account":account}))
         }
         CalendarDelete { calendar, event, notify } => {

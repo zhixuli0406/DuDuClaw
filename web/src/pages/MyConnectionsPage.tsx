@@ -7,6 +7,7 @@ import { DriveWriteMemberCard } from '@/components/connections/DriveWriteMemberC
 import { DriveWriteConfirmations } from '@/components/connections/DriveWriteConfirmationCard';
 import { OdooConnectionCard } from '@/components/connections/OdooConnectionCard';
 import { GoogleSigninCard } from '@/components/connections/GoogleSigninCard';
+import { StandingSendGrants } from '@/components/connections/StandingSendGrants';
 import { ChatLinkCard } from '@/components/connections/ChatLinkCard';
 import { useAuthStore } from '@/stores/auth-store';
 import { toast } from '@/lib/toast';
@@ -125,10 +126,11 @@ export function MyConnectionsPage() {
       </>}
     </CardContent></Card>
     {status && !error && <DriveWriteMemberCard status={status} onRefresh={load} onStarted={started => { setRedirectUri(started.redirect_uri); setPaste(started.completion === 'paste'); }} />}
+    <StandingSendGrants />
     <OdooConnectionCard />
     <GoogleSigninCard />
     <DriveWriteConfirmations />
-    {isAdmin && <ChatLinkCard />}
+    <ChatLinkCard canManage={isAdmin} />
     {chatRequests.map(request => <Card key={request.id}><CardHeader><CardTitle>{t('myConnections.chatSend.confirmTitle')}</CardTitle></CardHeader><CardContent className="space-y-3">
       <p>{request.employee} · {request.account}</p><p className="break-all">{request.space} {request.thread ?? ''}</p>
       <pre className="whitespace-pre-wrap break-words rounded-lg border border-border p-4 font-sans text-sm">{request.text_display}</pre>

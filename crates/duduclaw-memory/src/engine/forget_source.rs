@@ -364,6 +364,9 @@ pub const PLAN_PART_NAMES: &[&str] = &[
 /// Counts of one successful apply.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyReport {
+    /// Committed deletion still needs a physical WAL cleanup.
+    #[serde(default)]
+    pub cleanup_pending: bool,
     pub plan_id: String,
     pub agent_id: String,
     pub plan_hash: String,
@@ -815,3 +818,11 @@ mod tests_races;
 mod tests_review;
 #[cfg(test)]
 mod tests_turns;
+
+impl SqliteMemoryEngine {
+    /// Database-wide physical cleanup status, including previously applied plans.
+    pub async fn erasure_cleanup_pending(&self) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        crate::secure_delete::cleanup_pending(&conn)
+    }
+}

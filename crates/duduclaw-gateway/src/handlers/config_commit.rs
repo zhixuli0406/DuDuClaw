@@ -362,6 +362,13 @@ pub fn refuse_odoo_widening_text_edit(before: &str, after: &str) -> Result<(), S
     super::config_raw_rpc::refuse_odoo_widening_edit(&parse(before)?, &parse(after)?)
 }
 
+/// Generic writers may not add, change or remove member self-create settings.
+pub(crate) fn refuse_member_self_create_text_edit(before: &str, after: &str) -> Result<(), String> {
+    let parse = |text: &str| text.parse::<toml::Table>()
+        .map_err(|_| super::self_create_admin_rpc::SETTINGS_ONLY.to_owned());
+    super::self_create_admin_rpc::refuse_settings_change(&parse(before)?, &parse(after)?)
+}
+
 /// Shared final-text creation-policy guard for every generic config writer.
 pub fn refuse_member_key_widening_text_edit(before: &str, after: &str) -> Result<(), String> {
     let parse = |text: &str| text.parse::<toml::Table>()
@@ -409,7 +416,7 @@ pub(super) fn commit_odoo_table(
             let rendered = render_preserving(current, table)?;
             hash = Some(content_hash(&rendered));
             Ok(rendered)
-        }, true, Some(source), None, None, false, false, true, false)
+        }, true, Some(source), None, None, false, false, true, false, false, false, false, false, false)
     )).map_err(|e| e.to_string())??;
     hash.ok_or_else(|| "無法儲存設定，請稍後再試。".into())
 }
@@ -439,7 +446,7 @@ pub(super) fn commit_member_keys_policy_table(
             crate::member_keys::Config::parse(&rendered).ok_or("本人金鑰設定格式不正確。")?;
             guard()?;
             Ok(rendered)
-        }, true, Some(source), None, None, false, false, false, true)
+        }, true, Some(source), None, None, false, false, false, true, false, false, false, false, false)
     )).map_err(|e| e.to_string())?
 }
 
@@ -476,7 +483,7 @@ pub(super) async fn commit_drive_write_policy(
                 let mut table = current.parse::<toml::Table>().map_err(|_| "無法讀取設定。".to_string())?;
                 table_at_mut(&mut table, &["google"])?.insert("drive_write".into(), section);
                 render_preserving(current, &table)
-            }, true, Some(g), None, None, true, false, false, false)
+            }, true, Some(g), None, None, true, false, false, false, false, false, false, false, false)
         )).map_err(|e| e.to_string())?
     }).await.map_err(|_| "無法儲存設定，請稍後重試。".to_string())?
 }
@@ -513,14 +520,144 @@ pub(super) fn commit_skill_trust_table(
             new.remove("skill_trust");
             if old != new { return Err("只能變更自家技能來源。".into()); }
             render_preserving(current, table)
-        }, true, Some(source), None, None, false, true, false, false)
+        }, true, Some(source), None, None, false, true, false, false, false, false, false, false, false)
+    )).map_err(|e| e.to_string())?
+}
+
+/// Dedicated Admin adapter: only the self-create section may differ. Identity
+/// is checked inside the common CAS/file lock; every other consent gate stays on.
+pub(super) async fn commit_member_self_create_table(
+    home: &Path, expected_hash: String, table: &toml::Table,
+    guard: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let home = home.to_path_buf();
+    let table = table.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::google_identity::home_source::with_source_guard(&home, |source| Ok(
+            commit_rendered_inner_authorized(&home.join("config.toml"), &expected_hash, |current| {
+                let mut old = current.parse::<toml::Table>().map_err(|e| e.to_string())?;
+                let mut new = table.clone();
+                old.remove("member_self_create");
+                new.remove("member_self_create");
+                if old != new { return Err("只能變更成員自建 AI 設定。".into()); }
+                guard()?;
+                render_preserving(current, &table)
+            }, true, Some(source), None, None, false, false, false, false, true, false, false, false, false)
+        )).map_err(|e| e.to_string())?
+    }).await.map_err(|e| format!("config write task failed: {e}"))?
+}
+
+/// Only the risk-acknowledged org-chart RPC may change member_scope.
+pub(super) async fn commit_org_chart_scope_table(
+    home: &Path, expected_hash: String, table: &toml::Table,
+    guard: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let home = home.to_path_buf();
+    let table = table.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::google_identity::home_source::with_source_guard(&home, |source| Ok(
+            commit_rendered_inner_authorized(&home.join("config.toml"), &expected_hash, |current| {
+                let mut old = current.parse::<toml::Table>().map_err(|e| e.to_string())?;
+                let mut new = table.clone();
+                for candidate in [&mut old, &mut new] {
+                    if let Some(section) = candidate.get_mut("org_chart") {
+                        let section = section.as_table_mut().ok_or("Invalid org_chart section")?;
+                        section.remove("member_scope");
+                        if section.is_empty() { candidate.remove("org_chart"); }
+                    }
+                }
+                if old != new { return Err("只能變更組織圖成員可見範圍。".into()); }
+                guard()?;
+                render_preserving(current, &table)
+            }, true, Some(source), None, None, false, false, false, false, false, false, true, false, false)
+        )).map_err(|e| e.to_string())?
+    }).await.map_err(|e| format!("config write task failed: {e}"))?
+}
+
+pub(super) fn refuse_org_chart_scope_text_edit(before: &str, after: &str) -> Result<(), String> {
+    let before = before.parse::<toml::Table>().map_err(|_| "invalid current config.toml")?;
+    let after = after.parse::<toml::Table>().map_err(|_| "invalid new config.toml")?;
+    super::org_chart_settings_rpc::refuse_scope_change(&before, &after)
+}
+
+/// Dedicated Admin consistency writer, retaining every unrelated policy gate.
+pub(super) fn commit_redaction_consistency_table(
+    home: &Path, expected_hash: &str, table: &toml::Table,
+    guard: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    crate::google_identity::home_source::with_source_guard(home, |source| Ok(
+        commit_rendered_inner_authorized(&home.join("config.toml"), expected_hash, |current| {
+            let old = current.parse::<toml::Table>().map_err(|_| "無法讀取設定。")?;
+            if super::redaction_consistency_rpc::without_consistency(old)?
+                != super::redaction_consistency_rpc::without_consistency(table.clone())? {
+                return Err("只能變更跨對話一致代碼設定。".into());
+            }
+            let config: duduclaw_redaction::RedactionConfig = table.get("redaction")
+                .ok_or("缺少去識別化設定。")?.clone().try_into()
+                .map_err(|_| "去識別化設定格式錯誤。")?;
+            config.validate().map_err(|e| e.to_string())?;
+            guard()?;
+            render_preserving(current, table)
+        }, true, Some(source), None, None, false, false, false, false, false, true, false, false, false)
+    )).map_err(|e| e.to_string())?
+}
+
+/// Only the dedicated confirmation-policy RPC may change this table. Validate
+/// the rendered artifact and the live Admin under the shared CAS/file lock.
+pub(super) fn commit_confirm_policy_table(
+    home: &Path, expected_hash: &str, table: &toml::Table,
+    guard: impl FnOnce(&toml::Table) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut saved_hash = String::new();
+    crate::google_identity::home_source::with_source_guard(home, |source| Ok(
+        commit_rendered_inner_authorized(&home.join("config.toml"), expected_hash, |current| {
+            if !home.join("config.toml").is_file() { return Err("目前無法讀取設定。".into()); }
+            let rendered = render_preserving(current, table)?;
+            let artifact: toml::Table = rendered.parse().map_err(|_| "確認方式設定格式不正確。")?;
+            let mut old: toml::Table = current.parse().map_err(|_| "目前無法讀取設定。")?;
+            let mut new = artifact.clone();
+            for candidate in [&mut old, &mut new] {
+                if let Some(value) = candidate.get_mut("approval") {
+                    let approval = value.as_table_mut().ok_or("核准設定格式不正確。")?;
+                    approval.remove("confirm_policy");
+                    if approval.is_empty() { candidate.remove("approval"); }
+                }
+            }
+            if old != new { return Err("只能變更確認方式設定。".into()); }
+            crate::approval::confirm_policy::parse_root(&artifact).map_err(|e| e.to_string())?;
+            guard(&artifact)?;
+            saved_hash = content_hash(&rendered);
+            Ok(rendered)
+        }, true, Some(source), None, None, false, false, false, false, false, false, false, true, false)
+    )).map_err(|e| e.to_string())??;
+    Ok(saved_hash)
+}
+
+/// Dedicated Admin writer: the exception is restricted to this one subtable.
+pub(super) fn commit_standing_send_table(
+    home: &Path, expected_hash: &str, table: &toml::Table,
+    guard: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    crate::google_identity::home_source::with_source_guard(home, |source| Ok(
+        commit_rendered_inner_authorized(&home.join("config.toml"), expected_hash, |current| {
+            guard()?;
+            let old: toml::Table = current.parse().map_err(|_| "invalid current config")?;
+            if super::standing_send_rpc::without_settings(old)?
+                != super::standing_send_rpc::without_settings(table.clone())? {
+                return Err("只能變更常設寄信授權設定。".into());
+            }
+            let rendered = render_preserving(current, table)?;
+            let actual: toml::Table = rendered.parse().map_err(|_| "invalid rendered config")?;
+            if actual != *table { return Err("rendered settings differ".into()); }
+            Ok(rendered)
+        }, true, Some(source), None, None, false, false, false, false, false, false, false, false, true)
     )).map_err(|e| e.to_string())?
 }
 
 fn commit_rendered_inner(path:&Path,expected_hash:&str,render:impl FnOnce(&str)->Result<String,String>,dashboard_policy:bool,source:Option<&crate::google_identity::home_source::SourceGuard>,mfa_actor:Option<&str>,observer:Option<&mut dyn FnMut(&std::fs::File)->Result<(),String>>)->Result<(),String> {
-    commit_rendered_inner_authorized(path, expected_hash, render, dashboard_policy, source, mfa_actor, observer, false, false, false, false)
+    commit_rendered_inner_authorized(path, expected_hash, render, dashboard_policy, source, mfa_actor, observer, false, false, false, false, false, false, false, false, false)
 }
-fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl FnOnce(&str)->Result<String,String>,dashboard_policy:bool,source:Option<&crate::google_identity::home_source::SourceGuard>,mfa_actor:Option<&str>,observer:Option<&mut dyn FnMut(&std::fs::File)->Result<(),String>>,drive_write_consent:bool,skill_trust_write:bool,odoo_write:bool,member_key_policy_write:bool)->Result<(),String> {
+fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl FnOnce(&str)->Result<String,String>,dashboard_policy:bool,source:Option<&crate::google_identity::home_source::SourceGuard>,mfa_actor:Option<&str>,observer:Option<&mut dyn FnMut(&std::fs::File)->Result<(),String>>,drive_write_consent:bool,skill_trust_write:bool,odoo_write:bool,member_key_policy_write:bool,member_self_create_write:bool,redaction_consistency_write:bool,org_chart_scope_write:bool,confirm_policy_write:bool,standing_send_write:bool)->Result<(),String> {
     let authority_home = match path.file_name().and_then(|n| n.to_str()) {
         Some("config.toml") => path.parent(),
         Some("agent.toml") => path.parent().and_then(Path::parent).and_then(Path::parent),
@@ -543,6 +680,35 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
+        if path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            let unchanged = (|| {
+                let before: toml::Table = current.parse().map_err(|_| "invalid current config.toml".to_string())?;
+                let after: toml::Table = new_content.parse().map_err(|_| "invalid new config.toml".to_string())?;
+                if !confirm_policy_write {
+                    crate::approval::confirm_policy::refuse_subtable_change(&before, &after)?;
+                }
+                if !standing_send_write {
+                    super::standing_send_rpc::refuse_subtable_change(&before, &after)?;
+                }
+                Ok::<(), String>(())
+            })();
+            if let Err(error) = unchanged { return Ok(Err(error)); }
+        }
+        if !org_chart_scope_write && path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            if let Err(error) = refuse_org_chart_scope_text_edit(&current, &new_content) {
+                return Ok(Err(error));
+            }
+        }
+        if !redaction_consistency_write && path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            if let Err(error) = super::redaction_consistency_rpc::refuse_text_change(&current, &new_content) {
+                return Ok(Err(error));
+            }
+        }
+        if !member_self_create_write && path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            if let Err(error) = refuse_member_self_create_text_edit(&current, &new_content) {
+                return Ok(Err(error));
+            }
+        }
         if !drive_write_consent && path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
             if let Err(error) = refuse_drive_write_text_edit(&current, &new_content) {
                 return Ok(Err(error));
@@ -604,6 +770,7 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
             }
         }
         let write = || {
+            let _standing_lease = crate::approval::standing_send::lifecycle::file_change(path, &current, &new_content)?;
             fence_isolation_policy_path(path).map_err(|e| e.to_string())?;
             #[cfg(test)]
             if mfa_actor.is_some() {
@@ -627,7 +794,11 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
                     verify_live_io().map_err(|e| e.to_string())?;
                     temporary.persist(path).map_err(|e|e.to_string())?;
                     std::fs::File::open(parent).and_then(|f|f.sync_all()).map_err(|e|e.to_string())
-                } else {replace_owner_only(path, &new_content).map_err(|e| e.to_string())}
+                } else {
+                    // The enclosing write already holds the standing lease.
+                    FencedReplacement { path:path.to_path_buf() }.replace_under_standing_lease(&new_content)
+                        .map_err(|e| e.to_string())
+                }
             }
         };
         if let Some(actor) = mfa_actor {
@@ -700,6 +871,9 @@ pub(crate) fn commit_boot_config<T>(
             };
             let (result, rendered) = render(&current, missing).map_err(std::io::Error::other)?;
             if let Some(rendered) = rendered {
+                super::redaction_consistency_rpc::refuse_text_change(&current, &rendered).map_err(std::io::Error::other)?;
+                refuse_org_chart_scope_text_edit(&current, &rendered).map_err(std::io::Error::other)?;
+                refuse_member_self_create_text_edit(&current, &rendered).map_err(std::io::Error::other)?;
                 refuse_drive_write_text_edit(&current, &rendered).map_err(std::io::Error::other)?;
                 refuse_odoo_widening_text_edit(&current, &rendered).map_err(std::io::Error::other)?;
                 refuse_member_key_widening_text_edit(&current, &rendered).map_err(std::io::Error::other)?;
@@ -757,14 +931,45 @@ fn verify_live_io() -> std::io::Result<()> {
 }
 
 pub(crate) fn replace_owner_only(path: &Path, content: &str) -> std::io::Result<()> {
+    fence_replacement(path)?.replace(content)
+}
+
+/// A path-bound, durable fence acquired before a caller opens a users.db
+/// transaction. Publication and compensation use the same fence under the
+/// caller's profile/lifecycle locks; neither may open a second users.db writer.
+pub(super) struct FencedReplacement { path: PathBuf }
+
+pub(super) fn fence_replacement(path: &Path) -> std::io::Result<FencedReplacement> {
     fence_isolation_policy_path(path)?;
-    let tmp = tmp_path_for(path);
-    write_owner_only(&tmp, content)?;
-    if let Err(e) = verify_live_io().and_then(|_| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    Ok(FencedReplacement { path: path.to_path_buf() })
+}
+
+impl FencedReplacement {
+    pub(super) fn replace(&self, content: &str) -> std::io::Result<()> {
+        // The caller retains the same file/profile lock from fencing through
+        // publication or compensation. Read fresh bytes under that lock.
+        let before = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        // This hook writes only approvals.db and its independent lifecycle
+        // journal, never users.db. Do not reacquire the users.db epoch fence
+        // here: transactional callers already hold its IMMEDIATE write lock.
+        let _standing_lease = crate::approval::standing_send::lifecycle::file_change(&self.path, &before, content)
+            .map_err(std::io::Error::other)?;
+        self.replace_under_standing_lease(content)
     }
-    Ok(())
+
+    fn replace_under_standing_lease(&self, content: &str) -> std::io::Result<()> {
+        let tmp = tmp_path_for(&self.path);
+        write_owner_only(&tmp, content)?;
+        if let Err(e) = verify_live_io().and_then(|_| std::fs::rename(&tmp, &self.path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 /// Increment the existing users.db authority epoch before publishing policy.
@@ -1164,11 +1369,11 @@ fn fresh_item(v: &toml::Value, inline: bool) -> toml_edit::Item {
     }
 }
 
-/// A new `[section]`: implicit, so a section holding only sub-sections gets
-/// no empty header of its own (as `toml::to_string_pretty` writes it).
+/// A new `[section]`: nonempty parents can be implicit, but an empty table
+/// needs an explicit header or serializing it silently loses the value.
 fn fresh_table(t: &toml::Table) -> toml_edit::Table {
     let mut out = toml_edit::Table::new();
-    out.set_implicit(true);
+    out.set_implicit(!t.is_empty());
     for (k, v) in t {
         out.insert(k, fresh_item(v, false));
     }
@@ -1251,6 +1456,68 @@ pub(crate) fn prune_backups(dir: &Path, name: &str, keep: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redaction_consistency_commits_are_scoped_guarded_and_hash_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let before = "[redaction.consistency]\nscope='employee'\n";
+        std::fs::write(&path, before).unwrap();
+        for after in ["", "[redaction.consistency]\ncategories=['EMAIL']\n",
+            "[redaction.consistency]\nscope='organization'\n"] {
+            assert!(commit_text_locked(&path, &content_hash(before), after).is_err());
+            assert!(commit_local_config_rendered(home.path(), &content_hash(before), |_| Ok(after.into())).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        let after: toml::Table = "[redaction.consistency]\nscope='employee'\ncategories=['EMAIL']".parse().unwrap();
+        assert!(commit_redaction_consistency_table(home.path(), "stale", &after, || Ok(())).is_err());
+        assert!(commit_redaction_consistency_table(home.path(), &content_hash(before), &after,
+            || Err("identity changed".into())).is_err());
+        let mut unrelated = after.clone(); unrelated.insert("log_level".into(), "debug".into());
+        assert!(commit_redaction_consistency_table(home.path(), &content_hash(before), &unrelated, || Ok(())).is_err());
+        commit_redaction_consistency_table(home.path(), &content_hash(before), &after, || Ok(())).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        // Unrelated updates may preserve the exact consent table.
+        commit_text_locked(&path, &content_hash(&saved), &format!("log_level='debug'\n{saved}")).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(commit_text_locked(&path, &content_hash(""), before).is_err());
+        assert!(super::super::redaction_consistency_rpc::refuse_text_change("invalid [", before).is_err());
+    }
+
+    #[test]
+    fn generic_commit_cannot_change_org_chart_member_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        for before in ["", "[org_chart]\nmember_scope='own'\n", "[org_chart]\nmember_scope='company'\n"] {
+            std::fs::write(&path, before).unwrap();
+            for after in ["", "[org_chart]\nmember_scope='own'\n", "[org_chart]\nmember_scope='company'\n"] {
+                if before == after { continue; }
+                assert!(commit_text_locked(&path, &content_hash(before), after).is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            }
+            let unchanged = format!("log_level='debug'\n{before}");
+            commit_text_locked(&path, &content_hash(before), &unchanged).unwrap();
+        }
+    }
+
+    #[test]
+    fn generic_commit_cannot_write_confirm_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let before = "[approval.confirm_policy]\nmail_external='approver'\n";
+        std::fs::write(&path, before).unwrap();
+        for after in ["", "[approval.confirm_policy]\nmail_external='owner'\n",
+            "[approval.confirm_policy.agents.alice]\nmail_external='owner'\n"] {
+            assert!(commit_text_locked(&path, &content_hash(before), after).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        let after = format!("log_level='debug'\n{before}");
+        commit_text_locked(&path, &content_hash(before), &after).unwrap();
+        let empty = "log_level='debug'\n";
+        std::fs::write(&path, empty).unwrap();
+        assert!(commit_text_locked(&path, &content_hash(empty), before).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), empty);
+    }
+
     #[test]
     fn isolation_policy_replacement_fences_all_authority_targets_before_publish() {
         let home = tempfile::tempdir().unwrap();
@@ -1352,6 +1619,48 @@ mod tests {
         assert!(u64_param(&json!({"a": 9}), "a", 0, 5).is_err());
         assert_eq!(u64_param(&json!({"a": 5}), "a", 0, 5).unwrap(), Some(5));
         assert!(str_array_param(&json!({"a": [1]}), "a").is_err());
+    }
+
+    #[tokio::test]
+    async fn member_self_create_generic_commits_refuse_add_change_and_delete() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let absent = "[general]\nlog_level='info'\n";
+        let off = "[member_self_create]\nenabled=false\nper_member_limit=1\n";
+        let on = "[member_self_create]\nenabled=true\nper_member_limit=20\n";
+        let higher_cap = "[member_self_create]\nenabled=false\nper_member_limit=20\n";
+        let faster = "[member_self_create]\nenabled=false\nper_member_limit=1\nhourly_create_limit=20\n";
+        for (before, after) in [(absent, on), (off, on), (off, higher_cap), (off, faster), (on, off), (on, absent)] {
+            std::fs::write(&path, before).unwrap();
+            let hash = content_hash(before);
+            let expected = super::super::self_create_admin_rpc::SETTINGS_ONLY;
+            assert_eq!(commit_text_locked(&path, &hash, after).unwrap_err(), expected);
+            assert_eq!(commit_table_locked(&path, hash.clone(), &after.parse().unwrap()).await.unwrap_err(), expected);
+            assert_eq!(commit_local_config_rendered(home.path(), &hash, |_| Ok(after.into())).unwrap_err(), expected);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        assert!(refuse_member_self_create_text_edit("invalid [", on).is_err());
+        assert!(refuse_member_self_create_text_edit(on, "invalid [").is_err());
+        assert!(refuse_member_self_create_text_edit(on, &format!("{on}\n[general]\nlog_level='debug'\n")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn member_self_create_dedicated_commit_is_scoped_hash_checked_and_guarded() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let before = "[general]\nlog_level='info'\n";
+        std::fs::write(&path, before).unwrap();
+        let after: toml::Table = format!("{before}[member_self_create]\nenabled=true\n").parse().unwrap();
+        assert!(commit_member_self_create_table(home.path(), "stale".into(), &after,
+            || panic!("guard ran before CAS")).await.is_err());
+        assert!(commit_member_self_create_table(home.path(), content_hash(before), &after,
+            || Err("role changed".into())).await.is_err());
+        let mut unrelated = after.clone();
+        table_at_mut(&mut unrelated, &["general"]).unwrap().insert("log_level".into(), "debug".into());
+        assert!(commit_member_self_create_table(home.path(), content_hash(before), &unrelated, || Ok(())).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        commit_member_self_create_table(home.path(), content_hash(before), &after, || Ok(())).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap(), after);
     }
 
     #[test]

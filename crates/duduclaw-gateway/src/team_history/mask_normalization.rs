@@ -13,14 +13,6 @@ pub(super) fn preserve_original_hits(
     mut spans: Vec<SensitiveSpan>,
     salt: &[u8; 32],
 ) -> Vec<SensitiveSpan> {
-    let hits = masker.matches(original);
-    let hits: Vec<_> = hits
-        .into_iter()
-        .filter(|h| h.span.start < h.span.end)
-        .collect();
-    if hits.is_empty() {
-        return spans;
-    }
     let fallback = || {
         vec![SensitiveSpan {
             start: 0,
@@ -30,6 +22,16 @@ pub(super) fn preserve_original_hits(
             priority: i32::MAX,
         }]
     };
+    let Ok(hits) = masker.matches(original) else {
+        return fallback();
+    };
+    let hits: Vec<_> = hits
+        .into_iter()
+        .filter(|h| h.span.start < h.span.end)
+        .collect();
+    if hits.is_empty() {
+        return spans;
+    }
     let mut points = Vec::with_capacity(hits.len() * 2);
     for (i, hit) in hits.iter().enumerate() {
         if !original.is_char_boundary(hit.span.start) || !original.is_char_boundary(hit.span.end) {

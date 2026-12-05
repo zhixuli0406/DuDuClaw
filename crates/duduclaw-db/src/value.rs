@@ -300,6 +300,47 @@ fn mysql_value(row: &sqlx::mysql::MySqlRow, i: usize, type_name: &str) -> Value 
 
 // ── SQLite ──────────────────────────────────────────────────────────────────
 
+pub(crate) const SQLITE_MAX_CELL_BYTES: usize = 1024 * 1024;
+pub(crate) const SQLITE_MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+
+fn sqlite_size_error(message: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+        Some(message.to_owned()),
+    )
+}
+
+/// Shared by every row of one result. Charge before copying/encoding a cell,
+/// including escaped JSON keys/strings, base64 expansion and node overhead.
+pub(crate) struct SqliteResultBudget {
+    remaining: usize,
+}
+
+impl SqliteResultBudget {
+    pub(crate) fn new() -> Self {
+        // Reserve the QueryResult envelope, row_count and truncated fields.
+        Self { remaining: SQLITE_MAX_RESULT_BYTES - 64 }
+    }
+
+    fn charge(&mut self, bytes: usize) -> rusqlite::Result<()> {
+        self.remaining = self.remaining.checked_sub(bytes)
+            .ok_or_else(|| sqlite_size_error("SQLite result exceeds byte budget"))?;
+        Ok(())
+    }
+
+    fn string(&mut self, text: &str) -> rusqlite::Result<()> {
+        self.charge(2)?; // JSON quotes.
+        for byte in text.bytes() {
+            self.charge(match byte {
+                b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 2,
+                0..=0x1f => 6,
+                _ => 1,
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Map one rusqlite row to a JSON object. `names` are the statement's column
 /// names, captured once before stepping.
 ///
@@ -309,36 +350,80 @@ fn mysql_value(row: &sqlx::mysql::MySqlRow, i: usize, type_name: &str) -> Value 
 /// comes back as the number `1`, which is what is actually there). This is the
 /// same mapping the former sqlx-based SQLite path produced: sqlx reported the
 /// value's storage class too, which only ever took the five shapes below.
-pub fn sqlite_row_to_json(row: &rusqlite::Row<'_>, names: &[String]) -> JsonRow {
+pub(crate) fn sqlite_row_to_json(
+    row: &rusqlite::Row<'_>, names: &[String], budget: &mut SqliteResultBudget,
+) -> rusqlite::Result<JsonRow> {
+    budget.charge(64)?; // Row container and JSON separators.
     let mut out = Map::new();
     for (i, name) in names.iter().enumerate() {
-        let value = match row.get_ref(i) {
-            Ok(v) => sqlite_value(v),
-            Err(_) => Value::Null,
-        };
+        budget.charge(64)?; // Map entry, value and JSON separators.
+        budget.string(name)?;
+        let value = sqlite_value(row.get_ref(i)?, budget)?;
         out.insert(name.clone(), value);
     }
-    out
+    Ok(out)
 }
 
-fn sqlite_value(v: rusqlite::types::ValueRef<'_>) -> Value {
+fn sqlite_value(v: rusqlite::types::ValueRef<'_>, budget: &mut SqliteResultBudget) -> rusqlite::Result<Value> {
     use rusqlite::types::ValueRef as V;
-    match v {
-        V::Null => Value::Null,
-        V::Integer(i) => Value::from(i),
-        V::Real(f) => f64_to_json(f),
+    // Inspect the borrowed bytes before UTF-8 copying or base64 allocation.
+    if matches!(v, V::Text(bytes) | V::Blob(bytes) if bytes.len() > SQLITE_MAX_CELL_BYTES) {
+        return Err(sqlite_size_error("SQLite cell exceeds byte limit"));
+    }
+    Ok(match v {
+        V::Null => { budget.charge(4)?; Value::Null }
+        V::Integer(i) => { budget.charge(32)?; Value::from(i) }
+        V::Real(f) => { budget.charge(32)?; f64_to_json(f) }
         // Text that is not valid UTF-8 decodes to null, exactly as sqlx's
         // `String` decode failure did.
-        V::Text(bytes) => std::str::from_utf8(bytes)
-            .map(|s| Value::String(s.to_string()))
-            .unwrap_or(Value::Null),
-        V::Blob(bytes) => b64(bytes),
-    }
+        V::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => { budget.string(text)?; Value::String(text.to_owned()) }
+            Err(_) => { budget.charge(4)?; Value::Null }
+        },
+        V::Blob(bytes) => {
+            // Safe arithmetic: the input has already passed the 1 MiB cap.
+            budget.charge(bytes.len().div_ceil(3) * 4 + 2)?;
+            b64(bytes)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_result_limits_reject_cells_before_conversion() {
+        use rusqlite::types::ValueRef;
+        let bytes = vec![b'x'; SQLITE_MAX_CELL_BYTES + 1];
+        for value in [ValueRef::Text(&bytes), ValueRef::Blob(&bytes)] {
+            let error = sqlite_value(value, &mut SqliteResultBudget::new()).unwrap_err();
+            assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
+            assert!(error.to_string().contains("cell exceeds byte limit"));
+        }
+        let at_limit = &bytes[..SQLITE_MAX_CELL_BYTES];
+        assert_eq!(sqlite_value(ValueRef::Text(at_limit), &mut SqliteResultBudget::new())
+            .unwrap().as_str().unwrap().len(), SQLITE_MAX_CELL_BYTES);
+    }
+
+    #[test]
+    fn sqlite_result_limits_count_escaping_base64_and_column_names() {
+        use rusqlite::types::ValueRef;
+        let text = "\0\n\"\\中文";
+        let mut budget = SqliteResultBudget { remaining: 100 };
+        budget.string(text).unwrap();
+        assert_eq!(100 - budget.remaining, serde_json::to_vec(text).unwrap().len());
+        let mut budget = SqliteResultBudget { remaining: 5 };
+        // Three input bytes need six JSON bytes after base64 and quotes.
+        assert!(sqlite_value(ValueRef::Blob(b"abc"), &mut budget).is_err());
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut stmt = conn.prepare("SELECT 1").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let mut budget = SqliteResultBudget { remaining: 160 };
+        assert!(sqlite_row_to_json(row, &["column".repeat(10)], &mut budget).is_err());
+    }
 
     #[test]
     fn finite_floats_become_numbers() {

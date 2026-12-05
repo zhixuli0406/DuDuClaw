@@ -66,6 +66,7 @@ import {
   type DataSourceTableMode,
 } from './redactionFieldRules';
 import {
+  possiblePrivateColumns,
   deriveCustomEgressKeys,
   readEgressForKeys,
   buildEgressPatch,
@@ -73,6 +74,7 @@ import {
   canProceedDbStep2,
   customSourceSmokeTestParams,
 } from './redactionSystems';
+import { useAuthStore } from '@/stores/auth-store';
 import { grantedAgentsForSource } from './dbSourceGrants';
 
 // ── "新增資料來源" wizard (canvas screen 10, §15.2) ──────────────────────
@@ -191,6 +193,7 @@ export function RedactionSourceWizard({
   const t = (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values);
 
   const isNew = target.mode === 'create';
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
 
   const [step, setStep] = useState<WizardStep>(1);
   const [sourceType, setSourceType] = useState<WizardSourceType>('db');
@@ -200,6 +203,7 @@ export function RedactionSourceWizard({
 
   const [dbForm, setDbForm] = useState<DbSourceFormState>(emptyDbSourceForm());
   const [dbTesting, setDbTesting] = useState(false);
+  const [enableFieldNames, setEnableFieldNames] = useState(false);
   const [dbTestResult, setDbTestResult] = useState<DbSourceTestResult | null>(null);
   // Step 4 (db sources) — which AI employees may use this source. Prefilled
   // from `grantSources` when editing; starts empty (deny-by-default) when
@@ -222,6 +226,7 @@ export function RedactionSourceWizard({
     setAttempted(false);
     setSaveError(null);
     setDbTestResult(null);
+    setEnableFieldNames(false);
     setCustomSample('');
     setCustomDryRun(null);
     setCustomDryRunError(null);
@@ -270,6 +275,8 @@ export function RedactionSourceWizard({
         return;
       }
       setAttempted(false);
+      setDbTestResult(null);
+      setEnableFieldNames(false);
       setStep(3);
       return;
     }
@@ -325,6 +332,13 @@ export function RedactionSourceWizard({
       const name = dbForm.name.trim();
       const label = dbForm.label.trim() || name;
       try {
+        if (isAdmin && enableFieldNames && dbTestResult?.success && possiblePrivateColumns(dbTestResult.tables).length > 0) {
+          const current = await api.redaction.get();
+          if (!current.profiles.includes('field_names_tw')) {
+            const updated = await api.redaction.update({ profiles: [...current.profiles, 'field_names_tw'] });
+            if (updated.warning || !updated.applied) throw new Error(t('redaction.query.profileFailed'));
+          }
+        }
         await api.dbSources.upsert(formStateToDbSourceUpsert(dbForm));
       } catch (e) {
         setSaveError(formatError(e));
@@ -637,6 +651,11 @@ export function RedactionSourceWizard({
                   </span>
                 ))}
               </div>
+              {isAdmin && dbTestResult?.success && possiblePrivateColumns(dbTestResult.tables).length > 0 && <div className="space-y-2 rounded-lg border border-surface-border p-3 text-sm">
+                <p>{t('redaction.query.detected', { columns: possiblePrivateColumns(dbTestResult.tables).join('、') })}</p>
+                <label className="flex items-center gap-2"><Checkbox checked={enableFieldNames} onCheckedChange={(checked) => setEnableFieldNames(checked === true)} />{t('redaction.query.enableFieldNames')}</label>
+                <p className="text-xs text-muted-foreground">{t('redaction.query.profileScope')}</p>
+              </div>}
               <FieldBlock label={t('redaction.wizard.step3.db.prompt')} description={t('redaction.wizard.step3.db.hint')}>
                 {dbTestResult && dbTestResult.tables.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5">

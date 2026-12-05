@@ -1,3 +1,5 @@
+import { rpcErrorCode, rpcErrorMessage } from '@/lib/rpc-error';
+
 /** Preserve the server's plain Chinese refusal, never technical identifiers or English errors. */
 export function settingsRefusal(error: unknown, fallback: string): string {
   const message = typeof error === 'string' ? error
@@ -11,6 +13,16 @@ export function settingsRefusal(error: unknown, fallback: string): string {
 export function isSettingsConflict(message: string): boolean {
   return message === '設定頁的資料已過期，請重新整理後再儲存。'
     || message === '設定已被其他人變更，請重新整理後再儲存。';
+}
+
+/** Use the localized reload prompt for settings writes refused due to stale data. */
+export function settingsWriteRefusal(error: unknown, fallback: string, staleMessage: string): string {
+  const message = rpcErrorMessage(error) ?? '';
+  return rpcErrorCode(error) === 'stale_hash'
+    || isSettingsConflict(message)
+    || message === '設定已變更，請重新整理後再試。'
+    ? staleMessage
+    : settingsRefusal(error, fallback);
 }
 
 /** Only structured, user-facing warning messages may be displayed. */

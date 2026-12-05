@@ -112,3 +112,11 @@ describe('department grant alternatives', () => {
       { ...ctx, decisionEnabled: false })).toBe(false);
   });
 });
+
+
+it('RM-215: only enterprise can disclose org from member headcount', () => {
+  for (const count of [undefined, null, 0, 1, 2]) {
+    expect(isVisible({ requiresData: 'org' }, 'admin', false, { orgPeopleCount: count })).toBe(count === 2);
+    expect(isVisible({ requiresData: 'org' }, 'admin', true, { orgPeopleCount: count, agentCount: 2 })).toBe(false);
+  }
+});

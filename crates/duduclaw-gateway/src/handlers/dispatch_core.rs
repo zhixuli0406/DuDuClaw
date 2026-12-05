@@ -165,7 +165,7 @@ impl MethodHandler {
             }
             "agents.remove" => {
                 require_admin!();
-                boxed_frame(|| self.handle_agents_remove(params)).await
+                boxed_frame(|| self.handle_agents_remove_as(params, ctx)).await
             }
             // ── WP4 off-boarding lifecycle (all admin-gated) ──
             "agents.archive" => {
@@ -209,6 +209,11 @@ impl MethodHandler {
             }
 
             // ── Premium team templates (dashboard onboarding staging flow) ──
+            "templates.self_create.get" | "templates.self_create.set_settings"
+            | "templates.self_create.preview" | "templates.self_create.open" | "templates.self_create.close" => {
+                require_admin!();
+                boxed_frame(|| self.handle_self_create_admin(method, params, ctx)).await
+            }
             "templates.catalog" | "templates.get" | "templates.copy" | "templates.save" | "templates.apply" => {
                 require_admin!();
                 boxed_frame(|| self.handle_template_library(method, params, ctx)).await
@@ -288,9 +293,26 @@ impl MethodHandler {
             }
 
             // ── Redaction / privacy (global config.toml [redaction], RED.1–RED.4) ──
+            "redaction.leak_test.run" => {
+                require_admin!();
+                boxed_frame(|| self.handle_redaction_leak_test(method, params, ctx)).await
+            }
+            "redaction.keys.rotate" => {
+                require_admin!();
+                boxed_frame(|| self.handle_redaction_keys(method, params, ctx)).await
+            }
             "redaction.get" => {
                 require_admin!();
                 boxed_frame(|| self.handle_redaction_get()).await
+            }
+            "redaction.canaries.list" | "redaction.canaries.set"
+            | "redaction.model_checks.summary" | "redaction.canaries.acknowledge" => {
+                require_admin!();
+                boxed_frame(|| self.handle_redaction_model_checks(method, params, ctx)).await
+            }
+            "redaction.consistency.get" | "redaction.consistency.set" => {
+                require_admin!();
+                boxed_frame(|| self.handle_redaction_consistency(method, params, ctx)).await
             }
             "redaction.update" => {
                 require_admin!();

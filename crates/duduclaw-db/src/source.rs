@@ -12,7 +12,8 @@ use sqlx::{Executor, Row};
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 
-use crate::value::{JsonRow, mysql_row_to_json, pg_row_to_json, sqlite_row_to_json};
+use crate::value::{JsonRow, SqliteResultBudget, SQLITE_MAX_CELL_BYTES,
+    mysql_row_to_json, pg_row_to_json, sqlite_row_to_json};
 use crate::{
     ColumnInfo, DbError, DbSourceConfig, Driver, Filter, FilterOp, MAX_FILTERS, MAX_IN_VALUES,
     QueryResult, SelectRequest, TableInfo, ensure_read_only_statement, ident,
@@ -144,6 +145,24 @@ fn wildcard_warned() -> &'static Mutex<HashSet<String>> {
 }
 
 impl DbSource {
+    /// Read-only diagnostic snapshot supplied by an already verified handle.
+    /// No source path, sidecar or temporary database is ever opened here.
+    pub fn from_sqlite_snapshot(cfg: DbSourceConfig, bytes: Vec<u8>) -> Result<Self, DbError> {
+        if cfg.driver != Driver::Sqlite || !cfg.url.is_empty() || bytes.len() < 100
+            || bytes.len() > 64 * 1024 * 1024 || !bytes.starts_with(b"SQLite format 3\0")
+            || bytes[18] != 1 || bytes[19] != 1 {
+            return Err(DbError::Config("invalid diagnostic snapshot".into()));
+        }
+        let engine = SqliteEngine {
+            opts: SqliteOptions { target: String::new(), flags: OpenFlags::SQLITE_OPEN_READ_ONLY },
+            snapshot: Some(Arc::new(bytes)), timeout: Duration::from_millis(cfg.timeout_ms),
+            slots: Arc::new(tokio::sync::Semaphore::new(1)), idle: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        };
+        Ok(Self { cfg, pool: Pool::Sqlite(Arc::new(engine)),
+            authority: Arc::new(|| true), exact_table_names: false })
+    }
+
     /// Open a pool for `cfg`.
     ///
     /// SQLite is opened with a read-only file handle (rusqlite, see
@@ -553,6 +572,22 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// that the interrupt lands within a few milliseconds of the deadline.
 const SQLITE_PROGRESS_OPS: i32 = 1_000;
 
+/// Limit allocations inside a single SQLite opcode, before progress callbacks
+/// or row conversion can run. Apply to snapshots and ordinary SQLite sources.
+fn sqlite_set_limits(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::limits::Limit;
+    for (limit, value) in [
+        (Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_CELL_BYTES as i32),
+        (Limit::SQLITE_LIMIT_SQL_LENGTH, 64 * 1024),
+        (Limit::SQLITE_LIMIT_COLUMN, 128),
+        (Limit::SQLITE_LIMIT_EXPR_DEPTH, 64),
+        (Limit::SQLITE_LIMIT_FUNCTION_ARG, 32),
+    ] {
+        conn.set_limit(limit, value)?;
+    }
+    Ok(())
+}
+
 /// Parsed SQLite connection target (what `SqliteConnectOptions` held).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SqliteOptions {
@@ -564,6 +599,7 @@ pub(crate) struct SqliteOptions {
 
 pub(crate) struct SqliteEngine {
     opts: SqliteOptions,
+    snapshot: Option<Arc<Vec<u8>>>,
     /// Acquire timeout *and* per-statement deadline (both are `timeout_ms`).
     timeout: Duration,
     slots: Arc<tokio::sync::Semaphore>,
@@ -575,6 +611,7 @@ impl SqliteEngine {
     fn new(opts: SqliteOptions, timeout: Duration) -> Self {
         SqliteEngine {
             opts,
+            snapshot: None,
             timeout,
             slots: Arc::new(tokio::sync::Semaphore::new(POOL_MAX_CONNECTIONS as usize)),
             idle: Mutex::new(Vec::new()),
@@ -583,7 +620,17 @@ impl SqliteEngine {
     }
 
     fn open(&self) -> rusqlite::Result<rusqlite::Connection> {
-        let conn = rusqlite::Connection::open_with_flags(&self.opts.target, self.opts.flags)?;
+        let conn = if let Some(bytes) = &self.snapshot {
+            let mut conn = rusqlite::Connection::open_in_memory()?;
+            sqlite_set_limits(&conn)?;
+            conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+            conn.deserialize_read_exact(rusqlite::MAIN_DB, bytes.as_slice(), bytes.len(), true)?;
+            conn
+        } else {
+            let conn = rusqlite::Connection::open_with_flags(&self.opts.target, self.opts.flags)?;
+            sqlite_set_limits(&conn)?;
+            conn
+        };
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
         Ok(conn)
@@ -724,13 +771,14 @@ fn sqlite_fetch_blocking(
     check_io(authority)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     let mut out: Vec<JsonRow> = Vec::new();
+    let mut budget = SqliteResultBudget::new();
     let mut truncated = false;
     while let Some(row) = rows.next()? {
         if out.len() >= cap {
             truncated = true;
             break;
         }
-        out.push(sqlite_row_to_json(row, &names));
+        out.push(sqlite_row_to_json(row, &names, &mut budget)?);
     }
     Ok(QueryResult {
         row_count: out.len(),
@@ -1889,4 +1937,117 @@ mod tests {
         source.close().await;
     }
 
+}
+
+#[cfg(test)]
+mod sqlite_result_limits_tests {
+    use super::*;
+
+    const SETUP: &str = "CREATE TABLE t(value TEXT); INSERT INTO t VALUES('small');
+        CREATE VIEW oversized AS SELECT randomblob(999999999) AS value;";
+
+    async fn assert_result_limits(source: &DbSource) {
+        use rusqlite::limits::Limit;
+        let Pool::Sqlite(engine) = &source.pool else { panic!("expected SQLite"); };
+        let conn = engine.open().unwrap();
+        for (limit, expected) in [
+            (Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_CELL_BYTES as i32),
+            (Limit::SQLITE_LIMIT_SQL_LENGTH, 64 * 1024),
+            (Limit::SQLITE_LIMIT_COLUMN, 128),
+            (Limit::SQLITE_LIMIT_EXPR_DEPTH, 64),
+            (Limit::SQLITE_LIMIT_FUNCTION_ARG, 32),
+        ] {
+            assert_eq!(conn.limit(limit).unwrap(), expected);
+        }
+        // SQLite rejects the opcode's allocation; this is not a timing test.
+        let error = conn.query_row("SELECT randomblob(999999999)", [],
+            |row| row.get::<_, Vec<u8>>(0)).unwrap_err();
+        assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
+        drop(conn);
+
+        for sql in [
+            "SELECT randomblob(999999999)",
+            "SELECT * FROM oversized",
+            "SELECT printf('%.*c', 1048577, 'x') AS large_text",
+        ] {
+            let error = source.query(sql, None).await.unwrap_err();
+            assert!(matches!(error, DbError::Query(_)), "{error:?}");
+            assert!(error.to_string().contains("too big"), "{error}");
+        }
+        // Each cell is below the cap. Aggregate text and base64-expanded BLOBs
+        // must fail the shared result budget, never return a partial success.
+        for expression in ["hex(zeroblob(262144))", "zeroblob(524288)"] {
+            let sql = format!("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<9)
+                SELECT {expression} AS value FROM n");
+            let error = source.query(&sql, None).await.unwrap_err();
+            assert!(matches!(error, DbError::Query(_)), "{error:?}");
+            assert!(error.to_string().contains("result exceeds byte budget"), "{error}");
+        }
+        // A failed result does not poison pooled connections or change mapping.
+        let result = source.query("SELECT value, 42 AS i, 1.5 AS r, NULL AS n, x'0102' AS b FROM t", None)
+            .await.unwrap();
+        assert_eq!(result.row_count, 1);
+        assert!(!result.truncated);
+        assert_eq!(serde_json::to_value(&result.rows[0]).unwrap(),
+            serde_json::json!({"value":"small", "i":42, "r":1.5, "n":null, "b":"AQI="}));
+    }
+
+    #[tokio::test]
+    async fn sqlite_result_limits_snapshot() {
+        let mut original = rusqlite::Connection::open_in_memory().unwrap();
+        original.execute_batch(SETUP).unwrap();
+        let bytes = original.serialize(rusqlite::MAIN_DB).unwrap().to_vec();
+        let cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "", vec!["*".into()])
+            .with_timeout_ms(10_000);
+        let source = DbSource::from_sqlite_snapshot(cfg, bytes).unwrap();
+        assert_result_limits(&source).await;
+        source.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_result_limits_normal_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limits.sqlite");
+        let original = rusqlite::Connection::open(&path).unwrap();
+        original.execute_batch(SETUP).unwrap();
+        drop(original);
+        let cfg = DbSourceConfig::new("normal", Driver::Sqlite, path.to_string_lossy(), vec!["*".into()])
+            .with_timeout_ms(10_000);
+        let source = DbSource::connect(cfg).await.unwrap();
+        assert_result_limits(&source).await;
+        source.close().await;
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_snapshot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_diagnostic_snapshot_keeps_read_only_grants_and_caps() {
+        let mut original = rusqlite::Connection::open_in_memory().unwrap();
+        original.execute_batch("CREATE TABLE customers(email TEXT); CREATE TABLE private(value TEXT);
+            INSERT INTO customers VALUES('memory@example.invalid'), ('second@example.invalid');").unwrap();
+        let bytes = original.serialize(rusqlite::MAIN_DB).unwrap().to_vec();
+        drop(original);
+        let cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "", vec!["customers".into()]).with_max_rows(1);
+        let source = DbSource::from_sqlite_snapshot(cfg, bytes.clone()).unwrap();
+        let rows = source.select(&SelectRequest { table: "customers".into(), ..Default::default() }).await.unwrap();
+        assert_eq!(rows.row_count, 1);
+        assert!(rows.truncated);
+        assert!(source.select(&SelectRequest { table: "private".into(), ..Default::default() }).await.is_err());
+        assert!(source.query("SELECT * FROM customers", None).await.is_err());
+        source.close().await;
+        let cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "", vec!["*".into()]);
+        let source = DbSource::from_sqlite_snapshot(cfg, bytes.clone()).unwrap();
+        assert!(source.query("DELETE FROM customers", None).await.is_err());
+        assert_eq!(source.query("SELECT * FROM customers", None).await.unwrap().row_count, 2);
+        source.close().await;
+        let path_cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "/tmp/never-open.db", vec!["*".into()]);
+        assert!(DbSource::from_sqlite_snapshot(path_cfg, bytes.clone()).is_err());
+        let mut wal = bytes;
+        wal[18] = 2;
+        let cfg = DbSourceConfig::new("diagnostic", Driver::Sqlite, "", vec!["*".into()]);
+        assert!(DbSource::from_sqlite_snapshot(cfg, wal).is_err());
+    }
 }

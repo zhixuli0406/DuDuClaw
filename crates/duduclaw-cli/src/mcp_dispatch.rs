@@ -316,24 +316,7 @@ pub(crate) fn action_rule_verdict_for_call(
     rules.resolve_for_call(tool_name, duduclaw_core::tool_effect::effect_of_call(tool_name, args), args)
 }
 
-/// Tools always governed by a `[permissions]` flag (v1.68), by exact name.
-pub(crate) const PERMISSION_GATED_TOOLS: &[(&str, &str)] = &[
-    ("create_agent", "can_create_agents"),
-    ("spawn_ephemeral", "can_create_agents"),
-    ("send_to_agent", "can_send_cross_agent"),
-    ("spawn_agent", "can_send_cross_agent"),
-    ("team_handoff", "can_send_cross_agent"),
-    ("create_reminder", "can_schedule_tasks"),
-    ("update_cron_task", "can_schedule_tasks"),
-    ("run_cron_task", "can_schedule_tasks"),
-    ("skill_hub_install", "can_modify_own_skills"),
-    ("shared_skill_adopt", "can_modify_own_skills"),
-    ("skill_graduate", "can_modify_own_skills"),
-    ("skill_from_recording", "can_modify_own_skills"),
-    ("skill_extract", "can_modify_own_skills"),
-    ("skill_synthesis_run", "can_modify_own_skills"),
-    ("shared_skill_share", "can_modify_own_skills"),
-];
+pub(crate) use duduclaw_core::mcp_tool_scope::PERMISSION_GATED_TOOLS;
 
 /// Tools gated only for some arguments (see [`permissions_for_call`]);
 /// listed for the classification test.
@@ -828,6 +811,12 @@ impl McpDispatcher {
             tool_name, params.get("arguments").unwrap_or(&Value::Null),
         ) {
             return jsonrpc_error(id, -32602, &message);
+        }
+        if crate::mcp::goal_ask::round_paused(&self.home_dir).await {
+            return jsonrpc_error(id, -32003, "任務正在等候回答，請結束本輪。不得繼續呼叫工具。");
+        }
+        if tool_name == "goal_ask" && !crate::mcp::goal_ask::allowed(&self.home_dir, &self.default_agent).await {
+            return jsonrpc_error(id, -32003, "goal_ask requires your own active goal round");
         }
         let isolation_denied = crate::mcp_isolation::current().is_some()
             && (!crate::mcp_isolation::tool_allowed(tool_name, principal)
@@ -1491,6 +1480,24 @@ impl McpDispatcher {
             object.remove("_meta");
         }
 
+        // RM-195: bind the masked call before any approval wait. Do not
+        // decrypt into the parameters used by gates, grants, audits or cards.
+        let redaction_agent = if principal.is_external { "external" } else { gate_agent };
+        let deferred_query = duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool_name);
+        let query_restore = if deferred_query {
+            if let Some(layer) = self.redaction.as_ref().filter(|_| params_owned.get("arguments")
+                .is_some_and(crate::mcp_redaction::McpRedactionLayer::args_contain_tokens)) {
+                let authority = if principal.is_external || bound_remote { None } else {
+                    crate::mcp_redaction::input_authority(&self.home_dir, gate_agent, &layer.session_id, human).await
+                };
+                match crate::mcp_redaction::DeferredQueryRestore::pin(layer, redaction_agent,
+                    params_owned.get("arguments").unwrap_or(&Value::Null), authority) {
+                    Ok(call) => Some(call),
+                    Err(message) => return jsonrpc_error(id, -32003, message),
+                }
+            } else { None }
+        } else { None };
+
         // ── 3.5 PolicyKernel reference monitor (deterministic, zero-LLM) ─────
         // Per-agent static policy from agent.toml [capabilities].policy. Empty
         // policy → the kernel abstains (Allow). External clients aren't agents,
@@ -1645,17 +1652,12 @@ impl McpDispatcher {
         // agent. Session + manager come from the attached layer. Fail-closed
         // (I5): any redaction error resolves to Deny inside
         // `decide_tool_args_with`.
-        let redaction_agent: &str = if principal.is_external {
-            "external"
-        } else {
-            gate_agent
-        };
         if let Some(ref layer) = self.redaction {
             let has_tokens = params_owned
                 .get("arguments")
                 .map(crate::mcp_redaction::McpRedactionLayer::args_contain_tokens)
                 .unwrap_or(false);
-            if has_tokens && !NEVER_RESTORE_ARGS_TOOLS.contains(&tool_name) {
+            if has_tokens && !deferred_query && !NEVER_RESTORE_ARGS_TOOLS.contains(&tool_name) {
                 let args = params_owned
                     .get("arguments")
                     .cloned()
@@ -1666,6 +1668,7 @@ impl McpDispatcher {
                     &args,
                     redaction_agent,
                     &layer.session_id,
+                    None, // RM-195 query restoration is deferred until final dispatch.
                 ) {
                     duduclaw_redaction::EgressDecision::Allow { args: restored, .. } => {
                         if let Some(obj) = params_owned.as_object_mut() {
@@ -2087,7 +2090,7 @@ impl McpDispatcher {
                 return crate::mcp::egress_gate::cancel_before_dispatch(private_read.take(), jsonrpc_error(id, -32003, &message)).await;
             }
         }
-        let google_approval_payload = if let Some(lane) = google_lane.as_mut() {
+        let mut google_approval_payload = if let Some(lane) = google_lane.as_mut() {
             match lane
                 .final_approval_payload(&self.home_dir, &params_owned, self.redaction.as_deref())
                 .await
@@ -2098,6 +2101,20 @@ impl McpDispatcher {
         } else {
             params_owned.clone()
         };
+        // Host-built presentation metadata; executable arguments stay unchanged.
+        if workflow.is_none() {
+            if let Some(payload) = google_approval_payload.as_object_mut() { payload.remove("odoo_display"); }
+        }
+        // Workflow payloads are immutable, exact-bound artifacts. Their card
+        // uses the gateway's neutral fallback rather than changing that proof.
+        if workflow.is_none() {
+            if let Some(display) = crate::mcp::odoo_confirmation_display(
+                &self.home_dir, &self.odoo, gate_agent, tool_name,
+                params_owned.get("arguments").unwrap_or(&Value::Null),
+            ).await {
+                google_approval_payload["odoo_display"] = display;
+            }
+        }
         // RM-103 S3: a role member's intrinsic skips this gate's inherited
         // approval lists / action-rule `ask`; an egress-guard ask still runs.
         if (employee_policy_applies && !intrinsic_exempt)
@@ -2212,6 +2229,19 @@ impl McpDispatcher {
                 }
             }
         } else { None };
+        // The handler wrapper and isolated resource/account checks also see
+        // only tokens. The native handler creates its execution copy last.
+        if deferred_query && query_restore.is_none() && params_owned.get("arguments")
+            .is_some_and(crate::mcp_redaction::McpRedactionLayer::args_contain_tokens) {
+            return crate::mcp::egress_gate::cancel_before_dispatch(private_read.take(),
+                jsonrpc_error(id, -32003, "query redaction binding unavailable")).await;
+        }
+        let prepared_query = query_restore.map(|binding| crate::mcp_redaction::PreparedQueryRestore {
+            home: self.home_dir.clone(), agent: redaction_agent.into(), tool: tool_name.into(),
+            session: self.redaction.as_ref().expect("pinned query layer").session_id.clone(),
+            human: if principal.is_external || bound_remote { None } else { human.map(str::to_owned) },
+            binding,
+        });
         let handler = crate::mcp_auth::with_accepted_google_call(
             accepted_google,
             // Keep the all-tools handler out of the observation/task-local
@@ -2230,6 +2260,7 @@ impl McpDispatcher {
                 caller_is_admin,
             )),
         );
+        let handler = crate::mcp_redaction::QUERY_RESTORE.scope(prepared_query, handler);
         let handler = crate::mcp::google_owner_client::APPROVED.scope(owner_call, handler);
         if let Some(lease) = &sink_lease { lease.dispatched(); }
         let execution = async {
@@ -4215,6 +4246,7 @@ effect = "forbid"
                 (*tool).to_string(),
                 duduclaw_redaction::ToolEgressRule {
                     restore_args: duduclaw_redaction::RestoreArgsMode::Restore,
+                    restore_form: Default::default(),
                     audit_reveal: false,
                 },
             );
@@ -4229,6 +4261,125 @@ effect = "forbid"
             agent_id: "layer-agent".to_string(),
             session_id: "s1".to_string(),
         })
+    }
+
+    async fn rm195_fixture(tmp: &tempfile::TempDir) -> (McpDispatcher, Value, duduclaw_redaction::UserInputAuthority) {
+        let dispatcher = make_dispatcher(tmp).await;
+        write_acting_agent_toml(tmp, "[capabilities]\ndb_sources = ['crm']\n");
+        let db = tmp.path().join("crm.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE customers(id INTEGER, email TEXT);
+            INSERT INTO customers VALUES (195, 'alice@acme.com');").unwrap();
+        let mut cfg = duduclaw_redaction::RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.profiles = vec!["general".into()];
+        cfg.sources.user_input.mode = duduclaw_redaction::SourceMode::On;
+        cfg.tool_egress.insert("db_select".into(), duduclaw_redaction::ToolEgressRule {
+            restore_args: duduclaw_redaction::RestoreArgsMode::UserSupplied,
+            restore_form: Default::default(), audit_reveal: false,
+        });
+        let config = toml::to_string(&json!({
+            "db_sources":{"crm":{"driver":"sqlite", "url":db.to_string_lossy(), "allowed_tables":["customers"]}},
+            "redaction":cfg,
+        })).unwrap();
+        std::fs::write(tmp.path().join("config.toml"), config).unwrap();
+        let manager = duduclaw_redaction::RedactionManager::open(cfg,
+            duduclaw_redaction::ManagerPaths::under_home(tmp.path())).unwrap();
+        let authority = duduclaw_redaction::UserInputAuthority {
+            principal_id:"user:alice".into(), conversation_incarnation:"generation-1".into(),
+        };
+        let token = manager.pipeline("dudu", Some("s1".into())).unwrap().redact("alice@acme.com",
+            &duduclaw_redaction::Source::UserChannelInput { channel_id:"webchat".into(), authority:Some(authority.clone()) })
+            .unwrap().redacted_text;
+        let layer = Arc::new(crate::mcp_redaction::McpRedactionLayer {
+            manager:Arc::new(manager), agent_id:"dudu".into(), session_id:"s1".into(),
+        });
+        let params = make_params("db_select", json!({"source":"crm", "table":"customers", "columns":["id"],
+            "filter":[{"column":"email", "op":"=", "value":token}]}));
+        (dispatcher.with_redaction(Some(layer)), params, authority)
+    }
+
+    async fn rm195_dispatch(dispatcher: &McpDispatcher, params: &Value,
+        authority: duduclaw_redaction::UserInputAuthority) -> Value {
+        let human = authority.principal_id.clone();
+        crate::mcp_redaction::TEST_INPUT_AUTHORITY.scope(
+            (dispatcher.home_dir.clone(), "dudu".into(), "s1".into(), authority),
+            dispatcher.dispatch_admitted_for_principal(&internal_principal(), &make_ns_ctx(false),
+                params, &json!(195), None, Some(&human)),
+        ).await
+    }
+
+    #[tokio::test]
+    async fn rm195_scope_denial_audits_structure_without_original_or_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, params, _) = rm195_fixture(&tmp).await;
+        let mut principal = internal_principal();
+        principal.scopes.clear();
+        let response = dispatcher.dispatch_tool_call(&principal, &make_ns_ctx(false), &params, &json!(195)).await;
+        assert_eq!(response["error"]["code"], -32003, "{response}");
+        let rows = read_tool_call_rows(&tmp);
+        assert!(rows.iter().any(|row| row["error_class"] == "insufficient_scope"));
+        let audit = serde_json::to_string(&rows).unwrap();
+        assert!(!audit.contains("alice@acme.com") && !audit.contains("<REDACT:"), "{audit}");
+        assert!(audit.contains("field_count"), "{audit}");
+    }
+
+    #[tokio::test]
+    async fn rm195_handler_receives_original_only_for_exact_sender_and_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, params, authority) = rm195_fixture(&tmp).await;
+        for _ in 0..2 {
+            let response = rm195_dispatch(&dispatcher, &params, authority.clone()).await;
+            assert!(response.get("error").is_none(), "{response}");
+            assert_ne!(response["result"]["isError"], true, "{response}");
+            // The SQL filter returns this row only if the actual handler got the original email.
+            assert!(reply_text(&response).contains("195"), "{response}");
+        }
+        for other in [
+            duduclaw_redaction::UserInputAuthority { principal_id:"user:bob".into(), ..authority.clone() },
+            duduclaw_redaction::UserInputAuthority { conversation_incarnation:"generation-2".into(), ..authority },
+        ] {
+            let response = rm195_dispatch(&dispatcher, &params, other).await;
+            assert_eq!(response["error"]["code"], -32003, "{response}");
+        }
+        assert!(params.to_string().contains("<REDACT:"));
+        let audit = serde_json::to_string(&read_tool_call_rows(&tmp)).unwrap();
+        assert!(!audit.contains("alice@acme.com"), "{audit}");
+    }
+
+    #[tokio::test]
+    async fn rm195_approval_persists_structure_then_approved_dispatch_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, params, authority) = rm195_fixture(&tmp).await;
+        write_acting_agent_toml(&tmp,
+            "[capabilities]\ndb_sources=['crm']\napproval_required_tools=['db_select']\n");
+        let task = tokio::spawn(async move { rm195_dispatch(&dispatcher, &params, authority).await });
+        let broker = duduclaw_gateway::approval::ApprovalBroker::open(tmp.path()).unwrap();
+        let mut filed = None;
+        for _ in 0..400 {
+            if let Some(record) = broker.list_pending(None).await.unwrap().into_iter().next() {
+                filed = Some(record); break;
+            }
+            if task.is_finished() { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let Some(record) = filed else { panic!("no approval: {}", task.await.unwrap()); };
+        assert_eq!(record.payload["arguments"], json!({
+            "array_count":2, "field_count":7, "item_count":2,
+            "scalar_count":0, "string_count":6, "token_count":1,
+        }));
+        assert!(record.payload["action_grant"]["args_digest"].as_str()
+            .is_some_and(|digest| duduclaw_core::google_identity::google_digest_well_formed(digest)));
+        assert!(!record.payload.to_string().contains("<REDACT:"));
+        assert!(!record.payload.to_string().contains("alice@acme.com"));
+        broker.decide(&record.id, true, "test-approver").await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        assert!(reply_text(&response).contains("195"), "{response}");
+        let persisted = broker.get(&record.id).await.unwrap().unwrap();
+        assert!(!persisted.payload.to_string().contains("<REDACT:"));
+        assert!(!persisted.payload.to_string().contains("alice@acme.com"));
     }
 
     // (a) A hallucinated token (well-formed but not in the vault) on a
@@ -5812,6 +5963,9 @@ effect = "forbid"
         "task_status",
         "tasks_block",
         "tasks_claim",
+        // Drafts a question and pauses the caller's own goal; Admin scope and the
+        // active-round gate apply, without a separate [permissions] flag.
+        "goal_ask",
         "tasks_complete",
         "tasks_list",
         "tasks_renew",
@@ -5876,7 +6030,7 @@ effect = "forbid"
             .collect();
         assert_eq!(
             names.len(),
-            286,
+            287,
             "tool count changed — classify the new tool here"
         );
         let all: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
@@ -5896,6 +6050,8 @@ effect = "forbid"
             .filter(|t| !all.contains(**t))
             .collect();
         assert!(stale.is_empty(), "no such tool: {stale:?}");
+        assert_eq!(duduclaw_core::effect_of("goal_ask"), duduclaw_core::ToolEffect::Draft);
+        assert_eq!(crate::mcp_auth::tool_requires_scope("goal_ask"), Some(Scope::Admin));
         for (tool, effect) in [
             ("google_chat_send", duduclaw_core::ToolEffect::Send),
             ("gmail_send_draft", duduclaw_core::ToolEffect::Send),
@@ -6649,4 +6805,6 @@ effect = "forbid"
 
     /// P2-A Q7: the responsibility tools through the real gates.
     mod resp_tests;
+
+    mod goal_ask_tests;
 }

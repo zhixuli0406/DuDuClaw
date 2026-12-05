@@ -300,6 +300,8 @@ mod breaker_wait;
 mod ccr_delivery;
 mod claim_notice;
 mod cli_env;
+#[cfg(test)]
+mod cli_env_narration_tests;
 mod cli_spawn;
 mod context;
 mod delivery;
@@ -309,7 +311,7 @@ mod failure;
 pub(crate) mod failure_notice;
 mod failure_message;
 mod guarded;
-mod history;
+pub(crate) mod history;
 mod health;
 mod inner;
 mod input_guard_gate;

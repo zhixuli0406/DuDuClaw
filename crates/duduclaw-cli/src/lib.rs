@@ -3786,6 +3786,9 @@ enum RedactionCommands {
         /// Redaction profile to load (default: whatever config.toml enables, else `general`).
         #[arg(long)]
         profile: Option<String>,
+        /// Preserve deployed source settings and the master redaction switch.
+        #[arg(long)]
+        as_deployed: bool,
         /// Agent id whose per-agent key + rules apply (default: default agent).
         #[arg(long)]
         agent: Option<String>,
@@ -5764,13 +5767,14 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         Commands::Ops(OpsCommands::Audit(_)) => RemovedSpelling::Audit.exit(),
         Commands::Ops(OpsCommands::Redaction { command }) => match command {
             RedactionCommands::Verify {
+                as_deployed,
                 file,
                 profile,
                 agent,
                 out,
                 tool,
                 args,
-            } => redaction_verify::run(file, profile, agent, out, tool, args).await,
+            } => redaction_verify::run(file, profile, agent, out, tool, args, as_deployed).await,
         },
         Commands::Ops(OpsCommands::Session { command }) => match command {
             SessionCommands::Replay { id, tools } => cmd_session_replay(id, tools).await,
@@ -6601,36 +6605,24 @@ async fn cmd_hook_agent_file_guard(
     agent_id_arg: Option<&str>,
     home_arg: Option<&std::path::Path>,
 ) -> duduclaw_core::error::Result<()> {
-    use std::io::Read;
-
-    let mut buf = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-        // Fail open on I/O error — we'd rather not break the agent over a
-        // transient read problem. Log to stderr for diagnostics.
-        eprintln!("duduclaw hook agent-file-guard: stdin read error: {e}");
-        return Ok(());
-    }
-
-    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(&buf) else {
-        // Malformed envelope: fail open, log for diagnostics.
-        eprintln!("duduclaw hook agent-file-guard: invalid JSON envelope (ignoring)");
-        return Ok(());
+    let envelope = match read_agent_file_guard_envelope(std::io::stdin().lock()) {
+        Ok(envelope) => envelope,
+        Err(reason) => {
+            eprintln!("duduclaw hook agent-file-guard: denied: {reason}");
+            std::process::exit(2);
+        }
     };
 
     // Claude Code PreToolUse envelope shapes:
     //   Write / Edit / MultiEdit / Read → tool_input.file_path
-    //   Bash                            → tool_input.command
+    //   NotebookEdit                    → tool_input.notebook_path
+    //   Bash / PowerShell               → tool_input.command
+    //   Grep / Glob                     → tool_input.path / pattern
     let tool_name = envelope
         .get("tool_name")
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    // `Read` is in the installed matcher and judged by the credential /
-    // private-state read rule in `agent_file_guard_decision`; it must not be
-    // dropped here.
-    if !matches!(tool_name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Read" | "Bash") {
-        return Ok(());
-    }
     let cwd = envelope
         .get("cwd")
         .and_then(|v| v.as_str())
@@ -6657,7 +6649,8 @@ async fn cmd_hook_agent_file_guard(
     let caller = resolve_hook_caller(&home, agent_id_arg);
 
     let Some(decision) = agent_file_guard_decision(tool_name, &envelope, &home, &caller) else {
-        return Ok(());
+        eprintln!("duduclaw hook agent-file-guard: denied: no decision for tool {tool_name:?}");
+        std::process::exit(2);
     };
 
     if let Some(msg) = decision.block_message() {
@@ -6674,6 +6667,80 @@ async fn cmd_hook_agent_file_guard(
     }
 
     Ok(())
+}
+
+fn agent_file_guard_manages(tool: &str) -> bool {
+    matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "PowerShell" | "Grep" | "Glob")
+}
+
+fn validate_agent_file_guard_target(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
+    if tool.trim().is_empty() { return Err("missing or invalid tool_name".into()); }
+    if !agent_file_guard_manages(tool) {
+        return Err(format!("unsupported tool_name {tool:?}; agent-file-guard denies unenumerated tools"));
+    }
+    let input = envelope.get("tool_input").and_then(|v| v.as_object())
+        .ok_or_else(|| "missing or invalid tool_input object".to_string())?;
+    let required: &[&str] = match tool {
+        "Read" | "Write" | "Edit" | "MultiEdit" => &["file_path"],
+        "NotebookEdit" => &["notebook_path"],
+        "Bash" | "PowerShell" => &["command"],
+        "Grep" | "Glob" => &["pattern"],
+        _ => &[],
+    };
+    for field in required {
+        let value = input.get(*field).and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{tool}: missing or invalid {field}"))?;
+        if matches!(*field, "file_path" | "notebook_path" | "command") && value.trim().is_empty() {
+            return Err(format!("{tool}: empty {field}"));
+        }
+    }
+    if matches!(tool, "Grep" | "Glob") && input.get("path").is_some_and(|v| {
+        v.as_str().is_none_or(|s| s.trim().is_empty())
+    }) {
+        return Err(format!("{tool}: invalid path"));
+    }
+    if envelope.get("cwd").is_some_and(|v| {
+        v.as_str().is_none_or(|s| !std::path::Path::new(s).is_absolute())
+    }) {
+        return Err("invalid cwd".into());
+    }
+    Ok(())
+}
+
+fn validate_agent_file_guard_input(tool: &str, envelope: &serde_json::Value) -> Result<(), String> {
+    validate_agent_file_guard_target(tool, envelope)?;
+    let input = &envelope["tool_input"];
+    let required: &[&str] = match tool {
+        "Write" => &["content"],
+        "Edit" => &["old_string", "new_string"],
+        "NotebookEdit" => &["new_source"],
+        _ => &[],
+    };
+    for field in required {
+        if !input.get(*field).is_some_and(|v| v.is_string()) {
+            return Err(format!("{tool}: missing or invalid {field}"));
+        }
+    }
+    if tool == "MultiEdit" && !input.get("edits").and_then(|v| v.as_array()).is_some_and(|edits| {
+        !edits.is_empty() && edits.iter().all(|edit| {
+            edit.get("old_string").is_some_and(|v| v.is_string())
+                && edit.get("new_string").is_some_and(|v| v.is_string())
+        })
+    }) {
+        return Err("MultiEdit: missing or invalid edits".into());
+    }
+    Ok(())
+}
+
+fn read_agent_file_guard_envelope(mut reader: impl std::io::Read) -> Result<serde_json::Value, String> {
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf).map_err(|e| format!("stdin read error: {e}"))?;
+    let envelope: serde_json::Value = serde_json::from_str(&buf)
+        .map_err(|e| format!("invalid JSON envelope: {e}"))?;
+    let tool = envelope.get("tool_name").and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty()).ok_or_else(|| "missing or invalid tool_name".to_string())?;
+    validate_agent_file_guard_input(tool, &envelope)?;
+    Ok(envelope)
 }
 
 /// G1 — the DuDuClaw home this hook guards.
@@ -6715,9 +6782,8 @@ fn is_hook_command(command: &Commands) -> bool {
 }
 
 /// The decision half of [`cmd_hook_agent_file_guard`], free of stdin and
-/// `process::exit` so every stage can be tested per tool. `None` means the
-/// hook has nothing to judge (unrelated tool, missing `file_path` /
-/// `command`) and lets the call through, exactly as before the extraction.
+/// `process::exit` so every stage can be tested per tool. Unknown tools and
+/// invalid managed input are refusals, never absent decisions.
 fn agent_file_guard_decision(
     tool_name: &str,
     envelope: &serde_json::Value,
@@ -6725,6 +6791,13 @@ fn agent_file_guard_decision(
     caller: &duduclaw_core::HookCaller,
 ) -> Option<duduclaw_core::GuardDecision> {
     use std::path::PathBuf;
+    // Resolve the target before payload checks so path locks retain their
+    // specific refusal even when a write's content is missing or malformed.
+    if let Err(reason) = validate_agent_file_guard_target(tool_name, envelope) {
+        return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+            attempted_path: PathBuf::new(), reason,
+        });
+    }
     let home = home.to_path_buf();
     // Claude Code puts the session's working directory in every hook
     // envelope; relative paths are resolved against it (G1 round 2).
@@ -6734,13 +6807,23 @@ fn agent_file_guard_decision(
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
     let decision = match tool_name {
-        "Read" => {
-            let Some(raw) = envelope.pointer("/tool_input/file_path").and_then(|v| v.as_str()) else {
+        "Read" | "Grep" | "Glob" => {
+            let raw = if tool_name == "Read" {
+                envelope.pointer("/tool_input/file_path").and_then(|v| v.as_str())
+            } else {
+                Some(envelope.pointer("/tool_input/path").and_then(|v| v.as_str()).unwrap_or("."))
+            };
+            let Some(raw) = raw else {
                 return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
                     attempted_path: PathBuf::new(), reason: "讀取路徑無法確認".into(),
                 });
             };
             let path = PathBuf::from(raw);
+            if !path.is_absolute() && path.components().next().is_some_and(|p| p.as_os_str().to_string_lossy().starts_with('~')) {
+                return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                    attempted_path: path, reason: "原生讀取工具不展開家目錄路徑".into(),
+                });
+            }
             let path = if path.is_absolute() { path } else {
                 let base = cwd.clone().or_else(|| match caller {
                     duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
@@ -6753,17 +6836,42 @@ fn agent_file_guard_decision(
                 };
                 base.join(path)
             };
-            duduclaw_core::agent_guard::check_credential_read(&path, &home)
+            // Glob can carry a path in its pattern. Judge the directory before
+            // the first wildcard, so ordinary agent-local globs still work.
+            let path = if tool_name == "Glob" {
+                let pattern = envelope.pointer("/tool_input/pattern").and_then(|v| v.as_str()).unwrap();
+                if std::path::Path::new(pattern).components().any(|p| matches!(p, std::path::Component::ParentDir)) {
+                    return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                        attempted_path: path, reason: "搜尋樣式不可跨越上層目錄".into(),
+                    });
+                }
+                let prefix = if let Some(index) = pattern.find(['*', '?', '[', '{']) {
+                    let literal = pattern.get(..index).unwrap();
+                    literal.rfind(['/', '\\']).and_then(|end| literal.get(..=end)).unwrap_or("")
+                } else { pattern };
+                path.join(prefix)
+            } else { path };
+            let decision = duduclaw_core::agent_guard::check_credential_read(&path, &home);
+            if decision.is_allowed() && matches!(tool_name, "Grep" | "Glob") {
+                // Recursive search of an ancestor also exposes private files.
+                match real_pair(&path, &home) {
+                    Some((path, home)) if !duduclaw_core::agent_guard::CREDENTIAL_READ_DIRS.iter()
+                        .any(|dir| home.join(dir).starts_with(&path)) => decision,
+                    _ => duduclaw_core::GuardDecision::BlockedCredentialRead { attempted_path: path },
+                }
+            } else { decision }
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            // NotebookEdit names its target `notebook_path`.
+            // Use the tool's actual target; a decoy file_path must not shadow
+            // NotebookEdit's notebook_path.
+            let target = if tool_name == "NotebookEdit" { "notebook_path" } else { "file_path" };
             let Some(file_path_str) = envelope
-                .pointer("/tool_input/file_path")
-                .or_else(|| envelope.pointer("/tool_input/notebook_path"))
+                .get("tool_input").and_then(|input| input.get(target))
                 .and_then(|v| v.as_str())
             else {
-                // No file_path — nothing to check, fail open.
-                return None;
+                return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                    attempted_path: PathBuf::new(), reason: "缺少寫入路徑".into(),
+                });
             };
             let file_path = match (&cwd, PathBuf::from(file_path_str)) {
                 (Some(c), p) if p.is_relative() => c.join(p),
@@ -6842,14 +6950,33 @@ fn agent_file_guard_decision(
                 }
             }
         }
+        "PowerShell" => {
+            let command = envelope.pointer("/tool_input/command").and_then(|v| v.as_str());
+            let base = cwd.clone().or_else(|| match caller {
+                duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
+                duduclaw_core::HookCaller::Absent => None,
+            });
+            duduclaw_core::agent_guard::check_powershell_command_in(command, &home, base.as_deref())
+        }
         "Bash" => {
             let Some(command) = envelope
                 .pointer("/tool_input/command")
                 .and_then(|v| v.as_str())
             else {
-                return None;
+                return Some(duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+                    attempted_path: PathBuf::new(), reason: "缺少 Bash 指令".into(),
+                });
             };
             let sentinel = duduclaw_core::check_bash_command(command, &home);
+            let sentinel = if sentinel.is_allowed() {
+                let base = cwd.clone().or_else(|| match caller {
+                    duduclaw_core::HookCaller::Agent(id) | duduclaw_core::HookCaller::Untrusted(id) => agent_dir_of(&home, id),
+                    duduclaw_core::HookCaller::Absent => None,
+                });
+                duduclaw_core::agent_guard::check_bash_private_read_in(command, &home, base.as_deref())
+            } else {
+                sentinel
+            };
             if !sentinel.is_allowed() {
                 sentinel
             } else {
@@ -6915,8 +7042,10 @@ fn agent_file_guard_decision(
                 }
             }
         }
-        // Other tool calls (Grep, WebSearch, etc.) are none of our business.
-        _ => return None,
+        _ => duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+            attempted_path: PathBuf::new(),
+            reason: format!("unsupported tool_name {tool_name:?}; agent-file-guard denies unenumerated tools"),
+        },
     };
     Some(decision)
 }
@@ -6941,6 +7070,12 @@ fn content_stages(
     home: &std::path::Path,
     caller: &duduclaw_core::HookCaller,
 ) -> duduclaw_core::GuardDecision {
+    // A path allowed by the scope locks still needs a complete write payload.
+    if let Err(reason) = validate_agent_file_guard_input(tool_name, envelope) {
+        return duduclaw_core::GuardDecision::BlockedUnresolvablePath {
+            attempted_path: file_path.to_path_buf(), reason,
+        };
+    }
     // Stage 1 — location guard (is this agent-structure file allowed to live
     // here at all?).
     let located = duduclaw_core::check_agent_file_write(file_path, home);
@@ -11325,6 +11460,10 @@ pub(crate) async fn scaffold_planned_agent_dir(
         return Err(DuDuClawError::Agent("Invalid planned agent id".into()));
     }
     if let Some(e) = reserved_agent_name_error(&s.name) { return Err(e); }
+    // Import owns seat admission. Refuse before publishing any directory or
+    // file, including when a deleted employee's old directory was moved away.
+    duduclaw_core::employee_incarnation::require_cleanup_complete(home, &s.name)
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
     let agent_dir = home.join("agents").join(&s.name);
     let config = files.get("agent.toml").ok_or_else(|| DuDuClawError::Agent("Missing planned settings".into()))?;
     let config = std::str::from_utf8(config).map_err(|e| DuDuClawError::Agent(e.to_string()))?;
@@ -11396,6 +11535,25 @@ pub(crate) async fn scaffold_planned_agent_dir(
 
 #[cfg(test)]
 mod planned_scaffold_tests {
+    #[tokio::test]
+    async fn import_and_scaffold_refuse_cleanup_pending_before_any_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let scaffold = super::AgentScaffold {
+            name: "pending".into(), display_name: "Pending".into(), role: "worker".into(),
+            reports_to: String::new(), icon: "X".into(), trigger: "@Pending".into(),
+            provider: duduclaw_core::types::RuntimeType::Claude, model_preferred: None, soul_body: None,
+        };
+        let files = super::scaffold_agent_files(&scaffold).unwrap();
+        duduclaw_core::employee_incarnation::mark_cleanup_pending(home.path(), "pending").unwrap();
+        assert!(super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await
+            .unwrap_err().to_string().contains("cleanup pending"));
+        assert!(super::scaffold_agent_dir(home.path(), &scaffold).await
+            .unwrap_err().to_string().contains("cleanup pending"));
+        assert!(!home.path().join("agents/pending").exists());
+        duduclaw_core::employee_incarnation::complete_cleanup(home.path(), "pending").unwrap();
+        assert!(super::scaffold_planned_agent_dir(home.path(), &scaffold, &files).await.is_ok());
+    }
+
     #[tokio::test]
     async fn initial_onboarding_profile_writer_checks_exact_published_text() {
         let home = tempfile::tempdir().unwrap();
@@ -11475,6 +11633,8 @@ pub(crate) async fn scaffold_agent_dir(
     duduclaw_gateway::handlers::config_commit::refuse_odoo_agent_widening_text_edit("", &agent_toml)
         .map_err(DuDuClawError::Agent)?;
     let admission = duduclaw_core::agent_seats::SeatAdmission::acquire_async(home).await
+        .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
+    duduclaw_core::employee_incarnation::require_cleanup_complete(home, &s.name)
         .map_err(|e| DuDuClawError::Agent(e.to_string()))?;
     let cap = duduclaw_gateway::license_runtime::agent_cap_from_disk(home).await;
     match admission.decide(cap.max, 1, None) {
@@ -12218,6 +12378,9 @@ async fn cmd_gdpr_erase(
     // rows are already gone, so the rest must not be skipped); failures are
     // collected and reported together with a non-zero exit at the end.
     let mut failures: Vec<String> = Vec::new();
+    if summary.cleanup_pending {
+        failures.push("已刪除；實體清除尚未完成，稍後會自動重試（下次開啟記憶資料庫或刪除時）".into());
+    }
 
     // R-M3: the person's text must not survive in the review store either —
     // withdraw pending knowledge-review cards that cover an erased row, scrub
@@ -12526,8 +12689,7 @@ async fn cmd_mcp_server() -> duduclaw_core::error::Result<()> {
 
 /// `duduclaw mcp <subcommand>` — refresh-token management (v1.16.0).
 async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::error::Result<()> {
-    use mcp_auth::parse_scopes;
-    use mcp_refresh::{issue_refresh_token, list_tokens, revoke_token};
+    use mcp_refresh::{issue_refresh_token_with_markers, list_tokens, revoke_token_with_markers};
 
     match cmd {
         McpCommands::Init {
@@ -12551,16 +12713,14 @@ async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::err
             scopes,
             external,
         } => {
-            let scope_set = parse_scopes(&scopes).map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!("invalid --scopes: {e}"))
-            })?;
-
-            let (token, meta) = issue_refresh_token(home, &env, &client_id, &scope_set, external)
-                .map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!(
-                    "issue refresh token failed: {e}"
-                ))
-            })?;
+            let (token, meta) = issue_refresh_token_with_markers(
+                home,
+                &env,
+                &client_id,
+                &scopes,
+                external,
+                &crate::ai_session_guard::markers(),
+            )?;
 
             println!();
             eprintln!("Warning: {}", mcp_refresh::STDIO_ONLY_NOTICE);
@@ -12590,9 +12750,7 @@ async fn cmd_mcp(cmd: McpCommands, home: &std::path::Path) -> duduclaw_core::err
         }
 
         McpCommands::RevokeToken { jti } => {
-            let revoked = revoke_token(home, &jti).map_err(|e| {
-                duduclaw_core::error::DuDuClawError::Config(format!("revoke failed: {e}"))
-            })?;
+            let revoked = revoke_token_with_markers(home, &jti, &crate::ai_session_guard::markers())?;
             if revoked {
                 println!("✔ Token {jti} revoked.");
             } else {
@@ -15015,6 +15173,13 @@ mod contract_lock_hook_tests {
             }
             let env = json!({"tool_name": "NotebookEdit", "tool_input": {"notebook_path": path.to_string_lossy()}});
             assert!(blocked(&decide("NotebookEdit", &env, &agent("sales-rep"))), "NotebookEdit {rel:?}");
+            for payload in [json!("x"), json!(null)] {
+                let env = json!({"tool_name": "NotebookEdit", "tool_input": {
+                    "notebook_path": path.to_string_lossy(), "new_source": payload,
+                    "file_path": wiki.join("concepts/decoy.ipynb").to_string_lossy()}});
+                let d = decide("NotebookEdit", &env, &agent("sales-rep"));
+                assert!(blocked(&d), "NotebookEdit {rel:?}: {d:?}");
+            }
             assert!(decide("Write", &file_envelope("Write", &path), &HookCaller::Absent).is_allowed(), "{rel:?}");
         }
         let d = decide("Write", &file_envelope("Write", &wiki.join("auto/sop/x.md")), &agent("sales-rep"));
@@ -15745,6 +15910,174 @@ mod removed_name_hook_tests {
 }
 
 #[cfg(test)]
+mod agent_file_guard_input_tests {
+    use super::*;
+    use serde_json::json;
+    use duduclaw_core::{GuardDecision, HookCaller};
+
+    #[test]
+    fn agent_file_guard_denies_malformed_and_truncated_envelopes() {
+        for input in ["", "{", r#"{"tool_name":"Read","tool_input":{"file_path":"/tmp/a"}"#,
+            "null", "[]", "{}", r#"{"tool_name":42,"tool_input":{}}"#,
+            r#"{"tool_name":"WebSearch","tool_input":null}"#] {
+            assert!(read_agent_file_guard_envelope(input.as_bytes()).is_err(), "{input}");
+        }
+        struct BrokenReader;
+        impl std::io::Read for BrokenReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("fixture stdin failure"))
+            }
+        }
+        assert!(read_agent_file_guard_envelope(BrokenReader).unwrap_err().contains("stdin read error"));
+    }
+
+    #[test]
+    fn agent_file_guard_denies_missing_or_invalid_managed_fields() {
+        let home = tempfile::tempdir().unwrap();
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
+            for input in [json!({}), json!({"file_path":42, "command":null, "pattern":false}),
+                json!({"file_path":"", "command":"", "notebook_path":""})] {
+                let envelope = json!({"tool_name":tool, "tool_input":input});
+                assert!(read_agent_file_guard_envelope(envelope.to_string().as_bytes()).is_err(), "{tool}");
+                let decision = agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Absent).unwrap();
+                assert!(!decision.is_allowed(), "{tool}");
+            }
+        }
+        for (tool, input) in [
+            ("Write", json!({"file_path":"/tmp/a"})),
+            ("Edit", json!({"file_path":"/tmp/a", "old_string":"x"})),
+            ("MultiEdit", json!({"file_path":"/tmp/a", "edits":[{}]})),
+            ("NotebookEdit", json!({"notebook_path":"/tmp/a"})),
+        ] {
+            let envelope = json!({"tool_name":tool, "tool_input":input});
+            assert!(read_agent_file_guard_envelope(envelope.to_string().as_bytes()).is_err());
+            let decision = agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Absent).unwrap();
+            assert!(!decision.is_allowed(), "{tool}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_denies_well_formed_unknown_tools() {
+        for tool in ["FileRead", "ReadFile", "SearchFiles", "WebSearch", "Task", "TodoWrite", "WebFetch",
+            "mcp__example__read", "mcp__example__Read", "Read\n", " Read", "read"] {
+            let envelope = json!({"tool_name":tool,"tool_input":{"query":"Rust"}});
+            let reason = read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap_err();
+            assert!(reason.contains("unsupported tool_name"), "{tool}: {reason}");
+            assert!(reason.contains(&format!("{tool:?}")), "{reason}");
+            let decision = agent_file_guard_decision(tool, &envelope, std::path::Path::new("/tmp/home"),
+                &HookCaller::Absent).unwrap();
+            assert!(!decision.is_allowed(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_handles_every_managed_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("redaction/private.txt");
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
+            let envelope = json!({"tool_name":tool,"tool_input":{
+                "file_path":path,"notebook_path":path,"content":"x","old_string":"a","new_string":"b",
+                "edits":[{"old_string":"a","new_string":"b"}],"new_source":"x",
+                "command":format!("cat '{}'", path.display()),"pattern":"*","path":path
+            }});
+            assert!(agent_file_guard_manages(tool), "{tool}");
+            read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap();
+            assert!(!agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Agent("tester".into()))
+                .unwrap().is_allowed(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_allows_safe_inputs_for_every_managed_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("notes.txt");
+        std::fs::write(&path, "a").unwrap();
+        for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Grep", "Glob"] {
+            let envelope = json!({"tool_name":tool,"cwd":workspace.path(),"tool_input":{
+                "file_path":path,"notebook_path":path,"content":"x","old_string":"a","new_string":"b",
+                "edits":[{"old_string":"a","new_string":"b"}],"new_source":"x",
+                "command":"echo fixture","pattern":"notes.txt","path":workspace.path()
+            }});
+            read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap();
+            let decision = agent_file_guard_decision(tool, &envelope, home.path(), &HookCaller::Absent).unwrap();
+            assert!(decision.is_allowed(), "{tool}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_search_allows_local_globs_but_refuses_private_roots() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        let caller = HookCaller::Agent("tester".into());
+        let envelope = json!({"cwd":cwd, "tool_input":{"pattern":"**/*.rs"}});
+        assert!(agent_file_guard_decision("Glob", &envelope, home.path(), &caller).unwrap().is_allowed());
+        for tool in ["Grep", "Glob"] {
+            let envelope = json!({"cwd":home.path(), "tool_input":{"pattern":"*"}});
+            assert!(!agent_file_guard_decision(tool, &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+        for pattern in [home.path().join("redaction/*.jsonl").display().to_string(),
+            home.path().join("redact*/audit.jsonl").display().to_string(),
+            "../../redaction/*".into()] {
+            let envelope = json!({"cwd":cwd, "tool_input":{"pattern":pattern}});
+            assert!(!agent_file_guard_decision("Glob", &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_protects_redaction_for_read_write_bash_and_search() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        let caller = HookCaller::Agent("tester".into());
+        for file in ["audit.jsonl", "vault.db-wal", "vault.db-shm", "vault.db-journal", "rotation.journal", "future/data"] {
+            let path = home.path().join("redaction").join(file);
+            for tool in ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Grep", "Glob"] {
+                let input = match tool {
+                    "Write" => json!({"file_path":path, "content":"x"}),
+                    "Edit" => json!({"file_path":path, "old_string":"x", "new_string":"y"}),
+                    "MultiEdit" => json!({"file_path":path, "edits":[{"old_string":"x", "new_string":"y"}]}),
+                    "NotebookEdit" => json!({"notebook_path":path, "new_source":"x"}),
+                    "Grep" | "Glob" => json!({"path":path, "pattern":"*"}),
+                    _ => json!({"file_path":path}),
+                };
+                let envelope = json!({"tool_name":tool, "tool_input":input, "cwd":cwd});
+                assert!(!agent_file_guard_decision(tool, &envelope, home.path(), &caller).unwrap().is_allowed(), "{tool} {file}");
+            }
+            let envelope = json!({"tool_name":"Bash", "cwd":cwd,
+                "tool_input":{"command":format!("od ../../redaction/{file}")}});
+            assert!(!agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+        for command in ["od ../../redaction/key[s]/*.key", "od ../../{redaction,agents}/audit.jsonl",
+            "od $DUDUCLAW_HOME/$FILE", "od ${DUDUCLAW_HOME}/vault.d[b]"] {
+            let envelope = json!({"tool_name":"Bash", "cwd":cwd, "tool_input":{"command":command}});
+            assert!(!agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_native_read_tilde_and_hard_link_regressions() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let caller = HookCaller::Agent("tester".into());
+        let literal = outside.path().join("~$budget.xlsx");
+        std::fs::write(&literal, b"fixture").unwrap();
+        let envelope = json!({"tool_input":{"file_path":literal}});
+        assert!(agent_file_guard_decision("Read", &envelope, home.path(), &caller).unwrap().is_allowed());
+        let envelope = json!({"cwd":outside.path(), "tool_input":{"file_path":"~/.duduclaw/redaction/vault.db"}});
+        assert!(matches!(agent_file_guard_decision("Read", &envelope, home.path(), &caller),
+            Some(GuardDecision::BlockedUnresolvablePath { .. })));
+        std::fs::create_dir(home.path().join("redaction")).unwrap();
+        let secret = home.path().join("redaction/audit.jsonl");
+        let alias = outside.path().join("alias.txt");
+        std::fs::write(&secret, b"fixture").unwrap();
+        std::fs::hard_link(&secret, &alias).unwrap();
+        let envelope = json!({"tool_input":{"file_path":alias}});
+        assert!(matches!(agent_file_guard_decision("Read", &envelope, home.path(), &caller),
+            Some(GuardDecision::BlockedCredentialRead { .. })));
+    }
+}
+
+#[cfg(test)]
 mod credential_read_lane_tests {
     use super::*;
 
@@ -15891,3 +16224,19 @@ mod third_party_mcp_tests;
 
 #[cfg(test)]
 mod org_sync_reach_tests;
+
+#[cfg(test)]
+mod removed_redaction_leak_test_tests {
+    use super::*;
+
+    #[test]
+    fn redaction_leak_cli_command_is_removed() {
+        crate::test_support::run_on_big_stack(|| {
+            for prefix in [vec!["duduclaw", "redaction"], vec!["duduclaw", "ops", "redaction"]] {
+                let mut args = prefix;
+                args.extend(["leak-test", "--agent", "hr-a", "--tool", "db_select"]);
+                assert!(Cli::try_parse_from(args).is_err());
+            }
+        });
+    }
+}

@@ -12,6 +12,7 @@ it('offers Google Chat as a bindable channel, explains it, and sends it to the b
   const onBound = vi.fn();
   try {
     renderWithProviders(<BindChannelIdentityDialog userId="u1" onClose={vi.fn()} onBound={onBound} />);
+    expect(screen.getByRole('note')).toHaveTextContent(/After binding.*Group conversations are not included/);
     await userEvent.click(screen.getByRole('combobox'));
     await userEvent.click(await screen.findByRole('option', { name: 'Google Chat' }));
     expect(screen.getByText(/it cannot receive login codes/)).toBeInTheDocument();

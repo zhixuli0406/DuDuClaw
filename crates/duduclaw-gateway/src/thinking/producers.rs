@@ -64,18 +64,19 @@ pub fn parse_codex_thinking(stdout: &str) -> CodexThinking {
     out
 }
 
-/// Report a Codex run after the fact: one block per reasoning item, then the
-/// turn's reasoning tokens (only when non-zero).
+/// Report a completed reasoning item immediately, once its JSONL line arrives.
+pub fn report_codex_reasoning(text: &str, rec: &mut Recorder) {
+    let shown = Some(text).filter(|t| !t.trim().is_empty());
+    let kind = if shown.is_some() {
+        ThinkingKind::Summary
+    } else {
+        ThinkingKind::Omitted
+    };
+    rec.oneshot(kind, shown, None);
+}
+
+/// Supplement live reasoning with the turn's usage only. Never replay summaries.
 pub fn report_codex(thinking: &CodexThinking, rec: &mut Recorder) {
-    for text in &thinking.summaries {
-        let shown = Some(text.as_str()).filter(|t| !t.trim().is_empty());
-        let kind = if shown.is_some() {
-            ThinkingKind::Summary
-        } else {
-            ThinkingKind::Omitted
-        };
-        rec.oneshot(kind, shown, None);
-    }
     if let Some(n) = thinking.reasoning_tokens.filter(|n| *n > 0) {
         rec.turn_usage(n);
     }
@@ -168,6 +169,9 @@ mod tests {
         assert_eq!(t.summaries, ["**Planning** the comparison", ""]);
         assert_eq!(t.reasoning_tokens, Some(64));
         let (mut rec, got) = rig();
+        for text in &t.summaries {
+            report_codex_reasoning(text, &mut rec);
+        }
         report_codex(&t, &mut rec);
         let got = got.lock().unwrap();
         let shape: Vec<(&str, &str, &str)> = got

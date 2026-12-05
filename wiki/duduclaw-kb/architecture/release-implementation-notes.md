@@ -1,5 +1,25 @@
 # Release implementation notes (developer view)
 
+## Unreleased — 成員刪除安全修補（216-P6 / L4-M2）
+
+- 已提交的刪除由 `rescan_registry_after_delete` 先移除 registry 的精確 agent id，重掃失敗也不保留可執行的舊項目；一般 Admin writer 與成員交易刪除共用此規則。
+- `employee_incarnation` 新增獨立、可重複寫入的 `.employee-cleanup-pending/<hex agent id>` 持久化標記，不改既有 SQL schema。刪除前寫入；standing-send、MCP key、加密憑證與 history 清理各自執行、彙整錯誤。全數成功後才移除標記；重送已授權的刪除 RPC 可完成清理。一般 Admin 重試也持有 seat／org 鎖，且不要求已刪除的 registry 項目仍存在。
+- 標記存在或無法檢查時，`StagedAgentDir`、incarnation 建立、CLI scaffold／匯入均拒絕同名建立。成員重試仍檢查原 incarnation、即時身分與 Personal ownership。
+- 成員刪除必須能讀取有效的 self-create 設定；有效但 `enabled=false` 仍允許刪除。缺檔、無法讀取與解析錯誤不變更 profile、名額或 audit。
+- 已執行 `cargo test -p duduclaw-auth cleanup_fence_v186_upgrade_is_additive_durable_and_idempotent`：1 passed、0 failed。gateway／CLI 新增的路由、清理失敗、重試、建立及設定測試依交辦未編譯／執行，交由 Claude 驗證；未執行 cargo fmt、未提交、未更新 CHANGELOG。
+
+## Unreleased — 組織圖 auth 讀取函式（215-P1）
+
+`duduclaw-auth::org_chart` 提供唯讀的 `chart_people`、`personal_owner_map`、`current_avatar_map`、`self_created_set` 與 `people_chain_stubs`。人員投影只有 `id`、`display_name`、`role`、`department`、`manager_id`、`status`、`is_self` 七欄，排除離職者、保留停權者；`is_self` 初始為 false，由通過授權的呼叫端依本人 id 設定。上級 stub 僅含 `id`、`display_name`、`role`，不重複回傳已在可見集合的人；own 範圍傳 depth 1，其餘上級鏈最多 8 層，循環不重複走訪，遇離職或不存在的上級停止。
+
+Personal map 與有效分身 map 都以 AI 名稱對應成員 id；有效分身直接沿用 `current_personal_avatar_member_in`，要求 Active、唯一分身指標、同一 Personal 擁有者與 Owner 綁定。自建集合只讀未刪除的紀錄。資料表缺失、SQL／欄位讀取失敗或人員角色／狀態無法解析時回錯，呼叫端必須拒絕，不能用空集合替代。`org.rs` 更新 v1.85 起分身在所有模式都寫入 Personal 表的註解。
+
+這些函式是內部資料來源，不是成員讀取端點；215-P3 必須先重讀本人身分與部門，套用 215-P2 專用設定 RPC 管理的 scope，設定不可讀時限 own，並依設計補上 Manager 部屬。回應前過濾人員、owner 與 responsible ids，不能把完整 map 直接序列化給成員。本包不新增設定寫入途徑，也不接線 gateway RPC。
+
+實際測試：`cargo test -p duduclaw-auth --lib org_chart_`，6 passed、0 failed、607 filtered out。測試涵蓋七欄序列化、離職排除與停權保留、stub 三欄與可見集合排除、8 層上限與手寫循環、分身條件失效、缺表與損壞欄位的錯誤。編譯有既有依賴與 `otp.rs` 警告，未修改無關檔案。
+
+未驗證：gateway／CLI 編譯、實際 RPC、Admin／Manager／Employee × scope 矩陣、本人金鑰與受保護模式畫面；整合者於 215-P3 執行 `cargo test -p duduclaw-gateway org_chart_rpc`，既有設定包為 `cargo test -p duduclaw-gateway org_chart_settings`。依交辦未執行 cargo fmt、未提交；安全審查併入 215-P3，由 Claude／Daybreak 接手。
+
 > L2 internal. Moved verbatim out of the root `CLAUDE.md` on 2026-10-12 so the
 > always-loaded agent instructions stay short. User-facing release notes are in
 > `CHANGELOG.md`; these notes keep the file paths, function names, audit event
@@ -10,6 +30,171 @@
 > Unreleased block at the top" refer to those blocks. Bodies are unchanged, so
 > some statements describe the state on the day they were written; check the code
 > before relying on them. Newest first.
+
+
+
+## Unreleased — standing mail invalidation (028-P24)
+
+- `approval/standing_send/lifecycle.rs` adds a private `standing_send_lifecycle.db` journal. Immutable creation seals bind the owner's credential epoch, role, binding timestamp/level and employee configuration hash. Immutable invalidation fences and per-state audit/notice events commit separately from `approvals.db`, so a refused consumption transaction cannot roll back an invalidation. The approval ledger mirrors `suspended` / `expired`; restoring old settings never reactivates it. Existing unsealed grants cannot authorize sends.
+- Shared cron, assignment-schedule and autopilot store writers fence before publishing edits, disables or removal, covering dashboard and gateway-backed MCP writes. Profile/policy publication, skill switches/removal/install/adoption/restore and user account/access mutations also fence grants. A failed later mutation may conservatively leave an authorization suspended. Ordinary run counters and natural completion of a one-shot assignment do not renew or invalidate a source.
+- Matching, ActionGrant consumption, native Gmail's final consumed-card check and the existing approval expiry sweep reconcile journal state against live owner/access, credential epoch, employee configuration, policy, source row and skill file. Missing or unreadable invalidation state denies standing authority; owner-card creation can still retain individual confirmation. The normal approval sweep logs a standing-journal failure without disabling unrelated pending approvals.
+- Audit events retain grant, owner, employee, tool, source, host lifecycle actor, state, reason and time; `standing_send_grant_suspended` / `standing_send_grant_expired` are also projected to `security_audit.jsonl` through its existing best-effort API. The owner-only notification outbox survives restart; inactive owners remain pending. Delivery retries use the existing sweep and existing personal-notice transport. `notified` records a transport attempt, not a delivery receipt; `audited` records a security-log projection attempt, while the immutable journal remains the durable audit. No new management RPC or reauthorization UI is included (028-P25/P26).
+- **未執行**：依交辦未執行任何 gateway／CLI cargo 指令、`cargo fmt`、原生平台／provider 活驗或安全審查。新增與既有測試均尚未執行，不能視為編譯或驗收通過。
+- **交接篩選**：`cargo test -p duduclaw-gateway --lib approval::standing_send::lifecycle`；既有比對／消耗相容性：`cargo test -p duduclaw-gateway --lib approval::standing_send`。後續由 Claude 依分工執行。
+
+
+## Unreleased — member self-created AI deletion (216-P6)
+
+- `me.self_create.delete` 現已接線，只限企業版、一般模式、DashboardSession 登入的目前在職 Employee／Manager；本人金鑰、AI／system 身分、停權／離職、未改初始密碼、失效 credential epoch 均拒絕。參數為 `{agent_name, confirm:true}`，成功回 `{deleted:true}`。沒有新增成員封存權限；未知 `me.self_create.*` 方法仍拒絕。
+- 必須同時具備本人尚未刪除的自建紀錄、Personal 所有者為本人、Owner 綁定，且任何使用者都未將它指定為分身。名稱、角色及狀態也在實際 `agent.toml` 檔案鎖內驗證，主員工、已刪除或未知狀態拒絕。總開關關閉或範本關閉不影響既有自建 AI 的刪除。
+- Admin 的 `agents.remove` 對自建 AI 走相同交易入口，要求 `confirm:true` 並重驗目前在職 Admin 與 credential epoch；保留原本 dispatch 的 Personal 身分確認閘。可以清理停權／離職成員留下的 Personal 自建 AI，不要求離職者仍保留 Owner 綁定；仍排除分身。停權／離職本身不自動刪除，AI 保留並繼續佔名額。
+- 鎖序：seat admission → org → authority → profile／lifecycle → users.db IMMEDIATE。profile writer 新增內部 transactional publication 回呼，保留既有驗證與歷史版本寫入；回呼驗證實際序列化的 deleted／freeze 狀態後才發布。`delete_self_created_under` 在交易內重驗操作者與擁有者、寫 `deleted_at`、`self_create.agent_deleted`（user_id 為實際操作者，detail 含 owner_user_id、agent_name）、增加 ACL generation、撤銷 incarnation 並重算名額。降級後公司已超額仍可刪除；刪除不得增加席次，目標不得仍佔席次。
+- 發布、重算或 SQL commit 失敗時，在同一檔案鎖及 lifecycle barrier 內回復原始檔案位元組，資料列與 auth 稽核回滾。成功後共用既有 MCP 金鑰撤銷、加密憑證清除、KB／瀏覽器清理與檔案歷史退休流程。清理或 registry 重載失敗回錯誤，不宣稱全部完成；成員端僅回固定 `self_create_delete_pending`，不洩漏內部錯誤。歷史自建列、Personal 身分與名稱保留，不得重用名稱；list 保留 deleted 狀態，用量排除已刪除列。
+- **實測**：`cargo test -p duduclaw-auth self_create_delete`：4 passed、0 failed，涵蓋目前身分／來源／Owner／分身檢查、名額歸還與歷史名稱拒絕、離職者的 Admin 清理與操作者稽核，以及 audit／publish／recount／deferred-FK commit 失敗補償。
+- **Gateway 精確篩選（未執行）**：`cargo test -p duduclaw-gateway self_create_delete`（確認、刪除授權、關閉總開關、quota、主／分身／共用排除、稽核／commit 失敗及 Admin 清理）；`cargo test -p duduclaw-gateway self_create_member`（五個方法的來源、角色、企業版與未知方法邊界）；既有共用刪除回歸為 `cargo test -p duduclaw-gateway agents_remove_org_store_tests`、`cargo test -p duduclaw-gateway agent_seats_persona_tests`、`cargo test -p duduclaw-gateway mcp_keys_rpc_tests`。
+- **未驗證／限制**：依交辦未編譯或測試 gateway／CLI，未做活體 RPC、跨程序競態、程序崩潰注入與原生平台驗收；安全審查由 Claude／Daybreak 接手（medium）。SQLite 與檔案系統無共同 crash-atomic commit：程序若在檔案替換與 SQL commit 之間中止，可能留下 deleted 檔案與未更新的自建列，需管理員核對修復。若補償本身寫檔失敗，回錯並留伺服器警告，不承諾已回復。未執行 cargo fmt、未提交，CHANGELOG 等頁面交付再更新。
+
+## Unreleased — 組織圖可見範圍設定（215-P2）
+
+`handlers/org_chart_settings_rpc.rs` 新增企業版 Admin 專用的 `org.chart_settings.get/set`，並在 `dispatch_org.rs`、`gates.rs`、`mod.rs` 接線。`[org_chart] member_scope` 接受 `own`、`department`、`company`；可讀的舊設定沒有此鍵時預設 `department`，檔案缺失、讀取失敗、TOML 或欄位格式錯誤時回退 `own`、`valid: false`。get 的 scope 與 hash 取自同一份內容；無法讀取時 hash 為 null。
+
+set 要求 `expected_hash`，經共用設定提交流程保留註解與其他鍵、在檔案鎖內再次驗證 hash 與目前有效 Admin 身分。依 Q16，選擇 `company` 必須帶布林 `acknowledge_risk: true`，重複儲存也要確認；成功後寫入 `org_chart_settings_changed`，記錄操作者、前後範圍與風險確認者／時間。錯誤 TOML 或非 table 區段不覆寫。提供 `org_chart_scope(home)` 給後續合併圖資料包使用；人員投影與 `org.chart` 留在 215-P3，本包尚無使用者可見畫面。
+
+依交辦未執行 gateway／cli cargo、cargo fmt、編譯或活體驗證；未提交、未開子代理。新增測試涵蓋預設、三檔範圍、無效／不可讀設定、過期 hash、風險確認、稽核、非 Admin、身分降權及個人版拒絕，交整合者執行：`cargo test -p duduclaw-gateway org_chart_settings`。前端與七欄位人員隱私投影由後續工作包驗證；安全審查依規劃併入 215-P3。
+
+## Unreleased — 對話卡片歷史參照（S-P2）
+
+- Wave-5 整合：060-P6 的 `scheduled_webchat::deliver_record` 統一寫入 S-P2 `StoredCardRef` 的 `{kind,id}`，共用唯一 `session_messages.card_ref` 欄位；歷史投影統一經 `chat_history_cards` 重查權限，移除舊 employee-notice 直接覆寫 `cards` 的分支。M87-S1 receipt migration 與 S-P2 turn/card migration、雙方測試均保留；本次未編譯、未執行測試或 cargo fmt。
+- `session.rs`：`session_messages.turn_id` 保存 gateway turn，`card_ref` 僅保存 `{kind,id}`；`append_message_with_card_ref` 提供 gateway 助理訊息寫回入口。一般 `append_message` 呼叫維持相容，卡片不進模型 context。
+- `approval/turn_origin.rs::records_for_session` 只查 host origin 索引，排除取消回合，上限 256。`task_store/{schema,tasks}.rs` 新增內部 `source_turn_id`，由執行身分／turn context 在建立時保存；只查 `source_channel=webchat`、相同 source session，上限 100，不把這個欄位開放為 TaskRow 輸入。
+- `chat_attachments.rs` 及 `handlers/chat_sessions_rpc.rs` 帶出 display-only metadata；`chat_history_util.rs` 從相同 turn 或獨立儲存欄位建立候選，每次讀取重新載入身分，以既有 `ApprovalVisibility::may_read` 或 `task_content_visible`（另含 Personal 隱藏閘）過濾。無法讀取任何必要身分、來源或權限資料即省略卡片。沒有從模型文字生成 approval/task 參照；既有 operator-pending artifact 邏輯保留。
+- `web/src/stores/chat-store.ts::historyToMessages` 僅接受 assistant 的合法 `cards`，沿用 S-P1 parser，未知種類丟棄。
+- 舊訊息／舊任務沒有可靠 turn 關聯時不猜測；獨立儲存的 gateway task 寫回參照仍可在來源 session 與權限驗證後還原。`owner_confirm` 尚未存在於本分支，沒有新增替代授權；後續該模組落地時需接上主人可讀判斷。S-P3 卡片元件與 060 寫回呼叫端不屬本包。
+- 未驗證：依交辦不執行 cargo／cargo fmt；`web/node_modules` 不存在，未安裝依賴或執行 Vitest；編譯、實際重載及 B2 安全審查待整合端進行。
+- 目標測試：`cargo test -p duduclaw-gateway --lib chat_history`、`cargo test -p duduclaw-gateway --lib approval::turn_origin`、`cargo test -p duduclaw-gateway --lib session_card_ref_column_migration_idempotent`、`cargo test -p duduclaw-gateway --lib other_users_session_never_returns_cards`；前端在 `web/`：`npx vitest run src/stores/chat-store.test.ts -t historyToMessages`。
+## v1.87 work package 174-P7 — 時間軸紀錄器與完成框對帳（未發版）
+
+- `webchat/turns/timeline.rs`：只從已安裝 sink 的回呼接收出站閘後的事件；說明依 id、思考依 block id 更新，步驟以工具名與深度配對最後一個未結束項目，待辦只留最後一份渲染快照。步驟摘要再次通過 `mask_secretish` 與 `sanitize::mask_text`。不接觸模型原始輸出。
+- `ProgressInbox` 同一把鎖內先記錄、指派 seq，再做佇列合併／丟棄；`finish` 清空佇列但保留對帳資料。Widget 建構時直接停用紀錄。Todo 的首次位置參與 seq，但維持原有 progress frame，不新增 todo frame 欄位。
+- `assistant_done.process` 格式為 `{version:1, agent, items, truncated}`；項目含 `seq/kind/id/started_ts` 與各類選填欄位。共用 `filter_for`：summary 保留閘後內容，status 的思考不帶文字／phase／kind_detail，off 只留 step／todo，Signal 不回。完成時依實際回答員工重新解析顯示上限；非 WebChat 或 widget 不回 process。028-P7 卡片事件及完成框 cards 接線維持。
+- 收到 Redacted 後，沿用既有即時全回合 barrier：清掉所有已記錄思考文字，之後也不再記錄思考文字。上限 200 項、完成框 process JSON 32 KB（項目預留 1 KB 給 envelope）；先移除思考文字，再移除最舊步驟摘要，最後丟最舊完整項目，保留合法 UTF-8 與 JSON，標記 truncated。
+- `timeline_tests.rs` 涵蓋 upsert、step 秒數與摘要遮罩、撤回後更新與淘汰、200 項／32 KB 丟棄順序、各顯示等級、待辦快照、widget 停用、佇列丟失後對帳、實際 frame seq 與完成框形狀。
+
+範圍：本包不新增資料庫欄位或歷史讀取。D3／D7 的預設保存遮蔽摘要與 `[thinking] persist` 由 174-P8 接線：設定可讀且未填時開啟；讀不到、解析失敗、非布林值時關閉，歷史依讀取當下等級與授權過濾。不得把本包的回合記憶體紀錄誤報為已完成歷史保存。
+
+依交辦未執行 gateway／cli cargo、cargo fmt、編譯或測試；未提交。整合者的精確目標命令：
+
+```sh
+cargo test -p duduclaw-gateway webchat::turns::timeline
+```
+
+未驗證：上述 Rust 測試與編譯、真實 WebSocket／CLI 的對帳、widget 隔離與卡片共存、安全審查 B2。P8 的持久化／歷史授權與前端還原尚未在本包實作。
+
+## v1.87 work package 174-P6 — tool loop producer（未發版）
+
+- `thinking/llm_tap.rs`：`ReasoningTap` 在非串流回應、live `complete()` 的 `Done` 及直接 `stream()` 的 `Done`，只針對 `stop == ToolUse` 的 Text parts 呼叫 `thinking::emit_narration(..., "tool_loop")`；最終答案及尚未確定 stop reason 的串流 delta 不產生說明。
+- 同一回應的 ToolCall 各送一個深度 0 的 Step start，參數摘要重用 `summarize_tool_input`，經 sink 的 `mask_secretish`／`sanitize::mask_text` 後轉送。下一次 complete／stream 開始或 tap drop 時送 Step end。無 sink 時不送事件；widget 訪客沿用既有無 sink／WebChat frame 過濾。
+- `runtime/openai_compat.rs` 與 `channel_reply/direct_api.rs` 原已建構此 tap，無須新增建構參數。producer 只讀回應，不改 parts、Reasoning signature、工具參數或 stop reason；原有 live stream 缺 usage 時的估算行為維持。
+- `thinking/llm_tap_tests.rs` 新增假 provider 測試：一段說明＋兩個 start、下一輪兩個 end、drop 收尾、摘要遮罩與 CJK／emoji、完整回應保留（含簽章）、三種呼叫方式的最終答案不產生說明、無 sink 不產生步驟。既有測試保留。
+
+本 worktree 依交辦不執行 gateway／cli cargo、不跑 cargo fmt、不提交；未修改 `duduclaw-llm`。新增及既有 Rust 測試均未執行，未聲稱編譯通過。交整合者執行的精確命令：
+
+```sh
+cargo test -p duduclaw-gateway thinking::llm_tap
+```
+
+尚未驗證：上述測試與編譯、實際 OpenAI 相容／Direct-API 工具回合、widget WebSocket 實際隔離。時間軸紀錄與保存屬 P7／P8；待網頁時間軸交付才更新 CHANGELOG。
+
+
+## Unreleased — MCP／autopilot 通知留痕（165-P5）
+
+接續 P4 已有的心跳、三種員工通知及延後送達接線。補上 autopilot 的 notify／proactive_notify／核准後 frozen action，並依本次交辦將規格另列 P6 的 MCP send_message 一併接入。MCP 由簽章 loopback 交給 gateway 發送及記錄，身分與本輪對話均由 host 驗證，不接受 caller 指定 session。核准在 gateway 實際送出前比對完整參數並單次消耗；原有 egress fence 保留。autopilot 候選 bot 保留 owner，部分送達停止嘗試下一候選。產品文件三語與既有 CHANGELOG 同步擴大涵蓋範圍。
+
+本次要求發送經 gateway，故 gateway 離線時回錯誤、不直接發送；不採原設計的「CLI 先送成功，gateway 離線只警告」。留痕失敗維持 best effort，不改變已完成的發送結果。
+
+依交辦未執行編譯或測試，未跑 cargo fmt、未提交、未自審或開子代理。交整合者執行的精確命令：
+
+```sh
+cargo test -p duduclaw-gateway --lib conversation_ledger::route::tests
+cargo test -p duduclaw-gateway --lib autopilot_engine::outbound_tests
+cargo test -p duduclaw-gateway --lib config_crypto::dm_token_candidate_tests
+cargo test -p duduclaw-gateway --lib conversation_ledger::delivery::tests::employee_categories_exclude_security_health_approvals_and_unknown
+cargo test -p duduclaw-cli --lib mcp::messaging
+cargo test -p duduclaw-cli --lib mcp::egress_gate::dispatch_observation_tests::egress_builtin_local_failures_attest_not_dispatched
+```
+
+新增測試涵蓋：錯誤簽章／身分／peer／body／重放、拒絕 caller identity/session、核准參數綁定與單次消耗、本輪／其他／不同 thread、成功與失敗、設定關閉、清除與接管、Telegram 部分送達、autopilot per-agent bot bucket、CLI 回應簽章、離線無 fallback、核准只在 host scope 傳遞。未驗證：實際執行結果、真實平台、跨程序存取與中斷、保護模式／隔離執行鏈路、安全審查。
+## Unreleased — member self-create creation core (216-P4)
+
+- `member_self_create/create.rs` 提供 Rust 內部入口 `MethodHandler::create_member_employee(params, ctx)`。依序檢查 DashboardSession／非本人金鑰／非系統或 AI 身分、企業版、受保護模式、users.db 目前在職 Employee／Manager 且已改初始密碼、有效總開關、獨立交易速率計數、顯示名稱與 input_guard、公司非付費非團隊範本、開放紀錄與磁碟 revision。名稱由伺服器產生 `sc-`＋8 位隨機十六進位，最多重試五次，排除現存目錄、預設綁定與歷史身分紀錄。回傳固定錯誤碼，不含範本原文、路徑或 `seat_holders`。
+- **P5 接線契約**：本包不註冊 `me.self_create.*` RPC；P5 的 create handler 呼叫上述入口，將成功結果 `{agent_name, display_name}` 包成 response，並在 `self_create_protected_mode` 加 `alternative: "me.isolation.request_personal_employee"`。status／templates／list、方法表、enterprise gate／Dashboard scope 登記仍由 P5 完成。G13 起的拒絕寫 `self_create.refused`（code、template、revision）；前置來源／受保護模式／速率拒絕不寫拒絕稽核，速率失敗的 attempt 保留。
+- `google_signin/avatar.rs` 新增 `AvatarCreation::MemberSelfCreate` 與 `is_self_create()`；`templates_create.rs` 的共用入口在任何 raw overlay 前分流成員建立，只使用 capability 的 policy context。空白員工 writer 明確拒絕此變體。成員 artifact 直接由 P2 `apply`／`verify_final` 產生，不套一般 Admin 建立流程的 runtime／身分覆寫；`reports_to` 只取目前權威 Personal 分身或空字串，department 留空，沿用 P2 的 G1–G9 收窄。
+- `policy/staging.rs` 是唯一成員 `agent.toml` writer，`write_staged` **消耗** `VerifiedAgentToml`，不接受 raw String／bytes。不可自行建構的 `RevisionWriter` 只能在 `company_templates::with_current` 的 revision 鎖回呼中使用；交易內再比對 template id／revision、完整 opening（含 kept permissions／開放證據）與完整 context digest，重新驗證後將私有 content 原樣寫入 create-new 暫存檔、sync、atomic rename。驗證後沒有 overlay，也沒有第二個成員 TOML 寫入分支。
+- 鎖序為 **seat admission → org → template revision → config.toml → users.db IMMEDIATE**。沿用名額與 org 鎖、`StagedAgentDir`、publication marker、disabled-skill rollback；新增一位自建 AI 固定占用一席，不給分身豁免。`UserDb::publish_self_created_under` 在交易內重驗成員、設定、opening、分身，每人計數為本人未刪除紀錄與名額鎖內 live 名稱集合交集；Personal、Owner、自建紀錄、成功稽核與 ACL generation 同交易，最後 `admission.recount_in(&tx, max)` 才提交。
+- 發布或交易失敗時，只清理由本次 marker 證明擁有的目錄，並還原原 org 列與本次新增的 disabled skills；清理失敗回 `self_create_retry` 並記錄伺服器警告。沿用分身建立的既有限制：程序在目錄 rename 與 DB commit 之間中止，仍可能留下占用名額的目錄，需管理員清理。
+- **實測**：`cargo test -p duduclaw-auth self_create_publish`，4 passed、0 failed。首次執行 3 passed、1 failed，原因為測試 fixture 在名額鎖內再呼叫自行取鎖的 bind API；已將 fixture 綁定移到取鎖前，同一 filter 重跑通過。未執行 `cargo fmt`，未變更 CHANGELOG。
+- **待整合者驗證**：`cargo test -p duduclaw-gateway self_create_publish`（9 項：並發與滿額、交易內關閉、範本／opening 改版、rename 後稽核失敗補償、Personal／Owner／分身與團隊／部門授權排除、typed writer／逐位元組一致／驗證後改版、來源與速率稽核順序、raw overlay／空白 writer 拒絕、驗證後 opening 變更）；`cargo test -p duduclaw-gateway --doc member_self_create::policy::VerifiedAgentToml`（raw String 不能成為驗證型別的 compile-fail 範例）。依交辦限制，gateway／CLI 未編譯或測試，活體與跨平台未驗證，安全審查交由交辦者。
+## Unreleased — token consistency scopes (195-P5)
+
+- `duduclaw-redaction/src/config.rs` 新增 `ConsistencyConfig`、`ConsistencyScope`、`OrganizationAck`。`categories=[]`、`scope="employee"`；類別代號限制為 `[A-Z0-9_]{1,32}`、最多 32 項，錯誤型別、未知 scope／鍵值拒絕解析。`organization_ack` 缺漏、欄位不符、空白身分或無效 RFC3339 時間均視為未確認，organization 收窄為 employee。
+- `pipeline.rs::mint_token` 共用文字與欄位流程：`stable = rule.cross_session_stable || categories 包含 category`；非 stable 沿用 conversation salt，stable 依有效範圍選 employee／organization salt。`with_consistency` 每行程最多記一次 `consistency_scope_unacknowledged`，事件不含值、代碼或金鑰。未選類別維持每對話；舊規則 flag 維持原意。切換設定只影響新代碼，舊 vault 列不重寫。
+- `manager.rs` 在已確認公司範圍載入既有 `<home>/redaction/org/token.key`；`vault/key.rs::{initialize_organization,load_organization}` 將公司 root 與 `keys/organization.key` 員工 root 分開。專用 RPC 首次啟用時以 advisory lock／create_new 建立，Unix 0600；執行期不重建遺失金鑰，無效長度、檔案／目錄 symlink 或錯誤 Unix 權限拒絕。公司 root 僅導出 stable HMAC salt，加密仍使用各列員工的 root／key_gen。金鑰內容不進入回應與日誌。
+- `handlers/redaction_consistency_rpc.rs` 新增 Admin-only `redaction.consistency.get`（設定、有效範圍、config hash、風險說明）及 `redaction.consistency.set`。set 收 `{ expected_hash, scope, categories, acknowledge_risk? }`，完整取代子表；每次 organization 儲存都要求確認，`organization_ack={by,at}` 僅由伺服器寫入。入口及 CAS／config lock 內均重驗目前 Admin；key／manager 建立失敗不發布設定。成功後替換 live manager，記錄 `redaction_consistency_changed`。
+- `config_commit.rs::commit_redaction_consistency_table` 的例外只能改這個子表，其餘設定及確認閘維持。一般 `config_commit`（含 local、boot adapter）、原始編輯器、`system.update_config`、`redaction.update` 拒絕新增／變更／刪除 consistency；JSON patch 的 nested／dotted／null 形式也拒絕。整份 TOML 的無關設定修改可原樣保留該子表。
+- `vault/store.rs::matching_rows` 統一 lookup、receipt、reveal-counter 選列：多列只接受全部都是 organization、cross-session、無 session，且 category／restore_scope 相同；允許不同員工、rule_id、加密 root 及原文格式。排序沿用精確員工／session 優先，再依 created_at 降冪、agent_id／session_id 排序。receipt 綁定全部有序列的密文與 metadata，完全不解密、不載入金鑰；新增、刪除、替換任一列即改變 receipt，reveal counter 不影響。混合範圍、權限衝突、錯誤世代拒絕；receipt 另拒絕到期／超過 64 KiB 密文的列。每個 token 最多接受 1024 列，超量失敗關閉。既有一般還原不套用 receipt 的密文大小限制。
+- 實測：`cargo test -p duduclaw-redaction config`：17 passed；`cargo test -p duduclaw-redaction pipeline::tests::cross_session`：6 passed（16 組 scope／ack／rule／category 條件、跨員工還原與 receipt、未確認事件每行程一次）；`cargo test -p duduclaw-redaction vault`：42 unit + 1 integration passed。均 0 failed。
+- Gateway 精確篩選：`cargo test -p duduclaw-gateway redaction_consistency`，涵蓋專用 RPC、角色與偽造確認紀錄、CAS、損壞金鑰、generic RPC／raw／config commit 拒絕及 boot poison。**未執行**：依交辦不編譯／測試 gateway 或 CLI；RPC 活測、多 gateway 行程寫入競態及 Windows／Linux 原生驗收留給整合者。未做自審或安全審查，未提交。設定 UI 不屬本包，CHANGELOG 等 UI 交付再更新；三語 `55-data-sources.md` 已同步本包 API 與行為。
+
+## Unreleased — member self-create Admin RPCs (216-P3)
+
+- `handlers/self_create_admin_rpc.rs` 實作 `templates.self_create.{get,set_settings,preview,open,close}`，全部只限企業版、目前在職 Admin，且必須能讀取 users.db。`dispatch_core.rs` 明列五個方法並要求 Admin；`gates.rs` 明列企業版限制；`dashboard_scope.rs` 將整個 `templates.self_create` 命名空間的角色下限設為 Admin，未知方法不放行。
+- `member_self_create/settings.rs` 每次讀取磁碟設定：`[member_self_create] enabled=false`、`per_member_limit=1`、`hourly_create_limit=3`、`account_pool=[]`。兩個上限只接受 1～20；帳號 id 必須存在於 `[[accounts]]`。缺少整份檔案、無法解析、錯誤型別、未知設定鍵或無效帳號一律 `valid=false, enabled=false`。空帳號池代表全公司帳號；沿用 rotator 的優先使用語意，不是隔離邊界。
+- `set_settings` 以 `expected_hash` 與共用 `commit_table_locked_with_guard` 做 CAS／檔案鎖及保留原設定格式的寫入，鎖內重驗 Admin。開啟、調高人數／速率、擴大帳號池需要 `acknowledge_risk:true`；關閉及收窄免確認。回傳實際序列化內容的 hash，經 `security_autopilot::audit_and_emit` 記錄 `member_self_create_settings_changed`，放寬含 `acknowledged_by`／`acknowledged_at`。`get`／`preview` 與未確認錯誤提供風險說明。
+- `preview`／`open` 共用 P2 `assess`，拒絕付費、團隊、空工具清單與無效保留權限。`company_templates::with_current` 與範本更新共用逐檔 advisory lock；`open` 在鎖內讀取範本、比對正整數 revision、評估後寫開放紀錄。Auth 的 `open_template_acknowledged`／`close_template_as_admin` 在 IMMEDIATE 交易重驗在職 Admin，開放／關閉、auth 稽核與 ACL generation 同筆提交；開放稽核含確認者與時間。
+- `get` 顯示目前 revision 與 `open`／`lapsed`／`invalid`；無法讀取範本或無效開放列絕不回 `open`。`opening_keys` 只供 Admin 診斷無效列，授權仍須使用會過濾未知權限的 `openings`。用量只計未刪除的自建紀錄與 live registry 名稱交集，封存仍在 registry 中；registry 掃描採 500 ms 逾時，錯誤回拒絕。
+- Auth 實測：`cargo test -p duduclaw-auth self_create`，9 passed、0 failed（含新增 2 項交易測試）。Gateway 交整合者執行：`cargo test -p duduclaw-gateway self_create_admin`，涵蓋設定確認／收窄／CAS／稽核、失敗關閉、帳號池與上限、開放評估／改版失效／關閉、無效開放紀錄及企業版／目前角色限制。
+- **未驗證**：依交辦未編譯或測試 gateway／cli，未執行活體 RPC、跨程序競態或安全審查。P4～P6 的建立及成員入口不屬本包；設定清單發布留待發版流程，不在本包執行。
+## Unreleased — canvas CSS sanitizer module (189-P1)
+
+- `crates/duduclaw-gateway/src/canvas_css.rs` 提供純函式 `sanitize_stylesheet(css) -> (String, CssReport)` 與 `sanitize_declarations(decls) -> (String, CssReport)`。gateway 直接依賴 lockfile 既有的 `cssparser 0.37.0`；沒有新增 crate 或更新其他版本。
+- 先檢查輸入最多 256 KiB、括號深度最多 16 層、字串／註解／區塊完整閉合，再以 cssparser 逐 token 解析。來源切片只用於偵測跳脫，輸出全部重新序列化；註解不輸出，值 token 之間加入空白以免重新黏成函式或識別字。語法錯誤、未知 token、反斜線與可能結束 HTML style 元素的 `<` 不會進入輸出。整份輸入的詞法錯誤回傳空字串；合法結構中的不支援規則／宣告則單獨移除。
+- 屬性採明列白名單，包含文字、盒模型、flex／grid、清單及表格；不以名稱前綴放行未列出的屬性。`position` 只收 `static`／`relative`，`display` 只收列出的顯示方式。函式只收明列的漸層與顏色函式；`url()`（包含 `url(#id)`）、`var()`、`expression()`、`attr()`、`env()`、`image-set()` 與其他函式均移除，`list-style` 不收任何函式。依這份函式白名單，`calc()`、`repeat()`、`minmax()` 也不保留。一般屬性值驗證的是安全 token 子集，不代替瀏覽器的完整逐屬性語意驗證。
+- 選擇器逐項限制，所有輸出以 `.ddc-canvas` 為範圍；`html`／`body`／`:root` 改寫為容器，已有前綴不重複加入。容器本身的 `+`／`~` 兄弟選擇器拒絕，避免前綴後仍選到宿主元素。拒絕屬性選擇器、偽元素、未列出的偽類與 CSS nesting；`:not()` 只收一個非函式簡單選擇器，nth 係數絕對值上限 1,000,000。
+- 唯一允許的 at-rule 是一層 `@media`，條件限 screen／print、prefers-color-scheme 的 light／dark、min-width／max-width 的非負 px／em；支援逗號及 `and`。輸出最多 32 KiB、500 條規則（含 media 包裝）；超額內容以完整宣告／規則為單位移除，不截斷 token，仍保留後續放得下的內容。
+- `CssReport` 提供 `rules_kept`、按 `CssDropReason` 分組的 `rules_dropped`／`declarations_dropped`。固定原因為 Url、Import、FontFace、OtherAtRule、Property、Selector、OverLimit、Syntax、Value；不回顯輸入。拒絕整個包裝規則只計一次，不另算未走訪的子項；輸入整體拒絕也計一次；清空的規則以 Syntax 計數。P2 可將同一份宣告報告分別彙整到 stylesheet 與 inline 欄位。
+- **尚未接線**：本包不改 `canvas.rs`，現有 inline style／SVG 外連缺口尚未由此包關閉。P2 須接入 style 抽取、共用宣告清理、SVG fill／stroke 專用顏色及本地片段驗證、HTML 組合與 `SanitizeReport`；SVG 的 `url(#id)` 例外不可套用到一般 CSS。P3 才將移除結果寫入工具文字。本包不宣告使用者可見行為已改變，也不更新 CHANGELOG。
+- 測試寫在 `canvas_css::tests`：全部屬性／display 白名單、允許函式與選擇器、每種拒絕項、作用範圍、media、移除原因、32 KiB／500 條／輸入與深度上限、Unicode、截斷語料與 512 組固定種子混合 token，並檢查輸出重餵冪等。**未執行編譯／Rust 測試**（交辦禁止）；交辦者驗收指令為 `cargo test -p duduclaw-gateway canvas_css`，`cargo deny`／`cargo audit` 與安全審查亦待交辦者執行。
+## Unreleased — quoted-message foundation and LINE (165-P8)
+
+- 變更範圍：`channel_sender.rs` 三平台收據；`googlechat.rs` 的分段收據與 PATCH／POST 對照；`whatsapp.rs` 的成功回覆對照；`channel_reply/{inner,guarded,ccr_delivery}.rs` 的入站 task-local 與 assistant 列 id；`conversation_ledger/quote.rs` 的本地查詢及對照寫入；`channel_format.rs` 的不可信資料框架；`line.rs` 與 `line/ingress{,/delivery}.rs` 的一般引用及收據。
+- LINE 在既有審批動詞與命令處理之後才補引用區塊；沒有引用時輸入逐位元組不變。入站對照只記已進回覆管線且成功儲存的列。成功送出的 LINE answer 收據連到實際儲存列，思考 footer 排除。新 task-local 回覆包裝保留 boxed future，避免增加大型管線的 stack 複製。
+- 新測試涵蓋三平台解析／缺 id、預設方法保留 context 與錯誤、同對話精確比對／碰撞、隱藏／撤回／清除／pending／stuck clear、入站與通知封套、驗證碼、停寫後仍可讀既有對照、資料跳脫與 CJK 位元組上限、LINE payload 與 answer／footer 收據分離。
+- **未執行** gateway／CLI 編譯與測試（依交辦禁止）；未跑 `cargo fmt`、未提交。已重讀變更函式並掃描相關 struct literals／enum matches（含測試）。建議交辦者執行：`cargo test -p duduclaw-gateway --lib conversation_ledger::quote`、`cargo test -p duduclaw-gateway --lib channel_sender`、`cargo test -p duduclaw-gateway --lib line::`、`cargo test -p duduclaw-gateway --lib whatsapp::`、`cargo test -p duduclaw-gateway --lib googlechat::`。審批卡既有 WP1.6、CCR 交付與 future size 回歸、真實平台／部分送達／並行清除由交辦者驗證。
+- P8 基礎已提供通知引用所需欄位；cron／reminder 等留痕呼叫端屬後續整合。WhatsApp／Google Chat 尚未實作引用解析，不宣稱兩者引用支援已交付。LINE 此包已接一般引用，因此 CHANGELOG 僅加一行 LINE 使用者行為。
+
+## Unreleased — member self-create persistence (216-P1 / M87-U1)
+
+- `crates/duduclaw-auth/src/self_create.rs` 新增 `member_template_openings`、`member_self_created_agents`、`member_self_create_attempts` 與兩個索引。具名 `migrate` 使用 IMMEDIATE 交易、`IF NOT EXISTS`，在 `db.rs` 既有遷移區塊末尾呼叫（位於 department grants 之後）；不改既有欄位、不重建表。
+- `UserDb::open_template(actor, key, revision, kept_permissions)` 以不含 `company:` 的公司範本 key 保存開放 revision；`close_template` 關閉開放。讀取 `openings()`／`openings_in(conn)` 時，未知權限、非字串陣列或無法解析的 JSON 讓整列無效；SQL 讀取錯誤直接回錯。revision 與目前磁碟版本的比對由 P3／P4 呼叫端負責，讀取不會自行改寫開放紀錄。
+- `record_attempt(user, now)` 每次先清理所有使用者嚴格早於 24 小時前的嘗試，再插入並回傳本人最近一小時的次數（含整點邊界與本次，未來時間紀錄也計入以保守處理時鐘回撥）。必須在建立前獨立提交，失敗的建立不可退還速率額度。負 Unix 秒拒絕。
+- `self_created_for(owner)`／`self_created_for_in(conn, owner)` 包含已刪除紀錄供歷史查詢；計數時由 P4 排除 `deleted_at` 非空列並在名額鎖內與 live 名稱集合相交。封存仍計數，分身不寫入這張表。
+- `record_self_created_in(tx, record, reports_to)` 供 P4 在同一筆 IMMEDIATE 交易內完成 Personal、Owner、自建紀錄與名額重算。此函式不自行提交，錯誤時呼叫端必須回滾整筆交易。`mark_deleted(owner, agent)` 是儲存層輔助函式，只改指定擁有者本人尚未刪除的列，重複刪除不覆寫時間；P6 的成員／管理員實際刪除改用 `delete_self_created_under`，詳見本文件 216-P6 段落。
+- 開放、關閉、建立與刪除在同一交易內寫 `auth_audit_log` 並增加 ACL generation；嘗試只寫入嘗試表，避免每次呼叫都增長稽核表或使 ACL 快取失效。拒絕原因事件 `self_create.refused` 留給知道失敗原因的 handler。稽核失敗會使相關操作整筆回滾。儲存 API 不代替 actor 授權、範本來源／付費／團隊檢查、revision 重驗、policy 驗證或名額鎖；P3 須補齊開放事件的強制關閉清單與風險確認資訊。
+- **設定整合契約（P3）**：`[member_self_create] enabled = false`、`per_member_limit = 1`、`hourly_create_limit = 3`、`account_pool = []`（全公司帳號池偏好）。兩個數值只允許 1～20，讀取失敗或格式錯誤須關閉功能。此包未新增設定解析或 RPC。
+- 升級三張表為空；降回 v1.86 時舊版忽略新表，自建 AI 保留既有 Personal／Owner 關係，成員自建入口與刪除功能消失。
+- 目標測試：`cargo test -p duduclaw-auth self_create_`，2026-12-02 實跑 7 passed、0 failed。涵蓋遷移重跑與舊 users 全欄保留、未知權限整列無效、revision 更新、計數與清理邊界、擁有者限定刪除、稽核失敗回滾、缺表拒絕。gateway／CLI 編譯、整合與活體驗證由交辦者執行；本包沒有 gateway 程式變更，既有 policy 回歸指令為 `cargo test -p duduclaw-gateway member_self_create::policy`。
+
+## Unreleased — member self-create policy (216-P2)
+
+- `crates/duduclaw-gateway/src/member_self_create/policy.rs` 提供無 I/O 的 `assess`、`apply`、`verify_final`。`assess` 接收 `CompanyTemplate` 與開放紀錄的 `kept_permissions`，同時檢查付費／團隊來源、非空工具清單與設定格式；需要預覽管理員設定的月上限時使用 `assess_with_monthly_limit`。錯誤只含固定代碼，不含範本原文。
+- `PolicyContext` 的範本、正數 `opening_revision`、保留權限、分身與帳號池必須由伺服器在交易內提供。`apply` 接收尚未覆寫的投影 TOML table，要求它與該範本一致，再寫入名稱、顯示名稱、`@顯示名稱` 觸發詞、specialist、分身上級與空部門。未知保留權限、格式錯誤與會被寬鬆解析丟棄的值一律拒絕；缺省的一般權限明確寫成 false。
+- Admin-only／組織權限欄位直接遍歷 core `org_field_guard::AGENT_SECURITY_KEYS` 與 `AGENT_ORG_FIELDS`，逐項強制安全值或拒絕；未明確處理的欄位只要出現就拒絕，包括 `prompt.reply_language`、`memory.language`。`prompt.cli_bare_mode` 強制為 false，並列在 assessment 的 `forced_off`；這份清單由共用欄位規則加上既有 `BASELINE_FORCED_OFF` 產生。Admin 工具由 core 的 `mcp_tool_defs::tools()`（CLI tools_def 的共用定義）逐項呼叫 CLI 的 `tool_requires_scope` 計算；關閉權限對應工具使用同一份公開的 `mcp_dispatch::PERMISSION_GATED_TOOLS`。新增拒絕項目使用完整 `mcp__duduclaw__<tool>` 名稱，保留範本原有拒絕項目；`allow` 不會移除拒絕。
+- 規格確認：`native_sandbox = true` 與 `scoped_tools` 屬於縮限，繼續保留範本值；此次不改既有縮限邏輯。
+- 月上限取範本與管理員設定較小的非零值；設定缺省由呼叫端傳入 `DEFAULT_MONTHLY_LIMIT_CENTS = 1000`，0 代表不另加上限。範本既有 `hard_stop`、警告門檻與每日上限保留；整段預算缺省時補 `hard_stop = true` 與 80% 警告門檻。帳號池仍是既有 rotator 的偏好，不是嚴格隔離。
+- **後續建立流程接法**：先 `apply(template.agent_toml.parse()?, &ctx)`，序列化後把 owned String 傳給 `verify_final(text, &ctx)`。它在解析前套用公司範本同一個 `MAX_TEXT = 100_000` 位元組上限，重新解析並比對完整預期設定，拒絕 `[channels]`／`[odoo]`／`[google]`／`[isolation]`、組織位置竄改、擴大工具／預算或刪除原有規則。成功回傳 `VerifiedAgentToml`，私有欄位持有原文字串、原文 SHA-256、範本 id／revision、opening revision，以及全部受信任 context 的 SHA-256；僅提供唯讀 accessor，不提供一般建構或反序列化入口。後續 staging writer 必須只接收此型別，在驗證時持有的同一個版本鎖下原樣寫入 `content()`，再以 atomic rename 生效；不得在驗證後套用 overlay 或重新序列化。摘要不取代授權或版本鎖。需要 runtime 對齊時，必須先明確設計受信任的對齊輸入，不可在驗證後改檔。
+- 本包沒有接入 RPC 或建立流程。後續包仍須處理登入來源、企業版、功能開關、revision、名稱安全掃描、目前分身的交易內重驗、名額鎖、速率與稽核。純函式的範本 metadata 也必須來自已驗證的公司範本儲存層。
+- 測試在 `member_self_create/policy/tests.rs`：餐廳範本投影、強制關閉、保留權限交集、Admin 全工具涵蓋與逐項刪除拒絕測試、格式錯誤、最終檔竄改、預算、帳號池、Unicode 與純函式穩定性。216-P2sec 新增 bare mode 投影／重新啟用拒絕、共用 Admin-only／組織欄位逐項覆蓋、原文字節與摘要、範本／opening revision 與所有 context 輸入綁定，以及 100 KB 邊界／UTF-8 位元組計數測試。
+- **未驗證**：依交辦限制，本包未編譯或執行 gateway／cli 測試，也未做活體建立。由整合者執行：`cargo test -p duduclaw-gateway member_self_create::policy`；共用 CLI 清單回歸：`cargo test -p duduclaw-cli permission_mapping_is_exact`、`cargo test -p duduclaw-cli every_tool_is_classified_for_the_permission_gate`。安全審查由交辦者安排。
 
 ## v1.84.0 (unreleased): engine fallback rule, memory language and scope, Google Chat decisions, input-guard trust, licence sync, ONNX source
 
@@ -196,3 +381,12 @@ Not yet verified on a live gateway with real channels. No release version is ass
 - **Gemini CLI runtime deprecation (R1, 2026-10)**: runtime id `gemini` (binary `gemini`, npm `@google/gemini-cli`) is deprecated in v1.67.0 and scheduled for removal in v1.75.0 (moved from v1.69.0 to v1.70.0, then on 2026-10-06 to v1.71.0 and on 2026-10-07 to v1.72.0 and on 2026-10-09 to v1.73.0 and on 2026-10-13 to v1.74.0 and on 2026-10-16 to v1.75.0 because the real-key re-verification of Antigravity after v1.69.1 has not been done); the replacement is the Antigravity runtime (`antigravity` / `agy`). The facts are Google's: individual free / AI Pro / AI Ultra accounts left Gemini CLI on 2026-06-18, API-key and enterprise users and the CLI's maintenance are unaffected. `RuntimeSpec.deprecation` in `runtime_catalog.rs` is the single source of the versions; `provider`/`fallback`/`utility_provider`/`judge_provider`/team-role `runtime`/Discovery attempt runtime set to `gemini` still parse and run unchanged, with a `warn!` once per process on read (never on `RuntimeType::parse`, which write paths and the CLI also call) and a `runtime_provider_deprecated` audit event when written via `agents.create`/`agents.update`. The auto-align-runtime-to-model step no longer writes a deprecated runtime (it skips and says why; it does not retarget to Antigravity, whose `--model` takes display names). The dashboard stops offering Gemini (a saved value shows labelled 已棄用), adds the previously missing Antigravity option to the agent edit page's runtime picker, and the wizard default moved from Gemini to Antigravity; `runtime.detect` rows carry `deprecated`/`replacement`/`remove_in` and `duduclaw doctor` lists agents on a deprecated runtime. The **Gemini API provider** (`generateContent`, `GEMINI_API_KEY`, `gemini` provider accounts) is NOT deprecated; the Docker image keeps `@google/gemini-cli` and the `~/.gemini` volume (agy stores settings there too). Removal moved to v1.70.0 because the verification of Antigravity API-key mode with a real Gemini key found that an Antigravity employee at the default permission level has its platform tool calls refused by the Antigravity CLI itself (fixed in the Unreleased block at the top; the removal still waits for a repeat verification after it ships). Migration: `docs/guides/deprecations.md`.
 - **`computer_*` MCP tools work (2026-10)**: until now the seven `computer_*` tools were placeholders (the session registry lived in the gateway, the tools in the separate `duduclaw mcp-server` process). They now drive gateway-owned sessions (`duduclaw-gateway/src/computer_use_sessions/`) through the signed loopback route `POST /api/internal/computer-use` (MCP client `duduclaw-cli/src/mcp/computer_use_client.rs`), and an eighth tool `computer_navigate(url)` opens pages in the kiosk browser, which has no address bar. Network is off unless `agent.toml [capabilities.computer_use_config] allowed_domains` names exact hosts; the gateway resolves and pins them at session start and the container's `domain-filter.sh` `ALLOWED_IPS` mode allows only TCP 443 to them, no DNS. The tools are the only computer-use path: the chat-triggered gateway loop (Anthropic `computer_20251124` tool) and native host-desktop mode are removed (neither could complete a session in any released build); a keyword message takes the normal reply path, computer use reads no Anthropic key, `computer_use_mode = "native"` is refused with `native_unsupported` and flagged by `duduclaw doctor`. Same change set: the MCP approval gate resolves the acting agent (`acting_gate_agent` in `duduclaw-cli/src/mcp_dispatch.rs`), so `approval_required_tools` / `irreversible_tools` / `maybe_irreversible_tools` are enforced for per-agent MCP calls for the first time (previously looked up under the literal `gateway-internal`), the redaction vault for those calls is keyed by that agent, and non-install approvals are filed as `mcp_call` with tool-call wording; `tool_calls.jsonl` records `computer_type` as a character count and `computer_navigate` as host + path length. Review fixes in the same set: one outbound address classifier `duduclaw_core::net_addr::is_public_ip` for every SSRF gate (security fix for released versions: the web check let IPv4-mapped/NAT64/6to4 forms and CGNAT/documentation/multicast/reserved ranges through, e.g. `[::ffff:127.0.0.1]`), `no-new-privileges` on every computer-use container, explicit `--network bridge` for pinned sessions, loopback limited to 127.0.0.1/::1 with 127.0.0.11 rejected, Chromium managed policy, isolated-world helper JS, URL on stdin, root-only screenshot dir. Tool count 243 → 249. Live-verified: a real model (Claude Sonnet 5.5 via the real MCP server) completed start → navigate → read → click → recognise off-list error → stop; allowlisted page opened and screenshotted, URL refusals (unlisted host, look-alike host, `http://`, non-443 port, userinfo, `file://`), in-container DNS/egress confined to the pinned host, off-list link shows the browser's DNS error page, container removed at stop. Not yet exercised: a session started from inside a gateway-spawned turn on a real channel, the chat-channel confirmation with a real channel (WebChat may not deliver it), the image workflow on GitHub Actions, amd64 hosts and native Linux Docker Engine (only Docker Desktop on macOS arm64), a real download being blocked, WSL2/Windows. Guide: `docs/features/08-browser-automation.md`.
 - **Removed-name reservation (2026-10)**: `duduclaw-core/src/agent_trash.rs` — an AI caller (every MCP caller; CLI scaffold when the agent identity env is present) cannot `create_agent` a name with a `agents/_trash/` entry, a dangling `org.toml` record or an unlistable trash; the `agent-file-guard` hook also blocks AI writes under `agents/_trash/` and Bash `duduclaw agent create <reserved>`; audit `agent_name_reserved` / `agent_removed`; HTTP `create_agent`/`agent_remove` with a non-internal key now act as that key's client id. Also: `duduclaw-llm` MCP HTTP client accepts plain `http://` only for host exactly `localhost` / `127.0.0.0/8` / `::1` (was a prefix test), and the Odoo URL check parses URLs and refuses userinfo.
+
+
+## Unreleased — Google Chat quotes (165-P10)
+
+- `googlechat/quote.rs` 在 prompt 組合時解析；快照／本機對照／GET 都先驗證完整 name、space、thread 與路由後 session。沿用 `PreparedPrompt` 與共享不可信引用編碼器，跳脫一次，不寫可信通知或額外使用者列。
+- Google Chat 入站、一般回覆及主動送出的內部收據 key 改用 JSON `[service_account_email, resource_name]`，避免相同 space 內不同 app 或共用 app／專用 app 互讀；平台 API、placeholder 與群組緩衝仍用原始 resource name。舊版未綁 app 收據不回填，精確 session 查詢包含 agent bucket。
+- 已知但不可見／撤回／等待交付／已清除的列不走 GET；無對照快照／GET 要求標準 HUMAN sender、相同 thread 和不早於 session 建立時間的 createTime。bot 無本機 app 收據無法證明身分，回固定不可取得句。服務帳號讀不到或 email 改變也不取遠端。
+- GET 使用既有 api_base 與明確禁止重新導向的 client；OAuth、headers 與串流本文合計 5 秒，本文最多 256 KiB，每次 prompt 至多一次。隱藏連結代碼與驗證碼，本文經編碼器限制為 2000 位元組。
+- 未執行 gateway／cli cargo（交辦禁止）。待 Claude 在沙箱外執行：`cargo test -p duduclaw-gateway --lib googlechat::quote`；受影響回歸 filters：`conversation_ledger::quote`、`channel_sender`、`googlechat::`。真實 Google Chat 引用、快照欄位存在與平台認證行為尚未驗證。

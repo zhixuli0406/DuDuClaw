@@ -70,8 +70,8 @@ pub const MAX_RESULT_CHARS: usize = 3500;
 /// tasks (MCP + dashboard RPC); delivery clamps legacy longer names anyway.
 pub const MAX_NAME_CHARS: usize = 80;
 
-/// Hard cap (chars) on the whole composed message (`⏰ [name] result` plus the
-/// truncation marker), whatever the name length.
+/// Hard cap (chars) for legacy untyped deliveries, including the truncation
+/// marker. Typed notice envelopes bound the payload before serialization.
 pub const MAX_BODY_CHARS: usize = MAX_RESULT_CHARS + MAX_NAME_CHARS + 16;
 
 const TRUNCATED_MARKER: &str = "\n[…truncated]";
@@ -493,12 +493,57 @@ pub fn clamp_body(body: &str) -> String {
     format!("{}{TRUNCATED_MARKER}", duduclaw_core::truncate_chars(body, keep))
 }
 
-/// `⏰ [<name>] <result>`: result bounded, name shortened to
-/// [`MAX_NAME_CHARS`] and the whole body clamped, so a legacy over-long name
-/// cannot bloat the session.
-pub fn format_body(name: &str, result: &str) -> String {
-    let name = duduclaw_core::truncate_chars(name, MAX_NAME_CHARS);
-    clamp_body(&format!("⏰ [{name}] {}", bound(result)))
+/// Build the bounded RM-124 schedule payload using the shared data envelope.
+/// Bound before escaping; never truncate an already serialized envelope.
+pub fn format_body(name: &str, result: &str, agent: &str) -> String {
+    crate::session_notice::format_notice(
+        crate::session_notice::NoticeKind::ScheduledResult, "cron", name, agent,
+        &chrono::Utc::now().to_rfc3339(), &bound(result),
+    )
+}
+
+pub async fn deliver_scheduled(home: &Path, agent: &str, target: &str, name: &str, result: &str) -> Result<(), String> {
+    verify_delivery(home, agent, target)?;
+    let body = {
+        let (name, result) = redact_notice(home, agent, target, name, result);
+        format_body(&name, &result, agent)
+    };
+    Box::pin(deliver_record(home, agent, target, &body, Some("scheduled_result"), None, || {})).await
+}
+
+/// Reminders have no schedule name; bound and escape their payload with the
+/// same envelope and persistence path as scheduled results.
+pub async fn deliver_reminder(home: &Path, agent: &str, target: &str, result: &str) -> Result<(), String> {
+    verify_delivery(home, agent, target)?;
+    let body = {
+        let (_, result) = redact_notice(home, agent, target, "", result);
+        crate::session_notice::format_notice(
+            crate::session_notice::NoticeKind::Reminder, "reminder", "", agent,
+            &chrono::Utc::now().to_rfc3339(), &bound(&result),
+        )
+    };
+    Box::pin(deliver_record(home, agent, target, &body, Some("reminder"), None, || {})).await
+}
+
+// The existing WebChat admission proves that `agent` owns `target`.
+fn redact_notice(home: &Path, agent: &str, target: &str, name: &str, result: &str) -> (String, String) {
+    let manager = crate::redaction_sources::current(home);
+    redact_notice_with(&manager, agent, target, name, result)
+}
+
+fn redact_notice_with(
+    manager: impl Into<crate::redaction_sources::RedactionState>,
+    agent: &str, target: &str, name: &str, result: &str,
+) -> (String, String) {
+    let manager = manager.into();
+    let (session, _) = split_target(target);
+    let redact = |text: &str| crate::redaction_sources::redact_outbound_notice(
+        &manager, agent, session, agent, text);
+    let name = redact(name);
+    let result = redact(result);
+    let withheld = crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD;
+    if name == withheld || result == withheld { (String::new(), withheld.to_owned()) }
+    else { (name, result) }
 }
 
 /// Record a dropped WebChat delivery (warn + tool-call audit row).
@@ -545,17 +590,38 @@ async fn deliver_with_hook(
     body: &str,
     after_append: impl FnOnce(),
 ) -> Result<(), String> {
+    Box::pin(deliver_record(home, agent, target, body, None, None, after_append)).await
+}
+
+/// Goal results share the RM-124 transactional writer and RM-165 envelope.
+/// Recheck the proof and task audience inside the session write transaction.
+pub(crate) async fn deliver_goal(
+    home: &Path, task: &crate::task_store::TaskRow, target: &str, event: &str, text: &str,
+) -> Result<(), String> {
+    let proof = crate::goal_webchat::admitted(home, task)?;
+    if proof.recipient != target { return Err("origin_proof_invalid".into()); }
+    if !crate::goal_webchat::may_read(home, task, &proof.user_id) {
+        return Err("task_audience_denied".into());
+    }
+    Box::pin(deliver_record(home, &task.assigned_to, target, text,
+        Some("employee_notice"), Some((task, event)), || {})).await
+}
+
+async fn deliver_record(
+    home: &Path, agent: &str, target: &str, body: &str,
+    notice_kind: Option<&str>, goal: Option<(&crate::task_store::TaskRow, &str)>, after_append: impl FnOnce(),
+) -> Result<(), String> {
     let generation = crate::trigger_route::access::read_generation(home)
         .ok_or("授權狀態無法讀取，已停止傳送")?;
     let (owner, edition) = verify_delivery_leased(home, agent, target)?;
     let users = crate::decision_notify::open_user_db(home)?.ok_or("帳號資料庫不存在")?;
     let (session, origin_at) = split_target(target);
     let origin_at = origin_at.ok_or("排程目標缺少對話世代，已停止傳送")?;
-    let body = clamp_body(body);
+    let body = if notice_kind.is_some() { body.to_owned() } else { clamp_body(body) };
     let manager = crate::session::SessionManager::new(&home.join("sessions.db"))
         .map_err(|_| "對話紀錄無法開啟".to_string())?;
     let mut conn = manager.acquire().await;
-    let tx = conn.transaction().map_err(|_| "對話紀錄無法寫入".to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| "對話紀錄無法寫入".to_string())?;
     // RM-173: never into a user clear left at its original id
     // (`STUCK_USER_CLEAR`) — its cleared content would be the context.
     let still: bool = tx
@@ -574,18 +640,26 @@ async fn deliver_with_hook(
         return Err("WebChat 對話已不存在或無法存取".into());
     }
     let now = chrono::Utc::now().to_rfc3339();
-    tx.execute(
-        "INSERT INTO session_messages(session_id,role,content,tokens,timestamp)
-         VALUES (?1,'assistant',?2,0,?3)",
-        params![session, body, now],
-    )
-    .map_err(|_| "對話紀錄無法寫入".to_string())?;
-    // RM-173: lifts a retention archive only, never a user clear.
-    tx.execute(
-        &format!("UPDATE sessions SET last_active=?2, {} WHERE id=?1", crate::session::UNARCHIVE_ON_ACTIVITY),
-        params![session, now],
-    )
-        .map_err(|_| "對話紀錄無法寫入".to_string())?;
+    if let Some((task, event)) = goal {
+        let proof = crate::goal_webchat::admitted(home, task)?;
+        if proof.recipient != target || proof.user_id != owner {
+            return Err("origin_proof_invalid".into());
+        }
+        if !crate::goal_webchat::may_read(home, task, &owner) {
+            return Err("task_audience_denied".into());
+        }
+        crate::conversation_ledger::append_webchat_goal(&tx, home, session, task, event, &body, &now)?;
+    } else {
+        tx.execute(
+            "INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind)
+             VALUES (?1,'assistant',?2,0,?3,?4)",
+            params![session, body, now, notice_kind],
+        ).map_err(|_| "對話紀錄無法寫入".to_string())?;
+        tx.execute(
+            &format!("UPDATE sessions SET last_active=?2, {} WHERE id=?1", crate::session::UNARCHIVE_ON_ACTIVITY),
+            params![session, now],
+        ).map_err(|_| "對話紀錄無法寫入".to_string())?;
+    }
     after_append();
     // Commit while holding the users.db ACL lease (BEGIN IMMEDIATE blocks every
     // authorisation write until we are done) and the edition snapshot (an
@@ -645,6 +719,74 @@ pub(crate) mod tests {
         manager.get_messages(&f.session).await.unwrap().into_iter().map(|m| m.content).collect()
     }
 
+    #[tokio::test]
+    async fn goal_writeback_acl_change_rolls_back() {
+        let f = fixture("sales").await;
+        let home = f.home.path();
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        let mut task = crate::task_store::TaskRow::new("goal".into(), "報表".into(), "工作".into(),
+            "medium".into(), "sales".into(), "test".into());
+        task.source_channel = Some("webchat".into());
+        task.source_chat_id = Some(f.session.clone());
+        task.source_origin_proof = Some(f.proof.clone());
+        task.on_behalf_of = Some(format!("user:{}", f.user));
+        crate::task_store::TaskStore::open(home).unwrap().insert_task(&task).await.unwrap();
+        let result = deliver_record(home, "sales", &f.target, "結果", Some("employee_notice"), Some((&task, "needs_human")), || {
+            UserDb::new(&home.join("users.db")).unwrap().set_user_status(&f.user, UserStatus::Suspended).unwrap();
+        }).await;
+        assert!(result.is_err());
+        assert!(messages(&f).await.is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM goal_webchat_receipts", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "authorization rollback must also roll back the receipt");
+        UserDb::new(&home.join("users.db")).unwrap().set_user_status(&f.user, UserStatus::Active).unwrap();
+        deliver_goal(home, &task, &f.target, "needs_human", "結果").await.unwrap();
+        assert_eq!(messages(&f).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn goal_notice_retries_ignore_bookkeeping_bumps() {
+        let f = fixture("sales").await;
+        std::fs::write(f.home.path().join("config.toml"), "").unwrap();
+        let store = crate::task_store::TaskStore::open(f.home.path()).unwrap();
+        let mut task = crate::task_store::TaskRow::new("goal".into(), "報表".into(), "工作".into(),
+            "medium".into(), "sales".into(), "test".into());
+        task.status = "needs_human".into();
+        task.source_channel = Some("webchat".into());
+        task.source_chat_id = Some(f.session.clone());
+        task.source_origin_proof = Some(f.proof.clone());
+        task.on_behalf_of = Some(format!("user:{}", f.user));
+        store.insert_task(&task).await.unwrap();
+        for event in ["needs_human", "observer"] {
+            deliver_goal(f.home.path(), &task, &f.target, event, "請確認").await.unwrap();
+        }
+        rusqlite::Connection::open(f.home.path().join("tasks.db")).unwrap()
+            .execute("UPDATE tasks SET updated_at='later bookkeeping' WHERE id=?1", [&task.id]).unwrap();
+        let retry = store.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(retry.authority_revision, task.authority_revision);
+        for event in ["needs_human", "observer"] {
+            deliver_goal(f.home.path(), &retry, &f.target, event, "請確認").await.unwrap();
+        }
+        assert_eq!(messages(&f).await.len(), 2);
+        // A fresh question in the same authority epoch is a distinct event.
+        let mut next = retry.clone();
+        next.pending_question_json = Some(serde_json::json!({"question":"下一題", "options":[],
+            "asked_at":chrono::Utc::now(), "expires_at":chrono::Utc::now()+chrono::Duration::minutes(10)}).to_string());
+        deliver_goal(f.home.path(), &next, &f.target, "needs_human", "下一題").await.unwrap();
+        assert_eq!(messages(&f).await.len(), 3);
+        // Timestamp-less completions have a nonempty, attempt-bound identity.
+        next.status = "done".into();
+        for _ in 0..2 {
+            deliver_goal(f.home.path(), &next, &f.target, "completed", "完成").await.unwrap();
+        }
+        next.authority_revision += 1;
+        deliver_goal(f.home.path(), &next, &f.target, "completed", "再次完成").await.unwrap();
+        assert_eq!(messages(&f).await.len(), 5);
+        let conn = rusqlite::Connection::open(f.home.path().join("sessions.db")).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM goal_webchat_receipts WHERE revision=''", [],
+            |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
     #[test]
     fn parse_accepts_only_dashboard_webchat_ids() {
         let tag = "0123456789ab";
@@ -702,11 +844,82 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn n1sec_web_notices_boot_and_hot_reload_poison_persist_only_placeholder() {
+        for hot_reload in [false, true] {
+            let f = fixture("sales").await;
+            if hot_reload {
+                let handler = crate::handlers::MethodHandler::new(f.home.path().to_owned()).await;
+                handler.swap_redaction_manager(None).await;
+                let table = toml::from_str("[redaction]\nenabled=true\nprofiles=['no_such_profile']\n").unwrap();
+                assert!(!handler.apply_redaction_hot_reload(&table).await.0);
+            } else {
+                std::fs::write(f.home.path().join("config.toml"), "[redaction]\nenabled=true\nprofiles=['no_such_profile']\n").unwrap();
+            }
+            deliver_scheduled(f.home.path(), "sales", &f.target, "alice@example.com", "alice@example.com").await.unwrap();
+            deliver_reminder(f.home.path(), "sales", &f.target, "alice@example.com").await.unwrap();
+            let stored = messages(&f).await;
+            assert_eq!(stored.len(), 2);
+            for row in stored {
+                assert!(!row.contains("alice@example.com"));
+                assert_eq!(crate::session_notice::strip_envelope(&row), crate::redaction_sources::OUTBOUND_NOTICE_WITHHELD);
+                assert_eq!(crate::session_notice::notice_name(&row), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deliver_notice_redaction_uses_unstamped_session_for_name_and_body() {
+        let f = fixture("sales").await;
+        let config: duduclaw_redaction::RedactionConfig = toml::from_str(
+            "enabled = true\nprofiles = ['general']\n[sources]\noutbound_notice = 'on'\n").unwrap();
+        let manager = std::sync::Arc::new(duduclaw_redaction::RedactionManager::open(config,
+            duduclaw_redaction::ManagerPaths::under_home(f.home.path())).unwrap());
+        let (name, result) = redact_notice_with(Some(&manager), "sales", &f.target,
+            "alice@example.com", "請寄給 alice@example.com");
+        assert!(!name.contains("alice@example.com"));
+        assert!(!result.contains("alice@example.com"));
+        assert_eq!(crate::redaction_sources::restore_for_user(Some(&manager), "sales", Some(&f.session), result.clone()),
+            "請寄給 alice@example.com");
+        let body = format_body(&name, &result, "sales");
+        deliver_record(f.home.path(), "sales", &f.target, &body, Some("scheduled_result"), None, || {}).await.unwrap();
+        assert!(!messages(&f).await[0].contains("alice@example.com"));
+    }
+
+    #[tokio::test]
+    async fn deliver_notices_with_recording_disabled_still_deliver_and_verify() {
+        let f = fixture("sales").await;
+        std::fs::write(f.home.path().join("config.toml"), "[channels]\nrecord_outbound_notices=false\n").unwrap();
+        deliver_scheduled(f.home.path(), "sales", &f.target, "daily", "result").await.unwrap();
+        deliver_reminder(f.home.path(), "sales", &f.target, "reminder").await.unwrap();
+        let stored = messages(&f).await;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(crate::session_notice::strip_envelope(&stored[0]), "result");
+        assert_eq!(crate::session_notice::notice_name(&stored[0]).as_deref(), Some("daily"));
+        assert_eq!(crate::session_notice::strip_envelope(&stored[1]), "reminder");
+        let manager = crate::session::SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
+        let kinds: Vec<String> = manager.acquire().await.prepare(
+            "SELECT notice_kind FROM session_messages WHERE session_id=?1 ORDER BY id").unwrap()
+            .query_map([&f.session], |r| r.get(0)).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert_eq!(kinds, vec!["scheduled_result", "reminder"]);
+        let db = UserDb::new(&f.home.path().join("users.db")).unwrap();
+        db.unbind_agent(&f.user, "sales").unwrap();
+        assert!(deliver_scheduled(f.home.path(), "sales", &f.target, "daily", "denied").await.is_err());
+        assert!(deliver_reminder(f.home.path(), "sales", &f.target, "denied").await.is_err());
+        assert_eq!(messages(&f).await.len(), 2);
+    }
+
+    #[tokio::test]
     async fn deliver_appends_and_drops_when_ownership_is_lost() {
         let f = fixture("sales").await;
         let h = f.home.path();
-        deliver(h, "sales", &f.target, &format_body("daily", "done")).await.unwrap();
-        assert_eq!(messages(&f).await, vec!["⏰ [daily] done".to_string()]);
+        deliver_scheduled(h, "sales", &f.target, "daily", "done").await.unwrap();
+        let stored = messages(&f).await;
+        assert_eq!(crate::session_notice::strip_envelope(&stored[0]), "done");
+        assert_eq!(crate::session_notice::notice_name(&stored[0]).as_deref(), Some("daily"));
+        let manager = crate::session::SessionManager::new(&h.join("sessions.db")).unwrap();
+        let kind: String = manager.acquire().await.query_row("SELECT notice_kind FROM session_messages WHERE session_id=?1", [&f.session], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "scheduled_result");
         // Wrong employee.
         assert!(deliver(h, "hr", &f.target, "x").await.is_err());
         // A bare session id (no creation stamp) is never accepted.
@@ -863,9 +1076,11 @@ pub(crate) mod tests {
     fn names_are_capped_and_legacy_long_names_cannot_bypass_the_body_cap() {
         assert!(check_name(&"字".repeat(MAX_NAME_CHARS)).is_ok());
         assert!(check_name(&"字".repeat(MAX_NAME_CHARS + 1)).is_err());
-        let body = format_body(&"N".repeat(100_000), &"x".repeat(MAX_RESULT_CHARS * 2));
-        assert!(body.chars().count() <= MAX_BODY_CHARS);
-        assert!(body.ends_with("[…truncated]"));
+        let body = format_body(&"N".repeat(100_000), &"x".repeat(MAX_RESULT_CHARS * 2), "sales");
+        assert_eq!(crate::session_notice::notice_name(&body).unwrap().chars().count(), MAX_NAME_CHARS);
+        assert!(crate::session_notice::strip_envelope(&body).ends_with("[…truncated]"));
+        assert!(body.ends_with("\n</channel_notice>"));
+        assert_eq!(crate::session_notice::strip_envelope(&body).chars().filter(|c| *c == 'x').count(), MAX_RESULT_CHARS);
         let clamped = clamp_body(&"y".repeat(100_000));
         assert_eq!(clamped.chars().count(), MAX_BODY_CHARS);
     }
@@ -889,8 +1104,13 @@ pub(crate) mod tests {
             ).unwrap();
             assert!(archived);
         }
-        deliver(h, "sales", &f.target, &format_body("monthly", "done")).await.unwrap();
-        assert_eq!(messages(&f).await, vec!["⏰ [monthly] done".to_string()]);
+        deliver_scheduled(h, "sales", &f.target, "monthly", "done").await.unwrap();
+        let stored = messages(&f).await;
+        assert_eq!(crate::session_notice::strip_envelope(&stored[0]), "done");
+        assert_eq!(crate::session_notice::notice_name(&stored[0]).as_deref(), Some("monthly"));
+        let manager = crate::session::SessionManager::new(&h.join("sessions.db")).unwrap();
+        let kind: String = manager.acquire().await.query_row("SELECT notice_kind FROM session_messages WHERE session_id=?1", [&f.session], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "scheduled_result");
         let conn = manager.acquire().await;
         let (archived_at, last_active): (Option<String>, String) = conn.query_row(
             "SELECT archived_at, last_active FROM sessions WHERE id=?1",
@@ -903,8 +1123,21 @@ pub(crate) mod tests {
     #[test]
     fn body_is_bounded_by_chars() {
         let long = "字".repeat(MAX_RESULT_CHARS + 10);
-        let body = format_body("n", &long);
-        assert!(body.ends_with("[…truncated]"));
+        let body = format_body("n", &long, "sales");
+        assert!(crate::session_notice::strip_envelope(&body).ends_with("[…truncated]"));
         assert_eq!(body.chars().filter(|c| *c == '字').count(), MAX_RESULT_CHARS);
+    }
+
+    #[tokio::test]
+    async fn webchat_reminder_bounds_payload_before_escaping() {
+        let f = fixture("sales").await;
+        let long = "<字&🙂>".repeat(MAX_RESULT_CHARS);
+        deliver_reminder(f.home.path(), "sales", &f.target, &long).await.unwrap();
+        let stored = messages(&f).await;
+        let notice = &stored[0];
+        assert!(notice.starts_with("<channel_notice kind=\"reminder\""));
+        assert!(notice.ends_with("\n</channel_notice>"));
+        assert_eq!(crate::session_notice::strip_envelope(notice), bound(&long));
+        assert!(notice.contains("&lt;字&amp;🙂&gt;"));
     }
 }

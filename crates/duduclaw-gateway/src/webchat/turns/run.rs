@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "run_cards.rs"]
+mod cards;
+
 pub(in crate::webchat) struct TurnInput {
     pub state: Arc<WebChatState>,
     pub auth_user: String,
@@ -152,6 +155,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 return;
             }
             let done = ChatMessage::AssistantDone {
+                process: None,
                 content: gate_reply,
                 tokens_used: 0,
                 conv: conv_nonce.clone(),
@@ -162,6 +166,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 citations: None,
                 thinking: None,
                 task: None,
+                cards: None,
             };
             if let Ok(json) = serde_json::to_string(&done) {
                 let _ = sink.send(Message::Text(json.into())).await;
@@ -202,8 +207,22 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
             // reply turn, so one that creates the session
             // (`/status`) records who owns it (B5 session origin).
             let principal = &crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL;
+            let mut command_generation = None;
             let (reply, task) = match &cmd {
                 crate::chat_commands::ChatCommand::Assign(assign_cmd) => {
+                    // Commands bypass the normal reply pipeline. Establish the
+                    // authenticated conversation even when assignment is its
+                    // first turn; a failed stamp still permits task creation,
+                    // but the assignment mint will refuse its write-back.
+                    if !is_widget_visitor(&auth_user)
+                        && crate::scheduled_webchat::parse(sid).is_some_and(|(tag, agent)|
+                            tag == crate::webchat::webchat_owner_tag(&auth_user)
+                                && agent.is_none_or(|agent| agent == effective_agent_id))
+                    {
+                        let _ = state.ctx.session_manager.get_or_create_with_origin(sid, effective_agent_id,
+                            &crate::session_origin::SessionOrigin::webchat_user(&auth_user)).await;
+                    }
+                    command_generation = state.ctx.session_manager.turn_generation(sid).await.ok().flatten();
                     let ac =
                         caller.assign_caller(&state.ctx.home_dir, sid, Some(effective_agent_id));
                     let r = principal.scope(auth_user.clone(), Box::pin(crate::trigger_route::assign::run(
@@ -244,7 +263,24 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                     None,
                 ),
             };
+            let command_cards = if let Some(task) = &task {
+                cards::TurnCards::new(&auth_user, credential.as_ref()).tasks(
+                    &state.ctx.home_dir, sid, None, Some(&task.id), &ticket.delivery_cancel,
+                ).await
+            } else { Vec::new() };
+            if let (Some(task), Some(generation)) = (&task, command_generation.as_deref()) {
+                if !command_cards.is_empty() {
+                    if let Err(error) = crate::trigger_route::assign_create::save_webchat_confirmation(
+                        &state.ctx.session_manager, sid, generation, &content, &reply, task,
+                    ).await {
+                        tracing::warn!(%error, "WebChat assignment confirmation was not saved");
+                    }
+                }
+            } else if task.is_some() {
+                tracing::warn!("WebChat assignment confirmation has no conversation generation; not saved");
+            }
             let done = ChatMessage::AssistantDone {
+                process: None,
                 content: reply,
                 tokens_used: 0,
                 conv: conv_nonce.clone(),
@@ -258,6 +294,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                 citations: None,
                 thinking: None,
                 task: task.map(|t| serde_json::json!({ "id": t.id, "agent": t.agent })),
+                cards: (!command_cards.is_empty()).then_some(command_cards),
             };
             if let Ok(json) = serde_json::to_string(&done) {
                 let _ = sink.send(Message::Text(json.into())).await;
@@ -269,7 +306,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     // Build AI reply, interleaving progress events
     // (tool activity / TODO board) onto the socket
     // while the task runs.
-    let progress = Arc::new(super::progress::ProgressInbox::default());
+    let progress = Arc::new(super::progress::ProgressInbox::new(!is_widget_visitor(&auth_user)));
     let ptx = progress.clone();
     let dropped = sink.progress_dropped.clone();
     let (watch_tx, mut watch_rx) =
@@ -347,10 +384,25 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     // stamped onto the assistant_done frame below.
     let mut thinking_meta = crate::thinking::DoneMetaBuilder::default();
     let mut thinking_visibility = super::progress::ThinkingVisibility::default();
+    let mut turn_cards = cards::TurnCards::new(&auth_user, credential.as_ref());
+    let mut card_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    card_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (reply, deliberate_silence) = loop {
         thinking_visibility.flush_redaction(&progress, &mut sink).await;
         tokio::select! {
             r = &mut work => break r,
+            _ = card_tick.tick(), if turn_cards.enabled() => {
+                if state.chat_credential_validity(credential.as_ref(), true).await
+                    == crate::handlers::live_context::SocketValidity::Valid
+                {
+                    let refs = turn_cards.read(&state.ctx.home_dir, state.approvals.as_ref(),
+                        sid, &ticket.id, &ticket.delivery_cancel).await;
+                    for frame in turn_cards.frames(refs, conv_nonce.clone()) {
+                        if ticket.delivery_cancel.is_cancelled() { break; }
+                        sink.frame(frame).await;
+                    }
+                }
+            }
             Some((stored_sid, id)) = accepted_rx.recv() => {
                 sink.value(serde_json::json!({"type":"turn_accepted", "user_row_id":id, "session_id":stored_sid})).await;
             }
@@ -363,63 +415,17 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                     let _ = sink.send(Message::Text(json.into())).await;
                 }
             }
-            ev = progress.recv() => {
-                use crate::channel_reply::ProgressEvent;
-                let content = ev.to_display();
-                let msg = match ev {
-                    ProgressEvent::ModelInfo { .. } => continue,
-                    ProgressEvent::ToolUse { tool, detail } => ChatMessage::Progress {
-                        content, kind: Some("tool".into()), tool: Some(tool), detail,
-                        conv: conv_nonce.clone(),
-                    },
-                    ProgressEvent::TodoUpdate { .. } => ChatMessage::Progress {
-                        content, kind: Some("todo".into()), tool: None, detail: None,
-                        conv: conv_nonce.clone(),
-                    },
-                    ProgressEvent::Keepalive => ChatMessage::Progress {
-                        content, kind: Some("keepalive".into()), tool: None, detail: None,
-                        conv: conv_nonce.clone(),
-                    },
-                    ProgressEvent::Interim { .. } => ChatMessage::Progress {
-                        content, kind: Some("status".into()), tool: None, detail: None,
-                        conv: conv_nonce.clone(),
-                    },
-                    // Already gated (masked / truncated) by the
-                    // turn's thinking sink; widget visitors get
-                    // nothing at all.
-                    ProgressEvent::Thinking(t) => {
-                        let widget = is_widget_visitor(&auth_user);
-                        if widget { continue; }
-                        if !thinking_visibility.admit(&progress, &t.block_id) {
-                            sink.progress_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            continue;
-                        }
-                        thinking_meta.observe(&t);
-                        match thinking_frame(t, conv_nonce.clone(), widget) {
-                            Some(frame) => frame,
-                            None => continue,
-                        }
-                    }
-                    // C-P1: structured step boundary → dedicated `step` frame.
-                    ProgressEvent::Step(step) => ChatMessage::Step {
-                        phase: step.phase.as_str().to_string(),
-                        tool: step.tool,
-                        summary: step.summary,
-                        depth: step.depth,
-                        ts: step.ts_ms,
-                        conv: conv_nonce.clone(),
-                    },
-                };
-                if let Ok(json) = serde_json::to_string(&msg) {
-                    let _ = sink.send(Message::Text(json.into())).await;
-                }
+            (seq, ev) = progress.recv() => {
+                super::progress::forward(
+                    seq, ev, &progress, &mut thinking_visibility, &mut thinking_meta,
+                    &mut sink, conv_nonce.clone(), is_widget_visitor(&auth_user),
+                ).await;
             }
         }
     };
     if let Ok((stored_sid, id)) = accepted_rx.try_recv() {
         sink.value(serde_json::json!({"type":"turn_accepted", "user_row_id":id, "session_id":stored_sid})).await;
     }
-    let actual_model = progress.finish(&sink.progress_dropped);
     let guarded = reply;
     // Runs before GuardedReply::drop even when cancellation drops an awaited
     // credential/commit future after begin_delivery has fenced ordinary cancel.
@@ -447,6 +453,13 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         guarded.refuse_delivery();
         return;
     }
+    // Drain events accepted before the producer completed, after the delivery
+    // fence and credential check. Never await between completion and the fence.
+    super::progress::drain(
+        &progress, &mut thinking_visibility, &mut thinking_meta,
+        &mut sink, conv_nonce.clone(), is_widget_visitor(&auth_user),
+    ).await;
+    let actual_model = progress.finish(&sink.progress_dropped);
     thinking_visibility.flush_redaction(&progress, &mut sink).await;
     for notice in crate::computer_watch_links::delivery::take_pending(&mut watch_rx) {
         let msg = ChatMessage::ComputerWatch {
@@ -601,7 +614,21 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     }
 
     let tokens = crate::cost_telemetry::estimate_tokens(&reply) as u32;
+    // Re-read even cards created after the last tick, and recheck authority
+    // rather than retaining a reference whose reader access was revoked.
+    let mut cards = turn_cards.read(&state.ctx.home_dir, state.approvals.as_ref(),
+        sid, &ticket.id, &ticket.delivery_cancel).await;
+    cards.extend(turn_cards.tasks(&state.ctx.home_dir, sid, Some(&ticket.id), None,
+        &ticket.delivery_cancel).await);
+    let process_agent = answering_agent.map(|id| state.ctx.home_dir.join("agents").join(id));
+    let process_level = crate::thinking::policy::resolve(
+        &state.ctx.home_dir, process_agent.as_deref(), sid, is_widget_visitor(&auth_user),
+    ).map_or(crate::thinking::SinkLevel::Off, |policy| policy.level);
+    let process = crate::thinking::policy::is_webchat_session(sid).then(||
+        progress.process(process_level, answering_agent, is_widget_visitor(&auth_user)),
+    ).flatten();
     let done = ChatMessage::AssistantDone {
+        process,
         content: reply,
         tokens_used: tokens,
         conv: conv_nonce.clone(),
@@ -612,6 +639,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         citations,
         thinking: thinking_meta.build(),
         task: None,
+        cards: (!cards.is_empty()).then_some(cards),
     };
     if let Ok(json) = serde_json::to_string(&done) {
         if !guarded.still_valid().await {
@@ -626,6 +654,12 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         if send_result.is_err() {
             return;
         }
+        // Preserve the masked summary snapshot, independently of the viewer's
+        // terminal projection. A refused delivery never reaches this write.
+        guarded.persist_process(&state.ctx.home_dir, &state.ctx.session_manager, sid,
+            is_widget_visitor(&auth_user),
+            progress.process(crate::thinking::SinkLevel::Summary, answering_agent, is_widget_visitor(&auth_user)),
+        ).await;
     } else {
         guarded.refuse_delivery();
         rollback_owned_webchat_archives(&owned_archives).await;

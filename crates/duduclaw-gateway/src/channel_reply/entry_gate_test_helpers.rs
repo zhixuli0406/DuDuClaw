@@ -11,9 +11,9 @@ impl crate::runtime::AgentRuntime for PrimaryFailure {
     fn name(&self) -> &str {
         self.id.as_str()
     }
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        _: &str,
+        _: &crate::session_notice::PreparedPrompt,
         _: &crate::runtime::RuntimeContext,
     ) -> Result<crate::runtime::RuntimeResponse, String> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -31,7 +31,7 @@ pub(crate) async fn owned_channel(
     crate::runtime_dispatch::testing::RegistryGuard,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::fs_safe::private_test_home().unwrap();
     std::fs::write(home.path().join("config.toml"),"[general]\ninference_mode='claude'\n[goal_intent]\nenabled=false\nmode='off'\n[[accounts]]\nid='owned-fake-api'\ntype='api_key'\nprovider='anthropic'\napi_key='owned-not-a-real-key'\n").unwrap();
     for (id, role, display, model, runtime) in [
         ("main", "main", "Wrong Main", "claude-sonnet-4-6", "claude"),

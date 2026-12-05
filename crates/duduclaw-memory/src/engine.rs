@@ -640,6 +640,7 @@ impl SqliteMemoryEngine {
             .map_err(|e| DuDuClawError::Memory(format!("busy_timeout: {e}")))?;
         Self::enable_wal(&conn, db_path);
         Self::init_tables(&conn)?;
+        crate::display_index::initialize(&conn)?;
         // F6fb item 2: every write carrying a label goes through the gate.
         crate::label_gate::install_on_engine(&conn).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         info!(?db_path, "SQLite memory engine initialised");
@@ -666,6 +667,7 @@ impl SqliteMemoryEngine {
         let conn =
             Connection::open_in_memory().map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         Self::init_tables(&conn)?;
+        crate::display_index::initialize(&conn)?;
         crate::label_gate::install_on_engine(&conn).map_err(|e| DuDuClawError::Memory(e.to_string()))?;
         info!("SQLite in-memory memory engine initialised");
         Ok(Self {
@@ -1695,8 +1697,8 @@ impl SqliteMemoryEngine {
     /// revised row until the next full re-index. Playbook selection never
     /// goes through FTS (`list_valid_by_source_event` reads the `memories`
     /// table directly), so this has no effect on playbook injection — it
-    /// only matters for an operator manually searching memory and finding an
-    /// outdated snippet for a revised entry. Returns `Ok(true)` when a row
+    /// only affects those raw search APIs. The masked display index is refreshed
+    /// in the same transaction as this update. Returns `Ok(true)` when a row
     /// was updated, `Ok(false)` when the id does not exist or belongs to
     /// another agent.
     pub async fn update_content(
@@ -1708,12 +1710,13 @@ impl SqliteMemoryEngine {
         let conn = self.conn.lock().await;
         crate::isolation_io::verify()?;
         let n = Self::in_immediate_txn(&conn, || {
-            conn
-            .execute(
+            let n = conn.execute(
                 "UPDATE memories SET content = ?1 WHERE id = ?2 AND agent_id = ?3",
                 params![duduclaw_security::credential_detect::mask(content), memory_id, agent_id],
             )
-            .map_err(|e| DuDuClawError::Memory(e.to_string()))
+            .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            if n > 0 { crate::display_index::sync_row(&conn, memory_id)?; }
+            Ok(n)
         })?;
         Ok(n > 0)
     }
@@ -2710,6 +2713,7 @@ impl SqliteMemoryEngine {
         )
         .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
 
+        crate::display_index::sync_row(conn, &entry.id)?;
         crate::lineage::db::insert_origins(
             conn,
             crate::lineage::db::STORE_MEMORIES,
@@ -4981,13 +4985,14 @@ impl SqliteMemoryEngine {
         )
         .map_err(|e| DuDuClawError::Memory(format!("key_facts table: {e}")))?;
 
-        // FTS5 for key facts — separate virtual table for fact search
-        let _ = conn.execute_batch(
+        // FTS5 for key facts — separate virtual table for fact search.
+        conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS key_facts_fts USING fts5(
                 fact,
                 tokenize='unicode61'
             );",
-        );
+        ).map_err(|e| DuDuClawError::Memory(format!("key_facts FTS schema: {e}")))?;
+        crate::secure_delete::enable_fts(conn, &["memories_fts", "key_facts_fts"])?;
 
         // Migration: add cognitive memory columns to existing databases (idempotent).
         // Each ALTER is run individually so that "duplicate column" errors on one
@@ -5245,6 +5250,7 @@ impl MemoryEngine for SqliteMemoryEngine {
                 params![entry.content, agent_id, entry.id],
             )
             .map_err(|e| DuDuClawError::Memory(e.to_string()))?;
+            crate::display_index::sync_row(&conn, &entry.id)?;
             crate::lineage::db::insert_origins(
                 &conn,
                 crate::lineage::db::STORE_MEMORIES,
@@ -5725,6 +5731,9 @@ pub fn word_jaccard(a: &str, b: &str) -> f64 {
 }
 
 mod script_conversion;
+mod display_search;
+#[cfg(test)]
+mod display_index_tests;
 pub use script_conversion::ScriptConversionReport;
 mod namespace_migration;
 pub use namespace_migration::{MigrationDisposition, NamespaceRow, OnRefused};

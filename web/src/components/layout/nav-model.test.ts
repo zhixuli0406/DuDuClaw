@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   navGroups,
+  isNewFeature,
   employeeNavItems,
   isEmployeeSidebar,
   mobileNavItems,
@@ -307,7 +308,8 @@ describe('enterprise employee navigation', () => {
       '/', '/inbox', '/routines', '/skills', '/memory', '/world', '/org',
     ]);
     expect(employeeNavItems(false)).toEqual(employeeNavItems());
-    expect(employeeNavItems().filter(item => item.newIn).map(item => [item.to, item.newIn])).toEqual([['/routines', '1.80.0'], ['/org', '1.80.0']]);
+    expect(employeeNavItems().filter(item => item.newIn).map(item => [item.to, item.newIn])).toEqual([['/routines', '1.80.0'], ['/org', '1.87.0']]);
+    expect(employeeNavItems().find(item => item.to === '/org')?.label).toBe('nav.team');
     expect(employeeNavItems().find((item) => item.to === '/inbox')?.badge).toBe('inbox');
   });
 
@@ -316,7 +318,7 @@ describe('enterprise employee navigation', () => {
       '/', '/inbox', '/routines', '/skills', '/memory', '/world', '/org', '/responsibilities',
     ]);
     expect(employeeNavItems(true).filter(item => ['/routines', '/org'].includes(item.to))).toHaveLength(2);
-    expect(employeeNavItems(true).filter(item => item.newIn).every(item => item.newIn === '1.80.0')).toBe(true);
+    expect(employeeNavItems(true).filter(item => item.newIn).every(item => ['1.80.0', '1.87.0'].includes(item.newIn!))).toBe(true);
   });
 
   it('applies only to employees outside the Personal edition', () => {
@@ -587,7 +589,11 @@ describe('previous admin, manager and Personal navigation snapshots', () => {
     expect({
       primary: routes(primaryItemsForEdition(personal)),
       groups: navGroupsForEdition(personal).map((group) => routes(group.items)),
-    }).toEqual(previousNavigation[key as keyof typeof previousNavigation]);
+    }).toEqual({
+      ...previousNavigation[key as keyof typeof previousNavigation],
+      // RM-216 adds a My group, empty until the server explicitly opens self-creation.
+      groups: [...previousNavigation[key as keyof typeof previousNavigation].groups, ...(!personal ? [[]] : [])],
+    });
   });
 });
 
@@ -697,5 +703,106 @@ describe('employee template navigation', () => {
     for (const enabled of [false, true]) {
       expect(employeeNavItems(enabled).some(item => item.to === '/templates')).toBe(false);
     }
+  });
+});
+
+describe('task entry switch', () => {
+  const taskItems = navGroups.flatMap(group => group.items).filter(item => ['/tasks', '/goals'].includes(item.to));
+
+  it.each(['admin', 'manager', 'employee'] as const)('restores task navigation for %s only with explicit true', role => {
+    for (const personal of [false, true]) {
+      for (const enabled of [true, false, undefined]) {
+        for (const item of taskItems) {
+          expect(isVisible(item, role, personal, { taskEntries: enabled })).toBe(enabled === true);
+        }
+        expect(mobileNavItemsForRole(role, personal, false, enabled).some(item => item.to === '/tasks')).toBe(enabled === true);
+      }
+    }
+  });
+
+  it('restores employee tasks independently of the deprecated switch', () => {
+    for (const legacy of [false, true]) {
+      expect(employeeNavItems(legacy, true).filter(item => ['/tasks', '/goals'].includes(item.to)).map(item => item.to)).toEqual(['/tasks', '/goals']);
+      expect(employeeNavItems(legacy, false).some(item => ['/tasks', '/goals'].includes(item.to))).toBe(false);
+    }
+    expect(employeeNavItems(true, false).some(item => item.to === '/responsibilities')).toBe(true);
+    expect(employeeNavItems(false, false).some(item => item.to === '/responsibilities')).toBe(false);
+  });
+
+  it('preserves role and edition gates while task entries are enabled', () => {
+    expect(isVisible({ to: '/tasks', minRole: 'admin' }, 'employee', false, { taskEntries: true })).toBe(false);
+    expect(isVisible({ to: '/goals', enterprise: true }, 'admin', true, { taskEntries: true })).toBe(false);
+  });
+});
+
+
+describe('RM-215 org navigation', () => {
+  it('retains the current org badge in the employee list and strips older pages', () => {
+    const items = employeeNavItems(true, true);
+    expect(items.find(item => item.to === '/org')?.newIn).toBe('1.87.0');
+    expect(items.find(item => item.to === '/org')?.enterprise).toBe(true);
+    expect(items.find(item => item.to === '/foresight')?.newIn).toBeUndefined();
+    expect(items.find(item => item.to === '/goals')?.newIn).toBeUndefined();
+  });
+
+  it('shares the org release badge across enterprise and personal nav lists', () => {
+    for (const personal of [false, true]) {
+      const entry = navGroupsForEdition(personal).flatMap(group => group.items).find(item => item.to === '/org')!;
+      expect(entry.newIn).toBe('1.87.0');
+      expect(isVisible(entry, 'admin', personal, { agentCount: 0, orgPeopleCount: 2 })).toBe(!personal);
+      expect(isVisible(entry, 'admin', personal, { agentCount: 2, orgPeopleCount: 2 })).toBe(!personal);
+      expect(isVisible(entry, 'admin', personal, { agentCount: 3 })).toBe(true);
+    }
+  });
+});
+
+describe('060-P12 My tasks navigation', () => {
+  it('registers the release badge in all three independent navigation lists', () => {
+    const work = navGroups[0].items;
+    const employee = employeeNavItems(false, true);
+    const personal = personalPrimaryItems;
+    for (const items of [work, employee, personal]) {
+      const entry = items.find(item => item.to === '/my-tasks');
+      expect(entry).toMatchObject({ label: 'nav.myTasks', ownScope: true, newIn: '1.87.0' });
+      expect(isNewFeature(entry?.newIn, '1.87.0')).toBe(true);
+      expect(isNewFeature(entry?.newIn, '1.87.1')).toBe(true);
+      expect(isNewFeature(entry?.newIn, '1.88.0')).toBe(false);
+    }
+    expect(work.findIndex(item => item.to === '/my-tasks')).toBe(work.findIndex(item => item.to === '/goals') + 1);
+    expect(employee.findIndex(item => item.to === '/my-tasks')).toBe(employee.findIndex(item => item.to === '/inbox') + 1);
+    expect(personal.findIndex(item => item.to === '/my-tasks')).toBe(personal.findIndex(item => item.to === '/goals') + 1);
+  });
+
+  it.each([false, undefined])('hides the new entry across editions and roles when taskEntries=%s', taskEntries => {
+    for (const personal of [false, true]) {
+      const entries = [...primaryItemsForEdition(personal), ...navGroupsForEdition(personal).flatMap(group => group.items)];
+      for (const role of ['employee', 'manager', 'admin'] as const) {
+        expect(filterVisible(entries, role, personal, { taskEntries }).some(item => item.to === '/my-tasks')).toBe(false);
+        expect(filterVisible(entries, role, personal, { taskEntries: true }).some(item => item.to === '/my-tasks')).toBe(true);
+      }
+    }
+    expect(employeeNavItems(true, taskEntries).some(item => item.to === '/my-tasks')).toBe(false);
+  });
+});
+
+describe('RM-216 member self-creation navigation', () => {
+  const entry = navGroups.flatMap(group => group.items).find(item => item.to === '/me/self-create')!;
+  it('requires affirmative availability for enterprise employees and managers', () => {
+    for (const role of ['employee', 'manager'] as const) {
+      expect(isVisible(entry, role, false)).toBe(false);
+      expect(isVisible(entry, role, false, { selfCreateAvailable: false })).toBe(false);
+      expect(isVisible(entry, role, false, { selfCreateAvailable: true })).toBe(true);
+    }
+    expect(isVisible(entry, 'admin', false, { selfCreateAvailable: true })).toBe(false);
+    expect(isVisible(entry, undefined, false, { selfCreateAvailable: true })).toBe(false);
+    expect(isVisible(entry, 'employee', true, { selfCreateAvailable: true })).toBe(false);
+  });
+  it('retains the 1.87 badge in the employee sidebar and registers a manager My group', () => {
+    expect(employeeNavItems(false, false).some(item => item.to === entry.to)).toBe(false);
+    expect(employeeNavItems(false, false, true).find(item => item.to === entry.to)?.newIn).toBe('1.87.0');
+    expect(isNewFeature('1.87.0', '1.87.0')).toBe(true);
+    expect(navGroups.find(group => group.label === 'navGroup.my')?.items).toContain(entry);
+    expect(personalPrimaryItems.some(item => item.to === entry.to)).toBe(false);
+    expect(navGroupsForEdition(true).flatMap(group => group.items).some(item => item.to === entry.to)).toBe(false);
   });
 });

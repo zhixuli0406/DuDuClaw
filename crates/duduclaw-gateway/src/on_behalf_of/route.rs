@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub const ROUTE: &str = "/api/internal/human-principal";
+pub const REDACTION_AUTHORITY_ROUTE: &str = "/api/internal/redaction-authority";
 pub const DELEGATION_ROLES_ROUTE: &str = "/api/internal/delegation-roles";
 
 pub struct RouteState {
@@ -79,6 +80,7 @@ pub fn router(state: Arc<RouteState>) -> Router {
     Router::new()
         .route(ROUTE, post(handle))
         .route(DELEGATION_ROLES_ROUTE, post(delegation_roles))
+        .route(REDACTION_AUTHORITY_ROUTE, post(redaction_authority))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(state)
 }
@@ -203,4 +205,33 @@ async fn delegation_roles(
         }
     }
     (StatusCode::OK, Json(json!({"ok":true,"facts":facts}))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedactionRequest { turn: String, session: String }
+
+async fn redaction_authority(
+    State(state): State<Arc<RouteState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if check_peer(peer).is_err() { return refusal(StatusCode::UNAUTHORIZED); }
+    let Ok(body) = body else { return refusal(StatusCode::PAYLOAD_TOO_LARGE); };
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let Ok(caller) = authenticate(&state.home, peer, &headers, &body, timestamp) else {
+        return refusal(StatusCode::UNAUTHORIZED);
+    };
+    let now = Instant::now();
+    if !state.rate.allow(&caller.agent_id, now) { return refusal(StatusCode::TOO_MANY_REQUESTS); }
+    if !state.replay.record(&caller.nonce, now) { return refusal(StatusCode::UNAUTHORIZED); }
+    let Ok(request) = serde_json::from_slice::<RedactionRequest>(&body) else {
+        return refusal(StatusCode::BAD_REQUEST);
+    };
+    match crate::redaction_authority::resolve(&state.home, &caller.agent_id, &request.turn, &request.session).await {
+        Some(authority) => (StatusCode::OK, Json(json!(authority))).into_response(),
+        None => refusal(StatusCode::FORBIDDEN),
+    }
 }

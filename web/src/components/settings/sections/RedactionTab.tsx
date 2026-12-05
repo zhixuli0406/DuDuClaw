@@ -4,6 +4,7 @@ import { useIntl } from 'react-intl';
 import { cn } from '@/lib/utils';
 import {
   api,
+  type RedactionConsistency,
   type RedactionSourceMode,
   type RedactionSourceSetting,
   type RedactionSources,
@@ -30,6 +31,10 @@ import {
 } from '@/components/mds';
 import { FieldBlock } from '@/pages/agent-form/form-rows';
 import { ConfirmDialog } from '@/components/settings/controls';
+import { RedactionModelChecksCard } from './RedactionModelChecksCard';
+import { RedactionLeakTestCard } from './RedactionLeakTestCard';
+import { RedactionKeysCard } from './RedactionKeysCard';
+import { RedactionConsistencyCard } from './RedactionConsistencyCard';
 import { RedactionFieldRulesCard } from './RedactionFieldRulesCard';
 import { RedactionSystemsCard } from './RedactionSystemsCard';
 import { RedactionMyRulesCard } from './RedactionMyRulesCard';
@@ -295,6 +300,7 @@ export function RedactionTab() {
   const intl = useIntl();
   useCompanyTimeZone();
   const [config, setConfig] = useState<RedactionConfigWithGuard | null>(null);
+  const [consistency, setConsistency] = useState<RedactionConsistency | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   // P05: the audit section below already had a proper inline error card; the
@@ -417,6 +423,8 @@ export function RedactionTab() {
 
   return (
     <div className="space-y-6">
+      <RedactionModelChecksCard enabled={config.enabled} />
+      <RedactionLeakTestCard />
       <Card>
         <CardContent className="space-y-6">
           {/* Poison banner (canvas screen 7) — fixed at the very top, above the
@@ -589,6 +597,14 @@ export function RedactionTab() {
             onReload={load}
           />
 
+          <RedactionConsistencyCard
+            enabled={config.enabled}
+            fieldRules={config.field_rules ?? []}
+            profiles={config.available_profiles ?? []}
+            categoryLabels={config.category_labels}
+            onLoaded={setConsistency}
+          />
+
           {/* Sources — mode + per-category scope per row */}
           <div className="border-t border-surface-border pt-4">
             <h4 className="mb-1 text-xs font-semibold uppercase text-muted-foreground">{intl.formatMessage({ id: 'redaction.sources' })}</h4>
@@ -617,6 +633,7 @@ export function RedactionTab() {
               batched Save button below. */}
           <RedactionSystemsCard
             toolEgress={config.tool_egress}
+            queryProtection={config.enabled && ['on', 'selective'].includes(config.sources.user_input.mode)}
             dataSources={config.data_sources ?? []}
             fieldRules={config.field_rules ?? []}
             onReload={load}
@@ -633,6 +650,7 @@ export function RedactionTab() {
               has a scroll target. */}
           <div ref={fieldRulesRef}>
             <RedactionFieldRulesCard
+              consistency={consistency}
               fieldRules={config.field_rules ?? []}
               dataSources={config.data_sources ?? []}
               categoryLabels={config.category_labels}
@@ -706,6 +724,7 @@ export function RedactionTab() {
         </CardContent>
       </Card>
 
+      <RedactionKeysCard organization={consistency?.scope === 'organization'} />
       <RedactionAuditSection />
     </div>
   );

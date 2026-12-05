@@ -36,6 +36,36 @@ fn member_cron_row(row: &CronTaskRow, writable: bool, can_edit: bool, can_resume
 }
 
 impl MethodHandler {
+    pub(super) fn cron_mail_trial_available(&self, row: &CronTaskRow, user: Option<&str>) -> bool {
+        row.enabled && prompt_only(row)
+            && crate::execution_source::cron(row).is_some_and(|source| user.is_some_and(|u| u == source.owner_user_id))
+            && crate::approval::standing_send::matcher::settings(&self.home_dir, Utc::now()).is_ok()
+            && crate::approval::owner_confirm::owner_tool_enabled(&self.home_dir, &row.agent_id, "gmail_send_draft")
+    }
+
+    async fn handle_cron_mail_trial(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        let store = match self.cron_store().await { Ok(store) => store, Err(frame) => return frame };
+        let row = match store.get(params["id"].as_str().unwrap_or("")).await {
+            Ok(Some(row)) if self.cron_mail_trial_available(&row, Some(&ctx.user_id)) => row,
+            _ => return WsFrame::error_response("", PERMISSION_DENIED),
+        };
+        if !ctx.has_agent_access(&row.agent_id, AccessLevel::Operator)
+            || !crate::cron_scheduler::scoped_cron_target_allowed(&*self.registry.read().await, &row.agent_id) {
+            return WsFrame::error_response("", PERMISSION_DENIED);
+        }
+        if let Err(error) = crate::cron_store::validate_scoped_schedule(&row) { return WsFrame::error_response("", &error); }
+        if self.cron_task_input_blocked(&row.agent_id, &row.name, &row.task) {
+            return WsFrame::error_response("", "Automation message rejected by input protection");
+        }
+        let scheduler = match self.cron_scheduler.read().await.as_ref() {
+            Some(s) => s.clone(), None => return WsFrame::error_response("", "Automation scheduler unavailable"),
+        };
+        match scheduler.run_now_scoped_mode(row, &format!("user:{}", ctx.user_id), true).await {
+            Ok(name) => WsFrame::ok_response("", json!({"success":true, "name":name})),
+            Err(error) => WsFrame::error_response("", &error),
+        }
+    }
+
     fn cron_task_input_blocked(&self, agent: &str, name: &str, task: &str) -> bool {
         // Name is also interpolated into the model prompt, so scan the exact
         // combined instruction instead of allowing a second unscanned input.
@@ -141,6 +171,24 @@ impl MethodHandler {
     }
 
     async fn handle_scoped_cron_inner(&self, method: &str, params: Value, ctx: &UserContext, record_creator: bool) -> WsFrame {
+        let trial = if method == "cron.run_now" {
+            match params.get("trial") {
+                None | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) => true,
+                _ => return WsFrame::error_response("", "Invalid trial flag"),
+            }
+        } else { false };
+        let fresh_trial_context = if trial {
+            if ctx.member_key_id.is_some() || ctx.user_id == "system" || ctx.must_change_password
+                || crate::google_personal::session_for(&ctx.user_id).is_err() {
+                return WsFrame::error_response("", "Mail trial requires a dashboard user session");
+            }
+            match crate::review_evidence::audience::fresh_dashboard_context(&self.home_dir, ctx) {
+                Ok(fresh) if !fresh.must_change_password => Some(fresh),
+                _ => return WsFrame::error_response("", PERMISSION_DENIED),
+            }
+        } else { None };
+        let ctx = fresh_trial_context.as_ref().unwrap_or(ctx);
         if ctx.is_admin() {
             // v1.81 P1g: a cron routine makes its employee run work, so on
             // another person's Personal employee it is owner-only — the
@@ -151,12 +199,13 @@ impl MethodHandler {
                 return frame;
             }
             return match method {
-                "cron.list" => self.handle_cron_list().await,
+                "cron.list" => self.handle_cron_list_for_user(Some(&ctx.user_id)).await,
                 "cron.add" => self.handle_cron_add_with_creator(params, record_creator.then_some(ctx)).await,
                 "cron.update" => self.handle_cron_update(params).await,
                 "cron.pause" => self.handle_cron_set_enabled(params, false).await,
                 "cron.resume" => self.handle_cron_set_enabled(params, true).await,
                 "cron.remove" => self.handle_cron_remove(params).await,
+                "cron.run_now" if trial => self.handle_cron_mail_trial(params, ctx).await,
                 "cron.run_now" => self.handle_cron_run_now(params).await,
                 "cron.templates" => self.handle_cron_templates().await,
                 _ => WsFrame::error_response("", PERMISSION_DENIED),
@@ -196,6 +245,7 @@ impl MethodHandler {
                     || department_grant_allows(&view, &row.agent_id, GrantGroup::Schedules, GrantAction::RunNow));
                 // Script bodies and notification destinations remain operator-only configuration.
                 let mut value = member_cron_row(&row, writable, can_edit, can_resume, can_run);
+                value["can_trial"] = json!(can_run && self.cron_mail_trial_available(&row, Some(&ctx.user_id)));
                 value["creator_access_lost"] = json!(display.display_creator_access_lost(
                     row.created_by_user_id.as_deref(), &row.agent_id));
                 tasks.push(value);
@@ -323,7 +373,12 @@ impl MethodHandler {
                     Some(s) => s.clone(), None => return WsFrame::error_response("", "Automation scheduler unavailable"),
                 };
                 let agent = row.agent_id.clone();
-                return match scheduler.run_now_scoped(row, &principal).await {
+                let result = if trial {
+                    scheduler.run_now_scoped_mode(row, &principal, true).await
+                } else {
+                    scheduler.run_now_scoped(row, &principal).await
+                };
+                return match result {
                     Ok(name) => {
                         if grant_backed {
                             record_grant_use(self, ctx, &agent, GrantGroup::Schedules, action, method).await;

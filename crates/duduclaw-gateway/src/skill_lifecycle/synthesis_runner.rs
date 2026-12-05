@@ -94,7 +94,7 @@ pub async fn follow_through_with<F, Fut>(
     generate: F,
 ) -> FollowThrough
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::session_notice::PreparedPrompt) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
     if !settings.enabled {
@@ -276,7 +276,7 @@ pub async fn run(
         gap_accumulator,
         sandbox,
         move |prompt| async move {
-            crate::runtime_dispatch::run_utility_prompt(
+            crate::runtime_dispatch::run_prepared_utility_prompt(
                 &home,
                 agent_dir.as_deref(),
                 &agent,

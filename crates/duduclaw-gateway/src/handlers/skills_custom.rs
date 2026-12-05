@@ -645,6 +645,7 @@ impl MethodHandler {
         let tmp_file = tmp_dir.join(format!("{skill_name}.md"));
         std::fs::write(&tmp_file, skill_md).map_err(|e| format!("write temp: {e}"))?;
         let quarantine_dir = self.home_dir.join("quarantine");
+        crate::approval::standing_send::lifecycle::invalidate(&self.home_dir, "skill", &skill_name, "技能已安裝或更新")?;
         let install = duduclaw_agent::skill_loader::install_skill_global(
             &tmp_file,
             &self.home_dir,

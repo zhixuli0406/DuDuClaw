@@ -335,7 +335,7 @@ impl ProactiveGate {
             raw_event_text,
             persona_lines,
             |system, prompt| async move {
-                crate::autonomous_runtime::scope(&home, &aid, &[], crate::runtime_dispatch::run_utility_prompt(
+                crate::autonomous_runtime::scope(&home, &aid, &[], crate::runtime_dispatch::run_prepared_utility_prompt(
                     &home,
                     agent_dir,
                     &aid,
@@ -361,7 +361,7 @@ impl ProactiveGate {
         scorer: F,
     ) -> GateOutcome
     where
-        F: FnOnce(String, String) -> Fut,
+        F: FnOnce(String, crate::session_notice::PreparedPrompt) -> Fut,
         Fut: Future<Output = Result<String, String>>,
     {
         let start = Instant::now();
@@ -404,9 +404,15 @@ impl ProactiveGate {
             raw_event_text,
             duduclaw_security::perception::DEFAULT_PERCEPTION_MAX_CHARS,
         );
+        // The sanitizer neutralizes angle brackets but preserves ampersands.
+        // Encode those raw data bytes before its host-owned XML frame is added.
         let system = build_system_prompt();
         let prompt = build_score_prompt(
-            &sanitized.as_xml_data("os_event"),
+            &duduclaw_core::prepared_prompt!(
+                "<perception_data source=\"os_event\" suspicious=\"{suspicious}\">\n{text}\n</perception_data>",
+                suspicious = sanitized.suspicious,
+                text = sanitized.text
+            ),
             persona_lines,
             interruptibility,
         );
@@ -581,26 +587,30 @@ fn build_system_prompt() -> String {
 
 /// Build the scoring user prompt from sanitized event DATA + persona + interruptibility.
 fn build_score_prompt(
-    event_xml_data: &str,
+    event_xml_data: &crate::session_notice::PreparedPrompt,
     persona_lines: &[String],
     interruptibility: f32,
-) -> String {
+) -> crate::session_notice::PreparedPrompt {
     let persona = if persona_lines.is_empty() {
         "（無已知使用者偏好）".to_string()
     } else {
         persona_lines
             .iter()
-            .map(|l| format!("- {l}"))
+            .map(|l| format!("- {}", (l).to_string()))
             .collect::<Vec<_>>()
             .join("\n")
     };
     let busy_pct = (interruptibility.clamp(0.0, 1.0) * 100.0).round() as i32;
-    format!(
+    duduclaw_core::prepared_prompt!(
         "## 事件（不可信 DATA）\n{event_xml_data}\n\n\
          ## 使用者偏好（persona，抑制誤觸用）\n{persona}\n\n\
          ## 當下打擾成本\n\
-         interruptibility = {interruptibility:.2}（{busy_pct}% busy；越高代表使用者越忙、越不該打擾）\n\n\
-         請評分並只輸出 JSON：{{\"proactive_score\": N}}"
+         interruptibility = {interruptibility}（{busy_pct}% busy；越高代表使用者越忙、越不該打擾）\n\n\
+         請評分並只輸出 JSON：{{\"proactive_score\": N}}",
+        event_xml_data = event_xml_data,
+        persona = persona,
+        interruptibility = format!("{:.2}", interruptibility),
+        busy_pct = busy_pct
     )
 }
 

@@ -454,7 +454,7 @@ fn pii_spans(
     let detectors = detectors()?;
     let (folded, offsets) = fold(text);
     let mut spans: Vec<(usize, usize)> = ner_spans(ner, &folded)?;
-    for hit in engine.all_text_matches(&folded, &Source::CronContext) {
+    for hit in engine.all_text_matches(&folded, &Source::CronContext).map_err(|e| e.to_string())? {
         spans.push((hit.span.start, hit.span.end));
     }
     for re in &detectors.whole {
@@ -566,6 +566,8 @@ fn build_engine(people_dir: Option<PathBuf>) -> Result<RuleEngine, String> {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Identity { source: "wiki".into() },
         });
     }

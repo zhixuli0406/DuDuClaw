@@ -4,6 +4,7 @@
 //! ```toml
 //! [thinking]
 //! display = "summary"              # summary | status | off  (gateway ceiling)
+//! persist = true                   # masked WebChat process in history
 //! max_chars = 4000                 # thinking text per turn, all blocks
 //! anthropic_display = "summarized" # summarized | updates (beta, few models)
 //! ```
@@ -50,6 +51,7 @@ pub enum SinkLevel {
 pub struct ThinkingConfig {
     pub display: ShowThinking,
     pub max_chars: usize,
+    pub persist: bool,
     pub anthropic_display: ThinkingDisplay,
 }
 
@@ -58,13 +60,16 @@ impl Default for ThinkingConfig {
         Self {
             display: ShowThinking::Summary,
             max_chars: DEFAULT_MAX_CHARS,
+            persist: true,
             anthropic_display: ThinkingDisplay::Summarized,
         }
     }
 }
 
 impl ThinkingConfig {
-    /// Read per turn. No `config.toml` or no `[thinking]` ⇒ defaults. A file
+    /// Read per turn. An omitted `persist` setting in a readable, valid config
+    /// defaults to true, but a missing or unreadable config disables persistence.
+    /// No `[thinking]` in a readable, valid config ⇒ defaults. A file
     /// that exists but cannot be read or parsed, a non-table `[thinking]`, or
     /// an unknown `display` value reads as `status` (no text): a display
     /// setting the gateway cannot understand never shows more.
@@ -72,11 +77,12 @@ impl ThinkingConfig {
         let defaults = Self::default();
         let restricted = Self {
             display: ShowThinking::Status,
+            persist: false,
             ..defaults
         };
         let text = match std::fs::read_to_string(home.join("config.toml")) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return defaults,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self { persist: false, ..defaults },
             Err(e) => {
                 warn!(error = %e, "config.toml unreadable — thinking text off for this turn");
                 return restricted;
@@ -95,6 +101,7 @@ impl ThinkingConfig {
         Self {
             display: read_display(sec.get("display")),
             max_chars: read_max_chars(sec.get("max_chars")),
+            persist: sec.get("persist").map_or(true, |v| v.as_bool().unwrap_or(false)),
             anthropic_display: read_anthropic_display(sec.get("anthropic_display")),
         }
     }
@@ -141,6 +148,8 @@ fn read_anthropic_display(v: Option<&toml::Value>) -> ThinkingDisplay {
 /// [`super::policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkingPolicy {
+    /// Only authenticated WebChat turns may emit between-tool narration.
+    pub narration_allowed: bool,
     pub level: SinkLevel,
     pub max_chars: usize,
     pub anthropic_display: ThinkingDisplay,
@@ -149,6 +158,7 @@ pub struct ThinkingPolicy {
 impl ThinkingPolicy {
     /// No sink in scope: producers change nothing about their request.
     pub const INACTIVE: ThinkingPolicy = ThinkingPolicy {
+        narration_allowed: false,
         level: SinkLevel::Off,
         max_chars: 0,
         anthropic_display: ThinkingDisplay::Summarized,
@@ -163,6 +173,11 @@ impl ThinkingPolicy {
     /// Should a producer ask the vendor for thinking text (summaries)?
     pub fn wants_text(&self) -> bool {
         self.level == SinkLevel::Summary
+    }
+
+    /// Narration is dashboard-only, including at the text-less thinking status level.
+    pub fn shows_narration(&self) -> bool {
+        self.narration_allowed && matches!(self.level, SinkLevel::Status | SinkLevel::Summary)
     }
 
     /// The display to request from a provider that takes one, or `None` to
@@ -216,6 +231,7 @@ pub fn resolve(
     };
     let level = resolve_level(session_id, cfg.display, agent, widget_visitor)?;
     Some(ThinkingPolicy {
+        narration_allowed: is_webchat_session(session_id) && !widget_visitor,
         level,
         max_chars: cfg.max_chars,
         anthropic_display: cfg.anthropic_display,
@@ -229,6 +245,7 @@ pub fn resolve(
 pub fn channel_policy_for(home: &Path, show: ShowThinking) -> ThinkingPolicy {
     let cfg = ThinkingConfig::from_home(home);
     ThinkingPolicy {
+        narration_allowed: false,
         level: match show {
             ShowThinking::Summary => SinkLevel::Summary,
             ShowThinking::Status => SinkLevel::Status,
@@ -332,9 +349,10 @@ mod tests {
     #[test]
     fn config_defaults_and_fail_closed_reads() {
         let dir = tempfile::tempdir().unwrap();
+        // A missing config keeps display/max_chars defaults but disables persistence.
         assert_eq!(
             ThinkingConfig::from_home(dir.path()),
-            ThinkingConfig::default()
+            ThinkingConfig { persist: false, ..ThinkingConfig::default() }
         );
         for (cfg, display) in [
             ("[gateway]\n", Summary),
@@ -425,6 +443,7 @@ mod tests {
     #[test]
     fn producer_flags_follow_the_level() {
         let at = |level| ThinkingPolicy {
+            narration_allowed: false,
             level,
             max_chars: DEFAULT_MAX_CHARS,
             anthropic_display: ThinkingDisplay::Updates,

@@ -42,15 +42,21 @@ async fn card(f: &Fixture, turn: &str) -> (ApprovalBroker, ApprovalId, ActionGra
     card_with_audience(f, turn, ConversationAudience::Private).await
 }
 async fn card_with_audience(f: &Fixture, turn: &str, audience: ConversationAudience) -> (ApprovalBroker, ApprovalId, ActionGrant) {
+    card_with_task(f, turn, audience, None).await
+}
+async fn card_with_task(f: &Fixture, turn: &str, audience: ConversationAudience,
+    task: Option<&crate::task_store::TaskRow>) -> (ApprovalBroker, ApprovalId, ActionGrant) {
     let snapshot = Snapshot::capture(&f.home, "bot", &who(f)).unwrap();
     let version = serde_json::to_value(&snapshot).unwrap()["version"].as_str().unwrap().to_owned();
     let mut payload = json!({"name":TOOL,"arguments":{"space":"spaces/A","text":"完整的私人文字","thread":"spaces/A/threads/T"},
         "chat_member_confirmation":true,"chat_snapshot":snapshot,"request_id":uuid::Uuid::new_v4().to_string()});
+    if let Some(task) = task { payload["task_id"] = json!(task.id); }
     let grant = ActionGrant::build("bot", TOOL, &payload);
     payload["action_grant"] = grant.to_json();
     let binding = ExecutionBinding { schema_version:1, run_id:turn.into(), run_origin_kind:"ingress".into(),
         actor_principal:"bot".into(), decision_context:crate::turn_context::decision_context_for("bot", turn).unwrap(),
-        conversation_audience:audience, task_id:None, task_revision:None, task_snapshot_hash:None,
+        conversation_audience:audience, task_id:task.map(|t| t.id.clone()),
+        task_revision:task.map(|t| t.authority_revision), task_snapshot_hash:task.map(|t| t.authority_snapshot_hash()),
         payload_hash:crate::approval::payload_hash(&payload), policy_revision:crate::approval::policy_revision(&f.home, "bot").unwrap(),
         cwd:None, environment_hash:version, file_hashes:Default::default(),
         expires_at:(chrono::Utc::now()+chrono::Duration::seconds(300)).to_rfc3339(), resume_handler:"live_only_v1".into(), resume_version:1 };
@@ -66,6 +72,80 @@ fn ctx(f: &Fixture) -> duduclaw_auth::UserContext {
     ctx.user_id = f.alice.id.clone();
     ctx.role = duduclaw_auth::UserRole::Employee;
     ctx
+}
+
+#[tokio::test]
+async fn owner_decided_chat_consumed_once_and_rechecks_authority() {
+    use crate::approval::owner_confirm::consumer_test_support::approve;
+    for change in ["none", "ledger", "consent", "arguments"] {
+        let f = fixture().await;
+        let turn = uuid::Uuid::new_v4().to_string();
+        let _guards = register(&f, &turn).await;
+        let (broker, id, grant) = card(&f, &turn).await;
+        approve(&f.home, &broker, &id, &f.alice.id).await;
+        let conn = rusqlite::Connection::open(f.home.join("approvals.db")).unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        assert!(member_card::decided_by_member(&f.home, &conn, &rec));
+        match change {
+            "none" => (),
+            "ledger" => { conn.execute("DELETE FROM owner_decisions WHERE approval_id=?1", [id.as_str()]).unwrap(); }
+            "consent" => { f.db.set_google_consent(&f.alice.id, "bot", false, &f.alice.id).unwrap(); }
+            "arguments" => {
+                let mut payload = rec.payload; payload["arguments"]["text"] = json!("edited");
+                conn.execute("UPDATE approvals SET payload=?1 WHERE id=?2", rusqlite::params![payload.to_string(), id.as_str()]).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(verify_and_consume(&broker, &id, &grant).await.is_ok(), change == "none", "{change}");
+        assert!(verify_and_consume(&broker, &id, &grant).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn owner_google_chat_snapshot_task_gate_and_single_use() {
+    use crate::approval::{ApprovalStatus, action_grant::GrantRefusal,
+        owner_confirm::consumer_test_support::approve};
+    // Use the real Google account/credential/permission snapshot, including
+    // the no-task case, which must not require a tasks database.
+    for change in ["no_task", "none", "closed"] {
+        let f = fixture().await;
+        let turn = uuid::Uuid::new_v4().to_string();
+        let _guards = register(&f, &turn).await;
+        let task = if change == "no_task" { None } else {
+            let store = crate::task_store::TaskStore::open(&f.home).unwrap();
+            let mut task = crate::task_store::TaskRow::new(
+                "owner-chat-task".into(), "Send update".into(), "Send approved update".into(),
+                "medium".into(), "bot".into(), "manager".into());
+            task.status = "pending".into();
+            store.insert_task(&task).await.unwrap();
+            Some(store.get_task(&task.id).await.unwrap().unwrap())
+        };
+        let (broker, id, grant) = card_with_task(&f, &turn, ConversationAudience::Private, task.as_ref()).await;
+        let before = broker.get(&id).await.unwrap().unwrap();
+        let binding = before.binding.as_ref().unwrap();
+        assert_eq!(binding.environment_hash, before.payload["chat_snapshot"]["version"].as_str().unwrap());
+        assert_ne!(binding.environment_hash,
+            crate::approval::mail_requester::environment_hash(&f.home, "bot", &turn).unwrap());
+        approve(&f.home, &broker, &id, &f.alice.id).await;
+        if change == "closed" {
+            rusqlite::Connection::open(f.home.join("tasks.db")).unwrap().execute(
+                "UPDATE tasks SET status='done' WHERE id=?1", ["owner-chat-task"]).unwrap();
+            assert!(matches!(verify_and_consume(&broker, &id, &grant).await,
+                Err(GrantRefusal::Store(reason)) if reason.contains("task")));
+            let rec = broker.get(&id).await.unwrap().unwrap();
+            assert_eq!(rec.status, ApprovalStatus::Approved);
+            assert_eq!(rec.invalidated_reason, None);
+        } else {
+            if change == "no_task" { assert!(!f.home.join("tasks.db").exists()); }
+            let other = ApprovalBroker::open(&f.home).unwrap();
+            let (a, b) = tokio::join!(verify_and_consume(&broker, &id, &grant), verify_and_consume(&other, &id, &grant));
+            assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1, "{change}: {a:?}, {b:?}");
+            assert!(verify_and_consume(&broker, &id, &grant).await.is_err());
+            let rec = broker.get(&id).await.unwrap().unwrap();
+            assert_eq!(rec.status, ApprovalStatus::Invalidated);
+            assert!(rec.invalidated_reason.unwrap().starts_with(crate::approval::action_grant::CONSUMED_PREFIX));
+        }
+    }
 }
 
 async fn confirmation_handler(home: &std::path::Path, db: std::sync::Arc<duduclaw_auth::UserDb>) -> crate::handlers::MethodHandler {

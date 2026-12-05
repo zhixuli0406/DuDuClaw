@@ -473,7 +473,7 @@ pub async fn call_claude_for_agent_with_type(
 /// Chat/Evolution invocations pass through untouched (channel runs and
 /// evolution events already have their own surfaces — no double-recording).
 /// Recording is strictly fail-open: a store failure never affects the reply.
-async fn invoke_recorded<F>(
+pub(crate) async fn invoke_recorded<F>(
     home_dir: &Path,
     agent_id: &str,
     prompt: &str,
@@ -533,29 +533,17 @@ where
     let outer_scope = crate::runtime::NATIVE_TOOL_COLLECTOR
         .try_with(|_| ())
         .is_ok();
-    // A reused collector can already hold evidence from other runtimes.
-    // Persistence keeps its established behavior, while live delivery only
-    // includes steps appended by this invocation.
-    let live_steps_start = crate::runtime::NATIVE_TOOL_COLLECTOR
-        .try_with(|c| c.lock().map(|g| g.len()).unwrap_or(usize::MAX))
-        .unwrap_or(0);
-    let (result, events) = if outer_scope {
-        let r = fut.await;
-        let ev = crate::runtime::NATIVE_TOOL_COLLECTOR
-            .try_with(|c| c.lock().map(|g| g.clone()).unwrap_or_default())
-            .unwrap_or_default();
-        (r, ev)
+    // Keep execution evidence in the existing collector, but never replay its
+    // raw names (or earlier invocations) to dashboards. Metadata has its own
+    // per-invocation gate and uses the advertised inventory at each call.
+    let step_gate = Arc::new(crate::thinking::DispatchStepGate::new(home_dir, agent_id));
+    let fut = crate::thinking::DISPATCH_STEP_GATE.scope(step_gate.clone(), fut);
+    let result = if outer_scope {
+        fut.await
     } else {
         let collector: std::sync::Arc<std::sync::Mutex<Vec<crate::runtime::NativeToolEvent>>> =
             Default::default();
-        let r = crate::runtime::NATIVE_TOOL_COLLECTOR
-            .scope(collector.clone(), fut)
-            .await;
-        let ev = collector
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
-        (r, ev)
+        crate::runtime::NATIVE_TOOL_COLLECTOR.scope(collector, fut).await
     };
     if let Err(error) = &result {
         if let Some(outcome) = crate::work_outcome::WorkOutcome::decode(error) {
@@ -569,10 +557,7 @@ where
         Ok(text) => ("completed".to_string(), text.clone()),
         Err(e) => ("error".to_string(), e.clone()),
     };
-    let steps: Vec<(String, bool)> = events
-        .iter()
-        .map(|e| (e.tool_name.clone(), e.success))
-        .collect();
+    let steps = step_gate.finish();
     if let Some(store) = crate::run_steps::shared_store(home_dir) {
         let agent = agent_id.to_string();
         let source = request_type.as_str().to_string();
@@ -594,7 +579,7 @@ where
             ) {
                 Ok(id) => {
                     let _ = store.attach_computer_watches(&agent, &watch_run_key, id);
-                    publish_dispatch_steps(&live_home, &agent, id, &steps, live_steps_start, publish_live);
+                    publish_dispatch_steps(&live_home, &agent, id, &steps, 0, publish_live);
                 }
                 Err(e) => tracing::debug!(error = %e, "dispatch run record failed (ignored)"),
             }
@@ -2802,7 +2787,7 @@ async fn try_direct_api(
                         .or_else(|| env.env_vars.get("ANTHROPIC_API_KEY").cloned())
                     {
                         if !key.is_empty() {
-                            info!(account = %env.id, "Direct API: using the stored [[accounts]] API key");
+                            info!(account = %duduclaw_agent::account_rotator::account_log_id(&env.id), "Direct API: using the stored [[accounts]] API key");
                             api_key = key;
                         }
                     }
@@ -3146,14 +3131,18 @@ pub(crate) async fn get_inference_mode(home_dir: &Path) -> String {
 /// that case from "up to 5 minutes stale" to "stale until the gateway is
 /// restarted". The backstop keeps the eventual-consistency property for
 /// out-of-band writes while every write this process CAN see stays instant.
-static ROTATOR_CACHE: std::sync::OnceLock<
-    tokio::sync::RwLock<
-        Option<(
-            std::time::Instant,
-            std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>,
-        )>,
-    >,
-> = std::sync::OnceLock::new();
+/// Credential fingerprints catch external account edits without treating
+/// ordinary config writes or TTL refreshes as credential changes.
+struct CachedRotator {
+    created: std::time::Instant,
+    home: PathBuf,
+    credential_fingerprint: [u8; 32],
+    config_fingerprint: [u8; 32],
+    rotator: std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>,
+}
+
+static ROTATOR_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<CachedRotator>>>
+    = std::sync::OnceLock::new();
 
 /// Backstop-only TTL for [`ROTATOR_CACHE`] — long enough that it is never the
 /// mechanism a same-process credential edit relies on (those go through
@@ -3532,7 +3521,7 @@ pub async fn get_rotator_cached(
 /// very next call, not up to [`ROTATOR_CACHE_BACKSTOP_TTL`] later.
 pub async fn invalidate_rotator_cache() {
     if let Some(cache) = ROTATOR_CACHE.get() {
-        *cache.write().await = None;
+        cache.write().await.take();
     }
 }
 
@@ -3548,16 +3537,48 @@ async fn get_rotator(
     #[cfg(test)]
     if let Ok(rotator) = TEST_WORK_ROTATOR.try_with(Arc::clone) { return Ok(rotator); }
     let cache = ROTATOR_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
+    get_rotator_from_cache(home_dir, cache).await
+}
+
+async fn get_rotator_from_cache(
+    home_dir: &Path,
+    cache: &tokio::sync::RwLock<Option<CachedRotator>>,
+) -> Result<Arc<duduclaw_agent::account_rotator::AccountRotator>, String> {
+    // Boot creates config.toml; a missing runtime policy must fail closed,
+    // including on an empty cache after a gateway restart.
+    let config_home = home_dir.to_owned();
+    let config_bytes = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::account_config_bytes(&config_home)).await
+        .map_err(|_| "account configuration unavailable".to_owned())?
+        .map_err(|_| "account configuration unavailable".to_owned())?;
+    let config_content = std::str::from_utf8(&config_bytes)
+        .map_err(|_| "invalid account configuration".to_owned())?;
+    let config_table: toml::Table = config_content.parse()
+        .map_err(|_| "invalid account configuration".to_owned())?;
+    // Ordinary configuration edits still refresh selection strategy/budgets,
+    // but only the separate credential digest releases persisted backoff.
+    use sha2::Digest;
+    let config_fingerprint: [u8; 32] = sha2::Sha256::digest(config_content.as_bytes()).into();
+    let fingerprint_home = home_dir.to_owned();
+    let credential_fingerprint = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::credential_source_fingerprint(&fingerprint_home))
+        .await.map_err(|_| "credential fingerprint unavailable".to_owned())?
+        .map_err(str::to_owned)?;
+
+    let external_secrets = crate::credential_fingerprint::has_secret_references(&config_table);
 
     // Fast path: valid until invalidated, or until the backstop TTL elapses
     // (out-of-band `config.toml` edits this process has no invalidate hook
     // for — see the static's doc comment).
     {
         let guard = cache.read().await;
-        if let Some((created, rotator)) = guard.as_ref()
-            && created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        if let Some(cached) = guard.as_ref()
+            && !external_secrets
+            && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
+            && cached.config_fingerprint == config_fingerprint
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
-            return Ok(rotator.clone());
+            return Ok(cached.rotator.clone());
         }
     }
 
@@ -3570,22 +3591,53 @@ async fn get_rotator(
     // Double-check after acquiring lock (another task may have rebuilt)
     {
         let guard = cache.read().await;
-        if let Some((created, rotator)) = guard.as_ref()
-            && created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        if let Some(cached) = guard.as_ref()
+            && !external_secrets
+            && cached.home == home_dir && cached.credential_fingerprint == credential_fingerprint
+            && cached.config_fingerprint == config_fingerprint
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
         {
-            return Ok(rotator.clone());
+            return Ok(cached.rotator.clone());
         }
     }
 
     // Rebuild
-    let config_content = tokio::fs::read_to_string(home_dir.join("config.toml"))
-        .await
-        .unwrap_or_default();
-    let config_table: toml::Table = config_content.parse().unwrap_or_default();
     let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
-    rotator.load_from_config(home_dir).await?;
+    rotator.load_from_config_table(home_dir, &config_table).await?;
+    let resolved = rotator.credential_fingerprint().ok_or("credential material unavailable")?;
+    // Policy comes from the validated snapshot above, never a second config read.
+    // Credential files are still resolved during loading; do not publish under
+    // a stale fingerprint if a config or credential write raced loading.
+    let config_home = home_dir.to_owned();
+    let loaded_config = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::account_config_bytes(&config_home)).await
+        .map_err(|_| "account configuration unavailable".to_owned())?
+        .map_err(|_| "account configuration unavailable".to_owned())?;
+    let loaded_config_fingerprint: [u8; 32] = sha2::Sha256::digest(&loaded_config).into();
+    let fingerprint_home = home_dir.to_owned();
+    let loaded_credentials = tokio::task::spawn_blocking(move ||
+        crate::credential_fingerprint::credential_source_fingerprint(&fingerprint_home))
+        .await.map_err(|_| "credential fingerprint unavailable".to_owned())?
+        .map_err(str::to_owned)?;
+    if loaded_config_fingerprint != config_fingerprint || loaded_credentials != credential_fingerprint {
+        return Err("account configuration changed during loading".into());
+    }
+    // Unchanged external secrets must not reset cooldowns or account health.
+    {
+        let guard = cache.read().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.home == home_dir && cached.config_fingerprint == config_fingerprint
+            && cached.credential_fingerprint == credential_fingerprint
+            && cached.rotator.credential_fingerprint() == Some(resolved)
+            && cached.created.elapsed() < ROTATOR_CACHE_BACKSTOP_TTL
+        {
+            return Ok(cached.rotator.clone());
+        }
+    }
     let arc = std::sync::Arc::new(rotator);
-    *cache.write().await = Some((std::time::Instant::now(), arc.clone()));
+    *cache.write().await = Some(CachedRotator {
+        created: std::time::Instant::now(), home: home_dir.to_owned(), credential_fingerprint, config_fingerprint, rotator: arc.clone(),
+    });
     Ok(arc)
 }
 
@@ -3669,12 +3721,16 @@ async fn call_with_rotation(
     // scan await. Keep that configuration out of the rotation future frame.
     Box::pin(crate::budget::gate_before_spawn(home_dir, Some(&budget_dir), agent_id, "claude_rotation"))
         .await.map_err(|e| e.legacy_message())?;
-    let rotator = get_rotator(home_dir).await?;
+    let rotator = get_rotator(home_dir).await
+        .map_err(|_| crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned())?;
 
     // Fresh-install passthrough: no accounts configured → fall back to ambient
     // env (user's default `claude auth login` session). Matches the same guard
     // in `call_claude_cli_rotated` so both paths behave identically.
     if rotator.count().await == 0 {
+        if !rotator.allows_host_credentials() {
+            return Err("no_usable_account: host credential fallback is disabled".into());
+        }
         if bare_mode {
             // `--bare` strips ambient OAuth, so a fresh install with no
             // rotator accounts and bare_mode opted-in can't possibly work.
@@ -3756,14 +3812,14 @@ async fn call_with_rotation(
         // failure. Falls through to the next account.
         if bare_mode && selected.auth_method == duduclaw_agent::account_rotator::AuthMethod::OAuth {
             warn!(
-                account = %selected.id,
+                account = %duduclaw_agent::account_rotator::account_log_id(&selected.id),
                 "skipping OAuth account — agent requested cli_bare_mode \
                  which requires ANTHROPIC_API_KEY auth"
             );
             continue;
         }
 
-        info!(account = %selected.id, method = ?selected.auth_method, attempt, bare_mode, "Trying account");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), method = ?selected.auth_method, attempt, bare_mode, "Trying account");
 
         let bare_scope = BARE_MODE.scope(
             bare_mode,
@@ -3839,6 +3895,7 @@ async fn call_with_rotation(
                 return Ok(response.text);
             }
             Err(e) => {
+                if crate::credential_fingerprint::account_refusal_message(&e).is_some() { return Err(e); }
                 if crate::work_outcome::is_work_result(&e) { return Err(e); }
                 // Defensive: the `.mcp.json` spawn gate runs once before this
                 // loop (`call_claude_for_agent_impl`), so its refusal never
@@ -3857,7 +3914,7 @@ async fn call_with_rotation(
                 last_error = e.clone();
                 if is_billing_error(&e) {
                     // Billing/credit exhaustion: long cooldown (24h), mark unhealthy immediately
-                    warn!(account = %selected.id, error = %e, "Account billing exhausted — 24h cooldown");
+                    warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account billing exhausted — 24h cooldown");
                     rotator.on_billing_exhausted(&selected.id).await;
                 } else if is_rate_limit_error(&e) {
                     rotator.on_rate_limited(&selected.id).await;
@@ -3871,7 +3928,7 @@ async fn call_with_rotation(
                 } else {
                     rotator.on_error(&selected.id).await;
                 }
-                warn!(account = %selected.id, error = %e, "Account failed, trying next");
+                warn!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), "Account failed, trying next");
             }
         }
     }
@@ -3975,6 +4032,7 @@ pub(crate) fn ingest_stream_json_event_for_native_tools(
                 open_native_calls.push((id, idx));
                 // Provisional success — corrected by a paired `tool_result`
                 // ("user" event, below), if one arrives.
+                crate::thinking::note_dispatch_tool(&name);
                 native_events.push(crate::runtime::NativeToolEvent {
                     tool_name: name,
                     success: true,
@@ -4170,6 +4228,7 @@ async fn call_claude_streaming(
     let mut open_native_calls: Vec<(String, usize)> = Vec::new();
     // Thinking display (no-op without a reply-turn sink in scope).
     let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
+    crate::thinking::set_step_tools(std::iter::empty());
 
     // Keepalive timer (90s) — only meaningful when on_progress is Some
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(
@@ -4205,6 +4264,14 @@ async fn call_claude_streaming(
                                 }
                             }
                             idle.observe(&event);
+                            if event.get("type").and_then(|v| v.as_str()) == Some("system")
+                                && event.get("subtype").and_then(|v| v.as_str()) == Some("init")
+                                && event.get("parent_tool_use_id").is_none_or(|v| v.is_null())
+                            {
+                                let tools = event.get("tools").and_then(|v| v.as_array())
+                                    .filter(|tools| tools.iter().all(|tool| tool.is_string()));
+                                crate::thinking::set_step_tools(tools.into_iter().flatten().filter_map(|v| v.as_str()));
+                            }
                             // Partial `stream_event` lines stop here: never the
                             // native-tool collector, never the answer text.
                             if thinking.observe(&event)
@@ -4282,7 +4349,9 @@ async fn call_claude_streaming(
                                                                 .get("input")
                                                                 .and_then(crate::channel_reply::parse_todo_write_input)
                                                             {
-                                                                cb(crate::channel_reply::ProgressEvent::TodoUpdate { todos });
+                                                                crate::thinking::emit_todos_and_persist(
+                                                                    todos, None, None, "", &mut 0, Some(cb),
+                                                                );
                                                                 last_tool_reported = Some(tool);
                                                                 continue;
                                                             }
@@ -4292,10 +4361,7 @@ async fn call_claude_streaming(
                                                             .as_ref()
                                                             .is_some_and(|prev| *prev == tool && detail.is_none());
                                                         if !dominated {
-                                                            cb(crate::channel_reply::ProgressEvent::ToolUse {
-                                                                tool: tool.clone(),
-                                                                detail,
-                                                            });
+                                                            crate::thinking::emit_tool_progress(tool.clone(), detail, Some(cb));
                                                             last_tool_reported = Some(tool);
                                                         }
                                                     }
@@ -4782,6 +4848,7 @@ fn prepare_claude_cmd(
     // no sink in scope, so their argv is byte-identical to before.
     cmd.args(crate::thinking::claude_stream::extra_args(
         &crate::thinking::policy(),
+        claude_path,
     ));
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
@@ -5005,6 +5072,20 @@ fn prepare_claude_cmd(
             principal_context,
         },
     ))
+}
+
+/// Exercise the actual CLI preparation/registration boundary without starting
+/// a model process. The guards live across the simulated MCP request.
+#[cfg(test)]
+pub(crate) async fn execution_source_prepared_cli_test<F, Fut>(home: &Path, agent: &str, request: F) -> Fut::Output
+where F: FnOnce(String) -> Fut, Fut: std::future::Future {
+    let dir = home.join("agents").join(agent);
+    let (command, _guards) = prepare_claude_cmd("claude-fixture", "report", "fixture-model", "",
+        None, Some(&dir), home, None, SpawnIdentity::default()).unwrap();
+    let turn = command.as_std().get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new(duduclaw_core::ENV_TRUST_TURN_ID))
+        .and_then(|(_, value)| value).and_then(|value| value.to_str()).unwrap().to_owned();
+    request(turn).await
 }
 
 #[cfg(test)]
@@ -5263,6 +5344,7 @@ async fn call_claude_with_env(
         return call_claude_streaming(&mut marker, None, Some((agent_dir, prompt, &system_prompt, model)), hard_max_timeout_secs, crate::runtime_config::idle_timeout_secs(&home, identity.config_dir.or(work_dir)), 50, Some((&home, &observer_agent)), None).await;
     }
     let claude = duduclaw_core::which_claude().ok_or("Claude CLI not found")?;
+    crate::thinking::claude_stream::warm_version_cache(&crate::thinking::policy(), &claude).await;
     // `_cmd_guards` holds the `--system-prompt-file` and (RFC-23 §13.6)
     // `--mcp-config` temp files; both must outlive the child below.
     let (mut cmd, _cmd_guards) = prepare_claude_cmd(
@@ -5277,13 +5359,7 @@ async fn call_claude_with_env(
         identity,
     )?;
 
-    for (key, value) in env_vars {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
-        }
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env_vars);
 
     _cmd_guards.identity.apply(&mut cmd);
 
@@ -6753,6 +6829,33 @@ mod dispatch_future_size_tests {
 mod live_dispatch_step_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn dispatch_step_gate_live_and_persistence_use_the_same_names() {
+        let home = tempfile::tempdir().unwrap();
+        let (subscription, mut rx) = crate::live_events::RunSubscriptions::new(home.path());
+        subscription.update(crate::live_events::RunSelector::Run("dispatch:1".into()), true).unwrap();
+        invoke_recorded(home.path(), "worker", "inspect", crate::cost_telemetry::RequestType::Dispatch, async {
+            LIVE_CLAUDE_STEPS.with(|flag| flag.store(true, std::sync::atomic::Ordering::Relaxed));
+            crate::thinking::set_step_tools(["Read"]);
+            let event = serde_json::json!({"type":"assistant", "message":{"content":[
+                {"type":"tool_use", "id":"normal", "name":"Read", "input":{"path":"README.md"}},
+                {"type":"tool_use", "id":"forged", "name":"FORGED-NAME", "input":{"path":"PRIVATE-CONTEXT"}}
+            ]}});
+            let mut events = Vec::new();
+            ingest_stream_json_event_for_native_tools(&event, &mut events, &mut Vec::new());
+            crate::runtime::extend_native_tool_events(events);
+            Ok(String::new())
+        }).await.unwrap();
+        let rows = crate::run_steps::shared_store(home.path()).unwrap()
+            .recent_for_session("dispatch:1", 10).unwrap();
+        for (seq, expected) in ["Read", "unknown"].into_iter().enumerate() {
+            let step = rx.try_recv().unwrap();
+            assert_eq!(step.tool, expected);
+            assert_eq!(rows.iter().find(|row| row.seq == seq as i64).unwrap().label, step.tool);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn non_claude_dispatch_steps_remain_off_live_stream() {
         let home = tempfile::tempdir().unwrap();
@@ -6825,6 +6928,7 @@ mod turn_budget_tests {
             let (cmd, guards) = prepare_claude_cmd("claude", "hi", "m", "stable", None, Some(&dir),
                 home.path(), None, SpawnIdentity::default()).unwrap();
             let args = duduclaw_core::execution_gate::command_snapshot(&cmd).argv;
+            assert!(!args.iter().any(|a| a == "--thinking-display" || a == "--include-partial-messages"));
             assert!(args.windows(2).any(|w| w[0] == "--max-turns" && w[1] == applied.to_string().as_str()));
             let text = std::fs::read_to_string(guards.prompt.as_ref().unwrap()).unwrap();
             assert!(text.contains(&format!("Step budget for this turn: {applied}")));
@@ -6840,6 +6944,7 @@ mod turn_budget_tests {
             let (cmd, guards) = prepare_claude_cmd("claude", "hi", "m", "stable", None, None,
                 home.path(), None, SpawnIdentity { work_turn: true, config_dir: Some(&dir), mcp_config: None }).unwrap();
             let args = duduclaw_core::execution_gate::command_snapshot(&cmd).argv;
+            assert!(!args.iter().any(|a| a == "--thinking-display" || a == "--include-partial-messages"));
             assert!(args.windows(2).any(|w| w[0] == "--max-turns" && w[1] == "88"));
             assert!(args.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].to_string_lossy().split(',').any(|t| t == "AskUserQuestion")));
             let text = std::fs::read_to_string(guards.prompt.as_ref().unwrap()).unwrap();
@@ -7079,5 +7184,142 @@ mod main_assignment_tests {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod rotator_revision_tests {
+    #[tokio::test]
+    async fn cached_rotator_uses_validated_snapshot_across_config_removal_and_restore() {
+        use sha2::Digest;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[account_loading]\ninherit_host_credentials=false\n\
+            [[accounts]]\nid='snapshot'\napi_key='snapshot-fixture-key'\n").unwrap();
+        let bytes = crate::credential_fingerprint::account_config_bytes(home.path()).unwrap();
+        let table: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+        let config_fingerprint = sha2::Sha256::digest(&bytes).into();
+        let credential_fingerprint = crate::credential_fingerprint::credential_source_fingerprint(home.path()).unwrap();
+
+        // Deterministically simulate removal after the cache's first policy read.
+        std::fs::remove_file(&path).unwrap();
+        let rotator = duduclaw_agent::account_rotator::create_from_config(&table);
+        assert_eq!(rotator.load_from_config_table(home.path(), &table).await.unwrap(), 1);
+        assert!(!path.exists());
+        assert!(!rotator.allows_host_credentials());
+        assert!(rotator.credential_fingerprint().is_some());
+
+        // Restoring identical bytes passes the post-load checks, but cannot
+        // replace the snapshot's policy with the missing-file default.
+        std::fs::write(&path, &bytes).unwrap();
+        let restored = crate::credential_fingerprint::account_config_bytes(home.path()).unwrap();
+        assert_eq!(<[u8; 32]>::from(sha2::Sha256::digest(&restored)), config_fingerprint);
+        assert_eq!(crate::credential_fingerprint::credential_source_fingerprint(home.path()).unwrap(), credential_fingerprint);
+        let rotator = std::sync::Arc::new(rotator);
+        let cache = tokio::sync::RwLock::new(Some(super::CachedRotator {
+            created: std::time::Instant::now(), home: home.path().to_owned(),
+            credential_fingerprint, config_fingerprint, rotator: rotator.clone(),
+        }));
+        let cached = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&rotator, &cached));
+        assert!(!cached.allows_host_credentials());
+        let selected = cached.select().await.unwrap();
+        assert_eq!(selected.id, "snapshot");
+        assert_eq!(selected.raw_key.as_deref(), Some("snapshot-fixture-key"));
+    }
+
+    #[tokio::test]
+    async fn cached_rotator_rejects_missing_malformed_and_unreadable_configuration() {
+        for failure in ["missing", "malformed", "unreadable"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("config.toml");
+            std::fs::write(&path, "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+            let cache = tokio::sync::RwLock::new(None);
+            super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            match failure {
+                "malformed" => std::fs::write(&path, "[broken").unwrap(),
+                "unreadable" => std::fs::create_dir(&path).unwrap(),
+                _ => {}
+            }
+            assert!(super::get_rotator_from_cache(home.path(), &cache).await.is_err());
+            let restarted_cache = tokio::sync::RwLock::new(None);
+            assert!(super::get_rotator_from_cache(home.path(), &restarted_cache).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ttl_rebuild_and_invalidation_preserve_backoff_until_credentials_change() {
+        let home = tempfile::tempdir().unwrap();
+        let config = "[account_loading]\ninherit_host_credentials=false\n";
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        let cache = tokio::sync::RwLock::new(None);
+        let original = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        crate::session_summarizer::summary_attempt_finished(home.path(), "s", "title",
+            Some(crate::session_summarizer::SummaryFailure::Utility)).await;
+        {
+            let mut cached = cache.write().await;
+            cached.as_mut().unwrap().created = std::time::Instant::now() - super::ROTATOR_CACHE_BACKSTOP_TTL;
+        }
+        let refreshed = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&original, &refreshed));
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        std::fs::write(home.path().join("config.toml"), format!("{config}\n[dashboard]\ntheme='dark'\n")).unwrap();
+        let config_refreshed = super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&refreshed, &config_refreshed));
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        cache.write().await.take();
+        super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(!crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+        std::fs::write(home.path().join("config.toml"), format!("{config}\n[[accounts]]\nid='a'\napi_key='fixture-key'\n")).unwrap();
+        super::get_rotator_from_cache(home.path(), &cache).await.unwrap();
+        assert!(crate::session_summarizer::summary_retry_ready_async(home.path(), "s", "title").await);
+    }
+}
+
+#[cfg(test)]
+mod rm233_runner_log_tests {
+    use super::*;
+    use tracing::instrument::WithSubscriber;
+
+    #[tokio::test]
+    async fn runner_selection_failure_and_bare_skip_logs_are_redacted() {
+        use duduclaw_agent::account_rotator::{Account, AccountRotator, AuthMethod, RotationStrategy};
+        use crate::credential_fingerprint::tests::SelectionLogCapture;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "[agent]\nname='fixture'\n").unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        for bare in [false, true] {
+            let rotator = Arc::new(AccountRotator::new(RotationStrategy::Priority, 120));
+            let mut account: Account = serde_json::from_value(serde_json::json!({
+                "id": "fixture-private-id", "auth_method": AuthMethod::OAuth,
+                "priority": 1, "monthly_budget_cents": 0,
+            })).unwrap();
+            account.is_healthy = true;
+            account.email = "fixture-private-address".into();
+            account.label = "fixture-private-label".into();
+            account.oauth_token = Some("fixture-private-token".into());
+            rotator.push_account_for_test(account).await;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let result = TEST_WORK_ROTATOR.scope(rotator, TEST_WORK_ERROR.scope(
+                ("fixture-private-token".into(), calls.clone()),
+                call_with_rotation(home.path(), "fixture", "hello", "sonnet", "system",
+                    crate::cost_telemetry::RequestType::Dispatch, None, Some(&dir), bare,
+                    &[], None, SpawnIdentity::default()),
+            )).with_subscriber(SelectionLogCapture(captured.clone())).await;
+            assert!(result.is_err());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), usize::from(!bare));
+        }
+        let logs = captured.lock().unwrap();
+        for message in ["Trying account", "Account failed, trying next", "skipping OAuth account"] {
+            assert!(logs.contains(message));
+        }
+        assert!(logs.contains(&duduclaw_agent::account_rotator::account_log_id("fixture-private-id")));
+        for value in ["fixture-private-id", "fixture-private-address", "fixture-private-label", "fixture-private-token"] {
+            assert!(!logs.contains(value));
+        }
     }
 }

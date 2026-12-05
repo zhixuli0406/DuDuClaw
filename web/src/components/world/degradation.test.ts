@@ -84,3 +84,10 @@ describe('truncateGraphemes (CJK-safe)', () => {
     expect(truncateGraphemes('anything', 0)).toBe('');
   });
 });
+
+
+it.each([true, false, undefined])('gates the world whiteboard with task_entries=%s', taskEntries => {
+  for (const isManager of [true, false]) {
+    expect(worldObjectRoute('whiteboard', { isManager, taskEntries })).toBe(taskEntries === true ? '/tasks' : null);
+  }
+});

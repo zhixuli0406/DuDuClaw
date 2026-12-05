@@ -549,6 +549,15 @@ pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
         if people.get("manager_team_history").is_some_and(|v|!v.is_bool()) {return Err("people.manager_team_history must be a boolean".into());}
         if people.get("bound_history_privacy").is_some_and(|v|!v.is_bool()) {return Err("people.bound_history_privacy must be a boolean".into());}
     }
+    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+        ("dashboard", "task_webchat_writeback")] {
+        if let Some(value) = table.get(section) {
+            let values = value.as_table().ok_or_else(|| format!("[{section}] must be a table"))?;
+            if values.get(key).is_some_and(|v| !v.is_bool()) {
+                return Err(format!("{section}.{key} must be a boolean"));
+            }
+        }
+    }
     // RM-173: conversation retention. The reader treats an invalid purge value
     // as "never purge"; refuse it here so the editor never saves a silent no-op.
     crate::session_retention::validate_table(table)?;
@@ -652,6 +661,16 @@ fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Ta
     })?;
     match file {
         RawFile::Config => {
+            super::org_chart_settings_rpc::refuse_scope_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::redaction_consistency_rpc::refuse_raw_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            crate::approval::confirm_policy::refuse_subtable_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::standing_send_rpc::refuse_subtable_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
+            super::self_create_admin_rpc::refuse_settings_change(
+                stored.unwrap_or(&toml::Table::new()), &table)?;
             super::chat_admin_settings_rpc::refuse_subtable_change(
                 stored.unwrap_or(&toml::Table::new()), &table)?;
             super::config_schema::check_config_types_with_stored(text, &table, stored)?;
@@ -693,6 +712,9 @@ const RAW_CONFIG_SENSITIVE_KEYS: &[&str] = &[
     "knowledge.owner_self_add",
     "people.manager_team_history",
     "people.bound_history_privacy",
+    "people.own_channel_history",
+    "thinking.persist",
+    "dashboard.task_webchat_writeback",
     // RM-173: conversation retention (purge deletes content irreversibly).
     "sessions.archive_after_days",
     "sessions.purge_after_days",
@@ -1446,6 +1468,26 @@ impl MethodHandler {
                 ),
             );
         }
+        if matches!(kind, RawFile::Config)
+            && key_changed(&before, &after, "dashboard.employee_tasks")
+            && super::config_commit::toml_at(&after, "dashboard.employee_tasks").is_some()
+        {
+            crate::security_autopilot::audit_and_emit(
+                &self.home_dir,
+                &duduclaw_security::audit::AuditEvent::new(
+                    "config_value_deprecated",
+                    ctx.user_id.as_str(),
+                    duduclaw_security::audit::Severity::Warning,
+                    json!({
+                        "key": "dashboard.employee_tasks", "replacement": "dashboard.task_entries",
+                        "deprecated_since": "1.87.0", "removal_version": "1.89.0",
+                        "before": super::config_commit::toml_at_json(&before, "dashboard.employee_tasks"),
+                        "after": super::config_commit::toml_at_json(&after, "dashboard.employee_tasks"),
+                        "user_id": ctx.user_id, "source": "config.raw.set",
+                    }),
+                ),
+            );
+        }
         crate::security_autopilot::emit_config_changed();
 
         let (hot_reloaded, restart_required) = self.apply_raw_reloads(&kind, &before, &after, &sections).await;
@@ -1578,6 +1620,46 @@ impl MethodHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn employee_tasks_raw_write_audits_deprecation() {
+        let home = tempfile::tempdir().unwrap();
+        let _users = UserDb::new(&home.path().join("users.db")).unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let mut original = String::new();
+        for value in [true, false] {
+            let content = format!("[dashboard]\nemployee_tasks = {value}\n");
+            let frame = handler.handle_config_raw_set(json!({
+                "file": "config", "content": content, "base_hash": content_hash(&original),
+            }), &UserContext::admin_fallback()).await;
+            assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+            original = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        }
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        let rows: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let deprecated: Vec<_> = rows.iter().filter(|row| row["event_type"] == "config_value_deprecated").collect();
+        assert_eq!(deprecated.len(), 2);
+        assert!(audit.contains("dashboard.task_entries"));
+        assert!(audit.contains("1.89.0"));
+    }
+
+    #[test]
+    fn dashboard_relaxations_raw_editor_validates_and_audits() {
+        let empty = toml::Table::new();
+        for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+            ("dashboard", "task_webchat_writeback")] {
+            for value in ["true", "false"] {
+                let table = format!("[{section}]\n{key}={value}\n").parse::<toml::Table>().unwrap();
+                validate_config_table(&table).unwrap();
+                let changes = sensitive_key_changes(&RawFile::Config, &empty, &table).unwrap();
+                assert!(changes.iter().any(|(path, _, _)| path == &format!("{section}.{key}")));
+            }
+            for value in ["'true'", "1", "[]"] {
+                let table = format!("[{section}]\n{key}={value}\n").parse::<toml::Table>().unwrap();
+                assert!(validate_config_table(&table).is_err());
+            }
+        }
+    }
 
     #[test]
     fn member_key_guard_refuses_widening_and_malformed_scopes() {
@@ -1937,6 +2019,67 @@ OPENAI_API_KEY = "sk-env-secret"
         assert!(err.contains("line 2"), "{err}");
         let err = validate_raw(&RawFile::Config, "a = 1\nb = \n").unwrap_err();
         assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn config_raw_refuses_user_supplied_settings_changes() {
+        let empty = toml::Table::new();
+        let text = "[redaction.tool_egress.db_select]\nrestore_args='user_supplied'\nrestore_form='original'\n";
+        let stored: toml::Table = text.parse().unwrap();
+        assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config, "", Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &text.replace("original", "normalized"), Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &text.replace("user_supplied", "restore"), Some(&stored)).is_err());
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            &format!("log_level='debug'\n{text}"), Some(&stored)).is_ok());
+        let invalid = "[redaction.tool_egress.third_party]\nrestore_args='user_supplied'\n";
+        assert!(validate_raw_with_stored(&RawFile::Config, invalid, Some(&empty)).is_err());
+    }
+
+    #[test]
+    fn raw_editor_cannot_write_redaction_consistency() {
+        let empty = toml::Table::new();
+        let stored: toml::Table = "[redaction.consistency]\nscope='employee'".parse().unwrap();
+        for text in ["[redaction.consistency]\nscope='organization'",
+            "redaction.consistency.categories=['EMAIL']", "[redaction.consistency]\n", ""] {
+            if !text.is_empty() {
+                assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&stored)).is_err());
+        }
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            "log_level='debug'\n[redaction.consistency]\nscope='employee'", Some(&stored)).is_ok());
+    }
+
+    #[test]
+    fn raw_editor_cannot_change_org_chart_member_scope() {
+        for before in ["", "[org_chart]\nmember_scope='own'", "[org_chart]\nmember_scope='company'"] {
+            let stored: toml::Table = before.parse().unwrap();
+            for after in ["", "[org_chart]\nmember_scope='own'", "[org_chart]\nmember_scope='company'"] {
+                if before == after { continue; }
+                assert!(validate_raw_with_stored(&RawFile::Config, after, Some(&stored)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config,
+                &format!("log_level='debug'\n{before}"), Some(&stored)).is_ok());
+        }
+    }
+
+    #[test]
+    fn raw_editor_cannot_write_confirm_policy() {
+        let empty = toml::Table::new();
+        let stored: toml::Table = "[approval.confirm_policy]\nmail_external='approver'".parse().unwrap();
+        for text in ["[approval.confirm_policy]\nmail_external='owner'",
+            "[approval.confirm_policy.agents.alice]\nmail_external='owner'",
+            "approval.confirm_policy.mail_external='owner'", ""] {
+            if !text.is_empty() {
+                assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&empty)).is_err());
+            }
+            assert!(validate_raw_with_stored(&RawFile::Config, text, Some(&stored)).is_err());
+        }
+        assert!(validate_raw_with_stored(&RawFile::Config,
+            "log_level='debug'\n[approval.confirm_policy]\nmail_external='approver'", Some(&stored)).is_ok());
     }
 
     #[test]

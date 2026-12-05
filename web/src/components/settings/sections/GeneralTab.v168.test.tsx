@@ -9,6 +9,7 @@ const companyTimezoneMock = vi.fn();
 vi.mock('@/lib/api', () => ({
   api: {
     system: {
+      backgroundFailures: () => Promise.resolve({ failures: [] }),
       config: () => configMock(),
       companyTimezone: () => companyTimezoneMock(),
       updateConfig: (f: Record<string, unknown>) => updateConfigMock(f),
@@ -75,6 +76,48 @@ describe('<GeneralTab> v1.68', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
     await new Promise((r) => setTimeout(r, 20));
     expect(updateConfigMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('<GeneralTab> v1.87 controls', () => {
+  beforeEach(() => useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never));
+
+  it('loads and saves task, own-history and process switches; warns for the deprecated value', async () => {
+    configMock.mockResolvedValue({ config: '[dashboard]\ntask_entries = false\nemployee_tasks = true\n\n[people]\nown_channel_history = true\n\n[thinking]\npersist = true\n' });
+    renderWithProviders(<GeneralTab />);
+    const tasks = await screen.findByRole('switch', { name: 'Task features' });
+    expect(screen.getByText(/old employee task-entry setting is deprecated/i))
+      .toHaveAttribute('role', 'status');
+    fireEvent.click(tasks);
+    fireEvent.click(screen.getByRole('switch', { name: 'Show my messaging conversations' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Save WebChat work process' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Write tasks back to WebChat' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateConfigMock).toHaveBeenCalledWith({
+      dashboard: { task_entries: true, task_webchat_writeback: false }, people: { own_channel_history: false }, thinking: { persist: false },
+    }));
+  });
+
+  it('keeps all policy switches out of non-admin settings', async () => {
+    useAuthStore.setState({ user: { id: 'employee', role: 'employee' } } as never);
+    configMock.mockResolvedValue({ config: '' });
+    renderWithProviders(<GeneralTab />);
+    await waitFor(() => expect(configMock).toHaveBeenCalled());
+    expect(screen.queryByRole('switch', { name: 'Task features' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Show my messaging conversations' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Save WebChat work process' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Write tasks back to WebChat' })).not.toBeInTheDocument();
+  });
+
+  it('shows the own-history risk notice and saves re-enabling through config update', async () => {
+    configMock.mockResolvedValue({ config: '[people]\nown_channel_history = false\n' });
+    renderWithProviders(<GeneralTab />);
+    const historySwitch = await screen.findByRole('switch', { name: 'Show my messaging conversations' });
+    expect(screen.queryByText(/Turning it back on restores eligible employees/)).not.toBeInTheDocument();
+    await userEvent.click(historySwitch);
+    expect(await screen.findByText(/Turning it back on restores eligible employees/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateConfigMock).toHaveBeenCalledWith({ people: { own_channel_history: true } }));
   });
 });
 
@@ -164,5 +207,59 @@ describe('<GeneralTab> company time zone (RM-222)', () => {
     expect(screen.getByRole('combobox', { name: 'Company time zone' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Clear' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Confirm' })).not.toBeInTheDocument();
+  });
+});
+
+
+describe('GeneralTab load and save protection', () => {
+  beforeEach(() => useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never));
+  it('disables switches and Save before a successful load, including after a failure', async () => {
+    configMock.mockRejectedValue(new Error('offline'));
+    renderWithProviders(<GeneralTab />);
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    await screen.findByRole('alert');
+    for (const control of screen.getAllByRole('switch')) {
+      expect(control).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(control);
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(updateConfigMock).not.toHaveBeenCalled();
+  });
+  it('restores loaded switch values after a rejected save', async () => {
+    configMock.mockResolvedValue({ config: '[dashboard]\ntask_entries = true\n[people]\nown_channel_history = false\n[thinking]\npersist = false\n' });
+    updateConfigMock.mockRejectedValue(new Error('refused'));
+    renderWithProviders(<GeneralTab />);
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Task features' })).toBeChecked());
+    for (const control of screen.getAllByRole('switch')) fireEvent.click(control);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByRole('alert');
+    expect(screen.getByRole('switch', { name: 'Task features' })).toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Show my messaging conversations' })).not.toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Save WebChat work process' })).not.toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Write tasks back to WebChat' })).toBeChecked();
+  });
+});
+
+
+describe('GeneralTab default-on relaxations', () => {
+  beforeEach(() => useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never));
+  it('defaults on and does not write untouched relaxation keys', async () => {
+    configMock.mockResolvedValue({ config: '[general]\nlog_level="info"\n' });
+    renderWithProviders(<GeneralTab />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+    for (const name of ['Show my messaging conversations', 'Save WebChat work process', 'Write tasks back to WebChat']) {
+      expect(screen.getByRole('switch', { name })).toBeChecked();
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(updateConfigMock).not.toHaveBeenCalled();
+  });
+  it('allows re-enabling without confirmation and sends only the changed key', async () => {
+    configMock.mockResolvedValue({ config: '[thinking]\npersist=false\n[dashboard]\ntask_webchat_writeback=false\n' });
+    renderWithProviders(<GeneralTab />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('switch', { name: 'Write tasks back to WebChat' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateConfigMock).toHaveBeenCalledWith({ dashboard: { task_webchat_writeback: true } }));
   });
 });

@@ -540,7 +540,7 @@ async fn graduate_trajectories(
                         .await
                         .map(|resp| resp.text)
                 } else {
-                    crate::runtime_dispatch::run_utility_prompt(
+                    crate::runtime_dispatch::run_prepared_utility_prompt(
                         &config.home_dir,
                         Some(&agent_dir),
                         &config.target_agent_id,

@@ -119,6 +119,15 @@ pub fn attempt_env_overlay(
     out
 }
 
+fn apply_attempt_env(
+    cmd: &mut Command, account_env: &std::collections::HashMap<String, String>, private_tmp: &Path,
+) {
+    duduclaw_core::spawn_env::apply_claude_account_env_std(cmd, account_env);
+    for (key, value) in attempt_env_overlay(account_env, private_tmp) {
+        match value { Some(value) => { cmd.env(key, value); }, None => { cmd.env_remove(key); } }
+    }
+}
+
 /// What the stream-json output of one call reported.
 #[derive(Debug, Clone, Default)]
 pub struct StreamSummary {
@@ -519,9 +528,7 @@ impl AttemptRunner for ClaudeAttemptRunner {
             cmd.args(build_claude_argv(&model, req.max_turns, &empty)).arg("--settings").arg(&settings).current_dir(&node)
                 .env_clear().envs(duduclaw_core::spawn_env::agent_cli_spawn_env_pairs());
             for path in &read_workspaces { cmd.arg("--add-dir").arg(path); }
-            for (key, value) in attempt_env_overlay(&account.env_vars, &private_path) {
-                match value { Some(v) => { cmd.env(key, v); }, None => { cmd.env_remove(key); } }
-            }
+            apply_attempt_env(&mut cmd, &account.env_vars, &private_path);
             // Explicitly erase ambient vendor configuration; only the selected
             // account's credentials are injected above.
             cmd.env_remove("PYTHONPATH").env_remove("LD_PRELOAD").env_remove("DYLD_INSERT_LIBRARIES");
@@ -700,8 +707,13 @@ impl AttemptRunnerFactory {
     pub async fn for_run(home_dir: PathBuf, config: &DiscoveryConfig,
         budget: SharedBudget, operator_identity: bool) -> Result<Self, AttemptInfraError> {
         if config.account_pool.is_empty() && !(operator_identity && config.attempt.allow_shared_account_pool) { return Err(AttemptInfraError::NoAccount); }
+        // Missing runtime policy must not enable default host credentials.
+        let content = tokio::fs::read_to_string(home_dir.join("config.toml")).await
+            .map_err(|_| AttemptInfraError::Spawn("account configuration unavailable".into()))?;
+        let table: toml::Table = content.parse()
+            .map_err(|_| AttemptInfraError::Spawn("invalid account configuration".into()))?;
         let rotator = AccountRotator::new(RotationStrategy::RoundRobin, 120);
-        rotator.load_from_config(&home_dir).await.map_err(AttemptInfraError::Spawn)?;
+        rotator.load_from_config_table(&home_dir, &table).await.map_err(AttemptInfraError::Spawn)?;
         Ok(Self { home_dir, attempt: config.attempt.clone(), quota:super::attempt_container::QuotaLimits {max_run_bytes:config.max_run_bytes,max_total_bytes:config.max_total_bytes}, allow_unconfined: config.allow_unconfined, operator_identity,
             budget: Some(budget), account_rotator: Some(Arc::new(rotator)),
             extra_read_paths: config.attempt_extra_read_paths.clone(), max_concurrency: 4 })

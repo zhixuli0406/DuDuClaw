@@ -1,4 +1,4 @@
-//! RM-143: an identified Admin proves their own chat identity in a JWT session.
+//! RM-028 / RM-143: an identified member proves their own chat identity in a JWT session.
 //! All SQLite and filesystem work runs in the blocking worker, without a
 //! handler lock. Responses explicitly project store rows: never serialize a
 //! Handshake wholesale (it also contains the raw principal and DM destination).
@@ -12,13 +12,15 @@ use std::path::Path;
 
 const UNAVAILABLE: &str = "目前無法處理聊天連結，請重新整理後再試。";
 const NOT_FOUND: &str = "找不到這筆連結，或連結已失效，請重新產生。";
-const LOGIN_REQUIRED: &str = "請使用管理員帳號登入儀表板後，再連結聊天帳號。";
+const LOGIN_REQUIRED: &str = "請登入儀表板後，再連結自己的聊天帳號。";
+const MEMBER_LINK_OFF: &str = "管理員尚未開啟成員自助連結聊天帳號。";
 
 pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     match method {
         "me.chat_link.start" | "me.chat_link.status" | "me.chat_link.confirm"
         | "me.chat_link.cancel" | "me.chat_link.reject" | "me.chat_link.list"
-        | "me.chat_link.remove" => Some(UserRole::Admin),
+        | "me.chat_link.remove" => Some(UserRole::Employee),
+        "me.chat_link.settings.set" => Some(UserRole::Admin),
         _ => None,
     }
 }
@@ -32,7 +34,7 @@ fn session_hash(ctx: &UserContext) -> Result<String, &'static str> {
     // caller with an Admin context cannot enter here without the JWT task-local.
     // HTTP attachment/member-key contexts likewise do not set this task-local.
     if ctx.user_id.is_empty() || ctx.user_id == "system" || ctx.member_key_id.is_some()
-        || ctx.role != UserRole::Admin || ctx.must_change_password {
+        || ctx.must_change_password {
         return Err(LOGIN_REQUIRED);
     }
     let session = crate::google_personal::session_for(&ctx.user_id)
@@ -43,6 +45,7 @@ fn session_hash(ctx: &UserContext) -> Result<String, &'static str> {
 enum Request {
     Start(String), Status(String), Confirm(String), Cancel(String), Reject(String),
     List, Remove { channel: String, principal: String },
+    SetPolicy { enabled: bool, expected_revision: i64, acknowledge_risk: bool },
 }
 
 fn fields(params: &Value, allowed: &[&str]) -> Result<(), &'static str> {
@@ -61,6 +64,17 @@ fn text_param(params: &Value, key: &str, max: usize) -> Result<String, &'static 
 
 fn request(method: &str, params: &Value) -> Result<Request, &'static str> {
     match method {
+        "me.chat_link.settings.set" => {
+            fields(params, &["enabled", "expected_revision", "acknowledge_risk"])?;
+            let enabled = params.get("enabled").and_then(Value::as_bool).ok_or(UNAVAILABLE)?;
+            let expected_revision = params.get("expected_revision").and_then(Value::as_i64)
+                .filter(|n| *n >= 0).ok_or(UNAVAILABLE)?;
+            let acknowledge_risk = match params.get("acknowledge_risk") {
+                None => false,
+                Some(value) => value.as_bool().ok_or(UNAVAILABLE)?,
+            };
+            Ok(Request::SetPolicy { enabled, expected_revision, acknowledge_risk })
+        }
         "me.chat_link.start" => {
             fields(params, &["channel"])?;
             let channel = text_param(params, "channel", 32)?;
@@ -145,7 +159,7 @@ impl MethodHandler {
         };
         let db = self.user_db.read().await.clone();
         let Some(db) = db else { return WsFrame::error_response("", UNAVAILABLE); };
-        let agents = if matches!(&request, Request::Start(_)) {
+        let agents = if matches!(&request, Request::Start(_) | Request::Confirm(_)) {
             self.registry.read().await.list().iter().map(|a| a.config.agent.name.clone()).collect()
         } else { Vec::new() };
         let home = self.home_dir.clone();
@@ -153,11 +167,50 @@ impl MethodHandler {
         let result = tokio::task::spawn_blocking(move || -> Result<Value, &'static str> {
             let user = &ctx.user_id;
             // Dispatch refreshes authority; repeat it after entering the worker
-            // so queueing cannot preserve a demoted/suspended Admin's rights.
+            // so queueing cannot preserve stale account/session authority.
             let live = db.live_user_context(user).map_err(|_| UNAVAILABLE)?.ok_or(LOGIN_REQUIRED)?;
-            if live.role != UserRole::Admin || live.must_change_password
+            if live.role != ctx.role || live.must_change_password
                 || live.credential_epoch != ctx.credential_epoch { return Err(LOGIN_REQUIRED); }
+            let policy = chat_link::member_policy(&db).map_err(|_| UNAVAILABLE)?;
+            let can_link = live.role == UserRole::Admin || policy.enabled;
+            if matches!(&request, Request::Start(_) | Request::Confirm(_)) && !can_link {
+                return Err(MEMBER_LINK_OFF);
+            }
             match request {
+                Request::SetPolicy { enabled, expected_revision, acknowledge_risk } => {
+                    if live.role != UserRole::Admin { return Err(LOGIN_REQUIRED); }
+                    if policy.revision != expected_revision { return Err("設定已變更，請重新整理後再試。"); }
+                    if enabled && !policy.enabled && !acknowledge_risk {
+                        return Err("開啟成員自助連結前，請確認已了解聊天帳號遭接管的風險。");
+                    }
+                    let mut event = AuditEvent::new("chat_link_member_policy_changed", "chat_link", Severity::Warning,
+                        json!({"phase": "intent", "change_id": uuid::Uuid::new_v4().to_string(),
+                            "by": user, "before": policy, "enabled": enabled,
+                            "acknowledge_risk": acknowledge_risk}));
+                    // A durable security intent precedes widening. The auth
+                    // store additionally commits its audit with the policy.
+                    duduclaw_security::audit::try_append_audit_event(&home, &event)
+                        .map_err(|_| "稽核紀錄寫入失敗，設定未儲存。")?;
+                    let after = chat_link::set_member_policy(&db, user, ctx.credential_epoch,
+                        expected_revision, enabled, acknowledge_risk).map_err(|_| UNAVAILABLE)?;
+                    for revoked_user in &after.revoked_user_ids {
+                        if let Err(error) = crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, revoked_user) {
+                            // Auth revocation is already committed. Owner-card decisions
+                            // require a matching live proof_id, so these cards fail closed
+                            // even if this cleanup fails; the maintenance sweep retries it.
+                            tracing::warn!(user_id = %revoked_user, %error,
+                                "member self-link disabled, but receipt retirement failed");
+                        }
+                    }
+                    event.details["phase"] = json!("committed");
+                    event.details["after"] = json!(after);
+                    duduclaw_security::audit::try_append_audit_event(&home, &event)
+                        .map_err(|_| "設定已儲存，但稽核紀錄未能完整儲存，請重新整理並聯絡管理員。")?;
+                    crate::security_autopilot::emit_security_autopilot_event(
+                        &event.severity, &event.event_type, Some(&event.agent_id),
+                        crate::security_autopilot::SOURCE_AUDIT);
+                    Ok(json!(after))
+                }
                 Request::Start(channel) => {
                     let targets = targets(&home, &channel, &agents)?;
                     let started = chat_link::start(&db, user, &channel, &hash).map_err(|e| {
@@ -173,6 +226,11 @@ impl MethodHandler {
                     Ok(status_value(state))
                 }
                 Request::Confirm(id) => {
+                    let state = chat_link::status(&db, user, &id).map_err(|_| UNAVAILABLE)?.ok_or(NOT_FOUND)?;
+                    let accounts = crate::chat_link_intercept::configured_accounts(&home, &state.channel, &agents)?;
+                    if !accounts.iter().any(|a| Some(a.account.as_str()) == state.matched_account.as_deref()) {
+                        return Err(UNAVAILABLE);
+                    }
                     let proof = chat_link::confirm(&db, user, &id, &hash)
                         .map_err(|_| "無法確認這筆連結，請回到產生代碼時的登入頁面，或重新產生代碼。")?;
                     audit(&db, &home, user, "channel_identity_proven", &proof.channel,
@@ -212,15 +270,18 @@ impl MethodHandler {
                             }
                         }
                     }
-                    Ok(json!({"identities": identities, "handshakes": handshakes}))
+                    Ok(json!({"identities": identities, "handshakes": handshakes,
+                        "can_link": can_link, "member_self_linking": policy}))
                 }
                 Request::Remove { channel, principal } => {
                     let proof = db.approval_proofs(user).map_err(|_| UNAVAILABLE)?.into_iter()
                         .find(|p| p.channel == channel && p.channel_user_id == principal).ok_or(NOT_FOUND)?;
                     if !db.clear_approval_proof(user, &channel, &principal)
                         .map_err(|_| UNAVAILABLE)? { return Err(NOT_FOUND); }
+                    let retired = crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, user);
                     audit(&db, &home, user, "channel_identity_proof_revoked", &channel, &otp::mask_target(&principal),
                         Some(&proof.proof_account))?;
+                    retired.map_err(|_| UNAVAILABLE)?;
                     Ok(json!({"revoked": true}))
                 }
             }

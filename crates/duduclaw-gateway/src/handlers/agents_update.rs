@@ -1282,6 +1282,10 @@ impl MethodHandler {
             // runtime.minimal_context, advanced_kv) ──
             changes.extend(super::agents_update_v168::apply_agent_v168_keys(table, &params_clone, caller_is_admin)?);
 
+            let self_created_narrowing = crate::member_self_create::policy::update::check_locked(
+                &home_for_update, &audit_agent_id, caller_is_admin, &table_before, table,
+            )?;
+
             // ── v1.68 authority guard: a real change to an org-guarded key
             // needs an admin; every change is audited after the commit. ──
             let turn_policy = if !caller_is_admin {
@@ -1291,6 +1295,9 @@ impl MethodHandler {
             let mut authority = super::agent_authority::authority_diff_with_runtime_policy(&table_before, table, crate::runtime_config::TimeoutPolicy::load(&home_for_update), turn_policy);
             authority.retain(|c| c.key != "runtime.idle_timeout_secs");
             authority.extend(super::agent_authority::idle_authority_diff(&table_before, table, idle_default));
+            if self_created_narrowing {
+                authority.retain(|change| !crate::member_self_create::policy::update::narrowing_exception(&change.key));
+            }
             if !authority.is_empty() && !caller_is_admin {
                 let keys: Vec<&str> = authority.iter().map(|c| c.key.as_str()).collect();
                 // The model↔provider auto-align above is what moved the

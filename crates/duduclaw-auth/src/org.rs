@@ -39,6 +39,7 @@ pub const MANAGER_ROLE: &str = "manager_role";
 pub const MANAGER_HAS_REPORTS: &str = "manager_has_reports";
 pub const MANAGER_NOT_FOUND: &str = "manager_not_found";
 pub const MANAGER_INACTIVE: &str = "manager_inactive";
+pub const MANAGER_PREVIEW_STALE: &str = "manager_preview_stale";
 pub const TRANSFER_TARGET_INVALID: &str = "transfer_target_invalid";
 pub const PERSONAL_EMPLOYEE_HANDOVER: &str = "personal_employee_handover_required";
 
@@ -49,6 +50,7 @@ pub enum OrgError {
     SelfManager,
     ManagerNotFound,
     ManagerInactive,
+    PreviewStale,
     ManagerRoleTooLow,
     Cycle,
     TooDeep,
@@ -70,6 +72,7 @@ impl OrgError {
             Self::SelfManager | Self::Cycle => MANAGER_CYCLE,
             Self::ManagerNotFound => MANAGER_NOT_FOUND,
             Self::ManagerInactive => MANAGER_INACTIVE,
+            Self::PreviewStale => MANAGER_PREVIEW_STALE,
             Self::ManagerRoleTooLow => MANAGER_ROLE,
             Self::TooDeep => MANAGER_TOO_DEEP,
             Self::HasReports => MANAGER_HAS_REPORTS,
@@ -97,6 +100,11 @@ impl From<String> for OrgError {
         Self::Db(e)
     }
 }
+
+#[path = "org_preview.rs"]
+mod preview;
+pub use preview::{ManagerChangePreview, PreviewCallAccess, PreviewChanges, PreviewDepartment, PreviewHistoryAccess, PreviewHistoryOversight};
+pub(crate) use preview::manager_change_digest_on;
 
 /// Access to an agent that comes from a subordinate's binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -226,8 +234,8 @@ const TEAM_CTE: &str = "WITH RECURSIVE team(id, depth) AS (
 /// Native Linux isolation (v1.81 P1): an agent with an
 /// `isolation_personal_agents` mirror row is a Personal employee and relays
 /// nothing to anyone above its owner — a manager gets no derived access to a
-/// subordinate's Personal employee. Only protected installs write mirror rows,
-/// so other installs are unchanged. A missing mirror table is an error (the
+/// subordinate's Personal employee. Since v1.85, avatars write mirror rows in
+/// every mode. A missing mirror table is an error (the
 /// caller narrows), never "no Personal employees".
 pub fn team_grants_on(
     conn: &Connection,

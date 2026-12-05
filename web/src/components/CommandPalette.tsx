@@ -1,5 +1,6 @@
+import { useSelfCreateAvailable } from '@/hooks/useSelfCreateAvailable';
 import { canSelectAgent } from '@/stores/callable-agents-store';
-import { TASK_ENTRY_POINTS_HIDDEN, isTaskEntryVisible } from '@/lib/task-entry-visibility';
+import { useTaskEntriesVisible, isTaskEntryVisible } from '@/lib/task-entry-visibility';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { useNavigate, useLocation } from 'react-router';
@@ -204,12 +205,12 @@ interface ScoredCommand extends Command {
  * item's route — with one exception: 每日's first item is 新對話, an *action*
  * (clears the chat view) rather than a page, so 每日 lands on 儀表板 instead.
  */
-function groupLandingRoute(rawGroupLabel: string): string | undefined {
+function groupLandingRoute(rawGroupLabel: string, taskEntries = false): string | undefined {
   if (rawGroupLabel === 'navGroup.daily') return '/';
   const items = rawGroupLabel === personalAdvancedGroup.label
     ? personalAdvancedGroup.items
     : navGroups.find((g) => g.label === rawGroupLabel)?.items;
-  return items?.find((item) => isTaskEntryVisible(item.to))?.to;
+  return items?.find((item) => isTaskEntryVisible(item.to, taskEntries))?.to;
 }
 
 /** Score a command against the query across label + keywords; keep label hits for highlight. */
@@ -222,6 +223,7 @@ function scoreCommand(query: string, cmd: Command): ScoredCommand | null {
 }
 
 export function CommandPalette() {
+  const taskEntries = useTaskEntriesVisible();
   const intl = useIntl();
   const navigate = useNavigate();
   const location = useLocation();
@@ -232,6 +234,7 @@ export function CommandPalette() {
   const recent = useCommandPaletteStore((s) => s.recent);
 
   const status = useSystemStore((s) => s.status);
+  const orgPeopleCount = useAuthStore((s) => s.orgPeopleCount);
   const user = useAuthStore((s) => s.user);
   const deptGroups = useDeptGroups();
   const bindings = useAuthStore((s) => s.bindings);
@@ -259,6 +262,7 @@ export function CommandPalette() {
   const decisionEnabled = useDecisionEnabled();
   // v1.81 F5: the 受保護模式 row only exists on protected installs.
   const protectedMode = useProtectedMode();
+  const selfCreateAvailable = useSelfCreateAvailable();
   const setTheme = useThemeStore((s) => s.setTheme);
   const setLocale = useLocaleStore((s) => s.setLocale);
 
@@ -350,7 +354,7 @@ export function CommandPalette() {
     // destination (T1.5). `staffEntry` / `manageEntry` are already inside
     // `navGroups`, so they must NOT be appended again (duplicate route id).
     const navSources: Array<{ item: NavItem; groupLabel: string }> = [
-      ...(isEmployeeSidebar(user?.role, isPersonal) ? employeeNavItems() : primaryItemsForEdition(isPersonal)).map((item) => ({ item, groupLabel: 'navGroup.daily' })),
+      ...(isEmployeeSidebar(user?.role, isPersonal) ? employeeNavItems(status?.employee_tasks === true, taskEntries, selfCreateAvailable) : primaryItemsForEdition(isPersonal)).map((item) => ({ item, groupLabel: 'navGroup.daily' })),
       // 收件匣 and 對話紀錄 left / never joined the standing rail (2026-08-04,
       // D17) — ⌘K is how you reach them by name, so fold them back in here.
       ...(!isEmployeeSidebar(user?.role, isPersonal) ? [{ item: inboxEntry, groupLabel: 'navGroup.daily' }] : []),
@@ -363,16 +367,19 @@ export function CommandPalette() {
     // agent-jump commands below, so the org chart's progressive-disclosure
     // gate is a free read, not a second fetch.
     const visibilityCtx = {
+      taskEntries,
       deptGroups,
       hasOperatorAccess,
       forksExist,
       isDesktop: isTauri(),
       agentCount: agents.length,
+      orgPeopleCount,
       isAppliance,
       // X1 (2026-09-29): ⌘K must not offer a page whose whole HTTP surface the
       // operator turned off — the palette is the one way into `/manage/*` rows.
       decisionEnabled,
       protectedMode,
+      selfCreateAvailable,
     };
     const navCommands: Command[] = navSources
       .filter(({ item }, index, entries) => entries.findIndex(entry => entry.item.to === item.to) === index)
@@ -380,7 +387,7 @@ export function CommandPalette() {
       .map(({ item, groupLabel }) => ({
         id: `nav:${item.to}`,
         groupLabel: t(groupLabel),
-        groupRoute: groupLandingRoute(groupLabel),
+        groupRoute: groupLandingRoute(groupLabel, taskEntries),
         label: t(item.label),
         subtitle: t(item.desc),
         // Latin alias from the i18n id (e.g. "nav.settings" → "settings") + route
@@ -443,7 +450,7 @@ export function CommandPalette() {
 
     // Entity search (T1.5) — jump to a task detail by fuzzy title (CJK-safe via
     // the shared `fuzzyMatch`). Sourced from whatever the tasks store holds.
-    const taskCommands: Command[] = (TASK_ENTRY_POINTS_HIDDEN ? [] : tasks).map((task) => ({
+    const taskCommands: Command[] = (taskEntries ? tasks : []).map((task) => ({
       id: `entity:task:${task.id}`,
       groupLabel: t('cmdk.group.tasks'),
       groupRoute: '/tasks',
@@ -490,7 +497,7 @@ export function CommandPalette() {
         }];
 
     return [...navCommands, ...manageCommands, ...agentCommands, ...agentFileCommands, ...taskCommands, ...themeActions, ...localeActions, ...logoutAction];
-  }, [t, deptGroups, user?.role, hasOperatorAccess, forksExist, isAppliance, decisionEnabled, protectedMode, agents, tasks, isPersonal, navigate, setTheme, setLocale, logout, visibleAgentsForSearch]);
+  }, [orgPeopleCount, taskEntries, status?.employee_tasks, t, deptGroups, user?.role, hasOperatorAccess, forksExist, isAppliance, decisionEnabled, protectedMode, selfCreateAvailable, agents, tasks, isPersonal, navigate, setTheme, setLocale, logout, visibleAgentsForSearch]);
 
   // Empty query → recent routes first, then all commands in natural order.
   const results = useMemo<ScoredCommand[]>(() => {
@@ -561,7 +568,7 @@ export function CommandPalette() {
     const q = query.trim();
     const timer = setTimeout(() => {
       Promise.all([
-        TASK_ENTRY_POINTS_HIDDEN ? Promise.resolve(null) : api.tasks.list().catch(() => null),
+        taskEntries ? api.tasks.list().catch(() => null) : Promise.resolve(null),
         api.approvals.list().catch(() => null),
         api.installRequests.list().catch(() => null),
         useConversationsStore
@@ -604,7 +611,7 @@ export function CommandPalette() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [open, query, results.length, agents, navigate, closePalette]);
+  }, [open, query, results.length, agents, navigate, closePalette, taskEntries]);
 
   // Group results for section headers while preserving flat index for keyboard nav.
   const grouped = useMemo(() => {

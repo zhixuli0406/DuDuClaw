@@ -71,6 +71,10 @@ impl MethodHandler {
     pub(crate) async fn create_agent_files_inner(
         &self, params: &Value, caller: Option<&UserContext>, avatar: AvatarCreation<'_>,
     ) -> WsFrame {
+        // Member creation is template-only and must consume a verified artifact.
+        if avatar.is_self_create() {
+            return WsFrame::error_response("", "self_create_policy_violation");
+        }
         let avatar_member = avatar.member();
         let avatar_db = if avatar_member.is_some() {
             let Some(db) = self.user_db.read().await.clone() else {
@@ -377,7 +381,7 @@ impl MethodHandler {
 
         // A previous employee with this id (folder removed by hand) left its
         // profile file history behind: this new employee must not inherit it.
-        if let Err(e) = crate::agent_files::history::retire(&self.home_dir, name) {
+        if let Err(e) = crate::agent_files::history::retire_before_creation(&org, name) {
             warn!(agent = name, error = %e, "old profile file history could not be moved aside");
         }
 

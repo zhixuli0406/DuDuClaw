@@ -4,9 +4,9 @@
 use super::*;
 
 /// Presentation preference only: routes and RPC authorization remain unchanged.
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct DashboardConfig {
+    task_entries: bool,
     employee_tasks: bool,
 }
 
@@ -19,13 +19,30 @@ impl DashboardConfig {
     }
 
     fn from_content(content: &str) -> Self {
-        content
-            .parse::<toml::Table>()
-            .ok()
-            .and_then(|table| table.get("dashboard").cloned())
-            .and_then(|section| section.try_into().ok())
-            .unwrap_or_default()
+        let Ok(table) = content.parse::<toml::Table>() else { return Self::default() };
+        let Some(section) = table.get("dashboard").and_then(toml::Value::as_table) else {
+            return Self::default();
+        };
+        let legacy = section.get("employee_tasks").and_then(toml::Value::as_bool) == Some(true);
+        warn_employee_tasks_once(legacy, &EMPLOYEE_TASKS_WARNED);
+        let task_entries = section.get("task_entries").and_then(toml::Value::as_bool) == Some(true);
+        Self {
+            task_entries,
+            // Keep the old response field for existing clients. An explicit
+            // new key, including an invalid value, takes precedence.
+            employee_tasks: if section.contains_key("task_entries") { task_entries } else { legacy },
+        }
     }
+}
+
+static EMPLOYEE_TASKS_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn warn_employee_tasks_once(enabled: bool, warned: &std::sync::atomic::AtomicBool) -> bool {
+    if enabled && !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        warn!("[dashboard] employee_tasks is deprecated since v1.87.0; use task_entries; removal in v1.89.0");
+        return true;
+    }
+    false
 }
 
 impl MethodHandler {
@@ -54,6 +71,7 @@ impl MethodHandler {
         let channels_connected = channel_map.values().filter(|s| s.connected).count();
         drop(channel_map);
         let edition_profile = self.resolve_edition_profile().await;
+        let dashboard = DashboardConfig::from_home(&self.home_dir);
         let mut payload = json!({
             "version": crate::updater::current_version(),
             "uptime_seconds": uptime,
@@ -98,9 +116,10 @@ impl MethodHandler {
             // Absent on older gateways ⇒ the web treats it as `true`, i.e.
             // byte-identical to the behaviour before this field existed.
             "decision_enabled": crate::decision_gate::DecisionConfig::from_home(&self.home_dir).enabled,
-            // Read-only employee navigation preference. Unreadable or malformed
-            // config keeps task surfaces hidden; this never gates an RPC.
-            "employee_tasks": DashboardConfig::from_home(&self.home_dir).employee_tasks,
+            // Presentation preferences for every role; never RPC authorization.
+            "task_entries": dashboard.task_entries,
+            "employee_tasks": dashboard.employee_tasks,
+            "task_webchat_writeback": crate::goal_webchat::enabled(&self.home_dir),
             // v1.68: whether this binary was built with the `otel` feature.
             // Without it `[telemetry] otlp_endpoint` is accepted and saved but
             // exports nothing, so the settings page says so next to the field.
@@ -183,6 +202,73 @@ pub(crate) fn strip_admin_only_status(payload: &mut Value) -> bool {
 #[cfg(test)]
 mod dashboard_config_tests {
     use super::DashboardConfig;
+
+    #[test]
+    fn task_entries_requires_explicit_true() {
+        assert!(DashboardConfig::from_content("[dashboard]\ntask_entries = true").task_entries);
+        for content in ["", "[dashboard]", "[dashboard]\ntask_entries = false",
+            "[dashboard]\ntask_entries = \"true\"", "[dashboard]\ntask_entries = 1",
+            "[dashboard]\nemployee_tasks = true", "dashboard = true", "[dashboard"] {
+            assert!(!DashboardConfig::from_content(content).task_entries, "{content}");
+        }
+    }
+
+    #[test]
+    fn employee_tasks_warns_once() {
+        let warned = std::sync::atomic::AtomicBool::new(false);
+        assert!(!super::warn_employee_tasks_once(false, &warned));
+        assert!(super::warn_employee_tasks_once(true, &warned));
+        assert!(!super::warn_employee_tasks_once(true, &warned));
+        assert!(!super::warn_employee_tasks_once(false, &warned));
+    }
+
+    #[test]
+    fn task_entries_overrides_legacy_preference() {
+        for (new, expected) in [("true", true), ("false", false), ("1", false)] {
+            for old in ["true", "false", "1"] {
+                let config = DashboardConfig::from_content(&format!(
+                    "[dashboard]\ntask_entries = {new}\nemployee_tasks = {old}"));
+                assert_eq!(config.task_entries, expected);
+                assert_eq!(config.employee_tasks, expected);
+            }
+        }
+        assert!(DashboardConfig::from_content("[dashboard]\nemployee_tasks = true").employee_tasks);
+    }
+
+    #[tokio::test]
+    async fn task_entries_status_visible_to_all_roles() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[dashboard]\ntask_entries = true").unwrap();
+        let handler = super::MethodHandler::new(home.path().to_path_buf()).await;
+        for role in [super::UserRole::Admin, super::UserRole::Manager, super::UserRole::Employee] {
+            let mut ctx = super::UserContext::admin_fallback();
+            ctx.role = role;
+            let frame = handler.handle("system.status", serde_json::json!({}), &ctx).await;
+            let super::WsFrame::Response { ok: true, payload: Some(payload), .. } = frame else {
+                panic!("status response missing");
+            };
+            assert_eq!(payload["task_entries"], true);
+            assert_eq!(payload["employee_tasks"], true);
+        }
+    }
+
+    #[test]
+    fn task_entries_defaults_false_when_config_cannot_be_read() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!DashboardConfig::from_home(home.path()).task_entries);
+        std::fs::create_dir(home.path().join("config.toml")).unwrap();
+        assert!(!DashboardConfig::from_home(home.path()).task_entries);
+    }
+
+    #[test]
+    fn task_entries_reloads_config() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[dashboard]\ntask_entries = true\nother = true").unwrap();
+        assert!(DashboardConfig::from_home(home.path()).task_entries);
+        std::fs::write(&path, "[dashboard]\ntask_entries = false").unwrap();
+        assert!(!DashboardConfig::from_home(home.path()).task_entries);
+    }
 
     #[test]
     fn employee_tasks_requires_explicit_boolean_true() {

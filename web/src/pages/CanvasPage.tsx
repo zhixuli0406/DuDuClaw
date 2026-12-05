@@ -264,7 +264,7 @@ export function CanvasPage() {
                 <iframe
                   title={intl.formatMessage({ id: 'canvas.frame.title' }, { agent: agentName(canvas.agent_id) })}
                   sandbox={CANVAS_SANDBOX}
-                  srcDoc={canvasSrcDoc(canvas.html)}
+                  srcDoc={canvas.document ?? canvasSrcDoc(canvas.html)}
                   className="h-full min-h-[60vh] w-full rounded-lg border border-surface-border bg-page-canvas"
                 />
               </div>

@@ -482,7 +482,9 @@ impl WorkflowService {
             }
         };
         for run_id in runs {
-            if let Err(error) = self.sweep_run(&run_id, &mut report).await {
+            // Polling approvals can also deliver reminders; keep that nested
+            // state machine out of the resident sweep's stack frame.
+            if let Err(error) = Box::pin(self.sweep_run(&run_id, &mut report)).await {
                 report.errors.push(format!("{run_id}: {error}"));
             }
         }

@@ -25,6 +25,9 @@ pub(crate) struct VersionEntry {
     pub source: String,
     pub sha256: String,
     pub size: usize,
+    /// Transactional writes are not visible/restorable until publication commits.
+    #[serde(default)]
+    pub provisional: bool,
     #[serde(default)]
     pub verdict: Option<String>,
     #[serde(default)]
@@ -94,12 +97,33 @@ pub(crate) fn record(
     meta: &VersionMeta,
     keep: usize,
 ) -> Result<String, String> {
+    record_inner(home, agent_id, key, content, meta, keep, false)
+}
+
+/// Persist rollback material without advertising an uncommitted version.
+pub(crate) fn record_provisional(
+    home: &Path, agent_id: &str, key: &FileKey, content: &str, meta: &VersionMeta,
+) -> Result<String, String> {
+    // A failed callback must not evict any previously committed version.
+    record_inner(home, agent_id, key, content, meta, usize::MAX, true)
+}
+
+fn record_inner(
+    home: &Path, agent_id: &str, key: &FileKey, content: &str, meta: &VersionMeta,
+    keep: usize, provisional: bool,
+) -> Result<String, String> {
     duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
     let dir = file_dir(home, agent_id, key);
     ensure_private_dir(&dir)?;
     let sha = super::hash_of(content);
     let now = chrono::Utc::now();
-    let id = format!("{}-{}", now.timestamp_millis(), duduclaw_core::truncate_bytes(&sha, 12));
+    let mut stamp = now.timestamp_millis();
+    let mut id = format!("{stamp}-{}", duduclaw_core::truncate_bytes(&sha, 12));
+    // The profile lock serializes writers. Distinguish retries even within one ms.
+    while dir.join(format!("{id}.{}", key.ext())).exists() {
+        stamp += 1;
+        id = format!("{stamp}-{}", duduclaw_core::truncate_bytes(&sha, 12));
+    }
     let body = dir.join(format!("{id}.{}", key.ext()));
     if !body.exists() {
         crate::handlers::config_commit::write_owner_only(&body, content)
@@ -113,6 +137,7 @@ pub(crate) fn record(
         source: meta.source.clone(),
         sha256: sha,
         size: content.len(),
+        provisional,
         verdict: meta.verdict.map(|v| v.as_str().to_string()),
         reason_categories: meta.reason_categories.clone(),
         confirm_reason: meta.confirm_reason.clone(),
@@ -155,6 +180,81 @@ pub(crate) fn record(
     Ok(id)
 }
 
+/// Finalize only after the external transaction has succeeded. A crash or
+/// failure before this point leaves a hidden provisional record, never a false
+/// claim that deletion committed. Caller still holds the profile lock.
+pub(crate) fn finalize(
+    home: &Path, agent_id: &str, key: &FileKey, version_id: &str, keep: usize,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if FAIL_FINALIZE.lock().unwrap().remove(&file_dir(home, agent_id, key)) {
+        return Err("injected history finalize failure".into());
+    }
+    let dir = file_dir(home, agent_id, key);
+    let index = dir.join("index.jsonl");
+    duduclaw_core::with_file_lock(&index, || {
+        duduclaw_mcp_boundary::io_authority::verify_before_io()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        let mut rows = read_index(&dir);
+        let entry = rows.iter_mut().find(|row| row.version_id == version_id)
+            .ok_or_else(|| std::io::Error::other("provisional version missing"))?;
+        entry.provisional = false;
+        let keep = keep.max(1);
+        let dropped: Vec<_> = if rows.len() > keep { rows.drain(..rows.len() - keep).collect() } else { Vec::new() };
+        let text: String = rows.iter().map(|row| serde_json::to_string(row).map(|line| line + "\n"))
+            .collect::<Result<Vec<_>, _>>().map_err(std::io::Error::other)?.concat();
+        crate::handlers::config_commit::replace_owner_only(&index, &text)?;
+        for old in dropped {
+            if !rows.iter().any(|row| row.version_id == old.version_id) {
+                let _ = std::fs::remove_file(dir.join(format!("{}.{}", old.version_id, key.ext())));
+            }
+        }
+        Ok(())
+    }).map_err(|e| format!("cannot finalize the version: {e}"))
+}
+
+#[cfg(test)]
+static FAIL_FINALIZE: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+pub(crate) fn fail_next_finalize(home: &Path, agent_id: &str, key: &FileKey) {
+    FAIL_FINALIZE.lock().unwrap().insert(file_dir(home, agent_id, key));
+}
+
+/// Caller holds the profile lock, so no publication is in flight. An abandoned
+/// provisional entry is never evidence of a commit: discard it on the next
+/// write or retirement, preserving all finalized versions and the live file.
+pub(crate) fn discard_provisional(home: &Path, agent_id: &str, key: &FileKey) -> Result<(), String> {
+    let dir = file_dir(home, agent_id, key);
+    let index = dir.join("index.jsonl");
+    if !dir.exists() { return Ok(()); }
+    duduclaw_core::with_file_lock(&index, || {
+        duduclaw_mcp_boundary::io_authority::verify_before_io()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        let text = match std::fs::read_to_string(&index) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let rows: Vec<VersionEntry> = text.lines().map(serde_json::from_str)
+            .collect::<Result<_, _>>().map_err(std::io::Error::other)?;
+        if !rows.iter().any(|row| row.provisional) { return Ok(()); }
+        let kept = rows.iter().filter(|row| !row.provisional)
+            .map(|row| serde_json::to_string(row).map(|line| line + "\n"))
+            .collect::<Result<Vec<_>, _>>().map_err(std::io::Error::other)?.concat();
+        crate::handlers::config_commit::replace_owner_only(&index, &kept)?;
+        for row in rows.iter().filter(|row| row.provisional) {
+            duduclaw_mcp_boundary::io_authority::verify_before_io()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+            if is_valid_version_id(&row.version_id) {
+                let _ = std::fs::remove_file(dir.join(format!("{}.{}", row.version_id, key.ext())));
+            }
+        }
+        Ok(())
+    }).map_err(|e| format!("cannot reconcile provisional versions: {e}"))
+}
+
 /// Before the first recorded change, keep what the file contained as an
 /// `initial` version (nothing when the file was empty or absent).
 pub(crate) fn ensure_initial(home: &Path, agent_id: &str, key: &FileKey, before: &str, keep: usize) -> Result<(), String> {
@@ -170,6 +270,33 @@ pub(crate) fn ensure_initial(home: &Path, agent_id: &str, key: &FileKey, before:
 /// kept; a new employee that later gets the same id starts with no history).
 /// `Ok(None)` when there was nothing to move.
 pub(crate) fn retire(home: &Path, agent_id: &str) -> Result<Option<PathBuf>, String> {
+    let anchor = home.join("agents").join(agent_id).join("agent.toml");
+    duduclaw_core::with_file_lock(&anchor, || {
+        discard_provisional(home, agent_id, &FileKey::AgentToml).map_err(std::io::Error::other)?;
+        retire_locked(home, agent_id).map_err(std::io::Error::other)
+    }).map_err(|e| format!("cannot retire version history: {e}"))
+}
+
+/// Creation already holds the org lock and has not published its directory.
+/// There is no live profile writer to lock; taking the normal profile lock
+/// would create agents/<id> and make StagedAgentDir::publish reject the name.
+pub(crate) fn retire_before_creation(
+    org: &duduclaw_core::org_store::OrgMutationGuard, agent_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !duduclaw_core::is_valid_agent_id(agent_id) {
+        return Err("invalid agent id".into());
+    }
+    let home = org.home();
+    match std::fs::symlink_metadata(home.join("agents").join(agent_id)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(format!("cannot inspect employee directory: {error}")),
+        Ok(_) => return Err("employee directory already exists".into()),
+    }
+    discard_provisional(home, agent_id, &FileKey::AgentToml)?;
+    retire_locked(home, agent_id)
+}
+
+fn retire_locked(home: &Path, agent_id: &str) -> Result<Option<PathBuf>, String> {
     let root = home.join("agent_file_history");
     let dir = root.join(agent_id);
     if !dir.is_dir() {
@@ -184,14 +311,14 @@ pub(crate) fn retire(home: &Path, agent_id: &str) -> Result<Option<PathBuf>, Str
 
 /// Every kept version, newest first.
 pub(crate) fn list(home: &Path, agent_id: &str, key: &FileKey) -> Vec<VersionEntry> {
-    let mut rows = read_index(&file_dir(home, agent_id, key));
+    let mut rows: Vec<_> = read_index(&file_dir(home, agent_id, key)).into_iter().filter(|row| !row.provisional).collect();
     rows.reverse();
     rows
 }
 
 /// The newest version, if any.
 pub(crate) fn last(home: &Path, agent_id: &str, key: &FileKey) -> Option<VersionEntry> {
-    read_index(&file_dir(home, agent_id, key)).pop()
+    list(home, agent_id, key).into_iter().next()
 }
 
 /// The newest version whose content hashes to `sha256`.
@@ -205,7 +332,7 @@ pub(crate) fn read_version(home: &Path, agent_id: &str, key: &FileKey, version_i
         return Err("invalid version id".into());
     }
     let dir = file_dir(home, agent_id, key);
-    if !read_index(&dir).iter().any(|v| v.version_id == version_id) {
+    if !read_index(&dir).iter().any(|v| v.version_id == version_id && !v.provisional) {
         return Err("this version is no longer kept".into());
     }
     std::fs::read_to_string(dir.join(format!("{version_id}.{}", key.ext())))
@@ -258,6 +385,28 @@ mod tests {
     }
 
     #[test]
+    fn provisional_history_is_hidden_until_successful_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let key = FileKey::AgentToml;
+        let initial = record(h, "a1", &key, "active", &meta("initial"), 1).unwrap();
+        let failed = record_provisional(h, "a1", &key, "deleted", &meta("self_create.delete")).unwrap();
+        assert_eq!(list(h, "a1", &key).len(), 1);
+        assert_eq!(last(h, "a1", &key).unwrap().version_id, initial);
+        assert!(read_version(h, "a1", &key, &failed).is_err());
+        assert!(find_by_sha(h, "a1", &key, &super::super::hash_of("deleted")).is_none());
+        // A retry can stage the same bytes without finalizing the failed attempt.
+        let retry = record_provisional(h, "a1", &key, "deleted", &meta("self_create.delete")).unwrap();
+        assert_ne!(retry, failed);
+        finalize(h, "a1", &key, &retry, 1).unwrap();
+        assert_eq!(list(h, "a1", &key).len(), 1);
+        assert_eq!(last(h, "a1", &key).unwrap().version_id, retry);
+        assert_eq!(read_version(h, "a1", &key, &retry).unwrap(), "deleted");
+        assert!(read_version(h, "a1", &key, &failed).is_err());
+        assert!(read_version(h, "a1", &key, &initial).is_err());
+    }
+
+    #[test]
     fn retired_history_is_not_seen_by_a_new_employee_with_the_same_id() {
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
@@ -266,6 +415,27 @@ mod tests {
         assert!(moved.starts_with(h.join("agent_file_history/_trash")));
         assert!(list(h, "a1", &FileKey::Soul).is_empty());
         assert!(retire(h, "a1").unwrap().is_none());
+    }
+
+    #[test]
+    fn creation_retires_history_without_publishing_an_employee_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let org = duduclaw_core::org_store::lock_org_mutations(h).unwrap();
+        assert!(retire_before_creation(&org, "a1").unwrap().is_none());
+        assert!(!h.join("agents/a1").exists());
+        let key = FileKey::AgentToml;
+        let kept = record(h, "a1", &key, "active", &meta("initial"), 5).unwrap();
+        let pending = record_provisional(h, "a1", &key, "deleted", &meta("self_create.delete")).unwrap();
+        let moved = retire_before_creation(&org, "a1").unwrap().unwrap();
+        assert!(moved.join(key.history_dir()).join(format!("{kept}.toml")).is_file());
+        assert!(!moved.join(key.history_dir()).join(format!("{pending}.toml")).exists());
+        assert!(!h.join("agents/a1").exists());
+        assert!(retire_before_creation(&org, "a1").unwrap().is_none());
+        std::fs::create_dir_all(h.join("agents/a1")).unwrap();
+        record(h, "a1", &key, "replacement", &meta("initial"), 5).unwrap();
+        assert!(retire_before_creation(&org, "a1").is_err());
+        assert_eq!(list(h, "a1", &key).len(), 1);
     }
 
     #[test]

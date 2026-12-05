@@ -1,48 +1,53 @@
 [meta]
 name = "Taiwan Strict"
-description = "Strict Taiwan-context PII: national ID, NHI card, business ID, mobile, credit card, email."
-version = "1.0.0"
+description = "Strict Taiwan-context PII: national ID, NHI card, business ID, mobile, landline, credit card, email."
+version = "1.1.0"
 
 [rules.tw_national_id]
 type = "regex"
-# Word boundaries prevent substring over-match (e.g. a longer alnum run like
-# "A1234567890" or "XA123456789" must not match a national ID embedded inside).
-pattern = '''\b[A-Z][12]\d{8}\b'''
+pattern = '''(?P<v>[A-Z][12]\d{8})'''
+boundary = "alnum"
 category = "TW_ID"
 priority = 100
 
 [rules.tw_nhi_card]
 type = "regex"
-pattern = '''\b\d{12}\b'''
+pattern = '''(?P<v>\d{12})'''
+boundary = "digit"
 category = "TW_NHI"
 priority = 60
 
 [rules.tw_company_id]
 type = "regex"
-pattern = '''(?:^|[^0-9])(\d{8})(?:[^0-9]|$)'''
+pattern = '''(?P<v>\d{8})'''
+boundary = "digit"
 category = "TW_BIZ_ID"
 priority = 55
 
 [rules.tw_mobile]
 type = "regex"
-pattern = '''09\d{2}[-\s]?\d{3}[-\s]?\d{3}'''
+pattern = '''(?P<v>(?:\+?886[-\s]?0?|0)9\d{2}[-\s]?\d{3}[-\s]?\d{3})'''
+boundary = "digit"
 category = "TW_MOBILE"
 priority = 80
 
 [rules.tw_landline]
 type = "regex"
-pattern = '''0[2-8][-\s]?\d{3,4}[-\s]?\d{4}'''
+pattern = '''(?P<v>(?:\(0[2-8]\)|（0[2-8]）|\+?886[-\s]?\(?[2-8]\)?|0[2-8])[-\s]?\d{3,4}[-\s]?\d{4})'''
+boundary = "digit"
 category = "TW_LANDLINE"
 priority = 70
 
 [rules.credit_card]
 type = "regex"
-pattern = '''\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b'''
+pattern = '''(?P<v>\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4})'''
+boundary = "digit"
+checksum = "luhn"
 category = "CREDIT_CARD"
 priority = 95
 
 [rules.email]
 type = "regex"
-pattern = '''[\w.+-]+@[\w-]+\.[\w.-]+'''
+pattern = '''(?P<v>[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)'''
 category = "EMAIL"
 priority = 50

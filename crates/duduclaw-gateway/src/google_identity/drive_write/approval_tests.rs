@@ -25,6 +25,18 @@ async fn register(f: &Fixture, turn: &str, target: Option<TrustedReplyTarget>) -
     let requester = crate::knowledge::turn_requesters::register("bot", turn, who(f)).unwrap();
     (registered, requester)
 }
+// Owner confirmation requires an explicitly attested private turn. A missing
+// target deliberately remains MultiParty in the production confirmer.
+fn owner_target(f: &Fixture) -> TrustedReplyTarget {
+    f.db.bind_channel_identity(&f.user, "telegram", "123456789", true).unwrap();
+    let context = DecisionContext { channel: "telegram".into(), account_id: "bot".into(),
+        conversation_id: "123456789".into(), principal_id: "123456789".into() };
+    let mut target = TrustedReplyTarget::new(context.clone(), "fixture-token".into(),
+        context.conversation_id.clone(), None).unwrap();
+    target.conversation_audience = ConversationAudience::Private;
+    target
+}
+
 fn request(f: &Fixture, turn: &str, mode: ApprovalMode) -> ConfirmRequest {
     let arguments = create_args();
     let turn_id = Some(turn.to_owned());
@@ -60,6 +72,59 @@ fn expire(f: &Fixture, id: &ApprovalId) {
 }
 
 #[tokio::test]
+async fn owner_decided_drive_consumed_once_and_rechecks_authority() {
+    use crate::approval::owner_confirm::consumer_test_support::approve;
+    for change in ["none", "ledger", "arguments", "access", "policy"] {
+        let f = fixture(ApprovalMode::Member);
+        let turn = uuid::Uuid::new_v4().to_string();
+        let _guards = register(&f, &turn, Some(owner_target(&f))).await;
+        let confirmer = MemberConfirmer::new(f.home.path().into());
+        let (broker, id, grant) = confirmer.request_member(&request(&f, &turn, ApprovalMode::Member)).await.unwrap();
+        approve(f.home.path(), &broker, &id, &f.user).await;
+        let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        assert!(member_card::decided_by_member(f.home.path(), &conn, &rec));
+        match change {
+            "none" => (),
+            "ledger" => { conn.execute("DELETE FROM owner_decisions WHERE approval_id=?1", [id.as_str()]).unwrap(); }
+            "arguments" => {
+                let mut payload = rec.payload;
+                payload["arguments"]["name"] = json!("edited.txt");
+                conn.execute("UPDATE approvals SET payload=?1 WHERE id=?2", rusqlite::params![payload.to_string(), id.as_str()]).unwrap();
+            }
+            "access" => { f.db.bind_agent(&f.user, "bot", duduclaw_auth::AccessLevel::Viewer).unwrap(); }
+            "policy" => set_policy(&f, ApprovalMode::MemberAndAdmin),
+            _ => unreachable!(),
+        }
+        assert_eq!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_ok(), change == "none", "{change}");
+        assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn owner_drive_executor_version_consumed_once_without_task() {
+    use crate::approval::owner_confirm::consumer_test_support::approve;
+    let f = fixture(ApprovalMode::Member);
+    let turn = uuid::Uuid::new_v4().to_string();
+    let _guards = register(&f, &turn, Some(owner_target(&f))).await;
+    let request = request(&f, &turn, ApprovalMode::Member);
+    let confirmer = MemberConfirmer::new(f.home.path().into());
+    let (broker, id, grant) = confirmer.request_member(&request).await.unwrap();
+    let rec = broker.get(&id).await.unwrap().unwrap();
+    let binding = rec.binding.as_ref().unwrap();
+    assert_eq!(binding.environment_hash, request.version);
+    assert_ne!(binding.environment_hash,
+        crate::approval::mail_requester::environment_hash(f.home.path(), "bot", &turn).unwrap());
+    assert!(binding.task_id.is_none());
+    approve(f.home.path(), &broker, &id, &f.user).await;
+    action_grant::verify_and_consume(&broker, &id, &grant).await.unwrap();
+    assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
+    let rec = broker.get(&id).await.unwrap().unwrap();
+    assert_eq!(rec.status, ApprovalStatus::Invalidated);
+    assert!(rec.invalidated_reason.unwrap().starts_with(crate::approval::action_grant::CONSUMED_PREFIX));
+}
+
+#[tokio::test]
 async fn only_bound_member_decides_and_grant_is_single_use() {
     let f = fixture(ApprovalMode::Member);
     let other = f.db.create_user("other@c.test", "Other", "fixture-password", UserRole::Employee).unwrap();
@@ -83,7 +148,7 @@ async fn only_bound_member_decides_and_grant_is_single_use() {
     assert!(decision_service::decide(&env, &id, true, "", &Decider::Dashboard(context(&f, &admin.id))).await.is_err());
     broker.decide_bound_dashboard(&id, &context(&f, &f.user), true).await.unwrap();
     let rec = broker.get(&id).await.unwrap().unwrap();
-    assert!(member_card::decided_by_member(f.home.path(), &rec));
+    assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap(), &rec));
     action_grant::verify_and_consume(&broker, &id, &grant).await.unwrap();
     assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
 }
@@ -138,19 +203,20 @@ async fn group_gets_only_notice_private_and_dashboard_get_escaped_card() {
         crate::notify_push::TEST_EXACT_CONFIRMATIONS.scope(sent.clone(),
             crate::approval_notify::notify_new_approval(f.home.path(), &rec)).await;
         let sent = sent.lock().unwrap().clone();
-        assert_eq!(sent.len(), 1);
+        // RM-028 takes over delivery: a manually verified link is not the
+        // handshake proof required to receive a private owner card.
+        assert!(crate::notify_push::person_notice_test::take(f.home.path()).is_empty());
         if audience == ConversationAudience::MultiParty {
-            assert_eq!(sent[0].1, GROUP_NOTICE);
-            let notices = crate::notify_push::person_notice_test::take(f.home.path());
-            assert_eq!(notices.len(), 1); assert_eq!(notices[0].0, f.user);
-            assert_eq!(notices[0].1, body);
+            assert_eq!(sent, vec![(ctx.clone(), crate::approval::owner_confirm::deliver::GROUP_NOTICE.into())]);
+            assert!(crate::approval::owner_confirm::eligible(f.home.path(), &rec).is_none());
             assert!(broker.decide_bound(&id, &ctx, true).await.is_err());
         } else {
-            assert_eq!(sent[0].1, body);
+            assert!(sent.is_empty(), "an unproven private destination must not get a raw fallback card");
+            assert!(crate::approval::owner_confirm::eligible(f.home.path(), &rec).is_some());
             let mut stranger = ctx.clone(); stranger.principal_id = "999999999".into();
             assert!(broker.decide_bound(&id, &stranger, true).await.is_err());
-            broker.decide_bound(&id, &ctx, true).await.unwrap();
-            assert!(member_card::decided_by_member(f.home.path(), &broker.get(&id).await.unwrap().unwrap()));
+            crate::approval::owner_confirm::consumer_test_support::approve(f.home.path(), &broker, &id, &f.user).await;
+            assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap(), &broker.get(&id).await.unwrap().unwrap()));
         }
         assert_eq!(broker.get(&id).await.unwrap().unwrap().payload, original);
     }

@@ -194,7 +194,10 @@ async fn rejected_task_is_re_dispatched_with_feedback() {
         pending[0].payload.contains("missing the summary section"),
         "retry message must carry the judge feedback"
     );
-    assert!(pending[0].payload.contains("上一輪驗收未通過"));
+    // P11 labels feedback as untrusted data shared by judge feedback and
+    // human replies; keep checking the feedback boundary, not the old heading.
+    assert!(pending[0].payload.contains("<judge_feedback>"));
+    assert!(pending[0].payload.contains("不改變你的權限"));
 }
 
 /// A2 semantics (M3: re-aligned to the pre-A2 guard's exact timing):

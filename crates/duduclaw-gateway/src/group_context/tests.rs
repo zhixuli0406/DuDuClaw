@@ -349,6 +349,31 @@ fn group_context_channel_redaction_off_avoids_vault_and_preserves_pii() {
     assert_eq!(rows.len(),1);
     assert!(rows[0].text.contains("alice@example.com"));
     assert!(!rows[0].text.contains("another-fixture-secret"));
+    assert_eq!(std::fs::read(keys.join("group-context.key")).unwrap(), b"invalid");
+    // An explicit source Off also works without any supplied/live manager.
+    capture_message(home.path(),None,"global",message(2,"bob@example.com")).unwrap();
+}
+
+#[test]
+fn group_context_channel_redaction_on_refuses_poison_bad_key_and_stale_off_manager() {
+    for failure in ["poison", "bad_key", "stale_off", "bad_config"] {
+        let home=home(); set(home.path(),&config()).unwrap();
+        let mode=if failure == "stale_off" { "off" } else { "on" };
+        let cfg:duduclaw_redaction::RedactionConfig=toml::from_str(&format!(
+            "enabled=true\nprofiles=['general']\n[sources]\nuser_input='{mode}'")).unwrap();
+        let manager=std::sync::Arc::new(duduclaw_redaction::RedactionManager::open(
+            cfg,duduclaw_redaction::ManagerPaths::under_home(home.path())).unwrap());
+        std::fs::write(home.path().join("config.toml"),if failure == "bad_config" {
+            "[redaction]\nenabled=true\n[redaction.sources]\nuser_input='invalid'\n"
+        } else { "[redaction]\nenabled=true\n[redaction.sources]\nuser_input='on'\n" }).unwrap();
+        let state=if failure == "poison" { crate::redaction_sources::RedactionState::Poisoned }
+            else { crate::redaction_sources::RedactionState::Active(manager.clone()) };
+        crate::redaction_sources::set_current(home.path(),state);
+        let keys=home.path().join("redaction/keys"); std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("group-context.key"),b"invalid").unwrap();
+        assert!(capture_message(home.path(),Some(manager),"global",message(1,"alice@example.com")).is_err(), "{failure}");
+        assert!(!home.path().join("group_context.db").exists(), "{failure}");
+    }
 }
 
 #[test]

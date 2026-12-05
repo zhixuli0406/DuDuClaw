@@ -93,15 +93,6 @@ pub fn clamp_limit(requested: Option<usize>) -> usize {
         .clamp(1, MAX_PER_SOURCE_LIMIT)
 }
 
-/// Escape SQLite LIKE metacharacters so a search term containing `%`/`_`
-/// matches literally under an `ESCAPE '\'` clause — the same convention
-/// `session.rs::search_hidden_messages` and `gdpr_like_escape` already use.
-fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
 /// Search conversation turns in `sessions.db`.
 ///
 /// Opens a short-lived, read-only connection independent of
@@ -129,24 +120,28 @@ pub fn search_conversations(
     ) else {
         return Vec::new();
     };
-    let pattern = format!("%{}%", like_escape(query));
-    let cap = limit.clamp(1, MAX_PER_SOURCE_LIMIT) as i64;
+    // Scan lazily and apply the limit only after matching masked display text.
+    // A raw SQL LIKE/limit would expose token hashes through hit presence.
+    let query_display = query.to_ascii_lowercase();
+    let cap = limit.clamp(1, MAX_PER_SOURCE_LIMIT);
 
     const BASE_SQL: &str = "SELECT m.id, m.session_id, s.agent_id, m.role, m.content, m.timestamp
          FROM session_messages m
          JOIN sessions s ON s.id = m.session_id
-         WHERE m.hidden = 0 AND m.undone_at IS NULL AND s.archived_at IS NULL
-           AND m.content LIKE ?1 ESCAPE '\\'";
+         WHERE m.hidden = 0 AND m.undone_at IS NULL AND s.archived_at IS NULL";
 
-    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SearchHit> {
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Option<SearchHit>> {
         let msg_id: i64 = row.get(0)?;
         let session_id: String = row.get(1)?;
         let agent: String = row.get(2)?;
         let role: String = row.get(3)?;
-        let content: String = row.get(4)?;
+        let content = crate::session_notice::display_envelope(&row.get::<_, String>(4)?);
+        if !content.to_ascii_lowercase().contains(&query_display) {
+            return Ok(None);
+        }
         let ts: String = row.get(5)?;
         let clean = crate::channel_reply::strip_sender_prefix(&content).trim();
-        Ok(SearchHit {
+        Ok(Some(SearchHit {
             source: SOURCE_CONVERSATION,
             id: format!("{session_id}:{msg_id}"),
             title: truncate_bytes(clean, TITLE_MAX_BYTES).to_string(),
@@ -158,29 +153,29 @@ pub fn search_conversations(
                 "message_id": msg_id,
                 "role": role,
             }),
-        })
+        }))
     };
 
     let rows = match agent_id {
         Some(a) => {
-            let sql = format!("{BASE_SQL} AND s.agent_id = ?3 ORDER BY m.id DESC LIMIT ?2");
+            let sql = format!("{BASE_SQL} AND s.agent_id = ?1 ORDER BY m.id DESC");
             let Ok(mut stmt) = conn.prepare(&sql) else {
                 return Vec::new();
             };
-            let Ok(iter) = stmt.query_map(rusqlite::params![pattern, cap, a], map_row) else {
+            let Ok(iter) = stmt.query_map(rusqlite::params![a], map_row) else {
                 return Vec::new();
             };
-            iter.filter_map(Result::ok).collect::<Vec<_>>()
+            iter.filter_map(Result::ok).flatten().take(cap).collect::<Vec<_>>()
         }
         None => {
-            let sql = format!("{BASE_SQL} ORDER BY m.id DESC LIMIT ?2");
+            let sql = format!("{BASE_SQL} ORDER BY m.id DESC");
             let Ok(mut stmt) = conn.prepare(&sql) else {
                 return Vec::new();
             };
-            let Ok(iter) = stmt.query_map(rusqlite::params![pattern, cap], map_row) else {
+            let Ok(iter) = stmt.query_map([], map_row) else {
                 return Vec::new();
             };
-            iter.filter_map(Result::ok).collect::<Vec<_>>()
+            iter.filter_map(Result::ok).flatten().take(cap).collect::<Vec<_>>()
         }
     };
     rows
@@ -301,14 +296,17 @@ pub fn memory_hits(
     entries
         .iter()
         .take(limit.clamp(1, MAX_PER_SOURCE_LIMIT))
-        .map(|e| SearchHit {
-            source: SOURCE_MEMORY,
-            id: e.id.clone(),
-            title: truncate_bytes(e.content.trim(), TITLE_MAX_BYTES).to_string(),
-            snippet: truncate_bytes(e.content.trim(), SNIPPET_MAX_BYTES).to_string(),
-            agent_id: Some(agent_id.to_string()),
-            timestamp: Some(e.timestamp.to_rfc3339()),
-            jump: serde_json::json!({ "agent_id": agent_id, "entry_id": e.id }),
+        .map(|e| {
+            let content = duduclaw_redaction::token::mask_tokens_for_display(&e.content);
+            SearchHit {
+                source: SOURCE_MEMORY,
+                id: e.id.clone(),
+                title: truncate_bytes(content.trim(), TITLE_MAX_BYTES).to_string(),
+                snippet: truncate_bytes(content.trim(), SNIPPET_MAX_BYTES).to_string(),
+                agent_id: Some(agent_id.to_string()),
+                timestamp: Some(e.timestamp.to_rfc3339()),
+                jump: serde_json::json!({ "agent_id": agent_id, "entry_id": e.id }),
+            }
         })
         .collect()
 }
@@ -324,11 +322,11 @@ pub fn wiki_hits(
     hits.iter()
         .take(limit.clamp(1, MAX_PER_SOURCE_LIMIT))
         .map(|h| {
-            let snippet = h.context_lines.join(" ");
+            let snippet = duduclaw_redaction::token::mask_tokens_for_display(&h.context_lines.join(" "));
             SearchHit {
                 source,
                 id: h.path.clone(),
-                title: truncate_bytes(&h.title, TITLE_MAX_BYTES).to_string(),
+                title: truncate_bytes(&duduclaw_redaction::token::mask_tokens_for_display(&h.title), TITLE_MAX_BYTES).to_string(),
                 snippet: truncate_bytes(&snippet, SNIPPET_MAX_BYTES).to_string(),
                 agent_id: agent_id.map(str::to_string),
                 timestamp: None,
@@ -444,6 +442,21 @@ mod tests {
 
         let hits = search_conversations(&db_path, None, "寄出", 10);
         assert!(hits.is_empty(), "hidden turns must never surface in search");
+    }
+
+    #[tokio::test]
+    async fn session_notice_search_projection_strips_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        let manager = crate::session::SessionManager::new(&db).unwrap();
+        manager.get_or_create("s", "bot").await.unwrap();
+        let raw = crate::session_notice::format_notice(crate::session_notice::NoticeKind::ScheduledResult,
+            "cron", "daily", "bot", "now", "可見報告");
+        manager.append_message_with_id("s", "assistant", &raw, 0).await.unwrap();
+        let hits = search_conversations(&db, None, "可見報告", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet, "daily\n\n可見報告");
+        assert!(!hits[0].title.contains("channel_notice"));
     }
 
     #[test]

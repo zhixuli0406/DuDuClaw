@@ -370,14 +370,58 @@ pub(crate) async fn handle_canvas_push(args: &Value, home_dir: &Path, caller_age
         Err(e) => return tool_error(&format!("Canvas store unavailable: {e}")),
     };
     match store.push(caller_agent, title, html).await {
-        Ok(row) => tool_text(&format!(
-            "Canvas updated (version {}, {} bytes after sanitization). The user can view it on the dashboard Canvas page.",
-            row.seq,
-            row.html.len()
-        )),
+        Ok((row, report)) => {
+            let mut text = format!(
+                "Canvas updated (version {}, {} bytes after sanitization). The user can view it on the dashboard Canvas page.",
+                row.seq,
+                row.html.len()
+            );
+            if report.css_rules_kept > 0 {
+                text.push_str(&format!(" Kept {} CSS rules.", report.css_rules_kept));
+            }
+            let mut removed = Vec::new();
+            for (reason, count) in &report.css_rules_dropped {
+                removed.push(format!("{count} CSS rules ({})", css_drop_reason_name(*reason)));
+            }
+            let mut declaration_counts = std::collections::BTreeMap::new();
+            for (reason, count) in report.css_declarations_dropped.iter().chain(&report.inline_declarations_dropped) {
+                *declaration_counts.entry(*reason).or_insert(0usize) += count;
+            }
+            for (reason, count) in declaration_counts {
+                removed.push(format!("{count} declarations ({})", css_drop_reason_name(reason)));
+            }
+            for (element, count) in &report.removed_elements {
+                removed.push(format!("{count} <{element}>"));
+            }
+            if !removed.is_empty() {
+                text.push_str(&format!(" Removed: {}.", removed.join(", ")));
+            }
+            if !report.unstyled_classes.is_empty() {
+                text.push_str(&format!(" Classes with no style: {}.", report.unstyled_classes.join(", ")));
+            }
+            if report.has_warnings() {
+                text.push_str(" Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles");
+            }
+            tool_text(&text)
+        }
         // Fail-closed: oversize / empty-after-sanitization pushes are
         // rejected with the sanitizer's reason so the agent can fix and retry.
         Err(e) => tool_error(&format!("Canvas push rejected: {e}")),
+    }
+}
+
+fn css_drop_reason_name(reason: duduclaw_gateway::canvas_css::CssDropReason) -> &'static str {
+    use duduclaw_gateway::canvas_css::CssDropReason;
+    match reason {
+        CssDropReason::Url => "url()",
+        CssDropReason::Import => "@import",
+        CssDropReason::FontFace => "@font-face",
+        CssDropReason::OtherAtRule => "unsupported at-rule",
+        CssDropReason::Property => "unsupported property/value",
+        CssDropReason::Selector => "unsupported selector",
+        CssDropReason::OverLimit => "size/rule limit",
+        CssDropReason::Syntax => "invalid CSS syntax",
+        CssDropReason::Value => "unsupported CSS value",
     }
 }
 
@@ -505,4 +549,57 @@ pub(crate) fn is_agent_id_shape(s: &str) -> bool {
     s.chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod canvas_report_tests {
+    use super::*;
+
+    fn result_snapshot(html: &str, rest: &str) -> String {
+        let (sanitized, _) = duduclaw_gateway::canvas::sanitize_canvas_html(html).unwrap();
+        format!(
+            "Canvas updated (version 1, {} bytes after sanitization). The user can view it on the dashboard Canvas page.{rest}",
+            sanitized.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn canvas_push_result_snapshot_reports_removals_and_undefined_classes() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<style>.known{color:red;background:url(https://evil/x)}</style><p class=\"known missing\" style=\"background:url(https://evil/y)\">ok</p><script>x</script>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, result_snapshot(
+            "<style>.known{color:red;background:url(https://evil/x)}</style><p class=\"known missing\" style=\"background:url(https://evil/y)\">ok</p><script>x</script>",
+            " Kept 1 CSS rules. Removed: 2 declarations (url()), 1 <script>. Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
+        ));
+        assert!(!text.contains("https://evil"));
+    }
+
+    #[tokio::test]
+    async fn canvas_push_result_snapshot_reports_all_styles_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<style>.known{color:red}</style><p class=\"known\">ok</p>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, result_snapshot(
+            "<style>.known{color:red}</style><p class=\"known\">ok</p>",
+            " Kept 1 CSS rules."
+        ));
+    }
+
+    #[tokio::test]
+    async fn canvas_push_result_snapshot_reports_undefined_classes() {
+        let home = tempfile::tempdir().unwrap();
+        let result = handle_canvas_push(&serde_json::json!({
+            "html": "<p class=\"missing\">ok</p>"
+        }), home.path(), "agnes").await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, result_snapshot(
+            "<p class=\"missing\">ok</p>",
+            " Classes with no style: missing. Allowed CSS: docs/guides/mcp-tools.md#live-canvas-styles"
+        ));
+    }
 }

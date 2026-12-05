@@ -302,7 +302,7 @@ fn rm173_import_refuses_v181_sessions_with_planted_objects() {
         assert_eq!((refusal.store, refusal.closest, refusal.closest_extension), (Store::Sessions, SchemaVersion::V181, false), "{sql}");
         assert_eq!(refusal.differences.len(), 1, "{sql}: {:?}", refusal.differences);
         let message = refusal.to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85)") && message.contains("closest (v1.81)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87, v1.87 wave-5, v1.87 wave-6)") && message.contains("closest (v1.81)"), "{message}");
     }
     let file = store(SESSION_V181, "CREATE INDEX planted_idx ON sessions(user_cleared_at);");
     assert_eq!(import(&request(SourceKind::SessionsSqlite, "sessions.db"), source(&file), None, Vec::new()), Err(Error::Schema));
@@ -316,11 +316,11 @@ fn rm173_import_refuses_v181_sessions_with_planted_objects() {
 
 #[test]
 fn import_refuses_tasks_store_with_extra_unknown_table() {
-    for schema in [TASKS_V180, TASKS_V181, TASKS_V182, TASKS_V186] {
+    for schema in [TASKS_V180, TASKS_V181, TASKS_V182, TASKS_V186, TASKS_V187] {
         let file = store(schema, "CREATE TABLE planted_markers(name TEXT);");
         assert_eq!(extract(&request(SourceKind::AuthorityTasksSqlite, "tasks.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.86)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.86, v1.87, v1.87 upgraded)"), "{message}");
         assert!(message.contains("unexpected table planted_markers"), "{message}");
     }
 }
@@ -347,7 +347,7 @@ fn sr5r3_import_refuses_approvals_with_an_extra_column() {
         let file = store(schema, "ALTER TABLE approvals ADD COLUMN planted_column TEXT;");
         assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, v1.87 owner edit replies, v1.87 security fixes)"), "{message}");
         assert!(message.contains("changed table approvals"), "{message}");
     }
     // Half-upgraded: v1.80.x plus the incarnation column with a different type.
@@ -402,15 +402,20 @@ fn import_refuses_unknown_schema_with_diff() {
 
 #[test]
 fn import_accepts_v182_and_v186_tasks_without_importing_origin_proofs() {
-    for schema in [TASKS_V182, TASKS_V186] {
+    for schema in [TASKS_V182, TASKS_V186, TASKS_V187, TASKS_V187_UPGRADED] {
     assert_eq!(detected(schema, Store::Tasks, None).version, SchemaVersion::V180);
     assert!(take_schema_refusal().is_none());
     let file = store(schema, "INSERT INTO tasks(id,title,description,assigned_to,created_at,updated_at,kind,goal_mode,source_channel,source_chat_id,source_origin_proof)
         VALUES ('goal','Quarterly goal','Do work','sales','now','now','goal',1,'googlechat','spaces/SECRET-CHAT','SECRET-PROOF');");
+    if schema == TASKS_V187 || schema == TASKS_V187_UPGRADED {
+        let conn = rusqlite::Connection::open(file.path()).unwrap();
+        conn.execute("UPDATE tasks SET source_turn_id='SECRET-TURN'", []).unwrap();
+    }
     let p = extract(&request(SourceKind::AuthorityTasksSqlite, "tasks.db"), source(&file), None).unwrap();
     assert_eq!(p.len(), 1);
     let encoded = serde_json::to_string(&p).unwrap();
     assert!(encoded.contains("Quarterly goal") && !encoded.contains("SECRET-PROOF"));
+    assert!(!encoded.contains("SECRET-CHAT") && !encoded.contains("SECRET-TURN"));
     }
 }
 
@@ -465,6 +470,48 @@ fn v186_import_approvals_discards_source_execution_result() {
 }
 
 #[test]
+fn v187_import_approvals_discards_owner_decisions() {
+    for catalog in [APPROVALS_V187, APPROVALS_V187_W6, APPROVALS_V187_SECURITY] {
+        assert_eq!(detected(catalog, Store::Approvals, None).version, SchemaVersion::V180);
+        let file = store(catalog,
+            "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)
+            VALUES ('SECRET-APPROVAL','sales','gmail_send','old','approved','now','owner:SECRET-USER:web');
+            INSERT INTO owner_decisions VALUES ('SECRET-APPROVAL','SECRET-USER','web',
+                'SECRET-CARD','SECRET-DIGEST',1,'SECRET-NOTE','now');");
+        if catalog == APPROVALS_V187_W6 {
+            let conn = Connection::open(file.path()).unwrap();
+            conn.execute_batch("INSERT INTO approval_turn_origins(approval_id,session_id,turn_id)
+                VALUES ('SECRET-APPROVAL','SECRET-SESSION','SECRET-TURN');
+                PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+        if catalog == APPROVALS_V187_SECURITY {
+            Connection::open(file.path()).unwrap().execute_batch("INSERT INTO chat_admin_cards
+                (card_id,approval_id,purpose,user_id,channel,account,principal,dm,message_id,digest,tier,valid_until,status,sent_at,proof_id)
+                VALUES ('SECRET-CARD','SECRET-APPROVAL','rm028','SECRET-USER','telegram',
+                    'bot','principal','dm','42','digest','owner','later','live','now','SECRET-PROOF');").unwrap();
+        }
+        let proposals = extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].category, C::LegacyApproval);
+        assert_eq!(proposals[0].fields.len(), 1);
+        assert_eq!(proposals[0].fields[0].name, "reference");
+        let encoded = serde_json::to_string(&proposals).unwrap();
+        for forbidden in ["SECRET", "owner:", "owner_decisions", "approval_turn_origins"] {
+            assert!(!encoded.contains(forbidden));
+        }
+        if catalog == APPROVALS_V187_W6 {
+            let file = store(catalog, "ALTER TABLE approval_turn_origins ADD COLUMN planted TEXT;");
+            assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
+        }
+        for extra in ["ALTER TABLE owner_decisions ADD COLUMN planted TEXT;",
+            "CREATE TRIGGER planted AFTER INSERT ON owner_decisions BEGIN SELECT 1; END;"] {
+            let file = store(catalog, extra);
+            assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
+        }
+    }
+}
+
+#[test]
 fn rm143_import_v186_approvals_discards_chat_admin_evidence() {
     assert_eq!(detected(APPROVALS_V186, Store::Approvals, None).version, SchemaVersion::V180);
     let rows = "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)
@@ -507,8 +554,8 @@ fn rm143_import_users_requires_reentry_and_refuses_unpinned_proofs() {
     for forbidden in ["SECRET", "proof_method", "proof_user_id", "proven_at", "proof_account", "proof_dm", "chat_link_"] {
         assert!(!encoded.contains(forbidden));
     }
-    // Users is intentionally still an exact v1.79.3-only reader. Even one
-    // RM-143 column or table refuses the whole source, never a partial copy.
+    // Only complete pinned shapes are accepted. A partial RM-143 upgrade
+    // matches neither v1.79.3 nor v1.87 and must refuse the whole source.
     let chat_link = include_str!("../../duduclaw-auth/src/chat_link.rs");
     let ddl = chat_link.split("conn.execute_batch(\"").nth(1).unwrap().split("\")").next().unwrap();
     for extra in ["ALTER TABLE channel_identities ADD COLUMN proof_method TEXT;",
@@ -518,5 +565,105 @@ fn rm143_import_users_requires_reentry_and_refuses_unpinned_proofs() {
         "ALTER TABLE channel_identities ADD COLUMN proof_dm TEXT;", ddl] {
         let file = store(include_str!("users-v1793.sql"), &format!("{rows} {extra}"));
         assert_eq!(extract(&request(SourceKind::AuthorityUsersSqlite, "users.db"), source(&file), None).err(), Some(Error::Schema));
+    }
+}
+
+
+#[test]
+fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
+    for schema in [SESSION_V187, SESSION_V187_UPGRADED,
+        SESSION_V187_FROM_V181, SESSION_V187_FROM_V181_UPGRADED,
+        SESSION_V187_W5, SESSION_V187_W5_UPGRADED, SESSION_V187_W5_FROM_V185,
+        SESSION_V187_W5_FROM_V181, SESSION_V187_W5_FROM_V181_UPGRADED,
+        SESSION_V187_W6, SESSION_V187_W6_UPGRADED, SESSION_V187_W6_FROM_V185,
+        SESSION_V187_W6_FROM_V181, SESSION_V187_W6_FROM_V181_UPGRADED] {
+        assert_eq!(detected(schema, Store::Sessions, None).version, SchemaVersion::V181);
+        let file=store(schema, "INSERT INTO sessions(id,agent_id,last_active,created_at)
+            VALUES('s','sales','now','now');
+            INSERT INTO session_messages(session_id,role,content,timestamp,notice_kind)
+            VALUES('s','assistant','notice body','now','employee_notice');
+            INSERT INTO session_messages(session_id,role,content,timestamp,hidden,notice_kind)
+            VALUES('s','assistant','HIDDEN-FAILURE-CANARY','now',1,'turn_failure');
+            INSERT INTO message_session_map(channel,message_id,session_id,created_at,
+                session_message_id,direction,conversation)
+            VALUES('telegram','old-message','s','now',1,'outbound','ROUTING-CANARY');");
+        if schema.contains("CREATE TABLE IF NOT EXISTS goal_webchat_receipts") {
+            let conn=Connection::open(file.path()).unwrap();
+            conn.execute_batch("INSERT INTO goal_webchat_receipts(task_id,event,revision,session_id,session_message_id)
+                VALUES('GOAL-RECEIPT-CANARY','completed','SOURCE-REVISION-CANARY','s',1);
+                PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+        let mut out=Vec::new();
+        assert_eq!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut out),Ok(1));
+        let record: serde_json::Value=serde_json::from_slice(&out).unwrap();
+        let payload: serde_json::Value=serde_json::from_str(record["content"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["notice_kind"],"employee_notice");
+        assert_eq!(payload["trusted_notice"],true);
+        assert_eq!(payload["text"],"notice body");
+        let encoded=String::from_utf8(out).unwrap();
+        assert!(!encoded.contains("HIDDEN-FAILURE-CANARY"));
+        assert!(!encoded.contains("ROUTING-CANARY"));
+        assert!(!encoded.contains("GOAL-RECEIPT-CANARY"));
+        assert!(!encoded.contains("SOURCE-REVISION-CANARY"));
+        assert!(!encoded.contains("goal_webchat_receipts"));
+        let conn=Connection::open(file.path()).unwrap();
+        conn.execute_batch("CREATE TRIGGER unexpected AFTER INSERT ON session_messages BEGIN SELECT 1; END;").unwrap();
+        // This import supplies only the main file, so include the planted
+        // trigger in that snapshot rather than leaving it in the WAL.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let mut refused_out=Vec::new();
+        assert_eq!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut refused_out),Err(Error::Schema));
+        assert!(refused_out.is_empty());
+        assert_eq!(take_schema_refusal().expect("refusal report").differences,
+            vec![Difference::Unexpected { object: "trigger".into(), name: "unexpected".into() }]);
+    }
+}
+
+#[test]
+fn migration_v187_chat_link_catalog_matches_auth_migration() {
+    // Compare SQLite's stored SQL, including autoindexes and exact index names.
+    // Recognizing these objects must not authorize importing their contents.
+    let chat_link = include_str!("../../duduclaw-auth/src/chat_link.rs");
+    let ddl = chat_link.split("conn.execute_batch(\"").nth(1).unwrap().split("\")").next().unwrap();
+    let actual = Connection::open_in_memory().unwrap();
+    actual.execute_batch("CREATE TABLE users(id TEXT PRIMARY KEY);").unwrap();
+    actual.execute_batch(ddl).unwrap();
+    let expected = Connection::open_in_memory().unwrap();
+    expected.execute_batch(include_str!("users-v187.sql")).unwrap();
+    let chat_link_schema = |conn: &Connection| {
+        schema(conn).unwrap().into_iter()
+            .filter(|row| row.2.starts_with("chat_link_"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(chat_link_schema(&actual), chat_link_schema(&expected));
+}
+
+#[test]
+fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
+    for schema in [include_str!("users-v187.sql"), USERS_V187_SECURITY] {
+    assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);
+    let file=store(schema,"INSERT INTO users(id,email,display_name,password_hash,role,created_at,updated_at)
+        VALUES('owner','owner@example.com','Owner','PASSWORD-CANARY','admin','now','now');
+        INSERT INTO member_template_openings VALUES('OPENING-CANARY',1,'[\"mail_send\"]','owner','now');
+        INSERT INTO member_self_created_agents
+            (agent_name,owner_user_id,template_key,template_revision,created_at,deleted_at)
+        VALUES('SELF-CREATE-CANARY','owner','OPENING-CANARY',1,'now',NULL);
+        INSERT INTO member_self_create_attempts VALUES('ATTEMPT-CANARY',1);
+        INSERT INTO chat_link_policy VALUES(1,1,1,'POLICY-CANARY',1);
+        INSERT INTO chat_link_handshakes(id,user_id,channel,code_digest,session_hash,status,expires_at,created_at)
+        VALUES('HANDSHAKE-CANARY','owner','telegram',X'0102','SESSION-CANARY','waiting',100,1);
+        INSERT INTO chat_link_attempts VALUES(X'0304',1,1,0);");
+    if schema == USERS_V187_SECURITY {
+        Connection::open(file.path()).unwrap().execute_batch("INSERT INTO channel_identities
+            (user_id,channel,channel_user_id,verified,created_at,proof_id)
+            VALUES('owner','telegram','123',1,'now','PROOF-CANARY');").unwrap();
+    }
+    let proposals=extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).unwrap();
+    assert_eq!(proposals.len(), if schema == USERS_V187_SECURITY { 2 } else { 1 });
+    assert_eq!(proposals[0].category,C::User);
+    assert!(!serde_json::to_string(&proposals).unwrap().contains("CANARY"));
+    let conn=Connection::open(file.path()).unwrap();
+    conn.execute_batch("CREATE TABLE unknown_grants(value TEXT);").unwrap();
+    assert!(extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).is_err());
     }
 }

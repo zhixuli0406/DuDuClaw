@@ -4,16 +4,31 @@ When you send a message in the dashboard WebChat, the reply area shows that the 
 
 Other languages: [繁體中文](zh-TW/64-thinking-display.md) · [日本語](ja-JP/64-thinking-display.md)
 
+## Work process
+
+Claude CLI and Codex send explanations written between tool calls through the shared narration outbound gate. Claude keeps stripped assistant text pending until the next main-thread tool call, then sends it before that tool step; the final result discards pending answer text. Subagent text is excluded, and timeout partial replies are unchanged. On newer Claude models, longer progress updates arrive mixed with reasoning in summarized thinking blocks; the existing thinking producer handles them in stream order without duplicating them as narration. Codex sends command steps through the turn sink. OpenAI-compatible / Direct-API tool loops also send between-tool explanations and steps through the same sink.
+
+Only signed-in dashboard WebChat turns may receive explanations. Both `summary` and `status` allow them; `off` hides them. The answering employee's `show_thinking` can only narrow this, including an employee called with `@`. Widget visitors, public customer-service visitors, messaging apps (even senders allowed thinking summaries), ACP and internal sessions never receive narration.
+
+Before forwarding, the gateway uses the thinking-text sanitizer: redaction tokens become masked placeholders (`〔已遮蔽〕`), never restored values; enabled redaction rules run and secret-shaped values are always masked. The complete segment is checked against guardrails and CONTRACT before shortening. A refused segment has no text and is marked `withheld`; the audit records only rule names prefixed with `narration:`. Later segments are checked independently.
+
+Explanations are capped at 1,000 Unicode characters per segment and 6,000 per turn. A segment exceeding the remaining turn budget carries no text, with `truncated = true` and `withheld = false`. The gate requires readable, valid `config.toml`, answering-employee `agent.toml` and `CONTRACT.toml`; absent display keys retain defaults, but missing files, invalid display/rule types or gate errors never authorize text. Gate errors are hidden and use a fixed audit code where an employee identity is available. The frame preserves truncation separately from safety withholding.
+
+Completed Codex reasoning summaries are reported as each JSONL line arrives, with usage added after execution without replaying summaries. Command steps are forwarded independently of the thinking-text display level. Without a turn sink these process events do nothing.
+
+Before queue coalescing or eviction, WebChat records only outbound-gated narration, steps, thinking snapshots and the latest todo board. The terminal `assistant_done.process` carries a versioned reconciliation (`version`, answering `agent`, `items`, `truncated`), capped at 200 items and 32 KB of serialized JSON. Items retain their first sequence position; thinking updates and step completion update that item. Redaction clears all recorded thinking text and blocks later thinking text for the turn. If the budget is exceeded, thinking text is removed first, then the oldest step summaries, then whole oldest items; `truncated` is set. At `status`, thinking retains timing and tokens without text; at `off`, only steps and todos remain. Widget visitors receive no process.
+
 ## What you see in WebChat
 
-- **While the reply is on its way:** "Thinking… 12s" next to the animated orb. The counter starts the moment you press send, so it works with every runtime, including ones whose model reports no thinking at all (Grok, Gemini CLI). Past a minute it reads "Thinking… 1m 5s". When the model reports token counts, "~1.2k tokens" appears next to it, and one line below shows the newest progress line the model reported, or else the tool step that is running.
-- **After the reply arrives:** the live row becomes "Thought for 12s · ~1.2k tokens" at the top of the task-insights box above the answer. The number is the wall time from sending to the answer arriving, the same number the live counter last showed. Earlier answers in the conversation keep a smaller version of the same line.
-- **Expanding it:** only possible when some thinking text was shown. Each block is labelled "Thinking summary", "Raw reasoning (secrets masked)" or "Progress", with its own duration; a block that was cut short ends with "(truncated)".
-- **When there is no text:** a model that does not provide a summary shows "This model doesn't provide a thinking summary" and has no expand arrow. Thinking that the outbound checks refused shows "Some thinking was withheld by safety rules"; the text that was already on screen for that block is removed. Raw reasoning from open models with redaction off shows "Enable redaction to show raw reasoning from open models".
+While an AI employee is working, the work process grows in order: narration, tool steps, more narration, then the answer below. The timer stays at the bottom. Claude, Codex and OpenAI-compatible employees can supply process items; Grok and Antigravity show only the waiting timer.
 
-The text is written to read as a summary of the thinking, not the full chain of reasoning. Providers only return summaries (or nothing) for most current models.
+When the reply finishes, the process collapses to one “Work process” line with the step count and reported thinking time when available. Select the line to expand it again. If you manually expanded the process or an item's full text during the turn, it stays open after completion. Cancelled or failed turns keep an “Incomplete” process locally until you leave or reload.
 
-Screen readers hear one fixed "Thinking…" announcement; the ticking seconds and the progress line are hidden from them so they are not interrupted every second. With reduced motion turned on, the orb is a still image and nothing fades, but the counter keeps counting.
+Steps show the tool, a parameter summary, nesting and reported duration. Select a step to read its full summary. Thinking text can be expanded separately. Withheld narration and unavailable summaries show a neutral note; truncated content is marked. Old messages and replies without process data show no empty process box. The operator console uses the same timeline with single-line items and narration previews of up to two lines; select “Show full text” to read more.
+
+Process content is plain text. Screen readers receive only fixed “AI employee is working” and “Reply complete” live announcements, never each token. Disclosure buttons support keyboard activation and report their expanded state. Animations and smooth scrolling stop when reduced motion is enabled.
+
+Administrators can use **Settings → General → Save WebChat work process** to control saving. Turning it off also hides previously saved process on history reads. Available history follows the current display settings and permissions, so it may contain only status information or no process at all. Messaging apps keep their existing display.
 
 ## What is shown to whom
 
@@ -37,7 +52,9 @@ Thinking text is masked on the gateway before it is sent, never in the browser:
 - The outbound reply checks and the employee's `CONTRACT.toml` run on the text. When they refuse it, that block and every later block of the turn show the fixed "withheld" note, and one entry with the rule name only goes to `security_audit.jsonl`. The answer itself is still sent.
 - Text is cut to 1,500 characters per block (1,200 for raw open-model reasoning) and to `[thinking] max_chars` per turn. The last few characters of a block that is still streaming are held back until the block ends, so a half-written secret is never shown.
 
-Thinking text is not stored anywhere: not in the conversation history, not in the run log, not in cost telemetry. The browser keeps it in memory for the open page only. The Run log page keeps one row per turn with the seconds and token count, for example "Thought for 8s · ~1.2k tokens".
+WebChat saves the masked work process (explanations, steps and thinking summaries) with a successfully delivered reply. History uses the current gateway and answering employee display settings: `summary` includes masked text, `status` removes thinking text, and `off` keeps only steps and todos. `[thinking] persist` defaults to `true` when omitted from a readable, valid config; set it to `false` in the Advanced config editor to stop saving and hide previously saved process data immediately. A missing or unreadable config, invalid TOML or a non-boolean value disables persistence and history display. Existing data remains on disk until the conversation is deleted; re-enabling the setting reveals it again. Widget visitors and non-dashboard callers receive no saved process. Old messages and malformed or unknown-version process data remain readable without a process. Process data is excluded from model context and conversation exports. Run logs and cost telemetry retain timing and token metadata only.
+
+If redaction is enabled but its protection cannot start or its state cannot be read, live process display falls back to status indicators without thinking, explanation, tool-detail or todo text. No process is saved, and saved process data stays hidden until protection is ready again. Turning redaction off explicitly in a valid config keeps the existing display behaviour. History also checks your current access to the employee who answered; if that access has changed or the employee cannot be read, the reply text remains available without its process. Each history response shares a 2 MiB budget, including process data; process data has a separate 512 KiB cap, after which older messages are returned without it.
 
 ## Settings
 

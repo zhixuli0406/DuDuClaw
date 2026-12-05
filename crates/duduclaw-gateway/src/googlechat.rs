@@ -29,6 +29,8 @@
 //! - `googlechat_service_account_json` (`_enc`) — service-account JSON key
 
 use crate::isolation_http::LiveRequest;
+pub(crate) mod quote;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -601,6 +603,18 @@ async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> a
         report_addon(&state).await;
         return (StatusCode::BAD_REQUEST, ADDON_DIAGNOSTIC).into_response();
     }
+    // Owner comments bypass handshakes and the model queue. Their text remains
+    // data even if it looks like a command or a linking code.
+    if event.get("type").and_then(serde_json::Value::as_str) == Some("MESSAGE")
+        && event.pointer("/message/quotedMessageMetadata").is_some() {
+        let conversation = match resolve_conversation(&state, &event).await {
+            Ok(conversation) => conversation,
+            Err(_) => return (StatusCode::BAD_REQUEST, "bad request").into_response(),
+        };
+        if let Some(outcome) = googlechat_owner_edit_reply(&state, &event, &conversation, true).await {
+            return (StatusCode::OK, axum::Json(serde_json::json!({"text":outcome.reply}))).into_response();
+        }
+    }
     // RM-143 control-plane exemption: before space recording, conversation
     // resolution, decisions, access/pairing replies, and model queue admission.
     if let Some(response) = http_handshake_intercept(&state, &event).await {
@@ -703,7 +717,7 @@ pub(crate) struct CardPress {
 /// Read a decision press from a `CARD_CLICKED` event, or `None` for
 /// anything else: a non-human or malformed presser, a malformed or
 /// inconsistent space, another function, a missing, repeated or
-/// disagreeing decision parameter, or a source other than Goal or Approval.
+/// disagreeing decision parameter, or a source other than Goal, Approval or Owner.
 pub(crate) fn parse_card_press(event: &serde_json::Value) -> Option<CardPress> {
     use crate::channel_format::{GOOGLECHAT_DECISION_FUNCTION, GOOGLECHAT_DECISION_PARAM};
     use serde_json::Value;
@@ -754,23 +768,39 @@ pub(crate) fn parse_card_press(event: &serde_json::Value) -> Option<CardPress> {
     if from_action > 1 || values.iter().any(|v| *v != action) || action.len() > 512 {
         return None;
     }
-    let decoded = crate::decision_action::parse(action)?;
-    if !matches!(decoded.source, crate::decision_action::DecisionSource::Goal
-        | crate::decision_action::DecisionSource::Approval) {
-        return None;
+    if !crate::approval::owner_confirm::press::is_owner(action) {
+        let decoded = crate::decision_action::parse(action)?;
+        if !matches!(decoded.source, crate::decision_action::DecisionSource::Goal
+            | crate::decision_action::DecisionSource::Approval) { return None; }
     }
     Some(CardPress { space: space.to_string(), user: user.to_string(), action: action.to_string() })
 }
 
+// Used only to reject/audit malformed owner envelopes, never to authorize one.
+fn carries_owner_action(event: &serde_json::Value) -> bool {
+    event.pointer("/common/parameters/decision").and_then(serde_json::Value::as_str)
+        .is_some_and(crate::approval::owner_confirm::press::is_owner)
+        || event.pointer("/action/parameters").and_then(serde_json::Value::as_array).is_some_and(|params|
+            params.iter().any(|p| p["key"].as_str() == Some(crate::channel_format::GOOGLECHAT_DECISION_PARAM)
+                && p["value"].as_str().is_some_and(crate::approval::owner_confirm::press::is_owner)))
+}
+
 /// Apply a verified decision press and answer it in the space. Anything
-/// unreadable or unknown is acknowledged with an empty 200 and changes
-/// nothing (no detail goes back to the caller).
+/// unreadable or unknown changes nothing. Malformed owner actions get the
+/// fixed refusal and an audit event; other unknown actions get an empty 200.
 async fn card_clicked(
     state: &Arc<GoogleChatState>,
     event: &serde_json::Value,
 ) -> axum::response::Response {
     let ack = || (StatusCode::OK, axum::Json(serde_json::json!({}))).into_response();
     let Some(press) = parse_card_press(event) else {
+        if carries_owner_action(event) {
+            crate::approval::owner_confirm::audit::channel(&state.ctx.home_dir, "", "googlechat", None,
+                "invalid_envelope").await;
+            return (StatusCode::OK, axum::Json(serde_json::json!({
+                "text":crate::channel_decision_route::DECISION_REFUSED
+            }))).into_response();
+        }
         info!("Google Chat: CARD_CLICKED without a usable decision ignored");
         return ack();
     };
@@ -830,10 +860,16 @@ async fn route_card_press(
     // and user.email presence are not documented and need live testing. This
     // adapter uses only the verified HUMAN user.name and receipt/handshake proof;
     // it neither infers a sub nor uses email/displayName as identity.
-    if crate::decision_action::parse(&press.action)
-        .is_some_and(|action| action.source == crate::decision_action::DecisionSource::Approval)
+    if (crate::approval::owner_confirm::press::is_owner(&press.action)
+        || crate::decision_action::parse(&press.action)
+            .is_some_and(|action| action.source == crate::decision_action::DecisionSource::Approval))
         && event.pointer("/message/sender/type").and_then(serde_json::Value::as_str) != Some("BOT")
     {
+        if crate::approval::owner_confirm::press::is_owner(&press.action) {
+            crate::approval::owner_confirm::audit::channel(&state.ctx.home_dir, &press.user, "googlechat",
+                crate::approval::owner_confirm::press::parse(&press.action).as_ref().map(|a| a.id.as_str()),
+                "message_not_bot").await;
+        }
         return Some(crate::approval::chat_admin::press::PressOutcome::refused(
             crate::channel_decision_route::DECISION_REFUSED.into(), "message_not_bot", false));
     }
@@ -876,6 +912,50 @@ async fn route_card_press(
             ),
         )
         .await
+}
+
+fn owner_reply_origin(event: &serde_json::Value, space: &str, agent: Option<&str>, is_dm: bool,
+    verified_http: bool,
+) -> crate::approval::chat_admin::press::PressOrigin {
+    let same_space = |name: &str| crate::googlechat_inbox::parse_message_resource_name(name)
+        .is_some_and(|(id, _)| format!("spaces/{id}") == space);
+    let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str);
+    crate::approval::chat_admin::press::PressOrigin {
+        message_id:event.pointer("/message/quotedMessageMetadata/name").and_then(serde_json::Value::as_str)
+            .filter(|name| same_space(name)).map(str::to_owned),
+        private:verified_http && is_dm && event.get("type").and_then(serde_json::Value::as_str) == Some("MESSAGE")
+            && is_human_message(&event["message"])
+            && principal.is_some_and(|p| crate::googlechat_identity::normalize_user_id(p).as_deref() == Some(p))
+            && event.pointer("/message/name").and_then(serde_json::Value::as_str).is_some_and(same_space)
+            && !crate::googlechat_space_kind::carried_spaces_conflict(space, &event["message"], event),
+        account:crate::chat_link_intercept::account_label("googlechat", agent), dm:space.into(),
+    }
+}
+
+async fn googlechat_owner_edit_reply(state: &GoogleChatState, event: &serde_json::Value,
+    conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
+) -> Option<crate::approval::chat_admin::press::PressOutcome> {
+    let space = conversation.space();
+    let origin = owner_reply_origin(event, space, state.agent.as_deref(), conversation.is_dm(), verified_http);
+    origin.message_id.as_ref()?;
+    let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str).unwrap_or("");
+    let context = crate::approval::DecisionContext { channel:"googlechat".into(),
+        account_id:state.creds.client_email().into(), conversation_id:space.into(), principal_id:principal.into() };
+    let sent_at = event.pointer("/message/createTime").and_then(serde_json::Value::as_str)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis());
+    let outcome = crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
+        (verified_http && conversation.is_dm()).then(||
+            crate::ccr_runtime::OneToOneAttestation::googlechat_dm(space, principal)).flatten(),
+        crate::approval::owner_confirm::edit_reply::intercept(&state.ctx, &context, &origin,
+            event.pointer("/message/name").and_then(serde_json::Value::as_str).unwrap_or(""), sent_at,
+            event.pointer("/message/text").and_then(serde_json::Value::as_str).unwrap_or("")),
+    ).await?;
+    if let (Some(text), Some(card)) = (&outcome.card_text, &origin.message_id) {
+        if update_message(&state.creds, card, text).await.is_err() {
+            warn!("Google Chat: owner edit card replacement failed");
+        }
+    }
+    Some(outcome)
 }
 
 /// Cache only successful admission, under the same lock as submit so a
@@ -969,6 +1049,30 @@ async fn handle_message(
     state: &Arc<GoogleChatState>, event: &serde_json::Value,
     conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
 ) {
+    // Pub/Sub may suppress a quoted owner card but never claim its edit reply.
+    if googlechat_owner_edit_reply(state, event, conversation, verified_http).await.is_some() { return; }
+    let origin = owner_reply_origin(event, conversation.space(), state.agent.as_deref(), conversation.is_dm(), verified_http);
+    let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str).unwrap_or("");
+    let context = crate::approval::DecisionContext { channel: "googlechat".into(),
+        account_id: state.creds.client_email().into(), conversation_id: conversation.space().into(), principal_id: principal.into() };
+    if crate::goal_notify::reply::recognizes(&state.ctx.home_dir, &context, &origin) {
+        if !verified_http || !is_human_message(&event["message"])
+            || crate::googlechat_space_kind::carried_spaces_conflict(conversation.space(), &event["message"], event)
+            || crate::decision_notify::check_trusted_decision_access(&state.ctx, &context,
+                crate::decision_notify::DecisionAccessScope { channel_id: (!conversation.is_dm()).then_some(conversation.space()),
+                    guild_id: None, session_id: None }, "").await.is_err()
+        { return; }
+    }
+    let reply = crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
+        (verified_http && conversation.is_dm()).then(|| crate::ccr_runtime::OneToOneAttestation::googlechat_dm(conversation.space(), principal)).flatten(),
+        crate::goal_notify::reply::intercept(&state.ctx.home_dir, &context, &origin,
+            event.pointer("/message/text").and_then(serde_json::Value::as_str).unwrap_or("")),
+    ).await;
+    if let Some(outcome) = reply {
+        let text = outcome.unwrap_or_else(|error| error);
+        let _ = post_message(&state.creds, conversation.space(), None, &text).await;
+        return;
+    }
     // No internal caller may reclassify handshake text as model input.
     if handshake_route(event, false) != crate::chat_link_intercept::CodeRoute::Conversation
         || (!verified_http && pubsub_control_message(event)) {
@@ -1314,7 +1418,9 @@ async fn handle_message(
         }
     } else { Err("Google Chat bound approvals require a verified HTTP DM".into()) };
     let recovery_binding = registration.as_ref().map(|r| r.reply_binding());
-    let (guarded, deliberate_silence) = crate::googlechat_inbox::REPLY_BINDING.scope(
+    let (guarded, deliberate_silence) = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.scope(
+        ("googlechat".to_owned(), message.get("name").and_then(|v| v.as_str()).filter(|name| quote::same_space(name, &space)).map(|name| quote::receipt_id(&state.creds, name)).unwrap_or_default()),
+        Box::pin(quote::CURRENT.scope((state.creds.clone(), message.clone(), conversation.clone()), crate::googlechat_inbox::REPLY_BINDING.scope(
         recovery_binding, crate::approval::scope_trusted_reply(trusted_target,
         crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async { match &routed_agent {
         // Avatars use the same own-bot bucket as employee apps; explicit @
@@ -1345,7 +1451,7 @@ async fn handle_message(
                 ))
                 .await
         }
-    } })))))).await;
+    } }))))))))).await;
     let thinking_footer = thinking.finish().await;
     if !guarded.still_valid().await {
         report_delivery(delivery_target, deliver_reply(
@@ -1405,7 +1511,10 @@ async fn handle_message(
         agent: guarded.answered_by.as_ref().map(|who| who.id.as_str()).or(delivery_target.agent),
         ..delivery_target
     };
-    report_delivery(answered, group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), thread.as_deref()).scope(deliver_reply(
+    let receipt_target = guarded.stored_message_id.map(|row|
+        (state.ctx.home_dir.clone(), "googlechat".to_owned(), session_id.clone(), row));
+    report_delivery(answered, crate::conversation_ledger::quote::OUTBOUND_PLATFORM_MESSAGE.scope(receipt_target,
+        group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), thread.as_deref()).scope(deliver_reply(
         &state.creds,
         &space,
         thread.as_deref(),
@@ -1413,7 +1522,7 @@ async fn handle_message(
         registration.as_ref(),
         &reply,
         Some(&guarded),
-    )).await);
+    ))).await);
 }
 
 /// Deliver the final reply: first chunk replaces the placeholder (PATCH),
@@ -1524,7 +1633,10 @@ async fn deliver_reply(
             post_message(creds, space, thread, chunk).await
         };
         match result {
-            Ok(id) => crate::channel_reply::group_buffer::delivered(chunk, id.as_deref()).await,
+            Ok(id) => {
+                if let Some(id) = id.as_deref() { crate::conversation_ledger::quote::record_current_reply(&self::quote::receipt_id(creds, id)).await; }
+                crate::channel_reply::group_buffer::delivered(chunk, id.as_deref()).await;
+            }
             Err(status) => {
                 warn!(?status, "Google Chat chunk delivery failed");
                 failure.get_or_insert(status);
@@ -1739,17 +1851,83 @@ pub async fn send_text_to_space_as(
     space: &str,
     markdown: &str,
 ) -> Result<(), GoogleChatSendError> {
+    send_text_to_space_receipt_as(home_dir, agent, space, markdown).await.map(|_| ())
+}
+
+pub(crate) async fn send_text_to_space_receipt_as(
+    home_dir: &Path, agent: Option<&str>, space: &str, markdown: &str,
+) -> Result<Vec<String>, GoogleChatSendError> {
     if !crate::google_workspace::chat_read::valid_space(space) {
         return Err(GoogleChatSendError::InvalidTarget);
     }
     let (creds, member) = sending_creds(home_dir, agent, space).await
         .map_err(GoogleChatSendError::Configuration)?;
+    send_text_with_creds(home_dir, &creds, member.as_deref(), space, markdown).await
+}
+
+/// A notice's landing and delivery share this host-selected app identity.
+/// Keep the credential source, rather than consulting the space roster again.
+pub(crate) struct PreparedNoticeText {
+    home: std::path::PathBuf,
+    space: String,
+    creds: Arc<GoogleChatCreds>,
+    member: Option<String>,
+}
+
+impl PreparedNoticeText {
+    pub(crate) async fn prepare(home: &Path, agent: Option<&str>, space: &str) -> Result<Self, GoogleChatSendError> {
+        crate::product_policy::require_channel(home, "googlechat")
+            .map_err(GoogleChatSendError::Configuration)?;
+        if !crate::google_workspace::chat_read::valid_space(space) {
+            return Err(GoogleChatSendError::InvalidTarget);
+        }
+        let (creds, member) = sending_creds(home, agent, space).await
+            .map_err(GoogleChatSendError::Configuration)?;
+        let prepared = Self { home: home.to_owned(), space: space.to_owned(), creds, member };
+        if matches!(&prepared.creds.source, CredSource::Candidate)
+            || agent.is_some_and(|expected| prepared.sender_agent() != Some(expected))
+        {
+            return Err(GoogleChatSendError::Configuration("notice sending app unavailable".into()));
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) fn sender_agent(&self) -> Option<&str> {
+        match &self.creds.source {
+            CredSource::Agent(agent) => Some(agent),
+            CredSource::Global | CredSource::Candidate => None,
+        }
+    }
+
+    pub(crate) async fn send(self, text: &str) -> Result<(), GoogleChatSendError> {
+        send_text_with_creds(&self.home, &self.creds, self.member.as_deref(), &self.space, text)
+            .await.map(|_| ())
+    }
+}
+
+async fn send_text_with_creds(
+    home_dir: &Path, creds: &GoogleChatCreds, member: Option<&str>, space: &str, markdown: &str,
+) -> Result<Vec<String>, GoogleChatSendError> {
     let formatted = crate::markdown_render::to_googlechat_text(markdown);
+    let mut ids = Vec::new();
     for chunk in crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK) {
-        if let Err(status) = post_message(&creds, space, None, &chunk).await {
+        let status = match post_message(creds, space, None, &chunk).await {
+            Ok(name) => {
+                if let Some(name) = name.filter(|name| quote::same_space(name, space)) {
+                    let id = quote::receipt_id(creds, &name);
+                    // Collect before wrappers discard the return value, once
+                    // per accepted chunk, using the same app scope as quotes.
+                    crate::conversation_ledger::delivery::note_receipts(std::slice::from_ref(&id));
+                    ids.push(id);
+                }
+                continue;
+            }
+            Err(status) => status,
+        };
+        {
             // The registry picked an app that is no longer in the space
             // (403 / 404): forget it so the next send picks another (L-3).
-            if let Some(member) = member.as_deref()
+            if let Some(member) = member
                 && matches!(status, Some(403) | Some(404))
             {
                 warn!(space, member, ?status, "Google Chat: removing inaccessible app from space roster");
@@ -1761,7 +1939,7 @@ pub async fn send_text_to_space_as(
             });
         }
     }
-    Ok(())
+    Ok(ids)
 }
 
 /// A knowledge approval card is already rendered as inert plain fields.
@@ -1901,6 +2079,12 @@ pub(crate) async fn send_card_to_space_as(
     markdown: &str,
     cards_v2: serde_json::Value,
 ) -> Result<(), GoogleChatSendError> {
+    send_card_to_space_as_with_id(home_dir, agent, space, markdown, cards_v2).await.map(|_| ())
+}
+
+pub(crate) async fn send_card_to_space_as_with_id(
+    home_dir: &Path, agent: Option<&str>, space: &str, markdown: &str, cards_v2: serde_json::Value,
+) -> Result<Option<String>, GoogleChatSendError> {
     if !crate::google_workspace::chat_read::valid_space(space) || !cards_v2.is_array() {
         return Err(GoogleChatSendError::InvalidTarget);
     }
@@ -1909,25 +2093,29 @@ pub(crate) async fn send_card_to_space_as(
     let formatted = crate::markdown_render::to_googlechat_text(markdown);
     let chunks = crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK);
     let last = chunks.len().saturating_sub(1);
+    let mut message = None;
     for (i, chunk) in chunks.iter().enumerate() {
         let mut body = serde_json::json!({ "text": chunk });
         if i == last {
             body["cardsV2"] = cards_v2.clone();
         }
-        if let Err(status) = post_message_json(&creds, space, None, body, None).await {
-            if let Some(member) = member.as_deref()
-                && matches!(status, Some(403) | Some(404))
-            {
-                warn!(space, member, ?status, "Google Chat: removing inaccessible app from space roster");
-                crate::agent_channels::gchat_spaces::forget(home_dir, space, member);
+        match post_message_json(&creds, space, None, body, None).await {
+            Ok(name) => { if i == last { message = name; } }
+            Err(status) => {
+                if let Some(member) = member.as_deref()
+                    && matches!(status, Some(403) | Some(404))
+                {
+                    warn!(space, member, ?status, "Google Chat: removing inaccessible app from space roster");
+                    crate::agent_channels::gchat_spaces::forget(home_dir, space, member);
+                }
+                return Err(match status {
+                    Some(status) => GoogleChatSendError::Http { status },
+                    None => GoogleChatSendError::Transport,
+                });
             }
-            return Err(match status {
-                Some(status) => GoogleChatSendError::Http { status },
-                None => GoogleChatSendError::Transport,
-            });
         }
     }
-    Ok(())
+    Ok(message)
 }
 
 /// The app a send uses. `agent` names the app the conversation came in
@@ -2044,7 +2232,7 @@ async fn post_message_json(
             .json::<serde_json::Value>()
             .await
             .ok()
-            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))),
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).filter(|name| quote::same_space(name, space)).map(str::to_owned))),
         Ok(resp) => {
             let status = resp.status();
             warn!(status = status.as_u16(), "Google Chat send failed");
@@ -2757,6 +2945,21 @@ mod card_click_tests {
     }
 
     #[test]
+    fn owner_buttons_reach_receipt_handler_and_preserve_human_envelope_checks() {
+        for act in ["ok", "edit", "no"] {
+            let wire = format!("duduclaw:decide:own:{act}:{}", uuid::Uuid::new_v4());
+            assert_eq!(parse_card_press(&click(&wire)).unwrap().action, wire);
+            assert!(mutated(&wire, |e| e["user"]["type"] = json!("BOT")).is_none());
+            assert!(mutated(&wire, |e| e["common"]["parameters"]["decision"] = json!("other")).is_none());
+            assert!(mutated(&wire, |e| e["message"]["space"]["name"] = json!("spaces/OTHER")).is_none());
+        }
+        let malformed = "duduclaw:decide:own:ok:short";
+        assert!(carries_owner_action(&click(malformed)));
+        assert!(parse_card_press(&click(malformed)).is_some()); // handler audits/refuses, never downgrades
+        assert!(crate::approval::owner_confirm::press::parse(malformed).is_none());
+    }
+
+    #[test]
     fn a_human_goal_press_is_read_and_everything_else_is_refused() {
         let retry = encode(DecisionSource::Goal, DecisionAct::Retry, "t1");
         assert_eq!(
@@ -3406,3 +3609,7 @@ mod handshake_tests {
 #[cfg(test)]
 #[path = "googlechat_chat_admin_tests.rs"]
 mod chat_admin_tests;
+
+#[cfg(test)]
+#[path = "googlechat_owner_tests.rs"]
+mod owner_tests;

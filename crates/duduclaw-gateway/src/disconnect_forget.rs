@@ -310,6 +310,9 @@ async fn execute(home: &Path, engine: &SqliteMemoryEngine, b: &Batch, holder: &s
         if !steps.is_some_and(|s| s.complete()) { return Err("forget follow-up steps incomplete".into()); }
         let report = engine.get_forget_apply_report(&p.plan_id).await.map_err(|e| e.to_string())?
             .ok_or("durable apply report missing")?;
+        if report.cleanup_pending {
+            return Err("已刪除；實體清除尚未完成，稍後會自動重試".into());
+        }
         counts.push(json!({"agent_id":report.agent_id,"memories_deleted":report.memories_deleted,
             "key_facts_deleted":report.key_facts_deleted,"archive_deleted":report.archive_deleted,
             "unattributed":report.untracked_in_namespace_at_apply,"system_kept":report.system_rows,

@@ -37,22 +37,30 @@ pub(crate) enum AvatarCreation<'a> {
         // The capability crosses awaits, unlike auth's synchronous actor.
         policy_check: &'a (dyn Fn() -> Result<(), String> + Sync),
     },
+    MemberSelfCreate {
+        member: &'a str,
+        opening: &'a duduclaw_auth::self_create::TemplateOpening,
+        context: &'a crate::member_self_create::policy::PolicyContext<'a>,
+        policy_check: &'a (dyn Fn() -> Result<u8, String> + Sync),
+    },
 }
 
 impl<'a> AvatarCreation<'a> {
     pub(crate) fn member(self) -> Option<&'a str> {
         match self {
             Self::None => None,
-            Self::Admin { member, .. } | Self::SigninPolicy { member, .. } => Some(member),
+            Self::Admin { member, .. } | Self::SigninPolicy { member, .. }
+                | Self::MemberSelfCreate { member, .. } => Some(member),
         }
     }
 
     pub(crate) fn is_signin(self) -> bool { matches!(self, Self::SigninPolicy { .. }) }
+    pub(crate) fn is_self_create(self) -> bool { matches!(self, Self::MemberSelfCreate { .. }) }
 
     /// Construct auth's non-Sync actor only in the synchronous publish step.
     pub(crate) fn actor(self) -> Option<AvatarActor<'a>> {
         match self {
-            Self::None => None,
+            Self::None | Self::MemberSelfCreate { .. } => None,
             Self::Admin { ctx, .. } => Some(AvatarActor::Admin(&ctx.user_id)),
             Self::SigninPolicy { revision, policy_check, .. } =>
                 Some(AvatarActor::SigninPolicy { revision, policy_check }),
@@ -63,7 +71,7 @@ impl<'a> AvatarCreation<'a> {
     /// lets compensation distinguish our tree from a competing directory.
     pub(crate) fn publication(self, stage: &std::path::Path, target: &std::path::Path)
         -> std::io::Result<Option<SigninPublication>> {
-        if !self.is_signin() { return Ok(None); }
+        if !self.is_signin() && !self.is_self_create() { return Ok(None); }
         let marker = format!(".signin-publication-{}", uuid::Uuid::new_v4());
         std::fs::OpenOptions::new().write(true).create_new(true).open(stage.join(&marker))?;
         Ok(Some(SigninPublication { target: target.to_path_buf(), marker }))

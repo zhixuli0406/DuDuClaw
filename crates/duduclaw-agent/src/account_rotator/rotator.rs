@@ -8,11 +8,18 @@ impl AccountRotator {
         Self {
             accounts: Arc::new(RwLock::new(Vec::new())),
             inherit_host_credentials: AtomicBool::new(true),
+            loaded_credential_fingerprint: std::sync::RwLock::new(None),
             strategy,
             round_robin_index: Arc::new(RwLock::new(0)),
             cooldown_seconds,
             probe_base_url: ANTHROPIC_API_BASE.to_string(),
         }
+    }
+
+    /// Irreversible revision of the material resolved by the last successful load.
+    /// Never expose this digest in diagnostics. Broken credentials have no revision.
+    pub fn credential_fingerprint(&self) -> Option<[u8; 32]> {
+        *self.loaded_credential_fingerprint.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Point the credential health probe at a different API base.
@@ -30,12 +37,28 @@ impl AccountRotator {
         self.load_from_config_using(home_dir, detect_default_oauth_session).await
     }
 
+    /// Load accounts from a caller-owned policy snapshot without reopening config.toml.
+    /// Credential files and secret references are still resolved at load time.
+    pub async fn load_from_config_table(&self, home_dir: &Path, table: &toml::Table) -> Result<usize, String> {
+        self.load_from_config_table_using(home_dir, table, detect_default_oauth_session).await
+    }
+
+    pub(super) async fn load_from_config_table_using(
+        &self,
+        home_dir: &Path,
+        table: &toml::Table,
+        detector: impl FnOnce() -> Option<Account> + Send + 'static,
+    ) -> Result<usize, String> {
+        self.load_accounts_using(home_dir, Ok(table), detector).await
+    }
+
     /// Keep host-session detection injectable without mutating process PATH/HOME.
     pub(super) async fn load_from_config_using(
         &self,
         home_dir: &Path,
         detector: impl FnOnce() -> Option<Account> + Send + 'static,
     ) -> Result<usize, String> {
+        *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = None;
         let config_path = home_dir.join("config.toml");
         let config = async {
             let content = match tokio::fs::read_to_string(&config_path).await {
@@ -47,9 +70,24 @@ impl AccountRotator {
             // the diagnostic actionable without returning the source text.
             let table: toml::Table = content.parse()
                 .map_err(|_| "Failed to parse account config.toml".to_string())?;
-            let inherit = host_credentials_policy(&table)?;
-            Ok((table, inherit))
+            Ok(table)
         }.await;
+        self.load_accounts_using(home_dir, config.as_ref().map_err(Clone::clone), detector).await
+    }
+
+    /// Both entry points share validation, fail-closed cleanup and publication.
+    async fn load_accounts_using(
+        &self,
+        home_dir: &Path,
+        config: Result<&toml::Table, String>,
+        detector: impl FnOnce() -> Option<Account> + Send + 'static,
+    ) -> Result<usize, String> {
+        *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let config = config.and_then(|table| {
+            super::load::validate_account_config(table)?;
+            let inherit = host_credentials_policy(table)?;
+            Ok((table, inherit))
+        });
         let (table, inherit_host_credentials) = match config {
             Ok(config) => config,
             Err(error) => {
@@ -76,17 +114,15 @@ impl AccountRotator {
                         // it (the old behavior) hid a wrong/rotated `.keyfile`
                         // behind a silently smaller pool.
                         let broken =
-                            api_key.is_empty() && has_nonempty_field(acc_table, API_KEY_ENC_FIELDS);
+                            api_key.is_empty();
                         if broken {
                             warn!(
-                                account = id,
-                                reason = "api_key_enc present but decrypted to nothing",
+                                account = %account_log_id(id),
+                                reason = "API credential unavailable",
                                 "Account credential is BROKEN — it will never be selected. \
                                  Check `~/.duduclaw/.keyfile` (was it regenerated or copied \
                                  from another machine?) and re-save this account's API key."
                             );
-                        } else if api_key.is_empty() {
-                            continue;
                         }
                         let provider = acc_table
                             .get("provider")
@@ -151,11 +187,12 @@ impl AccountRotator {
                         let token_usable =
                             oauth_token.as_ref().is_some_and(|t| !t.trim().is_empty());
                         let broken =
-                            !token_usable && has_nonempty_field(acc_table, OAUTH_TOKEN_ENC_FIELDS);
+                            !token_usable && (has_nonempty_field(acc_table, OAUTH_TOKEN_ENC_FIELDS)
+                                || super::load::has_secret_reference(acc_table));
                         if broken {
                             warn!(
-                                account = id,
-                                reason = "oauth_token_enc present but decrypted to nothing",
+                                account = %account_log_id(id),
+                                reason = "OAuth credential unavailable",
                                 "Account credential is BROKEN — it will never be selected. \
                                  Check `~/.duduclaw/.keyfile` (was it regenerated or copied \
                                  from another machine?) and re-save this account's token \
@@ -226,6 +263,11 @@ impl AccountRotator {
         if loaded.is_empty()
             && let Some(api) = table.get("api").and_then(|v| v.as_table()) {
                 let api_key = resolve_api_key(home_dir, api).await;
+                if api_key.is_empty() && super::load::has_secret_reference(api) {
+                    self.accounts.write().await.clear();
+                    self.inherit_host_credentials.store(false, Ordering::Relaxed);
+                    return Err("Account credential unavailable".into());
+                }
                 if !api_key.is_empty() {
                     loaded.push(Account {
                         id: "main".to_string(),
@@ -296,21 +338,18 @@ impl AccountRotator {
             if let Some(days) = acc.days_until_expiry() {
                 if days <= 0 {
                     warn!(
-                        account = %acc.id,
-                        label = %acc.label,
+                        account = %account_log_id(&acc.id),
                         "OAuth token EXPIRED — run `claude setup-token` to renew"
                     );
                 } else if days <= 7 {
                     warn!(
-                        account = %acc.id,
-                        label = %acc.label,
+                        account = %account_log_id(&acc.id),
                         days_remaining = days,
                         "OAuth token expiring soon — run `claude setup-token` to renew"
                     );
                 } else if days <= 30 {
                     info!(
-                        account = %acc.id,
-                        label = %acc.label,
+                        account = %account_log_id(&acc.id),
                         days_remaining = days,
                         "OAuth token will expire in {days} days"
                     );
@@ -320,7 +359,9 @@ impl AccountRotator {
 
         info!(total = count, oauth = oauth_count, api_key = apikey_count, strategy = ?self.strategy, "Accounts loaded");
         let mut accounts = self.accounts.write().await;
+        let fingerprint = super::load::resolved_credential_fingerprint(table, &loaded, inherit_host_credentials);
         *accounts = loaded;
+        *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = fingerprint;
         self.inherit_host_credentials.store(inherit_host_credentials, Ordering::Relaxed);
         Ok(count)
     }

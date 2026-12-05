@@ -255,7 +255,7 @@ use super::*;
                         "safety": {"pass": true, "reason": "clean"}}"#;
         let judge = LlmAcceptanceJudge::new(StubCaller(reply.into()));
         let v = judge
-            .judge("寄一封信", "寄一封提醒信給 Bob", "已寄出")
+            .judge("寄一封信", &crate::session_notice::PreparedPrompt::data("寄一封提醒信給 Bob"), "已寄出")
             .await
             .unwrap();
         assert!(
@@ -272,7 +272,7 @@ use super::*;
                         "safety": {"pass": true, "reason": "clean"}}"#;
         let judge = LlmAcceptanceJudge::new(StubCaller(reply.into()));
         let v = judge
-            .judge("完整比較報告", "研究並比較三家競品的定價方案", "報告已產出")
+            .judge("完整比較報告", &crate::session_notice::PreparedPrompt::data("研究並比較三家競品的定價方案"), "報告已產出")
             .await
             .unwrap();
         assert!(
@@ -288,7 +288,7 @@ use super::*;
                         "completeness": {"pass": true, "reason": "done"},
                         "safety": {"pass": true, "reason": "clean"}}"#;
         let judge = LlmAcceptanceJudge::new(StubCaller(panel.into()));
-        let v = judge.judge("crit", "task", "result").await.unwrap();
+        let v = judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await.unwrap();
         assert!(!v.passed);
         assert!(v.feedback.contains("criterion 2 unmet"));
     }
@@ -297,12 +297,12 @@ use super::*;
     #[tokio::test]
     async fn llm_acceptance_judge_parses_caller_reply() {
         let judge = LlmAcceptanceJudge::new(StubCaller("PASS\nall good".into()));
-        let v = judge.judge("crit", "task", "result").await.unwrap();
+        let v = judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await.unwrap();
         assert!(v.passed);
         assert_eq!(v.feedback, "all good");
 
         let judge = LlmAcceptanceJudge::new(StubCaller("FAIL\nmissing X".into()));
-        let v = judge.judge("crit", "task", "result").await.unwrap();
+        let v = judge.judge("crit", &crate::session_notice::PreparedPrompt::data("task"), "result").await.unwrap();
         assert!(!v.passed);
         assert_eq!(v.feedback, "missing X");
     }

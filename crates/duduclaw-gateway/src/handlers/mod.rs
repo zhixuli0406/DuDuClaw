@@ -68,12 +68,17 @@ mod templates_util;
 mod templates_rpc;
 mod templates_create;
 mod templates_library;
+mod self_create_admin_rpc;
+mod self_create_member_rpc;
 mod agents_ops;
 mod main_agent_access;
 mod autonomy_rpc;
 pub(crate) mod agents_update;
 mod contract_rpc;
 mod redaction_rpc;
+mod redaction_consistency_rpc;
+mod redaction_keys_rpc;
+mod redaction_leak_test_rpc;
 mod identity_rpc;
 mod inference_rpc;
 mod mcp_keys_rpc;
@@ -97,8 +102,12 @@ mod accounts_basic;
 mod memory_rpc;
 mod memory_history_rpc;
 pub(crate) mod my_memory_rpc;
+mod my_memory_conversations;
 mod chat_link_rpc;
+mod owner_approvals_rpc;
+mod standing_send_rpc;
 mod chat_admin_settings_rpc;
+mod confirm_policy_rpc;
 mod wiki_rpc;
 mod shared_wiki_rpc;
 pub(crate) use shared_wiki_rpc::SharedWikiReader;
@@ -150,6 +159,8 @@ mod channel_util;
 mod runtime_models_rpc;
 mod system_update_config;
 mod delegation_rpc;
+mod org_chart_rpc;
+pub(crate) mod org_chart_settings_rpc;
 mod admin_ai_rpc;
 mod task_forward_rpc;
 mod accounts_add_rpc;
@@ -205,6 +216,8 @@ mod artifact_evidence;
 mod workflow_errors;
 #[cfg(test)]
 mod task_privacy_tests;
+#[cfg(test)]
+mod chat_history_cards_tests;
 #[cfg(test)]
 mod task_a2a_privacy_tests;
 #[cfg(test)]
@@ -703,16 +716,43 @@ impl MethodHandler {
             return boxed_frame(|| self.handle_company(method, params, ctx)).await;
         }
 
+        if standing_send_rpc::owns(method) {
+            if let Err(e) = acl::require_role(ctx, standing_send_rpc::minimum_role(method)) {
+                return WsFrame::error_response("", &e);
+            }
+            return boxed_frame(|| self.handle_standing_send_rpc(method, params, ctx)).await;
+        }
+
+        if method.split('.').take(2).eq(["me", "approvals"]) {
+            if !matches!(method, "me.approvals.list" | "me.approvals.get" | "me.approvals.decide") {
+                return WsFrame::error_response("", "unknown owner confirmation method");
+            }
+            if let Err(e) = acl::require_role(ctx, UserRole::Employee) {
+                return WsFrame::error_response("", &e);
+            }
+            return boxed_frame(|| self.handle_owner_approvals_rpc(method, params, ctx)).await;
+        }
+
         // RM-143 is available in both editions. Reserve the entire namespace
         // before extensions; no unknown member may bypass the JWT session gate.
         if method.split('.').take(2).eq(["me", "chat_link"]) {
             let Some(role) = chat_link_rpc::minimum_role(method) else {
                 return WsFrame::error_response("", "不支援此聊天連結操作。");
             };
-            if ctx.role != role {
-                return WsFrame::error_response("", "只有管理員可以連結聊天帳號。");
+            if let Err(e) = acl::require_role(ctx, role) {
+                return WsFrame::error_response("", &e);
             }
             return boxed_frame(|| self.handle_chat_link_rpc(method, params, ctx)).await;
+        }
+
+        if method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
+            let Some(role) = confirm_policy_rpc::minimum_role(method) else {
+                return WsFrame::error_response("", "不支援此確認方式操作。");
+            };
+            if ctx.role != role {
+                return WsFrame::error_response("", "只有管理員可以設定確認方式。");
+            }
+            return boxed_frame(|| self.handle_confirm_policy_rpc(method, params, ctx)).await;
         }
 
         if method.split('.').take(2).eq(["approvals", "chat_admin"]) {
@@ -727,7 +767,7 @@ impl MethodHandler {
 
         // RM-039 "my memory" is gateway-owned self-service: an extension must
         // never answer it, and every method has an explicit role entry. The
-        // handler scopes every read and delete to the caller's own subjects.
+        // handler scopes reads/deletes to own subjects or verified conversations.
         if method.starts_with("me.memory.") {
             let Some(role) = my_memory_rpc::minimum_role(method) else {
                 return WsFrame::error_response("", "不支援此操作。");
@@ -823,6 +863,22 @@ impl MethodHandler {
             if let Err(e) = acl::require_role(ctx, role) {
                 return WsFrame::error_response("", &e);
             }
+        }
+
+        // Diagnostic inputs stay in core dispatch, never in extension hooks.
+        if redaction_leak_test_rpc::owns(method) {
+            return boxed_frame(|| self.handle_redaction_leak_test(method, params, ctx)).await;
+        }
+
+        // Key operations are gateway-owned: extensions cannot bypass step-up.
+        if redaction_keys_rpc::owns(method) {
+            return boxed_frame(|| self.handle_redaction_keys(method, params, ctx)).await;
+        }
+
+        // Gateway-owned member creation: unknown methods cannot fall through
+        // to an extension, even for an Admin. Only explicitly registered RPCs run.
+        if self_create_member_rpc::owns(method) {
+            return boxed_frame(|| self.handle_self_create_member(method, params, ctx)).await;
         }
 
         if let Some(request) = credential_request {

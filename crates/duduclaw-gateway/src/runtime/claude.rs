@@ -24,14 +24,14 @@ impl AgentRuntime for ClaudeRuntime {
         "claude"
     }
 
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        prompt: &str,
+        prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         if crate::runtime_dispatch::in_utility_call() {
             let content = crate::channel_reply::call_claude_cli_public(
-                prompt, &context.model, &context.system_prompt, &self.home_dir,
+                prompt, &context.model, &context.system_prompt, &self.home_dir, context.agent_dir.as_deref(),
             ).await?;
             return Ok(RuntimeResponse {
                 content, model_used: context.model.clone(), runtime_name: "claude".into(),
@@ -110,7 +110,7 @@ mod tests {
     }
 
     fn turn(role: &str, content: &str) -> ConversationTurn {
-        ConversationTurn { role: role.into(), content: content.into() }
+        ConversationTurn { trusted_notice: false, role: role.into(), content: content.into() }
     }
 
     fn pairs(turns: &[ConversationTurn]) -> Vec<(String, String)> {

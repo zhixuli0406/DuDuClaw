@@ -1,13 +1,9 @@
-const entryPolicy = vi.hoisted(() => ({ hidden: true }));
-vi.mock('@/lib/task-entry-visibility', async (importOriginal) => ({
-  ...await importOriginal<typeof import('@/lib/task-entry-visibility')>(),
-  get TASK_ENTRY_POINTS_HIDDEN() { return entryPolicy.hidden; },
-  chatEntryLabel: (previous: string) => entryPolicy.hidden ? 'nav.newChat' : previous,
-}));
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { mockWsClient } from '@/test/mocks';
+// Load the WebSocket mock before the system store initializes API dependencies.
+import { useSystemStore } from '@/stores/system-store';
 import { renderWithProviders } from '@/test/render';
 import type { MyTeam, TeamMember } from '@/lib/api';
 import { TeamPage, nestTeam } from './TeamPage';
@@ -93,7 +89,7 @@ beforeEach(() => {
   useAuthStore.setState({ user: { id: 'mgr', role: 'manager' } as never });
   vi.spyOn(api.agents, 'callable').mockResolvedValue({ agents: TEAM.members.flatMap(m => m.agents.map(a => ({ ...a, via: 'team', selectable: true }))), default_agent: null } as never);
   vi.clearAllMocks();
-  entryPolicy.hidden = true;
+  useSystemStore.setState({ status: { task_entries: false } as never, loading: false });
   answer(TEAM);
 });
 
@@ -165,7 +161,7 @@ describe('TeamPage', () => {
   });
 
   it('retains the legacy goal form when task entries are restored', async () => {
-    entryPolicy.hidden = false;
+    useSystemStore.setState({ status: { task_entries: true } as never });
     const user = userEvent.setup();
     renderWithProviders(<TeamPage />);
     const wang = await screen.findByRole('region', { name: 'Wang' });
@@ -204,7 +200,7 @@ describe('TeamPage', () => {
   });
 
   it('clears the legacy team form when a reload is refused', async () => {
-    entryPolicy.hidden = false;
+    useSystemStore.setState({ status: { task_entries: true } as never });
     const user = userEvent.setup();
     const { container } = renderWithProviders(<TeamPage />);
     const wang = await screen.findByRole('region', { name: 'Wang' });
@@ -236,7 +232,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { callableSubject, useCallableAgentsStore } from '@/stores/callable-agents-store';
 
 it('closes an open assignment without creating a goal after revocation', async () => {
-  entryPolicy.hidden = false;
+  useSystemStore.setState({ status: { task_entries: true } as never });
   const user = userEvent.setup();
   renderWithProviders(<TeamPage />);
   const wang = await screen.findByRole('region', { name: 'Wang' });
@@ -252,4 +248,14 @@ it('closes an open assignment without creating a goal after revocation', async (
   });
   expect(mockWsClient.call.mock.calls.some(([method]) => method === 'tasks.create')).toBe(false);
   await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+});
+
+
+it.each([true, false, undefined])('keeps team content visible with task_entries=%s', async taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never, loading: taskEntries === undefined });
+  renderWithProviders(<TeamPage />);
+  const wang = await screen.findByRole('region', { name: 'Wang' });
+  expect(within(wang).getByText('Sales Rep')).toBeInTheDocument();
+  expect(within(wang).getByText('2 open tasks')).toBeInTheDocument();
+  expect(within(wang).getAllByRole('button', { name: taskEntries ? 'Assign' : 'New chat' })[0]).toBeEnabled();
 });

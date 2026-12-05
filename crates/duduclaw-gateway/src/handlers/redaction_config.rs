@@ -52,6 +52,8 @@ pub(crate) fn apply_redaction_to_table(
     table: &mut toml::Table,
     params: &Value,
 ) -> Result<Vec<String>, String> {
+    super::redaction_consistency_rpc::refuse_generic_change(params)?;
+    super::redaction_consistency_rpc::refuse_generic_change(&json!({"redaction": params}))?;
     let mut changes: Vec<String> = Vec::new();
 
     let red = table
@@ -213,6 +215,9 @@ pub(crate) fn apply_redaction_to_table(
     // ── [redaction.tool_egress.<tool>] add/update/remove ──
     // `tool_egress` is an object keyed by tool name. A value of `null` removes
     // that tool's rule; otherwise `{ restore_args, audit_reveal }` upserts it.
+    if params.get("tool_egress").is_some_and(|value| !value.is_object()) {
+        return Err("tool_egress must be an object".into());
+    }
     if let Some(egress) = params.get("tool_egress").and_then(|v| v.as_object()) {
         for (tool, rule) in egress {
             let tool_trim = tool.trim();
@@ -229,19 +234,31 @@ pub(crate) fn apply_redaction_to_table(
             let rule_obj = rule
                 .as_object()
                 .ok_or_else(|| format!("tool_egress.{tool_trim} must be an object or null"))?;
-            let restore = rule_obj
-                .get("restore_args")
-                .and_then(|v| v.as_str())
-                .unwrap_or("deny");
-            if !matches!(restore, "restore" | "passthrough" | "deny") {
-                return Err(format!(
-                    "Invalid restore_args '{restore}' for tool_egress.{tool_trim}. Valid: restore, passthrough, deny"
-                ));
+            if rule_obj.keys().any(|key| !matches!(key.as_str(), "restore_args" | "restore_form" | "audit_reveal")) {
+                return Err(format!("Unknown tool_egress.{tool_trim} setting"));
             }
-            let audit_reveal = rule_obj
-                .get("audit_reveal")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let restore = match rule_obj.get("restore_args") {
+                None => "deny",
+                Some(Value::String(value)) => value.as_str(),
+                Some(_) => return Err(format!("tool_egress.{tool_trim}.restore_args must be a string")),
+            };
+            if !matches!(restore, "restore" | "passthrough" | "deny" | "user_supplied") {
+                return Err(format!("Invalid restore_args '{restore}' for tool_egress.{tool_trim}"));
+            }
+            if restore == "user_supplied"
+                && (tool.as_str() != tool_trim || !duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool_trim)) {
+                return Err(format!("user_supplied is not permitted for tool '{tool_trim}'"));
+            }
+            let form = match rule_obj.get("restore_form") {
+                None => "original",
+                Some(Value::String(value)) if matches!(value.as_str(), "original" | "normalized") => value.as_str(),
+                Some(_) => return Err(format!("Invalid restore_form for tool_egress.{tool_trim}")),
+            };
+            let audit_reveal = match rule_obj.get("audit_reveal") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err(format!("tool_egress.{tool_trim}.audit_reveal must be a boolean")),
+            };
 
             let eg = red
                 .entry("tool_egress")
@@ -250,6 +267,7 @@ pub(crate) fn apply_redaction_to_table(
                 .ok_or_else(|| "Invalid [redaction.tool_egress] section".to_string())?;
             let mut entry = toml::map::Map::new();
             entry.insert("restore_args".into(), toml::Value::String(restore.into()));
+            entry.insert("restore_form".into(), toml::Value::String(form.into()));
             entry.insert("audit_reveal".into(), toml::Value::Boolean(audit_reveal));
             eg.insert(tool_trim.to_string(), toml::Value::Table(entry));
             changes.push(format!(

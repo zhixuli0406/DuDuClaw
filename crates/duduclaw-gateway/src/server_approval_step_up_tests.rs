@@ -87,5 +87,25 @@ async fn get_expired_shape_and_unknown_ticket_privacy() {
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"], "expired");
     assert_eq!(f.request("GET", &f.token, &"0".repeat(64), "").await.status(), StatusCode::NOT_FOUND);
     f.state.user_db.update_user(&f.service.user, None, Some(duduclaw_auth::UserRole::Employee), None).unwrap();
-    assert_eq!(f.request("GET", &f.token, &f.raw, "").await.status(), StatusCode::FORBIDDEN);
+    let demoted = f.state.user_db.get_user(&f.service.user).unwrap().unwrap();
+    assert!(demoted.credential_epoch > f.state.jwt_config.verify_access_token(&f.token).unwrap().credential_epoch);
+    let fresh = f.state.jwt_config.issue_access_token(&demoted, &[]).unwrap();
+    // Revoked credentials fail authentication; a fresh non-admin login fails
+    // authorization. Neither caller can distinguish an expired ticket from an unknown one.
+    for (token, status, code) in [(&f.token, StatusCode::UNAUTHORIZED, "unauthenticated"),
+        (&fresh, StatusCode::FORBIDDEN, "forbidden")] {
+        for method in ["GET", "POST"] {
+            let mut bodies = Vec::new();
+            for ticket in [f.raw.clone(), "0".repeat(64)] {
+                let response = f.request(method, token, &ticket,
+                    r#"{"decision":"reject","expected_digest":"ignored"}"#).await;
+                assert_eq!(response.status(), status);
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"], code);
+                bodies.push(body);
+            }
+            assert_eq!(bodies[0], bodies[1]);
+        }
+    }
 }

@@ -182,3 +182,16 @@ it('does not advertise recent tasks even when the saved dashboard layout include
   expect(screen.queryByText('Recent tasks')).not.toBeInTheDocument();
   expect(container.querySelector('a[href="/tasks"]')).toBeNull();
 });
+
+
+it.each([true, false, undefined])('shows the saved task widget only when task_entries=%s', async taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never });
+  mockWsClient.call.mockResolvedValue({
+    widgets: [{ id: 'my_tasks' }], layout: { widgets: [{ id: 'my_tasks', hidden: false }] },
+    tasks: [], approvals: [], incidents: [], events: [], channels: [], users: [], available: false,
+  });
+  renderWithProviders(<HomePage />);
+  await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('dashboard.layout.get'));
+  if (taskEntries) expect(await screen.findByText('Recent tasks')).toBeInTheDocument();
+  else expect(screen.queryByText('Recent tasks')).not.toBeInTheDocument();
+});

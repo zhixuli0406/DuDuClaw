@@ -56,6 +56,9 @@ pub(crate) fn private_progress_body(task: &TaskRow, progress: &GoalProgress) -> 
 pub(crate) fn private_decision_notice(task: &TaskRow, link: Option<&str>) -> String {
     let short = duduclaw_core::truncate_chars(&task.id, 8);
     let link = link.map(|l| format!("\n{l}")).unwrap_or_default();
+    if task.status == "needs_human" && task.pause_reason.as_deref() == Some("awaiting_reply") {
+        return format!("❓ 目標 #{short} 等你回答。{SEE_DASHBOARD}請至儀表板的任務頁回答；目前無法在此通道回答。{link}");
+    }
     format!("🧭 目標 #{short} 需要人處理。{SEE_DASHBOARD}這件事只能在儀表板決定。{link}")
 }
 
@@ -161,11 +164,13 @@ mod tests {
             store.insert_task(&t).await.unwrap();
         }
         write_packet(home, &t.id, packet);
+        let receipt = crate::goal_notify::reply::prepare(home, &t.id, channel, "42", None).await.unwrap();
+        crate::goal_notify::reply::delivered(home, &receipt, "10").unwrap();
         crate::goal_notify::apply_needs_human(
             home,
             channel,
             "42",
-            &t.id,
+            &receipt,
             crate::decision_action::DecisionAct::Done,
         )
         .await

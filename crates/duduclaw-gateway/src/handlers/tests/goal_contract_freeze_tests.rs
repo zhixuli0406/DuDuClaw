@@ -124,7 +124,7 @@ async fn goal_loop_dashboard_cost_cap_validates_persists_displays_and_resumes() 
     assert_eq!(updated["task"]["status"], "needs_human");
     payload(
         &handler
-            .handle_tasks_goal_decide(json!({"task_id":id,"action":"retry"}), &admin_ctx())
+            .handle_tasks_goal_decide(json!({"task_id":id,"action":"retry","expected_updated_at":updated["task"]["updated_at"]}), &admin_ctx())
             .await,
     );
     let resumed = store.get_task(id).await.unwrap().unwrap();

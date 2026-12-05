@@ -215,10 +215,12 @@ pub(crate) mod work_outcome;
 pub mod channel_settings;
 pub mod channel_typing;
 pub mod claude_runner;
+mod credential_fingerprint;
 pub mod config_crypto;
 pub mod connector_lifecycle;
 pub mod consolidation_failures;
 pub(crate) mod conversation_queue;
+pub mod conversation_ledger;
 pub mod cost_telemetry;
 pub mod decision_action;
 pub mod decision_capture;
@@ -262,6 +264,8 @@ pub mod person_credentials;
 pub mod website_credentials;
 pub mod rate_limit_watch;
 pub mod redaction_sources;
+mod redaction_leak_test;
+pub mod redaction_authority;
 pub(crate) mod synthetic_connector_adapter;
 #[cfg(test)]
 pub(crate) mod test_channel_provider;
@@ -314,6 +318,7 @@ pub mod notify_stats;
 pub mod posture_watch;
 pub mod premium_templates;
 pub mod company_templates;
+pub mod member_self_create;
 pub mod agent_persona;
 pub mod security_autopilot;
 pub mod security_rules_seed;
@@ -339,6 +344,8 @@ pub mod approval_notify;
 pub mod audit_export;
 pub mod budget;
 pub mod canvas;
+pub mod canvas_css;
+pub mod canvas_doc;
 pub mod capability;
 pub mod capability_grants;
 pub mod channel_link;
@@ -561,6 +568,7 @@ mod mfa_email;
 pub mod installation_identity;
 pub mod memory_reference;
 pub mod session;
+pub(crate) mod session_notice;
 pub mod session_tool_refs;
 pub mod session_origin;
 pub mod session_portability;
@@ -742,6 +750,7 @@ pub use goal_loop::plan as goal_plan;
 //        `tasks_create kind="goal"` entry so the H9-G contract freeze and the
 //        I-1c plan-first parking can never drift between the two rails ──
 pub mod goal_create_core;
+pub(crate) mod goal_webchat;
 // Scheduled assignments: work handed to an AI employee for later or on a
 // repeat, re-authorized at every fire (`assign_schedule/mod.rs`).
 pub mod assign_schedule;
@@ -803,6 +812,7 @@ pub mod thinking;
 pub mod egress_guard;
 pub mod recipient_guard;
 pub mod turn_context;
+pub mod execution_source;
 
 pub mod egress_client;
 

@@ -187,7 +187,7 @@ impl MethodHandler {
                         .map_err(|_| crate::admin_ai::proposal::STALE.to_string())?;
                     if actual != expected { return Err(crate::admin_ai::proposal::STALE.into()); }
                 }
-                Ok(())
+                crate::approval::standing_send::lifecycle::invalidate(&self.home_dir, "agent", agent, "技能開關已變更")
             });
             if expected_hash.is_some() {
                 let state = outcome.as_ref().map_err(Clone::clone)?;
@@ -234,6 +234,7 @@ impl MethodHandler {
         let mut changed: Vec<String> = Vec::new();
         for t in &targets {
             let dir = &dirs[&t.agent_id];
+            crate::approval::standing_send::lifecycle::invalidate(&self.home_dir, "agent", &t.agent_id, "技能已移除")?;
             match skill_archive::archive(&self.home_dir, &t.agent_id, dir, &t.skill_name, &fresh.user_id) {
                 Ok(m) => {
                     if !changed.contains(&t.agent_id) {
@@ -332,6 +333,7 @@ impl MethodHandler {
         let view = DeptGrantView::load(self, ctx).await;
         let (fresh, granted) = self.require_owner_of_all(ctx, &agents, &view, GrantAction::Restore)?;
         let dir = self.agent_skill_dirs(&agents).await?.remove(agent_id).ok_or("Agent not found")?;
+        crate::approval::standing_send::lifecycle::invalidate(&self.home_dir, "agent", agent_id, "技能已還原")?;
         let m = skill_archive::restore(&self.home_dir, agent_id, &dir, archive_id)?;
         audit(
             &self.home_dir,

@@ -22,6 +22,8 @@ pub(crate) fn task_row_to_json(r: &TaskRow) -> Value {
         "completed_at": r.completed_at,
         "blocked_reason": r.blocked_reason,
         "judge_feedback": r.judge_feedback,
+        "pending_question": r.pending_question_json.as_deref()
+            .and_then(|raw| serde_json::from_str::<crate::task_store::PendingQuestion>(raw).ok()),
         "parent_task_id": r.parent_task_id,
         "tags": r.tags.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
         "message_id": r.message_id,
@@ -638,5 +640,24 @@ mod criteria_tag_tests {
         assert_eq!(task_row_to_json(&r)["result_summary"], "已完成");
         r.result_summary = None;
         assert!(task_row_to_json(&r)["result_summary"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod question_projection_tests {
+    use super::*;
+
+    #[test]
+    fn pending_question_belongs_to_task_not_iteration() {
+        let row: TaskIterationRow = serde_json::from_value(json!({
+            "id": 1, "task_id": "goal", "round": 1,
+            "dispatched_at": "2026-12-02T00:00:00Z", "dispatch_count": 1
+        })).unwrap();
+        assert!(task_iteration_to_json(&row).get("pending_question").is_none());
+        let mut task = crate::task_store::TaskRow::new("goal".into(), "title".into(), "work".into(),
+            "medium".into(), "alice".into(), "owner".into());
+        task.pending_question_json = Some(json!({"question":"哪一個？", "options":["甲"],
+            "asked_at":"2026-12-02T00:00:00Z", "expires_at":"2026-12-03T00:00:00Z"}).to_string());
+        assert_eq!(task_row_to_json(&task)["pending_question"]["question"], "哪一個？");
     }
 }

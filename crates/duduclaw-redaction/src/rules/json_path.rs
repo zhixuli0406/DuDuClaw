@@ -36,7 +36,7 @@
 use serde_json::Value;
 
 use crate::error::{RedactionError, Result};
-use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec};
+use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec, ScanBudget};
 
 /// Maximum node depth visited during resolution (recursive descent and
 /// object expansion included). Bounds `..key` / `.*` against adversarial or
@@ -529,6 +529,10 @@ impl JsonPathRule {
 }
 
 impl Rule for JsonPathRule {
+    fn exclude_keys(&self) -> &[String] {
+        JsonPathRule::exclude_keys(self)
+    }
+
     fn id(&self) -> &str {
         &self.spec.id
     }
@@ -557,8 +561,10 @@ impl Rule for JsonPathRule {
     /// the pipeline's structured pass. Returning matches here would let a
     /// field rule tokenise arbitrary prose that merely *looked* like the
     /// field's value.
-    fn match_text(&self, _text: &str) -> Vec<Match> {
-        Vec::new()
+    fn match_text_checked(&self, _text: &str, budget: &mut ScanBudget) -> Result<Vec<Match>> {
+        // No text search or result allocation: only charge the dispatch.
+        budget.search(1)?;
+        Ok(Vec::new())
     }
 }
 
@@ -576,6 +582,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: paths.iter().map(|s| s.to_string()).collect(),
                 match_tool: None,
@@ -785,7 +793,7 @@ mod tests {
     #[test]
     fn match_text_is_always_empty() {
         let rule = JsonPathRule::compile(spec(&["$.name"])).unwrap();
-        assert!(rule.match_text("Alice lives at name: Alice").is_empty());
+        assert!(rule.match_text("Alice lives at name: Alice").unwrap().is_empty());
     }
 
     #[test]

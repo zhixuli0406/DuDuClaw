@@ -19,6 +19,7 @@ fn require_dashboard_admin(home: &Path, by: &Decider) -> Result<(), String> {
         Decider::Dashboard(ctx) => crate::approval::operator_cli_gate::require_admin_decider(home, ctx),
         // identity::authorize has already verified live identity and proof.
         Decider::ChatAdmin(_) => Ok(()),
+        Decider::Owner(_) => Err("owner cannot decide administrative changes".into()),
     }
 }
 

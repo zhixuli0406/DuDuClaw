@@ -49,6 +49,16 @@ impl WebChatState {
 }
 
 impl TargetPolicy {
+    pub(super) async fn for_continuation(ctx: &ReplyContext, agent: &str, snapshot: AclSnapshot) -> Self {
+        Self {
+            home: ctx.home_dir.clone(), registry: ctx.registry.clone(),
+            sender: Some(SenderAccess::from_effective(snapshot.access)
+                .with_credential_origin(duduclaw_auth::acl::ContextOrigin::DashboardSession)
+                .for_webchat_converse(&ctx.home_dir).await),
+            edition: Some(snapshot.edition), agent: Some(agent.to_owned()), public: true,
+        }
+    }
+
     /// No await, no blocking lock acquisition. Contention denies this delivery.
     /// All guards survive the callback, including socket start_send / SQL UPDATE.
     /// Never hold these guards while polling a socket or acquiring a session pool

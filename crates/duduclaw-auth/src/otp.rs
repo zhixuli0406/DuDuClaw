@@ -80,6 +80,15 @@ pub struct ChannelIdentity {
     pub created_at: String,
 }
 
+/// Verified sender (or Google Chat DM space) and the earliest readable time.
+/// This is authority input, not an authorization to read a transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHistoryChannel {
+    pub channel: String,
+    pub destination: String,
+    pub since: DateTime<Utc>,
+}
+
 /// Self-confirmed chat identity and delivery destination. Times are Unix seconds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatApprovalProof {
@@ -88,6 +97,7 @@ pub struct ChatApprovalProof {
     pub proof_account: String,
     pub proof_dm: String,
     pub proven_at: i64,
+    pub proof_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -176,6 +186,29 @@ pub(crate) fn generate_numeric_code() -> String {
     }
 }
 
+/// Shared by member revoke, admin unbind and binding downgrade/reassignment.
+/// Runs inside the identity write transaction; reuse the normal session epoch.
+fn revoke_channel_authority(conn: &rusqlite::Connection, user: &str, channel: &str, principal: &str) -> Result<(), String> {
+    revoke_channels_authority(conn, user, &[(channel, principal)])
+}
+
+/// Revoke multiple exact bindings in one user's write transaction, bumping the
+/// session epoch only once. Single revoke and policy disable share this path.
+pub(crate) fn revoke_channels_authority(conn: &rusqlite::Connection, user: &str, channels: &[(&str, &str)]) -> Result<(), String> {
+    for (channel, principal) in channels {
+        conn.execute("UPDATE otp_challenges SET consumed=1
+            WHERE user_id=?1 AND channel=?2 AND channel_user_id=?3 AND consumed=0",
+            params![user, channel, principal]).map_err(|e| e.to_string())?;
+    }
+    conn.execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [user])
+        .map_err(|e| e.to_string())?;
+    // Pending first-factor and handshake state must not restore revoked trust.
+    conn.execute("DELETE FROM mfa_challenges WHERE user_id=?1", [user]).map_err(|e| e.to_string())?;
+    conn.execute("UPDATE chat_link_handshakes SET status='rejected'
+        WHERE user_id=?1 AND status IN ('waiting','matched')", [user]).map_err(|e| e.to_string())?;
+    bump_acl_generation(conn).map_err(|e| e.to_string())
+}
+
 impl UserDb {
     /// All of the caller's bindings, including unverified admin-prefilled rows.
     /// The gateway supplies the authenticated owner, never a request parameter.
@@ -204,7 +237,7 @@ impl UserDb {
     pub fn approval_proofs(&self, user_id: &str) -> Result<Vec<ChatApprovalProof>, String> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT channel, channel_user_id, proof_account, proof_dm, proven_at
+            "SELECT channel, channel_user_id, proof_account, proof_dm, proven_at, proof_id
              FROM channel_identities WHERE user_id = ?1 AND verified = 1
                 AND proof_method = 'chat_handshake' AND proof_user_id = user_id
                 AND proof_account IS NOT NULL AND proof_account != ''
@@ -213,13 +246,13 @@ impl UserDb {
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([user_id], |r| Ok(ChatApprovalProof {
             channel: r.get(0)?, channel_user_id: r.get(1)?, proof_account: r.get(2)?,
-            proof_dm: r.get(3)?, proven_at: r.get(4)?,
+            proof_dm: r.get(3)?, proven_at: r.get(4)?, proof_id: r.get(5)?,
         })).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    /// Revoke only the authenticated caller's self-proof for this exact binding.
-    /// Keep the verified binding for notifications and channel login codes.
+    /// Revoke the authenticated caller's exact self-proven binding, including
+    /// its login authority, outstanding challenges and existing sessions.
     /// Returns false for an absent, unproven, or differently owned row.
     pub fn clear_approval_proof(
         &self, user_id: &str, channel: &str, channel_user_id: &str,
@@ -228,16 +261,14 @@ impl UserDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("revoke approval proof failed: {e}"))?;
         let changed = tx.execute(
-            "UPDATE channel_identities SET proof_method = NULL, proof_user_id = NULL,
-                proven_at = NULL, proof_account = NULL, proof_dm = NULL
-             WHERE user_id = ?1 AND channel = ?2 AND channel_user_id = ?3
+            "DELETE FROM channel_identities WHERE user_id = ?1 AND channel = ?2 AND channel_user_id = ?3
                 AND verified = 1 AND proof_method = 'chat_handshake' AND proof_user_id = user_id
                 AND proof_account IS NOT NULL AND proof_account != ''
                 AND proof_dm IS NOT NULL AND proof_dm != '' AND proven_at IS NOT NULL",
             params![user_id, channel, channel_user_id],
         ).map_err(|e| format!("revoke approval proof failed: {e}"))?;
         if changed == 0 { return Ok(false); }
-        bump_acl_generation(&tx).map_err(|e| format!("revoke approval proof failed: {e}"))?;
+        revoke_channel_authority(&tx, user_id, channel, channel_user_id)?;
         tx.commit().map_err(|e| format!("revoke approval proof failed: {e}"))?;
         Ok(true)
     }
@@ -344,16 +375,23 @@ impl UserDb {
             return Err("channel already bound to another user".to_string());
         }
 
+        if let Some((owner, was_verified)) = &existing {
+            if owner != user_id || (*was_verified != 0 && !verified) {
+                revoke_channel_authority(&tx, owner, channel, channel_user_id)?;
+            }
+        }
+
         tx.execute(
             "INSERT INTO channel_identities (user_id, channel, channel_user_id, verified, created_at, verified_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(channel, channel_user_id)
              DO UPDATE SET user_id = ?1, verified = ?4, verified_at = ?6,
-                proof_method = CASE WHEN channel_identities.user_id = ?1 THEN proof_method ELSE NULL END,
-                proof_user_id = CASE WHEN channel_identities.user_id = ?1 THEN proof_user_id ELSE NULL END,
-                proven_at = CASE WHEN channel_identities.user_id = ?1 THEN proven_at ELSE NULL END,
-                proof_account = CASE WHEN channel_identities.user_id = ?1 THEN proof_account ELSE NULL END,
-                proof_dm = CASE WHEN channel_identities.user_id = ?1 THEN proof_dm ELSE NULL END",
+                proof_method = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_method ELSE NULL END,
+                proof_user_id = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_user_id ELSE NULL END,
+                proven_at = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proven_at ELSE NULL END,
+                proof_account = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_account ELSE NULL END,
+                proof_dm = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_dm ELSE NULL END,
+                proof_id = CASE WHEN channel_identities.user_id = ?1 AND channel_identities.verified = 1 AND ?4 = 1 THEN proof_id ELSE NULL END",
             params![user_id, channel, channel_user_id, verified as i64, now, verified.then(|| Utc::now().timestamp_micros())],
         )
         .map_err(|e| format!("bind channel identity failed: {e}"))?;
@@ -367,12 +405,15 @@ impl UserDb {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("unbind failed: {e}"))?;
+        let owner: Option<String> = tx.query_row(
+            "SELECT user_id FROM channel_identities WHERE channel=?1 AND channel_user_id=?2",
+            params![channel, channel_user_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
         tx.execute(
             "DELETE FROM channel_identities WHERE channel = ?1 AND channel_user_id = ?2",
             params![channel, channel_user_id],
         )
         .map_err(|e| format!("unbind failed: {e}"))?;
-        bump_acl_generation(&tx).map_err(|e| format!("unbind failed: {e}"))?;
+        if let Some(owner) = owner { revoke_channel_authority(&tx, &owner, channel, channel_user_id)?; }
         tx.commit().map_err(|e| format!("unbind failed: {e}"))
     }
 
@@ -407,7 +448,7 @@ impl UserDb {
         if removed == 0 {
             return Ok(false);
         }
-        bump_acl_generation(&tx).map_err(|e| format!("unbind failed: {e}"))?;
+        revoke_channel_authority(&tx, user_id, channel, channel_user_id)?;
         tx.commit().map_err(|e| format!("unbind failed: {e}"))?;
         Ok(true)
     }
@@ -476,6 +517,52 @@ impl UserDb {
             .map_err(|e| format!("query failed: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("row map failed: {e}"))
+    }
+
+    /// Read history bindings and account eligibility in one SQLite snapshot.
+    /// Does not migrate or write, so it also works on `open_read_only` handles.
+    /// Google Chat requires a verified principal AND a verified DM destination;
+    /// its cutoff is the later of the two. Invalid times never fall back.
+    pub fn verified_history_channels_with_since(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<VerifiedHistoryChannel>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("WITH identities AS (
+            SELECT i.channel, i.channel_user_id, i.verified_at, i.created_at
+            FROM channel_identities i JOIN users u ON u.id=i.user_id
+            WHERE i.user_id=?1 AND i.verified=1 AND u.status='active'
+              AND u.must_change_password=0
+        )
+        SELECT channel, channel_user_id, verified_at, created_at, NULL
+        FROM identities WHERE channel IN ('telegram','line','slack')
+        UNION ALL
+        SELECT i.channel, d.space_id, i.verified_at, i.created_at, d.verified_at
+        FROM identities i JOIN verified_googlechat_dms d
+          ON i.channel='googlechat' AND d.principal_id=i.channel_user_id
+        WHERE d.user_id=?1
+        ORDER BY 1,2,3,4,5").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([user_id], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, Option<i64>>(2)?, row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))).map_err(|e| e.to_string())?;
+        rows.map(|row| {
+            let (channel, destination, verified_at, created_at, dm_at) =
+                row.map_err(|e| e.to_string())?;
+            let parse = |raw: &str| DateTime::parse_from_rfc3339(raw)
+                .map(|time| time.with_timezone(&Utc))
+                .map_err(|_| "invalid history binding timestamp".to_owned());
+            let mut since = match verified_at {
+                Some(epoch) => DateTime::<Utc>::from_timestamp_micros(epoch)
+                    .ok_or("invalid history binding timestamp")?,
+                None => parse(&created_at)?,
+            };
+            if channel == "googlechat" {
+                since = since.max(parse(dm_at.as_deref().ok_or("missing DM timestamp")?)?);
+            }
+            Ok(VerifiedHistoryChannel { channel, destination, since })
+        }).collect()
     }
 
     /// The verified identities of `user_id` that a proactive notification /
@@ -549,6 +636,7 @@ impl UserDb {
                 return Ok(None);
             }
         };
+        let epoch = self.get_user(&user_id)?.ok_or("user unavailable")?.credential_epoch;
         // Only a channel a code can actually be delivered through is a login
         // target: a bindable-only identity (Google Chat) must never be picked
         // ahead of the person's Telegram / LINE / Discord / Slack DM.
@@ -575,8 +663,26 @@ impl UserDb {
         let now = Utc::now();
         let expires = now + Duration::seconds(OTP_TTL_SECS);
 
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_identities i
+            JOIN users u ON u.id=i.user_id WHERE i.user_id=?1 AND i.channel=?2 AND i.channel_user_id=?3
+            AND i.verified=1 AND u.status='active' AND u.credential_epoch=?4)",
+            params![user_id, target.channel, target.channel_user_id, epoch], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if !current { return Ok(None); }
+        // Recheck provenance and effective policy under the same write lock as
+        // challenge issuance. Legacy/incomplete handshake proofs are included;
+        // admin-prefilled bindings and Admin users do not depend on this toggle.
+        let member_self_linked: bool = tx.query_row("SELECT i.proof_method IS 'chat_handshake' AND u.role != 'admin'
+            FROM channel_identities i JOIN users u ON u.id=i.user_id
+            WHERE i.user_id=?1 AND i.channel=?2 AND i.channel_user_id=?3",
+            params![user_id, target.channel, target.channel_user_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if member_self_linked && !crate::chat_link::read_member_policy(&tx)?.enabled {
+            return Ok(None);
+        }
+        tx.execute(
             "INSERT INTO otp_challenges
                 (id, user_id, code_hash, channel, channel_user_id, created_at, expires_at, attempts, consumed)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)",
@@ -591,6 +697,7 @@ impl UserDb {
             ],
         )
         .map_err(|e| format!("otp insert failed: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
 
         Ok(Some(OtpChallenge {
             challenge_id,
@@ -663,14 +770,30 @@ impl UserDb {
         // consume below is a compare-and-swap, so nothing relies on holding it.
         drop(conn);
         let code_ok = verify_password_hash(code, &code_hash).is_ok();
-        let conn = self.conn();
+        let mut connection = self.conn();
+        let conn = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| OtpError::Internal)?;
         if code_ok {
+            // Recheck current authority under the consume write lock. A challenge
+            // issued before a policy/role change cannot retain self-link access.
+            let member_self_linked: bool = conn.query_row("SELECT EXISTS(
+                SELECT 1 FROM otp_challenges o JOIN channel_identities i
+                    ON i.user_id=o.user_id AND i.channel=o.channel AND i.channel_user_id=o.channel_user_id
+                JOIN users u ON u.id=i.user_id
+                WHERE o.id=?1 AND i.proof_method='chat_handshake' AND u.role != 'admin')",
+                [challenge_id], |r| r.get(0)).map_err(|_| OtpError::Internal)?;
+            if member_self_linked
+                && !crate::chat_link::read_member_policy(&conn).is_ok_and(|policy| policy.enabled) {
+                return Err(OtpError::Consumed);
+            }
             // Atomic compare-and-swap consume (Haiku review #1): guard on
             // `consumed = 0` so two concurrent verifications on the pooled
             // connections cannot both succeed — exactly one UPDATE flips the row.
             let affected = conn
                 .execute(
-                    "UPDATE otp_challenges SET consumed = 1 WHERE id = ?1 AND consumed = 0",
+                    "UPDATE otp_challenges SET consumed = 1 WHERE id = ?1 AND consumed = 0
+                        AND EXISTS(SELECT 1 FROM channel_identities i JOIN users u ON u.id=i.user_id
+                            WHERE i.user_id=otp_challenges.user_id AND i.channel=otp_challenges.channel
+                            AND i.channel_user_id=otp_challenges.channel_user_id AND i.verified=1 AND u.status='active')",
                     params![challenge_id],
                 )
                 .map_err(|_| OtpError::Internal)?;
@@ -678,9 +801,11 @@ impl UserDb {
                 // Lost the race — another verify already consumed it.
                 return Err(OtpError::Consumed);
             }
-            drop(conn);
+            let user = crate::user_row::load_user(&conn, &user_id).map_err(|_| OtpError::Internal)?.ok_or(OtpError::Internal)?;
+            conn.commit().map_err(|_| OtpError::Internal)?;
+            drop(connection);
             let _ = self.update_last_login(&user_id);
-            return self.get_user(&user_id).map_err(|_| OtpError::Internal)?.ok_or(OtpError::Internal);
+            return Ok(user);
         }
 
         // Record the wrong guess. On the Nth wrong guess (N = cap) the challenge
@@ -702,8 +827,10 @@ impl UserDb {
                 params![challenge_id],
             )
             .map_err(|_| OtpError::Internal)?;
+            conn.commit().map_err(|_| OtpError::Internal)?;
             return Err(OtpError::TooManyAttempts);
         }
+        conn.commit().map_err(|_| OtpError::Internal)?;
         Err(OtpError::BadCode)
     }
 
@@ -851,6 +978,88 @@ mod tests {
     fn make_user(db: &UserDb) -> User {
         db.create_user("boss@example.com", "Boss", "pw-unused-123456", UserRole::Admin)
             .unwrap()
+    }
+
+    #[test]
+    fn otp_consume_rechecks_current_role_and_member_policy() {
+        for unreadable in [false, true] {
+            for (self_linked, demoted) in [(true, true), (true, false), (false, true)] {
+                let (db, _path) = db();
+                let user = make_user(&db);
+                db.bind_channel_identity(&user.id, "telegram", "123", true).unwrap();
+                if self_linked {
+                    // Legacy proof provenance also requires the policy gate.
+                    db.conn().execute("UPDATE channel_identities SET proof_method='chat_handshake'
+                        WHERE user_id=?1", [&user.id]).unwrap();
+                }
+                let challenge = db.request_otp(&user.email).unwrap().unwrap();
+                // Bypass the role writer to simulate an old surviving binding.
+                if demoted {
+                    db.conn().execute("UPDATE users SET role='employee' WHERE id=?1", [&user.id]).unwrap();
+                }
+                if unreadable { db.conn().execute("DROP TABLE chat_link_policy", []).unwrap(); }
+                let result = db.verify_otp(&challenge.challenge_id, &challenge.code);
+                let denied = self_linked && demoted;
+                assert_eq!(result.is_err(), denied);
+                let consumed: bool = db.conn().query_row("SELECT consumed FROM otp_challenges WHERE id=?1",
+                    [&challenge.challenge_id], |r| r.get(0)).unwrap();
+                assert_eq!(consumed, !denied);
+            }
+        }
+    }
+
+    #[test]
+    fn history_channels_use_verified_times_and_read_only_snapshot() {
+        let (db, path) = db();
+        let user = make_user(&db);
+        for (channel, sender, verified) in [("telegram", "123", true),
+            ("line", "U123", true), ("slack", "U456", false),
+            ("discord", "123", true), ("googlechat", "users/123", true)] {
+            db.bind_channel_identity(&user.id, channel, sender, verified).unwrap();
+        }
+        let created = "2026-12-01T01:00:00+00:00";
+        let verified = DateTime::parse_from_rfc3339("2026-12-02T01:00:00.123456Z").unwrap().with_timezone(&Utc);
+        db.conn().execute("UPDATE channel_identities SET created_at=?1,verified_at=?2",
+            params![created, verified.timestamp_micros()]).unwrap();
+        db.conn().execute("UPDATE channel_identities SET verified_at=NULL WHERE channel='line'", []).unwrap();
+        db.record_googlechat_dm("bot", "spaces/AAA", "users/123").unwrap();
+        let dm = DateTime::parse_from_rfc3339("2026-12-02T02:00:00Z").unwrap().with_timezone(&Utc);
+        db.conn().execute("UPDATE verified_googlechat_dms SET verified_at=?1", [dm.to_rfc3339()]).unwrap();
+        let ro = UserDb::open_read_only(path.path()).unwrap();
+        let rows = ro.verified_history_channels_with_since(&user.id).unwrap();
+        assert_eq!(rows, vec![
+            VerifiedHistoryChannel { channel: "googlechat".into(), destination: "spaces/AAA".into(), since: dm },
+            VerifiedHistoryChannel { channel: "line".into(), destination: "U123".into(),
+                since: DateTime::parse_from_rfc3339(created).unwrap().with_timezone(&Utc) },
+            VerifiedHistoryChannel { channel: "telegram".into(), destination: "123".into(), since: verified },
+        ]);
+        db.conn().execute("UPDATE verified_googlechat_dms SET verified_at=?1", [created]).unwrap();
+        assert_eq!(ro.verified_history_channels_with_since(&user.id).unwrap()[0].since, verified);
+        db.unbind_channel_identity("googlechat", "users/123").unwrap();
+        assert_eq!(ro.verified_history_channels_with_since(&user.id).unwrap().len(), 2);
+        db.conn().execute("UPDATE users SET must_change_password=1 WHERE id=?1", [&user.id]).unwrap();
+        assert!(ro.verified_history_channels_with_since(&user.id).unwrap().is_empty());
+        db.conn().execute("UPDATE users SET must_change_password=0,status='suspended' WHERE id=?1", [&user.id]).unwrap();
+        assert!(ro.verified_history_channels_with_since(&user.id).unwrap().is_empty());
+        assert!(ro.verified_history_channels_with_since("missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_channels_reject_corrupt_times_and_missing_schema() {
+        let (db, _path) = db();
+        let user = make_user(&db);
+        db.bind_channel_identity(&user.id, "telegram", "123", true).unwrap();
+        db.conn().execute("UPDATE channel_identities SET verified_at=9223372036854775807", []).unwrap();
+        assert!(db.verified_history_channels_with_since(&user.id).is_err());
+        db.conn().execute("UPDATE channel_identities SET verified_at=NULL,created_at='invalid'", []).unwrap();
+        assert!(db.verified_history_channels_with_since(&user.id).is_err());
+        db.conn().execute("UPDATE channel_identities SET created_at='2026-12-01T00:00:00Z'", []).unwrap();
+        db.bind_channel_identity(&user.id, "googlechat", "users/123", true).unwrap();
+        db.record_googlechat_dm("bot", "spaces/AAA", "users/123").unwrap();
+        db.conn().execute("UPDATE verified_googlechat_dms SET verified_at='invalid'", []).unwrap();
+        assert!(db.verified_history_channels_with_since(&user.id).is_err());
+        db.conn().execute("DROP TABLE verified_googlechat_dms", []).unwrap();
+        assert!(db.verified_history_channels_with_since(&user.id).is_err());
     }
 
     #[test]

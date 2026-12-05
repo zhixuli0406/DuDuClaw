@@ -235,7 +235,7 @@ impl MethodHandler {
                         _ => "rate limited",
                     };
                     warn!(
-                        id,
+                        account = %duduclaw_agent::account_rotator::account_log_id(id),
                         detail,
                         "credential could not be verified (network/rate limit) — saved unverified"
                     );
@@ -260,7 +260,7 @@ impl MethodHandler {
         );
         if entry.plaintext_fallback {
             warn!(
-                id,
+                account = %duduclaw_agent::account_rotator::account_log_id(id),
                 field = entry.key_field,
                 "could not encrypt account credential (no writable keyfile) — storing it as \
                  plaintext in config.toml; run `duduclaw doctor` after fixing the keyfile"
@@ -277,7 +277,7 @@ impl MethodHandler {
         // dispatch/channel-reply call instead of up to 5 minutes later.
         crate::claude_runner::invalidate_rotator_cache().await;
 
-        info!(id, auth_type, provider, verified, "accounts.add completed");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(id), auth_type, provider, verified, "accounts.add completed");
         WsFrame::ok_response(
             "",
             json!({
@@ -359,7 +359,7 @@ impl MethodHandler {
         // minutes later.
         crate::claude_runner::invalidate_rotator_cache().await;
 
-        info!(account_id, budget_cents, "accounts.update_budget completed");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(account_id), budget_cents, "accounts.update_budget completed");
         WsFrame::ok_response(
             "",
             json!({
@@ -457,7 +457,7 @@ impl MethodHandler {
         // rotation strategy reflects them on the next call.
         crate::claude_runner::invalidate_rotator_cache().await;
 
-        info!(account_id, ?changes, "accounts.update completed");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(&account_id), changed_fields = changes.len(), "accounts.update completed");
         WsFrame::ok_response(
             "",
             json!({ "success": true, "account_id": account_id, "changes": changes }),
@@ -510,7 +510,7 @@ impl MethodHandler {
             return WsFrame::error_response("", &e);
         }
         crate::claude_runner::invalidate_rotator_cache().await;
-        info!(account_id, "accounts.remove completed");
+        info!(account = %duduclaw_agent::account_rotator::account_log_id(account_id), "accounts.remove completed");
         WsFrame::ok_response("", json!({ "success": true, "account_id": account_id }))
     }
 }

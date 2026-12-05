@@ -239,10 +239,8 @@ impl ProfilePlan {
     fn migration_authority_task_schema_matches_fresh_store() {
         let home=tempfile::tempdir().unwrap();let _store=crate::task_store::TaskStore::open(home.path()).unwrap();
         let actual=rusqlite::Connection::open(home.path().join("tasks.db")).unwrap();let expected=rusqlite::Connection::open_in_memory().unwrap();
-        // Fresh stores include the v1.82 origin proof column and v1.86 listing index.
-        expected.execute_batch(include_str!("../../../duduclaw-import/src/tasks-v181.sql")).unwrap();
-        expected.execute_batch("ALTER TABLE tasks ADD COLUMN source_origin_proof TEXT;").unwrap();
-        expected.execute_batch(include_str!("../../../duduclaw-import/src/tasks-employee-created-v186.sql")).unwrap();
+        // Fresh wave-5 stores place the live question before plan_pending.
+        expected.execute_batch(include_str!("../../../duduclaw-import/src/tasks-v187.sql")).unwrap();
         fn schema(c:&rusqlite::Connection)->Vec<(String,String,String,Option<String>)> {c.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name,sql").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().map(Result::unwrap).collect()}
         assert_eq!(schema(&actual),schema(&expected));
     }

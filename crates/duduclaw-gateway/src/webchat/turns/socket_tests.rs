@@ -1494,9 +1494,10 @@ async fn live_budget_and_provider_refusals_keep_pre_notice_assistant_done_bytes(
         let received = frame(&mut socket).await;
         // Pre-change transport used this exact AssistantDone shape and reply.
         let expected = ChatMessage::AssistantDone {
+            process: None,
             content: live.clone(), tokens_used: crate::cost_telemetry::estimate_tokens(&live) as u32,
             conv: Some(conv.into()), model: None, artifact: None, agent: Some("dudu".into()),
-            agent_name: Some("Main".into()), citations: None, thinking: None, task: None,
+            agent_name: Some("Main".into()), citations: None, thinking: None, task: None, cards: None,
         };
         let mut expected = serde_json::to_value(expected).unwrap();
         expected["session_id"] = json!(format!("{base}#conv:{conv}"));

@@ -8,7 +8,10 @@ async fn conversation_methods_require_live_opt_in_and_forget_is_unaffected() {
         let ctx = crate::member_keys::authenticate(f.home.path(), &f.db, &issued.secret).unwrap();
         for method in crate::handlers::member_contract::MEMBER_KEY_CONVERSATION_METHODS {
             let result = f.handler.member_key_gate(method, &json!({}), &ctx).await;
-            if include { assert!(result.is_ok(), "{method}"); }
+            if include && *method == "me.memory.from_conversations" {
+                assert_eq!(code(result.unwrap_err()), "member_key_forbidden", "{method}");
+            }
+            else if include { assert!(result.is_ok(), "{method}"); }
             else { assert_eq!(code(result.unwrap_err()), "member_key_conversation_scope", "{method}"); }
         }
         assert!(f.handler.member_key_gate("me.memory.forget", &json!({}), &ctx).await.is_ok());

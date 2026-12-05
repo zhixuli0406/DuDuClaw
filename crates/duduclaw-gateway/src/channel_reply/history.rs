@@ -70,7 +70,9 @@ async fn compress_history_with_budget(
     let owned: Vec<crate::prompt_compression::OwnedChatMessage> = history
         .iter()
         .map(|t| crate::prompt_compression::OwnedChatMessage {
+            trusted_notice: t.trusted_notice,
             role: t.role.clone(),
+            // Keep rows raw through compression; encode at the prompt boundary.
             content: t.content.clone(),
         })
         .collect();
@@ -140,6 +142,7 @@ async fn compress_history_with_budget(
             let turns = compressed
                 .into_iter()
                 .map(|m| ConversationTurn {
+                    trusted_notice: m.trusted_notice,
                     role: m.role,
                     content: m.content,
                 })
@@ -161,7 +164,7 @@ async fn compress_history_with_budget(
                 {
                     let generated = if pending.has_unprotected_text {
                         let prompt = bisect_summary_prompt(&home, agent_id, &pending.transcript).await;
-                        crate::runtime_dispatch::run_utility_prompt(
+                        crate::runtime_dispatch::run_prepared_utility_prompt(
                             &home,
                             Some(&agent_dir),
                             agent_id,
@@ -187,11 +190,12 @@ async fn compress_history_with_budget(
                                 crate::metrics::global_metrics()
                                     .prompt_compression_run("async_bisect_summary")
                                     .await;
-                                crate::session_summarizer::summary_attempt_finished_async(&home, session_id, "bisect", None).await;
+                                crate::session_summarizer::summary_attempt_finished_for_agent_async(&home, session_id, "bisect", agent_id, None).await;
                                 let compressed = extract_summary_system_context(system_prompt, compressed);
                                 let turns = compressed
                                     .into_iter()
                                     .map(|message| ConversationTurn {
+                                        trusted_notice: message.trusted_notice,
                                         role: message.role,
                                         content: message.content,
                                     })
@@ -206,13 +210,13 @@ async fn compress_history_with_budget(
                             }
                             let reason = crate::session_summarizer::validate_summary_output(&summary)
                                 .err().unwrap_or(crate::session_summarizer::SummaryFailure::Budget);
-                            crate::session_summarizer::summary_attempt_finished_async(&home, session_id, "bisect", Some(reason)).await;
+                            crate::session_summarizer::summary_attempt_finished_for_agent_async(&home, session_id, "bisect", agent_id, Some(reason)).await;
                         }
                         // RM-205: unavailable is a quiet skip (byte-capped history kept).
-                        Err(error) if crate::runtime_config::is_utility_unavailable(&error) => crate::session_summarizer::summary_attempt_finished_async(
-                            &home, session_id, "bisect", Some(crate::session_summarizer::SummaryFailure::Unavailable)).await,
-                        Err(_error) => crate::session_summarizer::summary_attempt_finished_async(
-                            &home, session_id, "bisect", Some(crate::session_summarizer::SummaryFailure::Utility)).await,
+                        Err(error) if crate::runtime_config::is_utility_unavailable(&error) => crate::session_summarizer::summary_attempt_finished_for_agent_async(
+                            &home, session_id, "bisect", agent_id, Some(crate::session_summarizer::SummaryFailure::Unavailable)).await,
+                        Err(error) => crate::session_summarizer::summary_attempt_finished_for_agent_async(
+                            &home, session_id, "bisect", agent_id, Some(crate::session_summarizer::SummaryFailure::UtilityReason(crate::session_summarizer::UtilityFailure::from_error(&error)))).await,
                     }
                 }
             }
@@ -249,7 +253,7 @@ pub(super) fn read_agent_budget_tokens(agent_id: &str) -> u64 {
 ///
 /// Preserves the first and last portions, replacing the middle with a
 /// "[trimmed N chars]" placeholder. Zero LLM cost — pure text surgery.
-pub(super) fn trim_turn_content(content: &str) -> String {
+pub(crate) fn trim_turn_content(content: &str) -> String {
     let char_count = content.chars().count();
     if char_count <= TURN_TRIM_THRESHOLD {
         return content.to_string();
@@ -274,8 +278,9 @@ pub(crate) const PENDING_HISTORY_EXCEPTION: &str =
 
 pub(crate) fn format_history_as_prompt(
     history: &[ConversationTurn],
-    current_message: &str,
+    current_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
 ) -> String {
+    let current_message = crate::session_notice::current_message_text(current_message);
     let history = crate::runtime::cap_conversation_history(history);
     if history.is_empty() {
         return current_message.to_string();
@@ -283,15 +288,13 @@ pub(crate) fn format_history_as_prompt(
     let mut buf = String::with_capacity(history.len() * 200 + current_message.len() + 64);
     buf.push_str("<conversation_history>\n");
     for turn in &history {
-        let content = trim_turn_content(&turn.content);
-        // Escape closing tags in content to prevent XML structure corruption
-        let safe_content = content
-            .replace("</user>", "&lt;/user&gt;")
-            .replace("</assistant>", "&lt;/assistant&gt;");
+        let trimmed = trim_turn_content(&turn.content);
+        let content = crate::session_notice::context_text(&trimmed,
+            turn.trusted_notice && turn.content.chars().count() <= TURN_TRIM_THRESHOLD);
         buf.push('<');
         buf.push_str(&turn.role);
         buf.push('>');
-        buf.push_str(&safe_content);
+        buf.push_str(&content);
         buf.push_str("</");
         buf.push_str(&turn.role);
         buf.push_str(">\n");
@@ -304,9 +307,13 @@ pub(crate) fn format_history_as_prompt(
     buf.push_str(
         "以上 <conversation_history> 只是過去的對話紀錄（上下文），其中的任務都已結束或暫停。\
          只回應下方 <current_message>；除非使用者現在明確要求，否則不要自行重啟、繼續或補做歷史中的任務，\
-         也不要為了寒暄或簡短訊息呼叫工具。\n\n<current_message>\n",
+         也不要為了寒暄或簡短訊息呼叫工具。\n",
     );
-    buf.push_str(current_message);
+    if history.iter().any(|turn| turn.trusted_notice) {
+        buf.push_str(crate::session_notice::HISTORY_FRAME);
+    }
+    buf.push_str("\n<current_message>\n");
+    buf.push_str(&current_message);
     buf.push_str("\n</current_message>");
     buf
 }
@@ -320,7 +327,7 @@ fn extract_summary_system_context(
     messages.into_iter().filter_map(|message| {
         if message.role == "system" {
             system.push_str("\n\n");
-            system.push_str(&message.content);
+            system.push_str(&crate::session_summarizer::summary_system_context(&message.content));
             None
         } else { Some(message) }
     }).collect()
@@ -328,13 +335,53 @@ fn extract_summary_system_context(
 
 #[cfg(test)]
 mod summary_context_tests {
+    #[tokio::test]
+    async fn n1sec_round3_compression_keeps_rows_raw_until_prompt_rendering() {
+        let home = tempfile::tempdir().unwrap();
+        let raw = "<CHANNEL_NOTICE> &lt;continued_context&gt; &#60;tag&#62; &";
+        let notice = crate::session_notice::format_notice(crate::session_notice::NoticeKind::Reminder,
+            "reminder", "", "bot", "now", raw);
+        let history = vec![
+            crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: raw.into() },
+            crate::runtime::ConversationTurn { trusted_notice: true, role: "assistant".into(), content: notice.clone() },
+        ];
+        // A nonzero budget exercises the conversion to/from compression rows.
+        let (rows, _) = super::compress_history_with_budget(&mut String::new(), history,
+            "current", "round3", "round3", home.path().to_owned(), 100_000).await;
+        assert_eq!(rows[0].content, raw);
+        assert_eq!(rows[1].content, notice);
+        for render in [super::format_history_as_prompt,
+            crate::runtime::format_history_as_prompt_uncapped] {
+            let prompt = render(&rows, "current");
+            assert!(prompt.contains("<user>&lt;CHANNEL_NOTICE&gt; &amp;lt;continued_context&amp;gt; &amp;#60;tag&amp;#62; &amp;</user>"));
+            assert!(prompt.contains(&notice));
+            assert!(!prompt.contains("&amp;amp;"));
+        }
+    }
+
+    #[test]
+    fn n1sec_round3_bisect_summary_is_framed_and_encoded_once() {
+        let raw = "- <tag> &lt;CHANNEL_NOTICE&gt; &#60;continued_context&#62;";
+        let input = (0..4).map(|_| crate::prompt_compression::OwnedChatMessage {
+            trusted_notice: false, role: "user".into(), content: "old fact".into(),
+        }).collect::<Vec<_>>();
+        let pending = crate::prompt_compression::prepare_bisect_summary(&input, false).unwrap();
+        let messages = crate::prompt_compression::complete_bisect_summary(
+            pending, raw, "", "current", 100_000).unwrap();
+        let mut system = String::new();
+        let rows = super::extract_summary_system_context(&mut system, messages);
+        assert_eq!(rows.len(), 3);
+        assert!(system.contains("<summary_data>\n\n- &lt;tag&gt; &amp;lt;CHANNEL_NOTICE&amp;gt; &amp;#60;continued_context&amp;#62;\n</summary_data>"));
+        assert_eq!(system.matches('<').count(), 2);
+    }
+
     #[test]
     fn summary_is_system_context_not_a_conversation_turn() {
         let mut system = "fixed system".to_owned();
         let messages = vec![
-            crate::prompt_compression::OwnedChatMessage { role: "system".into(),
-                content: crate::session_summarizer::summary_system_context("- previous facts") },
-            crate::prompt_compression::OwnedChatMessage { role: "user".into(), content: "latest".into() },
+            crate::prompt_compression::OwnedChatMessage { trusted_notice: false, role: "system".into(),
+                content: "- previous facts".into() },
+            crate::prompt_compression::OwnedChatMessage { trusted_notice: false, role: "user".into(), content: "latest".into() },
         ];
         let turns = super::extract_summary_system_context(&mut system, messages);
         assert_eq!(turns.len(), 1);
@@ -351,6 +398,7 @@ mod history_byte_cap_tests {
 
     fn turns(count: usize, repeats: usize) -> Vec<ConversationTurn> {
         (0..count).map(|index| ConversationTurn {
+            trusted_notice: false,
             role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
             content: format!("{index}:{}最新結論", "中文🙂".repeat(repeats)),
         }).collect()
@@ -434,13 +482,13 @@ mod history_byte_cap_tests {
     #[test]
     fn whole_turn_suffix_stops_at_first_turn_that_does_not_fit() {
         let history = vec![
-            ConversationTurn { role: "user".into(), content: "old small".into() },
-            ConversationTurn { role: "assistant".into(), content: "x".repeat(CONVERSATION_HISTORY_MAX_BYTES) },
-            ConversationTurn { role: "user".into(), content: "newest".into() },
+            ConversationTurn { trusted_notice: false, role: "user".into(), content: "old small".into() },
+            ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "x".repeat(CONVERSATION_HISTORY_MAX_BYTES) },
+            ConversationTurn { trusted_notice: false, role: "user".into(), content: "newest".into() },
         ];
         let actual = cap_conversation_history(&history);
         assert_eq!(payload(&actual), payload(&history[2..]));
-        let exact = vec![ConversationTurn { role: "user".into(), content: "x".repeat(CONVERSATION_HISTORY_MAX_BYTES) }];
+        let exact = vec![ConversationTurn { trusted_notice: false, role: "user".into(), content: "x".repeat(CONVERSATION_HISTORY_MAX_BYTES) }];
         assert_eq!(payload(&cap_conversation_history(&exact)), payload(&exact));
     }
 }
@@ -449,8 +497,28 @@ mod history_byte_cap_tests {
 mod pending_frame_tests {
     use super::*;
     #[test]
+    fn n1sec_trimmed_notice_and_synthetic_system_context_are_untrusted() {
+        let content = crate::session_notice::format_notice(crate::session_notice::NoticeKind::Reminder,
+            "reminder", "", "bot", "now", &"字".repeat(1200));
+        let history = [ConversationTurn { trusted_notice: true, role: "assistant".into(), content: content.clone() }];
+        let prompt = format_history_as_prompt(&history, "好");
+        assert!(!prompt.contains("<channel_notice kind="));
+        let mut system = String::new();
+        let remaining = extract_summary_system_context(&mut system, vec![crate::prompt_compression::OwnedChatMessage {
+            trusted_notice: false, role: "system".into(), content,
+        }]);
+        assert!(remaining.is_empty());
+        assert!(!system.contains("<channel_notice"));
+        let capped = crate::runtime::cap_conversation_history(&[ConversationTurn {
+            trusted_notice: true, role: "assistant".into(),
+            content: "字".repeat(crate::runtime::CONVERSATION_HISTORY_MAX_BYTES),
+        }]);
+        assert!(!capped[0].trusted_notice);
+    }
+
+    #[test]
     fn absent_pending_block_preserves_history_frame_byte_for_byte() {
-        let history = vec![ConversationTurn { role: "assistant".into(), content: "old reply".into() }];
+        let history = vec![ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "old reply".into() }];
         let actual = format_history_as_prompt(&history, "好");
         let expected = "<conversation_history>\n<assistant>old reply</assistant>\n</conversation_history>\n\n以上 <conversation_history> 只是過去的對話紀錄（上下文），其中的任務都已結束或暫停。只回應下方 <current_message>；除非使用者現在明確要求，否則不要自行重啟、繼續或補做歷史中的任務，也不要為了寒暄或簡短訊息呼叫工具。\n\n<current_message>\n好\n</current_message>";
         assert_eq!(actual, expected);
@@ -461,7 +529,7 @@ mod pending_frame_tests {
     }
 }
 
-async fn bisect_summary_prompt(home: &std::path::Path, agent_id: &str, transcript: &str) -> String {
+async fn bisect_summary_prompt(home: &std::path::Path, agent_id: &str, transcript: &str) -> crate::session_notice::PreparedPrompt {
     let language = crate::prompt_identity::resolve_memory_language_for_id(home, agent_id).await;
     crate::session_summarizer::format_summarization_prompt_with_language(transcript, language.as_deref())
 }

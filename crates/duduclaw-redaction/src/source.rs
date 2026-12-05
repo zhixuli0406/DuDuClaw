@@ -12,7 +12,11 @@ pub enum Source {
     /// Default policy: **passthrough** — users are trusted with their own
     /// inputs and redacting them would prevent normal actions like
     /// "send email to alice@acme.com".
-    UserChannelInput { channel_id: String },
+    UserChannelInput {
+        channel_id: String,
+        #[serde(default)]
+        authority: Option<UserInputAuthority>,
+    },
 
     /// A tool result returned to the LLM. Default policy: **redact** —
     /// this is the main protection point.
@@ -32,6 +36,10 @@ pub enum Source {
     /// conversation). Default policy: **redact** — same risk as a tool
     /// result.
     CronContext,
+
+    /// A delivered notice being saved into conversation history. The channel
+    /// copy may already be restored plaintext, so the default is **redact**.
+    OutboundNotice { agent_id: String },
 }
 
 impl Source {
@@ -43,7 +51,23 @@ impl Source {
             Source::SystemPrompt { .. } => "system_prompt",
             Source::SubAgentReply { .. } => "sub_agent_reply",
             Source::CronContext => "cron_context",
+            Source::OutboundNotice { .. } => "outbound_notice",
         }
+    }
+}
+
+/// Host-verified input sender and the immutable incarnation of its conversation.
+/// Never construct this from model arguments or an unverified transport claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserInputAuthority {
+    pub principal_id: String,
+    pub conversation_incarnation: String,
+}
+
+impl UserInputAuthority {
+    pub fn is_valid(&self) -> bool {
+        !self.principal_id.trim().is_empty() && !self.conversation_incarnation.trim().is_empty()
     }
 }
 
@@ -116,7 +140,7 @@ mod tests {
     #[test]
     fn source_category_strings() {
         assert_eq!(
-            Source::UserChannelInput { channel_id: "x".into() }.category(),
+            Source::UserChannelInput { channel_id: "x".into(), authority: None }.category(),
             "user_channel_input"
         );
         assert_eq!(

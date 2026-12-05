@@ -432,13 +432,15 @@ impl GuardDecision {
                     "duduclaw computer-profiles" => {
                         "瀏覽器登入狀態只能由管理者在自己的終端機查詢。"
                     }
-                    "duduclaw mcp init" | "duduclaw mcp issue-refresh-token" => {
-                        "MCP 金鑰只能由管理者簽發，AI 員工不可為自己簽發金鑰。"
+                    "duduclaw mcp init"
+                    | "duduclaw mcp issue-refresh-token"
+                    | "duduclaw mcp revoke-token" => {
+                        "MCP 金鑰只能由管理者簽發或撤銷，AI 員工不可自行管理金鑰。"
                     }
                     _ => "這項操作請由管理者處理。",
                 }
             )),
-            Self::BlockedCredentialRead { .. } => Some("憑證稽核資料與安裝金鑰僅供管理員查閱，AI 員工不可直接讀取。".into()),
+            Self::BlockedCredentialRead { .. } => Some("憑證稽核資料、安裝金鑰與去識別化私有檔案僅供管理員查閱，AI 員工不可直接讀取。".into()),
             Self::BlockedUnresolvablePath { attempted_path, reason } => Some(format!(
                 "已封鎖：無法確認這次寫入實際會落在哪裡，為避免繞過資料夾保護一律拒絕。\n\
                  檔案：{}\n\
@@ -587,6 +589,253 @@ pub fn check_bash_command(command: &str, _home: &Path) -> GuardDecision {
         file_name: SENTINEL.trim_end_matches('/').to_string(),
         attempted_path: PathBuf::from(attempted),
     }
+}
+
+/// Refuse mentions of private redaction paths in Bash commands.
+///
+/// This remains a speed bump: arbitrary Bash can compute paths or create hard
+/// links after the check. Real containment requires withholding Bash or a task
+/// sandbox. Home-targeting expansion is refused, never evaluated here.
+pub fn check_bash_private_read(command: &str, home: &Path) -> GuardDecision {
+    check_bash_private_read_in(command, home, None)
+}
+
+/// The hook supplies its known cwd so relative paths and aliases are checked.
+pub fn check_bash_private_read_in(command: &str, home: &Path, cwd: Option<&Path>) -> GuardDecision {
+    let unresolved = |path: &Path| GuardDecision::BlockedUnresolvablePath {
+        attempted_path: path.to_path_buf(),
+        reason: "無法確認去識別化私有檔案讀取範圍".into(),
+    };
+    if command.contains('\0') || !home.is_absolute() || cwd.is_some_and(|p| !p.is_absolute()) {
+        return unresolved(home);
+    }
+    // Preserve case for filesystem resolution; component comparisons fold it.
+    let normalized = command.replace('\\', "/");
+    let real_home = match crate::resolve_real_path(home) {
+        Ok(path) => path,
+        Err(_) => return unresolved(home),
+    };
+    // Keep expansion characters until after the refusal check. Also retain
+    // quoted tokens so an absolute home containing spaces is not split up.
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for c in normalized.chars() {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if quote.is_none() && c.is_whitespace() {
+            if !word.is_empty() { words.push(std::mem::take(&mut word)); }
+        } else {
+            word.push(c);
+        }
+    }
+    if quote.is_some() { return unresolved(home); }
+    if !word.is_empty() { words.push(word); }
+    // Inspect embedded command text as well as the shell words. Removing
+    // quotes catches simple adjacent quoted path fragments.
+    let normalized = normalized.replace(['\'', '"'], "");
+    words.extend(normalized.split_whitespace().map(str::to_string));
+    for word in words.iter().flat_map(|word| word.split(|c: char| {
+        matches!(c, ';' | '&' | '|' | '=' | '<' | '>')
+    }))
+        .filter(|word| !word.is_empty()) {
+        let expansion = word.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '$' | '`'));
+        let word = word.trim_start_matches(['`', '(']);
+        let word = word.strip_prefix("$(").unwrap_or(word);
+        let alias = ["~/.duduclaw", "$HOME/.duduclaw", "${HOME}/.duduclaw",
+            "${DUDUCLAW_HOME}", "$DUDUCLAW_HOME"].into_iter().find_map(|prefix| {
+                word.strip_prefix(prefix).filter(|tail| tail.is_empty() || tail.starts_with('/'))
+            });
+        let path = if let Some(tail) = alias {
+            home.join(tail.trim_start_matches('/'))
+        } else {
+            let path = Path::new(word);
+            if path.is_absolute() { path.to_path_buf() }
+            else if let Some(cwd) = cwd { cwd.join(path) }
+            else { path.to_path_buf() }
+        };
+        let denied = || GuardDecision::BlockedCredentialRead { attempted_path: path.clone() };
+        let in_home = |p: &Path| strip_prefix_ci(p, home).is_some()
+            || strip_prefix_ci(p, &real_home).is_some();
+        if expansion && (alias.is_some() || in_home(&path) || in_home(&lexical_normalize(&path))) {
+            return denied();
+        }
+        let private = |p: &Path| strip_prefix_ci(p, &home.join("redaction")).is_some()
+            || strip_prefix_ci(p, &real_home.join("redaction")).is_some();
+        if private(&path) || private(&lexical_normalize(&path))
+            || (!path.is_absolute() && path.components().any(|p| p.as_os_str().eq_ignore_ascii_case("redaction"))) {
+            return denied();
+        }
+        if path.is_absolute() {
+            match crate::resolve_real_path(&path) {
+                Ok(real) => {
+                    if private(&real) || (expansion && in_home(&real)) { return denied(); }
+                }
+                Err(_) => return unresolved(&path),
+            }
+        }
+    }
+    GuardDecision::NotAgentFile
+}
+
+/// Conservative PowerShell file lane, independent of Bash quoting/escape rules.
+///
+/// This is a speed bump, not containment: computed paths, hard links and races
+/// still require a task sandbox or withholding shell access. We refuse mentions
+/// of the home tree (including reads) rather than infer PowerShell cmdlet/alias
+/// write semantics. Protected control basenames are also refused outside home.
+/// Home aliases are recognized but never evaluated; expansion targeting home
+/// is refused even when it would otherwise name an ordinary working file.
+pub fn check_powershell_command_in(command: Option<&str>, home: &Path, cwd: Option<&Path>) -> GuardDecision {
+    let denied = |path: &str| GuardDecision::BlockedUnresolvablePath {
+        attempted_path: PathBuf::from(path),
+        reason: "PowerShell 指令涉及受保護路徑或無法確認的路徑展開".into(),
+    };
+    let Some(command) = command.filter(|s| !s.trim().is_empty() && !s.contains('\0')) else {
+        return denied("");
+    };
+    // String components deliberately recognize drive letters on Unix too, so
+    // Windows spellings do not depend on the platform running the hook/tests.
+    fn normalize(s: &str) -> String {
+        let slashed = s.replace('\\', "/").to_ascii_lowercase();
+        let mut parts: Vec<&str> = Vec::new();
+        for part in slashed.split('/') {
+            match part {
+                "" | "." => {},
+                ".." if parts.last().is_some_and(|p| *p != ".." && !p.ends_with(':')) => { parts.pop(); },
+                _ => parts.push(part),
+            }
+        }
+        let prefix = if slashed.starts_with('/') { "/" } else { "" };
+        format!("{prefix}{}", parts.join("/"))
+    }
+    fn under(path: &str, root: &str) -> bool {
+        path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/'))
+    }
+    fn drive(s: &str) -> Option<u8> {
+        let bytes = s.as_bytes();
+        bytes.first().copied().filter(|c| c.is_ascii_alphabetic()
+            && bytes.get(1) == Some(&b':'))
+    }
+    fn absolute(s: &str) -> bool {
+        s.starts_with("//") || (drive(s).is_some() && s.as_bytes().get(2) == Some(&b'/'))
+    }
+    let home_text = home.to_string_lossy().replace('\\', "/");
+    if (!absolute(&home_text) && !home.is_absolute()) || home_text.contains('\0') { return denied(&home_text); }
+    let home_normal = normalize(&home_text);
+    let real_home = if home.is_absolute() {
+        match crate::resolve_real_path(home) {
+            Ok(p) => normalize(&p.to_string_lossy()),
+            Err(_) => return denied(&home_text),
+        }
+    } else { home_normal.clone() };
+    let cwd_text = cwd.map(|p| p.to_string_lossy().replace('\\', "/"));
+    if cwd_text.as_ref().is_some_and(|s| !absolute(s) && !Path::new(s).is_absolute()) {
+        return denied(&home_text);
+    }
+
+    // Quotes group paths with spaces; backticks are retained for the expansion
+    // check. They are never treated as Bash escapes. Unbalanced quotes deny.
+    let slashed = command.replace('\\', "/").to_ascii_lowercase();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for c in slashed.chars() {
+        if quote == Some(c) { quote = None; }
+        else if quote.is_none() && matches!(c, '\'' | '"') { quote = Some(c); }
+        else if quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '|' | '&' | '=' | ',' | '<' | '>')) {
+            if !word.is_empty() { words.push(std::mem::take(&mut word)); }
+        } else { word.push(c); }
+    }
+    if quote.is_some() { return denied(&home_text); }
+    if !word.is_empty() { words.push(word); }
+    // Also inspect quoted command bodies (e.g. powershell -Command "...").
+    let unquoted = slashed.replace(['\'', '"'], "");
+    words.extend(unquoted.split_whitespace().map(str::to_string));
+    for word in words {
+        let expansion = word.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '$' | '`'))
+            || word.contains("@(");
+        let cleaned = word.replace('`', "");
+        let token = cleaned.trim_start_matches(['(', ')', '@']).trim_end_matches([')', ';', ',']);
+        // The command has already been case-folded and slash-normalized.
+        let token = token.strip_prefix("microsoft.powershell.core/filesystem::")
+            .or_else(|| token.strip_prefix("filesystem::")).unwrap_or(token);
+        // Command names, switches and ordinary text are not relative paths.
+        // Ambiguous expansion in a home cwd remains fail-closed.
+        if !token.contains('/') && !token.contains('.') && !token.contains(':') && !expansion
+            && !CREDENTIAL_READ_DIRS.contains(&token) {
+            continue;
+        }
+        let expansion_tail = |tail: &str| tail.starts_with(['*', '?', '[', ']', '$', '`']) || tail.starts_with("@(");
+        let alias = ["$env:duduclaw_home", "${env:duduclaw_home}",
+            "$env:userprofile/.duduclaw", "${env:userprofile}/.duduclaw",
+            "$home/.duduclaw", "${home}/.duduclaw", "~/.duduclaw"]
+            .into_iter().find_map(|prefix| token.strip_prefix(prefix)
+                .filter(|tail| tail.is_empty() || tail.starts_with('/') || expansion_tail(tail)));
+        let path = if let Some(tail) = alias {
+            format!("{home_text}{tail}")
+        } else if absolute(token) {
+            token.to_string()
+        } else if let Some(target_drive) = drive(token) {
+            let Some(cwd) = cwd_text.as_ref().filter(|cwd| absolute(cwd)
+                && drive(cwd).is_some_and(|d| d.eq_ignore_ascii_case(&target_drive))) else {
+                // Windows remembers a separate cwd per drive; it is unknown
+                // unless the supplied cwd confirms the same drive.
+                return denied(token);
+            };
+            let (_, relative) = token.split_once(':').expect("confirmed drive prefix");
+            format!("{cwd}/{relative}")
+        } else if token.starts_with('/') {
+            let Some(cwd_drive) = cwd_text.as_ref().filter(|cwd| absolute(cwd))
+                .and_then(|cwd| drive(cwd)) else { return denied(token); };
+            format!("{}:{token}", char::from(cwd_drive))
+        } else if let Some(cwd) = &cwd_text {
+            format!("{cwd}/{token}")
+        } else { token.to_string() };
+        // Reject ADS before normalization can erase a component with `..`.
+        // Even an unprotected basename can name a hidden NTFS stream, so only
+        // the leading drive-letter colon is permitted, never stream syntax.
+        if path.split('/').enumerate().any(|(i, part)| part.contains(':')
+            && !(i == 0 && part.len() == 2 && drive(part).is_some())) {
+            return denied(&path);
+        }
+        let normalized = normalize(&path);
+        let targets_home = under(&normalized, &home_normal) || under(&normalized, &real_home);
+        if alias.is_some() || targets_home
+            || (expansion && (under(&path.to_ascii_lowercase(), &home_normal)
+                || under(&path.to_ascii_lowercase(), &real_home)
+                || [&home_normal, &real_home].into_iter().any(|root|
+                    path.to_ascii_lowercase().strip_prefix(root.as_str()).is_some_and(expansion_tail)))) {
+            // Includes PowerShell wildcard, variable, subexpression and array
+            // syntax without evaluating any of it. Literal home mentions are
+            // deliberately refused too: aliases can read, replace or recurse.
+            return denied(&path);
+        }
+        let components: Vec<_> = normalized.split('/').collect();
+        if components.windows(2).any(|p| p == [".claude", "agents"])
+            || components.iter().any(|part| CREDENTIAL_READ_DIRS.contains(part)
+                || employee_control_paths().any(|name| part.eq_ignore_ascii_case(name))
+                || ["identity.key", "identity-transition.json"].contains(part)) {
+            return denied(&path);
+        }
+        // Native resolution catches existing symlink aliases into home. Do
+        // not hand a foreign drive spelling to Unix filesystem resolution.
+        let native = Path::new(&path);
+        if native.is_absolute() {
+            match crate::resolve_real_path(native) {
+                Ok(real) => {
+                    let real = normalize(&real.to_string_lossy());
+                    if under(&real, &real_home) || (expansion && under(&real, &home_normal)) {
+                        return denied(&path);
+                    }
+                }
+                Err(_) => return denied(&path),
+            }
+        }
+    }
+    GuardDecision::NotAgentFile
 }
 
 /// Case-insensitive component-wise prefix check.
@@ -950,8 +1199,9 @@ mod tests {
 
 /// Home directories whose contents the native Read lane never exposes:
 /// credential audit state, encrypted secrets, and the private `state/` store
-/// (MFA relay `installation.key` signing seed and relay credential).
-pub const CREDENTIAL_READ_DIRS: [&str; 3] = ["credentials", "secrets", "state"];
+/// (MFA relay `installation.key` signing seed and relay credential), plus
+/// all redaction keys, vaults, audits, canaries and profiles.
+pub const CREDENTIAL_READ_DIRS: [&str; 4] = ["credentials", "secrets", "state", "redaction"];
 
 /// The installation signing key inside `<home>/state/`; listed for callers
 /// that name it explicitly. Covered by the `state` directory rule.
@@ -960,6 +1210,18 @@ pub const INSTALLATION_KEY_PATH: &str = "state/installation.key";
 /// Credential audit state is never exposed through the native Read lane.
 /// Compare components on both literal and resolved paths, never substrings.
 pub fn check_credential_read(path: &Path, home: &Path) -> GuardDecision {
+    // The hook supplies absolute paths. Do not guess shell expansion or accept
+    // ambiguous cross-platform spellings on the native Read lane.
+    let odd_path = |path: &Path| {
+        !path.is_absolute() || path.to_str().is_none_or(|s| {
+            s.contains('\0') || (cfg!(unix) && s.contains('\\'))
+        })
+    };
+    if odd_path(path) || odd_path(home) {
+        return GuardDecision::BlockedUnresolvablePath {
+            attempted_path: path.to_path_buf(), reason: "讀取路徑無法確認".into(),
+        };
+    }
     let blocked = |path: &Path, home: &Path| {
         let path = lexical_normalize(path);
         let home = lexical_normalize(home);
@@ -971,16 +1233,348 @@ pub fn check_credential_read(path: &Path, home: &Path) -> GuardDecision {
     if blocked(path, home) { return denied(); }
     match (crate::resolve_real_path(path), crate::resolve_real_path(home)) {
         (Ok(path), Ok(home)) if blocked(&path, &home) => denied(),
-        (Ok(_), Ok(_)) => GuardDecision::NotAgentFile,
+        (Ok(real), Ok(home)) => match redaction_hard_link(&real, &home) {
+            Ok(true) => denied(),
+            Ok(false) => GuardDecision::NotAgentFile,
+            Err(_) => GuardDecision::BlockedUnresolvablePath {
+                attempted_path: path.to_path_buf(), reason: "無法確認去識別化硬連結讀取範圍".into(),
+            },
+        },
         _ => GuardDecision::BlockedUnresolvablePath {
             attempted_path: path.to_path_buf(), reason: "無法確認憑證資料讀取範圍".into(),
         },
     }
 }
 
+/// Compare current file identities, not file contents. This closes existing
+/// hard-link aliases for native Read; link races and arbitrary Bash remain
+/// bounded by the speed-bump design, not an OS containment guarantee.
+fn redaction_hard_link(path: &Path, home: &Path) -> std::io::Result<bool> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !metadata.is_file() { return Ok(false); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() <= 1 { return Ok(false); }
+    }
+    // Windows uses the shared volume/file-id helper; checking every regular
+    // file there is conservative and does not depend on unstable std APIs.
+    let identity = crate::path_compare::file_identity(path)?;
+    if !identity.is_strong() {
+        return Err(std::io::Error::other("unverifiable file identity"));
+    }
+    let root = home.join("redaction");
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let mut pending = vec![root];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(dir) = pending.pop() {
+        if !visited.insert(std::fs::canonicalize(&dir)?) { continue; }
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let metadata = std::fs::metadata(&path)?;
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() {
+                let candidate = crate::path_compare::file_identity(&path)?;
+                if !candidate.is_strong() {
+                    return Err(std::io::Error::other("unverifiable redaction file identity"));
+                }
+                if candidate == identity { return Ok(true); }
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod credential_read_tests {
     use super::*;
+
+    #[test]
+    fn read_guard_blocks_every_redaction_file() {
+        let home = tempfile::tempdir().unwrap();
+        for rel in ["redaction", "redaction/keys/hr-a.key", "redaction/org/token.key",
+            "redaction/vault.db", "redaction/vault.db-wal", "redaction/vault.db-shm",
+            "redaction/vault.db-journal", "redaction/rotation.journal", "redaction/audit.jsonl",
+            "redaction/canaries.toml", "redaction/profiles/custom.toml", "redaction/future/file",
+            "Redaction/Keys/hr-a.key", "./redaction/./keys/hr-a.key",
+            "agents/hr-a/../../redaction/keys/hr-a.key", "redaction/keys/../audit.jsonl"] {
+            assert!(matches!(check_credential_read(&home.path().join(rel), home.path()),
+                GuardDecision::BlockedCredentialRead { .. }), "{rel}");
+        }
+        for rel in ["redaction-notes/x.md", "my-redaction/keys/hr-a.key",
+            "notes/redaction.md", "agents/hr-a/redaction/notes.md"] {
+            assert!(check_credential_read(&home.path().join(rel), home.path()).is_allowed(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn read_guard_refuses_odd_redaction_paths() {
+        let home = tempfile::tempdir().unwrap();
+        for path in [PathBuf::new(), PathBuf::from("./redaction/keys/hr-a.key"),
+            PathBuf::from("../redaction/vault.db"), PathBuf::from("~/.duduclaw/redaction/vault.db"),
+            home.path().join("notes\0.md")] {
+            assert!(matches!(check_credential_read(&path, home.path()),
+                GuardDecision::BlockedUnresolvablePath { .. }), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn powershell_refuses_private_paths_and_windows_spellings() {
+        let home = Path::new("C:/Users/Alice/.duduclaw");
+        for root in ["C:/Users/Alice/.duduclaw", r"c:\USERS\alice\.DuDuClAw",
+            "$env:USERPROFILE/.duduclaw", r"$env:USERPROFILE\.duduclaw",
+            "$HOME/.duduclaw", "~/.duduclaw", "$env:DUDUCLAW_HOME"] {
+            for target in ["redaction/keys/hr-a.key", "REDACTION/KEYS/hr-a.key",
+                r"redaction\keys\hr-a.key", "redaction/vault.db", "redaction/future/file",
+                "credentials/token", "secrets/key", "state/installation.key",
+                "agents/tester/SOUL.md", "agents/tester/CONTRACT.toml", "agents/tester/.mcp.json"] {
+                for verb in ["Get-Content", "Set-Content", "Copy-Item"] {
+                    let command = format!("{verb} '{root}/{target}'");
+                    assert!(!check_powershell_command_in(Some(&command), home, None).is_allowed(), "{command}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_resolves_windows_relative_paths_and_provider_prefixes() {
+        let home = Path::new("C:/Users/Alice/.duduclaw");
+        let cwd = Path::new("C:/Users/Alice/.duduclaw/agents/tester");
+        for target in [r"C:..\..\config.toml", r"\Users\Alice\.duduclaw\redaction\keys\a.key",
+            "/Users/Alice/.duduclaw/redaction/keys/a.key",
+            r"FileSystem::C:\Users\Alice\.duduclaw\notes.txt",
+            r"Microsoft.PowerShell.Core\FileSystem::C:\Users\Alice\.duduclaw\notes.txt",
+            r"fIlEsYsTeM::C:..\..\notes.txt",
+            r"mIcRoSoFt.PoWeRsHeLl.CoRe\fIlEsYsTeM::\Users\Alice\.duduclaw\notes.txt",
+            r"\\?\C:\Users\Alice\.duduclaw\redaction\vault.db"] {
+            let command = format!("Get-Content '{target}'");
+            assert!(!check_powershell_command_in(Some(&command), home, Some(cwd)).is_allowed(), "{command}");
+        }
+        for cwd in [None, Some(Path::new("D:/Projects")), Some(Path::new("/tmp"))] {
+            assert!(!check_powershell_command_in(Some("Get-Content C:relative"), home, cwd).is_allowed(), "{cwd:?}");
+        }
+        for cwd in [None, Some(Path::new("/tmp"))] {
+            for command in [r"Get-Content \Temp\out.txt",
+                "Get-Content /Temp/out.txt"] {
+                assert!(!check_powershell_command_in(Some(command), home, cwd).is_allowed(), "{command}, {cwd:?}");
+            }
+        }
+        for command in [r"Get-Content C:\Temp\out.txt", r"Get-ChildItem C:\Projects",
+            "Get-Content c:relative", r"Get-Content \Temp\out.txt",
+            r"Get-Content FileSystem::C:\Temp\out.txt", r"Get-ChildItem \\server\share\Projects"] {
+            assert!(check_powershell_command_in(Some(command), home, Some(Path::new("C:/Temp"))).is_allowed(), "{command}");
+        }
+        assert!(check_powershell_command_in(Some(r"Get-Content \Temp\out.txt"), home,
+            Some(Path::new("D:/Projects"))).is_allowed());
+    }
+
+    #[test]
+    fn powershell_refuses_ntfs_alternate_data_streams() {
+        let home = Path::new("C:/Users/Alice/.duduclaw");
+        for target in [".mcp.json::$DATA", "notes.txt:hidden", "vault.db:secret", "notes:hidden",
+            r"C:\Temp\.mcp.json::$DATA", r"C:\Temp\notes.txt:hidden",
+            r"C:\Temp\notes:hidden\..\out.txt", r"FileSystem::C:\Temp\notes.txt:hidden"] {
+            let command = format!("Get-Content '{target}'");
+            assert!(!check_powershell_command_in(Some(&command), home, Some(Path::new("C:/Temp"))).is_allowed(), "{command}");
+        }
+    }
+
+    #[test]
+    fn powershell_refuses_home_expansion_and_missing_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        for root in [home.path().display().to_string(), "$env:DUDUCLAW_HOME".into(),
+            "$env:USERPROFILE/.duduclaw".into(), "$HOME/.duduclaw".into(), "~/.duduclaw".into(),
+            "../..".into()] {
+            for suffix in ["*", "notes?.txt", "notes[12].txt", "$FILE", "`$FILE",
+                "$(Get-Variable FILE)", "@(Get-ChildItem)", "redact`ion/keys/a.key"] {
+                let command = format!("Get-Content \"{root}/{suffix}\"");
+                assert!(!check_powershell_command_in(Some(&command), home.path(), Some(&cwd)).is_allowed(), "{command}");
+            }
+        }
+        for root in [home.path().display().to_string(), "$env:DUDUCLAW_HOME".into()] {
+            for suffix in ["*", "?", "[$i]", "$(Get-Date)", "@(Get-Date)"] {
+                let command = format!("Get-Content {root}{suffix}");
+                assert!(!check_powershell_command_in(Some(&command), home.path(), None).is_allowed(), "{command}");
+            }
+        }
+        for command in [None, Some(""), Some("  "), Some("echo \"unterminated"), Some("echo \0")] {
+            assert!(!check_powershell_command_in(command, home.path(), None).is_allowed());
+        }
+        let spaced = home.path().join("home with spaces");
+        let command = format!("Get-Content '{}/*'", spaced.display());
+        assert!(!check_powershell_command_in(Some(&command), &spaced, None).is_allowed());
+    }
+
+    #[test]
+    fn powershell_allows_harmless_commands_and_unrelated_paths() {
+        let home = Path::new("C:/Users/Alice/.duduclaw");
+        for command in ["Write-Output 'hello world'", "Get-Date", "Get-Content C:/work/notes.txt",
+            "Get-ChildItem C:/work/*.rs", "Get-Content C:/Users/Alice/.duduclaw-other/notes.txt"] {
+            assert!(check_powershell_command_in(Some(command), home, None).is_allowed(), "{command}");
+        }
+        let native_home = tempfile::tempdir().unwrap();
+        let cwd = native_home.path().join("agents/tester");
+        for command in ["Write-Output 'hello world'", "Get-Date"] {
+            assert!(check_powershell_command_in(Some(command), native_home.path(), Some(&cwd)).is_allowed());
+        }
+        for command in ["Set-Content SOUL.md x", "Set-Content .mcp.json x", "Set-Content .claude/settings.json x"] {
+            assert!(!check_powershell_command_in(Some(command), home, None).is_allowed(), "{command}");
+        }
+    }
+
+    #[test]
+    fn bash_private_read_blocks_the_whole_redaction_tree() {
+        let home = tempfile::tempdir().unwrap();
+        for rel in ["redaction/keys/hr-a.key", "redaction/org/token.key",
+            "redaction/vault.db", "redaction/canaries.toml", "redaction/canaries",
+            "redaction/audit.jsonl", "redaction/vault.db-wal", "redaction/vault.db-shm",
+            "redaction/vault.db-journal", "redaction/rotation.journal", "redaction/profiles/custom.toml",
+            "redaction/future/file"] {
+            for spelling in [rel.to_string(), format!("./{rel}"), format!("../../{rel}"),
+                format!("~/.duduclaw/{rel}"), home.path().join(rel).display().to_string(),
+                rel.replace("redaction/", "redaction/./"),
+                rel.replace("redaction/", "redaction/notes/../"),
+                rel.to_ascii_uppercase().replace('/', "\\")] {
+                for command in [format!("cat '{spelling}'"), format!("echo \"{spelling}\""),
+                    format!("cp {spelling} notes.txt"), format!("cat<{spelling}")] {
+                    assert!(matches!(check_bash_private_read(&command, home.path()),
+                        GuardDecision::BlockedCredentialRead { .. }), "{command}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bash_private_read_refuses_home_expansion_tokens() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        for prefix in [home.path().display().to_string(), "~/.duduclaw".into(),
+            "$HOME/.duduclaw".into(), "${HOME}/.duduclaw".into(),
+            "${DUDUCLAW_HOME}".into(), "$DUDUCLAW_HOME".into(), "../..".into()] {
+            for suffix in ["redaction/key[s]/*.key", "redaction/vault.d[b]",
+                "{redaction,agents}/audit.jsonl", "redact?on/audit.jsonl", "redaction/$FILE",
+                "$DIR/file", "$(printf redaction)/audit.jsonl", "`printf redaction`/audit.jsonl",
+                "agents/*/notes.md"] {
+                let command = format!("od {prefix}/{suffix}");
+                assert!(!check_bash_private_read_in(&command, home.path(), Some(&cwd)).is_allowed(), "{command}");
+            }
+        }
+        for prefix in ["$DUDUCLAW_HOME", "${DUDUCLAW_HOME}", "$HOME/.duduclaw"] {
+            assert!(!check_bash_private_read_in(&format!("ls {prefix}"), home.path(), Some(&cwd)).is_allowed());
+        }
+        assert!(check_bash_private_read_in("ls /tmp/unrelated/*.rs", home.path(), Some(&cwd)).is_allowed());
+        assert!(check_bash_private_read_in("cat /tmp/unrelated/redaction/audit.jsonl", home.path(), Some(&cwd)).is_allowed());
+        let spaced_home = home.path().join("home with spaces");
+        assert!(!check_bash_private_read_in(
+            &format!("od '{}/redact?on/audit.jsonl'", spaced_home.display()),
+            &spaced_home, Some(&cwd)).is_allowed());
+    }
+
+    #[test]
+    fn native_read_allows_literal_tilde_inside_absolute_paths() {
+        let home = tempfile::tempdir().unwrap();
+        for rel in ["Documents/~$budget.xlsx", "~/redaction/audit.jsonl"] {
+            let path = home.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"fixture").unwrap();
+            assert!(check_credential_read(&path, home.path()).is_allowed(), "{path:?}");
+        }
+        assert!(!check_credential_read(Path::new("~/.duduclaw/redaction/audit.jsonl"), home.path()).is_allowed());
+    }
+
+    #[test]
+    fn native_read_refuses_redaction_hard_links_but_allows_unrelated_links() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("redaction/keys")).unwrap();
+        for rel in ["keys/secret.key", "audit.jsonl", "vault.db-wal", "rotation.journal"] {
+            let source = home.path().join("redaction").join(rel);
+            let alias = outside.path().join(source.file_name().unwrap());
+            std::fs::write(&source, b"fixture").unwrap();
+            std::fs::hard_link(&source, &alias).unwrap();
+            assert!(matches!(check_credential_read(&alias, home.path()),
+                GuardDecision::BlockedCredentialRead { .. }), "{alias:?}");
+        }
+        let source = outside.path().join("notes.md");
+        let alias = outside.path().join("notes-link.md");
+        std::fs::write(&source, b"fixture").unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        assert!(check_credential_read(&alias, home.path()).is_allowed());
+    }
+
+    #[test]
+    fn native_read_hard_link_check_fails_closed_on_unreadable_tree() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("notes.md");
+        let alias = home.path().join("notes-link.md");
+        std::fs::write(&source, b"fixture").unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        // A non-directory root deterministically makes the tree unreadable,
+        // including when tests run as root and chmod cannot deny access.
+        std::fs::write(home.path().join("redaction"), b"invalid tree").unwrap();
+        assert!(matches!(check_credential_read(&alias, home.path()),
+            GuardDecision::BlockedUnresolvablePath { .. }));
+    }
+
+    #[test]
+    fn bash_private_read_matches_components_not_substrings() {
+        let home = tempfile::tempdir().unwrap();
+        for command in ["cat redaction-notes/x.md", "cat redaction-notes/keys/hr-a.key",
+            "cat my-redaction/keys/hr-a.key", "echo 去識別化筆記"] {
+            assert!(check_bash_private_read(command, home.path()).is_allowed(), "{command}");
+        }
+        assert!(check_bash_private_read(
+            &format!("cat {}", home.path().join("redaction-notes/x.md").display()),
+            home.path(),
+        ).is_allowed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_read_guards_follow_symlinks_and_parent_after_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("redaction/keys")).unwrap();
+        std::fs::write(home.path().join("redaction/keys/hr-a.key"), b"fixture").unwrap();
+        std::fs::write(home.path().join("redaction/vault.db"), b"fixture").unwrap();
+        let alias = home.path().join("notes");
+        std::os::unix::fs::symlink(home.path().join("redaction/keys"), &alias).unwrap();
+        let file_alias = home.path().join("notes.txt");
+        std::os::unix::fs::symlink(home.path().join("redaction/vault.db"), &file_alias).unwrap();
+        for path in [alias.join("hr-a.key"), alias.join("./hr-a.key"),
+            alias.join("../vault.db"), file_alias] {
+            assert!(!check_credential_read(&path, home.path()).is_allowed(), "{path:?}");
+            assert!(!check_bash_private_read(&format!("cat '{}'", path.display()),
+                home.path()).is_allowed(), "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_read_guards_fail_closed_on_unresolvable_links() {
+        let home = tempfile::tempdir().unwrap();
+        let dangling = home.path().join("dangling");
+        std::os::unix::fs::symlink(home.path().join("missing"), &dangling).unwrap();
+        let looping = home.path().join("looping");
+        std::os::unix::fs::symlink(&looping, &looping).unwrap();
+        for path in [dangling, looping] {
+            assert!(matches!(check_credential_read(&path, home.path()),
+                GuardDecision::BlockedUnresolvablePath { .. }));
+            assert!(matches!(check_bash_private_read(&format!("cat '{}'", path.display()), home.path()),
+                GuardDecision::BlockedUnresolvablePath { .. }));
+            assert!(matches!(check_bash_private_read("echo hello", &path),
+                GuardDecision::BlockedUnresolvablePath { .. }));
+        }
+    }
 
     #[test]
     fn read_guard_blocks_only_credential_directory_components() {

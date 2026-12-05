@@ -131,3 +131,14 @@ async fn rate_limit_never_shortens_a_longer_cooldown() {
     let acc = accounts.iter().find(|a| a.id == "capped").unwrap();
     assert_eq!(acc.cooldown_until, Some(billing_until));
 }
+
+#[tokio::test]
+async fn utility_strict_pool_skips_cooldown_without_widening() {
+    let rotator = two_equal_priority_accounts().await;
+    rotator.on_rate_limited("capped").await;
+    let pool = vec!["capped".into(), "spare".into()];
+    assert_eq!(rotator.select_with_strict_pool_excluding(&pool, &[]).await.unwrap().id, "spare");
+    assert!(rotator.select_with_strict_pool_excluding(&["capped".into()], &[]).await.is_none());
+    assert!(rotator.select_with_strict_pool_excluding(&["missing".into()], &[]).await.is_none());
+    assert!(rotator.select_with_strict_pool_excluding(&pool, &["spare".into()]).await.is_none());
+}

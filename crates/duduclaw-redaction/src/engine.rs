@@ -25,6 +25,7 @@ use crate::ner::{InstallDirs, NerConfig};
 use crate::pipeline::ToolContext;
 use crate::rules::{Match, Rule, RuleKind, RuleSpec};
 use crate::rules::db_field;
+use crate::rules::field_name::FieldNameRule;
 use crate::rules::identity::IdentityRule;
 use crate::rules::json_path::JsonPathRule;
 use crate::rules::keyword::KeywordRule;
@@ -38,14 +39,14 @@ pub struct MatchedSpan {
     pub span: Match,
 }
 
-/// One node selected by a structured (JsonPath) rule.
+/// One node selected by a structured rule.
 #[derive(Debug, Clone)]
 pub struct StructuredHit {
     /// RFC-6901 pointer into the value that was resolved.
     pub pointer: String,
     /// The rule that selected it — carries category, restore scope and the
     /// `exclude_keys` the pipeline applies while descending.
-    pub rule: Arc<JsonPathRule>,
+    pub rule: Arc<dyn Rule>,
 }
 
 /// A collection of compiled rules with `apply()` that returns resolved
@@ -58,6 +59,7 @@ pub struct StructuredHit {
 pub struct RuleEngine {
     rules: Vec<Arc<dyn Rule>>,
     structured: Vec<Arc<JsonPathRule>>,
+    field_names: Vec<Arc<FieldNameRule>>,
 }
 
 /// Ambient resources some rule kinds need at compile time.
@@ -138,6 +140,7 @@ impl RuleEngine {
 
         let mut rules: Vec<Arc<dyn Rule>> = Vec::new();
         let mut structured: Vec<Arc<JsonPathRule>> = Vec::new();
+        let mut field_names = Vec::new();
         for spec in specs {
             // `enabled = false` parks a rule without deleting it — applied
             // here, before the kind match, so it holds for EVERY kind
@@ -170,6 +173,9 @@ impl RuleEngine {
                     };
                     let rule = IdentityRule::compile(spec, people_dir)?;
                     rules.push(Arc::new(rule));
+                }
+                RuleKind::FieldName { .. } => {
+                    field_names.push(Arc::new(FieldNameRule::compile(spec)?));
                 }
                 RuleKind::JsonPath { .. } => {
                     let rule = JsonPathRule::compile(spec)?;
@@ -224,12 +230,12 @@ impl RuleEngine {
         // claims a node first is deterministic.
         structured.sort_by_key(|r| std::cmp::Reverse(r.priority()));
 
-        Ok(RuleEngine { rules, structured })
+        Ok(RuleEngine { rules, structured, field_names })
     }
 
     /// Number of compiled rules (text + structured).
     pub fn rule_count(&self) -> usize {
-        self.rules.len() + self.structured.len()
+        self.rules.len() + self.structured.len() + self.field_names.len()
     }
 
     /// `(rule id, category)` pairs for every compiled rule — feeds the
@@ -245,12 +251,13 @@ impl RuleEngine {
                     .iter()
                     .map(|r| (r.id().to_string(), r.category().to_string())),
             )
+            .chain(self.field_names.iter().map(|r| (r.id().to_string(), r.category().to_string())))
             .collect()
     }
 
-    /// Number of compiled structured (JsonPath / db_field) rules.
+    /// Number of compiled structured (JsonPath / db_field / field_name) rules.
     pub fn structured_rule_count(&self) -> usize {
-        self.structured.len()
+        self.structured.len() + self.field_names.len()
     }
 
     /// Resolve every structured rule that applies to this tool call against
@@ -258,7 +265,8 @@ impl RuleEngine {
     ///
     /// Four gates, all of which must pass: the rule's `match_tool` glob, its
     /// `match_args` equality table, its `match_result` equality table, and the
-    /// source's category filter. Results come back in rule order (priority
+    /// source's category filter. Field-name rules use only the category
+    /// filter. Results come back in rule order (priority
     /// desc), and within a rule in path order — the pipeline relies on that
     /// being deterministic, because the first rule to claim a node is the one
     /// whose category the token carries.
@@ -295,6 +303,14 @@ impl RuleEngine {
                 });
             }
         }
+        for rule in &self.field_names {
+            if setting.allows_category(rule.category()) {
+                for pointer in rule.resolve_pointers(value) {
+                    hits.push(StructuredHit { pointer, rule: rule.clone() });
+                }
+            }
+        }
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.rule.priority()));
         hits
     }
 
@@ -304,24 +320,30 @@ impl RuleEngine {
     /// Pass a `source` so rules can opt out of certain sources (e.g.
     /// only system-prompt-aware rules fire on a `SystemPrompt` source
     /// with `selective` policy).
-    pub fn apply(&self, text: &str, source: &Source) -> Vec<MatchedSpan> {
-        resolve_overlaps(self.all_text_matches(text, source))
+    pub fn apply(&self, text: &str, source: &Source) -> Result<Vec<MatchedSpan>> {
+        Ok(resolve_overlaps(self.all_text_matches(text, source)?))
     }
 
     /// Return every text match before priority-based overlap resolution.
     /// Disclosure views must cover the union: dropping a lower-priority
     /// partial overlap can otherwise expose the rest of its sensitive value.
-    /// This has the same rule error semantics as `apply`; callers requiring
-    /// fail-closed NER must invoke the fallible NER runtime separately.
-    pub fn all_text_matches(&self, text: &str, source: &Source) -> Vec<MatchedSpan> {
-        let only_system_prompt_rules = matches!(source, Source::SystemPrompt { .. });
+    /// Scan failures are errors, never fabricated whole-input rule matches.
+    /// Disclosure callers must withhold the input on error.
+    /// Callers requiring fail-closed NER must invoke its runtime separately.
+    pub fn all_text_matches(&self, text: &str, source: &Source) -> Result<Vec<MatchedSpan>> {
+        self.all_text_matches_checked(text, source, &mut crate::rules::ScanBudget::default())
+    }
 
+    pub fn all_text_matches_checked(&self, text: &str, source: &Source,
+        budget: &mut crate::rules::ScanBudget) -> Result<Vec<MatchedSpan>>
+    {
+        let only_system_prompt_rules = matches!(source, Source::SystemPrompt { .. });
         let mut all: Vec<MatchedSpan> = Vec::new();
         for rule in &self.rules {
             if only_system_prompt_rules && !rule.apply_to_system_prompt() {
                 continue;
             }
-            for span in rule.match_text(text) {
+            for span in rule.match_text_checked(text, budget)? {
                 all.push(MatchedSpan {
                     rule: rule.clone(),
                     span,
@@ -329,7 +351,13 @@ impl RuleEngine {
             }
         }
 
-        all
+        Ok(all)
+    }
+
+    pub fn apply_checked(&self, text: &str, source: &Source,
+        budget: &mut crate::rules::ScanBudget) -> Result<Vec<MatchedSpan>>
+    {
+        Ok(resolve_overlaps(self.all_text_matches_checked(text, source, budget)?))
     }
 }
 
@@ -379,18 +407,29 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex { pattern: pattern.into() },
         }
+    }
+
+    #[test]
+    fn scan_exhaustion_returns_error_without_fabricated_spans() {
+        let engine = RuleEngine::from_specs(vec![rspec("small", "a", 50)]).unwrap();
+        let source = Source::ToolResult { tool_name: "test".into() };
+        let text = format!("前{}後", "a".repeat(4097));
+        assert!(engine.apply(&text, &source).is_err());
+        assert!(engine.all_text_matches(&text, &source).is_err());
     }
 
     #[test]
     fn raw_text_matches_keep_partial_overlaps_without_changing_apply() {
         let engine=RuleEngine::from_specs(vec![rspec("email",r"[a-z]+@[a-z]+\.[a-z]+",50),rspec("partial","@",200)]).unwrap();
         let source=Source::ToolResult{tool_name:"test".into()};
-        let raw=engine.all_text_matches("alice@example.com",&source);
+        let raw=engine.all_text_matches("alice@example.com",&source).unwrap();
         assert_eq!(raw.len(),2);
         assert!(raw.iter().any(|m|m.span.start==0&&m.span.end==17));
-        let resolved=engine.apply("alice@example.com",&source);
+        let resolved=engine.apply("alice@example.com",&source).unwrap();
         assert_eq!(resolved.len(),1);
         assert_eq!(resolved[0].rule.id(),"partial");
     }
@@ -404,6 +443,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Ner {
                 labels: Vec::new(),
                 min_chars: None,
@@ -479,7 +520,7 @@ mod tests {
         let hits = engine.apply(
             "contact alice@acme.com or 0912345678",
             &Source::ToolResult { tool_name: "x".into() },
-        );
+        ).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].span.original, "alice@acme.com");
         assert_eq!(hits[1].span.original, "0912345678");
@@ -493,7 +534,7 @@ mod tests {
             rspec("tw_id", r"[A-Z][12]\d{8}", 100),
         ])
         .unwrap();
-        let hits = engine.apply("A123456789", &Source::ToolResult { tool_name: "x".into() });
+        let hits = engine.apply("A123456789", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule.id(), "tw_id");
     }
@@ -504,7 +545,7 @@ mod tests {
             rspec("digits", r"\d{4}", 50),
         ])
         .unwrap();
-        let hits = engine.apply("1234 abcd 5678", &Source::ToolResult { tool_name: "x".into() });
+        let hits = engine.apply("1234 abcd 5678", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert_eq!(hits.len(), 2);
     }
 
@@ -515,7 +556,7 @@ mod tests {
             rspec("b", r"bar", 50),
         ])
         .unwrap();
-        let hits = engine.apply("bar foo bar", &Source::ToolResult { tool_name: "x".into() });
+        let hits = engine.apply("bar foo bar", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         let starts: Vec<usize> = hits.iter().map(|m| m.span.start).collect();
         let mut sorted = starts.clone();
         sorted.sort();
@@ -530,11 +571,11 @@ mod tests {
 
         let engine = RuleEngine::from_specs(vec![opted_in, opted_out]).unwrap();
 
-        let prompt_hits = engine.apply("X", &Source::SystemPrompt { component: "soul".into() });
+        let prompt_hits = engine.apply("X", &Source::SystemPrompt { component: "soul".into() }).unwrap();
         assert_eq!(prompt_hits.len(), 1);
         assert_eq!(prompt_hits[0].rule.id(), "opt_in");
 
-        let tool_hits = engine.apply("X", &Source::ToolResult { tool_name: "x".into() });
+        let tool_hits = engine.apply("X", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert_eq!(tool_hits.len(), 1);
         // tool-source: which one wins is deterministic by id ordering
     }
@@ -551,11 +592,11 @@ mod tests {
         assert_eq!(engine.rule_count(), 1, "duplicate id must compile to one rule");
 
         // The surviving rule matches "bar", not "foo".
-        let hits_bar = engine.apply("bar", &Source::ToolResult { tool_name: "x".into() });
+        let hits_bar = engine.apply("bar", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert_eq!(hits_bar.len(), 1);
         assert_eq!(hits_bar[0].rule.priority(), 100);
 
-        let hits_foo = engine.apply("foo", &Source::ToolResult { tool_name: "x".into() });
+        let hits_foo = engine.apply("foo", &Source::ToolResult { tool_name: "x".into() }).unwrap();
         assert!(hits_foo.is_empty(), "overridden rule must no longer fire");
     }
 
@@ -568,6 +609,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Identity { source: source.into() },
         }
     }
@@ -615,7 +658,7 @@ mod tests {
         let hits = engine.apply(
             "Ruby Lin called",
             &Source::ToolResult { tool_name: "x".into() },
-        );
+        ).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].span.original, "Ruby Lin");
     }
@@ -647,6 +690,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: paths.iter().map(|s| s.to_string()).collect(),
                 match_tool: tool.map(|s| s.to_string()),
@@ -666,7 +711,7 @@ mod tests {
         // It must not participate in the text path.
         assert!(
             engine
-                .apply("name is Alice", &Source::ToolResult { tool_name: "x".into() })
+                .apply("name is Alice", &Source::ToolResult { tool_name: "x".into() }).unwrap()
                 .is_empty()
         );
         assert_eq!(engine.rule_catalogue(), vec![("field".into(), "DB_FIELD".into())]);
@@ -691,6 +736,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: Some("odoo".into()),
                 connector: None,
@@ -719,6 +766,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: Some("sqlserver".into()),
                 connector: None,
@@ -805,6 +854,8 @@ mod tests {
             cross_session_stable: true,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Keyword {
                 values: vec!["Amazon".into()],
                 case_sensitive: false,
@@ -825,7 +876,7 @@ mod tests {
         let hits = engine.apply(
             "contact alice@acme.com",
             &Source::ToolResult { tool_name: "x".into() },
-        );
+        ).unwrap();
         assert!(hits.is_empty(), "a disabled rule must never fire");
     }
 
@@ -848,6 +899,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: false,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Keyword {
                 values: vec!["Amazon".into()],
                 case_sensitive: false,
@@ -869,6 +922,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: false,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Identity { source: String::new() },
         };
         assert_eq!(RuleEngine::from_specs(vec![spec]).unwrap().rule_count(), 0);
@@ -884,6 +939,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: false,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: Some("odoo".into()),
                 connector: None,

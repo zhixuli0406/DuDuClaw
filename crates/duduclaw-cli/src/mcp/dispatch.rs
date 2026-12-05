@@ -127,6 +127,7 @@ pub(crate) async fn handle_tools_call(
             | "tasks_update"
             | "tasks_claim"
             | "tasks_renew"
+            | "goal_ask"
             | "tasks_complete"
             | "tasks_block"
             | "responsibility_followup"
@@ -491,6 +492,9 @@ impl GatewayHandler<'_> {
         let Self { id, home_dir, http, memory, default_agent, odoo, ns_ctx, daily_quota,
             caller_client_id, caller_is_admin, wiki_agent, record_actor, google_caller,
             acting_for_target, personal_protected } = *self;
+        let execution_arguments = crate::mcp_redaction::execution_arguments(tool_name, arguments).await
+            .map_err(|message| jsonrpc_error(id, -32003, message))?;
+        let arguments = execution_arguments.as_ref().unwrap_or(arguments);
         Ok(match tool_name {
         "send_message" => handle_send_message(&arguments, home_dir, http, default_agent).await,
         "web_search" => handle_web_search(&arguments, http).await,
@@ -807,6 +811,7 @@ impl GatewayHandler<'_> {
         "tasks_update" => handle_tasks_update(&arguments, home_dir, record_actor).await,
         "tasks_claim" => handle_tasks_claim(&arguments, home_dir, record_actor).await,
         "tasks_renew" => handle_tasks_renew(&arguments, home_dir, default_agent).await,
+        "goal_ask" => goal_ask::handle(&arguments, home_dir, record_actor).await,
         "tasks_complete" => handle_tasks_complete(&arguments, home_dir, record_actor).await,
         "tasks_block" => handle_tasks_block(&arguments, home_dir, record_actor).await,
         // P2-A continuous responsibilities (employee side)

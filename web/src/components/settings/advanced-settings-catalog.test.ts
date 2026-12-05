@@ -8,6 +8,7 @@ describe('advanced settings search', () => {
   it.each([['en', en], ['zh-TW', zh], ['ja-JP', ja]] as const)('searches translated names and descriptions in %s', (_locale, messages) => {
     expect(filterAdvancedSettings(messages['settings.knowledgeSearch'], messages).map((entry) => entry.id)).toContain('knowledgeSearch');
     expect(filterAdvancedSettings(messages['settings.knowledgeSearch.desc'], messages).map((entry) => entry.id)).toContain('knowledgeSearch');
+    expect(filterAdvancedSettings(messages['orgChartSettings.scope'], messages).map(entry => entry.id)).toContain('orgChart');
     for (const entry of ADVANCED_SETTINGS) {
       expect(Object.hasOwn(messages, entry.title)).toBe(true);
       expect(Object.hasOwn(messages, entry.description)).toBe(true);

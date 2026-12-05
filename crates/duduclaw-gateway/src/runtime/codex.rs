@@ -1156,6 +1156,8 @@ tokio::task_local! { static CODEX_IDLE_TIMEOUT: u64; }
 
 #[derive(Default)]
 struct CodexOutput {
+    reasoning: Option<crate::thinking::Recorder>,
+    reasoning_tokens: Option<u64>,
     idle: Option<crate::work_outcome::IdleWatch>,
     terminal_at: Option<tokio::time::Instant>,
     stdout: Vec<u8>,
@@ -1174,6 +1176,53 @@ struct CodexOutput {
 }
 
 impl CodexOutput {
+    /// Observe only known process-event shapes; answer parsing stays separate.
+    fn process_event(&mut self, event: &CodexEvent) {
+        use crate::channel_reply::{StepEvent, StepPhase};
+        if event.event_type == "turn.completed" {
+            if let Some(tokens) = event.extra.pointer("/usage/reasoning_output_tokens")
+                .and_then(serde_json::Value::as_u64)
+            {
+                self.reasoning_tokens = Some(tokens);
+            }
+            return;
+        }
+        let Some(item) = event.extra.get("item") else { return; };
+        let kind = item.get("type").and_then(serde_json::Value::as_str);
+        match (event.event_type.as_str(), kind) {
+            ("item.completed", Some("agent_message"))
+                if item.get("phase").and_then(serde_json::Value::as_str) == Some("commentary")
+                    || item.get("channel").and_then(serde_json::Value::as_str) == Some("analysis") =>
+            {
+                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    // 174-P3 owns this outbound gate; never forward raw narration.
+                    crate::thinking::emit_narration(text, "codex");
+                }
+            }
+            ("item.completed", Some("reasoning")) => {
+                let text = item.get("text").and_then(serde_json::Value::as_str).unwrap_or_default();
+                crate::thinking::producers::report_codex_reasoning(
+                    text, self.reasoning.get_or_insert_with(|| crate::thinking::Recorder::new("codex")),
+                );
+            }
+            ("item.started" | "item.completed" | "item.failed", Some("command_execution")) => {
+                let phase = if event.event_type == "item.started" { StepPhase::Start } else { StepPhase::End };
+                let summary = if phase == StepPhase::Start {
+                    item.get("command").and_then(serde_json::Value::as_str)
+                        .map(str::trim).filter(|command| !command.is_empty())
+                        .and_then(crate::channel_reply::bounded_step_summary)
+                } else { None };
+                crate::thinking::emit_step(StepEvent {
+                    phase, tool: "shell".to_string(), summary, depth: 0,
+                    ts_ms: crate::thinking::now_ms(),
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn stdout_bytes(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             if self.dropping_line {
@@ -1206,6 +1255,7 @@ impl CodexOutput {
         // retention cap. In particular, final usage must not disappear merely
         // because earlier tool output consumed the raw-log budget.
         if let Ok(event) = serde_json::from_str::<CodexEvent>(&line) {
+            self.process_event(&event);
             if event.event_type == "turn.completed" && self.terminal_at.is_none() {
                 self.terminal_at = Some(tokio::time::Instant::now());
             }
@@ -1303,6 +1353,23 @@ async fn collect_codex_output_bound(
     binding: Option<duduclaw_core::run_credential::SpawnBinding>,
 ) -> Result<CodexOutput, String> {
     if let Some(root) = work_root { root.reverify()?; }
+    #[cfg(test)]
+    if tests::UTILITY_PROMPT_CAPTURE.try_with(|_| ()).is_ok() {
+        assert!(crate::runtime_dispatch::in_utility_call());
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|arg| arg == "-"), "utility prompt must use stdin");
+        assert!(args.iter().any(|arg| arg == "features.multi_agent=false"), "real utility profile");
+        let stdin = std::str::from_utf8(input.expect("utility_stdin_payload output")).unwrap();
+        let event = serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":stdin}});
+        let mut output = CodexOutput::default();
+        output.stdout_bytes(event.to_string().as_bytes());
+        output.finish_line();
+        // An assistant item alone is partial output. Model the terminal event
+        // too, so the real collector recognizes a completed utility turn.
+        output.stdout_bytes(b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}\n");
+        return Ok(output);
+    }
+
     #[cfg(test)]
     if let Ok(capture) = tests::COMMAND_CAPTURE.try_with(std::sync::Arc::clone) {
         // RM-204: also what the process would have read on stdin and the
@@ -1490,6 +1557,10 @@ pub(crate) mod owned_home;
 /// read exposure needs a credential broker (the token outside every
 /// employee-readable path), which this change does not add.
 fn prepare_owned_codex_home(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    #[cfg(test)]
+    if tests::UTILITY_PROMPT_CAPTURE.try_with(|_| ()).is_ok() {
+        return prepare_owned_codex_home_with_auth(root, None);
+    }
     let host = owned_home::host_codex_home();
     prepare_owned_codex_home_with_auth(root, host.as_deref())
 }
@@ -1695,9 +1766,9 @@ impl AgentRuntime for CodexRuntime {
         "codex"
     }
 
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        prompt: &str,
+        prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         // Check unmanaged layers before preparing files or collecting output.
@@ -1941,11 +2012,7 @@ impl AgentRuntime for CodexRuntime {
         // such conflict). An override only moves `--cd` now.
 
         // Prepend conversation history to prompt (Codex exec has no native multi-turn)
-        let augmented_prompt = if context.conversation_history.is_empty() {
-            prompt.to_string()
-        } else {
-            super::format_history_as_prompt(&context.conversation_history, prompt)
-        };
+        let augmented_prompt = super::format_history_as_prompt(&context.conversation_history, prompt);
 
         // RM-204: `-` makes `codex exec` read the prompt from stdin, byte-exact
         // (history + recap + message can exceed the Linux 128 KiB
@@ -2018,6 +2085,9 @@ async fn execute_codex_command_with_input(
     // environment and its default KEY/SECRET/TOKEN exclusions intact.
     cmd.args(["-c", "shell_environment_policy.inherit=\"all\""]);
     let idle = crate::runtime_config::idle_timeout_secs(&context.home_dir, context.agent_dir.as_deref());
+    // Codex's native command_execution surface has a fixed display identity;
+    // item.name and other model-produced fields can never add tools here.
+    crate::thinking::set_step_tools(["shell"]);
     let output = CODEX_IDLE_TIMEOUT.scope(idle, collect_codex_output_bound(
         cmd, std::time::Duration::from_secs(timeout_secs), input, work_root, Some(_run_identity.spawn_binding()),
     )).await?;
@@ -2035,7 +2105,6 @@ async fn execute_codex_command_with_input(
     }
 
     // Parse JSONL output
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let mut response = RuntimeResponse {
         partial_timeout_secs: (output.status.is_none() && output.terminal_at.is_none()).then_some(timeout_secs),
         content: output.content.clone(),
@@ -2046,10 +2115,13 @@ async fn execute_codex_command_with_input(
         runtime_name: "codex".to_string(),
     };
     super::extend_native_tool_events(super::native_tool_events_from_chunks(&output.chunks));
-    // Thinking display: `reasoning` items and reasoning tokens, reported
-    // after the run (no-op outside a reply turn).
+    // Reasoning blocks were emitted as their lines arrived. Only supplement
+    // usage here, including usage beyond the retained stdout budget.
     crate::thinking::producers::report_codex(
-        &crate::thinking::producers::parse_codex_thinking(&stdout),
+        &crate::thinking::producers::CodexThinking {
+            reasoning_tokens: output.reasoning_tokens,
+            ..Default::default()
+        },
         &mut crate::thinking::Recorder::new("codex"),
     );
 
@@ -2083,6 +2155,10 @@ async fn execute_codex_command_with_input(
 #[cfg(test)]
 #[path = "codex_timeout_usage_tests.rs"]
 mod timeout_usage_tests;
+
+#[cfg(test)]
+#[path = "codex_process_tests.rs"]
+mod process_tests;
 
 impl CodexRuntime {
     /// Execute and return chunks. Codex CLI does not support true streaming,
@@ -2311,6 +2387,7 @@ pub(crate) mod tests {
     }
     tokio::task_local! {
         pub(super) static COLLECT_PROBE: CollectProbe;
+        pub(super) static UTILITY_PROMPT_CAPTURE: ();
         pub(crate) static COMMAND_CAPTURE: std::sync::Arc<std::sync::Mutex<Option<tokio::process::Command>>>;
         /// Only read inside a [`COMMAND_CAPTURE`] scope.
         pub(crate) static INPUT_CAPTURE: std::sync::Arc<std::sync::Mutex<InputCapture>>;
@@ -2513,6 +2590,17 @@ pub(crate) mod tests {
         assert_eq!(duduclaw_core::execution_gate::local_command_roundtrip(command).await.unwrap(), before);
     }
 
+    pub(crate) fn utility_fixture_runtime() -> Box<dyn AgentRuntime> {
+        Box::new(CodexRuntime { codex_path: "/nonexistent/codex-utility-prompt-fixture".into() })
+    }
+
+    /// Observe the real utility branch, including utility_stdin_payload and
+    /// command preparation. Stop only at the existing subprocess boundary.
+    pub(crate) async fn capture_utility_dispatch<F>(call: F) -> Result<String, String>
+    where F: std::future::Future<Output = Result<String, String>> {
+        UTILITY_PROMPT_CAPTURE.scope((), MCP_CONFIG_TEST_PATHS.scope(vec![], call)).await
+    }
+
     /// Run the real conversational Codex path up to the spawn and return the
     /// captured argv, stdin and owned-home instructions.
     pub(crate) async fn capture_conversation(context: &RuntimeContext, prompt: &str)
@@ -2593,8 +2681,8 @@ pub(crate) mod tests {
         context.system_prompt = format!("{}{tail}", "基本提示 ".repeat(12_000));
         assert!(context.system_prompt.len() > 128 * 1024);
         context.conversation_history = vec![
-            crate::runtime::ConversationTurn { role: "user".into(), content: "第一輪 TURN1-USER".into() },
-            crate::runtime::ConversationTurn { role: "assistant".into(), content: "TURN1-REPLY".into() },
+            crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: "第一輪 TURN1-USER".into() },
+            crate::runtime::ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "TURN1-REPLY".into() },
         ];
         let message = format!("-starts-with-dash {}", "長訊息".repeat(50_000));
         let (args, input) = capture_conversation(&context, &message).await;

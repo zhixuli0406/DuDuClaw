@@ -34,6 +34,22 @@ const MAX_SOCKET_NEW_SESSIONS: usize = 256;
 static WEBCHAT_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_TOTAL_WEBCHAT_CONNECTIONS));
 
+/// Closed set of host-issued conversation card kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardKind {
+    Approval,
+    Task,
+}
+
+/// Reference metadata only. Readers must fetch content through an authorized RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardRef {
+    pub kind: CardKind,
+    pub id: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
 /// WebSocket message envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -142,6 +158,8 @@ pub enum ChatMessage {
     /// - `ts`: unix epoch milliseconds.
     #[serde(rename = "step")]
     Step {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
         phase: String,
         tool: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +191,8 @@ pub enum ChatMessage {
     ///   for that block (later blocks of the turn arrive as `redacted` too).
     #[serde(rename = "thinking")]
     Thinking {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
         phase: String,
         block: String,
         kind: String,
@@ -193,9 +213,30 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conv: Option<String>,
     },
+    /// Server → Client: gated between-tool explanation. Dashboard-only.
+    #[serde(rename = "narration")]
+    Narration {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        withheld: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        ts: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv: Option<String>,
+    },
+    /// Server → Client: a host-issued card for the originating conversation.
+    #[serde(rename = "card")]
+    Card { conv: String, card: CardRef },
     /// Server → Client: assistant finished responding.
     #[serde(rename = "assistant_done")]
     AssistantDone {
+        /// Viewer-filtered timeline reconciliation, recorded before progress queue loss.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process: Option<serde_json::Value>,
         content: String,
         tokens_used: u32,
         /// Conversation nonce this reply belongs to (echoed from the originating
@@ -242,6 +283,10 @@ pub enum ChatMessage {
         /// dashboard can show a card that links to it. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<serde_json::Value>,
+        /// All references issued this turn, including cards already decided.
+        /// No card content or state is carried on this wire surface.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cards: Option<Vec<CardRef>>,
     },
     /// Server → Client: error occurred.
     #[serde(rename = "error")]
@@ -325,6 +370,7 @@ impl ChatMessage {
 pub(crate) mod ag_ui;
 mod liveness;
 mod turns;
+pub(crate) use turns::timeline;
 #[cfg(test)]
 pub(crate) use turns::entry_gate_all_helpers;
 
@@ -442,6 +488,7 @@ pub(crate) fn thinking_frame(
         return None;
     }
     Some(ChatMessage::Thinking {
+        seq: None,
         phase: ev.phase.as_str().to_string(),
         block: ev.block_id,
         kind: ev.kind.as_str().to_string(),
@@ -453,6 +500,20 @@ pub(crate) fn thinking_frame(
         truncated: ev.truncated,
         raw_needs_redaction: ev.raw_needs_redaction,
         conv,
+    })
+}
+
+/// Like thinking, narration is never sent to public-widget visitors.
+pub(crate) fn narration_frame(
+    ev: crate::channel_reply::NarrationEvent,
+    seq: Option<u64>,
+    conv: Option<String>,
+    widget_visitor: bool,
+) -> Option<ChatMessage> {
+    if widget_visitor { return None; }
+    Some(ChatMessage::Narration {
+        seq, id: ev.id, text: if ev.withheld { None } else { ev.text },
+        withheld: ev.withheld, truncated: ev.truncated, ts: ev.ts_ms, conv,
     })
 }
 
@@ -1923,6 +1984,14 @@ fn compose_session_id(base: &str, agent: Option<&str>, conv_nonce: Option<&str>)
     composed
 }
 
+/// A fresh dashboard conversation, owned by the same identity as socket sessions.
+pub(crate) fn continued_session_id(user: &str, agent: &str) -> String {
+    compose_session_id(
+        &format!("webchat:webchat:{}:cont-{}", webchat_owner_tag(user), uuid::Uuid::new_v4()),
+        Some(agent), None,
+    )
+}
+
 /// Validate the complete batch before creating any file. Save failures roll back
 /// only files created by this batch; the durable quota reservation stays charged.
 async fn save_webchat_attachments(
@@ -1960,6 +2029,19 @@ mod resume_ownership_tests {
         assert_eq!(webchat_owner_tag("user-abc"), webchat_owner_tag("user-abc"));
         assert_ne!(webchat_owner_tag("user-abc"), webchat_owner_tag("user-xyz"));
         assert_eq!(webchat_owner_tag("user-abc").len(), 12);
+    }
+
+    #[test]
+    fn owner_continued_session_is_resumable_unique_and_agent_scoped() {
+        let first = continued_session_id("同仁🐾", "sales");
+        let second = continued_session_id("同仁🐾", "sales");
+        assert_ne!(first, second);
+        assert!(owns_webchat_session(&first, &webchat_owner_tag("同仁🐾")));
+        assert!(!owns_webchat_session(&first, &webchat_owner_tag("別人")));
+        assert!(first.ends_with("#agent:sales"));
+        let base = first.strip_suffix("#agent:sales").unwrap();
+        let nonce = base.strip_prefix(&format!("webchat:webchat:{}:cont-", webchat_owner_tag("同仁🐾"))).unwrap();
+        assert!(uuid::Uuid::parse_str(nonce).is_ok());
     }
 
     /// The tag must not carry the account identifier: session ids reach the
@@ -2335,6 +2417,60 @@ mod tests {
     }
 
     #[test]
+    fn narration_frame_shape_widget_filter_and_optional_timeline_fields() {
+        use crate::channel_reply::NarrationEvent;
+        let mut event = NarrationEvent {
+            id: "n2".into(), text: Some("我先列出資料夾裡的檔案。".into()),
+            withheld: false, truncated: false, source: "claude_cli", ts_ms: 1_764_660_000_123,
+        };
+        let frame = narration_frame(event.clone(), Some(7), Some("c1".into()), false).unwrap();
+        let json = serde_json::to_value(frame).unwrap();
+        assert_eq!(json, serde_json::json!({
+            "type":"narration", "seq":7, "id":"n2", "text":"我先列出資料夾裡的檔案。",
+            "withheld":false, "ts":1_764_660_000_123u64, "conv":"c1",
+        }));
+        assert!(narration_frame(event.clone(), Some(7), None, true).is_none());
+        event.text = None;
+        event.truncated = true;
+        let truncated = serde_json::to_value(narration_frame(event.clone(), Some(8), None, false).unwrap()).unwrap();
+        assert_eq!(truncated, serde_json::json!({
+            "type":"narration", "seq":8, "id":"n2", "withheld":false,
+            "truncated":true, "ts":1_764_660_000_123u64,
+        }));
+        event.text = Some("must be hidden".into());
+        event.truncated = false;
+        event.withheld = true;
+        let withheld = serde_json::to_value(narration_frame(event, None, None, false).unwrap()).unwrap();
+        assert_eq!(withheld, serde_json::json!({
+            "type":"narration", "id":"n2", "withheld":true, "ts":1_764_660_000_123u64,
+        }));
+        for wire in [
+            serde_json::json!({"type":"step", "phase":"start", "tool":"Read", "depth":0, "ts":1}),
+            serde_json::json!({"type":"thinking", "phase":"start", "block":"t0", "kind":"summary"}),
+            serde_json::json!({"type":"assistant_done", "content":"done", "tokens_used":0}),
+        ] {
+            let legacy: ChatMessage = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
+        }
+        let step = ChatMessage::Step {
+            seq: Some(8), phase: "start".into(), tool: "Bash".into(),
+            summary: Some("ls -la".into()), depth: 0, ts: 1_764_660_000_140,
+            conv: Some("c1".into()),
+        };
+        assert_eq!(serde_json::to_value(step).unwrap(), serde_json::json!({
+            "type":"step", "seq":8, "phase":"start", "tool":"Bash", "summary":"ls -la",
+            "depth":0, "ts":1_764_660_000_140u64, "conv":"c1",
+        }));
+        let mut thinking = thinking_frame(crate::thinking::ThinkingEvent::new(
+            "t3", crate::thinking::ThinkingPhase::Start, crate::thinking::ThinkingKind::Summary, "test",
+        ), None, false).unwrap();
+        if let ChatMessage::Thinking { seq, .. } = &mut thinking { *seq = Some(9); }
+        assert_eq!(serde_json::to_value(thinking).unwrap(), serde_json::json!({
+            "type":"thinking", "seq":9, "phase":"start", "block":"t3", "kind":"summary",
+        }));
+    }
+
+    #[test]
     fn thinking_frame_shape_and_widget_visitors_get_nothing() {
         use crate::thinking::{ThinkingEvent, ThinkingKind, ThinkingPhase};
         let ev = ThinkingEvent {
@@ -2378,10 +2514,67 @@ mod tests {
     }
 
     #[test]
+    fn card_frame_carries_only_kind_and_id() {
+        for kind in [CardKind::Approval, CardKind::Task] {
+            let card = CardRef {
+                kind,
+                id: "card-1".into(),
+                at: "2026-12-02T08:00:00Z".parse().unwrap(),
+            };
+            let frame = ChatMessage::Card { conv: "c-42".into(), card: card.clone() };
+            let value = serde_json::to_value(&frame).unwrap();
+            // The timestamp is reference metadata, never a content snapshot.
+            assert_eq!(value, serde_json::json!({
+                "type": "card", "conv": "c-42",
+                "card": { "kind": card.kind, "id": "card-1", "at": "2026-12-02T08:00:00Z" },
+            }));
+            let decoded: ChatMessage = serde_json::from_value(value).unwrap();
+            assert!(matches!(decoded, ChatMessage::Card { conv, card: actual }
+                if conv == "c-42" && actual == card));
+        }
+        assert!(serde_json::from_value::<CardRef>(serde_json::json!({
+            "kind": "unknown", "id": "card-1", "at": "2026-12-02T08:00:00Z",
+        })).is_err());
+    }
+
+    #[test]
+    fn assistant_done_cards_optional() {
+        // Older servers omit cards, and older readers ignore the new field.
+        let legacy = serde_json::json!({
+            "type": "assistant_done", "content": "done", "tokens_used": 0,
+            "task": { "id": "task-1", "agent": "finance" },
+        });
+        let mut done: ChatMessage = serde_json::from_value(legacy.clone()).unwrap();
+        let without = serde_json::to_value(&done).unwrap();
+        assert!(without.get("cards").is_none());
+        assert_eq!(without["task"], legacy["task"]);
+        if let ChatMessage::AssistantDone { cards, .. } = &mut done {
+            *cards = Some(vec![CardRef {
+                kind: CardKind::Task,
+                id: "task-1".into(),
+                at: "2026-12-02T08:00:00Z".parse().unwrap(),
+            }]);
+        } else {
+            panic!("expected assistant_done");
+        }
+        let value = serde_json::to_value(&done).unwrap();
+        assert_eq!(value["cards"], serde_json::json!([
+            { "kind": "task", "id": "task-1", "at": "2026-12-02T08:00:00Z" },
+        ]));
+        #[derive(Deserialize)]
+        struct LegacyDone { content: String, tokens_used: u32, task: Option<serde_json::Value> }
+        let old: LegacyDone = serde_json::from_value(value).unwrap();
+        assert_eq!(old.content, "done");
+        assert_eq!(old.tokens_used, 0);
+        assert_eq!(old.task, Some(legacy["task"].clone()));
+    }
+
+    #[test]
     fn assistant_done_echoes_conv_and_skips_when_absent() {
         // With a nonce, the wire carries `conv` so the browser can attribute the
         // reply to the originating conversation.
         let with = ChatMessage::AssistantDone {
+            process: None,
             content: "done".into(),
             tokens_used: 3,
             conv: Some("c-42".into()),
@@ -2396,6 +2589,7 @@ mod tests {
                 kinds: vec!["summary".into()],
             }),
             task: None,
+            cards: None,
         };
         let json = serde_json::to_string(&with).expect("serialize");
         assert!(
@@ -2417,6 +2611,7 @@ mod tests {
 
         // Without a nonce, `conv` is omitted entirely (old-client compatible).
         let without = ChatMessage::AssistantDone {
+            process: None,
             content: "done".into(),
             tokens_used: 3,
             conv: None,
@@ -2427,6 +2622,7 @@ mod tests {
             citations: None,
             thinking: None,
             task: None,
+            cards: None,
         };
         let json = serde_json::to_string(&without).expect("serialize");
         assert!(
@@ -2454,6 +2650,7 @@ mod tests {
     #[test]
     fn assistant_done_carries_knowledge_citations() {
         let done = ChatMessage::AssistantDone {
+            process: None,
             content: "滿一年給七日[1]".into(),
             tokens_used: 3,
             conv: None,
@@ -2471,6 +2668,7 @@ mod tests {
             }]),
             thinking: None,
             task: None,
+            cards: None,
         };
         let v: serde_json::Value = serde_json::to_value(&done).expect("serialize");
         assert_eq!(v["type"], "assistant_done");
@@ -2489,6 +2687,7 @@ mod tests {
             "payload": { "action": "restart" },
         });
         let done = ChatMessage::AssistantDone {
+            process: None,
             content: "「電源操作（重開機／關機）」會變更這台機器的狀態，請先確認：要執行嗎？"
                 .into(),
             tokens_used: 12,
@@ -2500,6 +2699,7 @@ mod tests {
             citations: None,
             thinking: None,
             task: None,
+            cards: None,
         };
         let json = serde_json::to_string(&done).expect("serialize");
         assert!(

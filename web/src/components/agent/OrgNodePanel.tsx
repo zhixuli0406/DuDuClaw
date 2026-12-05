@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { useIntl } from 'react-intl';
 import { ArrowRight, Pause, Play } from 'lucide-react';
-import type { AgentDetail } from '@/lib/api';
+import type { AgentDetail, OrgChartAgent } from '@/lib/api';
 import { ActorAvatar, Badge, Button, CrossLink, type ActorStatus } from '@/components/mds';
 
 /** Lifecycle → ActorAvatar availability dot. */
@@ -29,14 +29,17 @@ export function OrgNodePanel({
   onPause,
   onResume,
   placement,
+  readOnly = false,
 }: {
-  agent: AgentDetail;
-  onOpenDetail: () => void;
-  onEdit: () => void;
-  onPause: () => void;
-  onResume: () => void;
+  agent: AgentDetail | OrgChartAgent;
+  onOpenDetail?: () => void;
+  onEdit?: () => void;
+  onPause?: () => void;
+  onResume?: () => void;
   /** RM-027 — the 「調整位置」 editor, shown between the facts and the actions. */
   placement?: ReactNode;
+  /** Directory-only cards expose no edit or lifecycle controls. */
+  readOnly?: boolean;
 }) {
   const intl = useIntl();
   const active = agent.status === 'active';
@@ -50,21 +53,21 @@ export function OrgNodePanel({
         <ActorAvatar
           actorType="agent"
           size="2xl"
-          name={agent.display_name}
-          src={agent.avatar ?? undefined}
-          showStatusDot
-          status={actorStatus(agent.status)}
+          name={agent.display_name || agent.name}
+          src={'avatar' in agent ? agent.avatar ?? undefined : undefined}
+          showStatusDot={!!agent.status}
+          status={actorStatus(agent.status ?? '')}
           className="ring-1"
         />
         <div className="min-w-0">
           <h3 className="truncate text-sm font-medium text-foreground">
-            {agent.display_name}
+            {agent.display_name || agent.name}
           </h3>
           <p className="truncate text-xs text-muted-foreground">{title}</p>
         </div>
-        <Badge variant={active ? 'default' : 'secondary'}>
+        {agent.status && <Badge variant={active ? 'default' : 'secondary'}>
           {intl.formatMessage({ id: `status.${agent.status}` })}
-        </Badge>
+        </Badge>}
       </div>
 
       {/* Property rows (Card-style divide list). */}
@@ -73,7 +76,7 @@ export function OrgNodePanel({
           label={intl.formatMessage({ id: 'orgchart.detail.role' })}
           value={intl.formatMessage({ id: `agents.role.${agent.role}` })}
         />
-        {agent.trigger && (
+        {'trigger' in agent && agent.trigger && (
           <PropertyRow
             label={intl.formatMessage({ id: 'orgchart.detail.trigger' })}
             value={agent.trigger}
@@ -85,7 +88,7 @@ export function OrgNodePanel({
             value={agent.reports_to}
           />
         )}
-        {agent.model?.preferred && (
+        {'model' in agent && agent.model?.preferred && (
           <PropertyRow
             label={intl.formatMessage({ id: 'orgchart.detail.model' })}
             value={agent.model.preferred}
@@ -93,15 +96,15 @@ export function OrgNodePanel({
         )}
       </div>
 
-      {placement}
+      {!readOnly && placement}
 
       <div className="space-y-2">
-        <Button variant="brand" size="sm" onClick={onOpenDetail} className="w-full">
+        {onOpenDetail && <Button variant="brand" size="sm" onClick={onOpenDetail} className="w-full">
           <ArrowRight />
           {intl.formatMessage({ id: 'orgchart.openDetail' })}
-        </Button>
-        <div className="flex justify-center">
-          <CrossLink label={intl.formatMessage({ id: 'crosslink.orgChart.editAgent' })} onClick={onEdit} />
+        </Button>}
+        {!readOnly && <><div className="flex justify-center">
+          {onEdit && <CrossLink label={intl.formatMessage({ id: 'crosslink.orgChart.editAgent' })} onClick={onEdit} />}
         </div>
         {active ? (
           <Button variant="outline" size="sm" onClick={onPause} className="w-full">
@@ -113,7 +116,7 @@ export function OrgNodePanel({
             <Play />
             {intl.formatMessage({ id: 'agents.resume' })}
           </Button>
-        )}
+        )}</>}
       </div>
     </div>
   );

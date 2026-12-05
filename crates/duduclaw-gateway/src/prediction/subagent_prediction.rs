@@ -84,12 +84,14 @@ pub fn build_synthetic_messages(payload: &str, response: &str) -> Vec<SessionMes
     let now = chrono::Utc::now().to_rfc3339();
     vec![
         SessionMessage {
+            trusted_notice: false,
             role: "user".to_string(),
             content: payload.to_string(),
             tokens: estimate_tokens(payload),
             timestamp: now.clone(),
         },
         SessionMessage {
+            trusted_notice: false,
             role: "assistant".to_string(),
             content: response.to_string(),
             tokens: estimate_tokens(response),
@@ -192,12 +194,12 @@ pub async fn record_subagent_prediction(
         // LLM caller via utility dispatch (RFC-25 N2): this agent's runtime
         // provider + utility model, falling back to global config then Claude,
         // so the GVU loop has a working Generator/Judge backend.
-        let call_llm = move |prompt: String| {
+        let call_llm = move |prompt: crate::session_notice::PreparedPrompt| {
             let h = home_for_llm.clone();
             let ad = agent_dir_for_llm.clone();
             let aid = agent_id_for_llm.clone();
             async move {
-                crate::runtime_dispatch::run_utility_prompt(
+                crate::runtime_dispatch::run_prepared_utility_prompt(
                     &h,
                     Some(&ad),
                     &aid,

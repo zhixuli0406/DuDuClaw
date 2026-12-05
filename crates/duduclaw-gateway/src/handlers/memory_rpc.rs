@@ -71,13 +71,13 @@ impl MethodHandler {
         let mut engine = match SqliteMemoryEngine::new(&db_path) {
             Ok(e) => e,
             Err(e) => {
-                return WsFrame::error_response("", &format!("Failed to open memory db: {e}"));
+                return super::search_rpc::memory_search_error(agent_id, &e);
             }
         };
         // D3 wiring: config-driven graph seeding weights (default ⇒ unchanged).
         engine.retrieval_weights = self.memory_retrieval_weights();
 
-        match engine.search(agent_id, query, limit).await {
+        match engine.search_display(agent_id, query, limit).await {
             Ok(entries) => {
                 // WP15: same split as `memory.browse` so a search never drops
                 // the user back into a telemetry-flooded list. Search already
@@ -94,7 +94,7 @@ impl MethodHandler {
                     }),
                 )
             }
-            Err(e) => WsFrame::error_response("", &format!("Memory search failed: {e}")),
+            Err(e) => super::search_rpc::memory_search_error(agent_id, &e),
         }
     }
 
@@ -501,5 +501,83 @@ impl MethodHandler {
             }
         }
         WsFrame::ok_response("", json!({ "entries": entries }))
+    }
+}
+
+#[cfg(test)]
+mod vault_search_tests {
+    use super::*;
+    use crate::handlers::task_privacy_tests::{admin, fixture, payload};
+
+    const TOKEN: &str = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
+
+    #[tokio::test]
+    async fn vault_search_matches_miss_across_memory_wiki_and_cross_source() {
+        let f = fixture().await;
+        let root = admin(&f);
+        let engine = SqliteMemoryEngine::new(&f.home.join("memory.db")).unwrap();
+        // More raw hits than the old limit*4 / minimum-20 candidate window.
+        for n in 0..32 {
+            engine.store("sales", duduclaw_core::types::MemoryEntry {
+                id: format!("hidden-{n:02}"), agent_id: "sales".into(), content: format!("{TOKEN} hidden{n}"),
+                timestamp: Utc::now(), tags: vec![], embedding: None, layer: Default::default(),
+                importance: 5.0, access_count: 0, last_accessed: None, source_event: "test".into(),
+            }).await.unwrap();
+        }
+        engine.store("sales", duduclaw_core::types::MemoryEntry {
+            id: "visible".into(), agent_id: "sales".into(), content: "publicneedle a3f9 visible".into(),
+            timestamp: Utc::now(), tags: vec![], embedding: None, layer: Default::default(),
+            importance: 1.0, access_count: 0, last_accessed: None, source_event: "test".into(),
+        }).await.unwrap();
+        for path in ["agents/sales/wiki", "shared/wiki"] {
+            let dir = f.home.join(path);
+            std::fs::create_dir_all(&dir).unwrap();
+            for n in 0..32 {
+                std::fs::write(dir.join(format!("hidden-{n}.md")), format!("# Hidden\n{TOKEN}")).unwrap();
+            }
+            std::fs::write(dir.join("visible.md"), "# Public\npublicneedle a3f9 visible").unwrap();
+        }
+        for limit in [1, 20] {
+            let params = |query: &str| json!({"agent_id":"sales", "query":query, "limit":limit});
+            let memory_miss = payload(f.handler.handle_memory_search(params("absentneedle")).await);
+            let wiki_miss = payload(f.handler.handle_wiki_search(params("absentneedle")).await);
+            let shared_miss = payload(f.handler.handle_shared_wiki_search(params("absentneedle"), &root).await);
+            assert_eq!(memory_miss, json!({"entries":[], "signals":[]}));
+            assert_eq!(wiki_miss, json!({"hits":[]}));
+            assert_eq!(shared_miss, json!({"hits":[]}));
+            for query in [TOKEN, "<REDACT:", "a3f9b2c10123abcd0123abcda3f9b2c1", "b2c1", "EMAIL", "REDACT"] {
+                assert_eq!(payload(f.handler.handle_memory_search(params(query)).await), memory_miss);
+                assert_eq!(payload(f.handler.handle_wiki_search(params(query)).await), wiki_miss);
+                assert_eq!(payload(f.handler.handle_shared_wiki_search(params(query), &root).await), shared_miss);
+                for ctx in [&root, &f.alice] {
+                    let cross = |q: &str| json!({"agent_id":"sales", "q":q, "limit":limit,
+                        "sources":["memory", "wiki"]});
+                    let mut miss = payload(f.handler.handle_search_query(cross("absentneedle"), ctx).await);
+                    let mut hit = payload(f.handler.handle_search_query(cross(query), ctx).await);
+                    // The echoed request is not corpus-dependent. Compare every
+                    // remaining response field, including counts/truncation.
+                    miss.as_object_mut().unwrap().remove("query");
+                    hit.as_object_mut().unwrap().remove("query");
+                    assert_eq!(hit, miss);
+                    assert_eq!(hit, json!({"hits":[], "truncated":false}));
+                }
+            }
+            let found = payload(f.handler.handle_memory_search(params("a3f9")).await);
+            assert_eq!(found["entries"].as_array().unwrap().len(), 1);
+            assert_eq!(found["entries"][0]["id"], "visible");
+            assert_eq!(payload(f.handler.handle_wiki_search(params("a3f9")).await)["hits"].as_array().unwrap().len(), 1);
+            assert_eq!(payload(f.handler.handle_shared_wiki_search(params("a3f9"), &root).await)["hits"].as_array().unwrap().len(), 1);
+        }
+        // A token-only term must not change the score/limit of a visible wiki match.
+        let store = duduclaw_memory::WikiStore::new(f.home.join("agents/sales/wiki"));
+        let safe = duduclaw_redaction::token::text_for_display_search;
+        let visible = store.search_display("publicneedle", 1, safe).unwrap();
+        let mixed = store.search_display("publicneedle b2c1", 1, safe).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(visible[0].path, mixed[0].path);
+        assert_eq!(visible[0].score, mixed[0].score);
+        assert_eq!(visible[0].weighted_score, mixed[0].weighted_score);
+        assert_eq!(visible[0].context_lines, mixed[0].context_lines);
     }
 }

@@ -97,6 +97,8 @@ pub(crate) struct Outcome {
     pub version_id: Option<String>,
     pub unchanged: bool,
     pub registry_reloaded: bool,
+    /// Publication succeeded; history maintenance must not undo caller cleanup.
+    pub history_warning: Option<String>,
 }
 
 /// Why a write did not happen.
@@ -140,7 +142,7 @@ pub(crate) fn commit_locked_with_lifecycle(
     guard: impl FnOnce() -> Result<(), String>,
     force_lifecycle_barrier: bool,
 ) -> Result<Outcome, CommitError> {
-    commit_locked_inner(c, render, guard, force_lifecycle_barrier, None, None)
+    commit_locked_inner(c, render, guard, force_lifecycle_barrier, None, None, None)
 }
 
 /// [`commit_locked_with_lifecycle`] with an optional hard bound on the
@@ -155,7 +157,23 @@ pub(crate) fn commit_locked_with_lifecycle_within(
     force_lifecycle_barrier: bool,
     lock_wait: Option<std::time::Duration>,
 ) -> Result<Outcome, CommitError> {
-    commit_locked_inner(c, render, guard, force_lifecycle_barrier, lock_wait, None)
+    commit_locked_inner(c, render, guard, force_lifecycle_barrier, lock_wait, None, None)
+}
+
+type TransactionalPublication<'a> = Box<dyn FnOnce(&Path, &str, &str) -> Result<(), String> + 'a>;
+
+/// RM-216: keep the profile lock and lifecycle barrier across the users.db
+/// transaction and exact-byte compensation. All ordinary validation/history
+/// rules still run before the callback; metadata cannot opt into this path.
+pub(crate) fn commit_locked_transactional(
+    c: &Commit<'_>, render: impl FnOnce(&str) -> Result<String, String>,
+    publish: impl FnOnce(&Path, &str, &str) -> Result<(), String>,
+    wait: std::time::Duration,
+) -> Result<Outcome, CommitError> {
+    if c.key != FileKey::AgentToml {
+        return Err(CommitError::Refused("transactional publication requires agent.toml".into()));
+    }
+    commit_locked_inner(c, render, || Ok(()), true, Some(wait), None, Some(Box::new(publish)))
 }
 
 /// Marker carried by every [`CommitError::Failed`] that means "the file lock
@@ -186,6 +204,7 @@ fn commit_locked_inner(
     force_lifecycle_barrier: bool,
     lock_wait: Option<std::time::Duration>,
     odoo_access_guard: Option<OdooAccessGuard<'_>>,
+    transactional_publication: Option<TransactionalPublication<'_>>,
 ) -> Result<Outcome, CommitError> {
     let path = super::file_path(c.home, c.agent_id, &c.key).map_err(CommitError::Refused)?;
     let _authority = if path.file_name().and_then(|n| n.to_str()) == Some("agent.toml") {
@@ -277,7 +296,7 @@ fn commit_locked_inner(
         }
         let hash = super::hash_of(&new);
         let accept_current = new == current && c.baseline == Baseline::AcceptCurrent && c.key.protected_doc().is_some();
-        if existed && new == current && !accept_current {
+        if existed && new == current && !accept_current && transactional_publication.is_none() {
             return Ok(Locked::Done(Outcome {
                 before: current,
                 after: new,
@@ -286,6 +305,7 @@ fn commit_locked_inner(
                 version_id: None,
                 unchanged: true,
                 registry_reloaded: true,
+                history_warning: None,
             }));
         }
         if c.key == FileKey::User && new.chars().count() > super::MAX_USER_CHARS {
@@ -310,13 +330,17 @@ fn commit_locked_inner(
         }
         // Re-check live browser authority and persist the dedicated audit
         // before history or publication. Failure leaves agent.toml untouched.
+        if let Err(error) = crate::approval::standing_send::lifecycle::file_change(&path, &current, &new) {
+            return Ok(Locked::Err(CommitError::Failed(error)));
+        }
         let before_replace = if let Some(checks) = odoo_access_guard {
             if let Err(e) = (checks.authorize_and_audit)(&current, &new) {
                 return Ok(Locked::Err(CommitError::Refused(e)));
             }
             Some(checks.recheck)
         } else { None };
-        // The version first: a change that cannot be undone is not written.
+        // Keep rollback material first; transactional versions stay provisional
+        // until the publication callback (including its DB commit) succeeds.
         let meta = VersionMeta {
             user_id: c.meta.user_id.clone(),
             source: c.meta.source.to_string(),
@@ -326,12 +350,18 @@ fn commit_locked_inner(
             approval_id: c.meta.approval_id.clone(),
             decided_by: c.meta.decided_by.clone(),
         };
-        let version_id = match history::ensure_initial(c.home, c.agent_id, &c.key, &current, keep)
-            .and_then(|_| history::record(c.home, c.agent_id, &c.key, &new, &meta, keep))
+        let version_id = match history::discard_provisional(c.home, c.agent_id, &c.key)
+            .and_then(|_| history::ensure_initial(c.home, c.agent_id, &c.key, &current, keep))
+            .and_then(|_| if transactional_publication.is_some() {
+                history::record_provisional(c.home, c.agent_id, &c.key, &new, &meta)
+            } else {
+                history::record(c.home, c.agent_id, &c.key, &new, &meta, keep)
+            })
         {
             Ok(id) => id,
             Err(e) => return Ok(Locked::Err(CommitError::Failed(e))),
         };
+        let mut history_warning = None;
         if !accept_current {
             if bound.is_some() && skill_binding(c).ok() != Some(bound.clone()) {
                 return Ok(Locked::Err(CommitError::Refused("the skill folder changed while saving; nothing was written".into())));
@@ -343,7 +373,17 @@ fn commit_locked_inner(
                     return Ok(Locked::Err(CommitError::Refused(e)));
                 }
             }
-            crate::handlers::config_commit::replace_owner_only(&path, &new)?;
+            if let Some(publish) = transactional_publication {
+                if let Err(error) = publish(&path, &current, &new) {
+                    return Ok(Locked::Err(CommitError::Failed(error)));
+                }
+                if let Err(error) = history::finalize(c.home, c.agent_id, &c.key, &version_id, keep) {
+                    warn!(agent = c.agent_id, %error, "publication committed; history reconciliation pending");
+                    history_warning = Some(error);
+                }
+            } else {
+                crate::handlers::config_commit::replace_owner_only(&path, &new)?;
+            }
         }
         // The file already landed. Skip derived baseline work if authority was revoked.
         if duduclaw_mcp_boundary::io_authority::verify_before_io().is_ok() {
@@ -357,6 +397,7 @@ fn commit_locked_inner(
             version_id: Some(version_id),
             unchanged: false,
             registry_reloaded: false,
+            history_warning,
         }))
     };
     let result = match lock_wait {
@@ -459,6 +500,15 @@ pub(crate) async fn rescan_registry_reliably(registry: &Arc<RwLock<AgentRegistry
     }
     warn!(agent_id, "registry rescan failed 3× — the change is saved but takes effect after the next successful scan");
     false
+}
+
+/// A committed deletion must take effect even when the scan cannot complete.
+/// Caller retains the lifecycle locks so this cannot evict a new incarnation.
+pub(crate) async fn rescan_registry_after_delete(registry: &Arc<RwLock<AgentRegistry>>, agent_id: &str) -> bool {
+    registry.write().await.remove_deleted(agent_id);
+    let reloaded = rescan_registry_reliably(registry, agent_id).await;
+    if !reloaded { registry.write().await.remove_deleted(agent_id); }
+    reloaded
 }
 
 /// Run the blocking part (the advisory file lock, `users.db`, file IO) off
@@ -570,12 +620,17 @@ async fn commit_within_policy(
     // The file lock gets what is left of the same budget (one bound total).
     let file_wait = lock_wait.map(|wait| wait.saturating_sub(started.elapsed()));
     let mut out = run_blocking(|| {
-        commit_locked_inner(&c, render, guard, false, file_wait, odoo_access_guard)
+        commit_locked_inner(&c, render, guard, false, file_wait, odoo_access_guard, None)
     })?;
+    let deleted = c.key == FileKey::AgentToml && out.after.parse::<toml::Table>().ok()
+        .and_then(|table| table.get("agent")?.get("status")?.as_str().map(|s| s == "deleted")) == Some(true);
+    if deleted {
+        out.registry_reloaded = rescan_registry_after_delete(registry, c.agent_id).await;
+    }
     if out.unchanged {
         return Ok(out);
     }
-    out.registry_reloaded = rescan_registry_reliably(registry, c.agent_id).await;
+    if !deleted { out.registry_reloaded = rescan_registry_reliably(registry, c.agent_id).await; }
     match c.key {
         FileKey::Contract => crate::pending_agent_notice::mark_contract_changed(c.home, c.agent_id),
         FileKey::AgentToml => {}

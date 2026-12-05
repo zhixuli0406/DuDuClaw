@@ -6,6 +6,8 @@ import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Routes, Route, useSearchParams } from 'react-router';
 import en from '@/i18n/en.json';
 import { mockWsClient } from '@/test/mocks';
+// Load the WebSocket mock before the system store initializes API dependencies.
+import { useSystemStore } from '@/stores/system-store';
 import { renderWithProviders } from '@/test/render';
 import { TaskBoardPage } from './TaskBoardPage';
 import { useTasksStore } from '@/stores/tasks-store';
@@ -39,6 +41,7 @@ const SEED: TaskInfo[] = [
 beforeEach(() => {
   useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never, bindings: [] });
   vi.clearAllMocks();
+  useSystemStore.setState({ status: null, loading: false });
   try {
     localStorage.clear();
   } catch {
@@ -576,3 +579,34 @@ describe('TaskBoardPage — batch polish (L2 round 7)', () => {
 
 // Start these component scenarios after the gateway confirmed the admin roster.
 beforeEach(() => setConfirmedCallableAgents(true));
+
+
+it.each([true, false, undefined])('labels the board entry according to task_entries=%s', async taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never, loading: taskEntries === undefined });
+  mockWsClient.call.mockResolvedValue({ tasks: [], agents: AGENTS, events: [] });
+  useTasksStore.setState({ tasks: [], loading: false });
+  renderWithProviders(<TaskBoardPage />);
+  expect((await screen.findAllByText(taskEntries ? 'Assign task' : 'New chat')).length).toBeGreaterThan(0);
+});
+
+
+it.each([true, false, undefined])('offers a goals action for skipped discoveries only when enabled: %s', async taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never, loading: taskEntries === undefined });
+  const discovery = task({ id: 'p3-discovery', title: 'Switch discovery', kind: 'discovery', status: 'queued' as never });
+  mockWsClient.call.mockResolvedValue({ tasks: [discovery], agents: AGENTS, events: [] });
+  useTasksStore.setState({ tasks: [discovery], loading: false });
+  localStorage.setItem('duduclaw:tasks:view', 'list');
+  const { seen, off } = captureToasts();
+  try {
+    const user = userEvent.setup();
+    renderWithProviders(<TaskBoardPage />);
+    const row = (await screen.findByText('Switch discovery')).closest('li') as HTMLElement;
+    await user.click(within(row).getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: 'Mark done' }));
+    const notice = seen.find(t => t.message === '1 code exploration was skipped — it is managed in the exploration section of the Goals page.');
+    expect(notice).toBeDefined();
+    expect(Boolean(notice?.action)).toBe(taskEntries === true);
+  } finally {
+    off();
+  }
+});

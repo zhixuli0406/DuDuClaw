@@ -1,3 +1,4 @@
+import { ContinuedConversation } from '@/components/chat/ContinuedConversation';
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useVisibleAgents } from '@/lib/data-scope';
 import { useCallableAgents } from '@/stores/callable-agents-store';
@@ -28,11 +29,8 @@ import {
   MentionPopup,
   MENTION_LISTBOX_ID,
   mentionOptionId,
-  ThinkingStatus,
-  ThinkingSection,
-  TaskInsights,
-  splitTurnMessages,
   EmployeeRow,
+  ThinkingStatus,
   type EmployeeRowAgent,
   useChatFace,
   MicButton,
@@ -43,6 +41,7 @@ import {
   ttsSynthesizeUrl,
   VoiceNotConfiguredError,
 } from '@/components/chat';
+import { TimelineMessages } from '@/components/chat/TimelineMessages';
 import { CharacterAvatar } from '@/components/character';
 import { AgentGlyph } from '@/lib/agent-glyph';
 import { ProductLogo } from '@/components/brand';
@@ -82,8 +81,7 @@ function InteractiveWebChatPage() {
   const assignedOnly = !unrestricted;
   const {
     messages,
-    steps,
-    stepTree,
+    timeline,
     thinking,
     isStreaming,
     activeMessageId,
@@ -133,6 +131,7 @@ function InteractiveWebChatPage() {
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [pttCapturing, setPttCapturing] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const focusedTaskLocation = useRef<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -214,8 +213,18 @@ function InteractiveWebChatPage() {
 
   // Auto-scroll to bottom on new content.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isStreaming, stepTree.length]);
+    const focusTaskId = (location.state as { focusTaskId?: unknown } | null)?.focusTaskId;
+    if (typeof focusTaskId === 'string' && focusedTaskLocation.current !== location.key) {
+      const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-task-id]'));
+      const card = cards.filter(el => el.dataset.taskId === focusTaskId).at(-1);
+      if (card) {
+        focusedTaskLocation.current = location.key;
+        card.scrollIntoView({ block: 'center' });
+        return;
+      }
+    }
+    messagesEndRef.current?.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  }, [messages, isStreaming, timeline.items, location.state, location.key]);
 
   // Auto-grow the composer textarea up to a cap.
   useEffect(() => {
@@ -354,13 +363,11 @@ function InteractiveWebChatPage() {
         )
       : undefined;
 
-  const renderMessage = (msg: (typeof messages)[number]) => (
+  const empty = messages.length === 0;
+
+  const renderMessage = (msg: (typeof messages)[number]) => msg.noticeKind === 'continued_from'
+    ? <ContinuedConversation key={msg.id} content={msg.content} /> : (
     <div key={msg.id} className="space-y-1">
-      {msg.role === 'assistant' && msg.thinking && (
-        <div className="pl-[34px]">
-          <ThinkingSection thinking={msg.thinking} compact />
-        </div>
-      )}
       <MessageBubble
         message={msg}
         onRetry={() => { setInput(msg.content); inputRef.current?.focus(); }}
@@ -369,12 +376,6 @@ function InteractiveWebChatPage() {
       />
     </div>
   );
-
-  // Split off the current turn's reply (still streaming, or just finished with
-  // its thinking) so the step tree and thinking line can sit above it.
-  const { prior: priorMessages, following, streamingAssistant, turnReply } = splitTurnMessages(messages, isStreaming, activeMessageId);
-  const insightsVisible = stepTree.length > 0 || steps.length > 0 || turnReply !== null;
-  const empty = messages.length === 0;
 
   const newConversation = () => {
     startNewConversation();
@@ -691,29 +692,10 @@ function InteractiveWebChatPage() {
             </div>
           ) : (
             <>
-              {priorMessages.map(renderMessage)}
+              <TimelineMessages messages={messages} timeline={timeline} thinking={thinking}
+                isStreaming={isStreaming} activeMessageId={activeMessageId} renderMessage={renderMessage} />
+              {isStreaming && <ThinkingStatus thinking={thinking} />}
 
-              {insightsVisible && (
-                <TaskInsights
-                  tree={stepTree}
-                  todos={steps}
-                  streaming={isStreaming}
-                  thinking={turnReply?.thinking ?? null}
-                />
-              )}
-
-              {streamingAssistant && <MessageBubble message={streamingAssistant} leading={leadingAvatar} />}
-
-              {turnReply && (
-                <MessageBubble
-                  message={turnReply}
-                  leading={assistantAvatar(turnReply)}
-                  label={answeredByLabel(turnReply)}
-                />
-              )}
-
-              {isStreaming && activeMessageId && !streamingAssistant && <ThinkingStatus thinking={thinking} stepTree={stepTree} />}
-              {following.map(renderMessage)}
             </>
           )}
 

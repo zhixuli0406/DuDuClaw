@@ -78,8 +78,8 @@ impl ScriptedLlm {
             prompts: Arc::new(Mutex::new(Vec::new())),
         }
     }
-    fn call(&self, prompt: String) -> Result<String, String> {
-        self.prompts.lock().unwrap().push(prompt);
+    fn call(&self, prompt: crate::session_notice::PreparedPrompt) -> Result<String, String> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
         let i = self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(self
             .replies

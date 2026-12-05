@@ -158,6 +158,24 @@ impl ApprovalStore {
              );
              CREATE INDEX IF NOT EXISTS idx_chat_admin_cards_approval
                  ON chat_admin_cards(approval_id, status);
+             CREATE TABLE IF NOT EXISTS owner_edit_replies (
+                 card_id TEXT PRIMARY KEY REFERENCES chat_admin_cards(card_id),
+                 account_id TEXT NOT NULL,
+                 started_at INTEGER NOT NULL,
+                 deadline INTEGER NOT NULL,
+                 status TEXT NOT NULL CHECK(status IN ('awaiting','claimed','finished','expired')),
+                 reply_id TEXT
+             );
+             CREATE TABLE IF NOT EXISTS owner_decisions (
+                 approval_id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL,
+                 surface TEXT NOT NULL CHECK(surface IN ('web','telegram','googlechat')),
+                 card_id TEXT,
+                 digest TEXT NOT NULL,
+                 approve INTEGER NOT NULL CHECK(approve IN (0,1)),
+                 edit_note_digest TEXT,
+                 decided_at TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS chat_admin_decisions (
                  approval_id TEXT PRIMARY KEY,
                  card_id TEXT NOT NULL,
@@ -175,6 +193,22 @@ impl ApprovalStore {
         Self::migrate(conn)?;
         Self::init_operations(conn)?;
         Self::migrate_workflow_authority(conn)?;
+        // M87-A1 / 028-P21: additive standing-send ledger; no schema version.
+        Self::migrate_standing_send(conn)?;
+        // L1-B5 security fix: independent, idempotent, nullable bindings.
+        let columns: HashSet<String> = conn.prepare("PRAGMA table_info(standing_send_grants)")
+            .map_err(|e| e.to_string())?.query_map([], |r| r.get(1))
+            .map_err(|e| e.to_string())?.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
+        for name in ["mail_binding_json", "employee_incarnation"] {
+            if !columns.contains(name) {
+                conn.execute_batch(&format!("ALTER TABLE standing_send_grants ADD COLUMN {name} TEXT;"))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS standing_send_b5_binding_immutable
+            BEFORE UPDATE OF mail_binding_json, employee_incarnation ON standing_send_grants
+            BEGIN SELECT RAISE(ABORT, 'standing-send B5 binding is immutable'); END;")
+            .map_err(|e| e.to_string())?;
         // SR5 round 3 N2: pre-SR5 cards of tombstoned / restored employees.
         // Best effort at open (an unreadable lifecycle index must not keep
         // the store closed); consumption refuses those cards regardless.
@@ -183,6 +217,14 @@ impl ApprovalStore {
             Ok(0) => {}
             Ok(count) => tracing::warn!(count, "invalidated approval cards without an employee incarnation"),
             Err(error) => tracing::warn!(%error, "could not check approval cards without an employee incarnation"),
+        }
+        // L1-B4 chat-proof revocation: NULL legacy receipts never match a proof.
+        let has_proof_id = conn.prepare("PRAGMA table_info(chat_admin_cards)")
+            .map_err(|e| e.to_string())?.query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?.iter().any(|name| name == "proof_id");
+        if !has_proof_id {
+            conn.execute("ALTER TABLE chat_admin_cards ADD COLUMN proof_id TEXT", []).map_err(|e| e.to_string())?;
         }
         commit_live_write(tx)
     }
@@ -288,21 +330,130 @@ impl ApprovalStore {
         Ok(())
     }
 
+
+    /// M87-A1 / 028-P21. New tables only: older gateways ignore this ledger.
+    /// Runs in init_schema's existing IMMEDIATE transaction.
+    fn migrate_standing_send(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS standing_send_grants (
+                grant_id TEXT PRIMARY KEY NOT NULL CHECK(length(trim(grant_id)) > 0),
+                owner_user_id TEXT NOT NULL CHECK(length(trim(owner_user_id)) > 0),
+                agent_id TEXT NOT NULL CHECK(length(trim(agent_id)) > 0),
+                tool TEXT NOT NULL CHECK(tool IN ('mail_send','gmail_send_draft')),
+                sender_account TEXT NOT NULL CHECK(length(trim(sender_account)) > 0),
+                source_kind TEXT NOT NULL CHECK(source_kind IN ('cron','assign_schedule','autopilot_rule')),
+                source_id TEXT NOT NULL CHECK(length(trim(source_id)) > 0),
+                source_revision_hash TEXT NOT NULL CHECK(length(trim(source_revision_hash)) > 0),
+                skill_name TEXT,
+                skill_hash TEXT,
+                recipients_json TEXT NOT NULL CHECK(json_valid(recipients_json)),
+                subject_mode TEXT NOT NULL CHECK(subject_mode IN ('exact','prefix')),
+                subject_value TEXT NOT NULL,
+                attachments_allowed INTEGER NOT NULL DEFAULT 0 CHECK(attachments_allowed = 0),
+                daily_cap INTEGER NOT NULL CHECK(daily_cap BETWEEN 1 AND 200),
+                created_from_approval_id TEXT NOT NULL CHECK(length(trim(created_from_approval_id)) > 0),
+                created_at TEXT NOT NULL CHECK(julianday(created_at) IS NOT NULL),
+                expires_at TEXT NOT NULL CHECK(julianday(expires_at) IS NOT NULL
+                    AND julianday(expires_at) > julianday(created_at)),
+                state TEXT NOT NULL CHECK(state IN ('active','suspended','revoked','expired')),
+                epoch INTEGER NOT NULL DEFAULT 1 CHECK(typeof(epoch) = 'integer' AND epoch >= 1),
+                suspend_reason TEXT,
+                revoked_at TEXT,
+                revoked_by TEXT,
+                revoke_reason TEXT,
+                policy_revision TEXT NOT NULL CHECK(length(trim(policy_revision)) > 0),
+                CHECK((skill_name IS NULL AND skill_hash IS NULL) OR
+                    (skill_name IS NOT NULL AND length(trim(skill_name)) > 0
+                     AND skill_hash IS NOT NULL AND length(trim(skill_hash)) > 0)),
+                CHECK(subject_mode != 'prefix' OR (length(trim(subject_value)) > 0 AND length(subject_value) <= 200)),
+                CHECK(state != 'suspended' OR (suspend_reason IS NOT NULL AND length(trim(suspend_reason)) > 0)),
+                CHECK((state = 'revoked' AND revoked_at IS NOT NULL AND julianday(revoked_at) IS NOT NULL
+                    AND revoked_by IS NOT NULL AND length(trim(revoked_by)) > 0
+                    AND revoke_reason IS NOT NULL AND length(trim(revoke_reason)) > 0)
+                    OR (state != 'revoked' AND revoked_at IS NULL AND revoked_by IS NULL AND revoke_reason IS NULL))
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_standing_send_live_source
+                ON standing_send_grants(owner_user_id, agent_id, tool, source_kind, source_id)
+                WHERE state IN ('active','suspended');
+            CREATE INDEX IF NOT EXISTS idx_standing_send_owner
+                ON standing_send_grants(owner_user_id, created_at, grant_id);
+            CREATE TABLE IF NOT EXISTS standing_send_uses (
+                use_id TEXT PRIMARY KEY NOT NULL CHECK(length(trim(use_id)) > 0),
+                grant_id TEXT NOT NULL REFERENCES standing_send_grants(grant_id),
+                epoch INTEGER NOT NULL CHECK(typeof(epoch) = 'integer' AND epoch >= 1),
+                approval_id TEXT NOT NULL UNIQUE CHECK(length(trim(approval_id)) > 0),
+                run_id TEXT NOT NULL CHECK(length(trim(run_id)) > 0),
+                payload_digest TEXT NOT NULL CHECK(length(trim(payload_digest)) > 0),
+                day_bucket TEXT NOT NULL CHECK(date(day_bucket) IS NOT NULL AND date(day_bucket) = day_bucket),
+                outcome TEXT NOT NULL CHECK(outcome IN ('authorized','refused')),
+                refusal TEXT,
+                message_id TEXT,
+                used_at TEXT NOT NULL CHECK(julianday(used_at) IS NOT NULL),
+                CHECK((outcome = 'authorized' AND refusal IS NULL) OR
+                    (outcome = 'refused' AND refusal IS NOT NULL AND length(trim(refusal)) > 0 AND message_id IS NULL)),
+                CHECK(message_id IS NULL OR length(trim(message_id)) > 0)
+            );
+            CREATE INDEX IF NOT EXISTS idx_standing_send_daily_uses
+                ON standing_send_uses(grant_id, day_bucket, outcome);
+            CREATE TRIGGER IF NOT EXISTS standing_send_grant_terminal
+                BEFORE UPDATE ON standing_send_grants WHEN OLD.state IN ('revoked','expired')
+                BEGIN SELECT RAISE(ABORT, 'standing-send terminal grant'); END;
+            CREATE TRIGGER IF NOT EXISTS standing_send_grant_transition
+                BEFORE UPDATE OF state, epoch ON standing_send_grants
+                WHEN NOT ((OLD.state = 'active' AND NEW.state IN ('suspended','revoked','expired'))
+                    OR (OLD.state = 'suspended' AND NEW.state IN ('revoked','expired')))
+                    OR NEW.epoch != OLD.epoch + CASE WHEN NEW.state = 'revoked' THEN 1 ELSE 0 END
+                BEGIN SELECT RAISE(ABORT, 'invalid standing-send transition'); END;
+            CREATE TRIGGER IF NOT EXISTS standing_send_grant_binding_immutable
+                BEFORE UPDATE OF grant_id, owner_user_id, agent_id, tool, sender_account, source_kind,
+                    source_id, source_revision_hash, skill_name, skill_hash, recipients_json,
+                    subject_mode, subject_value, attachments_allowed, daily_cap,
+                    created_from_approval_id, created_at, expires_at, policy_revision ON standing_send_grants
+                BEGIN SELECT RAISE(ABORT, 'standing-send binding is immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS standing_send_grant_retained
+                BEFORE DELETE ON standing_send_grants
+                BEGIN SELECT RAISE(ABORT, 'standing-send grant is retained'); END;
+            CREATE TRIGGER IF NOT EXISTS standing_send_use_immutable
+                BEFORE UPDATE ON standing_send_uses
+                WHEN NEW.use_id IS NOT OLD.use_id OR NEW.grant_id IS NOT OLD.grant_id
+                    OR NEW.epoch IS NOT OLD.epoch OR NEW.approval_id IS NOT OLD.approval_id
+                    OR NEW.run_id IS NOT OLD.run_id OR NEW.payload_digest IS NOT OLD.payload_digest
+                    OR NEW.day_bucket IS NOT OLD.day_bucket OR NEW.outcome IS NOT OLD.outcome
+                    OR NEW.refusal IS NOT OLD.refusal OR NEW.used_at IS NOT OLD.used_at
+                    OR OLD.message_id IS NOT NULL OR NEW.message_id IS NULL OR OLD.outcome != 'authorized'
+                BEGIN SELECT RAISE(ABORT, 'standing-send use is immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS standing_send_use_retained
+                BEFORE DELETE ON standing_send_uses
+                BEGIN SELECT RAISE(ABORT, 'standing-send use is retained'); END;",
+        ).map_err(|e| format!("M87-A1 standing-send schema: {e}"))
+    }
+
     pub(super) async fn insert(&self, rec: &ApprovalRecord) -> Result<(), String> {
-        self.insert_row(rec, false).await.map(|_| ())
+        self.insert_row(rec, false, false).await.map(|_| ())
+    }
+
+    pub(super) async fn insert_owner(&self, rec: &ApprovalRecord) -> Result<(), String> {
+        self.insert_row(rec, false, true).await.map(|_| ())
     }
 
     /// Insert unless a row with the same id exists. Returns true when inserted.
     pub(super) async fn insert_if_absent(&self, rec: &ApprovalRecord) -> Result<bool, String> {
-        self.insert_row(rec, true).await
+        self.insert_row(rec, true, false).await
     }
 
-    async fn insert_row(&self, rec: &ApprovalRecord, if_absent: bool) -> Result<bool, String> {
+    async fn insert_row(&self, rec: &ApprovalRecord, if_absent: bool, owner: bool) -> Result<bool, String> {
         require_credential_free_payload(&rec.payload)?;
         if let Some(answer) = &rec.answer {
             require_credential_free_payload(answer)?;
         }
-        let payload_text = rec.payload.to_string();
+        let mut stored_payload = rec.payload.clone();
+        duduclaw_redaction::token::mask_json_tokens_for_display(&mut stored_payload);
+        // A bound execution artifact cannot be rewritten without invalidating
+        // its proof. Refuse instead of persisting tokens or rebinding an action.
+        if rec.binding.is_some() && stored_payload != rec.payload {
+            return Err("vault tokens are not accepted in persisted execution bindings".into());
+        }
+        let payload_text = stored_payload.to_string();
         let simulation_text = rec.simulation.as_ref().map(|v| masked_approval_value(v).to_string());
         // SR5 item 3: bind the card to its employee's current incarnation.
         let incarnation = card_incarnation(self.db_path.as_deref().and_then(Path::parent), &rec.agent_id)?;
@@ -389,7 +540,7 @@ impl ApprovalStore {
                     rec.id.as_str(),
                     rec.agent_id,
                     rec.action_kind,
-                    duduclaw_security::credential_detect::mask(&rec.summary),
+                    duduclaw_security::credential_detect::mask(&duduclaw_redaction::token::mask_tokens_for_display(&rec.summary)),
                     payload_text,
                     rec.status.as_str(),
                     rec.created_at,
@@ -402,7 +553,7 @@ impl ApprovalStore {
                     simulation_text,
                     rec.request_kind.as_str(),
                     rec.binding.as_ref().map(|v| serde_json::to_string(v).unwrap()),
-                    rec.answer.as_ref().map(Value::to_string),
+                    rec.answer.as_ref().map(|v| masked_approval_value(v).to_string()),
                     rec.invalidated_reason.as_deref().map(duduclaw_security::credential_detect::mask),
                     rec.on_behalf_of,
                     origin.as_ref().map(|(session, _)| session),
@@ -427,6 +578,11 @@ impl ApprovalStore {
             if inserted && quarantine_bus.is_some() {
                 Self::insert_quarantine_creation_event(&tx, rec)?;
             }
+            if inserted && owner {
+                let home = self.db_path.as_deref().and_then(Path::parent)
+                    .ok_or("standing matching requires durable owner storage")?;
+                super::standing_send::matcher::decide_in_transaction(&tx, home, rec)?;
+            }
             duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
             commit_live_write(tx)?;
             Ok::<_, String>(inserted)
@@ -437,9 +593,12 @@ impl ApprovalStore {
                 .map_err(|e| format!("detach quarantine event store: {e}"))?;
         }
         let inserted = result?;
+        let emitted = if inserted && owner {
+            record_in_connection(&conn, &rec.id)?.ok_or("owner approval disappeared")?
+        } else { rec.clone() };
         drop(conn);
         if inserted && quarantine_bus.is_none() {
-            self.emit_lifecycle("approval.created", rec, rec.status).await;
+            self.emit_lifecycle("approval.created", &emitted, emitted.status).await;
         }
         Ok(inserted)
     }
@@ -849,7 +1008,7 @@ impl ApprovalStore {
                  status = CASE WHEN binding_json IS NOT NULL THEN 'invalidated' ELSE status END,
                  invalidated_reason = CASE WHEN binding_json IS NOT NULL THEN 'payload_scrubbed' ELSE invalidated_reason
                     END WHERE id = ?3",
-                params![duduclaw_security::credential_detect::mask(summary), payload.to_string(), id.as_str()],
+                params![duduclaw_security::credential_detect::mask(&duduclaw_redaction::token::mask_tokens_for_display(summary)), masked_approval_value(payload).to_string(), id.as_str()],
             )
             .map_err(|e| format!("scrub approval: {e}"))?;
             commit_live_write(conn)?;
@@ -1138,6 +1297,30 @@ pub(crate) fn invalidate_unbound_cards(conn: &Connection, home: Option<&Path>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_proof_receipt_migration_upgrades_v186_shape_and_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        // The released approvals schema predates RM-028 receipt proof ids.
+        conn.execute_batch("CREATE TABLE approvals (
+            id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, action_kind TEXT NOT NULL,
+            summary TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL, decided_at TEXT, decided_by TEXT, ttl_seconds INTEGER NOT NULL DEFAULT 3600);").unwrap();
+        ApprovalStore::init_schema(&conn).unwrap();
+        // Also cover an unreleased receipt written before this fix.
+        conn.execute("ALTER TABLE chat_admin_cards DROP COLUMN proof_id", []).unwrap();
+        conn.execute("INSERT INTO chat_admin_cards
+            (card_id,approval_id,purpose,user_id,channel,account,principal,dm,message_id,digest,tier,valid_until,status,sent_at)
+            VALUES('legacy','request','rm028','user','telegram','telegram','123','123','42','digest','owner','2999','live','2026')", []).unwrap();
+        for _ in 0..2 {
+            ApprovalStore::init_schema(&conn).unwrap();
+            let proof: Option<String> = conn.query_row("SELECT proof_id FROM chat_admin_cards WHERE card_id='legacy'", [], |r| r.get(0)).unwrap();
+            assert!(proof.is_none());
+        }
+        conn.execute("UPDATE chat_admin_cards SET proof_id='new-proof' WHERE card_id='legacy'", []).unwrap();
+        ApprovalStore::init_schema(&conn).unwrap();
+        assert_eq!(conn.query_row("SELECT proof_id FROM chat_admin_cards WHERE card_id='legacy'", [], |r| r.get::<_, String>(0)).unwrap(), "new-proof");
+    }
 
     #[test]
     fn migration_adds_nullable_execution_result_to_existing_approvals() {

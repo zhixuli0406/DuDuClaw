@@ -282,6 +282,7 @@ fn alias_layer(home: &Path) -> Arc<crate::mcp_redaction::McpRedactionLayer> {
         "gmail_read".into(),
         duduclaw_redaction::ToolEgressRule {
             restore_args: duduclaw_redaction::RestoreArgsMode::Restore,
+            restore_form: Default::default(),
             audit_reveal: false,
         },
     );
@@ -362,7 +363,8 @@ async fn real_host_policy_ask_precedes_trusted_alias_restore_and_binds_private_s
         record.payload["host_google_account"]["requester_kind"],
         "unknown"
     );
-    assert_eq!(record.payload["arguments"]["message_id"], ALIAS);
+    assert_eq!(record.payload["arguments"]["message_id"], "〔已遮蔽·EMAIL〕");
+    assert!(!record.payload.to_string().contains(ALIAS));
     assert!(!record.payload.to_string().contains("unit-message-a"));
     {
         let data = spy.lock().unwrap();

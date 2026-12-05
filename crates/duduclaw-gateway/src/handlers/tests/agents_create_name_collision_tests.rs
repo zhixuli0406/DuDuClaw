@@ -8,6 +8,34 @@
 //! sharing a registry key.
 use super::*;
 
+#[tokio::test]
+async fn fresh_agents_create_publishes_once_with_one_incarnation() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    let _users = UserDb::new(&home.path().join("users.db")).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+    // Count issuance, not just surviving rows: a second rotation must fail too.
+    conn.execute_batch("CREATE TABLE test_incarnation_issuance (nonce TEXT NOT NULL);
+        CREATE TRIGGER test_incarnation_issued AFTER INSERT ON google_employee_incarnations
+        BEGIN INSERT INTO test_incarnation_issuance(nonce) VALUES(NEW.nonce); END;").unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let params = json!({"name": "fresh-employee", "display_name": "Fresh employee"});
+    let frame = handler.handle_agents_create_as(params.clone(), Some(&UserContext::admin_fallback())).await;
+    assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+    assert!(home.path().join("agents/fresh-employee/agent.toml").is_file());
+    let nonce = duduclaw_core::employee_incarnation::read(&conn, "fresh-employee").unwrap().unwrap();
+    assert_eq!(duduclaw_core::employee_incarnation::last_issued(&conn, "fresh-employee").unwrap(), Some(nonce.clone()));
+    let retry = handler.handle_agents_create_as(params, Some(&UserContext::admin_fallback())).await;
+    assert!(matches!(retry, WsFrame::Response { ok: false, .. }), "{retry:?}");
+    assert_eq!(duduclaw_core::employee_incarnation::read(&conn, "fresh-employee").unwrap(), Some(nonce));
+    for table in ["google_employee_incarnations", "employee_incarnation_heads", "test_incarnation_issuance"] {
+        assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+    assert_eq!(handler.registry.read().await.list().iter()
+        .filter(|agent| agent.config.agent.name == "fresh-employee").count(), 1);
+    assert!(std::fs::read_dir(home.path().join("agents")).unwrap().all(|entry|
+        !entry.unwrap().file_name().to_string_lossy().starts_with(duduclaw_core::org_store::AGENT_STAGING_PREFIX)));
+}
+
 /// A full, deserializable `agent.toml` — the collision check reads
 /// through `self.registry`, which only ever indexes agents that parse
 /// cleanly into `AgentConfig`. An `[agent]`-only stub (as `agents.create`

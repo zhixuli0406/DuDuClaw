@@ -1,6 +1,18 @@
 # Approvals and answers in chat channels
 
-Use **Security settings → Approve in chat apps** for Telegram and Google Chat. All step-up categories start checked; unchecking one requires risk confirmation. Card lifetime is 1–720 hours. Personal edition shows this card read-only. Admins prove their identity under **My connections → Chat app links (administrator)** using the one-time-code handshake; **Cancel chat approval eligibility** clears only that proof. **Members** labels chat identities **Self-confirmed / Entered by administrator**. Chat links open `/approvals/confirm`: sign in if needed, then enter password + authenticator code to approve; rejection needs no password. Processed Inbox cards show **Decision maker** and the decision time.
+Member self-linking is off by default. An administrator can enable it under **My Connections → Chat account links** after acknowledging the risk; changes are audited. Disabling it removes non-Admin members’ existing self-linked bindings, invalidates their pending login and MFA challenges, signs them out, rejects pending link codes, and retires confirmation cards tied to those proofs. Admin users and administrator-prefilled bindings are unaffected. Employees and Managers with proofs still cannot decide the administrator approvals described here.
+
+Use **Security settings → Approve in chat apps** for Telegram and Google Chat. All step-up categories start checked; unchecking one requires risk confirmation. Card lifetime is 1–720 hours. Personal edition shows this card read-only. Admins prove their identity under **My connections → Chat account links** using the one-time-code handshake; **Revoke identity proof** removes that chat binding, invalidates unused login codes and signs out existing sessions. Owner confirmation cards from that proof are retired; linking again does not revive them. **Members** labels chat identities **Self-confirmed / Entered by administrator**. Chat links open `/approvals/confirm`: sign in if needed, then enter password + authenticator code to approve; rejection needs no password. Processed Inbox cards show **Decision maker** and the decision time.
+
+## Your confirmation cards in web chat
+
+When an action is set to require your own confirmation, its card appears in your web conversation. Review the recipients and content, then choose **Submit**, **Request changes**, or **Cancel**. Request changes opens a text box for 1–500 characters; submitting feedback ends that card and asks the AI to prepare a new one. Escape or Back closes the editor and keeps your feedback. Only the person represented by the card gets these controls. Actions requiring a supervisor or administrator show their status without decision buttons.
+
+The card shows the time remaining. Expired cards cannot be submitted; changed content requires a new card. Mail confirmation means **Queued to send**, rather than proof of delivery. Decision names and times appear when provided. Cards update every 30 seconds and are read again after a decision, so a choice made in your Telegram or Google Chat private chat appears on the next successful read. Revoked or retired cards stay inactive. Revoking a chat identity retires cards tied to that proof; linking again does not restore them.
+
+While submitting, all decision buttons are disabled. A temporary failure keeps your feedback for retry; if a status update fails, decision buttons stay disabled until the card can be read again. Buttons work with the keyboard, the editor receives focus when opened, and results and errors are announced to screen readers. The countdown does not announce every second.
+
+## Decide high-risk actions by full ID
 
 When an AI employee wants to take a high-risk action (today: a high-risk computer-use step), it can ask for a decision in the chat it is answering. The request has a full ID. Reply in the same bot account and the same conversation or thread with that ID:
 

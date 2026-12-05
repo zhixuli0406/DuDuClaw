@@ -34,9 +34,9 @@ impl crate::runtime::AgentRuntime for Probe {
     fn name(&self) -> &str {
         "codex"
     }
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        _: &str,
+        _: &crate::session_notice::PreparedPrompt,
         _: &crate::runtime::RuntimeContext,
     ) -> Result<crate::runtime::RuntimeResponse, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);

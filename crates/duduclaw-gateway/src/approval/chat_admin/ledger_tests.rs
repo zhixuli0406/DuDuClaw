@@ -28,6 +28,7 @@ fn entry(rec: &ApprovalRecord) -> LedgerEntry {
 
 fn receipt(rec: &ApprovalRecord, entry: &LedgerEntry) -> Receipt {
     Receipt {
+        proof_id: None,
         card_id: entry.card_id.clone(), approval_id: rec.id.to_string(), purpose: "rm143".into(),
         user_id: entry.user_id.to_string(), channel: entry.channel.as_str().into(),
         account: "bot-1".into(), principal: "12345".into(), dm: "12345".into(),

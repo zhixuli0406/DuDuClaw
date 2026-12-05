@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
-const MAX_TEXT: usize = 100_000;
+pub(crate) const MAX_TEXT: usize = 100_000;
 const MAX_SKILLS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,6 +362,18 @@ pub fn get(home: &Path, id: &str) -> Result<CompanyTemplate, String> {
     if template.id != id { return Err("Company template identity mismatch".into()); }
     validate(&template)?;
     Ok(template)
+}
+
+/// Pin a live revision while an authorization record is committed. Template
+/// writers use this same per-document advisory lock.
+pub(crate) fn with_current<T>(home: &Path, id: &str,
+    use_template: impl FnOnce(CompanyTemplate) -> Result<T, String>) -> Result<T, String> {
+    if !identifier(id) { return Err("Invalid company template id".into()); }
+    let dir = root(home, false)?;
+    check_lock(&dir, id)?;
+    duduclaw_core::with_file_lock(&dir.join(format!("{id}.json")), || {
+        Ok(get(home, id).and_then(use_template))
+    }).map_err(|_| "Cannot lock company template".to_string())?
 }
 
 pub fn list(home: &Path) -> Result<Vec<CompanyTemplate>, String> {

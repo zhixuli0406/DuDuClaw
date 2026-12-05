@@ -508,6 +508,8 @@ pub enum PauseReason {
     Restart,
     /// An operator paused autonomous work; the current turn has finished.
     OperatorPaused,
+    /// The employee asked a question; only a human answer may resume it.
+    AwaitingReply,
     /// Not classified: rows written before this column existed, or any
     /// stored value this build does not recognise. Reads as "needs a human
     /// to look" — the safe direction.
@@ -528,6 +530,7 @@ impl PauseReason {
             PauseReason::Infra => "infra",
             PauseReason::Restart => "restart",
             PauseReason::OperatorPaused => "operator_paused",
+            PauseReason::AwaitingReply => "awaiting_reply",
             PauseReason::Unknown => "unknown",
         }
     }
@@ -547,6 +550,7 @@ impl PauseReason {
             "infra" => PauseReason::Infra,
             "restart" => PauseReason::Restart,
             "operator_paused" => PauseReason::OperatorPaused,
+            "awaiting_reply" => PauseReason::AwaitingReply,
             _ => PauseReason::Unknown,
         }
     }
@@ -572,6 +576,7 @@ impl PauseReason {
             PauseReason::Infra => "系統問題",
             PauseReason::Restart => "系統重啟後暫停",
             PauseReason::OperatorPaused => "操作人員已暫停",
+            PauseReason::AwaitingReply => "等你回答",
             PauseReason::Unknown => "需要人工確認",
         }
     }

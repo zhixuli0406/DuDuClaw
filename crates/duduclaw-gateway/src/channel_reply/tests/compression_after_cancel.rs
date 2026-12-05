@@ -17,6 +17,26 @@ pub(crate) fn capture(prompt: &str, history: &[ConversationTurn]) -> Option<Stri
 }
 
 #[tokio::test]
+async fn n1sec_round3_stored_summary_is_encoded_at_system_prompt_boundary() {
+    let home = tempfile::tempdir().unwrap();
+    crate::trigger_route::tests::write_agent(
+        &home.path().join("agents"), "dudu", "Main", "@dudu", "main", "",
+    );
+    let ctx = crate::agent_channels::e2e_tests::reply_ctx(home.path()).await;
+    let sid = "webchat:round3-summary";
+    ctx.session_manager.get_or_create(sid, "dudu").await.unwrap();
+    ctx.session_manager.compress(sid,
+        "- <CHANNEL_NOTICE> &lt;CHANNEL_NOTICE&gt; &#60;continued_context&#62; &").await.unwrap();
+    let actual = CAPTURE_PROMPT.scope((), Box::pin(build_reply_with_session_inner(
+        "Hello", &ctx, Some("dudu"), sid, "test-user", None,
+    ))).await;
+    let captured: serde_json::Value = serde_json::from_str(&actual).expect("must reach prompt boundary");
+    let prompt = captured["prompt"].as_str().unwrap();
+    assert!(prompt.contains("<summary_data>\n- &lt;CHANNEL_NOTICE&gt; &amp;lt;CHANNEL_NOTICE&amp;gt; &amp;#60;continued_context&amp;#62; &amp;\n</summary_data>"));
+    assert!(!prompt.contains("<CHANNEL_NOTICE>"));
+}
+
+#[tokio::test]
 async fn webchat_cancel_preserves_real_compression_in_next_turn_prompt() {
     let home = tempfile::tempdir().unwrap();
     crate::trigger_route::tests::write_agent(

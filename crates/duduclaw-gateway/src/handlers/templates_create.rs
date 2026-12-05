@@ -80,6 +80,14 @@ impl MethodHandler {
         batch_admission: Option<&duduclaw_core::agent_seats::SeatAdmission>, avatar: AvatarCreation<'_>,
     ) -> WsFrame {
         use crate::premium_templates as pt;
+        // No raw template/JSON overlay can reach the member staging writer.
+        // It derives its artifact solely from the pinned policy context.
+        if avatar.is_self_create() {
+            return match self.publish_self_create_template(avatar, batch_admission).await {
+                Ok(value) => WsFrame::ok_response("", value),
+                Err(code) => WsFrame::error_response("", &code),
+            };
+        }
         // Native Linux protected mode (SR2 1c): a protected employee exists
         // only through an approved Employee proposal. Every template writer
         // (role, company, bundled, library) commits here, so refuse first.
@@ -640,5 +648,137 @@ mod tests {
             assert_eq!(config["evolution"]["enabled"].as_bool(), Some(enabled));
             assert_eq!(config["evolution"]["gvu_enabled"].as_bool(), Some(gvu));
         }
+    }
+}
+
+impl MethodHandler {
+    /// Member branch of the shared staged-directory publisher. Unlike Admin
+    /// templates it has no text overlay/runtime rewrite path after verification.
+    pub(crate) async fn publish_self_create_template(&self, avatar: AvatarCreation<'_>,
+        batch_admission: Option<&duduclaw_core::agent_seats::SeatAdmission>,
+    ) -> Result<Value, String> {
+        use crate::member_self_create::policy::{self, staging};
+        let AvatarCreation::MemberSelfCreate { member, opening, context, policy_check } = avatar else {
+            return Err("self_create_policy_violation".into());
+        };
+        if crate::runtime_readiness::isolation_active() { return Err("self_create_protected_mode".into()); }
+        if self.resolve_edition_profile().await.is_personal() { return Err("enterprise_edition_required".into()); }
+        let db = self.user_db().await.ok_or("self_create_ineligible")?;
+        let template = context.template;
+        // G1-G9, D7-D8: derive from the pinned projected source, never RPC edits.
+        let table = template.agent_toml.parse().map_err(|_| "self_create_policy_violation")?;
+        let narrowed = policy::apply(table, context).map_err(|e| e.to_string())?;
+        crate::product_policy::load(self.home_dir())
+            .and_then(|p| crate::product_policy::validate_table(p, &narrowed))
+            .map_err(|_| "self_create_policy_violation")?;
+        let text = toml::to_string(&narrowed).map_err(|_| "self_create_policy_violation")?;
+        let verified = policy::verify_final(text, context).map_err(|e| e.to_string())?;
+        template.contract_toml.parse::<toml::Table>().map_err(|_| "self_create_policy_violation")?;
+        crate::company_templates::scan_documents(&template.soul_md, &template.contract_toml,
+            &template.skills)
+            .map_err(|_| "self_create_policy_violation")?;
+        for key in template.skills.keys() {
+            crate::company_templates::validate_skill_name(key).map_err(|_| "self_create_policy_violation")?;
+        }
+        // G12: members always add one seat, even when they have a Personal avatar.
+        let own_admission = match batch_admission {
+            Some(admission) => {
+                if let Some(refusal) = self.seat_refusal_under(admission, 1, None).await {
+                    return Err(super::agents_basic::member_seat_refusal_code(&refusal).into());
+                }
+                None
+            }
+            None => Some(self.admit_agent_seats(1, None).await
+                .map_err(|refusal| super::agents_basic::member_seat_refusal_code(&refusal))?),
+        };
+        let admission = own_admission.as_ref().or(batch_admission).ok_or("self_create_retry")?;
+        let live = duduclaw_core::agent_seats::seat_holders(self.home_dir())
+            .map_err(|_| "self_create_company_full")?.into_iter().map(|seat| seat.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let max = self.effective_agent_cap().await;
+        let name = context.agent_name;
+        let target = self.registry.read().await.agents_dir().join(name);
+        let org = super::org_change_rpc::lock_org(self.home_dir()).await.map_err(|_| "self_create_retry")?;
+        let staged = duduclaw_core::org_store::StagedAgentDir::create(&org, &target, name)
+            .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "self_create_name_taken"
+            } else { "self_create_retry" })?;
+        let stage = staged.path().to_path_buf();
+        let publication = avatar.publication(&stage, &target).map_err(|_| "self_create_retry")?;
+        // The existing marker proves compensation owns this exact directory.
+        let before = duduclaw_agent::skill_state::read_disabled(self.home_dir(), name);
+        if before.error().is_some() { return Err("self_create_retry".into()); }
+        let mut skill_rollback = SigninSkillRollback { home: self.home_dir.clone(), name: name.into(),
+            added: template.disabled_skills.iter().filter(|key| !before.is_disabled(key)).cloned().collect(),
+            written: false, committed: false };
+        let entry = duduclaw_core::OrgEntry::new(context.reports_to.unwrap_or(""), "");
+        let prior_org = duduclaw_core::org_store::load(self.home_dir()).get(name).cloned();
+        let mut prepared_org = false;
+        let result = (|| -> Result<(), String> {
+            std::fs::create_dir(stage.join("SKILLS")).map_err(|_| "self_create_retry")?;
+            for (key, content) in &template.skills {
+                let dir = stage.join("SKILLS").join(key);
+                std::fs::create_dir(&dir).map_err(|_| "self_create_retry")?;
+                std::fs::write(dir.join("SKILL.md"), content).map_err(|_| "self_create_retry")?;
+            }
+            std::fs::write(stage.join("SOUL.md"), &template.soul_md).map_err(|_| "self_create_retry")?;
+            std::fs::write(stage.join("CONTRACT.toml"), &template.contract_toml).map_err(|_| "self_create_retry")?;
+            std::fs::write(stage.join(".template-origin.json"), b"{\"premium\":false}").map_err(|_| "self_create_retry")?;
+            if !template.disabled_skills.is_empty() {
+                skill_rollback.written = true;
+                duduclaw_agent::skill_state::set_disabled(self.home_dir(), name, &template.disabled_skills, true)
+                    .map_err(|_| "self_create_retry")?;
+            }
+            // Prepare authority before users.db (the org store may open its own DB).
+            duduclaw_core::org_store::upsert(&org, name, entry.clone()).map_err(|_| "self_create_retry")?;
+            prepared_org = true;
+            // P3 opens in template -> users order. Keep that ordering here too;
+            // config uses the same advisory lock as its CAS writer.
+            staging::with_revision(self.home_dir(), &opening.template_key, |writer| {
+                duduclaw_core::with_file_lock(&self.home_dir.join("config.toml"), || {
+                    Ok(db.publish_self_created_under(member, name, opening, context.reports_to.unwrap_or(""),
+                        &live, admission, max, || {
+                            let settings = crate::member_self_create::settings::Settings::read(self.home_dir());
+                            if !settings.valid || !settings.enabled { return Err("self_create_disabled".into()); }
+                            if settings.account_pool != context.account_pool { return Err("self_create_retry".into()); }
+                            policy_check()?;
+                            Ok(settings.per_member_limit)
+                        }, |conn| {
+                            writer.write_staged(verified, &stage, context, opening, conn)?;
+                            staged.publish_in_users_transaction(&org, entry, conn)
+                                .map(|_| ()).map_err(|_| "self_create_retry".into())
+                        }))
+                }).map_err(|_| "self_create_retry".to_owned())?
+            })
+        })();
+        if let Err(error) = result {
+            let published = publication.as_ref().is_some_and(|proof| proof.published());
+            let cleanup = if published { std::fs::remove_dir_all(&target) } else { Ok(()) };
+            let authority = if prepared_org {
+                match prior_org {
+                    Some(entry) => duduclaw_core::org_store::upsert(&org, name, entry).map(|_| ()),
+                    None => duduclaw_core::org_store::remove(&org, name).map(|_| ()),
+                }
+            } else { Ok(()) };
+            if cleanup.is_err() || authority.is_err() {
+                warn!(agent = name, "self create compensation incomplete; administrator cleanup required");
+                return Err("self_create_retry".into());
+            }
+            return Err(crate::member_self_create::create::public_error(&error).into());
+        }
+        skill_rollback.committed = true;
+        crate::personal_visibility::invalidate_owner_cache(self.home_dir());
+        drop(publication);
+        drop(org);
+        drop(own_admission);
+        // No fallible policy/recount step after the transaction committed.
+        let bin = crate::agent_hook_installer::resolve_duduclaw_bin();
+        if let Err(error) = crate::agent_hook_installer::ensure_agent_hook_settings(&target, &bin).await {
+            warn!(agent = name, %error, "self create file guard installation failed");
+        }
+        if let Err(error) = self.registry.write().await.scan().await {
+            warn!(agent = name, %error, "self create registry refresh failed");
+        }
+        Ok(json!({"agent_name": name, "display_name": context.display_name.trim()}))
     }
 }

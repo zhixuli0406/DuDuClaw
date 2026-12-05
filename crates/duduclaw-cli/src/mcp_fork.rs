@@ -289,7 +289,11 @@ struct UtilityJudgeCaller {
 #[async_trait::async_trait]
 impl duduclaw_fork::judge::LlmCaller for UtilityJudgeCaller {
     async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
-        crate::ai_session_guard::with_autonomous_utility_context(&self.home_dir, &self.agent_id, duduclaw_gateway::runtime_dispatch::run_utility_prompt(
+        self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(prompt)).await
+    }
+
+    async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> duduclaw_fork::Result<String> {
+        crate::ai_session_guard::with_autonomous_utility_context(&self.home_dir, &self.agent_id, duduclaw_gateway::runtime_dispatch::run_prepared_utility_prompt(
             &self.home_dir,
             None,         // agent-less: resolve the global utility runtime
             "fork-judge", // attribution id for telemetry

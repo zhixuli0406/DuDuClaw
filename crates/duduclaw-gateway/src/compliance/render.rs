@@ -77,7 +77,8 @@ impl Masker {
         let mut text = duduclaw_security::credential_detect::mask_document(value)
             .map_err(|_| "COMPLIANCE_MASK_UNAVAILABLE".to_string())?;
         if !self.full {
-            let hits = self.engine.apply(&text, &Source::ToolResult { tool_name: "compliance_report".into() });
+            let hits = self.engine.apply(&text, &Source::ToolResult { tool_name: "compliance_report".into() })
+                .map_err(|_| "COMPLIANCE_MASK_UNAVAILABLE".to_string())?;
             for hit in hits.iter().rev() { text.replace_range(hit.span.start..hit.span.end, "[MASKED]"); }
         }
         Ok(text)

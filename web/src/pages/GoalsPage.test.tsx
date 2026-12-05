@@ -124,6 +124,7 @@ describe('GoalsPage', () => {
     await waitFor(() => {
       expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
         task_id: 'gt-1',
+        expected_updated_at: goalTask.updated_at,
         action: 'done',
         note: '',
       });
@@ -385,7 +386,7 @@ describe('GoalsPage — goal cost cap', () => {
     await user.type(input, '400');
     await user.click(screen.getByRole('button', { name: 'Raise cap and retry' }));
     await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('tasks.update', { task_id: 'gt-1', cost_cap_cents: 400 }));
-    expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', { task_id: 'gt-1', action: 'retry', note: '' });
+    expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', { task_id: 'gt-1', action: 'retry', note: '', expected_updated_at: goalTask.updated_at });
     const methods = mockWsClient.call.mock.calls.map(([method]) => method);
     expect(methods.indexOf('tasks.update')).toBeLessThan(methods.indexOf('tasks.goal_decide'));
   });

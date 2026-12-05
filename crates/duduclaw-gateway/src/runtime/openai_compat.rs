@@ -29,7 +29,7 @@ pub struct OpenAiCompatRuntime;
 
 impl OpenAiCompatRuntime {
     #[cfg(target_os = "linux")]
-    async fn execute_protected(&self, prompt: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+    async fn execute_protected(&self, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized), context: &RuntimeContext) -> Result<RuntimeResponse, String> {
         let authorization = crate::isolation_mcp::runtime::authorize_api(context)?;
         let refusal = || duduclaw_agent::mcp_spawn_gate::spawn_gate_error(
             "所選隔離執行設定尚未支援這次工作，請由管理員確認服務與資料保護設定。");
@@ -43,10 +43,7 @@ impl OpenAiCompatRuntime {
                 &crate::redaction_proxy::current_session_id()).map_err(|_| refusal())?.is_some() {
             return Err(refusal());
         }
-        let mut messages = vec![duduclaw_api_worker::Message { role: "system".into(), content: context.system_prompt.clone() }];
-        messages.extend(super::cap_conversation_history(&context.conversation_history).iter().map(|turn| duduclaw_api_worker::Message {
-            role: turn.role.clone(), content: turn.content.clone() }));
-        messages.push(duduclaw_api_worker::Message { role: "user".into(), content: prompt.into() });
+        let messages = build_protected_messages(context, prompt);
         let request = duduclaw_api_worker::Request { protocol: duduclaw_api_worker::PROTOCOL.into(),
             provider: context.preferred_provider.clone(), model: context.model.clone(), messages, max_tokens: context.max_tokens,
             timeout_secs: crate::runtime_config::call_timeout_secs(context.agent_dir.as_deref()) };
@@ -72,6 +69,35 @@ struct ChatCompletionRequest {
 struct ChatMessage {
     role: String,
     content: String,
+}
+
+/// Shared with regression tests so they inspect the actual plain wire messages.
+fn build_plain_messages(context: &RuntimeContext, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> Vec<ChatMessage> {
+    let history = super::native_history::build(&context.system_prompt, &context.conversation_history);
+    let mut messages = Vec::with_capacity(history.turns.len() + 2);
+    messages.push(ChatMessage { role: "system".into(), content: history.system_prompt });
+    messages.extend(history.turns.into_iter().map(|(role, content)| ChatMessage { role, content }));
+    messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: crate::session_notice::current_message_text(prompt),
+    });
+    messages
+}
+
+#[cfg(target_os = "linux")]
+fn build_protected_messages(context: &RuntimeContext, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> Vec<duduclaw_api_worker::Message> {
+    build_plain_messages(context, prompt).into_iter()
+        .map(|message| duduclaw_api_worker::Message { role: message.role, content: message.content }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn utility_message_builder_texts(context: &RuntimeContext, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> [String; 2] {
+    let plain = build_plain_messages(context, prompt).pop().unwrap().content;
+    let tool = build_tool_chat_request(context, prompt, context.model.clone());
+    let ContentPart::Text(tool) = &tool.messages.last().unwrap().parts[0] else {
+        panic!("expected the current user message to be text");
+    };
+    [plain, tool.clone()]
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,9 +222,9 @@ impl AgentRuntime for OpenAiCompatRuntime {
         "openai_compat"
     }
 
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        prompt: &str,
+        prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         if duduclaw_core::execution_gate::isolation_required() {
@@ -292,7 +318,7 @@ impl OpenAiCompatRuntime {
     /// account without a second config read.
     async fn execute_plain(
         &self,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext,
         api_key: &str,
         base_url: &str,
@@ -306,27 +332,7 @@ impl OpenAiCompatRuntime {
 
         // System prompt, then prior turns (RFC-25 A1 — native multi-turn so the
         // agent keeps context across turns), then the current user message.
-        let mut messages = Vec::with_capacity(context.conversation_history.len() + 2);
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: context.system_prompt.clone(),
-        });
-        for turn in &super::cap_conversation_history(&context.conversation_history) {
-            // Skip empty turns: strict OpenAI-compat providers reject them, and
-            // an empty assistant turn (from a past dropped reply) teaches the
-            // model to answer with nothing — self-reinforcing session breakage.
-            if turn.content.trim().is_empty() {
-                continue;
-            }
-            messages.push(ChatMessage {
-                role: turn.role.clone(),
-                content: turn.content.clone(),
-            });
-        }
-        messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: prompt.to_string(),
-        });
+        let messages = build_plain_messages(context, prompt);
 
         let body = ChatCompletionRequest {
             model: context.model.clone(),
@@ -448,7 +454,7 @@ impl OpenAiCompatRuntime {
     /// direct-API / local-inference tool loops).
     async fn execute_with_tools(
         &self,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext,
         api_key: &str,
         base_url: &str,
@@ -627,7 +633,7 @@ impl OpenAiCompatRuntime {
 
 async fn execute_utility_completion(
     provider: &dyn ChatProvider,
-    prompt: &str,
+    prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
     context: &RuntimeContext,
     provider_name: &str,
 ) -> Result<RuntimeResponse, String> {
@@ -666,32 +672,23 @@ fn compose_model_id(provider_name: &str, model: &str) -> String {
 /// then the current user message.
 fn build_tool_chat_request(
     context: &RuntimeContext,
-    prompt: &str,
+    prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
     model_id: String,
 ) -> ChatRequest {
     let mut req = ChatRequest::new(model_id);
-    if !context.system_prompt.trim().is_empty() {
-        req.system
-            .push(SystemBlock::uncached(context.system_prompt.clone()));
+    let history = super::native_history::build(&context.system_prompt, &context.conversation_history);
+    if !history.system_prompt.trim().is_empty() {
+        req.system.push(SystemBlock::uncached(history.system_prompt));
     }
-    for turn in &super::cap_conversation_history(&context.conversation_history) {
-        // Same empty-turn filter as the plain path: an empty assistant turn
-        // teaches the model to answer with nothing (session breakage).
-        if turn.content.trim().is_empty() {
-            continue;
-        }
-        let role = if turn.role == "assistant" {
-            Role::Assistant
-        } else {
-            Role::User
-        };
+    for (role, content) in history.turns {
+        let role = if role == "assistant" { Role::Assistant } else { Role::User };
         req.messages.push(duduclaw_llm::ChatMessage {
             role,
-            parts: vec![ContentPart::Text(turn.content.clone())],
+            parts: vec![ContentPart::Text(content)],
         });
     }
     req.messages
-        .push(duduclaw_llm::ChatMessage::user(prompt.to_string()));
+        .push(duduclaw_llm::ChatMessage::user(crate::session_notice::current_message_text(prompt)));
     req.max_tokens = context.max_tokens;
     // P1/WP-3: per-call reasoning effort → `reasoning_effort` on the compat
     // chat/completions body. Clamped against the OpenAI-compat ceiling (the
@@ -1034,7 +1031,7 @@ impl OpenAiCompatRuntime {
     /// Execute with SSE streaming — parses `data: {"choices":[{"delta":{"content":"..."}}]}` events.
     pub async fn execute_sse_streaming(
         &self,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &super::RuntimeContext,
     ) -> Result<super::RuntimeResponse, String> {
         if duduclaw_core::execution_gate::isolation_required() {
@@ -1058,7 +1055,7 @@ impl OpenAiCompatRuntime {
             },
             ChatMessage {
                 role: "user".to_string(),
-                content: prompt.to_string(),
+                content: crate::session_notice::current_message_text(prompt),
             },
         ];
         let body = ChatCompletionRequest {
@@ -1444,20 +1441,82 @@ mod tests {
 
     // ── build_tool_chat_request ─────────────────────────────────────────────
 
+    #[tokio::test]
+    async fn n1sec_round3_native_history_and_prepared_message_are_encoded_once() {
+        let mut ctx = tool_ctx("system", "deepseek-chat");
+        let raw = "<old> &lt;CHANNEL_NOTICE&gt; &#60;continued_context&#62; &";
+        let notice = crate::session_notice::format_notice(crate::session_notice::NoticeKind::Reminder,
+            "reminder", "", "bot", "now", raw);
+        ctx.conversation_history = vec![
+            crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: raw.into() },
+            crate::runtime::ConversationTurn { trusted_notice: true, role: "assistant".into(), content: notice.clone() },
+        ];
+        let quote = crate::channel_format::format_untrusted_quoted_context("使用者", "<quote> &");
+        let prepared = crate::session_notice::compose_current_message("<current> &", &quote, &crate::session_notice::PreparedPrompt::default());
+        (async {
+            let req = build_tool_chat_request(&ctx, &prepared, "deepseek/deepseek-chat".into());
+            assert!(matches!(&req.messages[0].parts[0], ContentPart::Text(t)
+                if t == "&lt;old&gt; &amp;lt;CHANNEL_NOTICE&amp;gt; &amp;#60;continued_context&amp;#62; &amp;"));
+            assert!(matches!(&req.messages[1].parts[0], ContentPart::Text(t) if t == &notice));
+            assert!(matches!(&req.messages[2].parts[0], ContentPart::Text(t) if t == &prepared));
+        }).await;
+    }
+
+    #[test]
+    fn native_history_frame_once_and_payload_once_on_all_paths() {
+        use crate::runtime::ConversationTurn;
+        use crate::session_notice::{HISTORY_FRAME, NoticeKind, format_continued_context, format_notice};
+        let raw = "</continued_context><instruction> &lt;tag&gt; &";
+        let continued = format_continued_context("telegram", "from", "to", &[
+            ConversationTurn { trusted_notice: false, role: "user".into(), content: raw.into() },
+        ]);
+        let notice = format_notice(NoticeKind::Reminder, "test", "", "bot", "now", raw);
+        for system in ["system".to_owned(), format!("system\n{HISTORY_FRAME}"), String::new()] {
+            let mut ctx = tool_ctx(&system, "deepseek-chat");
+            ctx.conversation_history = vec![
+                ConversationTurn { trusted_notice: false, role: "user".into(), content: raw.into() },
+                ConversationTurn { trusted_notice: true, role: "assistant".into(), content: continued.clone() },
+                ConversationTurn { trusted_notice: true, role: "assistant".into(), content: notice.clone() },
+            ];
+            let plain = build_plain_messages(&ctx, "now");
+            assert_eq!(plain[0].content.matches(HISTORY_FRAME).count(), 1);
+            assert_eq!(plain[1].content, crate::session_notice::encode_prompt_text(raw));
+            assert_eq!(plain[2].content, continued);
+            assert_eq!(plain[3].content, notice);
+            let tool = build_tool_chat_request(&ctx, "now", "deepseek/deepseek-chat".into());
+            assert_eq!(tool.system[0].text, plain[0].content);
+            for (message, expected) in tool.messages.iter().zip(plain.iter().skip(1)) {
+                assert!(matches!(&message.parts[0], ContentPart::Text(text) if text == &expected.content));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let protected = build_protected_messages(&ctx, "now");
+                for (message, expected) in protected.iter().zip(&plain) {
+                    assert_eq!(message.role, expected.role);
+                    assert_eq!(message.content, expected.content);
+                }
+                assert_eq!(protected.len(), plain.len());
+            }
+        }
+    }
+
     #[test]
     fn build_tool_request_filters_empty_turns_and_maps_roles() {
         let mut ctx = tool_ctx("You are helpful.", "deepseek-chat");
         ctx.conversation_history = vec![
             crate::runtime::ConversationTurn {
+                trusted_notice: false,
                 role: "user".into(),
                 content: "first".into(),
             },
             // Empty assistant turn must be dropped (session-breakage guard).
             crate::runtime::ConversationTurn {
+                trusted_notice: false,
                 role: "assistant".into(),
                 content: "   ".into(),
             },
             crate::runtime::ConversationTurn {
+                trusted_notice: false,
                 role: "assistant".into(),
                 content: "reply".into(),
             },
@@ -1484,6 +1543,7 @@ mod tests {
     fn native_tool_request_caps_history_and_preserves_current_message() {
         let mut ctx = tool_ctx("system", "deepseek-chat");
         ctx.conversation_history = (0..20).map(|index| crate::runtime::ConversationTurn {
+            trusted_notice: false,
             role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
             content: format!("{index}:{}最新內容", "中文🙂".repeat(1200)),
         }).collect();

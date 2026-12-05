@@ -27,6 +27,7 @@ pub(super) fn validate_settings(params: &Value, allowed: &[&str]) -> Result<(), 
                 "display_name" => !text.trim().is_empty() && text.len() <= 200,
                 "password" => (8..=1024).contains(&text.len()),
                 "department" => text.trim().is_empty() || duduclaw_core::is_valid_department(text.trim()),
+                "preview_digest" => text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()),
                 _ => true,
             };
             if !valid { return Err(setting_error(key, "invalid value")); }
@@ -278,8 +279,58 @@ impl MethodHandler {
         }
     }
 
+    pub(crate) async fn handle_users_manager_change_preview(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        if ctx.role != UserRole::Admin { return WsFrame::error_response("", "admin required"); }
+        if let Err(frame) = validate_settings(&params, &["user_id", "manager_user_id", "department"]) { return frame; }
+        let Some(user_id) = params.get("user_id").and_then(Value::as_str) else {
+            return setting_error("user_id", "user_id is required");
+        };
+        if params.get("manager_user_id").is_none() && params.get("department").is_none() {
+            return setting_error("params", "a manager or department change is required");
+        }
+        let manager = match parse_manager_change(&params) {
+            Ok(manager) => manager,
+            Err(_) => return setting_error("manager_user_id", "invalid manager id"),
+        };
+        let department = params.get("department").map(|value| value.as_str()
+            .map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned));
+        let db = match self.user_db.read().await.as_ref() {
+            Some(db) => db.clone(),
+            None => return WsFrame::error_response("", "user system not initialized"),
+        };
+        let user_id = user_id.to_owned();
+        let home = self.home_dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let history = crate::team_oversight::configured_checked(&home).map_err(duduclaw_auth::OrgError::Db)?;
+            let manager = match &manager {
+                ManagerChange::Unchanged => None,
+                ManagerChange::Clear => Some(None),
+                ManagerChange::Set(id) => Some(Some(id.as_str())),
+            };
+            db.manager_change_preview(&user_id, manager, department.as_ref().map(|d| d.as_deref()), history)
+        }).await;
+        match result {
+            Ok(Ok(preview)) => WsFrame::ok_response("", json!(preview)),
+            Ok(Err(error)) => org_error_frame(&error),
+            Err(_) => org_error_frame(&duduclaw_auth::OrgError::Db("preview task failed".into())),
+        }
+    }
+
     pub(crate) async fn handle_users_update(&self, params: Value, ctx: &UserContext) -> WsFrame {
-        if let Err(frame) = validate_settings(&params, &["user_id", "display_name", "role", "password", "department", "manager_user_id"]) { return frame; }
+        if ctx.role != UserRole::Admin { return WsFrame::error_response("", "admin required"); }
+        if let Err(frame) = validate_settings(&params, &["user_id", "display_name", "role", "password", "department", "manager_user_id", "preview_digest"]) { return frame; }
+        let preview_digest = params.get("preview_digest").and_then(Value::as_str);
+        if preview_digest.is_some() {
+            if params.get("manager_user_id").is_none() && params.get("department").is_none() {
+                return setting_error("preview_digest", "a manager or department change is required");
+            }
+            if params.get("role").is_some() {
+                return setting_error("role", "change roles separately from a placement preview");
+            }
+            if let Err(error) = crate::team_oversight::configured_checked(&self.home_dir) {
+                return org_error_frame(&duduclaw_auth::OrgError::Db(error));
+            }
+        }
         let db = match self.user_db.read().await.as_ref() {
             Some(db) => db.clone(),
             None => return WsFrame::error_response("", "user system not initialized"),
@@ -340,12 +391,20 @@ impl MethodHandler {
         // Every field of this request commits together or not at all: a
         // refused manager or demotion leaves the name, password and
         // department as they were.
+        if role.is_some() || password.is_some() || department_change.is_some()
+            || !matches!(&manager_change, ManagerChange::Unchanged) {
+            if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+                &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+            ) { return WsFrame::error_response("", &error); }
+        }
         let applied = {
             let db = db.clone();
             let user_id = user_id.to_string();
             let display_name = display_name.map(str::to_string);
             let password = password.map(str::to_string);
             let manager_change = manager_change.clone();
+            let preview_digest = preview_digest.map(str::to_owned);
+            let home = self.home_dir.clone();
             let actor = ctx.user_id.clone();
             tokio::task::spawn_blocking(move || {
                 let manager = match &manager_change {
@@ -353,7 +412,7 @@ impl MethodHandler {
                     ManagerChange::Clear => Some(None),
                     ManagerChange::Set(m) => Some(Some(m.as_str())),
                 };
-                db.apply_user_update_as(
+                db.apply_user_update_as_with_history(
                     Some(actor.as_str()),
                     &user_id,
                     &duduclaw_auth::UserUpdate {
@@ -362,23 +421,25 @@ impl MethodHandler {
                         password: password.as_deref(),
                         department: department_change.as_ref().map(|d| d.as_deref()),
                         manager,
+                        preview_digest: preview_digest.as_deref(),
+                        preview_history_enabled: None,
                     },
-                )
+                    || crate::team_oversight::configured_checked(&home).map(Some),
+                ).map(|revoked_user| {
+                    if let Some(user) = revoked_user {
+                        if let Err(error) = crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, &user) {
+                            // Auth committed already; live proof matching fails closed
+                            // until the maintenance sweep retries receipt cleanup.
+                            tracing::warn!(user_id = %user, %error,
+                                "admin demoted and self-link revoked, but receipt retirement failed");
+                        }
+                    }
+                })
             })
             .await
         };
         match applied {
             Ok(Ok(())) => {
-                if manager_change != ManagerChange::Unchanged {
-                    let _ = db.log_action(
-                        Some(&ctx.user_id),
-                        "user.set_manager",
-                        Some(user_id),
-                        Some(&format!("manager={}", manager_change.target().unwrap_or("none"))),
-                        None,
-                    );
-                }
-                let _ = db.log_action(Some(&ctx.user_id), "user.update", Some(user_id), None, None);
                 WsFrame::ok_response("", json!({"status": "updated"}))
             }
             Ok(Err(duduclaw_auth::UserWriteError::Org(e))) => org_error_frame(&e),
@@ -409,6 +470,9 @@ impl MethodHandler {
         };
 
         let google_affected_agents = crate::google_personal::lifecycle::affected_agents(&self.home_dir, &db, user_id);
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.set_user_status_as_under(Some(ctx.user_id.as_str()), user_id, duduclaw_auth::UserStatus::Suspended, Some((&seat_admission, seat_cap))) {
             Ok(()) => {
                 let cleanup_error = crate::google_personal::lifecycle::disconnect(&self.home_dir, &db, user_id, &ctx.user_id, true).await.err();
@@ -484,6 +548,9 @@ impl MethodHandler {
             Ok(value) => value == Some(AccessLevel::Owner),
             Err(_) => return WsFrame::error_response("", "無法確認原有負責人，未變更綁定。"),
         };
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.bind_agent_as_under(&ctx.user_id, user_id, agent_name, access_level, Some((seat_admission, seat_cap))) {
             Ok(()) => {
                 if was_owner || access_level == AccessLevel::Owner {
@@ -534,6 +601,9 @@ impl MethodHandler {
             Ok(value) => value == Some(AccessLevel::Owner),
             Err(_) => return WsFrame::error_response("", "無法確認原有負責人，未變更綁定。"),
         };
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.unbind_agent_under(user_id, agent_name, Some((&seat_admission, seat_cap))) {
             Ok(()) => {
                 if was_owner {
@@ -598,6 +668,9 @@ impl MethodHandler {
             }
         }
         let google_affected_agents = crate::google_personal::lifecycle::affected_agents(&self.home_dir, &db, user_id);
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         let outcome = match db.offboard_user_under(user_id, transfer_to, Some(&ctx.user_id), Some((&seat_admission, seat_cap))) {
             Ok(outcome) => outcome,
             Err(duduclaw_auth::OrgError::UserNotFound) => {
@@ -773,6 +846,20 @@ impl MethodHandler {
                 &self.home_dir, &ctx.user_id, &agents,
             )).await.unwrap_or(false)
         } else { false };
+        let home = self.home_dir.clone();
+        let org_caller = ctx.clone();
+        let org_people_count = match tokio::task::spawn_blocking(move ||
+            super::org_chart_rpc::org_people_count(&home, &org_caller)).await {
+            Ok(Ok(count)) => Some(count),
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "unable to read organization people count for users.me");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "organization people count task failed for users.me");
+                None
+            }
+        };
         let db = match self.user_db.read().await.as_ref() {
             Some(db) => db.clone(),
             None => {
@@ -790,6 +877,7 @@ impl MethodHandler {
                         "bindings": [],
                         "dept_grants": dept_grants,
                         "main_agent_access": main_agent_access,
+                        "org_people_count": org_people_count,
                     }),
                 );
             }
@@ -812,6 +900,7 @@ impl MethodHandler {
                         "bindings": bindings,
                         "dept_grants": dept_grants,
                         "main_agent_access": main_agent_access,
+                        "org_people_count": org_people_count,
                         "email_setup": {
                             "placeholder": setup.placeholder,
                             "password_required": setup.password_required,
@@ -832,6 +921,7 @@ impl MethodHandler {
                     "bindings": [],
                     "dept_grants": dept_grants,
                     "main_agent_access": main_agent_access,
+                    "org_people_count": org_people_count,
                 }),
             ),
         }
@@ -908,6 +998,9 @@ impl MethodHandler {
             return WsFrame::ok_response("", json!({"status": "unchanged", "email": email}));
         }
         // F6d (Q3): the session user is the account; stamped owner-authenticated.
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", &ctx.user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.change_own_email(&ctx.user_id, email) {
             Ok(()) => {
                 // The audit row keeps both addresses: it is the only record of
@@ -989,6 +1082,9 @@ impl MethodHandler {
         }
 
         // F6d (Q3): the session user is the account; stamped owner-authenticated.
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "owner", &ctx.user_id, "帳號、憑證或存取權已變更",
+        ) { return WsFrame::error_response("", &error); }
         match db.change_own_password(&ctx.user_id, new_password) {
             Ok(()) => {
                 let _ = db.log_action(

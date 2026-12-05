@@ -73,3 +73,18 @@ describe('Google Chat onboarding placeholder help', () => {
     },
   );
 });
+
+describe('work process timeline messages', () => {
+  it.each([['en', en], ['zh-TW', zhTW], ['ja-JP', jaJP]] as const)(
+    'formats timeline labels and counts in %s', (locale, messages) => {
+      const onError = vi.fn();
+      const intl = createIntl({ locale, messages, onError });
+      const ids = Object.keys(en).filter(id => id.startsWith('chat.process.'));
+      expect(ids.length).toBeGreaterThan(0);
+      for (const id of ids) {
+        expect(intl.formatMessage({ id }, { count: 2, seconds: 1.5 })).not.toBe(id);
+      }
+      expect(onError).not.toHaveBeenCalled();
+    },
+  );
+});

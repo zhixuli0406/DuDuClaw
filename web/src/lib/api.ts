@@ -46,12 +46,69 @@ import type {
   AutopilotUpdateFields,
 } from './autopilot-rules';
 
+export type OrgChartScope = 'own' | 'department' | 'company';
+export interface OrgChartSettings {
+  member_scope: OrgChartScope;
+  valid: boolean;
+  hash: string | null;
+}
+export type ConfirmCategory = 'mail_external' | 'mail_internal' | 'chat_on_behalf' | 'odoo_message' | 'external_api' | 'delete' | 'purchase';
+export type ConfirmMode = 'owner' | 'approver';
+export type ConfirmPolicy = Record<ConfirmCategory, ConfirmMode> & {
+  internal_domains: string[];
+  agents: Record<string, Partial<Record<ConfirmCategory, ConfirmMode>>>;
+};
+export interface ConfirmPolicySnapshot {
+  readable: boolean;
+  hash: string | null;
+  policy: ConfirmPolicy & { loosened_ack?: { by: string; at: string } };
+  effective: ConfirmPolicy;
+  mail_requester_approval: boolean;
+  forbid_self_approval: boolean;
+  fixed_categories: ConfirmCategory[];
+}
+export interface StandingSendSettings {
+  enabled: boolean;
+  max_daily_per_grant: number;
+  max_grants_per_user: number;
+  max_valid_days: number;
+  enabled_ack?: { by: string; at: string };
+}
+export interface StandingSendSnapshot {
+  enabled_by_display?: string | null;
+  readable: boolean;
+  hash: string | null;
+  enabled: boolean;
+  settings?: StandingSendSettings;
+  risk_notice: string;
+}
+export interface StandingSendRequest { subject_mode: 'exact' | 'prefix'; daily_cap: number; valid_days: number }
+export interface StandingSendOffer { max_daily_per_grant: number; max_valid_days: number; max_grants_per_user: number; limit_reached: boolean }
+export interface StandingSendGrant {
+  grant_id: string; owner_user_id: string; agent_id: string; source_id: string;
+  owner_name: string | null; agent_name: string | null; source_name: string | null;
+  source_kind: 'cron' | 'assign_schedule' | 'autopilot_rule'; skill_name: string | null;
+  sender_account: string; recipients: { to: string[]; cc: string[]; bcc: string[] };
+  mail_binding: { from: string; reply_to: string | null; sender: string | null; shape: string } | null;
+  subject_mode: 'exact' | 'prefix'; subject_value: string; daily_cap: number; uses_today: number | null;
+  expires_at: string; state: 'active' | 'suspended' | 'revoked' | 'expired'; suspend_reason: string | null;
+}
+export interface StandingSendList { grants: StandingSendGrant[]; enabled: boolean; readable: boolean; trial_supported?: boolean }
+export interface BackgroundJobFailure {
+  job: 'summary' | 'compression' | 'history_summary' | 'title';
+  agent_id: string;
+  agent_name: string | null;
+  reason: string;
+  count: number;
+  last_time: number;
+}
+
 export type ChatLinkChannel = 'telegram' | 'googlechat';
 export interface ChatLinkStatus {
   handshake_id: string;
   status: 'waiting' | 'matched' | 'confirmed' | 'rejected' | 'expired';
   channel: ChatLinkChannel;
-  expires_at: string;
+  expires_at: number | string;
   display_name: string | null;
   masked_target: string | null;
 }
@@ -67,7 +124,7 @@ export interface ChatLinkTarget {
 export interface ChatLinkStart {
   handshake_id: string;
   code: string;
-  expires_at: string;
+  expires_at: number | string;
   targets: ChatLinkTarget[];
 }
 export interface ChatLinkIdentity {
@@ -79,6 +136,8 @@ export interface ChatLinkIdentity {
 export interface ChatLinkList {
   identities: ChatLinkIdentity[];
   handshakes: ChatLinkStatus[];
+  can_link: boolean;
+  member_self_linking: { enabled: boolean; revision: number };
 }
 
 // Type definitions matching Rust types
@@ -178,6 +237,61 @@ export interface CallableAgent {
 /** Structural directory data only; listing a node grants no agent access. */
 export type OrgChartAgent = Pick<AgentInfo, 'name' | 'role'> & Partial<Pick<AgentInfo,
   'display_name' | 'status' | 'icon' | 'reports_to' | 'department'>>;
+
+/** RM-215 directory projections. Person rows deliberately have no account status. */
+export interface ChartPersonStub {
+  id: string;
+  display_name: string;
+  role: 'employee' | 'manager' | 'admin';
+}
+export interface ChartPerson extends ChartPersonStub {
+  department: string | null;
+  manager_id: string | null;
+  is_self: boolean;
+}
+export type ChartAgentKind = 'avatar' | 'personal' | 'self_created' | 'shared';
+export interface ChartAgent extends OrgChartAgent {
+  kind: ChartAgentKind;
+  owner_user_id?: string;
+  responsible_user_ids: string[];
+}
+export type ChartAgentStub = Pick<OrgChartAgent, 'name' | 'role'>;
+export interface OrgChartResult {
+  scope: OrgChartScope | 'admin';
+  scope_valid: boolean;
+  departments: { name: string }[];
+  people: ChartPerson[];
+  people_stubs: ChartPersonStub[];
+  agents: ChartAgent[];
+  agent_stubs: ChartAgentStub[];
+}
+export interface OrgChartSettingsResult {
+  member_scope: OrgChartScope;
+  hash: string;
+  audit_recorded: boolean;
+}
+export interface OrgChartSettingsUpdate {
+  member_scope: OrgChartScope;
+  expected_hash: string;
+  acknowledge_risk?: true;
+}
+export type ManagerChangePreviewParams = { user_id: string } & (
+  | { manager_user_id: string | null; department?: string | null }
+  | { manager_user_id?: string | null; department: string | null }
+);
+export interface ManagerChangePreview {
+  digest: string;
+  call_access: {
+    gained: { user_id: string; agent_name: string; level: 'owner' | 'operator' | 'viewer' }[];
+    lost: { user_id: string; agent_name: string; level: 'owner' | 'operator' | 'viewer' }[];
+  };
+  history_oversight: {
+    enabled: boolean;
+    gained: { viewer_user_id: string; user_id: string; agent_name: string }[];
+    lost: { viewer_user_id: string; user_id: string; agent_name: string }[];
+  };
+  department: { before: string | null; after: string | null; approval_routing_note: string };
+}
 
 export interface AgentDetail extends AgentInfo {
   timeout_authorization_ceiling_secs?: number;
@@ -466,7 +580,9 @@ export interface SystemStatus {
    * gateway's own 404 middleware). Read through `useDecisionEnabled`.
    */
   decision_enabled?: boolean;
-  /** Employee task navigation preference; absent means false. UX only. */
+  /** Task navigation preference for every role; absent means false. UX only. */
+  task_entries?: boolean;
+  /** @deprecated Use task_entries. Removed in v1.89.0. */
   employee_tasks?: boolean;
   /** v1.68 W2: whether this build was compiled with OpenTelemetry tracing
    *  (`otel` cargo feature). Absent on older gateways → treat as `false`. */
@@ -1300,6 +1416,7 @@ export interface TaskInfo {
    *  `'unknown'` rather than absent. Only meaningful while
    *  `status === 'needs_human'`; cleared once a human resolves the pause. */
   pause_reason?: PauseReasonToken;
+  pending_question?: { question: string; options: string[]; asked_at: string; expires_at: string } | null;
   /** I-1c "想一想": a generated execution plan awaiting human approval.
    *  Only meaningful while `status === 'needs_human'` — the server clears it
    *  after the first dispatch that follows approval, and scopes it to
@@ -1354,6 +1471,8 @@ export interface TaskInfo {
    *  `channel_link.rs`). Render the button ONLY when this is a non-empty
    *  string. */
   channel_link?: string | null;
+  /** Verified originating WebChat session, returned only in the caller's own task list. */
+  source_chat_session?: string | null;
   // ── I-3b task list operations (2026-08-15) ────────────────
   /** Recoverable off-board — hidden from every general listing
    *  (`tasks.list` / `tasks.list_page` with `archived` unset or `false`) by
@@ -1587,6 +1706,10 @@ export interface CanvasInfo {
    * dangerouslySetInnerHTML.
    */
   html: string;
+  /** Complete server document with CSP and base CSS; absent when cleared or on older gateways.
+   * Use only as iframe srcdoc with sandbox="".
+   */
+  document?: string;
   updated_at: string;
 }
 
@@ -2896,7 +3019,7 @@ export interface TeamHistoryTranscript {
   read_only: true;
   ner: boolean;
   since: string;
-  messages: Array<{ role: string; sender_label: string; parts: TeamHistoryPart[]; timestamp: string }>;
+  messages: Array<{ role: string; sender_label: string; parts: TeamHistoryPart[]; timestamp: string; notice_kind?: string | null }>;
   masked_counts: Record<string, number>;
   archived?: boolean;
 }
@@ -5209,9 +5332,49 @@ export interface RedactionProfileInfo {
   requires_model?: boolean;
 }
 
-export type RedactionRestoreArgs = 'restore' | 'passthrough' | 'deny';
+export type RedactionConsistencyScope = 'employee' | 'organization';
+export interface RedactionConsistency {
+  categories: string[];
+  scope: RedactionConsistencyScope;
+  organization_ack?: { by: string; at: string } | null;
+}
+export interface RedactionConsistencyState {
+  consistency: RedactionConsistency;
+  effective_scope: RedactionConsistencyScope;
+  hash: string;
+  risk_notice: string;
+}
+export interface RedactionConsistencyInput {
+  expected_hash: string;
+  scope: RedactionConsistencyScope;
+  categories: string[];
+  acknowledge_risk?: string;
+}
+export interface RedactionConsistencyResult {
+  success: boolean;
+  applied: boolean;
+  hash: string;
+  consistency: RedactionConsistency;
+}
+
+export interface RedactionCheckCounts {
+  checks: number;
+  residual: number;
+  canary: number;
+  unredacted_tool_results: number;
+}
+export interface RedactionModelChecks {
+  last_24_hours: RedactionCheckCounts;
+  last_7_days: RedactionCheckCounts;
+  recent: Array<{ ts: string; agent_id: string; source: string | null; tool: string | null; event: string; residual: number; canary: number; action: string | null }>;
+  banner: { active: boolean; incident_id: string | null };
+  coverage: 'retained_audit_files';
+}
+
+export type RedactionRestoreArgs = 'restore' | 'user_supplied' | 'passthrough' | 'deny';
 
 export interface RedactionEgressRule {
+  restore_form?: 'original' | 'normalized';
   restore_args: RedactionRestoreArgs;
   audit_reveal: boolean;
 }
@@ -6258,6 +6421,22 @@ export interface ApprovalSimulation {
   risk_points: string[];
 }
 
+/** Sanitized owner projection returned by me.approvals.get. */
+export interface OwnerApprovalCard {
+  standing_offer?: StandingSendOffer | null;
+  id: string;
+  agent_id: string;
+  summary: string;
+  status: string;
+  expires_at: string;
+  display: Record<string, string | string[] | Array<{ name: string; size: number | null }> | Array<{ label: string; value: string }>>;
+  invalidated_reason?: string | null;
+  answer?: string | null;
+  digest: string;
+  decided_by_display?: string | null;
+  decided_at?: string | null;
+}
+
 export interface ApprovalItem {
   /** Digest of the decision payload; absent on older gateways. */
   digest?: string | null;
@@ -6784,6 +6963,8 @@ export type MyMemorySourceKind = 'conversation' | 'profile' | 'explicit' | 'foot
 /** One `me.memory.list` row — a fact whose subject is the caller. */
 export interface MyMemoryItem {
   id: string;
+  /** Subject identifier, when provided by the memory renderer. */
+  subject?: string;
   /** AI employee (namespace) that remembers it. */
   agent: string;
   /** Human-readable rendering of the fact. */
@@ -6798,6 +6979,22 @@ export interface MyMemoryItem {
 export interface MyMemoryListResult {
   items: MyMemoryItem[];
   /** Opaque; pass back as `cursor` for the next page. `null` = last page. */
+  next_cursor: string | null;
+}
+
+/** One read-only memory fact derived from the caller's own linked chat DMs. */
+export interface MyConversationMemoryFact {
+  id: string;
+  content: string;
+  agent_id: string;
+  /** Source channel label supplied by the gateway. */
+  channel: string;
+  observed_at: string;
+}
+
+export interface MyConversationMemoryResult {
+  facts: MyConversationMemoryFact[];
+  /** Opaque cursor; pass through unchanged to fetch the next page. */
   next_cursor: string | null;
 }
 
@@ -6858,6 +7055,9 @@ export interface ChatSessionSummary {
   channel?: string;
   read_only?: boolean;
   title_masked?: boolean;
+  own_channel?: boolean;
+  continue_available?: boolean;
+  history_from?: string;
   session_id: string;
   agent_id: string;
   /** Auto-generated title following the discussion (background titler);
@@ -6893,9 +7093,18 @@ export interface ChatSessionMessage {
   id?: number;
 }
 
+export interface ContinuedConversation {
+  session_id: string;
+  channel: string;
+}
+
 export interface ChatSessionHistory {
   read_only?: boolean;
-  privacy_mode?: 'own' | 'masked';
+  privacy_mode?: 'own' | 'masked' | 'own_channel' | 'full_channel';
+  own_channel?: boolean;
+  continue_available?: boolean;
+  history_from?: string;
+  continued_from?: ContinuedConversation;
   channel?: string;
   ner?: boolean;
   session_id: string;
@@ -7374,7 +7583,57 @@ export interface MyOdooStatus {
 
 const odooStatus = () => client.call('me.odoo.status', {}) as Promise<MyOdooStatus>;
 
+export interface SelfCreateSettings {
+  enabled: boolean;
+  per_member_limit: number;
+  hourly_create_limit: number;
+  account_pool: string[];
+  valid: boolean;
+}
+export type SelfCreatePermission = 'can_send_cross_agent' | 'can_schedule_tasks' | 'can_modify_own_skills' | 'can_modify_own_soul';
+export interface SelfCreateAdminSnapshot {
+  settings: SelfCreateSettings;
+  hash: string | null;
+  openings: Array<{ template_key: string; revision: number | null; current_revision: number | null;
+    status: 'open' | 'lapsed' | 'invalid'; kept_permissions: SelfCreatePermission[] | null;
+    opened_by: string | null; opened_at: string | null }>;
+  usage: Array<{ user_id: string; count: number }>;
+}
+export interface SelfCreatePreview {
+  eligible: boolean;
+  refusals: string[];
+  forced_off: string[];
+  forced_denied_tools_count: number;
+  kept_permissions: SelfCreatePermission[];
+  budget_monthly_limit_cents: number | null;
+  revision: number;
+}
+
 export const api = {
+  confirmPolicy: {
+    get: () => client.call('approvals.confirm_policy.get', {}) as Promise<ConfirmPolicySnapshot>,
+    set: (params: { expected_hash: string; policy: ConfirmPolicy; acknowledge_risk?: boolean }) =>
+      client.call('approvals.confirm_policy.set', params) as Promise<{ success: boolean; hash: string }>,
+  },
+  standingSend: {
+    list: (admin = false) => client.call(admin ? 'approvals.standing_send.list' : 'me.standing_sends.list', {}) as Promise<StandingSendList>,
+    revoke: (grantId: string | null, admin = false) => client.call(admin ? 'approvals.standing_send.revoke' : 'me.standing_sends.revoke', grantId === null ? { all: true } : { grant_id: grantId }) as Promise<{ success: boolean; changed: number }>,
+    reauthorize: (grantId: string) => client.call('me.standing_sends.reauthorize', { grant_id: grantId }) as Promise<{ success: boolean; changed: number }>,
+    get: () => client.call('approvals.standing_send.get', {}) as Promise<StandingSendSnapshot>,
+    set: (params: Omit<StandingSendSettings, 'enabled_ack'> & { expected_hash: string; acknowledge_risk?: boolean }) =>
+      client.call('approvals.standing_send.set', params) as Promise<StandingSendSnapshot>,
+  },
+
+  selfCreate: {
+    get: () => client.call('templates.self_create.get', {}) as Promise<SelfCreateAdminSnapshot>,
+    setSettings: (params: Omit<SelfCreateSettings, 'valid'> & { expected_hash: string; acknowledge_risk?: true }) =>
+      client.call('templates.self_create.set_settings', params) as Promise<{ hash: string }>,
+    preview: (templateId: string, keptPermissions: SelfCreatePermission[] = []) =>
+      client.call('templates.self_create.preview', { template_id: templateId, kept_permissions: keptPermissions }) as Promise<SelfCreatePreview>,
+    open: (templateId: string, revision: number, keptPermissions: SelfCreatePermission[]) =>
+      client.call('templates.self_create.open', { template_id: templateId, revision, kept_permissions: keptPermissions, acknowledge_risk: true }) as Promise<{ template_key: string; revision: number }>,
+    close: (templateId: string) => client.call('templates.self_create.close', { template_id: templateId }) as Promise<{ closed: true }>,
+  },
   skillTrust: {
     get: () => client.call('skill_trust.get', {}) as Promise<SkillTrustSettings>,
     pin: (params: { publisher: string; public_key: string; acknowledge_risk: true; password: string; code: string }) =>
@@ -7390,6 +7649,8 @@ export const api = {
    *  dashboard RPC (authz enforced server-side — a non-admin caller must pass a
    *  visible `agent_id`; other agents' sessions are never returned). */
   chatSessions: {
+    continue: (sessionId: string) =>
+      client.call('chat.sessions.continue', { session_id: sessionId }) as Promise<{ session_id: string; agent_id: string; continued_from: ContinuedConversation }>,
     /** `archived: true` (RM-173) lists only the caller's archived conversations. */
     list: (params: { agent_id?: string; limit?: number; archived?: boolean }) =>
       client.call('chat.sessions.list', params) as Promise<{ sessions: ChatSessionSummary[] }>,
@@ -7640,6 +7901,12 @@ export const api = {
   },
   // Org chart editing (RM-027). Manager+: propose / pending; Admin: apply.
   org: {
+    chart: () => client.call('org.chart', {}) as Promise<OrgChartResult>,
+    chartSettings: {
+      get: () => client.call('org.chart_settings.get') as Promise<OrgChartSettings>,
+      set: (params: OrgChartSettingsUpdate) =>
+        client.call('org.chart_settings.set', { ...params }) as Promise<OrgChartSettingsResult>,
+    },
     /** File a change for an Admin to approve (Manager or above). */
     proposeChange: (agentId: string, fields: OrgChangeFields, reason?: string) =>
       client.call('org.propose_change', {
@@ -8613,6 +8880,8 @@ export const api = {
       >,
   },
   system: {
+    backgroundFailures: () =>
+      client.call('system.background_failures', {}) as Promise<{ failures: BackgroundJobFailure[] }>,
     companyTimezone: () =>
       client.call('system.company_timezone', {}) as Promise<{
         timezone: string | null;
@@ -8789,6 +9058,7 @@ export const api = {
           cron_timezone?: string | null;
           task?: string;
           enabled: boolean;
+          can_trial?: boolean;
           last_run_at?: string | null;
           last_status?: string | null;
           skip_reason?: 'timezone_or_interval' | null;
@@ -8818,8 +9088,8 @@ export const api = {
      *  `requestId` identifies one press: a retry of the same press sends the
      *  same id and reconnects to the same run (required for a routine bound
      *  to a workflow). */
-    runNow: (id: string, requestId: string) =>
-      client.call('cron.run_now', { id, request_id: requestId }) as Promise<{
+    runNow: (id: string, requestId: string, trial = false) =>
+      client.call('cron.run_now', { id, request_id: requestId, ...(trial ? { trial: true } : {}) }) as Promise<{
         success: boolean;
         id: string;
         name: string;
@@ -9046,7 +9316,20 @@ export const api = {
   },
   // WP14-T14.7 — HITL approval center. `list` is manager-gated; `decide` errors
   // on already-terminal requests or board-kind requests without admin scope.
+  me: {
+    approvals: {
+      list: () => client.call('me.approvals.list', {}) as Promise<{ approvals: OwnerApprovalCard[] }>,
+      get: (id: string) => client.call('me.approvals.get', { id }) as Promise<OwnerApprovalCard>,
+      decide: (id: string, approve: boolean, expectedDigest: string, editNote?: string, standing?: StandingSendRequest) =>
+        client.call('me.approvals.decide', {
+          id, approve, expected_digest: expectedDigest,
+          ...(editNote ? { edit_note: editNote } : {}),
+          ...(standing ? { standing } : {}),
+        }) as Promise<{ id: string; decided: 'approved' | 'denied' }>,
+    },
+  },
   approvals: {
+    chatGet: (id: string) => client.call('approvals.get', { id }) as Promise<{ approvals: ApprovalItem[]; count: number }>,
     get: (id: string) => client.call('approvals.list', { id }) as Promise<{ approvals: ApprovalItem[]; count: number }>,
     /** `actionKind` (e.g. 'knowledge_quarantine') filters to one approval kind. */
     list: (agentId?: string, actionKind?: string, options?: { status?: 'pending' | 'decided'; limit?: number }) =>
@@ -9323,6 +9606,9 @@ export const api = {
       }>,
   },
   chatLink: {
+    setMemberPolicy: (enabled: boolean, expectedRevision: number, acknowledgeRisk: boolean) => client.call('me.chat_link.settings.set', {
+      enabled, expected_revision: expectedRevision, acknowledge_risk: acknowledgeRisk,
+    }) as Promise<ChatLinkList['member_self_linking']>,
     start: (channel: ChatLinkChannel) => client.call('me.chat_link.start', { channel }) as Promise<ChatLinkStart>,
     status: (handshakeId: string) => client.call('me.chat_link.status', { handshake_id: handshakeId }) as Promise<ChatLinkStatus>,
     confirm: (handshakeId: string) => client.call('me.chat_link.confirm', { handshake_id: handshakeId }) as Promise<{ confirmed: true }>,
@@ -9354,6 +9640,11 @@ export const api = {
         ...(params.cursor ? { cursor: params.cursor } : {}),
         ...(params.limit !== undefined ? { limit: params.limit } : {}),
       }) as Promise<MyMemoryListResult>,
+    fromConversations: (params: { cursor?: string | null; limit?: number } = {}) =>
+      client.call('me.memory.from_conversations', {
+        ...(params.cursor ? { cursor: params.cursor } : {}),
+        ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      }) as Promise<MyConversationMemoryResult>,
     forget: (id: string) =>
       client.call('me.memory.forget', { id }) as Promise<MyMemoryForgetResult>,
   },
@@ -9683,11 +9974,19 @@ export const api = {
       client.call('tasks.timeline', { task_id: taskId }) as Promise<GoalTimeline>,
     /** needs_human intervention through the SAME path as channel buttons
      *  (fail-closed, clears stale claim/lease on retry, collapses cards). */
-    goalDecide: (taskId: string, action: 'retry' | 'done' | 'abort' | 'takeover', note?: string) =>
-      client.call('tasks.goal_decide', { task_id: taskId, action, note: note ?? '' }) as Promise<{
-        ok: boolean;
-        message: string;
-        task: TaskInfo | null;
+    goalDecide: async (taskId: string, action: 'retry' | 'done' | 'abort' | 'takeover', note?: string,
+      expectedUpdatedAt?: string): Promise<{ ok: boolean; message: string; task: TaskInfo | null }> => {
+      // Conversation cards pass the revision actually shown to the user. Older
+      // action surfaces obtain a snapshot before calling the same checked RPC.
+      const revision = expectedUpdatedAt ?? (await api.tasks.list()).tasks.find(task => task.id === taskId)?.updated_at;
+      if (!revision) throw new Error('Task revision unavailable');
+      return client.call('tasks.goal_decide', { task_id: taskId, action, note: note ?? '', expected_updated_at: revision }) as Promise<{
+        ok: boolean; message: string; task: TaskInfo | null;
+      }>;
+    },
+    goalAnswer: (taskId: string, answer: string, expectedUpdatedAt: string) =>
+      client.call('tasks.goal_decide', { task_id: taskId, action: 'answer', answer, expected_updated_at: expectedUpdatedAt }) as Promise<{
+        ok: boolean; task: TaskInfo | null;
       }>,
     /** I-3a "接著做": reopen a `done`/`failed`/`cancelled` goal task with a
      *  required follow-up message (new round, same acceptance criteria and
@@ -9976,6 +10275,26 @@ export const api = {
     kokoroInstall: () => client.call('voice.kokoro_install') as Promise<{ started: boolean }>,
   },
   redaction: {
+    leakTest: {
+      run: (input: { agent: string; tool: string; args: string[]; user_text: string | null; keep: boolean }, step_up_csrf: number[]) =>
+        client.call('redaction.leak_test.run', { ...input, step_up_csrf }, false, 135000) as Promise<RedactionLeakTestSummary>,
+    },
+    canaries: {
+      list: () => client.call('redaction.canaries.list') as Promise<{ count: number; ids: string[] }>,
+      set: (values: string[]) => client.call('redaction.canaries.set', { values }) as Promise<{ ok: boolean; count: number }>,
+      acknowledge: (incident_id: string) => client.call('redaction.canaries.acknowledge', { incident_id }) as Promise<{ ok: boolean }>,
+    },
+    modelChecks: {
+      summary: () => client.call('redaction.model_checks.summary') as Promise<RedactionModelChecks>,
+    },
+    keys: {
+      rotate: (subject: string, step_up_csrf: number[]) => client.call('redaction.keys.rotate', { subject, step_up_csrf }) as Promise<{ ok: boolean; subject: string; generation: number }>,
+    },
+    consistency: {
+      get: () => client.call('redaction.consistency.get') as Promise<RedactionConsistencyState>,
+      set: (fields: RedactionConsistencyInput, stepUpCsrf: number[]) =>
+        client.call('redaction.consistency.set', { ...fields, step_up_csrf: stepUpCsrf }) as Promise<RedactionConsistencyResult>,
+    },
     get: () => client.call('redaction.get') as Promise<RedactionConfig>,
     update: (fields: RedactionUpdate) =>
       client.call('redaction.update', { ...fields }) as Promise<{
@@ -10301,10 +10620,13 @@ export const api = {
       password?: string;
       department?: string;
       manager_user_id?: string | null;
+      preview_digest?: string;
     }) =>
       client.call('users.update', params) as Promise<{ status: string }>,
     /** 我的團隊: everyone below the caller (manager+, Enterprise only) and the
      *  AI employees the caller may call through each of them. */
+    managerChangePreview: (params: ManagerChangePreviewParams) =>
+      client.call('users.manager_change_preview', { ...params }) as Promise<ManagerChangePreview>,
     myTeam: () => client.call('users.my_team') as Promise<MyTeam>,
     myHistoryViews: (before?: string) => client.call('users.my_history_views', { before, limit: 50 }) as Promise<{ views: MyHistoryView[]; next_before: string | null }>,
     teamHistory: {
@@ -10351,6 +10673,7 @@ export const api = {
       client.call('users.me') as Promise<MeGrantFields & {
         user: UserInfo;
         bindings: UserAgentBinding[];
+        org_people_count: number | null;
         /** Absent on gateways older than v1.73. */
         email_setup?: EmailSetup;
       }>,
@@ -10693,4 +11016,17 @@ export interface DeptGrantEntry {
 export interface DeptGrantOptions {
   departments: { name: string; agent_count: number }[];
   mirror_mismatch_count: number;
+}
+
+export interface RedactionLeakTestSummary {
+  schema_version: number;
+  passed: boolean;
+  requests: number;
+  mappings: number;
+  checks: {
+    canaries_absent: boolean;
+    originals_absent: boolean;
+    residuals_absent: boolean;
+    reply_restored: boolean;
+  };
 }

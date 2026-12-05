@@ -68,6 +68,9 @@ const PROTECTED_KEYS: &[&str] = &[
     "security.chat_credentials",
     // RM-129: decides where OAuth providers send authorization codes.
     "dashboard.public_url",
+    "dashboard.task_webchat_writeback",
+    "thinking.persist",
+    "people.own_channel_history",
 ];
 
 /// Team role slots. The dashboard contract says `synthesizer`; the config
@@ -183,6 +186,18 @@ pub(crate) fn apply_v168_keys(table: &mut toml::Table, params: &Value) -> Result
     apply_team(table, params, &mut out)?;
     apply_redaction_purge(table, params, &mut out)?;
     apply_dashboard_public_url(table, params, &mut out)?;
+    apply_dashboard_task_entries(table, params, &mut out)?;
+    // Q24: shipped default-on relaxations, editable only by dashboard Admins.
+    for (section, key) in [
+        ("dashboard", "task_webchat_writeback"),
+        ("thinking", "persist"),
+        ("people", "own_channel_history"),
+    ] {
+        if let Some(value) = bool_param(params, &format!("{section}.{key}"))? {
+            set_bool(table, &[section], key, value, &mut out)?;
+            out.applied_immediate = true;
+        }
+    }
 
     for key in PROTECTED_KEYS {
         let (b, a) = (toml_at_json(&before, key), toml_at_json(table, key));
@@ -722,6 +737,15 @@ fn apply_dashboard_public_url(table: &mut toml::Table, params: &Value, out: &mut
     Ok(())
 }
 
+/// Navigation only; the RPC dispatch requires Admin and audits the commit.
+fn apply_dashboard_task_entries(table: &mut toml::Table, params: &Value, out: &mut V168Outcome) -> Result<(), String> {
+    if let Some(v) = bool_param(params, "dashboard.task_entries")? {
+        set_bool(table, &["dashboard"], "task_entries", v, out)?;
+        out.applied_immediate = true;
+    }
+    Ok(())
+}
+
 fn apply_redaction_purge(table: &mut toml::Table, params: &Value, out: &mut V168Outcome) -> Result<(), String> {
     if let Some(v) = u64_param(params, "redaction.purge_after_expire_days", 0, 3650)? {
         set_int(table, &["redaction"], "purge_after_expire_days", v, out)?;
@@ -738,6 +762,140 @@ mod tests {
         let mut t = toml::Table::new();
         let o = apply_v168_keys(&mut t, &params)?;
         Ok((t, o))
+    }
+
+    #[test]
+    fn task_entries_is_boolean_immediate_and_audited() {
+        for params in [json!({"dashboard.task_entries": true}), json!({"dashboard": {"task_entries": false}})] {
+            let (table, out) = apply(params).unwrap();
+            assert!(toml_at(&table, "dashboard.task_entries").unwrap().is_bool());
+            assert!(out.applied_immediate && out.restart_required.is_empty());
+            assert!(out.changes.iter().any(|c| c.starts_with("dashboard.task_entries = ")));
+        }
+        for bad in [json!("true"), json!(1), json!([])] {
+            assert!(apply(json!({"dashboard": {"task_entries": bad}})).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn update_config_task_entries_admin_only() {
+        let home = tempfile::tempdir().unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        for role in [UserRole::Employee, UserRole::Manager] {
+            let mut ctx = UserContext::admin_fallback();
+            ctx.role = role;
+            let frame = handler.handle("system.update_config", json!({"dashboard.task_entries": true}), &ctx).await;
+            assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+            assert!(!home.path().join("config.toml").exists());
+        }
+        let frame = handler.handle("system.update_config", json!({"dashboard": {"task_entries": true}}), &UserContext::admin_fallback()).await;
+        assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+        let table: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+        assert_eq!(toml_at(&table, "dashboard.task_entries").and_then(toml::Value::as_bool), Some(true));
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("dashboard.task_entries = true"));
+    }
+
+    #[tokio::test]
+    async fn update_config_task_webchat_writeback_admin_only() {
+        let home = tempfile::tempdir().unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        for role in [UserRole::Employee, UserRole::Manager] {
+            let mut ctx = UserContext::admin_fallback();
+            ctx.role = role;
+            let frame = handler.handle("system.update_config",
+                json!({"dashboard.task_webchat_writeback": false}), &ctx).await;
+            assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+            assert!(!home.path().join("config.toml").exists());
+        }
+        let frame = handler.handle("system.update_config",
+            json!({"dashboard": {"task_webchat_writeback": false}}), &UserContext::admin_fallback()).await;
+        assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+        assert!(!crate::goal_webchat::enabled(home.path()));
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("dashboard.task_webchat_writeback = false"));
+    }
+
+    #[test]
+    fn task_webchat_writeback_boolean_and_protected_change() {
+        for params in [json!({"dashboard.task_webchat_writeback": false}),
+            json!({"dashboard": {"task_webchat_writeback": false}})] {
+            let (table, outcome) = apply(params).unwrap();
+            assert_eq!(toml_at(&table, "dashboard.task_webchat_writeback").unwrap().as_bool(), Some(false));
+            assert!(outcome.applied_immediate);
+            assert!(outcome.protected.iter().any(|change| change.key == "dashboard.task_webchat_writeback"));
+        }
+        assert!(apply(json!({"dashboard.task_webchat_writeback": "true"})).is_err());
+        assert!(apply(json!({"dashboard.task_webchat_writeback": 1})).is_err());
+    }
+
+    #[test]
+    fn dashboard_relaxations_require_booleans_and_record_protected_changes() {
+        for key in ["thinking.persist", "people.own_channel_history", "dashboard.task_webchat_writeback"] {
+            let (section, name) = key.split_once('.').unwrap();
+            for value in [false, true] {
+                for params in [json!({(key): value}), json!({(section): {(name): value}})] {
+                    let (table, outcome) = apply(params).unwrap();
+                    assert_eq!(toml_at(&table, key).and_then(toml::Value::as_bool), Some(value));
+                    assert!(outcome.applied_immediate && outcome.restart_required.is_empty());
+                    assert!(outcome.protected.iter().any(|change| change.key == key && change.after == json!(value)));
+                }
+            }
+            for bad in [json!("true"), json!(1), json!([])] {
+                assert!(apply(json!({(key): bad})).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_relaxations_commit_round_trip_preserves_config_and_audits() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let original = "# Keep this header\n[general]\nlog_level = 'info' # Keep this comment\n";
+        std::fs::write(&path, original).unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
+        let admin = db.create_user("admin@example.test", "Admin", "password-test", UserRole::Admin).unwrap();
+        let ctx = db.live_user_context(&admin.id).unwrap().unwrap();
+        handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"))).await;
+        for (email, role) in [("employee@example.test", UserRole::Employee), ("manager@example.test", UserRole::Manager)] {
+            let user = db.create_user(email, "Member", "password-test", role).unwrap();
+            let denied = db.live_user_context(&user.id).unwrap().unwrap();
+            for key in ["thinking.persist", "people.own_channel_history", "dashboard.task_webchat_writeback"] {
+                let frame = handler.handle("system.update_config", json!({(key): false}), &denied).await;
+                assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            }
+        }
+        for key in ["thinking.persist", "people.own_channel_history", "dashboard.task_webchat_writeback"] {
+            let frame = handler.handle("system.update_config", json!({(key): "false"}), &ctx).await;
+            assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+        for enabled in [false, true] {
+            let frame = handler.handle("system.update_config", json!({
+                "thinking": {"persist": enabled}, "people": {"own_channel_history": enabled},
+                "dashboard": {"task_webchat_writeback": enabled},
+            }), &ctx).await;
+            assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.starts_with(original), "{raw}");
+            let table: toml::Table = raw.parse().unwrap();
+            for key in ["thinking.persist", "people.own_channel_history", "dashboard.task_webchat_writeback"] {
+                assert_eq!(toml_at(&table, key).and_then(toml::Value::as_bool), Some(enabled));
+                let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+                assert!(audit.contains(&format!("{key} = {enabled}")));
+                assert!(audit.contains("config_protected_key_changed"));
+            }
+            assert_eq!(crate::thinking::policy::ThinkingConfig::from_home(home.path()).persist, enabled);
+            assert_eq!(crate::goal_webchat::enabled(home.path()), enabled);
+            assert_eq!(crate::history_privacy::own_channel_configured(home.path()), enabled);
+        }
+        // A stale editor snapshot must not undo any of these settings.
+        let table: toml::Table = original.parse().unwrap();
+        let error = super::super::config_commit::commit_table_locked(&path,
+            super::super::config_commit::content_hash(original), &table).await.unwrap_err();
+        assert!(error.contains("changed on disk"));
     }
 
     #[test]

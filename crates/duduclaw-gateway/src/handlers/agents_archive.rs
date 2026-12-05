@@ -4,6 +4,120 @@
 use super::*;
 
 impl MethodHandler {
+    /// Admin dispatch retains the existing Personal step-up gate. Self-created
+    /// employees additionally require consent and a current human Admin in SQL.
+    pub(crate) async fn handle_agents_remove_as(&self, params: Value, ctx: &UserContext) -> WsFrame {
+        let Some(agent) = params.get("agent_id").and_then(Value::as_str).filter(|id| is_valid_agent_id(id)) else {
+            return WsFrame::error_response("", "Invalid agent_id format");
+        };
+        let Some(db) = self.user_db().await else { return WsFrame::error_response("", "permission denied"); };
+        let admission = match self.acquire_seat_admission().await {
+            Ok(guard) => guard,
+            Err(error) => return super::agents_basic::seat_refusal_frame(error),
+        };
+        match db.is_self_created(agent) {
+            Ok(true) => {
+                if params.get("confirm").and_then(Value::as_bool) != Some(true) {
+                    return WsFrame::error_response("", "Explicit deletion confirmation required");
+                }
+                self.remove_self_created_under(agent, ctx, true, &db, &admission).await
+            }
+            Ok(false) => self.remove_agent_under(params, &admission).await,
+            Err(_) => WsFrame::error_response("", "permission denied"),
+        }
+    }
+
+    /// Seat admission is already held by either the member or Admin adapter.
+    pub(super) async fn remove_self_created_under(&self, agent: &str, ctx: &UserContext,
+        admin: bool, db: &UserDb, admission: &duduclaw_core::agent_seats::SeatAdmission) -> WsFrame {
+        use duduclaw_auth::self_create::SelfCreateDeleteActor;
+        let actor = if admin { SelfCreateDeleteActor::Admin(ctx) } else { SelfCreateDeleteActor::Member(ctx) };
+        if db.authorize_self_created_delete(actor, agent).is_err() {
+            return WsFrame::error_response("", "self_create_ineligible");
+        }
+        let org = match super::org_change_rpc::lock_org(&self.home_dir).await {
+            Ok(lock) => lock,
+            Err(_) => return WsFrame::error_response("", "self_create_retry"),
+        };
+        let actor = if admin { SelfCreateDeleteActor::Admin(ctx) } else { SelfCreateDeleteActor::Member(ctx) };
+        let committed = match db.authorize_self_created_delete(actor, agent) {
+            Ok(committed) => committed,
+            Err(_) => return WsFrame::error_response("", "self_create_ineligible"),
+        };
+        if let Err(error) = duduclaw_core::employee_incarnation::mark_cleanup_pending(&self.home_dir, agent) {
+            warn!(agent, %error, "cannot persist employee cleanup fence");
+            return WsFrame::error_response("", "self_create_retry");
+        }
+        let mut cleanup_errors = self.invalidate_agent_removal(agent);
+        let commit = crate::agent_files::writer::Commit {
+            home: &self.home_dir, agent_id: agent, key: crate::agent_files::FileKey::AgentToml,
+            expected_hash: None,
+            meta: crate::agent_files::writer::CommitMeta::new(&ctx.user_id, "self_create.delete"),
+            baseline: crate::agent_files::writer::Baseline::Accept,
+        };
+        // A durable deletion is a cleanup retry, even if history IO is broken.
+        // Identity and ownership above are revalidated after taking the org lock.
+        let result = if committed { Ok(None) } else { crate::agent_files::writer::run_blocking(|| {
+            crate::agent_files::writer::commit_locked_transactional(&commit, |current| {
+                let mut table: toml::Table = current.parse().map_err(|_| "self_create_ineligible".to_owned())?;
+                let section = table.get("agent").and_then(toml::Value::as_table).ok_or("self_create_ineligible")?;
+                let role: duduclaw_core::types::AgentRole = section.get("role").ok_or("self_create_ineligible")?
+                    .clone().try_into().map_err(|_| "self_create_ineligible".to_owned())?;
+                if section.get("name").and_then(toml::Value::as_str) != Some(agent)
+                    || matches!(role, duduclaw_core::types::AgentRole::Main)
+                    || !matches!(section.get("status").and_then(toml::Value::as_str), Some("active" | "paused" | "terminated" | "archived" | "deleted")) {
+                    return Err("self_create_ineligible".into());
+                }
+                // Crash recovery: the file may have landed before users.db committed.
+                // The callback below revalidates Personal/Owner/identity in SQL even
+                // when these bytes are unchanged.
+                if section.get("status").and_then(toml::Value::as_str) == Some("deleted") {
+                    return Ok(current.to_owned());
+                }
+                offboard_freeze_table(&mut table, "deleted")?;
+                super::config_commit::render_preserving(current, &table)
+            }, |path, before, after| {
+                // Validate the exact serialized artifact before it takes effect.
+                let final_table: toml::Table = after.parse().map_err(|_| "self_create_retry".to_owned())?;
+                if final_table.get("agent").and_then(|v| v.get("status")).and_then(toml::Value::as_str) != Some("deleted")
+                    || ["heartbeat", "evolution"].iter().any(|key|
+                        final_table.get(*key).and_then(|v| v.get("enabled")).and_then(toml::Value::as_bool) != Some(false)) {
+                    return Err("self_create_retry".into());
+                }
+                let actor = if admin { SelfCreateDeleteActor::Admin(ctx) } else { SelfCreateDeleteActor::Member(ctx) };
+                // Fence durably before the IMMEDIATE users.db transaction.
+                // Reopening a writer from its publication callback deadlocks.
+                let replacement = super::config_commit::fence_replacement(path).map_err(|e| e.to_string())?;
+                db.delete_self_created_under(actor, agent, admission,
+                    || replacement.replace(after).map_err(|e| e.to_string()),
+                    || replacement.replace(before).map_err(|e| e.to_string()))
+            }, crate::org_change_approval::mirror_lock_wait(&self.home_dir)).map(Some)
+        }) };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(agent, error = %error.message(), "self-created employee deletion refused");
+                return WsFrame::error_response("", "self_create_retry");
+            }
+        };
+        if outcome.is_some_and(|outcome| outcome.history_warning.is_some()) {
+            cleanup_errors.push("Employee deleted, but profile history finalization is pending");
+        }
+        let reloaded = crate::agent_files::writer::rescan_registry_after_delete(&self.registry, agent).await;
+        if !reloaded {
+            cleanup_errors.push("Employee deleted, but registry reload is pending");
+        }
+        let cleanup = self.finish_agent_removal(agent.to_owned(), cleanup_errors).await;
+        // Re-creation uses this same org lock. Keep the incarnation check and
+        // every name-targeted cleanup in one uninterrupted lifecycle operation.
+        drop(org);
+        if !matches!(cleanup, WsFrame::Response { ok: true, .. }) {
+            return WsFrame::ok_response("", json!({"success": true, "agent_id": agent,
+                "status": "deleted", "warning": "self_create_cleanup_pending"}));
+        }
+        cleanup
+    }
+
     /// Soft-delete an agent (WP4). Marks `status = "deleted"` and halts the
     /// heartbeat/evolution kill-switch. MCP credentials are removed and every
     /// MCP key bound to the employee is permanently revoked (restoring the
@@ -31,6 +145,40 @@ impl MethodHandler {
             return WsFrame::error_response("", "Invalid agent_id format");
         }
 
+        // Internal callers must not bypass the transactional self-create path.
+        if let Some(db) = self.user_db().await {
+            if !matches!(db.is_self_created(&agent_id), Ok(false)) {
+                return WsFrame::error_response("", "Self-created employee requires authorized deletion");
+            }
+        }
+
+        // Serialize ordinary Admin deletion and its cleanup retry with every
+        // creation/import, just like the self-created employee path.
+        let _org = match super::org_change_rpc::lock_org(&self.home_dir).await {
+            Ok(lock) => lock,
+            Err(error) => return WsFrame::error_response("", &error.to_string()),
+        };
+        let pending = match duduclaw_core::employee_incarnation::cleanup_pending(&self.home_dir, &agent_id) {
+            Ok(pending) => pending,
+            Err(error) => return WsFrame::error_response("", &error.to_string()),
+        };
+        if pending {
+            let path = self.home_dir.join("agents").join(&agent_id).join("agent.toml");
+            let deleted = std::fs::read_to_string(path).ok().and_then(|text| text.parse::<toml::Table>().ok())
+                .is_some_and(|table| table.get("agent").is_some_and(|agent|
+                    agent.get("name").and_then(toml::Value::as_str) == Some(agent_id.as_str())
+                    && agent.get("role").cloned().and_then(|role| role.try_into::<duduclaw_core::types::AgentRole>().ok())
+                        .is_some_and(|role| !matches!(role, duduclaw_core::types::AgentRole::Main))
+                    && agent.get("status").and_then(toml::Value::as_str) == Some("deleted")));
+            if deleted {
+                let mut cleanup_errors = self.invalidate_agent_removal(&agent_id);
+                if !crate::agent_files::writer::rescan_registry_after_delete(&self.registry, &agent_id).await {
+                    cleanup_errors.push("Employee deleted, but registry reload is pending");
+                }
+                return self.finish_agent_removal(agent_id, cleanup_errors).await;
+            }
+        }
+
         // Refuse to remove the main / default agent — it anchors routing.
         {
             let reg = self.registry.read().await;
@@ -49,11 +197,38 @@ impl MethodHandler {
             }
         }
 
+        if let Err(e) = duduclaw_core::employee_incarnation::mark_cleanup_pending(&self.home_dir, &agent_id) {
+            return WsFrame::error_response("", &format!("Failed to fence employee cleanup: {e}"));
+        }
+        let cleanup_errors = self.invalidate_agent_removal(&agent_id);
         if let Err(e) = duduclaw_core::employee_incarnation::deleted(&self.home_dir, &agent_id) {
             return WsFrame::error_response("", &format!("Failed to retire employee identity: {e}"));
         }
         if let Err(e) = self.offboard_agent_toml_under(&agent_id, "deleted", admission).await {
             return WsFrame::error_response("", &format!("Failed to soft-delete agent: {e}"));
+        }
+        self.finish_agent_removal(agent_id, cleanup_errors).await
+    }
+
+    // Attempt invalidation before retiring/publishing the identity, but carry
+    // failures through every cleanup step and retain the durable cleanup fence.
+    fn invalidate_agent_removal(&self, agent_id: &str) -> Vec<&'static str> {
+        let mut cleanup_errors = Vec::new();
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "agent", agent_id, "員工已移除",
+        ) {
+            warn!(agent = %agent_id, %error, "standing-send cleanup pending after deletion");
+            cleanup_errors.push("Employee deleted, but standing-send authorization cleanup is pending");
+        }
+        cleanup_errors
+    }
+
+    async fn finish_agent_removal(&self, agent_id: String, mut cleanup_errors: Vec<&'static str>) -> WsFrame {
+        self.kb_own_offboard(&agent_id).await;
+        if let Err(error) = crate::computer_use_sessions::workspace_admin::admin_sessions(&self.home_dir)
+            .forget_login(&agent_id, "agent_removed").await {
+            warn!(agent = %agent_id, %error, "browser login cleanup pending after deletion");
+            cleanup_errors.push("Employee deleted, but browser login cleanup is pending");
         }
         crate::mcp_start::clear(&self.home_dir, &agent_id, None);
         // RM-134 fourth review (Medium 1): in the same operation, every MCP
@@ -73,28 +248,33 @@ impl MethodHandler {
             Ok(Ok(count)) => count,
             Ok(Err(error)) => {
                 warn!(agent = %agent_id, %error, "MCP keys of the deleted employee not revoked yet");
-                return WsFrame::error_response(
-                    "",
-                    "Employee deleted, but its MCP keys could not be revoked yet; they are refused meanwhile and the gateway revokes them on its next key sweep",
-                );
+                cleanup_errors.push("Employee deleted, but its MCP keys could not be revoked yet");
+                0
             }
             Err(_) => {
                 warn!(agent = %agent_id, "MCP key revocation for the deleted employee did not finish");
-                return WsFrame::error_response(
-                    "",
-                    "Employee deleted, but its MCP keys could not be revoked yet; they are refused meanwhile and the gateway revokes them on its next key sweep",
-                );
+                cleanup_errors.push("Employee deleted, but its MCP keys could not be revoked yet");
+                0
             }
         };
         if let Err(e) = duduclaw_security::mcp_secret_store::remove_agent(&self.home_dir, &agent_id) {
             warn!(agent = %agent_id, error = %e, "MCP credential cleanup failed after soft-delete");
-            return WsFrame::error_response("", "Employee deleted, but encrypted MCP credential cleanup failed");
+            cleanup_errors.push("Employee deleted, but encrypted MCP credential cleanup failed");
         }
         // The profile file history goes to `agent_file_history/_trash/`
         // (kept, like the rest of the folder; archive keeps it in place).
         if let Err(e) = crate::agent_files::history::retire(&self.home_dir, &agent_id) {
             warn!(agent = %agent_id, error = %e, "profile file history not moved to _trash");
+            cleanup_errors.push("Employee deleted, but profile history cleanup is pending");
         }
+
+        if cleanup_errors.is_empty() {
+            if let Err(error) = duduclaw_core::employee_incarnation::complete_cleanup(&self.home_dir, &agent_id) {
+                warn!(agent = %agent_id, %error, "employee cleanup fence remains pending");
+                cleanup_errors.push("Employee deleted, but its cleanup fence could not be cleared");
+            }
+        }
+        if !cleanup_errors.is_empty() { return WsFrame::error_response("", &cleanup_errors.join("; ")); }
 
         crate::security_autopilot::audit_and_emit(
             &self.home_dir,
@@ -144,6 +324,7 @@ impl MethodHandler {
         let before = duduclaw_core::agent_seats::seat_holders(admission.home()).map_err(|e| e.to_string())?.len();
         let original = std::sync::Arc::new(std::sync::Mutex::new(None));
         let saved = original.clone();
+        let deleting = status == "deleted";
         let status = status.to_string();
         self.update_agent_toml(agent_id, move |table| {
             *saved.lock().unwrap() = Some(table.clone());
@@ -162,6 +343,9 @@ impl MethodHandler {
             self.update_agent_toml(agent_id, move |table| { *table = prior; Ok(()) }).await?;
             return Err(error);
         }
+        // Deletion runs these independent cleanup steps in finish_agent_removal,
+        // where failures retain the cleanup tombstone and can be retried.
+        if deleting { return Ok(()); }
         // Its own knowledge collection (資料來源 tab) is archived with it:
         // nobody reads it through a share until the employee is restored.
         self.kb_own_offboard(agent_id).await;

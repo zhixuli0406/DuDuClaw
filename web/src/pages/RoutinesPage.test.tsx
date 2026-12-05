@@ -1,3 +1,4 @@
+import { standingSendGrant } from '@/test/standing-send';
 import { useLocation, useNavigate } from 'react-router';
 import { useCompanyTimeStore } from '@/lib/company-time';
 import { toast } from '@/lib/toast';
@@ -456,5 +457,100 @@ describe('department automation tab', () => {
     expect(screen.queryByText('Sales rule')).not.toBeInTheDocument();
     expect(mockWsClient.call).toHaveBeenCalledWith('users.dept_grants.mine', { group: 'automation' });
     expect(mockWsClient.call).toHaveBeenCalledWith('autopilot.notify_destinations', { owner_department: 'Support' });
+  });
+});
+
+
+describe('P26 automation mail authorization', () => {
+  it.each([false, true])('hides all three additions unless the master switch is effective (%s)', async enabled => {
+    const user = userEvent.setup();
+    useConnectionStore.setState({ state: 'authenticated' });
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'cron.list') return { tasks: [{ id: standingSendGrant.source_id, name: 'Weekly quote', agent_id: 'sales', cron: '0 9 * * *', enabled: true, can_manage: true, can_edit: true, can_run: true, can_trial: true }] };
+      if (method === 'approvals.standing_send.list') return { grants: [standingSendGrant], enabled, readable: true, trial_supported: true };
+      if (method === 'agents.list') return { agents: [] };
+      return {};
+    });
+    renderWithProviders(<RoutinesPage />);
+    await screen.findByText('Weekly quote');
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('approvals.standing_send.list', {}));
+    if (enabled) expect(await screen.findByText('Mail authorized')).toBeVisible();
+    else expect(screen.queryByText('Mail authorized')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    const edit = await screen.findByRole('menuitem', { name: 'Edit' });
+    if (enabled) expect(screen.getByRole('menuitem', { name: 'Trial run and authorize mail' })).toBeVisible();
+    else expect(screen.queryByRole('menuitem', { name: 'Trial run and authorize mail' })).not.toBeInTheDocument();
+    await user.click(edit);
+    const warning = 'Saving will suspend this automation’s mail authorization. The next email needs a new confirmation.';
+    if (enabled) expect(await screen.findByText(warning)).toBeVisible();
+    else expect(screen.queryByText(warning)).not.toBeInTheDocument();
+  });
+});
+
+
+describe('P27 trial run and authorize mail', () => {
+  function setupTrial({ enabled = true, readable = true, supported = true, canTrial = true, canRun = true, failure = '' } = {}) {
+    useConnectionStore.setState({ state: 'authenticated' });
+    useAuthStore.setState({ user: { id: 'owner', role: 'employee' } as never });
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'cron.list') return { tasks: [{ id: 'first-mail', name: 'First mail schedule', agent_id: 'sales',
+        cron: '0 9 * * *', enabled: true, can_manage: true, can_run: canRun, can_trial: canTrial }] };
+      if (method === 'me.standing_sends.list') return { grants: [], enabled, readable, trial_supported: supported };
+      if (method === 'cron.run_now') {
+        if (failure) throw new Error(failure);
+        return { success: true, name: 'First mail schedule' };
+      }
+      if (method === 'agents.list') return { agents: [] };
+      return {};
+    });
+  }
+
+  it('starts the first sample without an existing grant and directs the owner to the inbox', async () => {
+    const success = vi.spyOn(toast, 'success');
+    const user = userEvent.setup();
+    setupTrial();
+    renderWithProviders(<RoutinesPage />);
+    await screen.findByText('First mail schedule');
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Trial run and authorize mail' }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('cron.run_now', {
+      id: 'first-mail', request_id: expect.any(String), trial: true,
+    }));
+    expect(success).toHaveBeenCalledWith(expect.stringContaining('confirm it in your inbox'));
+    expect(mockWsClient.call.mock.calls.some(([method]) => method === 'me.approvals.decide')).toBe(false);
+  });
+
+  it.each([{ enabled: false }, { readable: false }, { canTrial: false }])('hides the entry when unavailable (%j)', async options => {
+    const user = userEvent.setup();
+    setupTrial(options);
+    renderWithProviders(<RoutinesPage />);
+    await screen.findByText('First mail schedule');
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    expect(screen.queryByRole('menuitem', { name: 'Trial run and authorize mail' })).not.toBeInTheDocument();
+  });
+
+  it.each([{ supported: false }, { canRun: false }])('disables the entry without backend support or run permission (%j)', async options => {
+    const user = userEvent.setup();
+    setupTrial(options);
+    renderWithProviders(<RoutinesPage />);
+    await screen.findByText('First mail schedule');
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    expect(await screen.findByRole('menuitem', { name: 'Trial run and authorize mail' })).toHaveAttribute('data-disabled');
+    expect(mockWsClient.call.mock.calls.some(([method]) => method === 'cron.run_now')).toBe(false);
+  });
+
+  it('shows the existing admission refusal and does not claim that a sample was produced', async () => {
+    const error = vi.spyOn(toast, 'error');
+    const success = vi.spyOn(toast, 'success');
+    const user = userEvent.setup();
+    const message = 'Automation run limit reached (3 per schedule per 10 minutes)';
+    setupTrial({ failure: message });
+    renderWithProviders(<RoutinesPage />);
+    await screen.findByText('First mail schedule');
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Trial run and authorize mail' }));
+    await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining(message)));
+    expect(success).not.toHaveBeenCalled();
   });
 });

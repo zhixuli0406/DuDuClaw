@@ -133,6 +133,12 @@ pub(crate) async fn route_verified_text_reply(
     text: &str,
 ) -> Option<Result<String, String>> {
     use crate::approval::{ApprovalBroker, ApprovalId, chat_admin::press};
+    if crate::goal_notify::reply::recognizes(&ctx.home_dir, context, origin) {
+        if let Err(error) = crate::decision_notify::check_trusted_decision_access(ctx, context, scope, text).await {
+            return Some(Err(error));
+        }
+        return crate::goal_notify::reply::intercept(&ctx.home_dir, context, origin, text).await;
+    }
     let act = parse_decision_verb(text)?;
     let message_id = origin.message_id.as_deref()?;
     let home = ctx.home_dir.clone();

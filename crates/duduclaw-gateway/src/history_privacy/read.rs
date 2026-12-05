@@ -155,21 +155,81 @@ fn list_in_scoped(
     Ok(out)
 }
 pub fn rows(c: &Connection, id: &str) -> Result<Vec<StoredRow>, String> {
-    read_rows(c, id, false)
+    read_rows(c, id, false, None)
 }
 /// Only the conversation display includes failure notices. Runs, search and
 /// portable exports must keep using `rows`.
 pub fn conversation_rows(c: &Connection, id: &str) -> Result<Vec<StoredRow>, String> {
-    read_rows(c, id, true)
+    read_rows(c, id, true, None)
 }
-fn read_rows(c: &Connection, id: &str, notices: bool) -> Result<Vec<StoredRow>, String> {
+
+/// Compare instants inside SQLite, before content loading and row/byte caps.
+/// SQLite's date functions round fractional seconds; bindings have microsecond
+/// precision. Invalid/NULL row timestamps are treated as before the cutoff.
+fn install_cutoff(c: &Connection) -> Result<(), String> {
+    use rusqlite::functions::FunctionFlags;
+    c.create_scalar_function("history_at_or_after", 2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+            let parse = |raw: Option<String>| -> Option<chrono::DateTime<chrono::FixedOffset>> {
+                let raw = raw?;
+                let normalized = time(&raw).ok()?;
+                chrono::DateTime::parse_from_rfc3339(&normalized).ok()
+            };
+            let Some(timestamp) = parse(ctx.get::<Option<String>>(0)?) else { return Ok(false); };
+            let Some(cutoff) = parse(ctx.get::<Option<String>>(1)?) else { return Ok(false); };
+            Ok(timestamp >= cutoff)
+        }).map_err(|_| "history unavailable".into())
+}
+
+/// Opt-in upgrade for the conversation RPCs only. Search, runs, exports and
+/// manager views retain their original classification and title policy.
+pub fn upgrade_own_channel(
+    c: &Connection,
+    metadata: &mut Metadata,
+    channels: &super::own_channel::OwnChannels,
+) -> Result<(), String> {
+    if !matches!(metadata.class, Class::External { .. }) { return Ok(()); }
+    let kind: Option<String> = c.query_row("SELECT origin_kind FROM sessions WHERE id=?1",
+        [&metadata.id], |r| r.get(0)).map_err(|_| "history unavailable")?;
+    let origin = kind.map(|kind| SessionOrigin::of_kind(OriginKind::parse(&kind)));
+    let class = channels.classify(&metadata.id, origin.as_ref());
+    if let Class::OwnChannel { since, .. } = &class {
+        install_cutoff(c)?;
+        // Include hidden/undone/tool rows: any pre-binding material could have
+        // contributed to the stored title. Never load that title in this case.
+        metadata.title = c.query_row(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM session_messages WHERE session_id=?1 AND NOT history_at_or_after(timestamp,?2)) THEN NULL ELSE title END FROM sessions WHERE id=?1",
+            params![metadata.id, since], |r| r.get(0)).map_err(|_| "history unavailable")?;
+        metadata.class = class;
+    }
+    Ok(())
+}
+
+pub fn conversation_rows_since(c: &Connection, id: &str, since: &str) -> Result<Vec<StoredRow>, String> {
+    time(since)?;
+    install_cutoff(c)?;
+    read_rows(c, id, true, Some(since))
+}
+
+pub fn conversation_turns(c: &Connection, id: &str, since: Option<&str>) -> Result<i64, String> {
+    let cutoff = if let Some(since) = since {
+        time(since)?;
+        install_cutoff(c)?;
+        " AND history_at_or_after(timestamp,?2)"
+    } else { " AND ?2 IS NULL" };
+    c.query_row(&format!("SELECT COUNT(*) FROM session_messages WHERE session_id=?1 AND (hidden=0 OR notice_kind='turn_failure') AND undone_at IS NULL AND role IN ('user','assistant'){cutoff}"),
+        params![id, since], |r| r.get(0)).map_err(|_| "history unavailable".into())
+}
+
+fn read_rows(c: &Connection, id: &str, notices: bool, since: Option<&str>) -> Result<Vec<StoredRow>, String> {
     // Non-display readers retain the original schema requirements: they never
     // need the notice column to read visible conversation rows.
     let notice_column = if notices { "notice_kind" } else { "NULL" };
-    let sql = format!("SELECT id,role,CASE WHEN length(CAST(content AS BLOB))<=?2 THEN content ELSE NULL END,tokens,timestamp,{notice_column} FROM session_messages WHERE session_id=?1 AND (hidden=0 OR (?4 AND {notice_column}='turn_failure')) AND undone_at IS NULL AND role IN ('user','assistant') ORDER BY id LIMIT ?3");
+    let cutoff = if since.is_some() { " AND history_at_or_after(timestamp,?5)" } else { " AND ?5 IS NULL" };
+    let sql = format!("SELECT id,role,CASE WHEN length(CAST(content AS BLOB))<=?2 THEN content ELSE NULL END,tokens,timestamp,{notice_column} FROM session_messages WHERE session_id=?1 AND (hidden=0 OR (?4 AND {notice_column}='turn_failure')) AND undone_at IS NULL AND role IN ('user','assistant'){cutoff} ORDER BY id LIMIT ?3");
     let mut s=c.prepare(&sql).map_err(|_|"history unavailable")?;
     let entries = s
-        .query_map(params![id, MAX_BYTES as i64, (MAX_ROWS + 1) as i64, notices], |r| {
+        .query_map(params![id, MAX_BYTES as i64, (MAX_ROWS + 1) as i64, notices, since], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -194,10 +254,11 @@ fn read_rows(c: &Connection, id: &str, notices: bool) -> Result<Vec<StoredRow>, 
         }
         out.push(StoredRow {
             id,
-            notice_kind,
+            notice_kind: notice_kind.clone(),
             message: SessionMessage {
+                trusted_notice: false,
                 role,
-                content,
+                content: crate::session_notice::display_text(&content, notice_kind.as_deref()),
                 tokens,
                 timestamp: time(&stamp)?,
             },

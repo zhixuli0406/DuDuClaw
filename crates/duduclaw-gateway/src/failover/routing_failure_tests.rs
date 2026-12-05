@@ -14,9 +14,9 @@ impl crate::runtime::AgentRuntime for Counted {
     fn name(&self) -> &str {
         self.id.as_str()
     }
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        _prompt: &str,
+        _prompt: &crate::session_notice::PreparedPrompt,
         ctx: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -491,7 +491,7 @@ async fn dispatch_claude_fallback_receives_the_conversation_history() {
     #[async_trait::async_trait]
     impl crate::runtime::AgentRuntime for Recorder {
         fn name(&self) -> &str { self.id.as_str() }
-        async fn execute(&self, _: &str, ctx: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, ctx: &RuntimeContext) -> Result<RuntimeResponse, String> {
             self.seen.lock().unwrap().push((self.id, ctx.conversation_history.len(),
                 ctx.conversation_history.iter().map(|t| format!("{}:{}", t.role, t.content)).collect()));
             self.result.map(|content| RuntimeResponse {
@@ -506,8 +506,8 @@ async fn dispatch_claude_fallback_receives_the_conversation_history() {
     map.insert(RuntimeType::Claude, Box::new(Recorder { id: RuntimeType::Claude, result: Ok("答案"), seen: seen.clone() }));
     let _owned = crate::runtime_dispatch::testing::RegistryGuard::install(home.path(), RuntimeRegistry::with_runtimes(map)).await;
     let history = vec![
-        crate::runtime::ConversationTurn { role: "user".into(), content: "第一輪".into() },
-        crate::runtime::ConversationTurn { role: "assistant".into(), content: "第一輪回答".into() },
+        crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: "第一輪".into() },
+        crate::runtime::ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "第一輪回答".into() },
     ];
     let response = crate::runtime_dispatch::run_agent_prompt_detailed(crate::runtime_dispatch::AgentPrompt {
         agent_dir: Some(&agent),
@@ -585,7 +585,7 @@ struct TypedFailure {
 #[async_trait::async_trait]
 impl crate::runtime::AgentRuntime for TypedFailure {
     fn name(&self) -> &str { self.id.as_str() }
-    async fn execute(&self, _: &str, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
+    async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.record_for_other_text {
             let _ = super::failure_kind::typed(self.kind, format!("{} (earlier attempt)", self.message));
@@ -692,7 +692,7 @@ async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
     #[async_trait::async_trait]
     impl crate::runtime::AgentRuntime for NativeSpawnFailure {
         fn name(&self) -> &str { "codex" }
-        async fn execute(&self, _: &str, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
             crate::process_group::test_spawn_resource_error(libc::EAGAIN).await?;
             unreachable!("fixture always fails to spawn")
         }
@@ -713,4 +713,53 @@ async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
     assert_eq!(failure.spawn_resource.unwrap().code(), libc::EAGAIN);
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
     assert!(manager.health_summary().await.iter().all(|health| health.consecutive_failures == 0));
+}
+
+#[tokio::test]
+async fn account_configuration_refusals_never_run_runtime_or_model_fallback() {
+    for error in [crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE,
+        "All accounts exhausted. Last error: account_config_unavailable: invalid config"] {
+        assert!(!claude_runtime_fallback_eligible(error, Some(&RuntimeType::Codex)));
+        assert!(FailoverManager::model_fallback_for("opus", "sonnet", error).is_none());
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
+        map.insert(RuntimeType::Codex, Box::new(Counted { id: RuntimeType::Codex, result: Ok("must not run"), calls: calls.clone() }));
+        let registry = RuntimeRegistry::with_runtimes(map);
+        let failure = FailoverManager::new(120).after_claude_failure(&registry, Some(&RuntimeType::Codex),
+            "hello", &ctx(home.path()), &[], error).await.unwrap_err();
+        assert!(failure.preflight.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn no_usable_account_allows_the_configured_runtime_fallback() {
+    let error = "no_usable_account: host credential fallback is disabled";
+    assert!(claude_runtime_fallback_eligible(error, Some(&RuntimeType::Codex)));
+    let home = tempfile::tempdir().unwrap();
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
+    map.insert(RuntimeType::Claude, Box::new(Counted {
+        id: RuntimeType::Claude, result: Err(error), calls: primary_calls.clone(),
+    }));
+    map.insert(RuntimeType::Codex, Box::new(Counted {
+        id: RuntimeType::Codex, result: Ok("vendor fallback"), calls: fallback_calls.clone(),
+    }));
+    let registry = RuntimeRegistry::with_runtimes(map);
+    let context = ctx(home.path());
+    for after_rotation in [false, true] {
+        let manager = FailoverManager::new(120);
+        let response = if after_rotation {
+            manager.after_claude_failure(&registry, Some(&RuntimeType::Codex),
+                "hello", &context, &[], error).await
+        } else {
+            manager.execute_with_failover_detailed(&registry, &RuntimeType::Claude,
+                Some(&RuntimeType::Codex), "hello", &context, &[]).await
+        }.unwrap();
+        assert_eq!(response.runtime_name, "codex");
+    }
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
 }

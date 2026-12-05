@@ -177,11 +177,11 @@ impl MethodHandler {
         let result = match (conversation_id, !agent_id.is_empty()) {
             (Some(conv_id), true) if reader.admin => {
                 let tracker = duduclaw_memory::feedback::global_tracker();
-                store.search_with_citation(query, limit, agent_id, conv_id, None, &tracker)
+                store.search_display_with_citation(query, limit, agent_id, conv_id, &tracker, duduclaw_redaction::token::text_for_display_search)
             }
             // Filter before applying the caller's limit, so hidden matches do
             // not crowd their department's results out of the response.
-            _ => store.search(query, if reader.admin { limit } else { usize::MAX }),
+            _ => store.search_display(query, if reader.admin { limit } else { usize::MAX }, duduclaw_redaction::token::text_for_display_search),
         };
         match result {
             Ok(hits) => {

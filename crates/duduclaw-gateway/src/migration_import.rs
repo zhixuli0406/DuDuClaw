@@ -561,12 +561,60 @@ mod tests {
         assert!(resumed.materialization.begin(&grant,&record,&changed).is_err());
     }
 
+    // The source's projection is untrusted, even if its schema and ready flag are valid.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_import_memory_reprojects_tampered_source_display_index() {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        {
+            let conn = Connection::open(source.path()).unwrap();
+            conn.execute_batch(include_str!("../../duduclaw-import/src/memory-v187.sql")).unwrap();
+            conn.execute_batch("INSERT INTO memories(id,agent_id,content,timestamp)
+                VALUES('m','sales','Locally derived memory','2026-12-05T00:00:00Z');
+                INSERT INTO memories_display(memory_id,masked_text) VALUES('m','forgedprojectionneedle zx');
+                DELETE FROM memories_display_dirty;
+                INSERT INTO memories_display_dirty VALUES('forged-dirty-id');
+                UPDATE memories_display_state SET ready=1;").unwrap();
+        }
+        let request = duduclaw_import::ImportRequest {
+            version:1, migration_id:RequestId([1;16]), employee:Some(EmployeeId([2;16])),
+            source_id:"memory".into(), kind:duduclaw_import::SourceKind::MemorySqlite,
+            title:String::new(), legacy_agent:Some("sales".into()), has_wal:false, blob_handle:None,
+        };
+        let mut bytes = Vec::new();
+        let records = duduclaw_import::import(&request, std::fs::File::open(source.path()).unwrap(), None, &mut bytes).unwrap();
+        assert_eq!(records, 1);
+        let stream = std::str::from_utf8(&bytes).unwrap();
+        assert!(!stream.contains("forged"));
+        let grant = ImportGrant {
+            migration_id:request.migration_id, employee:request.employee, source_id:request.source_id,
+            class:ContentClass::Memory, stream_bytes:bytes.len() as u64, records,
+            stream_sha256:Sha256Digest(Sha256::digest(&bytes).into()),
+        };
+        let staged = StagedImport::receive(grant.clone(), bytes.as_slice(), true).unwrap();
+        let gate = Gate(grant);
+        let home = tempfile::tempdir().unwrap();
+        let mut writer = GatewayImportWriter::open(home.path(), &gate).unwrap();
+        writer.apply(&staged, &gate).await.unwrap();
+        {
+            let conn = writer.memory.conn_for_maintenance().await;
+            let projected: Vec<String> = conn.prepare("SELECT masked_text FROM memories_display").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!(projected, vec!["locally derived memory".to_owned()]);
+            assert_eq!(conn.query_row("SELECT count(*) FROM memories_display_dirty", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        }
+        assert_eq!(writer.memory.search_display("sales", "derived", 10).await.unwrap().len(), 1);
+        for query in ["forgedprojectionneedle", "zx"] {
+            assert!(writer.memory.search_display("sales", query, 10).await.unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn migration_import_schema_catalog_matches_fresh_memory_engine() {
         let engine=SqliteMemoryEngine::in_memory().unwrap();let actual=engine.conn_for_maintenance().await;
         let expected=Connection::open_in_memory().unwrap();
-        // A fresh engine is the newest known catalog; memory-v1793.sql pins the older release.
-        expected.execute_batch(include_str!("../../duduclaw-import/src/memory-v180.sql")).unwrap();
+        // A fresh v1.87 engine includes local display/erasure tables; older catalogs stay pinned.
+        expected.execute_batch(include_str!("../../duduclaw-import/src/memory-v187.sql")).unwrap();
         fn schema(conn:&Connection)->Vec<(String,String,String,Option<String>)> {
             conn.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name,sql").unwrap()
                 .query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().map(Result::unwrap).collect()
@@ -596,10 +644,28 @@ mod tests {
         assert_eq!(conn.query_row("SELECT execution_result FROM approvals WHERE id=?1", [&id],
             |r| r.get::<_, String>(0)).unwrap(), execution_result.to_string());
         conn.execute("INSERT INTO chat_admin_cards VALUES ('card',?1,'rm143',?2,'telegram',
-            'source-bot','123456789','123456789','42','digest','T2','later','consumed','now')", params![id, user]).unwrap();
+            'source-bot','123456789','123456789','42','digest','T2','later','consumed','now','CHAT-PROOF-CANARY')", params![id, user]).unwrap();
         conn.execute("INSERT INTO chat_admin_decisions VALUES (?1,'card',?2,'telegram','totp',1,'digest',1,'now')",
             params![id, user]).unwrap();
+        // v1.87 grants/uses are local authority just like the RM-143 ledger.
+        // Populate both: an empty source would not prove they stay behind.
+        conn.execute_batch("INSERT INTO standing_send_grants(
+            grant_id,owner_user_id,agent_id,tool,sender_account,source_kind,source_id,
+            source_revision_hash,recipients_json,subject_mode,subject_value,daily_cap,
+            created_from_approval_id,created_at,expires_at,state,policy_revision,mail_binding_json,employee_incarnation)
+            VALUES('STANDING-GRANT-CANARY','owner','sales','mail_send','sender','cron','job',
+                'revision','[\"private@example.com\"]','exact','subject',1,'approval',
+                '2026-12-02T00:00:00Z','2026-12-03T00:00:00Z','active','policy',
+                'MAIL-BINDING-CANARY','EMPLOYEE-INCARNATION-CANARY');
+            INSERT INTO standing_send_uses(use_id,grant_id,epoch,approval_id,run_id,
+                payload_digest,day_bucket,outcome,used_at)
+            VALUES('STANDING-USE-CANARY','STANDING-GRANT-CANARY',1,'approval','run',
+                'digest','2026-12-02','authorized','2026-12-02T00:01:00Z');").unwrap();
         assert!(ledger::accepts(&conn, &record));
+        conn.execute("INSERT INTO approval_turn_origins(approval_id,session_id,turn_id) VALUES (?1,?2,?3)",
+            params![id, "TURN-SESSION-CANARY", "TURN-ID-CANARY"]).unwrap();
+        conn.execute("INSERT INTO owner_edit_replies(card_id,account_id,started_at,deadline,status)
+            VALUES ('card','OWNER-EDIT-ACCOUNT-CANARY',1,2,'awaiting')", []).unwrap();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         drop(conn);
         let request = duduclaw_import::ImportRequest { version:1, migration_id:RequestId([4;16]), employee:None,
@@ -610,6 +676,18 @@ mod tests {
         let encoded = serde_json::to_string(&extracted).unwrap();
         assert!(!encoded.contains("execution_result"));
         assert!(!encoded.contains("SOURCE-EXECUTION-RESULT"));
+        assert!(!encoded.contains("STANDING-GRANT-CANARY"));
+        assert!(!encoded.contains("STANDING-USE-CANARY"));
+        assert!(!encoded.contains("MAIL-BINDING-CANARY"));
+        assert!(!encoded.contains("EMPLOYEE-INCARNATION-CANARY"));
+        assert!(!encoded.contains("private@example.com"));
+        assert!(!encoded.contains("TURN-SESSION-CANARY"));
+        assert!(!encoded.contains("TURN-ID-CANARY"));
+        assert!(!encoded.contains("approval_turn_origins"));
+        assert!(!encoded.contains("CHAT-PROOF-CANARY"));
+        assert!(!encoded.contains("proof_id"));
+        assert!(!encoded.contains("OWNER-EDIT-ACCOUNT-CANARY"));
+        assert!(!encoded.contains("owner_edit_replies"));
         let proposals: Vec<duduclaw_migration::import_manifest::PendingProposal> =
             serde_json::from_value(serde_json::to_value(&extracted).unwrap()).unwrap();
         let target = tempfile::tempdir().unwrap();
@@ -621,7 +699,7 @@ mod tests {
         assert_eq!(staged[0].status, ConfirmationStatus::ExpiredRejected);
         assert!(!serde_json::to_string(&staged).unwrap().contains("SOURCE-EXECUTION-RESULT"));
         let conn = Connection::open(target.path().join("approvals.db")).unwrap();
-        for table in ["approvals", "chat_admin_cards", "chat_admin_decisions"] {
+        for table in ["approvals", "chat_admin_cards", "chat_admin_decisions", "standing_send_grants", "standing_send_uses", "approval_turn_origins", "owner_decisions", "owner_edit_replies"] {
             assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         }
         // Even presenting the old approved record verbatim supplies no authority.
@@ -639,10 +717,15 @@ mod tests {
         drop(crate::approval::ApprovalStore::open(home.path()).unwrap());
         let actual=Connection::open(home.path().join("approvals.db")).unwrap();
         let expected=Connection::open_in_memory().unwrap();
-        // Fresh v1.86 stores append execution_result after all older columns.
+        // Fresh v1.87 stores add standing-send authority; recognize but never import it.
         // Older pins remain accepted; decisions and source execution results are never imported.
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-v186.sql")).unwrap();
         expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
 
         let path=home.path().join("sessions.db");
@@ -652,15 +735,34 @@ mod tests {
         let expected=Connection::open_in_memory().unwrap();
         // RM-182 adds pinned_updated_at and session_tool_refs in v1.85.
         // Older catalogs remain pinned for imports from previous releases.
-        expected.execute_batch(include_str!("../../duduclaw-import/src/session-v185.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-tool-refs-v185.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/channel-settings-v1793.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-receipts-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-live-state-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql")).unwrap();
         // The pinned text is the gateway's own schema.
         assert!(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")
             .replace("\r\n", "\n")
             .contains(crate::recipient_guard::origin::SCHEMA));
         assert_eq!(schema(&actual),schema(&expected));
+
+        // M87-U1 / chat-link: exact recognition adds no transferable grants.
+        // MFA restore-code schema is recognized too, but its secret rows are never imported.
+        drop(duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap());
+        let actual=Connection::open(home.path().join("users.db")).unwrap();
+        let expected=Connection::open_in_memory().unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/users-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/users-incarnation-v187.sql")).unwrap();
+        expected.execute_batch("ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;").unwrap();
+        assert_eq!(schema(&actual),schema(&expected));
+        let upgraded_home=tempfile::tempdir().unwrap();
+        let upgraded_path=upgraded_home.path().join("users.db");
+        Connection::open(&upgraded_path).unwrap()
+            .execute_batch(include_str!("../../duduclaw-import/src/users-v1793.sql")).unwrap();
+        drop(duduclaw_auth::UserDb::new(&upgraded_path).unwrap());
+        assert_eq!(schema(&Connection::open(&upgraded_path).unwrap()),schema(&expected));
 
         drop(crate::cron_store::CronStore::open(home.path()).unwrap());
         let actual=Connection::open(home.path().join("cron_tasks.db")).unwrap();
@@ -700,6 +802,11 @@ mod tests {
         let expected = Connection::open_in_memory().unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-v186.sql")).unwrap();
         expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql")).unwrap();
         assert_eq!(schema(&fresh), schema(&expected));
         for catalog in [include_str!("../../duduclaw-import/src/approvals-v1793.sql"),
             include_str!("../../duduclaw-import/src/approvals-v180.sql"),
@@ -767,12 +874,16 @@ mod tests {
         // v1.82 adds the origin proof table on every start, fresh or upgraded.
         let proofs=include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql");
         let refs=include_str!("../../duduclaw-import/src/session-tool-refs-v185.sql");
-        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),proofs,refs,channel]);
+        let receipts=include_str!("../../duduclaw-import/src/session-receipts-v187.sql");
+        let live=include_str!("../../duduclaw-import/src/session-live-state-v187.sql");
+        let goals=include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql");
+        let continued="ALTER TABLE sessions ADD COLUMN continued_from TEXT;";
+        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals]);
         let from_v181=catalog(&[include_str!("../../duduclaw-import/src/session-v181.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",proofs,refs,channel]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals]);
         let from_v181_upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v181-upgraded.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",proofs,refs,channel]);
-        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v185.sql"),proofs,refs,channel]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals]);
+        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals]);
         for (release,start,expected) in [("v1.80.x",include_str!("../../duduclaw-import/src/session-v180.sql"),&upgraded),
             ("v1.79.3",include_str!("../../duduclaw-import/src/session-v1793.sql"),&upgraded),
             ("v1.81 fresh",include_str!("../../duduclaw-import/src/session-v181.sql"),&from_v181),
@@ -783,7 +894,7 @@ mod tests {
             drop(crate::session::SessionManager::new(&path).unwrap());
             drop(crate::channel_settings::ChannelSettingsManager::from_session_db(&path).unwrap());
             let actual=schema(&Connection::open(&path).unwrap());
-            assert_eq!(actual,*expected,"{release} store upgraded to v1.85");
+            assert_eq!(actual,*expected,"{release} store upgraded to v1.87");
             assert_ne!(actual,fresh,"{release}");
             // Reopening (the next start) changes nothing.
             drop(crate::session::SessionManager::new(&path).unwrap());

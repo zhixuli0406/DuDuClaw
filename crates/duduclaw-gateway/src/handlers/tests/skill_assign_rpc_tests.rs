@@ -530,8 +530,9 @@ async fn webchat_reachable_decision_rpcs_leave_broken_tasks_and_approvals_untouc
         std::fs::write(path, if broken { "[model".into() } else { toml::to_string(&doc).unwrap() }).unwrap();
         let before = crate::model_call_probe::calls();
         let code = if broken { "agent_config_unreadable" } else { "model_provider_mismatch" };
+        let revision = f.store.get_task(task_id).await.unwrap().unwrap().updated_at;
         for (method, params) in [
-            ("tasks.goal_decide", json!({"task_id":task_id,"action":"retry"})),
+            ("tasks.goal_decide", json!({"task_id":task_id,"action":"retry","expected_updated_at":revision})),
             ("approvals.decide", json!({"id":id.as_str(),"approve":true})),
         ] {
             let frame = f.h.handle(method, params, &f.admin).await;
@@ -541,7 +542,7 @@ async fn webchat_reachable_decision_rpcs_leave_broken_tasks_and_approvals_untouc
         }
         ok(&f.h.handle("approvals.decide", json!({"id":id.as_str(),"approve":false}), &f.admin).await);
         assert_eq!(broker.get(&id).await.unwrap().unwrap().status, crate::approval::ApprovalStatus::Denied);
-        ok(&f.h.handle("tasks.goal_decide", json!({"task_id":task_id,"action":"abort"}), &f.admin).await);
+        ok(&f.h.handle("tasks.goal_decide", json!({"task_id":task_id,"action":"abort","expected_updated_at":revision}), &f.admin).await);
         assert_eq!(f.store.get_task(task_id).await.unwrap().unwrap().status, "cancelled");
         assert_eq!(crate::model_call_probe::calls(), before);
         assert_eq!(task_count(&f).await, 1);

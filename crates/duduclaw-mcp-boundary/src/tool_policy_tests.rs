@@ -791,3 +791,19 @@ fn chat_send_requires_exact_space_recipient_and_account_grants() {
         assert!(authorize(&ctx, "google_chat_send", &json!({"space":"spaces/A","text":"hello"}), &Fixed(missing)).is_err());
     }
 }
+
+#[test]
+fn goal_ask_requires_the_signed_task_grant() {
+    let own = ResourceGrant::Task { id: Text::new("run-task".into()).unwrap() };
+    for (task, resources, expected) in [
+        (None, vec![employee(), own.clone()], false),
+        (Some("run-task"), vec![employee()], false),
+        (Some("other-task"), vec![employee(), own.clone()], false),
+        (Some("run-task"), vec![employee(), own], true),
+    ] {
+        let mut record = context("goal_ask", resources).record().clone();
+        record.task = task.map(|id| Text::new(id.into()).unwrap());
+        let ctx = RequestContext::from_verified_record(record);
+        assert_eq!(eligible(&ctx, "goal_ask"), expected);
+    }
+}

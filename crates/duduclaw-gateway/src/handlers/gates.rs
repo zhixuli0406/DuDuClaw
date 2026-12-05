@@ -90,11 +90,19 @@ pub const ENTERPRISE_ONLY_ERROR_CODE: &str = "enterprise_edition_required";
 ///   cross-*agent*; a Personal owner (always the Admin) re-parents their own
 ///   employees with `org.apply_change`. Role floors live in `dashboard_scope`.
 pub(crate) fn is_enterprise_only_method(method: &str) -> bool {
+    if method == "users.manager_change_preview" { return true; }
     // Account-rights metadata follows schema scanning in both editions.
     // dispatch_system separately requires Admin for both RPCs.
     if matches!(method, "odoo.schema_scan" | "odoo.permission_options") { return false; }
     if method.split('.').take(2).eq(["me", "google"]) || method == "agents.primary_owner_set" { return true; }
     if matches!(method, "agents.main_access.get" | "agents.main_access.set") { return true; }
+    if matches!(method, "org.chart" | "org.chart_settings.get" | "org.chart_settings.set") { return true; }
+    if matches!(method, "templates.self_create.get" | "templates.self_create.set_settings"
+        | "templates.self_create.preview" | "templates.self_create.open" | "templates.self_create.close"
+        | "me.self_create.status" | "me.self_create.templates" | "me.self_create.create"
+        | "me.self_create.list" | "me.self_create.delete") {
+        return true;
+    }
     // Existing MFA recovery must remain available after an edition downgrade.
     // dispatch_org still requires a current Admin for these exact methods.
     if matches!(method, "users.mfa_reset" | "users.mfa_enrollment_code") { return false; }

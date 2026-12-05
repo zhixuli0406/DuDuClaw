@@ -775,7 +775,14 @@ pub(crate) async fn handle_memory_search_in(
     // v1.84.0: the conversation scope is part of the engine query, so the
     // candidate limit counts only rows this turn may see (other
     // conversations' rows can no longer crowd its own out).
-    match memory.search_scoped(namespace, query, limit * 4, scope.rows()).await {
+    // Conversation reads also include explicitly stored/imported rows from
+    // other people. Do not let their hidden handles affect search results.
+    let search = if matches!(scope, ReadScope::Conversation(_)) {
+        memory.search_display_scoped(namespace, query, limit * 4, scope.rows()).await
+    } else {
+        memory.search_scoped(namespace, query, limit * 4, scope.rows()).await
+    };
+    match search {
         Ok(entries) => {
             // v1.83.0: conversation scope first, before the limit (kept as a
             // second check; same rule as the query).
@@ -790,7 +797,11 @@ pub(crate) async fn handle_memory_search_in(
                     if filter_tags.is_empty() {
                         true
                     } else {
-                        filter_tags.iter().any(|t| e.tags.contains(t))
+                        filter_tags.iter().any(|t| e.tags.iter().any(|tag| {
+                            if matches!(scope, ReadScope::Conversation(_)) {
+                                duduclaw_redaction::token::text_for_display_search(tag).as_str() == t.as_str()
+                            } else { tag == t }
+                        }))
                     }
                 })
                 .take(limit)
@@ -811,7 +822,10 @@ pub(crate) async fn handle_memory_search_in(
             results.truncate(limit);
             let total = results.len();
 
-            let payload = serde_json::json!({ "results": results, "total": total });
+            let mut payload = serde_json::json!({ "results": results, "total": total });
+            if matches!(scope, ReadScope::Conversation(_)) {
+                duduclaw_redaction::token::mask_json_tokens_for_display(&mut payload);
+            }
             serde_json::json!({
                 "content": [{ "type": "text", "text": payload.to_string() }]
             })
@@ -2417,6 +2431,35 @@ mod tests {
 
         assert!(is_error(&resp));
         assert!(text_of(&resp).contains("content"));
+    }
+
+    #[tokio::test]
+    async fn vault_search_conversation_imports_match_miss_including_total() {
+        let mem = SqliteMemoryEngine::in_memory().unwrap();
+        let ns = internal_ns("a1");
+        let token = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
+        for n in 0..32 {
+            mem.store(&ns.write_namespace, MemoryEntry {
+                id: format!("hidden-{n}"), agent_id: ns.write_namespace.clone(), content: format!("{token} publicneedle {n}"),
+                timestamp: chrono::Utc::now(), tags: vec![], embedding: None, layer: Default::default(),
+                importance: 5.0, access_count: 0, last_accessed: None, source_event: "import".into(),
+            }).await.unwrap();
+        }
+        let scope = ReadScope::Conversation(Some("another-conversation".into()));
+        let miss = handle_memory_search_in(&serde_json::json!({"query":"absentneedle", "limit":1}),
+            &mem, &ns, &scope).await;
+        for query in [token, "b2c1", "EMAIL", "REDACT"] {
+            let hit = handle_memory_search_in(&serde_json::json!({"query":query, "limit":1}),
+                &mem, &ns, &scope).await;
+            assert_eq!(hit, miss);
+            let body: Value = serde_json::from_str(&text_of(&hit)).unwrap();
+            assert_eq!(body, serde_json::json!({"results":[], "total":0}));
+        }
+        let visible = handle_memory_search_in(&serde_json::json!({"query":"publicneedle", "limit":1}),
+            &mem, &ns, &scope).await;
+        let body: Value = serde_json::from_str(&text_of(&visible)).unwrap();
+        assert_eq!(body["total"], 1);
+        assert!(!body.to_string().contains(token));
     }
 
     // ── T7: memory_search returns structured results ───────────────────────────

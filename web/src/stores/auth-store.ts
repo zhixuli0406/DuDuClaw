@@ -87,7 +87,7 @@ function isDepartmentGrant(v: unknown): v is { department: string; groups: strin
 function grantState(me: MeGrantFields = {}) {
   if ('dept_grants' in me
     && (!Array.isArray(me.dept_grants) || !me.dept_grants.every(isDepartmentGrant))) {
-    return { deptGrants: [], deptGroups: EMPTY_DEPT_GROUPS, mainAgentAccess: false };
+    return { deptGrants: [], deptGroups: EMPTY_DEPT_GROUPS, mainAgentAccess: false, orgPeopleCount: null };
   }
   const deptGrants: DepartmentGrant[] = (Array.isArray(me.dept_grants) ? me.dept_grants : []).map((grant) => ({
     department: grant.department,
@@ -97,10 +97,12 @@ function grantState(me: MeGrantFields = {}) {
     deptGrants,
     deptGroups: new Set(deptGrants.flatMap((grant) => grant.groups)) as ReadonlySet<GrantGroup>,
     mainAgentAccess: me.main_agent_access === true,
+    orgPeopleCount: typeof me.org_people_count === 'number' && Number.isInteger(me.org_people_count) && me.org_people_count >= 0 ? me.org_people_count : null,
   };
 }
 
 interface AuthStore {
+  readonly orgPeopleCount: number | null;
   readonly deptGrants: readonly DepartmentGrant[];
   readonly deptGroups: ReadonlySet<GrantGroup>;
   readonly mainAgentAccess: boolean;

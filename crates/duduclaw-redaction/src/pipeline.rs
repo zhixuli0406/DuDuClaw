@@ -5,25 +5,26 @@
 //! `(agent_id, session_id)` pair; create a fresh pipeline per conversation
 //! via [`PipelineFactory`] so per-session salts isolate token spaces.
 
+use zeroize::Zeroizing;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::audit::{AuditEvent, AuditSink};
-use crate::config::{SourceMode, SourcePolicy};
+use crate::config::{ConsistencyConfig, ConsistencyScope, SourceMode, SourcePolicy};
 use crate::engine::RuleEngine;
 use crate::error::{RedactionError, Result};
 use crate::rules::json_path::MAX_PATH_DEPTH;
 use crate::rules::{RestoreScope, Rule};
 use crate::source::{Caller, RestoreTarget, Source};
-use crate::token::{self, TOKEN_PREFIX, TOKEN_SUFFIX, Token};
+use crate::token::{self, Token};
+#[cfg(test)]
+use crate::token::TOKEN_PREFIX;
 use crate::vault::VaultStore;
 
-/// Largest string leaf we will try to parse as embedded JSON. Past this the
-/// leaf still goes through the text pass, but the structured pass skips it —
-/// a multi-megabyte parse per leaf is a denial-of-service lever, not a
-/// feature.
+/// Maximum structured input budget (keys, strings and per-node overhead).
+/// Oversized tool results and embedded JSON are withheld, never skipped.
 pub const MAX_EMBEDDED_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// Result of a redact pass.
@@ -61,8 +62,11 @@ pub struct RedactionPipeline {
 
     agent_id: String,
     session_id: Option<String>,
-    session_salt: [u8; 32],
-    stable_salt: [u8; 32],
+    session_salt: Zeroizing<[u8; 32]>,
+    stable_salt: Zeroizing<[u8; 32]>,
+    organization_salt: Option<Zeroizing<[u8; 32]>>,
+    consistency: ConsistencyConfig,
+    live_keys: bool,
 
     source_policy: SourcePolicy,
     vault_ttl_hours: i64,
@@ -92,11 +96,37 @@ impl RedactionPipeline {
             audit,
             agent_id: agent_id.into(),
             session_id,
-            session_salt: token::derive_session_salt(agent_key, &session_label),
-            stable_salt: token::derive_stable_salt(agent_key),
+            session_salt: Zeroizing::new(token::derive_session_salt(agent_key, &session_label)),
+            stable_salt: Zeroizing::new(token::derive_stable_salt(agent_key)),
+            organization_salt: None,
+            consistency: ConsistencyConfig::default(),
+            live_keys: false,
             source_policy,
             vault_ttl_hours,
         }
+    }
+
+    /// Manager-created pipelines refresh keys on every mint, including pipelines
+    /// held by already-running MCP processes. Explicit test keys remain supported.
+    pub(crate) fn with_live_keys(mut self) -> Self {
+        self.live_keys = true;
+        self
+    }
+
+    /// Apply validated company policy. A confirmed organization scope without
+    /// its existing root is an error; never silently mint employee tokens.
+    pub fn with_consistency(mut self, config: ConsistencyConfig, organization_key: Option<&[u8; 32]>) -> Result<Self> {
+        config.validate()?;
+        self.organization_salt = None;
+        if config.effective_scope() == ConsistencyScope::Organization {
+            let root = organization_key.ok_or_else(|| RedactionError::crypto("organization token key unavailable"))?;
+            self.organization_salt = Some(Zeroizing::new(token::derive_stable_salt(root)));
+        } else if config.scope == ConsistencyScope::Organization {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| self.audit.emit(AuditEvent::ConsistencyScopeUnacknowledged));
+        }
+        self.consistency = config;
+        Ok(self)
     }
 
     pub fn agent_id(&self) -> &str {
@@ -116,6 +146,7 @@ impl RedactionPipeline {
             Source::SystemPrompt { .. } => &self.source_policy.system_prompt,
             Source::SubAgentReply { .. } => &self.source_policy.sub_agent,
             Source::CronContext => &self.source_policy.cron_context,
+            Source::OutboundNotice { .. } => &self.source_policy.outbound_notice,
         }
     }
 
@@ -123,6 +154,12 @@ impl RedactionPipeline {
     /// inserted into the vault. **Fail-closed**: if any insert fails, the
     /// entire call returns `Err` and the caller MUST drop the LLM request.
     pub fn redact(&self, text: &str, source: &Source) -> Result<RedactionOutput> {
+        self.redact_with_budget(text, source, &mut crate::rules::ScanBudget::default())
+    }
+
+    fn redact_with_budget(&self, text: &str, source: &Source,
+        budget: &mut crate::rules::ScanBudget) -> Result<RedactionOutput>
+    {
         let setting = self.setting_for(source);
         match setting.mode {
             SourceMode::Off | SourceMode::Inherit => {
@@ -158,7 +195,7 @@ impl RedactionPipeline {
         // specific PII categories (only_categories / exclude_categories).
         let matches: Vec<_> = self
             .engine
-            .apply(text, source)
+            .apply_checked(text, source, budget)?
             .into_iter()
             .filter(|m| setting.allows_category(m.rule.category()))
             .filter(|m| !overlaps_any(m.span.start, m.span.end, &protected))
@@ -205,23 +242,37 @@ impl RedactionPipeline {
         source: &Source,
         path: Option<String>,
     ) -> Result<Token> {
-        // Per-session unless the rule is cross-session-stable.
-        let salt = if rule.cross_session_stable() {
-            &self.stable_salt[..]
-        } else {
-            &self.session_salt[..]
-        };
-        let hash = token::session_hash(salt, original.as_bytes());
+        let _guard = self.vault.rotation_guard()?;
+        let stable = self.consistency.stable(rule.category(), rule.cross_session_stable());
+        let organization = self.organization_salt.is_some();
+        let salt = Zeroizing::new(if self.live_keys {
+            if stable && organization {
+                token::derive_stable_salt(&self.vault.organization_key_locked()?[..])
+            } else {
+                let root = self.vault.agent_key_locked(&self.agent_id)?;
+                if stable { token::derive_stable_salt(&root[..]) }
+                else { token::derive_session_salt(&root[..], self.session_id.as_deref().unwrap_or("default")) }
+            }
+        } else if stable {
+            **self.organization_salt.as_ref().unwrap_or(&self.stable_salt)
+        } else { *self.session_salt });
+        let token_scope = if !stable { "" }
+            else if organization { "organization" }
+            else { "employee" };
+        // Canonicalise only the HMAC input. Keep the existing salt derivation
+        // and unprefixed HMAC so already-canonical values retain their tokens.
+        let normalized = crate::normalize::normalize(rule.category(), original);
+        let hash = token::session_hash(&salt[..], normalized.as_bytes());
         let tok = Token::new(rule.category(), &hash)?;
 
-        let session_for_vault = if rule.cross_session_stable() {
+        let session_for_vault = if stable {
             None
         } else {
             self.session_id.as_deref()
         };
 
         // Persist mapping (fail-closed: the caller must drop the payload).
-        self.vault.insert_mapping(
+        self.vault.insert_mapping_locked(
             tok.as_str(),
             original,
             &self.agent_id,
@@ -229,8 +280,15 @@ impl RedactionPipeline {
             rule.category(),
             rule.id(),
             rule.restore_scope(),
-            rule.cross_session_stable(),
+            stable,
             self.vault_ttl_hours,
+            token_scope,
+            match source {
+                Source::UserChannelInput { authority: Some(authority), .. }
+                    if authority.is_valid() && crate::egress::is_real_conversation(self.session_id.as_deref()) =>
+                    self.session_id.as_deref().map(|session| (session, authority)),
+                _ => None,
+            },
         )?;
 
         let (source_category, source_detail) = source_meta(source);
@@ -290,11 +348,19 @@ impl RedactionPipeline {
             SourceMode::Selective => return Ok(Vec::new()),
         }
 
+        validate_structured_value(value)?;
         let mut tokens: Vec<Token> = Vec::new();
 
         // ── 1. structured pass over the value itself ─────────────────────
         // `allow_root = false`: the root here is the tool envelope, never a record.
         self.structured_pass(value, ctx, &source, &mut tokens, false)?;
+        // MCP structuredContent is a record payload, just like JSON in text.
+        // Keep the transport envelope protected from root wildcard rules.
+        if let Some(record) = value.get_mut("structuredContent") {
+            if record.is_object() || record.is_array() {
+                self.structured_pass(record, ctx, &source, &mut tokens, true)?;
+            }
+        }
 
         // ── 2. structured pass inside JSON-bearing string leaves ─────────
         let mut embedded_err: Option<RedactionError> = None;
@@ -313,11 +379,12 @@ impl RedactionPipeline {
 
         // ── 3. text pass over every string leaf ──────────────────────────
         let mut text_err: Option<RedactionError> = None;
+        let mut budget = crate::rules::ScanBudget::default();
         walk_strings(value, &mut |s| {
             if text_err.is_some() || s.is_empty() {
                 return;
             }
-            match self.redact(s, &source) {
+            match self.redact_with_budget(s, &source, &mut budget) {
                 Ok(out) => {
                     if !out.tokens_written.is_empty() {
                         *s = out.redacted_text;
@@ -339,8 +406,8 @@ impl RedactionPipeline {
     ///
     /// `allow_root` decides whether a hit on the root pointer (`""`, produced
     /// by the `$` path a `model.*` rule expands to) may be tokenised. It is
-    /// true only when `value` really is the record payload — i.e. inside the
-    /// embedded-JSON pass. On the outer value the root is the MCP envelope,
+    /// true only when `value` really is the record payload — inside
+    /// embedded JSON or `structuredContent`. On the outer value the root is the MCP envelope,
     /// and consuming it would mask the transport rather than the data.
     fn structured_pass(
         &self,
@@ -384,21 +451,47 @@ impl RedactionPipeline {
         source: &Source,
         tokens: &mut Vec<Token>,
     ) -> Result<()> {
-        if s.len() > MAX_EMBEDDED_JSON_BYTES {
-            return Ok(());
-        }
+        self.redact_embedded_json_at_depth(s, ctx, source, tokens, 0)
+    }
+
+    fn redact_embedded_json_at_depth(
+        &self,
+        s: &mut String,
+        ctx: &ToolContext<'_>,
+        source: &Source,
+        tokens: &mut Vec<Token>,
+        depth: usize,
+    ) -> Result<()> {
         let trimmed = s.trim_start();
         if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
             return Ok(());
         }
-        let Ok(mut parsed) = serde_json::from_str::<Value>(s) else {
-            return Ok(());
+        if s.len() > MAX_EMBEDDED_JSON_BYTES || depth >= MAX_PATH_DEPTH {
+            return Err(RedactionError::config("embedded JSON exceeds redaction limits"));
+        }
+        let mut parsed = match serde_json::from_str::<Value>(s) {
+            Ok(parsed) => parsed,
+            Err(error) if error.classify() == serde_json::error::Category::Syntax
+                && error.to_string().strip_prefix("recursion limit exceeded at line ").is_some() => return Err(error.into()),
+            Err(_) => return Ok(()),
         };
+        validate_structured_value(&parsed)?;
 
         let before = tokens.len();
         // `allow_root = true`: `parsed` is the record payload itself, so a
         // `model.*` rule's `$` path means what the operator wrote.
         self.structured_pass(&mut parsed, ctx, source, tokens, true)?;
+        let mut embedded_error = None;
+        walk_strings(&mut parsed, &mut |leaf| {
+            if embedded_error.is_none() {
+                if let Err(error) = self.redact_embedded_json_at_depth(
+                    leaf, ctx, source, tokens, depth + 1,
+                ) {
+                    embedded_error = Some(error);
+                }
+            }
+        });
+        if let Some(error) = embedded_error { return Err(error); }
         if tokens.len() == before {
             // Nothing changed — leave the operator's exact bytes alone.
             return Ok(());
@@ -526,27 +619,13 @@ pub(crate) fn rewrite_tokens(
     text: &str,
     mut decide: impl FnMut(&Token) -> TokenAction,
 ) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(TOKEN_PREFIX) {
-        out.push_str(&rest[..start]);
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(TOKEN_SUFFIX) else {
-            out.push_str(from);
-            return out;
-        };
-        let candidate = &from[..end_rel + TOKEN_SUFFIX.len()];
-        match Token::parse(candidate) {
-            Some(tok) => match decide(&tok) {
-                TokenAction::Replace(plain) => out.push_str(&plain),
-                TokenAction::Keep => out.push_str(candidate),
-            },
-            None => out.push_str(candidate),
+    duduclaw_core::redaction_text::rewrite_tokens(text, |candidate, _, _| {
+        let tok = Token::parse(candidate).expect("shared scanner emits canonical tokens");
+        match decide(&tok) {
+            TokenAction::Replace(plain) => plain,
+            TokenAction::Keep => candidate.to_string(),
         }
-        rest = &from[end_rel + TOKEN_SUFFIX.len()..];
-    }
-    out.push_str(rest);
-    out
+    })
 }
 
 /// Tokenise everything beneath a node a structured rule selected.
@@ -555,6 +634,30 @@ pub(crate) fn rewrite_tokens(
 /// `exclude_keys` at every object level (not just the matched node's own).
 /// A node that is already a token is left alone — that is what makes two
 /// rules selecting the same node deterministic: the first one wins.
+/// Bound all native and decoded JSON before any recursive pass can skip data.
+pub(crate) fn validate_structured_value(value: &Value) -> Result<()> {
+    fn visit(value: &Value, depth: usize, remaining: &mut usize) -> Result<()> {
+        if depth >= MAX_PATH_DEPTH {
+            return Err(RedactionError::config("structured result exceeds depth limit"));
+        }
+        let bytes = 16 + value.as_str().map_or(0, str::len);
+        *remaining = remaining.checked_sub(bytes)
+            .ok_or_else(|| RedactionError::config("structured result exceeds size limit"))?;
+        match value {
+            Value::Object(map) => for (key, child) in map {
+                *remaining = remaining.checked_sub(key.len())
+                    .ok_or_else(|| RedactionError::config("structured result exceeds size limit"))?;
+                visit(child, depth + 1, remaining)?;
+            },
+            Value::Array(array) => for child in array { visit(child, depth + 1, remaining)?; },
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut remaining = MAX_EMBEDDED_JSON_BYTES;
+    visit(value, 0, &mut remaining)
+}
+
 fn tokenize_node(
     node: &mut Value,
     pointer: &str,
@@ -564,7 +667,7 @@ fn tokenize_node(
     tokens: &mut Vec<Token>,
 ) -> Result<()> {
     if depth >= MAX_PATH_DEPTH {
-        return Ok(());
+        return Err(RedactionError::config("structured tokenisation exceeds depth limit"));
     }
     match node {
         // Nothing to hide, and a token would be a lie about the shape.
@@ -637,23 +740,9 @@ pub(crate) fn walk_strings(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
 /// `text`. Uses the same scan as [`rewrite_tokens`]; only spans that actually
 /// parse as a token are protected, since a malformed look-alike is not
 /// vault-backed and re-redacting it costs nothing.
-fn token_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut offset = 0usize;
-    let mut rest = text;
-    while let Some(start) = rest.find(TOKEN_PREFIX) {
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(TOKEN_SUFFIX) else {
-            break;
-        };
-        let len = end_rel + TOKEN_SUFFIX.len();
-        if Token::parse(&from[..len]).is_some() {
-            spans.push((offset + start, offset + start + len));
-        }
-        offset += start + len;
-        rest = &from[len..];
-    }
-    spans
+pub(crate) fn token_spans(text: &str) -> Vec<(usize, usize)> {
+    duduclaw_core::redaction_text::token_spans(text)
+        .map(|(range, _, _)| (range.start, range.end)).collect()
 }
 
 fn overlaps_any(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
@@ -672,11 +761,12 @@ fn caller_label(c: &Caller) -> String {
 
 fn source_meta(source: &Source) -> (&'static str, Option<String>) {
     match source {
-        Source::UserChannelInput { channel_id } => ("user_channel_input", Some(channel_id.clone())),
+        Source::UserChannelInput { channel_id, .. } => ("user_channel_input", Some(channel_id.clone())),
         Source::ToolResult { tool_name } => ("tool_result", Some(tool_name.clone())),
         Source::SystemPrompt { component } => ("system_prompt", Some(component.clone())),
         Source::SubAgentReply { agent_id } => ("sub_agent_reply", Some(agent_id.clone())),
         Source::CronContext => ("cron_context", None),
+        Source::OutboundNotice { agent_id } => ("outbound_notice", Some(agent_id.clone())),
     }
 }
 
@@ -722,6 +812,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex {
                 pattern: r"[\w.+-]+@[\w-]+\.[\w.-]+".into(),
             },
@@ -737,6 +829,8 @@ mod tests {
             cross_session_stable: true,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex { pattern: r"Project Falcon".into() },
         }
     }
@@ -764,6 +858,244 @@ mod tests {
     }
 
     #[test]
+    fn nested_valid_token_is_restored_and_protected() {
+        let (pipeline, _tmp) = build_pipeline(vec![email_rule(50)], Some("s1"));
+        let redacted = pipeline.redact("alice@acme.com", &Source::ToolResult { tool_name: "test".into() }).unwrap();
+        let nested = format!("前<REDACT:OUTER:{}>後", redacted.redacted_text);
+        assert_eq!(token_spans(&nested).len(), 1);
+        assert_eq!(pipeline.restore(&nested, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(),
+            "前<REDACT:OUTER:alice@acme.com>後");
+    }
+
+    #[test]
+    fn cross_session_unacknowledged_audit_once_per_process() {
+        const CHILD: &str = "DUDUCLAW_TEST_CONSISTENCY_AUDIT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::tests::cross_session_unacknowledged_audit_once_per_process"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        let audit = Arc::new(RecordingAuditSink::default());
+        for _ in 0..3 {
+            let (mut pipeline, _tmp) = build_pipeline(vec![email_rule(50)], Some("s1"));
+            pipeline.audit = audit.clone();
+            pipeline.with_consistency(ConsistencyConfig {
+                scope: ConsistencyScope::Organization, ..Default::default()
+            }, None).unwrap();
+        }
+        let events = audit.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], AuditEvent::ConsistencyScopeUnacknowledged));
+        let event = events[0].to_record();
+        assert_eq!(event["event"], "consistency_scope_unacknowledged");
+        assert_eq!(event.as_object().unwrap().len(), 2); // Event and timestamp only.
+    }
+
+    #[test]
+    fn cross_session_consistency_scope_truth_table() {
+        use crate::config::OrganizationAck;
+        for rule_stable in [false, true] {
+            for category_stable in [false, true] {
+                for scope in [ConsistencyScope::Employee, ConsistencyScope::Organization] {
+                    for ack in [false, true] {
+                        let mut rule = email_rule(50);
+                        rule.cross_session_stable = rule_stable;
+                        let (base, _tmp) = build_pipeline(vec![rule], Some("one"));
+                        let config = ConsistencyConfig {
+                            categories: if category_stable { vec!["EMAIL".into()] } else { vec![] },
+                            scope,
+                            organization_ack: ack.then(|| OrganizationAck {
+                                by: "admin".into(), at: "2026-12-02T00:00:00Z".into(),
+                            }),
+                        };
+                        let pipeline = base.with_consistency(config, Some(&[19; 32])).unwrap();
+                        let source = Source::ToolResult { tool_name: "x".into() };
+                        let output = pipeline.redact("alice@acme.com", &source).unwrap();
+                        let stable = rule_stable || category_stable;
+                        let organization = scope == ConsistencyScope::Organization && ack;
+                        let salt = if !stable { token::derive_session_salt(&[7; 32], "one") }
+                            else if organization { token::derive_stable_salt(&[19; 32]) }
+                            else { token::derive_stable_salt(&[7; 32]) };
+                        let expected = Token::new("EMAIL", &token::session_hash(&salt[..], b"alice@acme.com")).unwrap();
+                        assert_eq!(output.tokens_written, vec![expected]);
+                        let other = pipeline.vault.lookup_mapping(&output.redacted_text, "other", Some("two")).unwrap();
+                        assert_eq!(other.is_some(), stable && organization);
+                        let next = pipeline.vault.lookup_mapping(&output.redacted_text, "agnes", Some("two")).unwrap();
+                        assert_eq!(next.is_some(), stable);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_session_reapplying_employee_policy_discards_organization_salt() {
+        let (pipeline, _tmp) = build_pipeline(vec![email_rule(50)], Some("s1"));
+        let config: ConsistencyConfig = toml::from_str(
+            "scope='organization'\ncategories=['EMAIL']\norganization_ack={by='admin',at='2026-12-02T00:00:00Z'}"
+        ).unwrap();
+        let pipeline = pipeline.with_consistency(config, Some(&[19; 32])).unwrap()
+            .with_consistency(ConsistencyConfig { categories: vec!["EMAIL".into()], ..Default::default() }, None).unwrap();
+        let out = pipeline.redact("alice@acme.com", &Source::ToolResult { tool_name: "x".into() }).unwrap();
+        let salt = token::derive_stable_salt(&[7; 32]);
+        assert_eq!(out.tokens_written[0], Token::new("EMAIL", &token::session_hash(&salt[..], b"alice@acme.com")).unwrap());
+    }
+
+    #[test]
+    fn cross_session_organization_managers_share_tokens_restore_and_receipts() {
+        use crate::{ManagerPaths, RedactionConfig, RedactionManager};
+        let tmp = TempDir::new().unwrap();
+        let mut config: RedactionConfig = toml::from_str(
+            "enabled=true\nprofiles=['taiwan_strict']\n[consistency]\nscope='organization'\ncategories=['EMAIL']\norganization_ack={by='admin',at='2026-12-02T00:00:00Z'}"
+        ).unwrap();
+        // Runtime must not generate a missing organization key.
+        assert!(RedactionManager::open(config.clone(), ManagerPaths::under_home(tmp.path())).is_err());
+        assert!(!tmp.path().join("redaction/org/token.key").exists());
+        crate::vault::key::initialize_organization(&tmp.path().join("redaction")).unwrap();
+        let first = RedactionManager::open(config.clone(), ManagerPaths::under_home(tmp.path())).unwrap();
+        let second = RedactionManager::open(config.clone(), ManagerPaths::under_home(tmp.path())).unwrap();
+        let a = first.pipeline("agnes", Some("s1".into())).unwrap();
+        let b = second.pipeline("bobby", Some("s2".into())).unwrap();
+        let source = Source::ToolResult { tool_name: "x".into() };
+        let out = a.redact("alice@acme.com", &source).unwrap();
+        // Restore across employees even before the second employee mints a row.
+        assert_eq!(b.restore(&out.redacted_text, &Caller::owner("bobby"), RestoreTarget::UserChannel).unwrap(), "alice@acme.com");
+        let other = b.redact("alice@acme.com", &source).unwrap();
+        assert_eq!(out.redacted_text, other.redacted_text);
+        for p in [&a, &b] {
+            assert_eq!(p.restore(&out.redacted_text, &Caller::owner(p.agent_id()), RestoreTarget::UserChannel).unwrap(), "alice@acme.com");
+            let args = serde_json::json!({"value": out.redacted_text});
+            assert!(p.vault.mapping_receipt(&args, p.agent_id(), p.session_id()).is_ok());
+        }
+        // An unselected built-in category remains per-conversation.
+        let mobile = a.redact("0912345678", &source).unwrap();
+        assert_ne!(mobile.redacted_text, first.pipeline("agnes", Some("s3".into())).unwrap()
+            .redact("0912345678", &source).unwrap().redacted_text);
+        assert_ne!(mobile.redacted_text, b.redact("0912345678", &source).unwrap().redacted_text);
+        // Without acknowledgment, even a present organization root is ignored.
+        config.consistency.organization_ack = None;
+        let narrowed = RedactionManager::open(config, ManagerPaths::under_home(tmp.path())).unwrap();
+        let ea = narrowed.pipeline("agnes", Some("s4".into())).unwrap().redact("alice@acme.com", &source).unwrap();
+        let eb = narrowed.pipeline("bobby", Some("s5".into())).unwrap().redact("alice@acme.com", &source).unwrap();
+        assert_ne!(ea.redacted_text, eb.redacted_text);
+        assert_ne!(ea.redacted_text, out.redacted_text);
+    }
+
+    #[test]
+    fn normalize_text_and_structured_tokens_match_legacy_goldens() {
+        // Independent pre-normalisation HMAC vectors: root [7; 32], labels
+        // "session:s1" / "stable", no version prefix or encryption sub-key.
+        let cases = [
+            ("TW_MOBILE", "0912345678", "+８８６（０）９１２-３４５-６７８",
+                "04d26fa74ed191a58e7f37505255d68b", "51761e6f18d299a4acf62b6f4068d261"),
+            ("TW_LANDLINE", "0223456789", "(02)2345-6789",
+                "15ffa24a5ca3be65e7750ebb4d000e6a", "79b138b6d060fca511d796d8f43053a1"),
+            ("EMAIL", "alice@acme.com", " alice@Acme.COM ",
+                "3c21a887a0dee82d126449d02eb6fbf4", "22851681091702f6aa0bb5858d8149c6"),
+            ("TW_ID", "A123456789", " a 123456789 ",
+                "0db231905a6053a968aa4cf3b21e90ce", "3780a4ad8dac393dcea79e9ab3809609"),
+            ("CREDIT_CARD", "4111111111111111", "４１１１-１１１１-１１１１-１１１１",
+                "d754d0d992833a69c9334bc1d5a58ab2", "5ce92866703341e3fd2052a302f5feba"),
+            ("TW_NHI", "123456789012", "１２３４ ５６７８ ９０１２",
+                "6f50eafbe6a931f442dfed1ea05b2b8a", "122216e37c522970d2c1c0251c2eeca6"),
+            ("TW_BIZ_ID", "12345678", "１２３４-５６７８",
+                "5a0eeec7c33c689d4339a152eb7430a7", "ed921aad3aa2104ed2980a4afffd8c50"),
+            ("PERSON", "王小明", "\u{3000}王小明\u{3000}",
+                "ad40504133d6e122cc052e3e88eaba83", "299580b0583565c0ebd8a47a5366bb96"),
+        ];
+        let source = Source::ToolResult { tool_name: "x".into() };
+        for (category, canonical, formatted, session_hash, stable_hash) in cases {
+            for stable in [false, true] {
+                let mut text_rule = email_rule(50);
+                text_rule.category = category.into();
+                text_rule.cross_session_stable = stable;
+                // Match the complete synthetic value independently of P1/P2
+                // detection rules; this test exercises the shared mint path.
+                text_rule.kind = RuleKind::Regex { pattern: r"(?s)^.+$".into() };
+                let mut field_rule = json_path_rule("field", &["$.value"], Some("x"), &[]);
+                field_rule.category = category.into();
+                field_rule.cross_session_stable = stable;
+                let (p, tmp) = build_pipeline(vec![text_rule, field_rule], Some("s1"));
+                crate::vault::key::write_key_secure(&tmp.path().join("agnes.key"), &[7u8; 32]).unwrap();
+                let expected = format!("<REDACT:{category}:{}>", if stable { stable_hash } else { session_hash });
+                let canonical_out = p.redact(canonical, &source).unwrap();
+                assert_eq!(canonical_out.redacted_text, expected);
+                let formatted_out = p.redact(formatted, &source).unwrap();
+                assert_eq!(formatted_out.redacted_text, expected);
+                assert!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).err().unwrap().to_string().contains("ambiguous"));
+
+                let mut value = serde_json::json!({"value": canonical});
+                let tokens = p.redact_value(&mut value, &ToolContext::new("x")).unwrap();
+                assert_eq!(tokens, canonical_out.tokens_written);
+                assert_eq!(value["value"], expected);
+                // Normalization collisions never overwrite the first original.
+                assert!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).is_err());
+                let mut value = serde_json::json!({"value": formatted});
+                assert_eq!(p.redact_value(&mut value, &ToolContext::new("x")).unwrap(), tokens);
+                assert_eq!(value["value"], expected);
+                assert!(p.restore(&expected, &Caller::owner("agnes"), RestoreTarget::UserChannel).err().unwrap().to_string().contains("ambiguous"));
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_invalid_values_stay_distinct_and_old_tokens_restore() {
+        let mut rule = email_rule(50);
+        rule.category = "TW_MOBILE".into();
+        rule.kind = RuleKind::Regex { pattern: r"(?s)^.+$".into() };
+        let (p, _tmp) = build_pipeline(vec![rule], Some("s1"));
+        let source = Source::ToolResult { tool_name: "x".into() };
+        let old_original = "0912-345-678";
+        let old_hash = token::session_hash(&p.session_salt[..], old_original.as_bytes());
+        let old_token = Token::new("TW_MOBILE", &old_hash).unwrap();
+        p.vault.insert_mapping(old_token.as_str(), old_original, "agnes", Some("s1"),
+            "TW_MOBILE", "legacy", &RestoreScope::Owner, false, 24).unwrap();
+        let new = p.redact(old_original, &source).unwrap();
+        assert_ne!(old_token, new.tokens_written[0]);
+        assert_eq!(p.restore(old_token.as_str(), &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), old_original);
+        let a = p.redact("0912/345678", &source).unwrap();
+        let b = p.redact("0912😀345678", &source).unwrap();
+        assert_ne!(a.tokens_written[0], b.tokens_written[0]);
+        assert_ne!(a.tokens_written[0], new.tokens_written[0]);
+        assert_ne!(b.tokens_written[0], new.tokens_written[0]);
+    }
+
+    #[test]
+    fn cross_session_normalized_tokens_keep_employee_isolation() {
+        let mut rule = email_rule(50);
+        rule.cross_session_stable = true;
+        let (p1, _tmp) = build_pipeline(vec![rule], Some("s1"));
+        let p2 = RedactionPipeline::new(p1.engine.clone(), p1.vault.clone(), p1.audit.clone(),
+            "agnes", Some("s2".into()), &[7u8; 32], SourcePolicy::default(), 24);
+        let p3 = RedactionPipeline::new(p1.engine.clone(), p1.vault.clone(), p1.audit.clone(),
+            "bob", Some("s2".into()), &[8u8; 32], SourcePolicy::default(), 24);
+        let source = Source::ToolResult { tool_name: "x".into() };
+        let a = p1.redact("Alice@Acme.COM", &source).unwrap();
+        let b = p2.redact("alice@acme.com", &source).unwrap();
+        let c = p3.redact("alice@acme.com", &source).unwrap();
+        assert_ne!(a.tokens_written, b.tokens_written);
+        assert_ne!(a.tokens_written, c.tokens_written);
+        assert_eq!(p2.restore(&a.redacted_text, &Caller::owner("agnes"), RestoreTarget::UserChannel).unwrap(), "Alice@Acme.COM");
+        assert!(p3.vault.lookup_mapping(a.tokens_written[0].as_str(), "bob", Some("s2")).unwrap().is_none());
+    }
+
+    #[test]
+    fn normalize_vault_failure_returns_error_without_redact_audit() {
+        let (mut p, tmp) = build_pipeline(vec![email_rule(50)], Some("s1"));
+        let audit = Arc::new(RecordingAuditSink::default());
+        p.audit = audit.clone();
+        // A corrupt root must not fall back to returning plaintext or tokens.
+        std::fs::write(tmp.path().join("agnes.key"), [0u8; 1]).unwrap();
+        let source = Source::ToolResult { tool_name: "x".into() };
+        assert!(p.redact("Alice@Acme.COM", &source).is_err());
+        let mut value = serde_json::json!({"value": "Alice@Acme.COM"});
+        assert!(p.redact_value(&mut value, &ToolContext::new("x")).is_err());
+        assert!(audit.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn tool_result_round_trip() {
         let (p, _t) = build_pipeline(vec![email_rule(50)], Some("s1"));
         let out = p
@@ -787,7 +1119,7 @@ mod tests {
         let out = p
             .redact(
                 "send mail to alice@acme.com",
-                &Source::UserChannelInput { channel_id: "line".into() },
+                &Source::UserChannelInput { channel_id: "line".into(), authority: None },
             )
             .unwrap();
         assert_eq!(out.redacted_text, "send mail to alice@acme.com");
@@ -901,6 +1233,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex { pattern: r"09\d{8}".into() },
         };
         let text = "mail alice@acme.com phone 0912345678";
@@ -1081,6 +1415,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: vec!["$[*].name".into(), "$.name".into()],
                 match_tool: Some("odoo_search".into()),
@@ -1102,6 +1438,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: paths.iter().map(|s| s.to_string()).collect(),
                 match_tool: tool.map(|s| s.to_string()),
@@ -1122,6 +1460,137 @@ mod tests {
             {"id": 41, "name": "王小明", "email": "ming@example.test", "credit_limit": 50000},
             {"id": 42, "name": "陳美玲", "email": "meiling@example.test", "credit_limit": 0},
         ])
+    }
+
+    fn field_name_specs() -> Vec<RuleSpec> {
+        crate::profiles::load_builtin("field_names_tw").unwrap().unwrap().into_specs()
+    }
+
+    #[test]
+    fn redact_value_field_name_all_profile_aliases_and_consistency() {
+        let specs = field_name_specs();
+        let (first, _a) = build_pipeline(specs.clone(), Some("s1"));
+        let (second, _b) = build_pipeline(specs.clone(), Some("s2"));
+        let policy = ConsistencyConfig {
+            categories: vec!["TW_MOBILE".into(), "EMAIL".into(), "TW_ID".into()],
+            ..Default::default()
+        };
+        let first = first.with_consistency(policy.clone(), None).unwrap();
+        let second = second.with_consistency(policy, None).unwrap();
+        let ctx = ToolContext::new("external.lookup");
+        for spec in specs {
+            let RuleKind::FieldName { names } = spec.kind else { panic!("wrong profile kind"); };
+            for name in names {
+                let original = match spec.category.as_str() {
+                    "TW_MOBILE" => "0912-345-678", "EMAIL" => " Alice@Acme.COM ", _ => "a123456789",
+                };
+                let key = name.to_ascii_uppercase();
+                let mut left = serde_json::json!({key.clone(): original});
+                let mut right = serde_json::json!({key.clone(): crate::normalize::normalize(&spec.category, original)});
+                first.redact_value(&mut left, &ctx).unwrap();
+                second.redact_value(&mut right, &ctx).unwrap();
+                assert_eq!(left, right, "{name}");
+                assert!(left[&key].as_str().unwrap().starts_with(&format!("<REDACT:{}:", spec.category)));
+            }
+        }
+    }
+
+    #[test]
+    fn redact_value_field_name_matches_text_tokens_and_nested_json_strings() {
+        let mut specs = field_name_specs();
+        specs.extend(crate::profiles::load_builtin("taiwan_strict").unwrap().unwrap().into_specs());
+        let (p, _t) = build_pipeline(specs, Some("s1"));
+        let ctx = ToolContext::new("external.lookup");
+        let mut value = serde_json::json!({"content": [{"type": "text", "text": "手機0912345678"}],
+            "structuredContent": {"phone": "0912-345-678", "nested": "{\"json\":\"{\\\"mobile\\\":\\\"+886912345678\\\"}\"}"}});
+        p.redact_value(&mut value, &ctx).unwrap();
+        let token = value["structuredContent"]["phone"].as_str().unwrap();
+        assert_eq!(value["content"][0]["text"], format!("手機{token}"));
+        let inner: Value = serde_json::from_str(value["structuredContent"]["nested"].as_str().unwrap()).unwrap();
+        let nested: Value = serde_json::from_str(inner["json"].as_str().unwrap()).unwrap();
+        assert_eq!(nested["mobile"], token);
+    }
+
+    #[test]
+    fn redact_value_field_name_numeric_nested_and_embedded() {
+        let (p, _t) = build_pipeline(field_name_specs(), Some("s1"));
+        let ctx = ToolContext::new("external.lookup");
+        let mut value = serde_json::json!({
+            "content": [{"type": "text", "text": "{\"Mobile\":912345678,\"mobile_number\":42}"}],
+            "structuredContent": {"nested": [{"PHONE": 912345678, "電子郵件": " Alice@Acme.COM "}],
+                "mobile_number": 42, "手機號碼": 123, "mobile": [123, true, {"x": "王小明"}],
+                "email": null, "mail": "", "json": "{\"信箱\":123}"}
+        });
+        let tokens = p.redact_value(&mut value, &ctx).unwrap();
+        assert_eq!(tokens.len(), 7);
+        let embedded: Value = serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(embedded["Mobile"], value["structuredContent"]["nested"][0]["PHONE"]);
+        assert_eq!(embedded["mobile_number"], 42);
+        assert_eq!(value["structuredContent"]["mobile_number"], 42);
+        assert_eq!(value["structuredContent"]["手機號碼"], 123);
+        assert_eq!(value["structuredContent"]["email"], Value::Null);
+        assert_eq!(value["structuredContent"]["mail"], "");
+        assert_eq!(value["content"][0]["type"], "text");
+        assert!(p.redact_value(&mut value, &ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn redact_value_structured_content_db_field_second_record_root() {
+        let (p, _t) = build_pipeline(partner_wildcard_rules(), Some("s1"));
+        let args = partner_args();
+        let ctx = ToolContext { tool_name: "odoo_search", args: Some(&args) };
+        for record in [serde_json::json!({"id": 41, "name": "王小明", "amount": 123}),
+            serde_json::json!([{"id": 41, "name": "王小明", "amount": 123}])]
+        {
+            let mut value = serde_json::json!({"content": [{"type": "text", "text": record.to_string()}],
+                "structuredContent": record, "isError": false});
+            p.redact_value(&mut value, &ctx).unwrap();
+            let embedded: Value = serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(embedded, value["structuredContent"]);
+            assert!(!value.to_string().contains("王小明"));
+            assert_eq!(value["content"][0]["type"], "text");
+            assert_eq!(value["isError"], false);
+            let row = if embedded.is_array() { &embedded[0] } else { &embedded };
+            assert_eq!(row["id"], 41);
+            assert!(row["amount"].as_str().unwrap().starts_with("<REDACT:DB_FIELD:"));
+        }
+    }
+
+    #[test]
+    fn redact_value_field_name_limits_fail_closed() {
+        let (p, _t) = build_pipeline(field_name_specs(), Some("s1"));
+        let ctx = ToolContext::new("external.lookup");
+        let mut deep = serde_json::json!({"mobile": 123});
+        for _ in 0..MAX_PATH_DEPTH { deep = serde_json::json!({"nested": deep}); }
+        let mut embedded = serde_json::json!({"content": [{"text": deep.to_string()}]});
+        assert!(p.redact_value(&mut deep, &ctx).is_err());
+        assert!(p.redact_value(&mut embedded, &ctx).is_err());
+        let mut large = serde_json::json!({"structuredContent": {"mobile": "字".repeat(MAX_EMBEDDED_JSON_BYTES / 3 + 1)}});
+        assert!(p.redact_value(&mut large, &ctx).is_err());
+        let mut shallow = serde_json::json!({"mobile": 123});
+        for _ in 0..(MAX_PATH_DEPTH - 2) { shallow = serde_json::json!([shallow]); }
+        assert_eq!(p.redact_value(&mut shallow, &ctx).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn redact_value_field_name_filters_priority_and_disabled() {
+        let mut rules = field_name_specs();
+        let mut higher = json_path_rule("override", &["$.mobile"], None, &[]);
+        higher.priority = 200;
+        rules.push(higher);
+        let (p, _t) = build_pipeline(rules.clone(), Some("s1"));
+        let mut value = serde_json::json!({"mobile": 123});
+        p.redact_value(&mut value, &ToolContext::new("x")).unwrap();
+        assert!(value["mobile"].as_str().unwrap().starts_with("<REDACT:DB_FIELD:"));
+        for rule in &mut rules { rule.enabled = false; }
+        let (p, _t) = build_pipeline(rules, Some("s1"));
+        let mut value = serde_json::json!({"mobile": 123});
+        assert!(p.redact_value(&mut value, &ToolContext::new("x")).unwrap().is_empty());
+        let (mut p, _t) = build_pipeline(field_name_specs(), Some("s1"));
+        p.source_policy.tool_results.only_categories = vec!["EMAIL".into()];
+        let mut value = serde_json::json!({"mobile": 123, "email": 456});
+        assert_eq!(p.redact_value(&mut value, &ToolContext::new("x")).unwrap().len(), 1);
+        assert_eq!(value["mobile"], 123);
     }
 
     #[test]
@@ -1293,6 +1762,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::DbField {
                 source: Some("odoo".into()),
                 connector: None,
@@ -1472,6 +1943,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::JsonPath {
                 paths: vec![column_path.to_string()],
                 match_tool: Some("csv_read".into()),
@@ -1621,6 +2094,8 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Regex { pattern: r"\d{8}".into() },
         };
         let (p, _t) = build_pipeline(vec![biz_id], Some("s1"));

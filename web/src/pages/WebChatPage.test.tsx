@@ -308,7 +308,12 @@ describe('WebChatPage', () => {
     await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(3));
   });
 
-  it('shows a task card under a reply that created a task', () => {
+  it.each([false, true])('shows the task card under a reply with task_entries=%s', async (taskEntries) => {
+    useSystemStore.setState({ status: { task_entries: taskEntries } as never });
+    const list = vi.spyOn(api.tasks, 'list').mockResolvedValue({ tasks: [{
+      id: '1a2b3c4d-0000-5000-8000-000000000000', title: 'Prepare the quotation',
+      status: 'running', assigned_to: 'sales-rep',
+    }] } as never);
     useChatStore.setState({
       isStreaming: false,
       messages: [
@@ -323,8 +328,16 @@ describe('WebChatPage', () => {
       ] as never,
     });
     renderWithProviders(<WebChatPage />);
-    expect(screen.getByText('Task #1a2b3c4d assigned')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'View progress' })).toHaveAttribute('href', '/tasks/1a2b3c4d-0000-5000-8000-000000000000');
+    if (taskEntries) {
+      expect(await screen.findByRole('link', { name: /Prepare the quotation/ })).toHaveAttribute('href', '/tasks/1a2b3c4d-0000-5000-8000-000000000000');
+      expect(screen.getByText('In progress')).toBeInTheDocument();
+      expect(list).toHaveBeenCalled();
+    } else {
+      expect(screen.getByText('Assigned, no. 1a2b3c4d')).toBeInTheDocument();
+      expect(document.querySelector('[data-task-id] a')).toBeNull();
+      expect(list).not.toHaveBeenCalled();
+    }
+    list.mockRestore();
   });
 
   it('labels a reply that another AI staff member answered', () => {
@@ -600,4 +613,22 @@ it('retains handed-over attachments when send reports a transport failure', asyn
   expect(input).toHaveValue('keep this');
   expect(screen.getByText('brief.txt')).toBeVisible();
   send.mockRestore();
+});
+
+
+it('preserves a request-changes draft when streaming finishes and later turns arrive', async () => {
+  const card = { id: 'approval-stream', agent_id: 'main', summary: 'Review reply', status: 'pending',
+    digest: 'a'.repeat(64), expires_at: new Date(Date.now() + 300000).toISOString(), display: { text: 'Please review' } };
+  vi.spyOn(api.me.approvals, 'get').mockResolvedValue(card as never);
+  const reply = { id: 'stream-reply', role: 'assistant' as const, content: 'Working', timestamp: 1,
+    turnId: 'stream-turn', cards: [{ kind: 'approval' as const, id: card.id, at: '2026-12-02T00:00:00Z' }] };
+  useChatStore.setState({ isStreaming: true, activeMessageId: 'stream-turn', messages: [reply] });
+  renderWithProviders(<WebChatPage />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Request changes' }));
+  const input = screen.getByRole('textbox', { name: 'What should change?' });
+  fireEvent.change(input, { target: { value: 'Keep this draft' } });
+  act(() => useChatStore.setState({ isStreaming: false, activeMessageId: null, messages: [{ ...reply, content: 'Finished' }] }));
+  expect(screen.getByDisplayValue('Keep this draft')).toBe(input);
+  act(() => useChatStore.setState({ messages: [{ ...reply, content: 'Finished' }, { id: 'next', role: 'user', content: 'Next', timestamp: 2 }] }));
+  expect(screen.getByDisplayValue('Keep this draft')).toBe(input);
 });

@@ -20,11 +20,21 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::audit::{AuditEvent, AuditSink};
-use crate::config::{RestoreArgsMode, ToolEgressRule};
+use crate::config::{RestoreArgsMode, RestoreForm, ToolEgressRule};
 use crate::error::Result;
 use crate::source::Caller;
 use crate::token::Token;
 use crate::vault::VaultStore;
+
+/// Fixed native read-only query tools. Never accept aliases, prefixes or globs.
+pub const USER_SUPPLIED_RESTORE_TOOLS: &[&str] = &[
+    "db_select", "db_query", "odoo_search", "odoo_partner_search",
+    "odoo_crm_leads", "odoo_sale_orders", "odoo_invoice_list",
+];
+
+pub fn is_real_conversation(session_id: Option<&str>) -> bool {
+    session_id.is_some_and(|id| !id.trim().is_empty() && id != "mcp-session")
+}
 
 /// Outcome of an egress decision.
 #[derive(Debug, Clone)]
@@ -90,6 +100,8 @@ impl EgressEvaluator {
         }
         let mut best: Option<(&str, &ToolEgressRule)> = None;
         for (pattern, rule) in &self.rules {
+            // This mode is exact-only even if config validation was bypassed.
+            if rule.restore_args == RestoreArgsMode::UserSupplied { continue; }
             if let Some(prefix) = pattern.strip_suffix('*')
                 && tool_name.starts_with(prefix)
             {
@@ -115,6 +127,22 @@ impl EgressEvaluator {
         vault: &VaultStore,
         audit: &dyn AuditSink,
     ) -> Result<EgressDecision> {
+        self.decide_with_context(tool_name, args, agent_id, session_id, caller, vault, audit, None)
+    }
+
+    /// Only native dispatch with a real conversation may opt into user restoration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_with_context(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        agent_id: &str,
+        session_id: Option<&str>,
+        caller: &Caller,
+        vault: &VaultStore,
+        audit: &dyn AuditSink,
+        user_supplied_context: Option<&crate::UserInputAuthority>,
+    ) -> Result<EgressDecision> {
         let tokens = collect_tokens(args);
 
         // Tool has no tokens: trivially allow (don't audit — quiet path).
@@ -136,6 +164,10 @@ impl EgressEvaluator {
         };
 
         match rule.restore_args {
+            RestoreArgsMode::UserSupplied => self.restore_user_supplied(
+                tool_name, args, agent_id, session_id, caller, vault, audit,
+                rule.restore_form, user_supplied_context, &tokens,
+            ),
             RestoreArgsMode::Deny => {
                 audit.emit(AuditEvent::EgressDeny {
                     agent_id: agent_id.into(),
@@ -224,6 +256,81 @@ impl EgressEvaluator {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn restore_user_supplied(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        agent_id: &str,
+        session_id: Option<&str>,
+        caller: &Caller,
+        vault: &VaultStore,
+        audit: &dyn AuditSink,
+        form: RestoreForm,
+        user_supplied_context: Option<&crate::UserInputAuthority>,
+        tokens: &[Token],
+    ) -> Result<EgressDecision> {
+        let deny = |reason: &str| {
+            audit.emit(AuditEvent::EgressDeny {
+                agent_id: agent_id.into(), tool: tool_name.into(),
+                reason: reason.into(), tokens_seen: tokens.len(),
+            });
+            Ok(EgressDecision::Deny { reason: reason.into(), tokens_seen: tokens.len() })
+        };
+        if !USER_SUPPLIED_RESTORE_TOOLS.contains(&tool_name)
+            || duduclaw_core::tool_effect::effect_of_call(tool_name, args)
+                != duduclaw_core::tool_effect::ToolEffect::Read
+        {
+            return deny("user_supplied restore requires a fixed native read-only query tool");
+        }
+        if !user_supplied_context.is_some_and(|authority| authority.is_valid()) || !is_real_conversation(session_id) {
+            return deny("user_supplied restore requires a real native conversation");
+        }
+        let Some(session_id) = session_id else {
+            return deny("user_supplied restore requires a real native conversation");
+        };
+        let authority = user_supplied_context.expect("validated authority");
+        let mut replacements = HashMap::new();
+        let mut events = Vec::new();
+        // Validate the entire call before substituting or recording allowed restores.
+        for token in tokens {
+            if replacements.contains_key(token.as_str()) { continue; }
+            if !matches!(vault.is_user_supplied(token.as_str(), agent_id, session_id, authority), Ok(true)) {
+                return deny("查詢只能使用使用者在這段對話中提供的值");
+            }
+            let entry = match vault.lookup_mapping(token.as_str(), agent_id, Some(session_id)) {
+                Ok(Some(entry)) if !entry.expired_marker && entry.original.is_some() => entry,
+                _ => return deny("查詢只能使用使用者在這段對話中提供的值"),
+            };
+            // Owner scope is permitted only after the exact host principal/incarnation match above.
+            if entry.restore_scope != crate::rules::RestoreScope::Owner
+                && !entry.restore_scope.allows(caller)
+            {
+                return deny("caller lacks restore scope for one or more user-supplied tokens");
+            }
+            let Some(original) = entry.original else {
+                return deny("查詢只能使用使用者在這段對話中提供的值");
+            };
+            let value = match form {
+                RestoreForm::Original => original,
+                RestoreForm::Normalized => crate::normalize::normalize(&entry.category, &original),
+            };
+            replacements.insert(token.as_str().to_owned(), value);
+            events.push(AuditEvent::UserSuppliedRestore {
+                agent_id: agent_id.into(), session_id: session_id.into(),
+                tool: tool_name.into(), category: entry.category,
+                token: token.as_str().into(), form,
+            });
+        }
+        for event in events {
+            if audit.emit_required(event).is_err() {
+                return deny("user_supplied restore requires a durable audit record");
+            }
+        }
+        let mut restored = args.clone();
+        substitute_tokens(&mut restored, &mut |token| replacements.get(token.as_str()).cloned());
+        Ok(EgressDecision::Allow { args: restored, tokens_restored: tokens.len() })
+    }
 }
 
 /// Stable audit label for a caller (mirrors the pipeline restore path).
@@ -258,20 +365,9 @@ pub(crate) fn collect_tokens(v: &Value) -> Vec<Token> {
 /// Visit every `<REDACT:...>` substring in a string and yield parsed
 /// [`Token`]s. Unparseable matches are ignored.
 fn extract_tokens_from_str(s: &str) -> Vec<Token> {
-    let mut out = Vec::new();
-    let mut rest = s;
-    while let Some(start) = rest.find(crate::token::TOKEN_PREFIX) {
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(crate::token::TOKEN_SUFFIX) else {
-            break;
-        };
-        let candidate = &from[..end_rel + crate::token::TOKEN_SUFFIX.len()];
-        if let Some(tok) = Token::parse(candidate) {
-            out.push(tok);
-        }
-        rest = &from[end_rel + crate::token::TOKEN_SUFFIX.len()..];
-    }
-    out
+    duduclaw_core::redaction_text::token_spans(s)
+        .map(|(range, _, _)| Token::parse(s.get(range).expect("scanner boundary"))
+            .expect("shared scanner emits canonical tokens")).collect()
 }
 
 /// In-place substitution. `replace_fn` is called for every parseable
@@ -300,27 +396,36 @@ fn substitute_tokens(v: &mut Value, replace_fn: &mut dyn FnMut(&Token) -> Option
 }
 
 fn replace_in_str(s: &str, replace_fn: &mut dyn FnMut(&Token) -> Option<String>) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find(crate::token::TOKEN_PREFIX) {
-        out.push_str(&rest[..start]);
-        let from = &rest[start..];
-        let Some(end_rel) = from.find(crate::token::TOKEN_SUFFIX) else {
-            out.push_str(from);
-            return out;
-        };
-        let candidate = &from[..end_rel + crate::token::TOKEN_SUFFIX.len()];
-        match Token::parse(candidate) {
-            Some(tok) => match replace_fn(&tok) {
-                Some(plain) => out.push_str(&plain),
-                None => out.push_str(candidate),
-            },
-            None => out.push_str(candidate),
+    crate::pipeline::rewrite_tokens(s, |tok| match replace_fn(tok) {
+        Some(plain) => crate::pipeline::TokenAction::Replace(plain),
+        None => crate::pipeline::TokenAction::Keep,
+    })
+}
+
+/// Value-free shape for query audit records, including denials before restore.
+/// Object keys are untrusted too; count them instead of copying arbitrary keys.
+pub fn argument_structure(args: &Value) -> Value {
+    fn walk(value: &Value, counts: &mut [usize; 5]) {
+        match value {
+            Value::Object(fields) => { counts[0] += fields.len(); for value in fields.values() { walk(value, counts); } }
+            Value::Array(items) => { counts[1] += 1; counts[2] += items.len(); for value in items { walk(value, counts); } }
+            Value::String(_) => counts[3] += 1,
+            _ => counts[4] += 1,
         }
-        rest = &from[end_rel + crate::token::TOKEN_SUFFIX.len()..];
     }
-    out.push_str(rest);
-    out
+    let mut counts = [0; 5];
+    walk(args, &mut counts);
+    serde_json::json!({"field_count":counts[0],"array_count":counts[1],"item_count":counts[2],
+        "string_count":counts[3],"scalar_count":counts[4],"token_count":collect_tokens(args).len()})
+}
+
+#[cfg(test)]
+#[test]
+fn nested_tokens_are_collected_and_substituted() {
+    let token = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
+    let nested = format!("<REDACT:OUTER:{token}>");
+    assert_eq!(extract_tokens_from_str(&nested).len(), 1);
+    assert_eq!(replace_in_str(&nested, &mut |_| Some("restored".into())), "<REDACT:OUTER:restored>");
 }
 
 #[cfg(test)]
@@ -334,10 +439,10 @@ mod tests {
     use tempfile::TempDir;
 
     fn rule_restore() -> ToolEgressRule {
-        ToolEgressRule { restore_args: RestoreArgsMode::Restore, audit_reveal: false }
+        ToolEgressRule { restore_args: RestoreArgsMode::Restore, restore_form: Default::default(), audit_reveal: false }
     }
     fn rule_deny() -> ToolEgressRule {
-        ToolEgressRule { restore_args: RestoreArgsMode::Deny, audit_reveal: false }
+        ToolEgressRule { restore_args: RestoreArgsMode::Deny, restore_form: Default::default(), audit_reveal: false }
     }
 
     fn fresh_vault() -> (VaultStore, TempDir) {
@@ -785,3 +890,7 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+#[path = "egress_user_supplied_tests.rs"]
+mod user_supplied_tests;

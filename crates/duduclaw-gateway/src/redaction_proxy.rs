@@ -661,6 +661,7 @@ pub struct RedactionToolInterceptor {
     manager: Arc<RedactionManager>,
     agent_id: String,
     session_id: String,
+    restore_scopes: Option<Vec<String>>,
 }
 
 impl RedactionToolInterceptor {
@@ -669,7 +670,13 @@ impl RedactionToolInterceptor {
             manager,
             agent_id,
             session_id,
+            restore_scopes: None,
         }
+    }
+    /// Isolated diagnostics cannot inherit the gateway process's env grants.
+    pub(crate) fn without_restore_scopes(mut self) -> Self {
+        self.restore_scopes = Some(Vec::new());
+        self
     }
 }
 
@@ -683,13 +690,14 @@ impl ToolInterceptor for RedactionToolInterceptor {
         // C3: the caller is modelled as the *agent*, never the channel
         // end-user, so Owner-scoped PII is never exfiltrated to a tool.
         let caller =
-            duduclaw_redaction::Caller::agent(self.agent_id.clone(), redaction_scopes_from_env());
-        match self.manager.decide_tool_call(
+            duduclaw_redaction::Caller::agent(self.agent_id.clone(), self.restore_scopes.clone().unwrap_or_else(redaction_scopes_from_env));
+        match self.manager.decide_tool_call_with_context(
             &name,
             &args,
             &self.agent_id,
             Some(&self.session_id),
             &caller,
+            None, // Interceptors cannot attest native query-tool identity.
         ) {
             Ok(EgressDecision::Allow { args, .. }) => InterceptDecision::Allow(args),
             Ok(EgressDecision::Passthrough(args)) => InterceptDecision::Allow(args),
@@ -733,6 +741,12 @@ impl ToolInterceptor for RedactionToolInterceptor {
                 "RFC-23 interceptor: redact failed; withholding the whole result"
             );
             *result = Value::String(REDACTION_FAILED_PLACEHOLDER.to_string());
+            return;
+        }
+        let source = duduclaw_redaction::Source::ToolResult { tool_name: name.clone() };
+        match self.manager.check_model_bound(result, &source, Some(&ctx), &self.agent_id, Some(&self.session_id)) {
+            Ok(out) if out.action == duduclaw_redaction::model_bound::ModelBoundAction::Audit => {}
+            _ => *result = Value::String(REDACTION_FAILED_PLACEHOLDER.to_string()),
         }
     }
 }
@@ -1546,6 +1560,28 @@ mod interceptor_tests {
     use serde_json::json;
     use duduclaw_redaction::{ManagerPaths, RedactionConfig, RestoreScope, RuleKind, RuleSpec};
 
+    #[test]
+    fn user_supplied_interceptor_denies_even_without_server_attribution() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.profiles = vec!["general".into()];
+        cfg.sources.user_input.mode = duduclaw_redaction::SourceMode::On;
+        cfg.tool_egress.insert("db_select".into(), duduclaw_redaction::ToolEgressRule {
+            restore_args: duduclaw_redaction::RestoreArgsMode::UserSupplied,
+            restore_form: Default::default(), audit_reveal: false,
+        });
+        let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
+        let token = manager.pipeline("agnes", Some("s1".into())).unwrap().redact(
+            "alice@acme.com", &duduclaw_redaction::Source::UserChannelInput { channel_id: "webchat".into(), authority: None },
+        ).unwrap().redacted_text;
+        let interceptor = RedactionToolInterceptor::new(manager, "agnes".into(), "s1".into());
+        for server in ["", "third_party"] {
+            assert!(matches!(interceptor.before_call(server, "db_select", json!({"q":token})),
+                InterceptDecision::Deny(_)));
+        }
+    }
+
     fn manager(home: &Path) -> Arc<RedactionManager> {
         let mut cfg = RedactionConfig::default();
         cfg.enabled = true;
@@ -1560,6 +1596,8 @@ mod interceptor_tests {
                 cross_session_stable: false,
                 apply_to_system_prompt: false,
                 enabled: true,
+                boundary: Default::default(),
+                checksum: Default::default(),
                 kind: RuleKind::JsonPath {
                     paths: vec!["$.rows[*].name".into()],
                     match_tool: Some("crm_pg.pg_select".into()),
@@ -1574,6 +1612,42 @@ mod interceptor_tests {
 
     fn interceptor(home: &Path) -> RedactionToolInterceptor {
         RedactionToolInterceptor::new(manager(home), "agnes".into(), "s1".into())
+    }
+
+    #[test]
+    fn after_call_canary_withholds_whole_result_even_with_redaction_off() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.sources.tool_results.mode = duduclaw_redaction::SourceMode::Off;
+        let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
+        std::fs::write(tmp.path().join("redaction/canaries.toml"), "values=['fake-canary']").unwrap();
+        let interceptor = RedactionToolInterceptor::new(manager, "agnes".into(), "s1".into());
+        let mut result = json!({"structuredContent": {"value": "fake-canary"}, "text": "other"});
+        interceptor.after_call("crm_pg", "pg_select", &json!({}), &mut result);
+        assert_eq!(result, json!(REDACTION_FAILED_PLACEHOLDER));
+        let audit = std::fs::read_to_string(tmp.path().join("redaction/audit.jsonl")).unwrap();
+        assert!(audit.contains("unredacted_tool_result"));
+        assert!(audit.contains("canary_leak"));
+        assert!(!audit.contains("fake-canary"));
+        std::fs::write(tmp.path().join("redaction/canaries.toml"), "broken").unwrap();
+        let mut result = json!({"text": "safe"});
+        interceptor.after_call("crm_pg", "pg_select", &json!({}), &mut result);
+        assert_eq!(result, json!(REDACTION_FAILED_PLACEHOLDER));
+    }
+
+    #[test]
+    fn after_call_oversized_or_deep_result_is_withheld() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let icept = interceptor(tmp.path());
+        let oversized = json!({"secret": "x".repeat(duduclaw_redaction::pipeline::MAX_EMBEDDED_JSON_BYTES)});
+        let mut deep = json!("private@example.com");
+        for _ in 0..64 { deep = json!([deep]); }
+        for mut result in [oversized, deep] {
+            icept.after_call("crm_pg", "pg_select", &json!({}), &mut result);
+            assert_eq!(result, Value::String(REDACTION_FAILED_PLACEHOLDER.into()));
+            assert!(result.as_str().unwrap().contains("withheld"));
+        }
     }
 
     #[test]
@@ -1596,6 +1670,43 @@ mod interceptor_tests {
             "general profile: {rendered}"
         );
         assert_eq!(result["rows"][0]["id"], json!(3), "id survives");
+    }
+
+    #[test]
+    fn after_call_redacts_structured_content_as_a_record_root() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let icept = interceptor(tmp.path());
+        let mut result = json!({
+            "content": [{"type": "text", "text": "{\"rows\":[{\"name\":\"王小明\"}]}"}],
+            "structuredContent": {"rows": [{"id": 3, "name": "王小明", "email": "w@example.com"}]},
+            "isError": false,
+        });
+        icept.after_call("crm_pg", "pg_select", &json!({"table": "customers"}), &mut result);
+        let embedded: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["structuredContent"]["rows"][0]["name"], embedded["rows"][0]["name"]);
+        assert!(!result.to_string().contains("王小明"));
+        assert!(!result.to_string().contains("w@example.com"));
+        assert_eq!(result["content"][0]["type"], "text");
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"]["rows"][0]["id"], 3);
+    }
+
+    #[test]
+    fn after_call_field_name_redacts_numeric_structured_content() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = RedactionConfig::default();
+        cfg.enabled = true;
+        cfg.profiles = vec!["field_names_tw".into()];
+        let manager = Arc::new(RedactionManager::open(cfg, ManagerPaths::under_home(tmp.path())).unwrap());
+        let icept = RedactionToolInterceptor::new(manager, "agnes".into(), "s1".into());
+        let mut result = json!({"content": [{"type": "text", "text": "{\"mobile\":912345678}"}],
+            "structuredContent": {"Mobile": 912345678, "mobile_number": 42}});
+        icept.after_call("crm_pg", "pg_select", &json!({}), &mut result);
+        let embedded: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["structuredContent"]["Mobile"], embedded["mobile"]);
+        assert!(embedded["mobile"].as_str().unwrap().starts_with("<REDACT:TW_MOBILE:"));
+        assert_eq!(result["structuredContent"]["mobile_number"], 42);
+        assert_eq!(result["content"][0]["type"], "text");
     }
 
     #[test]

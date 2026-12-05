@@ -7,7 +7,7 @@ const SESSION_A: &str = "00000000-0000-4000-8000-000000000001";
 const SESSION_B: &str = "00000000-0000-4000-8000-000000000002";
 const METHODS: &[&str] = &[
     "me.chat_link.start", "me.chat_link.status", "me.chat_link.confirm", "me.chat_link.cancel",
-    "me.chat_link.reject", "me.chat_link.list", "me.chat_link.remove",
+    "me.chat_link.reject", "me.chat_link.list", "me.chat_link.remove", "me.chat_link.settings.set",
 ];
 
 fn ok(frame: &WsFrame) -> bool { matches!(frame, WsFrame::Response { ok: true, .. }) }
@@ -86,7 +86,75 @@ async fn chat_link_dispatch_routes_known_and_refuses_unknown_methods() {
 }
 
 #[tokio::test]
-async fn chat_link_rpc_refuses_non_admin_and_live_demotion() {
+async fn chat_link_dispatch_preserves_role_minimums_and_member_policy() {
+    for role in [UserRole::Admin, UserRole::Manager, UserRole::Employee] {
+        let (_home, db, handler, admin) = fixture().await;
+        let ctx = if role == UserRole::Admin {
+            admin.clone()
+        } else {
+            let member = db.create_user("member@example.test", "Member", "test-password", role).unwrap();
+            db.live_user_context(&member.id).unwrap().unwrap()
+        };
+        crate::google_personal::DASHBOARD_SESSION.scope(
+            Some((ctx.user_id.clone(), SESSION_A.into())), async {
+                let list = payload(handler.handle("me.chat_link.list", json!({}), &ctx).await);
+                assert_eq!(list["can_link"], role == UserRole::Admin);
+                assert_eq!(list["member_self_linking"]["enabled"], false);
+                if role != UserRole::Admin {
+                    let refused = handler.handle("me.chat_link.start", json!({"channel":"telegram"}), &ctx).await;
+                    match refused {
+                        WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error, json!(MEMBER_LINK_OFF)),
+                        _ => panic!("expected member-self-link-disabled refusal"),
+                    }
+                    assert!(chat_link::pending_ids(&db, &ctx.user_id).unwrap().is_empty());
+                    assert!(!ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &ctx).await));
+                    assert!(!chat_link::member_policy(&db).unwrap().enabled);
+                }
+            },
+        ).await;
+        if role != UserRole::Admin {
+            crate::google_personal::DASHBOARD_SESSION.scope(
+                Some((admin.user_id.clone(), SESSION_A.into())), async {
+                    assert!(ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &admin).await));
+                },
+            ).await;
+        }
+        crate::google_personal::DASHBOARD_SESSION.scope(
+            Some((ctx.user_id.clone(), SESSION_A.into())), async {
+                for method in ["me.chat_link.cancel", "me.chat_link.reject", "me.chat_link.confirm"] {
+                    let started = payload(handler.handle("me.chat_link.start", json!({"channel":"telegram"}), &ctx).await);
+                    let params = json!({"handshake_id":started["handshake_id"]});
+                    let status = payload(handler.handle("me.chat_link.status", params.clone(), &ctx).await);
+                    assert_eq!(status["status"], "waiting");
+                    if method != "me.chat_link.cancel" { receive(&db, &started); }
+                    assert!(ok(&handler.handle(method, params, &ctx).await), "{role:?} {method}");
+                }
+                let list = payload(handler.handle("me.chat_link.list", json!({}), &ctx).await);
+                assert_eq!(list["can_link"], true);
+                assert!(list["identities"].as_array().unwrap().iter()
+                    .any(|row| row["channel"] == "telegram" && row["proof_status"] == "self_confirmed"));
+                assert!(ok(&handler.handle("me.chat_link.remove",
+                    json!({"channel":"telegram","channel_user_id":PRINCIPAL}), &ctx).await));
+                assert!(db.approval_proofs(&ctx.user_id).unwrap().is_empty());
+                if role == UserRole::Admin {
+                    assert!(!chat_link::member_policy(&db).unwrap().enabled);
+                    // Revoking the binding invalidates this login, not the policy revision.
+                    assert!(!ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &ctx).await));
+                    let renewed = db.live_user_context(&ctx.user_id).unwrap().unwrap();
+                    assert_eq!(renewed.credential_epoch, ctx.credential_epoch + 1);
+                    assert!(ok(&handler.handle("me.chat_link.settings.set",
+                        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true}), &renewed).await));
+                }
+            },
+        ).await;
+    }
+}
+
+#[tokio::test]
+async fn chat_link_rpc_refuses_stale_role_context() {
     let (_home, db, handler, ctx) = fixture().await;
     for role in [UserRole::Manager, UserRole::Employee] {
         let mut non_admin = ctx.clone();
@@ -198,10 +266,11 @@ async fn chat_link_status_list_and_remove_keep_owner_scope() {
         json!({"revoked": true}));
     let repeat = call(&handler, &ctx, SESSION_A, "me.chat_link.remove", remove).await;
     assert!(!ok(&repeat));
-    assert!(serde_json::to_string(&repeat).unwrap().contains(NOT_FOUND));
+    assert!(serde_json::to_string(&repeat).unwrap().contains(LOGIN_REQUIRED));
+    let ctx = db.live_user_context(&ctx.user_id).unwrap().unwrap();
     let rows = db.channel_identities_for_user(&ctx.user_id).unwrap();
-    assert!(rows.iter().any(|row| row.channel == "telegram" && row.channel_user_id == PRINCIPAL && row.verified));
-    assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), Some(ctx.user_id.clone()));
+    assert!(!rows.iter().any(|row| row.channel == "telegram" && row.channel_user_id == PRINCIPAL));
+    assert_eq!(db.find_verified_user_id_by_channel("telegram", PRINCIPAL).unwrap(), None);
     let unproven = call(&handler, &ctx, SESSION_A, "me.chat_link.remove",
         json!({"channel": "googlechat", "channel_user_id": "users/12"})).await;
     assert!(!ok(&unproven));
@@ -233,7 +302,7 @@ async fn chat_link_cancel_and_unmatched_reject_do_not_report_stolen_match() {
 #[test]
 fn chat_link_methods_and_inputs_are_explicit() {
     for method in METHODS {
-        assert_eq!(minimum_role(method), Some(UserRole::Admin));
+        assert_eq!(minimum_role(method), Some(if *method == "me.chat_link.settings.set" { UserRole::Admin } else { UserRole::Employee }));
         assert!(!super::super::is_enterprise_only_method(method));
     }
     assert_eq!(minimum_role("me.chat_link.future"), None);
@@ -246,6 +315,10 @@ fn chat_link_methods_and_inputs_are_explicit() {
         ("me.chat_link.status", json!({"handshake_id": "x".repeat(500)})),
         ("me.chat_link.list", json!({"user_id": "other"})),
         ("me.chat_link.list", json!([])),
+        ("me.chat_link.settings.set", json!({"enabled":true,"expected_revision":0,"enabled_by":"forged"})),
+        ("me.chat_link.settings.set", json!({"enabled":"true","expected_revision":0})),
+        ("me.chat_link.settings.set", json!({"enabled":true,"expected_revision":-1})),
+        ("me.chat_link.settings.set", json!({"enabled":true,"expected_revision":0,"acknowledge_risk":null})),
         ("me.chat_link.remove", json!({"channel": "telegram", "channel_user_id": "x".repeat(513)})),
         ("me.chat_link.remove", json!({"channel": "telegram", "channel_user_id": "123\n456"})),
     ] {
@@ -294,4 +367,184 @@ fn status_projection_normalizes_existing_display_names() {
     let mut state = chat_link::status(&db, &user.id, &started.handshake_id).unwrap().unwrap();
     state.matched_display = Some(name);
     assert_eq!(status_value(state)["display_name"], json!(format!("王{}", "明".repeat(199))));
+}
+
+#[tokio::test]
+async fn employee_can_link_own_chat() {
+    let (home, db, handler, admin) = fixture().await;
+    let member = db.create_user("member@example.test", "Member", "test-password", UserRole::Employee).unwrap();
+    let ctx = db.live_user_context(&member.id).unwrap().unwrap();
+    let list = payload(call(&handler, &ctx, SESSION_A, "me.chat_link.list", json!({})).await);
+    assert_eq!(list["can_link"], false);
+    assert_eq!(list["member_self_linking"]["enabled"], false);
+    assert!(!ok(&call(&handler, &ctx, SESSION_A, "me.chat_link.start", json!({"channel":"telegram"})).await));
+    let setting = json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true});
+    assert!(!ok(&call(&handler, &ctx, SESSION_A, "me.chat_link.settings.set", setting.clone()).await));
+    assert!(!ok(&call(&handler, &admin, SESSION_A, "me.chat_link.settings.set",
+        json!({"enabled":true,"expected_revision":0})).await));
+    assert!(ok(&call(&handler, &admin, SESSION_A, "me.chat_link.settings.set", setting).await));
+    crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), SESSION_A.into())), async {
+        assert!(ok(&handler.handle("me.chat_link.list", json!({}), &ctx).await));
+    }).await;
+    let started = begin(&handler, &ctx).await;
+    receive(&db, &started);
+    let params = json!({"handshake_id":started["handshake_id"]});
+    assert!(!ok(&call(&handler, &admin, SESSION_A, "me.chat_link.confirm", params.clone()).await));
+    assert!(!ok(&call(&handler, &ctx, SESSION_B, "me.chat_link.confirm", params.clone()).await));
+    assert!(ok(&call(&handler, &ctx, SESSION_A, "me.chat_link.confirm", params).await));
+    assert!(db.approval_proof(&ctx.user_id, "telegram").unwrap().is_some());
+    assert_eq!(db.query_audit_log(Some(&admin.user_id), Some("chat_link.member_policy_changed"), 10).unwrap().len(), 1);
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    assert!(audit.contains("chat_link_member_policy_changed"));
+    assert!(!audit.contains(started["code"].as_str().unwrap()));
+    let disabled = payload(call(&handler, &admin, SESSION_A, "me.chat_link.settings.set",
+        json!({"enabled":false,"expected_revision":1})).await);
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["revision"], 2);
+    assert_eq!(disabled["revoked_members"], 1);
+    assert!(disabled.get("revoked_user_ids").is_none());
+    assert!(db.channel_identities_for_user(&ctx.user_id).unwrap().is_empty());
+    assert!(db.request_otp(&member.email).unwrap().is_none());
+    assert_login_refused(call(&handler, &ctx, SESSION_A, "me.chat_link.list", json!({})).await);
+    assert_login_refused(call(&handler, &ctx, SESSION_A, "me.chat_link.remove",
+        json!({"channel":"telegram","channel_user_id":PRINCIPAL})).await);
+    let fresh = db.live_user_context(&member.id).unwrap().unwrap();
+    assert!(ok(&call(&handler, &fresh, SESSION_B, "me.chat_link.list", json!({})).await));
+}
+
+#[tokio::test]
+async fn employee_link_grants_no_rm143_authority() {
+    use crate::approval::{ApprovalStatus, decision_service::{self, Decider, DecisionRefusal, tests::Fixture}};
+    for role in [UserRole::Employee, UserRole::Manager] {
+        let mut f = Fixture::new();
+        let db = f.db();
+        let epoch = db.live_user_context(&f.ack).unwrap().unwrap().credential_epoch;
+        chat_link::set_member_policy(db, &f.ack, epoch, 0, true, true).unwrap();
+        let principal = "123456789";
+        db.unbind_channel_identity("telegram", principal).unwrap();
+        let member = db.create_user("member@example.test", "Ada", "test-password", role).unwrap();
+        let started = chat_link::start(db, &member.id, "telegram", SESSION_A).unwrap();
+        assert_eq!(chat_link::match_code(db, "telegram", &chat_link::parse_code(&started.code).unwrap(),
+            principal, "telegram", principal, "Ada", true).unwrap(), chat_link::MatchOutcome::Matched);
+        chat_link::confirm(db, &member.id, &started.handshake_id, SESSION_A).unwrap();
+        assert!(db.approval_proof(&member.id, "telegram").unwrap().is_some());
+        f.user = member.id;
+        let id = f.simple(crate::expert_skills::SKILLS_ACTION_KIND).await;
+        let proof = f.proof(&id).await;
+        let rec = f.env.broker.get(&id).await.unwrap().unwrap();
+        assert!(matches!(decision_service::validate_chat_identity(&f.env, &rec, true, &proof).await,
+            Err(DecisionRefusal::Forbidden(_))));
+        assert!(matches!(decision_service::decide(&f.env, &id, true, "", &Decider::ChatAdmin(proof)).await,
+            Err(DecisionRefusal::Forbidden(_))));
+        assert_eq!(f.status(&id).await, ApprovalStatus::Pending);
+    }
+}
+
+#[tokio::test]
+async fn chat_link_policy_security_audit_failure_prevents_enable() {
+    let (home, db, handler, admin) = fixture().await;
+    let audit_path = home.path().join("security_audit.jsonl");
+    if audit_path.is_dir() {
+        std::fs::remove_dir(&audit_path).unwrap();
+    } else if audit_path.exists() {
+        std::fs::remove_file(&audit_path).unwrap();
+    }
+    std::fs::create_dir(&audit_path).unwrap();
+    assert!(!ok(&call(&handler, &admin, SESSION_A, "me.chat_link.settings.set",
+        json!({"enabled":true,"expected_revision":0,"acknowledge_risk":true})).await));
+    assert!(!chat_link::member_policy(&db).unwrap().enabled);
+}
+
+#[tokio::test]
+async fn member_confirm_rechecks_config_and_policy() {
+    let (home, db, handler, admin) = fixture().await;
+    let member = db.create_user("member@example.test", "Member", "test-password", UserRole::Employee).unwrap();
+    let ctx = db.live_user_context(&member.id).unwrap().unwrap();
+    chat_link::set_member_policy(&db, &admin.user_id, admin.credential_epoch, 0, true, true).unwrap();
+    let started = begin(&handler, &ctx).await;
+    receive(&db, &started);
+    let params = json!({"handshake_id":started["handshake_id"]});
+    std::fs::write(home.path().join("config.toml"), "[malformed").unwrap();
+    assert!(!ok(&call(&handler, &ctx, SESSION_A, "me.chat_link.confirm", params.clone()).await));
+    std::fs::write(home.path().join("config.toml"), "[channels]\ntelegram_bot_token='fixture-token'\n").unwrap();
+    chat_link::set_member_policy(&db, &admin.user_id, admin.credential_epoch, 1, false, false).unwrap();
+    assert!(!ok(&call(&handler, &ctx, SESSION_A, "me.chat_link.confirm", params).await));
+    assert!(db.approval_proofs(&member.id).unwrap().is_empty());
+}
+
+
+#[tokio::test]
+async fn chat_link_policy_disable_retires_receipts_and_survives_cleanup_failure() {
+    use crate::approval::{chat_admin::receipts, owner_confirm::press::tests::PressFixture};
+    for fail_cleanup in [false, true] {
+        let f = PressFixture::new("telegram").await;
+        let home = f.f.home.path();
+        let db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
+        let actor = db.create_user("admin@example.test", "Admin", "test-password", UserRole::Admin).unwrap();
+        let admin = db.live_user_context(&actor.id).unwrap().unwrap();
+        chat_link::set_member_policy(&db, &actor.id, actor.credential_epoch, 0, true, true).unwrap();
+        let handler = MethodHandler::new(home.to_path_buf()).await;
+        handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"))).await;
+        if fail_cleanup {
+            f.f.broker.connection_for_tests().lock().await.execute_batch("CREATE TRIGGER fail_retirement BEFORE UPDATE ON chat_admin_cards
+                WHEN NEW.status='retired' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
+        }
+        let disabled = payload(call(&handler, &admin, SESSION_A, "me.chat_link.settings.set",
+            json!({"enabled":false,"expected_revision":1})).await);
+        assert_eq!(disabled["revoked_members"], 1);
+        assert!(!chat_link::member_policy(&db).unwrap().enabled);
+        let identities = db.channel_identities_for_user(&f.f.uid).unwrap();
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].channel, "line");
+        assert_eq!(identities[0].channel_user_id, "human");
+        assert!(!identities.iter().any(|identity| {
+            identity.channel == "telegram" && identity.channel_user_id == "123"
+        }));
+        if fail_cleanup {
+            f.f.broker.connection_for_tests().lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
+        }
+        let receipt = receipts::owner_in_connection(&*f.f.broker.connection_for_tests().lock().await, &f.receipt.card_id).unwrap();
+        assert_eq!(receipt.status, if fail_cleanup { "live" } else { "retired" });
+        // The same live card cannot authorize a decision when cleanup failed.
+        assert!(f.press("ok").await.refused_reason.is_some());
+        f.pending().await;
+    }
+}
+
+#[tokio::test]
+async fn chat_link_admin_demotion_retires_receipts_and_survives_cleanup_failure() {
+    use crate::approval::{chat_admin::receipts, owner_confirm::press::tests::PressFixture};
+    for fail_cleanup in [false, true] {
+        let f = PressFixture::new("telegram").await;
+        let home = f.f.home.path();
+        let db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
+        let actor = db.create_user("admin@example.test", "Admin", "test-password", UserRole::Admin).unwrap();
+        let admin = db.live_user_context(&actor.id).unwrap().unwrap();
+        db.update_user(&f.f.uid, None, Some(UserRole::Admin), None).unwrap();
+        let handler = MethodHandler::new(home.to_path_buf()).await;
+        handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"))).await;
+        if fail_cleanup {
+            f.f.broker.connection_for_tests().lock().await.execute_batch("CREATE TRIGGER fail_retirement BEFORE UPDATE ON chat_admin_cards
+                WHEN NEW.status='retired' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
+        }
+        let updated = payload(handler.handle_users_update(
+            json!({"user_id":f.f.uid,"role":"employee"}), &admin).await);
+        assert_eq!(updated["status"], "updated");
+        assert!(!chat_link::member_policy(&db).unwrap().enabled);
+        let identities = db.channel_identities_for_user(&f.f.uid).unwrap();
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].channel, "line");
+        assert_eq!(identities[0].channel_user_id, "human");
+        assert!(!identities.iter().any(|identity| {
+            identity.channel == "telegram" && identity.channel_user_id == "123"
+        }));
+        if fail_cleanup {
+            f.f.broker.connection_for_tests().lock().await.execute_batch("DROP TRIGGER fail_retirement").unwrap();
+        }
+        let receipt = receipts::owner_in_connection(&*f.f.broker.connection_for_tests().lock().await, &f.receipt.card_id).unwrap();
+        assert_eq!(receipt.status, if fail_cleanup { "live" } else { "retired" });
+        // The same live card cannot authorize a decision when cleanup failed.
+        assert!(f.press("ok").await.refused_reason.is_some());
+        f.pending().await;
+    }
 }

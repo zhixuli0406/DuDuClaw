@@ -48,13 +48,21 @@ impl MethodHandler {
             "",
             json!({
                 "agent_id": agent_id,
-                "canvas": canvas.map(|c| json!({
-                    "seq": c.seq,
-                    "agent_id": c.agent_id,
-                    "title": c.title,
-                    "html": c.html,
-                    "updated_at": c.updated_at,
-                })),
+                "canvas": canvas.map(|c| {
+                    let document = (!c.html.is_empty())
+                        .then(|| crate::canvas_doc::canvas_document(&c.html));
+                    let mut value = json!({
+                        "seq": c.seq,
+                        "agent_id": c.agent_id,
+                        "title": c.title,
+                        "html": c.html,
+                        "updated_at": c.updated_at,
+                    });
+                    if let Some(document) = document {
+                        value["document"] = json!(document);
+                    }
+                    value
+                }),
                 "history": history.iter().map(|v| json!({
                     "seq": v.seq,
                     "title": v.title,

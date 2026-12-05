@@ -1101,6 +1101,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 .await;
             }
             crate::redaction_integration::BootOutcome::Disabled => {
+                if handler.get_redaction_poison().await.is_none() {
+                    handler.swap_redaction_manager(None).await;
+                }
                 tracing::debug!("Redaction pipeline not enabled in config.toml");
             }
         }
@@ -2448,6 +2451,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 mq_for_autopilot,
                 ap_rx,
             )
+            .with_registry(handler.registry().clone())
             .with_proactive_gate(proactive_gate)
             .with_tick_hub(tick_hub);
             // v1.82 (security): attach the real ApprovalBroker so rules with
@@ -3628,6 +3632,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         crate::egress_guard::RouteState::new(home_dir.clone()),
     )));
     app = app.merge(crate::credential_declaration::router(home_dir.clone()));
+    app = app.merge(crate::conversation_ledger::route::router(
+        home_dir.clone(), state.handler.registry().clone(),
+    ));
     // ── Document knowledge base (internal) ────────────────────────
     // `POST /api/internal/knowledge` behind the read-only `knowledge_*` MCP
     // tools: same loopback + signed-identity authentication as the
@@ -4541,6 +4548,13 @@ async fn handle_channel_unbind(
         &caller.id,
     ) {
         Ok(true) => {
+            let home = state.home_dir.clone();
+            let user = body.user_id.clone();
+            if !matches!(tokio::task::spawn_blocking(move ||
+                crate::approval::chat_admin::receipts::retire_revoked_proofs(&home, &user)).await, Ok(Ok(()))) {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error":"binding revoked; card retirement unavailable"}))).into_response();
+            }
             let _ = state.user_db.log_action(
                 Some(&caller.id),
                 "channel_identity_unbound",

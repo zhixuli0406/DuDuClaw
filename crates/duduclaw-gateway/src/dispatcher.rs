@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::claude_runner::call_claude_for_agent_with_type;
+use crate::conversation_ledger::landing::{candidate_session_ids, with_agent_buckets};
 use duduclaw_agent::registry::AgentRegistry;
 
 use duduclaw_core::{
@@ -740,6 +741,7 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         // task row and the record verification frames beside the inner
         // dispatch future; inline they dominate this poll frame.
         let dispatch_fut = Box::pin(isolated_queue_scope(home_dir, &msg, dispatch_fut));
+        let dispatch_fut = Box::pin(crate::execution_source::queue_scope(home_dir, &msg, dispatch_fut));
 
         // WP-A4/A5/T10: only goal-loop dispatches get a native-tool
         // collector scoped — the design's A3 forward model only observes
@@ -3102,7 +3104,25 @@ where
         append_line(queue, original).await?;
         return Ok(false);
     }
-    deliver().await?;
+    let chat = if send.channel == "discord" {
+        send.thread_id.as_deref().unwrap_or(&send.channel_id)
+    } else { &send.channel_id };
+    if crate::takeover::is_target_paused(home, &send.channel, chat) { return Ok(false); }
+    let cascade = matches!(send.channel.as_str(), "telegram" | "line" | "discord" | "slack")
+        .then_some(send.agent_id.as_str());
+    let sender = Box::pin(crate::conversation_ledger::delivery::sender_agent(home, &send.channel, chat,
+        send.sender_agent.as_deref(), cascade)).await;
+    let landing = {
+        let registry = registry.read().await;
+        let thread = if matches!(send.channel.as_str(), "telegram" | "slack") { send.thread_id.as_deref() } else { None };
+        Box::pin(crate::conversation_ledger::resolve_landing(home, &send.channel, chat, thread,
+            sender.as_deref(), &send.agent_id, Some(&registry))).await.ok()
+    };
+    Box::pin(crate::conversation_ledger::delivery::record_delivery(home, landing.as_ref(), &send.channel,
+        crate::session_notice::NoticeKind::Proactive, "heartbeat", "", async {
+            deliver().await?;
+            Ok::<_, String>(prepare_channel_text(&send.message))
+        })).await?;
     Ok(true)
 }
 
@@ -3341,75 +3361,6 @@ pub(crate) async fn forward_delegation_response(
     }
 }
 
-/// Candidate session_id forms to try for a given channel context.
-///
-/// Different channels use different session_id grammars (see `channel_reply.rs`
-/// and each channel handler). Unfortunately, the delegation_callbacks row
-/// stores `(channel_type, channel_id, thread_id)` as flat columns, and for
-/// Discord the `discord:thread:<id>` prefix is collapsed to `channel_id=<id>,
-/// thread_id=None` (see `mcp.rs::send_to_agent`). That loses information, so
-/// we return ALL plausible session_ids and the caller tries them in order —
-/// appending to whichever session already exists (we never want to create a
-/// brand-new session from the forward path).
-///
-/// Order matters: we return the more-specific (thread-scoped) form first.
-fn candidate_session_ids(
-    channel_type: &str,
-    channel_id: &str,
-    thread_id: Option<&str>,
-) -> Vec<String> {
-    match channel_type {
-        "discord" => {
-            // Could be either `discord:<id>` or `discord:thread:<id>` —
-            // try thread form first since the information was lost on insert.
-            vec![
-                format!("discord:thread:{channel_id}"),
-                format!("discord:{channel_id}"),
-            ]
-        }
-        "telegram" => {
-            if let Some(tid) = thread_id {
-                vec![format!("telegram:{channel_id}:{tid}")]
-            } else {
-                vec![format!("telegram:{channel_id}")]
-            }
-        }
-        "slack" => {
-            if let Some(ts) = thread_id {
-                vec![format!("slack:{channel_id}:{ts}")]
-            } else {
-                vec![format!("slack:{channel_id}")]
-            }
-        }
-        // Generic `<channel>:<id>[:<thread_id>]`
-        _ => {
-            if let Some(tid) = thread_id {
-                vec![
-                    format!("{channel_type}:{channel_id}:{tid}"),
-                    format!("{channel_type}:{channel_id}"),
-                ]
-            } else {
-                vec![format!("{channel_type}:{channel_id}")]
-            }
-        }
-    }
-}
-
-/// `candidates` with each agent's bucket (`<sid>#agent:<id>`) tried first.
-fn with_agent_buckets<'a>(
-    candidates: Vec<String>,
-    agents: impl Iterator<Item = &'a str> + Clone,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for sid in candidates {
-        for agent in agents.clone().filter(|a| duduclaw_core::is_valid_agent_id(a)) {
-            out.push(crate::trigger_route::called_session(&sid, agent));
-        }
-        out.push(sid);
-    }
-    out
-}
-
 /// Sanitize an agent name for inclusion in the XML `<subagent_reply>` tag.
 /// Agent names are already constrained to `[A-Za-z0-9_-]` by the registry,
 /// but belt-and-suspenders prevents XML-tag injection via a crafted name.
@@ -3480,7 +3431,7 @@ async fn append_subagent_reply_to_parent_session(
         chain_root_agent,
         responder_agent,
         response_text,
-        crate::redaction_sources::current(),
+        crate::redaction_sources::current(home_dir),
     )
     .await
 }
@@ -3506,7 +3457,7 @@ async fn append_subagent_reply_to_parent_session_with(
     chain_root_agent: Option<&str>,
     responder_agent: &str,
     response_text: &str,
-    redaction: Option<std::sync::Arc<duduclaw_redaction::RedactionManager>>,
+    redaction: crate::redaction_sources::RedactionState,
 ) {
     let db_path = home_dir.join("sessions.db");
     if !db_path.exists() {
@@ -3597,7 +3548,7 @@ async fn append_subagent_reply_to_parent_session_with(
             }
 
             let content = subagent_reply_turn_content(
-                redaction.as_ref(),
+                &redaction,
                 &owner,
                 sid,
                 &responder_owned,
@@ -3695,13 +3646,13 @@ async fn append_subagent_reply_to_parent_session_with(
 /// Build the `<subagent_reply>` turn written into the owner's session.
 ///
 /// `[redaction.sources] sub_agent` decides the body: `inherit` / `off` /
-/// `selective` (and no manager at all) leave it byte-identical to the
-/// pre-wiring format; `on` replaces values matched by the owner's rules with
+/// `selective` (or confirmed Disabled) leave it byte-identical to the
+/// pre-wiring format; Poisoned withholds it; `on` replaces values matched by the owner's rules with
 /// tokens minted under `(owner, session_id)`. A redaction error never lets
 /// the raw body through: the turn carries the fixed withheld notice instead,
 /// so the owner still sees that a reply arrived.
 fn subagent_reply_turn_content(
-    redaction: Option<&std::sync::Arc<duduclaw_redaction::RedactionManager>>,
+    redaction: &crate::redaction_sources::RedactionState,
     owner_agent: &str,
     session_id: &str,
     responder_agent: &str,
@@ -5374,6 +5325,18 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn n1sec_poisoned_subagent_reply_persists_only_withheld_body() {
+        let (_tmp, home) = setup_parent_session("telegram:77", "agnes").await;
+        append_subagent_reply_to_parent_session_with(&home, "telegram", "77", None, "agnes", None,
+            "duduclaw-tl", "alice@example.com", crate::redaction_sources::RedactionState::Poisoned).await;
+        let manager = SessionManager::new(&home.join("sessions.db")).unwrap();
+        let rows = manager.get_messages("telegram:77").await.unwrap();
+        let stored = &rows.last().unwrap().content;
+        assert!(!stored.contains("alice@example.com"));
+        assert!(stored.contains(crate::redaction_sources::SUB_AGENT_REPLY_WITHHELD));
+    }
+
     /// RFC-23 `sub_agent = "on"`: a sub-agent reply carrying a value the
     /// parent's rules match lands in the parent's session as a token, and the
     /// parent's channel-reply restore (owner, same session) gives it back.
@@ -5390,7 +5353,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m.clone()),
+            crate::redaction_sources::RedactionState::Active(m.clone()),
         )
         .await;
         let sm = SessionManager::new(&home.join("sessions.db")).unwrap();
@@ -5424,7 +5387,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m),
+            crate::redaction_sources::RedactionState::Active(m),
         )
         .await;
         let sm = SessionManager::new(&home.join("sessions.db")).unwrap();
@@ -5448,7 +5411,7 @@ mod tests {
             None,
             "duduclaw-tl",
             "客戶信箱是 alice@example.com",
-            Some(m2),
+            crate::redaction_sources::RedactionState::Active(m2),
         )
         .await;
         let sm2 = SessionManager::new(&home2.join("sessions.db")).unwrap();
@@ -5755,25 +5718,6 @@ mod tests {
             "third-agent's session must stay untouched (cross-agent bleed guard)"
         );
         assert_eq!(msgs[0].role, "user");
-    }
-
-    #[test]
-    fn candidate_session_ids_discord_returns_both_forms() {
-        let ids = candidate_session_ids("discord", "9876", None);
-        assert_eq!(ids[0], "discord:thread:9876");
-        assert_eq!(ids[1], "discord:9876");
-    }
-
-    #[test]
-    fn candidate_session_ids_telegram_with_thread() {
-        let ids = candidate_session_ids("telegram", "42", Some("7"));
-        assert_eq!(ids, vec!["telegram:42:7".to_string()]);
-    }
-
-    #[test]
-    fn candidate_session_ids_slack_with_ts() {
-        let ids = candidate_session_ids("slack", "C123", Some("1700000.0001"));
-        assert_eq!(ids, vec!["slack:C123:1700000.0001".to_string()]);
     }
 
     #[test]
@@ -6502,6 +6446,35 @@ bot_token = "{token}"
             err.contains("Cannot determine where to forward"),
             "got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn proactive_notice_records_success_only_and_skips_takeover() {
+        use crate::conversation_ledger::delivery::tests::{seed, notices};
+        let home = tempfile::tempdir().unwrap();
+        crate::trigger_route::tests::write_agent(&home.path().join("agents"), "main", "Main", "@main", "main", "");
+        let mut registry = AgentRegistry::new(home.path().join("agents"));
+        registry.scan().await.unwrap();
+        let registry = Arc::new(RwLock::new(registry));
+        seed(home.path(), "main", "line:member").await;
+        let send = ProactiveSend { agent_id: "main".into(), channel: "line".into(), channel_id: "member".into(),
+            thread_id: None, message: "主動檢查結果".into(), sender_agent: None };
+        let queue = home.path().join("bus_queue.jsonl");
+        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { Err("failed".into()) }).await.is_err());
+        assert!(notices(home.path()).is_empty());
+        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { Ok(()) }).await.unwrap());
+        let rows = notices(home.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "proactive");
+        duduclaw_core::takeover_state::begin(home.path(), &duduclaw_core::takeover_state::BeginRequest {
+            conversation: "line:member".into(), agent_id: "main".into(), holder_user_id: "owner".into(),
+            holder_display: "Owner".into(),
+        }, &duduclaw_core::takeover_state::TakeoverConfig::default(), chrono::Utc::now()).unwrap();
+        assert!(!deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+            || async { panic!("takeover must skip the send") }).await.unwrap());
+        assert_eq!(notices(home.path()).len(), 1);
     }
 
     // ── WP-OS: proactive_notification consumption ──

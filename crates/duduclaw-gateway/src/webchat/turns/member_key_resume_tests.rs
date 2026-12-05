@@ -151,6 +151,8 @@ async fn member_key_new_conversation_roundtrip(include_conversations: bool) {
     fixture.turn_count(0).await;
     assert_eq!(fixture.state.ctx.session_manager.session_agent(&sid).await.unwrap().as_deref(),
         Some("finance"));
+    assert_eq!(fixture.state.ctx.session_manager.session_origin(&sid).await.unwrap(),
+        Some(SessionOrigin::webchat_user(&user)));
     send(&mut socket, json!({"type":"user_message", "content":"Second message",
         "agent":"finance", "conv":conv, "msg_id":"second"})).await;
     let pending = fixture.entered().await;

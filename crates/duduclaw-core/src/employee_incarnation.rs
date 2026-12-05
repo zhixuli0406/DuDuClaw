@@ -5,13 +5,52 @@ use crate::private_sqlite::{self, Access};
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS google_employee_incarnations (
-        agent_id TEXT PRIMARY KEY NOT NULL, nonce TEXT NOT NULL);")
+        agent_id TEXT PRIMARY KEY NOT NULL, nonce TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS employee_incarnation_heads (
+            agent_id TEXT PRIMARY KEY NOT NULL, nonce TEXT);
+        INSERT OR IGNORE INTO employee_incarnation_heads(agent_id,nonce)
+            SELECT agent_id,nonce FROM google_employee_incarnations;
+        CREATE TRIGGER IF NOT EXISTS employee_incarnation_head_insert
+        AFTER INSERT ON google_employee_incarnations BEGIN
+            INSERT INTO employee_incarnation_heads(agent_id,nonce) VALUES(NEW.agent_id,NEW.nonce)
+            ON CONFLICT(agent_id) DO UPDATE SET nonce=excluded.nonce;
+        END;
+        CREATE TRIGGER IF NOT EXISTS employee_incarnation_head_update
+        AFTER UPDATE OF nonce ON google_employee_incarnations BEGIN
+            INSERT INTO employee_incarnation_heads(agent_id,nonce) VALUES(NEW.agent_id,NEW.nonce)
+            ON CONFLICT(agent_id) DO UPDATE SET nonce=excluded.nonce;
+        END;")
 }
 
 pub fn read(conn: &Connection, agent: &str) -> rusqlite::Result<Option<String>> {
     if revoked(conn, agent)? { return Ok(None); }
     conn.query_row("SELECT nonce FROM google_employee_incarnations WHERE agent_id=?1",
         [agent], |r| r.get(0)).optional()
+}
+
+/// Last issued identity, retained after retirement. A pending/failed replacement
+/// leaves NULL, so a previous deletion can never target its name-based resources.
+pub fn last_issued(conn: &Connection, agent: &str) -> rusqlite::Result<Option<String>> {
+    if revoked(conn, agent)? { return Ok(None); }
+    conn.query_row("SELECT nonce FROM employee_incarnation_heads WHERE agent_id=?1",
+        [agent], |r| r.get::<_, Option<String>>(0)).optional().map(Option::flatten)
+}
+
+/// Called under the org lock BEFORE publishing a replacement directory.
+pub fn begin_creation(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
+    if let Some(home) = conn.path().filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent()) {
+        require_cleanup_complete(home, agent).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    }
+    let fence = fence_standing_send_connection(conn, agent)?;
+    begin_creation_unfenced(conn, agent)?;
+    finish_standing_fence(fence).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn begin_creation_unfenced(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
+    migrate(conn)?;
+    conn.execute("INSERT INTO employee_incarnation_heads(agent_id,nonce) VALUES(?1,NULL)
+        ON CONFLICT(agent_id) DO UPDATE SET nonce=NULL", [agent])?;
+    retire_unfenced(conn, agent)
 }
 
 /// Only employee creation or an authorized first attestation may call this.
@@ -25,6 +64,12 @@ pub fn ensure(conn: &Connection, agent: &str) -> rusqlite::Result<String> {
 }
 
 pub fn retire(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
+    let fence = fence_standing_send_connection(conn, agent)?;
+    retire_unfenced(conn, agent)?;
+    finish_standing_fence(fence).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn retire_unfenced(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
     migrate(conn)?;
     conn.execute("DELETE FROM google_employee_incarnations WHERE agent_id=?1", [agent])?;
     Ok(())
@@ -35,6 +80,52 @@ pub fn retire(conn: &Connection, agent: &str) -> rusqlite::Result<()> {
 fn tombstone(home: &Path, agent: &str) -> std::path::PathBuf {
     let key: String = agent.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     home.join(".employee-nonce-revocations").join(key)
+}
+
+fn cleanup_marker(home: &Path, agent: &str) -> std::path::PathBuf {
+    let key: String = agent.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    home.join(".employee-cleanup-pending").join(key)
+}
+
+/// Additive, durable lifecycle fence, independent of users.db/approvals.db.
+/// Call under the org lock before committing deletion. Failed deletions may
+/// conservatively retain it; only a complete authorized cleanup may clear it.
+pub fn mark_cleanup_pending(home: &Path, agent: &str) -> io::Result<()> {
+    persist_marker(home, cleanup_marker(home, agent)).map(|_| ())
+}
+
+pub fn cleanup_pending(home: &Path, agent: &str) -> io::Result<bool> {
+    let path = cleanup_marker(home, agent);
+    match std::fs::symlink_metadata(path.parent().unwrap()) {
+        Ok(meta) if meta.file_type().is_dir() => {},
+        Ok(_) => return Err(io::Error::other("invalid employee cleanup directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Every creation/import checks this under the org lock before publication.
+pub fn require_cleanup_complete(home: &Path, agent: &str) -> io::Result<()> {
+    if cleanup_pending(home, agent)? {
+        return Err(io::Error::other("employee deletion cleanup pending"));
+    }
+    Ok(())
+}
+
+/// Caller holds the org lock and has successfully cleared grants, keys,
+/// credentials and history for the authorized deleted incarnation.
+pub fn complete_cleanup(home: &Path, agent: &str) -> io::Result<()> {
+    if !cleanup_pending(home, agent)? { return Ok(()); }
+    let path = cleanup_marker(home, agent);
+    std::fs::remove_file(&path)?;
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(())
 }
 
 fn revoked(conn: &Connection, agent: &str) -> rusqlite::Result<bool> {
@@ -53,6 +144,10 @@ fn revoked(conn: &Connection, agent: &str) -> rusqlite::Result<bool> {
 fn invalidate(home: &Path, agent: Option<&str>) -> io::Result<std::path::PathBuf> {
     let path = agent.map(|a| tombstone(home, a))
         .unwrap_or_else(|| home.join(".employee-nonce-revocations/all"));
+    persist_marker(home, path)
+}
+
+fn persist_marker(home: &Path, path: std::path::PathBuf) -> io::Result<std::path::PathBuf> {
     let parent = path.parent().unwrap();
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -89,7 +184,49 @@ fn invalidate(home: &Path, agent: Option<&str>) -> io::Result<std::path::PathBuf
     Ok(path)
 }
 
-fn update(home: &Path, agent: &str, create: bool) -> io::Result<()> {
+// Keep the shared file lease below the gateway so CLI/org/avatar replacements
+// cannot bypass it. Commit suspension before changing the employee identity;
+// only the file guard, never a SQLite transaction, survives this function.
+fn fence_standing_send(home: &Path, agent: &str) -> io::Result<Option<crate::fs_lock::FileLockGuard>> {
+    #[cfg(windows)]
+    let directory = home.join("secure-db");
+    #[cfg(not(windows))]
+    let directory = home.to_path_buf();
+    match std::fs::symlink_metadata(directory.join("approvals.db")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {},
+    }
+    let lease = crate::standing_send_lease::for_revocation(home, crate::standing_send_lease::WAIT);
+    let Some(mut conn) = private_sqlite::open(&directory, "approvals.db", Access::ReadWrite)
+        .map_err(|e| io::Error::other(e.to_string()))? else { return Ok(None); };
+    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(io::Error::other)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(io::Error::other)?;
+    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='standing_send_grants')",
+        [], |r| r.get(0)).map_err(io::Error::other)?;
+    if exists {
+        tx.execute("UPDATE standing_send_grants SET state='suspended', suspend_reason='employee incarnation retired'
+            WHERE agent_id=?1 AND state='active'", [agent]).map_err(io::Error::other)?;
+    }
+    tx.commit().map_err(io::Error::other)?;
+    Ok(lease)
+}
+
+fn finish_standing_fence(fence: Option<crate::fs_lock::FileLockGuard>) -> io::Result<()> {
+    drop(fence);
+    Ok(())
+}
+
+fn fence_standing_send_connection(conn: &Connection, agent: &str) -> rusqlite::Result<Option<crate::fs_lock::FileLockGuard>> {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return Ok(None); };
+    let home = Path::new(path).parent().ok_or(rusqlite::Error::InvalidQuery)?;
+    fence_standing_send(home, agent).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn update(home: &Path, agent: &str, create: bool, replacing: bool) -> io::Result<()> {
+    if create || replacing { require_cleanup_complete(home, agent)?; }
+    // Do not turn a failed standing fence into the best-effort nonce fallback.
+    let standing_fence = fence_standing_send(home, agent)?;
     // Never manufacture an incomplete auth database in a CLI-only home.
     match std::fs::symlink_metadata(home.join("users.db")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -104,7 +241,8 @@ fn update(home: &Path, agent: &str, create: bool) -> io::Result<()> {
         migrate(&conn).map_err(io::Error::other)?;
         // Commit retirement separately: a failed insertion cannot roll back
         // to the previous employee's nonce.
-        retire(&conn, agent).map_err(io::Error::other)?;
+        if replacing { begin_creation_unfenced(&conn, agent).map_err(io::Error::other)?; }
+        else { retire_unfenced(&conn, agent).map_err(io::Error::other)?; }
         retired = true;
         if create {
             let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -133,17 +271,22 @@ fn update(home: &Path, agent: &str, create: bool) -> io::Result<()> {
             tracing::warn!(%agent, %error, "employee nonce update failed; nonce invalidated");
         },
     }
-    Ok(())
+    finish_standing_fence(standing_fence)
 }
 
 /// Best-effort rotation; no auth database is created. Database failures leave
 /// a durable tombstone, so neither attestation nor use can reuse the old nonce.
 pub fn created(home: &Path, agent: &str) -> io::Result<()> {
-    update(home, agent, true)
+    update(home, agent, true, true)
+}
+
+/// Invalidate the previous incarnation before a directory can be replaced.
+pub fn replacing(home: &Path, agent: &str) -> io::Result<()> {
+    update(home, agent, false, true)
 }
 
 pub fn deleted(home: &Path, agent: &str) -> io::Result<()> {
-    update(home, agent, false)
+    update(home, agent, false, false)
 }
 
 /// Scan persisted labels without making registry availability depend on SQLite.

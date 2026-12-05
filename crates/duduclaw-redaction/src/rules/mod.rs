@@ -6,6 +6,7 @@
 //! a collection of rules and resolves overlaps.
 
 pub mod db_field;
+pub mod field_name;
 pub mod identity;
 pub mod json_path;
 pub mod keyword;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::source::Caller;
 
+pub use self::field_name::FieldNameRule;
 pub use self::identity::IdentityRule;
 pub use self::json_path::JsonPathRule;
 pub use self::keyword::KeywordRule;
@@ -142,6 +144,9 @@ pub enum RuleKind {
         exclude_keys: Vec<String>,
     },
 
+    /// Exact ASCII-case-insensitive object-key matching in structured results.
+    FieldName { names: Vec<String> },
+
     /// Database `table.column` sugar (2026-09). Expanded at load time into
     /// one [`RuleKind::JsonPath`] rule per bound tool — see
     /// [`db_field::expand`].
@@ -198,8 +203,26 @@ fn default_true() -> bool {
     true
 }
 
-/// Operator-facing rule spec — what gets parsed from `agent.toml` / profile
-/// files. The engine compiles a [`RuleSpec`] into a `Box<dyn Rule>`.
+/// ASCII neighbor checks for the value selected by a regex rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Boundary {
+    #[default]
+    None,
+    Digit,
+    Alnum,
+}
+
+/// Optional validation of the value selected by a regex rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Checksum {
+    #[default]
+    None,
+    Luhn,
+}
+
+/// Operator-facing rule spec, including optional regex value validation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSpec {
     /// Stable id (toml key). Used in audit logs and conflict resolution.
@@ -242,6 +265,14 @@ pub struct RuleSpec {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
+    /// Regex-only check of the characters adjacent to the selected value.
+    #[serde(default)]
+    pub boundary: Boundary,
+
+    /// Regex-only checksum validation, applied to the selected value.
+    #[serde(default)]
+    pub checksum: Checksum,
+
     /// The actual matcher.
     #[serde(flatten)]
     pub kind: RuleKind,
@@ -273,8 +304,22 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
     fn apply_to_system_prompt(&self) -> bool;
 
     /// Find all matches in `text`. Implementors MAY return overlapping
-    /// spans; the engine resolves overlaps globally.
-    fn match_text(&self, text: &str) -> Vec<Match>;
+    /// spans; the engine resolves overlaps globally. Errors must withhold
+    /// the input, never fabricate a match or treat an incomplete scan as clean.
+    fn match_text(&self, text: &str) -> crate::error::Result<Vec<Match>> {
+        self.match_text_checked(text, &mut ScanBudget::default())
+    }
+
+    /// Scan with the payload's shared budget. Implementors must charge work
+    /// before each search and a candidate before allocating each result,
+    /// including its owned original text. Exhaustion must return immediately.
+    /// There is no post-hoc counting fallback: it cannot bound allocations.
+    fn match_text_checked(&self, text: &str, budget: &mut ScanBudget) -> crate::error::Result<Vec<Match>>;
+
+    /// Keys preserved while tokenising a selected structured node.
+    fn exclude_keys(&self) -> &[String] {
+        &[]
+    }
 
     /// Which detection engine produced this rule's matches, for the audit
     /// trail: `"rule"` for every deterministic matcher, `"ner"` for the
@@ -368,5 +413,50 @@ category = "PERSON"
     #[test]
     fn restore_scope_default_is_owner() {
         assert_eq!(RestoreScope::default(), RestoreScope::Owner);
+    }
+}
+
+/// Shared across all text rules and string leaves in one payload.
+#[derive(Debug)]
+pub struct ScanBudget {
+    work: usize,
+    candidates: usize,
+    overlap_retries: usize,
+}
+
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self { work: 64 * 1024 * 1024, candidates: Self::MAX_CANDIDATES, overlap_retries: 32 }
+    }
+}
+
+impl ScanBudget {
+    /// Also bounds model spans before rule matching can charge candidates.
+    pub(crate) const MAX_CANDIDATES: usize = 4096;
+
+    #[cfg(test)]
+    pub(crate) fn remaining_work(&self) -> usize {
+        self.work
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_candidates(&self) -> usize {
+        self.candidates
+    }
+
+    pub(crate) fn search(&mut self, bytes: usize) -> crate::error::Result<()> {
+        self.work = self.work.checked_sub(bytes.max(1))
+            .ok_or_else(|| crate::error::RedactionError::config("text scan work budget exceeded"))?;
+        Ok(())
+    }
+    pub(crate) fn candidate(&mut self) -> crate::error::Result<()> {
+        self.candidates = self.candidates.checked_sub(1)
+            .ok_or_else(|| crate::error::RedactionError::config("text scan match budget exceeded"))?;
+        Ok(())
+    }
+    pub(crate) fn overlap(&mut self) -> crate::error::Result<()> {
+        self.overlap_retries = self.overlap_retries.checked_sub(1)
+            .ok_or_else(|| crate::error::RedactionError::config("text scan overlap budget exceeded"))?;
+        Ok(())
     }
 }

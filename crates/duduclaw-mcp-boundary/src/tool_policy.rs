@@ -253,6 +253,7 @@ pub const POLICIES: &[ToolPolicy] = &[
     ToolPolicy { name: "tasks_update", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "tasks_claim", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "tasks_renew", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
+    ToolPolicy { name: "goal_ask", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "tasks_complete", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "responsibility_get", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "responsibility_followup", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
@@ -505,6 +506,10 @@ pub fn eligible(context: &RequestContext, name: &str) -> bool {
     let record = context.record();
     if !(record.validate_resource_mode().is_ok() && record.tools.as_slice().iter().any(|tool| tool.as_str() == name)) {
         return false;
+    }
+    if name == "goal_ask" {
+        return record.io_resources().any(|grant| grant == &own_employee(context))
+            && create_task_selector(context).is_ok();
     }
     if name == "create_task" {
         // Either the run's own signed record task (H8; task/schedule runs) or

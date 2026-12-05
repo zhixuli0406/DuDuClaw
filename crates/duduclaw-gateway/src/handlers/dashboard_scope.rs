@@ -5,6 +5,7 @@ use duduclaw_auth::models::UserRole;
 const EMPLOYEE_METHODS: &[&str] = &[
     "autopilot.affecting_me",
     "agents.org_chart",
+    "org.chart",
     "skills.recent",
     "cron.list",
     "cron.templates",
@@ -31,6 +32,32 @@ const EMPLOYEE_METHODS: &[&str] = &[
 const MANAGER_METHODS: &[&str] = &["org.propose_change", "org.pending_changes", "org.placement"];
 
 pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
+    if matches!(method, "approvals.confirm_policy.get" | "approvals.confirm_policy.set")
+        || method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
+        return Some(UserRole::Admin);
+    }
+    if super::standing_send_rpc::owns(method) {
+        return Some(super::standing_send_rpc::minimum_role(method));
+    }
+    if super::redaction_keys_rpc::owns(method) || super::redaction_leak_test_rpc::owns(method) {
+        return Some(UserRole::Admin);
+    }
+    if method.split('.').take(2).eq(["redaction", "canaries"])
+        || method.split('.').take(2).eq(["redaction", "model_checks"]) {
+        return Some(UserRole::Admin);
+    }
+    if matches!(method, "redaction.consistency.get" | "redaction.consistency.set") {
+        return Some(UserRole::Admin);
+    }
+    if method == "users.manager_change_preview" {
+        return Some(UserRole::Admin);
+    }
+    if super::self_create_member_rpc::owns(method) {
+        // Only explicitly implemented member methods receive Employee scope.
+        return Some(if super::self_create_member_rpc::METHODS.contains(&method) {
+            UserRole::Employee
+        } else { UserRole::Admin });
+    }
     if EMPLOYEE_METHODS.contains(&method) {
         return Some(UserRole::Employee);
     }
@@ -42,7 +69,7 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if method.strip_prefix("isolation.").is_some_and(|rest| rest.starts_with("connector_")) {
         return Some(UserRole::Admin);
     }
-    if namespace == "org" {
+    if namespace == "org" || method.split('.').take(2).eq(["templates", "self_create"]) {
         return Some(UserRole::Admin);
     }
     if matches!(namespace, "cron" | "reminders" | "assign_schedules")
@@ -80,6 +107,8 @@ mod tests {
         assert_eq!(minimum_role("org.pending_changes"), Some(UserRole::Manager));
         assert_eq!(minimum_role("org.placement"), Some(UserRole::Manager));
         assert_eq!(minimum_role("org.apply_change"), Some(UserRole::Admin));
+        assert_eq!(minimum_role("org.chart"), Some(UserRole::Employee));
+        assert_eq!(minimum_role("org.chart.future"), Some(UserRole::Admin));
         // Fail closed for any member nobody registered.
         assert_eq!(minimum_role("org.future"), Some(UserRole::Admin));
         assert_eq!(minimum_role("org"), Some(UserRole::Admin));

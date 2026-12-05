@@ -15,8 +15,8 @@
 //! shared list so every other spawn site can adopt it instead of growing its
 //! own copy.
 //!
-//! Nothing here is CLI-specific — it is the generic "safe base environment
-//! any subprocess needs to behave like a normal program on this OS" set
+//! The base allowlist is the generic "safe environment any subprocess
+//! needs to behave like a normal program on this OS" set
 //! (locate binaries, resolve the home dir, render text correctly, find a
 //! writable temp dir, reach the network through a configured proxy). It is
 //! reused as-is by the external-judge spawn (`judge_mode.rs`), which runs an
@@ -67,6 +67,31 @@
 //! are the capability-aware siblings of the two functions below; every other
 //! agent's spawn stays byte-identical to the WP-8B behavior.
 
+/// Credential selectors must never survive a rotated account boundary.
+/// Empty overrides denote the separately authorized host-credential fallback.
+pub const CLAUDE_CREDENTIAL_SELECTORS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_MESSAGING_TOKEN",
+];
+
+pub fn apply_claude_account_env(
+    cmd: &mut tokio::process::Command,
+    selected: &std::collections::HashMap<String, String>,
+) {
+    apply_claude_account_env_std(cmd.as_std_mut(), selected);
+}
+
+pub fn apply_claude_account_env_std(
+    cmd: &mut std::process::Command,
+    selected: &std::collections::HashMap<String, String>,
+) {
+    if selected.is_empty() { return; }
+    for name in CLAUDE_CREDENTIAL_SELECTORS { cmd.env_remove(name); }
+    for (key, value) in selected {
+        if value.is_empty() { cmd.env_remove(key); } else { cmd.env(key, value); }
+    }
+}
+
 /// Env var names an agent-CLI (or judge-CLI) subprocess is allowed to
 /// inherit from the gateway process, on every platform.
 pub const AGENT_CLI_ENV_ALLOWLIST: &[&str] = &[
@@ -91,8 +116,8 @@ pub const AGENT_CLI_ENV_ALLOWLIST: &[&str] = &[
     "TZ",
     // Non-default claude config location. Only load-bearing on the
     // ambient-fallback path (no rotator account selected) — an
-    // AccountRotator-selected account injects this explicitly afterward and
-    // wins on top (see `build_account_env` in
+    // AccountRotator-selected spawn clears credential selectors first, then
+    // injects its exact selection (see `build_account_env` in
     // `duduclaw-agent::account_rotator`).
     "CLAUDE_CONFIG_DIR",
     // XDG base-dir spec — headless Linux deployments (enterprise
@@ -854,5 +879,34 @@ mod tests {
                 None => std::env::remove_var("SSH_AUTH_SOCK"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod claude_account_env_tests {
+    use super::*;
+
+    #[test]
+    fn rotated_credentials_remove_all_ambient_selectors() {
+        let mut cmd = tokio::process::Command::new("never-spawned");
+        for name in CLAUDE_CREDENTIAL_SELECTORS { cmd.env(name, "fixture-outside-pool"); }
+        let selected = std::collections::HashMap::from([
+            ("ANTHROPIC_API_KEY".to_owned(), "fixture-selected".to_owned()),
+        ]);
+        apply_claude_account_env(&mut cmd, &selected);
+        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        for name in CLAUDE_CREDENTIAL_SELECTORS {
+            let value = env[std::ffi::OsStr::new(name)];
+            if *name == "ANTHROPIC_API_KEY" { assert!(value.is_some()); }
+            else { assert!(value.is_none()); }
+        }
+    }
+
+    #[test]
+    fn host_fallback_preserves_ambient_profile() {
+        let mut cmd = tokio::process::Command::new("never-spawned");
+        cmd.env("CLAUDE_CONFIG_DIR", "/fixture/host");
+        apply_claude_account_env(&mut cmd, &Default::default());
+        assert!(cmd.as_std().get_envs().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v.is_some()));
     }
 }

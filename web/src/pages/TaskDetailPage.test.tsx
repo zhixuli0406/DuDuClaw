@@ -5,6 +5,8 @@ import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Routes, Route } from 'react-router';
 import en from '@/i18n/en.json';
 import { mockWsClient } from '@/test/mocks';
+// Load the WebSocket mock before the system store initializes API dependencies.
+import { useSystemStore } from '@/stores/system-store';
 import { TaskDetailPage } from './TaskDetailPage';
 import { useTasksStore } from '@/stores/tasks-store';
 import { useAgentsStore } from '@/stores/agents-store';
@@ -43,6 +45,7 @@ function renderAt(id: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useSystemStore.setState({ status: null, loading: false });
   useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
   useCallableAgentsStore.setState({ entries: { [JSON.stringify([callableSubject(), null])]: { agents: [], unrestricted: true, loading: false } } });
   mockWsClient.call.mockResolvedValue({ tasks: [TASK], agents: AGENTS, events: [], comments: [] });
@@ -141,6 +144,7 @@ describe('TaskDetailPage — 等你決定 (WP-A §2-6)', () => {
     await waitFor(() =>
       expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
         task_id: 'task-aaaa1111',
+        expected_updated_at: TASK.updated_at,
         action: 'retry',
         note: '',
       }),
@@ -224,6 +228,7 @@ describe('TaskDetailPage — 想一想 plan-first (I-1c)', () => {
     await waitFor(() =>
       expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
         task_id: 'task-aaaa1111',
+        expected_updated_at: TASK.updated_at,
         action: 'retry',
         note: '',
       }),
@@ -343,11 +348,16 @@ describe('TaskDetailPage — I-2c goal-loop merge: needs_human take-over', () =>
     mockWsClient.call.mockResolvedValue({ tasks: [NEEDS_HUMAN_GOAL], agents: AGENTS, events: [], comments: [] });
     useTasksStore.setState({ tasks: [NEEDS_HUMAN_GOAL], comments: {}, activities: [], loading: false });
     renderAt('task-aaaa1111');
-    mockWsClient.call.mockResolvedValueOnce({ ok: true, message: 'taken over', task: NEEDS_HUMAN_GOAL });
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'tasks.list') return { tasks: [NEEDS_HUMAN_GOAL] };
+      if (method === 'tasks.goal_decide') return { ok: true, message: 'taken over', task: NEEDS_HUMAN_GOAL };
+      return { agents: AGENTS, events: [], comments: [] };
+    });
     await user.click(screen.getByRole('button', { name: "I'll take over" }));
     await waitFor(() =>
       expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
         task_id: 'task-aaaa1111',
+        expected_updated_at: NEEDS_HUMAN_GOAL.updated_at,
         action: 'takeover',
         note: '',
       }),
@@ -700,4 +710,24 @@ describe('TaskDetailPage — callable assignees', () => {
     expect(dialog.getByRole('alert')).toBeInTheDocument();
     expect(mockWsClient.call.mock.calls.some(([method]) => method === 'tasks.create')).toBe(false);
   });
+});
+
+
+it.each([true, false, undefined])('uses the task switch for detail breadcrumbs: %s', taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never, loading: taskEntries === undefined });
+  renderAt(TASK.id);
+  expect(screen.getByRole('button', { name: 'Task title' })).toHaveTextContent(TASK.title);
+  expect(screen.getByText(taskEntries ? 'Task Board' : 'Chat')).toBeInTheDocument();
+  expect(screen.queryByText(taskEntries ? 'Chat' : 'Task Board')).not.toBeInTheDocument();
+});
+
+
+it.each([true, false, undefined])('shows the discovery goals link only when enabled: %s', taskEntries => {
+  useSystemStore.setState({ status: { task_entries: taskEntries } as never, loading: taskEntries === undefined });
+  mockWsClient.call.mockResolvedValue({ tasks: [DISCOVERY], agents: AGENTS, events: [], comments: [] });
+  useTasksStore.setState({ tasks: [DISCOVERY], comments: {}, activities: [], loading: false });
+  renderAt(DISCOVERY.id);
+  const link = screen.queryByRole('link', { name: 'Open Goals' });
+  if (taskEntries) expect(link).toHaveAttribute('href', '/goals');
+  else expect(link).not.toBeInTheDocument();
 });

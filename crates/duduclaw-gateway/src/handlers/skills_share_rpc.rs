@@ -186,6 +186,9 @@ impl MethodHandler {
         if let Err(e) = tokio::fs::create_dir_all(&target_dir).await {
             return WsFrame::error_response("", &format!("create agent skills dir: {e}"));
         }
+        if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+            &self.home_dir, "agent", target_agent, "技能已採用或更新",
+        ) { return WsFrame::error_response("", &error); }
         let target_path = target_dir.join(format!("{skill_name}.md"));
         if let Err(e) = tokio::fs::write(&target_path, &skill_content).await {
             return WsFrame::error_response("", &format!("write skill to agent: {e}"));

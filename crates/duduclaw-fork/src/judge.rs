@@ -135,6 +135,9 @@ fn consistency_of(output: &str) -> f64 {
 #[async_trait]
 pub trait LlmCaller: Send + Sync {
     async fn complete(&self, prompt: &str) -> Result<String>;
+
+    /// Send the typed prompt without routing through the raw-text encoder.
+    async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> Result<String>;
 }
 
 /// Strategy for picking the winning branch + scoring it.
@@ -196,20 +199,20 @@ fn candidate_ref(v: &serde_json::Value) -> Option<usize> {
 
 /// Render the anonymous, DATA-delimited candidate blocks. Only the output text and
 /// test status are shown — never id / name / model / timestamp / spend.
-fn render_candidate_blocks(candidates: &[&BranchResult]) -> String {
-    let mut blocks = String::new();
+fn render_candidate_blocks(candidates: &[&BranchResult]) -> duduclaw_core::prepared_prompt::PreparedPrompt {
+    let mut blocks = duduclaw_core::prepared_prompt::PreparedPrompt::default();
     for (i, c) in candidates.iter().enumerate() {
         let test_line = match c.test_passed() {
             Some(true) => "test: PASS",
             Some(false) => "test: FAIL",
             None => "test: (none)",
         };
-        blocks.push_str(&format!(
+        blocks.push_prompt(&duduclaw_core::prepared_prompt!(
             "### Candidate {label}\n{test_line}\n<candidate_{idx}>\n{body}\n</candidate_{idx}>\n\n",
             label = candidate_label(i),
             idx = i,
             test_line = test_line,
-            body = escape_xml_tag(&c.output, &format!("candidate_{i}")),
+            body = c.output,
         ));
     }
     blocks
@@ -259,9 +262,9 @@ fn permutation_trace(shuffled: &[&BranchResult]) -> String {
 /// (shuffled) display order. Candidates are labelled `A`, `B`, … with no branch id,
 /// name, model, timestamp or spend — only the output text and test status are
 /// rendered, so neither position nor identity can bias the pick.
-pub fn build_judge_prompt(task: &str, candidates: &[&BranchResult]) -> String {
+pub fn build_judge_prompt(task: &str, candidates: &[&BranchResult]) -> duduclaw_core::prepared_prompt::PreparedPrompt {
     let blocks = render_candidate_blocks(candidates);
-    format!(
+    duduclaw_core::prepared_prompt!(
         "You are a branch-selection judge for a forked agent run. Pick the single best \
          candidate answer to the task.\n\n\
          ## Task\n<task>\n{task}\n</task>\n\n\
@@ -274,7 +277,7 @@ pub fn build_judge_prompt(task: &str, candidates: &[&BranchResult]) -> String {
          Respond ONLY with valid JSON (no other text):\n\
          {{\"winner\": \"A\", \"quality\": 0.85, \"rationale\": \"why\"}}\n\
          winner is the Candidate letter; quality is your 0..1 confidence in the winner.",
-        task = escape_xml_tag(task, "task"),
+        task = task,
         blocks = blocks,
     )
 }
@@ -333,9 +336,9 @@ pub const MAX_FINE_GRAINED_CHECKS: usize = 6;
 /// Build the fine-grained (FineVerify) judge prompt: decompose acceptance
 /// criteria into concrete checks, then verdict each check per candidate.
 /// Same DATA-only XML hardening as [`build_judge_prompt`].
-pub fn build_fine_grained_judge_prompt(task: &str, candidates: &[&BranchResult]) -> String {
+pub fn build_fine_grained_judge_prompt(task: &str, candidates: &[&BranchResult]) -> duduclaw_core::prepared_prompt::PreparedPrompt {
     let blocks = render_candidate_blocks(candidates);
-    format!(
+    duduclaw_core::prepared_prompt!(
         "You are a fine-grained branch-selection judge for a forked agent run. \
          Verify each candidate against decomposed acceptance checks instead of a \
          single holistic score.\n\n\
@@ -354,7 +357,7 @@ pub fn build_fine_grained_judge_prompt(task: &str, candidates: &[&BranchResult])
          \"winner\": \"A\", \"rationale\": \"why\"}}\n\
          `check` is the 0-based index into `checks`; `candidate` is the Candidate letter; \
          `winner` is your overall preference (used only to break exact ties).",
-        task = escape_xml_tag(task, "task"),
+        task = task,
         blocks = blocks,
         max_checks = MAX_FINE_GRAINED_CHECKS,
     )
@@ -569,7 +572,7 @@ impl<C: LlmCaller> LlmJudge<C> {
         candidates: &[&BranchResult],
     ) -> Result<JudgeVerdict> {
         let prompt = build_judge_prompt(task, candidates);
-        let response = self.caller.complete(&prompt).await?;
+        let response = self.caller.complete_prepared(&prompt).await?;
         Self::holistic_from_response(&response, candidates)
     }
 }
@@ -590,7 +593,7 @@ impl<C: LlmCaller> JudgeAgent for LlmJudge<C> {
         let verdict = 'v: {
             if self.fine_grained {
                 let prompt = build_fine_grained_judge_prompt(task, &shuffled);
-                let response = self.caller.complete(&prompt).await?;
+                let response = self.caller.complete_prepared(&prompt).await?;
                 if let Some(fg) = parse_fine_grained(&response, shuffled.len()) {
                     break 'v fine_grained_verdict(&fg, &shuffled);
                 }
@@ -690,9 +693,7 @@ impl<P: JudgeAgent, F: JudgeAgent> JudgeAgent for FallbackJudge<P, F> {
 
 /// Neutralize a closing XML tag inside untrusted data so it can't break out of its
 /// delimiter block.
-fn escape_xml_tag(content: &str, tag: &str) -> String {
-    content.replace(&format!("</{tag}>"), &format!("<\u{200b}/{tag}>"))
-}
+
 
 /// Strip markdown code fences LLMs wrap around JSON.
 fn strip_json_fences(s: &str) -> &str {
@@ -784,12 +785,51 @@ mod tests {
         assert!(HeuristicJudge.judge("task", &[f, t]).await.is_err());
     }
 
+    #[tokio::test]
+    async fn n1sec_round6_complete_prepared_never_uses_raw_entry() {
+        struct PreparedOnly;
+        #[async_trait]
+        impl LlmCaller for PreparedOnly {
+            async fn complete(&self, _: &str) -> Result<String> {
+                panic!("prepared calls must not enter the raw encoder");
+            }
+            async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> Result<String> {
+                Ok(prompt.to_string())
+            }
+        }
+        let prompt = duduclaw_core::prepared_prompt!("<data>{body}</data>", body = "<raw> &lt;x&gt; &");
+        assert_eq!(PreparedOnly.complete_prepared(&prompt).await.unwrap(), prompt.as_str());
+        struct TypedJudgeCaller;
+        #[async_trait]
+        impl LlmCaller for TypedJudgeCaller {
+            async fn complete(&self, _: &str) -> Result<String> {
+                panic!("judge must use the typed entry");
+            }
+            async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> Result<String> {
+                assert!(prompt.contains("<task>\n&lt;raw&gt; &amp;lt;x&amp;gt; &amp;\n</task>"));
+                assert!(prompt.contains("<candidate_0>\n&lt;raw&gt; &amp;lt;x&amp;gt; &amp;\n</candidate_0>"));
+                assert!(!prompt.contains("&amp;amp;lt;"));
+                Ok(r#"{"winner":"A","quality":1.0,"rationale":"ok"}"#.into())
+            }
+        }
+        for fine_grained in [false, true] {
+            let candidate = result("<raw> &lt;x&gt; &", BranchState::Finished, Some(0));
+            let expected = candidate.id.clone();
+            let judge = LlmJudge::new(TypedJudgeCaller).with_fine_grained(fine_grained);
+            assert_eq!(judge.judge("<raw> &lt;x&gt; &", &[candidate]).await.unwrap().winner, expected);
+        }
+    }
+
     /// An LlmCaller that always fails — simulates provider outage for the
     /// FallbackJudge path.
     struct FailingCaller;
     #[async_trait]
     impl LlmCaller for FailingCaller {
         async fn complete(&self, _prompt: &str) -> Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> Result<String> {
             Err(ForkError::Executor("provider down".into()))
         }
     }
@@ -871,6 +911,10 @@ mod tests {
     #[async_trait]
     impl LlmCaller for StubCaller {
         async fn complete(&self, _prompt: &str) -> Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> Result<String> {
             Ok(self.0.clone())
         }
     }
@@ -1032,6 +1076,10 @@ mod tests {
     #[async_trait]
     impl LlmCaller for SeqCaller {
         async fn complete(&self, _prompt: &str) -> Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(_prompt)).await
+        }
+
+        async fn complete_prepared(&self, _prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> Result<String> {
             let mut q = self.0.lock().unwrap();
             if q.is_empty() {
                 return Ok("garbage".into());
@@ -1079,6 +1127,10 @@ mod tests {
     #[async_trait]
     impl LlmCaller for CapturingCaller {
         async fn complete(&self, prompt: &str) -> Result<String> {
+            self.complete_prepared(&duduclaw_core::prepared_prompt::PreparedPrompt::data(prompt)).await
+        }
+
+        async fn complete_prepared(&self, prompt: &duduclaw_core::prepared_prompt::PreparedPrompt) -> Result<String> {
             *self.prompt.lock().unwrap() = prompt.to_string();
             Ok(self.reply.clone())
         }

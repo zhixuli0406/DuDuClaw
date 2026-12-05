@@ -104,7 +104,26 @@ impl ReplyFailure {
             "{name} 啟動 AI 子程序失敗。\n主機可用的程序數量或記憶體不足，請通知管理員。"
         ))
     }
+    fn account_refusal_code(&self) -> Option<&'static str> {
+        let code = crate::credential_fingerprint::account_refusal_code;
+        let mut codes = vec![code(&self.summary)];
+        if let Some(runtime) = &self.runtime {
+            codes.push(runtime.preflight.as_ref().and_then(|preflight| code(&preflight.error)));
+            codes.extend(runtime.steps.iter().map(|step| match &step.outcome {
+                RuntimeStepOutcome::ExecutionError(error) => code(error),
+                _ => None,
+            }));
+        }
+        if codes.contains(&Some("account_config_unavailable")) {
+            Some("account_config_unavailable")
+        } else { codes.into_iter().flatten().next() }
+    }
+    fn account_refusal_message(&self) -> Option<&'static str> {
+        self.account_refusal_code().and_then(|code|
+            crate::credential_fingerprint::account_refusal_message(&format!("{code}:")))
+    }
     pub(super) fn stop_fallbacks(&self) -> bool {
+        if self.account_refusal_code() == Some("account_config_unavailable") { return true; }
         if self.spawn_resource.is_some() { return true; }
         if self.summary == crate::on_behalf_of::access::MAIN_TURN_REFUSAL { return true; }
         if crate::work_outcome::is_work_result(&self.summary) { return true; }
@@ -151,6 +170,7 @@ impl ReplyFailure {
     /// configuration (Codex external configuration layers, Grok global MCP
     /// sources) has its own code instead of `unknown` (v1.84.0).
     pub(super) fn reason_code(&self) -> &'static str {
+        if let Some(code) = self.account_refusal_code() { return code; }
         let gate_error = match &self.runtime {
             Some(runtime) => runtime.steps.iter().find_map(|step| match &step.outcome {
                 RuntimeStepOutcome::ExecutionError(error)
@@ -275,6 +295,7 @@ impl ReplyFailure {
         audit
     }
     pub(super) fn message(&self, agent: &str, home: &Path) -> String {
+        if let Some(message) = self.account_refusal_message() { return format!("{agent}：{message}"); }
         if let Some(runtime) = &self.runtime {
             if let Some(preflight) = &runtime.preflight {
                 return match preflight.kind {
@@ -858,5 +879,34 @@ mod budget_message_tests {
         let failure = ReplyFailure::runtime(RuntimeDispatchFailure::preflight(Some(RuntimeType::Claude),
             "claude-sonnet-4-6", RuntimePreflightKind::Budget, "provider secret".into()));
         assert!(!failure.message("worker", Path::new("/nonexistent")).contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod account_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn account_exhaustion_keeps_its_code_and_allows_other_runtime_fallback() {
+        let failure = ReplyFailure::cli("no_usable_account: host credential fallback is disabled".into(), None);
+        assert!(!failure.stop_fallbacks());
+        assert!(!failure.retryable_empty());
+        assert_eq!(failure.reason_code(), "no_usable_account");
+    }
+
+    #[test]
+    fn account_refusal_is_visible_and_stops_chat_fallbacks() {
+        let home = tempfile::tempdir().unwrap();
+        let error = crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned();
+        for failure in [ReplyFailure::cli(error.clone(), None), ReplyFailure::runtime(
+            RuntimeDispatchFailure::preflight(Some(RuntimeType::Claude), "sonnet",
+                RuntimePreflightKind::Config, error))] {
+            assert!(failure.stop_fallbacks());
+            assert!(!failure.retryable_empty());
+            assert_eq!(failure.reason_code(), "account_config_unavailable");
+            let message = failure.message("員工", home.path());
+            assert!(message.contains("帳號設定無法讀取或格式錯誤"));
+            assert!(message.contains("不會改用這台機器的登入"));
+        }
     }
 }

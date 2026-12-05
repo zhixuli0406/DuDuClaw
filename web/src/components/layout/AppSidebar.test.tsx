@@ -48,6 +48,7 @@ beforeEach(() => {
   useAuthStore.setState({
     user: { display_name: 'Boss', role: 'admin' } as never,
     bindings: [],
+    orgPeopleCount: null,
   } as never);
   useCommandPaletteStore.setState({ open: false });
   // Default to the non-personal layout; the personal-IA test opts in itself.
@@ -134,12 +135,12 @@ describe('AppSidebar (Multica shell)', () => {
     useSystemStore.setState({ status: { edition_profile: 'enterprise' } as never });
     useAgentsStore.setState({ agents: makeAgents(ORG_CHART_MIN_AGENTS - 1) as never });
     const { unmount } = renderSidebar();
-    expect(screen.queryByRole('link', { name: /^Team$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /^Team(?: New)?$/i })).not.toBeInTheDocument();
     unmount();
 
     useAgentsStore.setState({ agents: makeAgents(ORG_CHART_MIN_AGENTS) as never });
     renderSidebar();
-    expect(await screen.findByRole('link', { name: /^Team$/i })).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: /^Team(?: New)?$/i })).toBeInTheDocument();
   });
 
   it('personal edition: org chart is folded into 進階, not shown before the roster is big enough', async () => {
@@ -148,7 +149,7 @@ describe('AppSidebar (Multica shell)', () => {
     useAgentsStore.setState({ agents: makeAgents(1) as never });
     renderSidebar();
     await user.click(screen.getByText(/^Advanced$/));
-    expect(screen.queryByRole('link', { name: /^Team$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /^Team(?: New)?$/i })).not.toBeInTheDocument();
   });
 
   it('marks the current route active (aria-current + accent class)', () => {
@@ -245,10 +246,11 @@ describe('AppSidebar (Multica shell)', () => {
     // not disclosure, so seed enough agents for it to actually be present.
     useAgentsStore.setState({ agents: makeAgents(ORG_CHART_MIN_AGENTS) as never });
     renderSidebar();
-    await screen.findByRole('link', { name: /^Team$/i });
+    await screen.findByRole('link', { name: /^Team(?: New)?$/i });
     const order = screen
       .getAllByRole('link')
-      .map((el) => el.textContent?.trim())
+      // Release chips do not change the destination ordering contract.
+      .map((el) => el.textContent?.trim().replace(/ New$/, ''))
       .filter(Boolean) as string[];
     // WP-NAV (2026-08-12) inserts 成長 between 世界 and the 低頻 tail: the
     // matrix grades it 高頻・低重要, so it sits with the daily surfaces but
@@ -500,14 +502,38 @@ it('shows help even when a distributor brand has no support notice', async () =>
 });
 
 
-describe('single desktop new-conversation entry', () => {
-  it.each(['admin', 'manager', 'employee'] as const)('shows one entry and no task links for %s, regardless of employee_tasks', role => {
-    useAuthStore.setState({ user: { id: 'u1', role } as never });
-    useSystemStore.setState({ status: { edition_profile: 'enterprise', employee_tasks: true } as never });
-    const { container } = renderSidebar();
-    expect(screen.getAllByRole('button', { name: 'New chat' })).toHaveLength(1);
-    expect(screen.queryByRole('link', { name: 'New chat' })).not.toBeInTheDocument();
-    expect(container.querySelector('a[href="/tasks"], a[href="/goals"], a[href="/assign"]')).toBeNull();
+describe('task entry switch in desktop navigation', () => {
+  for (const role of ['admin', 'manager', 'employee'] as const) {
+    for (const edition of ['enterprise', 'personal']) {
+      it.each([false, undefined, 'true', null])(`keeps task entries hidden for ${role}/${edition} with task_entries=%s`, taskEntries => {
+        useAuthStore.setState({ user: { id: 'u1', role } as never });
+        useSystemStore.setState({ status: { edition_profile: edition, task_entries: taskEntries, employee_tasks: true } as never });
+        const { container } = renderSidebar();
+        expect(screen.getAllByRole('button', { name: 'New chat' })).toHaveLength(1);
+        expect(screen.queryByRole('link', { name: 'New chat' })).not.toBeInTheDocument();
+        expect(container.querySelector('a[href="/tasks"], a[href="/goals"], a[href="/assign"]')).toBeNull();
+      });
+
+      it(`restores task entries for ${role}/${edition} when enabled`, () => {
+        localStorage.setItem('duduclaw:ui:nav-collapsed', JSON.stringify({ 'navGroup.advanced': false }));
+        useAuthStore.setState({ user: { id: 'u1', role } as never });
+        useSystemStore.setState({ status: { edition_profile: edition, task_entries: true, employee_tasks: false } as never });
+        const { container } = renderSidebar();
+        expect(screen.getByRole('button', { name: 'New task' })).toBeInTheDocument();
+        expect(container.querySelector('a[href="/tasks"]')).not.toBeNull();
+        expect(container.querySelector('a[href="/goals"]')).not.toBeNull();
+      });
+    }
+  }
+
+  it('updates the primary action when the switch changes', () => {
+    useSystemStore.setState({ status: { task_entries: false } as never });
+    renderWithProviders(<SidebarProvider><AppSidebar /><MenuLocation /></SidebarProvider>);
+    act(() => useSystemStore.setState({ status: { task_entries: true } as never }));
+    fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+    expect(screen.getByTestId('menu-location')).toHaveTextContent('/assign');
+    act(() => useSystemStore.setState({ status: null }));
+    expect(screen.getByRole('button', { name: 'New chat' })).toBeInTheDocument();
   });
 });
 
@@ -557,4 +583,31 @@ it('does not set a primary employee revoked while its menu is open', async () =>
     fireEvent.click(item);
   });
   expect(mockWsClient.call.mock.calls.some(([method]) => method === 'users.set_primary_agent')).toBe(false);
+});
+
+
+describe('RM-215 org sidebar', () => {
+  it('shows the enterprise org entry for two people and no AI with its current badge', () => {
+    useSystemStore.setState({ status: { edition_profile: 'enterprise', version: '1.87.0' } as never });
+    useAuthStore.setState({ orgPeopleCount: 2 });
+    renderSidebar();
+    expect(screen.getByRole('link', { name: /^Team New$/i })).toHaveAttribute('href', '/org');
+  });
+
+  it('keeps personal org hidden for two AI even with two people', async () => {
+    useSystemStore.setState({ status: { edition_profile: 'personal', version: '1.87.0' } as never });
+    useAuthStore.setState({ orgPeopleCount: 2 });
+    useAgentsStore.setState({ agents: makeAgents(2) as never });
+    renderSidebar();
+    await userEvent.setup().click(screen.getByText(/^Advanced$/));
+    expect(document.querySelector('a[href="/org"]')).toBeNull();
+  });
+
+  it('preserves the new org chip for employees while older pages stay unbadged', () => {
+    useSystemStore.setState({ status: { edition_profile: 'enterprise', version: '1.87.0' } as never });
+    useAuthStore.setState({ user: { id: 'employee', role: 'employee', display_name: 'Alice' } as never });
+    renderSidebar();
+    expect(document.querySelector('a[href="/org"]')).toHaveTextContent('New');
+    expect(document.querySelector('a[href="/skills"]')).not.toHaveTextContent('New');
+  });
 });

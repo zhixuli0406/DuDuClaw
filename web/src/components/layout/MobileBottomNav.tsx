@@ -1,5 +1,5 @@
-import { TASK_ENTRY_POINTS_HIDDEN, chatEntryLabel } from '@/lib/task-entry-visibility';
-import { NavLink, useLocation } from 'react-router';
+import { useTaskEntriesVisible, chatEntryLabel } from '@/lib/task-entry-visibility';
+import { NavLink, useLocation, useNavigate } from 'react-router';
 import { useIntl } from 'react-intl';
 import { Plus } from 'lucide-react';
 import { useOpenAssign } from '@/hooks/useOpenAssign';
@@ -33,12 +33,14 @@ function BottomNavLink({ item }: { item: NavItem }) {
 export function MobileBottomNav() {
   const intl = useIntl();
   const openAssign = useOpenAssign();
+  const taskEntries = useTaskEntriesVisible();
+  const navigate = useNavigate();
   const pathname = useLocation().pathname;
-  const onAssign = !TASK_ENTRY_POINTS_HIDDEN && pathname === ASSIGN_PATH;
+  const onAssign = taskEntries && pathname === ASSIGN_PATH;
   const role = useAuthStore((s) => s.user?.role);
   const isPersonal = useSystemStore((s) => s.status?.edition_profile) === 'personal';
   const employeeTasks = useSystemStore((s) => s.status?.employee_tasks) === true;
-  const mobileNavItems = mobileNavItemsForRole(role, isPersonal, employeeTasks);
+  const mobileNavItems = mobileNavItemsForRole(role, isPersonal, employeeTasks, taskEntries);
 
   // Split the side items around the center new-conversation action. The center is a
   // fixed-width slot flanked by two equal-flex groups, so the raised ＋ button
@@ -63,10 +65,10 @@ export function MobileBottomNav() {
       <div className="flex w-16 shrink-0 items-center justify-center">
         <button
           type="button"
-          onClick={() => openAssign()}
+          onClick={() => taskEntries ? navigate(ASSIGN_PATH) : openAssign()}
           aria-current={onAssign ? 'page' : undefined}
-          aria-label={intl.formatMessage({ id: chatEntryLabel('sidebar.newTask') })}
-          title={intl.formatMessage({ id: chatEntryLabel('sidebar.newTask') })}
+          aria-label={intl.formatMessage({ id: chatEntryLabel('sidebar.newTask', taskEntries) })}
+          title={intl.formatMessage({ id: chatEntryLabel('sidebar.newTask', taskEntries) })}
           className="-mt-6 grid size-14 place-items-center rounded-full bg-brand text-brand-foreground shadow-[var(--menu-shadow)] ring-4 ring-sidebar transition-transform active:translate-y-px active:scale-95"
         >
           <Plus className="size-6" />

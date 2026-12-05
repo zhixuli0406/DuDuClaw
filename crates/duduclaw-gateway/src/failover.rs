@@ -141,7 +141,8 @@ impl FailoverManager {
         fallback: &'a str,
         error: &str,
     ) -> Option<&'a str> {
-        if crate::entry_gate::background_refusal_code(error).is_none()
+        if !crate::credential_fingerprint::account_config_unavailable(error)
+            && crate::entry_gate::background_refusal_code(error).is_none()
             && !crate::work_outcome::is_work_result(error) && model::is_llm_fallback_error(error)
             && model::should_attempt_model_fallback(primary, fallback)
         {
@@ -172,7 +173,7 @@ impl FailoverManager {
         registry: &RuntimeRegistry,
         primary: &RuntimeType,
         fallback: Option<&RuntimeType>,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext,
         model_fallbacks: &[String],
     ) -> Result<RuntimeResponse, String> {
@@ -183,7 +184,7 @@ impl FailoverManager {
     /// legs. The String API above never executes a second request.
     pub async fn execute_with_failover_detailed(
         &self, registry:&RuntimeRegistry, primary:&RuntimeType,
-        fallback:Option<&RuntimeType>, prompt:&str, context:&RuntimeContext,
+        fallback:Option<&RuntimeType>, prompt:&(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized), context:&RuntimeContext,
         model_fallbacks:&[String],
     ) -> Result<RuntimeResponse,RuntimeDispatchFailure> {
         use RuntimeStepOutcome as Outcome;
@@ -216,7 +217,7 @@ impl FailoverManager {
                 .map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                     RuntimePreflightKind::Config, error))?;
             let ((result, spawn_resource), recorded) = failure_kind::capture(
-                crate::process_group::capture_spawn_failure(runtime.execute(prompt, context)),
+                crate::process_group::capture_spawn_failure(runtime.execute_prepared(&prompt.prompt_fragment(), context)),
             ).await;
             let result=match result {
                 Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,context).await,
@@ -234,7 +235,8 @@ impl FailoverManager {
                     classify_primary_failure(PrimaryFailure::Empty)
                 }
                 Err(error)=>{
-                    if crate::entry_gate::background_refusal_code(&error).is_some() {
+                    if crate::entry_gate::background_refusal_code(&error).is_some()
+                        || crate::credential_fingerprint::account_config_unavailable(&error) {
                         return Err(RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                             RuntimePreflightKind::Config, error).skip_fallback(fallback, FallbackRefusal::Policy));
                     }
@@ -273,11 +275,12 @@ impl FailoverManager {
     /// Continue after the caller exhausted Claude's account rotation. Never run
     /// the primary again; preserve the same decision/health rules as layer 3.
     pub(crate) async fn after_claude_failure(
-        &self, registry: &RuntimeRegistry, fallback: Option<&RuntimeType>, prompt: &str,
+        &self, registry: &RuntimeRegistry, fallback: Option<&RuntimeType>, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext, model_fallbacks: &[String], error: &str,
     ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
         let primary = RuntimeType::Claude;
-        if crate::entry_gate::background_refusal_code(error).is_some() {
+        if crate::entry_gate::background_refusal_code(error).is_some()
+            || crate::credential_fingerprint::account_config_unavailable(error) {
             return Err(RuntimeDispatchFailure::preflight(Some(primary), &context.model,
                 RuntimePreflightKind::Config, error.to_owned()).skip_fallback(fallback, FallbackRefusal::Policy));
         }
@@ -306,7 +309,7 @@ impl FailoverManager {
     #[allow(clippy::too_many_arguments)]
     async fn run_fallback_leg(
         &self, registry: &RuntimeRegistry, primary: &RuntimeType, fallback: Option<&RuntimeType>,
-        prompt: &str, context: &RuntimeContext, model_fallbacks: &[String],
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized), context: &RuntimeContext, model_fallbacks: &[String],
         policy: crate::product_policy::ProductProfile, mut failure: RuntimeDispatchFailure,
         decision: FallbackDecision,
     ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
@@ -374,7 +377,7 @@ impl FailoverManager {
                 RuntimePreflightKind::Config, error))?;
         #[cfg(test)] crate::model_call_probe::record("failover_execute");
         let (result, spawn_resource) = crate::process_group::capture_spawn_failure(
-            runtime.execute(prompt, &fb_context),
+            runtime.execute_prepared(&prompt.prompt_fragment(), &fb_context),
         ).await;
         match {
             match result {
@@ -581,9 +584,9 @@ mod tests {
         fn name(&self) -> &str {
             "stub"
         }
-        async fn execute(
+        async fn execute_prepared(
             &self,
-            _prompt: &str,
+            _prompt: &crate::session_notice::PreparedPrompt,
             context: &RuntimeContext,
         ) -> Result<RuntimeResponse, String> {
             Ok(RuntimeResponse {
@@ -606,7 +609,7 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::runtime::AgentRuntime for WorkOutcomeRuntime {
         fn name(&self) -> &str { "work-outcome" }
-        async fn execute(&self, _: &str, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &RuntimeContext) -> Result<RuntimeResponse, String> {
             Err(self.0.clone())
         }
         async fn is_available(&self) -> bool { true }
@@ -734,7 +737,7 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::runtime::AgentRuntime for HistoryRecorder {
         fn name(&self) -> &str { "history-recorder" }
-        async fn execute(&self, _: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
             self.seen.lock().unwrap().push(context.conversation_history.iter()
                 .map(|t| (t.role.clone(), t.content.clone())).collect());
             self.result.map(|content| RuntimeResponse {
@@ -755,8 +758,8 @@ mod tests {
         let reg = RuntimeRegistry::with_runtimes(map);
         let ctx = RuntimeContext {
             conversation_history: vec![
-                crate::runtime::ConversationTurn { role: "user".into(), content: "請記住代號是藍鯨".into() },
-                crate::runtime::ConversationTurn { role: "assistant".into(), content: "好的。".into() },
+                crate::runtime::ConversationTurn { trusted_notice: false, role: "user".into(), content: "請記住代號是藍鯨".into() },
+                crate::runtime::ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "好的。".into() },
             ],
             ..stub_context()
         };
@@ -1065,9 +1068,9 @@ mod tests {
         fn name(&self) -> &str {
             "echo-model"
         }
-        async fn execute(
+        async fn execute_prepared(
             &self,
-            _prompt: &str,
+            _prompt: &crate::session_notice::PreparedPrompt,
             context: &RuntimeContext,
         ) -> Result<RuntimeResponse, String> {
             Ok(RuntimeResponse {
@@ -1300,9 +1303,9 @@ mod tests {
         fn name(&self) -> &str {
             "paused"
         }
-        async fn execute(
+        async fn execute_prepared(
             &self,
-            _prompt: &str,
+            _prompt: &crate::session_notice::PreparedPrompt,
             context: &RuntimeContext,
         ) -> Result<RuntimeResponse, String> {
             let refusal = crate::autonomous_runtime::require_utility_context(&context.home_dir)

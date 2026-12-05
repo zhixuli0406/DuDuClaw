@@ -1,5 +1,65 @@
 use super::*;
 
+/// Text becomes narration only when a later main-thread tool call confirms
+/// it was interim prose. Thinking summaries keep their existing producer:
+/// newer models mix progress updates and reasoning without a reliable marker.
+#[derive(Default)]
+pub(super) struct ClaudeNarration {
+    pending: String,
+}
+
+impl ClaudeNarration {
+    pub(super) fn steps(
+        &mut self,
+        event: &serde_json::Value,
+        tracker: &mut StepTracker,
+    ) -> Vec<(Option<String>, StepEvent)> {
+        let subagent = event.get("parent_tool_use_id").is_some_and(|v| !v.is_null());
+        let mut before_tools = Vec::new();
+        if !subagent {
+            match event.get("type").and_then(|v| v.as_str()) {
+                Some("system") if event.get("subtype").and_then(|v| v.as_str()) == Some("init") => {
+                    // CLI-owned initialization inventory, never assistant tool names.
+                    let tools = event.get("tools").and_then(|v| v.as_array())
+                        .filter(|tools| tools.iter().all(|tool| tool.is_string()));
+                    crate::thinking::set_step_tools(tools.into_iter().flatten().filter_map(|v| v.as_str()));
+                }
+                Some("assistant") => {
+                    if let Some(content) = event.pointer("/message/content").and_then(|v| v.as_array()) {
+                        for block in content {
+                            match block.get("type").and_then(|v| v.as_str()) {
+                                Some("text") => {
+                                    if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                                        let text = duduclaw_core::think_tags::strip_reasoning_prefix(text);
+                                        if !text.trim().is_empty() {
+                                            if !self.pending.is_empty() { self.pending.push_str("\n\n"); }
+                                            self.pending.push_str(&text);
+                                        }
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    let text = std::mem::take(&mut self.pending);
+                                    before_tools.push((!text.is_empty()).then_some(text));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Some("result") => self.pending.clear(),
+                _ => {}
+            }
+        }
+        let mut before_tools = before_tools.into_iter();
+        tracker.ingest(event).into_iter().map(|step| {
+            let text = if step.phase == StepPhase::Start {
+                before_tools.next().flatten()
+            } else { None };
+            (text, step)
+        }).collect()
+    }
+}
+
 // Task-scoped fault injection: use a real executable and fail its native spawn.
 // No process-global environment changes and no shortcut around the spawn gates.
 #[cfg(all(test, unix))]
@@ -124,6 +184,10 @@ pub(super) async fn spawn_claude_cli_with_env(
     };
     let budget_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, max_turns);
     let system_prompt = budget_prompt.as_str();
+    // Each attempt rebuilds the same gated command and keeps the credentials.
+    // The only retry is an unsupported summary option before any JSON output.
+    let mut thinking_display_retried = false;
+    loop {
     let mut cmd = duduclaw_core::platform::async_command_for(&claude_path);
     #[cfg(all(test, unix))]
     if let Ok(errno) = TEST_NATIVE_SPAWN_ERROR.try_with(|errno| *errno) {
@@ -202,12 +266,18 @@ pub(super) async fn spawn_claude_cli_with_env(
     if !model.trim().is_empty() {
         cmd.args(["--model", model]);
     }
-    // Thinking display: `--include-partial-messages` only when this turn's
-    // viewer reads thinking text live (`crate::thinking::policy`). Outside a
-    // reply turn, or for a channel / status-only viewer, nothing is added
-    // and the argv is byte-identical to before.
+    // Request live summaries only for text viewers and compatible CLIs.
+    // No sink, channel signals and status-only viewers keep the same argv.
     let thinking_policy = crate::thinking::policy();
-    cmd.args(crate::thinking::claude_stream::extra_args(&thinking_policy));
+    crate::thinking::claude_stream::warm_version_cache(&thinking_policy, &claude_path).await;
+    let mut thinking_args = crate::thinking::claude_stream::extra_args(&thinking_policy, &claude_path);
+    if thinking_display_retried {
+        thinking_args.retain(|arg| !matches!(*arg, "--thinking-display" | "summarized"));
+    }
+    // Protected mode executes a root-owned plan, not this command's argv.
+    let requested_thinking_display = !protected
+        && thinking_args.contains(&crate::thinking::claude_stream::THINKING_DISPLAY_FLAG);
+    cmd.args(thinking_args);
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
     // verified on Claude Code 2.1.258 (`--help`); it is per-invocation only and
@@ -345,13 +415,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     // Apply rotator-provided env vars (overrides any ambient/api_key values).
     // Empty-string values mean "remove this env var" — used by AccountRotator
     // to force OAuth paths to not leak a stale ANTHROPIC_API_KEY.
-    for (key, value) in env_vars {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
-        }
-    }
+    duduclaw_core::spawn_env::apply_claude_account_env(&mut cmd, env_vars);
     // RM-166: the employee's own identity pair for the agent-file-guard hook
     // (hooks inherit this CLI's env, which the allowlist above cleared). Set
     // last so nothing above can replace it; `work_dir` is the directory whose
@@ -463,12 +527,14 @@ pub(super) async fn spawn_claude_cli_with_env(
         crate::on_behalf_of::access::check_final_main_spawn(home_dir, work_dir, Some(&cmd)).await?;
     }
     #[cfg(all(test, unix))]
-    if let Ok(capture) = thinking_tests::COMMAND_CAPTURE.try_with(Arc::clone) {
+    if let Ok(capture) = cli_env_thinking_tests::COMMAND_CAPTURE.try_with(Arc::clone) {
         *capture.lock().unwrap() = Some(cmd);
         return Err("channel command captured before backend execution".into());
     }
     #[cfg(target_os = "linux")]
     let mut prompt_writer = None;
+    // Linux protected mode ignores cmd and uses the root-owned spawn plan.
+    // This version does not request thinking summaries through that plan.
     let mut child = if protected {
         #[cfg(target_os = "linux")]
         {
@@ -500,9 +566,9 @@ pub(super) async fn spawn_claude_cli_with_env(
     // Without draining, claude CLI may block if stderr pipe fills up (>64 KiB).
     let stderr_pipe = child.child().stderr.take();
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    if let Some(pipe) = stderr_pipe {
+    let stderr_task = if let Some(pipe) = stderr_pipe {
         let buf = stderr_buf.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut reader = tokio::io::BufReader::new(pipe);
             let mut chunk = [0u8; 4096];
@@ -519,8 +585,8 @@ pub(super) async fn spawn_claude_cli_with_env(
                     }
                 }
             }
-        });
-    }
+        }))
+    } else { None };
 
     // Optional raw-stream logging for deep debugging. Enable with
     // `DUDUCLAW_STREAM_DEBUG=1` in the gateway process environment — every
@@ -574,6 +640,8 @@ pub(super) async fn spawn_claude_cli_with_env(
     // start/end step events for the dashboard's agentic task tree. Runs
     // alongside the existing ToolUse/TodoUpdate progress emission below.
     let mut step_tracker = StepTracker::new();
+    let mut narration = ClaudeNarration::default();
+    crate::thinking::set_step_tools(std::iter::empty());
     // Thinking display: thinking blocks, `thinking_tokens` estimates and the
     // partial `stream_event` lines (see `crate::thinking::claude_stream`).
     let mut thinking = crate::thinking::claude_stream::ClaudeStreamThinking::new();
@@ -753,29 +821,9 @@ pub(super) async fn spawn_claude_cli_with_env(
                             // stream and the ToolUse/TodoUpdate emission untouched.
                             // R1: the same step stream feeds the trajectory guard
                             // (runs even when no on_progress callback is attached).
-                            for step in step_tracker.ingest(&event) {
-                                // G12: persist the Start boundary (tool name +
-                                // the same CJK-capped args summary the live
-                                // step tree shows). End boundaries add no
-                                // transcript value and are not persisted.
-                                // TodoWrite is persisted separately as a richer
-                                // `todo_update` event (board snapshot) — skip it
-                                // here so the transcript doesn't show two cards
-                                // (a bare tool_step + the board) for one call.
-                                if step.phase == StepPhase::Start && step.tool != "TodoWrite" {
-                                    if let (Some(store), Some(key)) =
-                                        (step_store.as_deref(), step_session_key.as_deref())
-                                    {
-                                        step_seq += 1;
-                                        store.append_best_effort(
-                                            &step_agent_id,
-                                            key,
-                                            crate::run_steps::KIND_TOOL_STEP,
-                                            &step.tool,
-                                            step.summary.as_deref().unwrap_or(""),
-                                            step_seq,
-                                        );
-                                    }
+                            for (text, step) in narration.steps(&event, &mut step_tracker) {
+                                if let Some(text) = text {
+                                    crate::thinking::emit_narration(&text, "claude_cli");
                                 }
                                 let obs = crate::trajectory_guard::ToolStep::from(&step);
                                 for sig in traj_guard.observe_step(&obs) {
@@ -798,9 +846,12 @@ pub(super) async fn spawn_claude_cli_with_env(
                                         }
                                     }
                                 }
-                                if let Some(cb) = on_progress {
-                                    cb(ProgressEvent::Step(step));
-                                }
+                                // Gate before either persistence or delivery;
+                                // runs.get must replay exactly the live metadata.
+                                crate::thinking::emit_step_and_persist(
+                                    step, step_store.as_deref(), step_session_key.as_deref(),
+                                    &step_agent_id, &mut step_seq, on_progress,
+                                );
                             }
 
                             // L5 §14: count real invocations of approved custom
@@ -998,58 +1049,19 @@ pub(super) async fn spawn_claude_cli_with_env(
                                                 }
                                                 Some("tool_use") => {
                                                     tool_use_blocks += 1;
-                                                    // G12: persist TodoWrite boards as todo_update
-                                                    // snapshots (independent of on_progress, so
-                                                    // callback-less spawns are covered too). The
-                                                    // preview is the SAME already-rendered board
-                                                    // the channels display — no raw args.
-                                                    if let (Some(store), Some(key)) =
-                                                        (step_store.as_deref(), step_session_key.as_deref())
-                                                    {
-                                                        if block.get("name").and_then(|n| n.as_str())
-                                                            == Some("TodoWrite")
-                                                        {
-                                                            if let Some(todos) = block
-                                                                .get("input")
-                                                                .and_then(parse_todo_write_input)
-                                                            {
-                                                                let done = todos
-                                                                    .iter()
-                                                                    .filter(|t| t.status == "completed")
-                                                                    .count();
-                                                                step_seq += 1;
-                                                                store.append_best_effort(
-                                                                    &step_agent_id,
-                                                                    key,
-                                                                    crate::run_steps::KIND_TODO_UPDATE,
-                                                                    &format!("{done}/{}", todos.len()),
-                                                                    &render_todo_list(&todos),
-                                                                    step_seq,
-                                                                );
-                                                            }
+                                                    let tool = block.get("name")
+                                                        .and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
+                                                    if tool == "TodoWrite" {
+                                                        if let Some(todos) = block.get("input").and_then(parse_todo_write_input) {
+                                                            crate::thinking::emit_todos_and_persist(
+                                                                todos, step_store.as_deref(), step_session_key.as_deref(),
+                                                                &step_agent_id, &mut step_seq, on_progress,
+                                                            );
+                                                            last_tool_reported = Some(tool);
+                                                            continue;
                                                         }
                                                     }
-                                                    // Extract tool name and detail for progress
-                                                    if let Some(cb) = on_progress {
-                                                        let tool = block.get("name")
-                                                            .and_then(|n| n.as_str())
-                                                            .unwrap_or("unknown")
-                                                            .to_string();
-
-                                                        // TodoWrite carries the agent's live task
-                                                        // list — surface it as a progress board
-                                                        // instead of a generic "using tool" line.
-                                                        if tool == "TodoWrite" {
-                                                            if let Some(todos) = block
-                                                                .get("input")
-                                                                .and_then(parse_todo_write_input)
-                                                            {
-                                                                cb(ProgressEvent::TodoUpdate { todos });
-                                                                last_tool_reported = Some(tool);
-                                                                continue;
-                                                            }
-                                                        }
-
+                                                    if on_progress.is_some() {
                                                         let detail = extract_tool_detail(block);
 
                                                         // Suppress duplicate: same tool consecutively
@@ -1057,10 +1069,7 @@ pub(super) async fn spawn_claude_cli_with_env(
                                                             .as_ref()
                                                             .is_some_and(|prev| *prev == tool && detail.is_none());
                                                         if !dominated {
-                                                            cb(ProgressEvent::ToolUse {
-                                                                tool: tool.clone(),
-                                                                detail,
-                                                            });
+                                                            crate::thinking::emit_tool_progress(tool.clone(), detail, on_progress);
                                                             last_tool_reported = Some(tool);
                                                         }
                                                     }
@@ -1118,6 +1127,27 @@ pub(super) async fn spawn_claude_cli_with_env(
         Some(child.child().wait().await.map_err(|e| format!("wait error: {e}"))?)
     };
     if !terminal_received { child.disarm(); }
+
+    // Reap stderr before matching: a fast option rejection can close stdout
+    // before the concurrent stderr reader has observed the diagnostic.
+    if let Some(mut task) = stderr_task {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    if requested_thinking_display && !thinking_display_retried && events_parsed == 0
+        && status.as_ref().is_some_and(|s| !s.success())
+        && stderr_buf.lock().ok().is_some_and(|tail| {
+            crate::thinking::claude_stream::unknown_thinking_display_option(&tail)
+        })
+    {
+        crate::thinking::claude_stream::mark_thinking_display_unsupported(&claude_path);
+        thinking_display_retried = true;
+        // Keep this compatibility failure inside the spawn call: the account
+        // rotator must never see it or cool down an otherwise healthy account.
+        continue;
+    }
 
     // Snapshot stderr tail for error diagnostics.
     let stderr_tail: String = stderr_buf
@@ -1233,12 +1263,13 @@ pub(super) async fn spawn_claude_cli_with_env(
     if result_text.is_empty() && !super::assembly::current_session_retries_empty() {
         return Err(format!("Empty response from claude CLI ({diag})"));
     }
-    Ok(result_text)
+    return Ok(result_text);
+    }
 }
 
 #[cfg(all(test, unix))]
 #[path = "cli_env_thinking_tests.rs"]
-mod thinking_tests;
+mod cli_env_thinking_tests;
 
 fn resolve_minimal_context(work_dir: Option<&Path>) -> bool {
     let env = std::env::var(duduclaw_core::agent_toml::ENV_MINIMAL_CONTEXT).ok();

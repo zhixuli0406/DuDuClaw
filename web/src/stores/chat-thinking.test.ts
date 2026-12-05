@@ -170,3 +170,10 @@ describe('attribution filter covers thinking frames', () => {
     expect(shouldRenderFrame('error', 'c-other', 'c-mine')).toBe(true);
   });
 });
+
+ it('attributes narration frames to their conversation', () => {
+  expect(IN_TURN_FRAME_TYPES.has('narration')).toBe(true);
+  expect(CONVERSATION_FRAME_TYPES.has('narration')).toBe(true);
+  expect(shouldRenderFrame('narration', 'other', 'mine')).toBe(false);
+  expect(shouldRenderFrame('narration', 'mine', 'mine')).toBe(true);
+});

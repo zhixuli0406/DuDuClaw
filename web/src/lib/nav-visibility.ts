@@ -54,9 +54,8 @@ export interface Gated {
    * Progressive disclosure: hide until the named data actually exists, so
    * never-used features don't occupy nav space with dead pages. `'forks'` =
    * at least one RFC-26 fork record exists (see `useForksExist`). `'org'` =
-   * the AI-staff headcount has reached `ORG_CHART_MIN_AGENTS` (D6,
-   * 09-edition-split-features.md §4) — a 1-2-agent org chart is an empty
-   * diagram, so the entry waits for a roster worth drawing. `'appliance'`
+   * AI headcount has reached `ORG_CHART_MIN_AGENTS`, or Enterprise has
+   * at least two people (RM-215). Personal keeps the AI-only threshold. `'appliance'`
    * (WP-C, 2026-08) = the running gateway IS the DuDuClaw appliance image
    * — the overwhelming majority of installs are a plain desktop/server
    * gateway, so the 「裝置」 hardware-management page (`/device`) only earns a
@@ -66,7 +65,7 @@ export interface Gated {
    * reachable by URL — this is presentation, not access control (the real
    * gate is the gateway's own `require_appliance!()`, fail-closed).
    */
-  readonly requiresData?: 'forks' | 'org' | 'appliance' | 'protected';
+  readonly requiresData?: 'forks' | 'org' | 'appliance' | 'protected' | 'selfCreate';
   /**
    * Hidden while the operator has switched the named feature OFF in
    * `config.toml`. `'decision'` = `[decision] enabled = false`, which already
@@ -89,6 +88,8 @@ export const ORG_CHART_MIN_AGENTS = 3;
 /** Extra context needed to evaluate the finer-grained gates. All optional so
  *  existing call sites keep compiling; omitted facts fail closed. */
 export interface VisibilityContext {
+  /** Only an explicit true restores task entry points. */
+  readonly taskEntries?: boolean;
   readonly deptGroups?: ReadonlySet<GrantGroup>;
   /** True when the viewer holds at least one operator/owner agent binding. */
   readonly hasOperatorAccess?: boolean;
@@ -98,6 +99,8 @@ export interface VisibilityContext {
    *  disclosure gate (D6). Absent/undefined counts as 0 (fail-closed: hidden
    *  until proven otherwise), matching `forksExist`'s default-hidden posture. */
   readonly agentCount?: number;
+  /** Enterprise member headcount from users.me; absent stays hidden. */
+  readonly orgPeopleCount?: number | null;
   /** True when running inside the desktop app (Tauri). */
   readonly isDesktop?: boolean;
   /** True once a `device.status` probe confirms this gateway is the
@@ -112,6 +115,7 @@ export interface VisibilityContext {
   /** v1.81 F5: `system.status` reports protected-mode readiness evidence
    *  (`isolation_readiness.required`). Fail-closed: absent counts as false. */
   readonly protectedMode?: boolean;
+  readonly selfCreateAvailable?: boolean;
 }
 
 export function isVisible(
@@ -120,7 +124,8 @@ export function isVisible(
   isPersonal: boolean,
   ctx?: VisibilityContext,
 ): boolean {
-  if (item.to && !isTaskEntryVisible(item.to)) return false;
+  if (item.requiresData === 'selfCreate' && (isPersonal || !['employee', 'manager'].includes(userRole ?? '') || ctx?.selfCreateAvailable !== true)) return false;
+  if (item.to && !isTaskEntryVisible(item.to, ctx?.taskEntries)) return false;
   if (!hasMinRole(userRole, item.minRole)
       && !(item.orGrant && ctx?.deptGroups?.has(item.orGrant))) return false;
   if (isPersonal && item.enterprise) return false;
@@ -131,7 +136,8 @@ export function isVisible(
   if (item.operatorOnly && !ctx?.hasOperatorAccess) return false;
   // Progressive disclosure: hidden until the backing data exists.
   if (item.requiresData === 'forks' && !ctx?.forksExist) return false;
-  if (item.requiresData === 'org' && (ctx?.agentCount ?? 0) < ORG_CHART_MIN_AGENTS) return false;
+  if (item.requiresData === 'org' && !((ctx?.agentCount ?? 0) >= ORG_CHART_MIN_AGENTS
+    || (!isPersonal && (ctx?.orgPeopleCount ?? 0) >= 2))) return false;
   if (item.requiresData === 'appliance' && !ctx?.isAppliance) return false;
   if (item.requiresData === 'protected' && !ctx?.protectedMode) return false;
   // Operator kill switch — fail OPEN: only an explicit `false` hides the row.

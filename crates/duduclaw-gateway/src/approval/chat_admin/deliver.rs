@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::approval::{ApprovalBroker, ApprovalRecord, ApprovalStatus, ApprovalStore};
 use super::{card, config, receipts, chat_tier, Tier};
 
-pub(super) mod transport;
+pub(in crate::approval) mod transport;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -28,10 +28,10 @@ impl DeliveryResult {
 }
 
 #[derive(Clone)]
-pub(super) struct Target {
-    pub(super) user_id: String,
-    pub(super) proof: ChatApprovalProof,
-    pub(super) agent: Option<String>,
+pub(in crate::approval) struct Target {
+    pub(in crate::approval) user_id: String,
+    pub(in crate::approval) proof: ChatApprovalProof,
+    pub(in crate::approval) agent: Option<String>,
 }
 
 struct Plan {
@@ -162,7 +162,7 @@ fn prepare_for_user(home: &Path, rec: &ApprovalRecord, user_id: &str) -> Option<
 }
 
 #[async_trait::async_trait]
-pub(super) trait Sender: Sync {
+pub(in crate::approval) trait Sender: Sync {
     async fn supports(&self, target: &Target) -> bool;
     async fn send(&self, target: &Target, card: &card::ChatCard, approval_id: &str) -> Result<Option<crate::decision_card::PushedMessage>, ()>;
     async fn replace(&self, target: &Target, message: Option<&crate::decision_card::PushedMessage>) -> bool;
@@ -185,6 +185,7 @@ async fn run(home: &Path, store: &ApprovalStore, rec: &ApprovalRecord, plan: Pla
                     continue;
                 }
                 let receipt = receipts::Receipt {
+                    proof_id: None,
                     card_id: uuid::Uuid::new_v4().to_string(), approval_id: rec.id.as_str().into(),
                     purpose: "rm143".into(), user_id: target.user_id.clone(), channel: target.proof.channel.clone(),
                     account: target.proof.proof_account.clone(), principal: target.proof.channel_user_id.clone(),

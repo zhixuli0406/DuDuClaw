@@ -229,7 +229,7 @@ impl GvuLoop {
         relevant_mistakes: Vec<MistakeEntry>,
     ) -> GvuOutcome
     where
-        F: Fn(String) -> Fut,
+        F: Fn(crate::session_notice::PreparedPrompt) -> Fut,
         Fut: std::future::Future<Output = Result<String, String>>,
     {
         // Acquire per-agent lock
@@ -418,8 +418,8 @@ mod cooldown_tests {
     /// call so no round can commit anything.
     fn counting_llm(
         counter: Arc<AtomicUsize>,
-    ) -> impl Fn(String) -> std::future::Ready<Result<String, String>> {
-        move |_prompt: String| {
+    ) -> impl Fn(crate::session_notice::PreparedPrompt) -> std::future::Ready<Result<String, String>> {
+        move |_prompt: crate::session_notice::PreparedPrompt| {
             counter.fetch_add(1, Ordering::SeqCst);
             std::future::ready(Err::<String, String>("no creds (test)".to_string()))
         }

@@ -6,6 +6,33 @@
 import type { ChatArtifact, ChatArtifactType } from '@/components/console/artifact-types';
 import { browserWatchReturn } from '@/lib/browser-watch-return';
 
+/** Host-issued references only; card contents must be read through an authorized RPC. */
+export interface CardRef {
+  readonly kind: 'approval' | 'task';
+  readonly id: string;
+  readonly at: string;
+}
+
+/** Drop unknown kinds and malformed references; never retain content from the wire. */
+export function parseCardRef(raw: unknown): CardRef | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const { kind, id, at } = raw as Record<string, unknown>;
+  if (kind !== 'approval' && kind !== 'task') return;
+  if (typeof id !== 'string' || !id.trim() || id.length > 128) return;
+  if (typeof at !== 'string' || at.length > 64
+    || !/^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/.test(at)
+    || !Number.isFinite(Date.parse(at))) return;
+  return { kind, id, at };
+}
+
+/** Optional assistant_done list; invalid entries do not hide valid references. */
+export function parseCardRefs(raw: unknown): CardRef[] {
+  return Array.isArray(raw) ? raw.flatMap(value => {
+    const card = parseCardRef(value);
+    return card ? [card] : [];
+  }) : [];
+}
+
 export interface ComputerWatchRef { readonly agentId: string; readonly href: string }
 export function parseComputerWatch(raw: unknown): ComputerWatchRef | undefined {
   if (!raw || typeof raw !== 'object') return;
@@ -38,7 +65,9 @@ export const IN_TURN_FRAME_TYPES: ReadonlySet<string> = new Set([
   'step',
   'progress',
   'thinking',
+  'narration',
   'computer_watch',
+  'card',
 ]);
 
 /** Frame types tagged with the conversation nonce (`conv`) and dropped by the

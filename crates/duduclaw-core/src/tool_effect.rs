@@ -191,7 +191,7 @@ pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
         | "discovery_artifact" | "meeting_transcribe_status" | "admin_settings_read" => Read,
 
         // ── draft ───────────────────────────────────────────────────────
-        "gmail_create_draft" | "canvas_push" | "plan_start" | "skill_from_recording"
+        "goal_ask" | "gmail_create_draft" | "canvas_push" | "plan_start" | "skill_from_recording"
         | "synthesize_speech" | "meeting_transcribe" | "meeting_upload_link" => Draft,
 
         // ── send ────────────────────────────────────────────────────────
@@ -309,7 +309,7 @@ pub fn reads_private(tool_name: &str) -> Option<bool> {
         | "credential_declare" | "computer_workspace_write" | "create_agent" | "create_reminder" | "create_task"
         | "delete_cron_task" | "desktop_record_start" | "desktop_record_stop"
         | "discovery_cancel" | "docs_append" | "docs_create" | "docs_replace_text" | "sheets_create" | "sheets_update" | "drive_create_file" | "drive_copy_file" | "drive_update_file" | "drive_move_file" | "drive_trash_file" | "docs_insert_text" | "docs_format" | "sheets_add_sheet" | "sheets_add_note" | "calendar_update_event" | "evolution_toggle" | "github_issue_comment"
-        | "gmail_create_draft" | "goals_create" | "gtasks_complete" | "gtasks_create"
+        | "goal_ask" | "gmail_create_draft" | "goals_create" | "gtasks_complete" | "gtasks_create"
         | "knowledge_add_source" | "llamafile_start" | "llamafile_stop" | "mail_send" | "odoo_message_send"
         | "memory_alias_add" | "memory_invalidate_by_origin" | "memory_store" | "model_download"
         | "model_load" | "model_search" | "model_unload" | "notion_page_append"
@@ -451,7 +451,7 @@ pub fn egress_capable(tool_name: &str) -> Option<bool> {
         | "desktop_record_stop" | "diff_branches" | "discovery_artifact" | "discovery_cancel"
         | "discovery_catalog" | "discovery_list" | "discovery_tree" | "evolution_status"
         | "evolution_toggle" | "execute_program" | "file_read" | "fork_cost" | "fork_run"
-        | "github_status" | "goals_create" | "goals_list" | "google_status" | "gtasks_lists"
+        | "goal_ask" | "github_status" | "goals_create" | "goals_list" | "google_status" | "gtasks_lists"
         | "hardware_info" | "identity_resolve" | "inference_mode" | "inference_status"
         | "inspect_branches" | "knowledge_get_passage" | "knowledge_list_collections"
         | "knowledge_search" | "list_agents" | "list_cron_tasks" | "list_reminders"
@@ -508,7 +508,7 @@ pub fn effect_of_native(tool_name: &str) -> Option<ToolEffect> {
         "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" => Read,
         "TodoWrite" => Draft,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => Modify,
-        "Bash" | "Task" | "Agent" => Admin,
+        "Bash" | "PowerShell" | "Task" | "Agent" => Admin,
         _ => return None,
     })
 }
@@ -527,6 +527,7 @@ pub const CLAUDE_CLI_BUILTIN_TOOLS: &[&str] = &[
     "MultiEdit",
     "NotebookEdit",
     "Bash",
+    "PowerShell",
     "BashOutput",
     "KillShell",
     "Task",
@@ -1060,6 +1061,22 @@ pub const EXPLORE_LANE_BUILTIN_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFe
 #[cfg(test)]
 mod tests {
     #[test]
+    fn goal_ask_is_a_private_free_draft_with_closed_scope() {
+        use super::*;
+        assert_eq!(effect_of_builtin("goal_ask"), Some(ToolEffect::Draft));
+        assert_eq!(reads_private("goal_ask"), Some(false));
+        // The integration registry already includes goal_ask; do not register it twice.
+        assert_eq!(crate::mcp_tool_defs::tools().count(), 287);
+        assert_eq!(crate::mcp_tool_defs::tools().filter(|tool| tool.name == "goal_ask").count(), 1);
+        assert!(ProcessLane::Explore.permits(ToolEffect::Draft));
+        assert!(!ProcessLane::Invalid.permits(ToolEffect::Draft));
+        assert_eq!(crate::mcp_tool_scope::tool_requires_scope("goal_ask"), Some(crate::mcp_tool_scope::Scope::Admin));
+        let schema = crate::mcp_tool_defs::build_tool_schema(crate::mcp_tool_defs::tools().find(|t| t.name == "goal_ask").unwrap());
+        assert_eq!(schema["inputSchema"]["properties"]["options"]["items"]["maxLength"], 60);
+        assert_eq!(schema["inputSchema"]["additionalProperties"], false);
+    }
+
+    #[test]
     fn egress_shared_wiki_reclassification_only_narrows_action_rules() {
         for (blocked, allowed) in [("modify", "publish"), ("publish", "modify")] {
             let rules: ActionRules = serde_json::from_value(serde_json::json!([
@@ -1183,6 +1200,7 @@ mod tests {
         assert_eq!(effect_of_cli_builtin("TodoWrite"), ToolEffect::Draft);
         assert_eq!(effect_of_cli_builtin("MultiEdit"), ToolEffect::Modify);
         assert_eq!(effect_of_cli_builtin("Bash"), ToolEffect::Admin);
+        assert_eq!(effect_of_cli_builtin("PowerShell"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("Task"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("Agent"), ToolEffect::Admin);
         assert_eq!(effect_of_cli_builtin("SomethingNew"), ToolEffect::Admin);

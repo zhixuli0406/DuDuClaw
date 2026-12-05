@@ -128,6 +128,8 @@ Two gates, both required: `Scope::DbRead` (`db:read` — the twenty-third MCP sc
 
 Row values map deliberately, not by whatever the driver happens to decode: booleans stay booleans; integers and floats become JSON numbers; `NUMERIC`/`DECIMAL` becomes a **string** (a float would round money); timestamps become ISO-8601 strings; `bytea`/`BLOB` becomes base64; JSON columns come back parsed rather than double-encoded. A type nothing here knows how to decode becomes the honest placeholder `"<unsupported type: NAME>"` rather than being guessed at or silently dropped — a dropped key would make a redaction rule targeting that column match nothing without anyone knowing.
 
+SQLite queries, including diagnostic snapshots, limit each TEXT/BLOB and SQLite-encoded row to 1 MiB, SQL text to 64 KiB, columns to 128, expression depth to 64 and function arguments to 32. Each query result has a 4 MiB budget that includes column names, JSON escaping, base64 expansion and conservative per-row/value overhead. Cells are checked before conversion, and exceeding a byte budget returns an error for the entire query. Existing row caps (with `truncated`) and timeouts still apply.
+
 A pool is opened fresh per call rather than cached, so a rotated credential or an edited `[db_sources.…]` block takes effect on the very next call, not after a restart.
 
 ### The built-in `duduclaw_db` registry source
@@ -199,6 +201,45 @@ Each rule carries a **data-type name** you type yourself (`員工編號`, `Emplo
 
 Every rule also has an **enabled** flag, so a rule can be parked without being deleted. `enabled` is a new field on the rule spec itself and applies to *every* rule kind — a `regex`, `keyword`, `identity`, `json_path` or `db_field` rule with `enabled = false` is skipped at engine compile time, not filtered at match time. Absent means `true`, so nothing you already have changes.
 
+### Regex value spans and validation
+
+In a TOML regex rule, `(?P<v>...)` selects the value to replace and store. Without `v`, the whole match is used, including any consumed boundary characters; unnamed groups keep the old behavior. If `v` exists but does not participate or is empty, that match is skipped.
+
+`boundary = "none"` (default), `"digit"`, or `"alnum"` checks the characters immediately before and after the selected value. `digit` rejects adjacent ASCII digits; `alnum` rejects adjacent ASCII letters or digits. Chinese characters and punctuation are allowed. `checksum = "none"` (default) or `"luhn"` enables Luhn validation of the selected value, ignoring whitespace and hyphens. Unknown option values reject the configuration. These options apply to regex rules; existing rules keep their behavior when the options are omitted.
+
+Regex rules that can match an empty string are rejected at load time. Scans move forward, with bounded retries only for short overlapping candidates. A shared per-payload work and match budget withholds the entire payload on exhaustion.
+
+```toml
+[rules.business_id]
+type = "regex"
+category = "TW_BIZ_ID"
+pattern = '統編(?P<v>[0-9]{8})'
+boundary = "digit"
+checksum = "none"
+```
+
+This replaces only `12345678` in `統編12345678。`, preserving the label and punctuation.
+
+The built-in `taiwan_strict` profile (1.1.0) covers Taiwan mobile numbers with `0`, `886`, or `+886` prefixes, including optional spaces or hyphens; landlines with domestic or international prefixes, including `(02)2345-6789` and `（02）2345-6789`; national IDs; eight-digit business IDs; twelve-digit NHI card numbers; sixteen-digit credit cards that pass Luhn validation; and ASCII email addresses, including subdomains. IDs, numbers, and emails can touch Chinese text without consuming the label or punctuation. Mobile matches take precedence over overlapping NHI matches, so `+886912345678` is captured in full as `TW_MOBILE`.
+
+`taiwan_minimal` (1.1.0) uses the same national-ID and credit-card rules. Both profiles reject national IDs adjacent to ASCII letters or digits, and numeric rules reject values embedded in longer ASCII digit strings. These are pattern checks: business IDs and NHI numbers have no checksum validation, and ordinary numbers with exactly those shapes can still match.
+
+### Common field names and structured results
+
+The optional `field_names_tw` profile redacts values by their JSON field name, including numeric values. Add it to the active profile list, for example `profiles = ["taiwan_strict", "field_names_tw"]`. It is disabled by default.
+
+| Category | Exact field names |
+|---|---|
+| `TW_MOBILE` | `phone`, `mobile`, `cell`, `tel`, `telephone`, `手機`, `電話`, `行動電話` |
+| `EMAIL` | `email`, `e_mail`, `mail`, `信箱`, `電子郵件` |
+| `TW_ID` | `id_number`, `national_id`, `身分證`, `身分證字號` |
+
+Keys are compared in full after folding ASCII case: `Mobile` matches `mobile`; `mobile_number` does not. Spaces and punctuation remain significant. A matched scalar becomes a token; arrays and objects retain their shape while their non-empty scalar values are tokenised. Nulls and empty strings stay unchanged. Custom rules use `type = "field_name"` with `names = ["customer_phone"]` and a `category`; a rule accepts 1–64 non-empty names, each at most 512 bytes.
+
+The rules cover native JSON, JSON embedded in text, and MCP `structuredContent`. The latter is also treated as a separate record root for `db_field` and `json_path` rules, so the same record in text and structured output receives the same protection without consuming the MCP envelope. Existing source/category filters still apply. Tokens use the same category normalisation and consistency settings as text rules; cross-conversation consistency remains opt-in.
+
+Structured inputs have a 4 MiB budget for keys, strings and node overhead, and must stay below 64 levels of nesting. Embedded JSON has the same limits, with at most 64 decoding layers. Exceeding a limit fails redaction and withholds the result instead of forwarding unprocessed fields.
+
 ### Where they live
 
 Custom rules are a **profile file**, not inline `[redaction.rules.*]` entries — the operator's mental model is "one more rule set", and profile files already show up in the profile list you tick:
@@ -268,6 +309,53 @@ The wizard's last step runs the rule you just built against a sample — **befor
 - **`draft_rules`** — an array of `{ id, label?, category, kind, keywords?, pattern? }`, validated by the very same code that validates an upsert (so a preview can never pass something the save would reject). They are compiled into a candidate rule set **for that one call**, layered on top of the live config's inline rules so a draft sharing an id with an existing rule shadows it — which is what previewing an *edit* means. Nothing is written anywhere: the candidate pipeline is dropped when the call returns, and the saved rule set is untouched.
 
 Hits produced by a draft carry the draft's own `id` as `rule_id`, so the UI can count "this rule · N hits". Everything else — built-in profiles, field rules — reports exactly as it did before. An invalid draft is an error for the whole call, never a partial run: a preview that quietly dropped a rule would report coverage the saved rule set is not going to deliver.
+
+### Consistent tokens across conversations
+
+Built-in categories still use a separate token domain for each conversation by default. An administrator can opt individual categories into cross-conversation tokens through `redaction.consistency.set`; the default scope is `employee`, so different AI employees still receive different tokens. Existing rules with `cross_session_stable = true` retain that behavior. The effective setting is the rule's flag **or** membership in `consistency.categories`.
+
+`redaction.consistency.get` returns `consistency`, `effective_scope`, the current config `hash`, and a `risk_notice`. The set operation replaces the policy with `{ expected_hash, step_up_csrf, scope: "employee" | "organization", categories: [...], acknowledge_risk?: string }`. Category IDs must match `[A-Z0-9_]{1,32}`, with at most 32 entries. Every organization-scoped save requires `acknowledge_risk` to exactly match the `risk_notice` returned by get (a boolean or generic acknowledgment is refused); the server records the authenticated administrator's ID and an RFC3339 timestamp in `organization_ack`. Callers cannot supply that record. The raw editor, `system.update_config`, `redaction.update`, and generic config commits refuse changes to this section. The dashboard uses this dedicated operation. The dedicated writer checks the original hash under the config lock and rechecks the live Admin identity. `log_action` records `consistency_changed` with `by`, `before` and `after` before publication; an audit failure prevents the write. This authorization record does not prove publication: `redaction_consistency_changed` in the security audit confirms success.
+
+Organization scope lets employees correlate the same data and restore shared tokens when their existing restore permissions allow it. Its token root is `<home>/redaction/org/token.key` (0600 on Unix), separate from employee encryption roots. Runtime loading fails if this key is missing or invalid. Missing or malformed acknowledgment narrows the requested scope to employee and emits `consistency_scope_unacknowledged` once per process. These settings govern newly minted tokens; existing vault entries keep their stored scope until expiry. Switching from organization scope back to employee scope does not retroactively unlink existing organization-scoped rows or revoke their cross-employee correlation/restoration. Those rows retain their stored scope until their TTL expires.
+
+Text and field rules produce the same token when both are stable and their category and normalized value match. Email normalization lowercases only the domain and preserves local-part case: `Admin@corp.example` and `admin@corp.example` receive different tokens. The vault retains the first original text. If another original (including a formatting variant) maps to the same token within its restore scope, it marks the mapping ambiguous and refuses restoration with `[ambiguous redaction token: restore refused]`. Later writes and key rotation do not clear that marker.
+
+Every consistency change requires a session-bound password and MFA step-up proof in `step_up_csrf`, just like key rotation. The dashboard asks for verification before saving; the server reloads and verifies the proof under the config lock and again before commit. Expired, revoked, mismatched or missing proofs prevent the change.
+
+The vault and employee roots initialize only on first use. Durable first-use markers, stored generation metadata and retained keys prevent a lost artifact from being treated as a new installation. If a previously used key or vault is missing or unreadable, redaction stops: an administrator must restore the vault and matching keys from backup and check file permissions. Do not delete the first-use markers to bypass recovery. Schema v4 retains legacy rows with empty AAD (`aead_version = 0`); new rows authenticate their token, employee, session, category, rule, restore scope, cross-session flag, key generation, token scope and ambiguity flag. Employee key rotation upgrades its rows to AAD version 1 in one transaction.
+
+### Originals in chat history
+
+When you reopen your own conversation in the dashboard, redaction tokens in message text are restored to their original values. Ownership comes from the conversation's stored user ID, not an AI employee's access level. For a verified messaging-app private conversation, restoration applies only to messages within your binding's readable period. Other readers, including administrators viewing someone else's conversation, see `〔已遮蔽·CATEGORY〕` instead.
+
+Restoration requires a current identity and ownership check, available redaction state, keys and vault, and a successful audit write. Unavailable, expired, ambiguous or out-of-scope mappings stay masked. Employee and organization token scopes still apply. Each restored occurrence records `RestoreOk` with `target = "history"`, without the original value. This affects only dashboard message display: process timelines, exports, API-key reads and model context do not gain restored values, and stored history is unchanged.
+
+### User-supplied query values
+
+`restore_args = "user_supplied"` lets read-only queries use values the user typed in this conversation while the model sees only tokens. It is off by default; the setting UI is not included yet. Use the Admin-only `redaction.update` RPC to configure the tool:
+
+```json
+{"tool_egress":{"db_select":{"restore_args":"user_supplied","restore_form":"original","audit_reveal":false}}}
+```
+
+The RPC accepts only fixed allowlist tools for this mode and validates `restore_form` (`original` by default or `normalized`). Unknown modes, forms, fields and wrong types are refused. The raw editor can preserve these settings, but cannot enable, change or delete them; use `redaction.update`.
+
+Every token-bearing call must pass all six checks. Any failure refuses the entire call:
+
+1. The exact native name is `db_select`, `db_query`, `odoo_search`, `odoo_partner_search`, `odoo_crm_leads`, `odoo_sale_orders`, or `odoo_invoice_list`, and its effect is `Read`. Aliases, wildcard settings and third-party names such as `<server>.<tool>` are refused for this mode.
+2. Native dispatch has a real conversation ID. Missing or blank IDs and the fallback `mcp-session` are refused. MCP proxies and openai-compat interceptors never enable this mode.
+3. Every token has a live vault mapping and a live `user_supplied` record for this employee, this conversation incarnation, and the same host-verified principal that supplied the input. Web chat uses the authenticated dashboard user; messaging channels use the verified sender identity (a bound user ID or a channel-scoped keyed digest). Legacy rows without these bindings cannot restore. Only redacted user-channel input creates provenance; DB results and pasted tokens do not. Stable tokens cannot widen the conversation or employee boundary.
+4. The exact principal/incarnation match is required even for `Owner` scope. Other scopes still require the caller to satisfy their existing `AnyScope` / `AllScopes` checks.
+5. `restore_form` selects the vault's original spelling (default) or its category-normalized value. Unknown forms fail configuration parsing.
+6. Each restored token is recorded in `user_supplied_restore` with employee, conversation, tool, category, token and form, never plaintext. This is required even with `audit_reveal = false`; an unavailable sink or failed audit write refuses the call.
+
+Gates evaluate tokenized arguments. Human approvals for these query tools store a value-free argument structure and a digest of the exact tokenized arguments; changing any argument requires a new approval. Approval displays mask vault handles for every viewer, including admins. A persisted execution binding whose payload would change under masking is refused rather than rewritten. After the final checks, the dispatcher revalidates the live turn, policy and encrypted mapping receipt, then creates a separate execution copy with originals. Query audit records retain structure and counts only.
+
+Dashboard/RPC memory, wiki (including shared wiki), and cross-source searches exclude whole vault-token spans before matching, ranking, and limiting results. Memory search matches visible lexical terms and ranks by recency/importance, without raw FTS or graph ranking. Memory search uses a trigram index built only from masked, lowercased text. One- and two-character terms filter the stored masked text directly; every candidate is rechecked before ranking, with no candidate cap. Token-only matches cannot crowd out visible results or affect totals. Existing memories are indexed in batches on opening; an incomplete or failed index produces an error instead of partial results. Wiki search retains its masked scan. Conversation-scoped MCP memory search follows the same rule because explicitly stored/imported memories may originate from other people; employee-only search retains its existing behavior. Finetune SFT and preference JSONL recursively mask vault handles in all string fields, including system instructions, before credential masking and final serialization.
+
+Valid vault tokens inside malformed wrappers are masked too; their category and hash are excluded from search projections. Existing masked indexes are reprojected on upgrade.
+
+Vault schema v5 preserves mappings and legacy provenance while adding principal/incarnation bindings. Provenance and its mapping are written atomically with the same expiry. DB-only tokens are refused with “查詢只能使用使用者在這段對話中提供的值”, never silently passed through as query literals. A DB-returned value qualifies only if the user also supplied that value in this conversation. Invalid tool settings fail configuration validation. The existing `restore_args = true` retains its scope checks and does not gain this exception.
 
 ### RPCs
 
@@ -477,8 +565,12 @@ All four sit behind the same admin gate as the rest of `redaction.*`.
 4. **Prove it fires** — either paste a sample through the dashboard's 試跑 button (tool `db_select`, args `{"table": "customers"}`), or from a shell:
 
    ```bash
-   duduclaw redaction verify sample.json --tool db_select --arg table=customers
+   duduclaw redaction verify --file sample.json --tool db_select --arg table=customers
    ```
+
+   Add `--as-deployed` to check the deployed `config.toml [redaction]` source settings: disabled sources and the master switch stay disabled, and no fallback profile is added. Without the flag, verification keeps forcing both `user_input` and `tool_results` on and uses `general` when no profile is configured. `--profile` still explicitly overrides the profile. Text/CSV samples use `user_input`; JSON samples use `tool_results`.
+
+   The report shows the effective token scope: `employee` (per AI employee) or `organization` (company-wide, only after valid confirmation). This scope applies to tokens configured for cross-conversation consistency; other tokens remain session-scoped. JSON samples may contain a complete MCP result with `content` and/or `structuredContent`; the envelope is preserved and field rules apply to the structured records. Bare JSON records continue to use the JSON-in-text path.
 
    The report lists every hit's JSON pointer, rule id, masked-but-visible original (`王**`), token, category, and a round-trip restore check — the same evidence format used everywhere else in the redaction pipeline.
 
@@ -503,6 +595,18 @@ A channel attachment needs no `db_sources` grant and no connection string — th
 
 ---
 
+## Outbound notices saved in conversation history
+
+| Source key | Default | Protection |
+|---|---|---|
+| `[redaction.sources] outbound_notice` | `"on"` | Selects re-redaction for delivered notice text before it enters conversation history. |
+
+This setting defines how delivered notice text should be handled when it is written to conversation history. The text sent to a chat app may already have been restored for the user; when re-redaction is applied, it uses the landing conversation owner's rules and stores token mappings under that owner and conversation. The sending AI employee is the source for the redaction audit.
+
+With `on`, the intended failure behavior is to save only `[通知內容未載入：去識別化處理失敗，原文已依安全設定擋下]`, never use plaintext as a fallback. When redaction is disabled, the original text is retained, as with ordinary channel replies. `off`, `inherit`, and `selective` pass notice text through unchanged (`selective` only filters system prompts); unknown modes are rejected by the existing config parser. Category filters use the existing source-setting format.
+
+Change this source in the raw configuration editor. `[channels] record_outbound_notices = false` disables new notice records without deleting existing records or their quote mappings. See [Dashboard settings](../guides/dashboard-settings.md#outbound-notice-recording).
+
 ## Boundaries
 
 - **Three gaps remain, honestly enumerated.** HTTP/SSE MCP servers (no child process to wrap; a warning is logged). The codex runtimes — their own MCP registration doesn't route through the proxy at all. And the local-inference tool loop (`local_llm.rs`) — a locally-hosted model's tool calls reach neither the proxy nor the `ToolInterceptor`. Channel replies (fresh spawn and one-shot PTY) and dispatch / cron / heartbeat / goal-loop turns are covered; these three are not. (A fourth gap, the PTY session pool, disappeared when that pool was removed in 2026-09.)
@@ -519,3 +623,39 @@ A channel attachment needs no `db_sources` grant and no connection string — th
 ## The takeaway
 
 `db_field` used to mean "Odoo, and only Odoo." It now means "any table this agent is allowed to see through any tool" — a customer's own MCP server (redacted at arm's length, through a proxy), or a database DuDuClaw connects to itself (redacted at the source, through its own MCP tools). Both routes land in the same registry, the same dashboard card, and the same `source =` field on a rule, so an operator writes the masking policy once and doesn't need to know or care which route the data actually took to get there.
+
+## Structured result limits
+
+With structured tool-result redaction enabled, each result and parsed embedded JSON is limited to a 4 MiB inspection budget, counting UTF-8 string/key bytes plus 16 bytes per JSON node. Depth must stay below `MAX_PATH_DEPTH = 64` (root depth 0; depths 0–63 are accepted). Exceeding either limit fails closed: the MCP proxy and direct API interceptor replace the entire result with `[redaction failed — value withheld]`. They do not pass through raw or partially redacted data. Preview/verification calls return an error, and transcript storage refuses to save the result. Reduce the query size or nesting and retry.
+
+## Model-bound checks
+
+With redaction enabled, the gateway checks the final text after redaction for user messages, system prompts and scheduled context, and checks direct API/local-model tool results. It still checks sources whose redaction toggle is off. Remaining rule matches are audited by default; a canary match withholds the entire tool result. Canary hits in user input, system/scheduled context, sub-agent replies or outbound notices are withheld locally with a fixed placeholder and metadata audit; they do not create a global incident or banner. Errors reading canaries, detecting content or writing the check audit also refuse delivery.
+
+Administrators can manage up to 50 invented canary values through `redaction.canaries.list {}` and `redaction.canaries.set { values: [...] }`. Each value must contain 4–128 Unicode characters. Use nonexistent data, such as an address at `mail.invalid`. Values are stored in `<home>/redaction/canaries.toml`; changes apply on the next check. Values are write-only: the Admin-only list returns `{ count, ids }`, where each ID is a full SHA-256 digest, with no original value or prefix. Replace the complete list through `set`; an empty list clears it. Audit records contain counts and administrator identity, never canary values or payloads.
+
+`redaction.model_checks.summary {}` returns `last_24_hours`, `last_7_days`, the latest 50 metadata events (`recent`) and `banner`. Each window counts checked payloads, payloads with residual matches, payloads with canary matches, and unredacted tool results. Counts cover the retained current and rotated audit files (`coverage = "retained_audit_files"`); they cannot recover events already removed by retention. The persistent canary banner survives audit rotation. An administrator clears it with `redaction.canaries.acknowledge { incident_id }`, using the current `banner.incident_id`; a newer incident invalidates an older acknowledgment. Acknowledgments are audited. These RPCs require a live Admin identity; they are backend support for the separately delivered dashboard card.
+
+`[redaction] residual_action = "audit"` and `canary_action = "withhold"` are the defaults; either accepts only `audit` or `withhold`. Choosing `audit` for canaries permits tool-result delivery while keeping audit and banner warnings; non-tool sources still withhold locally. Only tool-result hits create the global banner. Third-party MCP JSON-RPC errors are checked as complete objects and any canary hit or check failure replaces the entire error with a fixed code and generic message. These checks do not inspect Claude CLI built-in tool outputs such as Read, Bash or WebFetch. A clean summary proves only what the gateway inspected, not all content sent by an external CLI. Use a deployment leak test for actual captured requests when available.
+
+### Verify actual model requests
+
+Sign in as an Admin and open **Settings → Advanced → Redaction → Run leak test** (`/app/system/settings/advanced#redaction`). Enter an employee ID, one read-only tool (`db_select`, `db_query`, `csv_read` or `xlsx_read`), one `KEY=VALUE` argument per line, and optional user text. For example, choose `db_select` and enter `source=crm`, `table=candidates` and `limit=2` on separate lines. JSON values are parsed; other values remain strings. Duplicate keys are rejected. Confirm the displayed inputs, then complete password and authenticator-code verification.
+
+The dashboard calls `redaction.leak_test.run` with `{ agent, tool, args: string[], user_text?: string, keep: boolean, step_up_csrf: number[32] }`. It requires a verified dashboard session, current active Admin status and a session/credential-epoch-bound password + TOTP proof no older than five minutes. The gateway rechecks authorization after scheduling, immediately before execution. Member keys, agent tokens, legacy Admin tokens and unauthenticated callers cannot run it. The namespace belongs to the gateway; extensions cannot replace its handler. The unreleased `duduclaw redaction leak-test` command and its operator-CLI approval route have been removed.
+
+At admission, after scheduling, before each source read, after the read and before returning or saving results, the gateway reads live Admin and Personal ownership evidence. Only Shared employees or Personal employees owned by the caller are allowed; another owner, unreadable ownership, or a mid-run ownership change is refused. This diagnostic has no break-glass exception.
+
+The gateway runs the harness in process; it never launches the CLI. It loads deployed redaction rules, canaries, database/file settings and the selected employee's grants into memory. No temporary home is created. Original mappings, ephemeral keys and captured model requests stay in memory, with an in-memory SQLite vault and memory-only SQLite temporary storage. A loopback-only fake OpenAI-compatible model calls the selected tool once and echoes its tokens. The test uses the production model-request serializer, tool loop, source redaction, tool interceptor and reply restoration, with gateway-owned read-only database and bounded file-reader adapters. No CLI callback is registered. This tests that isolated tool loop, not the complete WebChat routing/transport or external channels. The model transport ignores proxy environment variables and refuses redirects. Each fixture requires a random bearer credential held only in memory; unrelated loopback requests are refused before capture. No real model, provider credential, deployment vault or original SOUL is used.
+
+Each local source is opened once, checked using the opened handle's identity and real path, and consumed through that same handle. Configured file roots that contain the deployment home or sit inside it are refused, even for a database test. Handle-path verification currently supports Linux and macOS; other platforms fail closed. SQLite diagnostics read a bounded snapshot (at most 64 MiB) from the verified handle into a read-only in-memory connection, preserving table grants, query restrictions and row/time limits. Use a quiescent SQLite database in rollback-journal mode: WAL-mode headers or any `-wal`, `-shm`, or `-journal` sidecar are refused.
+
+A planted phone number and email are appended to the user text, so disabled input protection or missing matching rules fails the checks. Prepare suitable test rows in the configured data source. Disabled global/employee protection, `secret://`, encrypted DSNs, missing rule resources, and local file/SQLite sources inside the deployment home are refused. Unix hard-linked local sources are also refused. Local paths must be absolute; SQLite URI options are not accepted. File tests use the bounded isolated table parser and fail if that service is unavailable. Scoped/approval/irreversible tool policies are conservatively refused; the test cannot grant extra capabilities or inherit environment-based restore scopes.
+
+Only one run is admitted at a time. The harness has a 120-second deadline and the RPC stops waiting after 125 seconds; a still-blocked filesystem worker retains the single-run permit until it actually exits. The gateway audits who requested the test, when, completion and the fixed result summary, never request bodies, queries or user text.
+
+The result contains `schema_version`, `passed`, `requests`, `mappings`, and four boolean `checks`: `canaries_absent`, `originals_absent`, `residuals_absent`, `reply_restored`. The test scans the captured requests for every configured canary, originals from the in-memory vault, planted values and residual rule matches outside tokens, and verifies exact reply restoration. Missing requests or tool tokens fail. Setup/transport/cleanup failures return a fixed error, never sensitive diagnostics.
+
+**Keep the summary** saves only completed checks (including a negative check result), after a final authority check. Setup failures and revoked runs save nothing. It writes only a gateway-named `<home>/redaction-leak-summaries/<uuid>.summary.json`. Callers cannot select an output path. Captured requests, arguments, user text and tokens never appear in that file or the dashboard result. Retained summaries are 0600 on Unix. The harness does not create temporary files containing originals, mappings, keys or requests; memory is released when the run ends. This does not protect against OS swap, core dumps or an actor able to inspect gateway process memory.
+
+`verify`, dashboard dry run and `verify --as-deployed` still serve sample redaction checks. This leak test provides evidence only for the selected isolated tool turn; it does not prove protection for all future data, CLI built-in tools or external channel display.

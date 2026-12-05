@@ -55,7 +55,7 @@ struct MeasuredRuntime {
 impl AgentRuntime for MeasuredRuntime {
     fn name(&self) -> &str { if self.partial { "codex" } else { "claude" } }
     async fn is_available(&self) -> bool { panic!("fixture must never discover a CLI") }
-    async fn execute(&self, _: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+    async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(RuntimeResponse {
             partial_timeout_secs: self.partial.then_some(37), content: "PASS".into(),

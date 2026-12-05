@@ -48,6 +48,8 @@ pub struct Session {
 
 /// A single message within a session.
 pub struct SessionMessage {
+    /// Provenance from the database row, never inferred from message content.
+    pub trusted_notice: bool,
     pub role: String,
     pub content: String,
     pub tokens: u32,
@@ -63,12 +65,29 @@ pub(crate) struct SessionHistorySnapshot {
     pub message_ids: Vec<i64>,
 }
 
+/// Gateway-written reference only. Content is always resolved under current ACLs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredCardRef {
+    pub kind: crate::webchat::CardKind,
+    pub id: String,
+}
+
+impl StoredCardRef {
+    pub(crate) fn valid(&self) -> bool {
+        !self.id.trim().is_empty() && self.id.len() <= 128 && !self.id.chars().any(char::is_control)
+    }
+}
+
 /// Display-only WebChat row. Never use this type to build model context.
 pub(crate) struct WebChatHistoryMessage {
     pub id: i64,
     pub message: SessionMessage,
     pub notice_kind: Option<String>,
     pub client_msg_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub card_ref: Option<StoredCardRef>,
+    pub process_json: Option<String>,
 }
 
 /// One row of `list_title_candidates` — a session the background auto-titler
@@ -392,6 +411,9 @@ impl SessionManager {
         // final delivery fence may publish them; ordinary restore cannot.
         let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN delivery_pending INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN client_msg_id TEXT", []);
+        // Host-only card references share one column across notifications and turns.
+        let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN turn_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN card_ref TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN lineage INTEGER NOT NULL DEFAULT 1",
             [],
@@ -408,6 +430,22 @@ impl SessionManager {
         // when the title was last generated so the titler can refresh it after
         // the conversation moves on.
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN continued_from TEXT", []);
+        // A channel clear rekeys its old conversation; a later conversation
+        // may reuse that raw id. Keep backlinks on the original row and drop
+        // them on hard deletion, including bulk erasure paths.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_continued_from
+                 ON sessions(continued_from) WHERE continued_from IS NOT NULL;
+             CREATE TRIGGER IF NOT EXISTS sessions_continued_from_rekey
+                 AFTER UPDATE OF id ON sessions WHEN OLD.id != NEW.id BEGIN
+                 UPDATE sessions SET continued_from=NEW.id WHERE continued_from=OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS sessions_continued_from_delete
+                 AFTER DELETE ON sessions BEGIN
+                 UPDATE sessions SET continued_from=NULL WHERE continued_from=OLD.id;
+             END;"
+        ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN titled_through_turn INTEGER NOT NULL DEFAULT 0",
             [],
@@ -447,9 +485,41 @@ impl SessionManager {
         // goals (`recipient_guard::origin`); jobs store only the opaque id.
         crate::recipient_guard::origin::migrate(conn)
             .map_err(|e| DuDuClawError::Gateway(format!("origin proof table: {e}")))?;
+        crate::conversation_ledger::migrate_goal_receipts(conn)
+            .map_err(|e| DuDuClawError::Gateway(format!("goal notice receipts: {e}")))?;
         Self::migrate_legacy_user_clears(conn)?;
         Self::repair_summary_bookmarks(conn)?;
         Self::sweep_webchat_cancellations(conn, WEBCHAT_CANCEL_RETENTION_DAYS)?;
+
+        // M87-S1 / 165-P2: nullable receipt metadata, appended after existing
+        // migrations. Old binaries can still read/write the original columns;
+        // their rows have NULL metadata and cannot resolve quoted content.
+        let receipt_migration = rusqlite::Transaction::new_unchecked(
+            conn, rusqlite::TransactionBehavior::Immediate,
+        ).map_err(|e| DuDuClawError::Gateway(format!("M87-S1 begin: {e}")))?;
+        let receipt_columns = {
+            let mut stmt = receipt_migration.prepare("PRAGMA table_info(message_session_map)")
+                .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 columns: {e}")))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 columns: {e}")))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 columns: {e}")))?
+        };
+        for (name, sql) in [
+            ("session_message_id", "ALTER TABLE message_session_map ADD COLUMN session_message_id INTEGER"),
+            ("direction", "ALTER TABLE message_session_map ADD COLUMN direction TEXT"),
+            ("conversation", "ALTER TABLE message_session_map ADD COLUMN conversation TEXT"),
+        ] {
+            if !receipt_columns.iter().any(|column| column == name) {
+                receipt_migration.execute(sql, [])
+                    .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 add {name}: {e}")))?;
+            }
+        }
+        receipt_migration.commit()
+            .map_err(|e| DuDuClawError::Gateway(format!("M87-S1 commit: {e}")))?;
+
+        // M87-S3 (174-P8)
+        let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN process_json TEXT NULL", []);
 
         Ok(())
     }
@@ -803,6 +873,46 @@ impl SessionManager {
         .await
     }
 
+    /// Create a continuation and its first notice atomically. The caller's
+    /// final authority/source fence and mandatory audit run before commit;
+    /// every failure rolls back both rows. Never writes the source session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_continued_session(
+        &self, session_id: &str, agent: &str, user: &str, source: &str, content: &str,
+        users: &duduclaw_auth::UserDb, generation: u64,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> std::result::Result<(), String> + Send,
+    ) -> std::result::Result<(), String> {
+        let mut conn = self.acquire().await;
+        let deadline = std::time::Instant::now() + duduclaw_auth::ACL_DELIVERY_WAIT;
+        let result = users.with_acl_generation(generation, || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { return Err("history authority changed; refresh".into()); }
+            conn.busy_timeout(duduclaw_auth::busy_timeout_at_least(remaining))
+                .map_err(|_| "session not found")?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| "session not found")?;
+            crate::isolation_label_stores::check_label_writable_at(&tx, agent)?;
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [session_id], |r| r.get(0)).map_err(|_| "session not found")?;
+            if exists { return Err("session not found".into()); }
+            let now = chrono::Utc::now().to_rfc3339();
+            crate::session_origin::store::insert_or_stamp(&tx, session_id, agent,
+                &crate::session_origin::SessionOrigin::webchat_user(user), false, &now)
+                .map_err(|_| "session not found")?;
+            let tokens = content.chars().count().div_ceil(4) as u32;
+            tx.execute("UPDATE sessions SET continued_from=?2,total_tokens=?3 WHERE id=?1",
+                params![session_id, source, tokens]).map_err(|_| "session not found")?;
+            tx.execute("INSERT INTO session_messages(session_id,role,content,tokens,timestamp,hidden,notice_kind) VALUES (?1,'assistant',?2,?3,?4,0,?5)",
+                params![session_id, content, tokens, now, crate::session_notice::NoticeKind::ContinuedFrom.as_str()])
+                .map_err(|_| "session not found")?;
+            commit(tx)
+        }).map_err(|_| "history authority changed; refresh");
+        if let Err(error) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+            tracing::warn!(%error, "Session timeout restore failed after continuation");
+        }
+        result?
+    }
+
     /// Append a message to the session and update token count.
     pub async fn append_message(
         &self,
@@ -814,6 +924,14 @@ impl SessionManager {
         self.append_message_with_id(session_id, role, content, tokens)
             .await
             .map(|_| ())
+    }
+
+    /// Gateway notification path; never accepts card metadata from model output.
+    pub(crate) async fn append_message_with_card_ref(
+        &self, session_id: &str, content: &str, tokens: u32, card_ref: Option<&StoredCardRef>,
+    ) -> Result<()> {
+        self.append_delivery_message_with_card_ref(session_id, "assistant", content, tokens, None, false, None, card_ref)
+            .await.map(|_| ())
     }
 
     /// Append a message and return its stable row ID for turn-bound artifacts.
@@ -848,6 +966,20 @@ impl SessionManager {
         &self, session_id: &str, role: &str, content: &str, tokens: u32,
         client_msg_id: Option<&str>, pending: bool, generation: Option<&str>,
     ) -> Result<i64> {
+        self.append_delivery_message_with_card_ref(session_id, role, content, tokens, client_msg_id, pending, generation, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append_delivery_message_with_card_ref(
+        &self, session_id: &str, role: &str, content: &str, tokens: u32,
+        client_msg_id: Option<&str>, pending: bool, generation: Option<&str>, card_ref: Option<&StoredCardRef>,
+    ) -> Result<i64> {
+        if card_ref.is_some_and(|card| role != "assistant" || !card.valid()) {
+            return Err(DuDuClawError::Gateway("invalid chat card reference".into()));
+        }
+        let card_json = card_ref.map(serde_json::to_string).transpose()
+            .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+        let turn_id = crate::webchat::current_turn_id();
         let mut guard = self.acquire().await;
         // F6h writer gate (protected mode only): the session's agent must be
         // live. Checked before anything is written — including RM-173's
@@ -895,10 +1027,10 @@ impl SessionManager {
 
         conn.execute(
             "INSERT INTO session_messages (session_id, role, content, tokens, timestamp,
-                                          client_msg_id, delivery_pending, undone_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                          client_msg_id, delivery_pending, undone_at, turn_id, card_ref)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![session_id, role, content, tokens, now, client_msg_id, pending,
-                pending.then_some(&now)],
+                pending.then_some(&now), turn_id, card_json],
         )
         .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let message_id = conn.last_insert_rowid();
@@ -1162,22 +1294,51 @@ impl SessionManager {
         tx.commit().map_err(|e| DuDuClawError::Gateway(e.to_string()))
     }
 
+    /// Display metadata only. The row/session predicates also fence a clear
+    /// between final delivery and this best-effort write; never create a row.
+    #[cfg(test)]
+    pub(crate) async fn set_message_process(&self, session_id: &str, row_id: i64, json: &str) -> Result<bool> {
+        self.set_message_process_checked(session_id, row_id, json, || true).await
+    }
+
+    /// Re-confirm display protection after waiting for the database lock.
+    pub(crate) async fn set_message_process_checked(
+        &self, session_id: &str, row_id: i64, json: &str, allowed: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        if !crate::thinking::policy::is_webchat_session(session_id) { return Ok(false); }
+        let conn = self.acquire().await;
+        if !allowed() { return Ok(false); }
+        let changed = conn.execute(
+            "UPDATE session_messages SET process_json=?1
+             WHERE id=?2 AND session_id=?3 AND role='assistant'
+               AND hidden=0 AND undone_at IS NULL AND delivery_pending=0
+               AND EXISTS (SELECT 1 FROM sessions WHERE id=?3
+                   AND archived_at IS NULL AND user_cleared_at IS NULL)",
+            params![json, row_id, session_id],
+        ).map_err(|e| DuDuClawError::Gateway(format!("save message process: {e}")))?;
+        Ok(changed == 1)
+    }
+
     /// Conversation displays may read hidden failure notices; model history,
     /// runs, search and exports continue to exclude them.
     pub(crate) async fn webchat_history(&self, session_id: &str) -> Result<Vec<WebChatHistoryMessage>> {
         let conn = self.acquire().await;
         let mut stmt = conn.prepare(
-            "SELECT id, role, content, tokens, timestamp, notice_kind, client_msg_id FROM session_messages
+            "SELECT id, role, content, tokens, timestamp, notice_kind, client_msg_id, turn_id, card_ref, CASE WHEN length(CAST(process_json AS BLOB))<=32768 THEN process_json ELSE NULL END FROM session_messages
              WHERE session_id = ?1 AND undone_at IS NULL
                AND (hidden = 0 OR notice_kind = 'turn_failure') ORDER BY id ASC",
         ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let rows = stmt.query_map([session_id], |row| Ok(WebChatHistoryMessage {
             id: row.get(0)?,
             message: SessionMessage {
-                role: row.get(1)?, content: row.get(2)?, tokens: row.get(3)?, timestamp: row.get(4)?,
+                trusted_notice: false,
+                role: row.get(1)?, content: crate::session_notice::display_text(&row.get::<_, String>(2)?, row.get::<_, Option<String>>(5)?.as_deref()), tokens: row.get(3)?, timestamp: row.get(4)?,
             },
             notice_kind: row.get(5)?,
             client_msg_id: row.get(6)?,
+            turn_id: row.get(7)?,
+            process_json: row.get(9)?,
+            card_ref: row.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str::<StoredCardRef>(&s).ok()).filter(StoredCardRef::valid),
         })).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))
@@ -1198,10 +1359,11 @@ impl SessionManager {
         let mut message_ids = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT id, role, content, tokens, timestamp FROM session_messages
+                "SELECT id, role, content, tokens, timestamp, notice_kind FROM session_messages
                  WHERE session_id=?1 AND hidden=0 AND undone_at IS NULL ORDER BY id ASC",
             ).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
             let rows = stmt.query_map([session_id], |row| Ok((row.get::<_, i64>(0)?, SessionMessage {
+                trusted_notice: crate::session_notice::trusted_row(&row.get::<_, String>(1)?, row.get::<_, Option<String>>(5)?.as_deref()),
                 role: row.get(1)?, content: row.get(2)?, tokens: row.get(3)?, timestamp: row.get(4)?,
             }))).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
             for row in rows {
@@ -1223,7 +1385,7 @@ impl SessionManager {
 
         let mut stmt = conn
             .prepare(
-                "SELECT role, content, tokens, timestamp
+                "SELECT role, content, tokens, timestamp, notice_kind
                  FROM session_messages
                  WHERE session_id = ?1 AND hidden = 0 AND undone_at IS NULL
                  ORDER BY id ASC",
@@ -1233,6 +1395,7 @@ impl SessionManager {
         let rows = stmt
             .query_map(params![session_id], |row| {
                 Ok(SessionMessage {
+                    trusted_notice: crate::session_notice::trusted_row(&row.get::<_, String>(0)?, row.get::<_, Option<String>>(4)?.as_deref()),
                     role: row.get(0)?,
                     content: row.get(1)?,
                     tokens: row.get(2)?,
@@ -2418,7 +2581,7 @@ impl SessionManager {
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let rows = tx
             .execute(
-                "UPDATE session_messages SET hidden = 0 WHERE id = ?1 AND session_id = ?2 AND notice_kind IS NULL",
+                "UPDATE session_messages SET hidden = 0 WHERE id = ?1 AND session_id = ?2 AND (notice_kind IS NULL OR notice_kind IN ('scheduled_result','reminder','proactive','employee_notice','agent_message','continued_from'))",
                 params![message_id, session_id],
             )
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
@@ -2437,32 +2600,26 @@ impl SessionManager {
         limit: usize,
     ) -> Result<Vec<(i64, SessionMessage)>> {
         let conn = self.acquire().await;
-        // Escape LIKE wildcards to prevent wildcard injection
-        let escaped_query = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped_query}%");
+        let query_display = query.to_ascii_lowercase();
         let safe_limit = limit.min(200); // Cap at 200 to prevent memory abuse
 
         let mut stmt = conn
             .prepare(
                 "SELECT id, role, content, tokens, timestamp
                  FROM session_messages
-                 WHERE session_id = ?1 AND hidden = 1 AND undone_at IS NULL AND notice_kind IS NULL
-                   AND content LIKE ?2 ESCAPE '\\'
-                 ORDER BY id DESC
-                 LIMIT ?3",
+                 WHERE session_id = ?1 AND hidden = 1 AND undone_at IS NULL AND (notice_kind IS NULL OR notice_kind IN ('scheduled_result','reminder','proactive','employee_notice','agent_message','continued_from'))
+                 ORDER BY id DESC",
             )
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
 
         let rows = stmt
-            .query_map(params![session_id, pattern, safe_limit as i64], |row| {
+            .query_map(params![session_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     SessionMessage {
+                        trusted_notice: false,
                         role: row.get(1)?,
-                        content: row.get(2)?,
+                        content: crate::session_notice::display_envelope(&row.get::<_, String>(2)?),
                         tokens: row.get(3)?,
                         timestamp: row.get(4)?,
                     },
@@ -2471,8 +2628,13 @@ impl SessionManager {
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
 
         let mut out = Vec::new();
+        if safe_limit == 0 { return Ok(out); }
         for r in rows {
-            out.push(r.map_err(|e| DuDuClawError::Gateway(e.to_string()))?);
+            let row = r.map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+            if row.1.content.to_ascii_lowercase().contains(&query_display) {
+                out.push(row);
+                if out.len() >= safe_limit { break; }
+            }
         }
         Ok(out)
     }
@@ -2630,6 +2792,59 @@ fn test_users_home() -> tempfile::TempDir {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    include!("session_process_tests.rs");
+
+    #[test]
+    fn migration_m87_s1_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        SessionManager::init_tables(&conn).unwrap();
+        conn.execute("INSERT INTO message_session_map
+            (channel, message_id, session_id, created_at, session_message_id, direction, conversation)
+            VALUES ('line', 'sent-1', 'line:U1', '2026-12-02', 42, 'out', 'line:U1')", []).unwrap();
+        SessionManager::init_tables(&conn).unwrap();
+        SessionManager::init_tables(&conn).unwrap();
+        let columns: Vec<(String, String, bool)> = conn.prepare("PRAGMA table_info(message_session_map)")
+            .unwrap().query_map([], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap().collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(columns.len(), 7);
+        for (name, kind) in [("session_message_id", "INTEGER"), ("direction", "TEXT"), ("conversation", "TEXT")] {
+            assert_eq!(columns.iter().filter(|(n, _, _)| n == name).count(), 1);
+            assert!(columns.iter().any(|(n, ty, not_null)| n == name && ty == kind && !not_null));
+        }
+        let receipt: (i64, String, String) = conn.query_row(
+            "SELECT session_message_id, direction, conversation FROM message_session_map WHERE message_id='sent-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(receipt, (42, "out".into(), "line:U1".into()));
+    }
+
+    #[test]
+    fn migration_m87_s1_preserves_v186_message_session_map() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Exact v1.86 receipt-table shape, with every old column populated.
+        conn.execute_batch("CREATE TABLE message_session_map (
+            channel TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (channel, message_id)
+        );
+        INSERT INTO message_session_map VALUES ('line', 'old-1', 'line:U1', '2026-12-01');").unwrap();
+        SessionManager::init_tables(&conn).unwrap();
+        let legacy: (String, String, String, String, Option<i64>, Option<String>, Option<String>) = conn.query_row(
+            "SELECT channel, message_id, session_id, created_at, session_message_id, direction, conversation
+             FROM message_session_map", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+        ).unwrap();
+        assert_eq!(legacy, ("line".into(), "old-1".into(), "line:U1".into(), "2026-12-01".into(), None, None, None));
+        // Downgrade compatibility: old named-column INSERTs still work.
+        conn.execute("INSERT INTO message_session_map (channel, message_id, session_id, created_at)
+            VALUES ('line', 'old-2', 'line:U1', '2026-12-02')", []).unwrap();
+        let all_null: bool = conn.query_row("SELECT session_message_id IS NULL AND direction IS NULL
+            AND conversation IS NULL FROM message_session_map WHERE message_id='old-2'", [], |row| row.get(0)).unwrap();
+        assert!(all_null);
+    }
 
     #[tokio::test]
     async fn boot_repair_resets_only_invalid_bookmarks_and_is_idempotent() {
@@ -3314,6 +3529,31 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].1.content.contains("search result"));
+    }
+
+    #[tokio::test]
+    async fn session_card_ref_column_migration_idempotent() {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = Connection::open(tmp.path()).unwrap();
+        conn.execute_batch("CREATE TABLE session_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL, tokens INTEGER DEFAULT 0,
+            timestamp TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, undone_at TEXT);
+            INSERT INTO session_messages(session_id,role,content,timestamp)
+            VALUES ('cards','user','legacy','2026-12-01T00:00:00Z');").unwrap();
+        drop(conn);
+        let mgr = SessionManager::new(tmp.path()).unwrap();
+        mgr.get_or_create("cards", "agent").await.unwrap();
+        let card = StoredCardRef { kind: crate::webchat::CardKind::Task, id: "task-id".into() };
+        mgr.append_message_with_card_ref("cards", "結果", 1, Some(&card)).await.unwrap();
+        drop(mgr);
+        let mgr = SessionManager::new(tmp.path()).unwrap();
+        let rows = mgr.webchat_history("cards").await.unwrap();
+        assert!(rows[0].card_ref.is_none());
+        assert_eq!(rows[1].card_ref.as_ref().unwrap().id, "task-id");
+        let conn = mgr.acquire().await;
+        let raw: String = conn.query_row("SELECT card_ref FROM session_messages WHERE session_id='cards' AND role='assistant'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), serde_json::json!({"kind":"task", "id":"task-id"}));
     }
 
     #[tokio::test]

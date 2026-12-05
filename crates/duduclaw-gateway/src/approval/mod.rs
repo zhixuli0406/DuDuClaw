@@ -41,14 +41,14 @@ fn verify_live_io() -> Result<(), String> {
     duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())
 }
 
-fn begin_live_write(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>, String> {
+pub(crate) fn begin_live_write(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>, String> {
     verify_live_io()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     verify_live_io()?;
     Ok(tx)
 }
 
-fn commit_live_write(tx: rusqlite::Transaction<'_>) -> Result<(), String> {
+pub(crate) fn commit_live_write(tx: rusqlite::Transaction<'_>) -> Result<(), String> {
     verify_live_io()?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -126,8 +126,32 @@ fn require_credential_free_payload(value: &Value) -> Result<(), String> {
     }
 }
 
-fn masked_approval_value(value: &Value) -> Value {
+/// Keep execution proof separate from the non-executable presentation payload.
+/// Query approvals resume the live caller, which retains its tokenized args.
+fn approval_storage_payload(agent: &str, payload: &Value) -> Value {
+    let mut stored = payload.clone();
+    if let Some(tool) = payload.get("name").and_then(Value::as_str)
+        && duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool)
+    {
+        let grant = action_grant::ActionGrant::build(agent, tool, payload);
+        stored[action_grant::ACTION_GRANT_KEY] = grant.to_json();
+        stored["arguments"] = duduclaw_redaction::egress::argument_structure(
+            payload.get("arguments").unwrap_or(&Value::Null));
+    }
+    duduclaw_redaction::token::mask_json_tokens_for_display(&mut stored);
+    stored
+}
+
+fn serialize_approval_display<T: Serialize, S: serde::Serializer>(
+    value: &T, serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let value = serde_json::to_value(value).map_err(serde::ser::Error::custom)?;
+    masked_approval_value(&value).serialize(serializer)
+}
+
+pub(crate) fn masked_approval_value(value: &Value) -> Value {
     let mut masked = value.clone();
+    duduclaw_redaction::token::mask_json_tokens_for_display(&mut masked);
     duduclaw_security::credential_detect::mask_json(&mut masked);
     masked
 }
@@ -136,9 +160,12 @@ fn masked_approval_value(value: &Value) -> Value {
 
 pub mod action_grant;
 pub(crate) mod chat_admin;
+pub(crate) mod confirm_policy;
 pub(crate) mod decision_service;
 mod autopilot_consume;
 pub(crate) mod mail_requester;
+pub(crate) mod owner_confirm;
+pub(crate) mod standing_send;
 pub(crate) mod cli_egress;
 pub(crate) mod outbound;
 pub(crate) use outbound::{is_outbound_data_card, outbound_reviewer};
@@ -154,7 +181,7 @@ mod admin_ai;
 mod ag_ui;
 pub(crate) use ag_ui::same_ag_ui_request;
 mod turn_origin;
-pub(crate) use turn_origin::scope_turn;
+pub(crate) use turn_origin::{scope_turn, current_origin};
 pub(crate) use binding::require_current_dashboard_role_in_home;
 mod operations;
 mod workflow_grants;
@@ -377,8 +404,11 @@ pub struct ApprovalRecord {
     /// "mcp_tool" | "autopilot_action" | "bus_task" | "browser_action" | ...
     pub action_kind: String,
     /// Human-readable summary of what is being approved.
+    #[serde(serialize_with = "serialize_approval_display")]
     pub summary: String,
-    /// The exact thing to re-dispatch on approval (opaque JSON).
+    /// Display-safe payload. Restore-query execution binds the original args
+    /// through ActionGrant and resumes the live caller; this is not replay input.
+    #[serde(serialize_with = "serialize_approval_display")]
     pub payload: Value,
     pub status: ApprovalStatus,
     pub created_at: String,
@@ -408,14 +438,17 @@ pub struct ApprovalRecord {
     /// (D2, `approval_notify::approval_body` / `goal_notify`) render this as
     /// a forward-trajectory line above the approve/deny buttons.
     #[serde(default)]
+    #[serde(serialize_with = "serialize_approval_display")]
     pub simulation: Option<Value>,
     #[serde(default)]
     pub request_kind: RequestKind,
     #[serde(default)]
     pub binding: Option<ExecutionBinding>,
     #[serde(default)]
+    #[serde(serialize_with = "serialize_approval_display")]
     pub answer: Option<Value>,
     #[serde(default)]
+    #[serde(serialize_with = "serialize_approval_display")]
     pub invalidated_reason: Option<String>,
     /// The person the run that raised this request works for
     /// (`crate::on_behalf_of`, wire form), stamped by the broker from the
@@ -424,6 +457,7 @@ pub struct ApprovalRecord {
     pub on_behalf_of: Option<String>,
     /// Sanitized admin-AI execution outcome, written once after execution.
     #[serde(default)]
+    #[serde(serialize_with = "serialize_approval_display")]
     pub execution_result: Option<Value>,
 }
 

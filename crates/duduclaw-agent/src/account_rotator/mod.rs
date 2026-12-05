@@ -25,6 +25,12 @@ use crate::credential_probe::{
     ANTHROPIC_API_BASE, CredentialKind, CredentialProbe, probe_anthropic_credential_at,
 };
 
+/// Account ids/labels may themselves be email addresses. Log only a digest.
+pub fn account_log_id(id: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, id.as_bytes()).as_ref().iter()
+        .map(|byte| format!("{byte:02x}")).collect()
+}
+
 // ── Types ───────────────────────────────────────────────────
 
 mod health;
@@ -39,6 +45,8 @@ pub struct AccountRotator {
     /// Published under the accounts write lock and read under its read lock.
     /// This prevents selection from reviving a disabled pool via ambient keys.
     inherit_host_credentials: AtomicBool,
+    /// Digest of resolved credential material, published only after a successful load.
+    loaded_credential_fingerprint: std::sync::RwLock<Option<[u8; 32]>>,
     strategy: RotationStrategy,
     round_robin_index: Arc<RwLock<usize>>,
     cooldown_seconds: u64,
@@ -59,7 +67,7 @@ pub(crate) use load::{PoolNarrowing, account_in_pool, narrow_by_pool};
 pub(crate) use types::{auth_dead_backoff, probe_backoff};
 
 use load::{
-    API_KEY_ENC_FIELDS, OAUTH_TOKEN_ENC_FIELDS, build_account_env, detect_default_oauth_session,
+    OAUTH_TOKEN_ENC_FIELDS, build_account_env, detect_default_oauth_session,
     doubled_cooldown, env_fallback_account_env, has_nonempty_field, resolve_api_key,
     host_credentials_policy,
     resolve_oauth_credentials, resolve_oauth_token, should_autodetect_anthropic_oauth,
@@ -69,7 +77,7 @@ use types::{AUTH_DEAD_BASE_MINUTES, AUTH_DEAD_CAP_MINUTES};
 // Test-only bindings: these items are used inside their own file plus the test
 // modules, so the binding here exists for `use super::*` in the latter.
 #[cfg(test)]
-use load::provider_env_key_names;
+use load::{API_KEY_ENC_FIELDS, provider_env_key_names};
 #[cfg(test)]
 use probe::{legacy_status_probe_may_restore, probe_secret_for};
 #[cfg(test)]

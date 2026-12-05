@@ -526,7 +526,7 @@ async fn exchange_connector_value(
             source, reservation, payload, own_read, connector_ref, remote_server);
     }
     // The gateway key / employee token identity check now lives in
-    // `exchange_signed_body`, shared with `request_mail_approval`.
+    // `exchange_signed_body`, shared with `request_owner_confirmation`.
     let route = match op {
         "recipients" => crate::egress_guard::RECIPIENTS_ROUTE,
         "mark" => crate::egress_guard::MARK_ROUTE,
@@ -544,26 +544,46 @@ async fn exchange_connector_value(
     exchange_signed_body(home, agent, route, body).await
 }
 
-/// A mail confirmation is filed by the gateway from its live turn registry.
-/// No requester, decision context or reply destination is supplied by the caller.
+/// Compatibility alias for existing native-mail callers.
 pub async fn request_mail_approval(
     home: &Path, agent: &str, summary: &str, payload: &serde_json::Value,
     ttl_seconds: i64, simulation: Option<&serde_json::Value>,
 ) -> Result<Option<crate::approval::ApprovalId>, String> {
-    let turn = match checked_turn_id() {
+    request_owner_confirmation(home, agent, summary, payload, ttl_seconds, simulation).await
+}
+
+/// An owner confirmation is filed by the gateway from its live turn registry.
+/// No requester, decision context or reply destination is supplied by the caller.
+pub async fn request_owner_confirmation(
+    home: &Path, agent: &str, summary: &str, payload: &serde_json::Value,
+    ttl_seconds: i64, simulation: Option<&serde_json::Value>,
+) -> Result<Option<crate::approval::ApprovalId>, String> {
+    // In-process native tools use the host task-local turn, without requiring
+    // the credentials exported only to child MCP processes. The same creation
+    // function re-reads all authority from the live gateway registry.
+    if let Some(turn) = duduclaw_memory::feedback::CURRENT_TURN_ID.try_with(Clone::clone).ok().flatten() {
+        return crate::egress_guard::mail_approval::create_owner_bound(home, agent,
+            crate::egress_guard::mail_approval::OwnerRequest {
+                turn_id: turn, summary: summary.into(), payload: payload.clone(),
+                ttl_seconds, simulation: simulation.cloned(),
+            }).await;
+    }
+    // Owner authority is registered under the conversation turn. The egress
+    // alias identifies taint only and cannot resolve the host's source/owner.
+    let turn = match checked_conversation_turn_id() {
         Ok(turn) => turn,
         Err(_) => return Ok(None),
     };
     let body = serde_json::to_vec(&serde_json::json!({
         "turn_id": turn, "summary": summary, "payload": payload,
         "ttl_seconds": ttl_seconds, "simulation": simulation,
-    })).map_err(|_| "invalid mail approval request")?;
+    })).map_err(|_| "invalid owner confirmation request")?;
     let response = exchange_signed_body(home, agent, crate::egress_guard::MAIL_APPROVAL_ROUTE, body).await?;
     match response.get("approval_id") {
         Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(id)) if uuid::Uuid::parse_str(id).is_ok() =>
             Ok(Some(crate::approval::ApprovalId::from(id.clone()))),
-        _ => Err("invalid mail approval response".into()),
+        _ => Err("invalid owner confirmation response".into()),
     }
 }
 
@@ -791,8 +811,9 @@ mod tests {
 
     /// Live-test regression: an MCP process inherits both `DUDUCLAW_TURN_ID`
     /// and `DUDUCLAW_EGRESS_TURN_ID`. The schedule-origin request must carry
-    /// the conversation turn (the key of the gateway's turn registry) and an
-    /// egress request the alias; with only the alias, no origin is requested.
+    /// the conversation turn (the key of the gateway's turn registry). A
+    /// mail confirmation must also carry the conversation turn; an egress
+    /// request keeps the alias. With only the alias, no authority is requested.
     #[tokio::test]
     async fn schedule_origin_request_carries_conversation_turn_and_egress_keeps_alias() {
         // Process isolation keeps credential/turn env changes out of parallel tests.
@@ -801,7 +822,7 @@ mod tests {
         const ALIAS: &str = "runtime-execution-alias";
         if std::env::var_os(CHILD).is_none() {
             for conversation in [Some(CONVERSATION), None] {
-                let expected = if conversation.is_some() { 2 } else { 1 };
+                let expected = if conversation.is_some() { 3 } else { 1 };
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -832,10 +853,12 @@ mod tests {
                 let requests: Vec<_> = rx.try_iter().map(Option::unwrap).collect();
                 let routes: Vec<_> = requests.iter().map(|(route, _)| route.as_str()).collect();
                 if conversation.is_some() {
-                    assert_eq!(routes, [crate::egress_guard::RECIPIENTS_ROUTE, crate::egress_guard::MARK_ROUTE]);
+                    assert_eq!(routes, [crate::egress_guard::RECIPIENTS_ROUTE,
+                        crate::egress_guard::MAIL_APPROVAL_ROUTE, crate::egress_guard::MARK_ROUTE]);
                     assert_eq!(requests[0].1["turn_id"], CONVERSATION);
                     assert_eq!(requests[0].1["payload"], true);
-                    assert_eq!(requests[1].1["turn_id"], ALIAS);
+                    assert_eq!(requests[1].1["turn_id"], CONVERSATION);
+                    assert_eq!(requests[2].1["turn_id"], ALIAS);
                 } else {
                     // No origin requested at all; the egress ledger is unchanged.
                     assert_eq!(routes, [crate::egress_guard::MARK_ROUTE]);
@@ -848,8 +871,12 @@ mod tests {
         let origin = schedule_context(home.path(), "bot").await.err().unwrap();
         if std::env::var_os(duduclaw_core::ENV_TRUST_TURN_ID).is_some() {
             assert_eq!(origin, "gateway refused taint request");
+            assert_eq!(request_mail_approval(home.path(), "bot", "Report", &serde_json::json!({}),
+                300, None).await.unwrap_err(), "gateway refused taint request");
         } else {
             assert_eq!(origin, crate::egress_guard::UNTRACKED_TURN);
+            assert!(request_mail_approval(home.path(), "bot", "Report", &serde_json::json!({}),
+                300, None).await.unwrap().is_none());
         }
         assert_eq!(mark(home.path(), "bot", "memory_search").await.unwrap_err(), "gateway refused taint request");
     }

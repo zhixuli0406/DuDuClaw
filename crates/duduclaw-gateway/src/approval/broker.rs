@@ -13,6 +13,30 @@ impl ApprovalBroker {
         &self.store
     }
 
+    #[cfg(test)]
+    pub(crate) fn connection_for_tests(&self) -> &Mutex<Connection> {
+        &self.store.conn
+    }
+
+    /// Keep the connection and live-IO transaction boundary inside the broker.
+    pub(crate) async fn with_live_write<T>(
+        &self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut conn = self.store.conn.lock().await;
+        let tx = begin_live_write(&mut conn)?;
+        let result = write(&tx)?;
+        commit_live_write(tx)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn list_standing_send_grants(
+        &self, owner: Option<&str>,
+    ) -> Result<Vec<standing_send::Grant>, String> {
+        let conn = self.store.conn.lock().await;
+        if let Some(owner) = owner { return standing_send::store::list_for_owner(&conn, owner); }
+        standing_send::store::list_all(&conn)
+    }
+
     /// Open the on-disk store and wrap it in a broker.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
         Ok(Self::new(std::sync::Arc::new(ApprovalStore::open(
@@ -32,8 +56,8 @@ impl ApprovalBroker {
         chat_admin::receipts::lookup_message(&self.store, channel, account, dm, message_id).await
     }
 
-    /// Record a new pending approval. `payload` is the exact thing to
-    /// re-dispatch once approved. A non-positive `ttl` falls back to
+    /// Record a new pending approval. Restore-query arguments are represented
+    /// by their structure and an exact ActionGrant digest, never replayable tokens. A non-positive `ttl` falls back to
     /// [`DEFAULT_TTL_SECONDS`] (a zero/negative TTL would mean "expire
     /// immediately", a fail-closed footgun for callers who forget it).
     pub async fn request(
@@ -49,12 +73,22 @@ impl ApprovalBroker {
         } else {
             DEFAULT_TTL_SECONDS
         };
+        require_credential_free_payload(&payload)?;
+        let stored_payload = approval_storage_payload(agent_id, &payload);
+        let summary = if payload.get("name").and_then(Value::as_str)
+            .is_some_and(|tool| duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool))
+        {
+            format!("{}\n{}", payload["name"].as_str().unwrap_or("query"),
+                stored_payload["action_grant"]["args_summary"])
+        } else {
+            duduclaw_redaction::token::mask_tokens_for_display(summary)
+        };
         let rec = ApprovalRecord {
             id: ApprovalId::new(),
             agent_id: agent_id.to_string(),
             action_kind: action_kind.to_string(),
-            summary: duduclaw_security::credential_detect::mask(summary),
-            payload,
+            summary: duduclaw_security::credential_detect::mask(&summary),
+            payload: stored_payload,
             status: ApprovalStatus::Pending,
             created_at: Utc::now().to_rfc3339(),
             decided_at: None,
@@ -119,12 +153,22 @@ impl ApprovalBroker {
             DEFAULT_TTL_SECONDS
         };
         let simulation = SimulationNarrative::from_json(&simulation);
+        require_credential_free_payload(&payload)?;
+        let stored_payload = approval_storage_payload(agent_id, &payload);
+        let summary = if payload.get("name").and_then(Value::as_str)
+            .is_some_and(|tool| duduclaw_redaction::egress::USER_SUPPLIED_RESTORE_TOOLS.contains(&tool))
+        {
+            format!("{}\n{}", payload["name"].as_str().unwrap_or("query"),
+                stored_payload["action_grant"]["args_summary"])
+        } else {
+            duduclaw_redaction::token::mask_tokens_for_display(summary)
+        };
         let rec = ApprovalRecord {
             id: ApprovalId::new(),
             agent_id: agent_id.to_string(),
             action_kind: action_kind.to_string(),
-            summary: duduclaw_security::credential_detect::mask(summary),
-            payload,
+            summary: duduclaw_security::credential_detect::mask(&summary),
+            payload: stored_payload,
             status: ApprovalStatus::Pending,
             created_at: Utc::now().to_rfc3339(),
             decided_at: None,
@@ -720,15 +764,22 @@ impl ApprovalBroker {
         summary: &str,
         payload: &Value,
     ) -> Result<(), String> {
-        self.store
-            .replace_text(id, summary, payload)
-            .await
-            .map(|_| ())
+        self.store.replace_text(id, summary, payload).await?;
+        if let Some(home) = self.home_dir() {
+            chat_admin::sync::spawn_owner_sync(home, id.clone());
+        }
+        Ok(())
     }
 
     /// Sweep: mark every pending approval past its TTL as `expired`.
     /// Returns the number expired. TTL expiry counts as DENY.
     pub async fn expire_stale(&self) -> Result<u64, String> {
+        if let Some(home) = self.home_dir() {
+            let conn = self.store.conn.lock().await;
+            if let Err(error) = standing_send::lifecycle::refresh(&conn, &home) {
+                warn!(%error, "standing authorization sweep unavailable; standing sends remain fail closed");
+            }
+        }
         let now = Utc::now();
         let pending = self.store.list_pending(None).await?;
         let mut expired = 0u64;

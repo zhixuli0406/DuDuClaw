@@ -14,7 +14,10 @@ draft; they have not been executed as part of its authoring.
 
 This contract describes member dashboard RPCs. Personal API keys use a restricted
 subset of this table, described in the authentication section below; existing
-ACL checks still apply. Account credential operations remain browser-only.
+ACL checks still apply. Account credential operations and `me.standing_sends.*` remain browser-only.
+The JWT-only owner-confirmation methods `me.approvals.list`, `me.approvals.get`
+and `me.approvals.decide` are outside this compatibility table and are not
+available to personal API keys.
 
 ## Transport and authentication
 
@@ -128,10 +131,25 @@ not the `brand_revision_only` projection.
 Setting an avatar remains an Admin operation. A member with an assigned avatar
 cannot use `users.set_primary_agent` to replace it.
 
+`users.me.org_people_count` is a number or `null`: it counts the full active
+people visible to the caller using the same effective scope and live identity
+as `org.chart`, excluding ancestor stubs. A read/projection error returns `null`.
+Missing or invalid chart settings narrow visibility to `own` (`scope_valid=false`);
+only an explicit valid `[org_chart].member_scope` opts in to broader visibility.
+Managers also see their active reporting tree, up to eight levels. Non-active
+accounts never appear or relay ancestor stubs. People have six structural fields
+and do not expose account `status`.
+
+`org.chart` caps all response nodes (people, AI employees, stubs and departments)
+at 2000. Its input snapshots also cap active people and registry entries at 2000.
+Exceeding a cap returns `org_chart_too_large` with no partial result. People and AI
+ancestor walks stop at eight levels; the registry lock, scan and projection share
+a 500 ms budget (`org_chart_timeout`).
+
 <!-- member-contract-methods:start -->
 | Method | Kind | Purpose | Key response fields | Since |
 |---|---|---|---|---|
-| `users.me` | Read | Read the signed-in account and direct bindings | `user`, `bindings`, `email_setup` | 1.85.0 |
+| `users.me` | Read | Read the signed-in account and direct bindings | `user`, `bindings`, `email_setup`, `dept_grants`, `org_people_count` | 1.85.0 |
 | `about.get` | Read | Read product and vendor information | `product_name`, `vendor`, `version`, `tier`, `brand_revision` | 1.85.0 |
 | `onboarding.get` | Read | Read personal first-login progress | `enabled`, `dismissed`, `password_done`, `steps`, `examples` | 1.85.0 |
 | `onboarding.update` | Write | Update personal first-login progress | — | 1.85.0 |
@@ -139,6 +157,7 @@ cannot use `users.set_primary_agent` to replace it.
 | `agents.list` | Read | List visible AI employees | `agents` | 1.85.0 |
 | `agents.callable` | Read | List AI employees the caller can call | `agents`, `default_agent`, `unrestricted` | 1.85.0 |
 | `agents.org_chart` | Read | Read the visible AI organization chart | `agents` | 1.85.0 |
+| `org.chart` | Read | Read the scoped people and AI organization chart (Enterprise) | `scope`, `people`, `agents` | 1.87.0 |
 | `agents.update` | Write | Update an AI employee with a direct Owner binding | — | 1.85.0 |
 | `chat.sessions.list` | Read | List conversations for a bound AI employee | `sessions` | 1.85.0 |
 | `chat.sessions.history` | Read | Read an authorized conversation | `session_id`, `agent_id`, `messages` | 1.85.0 |
@@ -206,6 +225,9 @@ cannot use `users.set_primary_agent` to replace it.
 | `me.google.connect_paste` | Write | Finish Google authorization using a pasted callback (Enterprise) | — | 1.85.0 |
 | `me.google.disconnect` | Write | Disconnect the personal Google account (Enterprise) | — | 1.85.0 |
 | `me.google.consents.set` | Write | Set personal Google data-use consent for an AI employee (Enterprise) | — | 1.85.0 |
+| `me.standing_sends.list` | Read | List your conditional standing mail authorizations (browser session only) | `grants` | 1.87.0 |
+| `me.standing_sends.revoke` | Write | Revoke your conditional standing mail authorization (`grant_id`; browser session only) | — | 1.87.0 |
+| `me.standing_sends.reauthorize` | Write | Request a fresh sample for your suspended authorization (`grant_id`; browser session only) | — | 1.87.0 |
 <!-- member-contract-methods:end -->
 
 ## Excluded candidates
@@ -491,6 +513,8 @@ Omitted fields stay unchanged. These operations can turn conversations off or re
 | `member_key_cannot_widen` | Narrowing would add authority. |
 
 The conversation option gates `chat.sessions.list`, `chat.sessions.history`, `chat.sessions.restore`, `knowledge.citations.for_session`, `memory.search`, `memory.browse`, `memory.key_facts`, `memory.history`, and `me.memory.list`. It does not gate `me.memory.forget`, which deletes the holder's own memory rather than reading it.
+
+`me.memory.from_conversations` is also classified as a conversation read, but is not in the member-key contract: it always requires a personal Dashboard login, even when the key enables conversation content. It grants no additional member-key or manager team visibility. See [memory from personal messaging conversations](../features/80-channel-conversation-record.md#memory-from-personal-messaging-conversations).
 
 ### MCP credentials
 

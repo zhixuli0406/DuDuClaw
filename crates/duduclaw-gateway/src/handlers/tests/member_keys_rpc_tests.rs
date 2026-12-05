@@ -197,3 +197,15 @@ async fn lists_paginate_and_reject_invalid_limits_and_cursors() {
 }
 
 include!("member_key_scope_tests.rs");
+
+#[tokio::test]
+async fn memory_gate_is_independent_of_continuation_contract() {
+    let f = fixture().await;
+    assert!(f.handler.member_key_memory_gate(&f.member, "test").await.is_ok());
+    let mut key_ctx = f.member.clone();
+    key_ctx.member_key_id = Some("key".into());
+    assert!(f.handler.member_key_memory_gate(&key_ctx, "test").await.is_err());
+    assert!(super::super::member_contract::member_key_method("chat.sessions.continue").is_none());
+    assert!(matches!(f.handler.handle("chat.sessions.continue", json!({"session_id":"missing"}), &key_ctx).await,
+        WsFrame::Response { ok: false, .. }));
+}

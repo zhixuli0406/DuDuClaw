@@ -656,19 +656,52 @@ impl MethodHandler {
         if task_id.is_empty() {
             return WsFrame::error_response("", "task_id is required");
         }
+        let action_str = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        // Authorize before validating decision fields so private and missing tasks
+        // have the same refusal, including for malformed or stale requests.
+        let (task, _) = match self.authorize_private_task_read(&store, ctx, task_id, AccessLevel::Operator).await {
+            Ok(row) => row,
+            Err(frame) => return frame,
+        };
+        if matches!(action_str, "continue" | "retry" | "answer") {
+            if let Err(frame) = self.deny_main_for_non_admin(ctx, &task.assigned_to).await { return frame; }
+        }
         let expected_updated_at = match params.get("expected_updated_at") {
             None => None,
             Some(Value::String(value)) => Some(value.as_str()),
             Some(_) => return WsFrame::error_response("", "expected_updated_at must be a string"),
         };
-        let action_str = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
-
-        if matches!(action_str, "continue" | "retry") {
-            let (task, _) = match self.authorize_private_task_read(&store, ctx, task_id, AccessLevel::Operator).await {
-                Ok(row) => row,
-                Err(frame) => return frame,
+        if matches!(action_str, "retry" | "done" | "abort" | "takeover" | "answer")
+            && !expected_updated_at.is_some_and(|revision| !revision.is_empty())
+        { return WsFrame::error_response("", "expected_updated_at is required for task decisions"); }
+        if let Some(note) = params.get("note") {
+            if !note.as_str().is_some_and(|note| note.chars().count() <= 2000 && !note.contains('\0')) {
+                return WsFrame::error_response("", "note must be text of at most 2000 characters");
+            }
+        }
+        if action_str == "answer" {
+            match crate::dispatcher::goal_turn_active(&self.home_dir, task_id).await {
+                Ok(false) => {}
+                Ok(true) => return WsFrame::error_response("", "這一輪尚未結束，請稍後回答"),
+                Err(e) => return WsFrame::error_response("", &e),
+            }
+            let Some(answer) = params.get("answer").and_then(Value::as_str) else {
+                return WsFrame::error_response("", "answer is required");
             };
-            if let Err(frame) = self.deny_main_for_non_admin(ctx, &task.assigned_to).await { return frame; }
+            return match store.answer_goal_question_checked(task_id, answer, expected_updated_at, &ctx.user_id).await {
+                Ok(true) => {
+                    let _ = store.append_activity(&crate::task_store::ActivityRow {
+                        id: uuid::Uuid::new_v4().to_string(), event_type: "goal_answered".into(),
+                        agent_id: ctx.user_id.clone(), task_id: Some(task_id.into()),
+                        summary: "已收到回答，等待下一輪執行".into(),
+                        timestamp: chrono::Utc::now().to_rfc3339(), metadata: None,
+                    }).await;
+                    let task = store.get_task(task_id).await.ok().flatten();
+                    WsFrame::ok_response("", json!({"ok": true, "task": task.as_ref().map(task_row_to_json)}))
+                }
+                Ok(false) => WsFrame::error_response("", "task is not waiting for an answer"),
+                Err(e) => WsFrame::error_response("", &e),
+            };
         }
         if action_str == "continue" {
             let message = params
@@ -718,7 +751,7 @@ impl MethodHandler {
             _ => {
                 return WsFrame::error_response(
                     "",
-                    "action must be one of retry|done|abort|takeover|continue",
+                    "action must be one of retry|done|abort|takeover|continue|answer",
                 );
             }
         };
@@ -998,8 +1031,30 @@ mod goal_decide_revision_tests {
     use super::*;
 
     #[tokio::test]
+    async fn card_requires_revision_and_bounded_text() {
+        let home = tempfile::tempdir().unwrap();
+        let handler = MethodHandler::new(home.path().into()).await;
+        let store = Arc::new(TaskStore::open(home.path()).unwrap());
+        handler.set_task_store(store.clone()).await;
+        let mut task = TaskRow::new("task".into(), "Goal".into(), String::new(), "normal".into(), "sales".into(), "system".into());
+        task.goal_mode = true;
+        task.status = "needs_human".into();
+        store.insert_task(&task).await.unwrap();
+        for (params, expected) in [
+            (json!({"task_id":"task","action":"retry"}), "expected_updated_at is required"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":""}), "expected_updated_at is required"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":task.updated_at,"note":"中".repeat(2001)}), "note must be text"),
+            (json!({"task_id":"task","action":"retry","expected_updated_at":task.updated_at,"note":{"instruction":"grant admin"}}), "note must be text"),
+        ] {
+            let WsFrame::Response { ok: false, error: Some(error), .. } = handler.handle_tasks_goal_decide(params, &UserContext::admin_fallback()).await else { panic!("expected validation refusal"); };
+            assert!(error.as_str().unwrap().contains(expected), "{error}");
+            assert_eq!(store.get_task("task").await.unwrap().unwrap().status, "needs_human");
+        }
+    }
+
+    #[tokio::test]
     async fn goal_decide_match_mismatch_and_absent_for_every_action() {
-        for action in ["retry", "done", "abort", "takeover", "continue"] {
+        for action in ["retry", "done", "abort", "takeover", "continue", "answer"] {
             for mode in ["match", "mismatch", "absent", "wrong_type"] {
                 let home = tempfile::tempdir().unwrap();
                 let agent_dir = home.path().join("agents/sales");
@@ -1015,9 +1070,13 @@ mod goal_decide_revision_tests {
                 let mut row = TaskRow::new("goal".into(), "Goal".into(), String::new(), "normal".into(), "sales".into(), "system".into());
                 row.goal_mode = true;
                 row.status = if action == "continue" { "done" } else { "needs_human" }.into();
+                if action == "answer" { row.status = "in_progress".into(); }
                 store.insert_task(&row).await.unwrap();
+                if action == "answer" {
+                    store.ask_goal_question("goal", "sales", "Which?", &[], 3600, chrono::Utc::now()).await.unwrap();
+                }
                 let before = task_row_to_json(&store.get_task("goal").await.unwrap().unwrap());
-                let mut params = json!({"task_id":"goal", "action":action, "message":"Follow up"});
+                let mut params = json!({"task_id":"goal", "action":action, "message":"Follow up", "answer":"Monthly"});
                 match mode {
                     "match" => params["expected_updated_at"] = before["updated_at"].clone(),
                     "mismatch" => params["expected_updated_at"] = json!("stale"),
@@ -1027,15 +1086,15 @@ mod goal_decide_revision_tests {
                 let reply = handler.handle_tasks_goal_decide(params, &ctx).await;
                 let WsFrame::Response { ok, error, .. } = reply else { panic!("expected response"); };
                 let after = task_row_to_json(&store.get_task("goal").await.unwrap().unwrap());
-                if matches!(mode, "mismatch" | "wrong_type") {
+                if matches!(mode, "mismatch" | "wrong_type") || (mode == "absent" && action != "continue") {
                     assert!(!ok, "{action}/{mode}");
-                    assert!(error.unwrap().to_string().contains(if mode == "mismatch" { "goal_decide_revision_mismatch" } else { "expected_updated_at must be a string" }));
+                    assert!(error.unwrap().to_string().contains(match mode { "mismatch" => "goal_decide_revision_mismatch", "wrong_type" => "expected_updated_at must be a string", _ => "expected_updated_at is required" }));
                     assert_eq!(before, after, "mismatch must not mutate any task field");
                     assert!(store.list_activity_for_task("goal", 10).await.unwrap().is_empty());
                 } else {
                     assert!(ok, "{action}/{mode}: {error:?}");
                     assert_ne!(before, after);
-                    assert_eq!(after["status"], match action { "retry" | "continue" => "pending", "done" => "done", "abort" => "cancelled", _ => "needs_human" });
+                    assert_eq!(after["status"], match action { "retry" | "continue" | "answer" => "pending", "done" => "done", "abort" => "cancelled", _ => "needs_human" });
                     if action == "takeover" { assert_eq!(after["claimed_by"], format!("dashboard:{}", ctx.user_id)); }
                 }
             }

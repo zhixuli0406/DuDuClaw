@@ -247,7 +247,7 @@ pub async fn run_inner_loop<F, Fut>(
     call_llm: F,
 ) -> InnerLoopOutcome
 where
-    F: Fn(String) -> Fut,
+    F: Fn(crate::session_notice::PreparedPrompt) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
     let mut outcome = InnerLoopOutcome {

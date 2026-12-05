@@ -1072,11 +1072,11 @@ impl StagedAgentDir {
     /// lock (`org` — proof only). Refuses with `AlreadyExists` when `target`
     /// is already taken.
     pub fn create(org: &OrgMutationGuard, target: &Path, agent_id: &str) -> io::Result<Self> {
-        let _ = org;
         let agent_id = agent_id.trim();
         if !crate::is_valid_agent_id(agent_id) {
             return Err(OrgStoreError::InvalidAgentId(agent_id.to_string()).into());
         }
+        crate::employee_incarnation::require_cleanup_complete(org.home(), agent_id)?;
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "agent directory has no parent"))?;
@@ -1130,6 +1130,7 @@ impl StagedAgentDir {
 
     fn publish_with_identity(mut self, org: &OrgMutationGuard, entry: OrgEntry,
         users: Option<&rusqlite::Connection>) -> io::Result<PathBuf> {
+        crate::employee_incarnation::require_cleanup_complete(org.home(), &self.agent_id)?;
         if std::fs::symlink_metadata(&self.target).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -1137,8 +1138,8 @@ impl StagedAgentDir {
             ));
         }
         match users {
-            Some(conn) => crate::employee_incarnation::retire(conn, &self.agent_id).map_err(io::Error::other)?,
-            None => crate::employee_incarnation::deleted(org.home(), &self.agent_id)?,
+            Some(conn) => crate::employee_incarnation::begin_creation(conn, &self.agent_id).map_err(io::Error::other)?,
+            None => crate::employee_incarnation::replacing(org.home(), &self.agent_id)?,
         }
         let prior = load(org.home()).get(&self.agent_id).cloned();
         upsert(org, &self.agent_id, entry)?;

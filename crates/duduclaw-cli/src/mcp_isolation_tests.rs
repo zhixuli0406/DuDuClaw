@@ -319,7 +319,8 @@ fn isolated_round4_inventory_has_no_implicit_resource_fallback() {
     // Includes nine RM-131 Drive writes with explicit routes and intentional refusal.
     // RM-194: both admin settings tools are refused and hidden in protected mode.
     // RM-141: includes four Odoo write-back tools with connector routes.
-    assert_eq!(tools.len(), 286, "review every new tool's isolation disposition");
+    // 060-P10: includes goal_ask, routed to its authenticated goal-round handler.
+    assert_eq!(tools.len(), 287, "review every new tool's isolation disposition");
     for tool in tools {
         if intentional_refusal(tool.name).is_some() { continue; }
         let route = boundary_route(tool.name).expect("exact route");
@@ -367,7 +368,7 @@ fn isolated_round4_boot_manifest_distinguishes_refusal_from_missing_factory() {
     let home = tempfile::tempdir().unwrap();
     let dispatcher = adapter(home.path());
     let manifest = dispatcher.service_manifest();
-    assert_eq!(manifest.len(), 286);
+    assert_eq!(manifest.len(), 287);
     for tool in duduclaw_core::mcp_person_tools::PERSON_TOOLS {
         let without_provider = match tool.executes_in {
             PersonToolHost::Gateway => {
@@ -897,5 +898,49 @@ fn protected_person_only_refusal_does_not_hide_employee_odoo_tools() {
     }
     for tool in crate::mcp_isolation_connector_odoo::ODOO_EXECUTOR_TOOLS {
         assert_eq!(intentional_refusal(tool), None, "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn goal_ask_only_in_goal_round_and_list_and_dispatch_agree() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
+    std::fs::write(home.path().join("agents/alice/agent.toml"),
+        "[agent]\nname = 'alice'\nstatus = 'active'\nrole = 'specialist'\n[capabilities]\nallowed_tools = ['mcp__duduclaw__*']\n").unwrap();
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    let store = duduclaw_gateway::task_store::TaskStore::open(home.path()).unwrap();
+    let mut task = duduclaw_gateway::task_store::TaskRow::new("ask-task".into(), "ask".into(),
+        "work".into(), "medium".into(), "alice".into(), "owner".into());
+    task.goal_mode = true;
+    task.status = "in_progress".into();
+    store.insert_task(&task).await.unwrap();
+    let mut principal = principal();
+    principal.scopes.insert(crate::mcp_auth::Scope::Admin);
+    assert!(!crate::mcp::goal_ask::allowed(home.path(), "alice").await);
+    for (task_id, agent, expected) in [(None, "alice", false), (Some("ask-task"), "bob", false),
+        (Some("ask-task"), "alice", true)] {
+        let mut record = context().record().clone();
+        record.task = task_id.map(|id| Text::new(id.into()).unwrap());
+        record.tools = List::new(vec![Text::new("goal_ask".into()).unwrap()]).unwrap();
+        record.resources = List::new(vec![ResourceGrant::Employee { id: record.employee },
+            ResourceGrant::Task { id: Text::new("ask-task".into()).unwrap() }]).unwrap();
+        let call = Arc::new(IsolatedCall { forks: None, home: home.path().into(), context: live_context(record),
+            agent: agent.into(), roots: Arc::new(ResourceRoots::default()), parser: None, services: None,
+            execution: None, worker: None, record_resolver: None });
+        ISOLATED_CALL.scope(call, async {
+            let listed = crate::mcp::visible_tools_for_principal(&principal, home.path(), agent, true,
+                &duduclaw_core::ProcessLane::Explore, None).await;
+            assert_eq!(listed.iter().any(|t| t.name == "goal_ask"), expected, "{agent}/{task_id:?}");
+            let result = crate::mcp::goal_ask::handle(&json!({"question":"哪個版本？"}),
+                home.path(), crate::mcp::RecordActor::Agent(agent)).await;
+            assert_eq!(result["isError"] != true, expected, "{result}");
+            assert!(!crate::mcp::goal_ask::allowed(home.path(), agent).await);
+            if expected {
+                assert!(crate::mcp::goal_ask::round_paused(home.path()).await);
+                let after = crate::mcp::visible_tools_for_principal(&principal, home.path(), agent, true,
+                    &duduclaw_core::ProcessLane::Explore, None).await;
+                assert!(after.is_empty());
+            }
+        }).await;
     }
 }

@@ -47,7 +47,7 @@ Supported source versions: `sessions.db`, `tasks.db`, `cron_tasks.db`, `memory.d
 and `approvals.db` are accepted from **v1.79.3** and **v1.80.x** (1.80.0/1.80.1 share
 one catalog). Each version has its own pinned catalog (`session-v1793.sql` / `session-v180.sql`,
 `tasks-v1793.sql` / `tasks-v180.sql`, `cron-v1793.sql` / `cron-v180.sql`,
-`memory-v1793.sql` / `memory-v180.sql`, `approvals-v1793.sql` / `approvals-v180.sql`) and its
+`memory-v1793.sql` / `memory-v180.sql` / `memory-v187.sql`, `approvals-v1793.sql` / `approvals-v180.sql`) and its
 own column mapping (`src/catalog.rs` detects the version). Detection is exact: the
 source's whole `sqlite_schema` must equal one catalog row for row (sessions also
 with the exact reviewed `channel_settings` extension); the closest catalog is used
@@ -90,6 +90,10 @@ RM-143 adds `approvals-v186.sql` (the v1.81 pin plus `chat_admin_cards`,
 `chat_admin_decisions` and their index). The reader still authorizes only approval
 ids and the authority schema version: no receipts, decision ledger, or `chat-admin:`
 authority crosses installations. Old approvals become inert `LegacyApproval` proposals.
+The v1.87 wave-6 catalog also recognizes `approval_turn_origins` and its index,
+alongside standing-send grants/uses and owner decisions. These tables remain
+outside the reader's column allowlist: turn correlation and authorization must
+be established again on the target. Earlier exact catalogs remain accepted.
 User channel identities likewise become re-entry proposals, never copied rows;
 no source principal or proof columns are emitted. RM-143 proof columns and
 `chat_link_*` tables remain outside the users pin, so such sources are refused in
@@ -117,6 +121,11 @@ The v1.85 session catalogs add RM-182's `pinned_updated_at` and bounded
 are pinned separately; the gateway tests compare the fresh and upgraded schemas.
 They still use the v1.81 import mapping: pin timestamps and tool references are
 never imported as authority, and unknown schema objects are still refused.
+The v1.87 wave-6 session catalogs additionally recognize `goal_webchat_receipts`
+for fresh stores and every pinned upgrade column order. These source-local
+delivery deduplication rows are never read or emitted by the importer. The
+earlier wave-5 catalogs remain accepted; recognizing either schema does not
+transfer continuation links, live card references or turn authority.
 `approvals.db` likewise has a third catalog, `approvals-v181.sql`: the v1.80.x store plus
 the SR5 `approvals.employee_incarnation` column (a card bound to its employee's
 incarnation). v1.79.3, v1.80.x and v1.81 are accepted (exact match only;
@@ -135,11 +144,16 @@ addresses included) are local diagnostics, not authority: they are not imported.
 A fingerprint is never evidence of authority in the new installation: every key that is not
 deleted becomes a `Connector` re-issue obligation named `mcp_key:<name>` with
 `requires_reentry`; only `name` and `deleted_at` are authorized for reading.
-`memory-v180.sql` is reproducible from the reviewed fresh engine SQL with
+`memory-v187.sql` additionally accepts the v1.87 masked display index and FTS erasure state;
+the v1.79.3 and v1.80 catalogs remain accepted and unchanged. The v1.87 catalog
+is reproducible from the reviewed fresh engine SQL with
 `scripts/capture_memory_schema.py` (and `approvals-v181.sql` with
 `scripts/capture_approval_schema.py`); the gateway regression tests compare these
 fixtures against an actual fresh `SqliteMemoryEngine` / `ApprovalStore`. Memory emits only live,
-non-quarantined memory text and key-fact text, never old trust or provenance. No best-effort schema guessing is performed.
+non-quarantined memory text and key-fact text, never old trust or provenance.
+Display projections, dirty queues and readiness state are never copied: the target
+engine derives its own masked display text and search index from imported content.
+FTS shadow rows are authorized only during SQLite integrity checks, not content extraction. No best-effort schema guessing is performed.
 
 Records are provisional until exit succeeds: a consumer must stage the complete
 stream before publishing, and discard it if a later row fails validation.

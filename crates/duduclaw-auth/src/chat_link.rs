@@ -63,6 +63,24 @@ pub enum MatchOutcome {
     Throttled,
 }
 
+/// Effective policy, not merely the stored enable bit. An acknowledgement by
+/// a suspended/demoted administrator cannot keep member self-linking enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemberLinkPolicy {
+    pub enabled: bool,
+    pub revision: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemberLinkPolicyUpdate {
+    #[serde(flatten)]
+    pub policy: MemberLinkPolicy,
+    pub revoked_members: usize,
+    /// Gateway-only cleanup input, captured in the committed auth transaction.
+    #[serde(skip)]
+    pub revoked_user_ids: Vec<String>,
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS chat_link_handshakes (
         id TEXT PRIMARY KEY,
@@ -79,7 +97,14 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS chat_link_attempts (
         sender_key BLOB NOT NULL, window_start INTEGER NOT NULL,
         failures INTEGER NOT NULL CHECK(failures > 0), blocked_until INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY(sender_key,window_start));")
+        PRIMARY KEY(sender_key,window_start));
+        CREATE TABLE IF NOT EXISTS chat_link_policy (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+        revision INTEGER NOT NULL CHECK(revision >= 0),
+        enabled_by TEXT, enabled_at INTEGER,
+        CHECK(enabled=0 OR (enabled_by IS NOT NULL AND enabled_at > 0)));
+        INSERT OR IGNORE INTO chat_link_policy(id,enabled,revision) VALUES(1,0,0);")
         .map_err(|e| e.to_string())
 }
 
@@ -126,12 +151,105 @@ fn global_key(db: &UserDb) -> Vec<u8> {
     hmac::sign(&db.remember_key, b"chat_link_global\0").as_ref().to_vec()
 }
 
-fn require_admin(conn: &Connection, user_id: &str) -> Result<()> {
-    let admin: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND role='admin' AND status='active')",
+pub(crate) fn read_member_policy(conn: &Connection) -> Result<MemberLinkPolicy> {
+    let (enabled, revision, by, at): (i64, i64, Option<String>, Option<i64>) = conn.query_row(
+        "SELECT enabled,revision,enabled_by,enabled_at FROM chat_link_policy WHERE id=1",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).map_err(|e| e.to_string())?;
+    if ![0, 1].contains(&enabled) || revision < 0 { return Err(DENIED.into()); }
+    let acknowledged = if enabled == 1 {
+        let by = by.filter(|by| !by.is_empty() && by != "system").ok_or(DENIED)?;
+        if at.is_none_or(|at| at <= 0) { return Err(DENIED.into()); }
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1
+            AND role='admin' AND status='active' AND must_change_password=0)",
+            [by], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())?
+    } else { false };
+    Ok(MemberLinkPolicy { enabled: enabled == 1 && acknowledged, revision })
+}
+
+pub fn member_policy(db: &UserDb) -> Result<MemberLinkPolicy> {
+    read_member_policy(&db.conn())
+}
+
+/// Revoke a user's self-linked identities inside the caller's write transaction.
+/// Provenance alone is sufficient, including legacy or damaged proof fields.
+/// Returns whether bindings were removed (and their session epoch bumped once).
+pub(crate) fn revoke_member_self_links(conn: &Connection, user: &str) -> Result<bool> {
+    let identities = {
+        let mut stmt = conn.prepare("SELECT channel,channel_user_id FROM channel_identities
+            WHERE user_id=?1 AND proof_method='chat_handshake'").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (channel, principal) in &identities {
+        let deleted = conn.execute("DELETE FROM channel_identities
+            WHERE user_id=?1 AND channel=?2 AND channel_user_id=?3 AND proof_method='chat_handshake'",
+            params![user, channel, principal]).map_err(|e| e.to_string())?;
+        if deleted != 1 { return Err(DENIED.into()); }
+    }
+    if identities.is_empty() {
+        // Pending links must also be rejected when no binding has completed yet.
+        conn.execute("UPDATE chat_link_handshakes SET status='rejected'
+            WHERE user_id=?1 AND status IN ('waiting','matched')", [user]).map_err(|e| e.to_string())?;
+        return Ok(false);
+    }
+    let channels: Vec<_> = identities.iter().map(|(c, p)| (c.as_str(), p.as_str())).collect();
+    crate::otp::revoke_channels_authority(conn, user, &channels)?;
+    Ok(true)
+}
+
+/// Only a gateway-authenticated Admin JWT may call this. Recheck the actor and
+/// credential epoch in the transaction; persist the policy and activity together.
+pub fn set_member_policy(db: &UserDb, actor: &str, credential_epoch: u64,
+    expected_revision: i64, enabled: bool, acknowledge_risk: bool) -> Result<MemberLinkPolicyUpdate> {
+    if actor.is_empty() || actor == "system" { return Err(DENIED.into()); }
+    let mut conn = db.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    crate::signin_members::live_admin(&tx, actor, credential_epoch)?;
+    require_eligible_member(&tx, actor)?;
+    let before = read_member_policy(&tx)?;
+    if before.revision != expected_revision { return Err("chat link policy changed".into()); }
+    if enabled && !before.enabled && !acknowledge_risk { return Err("chat link risk acknowledgement required".into()); }
+    let revision = before.revision.checked_add(1).ok_or(DENIED)?;
+    let now = Utc::now().timestamp();
+    tx.execute("UPDATE chat_link_policy SET enabled=?1,revision=?2,enabled_by=?3,enabled_at=?4 WHERE id=1",
+        params![enabled, revision, if enabled { Some(actor) } else { None },
+            if enabled { Some(now) } else { None }]).map_err(|e| e.to_string())?;
+    let mut revoked_user_ids = Vec::new();
+    if !enabled {
+        let members = {
+            let mut stmt = tx.prepare("SELECT id FROM users WHERE role != 'admin'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        for user in members {
+            if revoke_member_self_links(&tx, &user)? { revoked_user_ids.push(user); }
+        }
+    }
+    let after = read_member_policy(&tx)?;
+    if after.enabled != enabled || after.revision != revision { return Err(DENIED.into()); }
+    crate::signin_members::audit(&tx, actor, "chat_link.member_policy_changed", "chat_link",
+        &serde_json::json!({"before": before, "after": after, "acknowledge_risk": acknowledge_risk,
+            "revoked_members": revoked_user_ids.len()}), now)?;
+    bump_acl_generation(&tx).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(MemberLinkPolicyUpdate { policy: after, revoked_members: revoked_user_ids.len(), revoked_user_ids })
+}
+
+fn require_eligible_member(conn: &Connection, user_id: &str) -> Result<()> {
+    if user_id.is_empty() || user_id == "system" { return Err(DENIED.into()); }
+    let role: String = conn.query_row(
+        "SELECT role FROM users WHERE id=?1 AND status='active' AND must_change_password=0",
         [user_id], |r| r.get(0),
     ).map_err(|e| e.to_string())?;
-    if !admin { return Err(DENIED.into()); }
+    let policy = read_member_policy(conn)?;
+    match role.as_str() {
+        "admin" => {},
+        "manager" | "employee" if policy.enabled => {},
+        _ => return Err(DENIED.into()),
+    }
     let enforced = crate::mfa::read_enforcement(conn)?;
     if enforced && !crate::mfa::any_factor(conn, user_id)? { return Err(DENIED.into()); }
     Ok(())
@@ -144,14 +262,14 @@ fn expire(conn: &Connection, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Start only for a live Active Admin meeting the current MFA policy. The caller
+/// Start only for an eligible Active member meeting the current MFA policy. The caller
 /// supplies the authenticated dashboard session hash, not a request-body value.
 pub fn start(db: &UserDb, user_id: &str, channel: &str, session_hash: &str) -> Result<StartedHandshake> {
     if !CHANNELS.contains(&channel) || session_hash.is_empty() { return Err(DENIED.into()); }
     let mut conn = db.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let now = Utc::now().timestamp();
-    require_admin(&tx, user_id)?;
+    require_eligible_member(&tx, user_id)?;
     expire(&tx, now)?;
     let (waiting, starts): (i64, i64) = tx.query_row(
         "SELECT COUNT(CASE WHEN status='waiting' THEN 1 END),
@@ -250,6 +368,7 @@ pub fn match_code(
                 .map_err(|e| e.to_string())?;
             MatchOutcome::MustUsePrivateChat
         } else {
+            require_eligible_member(&tx, &user)?;
             let conflict: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_identities
                 WHERE channel=?1 AND channel_user_id=?2 AND user_id != ?3 AND verified != 0)",
                 params![channel, principal, user], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -313,7 +432,7 @@ pub fn pending_ids(db: &UserDb, user_id: &str) -> Result<Vec<String>> {
 }
 
 /// Confirm using the same authenticated user/session as start. Rechecks live
-/// Admin/MFA eligibility and identity ownership inside the binding transaction.
+/// Member policy/MFA eligibility and identity ownership inside the binding transaction.
 /// The gateway must audit successful confirmation (`channel_identity_proven`).
 pub fn confirm(db: &UserDb, user_id: &str, handshake_id: &str, session_hash: &str) -> Result<ChatApprovalProof> {
     let mut conn = db.conn();
@@ -334,26 +453,27 @@ pub fn confirm(db: &UserDb, user_id: &str, handshake_id: &str, session_hash: &st
         || !CHANNELS.contains(&channel.as_str()) || principal.is_empty() || account.is_empty() || dm.is_empty() {
         return Err(DENIED.into());
     }
-    require_admin(&tx, user_id)?;
+    require_eligible_member(&tx, user_id)?;
     let conflict: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_identities
         WHERE channel=?1 AND channel_user_id=?2 AND user_id != ?3 AND verified != 0)",
         params![channel, principal, user_id], |r| r.get(0)).map_err(|e| e.to_string())?;
     if conflict { return Err(DENIED.into()); }
+    let proof_id = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO channel_identities
         (user_id,channel,channel_user_id,verified,created_at,verified_at,
-         proof_method,proof_user_id,proven_at,proof_account,proof_dm)
-        VALUES(?1,?2,?3,1,?4,?5,'chat_handshake',?1,?6,?7,?8)
+         proof_method,proof_user_id,proven_at,proof_account,proof_dm,proof_id)
+        VALUES(?1,?2,?3,1,?4,?5,'chat_handshake',?1,?6,?7,?8,?9)
         ON CONFLICT(channel,channel_user_id) DO UPDATE SET user_id=excluded.user_id,
             verified=1,verified_at=excluded.verified_at,proof_method=excluded.proof_method,
             proof_user_id=excluded.proof_user_id,proven_at=excluded.proven_at,
-            proof_account=excluded.proof_account,proof_dm=excluded.proof_dm",
-        params![user_id, channel, principal, Utc::now().to_rfc3339(), Utc::now().timestamp_micros(), now, account, dm])
+            proof_account=excluded.proof_account,proof_dm=excluded.proof_dm,proof_id=excluded.proof_id",
+        params![user_id, channel, principal, Utc::now().to_rfc3339(), Utc::now().timestamp_micros(), now, account, dm, proof_id])
         .map_err(|e| e.to_string())?;
     bump_acl_generation(&tx).map_err(|e| e.to_string())?;
     tx.execute("UPDATE chat_link_handshakes SET status='confirmed' WHERE id=?1", [handshake_id])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(ChatApprovalProof { channel, channel_user_id: principal, proof_account: account, proof_dm: dm, proven_at: now })
+    Ok(ChatApprovalProof { channel, channel_user_id: principal, proof_account: account, proof_dm: dm, proven_at: now, proof_id: Some(proof_id) })
 }
 
 /// Void the owner's pending handshake. The gateway writes `channel_link_rejected`

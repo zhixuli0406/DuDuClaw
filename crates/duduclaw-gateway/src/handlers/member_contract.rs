@@ -21,11 +21,17 @@ pub struct MemberContractMethod {
 }
 
 pub const MEMBER_CONTRACT_METHODS: &[MemberContractMethod] = &[
+    MemberContractMethod { name:"me.standing_sends.list", since:"1.87.0", kind:MemberContractKind::Read,
+        summary_en:"List your conditional standing mail authorizations", key_fields:&["grants"] },
+    MemberContractMethod { name:"me.standing_sends.revoke", since:"1.87.0", kind:MemberContractKind::Write,
+        summary_en:"Revoke your conditional standing mail authorization", key_fields:&[] },
+    MemberContractMethod { name:"me.standing_sends.reauthorize", since:"1.87.0", kind:MemberContractKind::Write,
+        summary_en:"Request a fresh sample for your suspended authorization", key_fields:&[] },
     MemberContractMethod {
         name: "users.me", since: "1.85.0", kind: MemberContractKind::Read,
         summary_en: "Read the signed-in account and direct bindings",
         // Department grants are always empty for member-key authentication.
-        key_fields: &["user", "bindings", "email_setup", "dept_grants"],
+        key_fields: &["user", "bindings", "email_setup", "dept_grants", "org_people_count"],
     },
     MemberContractMethod {
         name: "about.get", since: "1.85.0", kind: MemberContractKind::Read,
@@ -61,6 +67,11 @@ pub const MEMBER_CONTRACT_METHODS: &[MemberContractMethod] = &[
         name: "agents.org_chart", since: "1.85.0", kind: MemberContractKind::Read,
         summary_en: "Read the visible AI organization chart",
         key_fields: &["agents"],
+    },
+    MemberContractMethod {
+        name: "org.chart", since: "1.87.0", kind: MemberContractKind::Read,
+        summary_en: "Read the scoped people and AI organization chart (Enterprise)",
+        key_fields: &["scope", "people", "agents"],
     },
     MemberContractMethod {
         name: "agents.update", since: "1.85.0", kind: MemberContractKind::Write,
@@ -448,7 +459,7 @@ pub(crate) fn member_key_agent_update_params(params: &serde_json::Value) -> Resu
 pub(crate) const MEMBER_KEY_CONVERSATION_METHODS: &[&str] = &[
     "chat.sessions.list", "chat.sessions.history", "chat.sessions.restore",
     "knowledge.citations.for_session", "memory.search", "memory.browse",
-    "memory.key_facts", "memory.history", "me.memory.list",
+    "memory.key_facts", "memory.history", "me.memory.list", "me.memory.from_conversations",
 ];
 
 /// HTTP reads of conversation content. Knowledge originals are collection documents;
@@ -473,7 +484,11 @@ pub(crate) fn member_key_method(method: &str) -> Option<MemberContractKind> {
         || method.split('.').take(2).eq(["me", "status_tokens"])
         || method.split('.').take(2).eq(["me", "member_keys"])
         || method.split('.').take(2).eq(["me", "chat_link"])
+        || method.split('.').take(2).eq(["me", "approvals"])
+        || method.split('.').take(2).eq(["me", "standing_sends"])
+        || method.split('.').take(2).eq(["approvals", "standing_send"])
         || method.split('.').take(2).eq(["approvals", "chat_admin"])
+        || method.split('.').take(2).eq(["approvals", "confirm_policy"])
         || method.split('.').take(2).eq(["me", "odoo"])
         || method.strip_prefix("me.google.").is_some_and(|op| op.starts_with("connect_"));
     if excluded { return None; }

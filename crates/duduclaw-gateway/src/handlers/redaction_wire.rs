@@ -79,7 +79,9 @@ pub(crate) fn redaction_table_to_response(table: &toml::Table) -> Value {
                 .unwrap_or(false);
             egress_out.insert(
                 tool.clone(),
-                json!({ "restore_args": restore, "audit_reveal": audit }),
+                json!({ "restore_args": restore, "audit_reveal": audit,
+                    "restore_form": rule_t.and_then(|t| t.get("restore_form"))
+                        .and_then(|v| v.as_str()).unwrap_or("original") }),
             );
         }
     }

@@ -272,3 +272,78 @@ fn pending_cap_is_configurable_and_invalid_values_keep_twenty() {
         assert_eq!(AgentFilesConfig::from_table(&t).max_pending_per_user, expected);
     }
 }
+
+#[test]
+fn transactional_unchanged_profile_still_publishes_and_finalizes_history() {
+    let (_dir, home) = home_with_agent();
+    let path = home.join("agents/a1/agent.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let called = std::cell::Cell::new(false);
+    let outcome = writer::commit_locked_transactional(&commit(&home, FileKey::AgentToml, None),
+        |current| Ok(current.to_owned()), |_, current, after| {
+            called.set(true);
+            assert_eq!(current, after);
+            assert!(history::list(&home, "a1", &FileKey::AgentToml).iter().all(|v| v.source == "initial"));
+            Ok(())
+        }, std::time::Duration::from_secs(1)).unwrap();
+    assert!(called.get());
+    assert!(!outcome.unchanged, "the DB callback did work despite identical profile bytes");
+    let id = outcome.version_id.unwrap();
+    assert_eq!(history::read_version(&home, "a1", &FileKey::AgentToml, &id).unwrap(), before);
+    assert!(!history::last(&home, "a1", &FileKey::AgentToml).unwrap().provisional);
+}
+
+#[test]
+fn transactional_callback_failure_leaves_no_finalized_deletion_version() {
+    let (_dir, home) = home_with_agent();
+    let path = home.join("agents/a1/agent.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let result = writer::commit_locked_transactional(&commit(&home, FileKey::AgentToml, None),
+        |current| Ok(format!("{current}status = \"deleted\"\n")), |path, current, after| {
+            std::fs::write(path, after).unwrap();
+            std::fs::write(path, current).unwrap();
+            Err("simulated DB commit failure".into())
+        }, std::time::Duration::from_secs(1));
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    let versions = history::list(&home, "a1", &FileKey::AgentToml);
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].source, "initial");
+    let raw = std::fs::read_to_string(home.join("agent_file_history/a1").join(FileKey::AgentToml.history_dir()).join("index.jsonl")).unwrap();
+    let pending: Vec<history::VersionEntry> = raw.lines().map(|line| serde_json::from_str(line).unwrap())
+        .filter(|v: &history::VersionEntry| v.provisional).collect();
+    assert_eq!(pending.len(), 1);
+    assert!(history::read_version(&home, "a1", &FileKey::AgentToml, &pending[0].version_id).is_err());
+}
+
+#[test]
+fn transactional_finalize_failure_reports_commit_and_reconciles_on_next_write() {
+    let (_dir, home) = home_with_agent();
+    let key = FileKey::AgentToml;
+    history::fail_next_finalize(&home, "a1", &key);
+    let result = writer::commit_locked_transactional(&commit(&home, key.clone(), None),
+        |current| Ok(format!("{current}# committed\n")), |path, _, after| {
+            std::fs::write(path, after).map_err(|e| e.to_string())
+        }, std::time::Duration::from_secs(1)).unwrap();
+    assert!(result.history_warning.is_some());
+    assert_eq!(std::fs::read_to_string(home.join("agents/a1/agent.toml")).unwrap(), result.after);
+    let pending = result.version_id.unwrap();
+    let dir = home.join("agent_file_history/a1").join(key.history_dir());
+    let body = dir.join(format!("{pending}.{}", key.ext()));
+    assert!(body.exists());
+    assert!(history::read_version(&home, "a1", &key, &pending).is_err());
+    assert_eq!(history::list(&home, "a1", &key).len(), 1);
+
+    let next = writer::commit_locked_transactional(&commit(&home, key.clone(), None),
+        |current| Ok(format!("{current}# next\n")), |path, _, after| {
+            std::fs::write(path, after).map_err(|e| e.to_string())
+        }, std::time::Duration::from_secs(1)).unwrap();
+    assert!(next.history_warning.is_none());
+    assert!(!body.exists());
+    let rows: Vec<history::VersionEntry> = std::fs::read_to_string(dir.join("index.jsonl")).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(rows.iter().all(|row| !row.provisional && row.version_id != pending));
+    assert!(rows.iter().any(|row| row.source == "initial"));
+    // A retry after the final index replacement is harmless as well.
+    history::finalize(&home, "a1", &key, next.version_id.as_deref().unwrap(), 20).unwrap();
+}

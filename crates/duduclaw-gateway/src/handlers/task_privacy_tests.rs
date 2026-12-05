@@ -159,10 +159,18 @@ async fn single_task_rpcs_refuse_reader_outside_audience() {
             "{method}: open task"
         );
     }
-    // A decision on a private needs_human card is content too.
-    assert!(denied(
-        &call(&f, "tasks.goal_decide", PRIVATE, &f.bob).await
-    ));
+    // Decision validation must not distinguish an inaccessible task from a
+    // missing one, for any action or malformed revision/note combination.
+    for task in [PRIVATE, "missing-task"] {
+        for action in ["retry", "done", "abort", "takeover", "answer", "continue", "invalid"] {
+            for revision in [None, Some(json!(42)), Some(json!("stale"))] {
+                let mut params = json!({"task_id":task, "action":action, "note":42});
+                if let Some(revision) = revision { params["expected_updated_at"] = revision; }
+                assert!(denied(&f.handler.handle_tasks_goal_decide(params, &f.bob).await),
+                    "{task}: {action}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -205,6 +213,7 @@ async fn single_task_rpcs_stop_on_the_same_connection_after_revocation() {
 #[tokio::test]
 async fn lists_show_only_the_board_card_outside_the_audience() {
     let f = fixture().await;
+    let question = add_pending_question(&f);
     let list = |ctx: UserContext| {
         let h = &f.handler;
         async move {
@@ -217,6 +226,10 @@ async fn lists_show_only_the_board_card_outside_the_audience() {
         }
     };
     let (tasks, page, activity) = list(f.bob.clone()).await;
+    for response in [&tasks, &page] {
+        assert!(!response.to_string().contains("secret question"));
+        assert!(!response.to_string().contains("secret option"));
+    }
     for rows in [&tasks["tasks"], &page["tasks"]] {
         let private = rows
             .as_array()
@@ -228,6 +241,9 @@ async fn lists_show_only_the_board_card_outside_the_audience() {
         assert_eq!(private["title"], "Quarterly report");
         assert_eq!(private["description"], "");
         assert!(private["result_summary"].is_null());
+        assert_eq!(private.get("pending_question"), Some(&Value::Null));
+        assert!(!private.to_string().contains("secret question"));
+        assert!(!private.to_string().contains("secret option"));
         assert_eq!(private["tags"], json!([]));
         let open = rows
             .as_array()
@@ -246,9 +262,17 @@ async fn lists_show_only_the_board_card_outside_the_audience() {
         .unwrap();
     assert_eq!(row["summary"], "");
     assert_eq!(row["restricted"], true);
-    let (tasks, _, activity) = list(f.alice.clone()).await;
+    let (tasks, page, activity) = list(f.alice.clone()).await;
+    for rows in [&tasks["tasks"], &page["tasks"]] {
+        let private = rows.as_array().unwrap().iter().find(|t| t["id"] == PRIVATE).unwrap();
+        assert_eq!(private["pending_question"], question);
+        assert_ne!(private["restricted"], true);
+    }
     assert!(tasks.to_string().contains("secret description"));
     assert!(!activity.to_string().contains("\"restricted\""));
+    assert!(denied(&call(&f, "tasks.timeline", PRIVATE, &f.bob).await));
+    let timeline = payload(call(&f, "tasks.timeline", PRIVATE, &f.alice).await);
+    assert_eq!(timeline["task"]["pending_question"], question);
     // Live revocation on the listing itself.
     f.db.unbind_agent(&f.alice.user_id, "sales").unwrap();
     let h = &f.handler;
@@ -258,15 +282,31 @@ async fn lists_show_only_the_board_card_outside_the_audience() {
     assert!(denied(&h.handle_activity_list(p, &f.alice).await));
 }
 
+fn add_pending_question(f: &Fixture) -> Value {
+    let question = json!({
+        "question": "secret question", "options": ["secret option A", "secret option B"],
+        "asked_at": "2026-12-04T00:00:00Z", "expires_at": "2099-12-04T00:00:00Z",
+    });
+    let db = rusqlite::Connection::open(f.home.join("tasks.db")).unwrap();
+    db.execute("UPDATE tasks SET pending_question_json=?1, pause_reason='awaiting_reply',
+        status='needs_human', goal_mode=1 WHERE id=?2",
+        rusqlite::params![question.to_string(), PRIVATE]).unwrap();
+    question
+}
+
 #[tokio::test]
 async fn push_events_follow_the_same_gate_per_connection() {
     let f = fixture().await;
+    let question = add_pending_question(&f);
     let store = TaskStore::open(&f.home).unwrap();
     let row = store.get_task(PRIVATE).await.unwrap().unwrap();
     let frame = |event: &str, payload: Value| {
         serde_json::to_string(&WsFrame::event(event, payload)).unwrap()
     };
-    let updated = frame("task.updated", task_row_to_json(&row));
+    let full = task_row_to_json(&row);
+    assert_eq!(full["pending_question"], question);
+    let updated = frame("task.updated", full.clone());
+    let created = frame("task.created", full);
     let comment = frame(
         "task.comment",
         json!({"task_id": PRIVATE, "body": "secret note"}),
@@ -277,9 +317,14 @@ async fn push_events_follow_the_same_gate_per_connection() {
     );
     let unrelated = frame("system.status_changed", json!({"x": 1}));
 
-    let bob_update = filter_push_event(&f.home, &f.bob, &updated).expect("card stays");
-    assert!(bob_update.contains("\"restricted\":true"));
-    assert!(!bob_update.contains("secret"));
+    for line in [&created, &updated] {
+        let bob_update = filter_push_event(&f.home, &f.bob, line).expect("card stays");
+        assert!(bob_update.contains("\"restricted\":true"));
+        assert!(!bob_update.contains("secret"));
+        let redacted: Value = serde_json::from_str(&bob_update).unwrap();
+        assert_eq!(redacted["payload"].get("pending_question"), Some(&Value::Null));
+        assert_eq!(filter_push_event(&f.home, &f.alice, line).as_deref(), Some(line.as_str()));
+    }
     assert!(filter_push_event(&f.home, &f.bob, &comment).is_none());
     let bob_activity = filter_push_event(&f.home, &f.bob, &activity).unwrap();
     assert!(!bob_activity.contains("secret"));
@@ -298,7 +343,7 @@ async fn push_events_follow_the_same_gate_per_connection() {
     );
     // Same connection after the binding is removed: nothing about the task.
     f.db.unbind_agent(&f.alice.user_id, "sales").unwrap();
-    for line in [&updated, &comment, &activity] {
+    for line in [&created, &updated, &comment, &activity] {
         assert!(filter_push_event(&f.home, &f.alice, line).is_none());
     }
 }
@@ -530,7 +575,7 @@ async fn admin_decides_a_private_needs_human_task_on_the_dashboard() {
     ));
     let decided = f
         .handler
-        .handle_tasks_goal_decide(json!({"task_id": PRIVATE, "action": "done"}), &root)
+        .handle_tasks_goal_decide(json!({"task_id": PRIVATE, "action": "done", "expected_updated_at": store.get_task(PRIVATE).await.unwrap().unwrap().updated_at}), &root)
         .await;
     assert!(ok(&decided), "{decided:?}");
     assert_ne!(

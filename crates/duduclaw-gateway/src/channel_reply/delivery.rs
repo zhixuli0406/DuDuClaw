@@ -257,6 +257,10 @@ pub(super) fn parse_session_id_parts(session_id: &str) -> (&str, &str) {
 /// anthropic_api_key(_enc)` (resolved through the same secret reader as every
 /// other config credential). `None` when neither yields a value.
 pub(super) async fn get_api_key(home_dir: &Path) -> Option<String> {
+    // Runtime failover may continue after pool exhaustion, but this legacy
+    // host/global-key lane must independently honor the credential policy.
+    let rotator = crate::claude_runner::get_rotator_cached(home_dir).await.ok()?;
+    if !rotator.allows_host_credentials() { return None; }
     api_key_with_env(std::env::var("ANTHROPIC_API_KEY").ok(), home_dir).await
 }
 

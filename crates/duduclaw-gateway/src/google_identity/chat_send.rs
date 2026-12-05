@@ -240,11 +240,12 @@ pub(crate) fn eligible(home: &Path, rec: &crate::approval::ApprovalRecord) -> bo
 pub(crate) fn may_decide(home: &Path, rec: &crate::approval::ApprovalRecord, uid: &str) -> bool {
     rec.payload["chat_snapshot"]["member"].as_str() == Some(uid) && eligible(home, rec)
 }
-pub(crate) fn decided_by_member(home: &Path, rec: &crate::approval::ApprovalRecord) -> bool {
+pub(crate) fn decided_by_member(home: &Path, conn: &rusqlite::Connection, rec: &crate::approval::ApprovalRecord) -> bool {
     if !eligible(home, rec) { return false; }
     let Some(binding) = &rec.binding else { return false; };
     let uid = rec.payload["chat_snapshot"]["member"].as_str().unwrap_or("");
     rec.decided_by.as_deref() == Some(format!("dashboard:{uid}").as_str())
+        || crate::approval::owner_confirm::accepts(conn, rec)
         || (binding.conversation_audience == crate::approval::ConversationAudience::Private
             && rec.decided_by.as_deref() == Some(format!("{}:{}", binding.decision_context.channel, binding.decision_context.principal_id).as_str()))
 }

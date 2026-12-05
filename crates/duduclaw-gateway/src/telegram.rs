@@ -124,6 +124,7 @@ struct TgSticker {
 #[derive(Debug, Deserialize)]
 struct TgMessage {
     message_id: Option<i64>,
+    date: Option<i64>,
     text: Option<String>,
     voice: Option<TgVoice>,
     audio: Option<TgAudio>,
@@ -833,6 +834,8 @@ async fn poll_loop(
                 }
 
                 let Some(msg) = update.message else { continue };
+                if telegram_owner_edit_intercept(&msg, &client, &api_base, &ctx,
+                    agent_name.as_deref(), &verified_account_id).await { continue; }
                 // Control-plane exemption: before decisions, access/pairing,
                 // group capture, and the bounded conversation executor.
                 if telegram_totp_intercept(&msg, &client, &api_base, &ctx, agent_name.as_deref(), &verified_account_id).await {
@@ -918,6 +921,8 @@ async fn process_telegram_message(
     bot_username: String,
 ) {
     // Defence in depth for internal callers that bypass the polling receiver.
+    if telegram_owner_edit_intercept(&msg, &client, &api_base, &ctx,
+        agent_name.as_deref(), &verified_account_id).await { return; }
     if telegram_totp_intercept(&msg, &client, &api_base, &ctx, agent_name.as_deref(), &verified_account_id).await {
         return;
     }
@@ -2088,7 +2093,14 @@ async fn handle_callback_query(
     let Some(msg) = &cb.message else {
         // Inline-mode / inaccessible callbacks cannot prove a delivered card.
         // Never substitute inline_message_id or any callback parameter.
-        let reply = if crate::decision_action::parse(data).is_some() {
+        if crate::approval::owner_confirm::press::is_owner(data) {
+            crate::approval::owner_confirm::audit::channel(&ctx.home_dir,
+                &cb.from.as_ref().map(|u| u.id.to_string()).unwrap_or_default(), "telegram",
+                crate::approval::owner_confirm::press::parse(data).as_ref().map(|a| a.id.as_str()),
+                "message_id_missing").await;
+        }
+        let reply = if crate::decision_action::parse(data).is_some()
+            || crate::approval::owner_confirm::press::is_owner(data) {
             crate::channel_decision_route::DECISION_REFUSED
         } else { "" };
         answer_callback_query(client, api_base, &cb.id, reply).await;
@@ -2107,9 +2119,10 @@ async fn handle_callback_query(
     // role, or (deployments with no approver identity at all) by an exact
     // match against the individual account the card was delivered to — never
     // by "was in the same chat".
-    if let Some(tg_uid) = cb.from.as_ref().map(|u| {
+    let tg_uid = cb.from.as_ref().map(|u| {
         crate::channel_decision_route::telegram_decision_principal(Some(u.id), u.is_bot.unwrap_or(false), false, false)
-    }) {
+    }).unwrap_or_default();
+    {
         let chat_id_string = chat_id.to_string();
         if let Some(result) = crate::decision_notify::route_verified_bound_press(
             ctx,
@@ -2271,6 +2284,58 @@ fn toggle_voice_state(
     }
 }
 
+fn owner_reply_origin(msg: &TgMessage, agent: Option<&str>) -> crate::approval::chat_admin::press::PressOrigin {
+    let clean = |m: &TgMessage| m.sender_chat.is_none() && m.forward_origin.is_none()
+        && m.forward_from.is_none() && m.forward_from_chat.is_none()
+        && m.forward_sender_name.is_none() && m.forward_date.is_none();
+    let quoted = msg.reply_to_message.as_deref();
+    crate::approval::chat_admin::press::PressOrigin {
+        message_id:quoted.and_then(|q| q.message_id).filter(|id| *id > 0).map(|id| id.to_string()),
+        private:msg.chat.chat_type.as_deref() == Some("private") && msg.message_thread_id.is_none()
+            && clean(msg) && msg.from.as_ref().is_some_and(|u| u.id == msg.chat.id && u.is_bot == Some(false))
+            && !telegram_message_principal(msg).is_empty()
+            && quoted.is_some_and(|q| q.chat.id == msg.chat.id && q.chat.chat_type.as_deref() == Some("private")
+                && clean(q) && q.from.as_ref().is_some_and(|u| u.is_bot == Some(true)))
+            && msg.message_id.is_some_and(|id| quoted.and_then(|q| q.message_id).is_some_and(|card| id > card)),
+        account:crate::chat_link_intercept::account_label("telegram", agent), dm:msg.chat.id.to_string(),
+    }
+}
+
+async fn telegram_owner_edit_intercept(msg: &TgMessage, client: &reqwest::Client, api_base: &str,
+    ctx: &ReplyContext, agent: Option<&str>, account_id: &str,
+) -> bool {
+    let origin = owner_reply_origin(msg, agent);
+    if origin.message_id.is_none() { return false; }
+    let context = crate::approval::DecisionContext { channel:"telegram".into(), account_id:account_id.into(),
+        conversation_id:msg.chat.id.to_string(), principal_id:telegram_message_principal(msg) };
+    let Some(outcome) = crate::approval::owner_confirm::edit_reply::intercept(ctx, &context, &origin,
+        &msg.message_id.map(|id| id.to_string()).unwrap_or_default(), msg.date.and_then(|at| at.checked_mul(1000)),
+        msg.text.as_deref().unwrap_or("")).await else { return false; };
+    if let (Some(text), Some(card)) = (&outcome.card_text, origin.message_id.as_deref()) {
+        if let Ok(card) = card.parse::<i64>() {
+            replace_decision_message(client, api_base, msg.chat.id, card, text, json!([])).await;
+        }
+    }
+    send_reply(&ctx.home_dir, client, api_base, msg.chat.id, &outcome.reply,
+        msg.message_thread_id, msg.message_id, None).await;
+    true
+}
+
+async fn replace_decision_message(client: &reqwest::Client, api_base: &str, chat_id: i64,
+    message_id: i64, text: &str, keyboard: serde_json::Value,
+) {
+    let response = client.post(format!("{api_base}/editMessageText"))
+        .json(&json!({"chat_id":chat_id, "message_id":message_id,
+            "text":text, "link_preview_options":{"is_disabled":true},
+            "reply_markup":{"inline_keyboard":keyboard}})).send().await;
+    let ok = match response {
+        Ok(response) if response.status().is_success() => response.json::<serde_json::Value>()
+            .await.is_ok_and(|body| body["ok"] == true),
+        _ => false,
+    };
+    if !ok { warn!("Telegram: approval card replacement failed"); }
+}
+
 fn callback_press_origin(
     cb: &TgCallbackQuery,
     agent: Option<&str>,
@@ -2279,6 +2344,9 @@ fn callback_press_origin(
     crate::approval::chat_admin::press::PressOrigin {
         message_id: message.and_then(|msg| msg.message_id).map(|id| id.to_string()),
         private: message.is_some_and(|msg| msg.chat.chat_type.as_deref() == Some("private")
+            && msg.forward_origin.is_none() && msg.sender_chat.is_none()
+            && msg.forward_from.is_none() && msg.forward_from_chat.is_none()
+            && msg.forward_sender_name.is_none() && msg.forward_date.is_none()
             && cb.from.as_ref().is_some_and(|from| from.id == msg.chat.id)),
         account: crate::chat_link_intercept::account_label("telegram", agent),
         dm: message.map(|msg| msg.chat.id.to_string()).unwrap_or_default(),
@@ -2303,17 +2371,7 @@ async fn reply_to_decision_press(
                 json!([[{"text":link.label,"url":link.url}]])).unwrap_or_else(|| json!([]));
             // Use the receiving bot's API base, never resolve a different bot.
             // card.rs already sanitizes the text; send it without parse_mode.
-            let response = client.post(format!("{api_base}/editMessageText"))
-                .json(&json!({"chat_id":message.chat.id, "message_id":message_id,
-                    "text":text, "link_preview_options":{"is_disabled":true},
-                    "reply_markup":{"inline_keyboard":keyboard}}))
-                .send().await;
-            let ok = match response {
-                Ok(response) if response.status().is_success() => response.json::<serde_json::Value>()
-                    .await.is_ok_and(|body| body["ok"] == true),
-                _ => false,
-            };
-            if !ok { warn!("Telegram: approval card replacement failed"); }
+            replace_decision_message(client, api_base, message.chat.id, message_id, text, keyboard).await;
         }
     }
 }
@@ -5085,3 +5143,109 @@ mod handshake_tests {
 #[cfg(test)]
 #[path = "telegram_chat_admin_tests.rs"]
 mod chat_admin_tests;
+
+#[cfg(test)]
+mod owner_press_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn edit_reply_must_reply_to_card() {
+        crate::approval::owner_confirm::edit_reply::tests::edit_reply_must_reply_to_card("telegram").await;
+    }
+
+    #[tokio::test]
+    async fn edit_reply_expires() {
+        crate::approval::owner_confirm::edit_reply::tests::edit_reply_expires("telegram").await;
+    }
+
+    #[tokio::test]
+    async fn edit_reply_identity_and_snapshot_rechecked() {
+        crate::approval::owner_confirm::edit_reply::tests::edit_reply_identity_and_snapshot_rechecked("telegram").await;
+    }
+
+    #[tokio::test]
+    async fn edit_reply_cancel_and_race() {
+        crate::approval::owner_confirm::edit_reply::tests::edit_reply_cancel_and_race("telegram").await;
+    }
+
+    #[tokio::test]
+    async fn edit_reply_limits_and_transaction_recheck() {
+        crate::approval::owner_confirm::edit_reply::tests::edit_reply_limits_and_transaction_recheck("telegram").await;
+    }
+
+    #[tokio::test]
+    async fn owner_reply_envelope_reaches_receipt_bound_denial() {
+        let f = crate::approval::owner_confirm::press::tests::PressFixture::new("telegram").await;
+        assert!(f.press("edit").await.refused_reason.is_none());
+        let started_at: i64 = f.f.broker.connection_for_tests().lock().await.query_row(
+            "SELECT started_at FROM owner_edit_replies WHERE card_id=?1", [&f.receipt.card_id], |r| r.get(0)).unwrap();
+        // Use the actual press second, without changing the stored edit time.
+        let msg: TgMessage = serde_json::from_value(json!({"message_id":43,"date":started_at.div_euclid(1000),
+            "chat":{"id":123,"type":"private"},"from":{"id":123,"is_bot":false},"text":"改成下週一",
+            "reply_to_message":{"message_id":42,"chat":{"id":123,"type":"private"},"from":{"id":99,"is_bot":true}}})).unwrap();
+        let context = crate::approval::DecisionContext { principal_id:telegram_message_principal(&msg),
+            channel:"telegram".into(), account_id:f.context.account_id.clone(), conversation_id:msg.chat.id.to_string() };
+        let outcome = crate::approval::owner_confirm::edit_reply::intercept(&f.ctx, &context, &owner_reply_origin(&msg, None),
+            &msg.message_id.unwrap().to_string(), msg.date.and_then(|at| at.checked_mul(1000)), msg.text.as_deref().unwrap()).await.unwrap();
+        assert!(outcome.refused_reason.is_none());
+        assert!(outcome.card_text.is_some());
+        assert_eq!(f.f.broker.get(&f.row.id).await.unwrap().unwrap().status, crate::approval::ApprovalStatus::Denied);
+        let feedback = f.f.broker.owner_edit_feedback(&f.row.id).await.unwrap().unwrap();
+        assert!(feedback.contains("<approval_edit_note>\n改成下週一\n</approval_edit_note>"));
+        assert_eq!(feedback.matches("<approval_edit_note>").count(), 1);
+    }
+
+    #[test]
+    fn edit_reply_requires_original_human_dm_envelope() {
+        let event = json!({"message_id":43,"date":chrono::Utc::now().timestamp(),
+            "chat":{"id":123,"type":"private"},"from":{"id":123,"is_bot":false},"text":"修改",
+            "reply_to_message":{"message_id":42,"chat":{"id":123,"type":"private"},"from":{"id":99,"is_bot":true}}});
+        let msg: TgMessage = serde_json::from_value(event.clone()).unwrap();
+        let origin = owner_reply_origin(&msg, None);
+        assert!(origin.private);
+        assert_eq!(origin.message_id.as_deref(), Some("42"));
+        for (pointer, value) in [("/from/is_bot", json!(true)), ("/from/id", json!(456)),
+            ("/chat/type", json!("group")), ("/reply_to_message/chat/id", json!(456)),
+            ("/reply_to_message/from/is_bot", json!(false)), ("/message_id", json!(41))] {
+            let mut changed = event.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            let msg: TgMessage = serde_json::from_value(changed).unwrap();
+            assert!(!owner_reply_origin(&msg, None).private);
+        }
+        for field in ["forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date", "sender_chat"] {
+            for quoted in [true, false] {
+                let mut changed = event.clone();
+                let target = if quoted { &mut changed["reply_to_message"] } else { &mut changed };
+                target[field] = match field {
+                    "forward_origin" => json!({"type":"hidden_user"}),
+                    "sender_chat" => json!({"id":123}),
+                    _ => json!(1),
+                };
+                let msg: TgMessage = serde_json::from_value(changed).unwrap();
+                assert!(!owner_reply_origin(&msg, None).private);
+            }
+        }
+    }
+
+    #[test]
+    fn owner_callback_requires_original_private_message_and_human() {
+        let base = json!({"id":"callback", "from":{"id":123,"is_bot":false},
+            "data":format!("duduclaw:decide:own:ok:{}", uuid::Uuid::new_v4()),
+            "message":{"message_id":42,"chat":{"id":123,"type":"private"}}});
+        let cb: TgCallbackQuery = serde_json::from_value(base.clone()).unwrap();
+        assert!(callback_press_origin(&cb, None).private);
+        for change in [json!({"forward_origin":{"type":"hidden_user"}}),
+            json!({"forward_from":{"id":456}}), json!({"forward_date":1}),
+            json!({"sender_chat":{"id":123,"type":"private"}}),
+            json!({"chat":{"id":123,"type":"group"}})] {
+            let mut event = base.clone();
+            event["message"].as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            let cb: TgCallbackQuery = serde_json::from_value(event).unwrap();
+            assert!(!callback_press_origin(&cb, None).private);
+        }
+        for id in [1087968824, 136817688, 777000] {
+            assert!(crate::channel_decision_route::telegram_decision_principal(Some(id), false, false, false).is_empty());
+        }
+        assert!(crate::channel_decision_route::telegram_decision_principal(Some(123), true, false, false).is_empty());
+    }
+}

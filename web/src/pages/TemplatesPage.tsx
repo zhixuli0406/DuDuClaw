@@ -1,3 +1,4 @@
+import { TemplateSelfCreate } from '@/components/self-create/TemplateSelfCreate';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
@@ -253,6 +254,7 @@ export function TemplatesPage() {
                 <Card>
                   <CardHeader><CardTitle>{detail.name}</CardTitle><p className="text-sm text-muted-foreground">{detail.description}</p></CardHeader>
                   <CardContent className="space-y-5">
+                    <TemplateSelfCreate key={`${detail.id}:${detail.revision ?? ''}`} template={detail} onReload={() => setDetailReload(value => value + 1)} />
                     <TemplateTexts value={detail} empty={t('templates.none')} />
                     <Detail label={t('templates.skills')}><TagList values={detail.skills} empty={t('templates.none')} /></Detail>
                     <Detail label={t('templates.allowed')}><TagList values={detail.allowed_tools} empty={t('templates.defaultTools')} /></Detail>

@@ -36,6 +36,8 @@ pub enum Part {
 
 #[derive(Debug, Serialize)]
 pub struct Message {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_kind: Option<String>,
     pub role: String,
     pub sender_label: String,
     pub parts: Vec<Part>,
@@ -195,13 +197,13 @@ impl ViewMasker {
         render(rows, labels, agent, Some(self))
     }
 
-    fn matches(&self, text: &str) -> Vec<duduclaw_redaction::engine::MatchedSpan> {
+    fn matches(&self, text: &str) -> Result<Vec<duduclaw_redaction::engine::MatchedSpan>, String> {
         let mut hits = self.engine.all_text_matches(
             text,
             &Source::ToolResult {
                 tool_name: "team_history".into(),
             },
-        );
+        ).map_err(|e| e.to_string())?;
         // Config maps and identity dictionaries need not iterate in a stable
         // order. Equal-priority labels must still be identical on refresh;
         // never use the freshly salted value digest as a tie-breaker.
@@ -212,12 +214,12 @@ impl ViewMasker {
                 .then_with(|| a.rule.id().cmp(b.rule.id()))
                 .then_with(|| b.span.end.cmp(&a.span.end))
         });
-        hits
+        Ok(hits)
     }
 
     fn spans(&self, text: &str, salt: &[u8; 32]) -> Result<Vec<SensitiveSpan>, String> {
         let mut spans: Vec<_> = self
-            .matches(text)
+            .matches(text)?
             .into_iter()
             .map(|m| {
                 let cat = category(m.rule.category()).to_string();
@@ -409,7 +411,8 @@ fn render(
             let count = senders.len() as u32 + 1;
             format!("客戶 {}", senders.entry(sender.to_owned()).or_insert(count))
         };
-        let stripped = crate::channel_reply::strip_sender_prefix(&row.content);
+        let display = duduclaw_redaction::token::mask_tokens_for_display(&row.content);
+        let stripped = crate::channel_reply::strip_sender_prefix(&display);
         let (clean, _) = crate::os_operator::strip_system_operator_pending_tag(stripped);
         let clean = clean
             .split_once("<system_operator_pending>")
@@ -477,6 +480,7 @@ fn render(
             true
         });
         out.messages.push(Message {
+            notice_kind: None,
             role: if row.role == "turn_failure" { "system".into() } else { row.role.clone() },
             sender_label,
             parts,

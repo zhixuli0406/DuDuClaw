@@ -441,6 +441,7 @@ impl MethodHandler {
         ));
         std::fs::write(&tmp_file, content).map_err(|e| format!("write temp file: {e}"))?;
 
+        crate::approval::standing_send::lifecycle::invalidate(&self.home_dir, "skill", skill_name, "技能已安裝或更新")?;
         let quarantine_dir = self.home_dir.join("quarantine");
         let install_result = if scope == "global" {
             duduclaw_agent::skill_loader::install_skill_global(

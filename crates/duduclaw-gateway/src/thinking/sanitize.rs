@@ -66,14 +66,18 @@ pub fn sanitize_for_display(text: &str, ctx: &SanitizeCtx<'_>, cap_chars: usize)
 
 /// Steps 1–4 only (pure).
 pub fn mask_text(text: &str, engine: Option<&RuleEngine>) -> String {
+    clean_text(&mask_sensitive_text(text, engine))
+}
+
+/// Mask without trimming or changing separators, for cross-segment detection.
+pub(super) fn mask_sensitive_text(text: &str, engine: Option<&RuleEngine>) -> String {
     let step1 = duduclaw_redaction::token::mask_tokens_for_display(text);
     let step2 = match engine {
         Some(engine) => mask_rule_spans(&step1, engine),
         None => step1,
     };
     let step3 = mask_secret_words(&step2);
-    let credentials_masked = duduclaw_security::credential_detect::mask(&step3);
-    clean_text(&credentials_masked)
+    duduclaw_security::credential_detect::mask(&step3)
 }
 
 fn truncate(text: String, cap_chars: usize) -> Sanitized {
@@ -96,7 +100,9 @@ fn mask_rule_spans(text: &str, engine: &RuleEngine) -> String {
     let source = duduclaw_redaction::Source::ToolResult {
         tool_name: "thinking".to_string(),
     };
-    let spans = engine.apply(text, &source);
+    let Ok(spans) = engine.apply(text, &source) else {
+        return duduclaw_redaction::token::display_placeholder("text");
+    };
     let placeholders = duduclaw_core::secret_redact::redaction_placeholder_ranges(text);
     let spans: Vec<_> = spans.iter().filter(|m| !placeholders.iter().any(|span|
         span.start <= m.span.start && m.span.end <= span.end)).collect();

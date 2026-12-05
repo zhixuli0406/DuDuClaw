@@ -23,8 +23,8 @@ pub(crate) async fn call(home: &Path, odoo: &super::OdooState, principal: &Princ
             let result = super::odoo_identity_client::with_person_call(
                 Box::pin(super::odoo::handle_odoo_actor(tool, args, home, odoo, actor))).await;
             let text = result["content"][0]["text"].as_str().unwrap_or("");
-            super::odoo_identity_client::audit_result(home, &actor.audit_name(), tool,
-                args, result["isError"] != true, text, true);
+            super::odoo_identity_client::audit_result_metadata(home, &actor.audit_name(), tool,
+                args, result["isError"] != true, text);
             result
         }).await;
     }

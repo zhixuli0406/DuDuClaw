@@ -234,12 +234,9 @@ async fn arm_thinking(
         let sink_ctx = crate::thinking::SinkCtx {
             home: ctx.home_dir.clone(),
             agent_id,
-            redaction: crate::thinking::redaction_for_display(
-                ctx.redaction_manager.as_ref(),
-                &ctx.home_dir,
-            ),
+            redaction: None,
         };
-        return crate::thinking::install(Some(policy), on_progress, sink_ctx);
+        return crate::thinking::install_for_display(Some(policy), on_progress, sink_ctx);
     }
     let widget_visitor = crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL
         .try_with(|p| crate::webchat::is_widget_visitor(p))
@@ -262,12 +259,9 @@ async fn arm_thinking(
     let sink_ctx = crate::thinking::SinkCtx {
         home: ctx.home_dir.clone(),
         agent_id,
-        redaction: crate::thinking::redaction_for_display(
-            ctx.redaction_manager.as_ref(),
-            &ctx.home_dir,
-        ),
+        redaction: None,
     };
-    crate::thinking::install(policy, on_progress, sink_ctx)
+    crate::thinking::install_for_display(policy, on_progress, sink_ctx)
 }
 
 /// End of turn: the per-turn `run_steps` thinking row (seconds and tokens),
@@ -393,18 +387,24 @@ pub(super) async fn attach_turn_rollback(
     ctx: &ReplyContext,
 ) -> GuardedReply {
     let sensitive = delivery.take_sensitive_notice();
+    let stored_message_id = delivery.assistant_message.lock().ok()
+        .and_then(|row| row.as_ref().map(|(_, id)| *id));
     if !delivery.waits_for_turn_delivery() && guards
         .iter()
         .all(duduclaw_llm::CcrDeliveryGuards::is_empty)
     {
         delivery.settle(&ctx.session_manager, true).await;
-        return GuardedReply::new(text, artifact, guards, None).await.with_sensitive_delivery(sensitive);
+        let mut reply = GuardedReply::new(text, artifact, guards, None).await.with_sensitive_delivery(sensitive);
+        if !reply.refused { reply.stored_message_id = stored_message_id; }
+        return reply;
     }
     let rollback = TurnRollback {
         delivery,
         session_mgr: ctx.session_manager.clone(),
     };
-    GuardedReply::new(text, artifact, guards, Some(rollback)).await.with_sensitive_delivery(sensitive)
+    let mut reply = GuardedReply::new(text, artifact, guards, Some(rollback)).await.with_sensitive_delivery(sensitive);
+    if !reply.refused { reply.stored_message_id = stored_message_id; }
+    reply
 }
 
 /// Build a session reply and retain its source leases through channel send.

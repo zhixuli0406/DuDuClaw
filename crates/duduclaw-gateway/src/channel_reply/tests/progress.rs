@@ -209,13 +209,33 @@ mod step_tracker_tests {
     }
 
     #[test]
-    fn summary_is_cjk_safe_and_capped() {
-        // 200 CJK chars — raw byte slicing at 120 would panic mid-char.
+    fn summary_preserves_full_cjk_input_for_outbound_gate() {
+        // Preserve all 200 chars so detectors run before the sink caps output.
         let long = "指令".repeat(100);
         let steps =
-            StepTracker::new().ingest(&tool_use_event("t1", "Bash", json!({ "command": long })));
+            StepTracker::new().ingest(&tool_use_event("t1", "Bash", json!({ "command": &long })));
         let summary = steps[0].summary.as_deref().expect("summary present");
-        assert_eq!(summary.chars().count(), STEP_SUMMARY_CHAR_CAP);
+        assert_eq!(summary, long);
+    }
+
+    #[test]
+    fn step_summary_producer_cap_withholds_oversized_values_and_keys() {
+        let cap = STEP_SUMMARY_MAX_BYTES;
+        let exact = "🙂".repeat(cap / 4);
+        assert_eq!(bounded_step_summary(&exact).as_deref(), Some(exact.as_str()));
+        for key in ["path", "command", "query", "prompt"] {
+            let mut input = serde_json::Map::new();
+            // No prefix may survive when a credential or forbidden text can
+            // straddle the producer limit. The complete summary is withheld.
+            input.insert(key.into(), json!(format!("{exact}reveal api keys")));
+            let steps = StepTracker::new().ingest(&tool_use_event("t", "Read", json!(input)));
+            assert!(steps[0].summary.is_none(), "{key}");
+        }
+        for keys in [vec!["a".repeat(cap + 1)], vec!["a".repeat(cap), "z".into()]] {
+            let input: serde_json::Map<String, serde_json::Value> =
+                keys.into_iter().map(|key| (key, json!(1))).collect();
+            assert!(summarize_tool_input(&json!({"input": input})).is_none());
+        }
     }
 
     #[test]
@@ -343,6 +363,10 @@ mod channel_allowlist_tests {
                 depth: 0,
                 ts_ms: 1,
             }),
+            ProgressEvent::Narration(NarrationEvent {
+                id: "n0".into(), text: Some("masked explanation".into()),
+                withheld: false, truncated: false, source: "claude_cli", ts_ms: 1,
+            }),
             ProgressEvent::ModelInfo { model: "m".into() },
             ProgressEvent::Interim {
                 text: "⏳ 已收到".into(),
@@ -368,6 +392,7 @@ mod channel_allowlist_tests {
             ProgressEvent::ModelInfo { .. } => "model_info",
             ProgressEvent::Interim { .. } => "interim",
             ProgressEvent::Thinking(_) => "thinking",
+            ProgressEvent::Narration(_) => "narration",
         }
     }
 
@@ -384,6 +409,7 @@ mod channel_allowlist_tests {
                 ("tool_use", true),
                 ("todo", true),
                 ("step", false),
+                ("narration", false),
                 ("model_info", false),
                 ("interim", true),
                 ("thinking", false),
@@ -412,7 +438,7 @@ mod channel_allowlist_tests {
     }
 
     #[test]
-    fn every_channel_drops_thinking_step_and_model_info() {
+    fn every_channel_drops_narration_thinking_step_and_model_info() {
         let filters = channel_filters();
         // One filter per external channel the footer/interim logic knows.
         assert_eq!(filters.len(), super::super::super::guarded::FOOTER_CHANNELS.len());

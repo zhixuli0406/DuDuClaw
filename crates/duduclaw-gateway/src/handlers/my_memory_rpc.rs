@@ -11,8 +11,9 @@
 //! one of the caller's rows is answered exactly like an id that does not
 //! exist.
 //!
-//! Rows without a person subject (plain conversation facts, explicit
-//! `memory_store` notes) are not "about" anyone and are not listed here.
+//! Rows without a person subject are not listed by `me.memory.list`.
+//! `me.memory.from_conversations` separately lists read-only facts from the
+//! caller's verified channel conversations, with live history authorization.
 //!
 //! `me.memory.forget` is a **hard** delete of every version of the fact
 //! (`SqliteMemoryEngine::forget_subject_triple`: current, superseded,
@@ -30,7 +31,7 @@ const MY_MEMORY_PAGE_DEFAULT: usize = 20;
 /// Explicit authorization registry: any logged-in dashboard user.
 pub(crate) fn minimum_role(method: &str) -> Option<UserRole> {
     match method {
-        "me.memory.list" | "me.memory.forget" => Some(UserRole::Employee),
+        "me.memory.list" | "me.memory.forget" | "me.memory.from_conversations" => Some(UserRole::Employee),
         _ => None,
     }
 }
@@ -145,6 +146,9 @@ impl MethodHandler {
         params: Value,
         ctx: &UserContext,
     ) -> WsFrame {
+        if method == "me.memory.from_conversations" {
+            return self.my_memory_from_conversations(&params, ctx).await;
+        }
         let subjects = match self.my_memory_subjects(ctx).await {
             Ok(s) => s,
             Err(c) => return coded_error(c),
@@ -598,6 +602,7 @@ mod tests {
     fn methods_have_an_explicit_role_and_cursor_parsing_is_strict() {
         assert_eq!(minimum_role("me.memory.list"), Some(UserRole::Employee));
         assert_eq!(minimum_role("me.memory.forget"), Some(UserRole::Employee));
+        assert_eq!(minimum_role("me.memory.from_conversations"), Some(UserRole::Employee));
         assert_eq!(minimum_role("me.memory.purge_all"), None);
         assert!(decode_cursor("2026-11-08T00:00:00+00:00|abc").is_some());
         assert!(decode_cursor("no-separator").is_none());

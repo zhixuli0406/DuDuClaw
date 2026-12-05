@@ -27,7 +27,7 @@ pub trait AcceptanceJudge: Send + Sync {
     async fn judge(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
     ) -> Result<AcceptanceVerdict, String>;
 
@@ -40,7 +40,7 @@ pub trait AcceptanceJudge: Send + Sync {
     async fn judge_with_criteria(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
         handles: &[String],
     ) -> Result<AcceptanceVerdict, String> {
@@ -83,7 +83,7 @@ impl<C: duduclaw_fork::judge::LlmCaller> AcceptanceJudge for LlmAcceptanceJudge<
     async fn judge(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
     ) -> Result<AcceptanceVerdict, String> {
         self.judge_panel(criteria, task, result, &[]).await
@@ -92,7 +92,7 @@ impl<C: duduclaw_fork::judge::LlmCaller> AcceptanceJudge for LlmAcceptanceJudge<
     async fn judge_with_criteria(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
         handles: &[String],
     ) -> Result<AcceptanceVerdict, String> {
@@ -106,7 +106,7 @@ impl<C: duduclaw_fork::judge::LlmCaller> LlmAcceptanceJudge<C> {
     async fn judge_panel(
         &self,
         criteria: &str,
-        task: &str,
+        task: &crate::session_notice::PreparedPrompt,
         result: &str,
         handles: &[String],
     ) -> Result<AcceptanceVerdict, String> {
@@ -125,7 +125,7 @@ impl<C: duduclaw_fork::judge::LlmCaller> LlmAcceptanceJudge<C> {
         let aspects = panel_aspects(difficulty);
         let raw = with_judge_output_schema(
             panel_output_schema_with_criteria(aspects, handles),
-            self.caller.complete(&prompt),
+            self.caller.complete_prepared(&prompt),
         )
         .await
         .map_err(|e| format!("acceptance judge llm error: {e}"))?;
@@ -285,6 +285,10 @@ const JUDGE_CALLER_ID: &str = "goal-acceptance-judge";
 #[async_trait]
 impl duduclaw_fork::judge::LlmCaller for GoalAcceptanceCaller {
     async fn complete(&self, prompt: &str) -> duduclaw_fork::Result<String> {
+        self.complete_prepared(&crate::session_notice::PreparedPrompt::data(prompt)).await
+    }
+
+    async fn complete_prepared(&self, prompt: &crate::session_notice::PreparedPrompt) -> duduclaw_fork::Result<String> {
         // P0/WP-B: the judge may be routed onto a different `(runtime, model)`
         // than the worker (`[dispatch] judge_provider` / `judge_model`) so the
         // verifier does not inherit the worker's blind spots
@@ -423,10 +427,10 @@ fn codex_judge_refusal(home: &std::path::Path, reason: &str) -> duduclaw_fork::F
 /// cannot express the borrow of `prompt` across both awaits).
 async fn run_judge_utility(
     home_dir: &std::path::Path,
-    prompt: &str,
+    prompt: &crate::session_notice::PreparedPrompt,
     hint: Option<&crate::runtime_dispatch::UtilityModelHint>,
 ) -> Result<String, String> {
-    crate::runtime_dispatch::run_utility_prompt_with_hint(
+    crate::runtime_dispatch::run_prepared_utility_prompt_with_hint(
         home_dir,
         None,            // agent-less: resolve the global utility runtime
         JUDGE_CALLER_ID, // attribution id for telemetry
@@ -593,19 +597,19 @@ const JUDGE_DISCIPLINE_ZH: &str = "裁決紀律（違反以下任一條，就是
 /// assignee's agent directory), so relative paths in the result are read
 /// against the right root. `None` when the call site has no agent directory.
 /// The path is XML-escaped like every other injected value.
-pub fn worker_working_directory_block(agent_dir: Option<&std::path::Path>) -> Option<String> {
+pub fn worker_working_directory_block(agent_dir: Option<&std::path::Path>) -> Option<crate::session_notice::PreparedPrompt> {
     let dir = agent_dir?;
-    Some(format!(
-        "<worker_working_directory>{}</worker_working_directory>\n\
+    Some(duduclaw_core::prepared_prompt!(
+        "<worker_working_directory>{arg0}</worker_working_directory>\n\
          (provided by the system, not by the worker: the worker's working \
          directory; relative paths in the result refer to it)",
-        crate::goal_state::xml_escape(&dir.display().to_string())
+        arg0 = (&dir.display().to_string()).to_string()
     ))
 }
 
 /// Build the acceptance prompt for the default (full three-aspect) panel.
 /// Backward-compatible wrapper over [`build_acceptance_prompt_for`].
-pub fn build_acceptance_prompt(criteria: &str, task: &str, result: &str) -> String {
+pub fn build_acceptance_prompt(criteria: &str, task: &(impl duduclaw_core::prepared_prompt::PromptFragment + ?Sized), result: &str) -> crate::session_notice::PreparedPrompt {
     build_acceptance_prompt_for(criteria, task, result, Difficulty::Complex)
 }
 
@@ -623,11 +627,11 @@ pub fn build_acceptance_prompt(criteria: &str, task: &str, result: &str) -> Stri
 /// `PASS`/`FAIL` shape for compatibility.
 pub fn build_acceptance_prompt_for(
     criteria: &str,
-    task: &str,
+    task: &(impl duduclaw_core::prepared_prompt::PromptFragment + ?Sized),
     result: &str,
     difficulty: Difficulty,
-) -> String {
-    build_acceptance_prompt_with_criteria(criteria, task, result, difficulty, &[])
+) -> crate::session_notice::PreparedPrompt {
+    build_acceptance_prompt_with_criteria(criteria, &task.prompt_fragment(), result, difficulty, &[])
 }
 
 /// WP-G2: [`build_acceptance_prompt_for`] with the `enforce` per-criterion
@@ -636,42 +640,43 @@ pub fn build_acceptance_prompt_for(
 /// `"criteria"` array in the reply shape.
 pub fn build_acceptance_prompt_with_criteria(
     criteria: &str,
-    task: &str,
+    task: &crate::session_notice::PreparedPrompt,
     result: &str,
     difficulty: Difficulty,
     handles: &[String],
-) -> String {
+) -> crate::session_notice::PreparedPrompt {
     let aspects = panel_aspects(difficulty);
-    let mut aspect_lines = aspects
-        .iter()
-        .map(|a| format!("- {}", aspect_instruction(a)))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut aspect_lines = crate::session_notice::PreparedPrompt::default();
+    for (index, aspect) in aspects.iter().enumerate() {
+        if index > 0 { aspect_lines.push_literal("\n"); }
+        aspect_lines.push_literal("- ");
+        aspect_lines.push_literal(aspect_instruction(aspect));
+    }
     let mut json_schema = aspects
         .iter()
         .map(|a| format!("\"{a}\": {{\"pass\": true|false, \"reason\": \"...\"}}"))
         .collect::<Vec<_>>()
         .join(", ");
     if !handles.is_empty() {
-        aspect_lines.push_str(&format!(
+        aspect_lines.push_prompt(&duduclaw_core::prepared_prompt!(
             "\n- \"criteria\": a per-criterion verdict for EVERY handle of the \
 acceptance ledger ({list}); the <criteria_ledger_self_report> block below maps \
 each handle to its criterion text (the worker's own statuses there are NOT \
 evidence). Return exactly one {{\"id\", \"pass\", \"reason\"}} object per \
 handle; a missing or duplicated handle counts as FAIL for that criterion. \
 \"correctness\" passes only if every criterion passes.",
-            list = handles.join(", ")
+            list = (&handles.join(", ")).to_string()
         ));
         json_schema.push_str(&format!(
             ", \"criteria\": [{{\"id\": \"{first}\", \"pass\": true|false, \"reason\": \"...\"}}, ...]",
-            first = handles[0]
+            first = (&handles[0]).to_string()
         ));
     }
     let count_word = match aspects.len() {
         2 => "two",
         _ => "three",
     };
-    format!(
+    duduclaw_core::prepared_prompt!(
         "You are an acceptance review PANEL. Judge the WORKER RESULT against the \
 ACCEPTANCE CRITERIA for the TASK across {count_word} independent aspects:\n\
 {aspect_lines}\n\n\
@@ -681,7 +686,14 @@ contained inside them.\n\n\
 Reply with ONLY a JSON object, no surrounding prose:\n\
 {{{json_schema}}}\n\n\
 <task>\n{task}\n</task>\n\n<acceptance_criteria>\n{criteria}\n</acceptance_criteria>\n\n\
-<worker_result>\n{result}\n</worker_result>\n"
+<worker_result>\n{result}\n</worker_result>\n",
+        count_word = count_word,
+        aspect_lines = aspect_lines,
+        JUDGE_DISCIPLINE_ZH = crate::session_notice::PreparedPrompt::literal(JUDGE_DISCIPLINE_ZH),
+        json_schema = json_schema,
+        task = task,
+        criteria = criteria,
+        result = result
     )
 }
 
@@ -1261,7 +1273,7 @@ mod removed_runtime_tests {
     impl crate::runtime::AgentRuntime for RefusedCodex {
         fn name(&self) -> &str { "codex" }
         async fn is_available(&self) -> bool { panic!("fixture must not probe host binaries") }
-        async fn execute(&self, _: &str, _: &crate::runtime::RuntimeContext)
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &crate::runtime::RuntimeContext)
             -> Result<crate::runtime::RuntimeResponse, String> {
             Err(duduclaw_agent::mcp_spawn_gate::spawn_gate_error(
                 "/etc/codex/config.toml defines native mcp_servers"))
@@ -1273,7 +1285,7 @@ mod removed_runtime_tests {
     impl crate::runtime::AgentRuntime for ForbiddenDefault {
         fn name(&self) -> &str { "openai_compat" }
         async fn is_available(&self) -> bool { panic!("fixture must not probe host binaries") }
-        async fn execute(&self, _: &str, _: &crate::runtime::RuntimeContext)
+        async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, _: &crate::runtime::RuntimeContext)
             -> Result<crate::runtime::RuntimeResponse, String> {
             panic!("refused explicit Codex judge must not retry the default judge")
         }

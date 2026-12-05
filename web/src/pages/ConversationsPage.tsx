@@ -1,3 +1,4 @@
+import { conversationTitle, conversationCutoff } from '@/lib/conversation-title';
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
 import { useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useSelectableAgents, useVisibleAgents } from '@/lib/data-scope';
@@ -54,6 +55,7 @@ const FETCH_LIMIT = 200;
 /** Rows per page. */
 const PAGE_SIZE = 20;
 
+const RESPONSIVE_COLUMNS = '!grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_minmax(0,0.5fr)_minmax(0,0.9fr)] @2xl:!grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_minmax(0,0.7fr)_minmax(0,0.5fr)_minmax(0,0.9fr)]';
 const COLUMNS = 'minmax(0,2.2fr) minmax(0,1fr) minmax(0,0.7fr) minmax(0,0.5fr) minmax(0,0.9fr)';
 
 type LoadState = 'loading' | 'ready' | 'error';
@@ -160,7 +162,7 @@ export function ConversationsPage() {
     return sessions.filter((s) => {
       const channel = sessionChannel(s.session_id, s.channel);
       const haystack = [
-        (s.read_only ? intl.formatMessage({id:'boundHistory.label'}) : s.title) || untitled,
+        conversationTitle(s, intl),
         agentLabel(s.agent_id),
         s.agent_id,
         channel?.label ?? '',
@@ -322,14 +324,14 @@ export function ConversationsPage() {
             columns={COLUMNS}
             className="min-h-[40vh]"
             header={
-              <ListGridHeader>
+              <ListGridHeader className={RESPONSIVE_COLUMNS}>
                 <ListGridHeaderCell>
                   {intl.formatMessage({ id: 'conversations.col.title' })}
                 </ListGridHeaderCell>
                 <ListGridHeaderCell>
                   {intl.formatMessage({ id: 'conversations.col.agent' })}
                 </ListGridHeaderCell>
-                <ListGridHeaderCell>
+                <ListGridHeaderCell hideBelow>
                   {intl.formatMessage({ id: 'conversations.col.channel' })}
                 </ListGridHeaderCell>
                 <ListGridHeaderCell className="justify-end">
@@ -343,10 +345,11 @@ export function ConversationsPage() {
           >
             {visible.map((s) => {
               const channel = sessionChannel(s.session_id, s.channel);
-              const title = (s.read_only ? intl.formatMessage({id:'boundHistory.label'}) : s.title) || untitled;
+              const title = conversationTitle(s, intl);
               const owner = agentLabel(s.agent_id);
               return (
                 <ListGridRow
+                  className={RESPONSIVE_COLUMNS}
                   key={s.session_id}
                   selected={s.session_id === activeSessionId}
                   onClick={() => void open(s)}
@@ -354,10 +357,11 @@ export function ConversationsPage() {
                   <ListGridCell>
                     <button
                       type="button"
-                      className="min-w-0 truncate text-left text-sm text-foreground hover:underline"
+                      className="min-w-0 truncate text-left text-sm text-foreground hover:underline focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
                       title={title}
                     >
                       {title}
+                      {s.own_channel && conversationCutoff(s.history_from, intl) && <span className="block truncate text-xs text-muted-foreground" title={conversationCutoff(s.history_from, intl)!}>{conversationCutoff(s.history_from, intl)}</span>}
                     </button>
                   </ListGridCell>
                   <ListGridCell className="gap-2">

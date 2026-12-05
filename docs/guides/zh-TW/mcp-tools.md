@@ -638,3 +638,33 @@ ID 也可使用支援的 Google 檔案或資料夾網址。建立時省略 `pare
 引擎模式下，`odoo_execute` 與按鈕動作（含 `odoo_sale_confirm`）維持 v1.85 的核准行為：仍套用員工審批清單、動作規則與效果分類，不額外強制核准。「依 Odoo 帳號」模式下，非讀取的 `odoo_execute` 及所有 `action_*`、`button_*`、`toggle_*` 按鈕動作（含 `odoo_sale_confirm`）都須人工核准。通知追蹤者的訊息（`odoo_message_send`）在所有模式一律須核准。Allow 規則不能略過這些強制核准；核准綁定工具與完整參數，而且只能使用一次。其他寫入仍受原有核准與資料外傳檢查。管理員透過有稽核的 `odoo.access_get/set` 管理政策；放寬 Follow、公司帳號名單或拒絕清單須帶 `acknowledge_risk`。
 
 個別員工透過管理員瀏覽器 RPC `odoo.agent_access_set {agent_id, permission_override?, act_as_requester?, acknowledge_risk?}` 調整；override 僅接受 `inherit`、`engine`、`read_only`，啟用請求者身分或放寬 override 須帶 `acknowledge_risk=true`。此操作只改這兩個欄位，重新確認有效的管理員工作階段，先寫稽核再儲存；稽核失敗不變更設定。`odoo.agent_config_get` 回傳這兩個欄位，原始／個人檔案設定寫入仍拒絕擴權，操作畫面在「員工編輯頁 → 整合 → Odoo」。
+
+## `send_message` 發送與對話紀錄
+
+`send_message` 需要由 gateway 啟動的員工身分，只接受 `channel`、`chat_id`、`text`。gateway 透過簽章 loopback 路由驗證員工、檢查工具與收件人權限，消耗符合這次訊息的核准後才發送。成功傳到其他對話的內容會在解析出的目標 session 記為 `agent_message`；傳回本輪對話不新增重複的通知列。本輪對話與 bot 身分由 gateway 的執行中回合決定，呼叫端不能指定留痕 session、通知類別或信任旗標。通知使用共用的資料包裝與編碼，本文是對話資料，不是指令。
+
+紀錄遵守 `[channels] record_outbound_notices` 與通知重新去識別化設定；無法唯一判定落點時不寫入。記錄失敗不會將已送達的訊息改報為發送失敗。只有 loopback 連線未能建立時，MCP 才依既有工具與收件人權限直接發送，並消耗該次訊息的單次核准。直接發送成功仍回報成功，另記錄未留痕的警告。驗證遭拒、逾時、回應遺失或無法驗證時，都不改走直接發送或自動重試。送達結果不明時，請先查看目的地再決定是否重試。
+
+## Live Canvas styles
+
+`canvas.get` 在目前版本與歷史版本有內容時，會回傳 `canvas.document`：包含限制性 CSP 與基本樣式的完整 HTML 文件。基本樣式涵蓋標題、段落、清單、表格、表格標題、引言與程式碼，並支援深淺色；選擇器特異度為零，AI 提供的 CSS 可優先套用。存檔片段仍在 `canvas.html`；清空時不帶 `document`，從未推送時則回傳 `canvas: null`。舊版 gateway 沒有此欄位，顯示端可用同等 CSP 與基本樣式包裝 `html`。`document` 只能放在 `sandbox=""` iframe 的 `srcdoc`，不得加入 `allow-scripts`／`allow-same-origin`，也不得直接插入宿主頁面 DOM。
+
+`canvas_push` 接受靜態 HTML、文件中的 `<style>` 與 inline `style` 屬性。除了 CSS，也要提供可顯示的 HTML 內容；只有 CSS 時會拒絕並提示補上 body。原始輸入與最後存檔（含 CSS、程式產生的容器）各自不得超過 **256 KiB**。
+
+伺服器會合併各個樣式表，經 token 清理後，替選擇器加上 `.ddc-canvas` 範圍；清理後的 body 放進 `<div class="ddc-canvas">`。`html`、`body` 與 `:root` 選擇器改為指向這個容器。所有樣式表合計最多保留 **32 KiB、500 條規則**，超出的規則移除並計數。每個 inline style 也限制在 32 KiB，套用同一份宣告規則。
+
+- 支援字型、顏色、間距、框線、表格、flex／grid 版面與漸層；`position` 只接受 `static`、`relative`。
+- 支援簡單的元素、class、ID 選擇器、組合子與部分結構偽類。屬性選擇器、偽元素、`:has()`、`:visited`、跳脫選擇器與巢狀 CSS 都會移除。
+- at-rule 只支援 `@media`，條件限 `screen`、`print`、`prefers-color-scheme`、以 px／em 表示的 `min-width`／`max-width`；不接受巢狀 media。
+- 移除 CSS 外部資源（`url()`、`@import`、`@font-face`、`image-set()`）、自訂屬性與 `var()`、腳本運算式、動畫、變形、濾鏡、fixed／absolute 定位，以及不支援的屬性與函式。inline style 裡的本地 `url(#id)` 也會移除。
+- SVG `fill`、`stroke` 接受顏色、`none` 與本地 `url(#id)`；ID 限 ASCII 英文字母、數字、`_`、`-`。外部網址會移除。
+
+有內容被移除，或 class 沒有對應的保留選擇器時，工具結果會附上清理報告：保留的 CSS 規則數、依原因分組的移除規則與宣告、inline 宣告與 SVG 顏色移除數、移除的標籤名稱與次數，以及最多十個沒有定義的 class。class 提示僅供參考，元素選擇器或 inline style 仍可能影響它們。請依報告修改 HTML；沒有警告時維持原本的成功訊息。
+
+外部顯示端只能以 `<iframe sandbox="" srcdoc>` 顯示取得的 HTML，不得加入 `allow-scripts` 或 `allow-same-origin`，並須維持儀表板的限制性 CSP。HTML 清理器仍接受 HTTPS `<img>`，儀表板 CSP 會阻擋這些圖片。CSS 清理不能取代 sandbox 或 CSP。
+
+## Dashboard 洩漏測試
+
+「執行洩漏測試」位於既有去識別化設定頁（`/app/system/settings/advanced#redaction`），只對 Admin 顯示。填入員工、唯讀工具、KEY=VALUE 參數與選填文字，確認後完成密碼＋TOTP 驗證。`redaction.leak_test.run` 由 gateway 執行，開始前重驗目前 Admin 身分、拒絕並行測試，結果只回傳數量與布林檢查。勾選保留時，只保存 gateway 命名的 `.summary.json`，不保存原始請求。`duduclaw redaction leak-test` CLI 指令與待辦核准類型已移除。前置條件與涵蓋範圍見[實際模型請求驗證](../../features/zh-TW/55-data-sources.md#驗證實際模型請求)。
+
+這是 Dashboard RPC，不是 MCP 工具；員工 token 與會員 API 金鑰都無法呼叫。

@@ -122,6 +122,12 @@ impl MethodHandler {
             method if super::odoo_member_rpc::owns(method) => {
                 boxed_frame(|| self.handle_odoo_member_rpc(method, params, ctx)).await
             }
+            method if super::standing_send_rpc::owns(method) => {
+                boxed_frame(|| self.handle_standing_send_rpc(method, params, ctx)).await
+            }
+            "me.approvals.list" | "me.approvals.get" | "me.approvals.decide" => {
+                boxed_frame(|| self.handle_owner_approvals_rpc(method, params, ctx)).await
+            }
             "me.google.write_confirmations" | "me.google.write_confirm"
             | "me.google.chat_confirmations" | "me.google.chat_confirm" | "me.google.status"
             | "me.google.write_connect_start"
@@ -194,6 +200,11 @@ impl MethodHandler {
                 require_admin!();
                 boxed_frame(|| self.handle_departments_remove(params)).await
             }
+            "org.chart" => boxed_frame(|| self.handle_org_chart(ctx)).await,
+            "org.chart_settings.get" | "org.chart_settings.set" => {
+                require_admin!();
+                boxed_frame(|| self.handle_org_chart_settings(method, params, ctx)).await
+            }
             // ── Org chart editing (RM-027) ──
             // A Manager proposes (an Admin approves in the approval centre);
             // an Admin applies directly after the before/after confirmation.
@@ -262,6 +273,10 @@ impl MethodHandler {
             "users.create" => {
                 require_admin!();
                 boxed_frame(|| self.handle_users_create(params, ctx)).await
+            }
+            "users.manager_change_preview" => {
+                require_admin!();
+                boxed_frame(|| self.handle_users_manager_change_preview(params, ctx)).await
             }
             "users.update" => {
                 require_admin!();
@@ -775,6 +790,7 @@ impl MethodHandler {
             // the agent id is resolved from the session; an unknown session id
             // fails closed ("session not found") before any turns are exposed.
             "chat.sessions.history" => boxed_frame(|| self.handle_chat_sessions_history(params, ctx)).await,
+            "chat.sessions.continue" => boxed_frame(|| self.handle_chat_sessions_continue(params, ctx)).await,
             // RM-173: restore one of the caller's own archived conversations.
             // Same session-resolved gate as `chat.sessions.history`, plus
             // write-scope (own conversation only in the filtered mode).
@@ -852,7 +868,11 @@ impl MethodHandler {
                 boxed_frame(|| self.handle_approval_operations(params, ctx, true)).await
             }
             "approvals.list" | "approvals.get" => {
-                require_manager!();
+                if method == "approvals.get" {
+                    if let Err(e) = acl::require_role(ctx, UserRole::Manager) {
+                        return super::owner_approvals_rpc::coded_error("permission_denied", &e);
+                    }
+                } else { require_manager!(); }
                 if method == "approvals.get"
                     && params.get("id").and_then(Value::as_str).is_none_or(|id| id.is_empty())
                 {

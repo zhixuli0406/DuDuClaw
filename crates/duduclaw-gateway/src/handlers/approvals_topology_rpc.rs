@@ -22,6 +22,9 @@ impl MethodHandler {
     }
 
     async fn approvals_read(&self, mut params: Value, ctx: &UserContext, detail: bool) -> WsFrame {
+        let permission_denied = || if detail {
+            super::owner_approvals_rpc::coded_error("permission_denied", "permission denied")
+        } else { WsFrame::error_response("", "permission denied") };
         let step_up = super::personal_data_gate::take_step_up(&mut params);
         let status = match params.get("status") {
             None => "pending",
@@ -53,11 +56,16 @@ impl MethodHandler {
             .await
             {
                 Ok(Some(reader)) => reader,
-                _ => return WsFrame::error_response("", "permission denied"),
+                _ => return permission_denied(),
             }
         };
         if status == "decided" && !fresh.is_admin() {
-            return WsFrame::error_response("", "permission denied");
+            return permission_denied();
+        }
+        // The shared visibility policy also admits owner-only invalidations.
+        // Never let that open this managerial payload/binding projection.
+        if !fresh.has_role(UserRole::Manager) {
+            return WsFrame::ok_response("", json!({"approvals":[], "count":0}));
         }
         let broker = match crate::approval::ApprovalBroker::open(&self.home_dir) {
             Ok(b) => b,
@@ -259,7 +267,7 @@ impl MethodHandler {
                         "channel_link": channel_link,
                     }));
                 }
-                let payload = json!({ "approvals": items, "count": items.len() });
+                let payload = crate::approval::masked_approval_value(&json!({ "approvals": items, "count": items.len() }));
                 if open_audit_failed {
                     WsFrame::Response {
                         id: String::new(), ok: false, payload: Some(payload),
@@ -640,12 +648,48 @@ fn viewer_digest(
 fn dashboard_action_payload(payload: &Value, admin: bool) -> Value {
     let outbound = matches!(payload.get("action_grant").and_then(|g| g.get("effect")).and_then(Value::as_str),
             Some("send" | "publish" | "purchase"));
-    if outbound && !admin { json!({"redacted": true}) } else { payload.clone() }
+    if outbound && !admin { json!({"redacted": true}) } else { crate::approval::masked_approval_value(payload) }
 }
 
 #[cfg(test)]
 mod egress_payload_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn vault_tokens_masked_for_admin_and_non_admin_in_legacy_cards() {
+        use crate::handlers::task_privacy_tests::{admin, fixture, payload};
+        let f = fixture().await;
+        let root = admin(&f);
+        let broker = crate::approval::ApprovalBroker::open(&f.home).unwrap();
+        let token = "<REDACT:EMAIL:a3f9b2c10123abcd0123abcda3f9b2c1>";
+        let raw = json!({"nested":[{(token):token}], "plain":"visible"});
+        let id = broker.request("sales", "dynamic_review_kind", "summary", json!({}), 300).await.unwrap();
+        // Bypass the new writer to cover existing database rows.
+        rusqlite::Connection::open(f.home.join("approvals.db")).unwrap().execute(
+            "UPDATE approvals SET payload=?1, summary=?2 WHERE id=?3",
+            rusqlite::params![raw.to_string(), token, id.as_str()]).unwrap();
+        let record = broker.get(&id).await.unwrap().unwrap();
+        for ctx in [&root, &f.alice] {
+            for frame in [
+                f.handler.handle_approvals_list(json!({"id":id.as_str()}), ctx).await,
+                f.handler.handle_approvals_get(json!({"id":id.as_str()}), ctx).await,
+            ] {
+                let view = payload(frame);
+                assert_eq!(view["count"], 1);
+                assert_eq!(view["approvals"][0]["payload"]["plain"], "visible");
+                assert!(!view.to_string().contains(token));
+                assert!(!view.to_string().contains("a3f9b2c1"));
+            }
+            let projected = dashboard_action_payload(&raw, ctx.is_admin());
+            assert!(!projected.to_string().contains(token));
+        }
+        for card in [crate::approval_notify::approval_body(&f.home, &record, false),
+            crate::approval::pending_summary_for_channel(&f.home, &record)] {
+            assert!(!card.contains("a3f9b2c1"));
+            assert!(card.contains("已遮蔽"));
+        }
+        assert!(!serde_json::to_string(&record).unwrap().contains(token));
+    }
 
     #[test]
     fn full_outbound_arguments_are_admin_only() {
@@ -738,5 +782,22 @@ mod decided_list_tests {
         let limited = payload(f.handler.handle_approvals_list(json!({"limit":2}), &root).await);
         assert_eq!(limited["count"], 2);
         assert_eq!(limited["approvals"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod get_error_code_tests {
+    use super::*;
+    use crate::handlers::task_privacy_tests::{fixture, admin};
+
+    #[tokio::test]
+    async fn approvals_get_permission_refusal_has_stable_code() {
+        let f = fixture().await;
+        let mut ctx = admin(&f);
+        ctx.user_id = "missing-user".into();
+        let frame = f.handler.handle_approvals_get(json!({"id":"missing"}), &ctx).await;
+        let value = serde_json::to_value(frame).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], json!({"code":"permission_denied", "message":"permission denied"}));
     }
 }

@@ -9,6 +9,7 @@ pub mod codex_sandbox;
 pub mod generic_cli;
 pub mod grok;
 pub mod openai_compat;
+pub(crate) mod native_history;
 pub mod prompt_budget;
 mod isolation_gate;
 pub(crate) mod third_party_mcp;
@@ -52,6 +53,8 @@ impl RuntimeResponse {
 /// A single turn in conversation history.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConversationTurn {
+    #[serde(skip)]
+    pub trusted_notice: bool,
     pub role: String, // "user" | "assistant"
     pub content: String,
 }
@@ -183,6 +186,7 @@ pub fn native_tool_events_from_chunks(chunks: &[RuntimeChunk]) -> Vec<NativeTool
                 }
                 _ => (true, None), // unpaired — provisional success (see doc comment)
             };
+            crate::thinking::note_dispatch_tool(name);
             events.push(NativeToolEvent {
                 tool_name: name.clone(),
                 success,
@@ -325,6 +329,7 @@ pub fn extend_native_tool_events(events: Vec<NativeToolEvent>) {
     if events.is_empty() {
         return;
     }
+    let _ = crate::thinking::DISPATCH_STEP_GATE.try_with(|gate| gate.collect(&events));
     let _ = NATIVE_TOOL_COLLECTOR.try_with(|collector| {
         if let Ok(mut guard) = collector.lock() {
             guard.extend(events);
@@ -504,11 +509,12 @@ pub trait AgentRuntime: Send + Sync {
     fn name(&self) -> &str;
 
     /// Execute a prompt and return the response.
-    async fn execute(
-        &self,
-        prompt: &str,
-        context: &RuntimeContext,
-    ) -> Result<RuntimeResponse, String>;
+    async fn execute(&self, prompt: &str, context: &RuntimeContext) -> Result<RuntimeResponse, String> {
+        self.execute_prepared(&crate::session_notice::PreparedPrompt::data(prompt), context).await
+    }
+
+    /// Providers consume typed prompts without re-entering a raw encoder.
+    async fn execute_prepared(&self, prompt: &crate::session_notice::PreparedPrompt, context: &RuntimeContext) -> Result<RuntimeResponse, String>;
 
     /// Check if this runtime is available (CLI installed, API key configured, etc.)
     async fn is_available(&self) -> bool;
@@ -794,6 +800,45 @@ pub fn load_agent_account_pool(agent_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Utility pools are restrictions: unreadable/invalid employee configuration
+/// must not silently turn a restricted pool into the unrestricted default.
+pub(crate) fn load_utility_account_pool(agent_dir: Option<&Path>) -> Result<Vec<String>, String> {
+    let Some(dir) = agent_dir else { return Ok(Vec::new()); };
+    let text = std::fs::read_to_string(dir.join("agent.toml"))
+        .map_err(|_| "account_config_unavailable: employee configuration unavailable".to_owned())?;
+    let parsed = text.parse::<toml::Value>()
+        .map_err(|_| "account_config_unavailable: invalid employee configuration".to_owned())?;
+    if parsed.get("model").is_some_and(|model| !model.is_table()) {
+        return Err("account_config_unavailable: invalid model configuration".into());
+    }
+    if let Some(pool) = parsed.get("model").and_then(|m| m.get("account_pool")) {
+        if !pool.as_array().is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))) {
+            return Err("account_config_unavailable: invalid account pool".into());
+        }
+    }
+    Ok(parsed.get("model").and_then(|m| m.get("account_pool")).and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod utility_account_pool_tests {
+    use super::load_utility_account_pool;
+
+    #[test]
+    fn utility_pool_load_is_strict_for_employee_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_utility_account_pool(Some(dir.path())).is_err());
+        for text in ["invalid [", "model = 42", "[model]\naccount_pool = 'one'",
+            "[model]\naccount_pool = ['one', 2]", "[model]\naccount_pool = [' ']"] {
+            std::fs::write(dir.path().join("agent.toml"), text).unwrap();
+            assert!(load_utility_account_pool(Some(dir.path())).is_err());
+        }
+        std::fs::write(dir.path().join("agent.toml"), "[model]\naccount_pool = ['one', '工作']").unwrap();
+        assert_eq!(load_utility_account_pool(Some(dir.path())).unwrap(), vec!["one", "工作"]);
+        assert!(load_utility_account_pool(None).unwrap().is_empty());
+    }
+}
+
 /// Build the `duduclaw` MCP server definition for a non-Claude CLI's native
 /// MCP config (Codex and Grok `config.toml [mcp_servers]`). Mirrors
 /// `duduclaw_agent::mcp_template::ensure_duduclaw_absolute_path` for Claude:
@@ -886,6 +931,7 @@ pub(crate) fn cap_conversation_history(history: &[ConversationTurn]) -> Vec<Conv
                         .chars().next().unwrap().len_utf8()
                 } else { boundary };
                 return vec![ConversationTurn {
+                    trusted_notice: false,
                     role: turn.role.clone(),
                     content: turn.content.get(tail_start..).expect("UTF-8 tail boundary").to_owned(),
                 }];
@@ -905,23 +951,25 @@ pub(crate) fn cap_conversation_history(history: &[ConversationTurn]) -> Vec<Conv
 ///
 /// NOTE: The canonical implementation with turn trimming lives in
 /// `channel_reply.rs`. This version is for the AgentRuntime trait path.
-pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &str) -> String {
+pub fn format_history_as_prompt(history: &[ConversationTurn], current_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> String {
     format_history_as_prompt_uncapped(&cap_conversation_history(history), current_message)
 }
 
 /// Frame history whose size is managed by the caller (the prompt budget reducer).
-pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], current_message: &str) -> String {
+pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], current_message: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized)) -> String {
+    let current_message = current_message.prompt_fragment();
+    format_history_prepared(history, &current_message)
+}
+
+/// The current message has already crossed its encoding boundary.
+pub(crate) fn format_history_prepared(history: &[ConversationTurn], current_message: &crate::session_notice::PreparedPrompt) -> String {
     if history.is_empty() {
         return current_message.to_string();
     }
     let mut buf = String::with_capacity(history.len() * 200 + current_message.len() + 64);
     buf.push_str("<conversation_history>\n");
     for turn in history {
-        // Escape closing tags in content to prevent XML structure corruption
-        let safe_content = turn
-            .content
-            .replace("</user>", "&lt;/user&gt;")
-            .replace("</assistant>", "&lt;/assistant&gt;");
+        let safe_content = crate::session_notice::context_text(&turn.content, turn.trusted_notice);
         buf.push('<');
         buf.push_str(&turn.role);
         buf.push('>');
@@ -931,7 +979,11 @@ pub(crate) fn format_history_as_prompt_uncapped(history: &[ConversationTurn], cu
         buf.push_str(">\n");
     }
     buf.push_str("</conversation_history>\n\n");
-    buf.push_str(current_message);
+    if history.iter().any(|turn| turn.trusted_notice) {
+        buf.push_str(crate::session_notice::HISTORY_FRAME);
+        buf.push('\n');
+    }
+    buf.push_str(&current_message);
     buf
 }
 

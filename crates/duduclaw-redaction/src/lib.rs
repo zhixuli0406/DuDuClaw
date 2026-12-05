@@ -23,6 +23,7 @@
 //! ## Crate layout
 //!
 //! - [`token`]  — token type + per-session HMAC hash
+//! - [`normalize`] — category-specific canonical values for token derivation
 //! - [`source`] — `Source`, `Caller`, `RestoreTarget`
 //! - [`rules`]  — `Rule` trait + matchers (regex, identity, ...)
 //! - [`engine`] — rule set + conflict resolution
@@ -48,7 +49,9 @@ pub mod error;
 pub mod gc;
 pub mod locate;
 pub mod manager;
+pub mod model_bound;
 pub mod ner;
+pub mod normalize;
 pub mod pipeline;
 pub mod profiles;
 pub mod rules;
@@ -59,7 +62,7 @@ pub mod vault;
 
 pub use audit::{AuditEvent, AuditSink, JsonlAuditSink, NullAuditSink};
 pub use config::{
-    Profile, ProfileMeta, RedactionConfig, RestoreArgsMode, SourceMode, SourcePolicy, ToolEgressRule,
+    Profile, ProfileMeta, RedactionConfig, RestoreArgsMode, RestoreForm, SourceMode, SourcePolicy, ToolEgressRule,
 };
 pub use custom_rules::{
     build_pattern, derive_category_id, is_valid_category, matches_anywhere, matches_fully,
@@ -78,9 +81,10 @@ pub use manager::{
     ManagerPaths, RedactionManager, build_engine, resolve_data_sources, resolve_rule_specs,
 };
 pub use ner::{InstallDirs, NerConfig};
+pub use normalize::normalize;
 pub use pipeline::{RedactionOutput, RedactionPipeline, ToolContext};
 pub use rules::{IdentityRule, JsonPathRule, Match, RestoreScope, Rule, RuleKind, RuleSpec};
-pub use source::{Caller, RestoreTarget, Source};
+pub use source::{Caller, RestoreTarget, Source, UserInputAuthority};
 pub use toggle::{
     ChannelPolicy, CliFlag, EnvSetting, ForceOverrideFlag, ForceOverrideRecord, ToggleDecision,
     ToggleInputs, ToggleReason, compute_effective_enabled, override_banner,

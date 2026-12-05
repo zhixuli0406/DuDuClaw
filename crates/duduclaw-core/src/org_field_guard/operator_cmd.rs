@@ -42,7 +42,8 @@ pub const EGRESS_LEASE_COMMANDS: &[OperatorCommand] = &[
 /// The commands that issue an MCP key. A key is a credential for the MCP
 /// server with whatever scopes the command grants, so an AI employee must
 /// not mint one for itself: `mcp init` also refuses in an AI session
-/// (`ai_session_guard`), `mcp issue-refresh-token` is for operators only.
+/// (`ai_session_guard`), `mcp issue-refresh-token` and `mcp revoke-token` are
+/// for operators only.
 pub const MCP_KEY_COMMANDS: &[OperatorCommand] = &[
     OperatorCommand {
         name: "duduclaw mcp init",
@@ -51,6 +52,10 @@ pub const MCP_KEY_COMMANDS: &[OperatorCommand] = &[
     OperatorCommand {
         name: "duduclaw mcp issue-refresh-token",
         path: &["mcp", "issue-refresh-token"],
+    },
+    OperatorCommand {
+        name: "duduclaw mcp revoke-token",
+        path: &["mcp", "revoke-token"],
     },
 ];
 
@@ -419,6 +424,18 @@ mod bash_operator_tests {
                 "echo ok && duduclaw.exe mcp issue-refresh-token",
                 "duduclaw mcp issue-refresh-token",
             ),
+            (
+                "duduclaw mcp revoke-token abc",
+                "duduclaw mcp revoke-token",
+            ),
+            (
+                "duduclaw.exe mcp revoke-token abc",
+                "duduclaw mcp revoke-token",
+            ),
+            (
+                "echo ok && duduclaw.exe mcp revoke-token abc",
+                "duduclaw mcp revoke-token",
+            ),
         ] {
             assert_eq!(
                 bash_invokes_operator_command(cmd, MCP_KEY_COMMANDS),
@@ -429,7 +446,6 @@ mod bash_operator_tests {
         for cmd in [
             "duduclaw mcp-server",
             "duduclaw mcp list-tokens",
-            "duduclaw mcp revoke-token abc",
             "grep 'mcp init' docs/guides/mcp-standalone.md",
             "duduclaw mcp initx",
             "duduclaw agent inspect mcp init",

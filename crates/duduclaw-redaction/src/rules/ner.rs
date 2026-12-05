@@ -16,11 +16,12 @@
 use std::sync::Arc;
 
 use crate::error::{RedactionError, Result};
+use crate::ner::decode::RawSpan;
 use crate::ner::install::InstallDirs;
 use crate::ner::labels::{self, NerLabel};
 use crate::ner::runtime::NerEngine;
 use crate::ner::NerConfig;
-use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec};
+use crate::rules::{Match, RestoreScope, Rule, RuleKind, RuleSpec, ScanBudget};
 
 /// One label's worth of a compiled `ner` rule.
 #[derive(Debug)]
@@ -121,43 +122,31 @@ impl Rule for NerRule {
         self.spec.apply_to_system_prompt
     }
 
-    fn match_text(&self, text: &str) -> Vec<Match> {
-        if text.chars().count() < self.min_chars {
-            return Vec::new();
+    fn match_text_checked(&self, text: &str, budget: &mut ScanBudget) -> Result<Vec<Match>> {
+        budget.search(text.len())?;
+        let chars = text.chars().count();
+        if chars < self.min_chars {
+            return Ok(Vec::new());
         }
+        // Charge the input before invoking the model/cache, then bound the
+        // conversion of model spans into owned rule matches separately.
+        budget.search(text.len())?;
         let spans = match self.engine.spans(text, self.max_chars) {
             Ok(s) => s,
             Err(e) => {
-                // A runtime inference failure must not silently pass text
-                // through as clean. `match_text` cannot return an error, so
-                // the loud part is here; the structural fail-closed guarantee
-                // is at compile time (an uninstalled model never yields a
-                // rule at all).
+                // Propagate inference failures so disclosure callers withhold
+                // the input instead of treating an incomplete scan as clean.
                 tracing::error!(
                     rule = %self.spec.id,
                     label = %self.label,
-                    chars = text.chars().count(),
+                    chars,
                     error = %e,
                     "NER inference failed — this text was not scanned by the model"
                 );
-                return Vec::new();
+                return Err(RedactionError::config("NER inference failed"));
             }
         };
-        spans
-            .iter()
-            .filter(|s| s.label == self.label)
-            .filter_map(|s| {
-                let (start, end) = crate::ner::safe_bounds(text, s.start, s.end);
-                if end <= start {
-                    return None;
-                }
-                Some(Match {
-                    start,
-                    end,
-                    original: text[start..end].to_string(),
-                })
-            })
-            .collect()
+        match_spans(text, &spans, self.label, budget)
     }
 
     fn engine_kind(&self) -> &'static str {
@@ -167,6 +156,30 @@ impl Rule for NerRule {
     fn model_revision(&self) -> Option<&str> {
         Some(self.engine.model_revision())
     }
+}
+
+/// Keep result conversion independently testable without loading the model.
+fn match_spans(text: &str, spans: &[RawSpan], label: &str, budget: &mut ScanBudget) -> Result<Vec<Match>> {
+    let mut matches = Vec::new();
+    for span in spans {
+        budget.search(1)?;
+        if span.label != label {
+            continue;
+        }
+        budget.search(8)?;
+        let (start, end) = crate::ner::safe_bounds(text, span.start, span.end);
+        if end <= start {
+            continue;
+        }
+        budget.search(end - start)?;
+        budget.candidate()?;
+        matches.push(Match {
+            start,
+            end,
+            original: text[start..end].to_string(),
+        });
+    }
+    Ok(matches)
 }
 
 #[cfg(test)]
@@ -183,12 +196,49 @@ mod tests {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: RuleKind::Ner {
                 labels,
                 min_chars: None,
                 max_chars: None,
             },
         }
+    }
+
+    #[test]
+    fn model_span_conversion_stops_at_shared_budget() {
+        let spans: Vec<RawSpan> = (0..10).map(|_| RawSpan {
+            label: "private_person".into(), start: 0, end: 3,
+        }).collect();
+        let mut budget = ScanBudget { candidates: 2, ..Default::default() };
+        let work = budget.work;
+        let error = match_spans("台", &spans, "private_person", &mut budget).unwrap_err();
+        assert!(error.to_string().contains("match budget"));
+        assert_eq!(budget.candidates, 0);
+        // Only the permitted matches and one refused candidate are visited.
+        assert_eq!(budget.work, work - 3 * (1 + 8 + 3));
+
+        let mut budget = ScanBudget { work: 2, ..Default::default() };
+        let limit = budget.candidates;
+        let error = match_spans("台", &spans, "private_address", &mut budget).unwrap_err();
+        assert!(error.to_string().contains("work budget"));
+        assert_eq!(budget.candidates, limit);
+    }
+
+    #[test]
+    fn model_span_conversion_preserves_labels_and_utf8_bounds() {
+        let text = "İ王小明";
+        let spans = [
+            RawSpan { label: "private_person".into(), start: 3, end: 10 },
+            RawSpan { label: "private_address".into(), start: 0, end: text.len() },
+            RawSpan { label: "private_person".into(), start: text.len(), end: text.len() },
+        ];
+        let mut budget = ScanBudget { candidates: 1, ..Default::default() };
+        assert_eq!(match_spans(text, &spans, "private_person", &mut budget).unwrap(), vec![
+            Match { start: 2, end: text.len(), original: "王小明".into() },
+        ]);
+        assert_eq!(budget.candidates, 0);
     }
 
     #[test]

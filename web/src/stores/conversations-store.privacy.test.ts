@@ -140,3 +140,74 @@ it('does not fall back to a selected main agent when no server assignment exists
   expect(mockWsClient.call).not.toHaveBeenCalled();
   expect(useConversationsStore.getState().sessions).toEqual([]);
 });
+
+const ownHistory = { ...history, privacy_mode: 'own_channel', history_from: row.last_active,
+  continue_available: true, messages: [{ role: 'user', content: 'My unmasked DM', timestamp: row.last_active, tokens: 0 }] };
+
+it.each(['own_channel', 'full_channel'])('opens %s history without resuming the channel socket', async privacy_mode => {
+  mockWsClient.call.mockResolvedValue({ ...ownHistory, privacy_mode,
+    session_id: privacy_mode === 'full_channel' ? 'telegram:dm' : handle });
+  expect(await useConversationsStore.getState().resume({ ...row, session_id: privacy_mode === 'full_channel' ? 'telegram:dm' : handle })).toBe(true);
+  expect(useConversationsStore.getState().viewOnly).toBe(true);
+  expect(useConversationsStore.getState().readOnlyView?.messages[0].content).toBe('My unmasked DM');
+  expect(useChatStore.getState().sessionId).toBe('webchat:own');
+  expect(citationFetch).not.toHaveBeenCalled();
+});
+
+it('creates and resumes a new web conversation with its source link', async () => {
+  const source = { session_id: handle, channel: 'whatsapp' };
+  mockWsClient.call.mockImplementation((method: string, params: {session_id?: string}) => {
+    if (method === 'chat.sessions.continue') return Promise.resolve({ session_id: 'webchat:new', agent_id: 'sales', continued_from: source });
+    if (method === 'chat.sessions.history') return Promise.resolve(params.session_id === handle ? ownHistory
+      : { session_id: 'webchat:new', agent_id: 'sales', channel: 'webchat', privacy_mode: 'own', continued_from: source, messages: [] });
+    return Promise.resolve({ sessions: [] });
+  });
+  await useConversationsStore.getState().resume(row);
+  expect(await useConversationsStore.getState().continueOnWeb()).toBe(true);
+  expect(mockWsClient.call).toHaveBeenCalledWith('chat.sessions.continue', { session_id: handle });
+  expect(useChatStore.getState().sessionId).toBe('webchat:new');
+  expect(useConversationsStore.getState().viewOnly).toBe(false);
+  expect(useConversationsStore.getState().continuedFrom).toEqual(source);
+});
+
+it('keeps the source read-only after a refused continuation', async () => {
+  mockWsClient.call.mockResolvedValue(ownHistory);
+  await useConversationsStore.getState().resume(row);
+  mockWsClient.call.mockRejectedValue(new Error('history rate limited'));
+  expect(await useConversationsStore.getState().continueOnWeb()).toBe(false);
+  expect(useConversationsStore.getState().readOnlyView).toEqual(ownHistory);
+  expect(useConversationsStore.getState().continueError).toBe(true);
+});
+
+it('does not offer continuation when the backend disabled own-channel access', async () => {
+  mockWsClient.call.mockResolvedValue({ ...ownHistory, privacy_mode: 'full_channel', continue_available: false });
+  await useConversationsStore.getState().resume(row);
+  mockWsClient.call.mockClear();
+  expect(await useConversationsStore.getState().continueOnWeb()).toBe(false);
+  expect(mockWsClient.call).not.toHaveBeenCalled();
+});
+
+it('discards a delayed continuation after an account transition', async () => {
+  mockWsClient.call.mockResolvedValue(ownHistory);
+  await useConversationsStore.getState().resume(row);
+  let resolve!: (value: unknown) => void;
+  mockWsClient.call.mockImplementation(() => new Promise(done => { resolve = done; }));
+  const pending = useConversationsStore.getState().continueOnWeb();
+  useAuthStore.setState({ user: { ...useAuthStore.getState().user!, id: 'another' } });
+  resolve({ session_id: 'webchat:new', agent_id: 'sales' });
+  expect(await pending).toBe(false);
+  expect(useConversationsStore.getState().readOnlyView).toBeNull();
+  expect(useChatStore.getState().sessionId).not.toBe('webchat:new');
+});
+
+it('denies a channel response that would arm interactive resume', async () => {
+  mockWsClient.call.mockResolvedValue({ ...ownHistory, read_only: false });
+  expect(await useConversationsStore.getState().resume(row)).toBe(false);
+  expect(useChatStore.getState().resumedExplicitly).toBe(false);
+});
+
+it('rejects an own-channel response containing a message before the binding cutoff', async () => {
+  mockWsClient.call.mockResolvedValue({ ...ownHistory, history_from: '2026-12-02T00:00:00Z' });
+  expect(await useConversationsStore.getState().resume(row)).toBe(false);
+  expect(useConversationsStore.getState().readOnlyView).toBeNull();
+});

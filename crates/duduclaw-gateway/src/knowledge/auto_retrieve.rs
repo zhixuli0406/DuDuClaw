@@ -29,7 +29,7 @@ pub struct TurnKnowledge {
     /// Add [`inject::RULES_SECTION`] to the system prompt.
     pub rules: bool,
     /// The `<knowledge_passages>` block for the user message.
-    pub block: Option<String>,
+    pub block: Option<crate::session_notice::PreparedPrompt>,
     /// Answer with this text and skip the model (`kb_only`).
     pub direct_reply: Option<String>,
     /// Passages injected (for logs).
@@ -181,7 +181,7 @@ pub(crate) fn prepare_blocking(
         if kb_only {
             out.direct_reply = Some(inject::KB_ONLY_NO_MATCH.to_string());
         } else {
-            out.block = Some(inject::render_block("keyword_only", &[]));
+            out.block = Some(inject::render_prepared_block("keyword_only", &[]));
         }
         return Ok(out);
     }
@@ -202,7 +202,7 @@ pub(crate) fn prepare_blocking(
         .collect();
     log(&conn, &entry);
     out.injected = numbered.len();
-    out.block = Some(inject::render_block(
+    out.block = Some(inject::render_prepared_block(
         entry.mode.as_deref().unwrap_or("keyword_only"),
         &numbered,
     ));
@@ -273,6 +273,14 @@ pub fn with_passages(user_text: &str, block: Option<&str>) -> String {
     match block {
         Some(b) => format!("{b}\n\n{user_text}"),
         None => user_text.to_string(),
+    }
+}
+
+/// Compose typed references without recovering provenance from their text.
+pub fn with_prepared_passages(user_text: &crate::session_notice::PreparedPrompt, block: Option<&crate::session_notice::PreparedPrompt>) -> crate::session_notice::PreparedPrompt {
+    match block {
+        Some(block) => duduclaw_core::prepared_prompt!("{block}\n\n{user_text}", block = block, user_text = user_text),
+        None => user_text.clone(),
     }
 }
 

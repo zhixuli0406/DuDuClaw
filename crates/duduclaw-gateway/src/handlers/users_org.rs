@@ -59,6 +59,7 @@ fn org_error_message(e: &OrgError) -> &'static str {
         OrgError::ManagerRoleTooLow => "直屬主管的角色必須是主管或管理員。",
         OrgError::ManagerNotFound => "找不到指定的主管。",
         OrgError::ManagerInactive => "指定的主管目前已停權或離職。",
+        OrgError::PreviewStale => "權限資料剛剛有變動，請重新預覽後再確認調整。",
         OrgError::HasReports => "這位使用者還有直屬部屬，請先把部屬改掛到其他主管，再調整角色。",
         OrgError::TransferTargetInvalid => "交接對象必須是另一位在職的使用者。",
         OrgError::PersonalEmployee(_) => "這位使用者有個人專屬的 AI 員工，不能隨離職交接轉給別人。請管理員先移交（停用）這位個人員工，再辦理離職交接。",

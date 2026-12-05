@@ -40,6 +40,7 @@ pub(crate) enum BoundAuthority<'a> {
     Channel,
     Dashboard(&'a duduclaw_auth::UserContext),
     ChatAdmin(&'a super::chat_admin::LedgerEntry),
+    Owner(&'a super::owner_confirm::OwnerProof),
 }
 
 fn is_activation_payload(payload: &Value) -> bool {
@@ -114,7 +115,7 @@ impl ExecutionBinding {
             || self.run_id.is_empty()
             || !matches!(
                 self.run_origin_kind.as_str(),
-                "ingress" | "computer_session" | "workflow"
+                "ingress" | "computer_session" | "workflow" | "scheduled"
             )
             || self.actor_principal.is_empty()
             || self.policy_revision.is_empty()
@@ -386,6 +387,16 @@ impl ApprovalBroker {
             require_credential_free_payload(value)?;
         }
         let rec = self.get(id).await?.ok_or("request not found")?;
+        // Delivered owner cards may only use the receipt-bound owner decision
+        // service, never the legacy requester/text lane (including denial).
+        if matches!(authority, BoundAuthority::Channel)
+            && super::chat_admin::receipts::has_owner_for_approval(&self.store, id).await? {
+            return Err("請按確認卡上的按鈕；目前也可到網頁處理。".into());
+        }
+        if let BoundAuthority::Owner(proof) = authority {
+            let home = self.home_dir().ok_or("owner confirmation requires durable identity")?;
+            super::owner_confirm::ledger::validate_decision(&home, &rec, proof, status == ApprovalStatus::Approved)?;
+        }
         if let BoundAuthority::ChatAdmin(entry) = authority {
             self.store.validate_bound_chat_decision(&rec, entry)?;
         }
@@ -394,7 +405,7 @@ impl ApprovalBroker {
             let user = match authority {
                 BoundAuthority::Dashboard(ctx) => ctx.user_id.clone(),
                 BoundAuthority::ChatAdmin(entry) => entry.user_id.to_string(),
-                BoundAuthority::Channel => return Err(crate::admin_ai::REFUSAL.into()),
+                BoundAuthority::Channel | BoundAuthority::Owner(_) => return Err(crate::admin_ai::REFUSAL.into()),
             };
             if !crate::admin_ai::may_decide(&home, &rec, &user) { return Err(crate::admin_ai::REFUSAL.into()); }
         }
@@ -406,7 +417,7 @@ impl ApprovalBroker {
             }
             if let BoundAuthority::Dashboard(ctx) = authority {
                 if !crate::google_identity::member_card::may_decide(&home, &rec, &ctx.user_id) { return Err("Only the requesting member may confirm".into()); }
-            } else if rec.binding.as_ref().is_none_or(|b| b.conversation_audience != super::ConversationAudience::Private) {
+            } else if matches!(authority, BoundAuthority::Channel) && rec.binding.as_ref().is_none_or(|b| b.conversation_audience != super::ConversationAudience::Private) {
                 return Err("Confirm privately in My Connections".into());
             }
         }
@@ -415,8 +426,8 @@ impl ApprovalBroker {
                 BoundAuthority::Dashboard(ctx) => {
                     self.require_outbound_reviewer(ctx, &rec)?;
                 }
-                // The service, not channel metadata, verified the live Admin.
-                BoundAuthority::ChatAdmin(_) => (),
+                // The service verified the Admin or owner; channel metadata alone grants neither.
+                BoundAuthority::ChatAdmin(_) | BoundAuthority::Owner(_) => (),
                 BoundAuthority::Channel => {
                     if !self.home_dir().is_some_and(|home| super::mail_requester::eligible(&home, &rec)) {
                         return Err("outgoing data approval requires a dashboard Admin".into());
@@ -436,7 +447,7 @@ impl ApprovalBroker {
         // An activation is decided by a current, authenticated Admin, never
         // by a channel press, whatever the press's context says.
         if (rec.action_kind == WORKFLOW_ACTIVATION_KIND || is_activation_payload(&rec.payload))
-            && matches!(authority, BoundAuthority::Channel)
+            && matches!(authority, BoundAuthority::Channel | BoundAuthority::Owner(_))
         {
             return Err("workflow activation is decided by an Admin in the dashboard".into());
         }
@@ -455,6 +466,7 @@ impl ApprovalBroker {
         binding.validate_host_files()?;
         self.validate_task_snapshot(binding).await?;
         let mut outbound_reviewer = None;
+        let mut standing_events = Vec::new();
         {
             let mut conn = self.store.conn.lock().await;
             self.attach_tasks(&conn, binding)?;
@@ -470,13 +482,19 @@ impl ApprovalBroker {
                     outbound_reviewer = Some(self.require_outbound_reviewer(ctx, &current)?);
                 }
             }
+            if matches!(authority, BoundAuthority::Channel) {
+                let owner_card: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_admin_cards WHERE approval_id=?1 AND purpose='rm028')",
+                    [id.as_str()], |row| row.get(0)).map_err(|e| format!("read owner receipt: {e}"))?;
+                if owner_card { return Err("請按確認卡上的按鈕；目前也可到網頁處理。".into()); }
+            }
             check_expected_digest(&current)?;
             if current.action_kind == crate::admin_ai::card::ACTION_KIND {
                 let home = self.home_dir().ok_or(crate::admin_ai::REFUSAL)?;
                 let user = match authority {
                     BoundAuthority::Dashboard(ctx) => ctx.user_id.clone(),
                     BoundAuthority::ChatAdmin(entry) => entry.user_id.to_string(),
-                    BoundAuthority::Channel => return Err(crate::admin_ai::REFUSAL.into()),
+                    BoundAuthority::Channel | BoundAuthority::Owner(_) => return Err(crate::admin_ai::REFUSAL.into()),
                 };
                 if !crate::admin_ai::may_decide(&home, &current, &user) {
                     return Err(crate::admin_ai::REFUSAL.into());
@@ -491,8 +509,15 @@ impl ApprovalBroker {
                     return Err(crate::admin_ai::REFUSAL.into());
                 }
             }
+            if let BoundAuthority::Owner(proof) = authority {
+                let home = self.home_dir().ok_or("owner confirmation requires durable identity")?;
+                super::owner_confirm::ledger::validate_in_transaction(
+                    &home, &tx, &current, proof, status == ApprovalStatus::Approved,
+                )?;
+            }
             let decided_at = Utc::now().to_rfc3339();
             let decided_by = match authority {
+                BoundAuthority::Owner(proof) => proof.decided_by()?,
                 BoundAuthority::Dashboard(ctx) => format!("dashboard:{}", ctx.user_id),
                 BoundAuthority::ChatAdmin(entry) => entry.decided_by().to_string(),
                 BoundAuthority::Channel if super::is_outbound_data_card(&rec) =>
@@ -511,7 +536,7 @@ impl ApprovalBroker {
                         status.as_str(),
                         decided_at,
                         decided_by,
-                        answer.map(|v| v.to_string()),
+                        answer.as_ref().map(Value::to_string),
                         id.as_str(),
                         kind.as_str(),
                         serde_json::to_string(binding).unwrap()
@@ -526,12 +551,27 @@ impl ApprovalBroker {
                     &tx, id, status == ApprovalStatus::Approved, entry, &decided_at,
                 )?;
             }
+            if let BoundAuthority::Owner(proof) = authority {
+                super::owner_confirm::ledger::insert(
+                    &tx, id, status == ApprovalStatus::Approved, proof, answer.as_ref(), &decided_at,
+                )?;
+                let home = self.home_dir().ok_or("standing policy home missing")?;
+                standing_events = super::standing_send::issuance::in_transaction(
+                    &home, &tx, &current, proof.user_id(), status == ApprovalStatus::Approved)?;
+            }
             // A decision on a workflow step wakes the same run in the same
             // transaction; the runner still re-checks every gate on resume.
             if resume_workflow {
                 Self::write_workflow_resume(&tx, binding, id)?;
             }
             commit_live_write(tx)?;
+        }
+        if !standing_events.is_empty() {
+            let home = self.home_dir().ok_or("standing policy home missing")?;
+            for mut event in standing_events {
+                event.details["phase"] = serde_json::json!("committed");
+                super::standing_send::issuance::audit(&home, &event)?;
+            }
         }
         if super::is_outbound_data_card(&rec) && let Some(home) = self.home_dir() {
             if let Some(ctx) = outbound_reviewer {
@@ -622,6 +662,17 @@ impl ApprovalBroker {
             if approve { ApprovalStatus::Approved } else { ApprovalStatus::Denied },
             None, BoundAuthority::ChatAdmin(entry),
         ).await
+    }
+
+    /// Only the decision service supplies an authenticated owner proof.
+    pub(in crate::approval) async fn decide_bound_owner(
+        &self, id: &ApprovalId, proof: &super::owner_confirm::OwnerProof, approve: bool,
+    ) -> Result<(), String> {
+        let rec = self.get(id).await?.ok_or("request missing")?;
+        let context = rec.binding.as_ref().ok_or("binding missing")?.decision_context.clone();
+        self.resolve_bound(id, &context, RequestKind::Approval,
+            if approve { ApprovalStatus::Approved } else { ApprovalStatus::Denied },
+            proof.answer(), BoundAuthority::Owner(proof)).await
     }
 
     pub async fn invalidate_request(&self, id: &ApprovalId, reason: &str) -> Result<(), String> {

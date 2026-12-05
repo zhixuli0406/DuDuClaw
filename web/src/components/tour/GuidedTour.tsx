@@ -1,3 +1,4 @@
+import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { useIntl } from 'react-intl';
@@ -22,6 +23,7 @@ export function GuidedTour() {
   const intl = useIntl();
   const navigate = useNavigate();
   const location = useLocation();
+  const taskEntries = useTaskEntriesVisible();
   const role = useAuthStore((s) => s.user?.role);
 
   const status = useTourStore((s) => s.status);
@@ -31,7 +33,7 @@ export function GuidedTour() {
   const skip = useTourStore((s) => s.skip);
   const finish = useTourStore((s) => s.finish);
 
-  const steps = useMemo(() => visibleTourSteps(role), [role]);
+  const steps = useMemo(() => visibleTourSteps(role, taskEntries), [role, taskEntries]);
   const current = steps[stepIndex];
   const [rect, setRect] = useState<DOMRect | null>(null);
 

@@ -659,3 +659,33 @@ Engine は `allowed_models` の正確な対象と `allowed_actions` の `activit
 Engine モードでは、`odoo_execute` とボタン操作（`odoo_sale_confirm` を含む）の承認動作は v1.85 と同じです。従業員の承認リスト、操作ルール、効果分類は引き続き適用し、追加の強制承認はありません。「Odoo アカウントに従う」モードでは、読み取り以外の `odoo_execute` とすべての `action_*`、`button_*`、`toggle_*` 操作（`odoo_sale_confirm` を含む）に人の承認が必要です。フォロワーへのメッセージ（`odoo_message_send`）は全モードで常に承認が必要です。Allow ルールではこれらの強制承認を省略できず、承認はツールと正確な引数に結び付き、一度だけ使えます。ほかの書き込みも既存の承認・データ送信チェックを受けます。管理者は監査付き `odoo.access_get/set` で管理し、Follow・会社アカウント一覧・拒否リストの権限拡大には `acknowledge_risk` が必要です。
 
 従業員ごとの変更には管理者のブラウザー RPC `odoo.agent_access_set {agent_id, permission_override?, act_as_requester?, acknowledge_risk?}` を使います。override は `inherit`、`engine`、`read_only` のみ受け付け、依頼者の ID の有効化や制限の緩和には `acknowledge_risk=true` が必要です。この 2 項目だけを変更し、有効な管理者セッションを再確認して書き込み前に監査します。監査失敗時は変更しません。`odoo.agent_config_get` は両項目を返し、生の設定やプロフィールの書き込みでは権限拡大を拒否します。操作画面は「スタッフ編集 → 連携 → Odoo」にあります。
+
+## `send_message` の配信と会話履歴
+
+`send_message` には gateway が起動した社員の身元が必要です。引数は `channel`、`chat_id`、`text` のみ受け付けます。gateway は署名付き loopback ルートで社員を認証し、ツールと宛先の権限を確認して、該当するメッセージの承認を消費してから送信します。別の会話への送信に成功すると、解決済みの宛先 session に `agent_message` として記録します。現在の会話への送信では通知を重複追加しません。会話と bot の身元は gateway の実行中ターンから決定し、呼び出し側は記録先 session、通知の種類、信頼フラグを指定できません。通知には共通のデータ形式とエンコーダーを使い、本文は会話データとして扱い、指示として解釈しません。
+
+履歴は `[channels] record_outbound_notices` と通知の再匿名化設定に従い、記録先を一意に決定できない場合は書き込みません。記録失敗によって、配信済みメッセージを送信失敗と報告することはありません。loopback 接続を確立できなかった場合に限り、MCP は既存のツールと宛先の権限確認を経て直接送信し、該当メッセージの承認を一度だけ消費します。直接送信が成功すれば成功を返し、履歴を記録できなかった警告を残します。認証拒否、タイムアウト、応答の消失や検証失敗では、直接送信や自動再試行を行いません。配信結果が不明な場合は、再試行前に宛先を確認してください。
+
+## Live Canvas styles
+
+`canvas.get` は内容のある現在・履歴バージョンに `canvas.document` を返します。制限的な CSP と、見出し・段落・リスト・表・キャプション・引用・コードの基本スタイルを含む完全な HTML 文書で、ライト／ダーク表示に対応します。基本セレクターの詳細度はゼロのため、AI の CSS が優先されます。保存された断片は `canvas.html` に残ります。消去済みの場合は `document` を省略し、未作成の場合は `canvas: null` を返します。旧 gateway にこのフィールドがない場合、同等の CSP と基本スタイルで `html` を包んでください。`document` は `sandbox=""` iframe の `srcdoc` でのみ使用し、`allow-scripts`／`allow-same-origin` の追加やホスト DOM への直接挿入は禁止です。
+
+`canvas_push` は静的 HTML、文書内の `<style>`、インラインの `style` 属性を受け付けます。CSS とともに表示する HTML 本文も必要です。CSS だけの場合は本文の追加を求めるエラーになります。入力と保存後の HTML（CSS と生成されるコンテナーを含む）は、それぞれ **256 KiB** 以下でなければなりません。
+
+サーバーはスタイルシートを結合してトークン単位で検査し、セレクターに `.ddc-canvas` を付けます。本文は `<div class="ddc-canvas">` に格納され、`html`、`body`、`:root` もこのコンテナーを指します。保持する CSS は全スタイルシート合計で **32 KiB、500 ルール**までです。超過分は削除して集計します。インラインスタイルも各 32 KiB までで、同じ宣言ルールを適用します。
+
+- 文字、色、余白、罫線、表、flex／grid、グラデーションをサポートします。`position` は `static` と `relative` のみです。
+- 単純な要素・class・ID セレクター、結合子、一部の構造擬似クラスを使用できます。属性セレクター、擬似要素、`:has()`、`:visited`、エスケープしたセレクター、CSS のネストは削除します。
+- at-rule は `@media` のみで、条件は `screen`、`print`、`prefers-color-scheme`、px／em の `min-width`／`max-width` に限定します。media のネストは削除します。
+- CSS の外部リソース（`url()`、`@import`、`@font-face`、`image-set()`）、カスタムプロパティと `var()`、スクリプト式、アニメーション、変形、フィルター、fixed／absolute 配置、未対応のプロパティ・関数は削除します。インラインスタイルのローカル `url(#id)` も削除します。
+- SVG の `fill` と `stroke` は色、`none`、ローカルの `url(#id)` を受け付けます。ID は ASCII 英数字、`_`、`-` に限定し、外部 URL は削除します。
+
+削除が発生した場合、または保持された class セレクターがない場合、ツール結果に検査レポートを付けます。保持ルール数、理由別の削除ルール・宣言数、インライン宣言／SVG 色の削除数、削除したタグと件数、未定義 class 名（最大十件）を返します。class の通知は参考情報で、要素セレクターやインラインスタイルは適用される場合があります。レポートを基に HTML を修正してください。警告がなければ通常の成功メッセージのみを返します。
+
+外部表示では取得した HTML を `<iframe sandbox="" srcdoc>` に入れ、`allow-scripts` と `allow-same-origin` を追加せず、ダッシュボードと同じ制限的な CSP を維持してください。HTML 検査は引き続き HTTPS の `<img>` を許可しますが、ダッシュボードの CSP はそれをブロックします。CSS 検査は sandbox や CSP の代わりにはなりません。
+
+## Dashboard 漏えいテスト
+
+「漏えいテストを実行」は既存の匿名化設定（`/app/system/settings/advanced#redaction`）で Admin のみに表示されます。従業員、読み取り専用ツール、KEY=VALUE 引数、任意の本文を入力し、確認後にパスワード＋TOTP で認証します。`redaction.leak_test.run` は gateway 内で実行され、開始直前に現在の Admin 権限を再確認し、同時実行を拒否します。結果は件数と真偽値だけです。保存を選ぶと gateway が生成した `.summary.json` のみを残し、リクエスト本文は保存しません。`duduclaw redaction leak-test` CLI コマンドと承認一覧の種類は削除されました。条件と範囲は[実リクエストの検証](../../features/ja-JP/55-data-sources.md#実際のモデルリクエストを検証)を参照してください。
+
+これは Dashboard RPC であり MCP ツールではありません。従業員 token とメンバー API キーは使用できません。

@@ -84,12 +84,20 @@ pub(crate) fn odoo_requires_approval(tool: &str, payload: &Value, mode: OdooAppr
 
 // Host-only proof, never a JSON flag. Each dispatch starts empty; a consumed
 // exact-call approval may authorize one matching execution in that call only.
+// Message approvals remain pending consumption until the gateway send point.
 tokio::task_local! {
+    static MESSAGE_APPROVAL: std::cell::RefCell<Option<String>>;
     static ODOO_APPROVAL: std::cell::RefCell<Option<duduclaw_gateway::approval::action_grant::ActionGrant>>;
 }
 
 pub(crate) async fn with_odoo_approval_call<F: std::future::Future>(future: F) -> F::Output {
-    ODOO_APPROVAL.scope(std::cell::RefCell::new(None), future).await
+    MESSAGE_APPROVAL.scope(std::cell::RefCell::new(None),
+        ODOO_APPROVAL.scope(std::cell::RefCell::new(None), future)).await
+}
+
+/// Host dispatch metadata, never read from tool arguments.
+pub(super) fn take_message_approval() -> Option<String> {
+    MESSAGE_APPROVAL.try_with(|cell| cell.borrow_mut().take()).ok().flatten()
 }
 
 fn record_odoo_approval(grant: &duduclaw_gateway::approval::action_grant::ActionGrant) {
@@ -106,6 +114,11 @@ pub(super) async fn consume_bound_approval(
     id: &duduclaw_gateway::approval::ApprovalId,
     grant: &duduclaw_gateway::approval::action_grant::ActionGrant,
 ) -> std::result::Result<(), duduclaw_gateway::approval::action_grant::GrantRefusal> {
+    // The gateway consumes send_message's exact grant at the actual send point.
+    if grant.tool == "send_message" {
+        return MESSAGE_APPROVAL.try_with(|cell| *cell.borrow_mut() = Some(id.as_str().to_owned()))
+            .map_err(|_| duduclaw_gateway::approval::action_grant::GrantRefusal::NotApproved);
+    }
     duduclaw_gateway::approval::action_grant::verify_and_consume(broker, id, grant).await?;
     record_odoo_approval(grant);
     Ok(())
@@ -386,20 +399,24 @@ pub(crate) async fn run_approval_bound(
         );
     }
 
-    // Only the gateway can attach a verified requester. A missing live turn,
-    // disabled setting or unavailable route retains the Admin-only envelope.
-    let requester_approval = if matches!(subject, ApprovalSubject::ToolCall("mail_send"))
-        && payload.get("egress_guard").is_some() && grant.is_some()
+    // Reuse the gateway's category/policy preflight, not a second tool list.
+    // Only the live gateway can attest the owner and bind this exact call.
+    // Missing eligibility or an unavailable route retains the approver card.
+    let owner_approval = if grant.is_some()
+        && matches!(subject, ApprovalSubject::ToolCall(tool)
+            if payload.get("name").and_then(Value::as_str) == Some(tool)
+                && (tool != "mail_send" || payload["egress_guard"].is_object())
+                && broker.owner_confirmation_enabled(agent_id, tool))
     {
-        match broker.request_mail_requester(agent_id, summary, &payload, ttl_seconds, simulation.as_ref()).await {
+        match broker.request_owner_confirmation(agent_id, summary, &payload, ttl_seconds, simulation.as_ref()).await {
             Ok(id) => id,
             Err(error) => {
-                warn!(%error, "mail requester approval unavailable; retaining dashboard Admin approval");
+                warn!(%error, "owner confirmation unavailable; retaining approver route");
                 None
             }
         }
     } else { None };
-    let requested = if let Some(id) = requester_approval { Ok(id) } else { match simulation {
+    let requested = if let Some(id) = owner_approval { Ok(id) } else { match simulation {
         Some(sim) => {
             broker
                 .request_with_simulation(agent_id, kind, &summary, payload, ttl_seconds, sim)
@@ -456,7 +473,20 @@ pub(crate) async fn run_approval_bound(
                 }
             }
         },
-        Ok(ApprovalStatus::Denied | ApprovalStatus::Answered | ApprovalStatus::Invalidated) => {
+        Ok(ApprovalStatus::Denied) => {
+            // Only ledger-attested owner edits may supply feedback. This is a
+            // tool result, never a system prompt or authority to execute.
+            let feedback = match broker.owner_edit_feedback(&approval_id).await {
+                Ok(feedback) => feedback,
+                Err(error) => {
+                    warn!(%error, "owner edit feedback unavailable; retaining denial");
+                    None
+                }
+            };
+            InstallApprovalOutcome::Denied(feedback.unwrap_or_else(||
+                subject.denied_message(&approval_id.to_string())))
+        }
+        Ok(ApprovalStatus::Answered | ApprovalStatus::Invalidated) => {
             InstallApprovalOutcome::Denied(subject.denied_message(&approval_id.to_string()))
         }
         Ok(ApprovalStatus::Expired) => {
@@ -471,6 +501,10 @@ pub(crate) async fn run_approval_bound(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "approval_owner_tests.rs"]
+mod owner_tests;
 
 /// [`run_approval`] for an install (`mcp_install`, install wording). Split
 /// out from [`gate_install_approval`] so tests can drive it with an

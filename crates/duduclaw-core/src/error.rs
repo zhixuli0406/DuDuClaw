@@ -18,6 +18,9 @@ pub enum DuDuClawError {
     #[error("memory error: {0}")]
     Memory(String),
 
+    #[error("memory display index is not ready")]
+    MemoryIndexNotReady,
+
     /// A memory write refused by the source fence (forget by source): its
     /// source, or a parent row, was forgotten, a parent is missing, or it
     /// carries too many sources. Not a failure of the store. Carries only a

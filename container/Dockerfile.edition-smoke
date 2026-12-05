@@ -26,6 +26,7 @@ COPY scripts/linux-protected/ scripts/linux-protected/
 # crates/duduclaw-gateway/src/handlers/agent_authority.rs includes this fixture
 # inside a test module of a non-test file.
 COPY web/src/pages/agent-form/__fixtures__/authority-fields.json web/src/pages/agent-form/__fixtures__/authority-fields.json
+COPY web/src/lib/canvas-doc.ts web/src/lib/canvas-doc.ts
 # No default features → skip the embedded dashboard (no frontend build needed).
 RUN cargo build --release --no-default-features -p duduclaw-cli
 

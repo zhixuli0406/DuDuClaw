@@ -4,6 +4,20 @@
 use super::*;
 use crate::history_privacy::{self as privacy, Mode};
 
+/// Keep storage diagnostics on the server; clients receive a stable contract.
+pub(super) fn memory_search_error(agent_id: &str, error: &duduclaw_core::error::DuDuClawError) -> WsFrame {
+    tracing::warn!(agent_id, error = %error, "memory display search unavailable");
+    let (code, message) = if duduclaw_memory::display_index::is_not_ready(error) {
+        ("memory_index_not_ready", "記憶搜尋索引正在整理，請稍後再試")
+    } else {
+        ("memory_search_unavailable", "記憶搜尋暫時無法使用")
+    };
+    WsFrame::Response {
+        id: String::new(), ok: false, payload: None,
+        error: Some(json!({ "code": code, "message": message })),
+    }
+}
+
 impl MethodHandler {
     // ── I-5: cross-source content search (⌘K backend) ────────
 
@@ -141,17 +155,17 @@ impl MethodHandler {
             && let Some(a) = agent_id
         {
             let db_path = self.agent_memory_db_path(a);
-            if db_path.exists()
-                && let Ok(mut engine) = SqliteMemoryEngine::new(&db_path)
-            {
+            if db_path.exists() {
+                let mut engine = match SqliteMemoryEngine::new(&db_path) {
+                    Ok(engine) => engine,
+                    Err(e) => return memory_search_error(a, &e),
+                };
                 engine.retrieval_weights = self.memory_retrieval_weights();
-                if let Ok(entries) = engine.search(a, query, per_source_limit).await {
-                    hits.extend(crate::search_index::memory_hits(
-                        a,
-                        &entries,
-                        per_source_limit,
-                    ));
-                }
+                let entries = match engine.search_display(a, query, per_source_limit).await {
+                    Ok(entries) => entries,
+                    Err(e) => return memory_search_error(a, &e),
+                };
+                hits.extend(crate::search_index::memory_hits(a, &entries, per_source_limit));
             }
         }
 
@@ -160,7 +174,7 @@ impl MethodHandler {
                 let wiki_dir = self.home_dir.join("agents").join(a).join("wiki");
                 if wiki_dir.exists() {
                     let store = duduclaw_memory::WikiStore::new(wiki_dir);
-                    if let Ok(wh) = store.search(query, per_source_limit) {
+                    if let Ok(wh) = store.search_display(query, per_source_limit, duduclaw_redaction::token::text_for_display_search) {
                         hits.extend(crate::search_index::wiki_hits(
                             crate::search_index::SOURCE_WIKI,
                             Some(a),
@@ -173,7 +187,7 @@ impl MethodHandler {
             let shared_dir = self.home_dir.join("shared").join("wiki");
             if shared_dir.exists() {
                 let shared = duduclaw_memory::WikiStore::new_shared(&self.home_dir);
-                if let Ok(wh) = shared.search(query, usize::MAX) {
+                if let Ok(wh) = shared.search_display(query, usize::MAX, duduclaw_redaction::token::text_for_display_search) {
                     let wh: Vec<_> = wh.into_iter()
                         .filter(|hit| shared_reader.as_ref().is_some_and(|r| r.page_visible(&hit.path)))
                         .take(per_source_limit)
@@ -220,7 +234,32 @@ impl MethodHandler {
             .collect();
         WsFrame::ok_response(
             "",
-            json!({ "query": query, "hits": rows, "truncated": truncated }),
+            json!({ "query": duduclaw_redaction::token::mask_tokens_for_display(query), "hits": rows, "truncated": truncated }),
         )
+    }
+}
+
+#[cfg(test)]
+mod memory_search_error_tests {
+    use super::*;
+
+    #[test]
+    fn open_and_search_errors_map_to_stable_codes_without_raw_text() {
+        for (error, code, message) in [
+            (duduclaw_core::error::DuDuClawError::MemoryIndexNotReady,
+             "memory_index_not_ready", "記憶搜尋索引正在整理，請稍後再試"),
+            (duduclaw_core::error::DuDuClawError::Memory("Failed to open memory db: /private/canary.db SQLite diagnostic".into()),
+             "memory_search_unavailable", "記憶搜尋暫時無法使用"),
+            (duduclaw_core::error::DuDuClawError::Memory("private SQLite path and index".into()),
+             "memory_search_unavailable", "記憶搜尋暫時無法使用"),
+        ] {
+            let WsFrame::Response { ok, error: Some(payload), .. } = memory_search_error("agent", &error) else {
+                panic!("expected error response");
+            };
+            assert!(!ok);
+            assert_eq!(payload, json!({ "code": code, "message": message }));
+            assert!(!payload.to_string().contains("private"));
+            assert!(!payload.to_string().contains("SQLite"));
+        }
     }
 }

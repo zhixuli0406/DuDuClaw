@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) mod db;
+pub mod conversations;
 pub(crate) mod connectors;
 pub(crate) mod hooks;
 pub(crate) mod links;

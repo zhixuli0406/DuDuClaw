@@ -62,6 +62,26 @@ pub(crate) fn markers() -> Vec<&'static str> {
     markers_with(&|k| std::env::var_os(k).is_some())
 }
 
+/// Refuse MCP credential changes before touching files or printing a token.
+pub(crate) fn refuse_mcp_credentials_in_ai_session(
+    command: &str,
+    ai_markers: &[&str],
+) -> duduclaw_core::error::Result<()> {
+    if ai_markers.is_empty() {
+        return Ok(());
+    }
+    // English first: standalone MCP users may not read Chinese.
+    Err(duduclaw_core::error::DuDuClawError::Config(format!(
+        "{command} refused: this looks like a DuDuClaw AI employee's session, \
+         and an AI employee may not issue or revoke MCP keys. \
+         If this is your own terminal, unset the variable(s) named below and run it again.\n\
+         {command} 只能由操作者在自己的終端機執行，AI 員工的工作階段不能簽發或撤銷 MCP 金鑰。\
+         若這是你自己的終端機，請先 unset 下列變數再執行。\n\
+         Variables found / 偵測到的變數: {}",
+        ai_markers.join(", ")
+    )))
+}
+
 // Unit tests share process env with unrelated identity tests. Only these
 // command paths use the isolated source; raw environment tests keep markers().
 pub(crate) fn command_markers() -> Vec<&'static str> {

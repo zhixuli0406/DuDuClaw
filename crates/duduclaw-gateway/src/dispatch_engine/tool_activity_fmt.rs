@@ -50,14 +50,17 @@ pub(super) use crate::tool_activity::{ToolActivityRecord, read_tool_activity_rec
 pub(super) fn format_tool_activity(
     records: &[ToolActivityRecord],
     native: &[NativeToolEvent],
-) -> Option<String> {
+) -> Option<crate::session_notice::PreparedPrompt> {
     format_tool_activity_body(records, native).map(|b| wrap_tool_activity(&b))
 }
 
 /// Wrap an aggregated activity body in its prompt tag. Single source of the
 /// tag so the judge prompt and the H1 evaluator transcript never drift.
-fn wrap_tool_activity(body: &str) -> String {
-    format!("<tool_activity>\n{body}\n</tool_activity>")
+fn wrap_tool_activity(body: &str) -> crate::session_notice::PreparedPrompt {
+    duduclaw_core::prepared_prompt!(
+        "<tool_activity>\n{body}\n</tool_activity>",
+        body = body
+    )
 }
 
 /// The `<tool_activity>` block for a set of agents' `[since, now]` window.
@@ -98,7 +101,7 @@ pub(crate) fn tool_activity_block_for_agents(
     home_dir: &std::path::Path,
     agent_ids: &[impl AsRef<str>],
     since: Option<&str>,
-) -> Option<String> {
+) -> Option<crate::session_notice::PreparedPrompt> {
     let Some(since) = since else {
         return Some(wrap_tool_activity(TOOL_ACTIVITY_NO_WINDOW));
     };
@@ -151,7 +154,7 @@ pub(crate) fn artifact_receipts_block_for_agents(
     home_dir: &std::path::Path,
     agent_ids: &[impl AsRef<str>],
     since: Option<&str>,
-) -> Option<String> {
+) -> Option<crate::session_notice::PreparedPrompt> {
     let since = since?;
     let now = chrono::Utc::now().to_rfc3339();
     let records = read_tool_activity_records_for_agents(home_dir, agent_ids, since, &now);
@@ -161,7 +164,7 @@ pub(crate) fn artifact_receipts_block_for_agents(
 /// Pull the receipt lines out of a window's audit records and wrap them.
 /// Deduplicated (a re-run round re-verifies the same artifact and would
 /// otherwise print the same line twice) while preserving first-seen order.
-pub(super) fn format_artifact_receipts_from_records(records: &[ToolActivityRecord]) -> Option<String> {
+pub(super) fn format_artifact_receipts_from_records(records: &[ToolActivityRecord]) -> Option<crate::session_notice::PreparedPrompt> {
     let mut seen = std::collections::HashSet::new();
     let mut lines: Vec<String> = Vec::new();
     for r in records {

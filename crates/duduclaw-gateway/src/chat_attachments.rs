@@ -148,21 +148,75 @@ mod tests;
 pub(crate) fn history_rows(home: &Path, session: &str, limit: usize) -> Result<Vec<crate::session::WebChatHistoryMessage>, String> {
     use rusqlite::params;
     let c = crate::history_privacy::read::open(home)?;
-    let mut stmt = c.prepare("SELECT id,role,CASE WHEN length(CAST(content AS BLOB))<=?3 THEN content ELSE NULL END,tokens,timestamp,notice_kind,client_msg_id FROM session_messages WHERE session_id=?1 AND undone_at IS NULL AND (hidden=0 OR notice_kind='turn_failure') ORDER BY id DESC LIMIT ?2").map_err(|_| "history unavailable")?;
-    let rows = stmt.query_map(params![session, limit.min(2000) as i64, limits::MAX_MESSAGE as i64], |r| {
-        Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,u32>(3)?, r.get::<_,String>(4)?, r.get::<_,Option<String>>(5)?, r.get::<_,Option<String>>(6)?))
+    // Compute process admission from lengths, before SQLite returns any JSON.
+    // Once exhausted, older rows keep their message text but no process payload.
+    let mut stmt = c.prepare("WITH tail AS (
+        SELECT id, CASE WHEN length(CAST(content AS BLOB))<=?3
+            THEN length(CAST(content AS BLOB)) ELSE 0 END AS content_bytes,
+            CASE WHEN length(CAST(process_json AS BLOB))<=32768
+            THEN COALESCE(length(CAST(process_json AS BLOB)),0) ELSE 0 END AS process_bytes
+        FROM session_messages WHERE session_id=?1 AND undone_at IS NULL
+            AND (hidden=0 OR notice_kind='turn_failure') ORDER BY id DESC LIMIT ?2
+    ), budget AS (
+        SELECT id, content_bytes, process_bytes, SUM(process_bytes) OVER (ORDER BY id DESC) AS process_total FROM tail
+    ), admitted AS (
+        SELECT id, content_bytes, CASE WHEN process_total<=?4 THEN process_bytes ELSE 0 END AS process_bytes FROM budget
+    ), bounded AS (
+        SELECT id, process_bytes, SUM(content_bytes + process_bytes) OVER (ORDER BY id DESC) AS total_bytes FROM admitted
+    ) SELECT m.id,m.role,CASE WHEN length(CAST(m.content AS BLOB))<=?3 THEN m.content ELSE NULL END,
+        m.tokens,m.timestamp,m.notice_kind,m.client_msg_id,m.turn_id,m.card_ref,
+        CASE WHEN b.process_bytes>0 THEN m.process_json ELSE NULL END
+        FROM bounded b JOIN session_messages m ON m.id=b.id WHERE b.total_bytes<=?5 ORDER BY m.id DESC")
+        .map_err(|_| "history unavailable")?;
+    let rows = stmt.query_map(params![session, limit.min(2000) as i64, limits::MAX_MESSAGE as i64,
+        limits::MAX_HISTORY_PROCESS_BYTES as i64, limits::MAX_HISTORY_BYTES as i64], |r| {
+        Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,u32>(3)?, r.get::<_,String>(4)?, r.get::<_,Option<String>>(5)?, r.get::<_,Option<String>>(6)?, r.get::<_,Option<String>>(7)?, r.get::<_,Option<String>>(8)?, r.get::<_,Option<String>>(9)?))
     }).map_err(|_| "history unavailable")?;
     let mut result = Vec::new();
     let mut bytes = 0;
     for row in rows {
-        let (id, role, content, tokens, timestamp, notice_kind, client_msg_id) = row.map_err(|_| "history unavailable")?;
+        let (id, role, content, tokens, timestamp, notice_kind, client_msg_id, turn_id, card_json, process_json) = row.map_err(|_| "history unavailable")?;
         let content = content.ok_or("history message too large")?;
-        bytes += content.len();
+        bytes += content.len() + process_json.as_ref().map_or(0, String::len);
         if bytes > limits::MAX_HISTORY_BYTES { break; }
-        result.push(crate::session::WebChatHistoryMessage { id, message: crate::session::SessionMessage { role, content, tokens, timestamp }, notice_kind, client_msg_id });
+        let content = crate::session_notice::display_text(&content, notice_kind.as_deref());
+        result.push(crate::session::WebChatHistoryMessage { id, message: crate::session::SessionMessage { trusted_notice: false, role, content, tokens, timestamp }, notice_kind, client_msg_id, turn_id, process_json,
+            card_ref: card_json.and_then(|s| serde_json::from_str::<crate::session::StoredCardRef>(&s).ok()).filter(crate::session::StoredCardRef::valid),
+        });
     }
     result.reverse();
     Ok(result)
+}
+
+/// The serialized response shares the read budget, including JSON escaping
+/// and projection overhead. Prefer the newest rows and process metadata.
+pub(crate) fn bound_history_response(response: &mut serde_json::Value) -> Result<(), String> {
+    let mut messages = response.get_mut("messages").and_then(serde_json::Value::as_array_mut)
+        .map(std::mem::take).ok_or("history unavailable")?;
+    let size = |value: &serde_json::Value| serde_json::to_vec(value)
+        .map(|bytes| bytes.len()).map_err(|_| "history unavailable".to_string());
+    let mut process_bytes = 0usize;
+    let mut exhausted = false;
+    for row in messages.iter_mut().rev() {
+        if let Some(process) = row.get("process") {
+            let bytes = size(process)?;
+            exhausted |= process_bytes.saturating_add(bytes) > limits::MAX_HISTORY_PROCESS_BYTES;
+            if exhausted { row.as_object_mut().ok_or("history unavailable")?.remove("process"); }
+            else { process_bytes += bytes; }
+        }
+    }
+    let mut bytes = size(response)?; // Already includes the empty messages array.
+    if bytes > limits::MAX_HISTORY_BYTES { return Err("history unavailable".into()); }
+    let mut start = messages.len();
+    for row in messages.iter().rev() {
+        let row_bytes = size(row)? + usize::from(start < messages.len());
+        if bytes.saturating_add(row_bytes) > limits::MAX_HISTORY_BYTES { break; }
+        bytes += row_bytes;
+        start -= 1;
+    }
+    messages.drain(..start);
+    response["messages"] = serde_json::Value::Array(messages);
+    Ok(())
 }
 
 /// Validate and copy the already-open descriptor. The returned bytes are the

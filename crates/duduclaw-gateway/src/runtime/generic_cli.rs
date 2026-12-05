@@ -418,7 +418,7 @@ pub fn parse_output(stdout: &str, format: OutputFormat) -> Option<String> {
 /// [`super::prompt_budget::SINGLE_ARGUMENT_PAYLOAD_BUDGET`] by the
 /// section-aware reduction there (the v1.83.0 64 KB tail cut dropped the
 /// summaries and pinned instructions). Byte-identical below the budget.
-pub fn build_prompt(context: &RuntimeContext, user_prompt: &str, runtime: &str) -> String {
+pub fn build_prompt(context: &RuntimeContext, user_prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized), runtime: &str) -> String {
     super::prompt_budget::single_argument_payload(context, user_prompt, runtime)
 }
 
@@ -590,7 +590,7 @@ impl GenericCliRuntime {
     /// typed all the way to the boundary.
     async fn run(
         &self,
-        prompt: &str,
+        prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, GenericCliError> {
         let id = self.spec.id;
@@ -785,9 +785,9 @@ impl AgentRuntime for GenericCliRuntime {
         self.spec.id
     }
 
-    async fn execute(
+    async fn execute_prepared(
         &self,
-        prompt: &str,
+        prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
         if crate::runtime_dispatch::in_utility_call() {
@@ -1146,8 +1146,8 @@ mod tests {
         let mut context = ctx(dir.path());
         context.system_prompt = prompt;
         context.conversation_history = vec![
-            super::super::ConversationTurn { role: "user".into(), content: "TURN-ONE-USER".into() },
-            super::super::ConversationTurn { role: "assistant".into(), content: "TURN-ONE-REPLY".into() },
+            super::super::ConversationTurn { trusted_notice: false, role: "user".into(), content: "TURN-ONE-USER".into() },
+            super::super::ConversationTurn { trusted_notice: false, role: "assistant".into(), content: "TURN-ONE-REPLY".into() },
         ];
         let resp = with_layout(layout, rt.execute("TURN-TWO", &context)).await.unwrap();
         assert_eq!(resp.content, "answer");

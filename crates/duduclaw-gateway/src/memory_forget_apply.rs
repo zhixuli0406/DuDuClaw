@@ -58,6 +58,7 @@ pub async fn apply(
                     "entity_embeddings_deleted": r.entity_embeddings_deleted,
                     "supersession_links_cut": r.supersession_links_cut,
                     "steps_pending": r.steps_pending,
+                    "cleanup_pending": r.cleanup_pending,
                     "forget_epoch": r.forget_epoch,
                     "untracked_in_namespace": {
                         "planned": r.untracked_in_namespace_planned,

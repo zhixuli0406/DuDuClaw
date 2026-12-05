@@ -421,12 +421,13 @@ mod tests {
 }
 
 /// Channel-only tail: auto follows the user's language without changing cached system prompts.
-pub fn with_channel_reply_language_reminder(message: String, language: Option<&str>) -> String {
+pub fn with_channel_reply_language_reminder(mut message: crate::session_notice::PreparedPrompt, language: Option<&str>) -> crate::session_notice::PreparedPrompt {
     if language.is_none() || language == Some("auto") {
-        format!("{message}\n\n<reply_language>Always respond in the language matching the user's input.</reply_language>")
-    } else {
-        with_reply_language_reminder(message, language)
+        message.push_literal("\n\n<reply_language>Always respond in the language matching the user's input.</reply_language>");
+    } else if let Some(line) = duduclaw_core::profile_sections::reply_language_reminder(language) {
+        message.push_prompt(&duduclaw_core::prepared_prompt!("\n\n<reply_language>{line}</reply_language>", line = line));
     }
+    message
 }
 
 /// Only an explicitly resolved zh-TW reply gets phrase-aware script conversion.
@@ -454,9 +455,9 @@ mod channel_language_tests {
     }
     #[test]
     fn channel_auto_reminder_is_at_turn_end() {
-        assert!(with_channel_reply_language_reminder("hello".into(), None)
+        assert!(with_channel_reply_language_reminder(crate::session_notice::PreparedPrompt::data("hello"), None)
             .ends_with("<reply_language>Always respond in the language matching the user's input.</reply_language>"));
-        assert_eq!(with_channel_reply_language_reminder("hello".into(), Some("zh-TW")),
+        assert_eq!(with_channel_reply_language_reminder(crate::session_notice::PreparedPrompt::data("hello"), Some("zh-TW")),
             with_reply_language_reminder("hello".into(), Some("zh-TW")));
     }
 }

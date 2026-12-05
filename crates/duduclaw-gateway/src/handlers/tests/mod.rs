@@ -33,6 +33,8 @@ mod mcp_manifest_tests;
 mod marketplace_env_install_tests;
 mod outfit_tests;
 mod redaction_config_tests;
+mod redaction_consistency_tests;
+mod redaction_status_tests;
 mod redaction_rpc_tests;
 mod avatar_validation_tests;
 mod archive_restore_tests;
@@ -127,3 +129,6 @@ mod dept_grant_matrix_tests;
 mod dept_grants_rpc_tests;
 mod main_access_rpc_tests;
 mod google_drive_write_rpc_tests;
+
+mod self_create_admin_tests;
+mod self_create_member_tests;

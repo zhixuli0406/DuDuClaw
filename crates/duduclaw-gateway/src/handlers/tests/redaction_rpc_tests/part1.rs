@@ -304,6 +304,8 @@ pub(super) async fn dry_run_reports_hits_without_original_values() {
             cross_session_stable: false,
             apply_to_system_prompt: false,
             enabled: true,
+            boundary: Default::default(),
+            checksum: Default::default(),
             kind: duduclaw_redaction::RuleKind::DbField {
                 source: Some("odoo".into()),
                 connector: None,
@@ -443,7 +445,7 @@ pub(super) async fn custom_rules_create_list_toggle_remove() {
         &duduclaw_redaction::Source::ToolResult {
             tool_name: "x".into(),
         },
-    );
+    ).unwrap();
     assert!(
         hits.iter()
             .any(|h| h.rule.category() == "CUSTOM_EMPLOYEE_ID"),
@@ -652,4 +654,33 @@ pub(super) async fn profile_import_dry_run_then_write() {
     );
     assert_eq!(gone["removed"], true);
     assert!(!listed_profiles(home.path()).contains(&"acme-pack".to_string()));
+}
+
+#[tokio::test]
+pub(super) async fn n1sec_boot_poison_is_published_and_hot_reload_recovers_sources() {
+    use crate::redaction_sources::{current, RedactionState, OUTBOUND_NOTICE_WITHHELD};
+    let home = tempfile::tempdir().unwrap();
+    let handler = handler_with_config(home.path(), "[redaction]\nenabled=false\n").await;
+    handler.set_redaction_poison(Some(RedactionPoison::new("boot initialization failed"))).await;
+    assert!(matches!(current(home.path()), RedactionState::Poisoned));
+    assert_eq!(crate::redaction_sources::redact_outbound_notice(current(home.path()),
+        "owner", "session", "sender", "alice@example.com"), OUTBOUND_NOTICE_WITHHELD);
+    let frame = handler.handle_redaction_update(json!({ "enabled": true, "profiles": ["general"] })).await;
+    assert_eq!(payload(&frame)["applied"], true);
+    assert!(matches!(current(home.path()), RedactionState::Active(_)));
+    let frame = handler.handle_redaction_update(json!({ "enabled": false })).await;
+    assert_eq!(payload(&frame)["applied"], true);
+    assert!(matches!(current(home.path()), RedactionState::Disabled));
+}
+
+#[tokio::test]
+pub(super) async fn n1sec_hot_reload_from_disabled_failure_publishes_poison() {
+    use crate::redaction_sources::{current, RedactionState};
+    let home = tempfile::tempdir().unwrap();
+    let handler = handler_with_config(home.path(), "[redaction]\nenabled=false\n").await;
+    handler.swap_redaction_manager(None).await;
+    let frame = handler.handle_redaction_update(json!({ "enabled": true, "profiles": ["no_such_profile"] })).await;
+    assert_eq!(payload(&frame)["applied"], false);
+    assert!(handler.get_redaction_poison().await.is_some());
+    assert!(matches!(current(home.path()), RedactionState::Poisoned));
 }

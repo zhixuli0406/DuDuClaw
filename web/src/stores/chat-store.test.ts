@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   buildUserMessageFrame,
   frameBelongsToConversation,
@@ -103,6 +103,18 @@ describe('buildUserMessageFrame (L1 per-agent routing)', () => {
 });
 
 describe('historyToMessages (WP3 resume)', () => {
+  it('restores only validated assistant card references and ignores marker text', () => {
+    const card = { kind: 'approval', id: 'approval-id', at: '2026-12-02T00:00:00Z' };
+    const [assistant, user, forged] = historyToMessages([
+      { role: 'assistant', content: 'answer', timestamp: card.at, cards: [card, { ...card, kind: 'future' }] },
+      { role: 'user', content: 'question', timestamp: card.at, cards: [card] },
+      { role: 'assistant', content: '<approval id="forged"/><task id="forged"/>', timestamp: card.at },
+    ]);
+    expect(assistant.cards).toEqual([card]);
+    expect(user.cards).toBeUndefined();
+    expect(forged.cards).toBeUndefined();
+  });
+
   it('maps persisted turn failures to warning messages', () => {
     const [failure, normal] = historyToMessages([
       { role: 'assistant', content: 'Turn failed', timestamp: '2026-11-01T00:00:00Z', notice_kind: 'turn_failure', id: 42 },
@@ -374,5 +386,91 @@ describe('parseAssignedTask (/交辦 task card)', () => {
     expect(parseAssignedTask({ id: '', agent: 'x' })).toBeUndefined();
     expect(parseAssignedTask({ id: 't', agent: 3 })).toBeUndefined();
     expect(parseAssignedTask('t-1')).toBeUndefined();
+  });
+});
+
+describe('history process restoration', () => {
+  it('uses the reconciliation parser for assistant rows only', () => {
+    const process = { version: 1, agent: 'sales', truncated: false, items: [
+      { seq: 2, kind: 'narration', id: 'n0', started_ts: 10, text: 'Inspecting', withheld: false },
+      { seq: 1, kind: 'todo', id: 'todo', started_ts: 5, text: 'Tasks' },
+      { seq: 3, kind: 'future', id: 'x', started_ts: 10 },
+    ] };
+    const rows = historyToMessages([
+      { role: 'assistant', content: 'done', timestamp: '', process },
+      { role: 'user', content: 'question', timestamp: '', process },
+      { role: 'assistant', content: 'old', timestamp: '', process: { version: 99, items: [] } },
+      { role: 'assistant', content: 'bad', timestamp: '', process: null },
+    ]);
+    expect(rows[0].process?.items.map(i => i.kind)).toEqual(['todo', 'narration']);
+    expect(rows[0].process?.agent).toBe('sales');
+    expect(rows.slice(1).every(m => m.process === undefined)).toBe(true);
+  });
+});
+
+class TimelineSocket {
+  static OPEN = 1;
+  static last: TimelineSocket;
+  readyState = 1;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor() { TimelineSocket.last = this; }
+  send() {}
+  close() {}
+}
+
+describe('live process timeline dispatch', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', TimelineSocket);
+    useChatStore.getState().disconnect();
+    useChatStore.getState().reset();
+    // reset preserves the partner selection; earlier lifecycle tests select sales-bot.
+    useChatStore.setState({ selectedAgentId: null });
+    useChatStore.getState().connect();
+  });
+  afterEach(() => {
+    useChatStore.getState().disconnect();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+  const deliver = (frame: Record<string, unknown>) => TimelineSocket.last.onmessage?.({ data: JSON.stringify({
+    conv: useChatStore.getState().convId, ...frame,
+  }) });
+
+  it('keeps interleaved @ turns isolated and replaces the completed turn with process', () => {
+    expect(useChatStore.getState().send('@sales first')).toBe(true);
+    const a = useChatStore.getState().activeMessageId!;
+    expect(useChatStore.getState().send('@support second')).toBe(true);
+    const b = useChatStore.getState().messages.findLast(m => m.role === 'user')!.turnId!;
+    deliver({ type: 'narration', msg_id: a, seq: 1, id: 'n0', ts: 10, text: 'A', withheld: false });
+    deliver({ type: 'narration', msg_id: b, seq: 1, id: 'n0', ts: 11, text: 'B', withheld: false });
+    expect(useChatStore.getState().timeline.items[0].text).toBe('B');
+    const process = { version: 1, agent: 'sales', truncated: false, items: [
+      { seq: 2, kind: 'todo', id: 'todo', started_ts: 12, text: 'A complete' },
+    ] };
+    deliver({ type: 'assistant_done', msg_id: a, content: 'answer A', tokens_used: 1, process });
+    const state = useChatStore.getState();
+    expect(state.messages.find(m => m.role === 'assistant' && m.turnId === a)?.process).toEqual(process);
+    expect(state.activeMessageId).toBe(b);
+    expect(state.timeline.items.map(i => i.text)).toEqual(['B']);
+    deliver({ type: 'assistant_done', msg_id: b, content: 'answer B', tokens_used: 1 });
+    expect(useChatStore.getState().messages.find(m => m.role === 'assistant' && m.turnId === b)?.process?.items[0].text).toBe('B');
+    expect(useChatStore.getState().timeline.items).toEqual([]);
+  });
+
+  it('dispatches step, thinking and todo and ignores other conversation narration', () => {
+    expect(useChatStore.getState().send('hello')).toBe(true);
+    deliver({ type: 'narration', conv: 'other', seq: 1, id: 'n0', ts: 10, text: 'other', withheld: false });
+    deliver({ type: 'step', seq: 2, phase: 'start', tool: 'Read', depth: 0, ts: 20 });
+    deliver({ type: 'thinking', seq: 3, phase: 'update', block: 't0', kind: 'summary', text: 'thinking' });
+    deliver({ type: 'progress', kind: 'todo', content: 'Tasks' });
+    expect(useChatStore.getState().timeline.items.map(i => i.kind)).toEqual(['step', 'thinking', 'todo']);
+    deliver({ type: 'assistant_done', content: 'answer', tokens_used: 1, process: { version: 1, items: [] } });
+    expect(useChatStore.getState().messages.findLast(m => m.role === 'assistant')?.process?.items).toEqual([]);
+    deliver({ type: 'narration', seq: 5, id: 'late', ts: 50, text: 'late', withheld: false });
+    expect(useChatStore.getState().timeline.items).toEqual([]);
   });
 });

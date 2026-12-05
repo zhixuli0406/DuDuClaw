@@ -125,7 +125,7 @@ pub(crate) async fn tick_once(
                 debug!(session_id, "summarizer: current snapshot no longer needs summarization");
             }
             Ok(Some(bytes)) => {
-                crate::session_summarizer::summary_attempt_finished_async(home_dir, &session_id, "async", None).await;
+                crate::session_summarizer::summary_attempt_finished_for_agent_async(home_dir, &session_id, "async", &candidate.agent_id, None).await;
                 info!(
                 session_id = %session_id,
                 through_turn,
@@ -136,7 +136,7 @@ pub(crate) async fn tick_once(
             Err(e) => {
                 // Unavailable backs off like a failure (no tight loop) but is
                 // not reported as one (RM-205).
-                crate::session_summarizer::summary_attempt_finished_async(home_dir, &session_id, "async", Some(e)).await;
+                crate::session_summarizer::summary_attempt_finished_for_agent_async(home_dir, &session_id, "async", &candidate.agent_id, Some(e)).await;
                 if e == crate::session_summarizer::SummaryFailure::Unavailable {
                     debug!(session_id = %session_id, "summarizer: background work unavailable for this employee; skipped");
                     continue;
@@ -198,7 +198,7 @@ async fn summarize_one(
             .map_err(|_| SummaryFailure::ReadState)?;
         let agent_id = agent_dir.as_ref().and(agent_id.as_deref()).unwrap_or("");
         // The protected sections never enter the utility-model prompt.
-        crate::runtime_dispatch::run_utility_prompt(
+        crate::runtime_dispatch::run_prepared_utility_prompt(
             home_dir,
             agent_dir.as_deref(),
             agent_id,
@@ -211,7 +211,7 @@ async fn summarize_one(
         .map_err(|error| if crate::runtime_config::is_utility_unavailable(&error) {
             // RM-205: no service may run this employee's background work.
             SummaryFailure::Unavailable
-        } else { SummaryFailure::Utility })?
+        } else { SummaryFailure::UtilityReason(crate::session_summarizer::UtilityFailure::from_error(&error)) })?
     } else {
         String::new()
     };
@@ -284,7 +284,7 @@ mod tests {
     impl crate::runtime::AgentRuntime for SessionUtilityRuntime {
         fn name(&self) -> &str { "openai_compat" }
         async fn is_available(&self) -> bool { panic!("owned registry must not probe host") }
-        async fn execute(&self, prompt: &str, context: &crate::runtime::RuntimeContext)
+        async fn execute_prepared(&self, prompt: &crate::session_notice::PreparedPrompt, context: &crate::runtime::RuntimeContext)
             -> Result<crate::runtime::RuntimeResponse, String> {
             if context.home_dir.join("summary-clamp-fixture").exists() {
                 assert!(!prompt.contains("stale summary must be ignored"));
@@ -405,6 +405,7 @@ mod tests {
     #[tokio::test]
     async fn failed_tick_backs_off_without_changing_history_even_after_restart() {
         let (sm, home) = make_session_manager();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials=false\n").unwrap();
         sm.get_or_create("bad-owner", "../missing").await.unwrap();
         for _ in 0..12 { sm.append_message("bad-owner", "user", "keep this", 1).await.unwrap(); }
         let before = sm.get_message_ids("bad-owner").await.unwrap();

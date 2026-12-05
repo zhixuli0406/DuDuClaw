@@ -141,7 +141,8 @@ fn child(home: std::path::PathBuf) {
         let live = argv(&home, 2);
         assert!(live.iter().any(|a| a == "--include-partial-messages"), "{live:?}");
         let mut without_flag = live.clone();
-        without_flag.retain(|a| a != "--include-partial-messages");
+        assert!(live.windows(2).any(|w| w == ["--thinking-display", "summarized"]));
+        without_flag.retain(|a| !matches!(a.as_str(), "--include-partial-messages" | "--thinking-display" | "summarized"));
         let normalize = |args: &[String]| {
             let mut args = args.to_vec();
             if let Some(i) = args.iter().position(|a| a == "--system-prompt-file") { args[i + 1] = "<prompt-file>".into(); }
@@ -165,6 +166,16 @@ fn child(home: std::path::PathBuf) {
         assert_eq!(rows[0].kind, crate::run_steps::KIND_THINKING);
         assert!(rows[0].payload_preview.contains("31 token"), "{rows:?}");
         assert!(!rows[0].payload_preview.contains("比對"), "no thinking text stored");
+
+        // Status has the exact inactive/cron argv too (captured, no spawn).
+        let capture = Arc::new(Mutex::new(None));
+        let (status_sink, _) = sink_at(SinkLevel::Status, &home);
+        let _ = crate::thinking::scope_turn(Some(status_sink),
+            COMMAND_CAPTURE.scope(capture.clone(), spawn(&home))).await;
+        let status_cmd = capture.lock().unwrap().take().unwrap();
+        let status_argv: Vec<String> = status_cmd.as_std().get_args()
+            .map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(normalize(&status_argv), normalize(&plain));
 
         // 3. An external channel (signal): argv unchanged, no text at all.
         let (sink, got) = sink_at(SinkLevel::Signal, &home);
@@ -200,6 +211,33 @@ fn child(home: std::path::PathBuf) {
         let answer = tokio::time::timeout(std::time::Duration::from_secs(10), spawn(&home)).await
             .expect("terminal cleanup must be bounded").expect("terminal result survives cleanup");
         assert_eq!(answer, "完成");
+        std::fs::remove_file(home.join("hang-after-result")).unwrap();
+
+        // Neither a different rejected option nor a rejection after JSON
+        // output is eligible for the compatibility retry.
+        for (mode, expected_count) in [("other", 7), ("json", 8)] {
+            std::fs::write(home.join("reject-mode"), mode).unwrap();
+            let (sink, _) = sink_at(SinkLevel::Summary, &home);
+            assert!(crate::thinking::scope_turn(Some(sink), spawn(&home)).await.is_err());
+            assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), expected_count.to_string());
+        }
+        std::fs::write(home.join("reject-mode"), "option").unwrap();
+        let (sink, _) = sink_at(SinkLevel::Summary, &home);
+        // Only the successful result leaves this call for the account rotator.
+        let result_for_rotation = crate::thinking::scope_turn(Some(sink), spawn(&home)).await;
+        assert_eq!(result_for_rotation.unwrap(), "完成");
+        assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "10");
+        assert!(argv(&home, 9).windows(2).any(|w| w == ["--thinking-display", "summarized"]));
+        assert!(!argv(&home, 10).iter().any(|a| a == "--thinking-display"));
+        let (sink, _) = sink_at(SinkLevel::Summary, &home);
+        assert_eq!(crate::thinking::scope_turn(Some(sink), spawn(&home)).await.unwrap(), "完成");
+        assert!(!argv(&home, 11).iter().any(|a| a == "--thinking-display"));
+        // A failure without the option is returned once, never retried again.
+        std::fs::write(home.join("reject-mode"), "always").unwrap();
+        let (sink, _) = sink_at(SinkLevel::Summary, &home);
+        assert!(crate::thinking::scope_turn(Some(sink), spawn(&home)).await.is_err());
+        assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "12");
+
     });
 }
 
@@ -210,16 +248,28 @@ fn l1_stub_claude_thinking_flows_by_policy() {
         return;
     }
     use std::os::unix::process::CommandExt;
+    for version in ["99999.0.0", "unknown"] {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let bin = home.join("bin");
     std::fs::create_dir(&bin).unwrap();
+    std::fs::write(home.join("config.toml"), "").unwrap();
     std::fs::write(home.join("stream.jsonl"), fixture()).unwrap();
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '99999.0.0\\n'; exit 0; fi\n\
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '{version}\\n'; exit 0; fi\n\
+         if [ \"$1\" = auth ]; then printf '%s\\n' '{{\"loggedIn\":false}}'; exit 0; fi\n\
          n=0\nif [ -f '{h}/count' ]; then n=$(/bin/cat '{h}/count'); fi\nn=$((n+1))\n\
          printf '%s' \"$n\" > '{h}/count'\n\
          for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{h}/argv-'\"$n\"\n\
+         if [ -f '{h}/reject-mode' ]; then\n\
+           mode=$(/bin/cat '{h}/reject-mode')\n\
+           if [ \"$mode\" = other ]; then printf \"error: unknown option '--model'\\ntry --thinking-display\\n\" >&2; exit 1; fi\n\
+           if [ \"$mode\" = json ]; then printf '%s\\n' '{{\"type\":\"system\"}}'; printf \"error: unknown option '--thinking-display'\\n\" >&2; exit 1; fi\n\
+           for a in \"$@\"; do\n\
+             if [ \"$a\" = --thinking-display ]; then printf \"error: unknown option '--thinking-display'\\n\" >&2; exit 1; fi\n\
+           done\n\
+           if [ \"$mode\" = always ]; then printf \"error: unknown option '--thinking-display'\\n\" >&2; exit 1; fi\n\
+         fi\n\
          /bin/cat '{h}/stream.jsonl'\n\
          if [ -f '{h}/hang-after-result' ]; then exec /bin/sleep 300; fi\n",
         h = home.display()
@@ -263,5 +313,31 @@ fn l1_stub_claude_thinking_flows_by_policy() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "6");
+    assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "12");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn thinking_version_probe_keeps_async_worker_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("claude");
+    let released = dir.path().join("released");
+    crate::test_exec::write_executable(&binary, format!(
+        "#!/bin/sh\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 20 ]; do /bin/sleep 0.05; i=$((i+1)); done\nprintf '2.1.316\\n'\n",
+        released.display(),
+    ), 0o755);
+    let release_path = released.clone();
+    let heartbeat = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        std::fs::write(release_path, "ready").unwrap();
+    });
+    let policy = ThinkingPolicy { level: SinkLevel::Summary, ..ThinkingPolicy::INACTIVE };
+    let cold_args = crate::thinking::claude_stream::extra_args(&policy, binary.to_str().unwrap());
+    assert!(cold_args.contains(&crate::thinking::claude_stream::THINKING_DISPLAY_FLAG));
+    assert!(!released.exists(), "synchronous argv assembly must not probe the binary");
+    crate::thinking::claude_stream::warm_version_cache(&policy, binary.to_str().unwrap()).await;
+    let args = crate::thinking::claude_stream::extra_args(&policy, binary.to_str().unwrap());
+    assert!(released.exists(), "the async worker must run while the cold version probe waits");
+    assert_eq!(args, [crate::thinking::claude_stream::PARTIAL_MESSAGES_FLAG]);
+    heartbeat.await.unwrap();
 }
