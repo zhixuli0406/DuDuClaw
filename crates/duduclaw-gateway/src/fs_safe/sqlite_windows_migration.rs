@@ -138,7 +138,8 @@ fn legacy_members(directory: &SafeDir, name: &str, files: &[LegacyFile]) -> io::
 fn remaining_match(recorded: &[Option<LegacyMember>; 4], current: &[Option<LegacyMember>; 4]) -> bool {
     recorded.iter().zip(current).all(|(recorded, current)| match (recorded, current) {
         (_, None) => true,
-        (Some(recorded), Some(current)) => recorded.length == current.length && recorded.sha256 == current.sha256,
+        (Some(recorded), Some(current)) => recorded.length == current.length && recorded.sha256 == current.sha256
+            && recorded.identity == current.identity,
         (None, Some(_)) => false,
     })
 }

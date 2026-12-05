@@ -279,6 +279,27 @@ fn unexpected_or_tampered_member_after_partial_deletion_preserves_every_remainin
     }
 }
 
+#[test]
+fn replaced_identical_member_after_partial_deletion_refuses_recovery() {
+    let home = super::super::tests::home();
+    let (directory, _, user, pins) = deleting(home.path());
+    crash_after_deleting(pins, "-wal");
+
+    let path = home.path().join("approvals.db");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, &original).unwrap();
+
+    let staging = secure_digest(&directory, "approvals.db.migrating", &user).unwrap();
+    let error = open_migrating(home.path(), "approvals.db").err().unwrap();
+    assert!(error.contains("changed after deletion began"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(secure_digest(&directory, "approvals.db.migrating", &user).unwrap(), staging);
+    assert!(directory.entry("approvals.db.migrating.verified").unwrap().is_some());
+    assert!(directory.entry("approvals.db.migrating.identity").unwrap().is_some());
+    assert!(directory.entry("approvals.db").unwrap().is_none());
+}
+
 fn damage_marker(home: &Path, bytes: &[u8]) {
     std::fs::write(super::super::super::database_path(home, "approvals.db.migrating.verified"), bytes).unwrap();
 }
