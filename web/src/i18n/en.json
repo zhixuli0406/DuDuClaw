@@ -12020,7 +12020,7 @@
   "chatLink.prefilledHelp": "An account entered by an administrator is not proof of ownership. Complete the verification below; your existing permissions will not change.",
   "chatLink.finishProof": "Generate a code to confirm this account",
   "chatLink.remove": "Revoke identity proof",
-  "chatLink.removeNote": "This proof will no longer authorize confirmations. Notifications and login codes are unaffected. Contact an administrator to fully unlink the account.",
+  "chatLink.removeNote": "Revoking unlinks this chat account, stops confirmations and login codes, invalidates existing login codes and pending confirmation cards, and signs out signed-in sessions. Link it again to restore access.",
   "chatLink.removeQuestion": "Revoke this chat account’s identity proof?",
   "chatLink.copy": "Copy code",
   "chatLink.resumed": "A code was generated. Paste it in chat; if you cannot find it, cancel and generate a new one.",

@@ -645,6 +645,19 @@ ID 也可使用支援的 Google 檔案或資料夾網址。建立時省略 `pare
 
 紀錄遵守 `[channels] record_outbound_notices` 與通知重新去識別化設定；無法唯一判定落點時不寫入。記錄失敗不會將已送達的訊息改報為發送失敗。只有 loopback 連線未能建立時，MCP 才依既有工具與收件人權限直接發送，並消耗該次訊息的單次核准。直接發送成功仍回報成功，另記錄未留痕的警告。驗證遭拒、逾時、回應遺失或無法驗證時，都不改走直接發送或自動重試。送達結果不明時，請先查看目的地再決定是否重試。
 
+<a id="goal_ask--ask-a-human-during-a-goal-round"></a>
+### `goal_ask` — 在目標任務執行期間詢問人工
+
+`goal_ask` 接受 `question`（1～1,000 個 Unicode 字元）、選填的 `options`（最多五個字串，每個 1～60 字元），以及選填的正整數 `ttl_secs`（預設 86,400 秒，最長不超過任務期限）。未知參數與格式錯誤的值會被拒絕；工具沒有任務或員工選擇參數。
+
+此工具只會列出並允許在已驗證的目標任務執行回合中，由該任務指派的員工呼叫；已領取的任務也必須仍由該員工持有。Admin scope 不會略過此紀錄檢查。共用 scope 表將它分類為 `admin`，效果為 `Draft`，且 `reads_private` 為 false。Explore 執行只要通過其他所有檢查也可使用；未知 lane、缺少執行脈絡、無法讀取紀錄或呼叫他人任務都會遭拒。
+
+呼叫成功後會儲存問題，並將任務暫停為 `needs_human`、`pause_reason: awaiting_reply`（「等你回答」），立即回覆要求結束本輪的指示。工具呼叫不會等待回答；暫停期間工具清單為空，後續工具呼叫會遭拒。Observer 模式不會自動結束此暫停。任務檢視資料會在 `pending_question` 提供 `question`、`options`、`asked_at` 與 `expires_at`。
+
+回合結束後，有權限的人可透過 `tasks.goal_decide {task_id, action: "answer", answer, expected_updated_at}` 回答，內容限 1～2,000 字元。只有尚未過期且處於 `awaiting_reply` 的問題可接受回答。下一輪會收到逸出的 `<human_answer>` 資料，並明確註明答案不會變更權限。一般 `retry` 不會回答尚未結束的問題。問題逾期後會轉為 `blocked_needs_decision`，沿用既有人工決定流程。
+
+原始網頁對話會顯示問題、選項按鈕與自由回答欄。回答須帶上畫面顯示的任務版本；缺少版本、版本過期或重複回答都會遭拒。Telegram、Discord、Slack、LINE 與 HTTP Google Chat 卡片提供選項按鈕。可讀取任務的已驗證 Operator，也能在支援已驗證訊息回覆的傳輸通道中，直接引用已送達卡片回答。沒有按鈕的通道及 Google Chat Pub/Sub 會引導使用者透過網頁回答。人工接手期間延後送出的通知僅供參考。問題與決定稽核只記錄狀態轉換中繼資料，不記錄完整答案。
+
 ## Live Canvas styles
 
 `canvas.get` 在目前版本與歷史版本有內容時，會回傳 `canvas.document`：包含限制性 CSP 與基本樣式的完整 HTML 文件。基本樣式涵蓋標題、段落、清單、表格、表格標題、引言與程式碼，並支援深淺色；選擇器特異度為零，AI 提供的 CSS 可優先套用。存檔片段仍在 `canvas.html`；清空時不帶 `document`，從未推送時則回傳 `canvas: null`。舊版 gateway 沒有此欄位，顯示端可用同等 CSP 與基本樣式包裝 `html`。`document` 只能放在 `sandbox=""` iframe 的 `srcdoc`，不得加入 `allow-scripts`／`allow-same-origin`，也不得直接插入宿主頁面 DOM。

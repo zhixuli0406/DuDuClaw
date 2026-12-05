@@ -178,7 +178,7 @@ Google Chat 依既有順序選用員工自己的 App、該空間記錄的 App �
 
 ### 網頁對話任務寫回設定
 
-`[dashboard] task_webchat_writeback` 控制任務通知寫回，與任務入口開關分開。`config.toml` 可讀且未設定此鍵時預設為 `true`；檔案無法讀取、格式錯誤、dashboard 區段不是表格或值不是布林時關閉。管理員可透過 `system.update_config` 的 `dashboard.task_webchat_writeback` 設定，`system.status.task_webchat_writeback` 回傳生效值。儀表板切換介面由後續工作包提供。
+`[dashboard] task_webchat_writeback` 控制任務通知寫回，與任務入口開關分開。`config.toml` 可讀且未設定此鍵時預設為 `true`；檔案無法讀取、格式錯誤、dashboard 區段不是表格或值不是布林時關閉。管理員可透過 `system.update_config` 的 `dashboard.task_webchat_writeback` 設定，`system.status.task_webchat_writeback` 回傳生效值。管理員可在「設定 → 一般設定 → 將任務寫回網頁對話」調整。
 
 寫入前會重驗同一使用者的帳號狀態、員工存取權、對話擁有者與世代、來源證明及任務內容可見範圍。訊息以助理通知資料保存，另存任務卡片參照，不從模型文字解析卡片。鑄證失敗仍保留任務，但不寫回；既有缺證明的任務不補鑄。交辦給不同於該對話所屬的 AI 員工時，也不會取得此證明。
 完成、失敗與需要人工處理的通知，會經過共用對話 ledger。閘道先遮罩原始結果，再以共用編碼器包成一次資料通知；`trusted_notice` 只證明訊框由閘道建立，不讓內容取得指令權限。訊息、任務卡參照與持久化去重收據在同一筆交易提交，重送完成通知不會再附加一則訊息。完成通知以完成時間識別（舊資料沒有完成時間時，每個任務保留一筆完成收據）；需要人工處理與觀察者通知以任務版本識別。網頁寫回獨立使用 dashboard 開關，不受 `channels.record_outbound_notices` 影響。目前沒有即時推播，重新載入來源對話即可看到新訊息。

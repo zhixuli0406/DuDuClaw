@@ -240,6 +240,6 @@ SOUL.md 指令是盡力而為的（模型可能遵循，也可能不遵循）。
 
 ## 聊天帳號綁定與歷史紀錄
 
-本機使用者資料庫中的已驗證聊天帳號綁定，也用於授權本人通訊軟體歷史；只有目錄服務的身分解析結果不足以取得權限。直接綁定員工的 Viewer、Operator，可依目前員工權限與 `[people] own_channel_history` 設定，讀取本人 Telegram、LINE、Slack、Google Chat 私訊驗證時間起的內容。群組與 Discord 私訊不適用，成員 API 金鑰與主管團隊檢視不變。詳見[本人的通訊軟體對話](80-channel-conversation-record.md)；這次交付後端讀取契約，儀表板操作另行交付。
+本機使用者資料庫中的已驗證聊天帳號綁定，也用於授權本人通訊軟體歷史；只有目錄服務的身分解析結果不足以取得權限。直接綁定員工的 Viewer、Operator，可依目前員工權限與 `[people] own_channel_history` 設定，讀取本人 Telegram、LINE、Slack、Google Chat 私訊驗證時間起的內容。群組與 Discord 私訊不適用，成員 API 金鑰與主管團隊檢視不變。詳見[本人的通訊軟體對話](80-channel-conversation-record.md)。可在「對話紀錄」查看，並按「在網頁接著聊」開啟新對話。
 
 已驗證的聊天帳號綁定也用於 Full 模式對話欄位的本人私訊判定。通道列標為唯讀；Admin 與 Owner 全文權限、主管團隊檢視、成員 API 金鑰的可見範圍維持不變。Filtered 本人通道讀取契約如上；儀表板顯示與網頁接續操作仍須另外整合。詳見[通訊軟體對話紀錄](80-channel-conversation-record.md)。

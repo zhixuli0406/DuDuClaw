@@ -332,7 +332,7 @@ enabled = true
 
 ### ユーザーが入力した値による検索
 
-`restore_args = "user_supplied"` は、この会話でユーザーが入力した値を読み取り専用の検索に渡します。モデルに見えるのは引き続きトークンだけです。既定では無効で、設定画面はまだ含まれていません。バックエンド設定の例：
+`restore_args = "user_supplied"` は、この会話でユーザーが入力した値を読み取り専用の検索に渡します。モデルに見えるのは引き続きトークンだけです。既定では無効です。「匿名化」のデータベースまたは Odoo 設定で「検索時にユーザーが入力した値を使用」を有効にできます。バックエンド設定の例：
 
 管理者専用の `redaction.update` RPC に送信します。固定許可リスト内のツールだけを受け付け、形式は `original`（既定）または `normalized` です。不明なモード、形式、フィールド、誤った型は拒否します。生の設定エディターは既存値の保持だけが可能で、有効化・変更・削除は `redaction.update` を使います。
 
@@ -634,7 +634,7 @@ priority = 30
 
 管理者は `redaction.canaries.list {}` と `redaction.canaries.set { values: [...] }` で架空の値を管理できます。最大 50 件、各 4～128 Unicode 文字です。実在しない番号や `mail.invalid` のアドレスを使用してください。値は `<home>/redaction/canaries.toml` に平文で保存され、次の検査から反映されます。値は書き込み専用です。管理者専用の一覧は `{ count, ids }` のみを返し、各 ID は完全な SHA-256 ダイジェストです。原値も接頭辞も返しません。変更時は `set` で全件を置き換え、空の一覧で全件を削除します。監査には件数と操作した管理者のみを記録し、値や本文は記録しません。
 
-`redaction.model_checks.summary {}` は `last_24_hours`、`last_7_days`、最新 50 件のメタデータ `recent`、警告 `banner` を返します。各期間には検査数、残留情報を含むコンテンツ数、カナリアを含むコンテンツ数、未匿名化のツール結果数を表示します。集計対象は現在の監査ファイルと直前のローテーション済みファイルです（`coverage = "retained_audit_files"`）。削除済みのイベントは復元できません。警告は別途保存され、監査のローテーション後も残ります。管理者は現在の `banner.incident_id` を使い `redaction.canaries.acknowledge { incident_id }` で対応済みにできます。操作は監査され、新しい検出があれば古い ID で警告を消せません。すべての RPC は現在有効な管理者権限を要求します。ダッシュボードのカードは別の作業パッケージで提供します。
+`redaction.model_checks.summary {}` は `last_24_hours`、`last_7_days`、最新 50 件のメタデータ `recent`、警告 `banner` を返します。各期間には検査数、残留情報を含むコンテンツ数、カナリアを含むコンテンツ数、未匿名化のツール結果数を表示します。集計対象は現在の監査ファイルと直前のローテーション済みファイルです（`coverage = "retained_audit_files"`）。削除済みのイベントは復元できません。警告は別途保存され、監査のローテーション後も残ります。管理者は現在の `banner.incident_id` を使い `redaction.canaries.acknowledge { incident_id }` で対応済みにできます。操作は監査され、新しい検出があれば古い ID で警告を消せません。すべての RPC は現在有効な管理者権限を要求します。「匿名化 → 送信前の確認」で集計と警告を確認できます。
 
 `[redaction] residual_action = "audit"` と `canary_action = "withhold"` が既定値で、いずれも `audit` または `withhold` のみ指定できます。カナリアを明示的に `audit` にすると、ツール結果は監査と警告を残して送信します。他のソースは引き続き局所的に保留します。全体の警告を作成するのはツール結果の検出のみです。第三者 MCP の JSON-RPC エラーはオブジェクト全体を検査し、カナリアの検出や検査失敗時は固定コードと汎用メッセージに置き換えます。Claude CLI 組み込みの Read、Bash、WebFetch の出力は検査対象外です。検出がない集計は gateway が検査した範囲のみを示します。実際のリクエストの確認には、対応環境の漏えいテストを併用してください。
 
@@ -642,7 +642,7 @@ priority = 30
 
 Admin でログインし、「設定 → 詳細 → 匿名化 → 漏えいテストを実行」（`/app/system/settings/advanced#redaction`）を開きます。従業員 ID、読み取り専用ツール（`db_select`、`db_query`、`csv_read`、`xlsx_read`）、1 行に 1 つの `KEY=VALUE` 引数、任意のユーザーテキストを入力します。例えば `db_select` を選び、`source=crm`、`table=candidates`、`limit=2` を別々の行に指定します。値は JSON として解析し、それ以外は文字列になります。重複キーは拒否します。表示された入力を確認し、パスワードと認証アプリのコードで本人確認してください。
 
-Dashboard は `redaction.leak_test.run` に `{ agent, tool, args: string[], user_text?: string, keep: boolean, step_up_csrf: number[32] }` を送信します。検証済み Dashboard セッション、現在有効な Admin 権限、セッションと認証情報の世代に紐付いた 5 分以内のパスワード＋TOTP 証明が必要です。gateway はスケジュール後、実行直前にも権限を確認します。メンバーキー、従業員 token、旧 Admin token、未認証の呼び出しは拒否し、拡張機能もこの RPC を置き換えられません。未リリースの `duduclaw redaction leak-test` コマンドと operator-CLI 承認経路は削除されました。
+Dashboard は `redaction.leak_test.run` に `{ agent, tool, args: string[], user_text?: string, keep: boolean, step_up_csrf: number[32] }` を送信します。検証済み Dashboard セッション、現在有効な Admin 権限、セッションと認証情報の世代に紐付いた 5 分以内のパスワード＋TOTP 証明が必要です。gateway はスケジュール後、実行直前にも権限を確認します。メンバーキー、従業員 token、旧 Admin token、未認証の呼び出しは拒否し、拡張機能もこの RPC を置き換えられません。以前計画されていた `duduclaw redaction leak-test` コマンドと端末での承認経路は削除されました。Admin が Dashboard からテストを開始し、gateway 内で実行します。
 
 受付時、スケジュール後、各データ読み取りの前後、結果の返却・保存前に、現在の Admin 権限と Personal 所有者を読み直します。共有従業員または呼び出し元自身の Personal 従業員だけを許可します。他の所有者、所有者情報の読み取り失敗、実行中の所有者変更は拒否し、この診断には break-glass の例外を設けません。
 

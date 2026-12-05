@@ -97,6 +97,6 @@ manager_team_history = true
 
 ### 本人的通訊軟體對話
 
-對話清單與讀取 RPC 會辨識本人已驗證的 Telegram、LINE、Slack、Google Chat 私訊。直接綁定員工的 Viewer、Operator 可唯讀檢視綁定時間起的全文，取得來源欄位，每次讀取都留稽核；綁定前的內容不能提供顯示標題。群組與 Discord 私訊仍屬外部對話。成員 API 金鑰、主管團隊檢視維持原有範圍，搜尋、執行紀錄、匯出與附件下載不增加權限。儀表板呈現及接續按鈕另行交付。API 與設定見[本人的通訊軟體對話](80-channel-conversation-record.md)。
+對話清單與讀取 RPC 會辨識本人已驗證的 Telegram、LINE、Slack、Google Chat 私訊。直接綁定員工的 Viewer、Operator 可唯讀檢視綁定時間起的全文，取得來源欄位，每次讀取都留稽核；綁定前的內容不能提供顯示標題。群組與 Discord 私訊仍屬外部對話。成員 API 金鑰、主管團隊檢視維持原有範圍，搜尋、執行紀錄、匯出與附件下載不增加權限。可在「對話紀錄」查看，並按「在網頁接著聊」開啟新對話。API 與設定見[本人的通訊軟體對話](80-channel-conversation-record.md)。
 
 已驗證的聊天帳號綁定也用於 Full 模式對話欄位的本人私訊判定。通道列標為唯讀；Admin 與 Owner 全文權限、主管團隊檢視、成員 API 金鑰的可見範圍維持不變。Filtered 本人通道讀取契約如上；儀表板顯示與網頁接續操作仍須另外整合。詳見[通訊軟體對話紀錄](80-channel-conversation-record.md)。
