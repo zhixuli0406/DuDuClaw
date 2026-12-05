@@ -5436,6 +5436,14 @@
       "rationale": "ExecutionBackend spawn with owned reservation, exact actor/branch/workspace binding and AuthorizedWorkspace. This uninstalled driver still requires a root workspace-delivery factory; inventory classification does not claim readiness."
     },
     {
+      "symbol": "crates/duduclaw-memory/src/secure_delete.rs::tests::concurrent_legacy_openers_optimize_once_and_stale_claim_recovers",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["side_effect"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped threads race two legacy openers for the FTS erasure claim and verify a stale claim recovers."
+    },
+    {
       "symbol": "crates/duduclaw-memory/src/engine.rs::call_claude_summarize",
       "apis": {
         "backend_spawn": 1
