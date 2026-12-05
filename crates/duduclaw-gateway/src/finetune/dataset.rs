@@ -564,11 +564,10 @@ pub fn collect_approvals(
     };
     #[cfg(windows)]
     let conn = {
-        match std::fs::symlink_metadata(approvals_db) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io_err(approvals_db, e)),
-            Ok(_) => {}
-        }
+        let home = duduclaw_core::private_sqlite::database_home(approvals_db)
+            .ok_or_else(|| io_err(approvals_db, std::io::Error::other("authority database is outside secure-db")))?;
+        if !duduclaw_core::private_sqlite::approval_store_status(home).exists()
+            .map_err(|e| io_err(approvals_db, std::io::Error::other(e)))? { return Ok(Vec::new()); }
         crate::review_evidence::audience::readonly_db(approvals_db)
             .map_err(|e| io_err(approvals_db, std::io::Error::other(e)))?
     };

@@ -87,6 +87,15 @@ fn check_rows(report: &Report) -> Result<(), String> {
 
 fn approvals(home: &Path, request: &Request, report: &mut Report, scanned: &mut u64) -> Result<(), String> {
     let path = duduclaw_core::private_sqlite::approvals_db_path(&home);
+    #[cfg(windows)]
+    let meta = {
+        if !duduclaw_core::private_sqlite::approval_store_status(home).exists().map_err(|_| UNREADABLE.to_string())? {
+            report.notes.push("approvals_missing".into());
+            return Ok(());
+        }
+        existing_regular(&path)?.ok_or_else(|| UNREADABLE.to_string())?
+    };
+    #[cfg(not(windows))]
     let Some(meta) = existing_regular(&path)? else {
         report.notes.push("approvals_missing".into());
         return Ok(());

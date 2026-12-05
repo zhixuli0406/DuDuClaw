@@ -52,7 +52,15 @@ impl MethodHandler {
                             binding["request_id"].as_str(),
                             binding["context_hash"].as_str(),
                         ) {
-                            if duduclaw_core::private_sqlite::approvals_db_path(&self.home_dir).exists() {
+                            let approvals_present = match duduclaw_core::private_sqlite::approval_store_status(&self.home_dir).exists() {
+                                Ok(present) => present,
+                                Err(error) => {
+                                    tracing::warn!(%error, "channel ingress approval receipt unavailable");
+                                    result["decision_receipt_unavailable"] = json!(true);
+                                    false
+                                }
+                            };
+                            if approvals_present {
                                 if let Ok(broker) =
                                     crate::approval::ApprovalBroker::open(&self.home_dir)
                                 {

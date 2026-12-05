@@ -74,7 +74,10 @@ pub(crate) fn matches_proof(receipt: &Receipt, proof: &duduclaw_auth::otp::ChatA
 /// the existing owner-card maintenance sweep also retires such orphaned cards.
 /// Must run on a blocking thread (never across an async mutex guard).
 pub(crate) fn retire_revoked_proofs(home: &std::path::Path, user: &str) -> Result<(), String> {
+    #[cfg(not(windows))]
     if !duduclaw_core::private_sqlite::approvals_db_path(&home).try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    #[cfg(windows)]
+    if !duduclaw_core::private_sqlite::approval_store_status(home).exists()? { return Ok(()); }
     let db = crate::decision_notify::open_user_db_read_only(home)?.ok_or("identity unavailable")?;
     let proofs = db.approval_proofs(user)?;
     let store = ApprovalStore::open(home)?;

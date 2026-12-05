@@ -99,7 +99,7 @@ pub(super) fn id_employee(home: &Path, kind: IdKind, id: &str) -> Result<Option<
         }
         IdKind::Mail => Ok(crate::mail::get_inbox_item(home, id).map(|item| item.agent_id)),
         IdKind::Approval => {
-            if !duduclaw_core::private_sqlite::approvals_db_path(&home).exists() {
+            if !duduclaw_core::private_sqlite::approval_store_status(home).exists().map_err(|_| Unavailable)? {
                 return Ok(None);
             }
             let record = crate::approval::ApprovalStore::get_readonly(home, &crate::approval::ApprovalId::from(id.to_owned()))
@@ -202,3 +202,14 @@ pub(super) fn list_break_glass(hidden: &BTreeSet<String>, is_admin: bool, params
 #[cfg(all(test, unix))]
 #[path = "personal_p1d_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[test]
+fn approval_employee_refuses_unavailable_migration_state() {
+    let home = crate::fs_safe::sqlite::existing_test_home();
+    std::fs::write(home.path().join("approvals.db"), b"legacy").unwrap();
+    assert!(id_employee(home.path(), IdKind::Approval, "id").is_err());
+    std::fs::remove_file(home.path().join("approvals.db")).unwrap();
+    std::fs::write(home.path().join("secure-db"), b"invalid directory").unwrap();
+    assert!(id_employee(home.path(), IdKind::Approval, "id").is_err());
+}

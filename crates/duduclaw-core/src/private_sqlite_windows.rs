@@ -118,12 +118,58 @@ fn checked_file(path: &Path, user: &UserToken, protected: bool) -> io::Result<Op
     Ok(Some(file))
 }
 
-/// Only true absence returns None. An unmigrated legacy ledger must stop
-/// identity changes too: opening ApprovalStore first performs the migration.
-pub fn open_approvals(home: &Path) -> io::Result<Option<Connection>> {
+/// Caller must retain the validated directory pins for this lock's lifetime.
+/// Creation uses a protected descriptor, identical to the gateway lock.
+pub fn migration_lock(directory: &Path, name: &str) -> io::Result<crate::fs_lock::FileLockGuard> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Security::SECURITY_ATTRIBUTES};
+    check_name(name)?;
+    let user = token_information(TokenUser)?;
+    let security = descriptor(&user, false)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::from_ref(&security.descriptor).cast_mut().cast(),
+        bInheritHandle: 0,
+    };
+    let path: Vec<u16> = directory.join(format!("{name}.migration.lock")).as_os_str()
+        .encode_wide().chain(Some(0)).collect();
+    let raw = unsafe { CreateFileW(path.as_ptr(), FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, OPEN_ALWAYS,
+        FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
+    if raw == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+    let file = unsafe { File::from_raw_handle(raw) };
+    validate_entry(&file, false)?;
+    validate_security(&file, &user, true)?;
+    crate::fs_lock::lock_handle_within(file, std::time::Duration::from_secs(30))
+}
+
+pub fn split_state(name: &str) -> io::Error {
+    io::Error::other(format!("both a legacy and a secure {} database exist; an administrator must remove the stale one",
+        name.strip_suffix(".db").unwrap_or(name)))
+}
+
+fn present(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+struct CheckedStore {
+    path: PathBuf,
+    file: File,
+    directories: Vec<File>,
+    _lock: crate::fs_lock::FileLockGuard,
+}
+
+// Shared by status and the lifecycle opener. Every decision is made under
+// the migration lock when secure-db exists; absent homes are never created.
+fn checked_store(home: &Path, name: &str) -> io::Result<Option<CheckedStore>> {
+    if !matches!(name, "approvals.db" | "autopilot.db") { return Err(denied()); }
     let home = local_home(home)?;
     let Some(mut directories) = pin_directories(&home)? else { return Ok(None); };
-    let path = super::approvals_db_path(&home);
+    let path = super::private_db_path(&home, name);
     let directory_path = path.parent().ok_or_else(denied)?;
     let private = match OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -133,30 +179,62 @@ pub fn open_approvals(home: &Path) -> io::Result<Option<Connection>> {
         Err(e) => return Err(e),
     };
     let user = token_information(TokenUser)?;
-    if let Some(private) = private {
+    let lock = if let Some(private) = private {
         validate_entry(&private, true)?;
         validate_security(&private, &user, true)?;
         directories.push(private);
-        if let Some(file) = checked_file(&path, &user, true)? {
-            let verify = || -> io::Result<()> {
-                for suffix in ["-wal", "-shm", "-journal"] {
-                    checked_file(&directory_path.join(format!("{}{suffix}", super::APPROVALS_DB)), &user, false)?;
-                }
-                Ok(())
-            };
-            verify()?;
-            let connection = rusqlite::Connection::open_with_flags(&path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(io::Error::other)?;
-            let fresh = checked_file(&path, &user, true)?.ok_or_else(denied)?;
-            if identity(&file)? != identity(&fresh)? { return Err(denied()); }
-            verify()?;
-            return Ok(Some(Connection { connection, _file: file, _directories: directories }));
+        Some(migration_lock(directory_path, name)?)
+    } else { None };
+    let legacy = present(&home.join(name))?;
+    let secure = lock.is_some() && present(&path)?;
+    if legacy && secure { return Err(split_state(name)); }
+    if legacy { return Err(io::Error::other("legacy private database requires secure migration before this operation")); }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if present(&home.join(format!("{name}{suffix}")))? { return Err(denied()); }
+    }
+    let Some(lock) = lock else { return Ok(None); };
+    for suffix in [".migrating", ".migrating.verified", ".migrating.verified.next", ".migrating.source",
+        ".migrating-wal", ".migrating-shm", ".migrating-journal",
+        ".migrating.source-wal", ".migrating.source-shm", ".migrating.source-journal"] {
+        if present(&directory_path.join(format!("{name}{suffix}")))? {
+            return Err(io::Error::other("private database migration requires recovery before this operation"));
         }
     }
-    match std::fs::symlink_metadata(home.join(super::APPROVALS_DB)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-        Ok(_) => Err(io::Error::other("legacy approvals database requires secure migration before identity changes")),
+    let file = checked_file(&path, &user, true)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if checked_file(&directory_path.join(format!("{name}{suffix}")), &user, false)?.is_some()
+            && file.is_none() { return Err(denied()); }
     }
+    Ok(file.map(|file| CheckedStore { path, file, directories, _lock: lock }))
+}
+
+pub fn store_status(home: &Path, name: &str) -> super::StoreStatus {
+    match checked_store(home, name) {
+        Ok(Some(_)) => super::StoreStatus::Present,
+        Ok(None) => super::StoreStatus::Absent,
+        Err(error) => super::StoreStatus::Unavailable(error.to_string()),
+    }
+}
+
+/// Gateway existing-only readers share the same state check and keep its
+/// migration lock and pins until their own secure SQLite open finishes.
+pub fn with_existing_store<T>(home: &Path, name: &str, open: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let _store = checked_store(home, name)?.ok_or_else(denied)?;
+    open()
+}
+
+/// Only verified absence returns None. Retain the migration lock through the
+/// SQLite open and both identity/sidecar checks.
+pub fn open_approvals(home: &Path) -> io::Result<Option<Connection>> {
+    let Some(store) = checked_store(home, super::APPROVALS_DB)? else { return Ok(None); };
+    let user = token_information(TokenUser)?;
+    let connection = rusqlite::Connection::open_with_flags(&store.path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(io::Error::other)?;
+    let fresh = checked_file(&store.path, &user, true)?.ok_or_else(denied)?;
+    if identity(&store.file)? != identity(&fresh)? { return Err(denied()); }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        checked_file(&store.path.with_file_name(format!("{}{suffix}", super::APPROVALS_DB)), &user, false)?;
+    }
+    Ok(Some(Connection { connection, _file: store.file, _directories: store.directories }))
 }

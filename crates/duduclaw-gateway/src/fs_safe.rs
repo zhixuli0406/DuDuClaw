@@ -843,6 +843,13 @@ mod imp {
             self.nt_open(value, access, disposition, options, security, FILE_SHARE_READ | FILE_SHARE_WRITE)
         }
 
+        /// Migration owns DELETE access before snapshotting. Deny both write
+        /// and delete sharing until deletion is marked on these same handles.
+        pub(super) fn migration_pin(&self, name: &str) -> io::Result<File> {
+            self.nt_open(name, FILE_GENERIC_READ | DELETE | windows_sys::Win32::Storage::FileSystem::READ_CONTROL,
+                FILE_OPEN, FILE_NON_DIRECTORY_FILE, None, FILE_SHARE_READ)
+        }
+
         /// The attribute-only open behind `entry`, `modified` and listing:
         /// `FILE_READ_ATTRIBUTES` only, sharing read, write AND delete, so the
         /// short-lived handle can never make a concurrent replace (rename onto

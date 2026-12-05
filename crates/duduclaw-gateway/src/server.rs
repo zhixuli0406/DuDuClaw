@@ -1350,8 +1350,11 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                if !duduclaw_core::gateway_instance::held(&home) || !duduclaw_core::private_sqlite::approvals_db_path(&home).exists() {
-                    continue;
+                if !duduclaw_core::gateway_instance::held(&home) { continue; }
+                match duduclaw_core::private_sqlite::approval_store_status(&home).exists() {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => { warn!(%error, "skill policy approval store unavailable"); continue; }
                 }
                 if let Ok(broker) = crate::approval::ApprovalBroker::open(&home) {
                     crate::skill_trust::run_once(&home, &broker).await;
@@ -1422,7 +1425,12 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                 interval.tick().await;
                 // Reuse this hourly maintenance timer. Only the gateway lock
                 // holder sweeps fences, even when no dashboard is connected.
-                if duduclaw_core::gateway_instance::held(&hd) && duduclaw_core::private_sqlite::approvals_db_path(&hd).exists() {
+                let approvals_present = duduclaw_core::gateway_instance::held(&hd)
+                    && match duduclaw_core::private_sqlite::approval_store_status(&hd).exists() {
+                    Ok(present) => present,
+                    Err(error) => { warn!(%error, "approval cancellation fence store unavailable"); false }
+                };
+                if approvals_present {
                     let home = hd.clone();
                     match tokio::task::spawn_blocking(move || crate::approval::ApprovalBroker::open(&home)).await {
                         Ok(Ok(broker)) => {

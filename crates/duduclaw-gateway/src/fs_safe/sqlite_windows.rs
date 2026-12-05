@@ -85,6 +85,13 @@ pub(super) fn open(home: &Path, name: &str) -> Result<Connection, String> {
 }
 
 pub(super) fn open_existing(directory: &Path, name: &str, access: super::Access) -> Result<Connection, String> {
+    if matches!(name, "approvals.db" | "autopilot.db") {
+        let path = directory.join(name);
+        let home = duduclaw_core::private_sqlite::database_home(&path)
+            .ok_or("authority database is outside secure-db")?;
+        return duduclaw_core::private_sqlite::windows::with_existing_store(home, name,
+            || open_existing_inner(directory, name, access)).map_err(|e| e.to_string());
+    }
     open_existing_inner(directory, name, access).map_err(|_| "secure database open unavailable".into())
 }
 
@@ -186,28 +193,7 @@ fn private_directory(home: &Path) -> io::Result<(PathBuf, SafeDir, UserToken)> {
 }
 
 pub(super) fn private_exists(home: &Path, name: &str) -> io::Result<bool> {
-    crate::fs_safe::check_name(name)?;
-    let home = local_home(home)?;
-    let directory = match SafeDir::open_nofollow(&home, false) {
-        Ok(directory) => directory,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let user = token_information(TokenUser)?;
-    if let Some(private) = directory.child_dir(super::PRIVATE_DIRECTORY, false)? {
-        validate_entry(private.directory_file(), true)?;
-        validate_security(private.directory_file(), &user, true)?;
-        if let Some(file) = private.open_read_checked(name, true)? {
-            validate_entry(&file, false)?;
-            validate_security(&file, &user, true)?;
-            verify_journals(&private, name, &user)?;
-            return Ok(true);
-        }
-    }
-    if directory.entry(name)?.is_some() {
-        return Err(io::Error::other("legacy private database requires secure migration before this operation"));
-    }
-    Ok(false)
+    duduclaw_core::private_sqlite::private_store_status(home, name).exists().map_err(io::Error::other)
 }
 
 fn open_inner(home: &Path, name: &str) -> io::Result<Connection> {

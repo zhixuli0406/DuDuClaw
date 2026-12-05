@@ -1,5 +1,26 @@
 //! One-time legacy migration. The protected lock serializes every opener.
 use super::*;
+use std::io::{Read, Seek, SeekFrom, Write};
+use sha2::{Digest, Sha256};
+use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
+
+const SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+const CHANGED: &str = "legacy database changed during migration; stop legacy processes and retry";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verified {
+    version: u32,
+    staging: [u8; 32],
+    legacy: [u8; 32],
+    // Once dispositions may have been set, changed legacy bytes can be a
+    // partial deletion, not a newer complete ledger. Never rebuild from it.
+    #[serde(default)]
+    deleting: bool,
+}
+
+struct LegacyFile { suffix: &'static str, file: File }
+
 
 fn failure(name: &str, error: impl std::fmt::Display) -> String {
     format!("legacy {name} database has unsafe permissions or could not be migrated; administrator must stop legacy gateway/mcp-server processes and fix its permissions or remove it before retrying: {error}")
@@ -18,38 +39,155 @@ fn counts(conn: &rusqlite::Connection) -> Result<Vec<(String, i64)>, String> {
     }).collect()
 }
 
-fn remove_if_present(directory: &SafeDir, name: &str) -> io::Result<()> {
-    match directory.remove_file(name) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+fn secure_file(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<Option<File>> {
+    let file = match directory.relative_secure(name, FILE_GENERIC_READ | READ_CONTROL,
+        FILE_OPEN, FILE_NON_DIRECTORY_FILE, None) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    validate_entry(&file, false)?;
+    validate_security(&file, user, false)?;
+    Ok(Some(file))
 }
 
-fn remove_database(directory: &SafeDir, name: &str) -> io::Result<()> {
-    for suffix in ["-wal", "-shm", "-journal", ""] {
-        remove_if_present(directory, &format!("{name}{suffix}"))?;
+fn remove_if_present(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<()> {
+    if let Some(file) = secure_file(directory, name, user)? {
+        drop(file);
+        directory.remove_file(name)?;
     }
     Ok(())
 }
 
-// Prepare every deletion before marking any file. Pin each original identity
-// and clear pending dispositions if one marking fails, preserving the source.
-enum DeleteError { Unchanged(io::Error), RollbackFailed(io::Error) }
-impl From<io::Error> for DeleteError {
-    fn from(error: io::Error) -> Self { Self::Unchanged(error) }
+fn remove_database(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<()> {
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        remove_if_present(directory, &format!("{name}{suffix}"), user)?;
+    }
+    Ok(())
 }
 
-fn delete_legacy(directory: &SafeDir, name: &str, originals: &[(String, (u32, u32, u32))], user: &UserToken)
-    -> Result<(), DeleteError> {
+fn hash_file(mut file: &File) -> io::Result<[u8; 32]> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hash.finalize().into())
+}
+
+fn secure_digest(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<[u8; 32]> {
+    let file = secure_file(directory, name, user)?.ok_or_else(denied)?;
+    validate_security(&file, user, true)?;
+    // A verified staging database must be self-contained.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if directory.entry(&format!("{name}{suffix}"))?.is_some() { return Err(denied()); }
+    }
+    hash_file(&file)
+}
+
+fn pin_legacy(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<Vec<LegacyFile>> {
+    let mut boundary = false;
+    for ancestor in directory.pinned_directories() {
+        validate_entry(ancestor, true)?;
+        if validate_legacy_security(ancestor, user)?.protected { boundary = true; break; }
+    }
+    if !boundary { return Err(denied()); }
     let mut files = Vec::new();
-    for (suffix, expected) in originals {
-        let file = directory.relative_secure(&format!("{name}{suffix}"),
-            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_OPEN, FILE_NON_DIRECTORY_FILE, None)?;
+    for suffix in SUFFIXES {
+        let file = match directory.migration_pin(&format!("{name}{suffix}")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !suffix.is_empty() => continue,
+            Err(e) => return Err(e),
+        };
         validate_entry(&file, false)?;
         validate_legacy_security(&file, user)?;
-        if identity(&file)? != *expected { return Err(denied().into()); }
-        files.push(file);
+        files.push(LegacyFile { suffix, file });
     }
+    Ok(files)
+}
+
+// Hash every byte and encode absence as well. Pins deny rename/delete and
+// writes, while an entry probe also detects newly created, formerly absent
+// sidecars. A probe error (including a sharing violation) denies deletion.
+fn legacy_digest(directory: &SafeDir, name: &str, files: &[LegacyFile]) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    for suffix in SUFFIXES {
+        hash.update(suffix.as_bytes());
+        let pin = files.iter().find(|file| file.suffix == suffix);
+        if directory.entry(&format!("{name}{suffix}"))?.is_some() != pin.is_some() {
+            return Err(io::Error::other(CHANGED));
+        }
+        match pin {
+            Some(pin) => {
+                hash.update([1]);
+                hash.update(pin.file.metadata()?.len().to_le_bytes());
+                hash.update(hash_file(&pin.file)?);
+            }
+            None => hash.update([0]),
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
+fn create_secure(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<File> {
+    let security = descriptor(user, false)?;
+    let file = directory.relative_secure(name, FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL,
+        FILE_CREATE, FILE_NON_DIRECTORY_FILE, Some(&security.descriptor))?;
+    validate_entry(&file, false)?;
+    validate_security(&file, user, true)?;
+    Ok(file)
+}
+
+// SQLite's winOpen shares READ|WRITE, not DELETE (bundled sqlite3.c).
+// Therefore SQLite cannot coexist with our DELETE-capable legacy pins.
+// Copy through those pins into protected scratch files, then let SQLite
+// recover/read only the scratch set. No original handle is ever released.
+fn snapshot(home: &Path, directory: &SafeDir, name: &str, files: &[LegacyFile], user: &UserToken)
+    -> Result<(), String> {
+    let staging = format!("{name}.migrating");
+    let scratch = format!("{staging}.source");
+    for pin in files {
+        let mut source = &pin.file;
+        source.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let mut target = create_secure(directory, &format!("{scratch}{}", pin.suffix), user)
+            .map_err(|e| e.to_string())?;
+        io::copy(&mut source, &mut target).map_err(|e| e.to_string())?;
+        target.sync_all().map_err(|e| e.to_string())?;
+    }
+    let source = open(home, &scratch)?;
+    source.execute_batch("BEGIN;").map_err(|e| e.to_string())?;
+    let expected = counts(&source)?;
+    let mut destination = open(home, &staging)?;
+    {
+        let backup = rusqlite::backup::Backup::new(&source, &mut destination).map_err(|e| e.to_string())?;
+        if backup.step(-1).map_err(|e| e.to_string())? != rusqlite::backup::StepResult::Done {
+            return Err("legacy database backup is busy; stop legacy writers and retry".into());
+        }
+    }
+    let integrity: String = destination.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if integrity != "ok" || counts(&destination)? != expected {
+        return Err("legacy database integrity or row-count verification failed".into());
+    }
+    destination.execute_batch("PRAGMA journal_mode=DELETE;").map_err(|e| e.to_string())?;
+    drop(destination);
+    drop(source);
+    let durable = directory.relative_secure(&staging, FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL,
+        FILE_OPEN, FILE_NON_DIRECTORY_FILE, None).map_err(|e| e.to_string())?;
+    validate_security(&durable, user, true).map_err(|e| e.to_string())?;
+    durable.sync_all().map_err(|e| e.to_string())?;
+    drop(durable);
+    remove_database(directory, &scratch, user).map_err(|e| e.to_string())
+}
+
+// Set dispositions on the very handles acquired before the snapshot. Never
+// reopen for deletion. Roll back all earlier marks on failure; retain the
+// verified staging+marker if rollback cannot be confirmed.
+enum DeleteError { Unchanged(io::Error), RollbackFailed(io::Error) }
+fn delete_legacy(files: &[LegacyFile]) -> Result<(), DeleteError> {
     let disposition = |file: &File, delete: bool| -> io::Result<()> {
         let value = FILE_DISPOSITION_INFO { DeleteFile: u8::from(delete) };
         if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
@@ -59,129 +197,202 @@ fn delete_legacy(directory: &SafeDir, name: &str, originals: &[(String, (u32, u3
         Ok(())
     };
     for (marked, file) in files.iter().enumerate() {
-        if let Err(error) = disposition(file, true) {
+        if let Err(error) = disposition(&file.file, true) {
             let mut rollback_error = None;
-            // Attempt every rollback even if one fails; do not strand later
-            // handles in delete-pending state through an early return.
             for original in files.iter().take(marked) {
-                if let Err(failure) = disposition(original, false) { rollback_error = Some(failure); }
+                if let Err(failure) = disposition(&original.file, false) { rollback_error = Some(failure); }
             }
             if let Some(rollback) = rollback_error {
                 return Err(DeleteError::RollbackFailed(io::Error::other(
                     format!("legacy deletion rollback failed: {rollback}; original error: {error}"))));
             }
-            return Err(error.into());
+            return Err(DeleteError::Unchanged(error));
         }
     }
-    // All deletions are prepared before any original handle is released.
-    drop(files);
     Ok(())
 }
 
+fn read_marker(directory: &SafeDir, marker: &str, user: &UserToken) -> io::Result<Option<Verified>> {
+    let Some(file) = secure_file(directory, marker, user)? else { return Ok(None); };
+    validate_security(&file, user, true)?;
+    if file.metadata()?.len() > 4096 { return Err(denied()); }
+    let value: Verified = serde_json::from_reader(file.take(4097)).map_err(io::Error::other)?;
+    if value.version != 1 { return Err(denied()); }
+    Ok(Some(value))
+}
+
+fn write_marker(directory: &SafeDir, marker: &str, value: &Verified, user: &UserToken) -> io::Result<()> {
+    let mut file = create_secure(directory, marker, user)?;
+    file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
+    file.sync_all()
+}
+
+fn replace_marker(home: &Path, directory: &SafeDir, marker: &str, value: &Verified, user: &UserToken) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let next = format!("{marker}.next");
+    remove_if_present(directory, &next, user)?;
+    write_marker(directory, &next, value, user)?;
+    let wide = |name: &str| -> Vec<u16> {
+        super::super::database_path(home, name).as_os_str().encode_wide().chain(Some(0)).collect()
+    };
+    if unsafe { MoveFileExW(wide(&next).as_ptr(), wide(marker).as_ptr(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn discard(directory: &SafeDir, name: &str, user: &UserToken) -> io::Result<()> {
+    // Remove the commitment first. A crash during cleanup must never leave a
+    // valid-looking marker referring to a partially removed staging set.
+    remove_if_present(directory, &format!("{name}.migrating.verified"), user)?;
+    remove_if_present(directory, &format!("{name}.migrating.verified.next"), user)?;
+    remove_database(directory, &format!("{name}.migrating"), user)?;
+    remove_database(directory, &format!("{name}.migrating.source"), user)
+}
+
+fn publish(home: &Path, directory: &SafeDir, legacy: &SafeDir, name: &str, user: &UserToken)
+    -> Result<Connection, String> {
+    for suffix in SUFFIXES {
+        if legacy.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
+            return Err(CHANGED.into());
+        }
+    }
+    remove_database(directory, &format!("{name}.migrating.source"), user).map_err(|e| e.to_string())?;
+    remove_if_present(directory, &format!("{name}.migrating.verified.next"), user).map_err(|e| e.to_string())?;
+    // MoveFileEx with WRITE_THROUGH makes the name publication durable before
+    // removing the recovery commitment; never replace an existing final DB.
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |path: PathBuf| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
+    let from = wide(super::super::database_path(home, &format!("{name}.migrating")));
+    let to = wide(super::super::database_path(home, name));
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    if legacy.entry(name).map_err(|e| e.to_string())?.is_some() {
+        return Err(duduclaw_core::private_sqlite::windows::split_state(name).to_string());
+    }
+    remove_if_present(directory, &format!("{name}.migrating.verified"), user).map_err(|e| e.to_string())?;
+    open(home, name)
+}
+
 pub(crate) fn open_migrating(home: &Path, name: &str) -> Result<Connection, String> {
+    open_migrating_with(home, name, || {})
+}
+
+fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) -> Result<Connection, String> {
     if !matches!(name, "approvals.db" | "autopilot.db") {
         return Err("unsupported private database migration".into());
     }
-    let (home, directory, user) = private_directory(home).map_err(|e| failure(name, e))?;
-    let security = descriptor(&user, false).map_err(|e| failure(name, e))?;
-    let lock = directory.relative_secure(&format!("{name}.migration.lock"),
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE,
-        Some(&security.descriptor)).map_err(|e| failure(name, e))?;
-    validate_entry(&lock, false).map_err(|e| failure(name, e))?;
-    validate_security(&lock, &user, true).map_err(|e| failure(name, e))?;
-    let _lock = duduclaw_core::fs_lock::lock_handle_within(lock, std::time::Duration::from_secs(30))
-        .map_err(|e| failure(name, e))?;
-    if directory.entry(name).map_err(|e| failure(name, e))?.is_some() {
-        return open(&home, name);
-    }
-    let legacy_directory = SafeDir::open_nofollow(&home, false).map_err(|e| failure(name, e))?;
-    if legacy_directory.entry(name).map_err(|e| failure(name, e))?.is_none() {
-        return open(&home, name);
-    }
-    // This existing-only read validates the complete legacy ACL boundary,
-    // owner, single-link/non-reparse main file and every existing sidecar.
-    // Read grants may be inherited; foreign write/control grants are refused.
-    // Exclude legacy writers for the whole backup. SQLite's read-only main
-    // handle can coexist; an old gateway with a writable handle must stop.
-    let legacy_read_pin = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
-        .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(home.join(name)).map_err(|e| failure(name, e))?;
-    validate_entry(&legacy_read_pin, false).map_err(|e| failure(name, e))?;
-    validate_legacy_security(&legacy_read_pin, &user).map_err(|e| failure(name, e))?;
-    let source = open_existing_policy(&home, name, super::super::Access::ReadOnly, true)
-        .map_err(|e| failure(name, e))?;
-    let mut originals = Vec::new();
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        if let Some(file) = legacy_directory.open_read_checked(&format!("{name}{suffix}"), true)
-            .map_err(|e| failure(name, e))? {
-            validate_legacy_security(&file, &user).map_err(|e| failure(name, e))?;
-            originals.push((suffix.to_owned(), identity(&file).map_err(|e| failure(name, e))?));
+    let run = || -> Result<Connection, String> {
+        let (home, directory, user) = private_directory(home).map_err(|e| e.to_string())?;
+        let private_path = super::super::database_path(&home, name);
+        let _lock = duduclaw_core::private_sqlite::windows::migration_lock(
+            private_path.parent().ok_or("missing private directory")?, name)
+            .map_err(|e| e.to_string())?;
+        let legacy_directory = SafeDir::open_nofollow(&home, false).map_err(|e| e.to_string())?;
+        let final_exists = directory.entry(name).map_err(|e| e.to_string())?.is_some();
+        let legacy_exists = legacy_directory.entry(name).map_err(|e| e.to_string())?.is_some();
+        if final_exists && legacy_exists {
+            return Err(duduclaw_core::private_sqlite::windows::split_state(name).to_string());
         }
-    }
-    // A crash can leave staging bytes, but never a partially populated final
-    // database. Only validated staging objects may be cleaned up on retry.
-    let staging = format!("{name}.migrating");
-    if directory.entry(&staging).map_err(|e| failure(name, e))?.is_some() {
-        drop(open(&home, &staging)?);
-        remove_database(&directory, &staging).map_err(|e| failure(name, e))?;
-    }
-    let mut published = false;
-    let mut retain_verified_copy = false;
-    let result = (|| -> Result<Connection, String> {
-        let mut destination = open(&home, &staging)?;
-        source.execute_batch("PRAGMA query_only=ON; BEGIN;").map_err(|e| e.to_string())?;
-        // Establish one source snapshot for both counts and the online backup.
-        let expected = counts(&source)?;
-        {
-            let backup = rusqlite::backup::Backup::new(&source, &mut destination).map_err(|e| e.to_string())?;
-            if backup.step(-1).map_err(|e| e.to_string())? != rusqlite::backup::StepResult::Done {
-                return Err("legacy database backup is busy; stop legacy writers and retry".into());
+        let staging = format!("{name}.migrating");
+        let marker = format!("{staging}.verified");
+        let verified = read_marker(&directory, &marker, &user).map_err(|e| e.to_string())?;
+        if final_exists {
+            if let Some(verified) = verified {
+                if directory.entry(&staging).map_err(|e| e.to_string())?.is_some()
+                    || secure_digest(&directory, name, &user).map_err(|e| e.to_string())? != verified.staging {
+                    return Err("ambiguous private database migration; administrator recovery required".into());
+                }
+                remove_if_present(&directory, &marker, &user).map_err(|e| e.to_string())?;
+            }
+            discard(&directory, name, &user).map_err(|e| e.to_string())?;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                if legacy_directory.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
+                    return Err("orphan legacy sidecar requires administrator recovery".into());
+                }
+            }
+            return open(&home, name);
+        }
+        if !legacy_exists {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                if legacy_directory.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
+                    return Err("orphan legacy sidecar requires administrator recovery".into());
+                }
+            }
+            if let Some(verified) = verified {
+                if secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())? != verified.staging {
+                    return Err("verified migration staging digest mismatch; administrator recovery required".into());
+                }
+                return publish(&home, &directory, &legacy_directory, name, &user);
+            }
+            // Uncommitted staging is never authority. With no legacy left,
+            // refuse this invocation instead of creating an empty ledger.
+            for suffix in [".migrating", ".migrating-wal", ".migrating-shm", ".migrating-journal",
+                ".migrating.source", ".migrating.source-wal", ".migrating.source-shm", ".migrating.source-journal",
+                ".migrating.verified.next", "-wal", "-shm", "-journal"] {
+                if directory.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
+                    return Err("unverified staging or sidecar without legacy database; administrator recovery required".into());
+                }
+            }
+            return open(&home, name);
+        }
+        let pins = pin_legacy(&legacy_directory, name, &user).map_err(|e| e.to_string())?;
+        let digest = legacy_digest(&legacy_directory, name, &pins).map_err(|e| e.to_string())?;
+        if verified.as_ref().is_some_and(|verified| verified.deleting && verified.legacy != digest) {
+            return Err("legacy file set changed after deletion began; verified staging retained for administrator recovery".into());
+        }
+        let reusable = match verified {
+            Some(ref verified) if verified.legacy == digest => {
+                secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())? == verified.staging
+            }
+            _ => false,
+        };
+        if !reusable {
+            discard(&directory, name, &user).map_err(|e| e.to_string())?;
+            let prepare = (|| -> Result<(), String> {
+                snapshot(&home, &directory, name, &pins, &user)?;
+                let verified = Verified { version: 1,
+                    staging: secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())?, legacy: digest, deleting: false };
+                write_marker(&directory, &marker, &verified, &user).map_err(|e| e.to_string())
+            })();
+            if let Err(error) = prepare {
+                discard(&directory, name, &user).map_err(|e| format!("{error}; cleanup: {e}"))?;
+                return Err(error);
             }
         }
-        let integrity: String = destination.query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        if integrity != "ok" || counts(&destination)? != expected {
-            return Err("legacy database integrity or row-count verification failed".into());
+        before_delete();
+        if legacy_digest(&legacy_directory, name, &pins).map_or(true, |current| current != digest) {
+            discard(&directory, name, &user).map_err(|e| format!("{CHANGED}; cleanup: {e}"))?;
+            return Err(CHANGED.into());
         }
-        // Fold any copied WAL mode into the main file before publication.
-        destination.execute_batch("PRAGMA journal_mode=DELETE;").map_err(|e| e.to_string())?;
-        drop(destination);
-        source.execute_batch("ROLLBACK").map_err(|e| e.to_string())?;
-        Ok(open(&home, &staging)?)
-    })();
-    // SQLite and its pins must close before source deletion or staging rename.
-    drop(source);
-    drop(legacy_read_pin);
-    let result = result.and_then(|destination| {
-        drop(destination);
-        std::fs::rename(super::super::database_path(&home, &staging), super::super::database_path(&home, name))
-            .map_err(|e| e.to_string())?;
-        published = true;
-        let connection = open(&home, name)?;
-        match delete_legacy(&legacy_directory, name, &originals, &user) {
+        // Commit the deletion phase atomically. If the process dies between
+        // dispositions, a changed remaining legacy set is not trusted as a
+        // newer snapshot on restart (it may have lost a WAL).
+        let deleting = Verified { version: 1, legacy: digest, deleting: true,
+            staging: secure_digest(&directory, &staging, &user).map_err(|e| e.to_string())? };
+        replace_marker(&home, &directory, &marker, &deleting, &user).map_err(|e| e.to_string())?;
+        if legacy_digest(&legacy_directory, name, &pins).map_or(true, |current| current != digest) {
+            discard(&directory, name, &user).map_err(|e| format!("{CHANGED}; cleanup: {e}"))?;
+            return Err(CHANGED.into());
+        }
+        match delete_legacy(&pins) {
             Ok(()) => {}
-            Err(DeleteError::Unchanged(error)) => return Err(error.to_string()),
-            Err(DeleteError::RollbackFailed(error)) => {
-                // Never destroy the verified copy if the filesystem cannot
-                // undo source deletion. This open still refuses to proceed.
-                retain_verified_copy = true;
-                return Err(format!("{error}; verified secure-db copy retained for administrator recovery"));
+            Err(DeleteError::Unchanged(error)) => {
+                discard(&directory, name, &user).map_err(|e| format!("{error}; cleanup: {e}"))?;
+                return Err(error.to_string());
             }
+            Err(DeleteError::RollbackFailed(error)) => return Err(format!(
+                "{error}; verified staging retained for administrator recovery")),
         }
-        Ok(connection)
-    });
-    match result {
-        Ok(connection) => {
-            tracing::info!(database = name, "migrated legacy private database to secure-db");
-            Ok(connection)
-        }
-        Err(error) => {
-            if retain_verified_copy { return Err(failure(name, error)); }
-            let cleanup = remove_database(&directory, if published { name } else { &staging });
-            Err(failure(name, match cleanup {
-                Ok(()) => error,
-                Err(cleanup) => format!("{error}; staging cleanup failed: {cleanup}"),
-            }))
-        }
-    }
+        drop(pins);
+        // From this point every error retains the durable recovery commitment.
+        publish(&home, &directory, &legacy_directory, name, &user)
+    };
+    run().map_err(|e| failure(name, e))
 }
+
+#[cfg(test)]
+#[path = "sqlite_windows_migration_tests.rs"]
+mod tests;
