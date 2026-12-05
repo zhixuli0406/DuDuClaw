@@ -379,6 +379,7 @@ The matrix is checked for unique tool names, complete policy inventory, and exac
 | `tasks_update` | Resource → AuthorizedToolCall → original live employee handler |
 | `tasks_claim` | Resource → AuthorizedToolCall → original live employee handler |
 | `tasks_renew` | Resource → AuthorizedToolCall → original live employee handler |
+| `goal_ask` | Resource → AuthorizedToolCall → original live employee handler; requires the own Employee grant and the run's record Task grant (H8 selector) |
 | `tasks_complete` | Resource → AuthorizedToolCall → original live employee handler |
 | `responsibility_get` | Resource → EmployeeScope original handler / finite owner + responsibility IDs |
 | `responsibility_followup` | Resource → AuthorizedToolCall → original live employee handler |
