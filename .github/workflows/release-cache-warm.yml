@@ -50,7 +50,7 @@ jobs:
     env:
       # MSVC symbols live in separate PDBs; retain the existing Windows output.
       CARGO_PROFILE_RELEASE_STRIP: ${{ startsWith(matrix.os, 'windows') && 'none' || 'symbols' }}
-      # Mirror release.yml so the Windows cache matches the fat-LTO build.
+      # Official Windows release profile (RM-230 owner decision 2026-12-02): fat LTO / 1 codegen unit.
       CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(matrix.os, 'windows') && 'fat' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ startsWith(matrix.os, 'windows') && '1' || '16' }}
     strategy:
@@ -119,6 +119,9 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 scripts/check_glibc.py target/${{ matrix.target }}/release/duduclaw
 
+      - name: Check release binary size budget
+        run: python3 scripts/check_update_archive_size.py --binary target/${{ matrix.target }}/release/duduclaw${{ startsWith(matrix.os, 'windows') && '.exe' || '' }} --summary "$GITHUB_STEP_SUMMARY"
+
   desktop-release:
     needs: decide
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.decide.outputs.run != 'false' }}
@@ -126,6 +129,9 @@ jobs:
     env:
       # MSVC symbols live in separate PDBs; retain the existing Windows output.
       CARGO_PROFILE_RELEASE_STRIP: ${{ startsWith(matrix.os, 'windows') && 'none' || 'symbols' }}
+      # Official Windows release profile (RM-230 owner decision 2026-12-02): fat LTO / 1 codegen unit.
+      CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(matrix.os, 'windows') && 'fat' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ startsWith(matrix.os, 'windows') && '1' || '16' }}
     strategy:
       fail-fast: false
       matrix:

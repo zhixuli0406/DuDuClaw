@@ -34,7 +34,7 @@ scripts/desktop/stage-sidecar.sh                        # copies into binaries/ 
 cd src-tauri && cargo tauri dev
 ```
 
-在 **dev** 模式下，視窗會停留在 Vite dev server（`127.0.0.1:5173`）以取得即時 HMR；Vite 會把 `/ws` 與 `/api` 代理到 gateway。App 啟動時仍會照樣 spawn gateway sidecar，並等它就緒才顯示視窗。在 **release** 模式下，視窗改指向 gateway 內嵌的 dashboard（在 `main.rs` 用 `#[cfg]` 分支切換）。所以修改 web 端程式碼在 dev 模式會立刻看得到，但若要在*內嵌*那條路徑上看到效果，就必須重新建置 dist 並重新內嵌（gateway 透過 `rust_embed` 提供 `crates/duduclaw-dashboard/dist`，是在編譯期就烤進去的）。
+在 **dev** 模式下，視窗會停留在 Vite dev server（`127.0.0.1:5173`）以取得即時 HMR；Vite 會把 `/ws` 與 `/api` 代理到 gateway。App 啟動時仍會照樣 spawn gateway sidecar，並等它就緒才顯示視窗。在 **release** 模式下，視窗改指向 gateway 內嵌的 dashboard（在 `main.rs` 用 `#[cfg]` 分支切換）。所以修改 web 端程式碼在 dev 模式會立刻看得到，但若要在*內嵌*那條路徑上看到效果，就必須重新建置 dist 並重新內嵌（gateway 提供的 `crates/duduclaw-dashboard/dist` 會在建置時以 gzip 壓縮內嵌）。Debug 建置也會在編譯期內嵌資產，重建 dist 後須重新編譯 dashboard crate 才會生效；日常前端開發請使用 Vite dev server。
 
 ## Production build (unsigned, local)
 

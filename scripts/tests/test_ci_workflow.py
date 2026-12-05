@@ -154,12 +154,18 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(len(expected), 8)
         runs = [s.get("run", "") for s in expected]
         self.assertIn("python3 scripts/package-linux-release.py --target ${{ matrix.target }} --build-only", runs)
-        self.assertIn("python3 scripts/package-linux-release.py --target ${{ matrix.target }} "
-                      "--skip-build --output-dir .", runs)
+        package_step = next(run for run in runs if run.startswith(
+            "python3 scripts/package-linux-release.py --target ${{ matrix.target }} "
+            "--skip-build --output-dir ."))
         # The shared packager step stays unprivileged: no offline signing key
         # or bootstrap metadata (the packager also refuses keys under CI).
         self.assertFalse(any("--signing-key" in run or "--bootstrap-root" in run for run in runs))
-        self.assertEqual(linux_steps(smoke), expected)
+        smoke_common = [step for step in linux_steps(smoke)
+                        if step.get("name") != "Check Linux archive size budget"]
+        self.assertEqual(smoke_common, expected)
+        budget_step = next(s for s in smoke["steps"]
+                           if s.get("name") == "Check Linux archive size budget")
+        self.assertIn("check_update_archive_size.py --binary", budget_step["run"])
         cache = next(s for s in smoke["steps"]
                      if s.get("uses", "").startswith("Swatinem/rust-cache@"))
         self.assertEqual(cache["with"]["save-if"], "false")
@@ -167,8 +173,9 @@ class CiWorkflowTests(unittest.TestCase):
         # cache writers from being introduced into this unprivileged PR build.
         extra_names = {"Diagnose Linux dynamic exports", "Guard x86_64 dynamic symbol count",
                        "Start x86_64 binary on Ubuntu 22.04 (glibc 2.35)"}
+        expected_with_budget = expected + [budget_step]
         self.assertEqual([s for s in smoke["steps"][1:-2]
-                          if s.get("name") not in extra_names], expected)
+                          if s.get("name") not in extra_names], expected_with_budget)
         for prefix in ("actions/checkout@", "actions/upload-artifact@"):
             def action(job):
                 return next(s["uses"] for s in job["steps"]
@@ -876,11 +883,12 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_dashboard_embedding_excludes_vulnerable_zstd_stack(self):
         workspace = (ROOT / "Cargo.toml").read_text()
-        rust_embed_line = next(
+        rust_embed_lines = (
             line for line in workspace.splitlines()
             if line.startswith("rust-embed =")
         )
-        self.assertNotIn("compression", rust_embed_line)
+        for rust_embed_line in rust_embed_lines:
+            self.assertNotIn("compression", rust_embed_line)
 
         lock = (ROOT / "Cargo.lock").read_text()
         for package in (

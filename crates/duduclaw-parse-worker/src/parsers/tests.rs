@@ -85,6 +85,17 @@ fn xlsx_sparse_dimensions_do_not_allocate_a_dense_grid() {
 }
 
 #[test]
+fn spreadsheet_errors_reject_partial_text_and_preserve_output_limits() {
+    let bytes = fixtures::xlsx_with_missing_sheet();
+    assert_eq!(run(&bytes, ParseOperation::ExtractDocument, ContentFormat::Spreadsheet, 1024).result,
+        ParseResult::Failed { code: ParseError::InvalidContent });
+
+    let bytes = fixtures::xlsx(&[("Valid", &[&["too much text"]])]);
+    assert_eq!(run(&bytes, ParseOperation::ExtractDocument, ContentFormat::Spreadsheet, 4).result,
+        ParseResult::Failed { code: ParseError::LimitExceeded });
+}
+
+#[test]
 fn malformed_cfb_and_mismatched_formats_fail_bounded() {
     let malformed = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0];
     assert_eq!(run(&malformed, ParseOperation::ExtractDocument, ContentFormat::Spreadsheet, 1024).result,

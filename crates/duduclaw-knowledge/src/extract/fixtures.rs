@@ -118,6 +118,24 @@ pub(crate) fn pptx(slides: &[(&str, Option<&str>)]) -> Vec<u8> {
     zip_of(&refs)
 }
 
+/// A valid first sheet followed by a workbook entry whose sheet part is missing.
+pub(crate) fn xlsx_with_missing_sheet() -> Vec<u8> {
+    let bytes = xlsx(&[("Valid", &[&["keep"]]), ("Missing", &[&["reject"]])]);
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let name = entry.name().unwrap().to_owned();
+        if name == "xl/worksheets/sheet2.xml" {
+            continue;
+        }
+        writer.start_file(name, zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)).unwrap();
+        std::io::copy(&mut entry, &mut writer).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
 pub(crate) fn xlsx(sheets: &[(&str, &[&[&str]])]) -> Vec<u8> {
     let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
