@@ -142,7 +142,7 @@ async fn owner_consumption_rechecks_payload_ledger_expiry_and_revocation() {
             "policy" => { std::fs::write(f.home.path().join("config.toml"), "[approval.confirm_policy]\nmail_external='approver'\n").unwrap(); }
             "self_approval" => { std::fs::write(f.home.path().join("config.toml"), "[approval]\nforbid_self_approval=true\n").unwrap(); }
             "malformed_policy" => { std::fs::write(f.home.path().join("config.toml"), "[approval").unwrap(); }
-            "missing_users" => { std::fs::rename(f.home.path().join("users.db"), f.home.path().join("users.revoked.db")).unwrap(); }
+            "missing_users" => { drop(f.db); std::fs::rename(f.home.path().join("users.db"), f.home.path().join("users.revoked.db")).unwrap(); }
             "identity" => { f.db.bind_agent(&f.uid, "alice", duduclaw_auth::AccessLevel::Viewer).unwrap(); }
             "ledger" => { conn.execute("DELETE FROM owner_decisions WHERE approval_id=?1", [id.as_str()]).unwrap(); }
             "ledger_denied" => { conn.execute("UPDATE owner_decisions SET approve=0 WHERE approval_id=?1", [id.as_str()]).unwrap(); }

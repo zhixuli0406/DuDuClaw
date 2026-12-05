@@ -5,24 +5,26 @@ const SESSION: &str = "19500000-0000-4000-8000-000000000001";
 const CSRF: [u8; 32] = [7; 32];
 static RUN_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn fixture() -> (tempfile::TempDir, MethodHandler, Arc<UserDb>, UserContext) {
-    fixture_in(tempfile::tempdir().unwrap()).await
+async fn fixture() -> (crate::fs_safe::GatewayTestHome, MethodHandler, Arc<UserDb>, UserContext) {
+    let home = crate::fs_safe::gateway_test_home();
+    let (handler, db, ctx) = fixture_in(home.path()).await;
+    (home, handler, db, ctx)
 }
 
-async fn fixture_in(home: tempfile::TempDir) -> (tempfile::TempDir, MethodHandler, Arc<UserDb>, UserContext) {
-    let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
+async fn fixture_in(home: &std::path::Path) -> (MethodHandler, Arc<UserDb>, UserContext) {
+    let db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
     let user = db.create_user("leak@test.invalid", "Admin", "test-password-123", UserRole::Admin).unwrap();
-    let raw = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+    let raw = rusqlite::Connection::open(home.join("users.db")).unwrap();
     raw.execute("INSERT INTO mfa_credentials(user_id,secret_enc,last_step) VALUES(?1,'test-only-unusable-secret',0)", [&user.id]).unwrap();
     let mut ctx = db.live_user_context(&user.id).unwrap().unwrap();
     ctx.origin = ContextOrigin::DashboardSession;
-    let handler = MethodHandler::new(home.path().into()).await;
+    let handler = MethodHandler::new(home.into()).await;
     handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"leak-test-secret-1234567890123456"))).await;
     handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
     raw.execute("INSERT INTO migration_dashboard_proofs(user_id,session_hash,epoch,verified_at,csrf)
         VALUES(?1,?2,?3,?4,?5)", rusqlite::params![ctx.user_id, format!("{:x}", Sha256::digest(SESSION.as_bytes())),
         ctx.credential_epoch, chrono::Utc::now().timestamp(), CSRF.as_slice()]).unwrap();
-    (home, handler, db, ctx)
+    (handler, db, ctx)
 }
 
 fn input() -> Value {
@@ -119,7 +121,7 @@ async fn redaction_leak_rpc_rejects_output_paths_unknown_methods_and_invalid_arg
 async fn redaction_leak_rpc_success_and_keep_have_summary_only_audit_and_result() {
     let _serial = RUN_TEST.lock().await;
     let (home, _data, _) = harness::test_fixture();
-    let (home, h, db, ctx) = fixture_in(home).await;
+    let (h, db, ctx) = fixture_in(home.path()).await;
     for keep in [false, true] {
         let mut params = input();
         params["keep"] = json!(keep);
@@ -219,7 +221,7 @@ async fn redaction_leak_rpc_owner_change_or_unreadable_mid_run_refuses_result() 
         let (home, _data, mut input) = harness::test_fixture();
         input.tool = "db_select".into();
         input.args = vec!["source=test".into(), "table=customers".into()];
-        let (home, _, db, ctx) = fixture_in(home).await;
+        let (_, db, ctx) = fixture_in(home.path()).await;
         let raw = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
         raw.execute("INSERT INTO isolation_personal_agents(agent_name,owner_user_id,created_at) VALUES('hr-a',?1,'now')",
             [&ctx.user_id]).unwrap();

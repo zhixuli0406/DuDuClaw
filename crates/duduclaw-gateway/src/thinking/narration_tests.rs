@@ -274,7 +274,7 @@ fn narration_event_has_only_one_production_constructor() {
             let name = path.file_name().unwrap().to_str().unwrap();
             if path.extension().is_none_or(|ext| ext != "rs") || name.ends_with("_tests.rs")
                 || name == "tests.rs" { continue; }
-            let source = std::fs::read_to_string(&path).unwrap();
+            let source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
             let production = source.split("#[cfg(test)]\nmod tests {").next().unwrap()
                 .replace("pub struct NarrationEvent {", "");
             let constructor = regex::Regex::new(r"\bNarrationEvent\s*\{").unwrap();
@@ -284,7 +284,7 @@ fn narration_event_has_only_one_production_constructor() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
     visit(&root, &mut found);
-    assert_eq!(found, vec![root.join("thinking/narration.rs")]);
+    assert_eq!(found, vec![root.join("thinking").join("narration.rs")]);
 }
 
 #[test]

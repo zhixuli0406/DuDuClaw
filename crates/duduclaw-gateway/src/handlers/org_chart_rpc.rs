@@ -298,7 +298,7 @@ mod tests {
     use super::*;
 
     struct Fixture {
-        home: tempfile::TempDir,
+        home: crate::fs_safe::GatewayTestHome,
         db: Arc<UserDb>,
         handler: MethodHandler,
         ids: BTreeMap<&'static str, String>,
@@ -356,7 +356,7 @@ macro_reflection = false
     }
 
     async fn fixture() -> Fixture {
-        let home = crate::fs_safe::private_test_home().unwrap();
+        let home = crate::fs_safe::gateway_test_home();
         for (name, dept, parent) in [
             ("root", "other", ""), ("dept", "sales", "root"),
             ("bound", "other", "root"), ("outside", "other", ""),

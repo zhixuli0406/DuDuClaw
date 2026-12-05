@@ -402,8 +402,10 @@ mod tests {
 
     #[tokio::test]
     async fn b5_upgrade_preserves_legacy_grant_as_unbound_and_repeats_safely() {
-        let home = crate::fs_safe::private_test_home().unwrap();
-        let old = crate::fs_safe::sqlite::open(home.path(), "approvals.db").unwrap();
+        let home = crate::fs_safe::gateway_test_home();
+        // Seed the real ApprovalStore location, not the secure-db layout.
+        let (old, _) = crate::approval::open_private_sqlite(home.path(),
+            duduclaw_core::private_sqlite::APPROVALS_DB, "approval").unwrap();
         old.execute_batch(include_str!("../../../../duduclaw-import/src/approvals-v186.sql")).unwrap();
         old.execute_batch(include_str!("../../../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
         old.execute_batch("INSERT INTO standing_send_grants(grant_id,owner_user_id,agent_id,tool,sender_account,

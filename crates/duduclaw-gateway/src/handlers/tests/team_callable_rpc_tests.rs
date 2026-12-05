@@ -60,7 +60,7 @@ skill_security_scan = true
 pub(super) struct Fixture {
     pub(super) handler: MethodHandler,
     pub(super) db: Arc<UserDb>,
-    pub(super) _home: tempfile::TempDir,
+    pub(super) _home: crate::fs_safe::GatewayTestHome,
     pub(super) admin: String,
     pub(super) mgr: String,
     pub(super) lead: String,
@@ -73,7 +73,7 @@ pub(super) struct Fixture {
 /// (sales Owner); emp2 (under mgr, hr Viewer); other (finance Owner, no
 /// manager). Employees: main (default), finance, sales, hr, faq (public).
 pub(super) async fn fixture() -> Fixture {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::fs_safe::gateway_test_home();
     duduclaw_core::write_minimal_config(home.path(), "127.0.0.1", 18889).unwrap();
     seed_agent(home.path(), "main", "嘟嘟總機", "main", "");
     seed_agent(home.path(), "finance", "財務小幫手", "specialist", "");
