@@ -105,7 +105,7 @@ Approval is not execution. The operation ledger records `prepared`, `executing` 
 
 An Admin can page through the ledger with `approvals.operations` (`before_rowid`, `limit` 1–500) or pass an `operation_id`. `approvals.resolve_uncertain` takes the operation ID, the current fence, success or failure, the real receipt and a reason; it only settles the state, it never runs anything again. A dashboard decision is a separate management permission and cannot answer a question on behalf of the channel user. `approvals.list` returns binding details and answers only to people allowed to decide the request, using their current role.
 
-On Unix `approvals.db` is created 0600 and existing files and WAL/SHM are tightened; symlinked database or sidecar files are refused. There is no automatic retention job for the ledger in this version.
+On Unix `approvals.db` is created 0600 and existing files and WAL/SHM are tightened; symlinked database or sidecar files are refused. On Windows (from v1.87.0) `approvals.db` and `autopilot.db` live in `<home>\secure-db\`, a directory with a protected ACL, and are opened only after their owner, ACL, link count and reparse state are checked. A database left at `<home>\approvals.db` by an older version is copied there once, verified, and then removed; if it has unsafe permissions, or if both an old and a new copy exist, the gateway refuses to open it and asks the administrator to fix the permissions or remove the stale copy. There is no automatic retention job for the ledger in this version.
 
 The operation `run_id` is created by the server: durable ingress uses the accepted event's run ID (`run_origin_kind=ingress`), other trusted entries use the computer-use session ID (`computer_session`).
 
