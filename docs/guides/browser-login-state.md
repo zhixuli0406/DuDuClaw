@@ -58,5 +58,4 @@ checks. Export and manual/scheduled backups exclude these snapshots.
 
 Validation boundary: archive allowlist/link/path/size tests have run locally.
 Final Rust, dashboard, real-container restore, real-site sign-in and cross-platform
-verification are pending. Container live-view and local desktop browser work are
-separate work packages.
+verification are pending. For browser operation, see [Browser automation](../features/08-browser-automation.md).

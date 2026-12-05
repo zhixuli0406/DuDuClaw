@@ -332,7 +332,7 @@ enabled = true
 
 ### 使用者提供的查詢值
 
-`restore_args = "user_supplied"` 讓唯讀查詢使用使用者在本對話中輸入的值，模型仍只看得到代碼。預設關閉，本工作包尚未包含設定畫面。請使用僅限管理員的 `redaction.update` RPC 設定：
+`restore_args = "user_supplied"` 讓唯讀查詢使用使用者在本對話中輸入的值，模型仍只看得到代碼。預設關閉，管理員可在「去識別化」的資料庫或 Odoo 設定中開啟「查詢時可使用使用者提供的值」。請使用僅限管理員的 `redaction.update` RPC 設定：
 
 ```json
 {"tool_egress":{"db_select":{"restore_args":"user_supplied","restore_form":"original","audit_reveal":false}}}
@@ -570,7 +570,7 @@ priority = 30
 
    加上 `--as-deployed`，會依部署中的 `config.toml [redaction]` 來源設定檢查：已關閉的來源與總開關維持關閉，也不會補上預設規則集。未加旗標時維持原行為，強制開啟 `user_input`、`tool_results`，未設定規則集時使用 `general`。`--profile` 仍可明確指定要使用的規則集。文字／CSV 樣本走 `user_input`，JSON 樣本走 `tool_results`。
 
-   報告會顯示有效的代碼範圍：`employee`（每位 AI 員工）或 `organization`（全公司，須有有效確認）。此範圍適用於已設定跨對話一致的代碼，其他代碼仍限同一段對話。JSON 樣本可以是含 `content` 與／或 `structuredContent` 的完整 MCP 回傳；驗證會保留外層封裝，對結構化記錄套用欄位規則。單純 JSON 記錄則維持原本包進文字內容的處理方式。
+   報告會顯示有效的代碼範圍：`employee`（每位 AI 員工）或 `organization`（全公司，須有有效確認）。此範圍適用於已設定跨對話一致的代碼，其他代碼仍限同一段對話。JSON 樣本可以是含 `content` 與／或 `structuredContent` 的完整 MCP 回傳；驗證會保留外層封裝，對結構化記錄套用欄位規則。單純 JSON 記錄則維持原本封裝為文字內容的處理方式。
 
    報告會列出每個命中的 JSON pointer、規則 id、遮罩後仍看得出型態的原值(如「王**」)、token、類別,以及一次來回的還原驗證,跟去識別化管線其他地方用的證據格式一致。
 
@@ -634,7 +634,7 @@ priority = 30
 
 管理員可用 `redaction.canaries.list {}` 與 `redaction.canaries.set { values: [...] }` 管理自己編的假資料：最多 50 筆，每筆 4～128 個 Unicode 字元，建議使用不存在的號碼或 `mail.invalid` 信箱。設定明文存於 `<home>/redaction/canaries.toml`，下次檢查即生效。值只能寫入，無法讀回；限管理員讀取的清單只回傳 `{ count, ids }`，識別碼為完整 SHA-256 摘要，不含原值或前綴。修改時透過 `set` 替換整份清單，空清單代表全部清除；稽核只記筆數與操作人，不記值或訊息內容。
 
-`redaction.model_checks.summary {}` 回傳 `last_24_hours`、`last_7_days`、最近 50 筆事件 `recent` 與警示 `banner`。各時段統計檢查筆數、含殘留的內容筆數、含金絲雀的內容筆數與未遮蔽工具結果筆數，涵蓋目前保留的稽核檔與前一份輪替檔（`coverage = "retained_audit_files"`）；已被清除的舊事件無法補算。金絲雀警示另外保存，不會因稽核輪替消失。管理員使用目前 `banner.incident_id` 呼叫 `redaction.canaries.acknowledge { incident_id }` 表示「已處理」，操作會記入稽核；若期間發生新事件，舊代碼無法清除新警示。這些 RPC 都要求目前有效的管理員身分，儀表板卡片由另一工作包提供。
+`redaction.model_checks.summary {}` 回傳 `last_24_hours`、`last_7_days`、最近 50 筆事件 `recent` 與警示 `banner`。各時段統計檢查筆數、含殘留的內容筆數、含金絲雀的內容筆數與未遮蔽工具結果筆數，涵蓋目前保留的稽核檔與前一份輪替檔（`coverage = "retained_audit_files"`）；已被清除的舊事件無法補算。金絲雀警示另外保存，不會因稽核輪替消失。管理員使用目前 `banner.incident_id` 呼叫 `redaction.canaries.acknowledge { incident_id }` 表示「已處理」，操作會記入稽核；若期間發生新事件，舊代碼無法清除新警示。這些 RPC 都要求目前有效的管理員身分，可在「去識別化 → 送出檢查」查看摘要與處理警示。
 
 `[redaction] residual_action = "audit"`、`canary_action = "withhold"` 為預設值，兩者僅接受 `audit` 與 `withhold`。管理員明確將金絲雀改成 `audit` 時，工具結果會允許送出，仍記稽核與顯示警示；非工具來源仍只局部扣留。只有工具結果命中會建立全域警示。第三方 MCP 的 JSON-RPC 錯誤會檢查完整物件；命中金絲雀或檢查失敗時，整份錯誤改為固定代碼與通用訊息。檢查涵蓋不到 Claude CLI 內建 Read、Bash、WebFetch 的輸出；摘要沒有命中，只能證明 gateway 檢查過的內容，無法證明外部 CLI 的全部請求。要驗證實際送出的請求，請搭配部署環境的洩漏測試。
 
@@ -642,7 +642,7 @@ priority = 30
 
 以 Admin 登入，開啟「設定 → 進階 → 去識別化 → 執行洩漏測試」（`/app/system/settings/advanced#redaction`）。填入員工 ID、唯讀工具（`db_select`、`db_query`、`csv_read` 或 `xlsx_read`）、每行一組 `KEY=VALUE` 參數，以及選填的使用者文字。例如選擇 `db_select`，分別輸入 `source=crm`、`table=candidates`、`limit=2`。值會先嘗試解析為 JSON，否則視為字串；重複的鍵會被拒絕。確認畫面上的輸入後，以密碼與驗證器代碼確認身分。
 
-Dashboard 呼叫 `redaction.leak_test.run`，參數為 `{ agent, tool, args: string[], user_text?: string, keep: boolean, step_up_csrf: number[32] }`。必須具備已驗證的 Dashboard 工作階段、目前有效的 Admin 身分，以及五分鐘內、綁定該工作階段與憑證版本的密碼＋TOTP 驗證。gateway 在排程後、開始執行前再次檢查授權。會員金鑰、員工 token、舊式 Admin token 與未登入呼叫者均無法執行；擴充套件也無法接管這組 RPC。尚未發布的 `duduclaw redaction leak-test` 子命令與 operator-CLI 核准路徑已移除。
+Dashboard 呼叫 `redaction.leak_test.run`，參數為 `{ agent, tool, args: string[], user_text?: string, keep: boolean, step_up_csrf: number[32] }`。必須具備已驗證的 Dashboard 工作階段、目前有效的 Admin 身分，以及五分鐘內、綁定該工作階段與憑證版本的密碼＋TOTP 驗證。gateway 在排程後、開始執行前再次檢查授權。會員金鑰、員工 token、舊式 Admin token 與未登入呼叫者均無法執行；擴充套件也無法接管這組 RPC。先前規劃的 `duduclaw redaction leak-test` 子命令與終端機核准路徑已移除，測試由 Admin 從儀表板觸發並在 gateway 內執行。
 
 接受請求、排程後、每次讀取來源前、讀取後，以及回傳或保存結果前，gateway 都會重新讀取目前的 Admin 與 Personal 歸屬證據。只允許共用員工或呼叫者自己的 Personal 員工；屬於他人、歸屬無法讀取或執行途中歸屬變更時均拒絕。本診斷不提供 break-glass 例外。
 

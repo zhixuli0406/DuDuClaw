@@ -12020,7 +12020,7 @@
   "chatLink.prefilledHelp": "管理員代填的帳號不算本人證明。請完成下方驗證，原有權限不會改變。",
   "chatLink.finishProof": "產生代碼完成本人確認",
   "chatLink.remove": "撤銷本人證明",
-  "chatLink.removeNote": "撤銷後，不能再用這份證明處理確認。通知與登入碼不受影響；如需完全解除帳號，請聯絡管理員。",
+  "chatLink.removeNote": "撤銷後會解除這個聊天帳號的連結，無法再處理確認或接收登入碼，已發出的登入碼與待處理確認卡會失效，已登入的工作階段也會登出。重新連結後才能恢復使用。",
   "chatLink.removeQuestion": "要撤銷這個聊天帳號的本人證明嗎？",
   "chatLink.copy": "複製代碼",
   "chatLink.resumed": "代碼已產生，請到聊天軟體貼上；如果找不到代碼，請取消後重新產生。",

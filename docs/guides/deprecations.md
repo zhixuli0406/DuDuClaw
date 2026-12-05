@@ -226,8 +226,7 @@ existing employee Responsibilities / Foresight behavior is preserved. When
 roles and defaults to false. Reading `employee_tasks = true` logs one warning
 per process; changing the old key through the raw config editor emits
 `config_value_deprecated`. New dashboard controls must offer only `task_entries`
-and label any saved old value as deprecated. Frontend wiring and the toggle
-UI are separate packages. See [Dashboard settings](dashboard-settings.md#employee-sidebar).
+and label any saved old value as deprecated. See [Dashboard settings](dashboard-settings.md#employee-sidebar).
 
 ### Skill curator configuration
 

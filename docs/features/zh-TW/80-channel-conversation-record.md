@@ -38,7 +38,7 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 本人通道清單一律使用通道通用標題，即使所有訊息都在綁定之後也一樣。清單保留輪數與時間，不回傳取材自訊息內容的標題。
 
 - `chat.sessions.list`：本人通道列採不透明的 `session_id`，包含 `channel`、`own_channel: true`、`read_only: true`、`continue_available: true`、`history_from`（RFC 3339）。其他受限清單列的 `own_channel` 與 `continue_available` 為 `false`。
-- `chat.sessions.history`：回傳 `privacy_mode: "own_channel"`、`read_only: true`、`channel`、`history_from`、`continue_available: true`，以及可見期間內、不經外部對話遮蔽的訊息。通知保留 `notice_kind` 與顯示文字。接續旗標表示資格；接續 RPC 見下節，儀表板按鈕另行交付。
+- `chat.sessions.history`：回傳 `privacy_mode: "own_channel"`、`read_only: true`、`channel`、`history_from`、`continue_available: true`，以及可見期間內、不經外部對話遮蔽的訊息。通知保留 `notice_kind` 與顯示文字。接續旗標表示資格；接續 RPC 見下節，可在儀表板按「在網頁接著聊」。
 - 每次成功讀取全文，都必須先寫入 `own_channel_history_viewed` 稽核，記錄讀者、員工、通道與對話摘要識別碼，不含本文；寫入失敗就拒絕回傳，重複讀取也不省略稽核。
 - `chat.sessions.restore` 對本人通道回傳 `session not found`。這次變更不授予附件下載權限。
 
@@ -56,11 +56,12 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 
 新對話歸呼叫者所有，第一則是可見的 `continued_from` 前情通知，取綁定截止後最後 20 則可見使用者／AI 訊息，Full 讀者也套用截止。每則先以新對話為範圍套用通知重新遮蔽政策，再由共用編碼器截短、跳脫並包成 `<continued_context>` 資料區塊。遮蔽失敗只保存固定的內容未載入提示。隱藏、撤回、工具訊息與截止前內容不帶入；歷史畫面可見的失敗通知仍視為資料。原通道對話完全不寫入，Telegram 等通訊軟體看不到後續網頁內容。
 
-新 session、僅供伺服器使用的 `continued_from` 原始來源欄位與首則通知同交易寫入；來源變動、授權撤回或必要的 `own_channel_continued` 稽核失敗都不提交。稽核只含呼叫者、員工及來源／新對話 digest，不含本文。讀取新對話歷史時，仍有來源本人綁定才重新簽發來源 handle；失去綁定不會因此取得來源權限。儀表板按鈕與連結顯示另行交付。
+新 session、僅供伺服器使用的 `continued_from` 原始來源欄位與首則通知同交易寫入；來源變動、授權撤回或必要的 `own_channel_continued` 稽核失敗都不提交。稽核只含呼叫者、員工及來源／新對話 digest，不含本文。讀取新對話歷史時，仍有來源本人綁定才重新簽發來源 handle；失去綁定不會因此取得來源權限。儀表板提供「在網頁接著聊」，新對話可查看接續前情與原對話連結。
 
+<a id="memory-from-personal-messaging-conversations"></a>
 ## 來自本人通訊軟體對話的記憶
 
-`me.memory.from_conversations` 接受 `{cursor?, limit?}`（預設 20 筆、上限 50），回傳 `{facts: [{id, content, agent_id, channel, observed_at}], next_cursor}`。最低角色與 `me.memory.list` 相同，只供已登入的個人 Dashboard 帳號使用。這是唯讀清單，沒有對應的 forget 方法；既有依主詞列出與刪除本人記憶的 API 不變，儀表板新區塊另行交付。
+`me.memory.from_conversations` 接受 `{cursor?, limit?}`（預設 20 筆、上限 50），回傳 `{facts: [{id, content, agent_id, channel, observed_at}], next_cursor}`。最低角色與 `me.memory.list` 相同，只供已登入的個人 Dashboard 帳號使用。這是唯讀清單，沒有對應的 forget 方法；既有依主詞列出與刪除本人記憶的 API 不變，可在「我的記憶」查看來自對話的記憶。
 
 伺服器只採用可證明本人綁定的通道私訊，並要求目前仍有員工 Viewer 以上權限、通過個人員工擁有權檢查。本人或他人的 WebChat、他人私訊、群組、Discord 私訊、未知來源與使用者已清除的對話都排除，Admin／Owner 也不例外。掃描通道 session 超過 10,000 列就回錯誤，不回傳部分授權結果；因保存期限封存的對話仍可在本人綁定有效時列入。
 
@@ -86,13 +87,13 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 本機收據以完整服務帳號 email 與訊息 resource name 綁定可見且已交付的 session 列。已隱藏、撤回、等待交付、清除及舊版未綁 app 的收據不會透過 API 回退取回原文。沒有本機收據的快照或 API 回應，必須包含相符的訊息名稱、thread、標準 HUMAN 發送者及不早於本次 session 建立時間的 `createTime`。bot 訊息須有本機收據證明發送 app；其他 app 的 bot 訊息無法取得。設定讀不到或服務帳號身分已變更時，不查遠端。
 
 引用只在組合本輪 prompt 時帶入，經共享的不可信引用編碼器跳脫一次，本文上限 2000 位元組；剝除通知封套、隱藏連結代碼與驗證碼，不提升為可信通知，也不額外存成使用者訊息。取不到時顯示「〔使用者引用了一則較早的訊息，內容無法取得〕」。遠端查詢總逾時 5 秒、回應上限 256 KiB、不跟隨重新導向。平台是否提供原文快照及真實 Google Chat 引用尚未驗證。
-## Feishu 與 Slack 討論串引用（165-P11）
+## Feishu 與 Slack 討論串引用
 
 | 通道 | 帶入的內容 | 無法取得時 |
 |---|---|---|
 | Feishu | 以租戶 token 查詢精確的 `parent_id`，核對租戶、聊天、根訊息與討論串。文字訊息帶入原文，其他型別使用非文字占位。 | 固定提示較早的引用內容無法取得。 |
 | Slack | `thread_ts` 不等於 `ts` 時，以目前 bot token 與已驗證的 workspace 呼叫 `conversations.replies`，只取一則父訊息。bot 自己的父訊息標示為「你（bot）先前發送的訊息」。 | 不加引用區塊，沿用 session 歷史。 |
 
-引用經共用編碼器跳脫一次，作為不可信資料放入 prompt，不寫進本輪使用者訊息，也不會成為可信通知。ledger 收據包含租戶／workspace、聊天／頻道、根訊息／討論串與訊息 id，查詢另要求目前員工 session 精確相符；不使用缺少範圍資訊的舊收據。ledger 讀取失敗或目前 session 不可用時不帶入原文；已知收據若屬於其他員工 session，或原列已隱藏／撤回，不以 API 原文繞過。只有實際進入回覆流程的入站訊息會記收據，未叫 bot 的群組訊息不因此留存。API 取得的文字只供本輪使用，不快取到 ledger。
+引用經共用編碼器跳脫一次，作為不可信資料放入 prompt，不寫進本輪使用者訊息，也不會成為可信通知。ledger 收據包含租戶／workspace、聊天／頻道、根訊息／討論串與訊息 id，查詢另要求目前員工 session 精確相符；不使用缺少範圍資訊的舊收據。ledger 讀取失敗或目前 session 不可用時不帶入原文；已知收據若屬於其他員工 session，或原列已隱藏／撤回，不以 API 原文繞過。只有實際進入回覆流程的入站訊息會記收據，未叫 bot 的群組訊息不因此留存。API 取得的文字只供本輪使用，不快取到 ledger。真實 Feishu 與 Slack 帳號的討論串引用尚未完成端到端驗證。
 
-平台 id 嚴格驗證。每次請求逾時五秒、回應上限 256 KiB、不跟隨重新導向；每輪最多查詢一則父訊息（Feishu 必要時先更新租戶 token）。外部範圍、權限不足與錯誤回應不會帶出其他對話。本包 gateway 測試及真實 Feishu／Slack 驗收尚未執行。
+平台 id 嚴格驗證。每次請求逾時五秒、回應上限 256 KiB、不跟隨重新導向；每輪最多查詢一則父訊息（Feishu 必要時先更新租戶 token）。外部範圍、權限不足與錯誤回應不會帶出其他對話。
