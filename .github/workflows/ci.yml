@@ -64,15 +64,15 @@ jobs:
     # A failed settle job must still run every required check; only workflow
     # cancellation should prevent these jobs from starting.
     if: ${{ !cancelled() }}
-    name: Rust ${{ matrix.os }}${{ matrix.os != 'ubuntu-latest' && format(' (shard {0}/3)', matrix.shard) || '' }}
+    name: Rust ${{ matrix.os }}${{ matrix.os != 'ubuntu-latest' && format(' (shard {0}/{1})', matrix.shard, matrix.shards) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         # PRs keep the required Linux check; native platform coverage runs
         # after merge, nightly and on demand for the release preflight.
-        # Linux stays unpartitioned; each native OS runs all three hash partitions.
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","shard":1}]' || '[{"os":"ubuntu-latest","shard":1},{"os":"macos-latest","shard":1},{"os":"macos-latest","shard":2},{"os":"macos-latest","shard":3},{"os":"windows-latest","shard":1},{"os":"windows-latest","shard":2},{"os":"windows-latest","shard":3}]') }}
+        # Linux stays unpartitioned; macOS runs six hash partitions and Windows runs three.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","shard":1}]' || '[{"os":"ubuntu-latest","shard":1},{"os":"macos-latest","shard":1,"shards":6},{"os":"macos-latest","shard":2,"shards":6},{"os":"macos-latest","shard":3,"shards":6},{"os":"macos-latest","shard":4,"shards":6},{"os":"macos-latest","shard":5,"shards":6},{"os":"macos-latest","shard":6,"shards":6},{"os":"windows-latest","shard":1,"shards":3},{"os":"windows-latest","shard":2,"shards":3},{"os":"windows-latest","shard":3,"shards":3}]') }}
     env:
       NEXTEST_PROFILE: ${{ (github.event_name == 'pull_request' || matrix.os == 'ubuntu-latest') && 'ci' || 'ci-native' }}
     steps:
@@ -176,7 +176,7 @@ jobs:
       - name: Test (no dashboard)
         id: nextest_workspace
         if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
-        run: cargo nextest run --locked --no-fail-fast --workspace --exclude duduclaw-bridge --exclude duduclaw-dashboard --exclude duduclaw-gateway ${{ matrix.os != 'ubuntu-latest' && format('--partition hash:{0}/3', matrix.shard) || '' }}
+        run: cargo nextest run --locked --no-fail-fast --workspace --exclude duduclaw-bridge --exclude duduclaw-dashboard --exclude duduclaw-gateway ${{ matrix.os != 'ubuntu-latest' && format('--partition hash:{0}/{1}', matrix.shard, matrix.shards) || '' }}
       - name: Summarize nextest workspace
         if: ${{ always() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
         shell: bash
@@ -219,7 +219,7 @@ jobs:
         env:
           # Cap parallel rustc/linker jobs to bound peak memory on the runner.
           CARGO_BUILD_JOBS: 2
-        run: cargo nextest run --locked --no-fail-fast -p duduclaw-gateway --no-default-features -E 'not (test(three_page_pilot_) or test(security_race_tests) or test(resume_tests) or test(f1b_e2e_tests) or test(f5a_e2e_tests))' ${{ matrix.os != 'ubuntu-latest' && format('--partition hash:{0}/3', matrix.shard) || '' }}
+        run: cargo nextest run --locked --no-fail-fast -p duduclaw-gateway --no-default-features -E 'not (test(three_page_pilot_) or test(security_race_tests) or test(resume_tests) or test(f1b_e2e_tests) or test(f5a_e2e_tests))' ${{ matrix.os != 'ubuntu-latest' && format('--partition hash:{0}/{1}', matrix.shard, matrix.shards) || '' }}
       - name: Summarize nextest gateway
         if: ${{ always() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
         shell: bash

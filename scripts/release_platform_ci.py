@@ -12,9 +12,9 @@ REPO = "zhixuli0406/DuDuClaw"
 MAX_COMMITS_BEHIND = 3
 MAX_AGE = dt.timedelta(hours=36)
 PLATFORM_JOBS = tuple(
-    f"Rust {os_name} (shard {shard}/3)"
-    for os_name in ("macos-latest", "windows-latest")
-    for shard in range(1, 4)
+    f"Rust {os_name} (shard {shard}/{shards})"
+    for os_name, shards in (("macos-latest", 6), ("windows-latest", 3))
+    for shard in range(1, shards + 1)
 )
 
 

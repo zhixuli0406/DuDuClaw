@@ -203,7 +203,7 @@ class CiWorkflowTests(unittest.TestCase):
     def test_required_jobs_run_even_if_settle_fails(self):
         for job, name in (("rust",
                            "Rust ${{ matrix.os }}${{ matrix.os != 'ubuntu-latest' && "
-                           "format(' (shard {0}/3)', matrix.shard) || '' }}"),
+                           "format(' (shard {0}/{1})', matrix.shard, matrix.shards) || '' }}"),
                           ("dashboard", "Dashboard"), ("python", "Python"),
                           ("security", "Security Audit")):
             with self.subTest(job=job):
@@ -239,10 +239,17 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertIn(event, self.workflow["on"])
                 self.assertEqual(json.loads(expression[2]),
                                  [{"os": "ubuntu-latest", "shard": 1}] + [
-                                     {"os": os_name, "shard": shard}
-                                     for os_name in ("macos-latest", "windows-latest")
-                                     for shard in range(1, 4)
+                                     {"os": os_name, "shard": shard, "shards": shards}
+                                     for os_name, shards in (("macos-latest", 6), ("windows-latest", 3))
+                                     for shard in range(1, shards + 1)
                                  ])
+        native_matrix = json.loads(expression[2])
+        for os_name, shards in (("macos-latest", 6), ("windows-latest", 3)):
+            with self.subTest(os=os_name):
+                entries = [entry for entry in native_matrix if entry["os"] == os_name]
+                self.assertEqual(len(entries), shards)
+                self.assertEqual([entry["shard"] for entry in entries], list(range(1, shards + 1)))
+                self.assertTrue(all(entry["shards"] == shards for entry in entries))
         self.assertEqual(self.workflow["on"]["schedule"], [{"cron": "0 18 * * *"}])
 
     def test_every_native_shard_partitions_both_nextest_suites(self):
@@ -250,7 +257,7 @@ class CiWorkflowTests(unittest.TestCase):
                   if s.get("id") in {"nextest_workspace", "nextest_gateway"}]
         self.assertEqual(len(suites), 2)
         partition = ("${{ matrix.os != 'ubuntu-latest' && "
-                     "format('--partition hash:{0}/3', matrix.shard) || '' }}")
+                     "format('--partition hash:{0}/{1}', matrix.shard, matrix.shards) || '' }}")
         for step in suites:
             with self.subTest(suite=step["id"]):
                 self.assertTrue(step["run"].endswith(" " + partition))
