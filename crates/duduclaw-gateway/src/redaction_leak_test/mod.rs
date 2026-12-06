@@ -409,7 +409,8 @@ db_sources = ["test"]
         assert_ne!(invalid.to_string(), missing.to_string());
         for error in [invalid, missing, failure_reason("temporary home permissions must be 0700")] {
             for rendered in [error.to_string(), format!("{error:?}")] {
-                assert!(rendered.replace('\\', "/").contains("redaction_leak_test/mod.rs:"));
+                let normalized = rendered.replace("\\\\", "/").replace('\\', "/");
+                assert!(normalized.contains("redaction_leak_test/mod.rs:"));
                 assert!(!rendered.contains(&home.path().display().to_string()));
                 for original in PLANTED_VALUES {
                     assert!(!rendered.contains(original));
