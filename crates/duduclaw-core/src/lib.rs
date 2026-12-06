@@ -1690,3 +1690,7 @@ pub mod prepared_prompt;
 
 /// Vault-free redaction token grammar and display-search projection.
 pub mod redaction_text;
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_sqlite_security;

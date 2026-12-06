@@ -71,6 +71,15 @@ pub(crate) fn gateway_test_home() -> GatewayTestHome {
     GatewayTestHome { inner }
 }
 
+#[cfg(test)]
+pub(crate) fn gateway_private_test_home() -> GatewayTestHome {
+    #[cfg(windows)]
+    let inner = sqlite::existing_test_home();
+    #[cfg(not(windows))]
+    let inner = private_test_home().unwrap();
+    GatewayTestHome { inner }
+}
+
 pub(crate) fn refused(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, msg.into())
 }
@@ -841,6 +850,13 @@ mod imp {
             options: u32, security: Option<&windows_sys::Win32::Security::SECURITY_DESCRIPTOR>) -> io::Result<File> {
             // Native rename needs a target-directory writer; data handles never share DELETE.
             self.nt_open(value, access, disposition, options, security, FILE_SHARE_READ | FILE_SHARE_WRITE)
+        }
+
+        /// Migration owns DELETE access before snapshotting. Deny both write
+        /// and delete sharing until deletion is marked on these same handles.
+        pub(super) fn migration_pin(&self, name: &str) -> io::Result<File> {
+            self.nt_open(name, FILE_GENERIC_READ | DELETE | windows_sys::Win32::Storage::FileSystem::READ_CONTROL,
+                FILE_OPEN, FILE_NON_DIRECTORY_FILE, None, FILE_SHARE_READ)
         }
 
         /// The attribute-only open behind `entry`, `modified` and listing:

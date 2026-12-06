@@ -3,6 +3,36 @@
 
 use super::*;
 
+// Keep the secure Windows wrapper (and its pinned handles) inside the store.
+#[cfg(not(windows))]
+pub(crate) type PrivateConnection = Connection;
+#[cfg(windows)]
+pub(crate) enum PrivateConnection {
+    Disk(crate::fs_safe::sqlite::Connection),
+    Memory(Connection),
+}
+#[cfg(windows)]
+impl std::fmt::Debug for PrivateConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PrivateConnection") }
+}
+#[cfg(windows)]
+impl From<Connection> for PrivateConnection {
+    fn from(connection: Connection) -> Self { Self::Memory(connection) }
+}
+#[cfg(windows)]
+impl std::ops::Deref for PrivateConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self { Self::Disk(conn) => conn, Self::Memory(conn) => conn }
+    }
+}
+#[cfg(windows)]
+impl std::ops::DerefMut for PrivateConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        match self { Self::Disk(conn) => conn, Self::Memory(conn) => conn }
+    }
+}
+
 /// Open (or create) `<canonical home>/<file_name>` as an owner-only SQLite
 /// database: the home is resolved first (SQLite NOFOLLOW rejects symlinked
 /// parent components too, e.g. macOS /var -> /private/var), then the
@@ -19,10 +49,25 @@ pub(crate) fn open_private_sqlite(
     home_dir: &Path,
     file_name: &str,
     label: &str,
-) -> Result<(Connection, PathBuf), String> {
-    let db_path = std::fs::canonicalize(home_dir)
-        .map_err(|e| format!("resolve {label} home: {e}"))?
-        .join(file_name);
+) -> Result<(PrivateConnection, PathBuf), String> {
+    #[cfg(windows)]
+    {
+        // Never canonicalize before the no-follow Windows ancestor walk.
+        let conn = crate::fs_safe::sqlite::open_migrating(home_dir, file_name)
+            .map_err(|e| format!("open {label} store: {e}"))?;
+        Ok((PrivateConnection::Disk(conn), crate::fs_safe::sqlite::database_path(home_dir, file_name)))
+    }
+    #[cfg(not(windows))]
+    {
+        let db_path = std::fs::canonicalize(home_dir)
+            .map_err(|e| format!("resolve {label} home: {e}"))?
+            .join(file_name);
+        open_private_sqlite_at(db_path, label)
+    }
+}
+
+#[cfg(not(windows))]
+fn open_private_sqlite_at(db_path: PathBuf, label: &str) -> Result<(PrivateConnection, PathBuf), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -91,12 +136,13 @@ impl ApprovalStore {
     /// Open (or create) the store at `<home>/approvals.db`.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
         verify_live_io()?;
-        let (conn, db_path) = open_private_sqlite(home_dir, "approvals.db", "approval")?;
+        let (conn, db_path) = open_private_sqlite(
+            home_dir, duduclaw_core::private_sqlite::APPROVALS_DB, "approval")?;
         Self::init_schema(&conn)?;
         secure_private_sidecars(&db_path, "approval")?;
         debug!(?db_path, "ApprovalStore initialized");
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(conn.into()),
             db_path: Some(db_path),
         })
     }
@@ -106,7 +152,7 @@ impl ApprovalStore {
         let conn = Connection::open_in_memory().map_err(|e| format!("open in-memory: {e}"))?;
         Self::init_schema(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(conn.into()),
             db_path: None,
         })
     }
@@ -212,7 +258,7 @@ impl ApprovalStore {
         // SR5 round 3 N2: pre-SR5 cards of tombstoned / restored employees.
         // Best effort at open (an unreadable lifecycle index must not keep
         // the store closed); consumption refuses those cards regardless.
-        let home = conn.path().filter(|path| !path.is_empty()).map(Path::new).and_then(Path::parent);
+        let home = conn.path().filter(|path| !path.is_empty()).map(Path::new).and_then(duduclaw_core::private_sqlite::database_home);
         match invalidate_unbound_cards(conn, home) {
             Ok(0) => {}
             Ok(count) => tracing::warn!(count, "invalidated approval cards without an employee incarnation"),
@@ -456,13 +502,13 @@ impl ApprovalStore {
         let payload_text = stored_payload.to_string();
         let simulation_text = rec.simulation.as_ref().map(|v| masked_approval_value(v).to_string());
         // SR5 item 3: bind the card to its employee's current incarnation.
-        let incarnation = card_incarnation(self.db_path.as_deref().and_then(Path::parent), &rec.agent_id)?;
+        let incarnation = card_incarnation(self.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home), &rec.agent_id)?;
         let origin = super::turn_origin::current_origin()?;
         // Quarantine creation must not add a post-commit emission window to
         // the existing erase/card race. Attach before starting the transaction;
         // the new invalidation and the existing card commit together.
         let quarantine_bus = if rec.action_kind == crate::wiki_ingest::ACTION_KIND_KNOWLEDGE_QUARANTINE {
-            self.db_path.as_ref().and_then(|p| p.parent()).map(|home| {
+            self.db_path.as_ref().and_then(|p| duduclaw_core::private_sqlite::database_home(p)).map(|home| {
                 crate::events_store::EventBusStore::open(home)?;
                 Ok::<_, String>(home.join("events.db"))
             }).transpose()?
@@ -579,7 +625,7 @@ impl ApprovalStore {
                 Self::insert_quarantine_creation_event(&tx, rec)?;
             }
             if inserted && owner {
-                let home = self.db_path.as_deref().and_then(Path::parent)
+                let home = self.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home)
                     .ok_or("standing matching requires durable owner storage")?;
                 super::standing_send::matcher::decide_in_transaction(&tx, home, rec)?;
             }
@@ -650,7 +696,7 @@ impl ApprovalStore {
 
     /// Fresh push authority without writable initialization or migrations.
     pub(crate) fn get_readonly(home: &Path, id: &ApprovalId) -> Result<Option<ApprovalRecord>, String> {
-        let conn = crate::review_evidence::audience::readonly_db(&home.join("approvals.db"))?;
+        let conn = crate::review_evidence::audience::readonly_db(&duduclaw_core::private_sqlite::approvals_db_path(&home))?;
         conn.query_row(
             "SELECT id, agent_id, action_kind, summary, payload, status,
                     created_at, decided_at, decided_by, ttl_seconds,
@@ -722,7 +768,7 @@ impl ApprovalStore {
         if entry.step_required && entry.step == chat_admin::ledger::Step::Tap {
             return Err("chat-admin decision requires step-up".into());
         }
-        let digest = match self.db_path.as_ref().and_then(|path| path.parent()) {
+        let digest = match self.db_path.as_ref().and_then(|path| duduclaw_core::private_sqlite::database_home(path)) {
             Some(home) => decision_digest_at(home, rec),
             None => decision_digest(rec),
         };
@@ -737,7 +783,7 @@ impl ApprovalStore {
     pub(super) fn validate_bound_chat_decision(
         &self, rec: &ApprovalRecord, entry: &chat_admin::LedgerEntry,
     ) -> Result<(), String> {
-        let home = self.db_path.as_deref().and_then(Path::parent)
+        let home = self.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home)
             .ok_or("chat-admin bound decisions require durable identity")?;
         if crate::google_identity::member_card::is_member_card(rec) {
             return Err("Only the requesting member may confirm".into());
@@ -1014,7 +1060,7 @@ impl ApprovalStore {
             commit_live_write(conn)?;
             result
         };
-        if result > 0 && let Some(home) = self.db_path.as_deref().and_then(Path::parent) {
+        if result > 0 && let Some(home) = self.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home) {
             match self.get(id).await {
                 Ok(Some(rec)) if rec.status == ApprovalStatus::Invalidated => {
                     chat_admin::sync::spawn_expire(home.to_path_buf(), rec);

@@ -153,7 +153,7 @@ fn same_target(a: &Target, b: &Target) -> bool {
 
 /// Re-read the effective record, policy, owner and handshake after async waits.
 fn still_authorized(home: &Path, rec: &ApprovalRecord, target: &Target, digest: &str) -> bool {
-    let Ok(conn) = crate::review_evidence::audience::readonly_db(&home.join("approvals.db")) else { return false; };
+    let Ok(conn) = crate::review_evidence::audience::readonly_db(&duduclaw_core::private_sqlite::approvals_db_path(&home)) else { return false; };
     let Ok(Some(current)) = crate::approval::store::record_in_connection(&conn, &rec.id) else { return false; };
     if current.status != ApprovalStatus::Pending || current.expires_at().is_none_or(|at| at <= Utc::now())
         || crate::approval::decision_digest_at(home, &current) != digest { return false; }

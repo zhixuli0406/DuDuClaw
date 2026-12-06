@@ -9,7 +9,7 @@ pub(crate) fn mail_binding() -> mime::MailBinding {
 }
 
 pub(super) struct Fixture {
-    pub(super) home: tempfile::TempDir,
+    pub(super) home: crate::fs_safe::GatewayTestHome,
     pub(super) agent: String,
     pub(super) owner: String,
     pub(super) source: crate::execution_source::ExecutionSource,
@@ -19,7 +19,7 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) async fn new(cap: u32) -> Self {
-        let home = crate::fs_safe::private_test_home().unwrap();
+        let home = crate::fs_safe::gateway_private_test_home();
         let agent = format!("standing-{}", uuid::Uuid::new_v4().simple());
         let dir = home.path().join("agents").join(&agent);
         std::fs::create_dir_all(&dir).unwrap();
@@ -645,4 +645,47 @@ async fn sample_source_rechecked_before_issuance() {
     // Disabling the actual row after sample preparation must deny issuance.
     cron.set_enabled(&f.source.id, false).await.unwrap();
     assert!(lifecycle::validate_sample_source(f.home.path(), &grant).is_err());
+}
+
+#[tokio::test]
+async fn ledger_and_lifecycle_fences_use_the_real_approval_store() {
+    for core_fence in [false, true] {
+        let f = Fixture::new(2).await;
+        let path = duduclaw_core::private_sqlite::approvals_db_path(f.home.path());
+        assert_eq!(path, crate::fs_safe::sqlite::database_path(f.home.path(), "approvals.db"));
+        assert!(path.is_file());
+        #[cfg(windows)]
+        assert!(!f.home.path().join("approvals.db").exists());
+        let conn = lease::open_ledger(f.home.path()).unwrap();
+        assert_eq!(store::get(&conn, "grant-1").unwrap().unwrap().state, State::Active);
+        drop(conn);
+        if core_fence {
+            duduclaw_core::employee_incarnation::deleted(f.home.path(), &f.agent).unwrap();
+        } else {
+            lifecycle::invalidate(f.home.path(), "agent", &f.agent, "regression fence").unwrap();
+        }
+        let conn = f.broker.store.conn.lock().await;
+        assert_eq!(store::get(&conn, "grant-1").unwrap().unwrap().state, State::Suspended);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_confirmed_gmail_recheck_does_not_require_a_standing_ledger() {
+    let broker = ApprovalBroker::new(std::sync::Arc::new(
+        crate::approval::ApprovalStore::open_in_memory().unwrap()));
+    let id = broker.request("assistant", "mcp_call", "Confirmed Gmail send",
+        json!({"name":"gmail_send_draft", "native_google_confirmation":true}), 300).await.unwrap();
+    {
+        let conn = broker.store.conn.lock().await;
+        conn.execute("UPDATE approvals SET status='invalidated', decided_by='owner:user', invalidated_reason=?1 WHERE id=?2",
+            rusqlite::params![format!("{}{}", crate::approval::action_grant::CONSUMED_PREFIX, uuid::Uuid::new_v4()),
+                id.as_str()]).unwrap();
+    }
+    assert!(broker.home_dir().is_none());
+    assert!(matcher::recheck_consumed(&broker, &id).await.unwrap().is_none());
+    // A standing marker must still require the durable ledger; the early
+    // return cannot become a fallback for unavailable standing authority.
+    broker.store.conn.lock().await.execute(
+        "UPDATE approvals SET decided_by='standing:grant-1' WHERE id=?1", [id.as_str()]).unwrap();
+    assert!(matcher::recheck_consumed(&broker, &id).await.is_err());
 }

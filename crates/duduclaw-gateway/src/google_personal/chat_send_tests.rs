@@ -83,7 +83,7 @@ async fn owner_decided_chat_consumed_once_and_rechecks_authority() {
         let _guards = register(&f, &turn).await;
         let (broker, id, grant) = card(&f, &turn).await;
         approve(&f.home, &broker, &id, &f.alice.id).await;
-        let conn = rusqlite::Connection::open(f.home.join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home)).unwrap();
         let rec = broker.get(&id).await.unwrap().unwrap();
         assert!(member_card::decided_by_member(&f.home, &conn, &rec));
         match change {

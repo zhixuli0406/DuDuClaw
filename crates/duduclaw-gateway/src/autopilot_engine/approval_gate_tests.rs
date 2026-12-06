@@ -108,7 +108,7 @@ impl Harness {
     }
 
     async fn only_dispatch(&self) -> crate::autopilot_store::AutopilotDispatchRow {
-        let conn = rusqlite::Connection::open(self.home.join("autopilot.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&self.home, "autopilot.db")).unwrap();
         let id: String = conn
             .query_row("SELECT dispatch_id FROM autopilot_approval_dispatch", [], |r| r.get(0))
             .unwrap();
@@ -129,7 +129,7 @@ impl Harness {
 
     /// Make a pending push due now (its backoff / lease ran out).
     fn make_push_due(&self, dispatch_id: &str) {
-        let conn = rusqlite::Connection::open(self.home.join("autopilot.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&self.home, "autopilot.db")).unwrap();
         conn.execute(
             "UPDATE autopilot_approval_dispatch SET notice_push_next_at = '2000-01-01T00:00:00+00:00'
              WHERE dispatch_id = ?1",
@@ -193,7 +193,7 @@ async fn department_containment_blocks_approval_resume_before_perform_action() {
         let h = Harness::new();
         h.insert_rule("r1", reproduced_action()).await;
         // Inject the legacy shape: typed writes now require a steps envelope.
-        rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap().execute(
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap().execute(
             "UPDATE autopilot_rules SET owner_department=?1 WHERE id='r1'", [department],
         ).unwrap();
         let rule = h.store.get_rule("r1").await.unwrap().unwrap();
@@ -318,7 +318,7 @@ async fn denied_or_expired_approvals_run_nothing() {
         let id = file_one(&h, &engine).await;
         if expire {
             // Push the card past its TTL; expiry is a denial.
-            let conn = rusqlite::Connection::open(h.home.join("approvals.db")).unwrap();
+            let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&h.home)).unwrap();
             conn.execute(
                 "UPDATE approvals SET created_at = '2000-01-01T00:00:00+00:00' WHERE id = ?1",
                 [id.as_str()],
@@ -437,7 +437,7 @@ async fn a_failed_approval_filing_blocks_the_action() {
     assert!(h.queued().await.is_empty());
     assert!(h.cards().await.is_empty());
     assert_eq!(h.results("r1").await, vec![gate::RESULT_APPROVAL_ERROR.to_string()]);
-    let conn = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap();
     let ledger_rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM autopilot_approval_dispatch", [], |r| r.get(0))
         .unwrap();
@@ -523,7 +523,7 @@ async fn an_approval_granted_while_the_gateway_was_down_runs_after_restart() {
 
 /// Move a decided card's `decided_at` by `offset` from now.
 fn set_decided_at(h: &Harness, id: &ApprovalId, offset: chrono::Duration) {
-    let conn = rusqlite::Connection::open(h.home.join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&h.home)).unwrap();
     conn.execute(
         "UPDATE approvals SET decided_at = ?1 WHERE id = ?2",
         rusqlite::params![(chrono::Utc::now() + offset).to_rfc3339(), id.as_str()],
@@ -613,7 +613,7 @@ async fn an_oversized_frozen_action_is_refused() {
     assert!(h.cards().await.is_empty(), "no card for an oversized action");
     assert!(h.queued().await.is_empty());
     assert_eq!(h.results("r1").await, vec![gate::RESULT_APPROVAL_ERROR.to_string()]);
-    let conn = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap();
     let rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM autopilot_approval_dispatch", [], |r| r.get(0))
         .unwrap();
@@ -644,7 +644,7 @@ async fn the_same_ingress_event_files_one_dispatch() {
     other.process_event(&event).await.unwrap();
 
     assert_eq!(h.cards().await.len(), 1, "one card for one event");
-    let conn = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap();
     let rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM autopilot_approval_dispatch", [], |r| r.get(0))
         .unwrap();
@@ -668,7 +668,7 @@ async fn a_rule_disabled_between_claim_and_execution_does_not_run() {
     let engine = h.engine(true);
     let id = file_one(&h, &engine).await;
     h.broker().decide(&id, true, "dashboard:admin").await.unwrap();
-    let path = h.home.join("autopilot.db");
+    let path = duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db");
     *engine.after_claim_hook.lock().unwrap() = Some(Box::new(move || {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute("UPDATE autopilot_rules SET enabled = 0 WHERE id = 'r1'", []).unwrap();
@@ -700,7 +700,7 @@ async fn rule_writes_wait_for_the_rule_fence() {
     .await;
     assert!(in_process.is_err(), "an in-process rule write waits for the fence");
 
-    let other = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+    let other = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap();
     other.busy_timeout(Duration::ZERO).unwrap();
     assert!(
         other.execute("UPDATE autopilot_rules SET enabled = 0 WHERE id = 'r1'", []).is_err(),
@@ -1049,7 +1049,7 @@ fn an_insecure_autopilot_db_is_refused() {
     std::fs::write(&target, b"").unwrap();
 
     let linked = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(&target, linked.path().join("autopilot.db")).unwrap();
+    std::os::unix::fs::symlink(&target, duduclaw_core::private_sqlite::private_db_path(linked.path(), "autopilot.db")).unwrap();
     let err = AutopilotStore::open(linked.path()).err().expect("symlinked database refused");
     assert!(err.contains("symlink"), "{err}");
 
@@ -1058,12 +1058,12 @@ fn an_insecure_autopilot_db_is_refused() {
     assert!(AutopilotStore::open(wal.path()).is_err(), "symlinked WAL refused");
 
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("autopilot.db")).unwrap();
+    std::fs::create_dir(duduclaw_core::private_sqlite::private_db_path(dir.path(), "autopilot.db")).unwrap();
     assert!(AutopilotStore::open(dir.path()).is_err(), "not a regular file");
 
     let fresh = tempfile::tempdir().unwrap();
     drop(AutopilotStore::open(fresh.path()).unwrap());
-    let mode = std::fs::metadata(fresh.path().join("autopilot.db")).unwrap().permissions().mode();
+    let mode = std::fs::metadata(duduclaw_core::private_sqlite::private_db_path(fresh.path(), "autopilot.db")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     for suffix in ["-wal", "-shm"] {
         let side = fresh.path().join(format!("autopilot.db{suffix}"));
@@ -1081,7 +1081,7 @@ async fn restart_between_ledger_row_and_approval_id_relinks_or_fails_closed() {
     let id = file_one(&h, &first).await;
     // Pretend the approval id was never recorded (crash right after filing).
     let row = h.only_dispatch().await;
-    let conn = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap();
     conn.execute(
         "UPDATE autopilot_approval_dispatch SET state = 'requesting', approval_id = NULL WHERE dispatch_id = ?1",
         [row.dispatch_id.as_str()],
@@ -1298,7 +1298,7 @@ async fn approved_single_action_scope_denied_under_fence() {
     let at = chrono::Utc::now();
     // Public writes require a steps envelope for departments. Inject the
     // legacy-shaped row directly to exercise the no-run execution seam.
-    rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db")).unwrap().execute(
         "UPDATE autopilot_rules SET owner_department='sales' WHERE id='r1'", []).unwrap();
     let rule = h.store.get_rule("r1").await.unwrap().unwrap();
     let frozen = gate::FrozenDispatch {

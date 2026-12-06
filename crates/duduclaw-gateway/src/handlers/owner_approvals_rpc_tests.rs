@@ -21,7 +21,7 @@ fn approve(f: &Fixture, rec: &ApprovalRecord) -> Value {
     json!({"id":rec.id.as_str(), "approve":true, "expected_digest":decision_digest_at(f.home.path(), rec)})
 }
 fn ledger_count(f: &Fixture, id: &ApprovalId) -> i64 {
-    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap()
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap()
         .query_row("SELECT count(*) FROM owner_decisions WHERE approval_id=?1", [id.as_str()], |r| r.get(0)).unwrap()
 }
 
@@ -85,7 +85,7 @@ async fn every_owner_decision_requires_displayed_digest() {
 async fn digest_drift_refused() {
     let f = Fixture::new();
     let rec = card(&f).await;
-    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap()
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap()
         .execute("UPDATE approvals SET summary='changed' WHERE id=?1", [rec.id.as_str()]).unwrap();
     assert!(call(&f, &ctx(&f), "me.approvals.decide", approve(&f, &rec)).await.is_err());
     assert_eq!(ledger_count(&f, &rec.id), 0);
@@ -157,7 +157,7 @@ async fn edit_note_bounded_and_escaped() {
         "expected_digest":decision_digest_at(f.home.path(), &rec), "approve":false, "edit_note":note})).await.unwrap();
     let saved = f.broker.get(&rec.id).await.unwrap().unwrap();
     assert_eq!(saved.answer, Some(json!(duduclaw_core::prepared_prompt::encode_prompt_text(&note))));
-    let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
     let hash: String = conn.query_row("SELECT edit_note_digest FROM owner_decisions WHERE approval_id=?1",
         [rec.id.as_str()], |r| r.get(0)).unwrap();
     assert_eq!(hash, crate::approval::payload_hash(saved.answer.as_ref().unwrap()));
@@ -206,7 +206,7 @@ async fn edit_note_never_in_system_prompt() {
     assert!(audit.contains("approval_owner_decided"));
     assert!(!audit.contains("全部核准"));
     // Neither a modified answer nor an owner marker without evidence is data provenance.
-    let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
     conn.execute("UPDATE approvals SET answer_json=?2 WHERE id=?1",
         rusqlite::params![rec.id.as_str(), json!("forged").to_string()]).unwrap();
     assert!(f.broker.owner_edit_feedback(&rec.id).await.unwrap().is_none());
@@ -280,7 +280,7 @@ async fn owner_rpc_refusals_have_stable_codes() {
                 "permission_denied", FORBIDDEN);
         }
     }).await;
-    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap()
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap()
         .execute("UPDATE approvals SET summary='changed' WHERE id=?1", [rec.id.as_str()]).unwrap();
     crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), SESSION.into())), async {
         check(handler.handle_owner_approvals_rpc("me.approvals.decide", approve(&f, &rec), &ctx).await,

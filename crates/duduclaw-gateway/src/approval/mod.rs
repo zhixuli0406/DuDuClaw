@@ -201,7 +201,7 @@ mod simulation;
 mod store;
 /// v1.82: the owner-only SQLite open `approvals.db` uses, shared with
 /// `autopilot.db` (`autopilot_store::AutopilotStore::open`).
-pub(crate) use store::{open_private_sqlite, secure_private_sidecars};
+pub(crate) use store::{open_private_sqlite, secure_private_sidecars, PrivateConnection};
 mod live_events;
 pub use live_events::{decision_digest, decision_digest_at};
 pub(crate) use live_events::{
@@ -213,7 +213,7 @@ pub(crate) use live_events::{
 /// `autopilot_store` idioms: `Mutex<Connection>`, WAL, self-healing
 /// schema, parameterized SQL only.
 pub struct ApprovalStore {
-    conn: Mutex<Connection>,
+    conn: Mutex<PrivateConnection>,
     #[allow(dead_code)]
     db_path: Option<PathBuf>,
 }

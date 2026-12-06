@@ -132,7 +132,12 @@ pub(super) async fn sweep_feature_off_with_sender(home: &Path, store: &ApprovalS
 pub(crate) async fn maintenance(home: &Path) {
     if !duduclaw_core::gateway_instance::held(home) { return; }
     let check_home = home.to_path_buf();
-    if !tokio::task::spawn_blocking(move || check_home.join("approvals.db").exists()).await.unwrap_or(false) { return; }
+    match tokio::task::spawn_blocking(move || duduclaw_core::private_sqlite::approval_store_status(&check_home).exists()).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return,
+        Ok(Err(error)) => { tracing::warn!(%error, "chat-admin approval store unavailable"); return; }
+        Err(error) => { tracing::warn!(%error, "chat-admin approval status worker failed"); return; }
+    }
     let Some(store) = open_store(home).await else { return; };
     expire_owner_edits_with_sender(home, &store, &Network::new(home)).await;
     // Owner confirmation is independent of the RM-143 feature switch.

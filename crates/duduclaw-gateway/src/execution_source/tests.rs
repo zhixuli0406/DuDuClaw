@@ -119,17 +119,17 @@ fn scheduled_binding_validates() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn private_handoff_binds_employee_work_and_survives_reopen() {
-    use std::os::unix::fs::PermissionsExt;
-    let home = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = crate::fs_safe::gateway_test_home();
     let source = cron(&cron_row()).unwrap();
     let work = json!({"prompt":"週報 🐾", "target":"source-bot"});
     assert!(load(home.path(), "queue", "missing", "source-bot", &work).is_none());
-    assert!(!home.path().join(STORE).exists());
+    assert!(!crate::fs_safe::sqlite::database_path(home.path(), STORE).exists());
     save(home.path(), "queue", "receipt", "source-bot", &work, &source).unwrap();
+    assert!(crate::fs_safe::sqlite::database_path(home.path(), STORE).is_file());
+    #[cfg(windows)]
+    assert!(!home.path().join(STORE).exists());
     assert_eq!(load(home.path(), "queue", "receipt", "source-bot", &work), Some(source.clone()));
     assert!(load(home.path(), "queue", "receipt", "other-bot", &work).is_none());
     assert!(load(home.path(), "queue", "receipt", "source-bot", &json!({"prompt":"forged"})).is_none());

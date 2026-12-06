@@ -251,7 +251,7 @@ async fn discovery_signed_agent_always_waits_for_manager_even_with_autonomy_full
 // Persist an actual broker-created record without invoking a channel notifier.
 fn persist_approval(home: &Path, record: &crate::approval::ApprovalRecord) {
     let _store = ApprovalStore::open(home).unwrap();
-    let conn = rusqlite::Connection::open(home.join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home)).unwrap();
     conn.execute("INSERT INTO approvals(id,agent_id,action_kind,summary,payload,status,created_at,decided_at,decided_by,ttl_seconds) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         rusqlite::params![record.id.as_str(),record.agent_id,record.action_kind,record.summary,
             record.payload.to_string(),record.status.as_str(),record.created_at,record.decided_at,record.decided_by,record.ttl_seconds]).unwrap();

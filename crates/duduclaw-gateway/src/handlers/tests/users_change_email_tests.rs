@@ -140,13 +140,14 @@ async fn owner_without_auto_login_needs_current_password() {
 
 #[tokio::test]
 async fn users_me_succeeds_when_org_people_count_db_is_unavailable() {
-    let f = fixture(false).await;
-    let users_db = f._home.path().join("users.db");
-    let unavailable_db = f._home.path().join("users.db.unavailable");
-    std::fs::rename(&users_db, &unavailable_db).unwrap();
+    let mut f = fixture(false).await;
+    // Keep the live UserDb available to users.me, but make the separate
+    // organization-count opener resolve a home without users.db. This also
+    // works on Windows, where a live connection prevents renaming the file.
+    f.handler.home_dir = f._home.path().join("unavailable-home");
+    std::fs::create_dir(&f.handler.home_dir).unwrap();
 
     let frame = f.handler.handle("users.me", json!({}), &f.owner).await;
-    std::fs::rename(&unavailable_db, &users_db).unwrap();
 
     let me = ok_payload(&frame);
     assert_eq!(me["org_people_count"], Value::Null);

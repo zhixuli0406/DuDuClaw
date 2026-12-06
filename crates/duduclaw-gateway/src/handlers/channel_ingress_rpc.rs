@@ -52,7 +52,15 @@ impl MethodHandler {
                             binding["request_id"].as_str(),
                             binding["context_hash"].as_str(),
                         ) {
-                            if self.home_dir.join("approvals.db").exists() {
+                            let approvals_present = match duduclaw_core::private_sqlite::approval_store_status(&self.home_dir).exists() {
+                                Ok(present) => present,
+                                Err(error) => {
+                                    tracing::warn!(%error, "channel ingress approval receipt unavailable");
+                                    result["decision_receipt_unavailable"] = json!(true);
+                                    false
+                                }
+                            };
+                            if approvals_present {
                                 if let Ok(broker) =
                                     crate::approval::ApprovalBroker::open(&self.home_dir)
                                 {
@@ -519,7 +527,7 @@ mod fresh_authority_tests {
             )
             .is_ok()
         );
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
         let mut fake = system.clone();
         fake.user_id = "claimed-admin".into();
         assert!(
@@ -530,7 +538,7 @@ mod fresh_authority_tests {
             )
             .is_err()
         );
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
         std::fs::write(home.path().join("users.db"), "corrupt").unwrap();
         assert!(
             crate::approval::require_current_dashboard_role_in_home(

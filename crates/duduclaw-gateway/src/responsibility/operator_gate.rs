@@ -540,7 +540,7 @@ mod tests {
         for n in 0..PUSH_CAP_PER_HOUR as i64 {
             file(&broker, "r1", n).await;
         }
-        let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         conn.execute("UPDATE approvals SET notify_channel = 'telegram'", [])
             .unwrap();
         let next = file(&broker, "r1", 99).await;

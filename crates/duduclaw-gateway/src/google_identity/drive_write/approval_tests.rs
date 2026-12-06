@@ -65,7 +65,7 @@ async fn pending(broker: &ApprovalBroker, kind: &str) -> ApprovalRecord {
     }).await.expect("confirmation created")
 }
 fn expire(f: &Fixture, id: &ApprovalId) {
-    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap().execute(
         "UPDATE approvals SET created_at=?1 WHERE id=?2",
         rusqlite::params![(chrono::Utc::now()-chrono::Duration::minutes(10)).to_rfc3339(), id.as_str()],
     ).unwrap();
@@ -81,7 +81,7 @@ async fn owner_decided_drive_consumed_once_and_rechecks_authority() {
         let confirmer = MemberConfirmer::new(f.home.path().into());
         let (broker, id, grant) = confirmer.request_member(&request(&f, &turn, ApprovalMode::Member)).await.unwrap();
         approve(f.home.path(), &broker, &id, &f.user).await;
-        let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
         let rec = broker.get(&id).await.unwrap().unwrap();
         assert!(member_card::decided_by_member(f.home.path(), &conn, &rec));
         match change {
@@ -148,7 +148,7 @@ async fn only_bound_member_decides_and_grant_is_single_use() {
     assert!(decision_service::decide(&env, &id, true, "", &Decider::Dashboard(context(&f, &admin.id))).await.is_err());
     broker.decide_bound_dashboard(&id, &context(&f, &f.user), true).await.unwrap();
     let rec = broker.get(&id).await.unwrap().unwrap();
-    assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap(), &rec));
+    assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap(), &rec));
     action_grant::verify_and_consume(&broker, &id, &grant).await.unwrap();
     assert!(action_grant::verify_and_consume(&broker, &id, &grant).await.is_err());
 }
@@ -163,7 +163,7 @@ async fn changed_arguments_and_expired_cards_refuse() {
     rec.payload["arguments"]["name"] = json!("changed.txt");
     assert!(!member_card::eligible(f.home.path(), &rec));
     // Persist the actual changed artifact: decision must refuse, not only display.
-    rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap().execute(
         "UPDATE approvals SET payload=?1 WHERE id=?2", rusqlite::params![rec.payload.to_string(), id.as_str()],
     ).unwrap();
     assert!(broker.decide_bound_dashboard(&id, &context(&f, &f.user), true).await.is_err());
@@ -216,7 +216,7 @@ async fn group_gets_only_notice_private_and_dashboard_get_escaped_card() {
             let mut stranger = ctx.clone(); stranger.principal_id = "999999999".into();
             assert!(broker.decide_bound(&id, &stranger, true).await.is_err());
             crate::approval::owner_confirm::consumer_test_support::approve(f.home.path(), &broker, &id, &f.user).await;
-            assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap(), &broker.get(&id).await.unwrap().unwrap()));
+            assert!(member_card::decided_by_member(f.home.path(), &rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap(), &broker.get(&id).await.unwrap().unwrap()));
         }
         assert_eq!(broker.get(&id).await.unwrap().unwrap().payload, original);
     }
@@ -279,7 +279,7 @@ async fn admin_chat_grant_requires_matching_ledger() {
         let grant = ActionGrant::build("bot", "drive_create_file", &payload);
         payload["action_grant"] = grant.to_json();
         let id = broker.request("bot", "mcp_call", "Admin confirmation", payload, 300).await.unwrap();
-        let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
         conn.execute("UPDATE approvals SET status='approved', decided_by=?1, decided_at=?2 WHERE id=?3",
             rusqlite::params![format!("chat-admin:{}:telegram:tap", admin.id), chrono::Utc::now().to_rfc3339(), id.as_str()]).unwrap();
         if matching {

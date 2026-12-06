@@ -203,19 +203,24 @@ fn select_nonrevoked_for_agent(conn: &Connection, agent_id: &str) -> Result<Vec<
 /// `ApprovalStore` / `CapabilityStore` idioms: `Mutex<Connection>`, WAL,
 /// `busy_timeout`, self-healing schema, parameterized SQL only.
 pub struct CapabilityGrantStore {
-    conn: Mutex<Connection>,
+    conn: Mutex<crate::approval::PrivateConnection>,
 }
 
 impl CapabilityGrantStore {
     /// Open (or create) the store at `<home>/approvals.db` (shared file, own
     /// table). Fail-closed: any open error propagates so callers can deny.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
+        #[cfg(not(windows))]
         let db_path = home_dir.join("approvals.db");
+        #[cfg(not(windows))]
         let conn =
             Connection::open(&db_path).map_err(|e| format!("open capability grant store: {e}"))?;
+        #[cfg(windows)]
+        let (conn, _) = crate::approval::open_private_sqlite(home_dir,
+            duduclaw_core::private_sqlite::APPROVALS_DB, "capability grant")?;
         init_schema(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(conn.into()),
         })
     }
 
@@ -224,7 +229,7 @@ impl CapabilityGrantStore {
         let conn = Connection::open_in_memory().map_err(|e| format!("open in-memory: {e}"))?;
         init_schema(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(conn.into()),
         })
     }
 
@@ -535,9 +540,14 @@ fn member_scoped_expansion(entry: &str) -> Vec<String> {
 /// (WAL → coexists with the async store). Returns `Err` on any store failure so
 /// the caller can fail closed.
 fn active_grant_tools_sync(home_dir: &Path, agent_id: &str) -> Result<HashSet<String>, String> {
+    #[cfg(not(windows))]
     let db_path = home_dir.join("approvals.db");
+    #[cfg(not(windows))]
     let conn = Connection::open(&db_path)
         .map_err(|e| format!("open capability grant store (sync): {e}"))?;
+    #[cfg(windows)]
+    let (conn, _) = crate::approval::open_private_sqlite(home_dir,
+        duduclaw_core::private_sqlite::APPROVALS_DB, "capability grant")?;
     // busy_timeout for the WAL-shared file; fail closed if it cannot be set.
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(|e| format!("set capability grant store busy timeout (sync): {e}"))?;
@@ -804,9 +814,10 @@ mod tests {
         .unwrap();
         // Make <home>/approvals.db a directory so open() fails.
         let home = dir.parent().unwrap();
-        let bad_db = home.join("approvals.db");
+        let bad_db = duduclaw_core::private_sqlite::approvals_db_path(home);
         // Only create the blocker if it doesn't already exist as a file.
         if !bad_db.exists() {
+            crate::fs_safe::sqlite::ensure_private_directory_for_tests(home);
             std::fs::create_dir_all(&bad_db).unwrap();
         }
         let disallow = scoped_disallow_for_agent_dir(&dir);

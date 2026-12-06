@@ -483,7 +483,7 @@ async fn cached_approved_kickoff_expiry_matches_reopen_and_never_dispatches() {
             broker.get(&id).await.unwrap().unwrap().status,
             ApprovalStatus::Approved
         );
-        let conn = rusqlite::Connection::open(dir.path().join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(dir.path())).unwrap();
         conn.execute(
             "UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",
             rusqlite::params![id.as_str()],

@@ -815,7 +815,7 @@ mod tests {
             std::fs::write(home.path().join("config.toml"), format!("[security]\negress_guard='off'\nrecipient_guard='{mode}'\n")).unwrap();
             assert!(gate.check_call_with_taint("unknown_send", &json!({"to":"line:visitor"}),
                 crate::egress_guard::Taint { tainted: false, sources: vec![], connector_refs: Vec::new(), dropped_connector_refs: 0, turn_started_at: None }).await.unwrap().is_none());
-            assert!(!home.path().join("approvals.db").exists());
+            assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
             assert_eq!(home.path().join("tool_calls.jsonl").exists(), mode == "shadow");
         }
         let audit = std::fs::read_to_string(home.path().join("tool_calls.jsonl")).unwrap();

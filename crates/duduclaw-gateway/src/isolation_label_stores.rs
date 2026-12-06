@@ -330,7 +330,7 @@ pub(crate) fn isolated_process_write_gate(file: Option<&Path>, namespace: &str) 
 /// unknown file refuses).
 pub(crate) fn check_label_writable_at(db: &Connection, label: &str) -> Result<(), String> {
     if !protected_active() { return Ok(()); }
-    let home = db.path().filter(|path| !path.is_empty()).and_then(|path| Path::new(path).parent())
+    let home = db.path().filter(|path| !path.is_empty()).and_then(|path| duduclaw_core::private_sqlite::database_home(Path::new(path)))
         .ok_or_else(|| GateRefusal::Unavailable.message().to_owned())?;
     check_label_writable(home, label).map_err(|refusal| refusal.message().to_owned())
 }

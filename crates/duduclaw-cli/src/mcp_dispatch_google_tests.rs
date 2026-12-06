@@ -94,7 +94,8 @@ async fn dedicated_google_runs_denied_allowlist_action_policy_and_task_grant_gat
 #[tokio::test]
 async fn dedicated_google_cannot_skip_actionguard_approval_when_broker_is_unavailable() {
     let home = fixture("[capabilities]\napproval_required_tools=['gmail_search']");
-    std::fs::create_dir(home.path().join("approvals.db")).unwrap();
+    // A directory where the approval ledger should be makes the broker unavailable (on Windows the unprotected secure-db parent is refused too).
+    std::fs::create_dir_all(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     let dispatcher = dispatcher(home.path()).await;
     let call = authenticate_with_key_call(KEY, home.path()).unwrap();
     let principal = call.principal().clone();
@@ -794,7 +795,8 @@ async fn drive_write_approval_failure_after_prepare_never_executes() {
     let home = drive_write_fixture(true, false, "oauth",
         "[capabilities]\nallowed_tools=['mcp__duduclaw__*']\napproval_required_tools=['drive_create_file']");
     // An unavailable approval store must fail closed after preparation.
-    std::fs::create_dir(home.path().join("approvals.db")).unwrap();
+    // A directory where the approval ledger should be makes the broker unavailable (on Windows the unprotected secure-db parent is refused too).
+    std::fs::create_dir_all(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = requests.clone();
     let _transport = crate::mcp::google_execute_test_transport::install(home.path(), Arc::new(move |wire| {

@@ -101,7 +101,7 @@ impl ApprovalStore {
     /// Invalidation delivery is best effort; approval persistence remains the
     /// authority, and clients retain a slow reconciliation poll.
     pub(super) async fn emit_lifecycle(&self, event: &str, rec: &ApprovalRecord, status: ApprovalStatus) {
-        let Some(home) = self.db_path.as_ref().and_then(|p| p.parent()) else { return };
+        let Some(home) = self.db_path.as_ref().and_then(|p| duduclaw_core::private_sqlite::database_home(p)) else { return };
         if status != ApprovalStatus::Pending {
             chat_admin::sync::spawn_owner_sync(home.to_path_buf(), rec.id.clone());
         }

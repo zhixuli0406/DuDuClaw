@@ -146,7 +146,7 @@ async fn personal_to_shared_delegation_needs_owner_approval() {
     broker.decide(&id, true, &format!("dashboard:{OWNER}")).await.unwrap();
     let old = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
     let older = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
-    rusqlite::Connection::open(home.join("approvals.db")).unwrap()
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home)).unwrap()
         .execute("UPDATE approvals SET created_at=?1, decided_at=?2 WHERE id=?3",
             rusqlite::params![older, old, id.as_str()]).unwrap();
     assert_eq!(admit(home, &late, &third).await, Err(DelegationError::OwnerApprovalPending));

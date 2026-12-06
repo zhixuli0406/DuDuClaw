@@ -111,7 +111,7 @@ allowed_tools = ["Read"]
         rusqlite::Connection::open(self.home.path().join("users.db")).unwrap().execute_batch(sql).unwrap();
     }
     fn approvals_sql(&self, sql: &str) {
-        rusqlite::Connection::open(self.home.path().join("approvals.db")).unwrap().execute_batch(sql).unwrap();
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(self.home.path())).unwrap().execute_batch(sql).unwrap();
     }
     async fn request(&self, agent: &str, value: Value) -> (u16, Value) {
         request(self.state.clone(), agent, value).await

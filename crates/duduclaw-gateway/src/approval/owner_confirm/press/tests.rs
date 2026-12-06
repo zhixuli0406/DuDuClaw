@@ -238,7 +238,7 @@ async fn receipt_rechecked_inside_decision_transaction() {
     let proof = super::super::eligible(f.f.home.path(), &f.row).unwrap()
         .for_channel_decision(&f.row, &f.receipt, true).unwrap();
     receipts::retire_owner(&f.f.broker.store, &f.receipt.card_id).await.unwrap();
-    let mut conn = rusqlite::Connection::open(f.f.home.path().join("approvals.db")).unwrap();
+    let mut conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.f.home.path())).unwrap();
     let tx = conn.transaction().unwrap();
     assert!(super::super::ledger::validate_in_transaction(f.f.home.path(), &tx, &f.row, &proof, true).is_err());
     drop(tx);

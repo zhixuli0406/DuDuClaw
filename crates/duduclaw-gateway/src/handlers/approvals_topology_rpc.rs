@@ -536,7 +536,7 @@ mod live_event_tests {
         let id = broker.request("sales", "mcp_call", "purchase", json!({
             "action_grant": {"effect": "purchase"}, "args": {"amount": 123}
         }), 300).await.unwrap();
-        rusqlite::Connection::open(f.home.join("approvals.db")).unwrap().execute(
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home)).unwrap().execute(
             "UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1", [id.as_str()],
         ).unwrap();
         let rec = broker.get(&id).await.unwrap().unwrap();
@@ -568,7 +568,7 @@ mod live_event_tests {
         let root = admin(&f);
         let broker = crate::approval::ApprovalBroker::open(&f.home).unwrap();
         let id = broker.request("sales", "responsibility_operator_change", "operator", json!({}), 300).await.unwrap();
-        rusqlite::Connection::open(f.home.join("approvals.db")).unwrap().execute(
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home)).unwrap().execute(
             "UPDATE approvals SET created_at='2000-01-01T00:00:00Z' WHERE id=?1", [id.as_str()],
         ).unwrap();
         let result = f.handler.handle_approvals_decide(
@@ -665,7 +665,7 @@ mod egress_payload_tests {
         let raw = json!({"nested":[{(token):token}], "plain":"visible"});
         let id = broker.request("sales", "dynamic_review_kind", "summary", json!({}), 300).await.unwrap();
         // Bypass the new writer to cover existing database rows.
-        rusqlite::Connection::open(f.home.join("approvals.db")).unwrap().execute(
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home)).unwrap().execute(
             "UPDATE approvals SET payload=?1, summary=?2 WHERE id=?3",
             rusqlite::params![raw.to_string(), token, id.as_str()]).unwrap();
         let record = broker.get(&id).await.unwrap().unwrap();
@@ -718,7 +718,7 @@ mod decided_list_tests {
         let newest = broker.request("sales", "mcp_call", "new", json!({}), 300).await.unwrap();
         let other = broker.request("sales", "bus_task", "other", json!({}), 300).await.unwrap();
         let pending = broker.request("sales", "mcp_call", "pending", json!({}), 300).await.unwrap();
-        let conn = rusqlite::Connection::open(f.home.join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.home)).unwrap();
         for (id, time, status) in [(&old, "2026-01-01T00:00:00Z", "denied"),
             (&newest, "2026-01-02T00:00:00Z", "expired"),
             (&other, "2026-01-03T00:00:00Z", "approved")] {

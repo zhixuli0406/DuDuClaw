@@ -228,7 +228,7 @@ mod tests {
                     .is_err()
             );
         }
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
 
     #[tokio::test]
@@ -246,7 +246,7 @@ mod tests {
             .await
             .is_err()
         );
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
 
     #[tokio::test]
@@ -393,7 +393,7 @@ mod tests {
             .await
             .is_err()
         );
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
 
     #[test]

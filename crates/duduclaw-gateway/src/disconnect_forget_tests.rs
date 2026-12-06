@@ -10,7 +10,7 @@ async fn t3_consumers_refuse_chat_admin() {
         seeded(home.path(), "alice", "private google must survive").await;
         super::engine(home.path()).unwrap().record_connector_disconnect("google:home").await.unwrap();
         let (id, approval) = create_batch(home.path(), "google:home", "Google").await.unwrap();
-        let conn = Connection::open(home.path().join("approvals.db")).unwrap();
+        let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         consumer_test_support::install(&conn, &approval, evidence);
         drop(conn);
         enqueue_approved(home.path(), &id).await.unwrap();
@@ -32,7 +32,7 @@ async fn t3_consumers_refuse_owner() {
         seeded(home.path(), "alice", "private google must survive").await;
         super::engine(home.path()).unwrap().record_connector_disconnect("google:home").await.unwrap();
         let (id, approval) = create_batch(home.path(), "google:home", "Google").await.unwrap();
-        let conn = Connection::open(home.path().join("approvals.db")).unwrap();
+        let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         consumer_test_support::install(&conn, &approval, evidence);
         drop(conn);
         enqueue_approved(home.path(), &id).await.unwrap();

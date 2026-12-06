@@ -27,7 +27,7 @@ fn dacl(file: &File) -> Vec<u8> {
     let mut security = null_mut();
     check(unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
         null_mut(), null_mut(), &mut acl, null_mut(), &mut security) }).unwrap();
-    let _security = LocalAllocation(security);
+    let _security = unsafe { LocalAllocation::from_raw(security) };
     assert!(!acl.is_null());
     unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), (*acl).AclSize as usize).to_vec() }
 }
@@ -43,7 +43,7 @@ fn add_inheritable_users_read(file: &File) {
     let mut security = null_mut();
     check(unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
         null_mut(), null_mut(), &mut acl, null_mut(), &mut security) }).unwrap();
-    let _security = LocalAllocation(security);
+    let _security = unsafe { LocalAllocation::from_raw(security) };
     let mut users = [0u32; 17];
     let mut size = std::mem::size_of_val(&users) as u32;
     assert_ne!(unsafe { CreateWellKnownSid(WinBuiltinUsersSid, null_mut(), users.as_mut_ptr().cast(), &mut size) }, 0);
@@ -56,7 +56,7 @@ fn add_inheritable_users_read(file: &File) {
     };
     let mut expanded = null_mut();
     check(unsafe { SetEntriesInAclW(1, &grant, acl, &mut expanded) }).unwrap();
-    let _expanded = LocalAllocation(expanded.cast());
+    let _expanded = unsafe { LocalAllocation::from_raw(expanded.cast()) };
     // SetSecurityInfo propagates this grant to existing unprotected children.
     check(unsafe { SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
         null_mut(), null_mut(), expanded, null_mut()) }).unwrap();
@@ -231,7 +231,7 @@ fn private_sqlite_refuses_extra_ace_without_repairing_it() {
     };
     let mut expanded = null_mut();
     check(unsafe { SetEntriesInAclW(1, &grant, acl, &mut expanded) }).unwrap();
-    let _expanded = LocalAllocation(expanded.cast());
+    let _expanded = unsafe { LocalAllocation::from_raw(expanded.cast()) };
     check(unsafe { SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT,
         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
         null_mut(), null_mut(), expanded, null_mut()) }).unwrap();
@@ -306,7 +306,7 @@ fn add_allow_ace_with_inheritance(file: &File, sid_kind: WELL_KNOWN_SID_TYPE, in
     let mut security = null_mut();
     check(unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
         null_mut(), null_mut(), &mut acl, null_mut(), &mut security) }).unwrap();
-    let _security = LocalAllocation(security);
+    let _security = unsafe { LocalAllocation::from_raw(security) };
     let mut sid = [0u32; 17];
     let mut size = std::mem::size_of_val(&sid) as u32;
     assert_ne!(unsafe { CreateWellKnownSid(sid_kind, null_mut(), sid.as_mut_ptr().cast(), &mut size) }, 0);
@@ -318,7 +318,7 @@ fn add_allow_ace_with_inheritance(file: &File, sid_kind: WELL_KNOWN_SID_TYPE, in
     };
     let mut expanded = null_mut();
     check(unsafe { SetEntriesInAclW(1, &grant, acl, &mut expanded) }).unwrap();
-    let _expanded = LocalAllocation(expanded.cast());
+    let _expanded = unsafe { LocalAllocation::from_raw(expanded.cast()) };
     check(unsafe { SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
         null_mut(), null_mut(), expanded, null_mut()) }).unwrap();
 }
@@ -328,7 +328,7 @@ fn ace_records(file: &File) -> Vec<Vec<u8>> {
     let mut security = null_mut();
     check(unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
         null_mut(), null_mut(), &mut acl, null_mut(), &mut security) }).unwrap();
-    let _security = LocalAllocation(security);
+    let _security = unsafe { LocalAllocation::from_raw(security) };
     assert!(!acl.is_null());
     (0..unsafe { (*acl).AceCount }).map(|index| {
         let mut raw = null_mut();
@@ -609,4 +609,225 @@ fn existing_sqlite_confirmation_store_retains_connection_guard() {
     assert!(std::fs::remove_file(&path).is_err());
     drop(store);
     std::fs::rename(&path, home.path().join("moved.db")).unwrap();
+}
+
+#[test]
+fn approval_store_uses_shared_secure_path_and_keeps_pins() {
+    let home = home();
+    let path = duduclaw_core::private_sqlite::approvals_db_path(home.path());
+    assert_eq!(path, super::super::database_path(home.path(), "approvals.db"));
+    let broker = crate::approval::ApprovalBroker::open(home.path()).unwrap();
+    assert_eq!(broker.home_dir().as_deref(), Some(home.path()));
+    assert!(path.is_file());
+    assert!(!home.path().join("approvals.db").exists());
+    assert!(std::fs::rename(&path, home.path().join("moved.db")).is_err());
+    assert!(std::fs::rename(path.parent().unwrap(), home.path().join("moved-private")).is_err());
+    let ledger = super::super::open_existing(path.parent().unwrap(), "approvals.db",
+        super::super::Access::ReadWrite).unwrap();
+    assert!(ledger.query_row("SELECT count(*) FROM approvals", [], |row| row.get::<_, i64>(0)).is_ok());
+    drop(ledger);
+    drop(broker);
+    std::fs::rename(&path, home.path().join("moved.db")).unwrap();
+    let autopilot = crate::autopilot_store::AutopilotStore::open(home.path()).unwrap();
+    let path = super::super::database_path(home.path(), "autopilot.db");
+    assert!(path.is_file());
+    assert!(!home.path().join("autopilot.db").exists());
+    assert!(std::fs::remove_file(&path).is_err());
+    drop(autopilot);
+    std::fs::remove_file(&path).unwrap();
+}
+
+fn legacy_ledger(home: &Path, name: &str) {
+    let db = rusqlite::Connection::open(home.join(name)).unwrap();
+    db.execute_batch("PRAGMA journal_mode=PERSIST;
+        CREATE TABLE approvals(id TEXT PRIMARY KEY, status TEXT);
+        INSERT INTO approvals VALUES ('one', 'approved'), ('two', 'pending');
+        CREATE TABLE standing_send_grants(id TEXT PRIMARY KEY, state TEXT, agent_id TEXT, suspend_reason TEXT);
+        INSERT INTO standing_send_grants VALUES ('grant', 'active', 'alice', NULL);").unwrap();
+    drop(db);
+    // Present, empty sidecars exercise cleanup without requiring an active
+    // legacy writer (which migration deliberately refuses).
+    for suffix in ["-wal", "-shm"] { std::fs::write(home.join(format!("{name}{suffix}")), []).unwrap(); }
+}
+
+#[test]
+fn legacy_private_ledgers_migrate_rows_sidecars_and_reopen_idempotently() {
+    for name in ["approvals.db", "autopilot.db"] {
+        let home = home();
+        legacy_ledger(home.path(), name);
+        let user = token_information(TokenUser).unwrap();
+        let file = File::open(home.path().join(name)).unwrap();
+        assert!(!validate_legacy_security(&file, &user).unwrap().protected);
+        drop(file);
+        let (db, path) = crate::approval::open_private_sqlite(home.path(), name, "test").unwrap();
+        assert_eq!(path, super::super::database_path(home.path(), name));
+        assert_eq!(db.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(db.query_row("SELECT state FROM standing_send_grants", [], |r| r.get::<_, String>(0)).unwrap(), "active");
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            assert!(!home.path().join(format!("{name}{suffix}")).exists());
+        }
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        let (db, _) = crate::approval::open_private_sqlite(home.path(), name, "test").unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        drop(db);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}
+
+fn add_everyone_write(file: &File) {
+    let mut acl = null_mut();
+    let mut security = null_mut();
+    check(unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        null_mut(), null_mut(), &mut acl, null_mut(), &mut security) }).unwrap();
+    let _security = unsafe { LocalAllocation::from_raw(security) };
+    let mut sid = [0u32; 17];
+    let mut size = std::mem::size_of_val(&sid) as u32;
+    assert_ne!(unsafe { CreateWellKnownSid(WinWorldSid, null_mut(), sid.as_mut_ptr().cast(), &mut size) }, 0);
+    let grant = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_GENERIC_WRITE, grfAccessMode: GRANT_ACCESS, grfInheritance: 0,
+        Trustee: TRUSTEE_W { pMultipleTrustee: null_mut(), MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID, TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstrName: sid.as_mut_ptr().cast() },
+    };
+    let mut expanded = null_mut();
+    check(unsafe { SetEntriesInAclW(1, &grant, acl, &mut expanded) }).unwrap();
+    let _expanded = unsafe { LocalAllocation::from_raw(expanded.cast()) };
+    check(unsafe { SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        null_mut(), null_mut(), expanded, null_mut()) }).unwrap();
+}
+
+#[test]
+fn legacy_migration_refuses_hardlinks_reparse_points_and_foreign_writers() {
+    for name in ["approvals.db", "autopilot.db"] {
+        for attack in ["hardlink", "reparse", "write-ace"] {
+            let home = home();
+            let path = home.path().join(name);
+            if attack == "reparse" {
+                let target = home.path().join("outside");
+                std::fs::create_dir(&target).unwrap();
+                std::fs::write(target.join("untouched"), b"original").unwrap();
+                junction(&target, &path);
+            } else {
+                legacy_ledger(home.path(), name);
+                if attack == "hardlink" { std::fs::hard_link(&path, home.path().join("alias")).unwrap(); }
+                else {
+                    let file = OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&path).unwrap();
+                    add_everyone_write(&file);
+                }
+            }
+            let before = if attack == "reparse" { None } else { Some(std::fs::read(&path).unwrap()) };
+            let error = crate::approval::open_private_sqlite(home.path(), name, "test").unwrap_err();
+            assert!(error.contains("unsafe permissions") && error.contains("administrator"), "{error}");
+            assert!(!super::super::database_path(home.path(), name).exists());
+            if let Some(before) = before { assert_eq!(std::fs::read(&path).unwrap(), before); }
+            else {
+                assert_eq!(std::fs::read(path.join("untouched")).unwrap(), b"original");
+                std::fs::remove_dir(&path).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn corrupt_legacy_migration_keeps_source_and_removes_staging() {
+    let home = home();
+    let legacy = home.path().join("approvals.db");
+    std::fs::write(&legacy, b"not a SQLite database").unwrap();
+    assert!(crate::approval::open_private_sqlite(home.path(), "approvals.db", "approval").is_err());
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"not a SQLite database");
+    for name in ["approvals.db", "approvals.db.migrating"] {
+        assert!(!super::super::database_path(home.path(), name).exists());
+    }
+}
+
+#[test]
+fn failed_legacy_cleanup_keeps_originals_and_removes_verified_destination() {
+    let home = home();
+    legacy_ledger(home.path(), "approvals.db");
+    let originals: Vec<_> = ["", "-wal", "-shm", "-journal"].into_iter().map(|suffix| {
+        let path = home.path().join(format!("approvals.db{suffix}"));
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    }).collect();
+    let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+        .open(home.path().join("approvals.db")).unwrap();
+    assert!(crate::approval::open_private_sqlite(home.path(), "approvals.db", "approval").is_err());
+    for (path, bytes) in originals { assert_eq!(std::fs::read(path).unwrap(), bytes); }
+    for name in ["approvals.db", "approvals.db.migrating"] {
+        assert!(!super::super::database_path(home.path(), name).exists());
+    }
+    drop(held);
+    drop(crate::approval::open_private_sqlite(home.path(), "approvals.db", "approval").unwrap());
+}
+
+#[test]
+fn core_fence_only_skips_absence_and_refuses_tampered_ledger() {
+    let home = home();
+    assert!(duduclaw_core::private_sqlite::windows::open_approvals(home.path()).unwrap().is_none());
+    assert!(!super::super::private_exists(home.path(), "approvals.db").unwrap());
+    duduclaw_core::employee_incarnation::deleted(home.path(), "alice").unwrap();
+    legacy_ledger(home.path(), "approvals.db");
+    assert!(super::super::private_exists(home.path(), "approvals.db").is_err());
+    assert!(duduclaw_core::private_sqlite::windows::open_approvals(home.path()).is_err());
+    assert!(duduclaw_core::employee_incarnation::deleted(home.path(), "alice").is_err());
+    drop(crate::approval::open_private_sqlite(home.path(), "approvals.db", "approval").unwrap());
+    let path = duduclaw_core::private_sqlite::approvals_db_path(home.path());
+    let conn = duduclaw_core::private_sqlite::windows::open_approvals(home.path()).unwrap().unwrap();
+    assert!(std::fs::rename(&path, home.path().join("moved.db")).is_err());
+    assert!(std::fs::rename(path.parent().unwrap(), home.path().join("moved-secure-db")).is_err());
+    drop(conn);
+    duduclaw_core::employee_incarnation::deleted(home.path(), "alice").unwrap();
+    let conn = duduclaw_core::private_sqlite::windows::open_approvals(home.path()).unwrap().unwrap();
+    assert_eq!(conn.query_row("SELECT state FROM standing_send_grants", [], |r| r.get::<_, String>(0)).unwrap(), "suspended");
+    drop(conn);
+    std::fs::hard_link(&path, home.path().join("alias")).unwrap();
+    assert!(super::super::private_exists(home.path(), "approvals.db").is_err());
+    assert!(duduclaw_core::private_sqlite::windows::open_approvals(home.path()).is_err());
+    assert!(duduclaw_core::employee_incarnation::deleted(home.path(), "alice").is_err());
+    std::fs::remove_file(home.path().join("alias")).unwrap();
+    let file = OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&path).unwrap();
+    add_everyone_write(&file);
+    assert!(duduclaw_core::private_sqlite::windows::open_approvals(home.path()).is_err());
+    assert!(duduclaw_core::employee_incarnation::deleted(home.path(), "alice").is_err());
+}
+
+#[test]
+fn migration_child_process() {
+    let Some(home) = std::env::var_os("DUDUCLAW_TEST_MIGRATION_HOME") else { return; };
+    let (db, _) = crate::approval::open_private_sqlite(Path::new(&home), "approvals.db", "approval").unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn migration_serializes_gateway_and_mcp_processes() {
+    let home = home();
+    legacy_ledger(home.path(), "approvals.db");
+    let spawn = || std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "fs_safe::sqlite::windows::tests::migration_child_process", "--nocapture"])
+        .env("DUDUCLAW_TEST_MIGRATION_HOME", home.path()).spawn().unwrap();
+    let mut gateway = spawn();
+    let mut mcp = spawn();
+    assert!(gateway.wait().unwrap().success());
+    assert!(mcp.wait().unwrap().success());
+    assert!(!home.path().join("approvals.db").exists());
+    let db = open(home.path(), "approvals.db").unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn legacy_read_grants_are_allowed_but_do_not_reach_the_new_database() {
+    let home = home();
+    legacy_ledger(home.path(), "approvals.db");
+    let path = home.path().join("approvals.db");
+    let file = OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&path).unwrap();
+    add_allow_ace(&file, WinWorldSid);
+    drop(file);
+    let (db, path) = crate::approval::open_private_sqlite(home.path(), "approvals.db", "approval").unwrap();
+    let file = File::open(path).unwrap();
+    assert!(!has_everyone_allow(&file));
+    assert_eq!(db.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
 }

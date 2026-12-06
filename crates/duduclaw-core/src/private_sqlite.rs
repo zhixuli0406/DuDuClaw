@@ -34,6 +34,68 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
+/// Shared approval ledger basename.
+pub const APPROVALS_DB: &str = "approvals.db";
+
+/// Shared layout for the gateway approval store and lifecycle fences.
+/// Resolving this path does not replace the caller's secure open checks.
+pub fn approvals_db_path(home: &Path) -> PathBuf {
+    private_db_path(home, APPROVALS_DB)
+}
+
+/// Windows private database layout; Unix keeps the historical home root.
+pub const PRIVATE_DIRECTORY: &str = "secure-db";
+pub fn private_db_path(home: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    { home.join(PRIVATE_DIRECTORY).join(name) }
+    #[cfg(not(windows))]
+    { home.join(name) }
+}
+
+/// Recover the installation home from a live approval/autopilot ledger path.
+/// Other database kinds keep their historical parent-directory semantics.
+pub fn database_home(path: &Path) -> Option<&Path> {
+    let directory = path.parent()?;
+    #[cfg(windows)]
+    if matches!(path.file_name().and_then(|n| n.to_str()), Some("approvals.db" | "autopilot.db")) {
+        return (directory.file_name()? == PRIVATE_DIRECTORY).then(|| directory.parent()).flatten();
+    }
+    Some(directory)
+}
+
+#[cfg(windows)]
+#[path = "private_sqlite_windows.rs"]
+pub mod windows;
+
+/// Presence is an authority decision: Windows migration debris or an unsafe
+/// boundary is unavailable, never an empty ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreStatus { Absent, Present, Unavailable(String) }
+
+impl StoreStatus {
+    pub fn exists(self) -> Result<bool, String> {
+        match self {
+            Self::Absent => Ok(false), Self::Present => Ok(true),
+            Self::Unavailable(reason) => Err(reason),
+        }
+    }
+}
+
+pub fn approval_store_status(home: &Path) -> StoreStatus {
+    private_store_status(home, APPROVALS_DB)
+}
+
+pub fn private_store_status(home: &Path, name: &str) -> StoreStatus {
+    #[cfg(windows)]
+    { windows::store_status(home, name) }
+    #[cfg(not(windows))]
+    {
+        // Historical exists() semantics; callers with stricter Unix stat/try_exists
+        // rules keep those checks in their own non-Windows branches.
+        if private_db_path(home, name).exists() { StoreStatus::Present } else { StoreStatus::Absent }
+    }
+}
+
 /// How to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {

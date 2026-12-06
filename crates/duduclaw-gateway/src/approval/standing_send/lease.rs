@@ -26,8 +26,11 @@ impl SendLease {
 
 pub(crate) fn open_ledger(home: &Path) -> Result<Connection, String> {
     crate::approval::verify_live_io()?;
-    let path = sqlite::database_path(home, "approvals.db");
-    let conn = sqlite::open_existing(path.parent().ok_or("missing approvals directory")?, "approvals.db", Access::ReadWrite)?;
+    // Windows resolves to home/secure-db; open_existing takes that exact
+    // directory and retains its pinned ancestor/ACL and sidecar validation.
+    let path = duduclaw_core::private_sqlite::approvals_db_path(home);
+    let conn = sqlite::open_existing(path.parent().ok_or("missing approvals directory")?,
+        duduclaw_core::private_sqlite::APPROVALS_DB, Access::ReadWrite)?;
     conn.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
     Ok(conn)
 }

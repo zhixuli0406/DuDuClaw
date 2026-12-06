@@ -105,7 +105,7 @@ Slack 的決定綁定 bot 自己已驗證的帳號，驗證要呼叫 `bots.info`
 
 Admin 可以用 `approvals.operations` 分頁查看帳本（`before_rowid`、`limit` 1–500），或傳入 `operation_id` 查單一操作。`approvals.resolve_uncertain` 要求操作 ID、目前的 fence、成功或失敗、實際回執與理由；它只收斂狀態，不會重新執行。儀表板上的決定是另一種管理權限，不能替通道使用者回答問題。`approvals.list` 只把綁定細節與答案回給有權決定該請求的人，並以當下角色判斷。
 
-在 Unix 上 `approvals.db` 以 0600 建立，既有檔與 WAL/SHM 也會收緊權限；資料庫或 sidecar 是符號連結時拒絕。這一版沒有自動清理帳本的排程。
+在 Unix 上 `approvals.db` 以 0600 建立，既有檔與 WAL/SHM 也會收緊權限；資料庫或 sidecar 是符號連結時拒絕。在 Windows 上（v1.87.0 起），`approvals.db` 與 `autopilot.db` 放在權限受保護的 `<home>\secure-db\` 資料夾，開啟前會檢查擁有者、存取權限、硬連結數與重新導向狀態。舊版留在 `<home>\approvals.db` 的資料庫會在第一次開啟時複製過去、驗證後刪除舊檔；舊檔權限不安全，或新舊兩份同時存在時，gateway 會拒絕開啟，請管理員修正權限或移除過期的那份。這一版沒有自動清理帳本的排程。
 
 操作的 `run_id` 由伺服器產生：持久化收件用已接受事件的 run ID（`run_origin_kind=ingress`），其他可信入口用電腦操作 session ID（`computer_session`）。
 

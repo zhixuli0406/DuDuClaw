@@ -26,7 +26,7 @@ async fn fixture() -> (Fixture, ApprovalId, Arc<GoogleChatState>) {
     let proof = f.proof(&id).await;
     // The expiry branch rewrites a receipted card before live identity checks.
     // No Google credential or network is needed for group/missing-ID refusal.
-    rusqlite::Connection::open(f.env.home.join("approvals.db")).unwrap().execute(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.env.home)).unwrap().execute(
         "UPDATE chat_admin_cards SET channel='googlechat', account='googlechat',
          principal='users/111', dm='spaces/DM1', message_id='spaces/DM1/messages/m1',
          valid_until='2000-01-01T00:00:00Z' WHERE card_id=?1", [&proof.card_id],
@@ -40,14 +40,14 @@ async fn fixture() -> (Fixture, ApprovalId, Arc<GoogleChatState>) {
 
 async fn assert_pending(f: &Fixture, id: &ApprovalId) {
     assert_eq!(f.status(id).await, ApprovalStatus::Pending);
-    let count: i64 = rusqlite::Connection::open(f.env.home.join("approvals.db")).unwrap().query_row(
+    let count: i64 = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.env.home)).unwrap().query_row(
         "SELECT count(*) FROM chat_admin_decisions WHERE approval_id=?1", [id.as_str()], |row| row.get(0),
     ).unwrap();
     assert_eq!(count, 0);
 }
 
 async fn receipt_status(f: &Fixture) -> String {
-    rusqlite::Connection::open(f.env.home.join("approvals.db")).unwrap().query_row(
+    rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(&f.env.home)).unwrap().query_row(
         "SELECT status FROM chat_admin_cards WHERE channel='googlechat' AND account='googlechat'
          AND dm='spaces/DM1' AND message_id='spaces/DM1/messages/m1'", [], |row| row.get(0),
     ).unwrap()

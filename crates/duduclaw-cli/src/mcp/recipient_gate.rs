@@ -313,7 +313,7 @@ mod tests {
         assert_eq!(record_decision(home.path(), "alice", "send_message", Decision::WouldAsk, "builtin-call"), None);
         let row: Value = serde_json::from_str(std::fs::read_to_string(home.path().join("tool_calls.jsonl")).unwrap().lines().next().unwrap()).unwrap();
         assert_eq!(row["recipient_guard"], "would_ask");
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
         let report = duduclaw_gateway::egress_shadow::report(home.path(), 7).unwrap();
         assert_eq!(report.total, 1);
         assert_eq!(report.by_kind[0].key, "recipient_would_ask");

@@ -5,7 +5,7 @@ use super::*;
 async fn existing_database_and_sidecars_are_private_and_symlinks_refused() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let home = fixture();
-    let path = home.path().join("approvals.db");
+    let path = duduclaw_core::private_sqlite::approvals_db_path(home.path());
     std::fs::write(&path, "").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let b = ApprovalBroker::open(home.path()).unwrap();
@@ -20,7 +20,7 @@ async fn existing_database_and_sidecars_are_private_and_symlinks_refused() {
     }
     drop(b);
     let linked = fixture();
-    symlink(&path, linked.path().join("approvals.db")).unwrap();
+    symlink(&path, duduclaw_core::private_sqlite::approvals_db_path(linked.path())).unwrap();
     assert!(ApprovalBroker::open(linked.path()).is_err());
 }
 #[tokio::test]
@@ -67,7 +67,7 @@ async fn begin_execution_waiting_for_sqlite_lock_cannot_cross_binding_ttl() {
         .claim_operation(&operation, &bound, "runner", 30)
         .await
         .unwrap();
-    let blocker = Connection::open(home.path().join("approvals.db")).unwrap();
+    let blocker = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(2300));

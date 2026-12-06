@@ -558,8 +558,18 @@ pub fn collect_approvals(
     approvals_db: &Path,
     sources: &DatasetSources,
 ) -> Result<Vec<ApprovalRecord>> {
+    #[cfg(not(windows))]
     let Some(conn) = open_ro(approvals_db)? else {
         return Ok(Vec::new());
+    };
+    #[cfg(windows)]
+    let conn = {
+        let home = duduclaw_core::private_sqlite::database_home(approvals_db)
+            .ok_or_else(|| io_err(approvals_db, std::io::Error::other("authority database is outside secure-db")))?;
+        if !duduclaw_core::private_sqlite::approval_store_status(home).exists()
+            .map_err(|e| io_err(approvals_db, std::io::Error::other(e)))? { return Ok(Vec::new()); }
+        crate::review_evidence::audience::readonly_db(approvals_db)
+            .map_err(|e| io_err(approvals_db, std::io::Error::other(e)))?
     };
     let mut stmt = conn
         .prepare(
@@ -866,7 +876,7 @@ pub(super) fn build_inner(
         Vec::new()
     };
     let approvals = if sources.include_approvals {
-        collect_approvals(&home.join("approvals.db"), &sources)?
+        collect_approvals(&duduclaw_core::private_sqlite::approvals_db_path(&home), &sources)?
     } else {
         Vec::new()
     };
@@ -1540,7 +1550,11 @@ mod tests {
     }
 
     fn seed_approvals(path: &Path) {
+        #[cfg(not(windows))]
         let c = Connection::open(path).unwrap();
+        #[cfg(windows)]
+        let c = crate::approval::open_private_sqlite(
+            duduclaw_core::private_sqlite::database_home(path).unwrap(), "approvals.db", "test").unwrap().0;
         c.execute_batch(
             "CREATE TABLE approvals (id TEXT PRIMARY KEY, agent_id TEXT, action_kind TEXT,
                  summary TEXT, payload TEXT, status TEXT, created_at TEXT, decided_at TEXT);
@@ -1557,7 +1571,7 @@ mod tests {
     #[test]
     fn collect_approvals_skips_pending_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("approvals.db");
+        let db = duduclaw_core::private_sqlite::approvals_db_path(dir.path());
         seed_approvals(&db);
         let out = collect_approvals(&db, &DatasetSources::default()).unwrap();
         assert_eq!(out.len(), 2);
@@ -1572,7 +1586,7 @@ mod tests {
         let home = home.path();
         seed_sessions(&home.join("sessions.db"));
         seed_tasks(&home.join("tasks.db"));
-        seed_approvals(&home.join("approvals.db"));
+        seed_approvals(&duduclaw_core::private_sqlite::approvals_db_path(home));
 
         let meta = create(home, "值班紀錄", "sharegpt").unwrap();
         let built = build_inner(

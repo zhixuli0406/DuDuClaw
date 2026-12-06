@@ -125,7 +125,7 @@ async fn an_expired_request_is_refused() {
         .await
         .unwrap();
     // Age the row past its TTL.
-    let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     conn.execute(
         "UPDATE approvals SET created_at = '2000-01-01T00:00:00+00:00'",
         [],

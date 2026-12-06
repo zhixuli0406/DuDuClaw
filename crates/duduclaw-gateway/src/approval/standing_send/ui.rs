@@ -10,7 +10,7 @@ fn label(value: Option<String>) -> Value {
 
 fn base_row(home: &Path, grant: &Grant) -> Result<Value, String> {
     let mut row = serde_json::to_value(grant).map_err(|e| e.to_string())?;
-    let db = crate::review_evidence::audience::readonly_db(&home.join("approvals.db"))?;
+    let db = crate::review_evidence::audience::readonly_db(&duduclaw_core::private_sqlite::approvals_db_path(&home))?;
     row["uses_today"] = matcher::day_bucket(home, chrono::Utc::now()).ok().and_then(|day|
         db.query_row("SELECT count(*) FROM standing_send_uses WHERE grant_id=?1 AND day_bucket=?2 AND outcome='authorized'",
             rusqlite::params![grant.grant_id, day.to_string()], |r| r.get::<_, u32>(0)).ok()).map_or(Value::Null, |n| json!(n));
@@ -33,7 +33,7 @@ pub(crate) fn row(home: &Path, grant: &Grant) -> Result<Value, String> {
             .and_then(|db| crate::cron_store::CronStore::row_in_transaction(&db, &grant.source_id).ok().flatten()).map(|r| r.name),
         super::SourceKind::AssignSchedule => crate::review_evidence::audience::readonly_db(&home.join("tasks.db")).ok()
             .and_then(|db| crate::task_store::TaskStore::schedule_in_connection(&db, &grant.source_id).ok().flatten()).map(|r| r.title),
-        super::SourceKind::AutopilotRule => crate::review_evidence::audience::readonly_db(&home.join("autopilot.db")).ok()
+        super::SourceKind::AutopilotRule => crate::review_evidence::audience::readonly_db(&duduclaw_core::private_sqlite::private_db_path(home, "autopilot.db")).ok()
             .and_then(|db| db.query_row(crate::autopilot_store::RULE_SELECT, [&grant.source_id], crate::autopilot_store::row_to_rule).ok()).map(|r| r.name),
     };
     row["source_name"] = label(source_name);

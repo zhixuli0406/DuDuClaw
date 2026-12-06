@@ -1304,7 +1304,7 @@ async fn capability_request_refuses_purchase_and_delete_without_an_approval() {
         assert_eq!(response["isError"], true, "{tool}");
         assert!(response.to_string().contains("不能申請常駐授權"));
     }
-    assert!(!home.path().join("approvals.db").exists());
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
 }
 
 #[cfg(test)]

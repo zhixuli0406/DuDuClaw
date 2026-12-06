@@ -2633,7 +2633,7 @@ async fn durable_confirmation_deny_then_new_request_can_execute_and_never_persis
     );
     mgr.action("alice", None, Some("yes"), &req).await.unwrap();
     assert_eq!(state.executed.lock().unwrap().len(), 1);
-    let conn = rusqlite::Connection::open(tmp.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(tmp.path())).unwrap();
     for table in ["approvals", "approval_operations"] {
         let col = if table == "approvals" {
             "payload"

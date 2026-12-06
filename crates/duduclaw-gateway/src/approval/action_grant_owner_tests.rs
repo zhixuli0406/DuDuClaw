@@ -23,7 +23,7 @@ async fn assert_google_chat_task_change_refused(sql: &str) {
     let tasks = rusqlite::Connection::open(f.home.path().join("tasks.db")).unwrap();
     assert_eq!(tasks.execute(sql, ["owner-chat-task"]).unwrap(), 1);
     let before = f.broker.get(&id).await.unwrap().unwrap();
-    let approvals = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+    let approvals = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
     // The owner's decision is still valid; task authority must independently
     // prevent consumption after a manager edits, reassigns or closes the task.
     assert!(crate::approval::owner_confirm::accepts(&approvals, &before));
@@ -82,7 +82,7 @@ async fn owner_decided_mail_consumed_once() {
     let rec = f.broker.get(&id).await.unwrap().unwrap();
     assert_eq!(rec.status, ApprovalStatus::Invalidated);
     assert!(rec.invalidated_reason.unwrap().strip_prefix(CONSUMED_PREFIX).is_some());
-    let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
     let linked: i64 = conn.query_row("SELECT count(*) FROM owner_decisions d JOIN approvals a ON a.id=d.approval_id
         WHERE a.id=?1 AND a.status='invalidated' AND d.user_id=?2 AND d.approve=1 AND a.decided_at=d.decided_at",
         params![id.as_str(), f.uid], |row| row.get(0)).unwrap();
@@ -96,7 +96,7 @@ async fn owner_prefix_without_ledger_refused() {
     for tool in ["mail_send", "gmail_send_draft", "odoo_message_send"] {
         for marker in [format!("owner:{}:web", f.uid), format!("owner:{}:web:extra", f.uid)] {
             let (id, grant) = f.request(tool).await;
-            let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+            let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
             conn.execute("UPDATE approvals SET status='approved',decided_by=?1,decided_at=?2 WHERE id=?3",
                 params![marker, chrono::Utc::now().to_rfc3339(), id.as_str()]).unwrap();
             assert_eq!(verify_and_consume(&f.broker, &id, &grant).await, Err(GrantRefusal::Mismatch));
@@ -112,7 +112,7 @@ async fn owner_consumption_rechecks_payload_ledger_expiry_and_revocation() {
         let f = Fixture::new();
         let (id, grant) = f.request("mail_send").await;
         approve(f.home.path(), &f.broker, &id, &f.uid).await;
-        let conn = rusqlite::Connection::open(f.home.path().join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
         let rec = f.broker.get(&id).await.unwrap().unwrap();
         match change {
             "arguments" | "grant" | "rebound" => {
@@ -142,7 +142,7 @@ async fn owner_consumption_rechecks_payload_ledger_expiry_and_revocation() {
             "policy" => { std::fs::write(f.home.path().join("config.toml"), "[approval.confirm_policy]\nmail_external='approver'\n").unwrap(); }
             "self_approval" => { std::fs::write(f.home.path().join("config.toml"), "[approval]\nforbid_self_approval=true\n").unwrap(); }
             "malformed_policy" => { std::fs::write(f.home.path().join("config.toml"), "[approval").unwrap(); }
-            "missing_users" => { std::fs::rename(f.home.path().join("users.db"), f.home.path().join("users.revoked.db")).unwrap(); }
+            "missing_users" => { drop(f.db); std::fs::rename(f.home.path().join("users.db"), f.home.path().join("users.revoked.db")).unwrap(); }
             "identity" => { f.db.bind_agent(&f.uid, "alice", duduclaw_auth::AccessLevel::Viewer).unwrap(); }
             "ledger" => { conn.execute("DELETE FROM owner_decisions WHERE approval_id=?1", [id.as_str()]).unwrap(); }
             "ledger_denied" => { conn.execute("UPDATE owner_decisions SET approve=0 WHERE approval_id=?1", [id.as_str()]).unwrap(); }

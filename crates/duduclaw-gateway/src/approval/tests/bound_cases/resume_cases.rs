@@ -133,7 +133,7 @@ async fn keyed_request_returns_the_same_card_and_refuses_a_changed_contract() {
         .unwrap();
     assert_eq!(first, again);
     assert!(uuid::Uuid::parse_str(first.as_str()).is_ok());
-    let count: i64 = rusqlite::Connection::open(home.path().join("approvals.db"))
+    let count: i64 = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path()))
         .unwrap()
         .query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))
         .unwrap();
@@ -196,7 +196,7 @@ async fn decided_card_and_operation_state_cannot_move_backwards_or_vanish() {
         .unwrap();
     b.decide_bound(&approved, &context(), true).await.unwrap();
     let op = b.prepare_operation(&approved, "step", None).await.unwrap();
-    let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     for status in ["pending", "approved"] {
         assert!(
             conn.execute(

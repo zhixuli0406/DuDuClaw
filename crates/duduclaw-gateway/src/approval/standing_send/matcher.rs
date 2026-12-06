@@ -252,7 +252,7 @@ pub(crate) fn accepts(conn: &Connection, rec: &ApprovalRecord) -> bool {
     fn check(conn: &Connection, rec: &ApprovalRecord) -> Result<(), String> {
         crate::approval::verify_live_io()?;
         if rec.status != ApprovalStatus::Approved { return Err("not approved".into()); }
-        let home = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(Path::parent).ok_or("no policy home")?;
+        let home = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(duduclaw_core::private_sqlite::database_home).ok_or("no policy home")?;
         super::lifecycle::refresh(conn, home)?;
         let now = Utc::now();
         let settings = settings(home, now)?;
@@ -311,13 +311,15 @@ fn consumed(rec: &ApprovalRecord) -> bool {
 /// Additional native fence immediately before the provider mutation, after
 /// its account/MIME refresh. It does not spend a second use.
 pub(crate) async fn recheck_consumed(broker: &ApprovalBroker, id: &ApprovalId) -> Result<Option<super::lease::SendLease>, String> {
+    // Ordinary confirmed sends do not use the standing ledger or its lease.
+    // Standing cards are still re-read under the lease and write transaction.
+    let rec = broker.get(id).await?.ok_or("card missing")?;
+    if !is_standing(&rec) { return Ok(None); }
     let home = broker.home_dir().ok_or("missing approval home")?;
     let id = id.clone();
     let authority = duduclaw_mcp_boundary::io_authority::capture();
     tokio::task::spawn_blocking(move || authority.run(|| {
         let mut conn = super::lease::open_ledger(&home)?;
-        let rec = crate::approval::store::record_in_connection(&conn, &id)?.ok_or("card missing")?;
-        if !is_standing(&rec) { return Ok(None); }
         let lease = super::lease::SendLease::acquire(&home)?;
         let tx = crate::approval::begin_live_write(&mut conn)?;
         let mut rec = crate::approval::store::record_in_connection(&tx, &id)?.ok_or("card missing")?;

@@ -120,8 +120,9 @@ fn scan_database(conn: &rusqlite::Connection, home: &Path, marker: &str) {
             }
         }
     }
+    let approvals = duduclaw_core::private_sqlite::approvals_db_path(home);
     for name in ["approvals.db", "approvals.db-wal", "approvals.db-shm"] {
-        let path = home.join(name);
+        let path = approvals.parent().unwrap().join(name);
         assert!(path.is_file(), "live SQLite medium must exist: {name}");
         clean(&std::fs::read(path).unwrap(), marker, name);
     }
@@ -194,7 +195,7 @@ async fn bt5_type_deny_approve_signed_routes_never_persist_plaintext_in_live_med
         // Keep a normal SQLite connection alive before writes; WAL/SHM must be
         // observed while live, rather than silently skipped after final close.
         let broker = crate::approval::ApprovalBroker::open(h).unwrap();
-        let conn = rusqlite::Connection::open(h.join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(h)).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL;
             PRAGMA wal_autocheckpoint=0;")
             .unwrap();
@@ -274,7 +275,7 @@ async fn bt5_type_deny_approve_signed_routes_never_persist_plaintext_in_live_med
         scan_database(&conn, h, &marker);
         drop(broker);
         drop(conn);
-        let reopened = rusqlite::Connection::open(h.join("approvals.db")).unwrap();
+        let reopened = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(h)).unwrap();
         // Reading a WAL database establishes its real sidecars again.
         reopened
             .execute_batch("PRAGMA journal_mode=WAL;

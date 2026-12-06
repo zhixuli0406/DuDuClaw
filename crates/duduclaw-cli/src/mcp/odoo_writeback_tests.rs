@@ -606,7 +606,7 @@ async fn engine_execute_and_sale_confirm_run_without_forced_approval() {
             assert_ne!(result["isError"], true, "{tool}: {result}");
         }).await;
     }
-    assert!(!home.path().join("approvals.db").exists());
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
 }
 
 #[tokio::test]

@@ -37,11 +37,20 @@ pub(crate) async fn scope_turn<F: std::future::Future>(
 /// Read without creating or migrating an unused approval store. Unreadable
 /// fences refuse dispatch; a later stale-queue retry can check again.
 pub(crate) async fn is_turn_cancelled(home: &Path, session: &str, turn: &str) -> Result<bool, String> {
-    let path = home.join("approvals.db");
+    let path = duduclaw_core::private_sqlite::approvals_db_path(home);
+    #[cfg(windows)]
+    let home = home.to_path_buf();
     let (session, turn) = (session.to_owned(), turn.to_owned());
     tokio::task::spawn_blocking(move || {
+        #[cfg(not(windows))]
         if !path.try_exists().map_err(|e| format!("check approval store: {e}"))? { return Ok(false); }
+        #[cfg(windows)]
+        if !crate::fs_safe::sqlite::private_exists(&home, duduclaw_core::private_sqlite::APPROVALS_DB)? { return Ok(false); }
+        #[cfg(not(windows))]
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open cancellation fence: {e}"))?;
+        #[cfg(windows)]
+        let conn = crate::review_evidence::audience::readonly_db(&path)
             .map_err(|e| format!("open cancellation fence: {e}"))?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
         conn.query_row(
@@ -735,20 +744,32 @@ mod tests {
     #[tokio::test]
     async fn webchat_cancel_quota_upgrades_legacy_tombstones_without_losing_fences() {
         let home = tempfile::tempdir().unwrap();
-        let conn = Connection::open(home.path().join("approvals.db")).unwrap();
+        crate::fs_safe::sqlite::ensure_private_directory_for_tests(home.path());
+        #[cfg(not(windows))]
+        let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
+        #[cfg(windows)]
+        let conn = crate::fs_safe::sqlite::open(home.path(), "approvals.db").unwrap();
         conn.execute_batch("CREATE TABLE cancelled_approval_turns (
             session_id TEXT NOT NULL, turn_id TEXT NOT NULL, cancelled_at TEXT NOT NULL,
             PRIMARY KEY(session_id,turn_id));
             INSERT INTO cancelled_approval_turns VALUES ('session','legacy',datetime('now'));").unwrap();
+        #[cfg(windows)]
+        drop(conn);
         let broker = ApprovalBroker::open(home.path()).unwrap();
         broker.check_webchat_turn_admission("user:alice").await.unwrap();
         broker.withdraw_turn_for_principal("session", "new", Some("user:alice")).await.unwrap();
+        #[cfg(windows)]
+        let conn = crate::fs_safe::sqlite::open_existing(
+            duduclaw_core::private_sqlite::approvals_db_path(home.path()).parent().unwrap(),
+            "approvals.db", crate::fs_safe::sqlite::Access::ReadOnly).unwrap();
         let principal: Option<String> = conn.query_row(
             "SELECT principal FROM cancelled_approval_turns WHERE turn_id='legacy'", [], |r| r.get(0)).unwrap();
         assert_eq!(principal, None);
         let principal: String = conn.query_row(
             "SELECT principal FROM cancelled_approval_turns WHERE turn_id='new'", [], |r| r.get(0)).unwrap();
         assert_eq!(principal, "user:alice");
+        #[cfg(windows)]
+        drop(conn);
         drop(broker);
         let reopened = ApprovalBroker::open(home.path()).unwrap();
         for turn in ["legacy", "new"] {

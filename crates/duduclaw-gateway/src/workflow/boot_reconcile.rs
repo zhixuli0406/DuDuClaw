@@ -461,7 +461,7 @@ mod tests {
     /// Closing a second connection while the broker is open drops its locks.
     fn insert_grants(home: &std::path::Path, records: &[ActivationRecord]) {
         drop(crate::approval::ApprovalBroker::open(home).unwrap());
-        let conn = rusqlite::Connection::open(home.join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home)).unwrap();
         for record in records.iter().filter(|record| record.grant.is_some()) {
             let spec = &record.request.spec;
             let grant = record.grant.as_ref().unwrap();
@@ -625,7 +625,7 @@ mod tests {
             "material-act-store-missing",
         )
         .await;
-        let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+        let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         conn.execute_batch(
             "ALTER TABLE workflow_revision_grants RENAME TO workflow_revision_grants_hidden;",
         )

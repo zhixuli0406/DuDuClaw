@@ -659,7 +659,7 @@ mod tests {
         std::fs::write(path, config).unwrap();
         let context = HostContext::new(home.path(), "alice", "sender@example.com".into()).unwrap();
         assert!(context.confirm("gmail_send_draft", &json!({}), &[]).await.is_err());
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
 
     #[test]
@@ -736,13 +736,13 @@ mod tests {
             json!({"attendees":vec![json!({"email":"a@example.com"}); MAX_CONFIRMATION_RECIPIENTS + 1]}),
             json!({"attachments":vec![json!({"filename":"a"}); MAX_CONFIRMATION_ATTACHMENTS + 1]})] {
             assert!(context.confirm("gmail_send_draft", &snapshot, &[]).await.is_err());
-            assert!(!home.path().join("approvals.db").exists());
+            assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
         }
         // Recipient guards duplicate targets in the final payload. Bound that
         // representation too, even when the original snapshot fits.
         let recipients = vec![format!("mail:{}@example.com", "x".repeat(200)); MAX_CONFIRMATION_RECIPIENTS];
         assert!(context.confirm("gmail_send_draft", &json!({}), &recipients).await.is_err());
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
     #[test]
     fn host_context_refuses_missing_incarnation_or_policy_changes() {
@@ -796,7 +796,7 @@ mod tests {
         std::fs::write(path, config).unwrap();
         let context = HostContext::new(home.path(), "alice", "sender@example.com".into()).unwrap();
         assert!(context.confirm("calendar_delete_event", &json!({}), &[]).await.is_err());
-        assert!(!home.path().join("approvals.db").exists());
+        assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
     }
     #[tokio::test]
     async fn owner_snapshot_card_is_bound_and_revocation_invalidates_approval() {

@@ -5,12 +5,12 @@ use chrono::Utc;
 
 const SESSION: &str = "00000000-0000-4000-8000-000000000025";
 struct Fixture {
-    home: tempfile::TempDir, db: std::sync::Arc<duduclaw_auth::UserDb>, owner: UserContext,
+    home: crate::fs_safe::GatewayTestHome, db: std::sync::Arc<duduclaw_auth::UserDb>, owner: UserContext,
     admin: UserContext, agent: String, broker: ApprovalBroker, _turn: crate::turn_context::TurnGuard,
 }
 impl Fixture {
     async fn new() -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::fs_safe::gateway_test_home();
         let agent = format!("standing-rpc-{}", uuid::Uuid::new_v4().simple());
         let dir = home.path().join("agents").join(&agent);
         std::fs::create_dir_all(&dir).unwrap();

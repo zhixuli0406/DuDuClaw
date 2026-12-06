@@ -323,10 +323,10 @@ pub async fn assemble(
     } else {
         None
     };
-    let broker = if home.join("approvals.db").exists() {
-        crate::approval::ApprovalBroker::open(home).ok()
-    } else {
-        None
+    let broker = match duduclaw_core::private_sqlite::approval_store_status(home).exists() {
+        Ok(true) => crate::approval::ApprovalBroker::open(home).ok(),
+        Ok(false) => None,
+        Err(error) => { tracing::warn!(%error, "digest approval store unavailable"); None }
     };
     let telemetry = crate::cost_telemetry::get_telemetry();
     let since_day = since.format("%Y-%m-%d").to_string();

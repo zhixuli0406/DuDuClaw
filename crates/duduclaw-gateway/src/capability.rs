@@ -150,7 +150,7 @@ impl CapabilityGrant {
 
 /// SQLite persistence for capability grants + the closed-scope ledger.
 pub struct CapabilityStore {
-    conn: Mutex<Connection>,
+    conn: Mutex<crate::approval::PrivateConnection>,
     #[allow(dead_code)]
     db_path: Option<PathBuf>,
 }
@@ -159,12 +159,17 @@ impl CapabilityStore {
     /// Open (or create) the store at `<home>/approvals.db` (shared file with
     /// the approval store; separate tables).
     pub fn open(home_dir: &Path) -> Result<Self, String> {
+        #[cfg(not(windows))]
         let db_path = home_dir.join("approvals.db");
+        #[cfg(not(windows))]
         let conn = Connection::open(&db_path).map_err(|e| format!("open capability store: {e}"))?;
+        #[cfg(windows)]
+        let (conn, db_path) = crate::approval::open_private_sqlite(home_dir,
+            duduclaw_core::private_sqlite::APPROVALS_DB, "capability")?;
         Self::init_schema(&conn)?;
         info!(?db_path, "CapabilityStore initialized");
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(conn.into()),
             db_path: Some(db_path),
         })
     }
@@ -174,7 +179,7 @@ impl CapabilityStore {
         let conn = Connection::open_in_memory().map_err(|e| format!("open in-memory: {e}"))?;
         Self::init_schema(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(conn.into()),
             db_path: None,
         })
     }

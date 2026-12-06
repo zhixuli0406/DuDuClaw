@@ -278,12 +278,13 @@ async fn approval_resume_case(role: UserRole, kind: &str, external: bool, approv
         cleanup.unwrap();
         result
     });
-    assert_eq!(frame(&mut rx).await["type"], "RUN_STARTED");
-    assert_eq!(frame(&mut rx).await["type"], "STATE_SNAPSHOT");
-    assert_eq!(frame(&mut rx).await["type"], "MESSAGES_SNAPSHOT");
+    for expected in ["RUN_STARTED", "STATE_SNAPSHOT", "MESSAGES_SNAPSHOT"] {
+        let event = frame(&mut rx).await;
+        assert_eq!(event["type"], expected, "unexpected approval frame: {event}");
+    }
     let terminal = frame(&mut rx).await;
-    assert_eq!(terminal["outcome"]["type"], "interrupt");
-    assert_eq!(terminal["outcome"]["interrupts"][0]["id"], approval.as_str());
+    assert_eq!(terminal["outcome"]["type"], "interrupt", "unexpected approval frame: {terminal}");
+    assert_eq!(terminal["outcome"]["interrupts"][0]["id"], approval.as_str(), "unexpected approval frame: {terminal}");
     assert!(!terminal.to_string().contains("private args"));
     assert!(!terminal.to_string().contains("not-in-stream"));
     if let Some((admin, context, handler)) = dashboard {
@@ -301,13 +302,16 @@ async fn approval_resume_case(role: UserRole, kind: &str, external: bool, approv
     resume.resume = serde_json::from_value(json!([{"interruptId":approval.as_str(),"status":"resolved","payload":{"approved":approve}}])).unwrap();
     let (next, mut resumed) = f.connection(resume);
     incoming_tx.send(next).await.unwrap();
-    assert_eq!(frame(&mut resumed).await["type"], "RUN_STARTED");
+    let event = frame(&mut resumed).await;
+    assert_eq!(event["type"], "RUN_STARTED", "unexpected resume frame: {event}");
     let turn = tokio::time::timeout(Duration::from_secs(30), seam.entered.recv()).await.unwrap().unwrap();
     turn.release.send(()).unwrap();
-    assert_eq!(frame(&mut resumed).await["type"], "TEXT_MESSAGE_START");
-    assert_eq!(frame(&mut resumed).await["type"], "TEXT_MESSAGE_CONTENT");
-    assert_eq!(frame(&mut resumed).await["type"], "TEXT_MESSAGE_END");
-    assert_eq!(frame(&mut resumed).await["outcome"]["type"], "success");
+    for expected in ["TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END"] {
+        let event = frame(&mut resumed).await;
+        assert_eq!(event["type"], expected, "unexpected resume frame: {event}");
+    }
+    let terminal = frame(&mut resumed).await;
+    assert_eq!(terminal["outcome"]["type"], "success", "unexpected resume frame: {terminal}");
     assert!(worker.await.unwrap());
     assert_eq!(broker.get(&approval).await.unwrap().unwrap().status,
         if approve { crate::approval::ApprovalStatus::Approved } else { crate::approval::ApprovalStatus::Denied });

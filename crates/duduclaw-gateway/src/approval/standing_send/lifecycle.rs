@@ -77,7 +77,7 @@ fn employee_hash(home: &Path, agent: &str) -> Result<String, String> {
 /// readable, but without a seal they can never authorize mail. P25's creation
 /// path must provide a live owner/sample before calling the store.
 pub(super) fn seal(conn: &Connection, grant: &Grant) -> Result<(), String> {
-    let Some(home) = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(Path::parent) else { return Ok(()); };
+    let Some(home) = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(duduclaw_core::private_sqlite::database_home) else { return Ok(()); };
     let Some(db) = crate::decision_notify::open_user_db_read_only(home)? else { return Ok(()); };
     let user = db.get_user(&grant.owner_user_id)?.ok_or("standing owner missing")?;
     if user.status != duduclaw_auth::UserStatus::Active { return Err("standing owner inactive".into()); }
@@ -121,7 +121,8 @@ fn current_source(home: &Path, grant: &Grant) -> Result<crate::execution_source:
             crate::execution_source::assign_schedule(&row)
         }
         SourceKind::AutopilotRule => {
-            let db = open_existing(home, "autopilot.db", Access::ReadOnly)?;
+            let path = duduclaw_core::private_sqlite::private_db_path(home, "autopilot.db");
+            let db = open_existing(path.parent().ok_or("no autopilot directory")?, "autopilot.db", Access::ReadOnly)?;
             let row = db.query_row(crate::autopilot_store::RULE_SELECT, [&grant.source_id],
                 crate::autopilot_store::row_to_rule).optional().map_err(|e| e.to_string())?.ok_or("rule removed")?;
             if !row.enabled { return Err("rule disabled".into()); }
@@ -333,7 +334,10 @@ pub(crate) fn invalidate(home: &Path, field: &str, id: &str, reason: &str) -> Re
 
 fn invalidate_hold(home: &Path, field: &str, id: &str, reason: &str) -> Result<Option<super::lease::SendLease>, String> {
     crate::approval::verify_live_io()?;
-    if !crate::fs_safe::sqlite::database_path(home, "approvals.db").try_exists().map_err(|e| e.to_string())? { return Ok(None); }
+    #[cfg(not(windows))]
+    if !duduclaw_core::private_sqlite::approvals_db_path(home).try_exists().map_err(|e| e.to_string())? { return Ok(None); }
+    #[cfg(windows)]
+    if !crate::fs_safe::sqlite::private_exists(home, duduclaw_core::private_sqlite::APPROVALS_DB)? { return Ok(None); }
     let predicate = match field {
         "owner" => "owner_user_id=?1", "agent" => "agent_id=?1", "skill" => "skill_name=?1",
         "cron" => "source_kind='cron' AND source_id=?1",
@@ -372,7 +376,7 @@ fn invalidate_hold(home: &Path, field: &str, id: &str, reason: &str) -> Result<O
 
 /// Source stores use this before writing, including MCP and dashboard paths.
 pub(crate) fn invalidate_source(conn: &Connection, kind: &str, id: &str) -> Result<(), String> {
-    let Some(home) = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(Path::parent) else { return Ok(()); };
+    let Some(home) = conn.path().filter(|p| !p.is_empty()).map(Path::new).and_then(duduclaw_core::private_sqlite::database_home) else { return Ok(()); };
     invalidate(home, kind, id, "來源已修改、停用或移除")
 }
 

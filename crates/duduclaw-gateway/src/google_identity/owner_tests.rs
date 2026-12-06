@@ -28,7 +28,7 @@ async fn no_google_connection_refuses_before_owner_binding() {
         }
     }
     assert_eq!(probe.counts(), [0, 0]);
-    assert!(!f.home.path().join("approvals.db").exists());
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(f.home.path()).exists());
 }
 
 #[tokio::test]
@@ -53,7 +53,7 @@ async fn no_google_connection_member_chat_reports_not_connected() {
     assert_eq!(result["code"], "not_connected", "{result}");
     assert_eq!(result["message"], "負責人還沒連結 Google，請本人到「我的連線」按「連結我的 Google」。");
     assert_eq!(probe.counts(), [0, 0]);
-    assert!(!f.home.path().join("approvals.db").exists());
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(f.home.path()).exists());
 }
 
 #[tokio::test]

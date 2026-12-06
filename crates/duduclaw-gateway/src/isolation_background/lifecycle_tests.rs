@@ -277,7 +277,7 @@ fn background_legacy_receipt_requires_reapproval() {
     assert!(store::load(home, "cron", &value.id).is_err());
     // An approval decided for the old form never matches a receipt that
     // carries the new fields.
-    let conn = Connection::open(home.join("approvals.db")).unwrap();
+    let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home)).unwrap();
     conn.execute_batch("CREATE TABLE approvals(id TEXT,action_kind TEXT,agent_id TEXT,status TEXT,
         payload TEXT,decided_by TEXT,invalidated_reason TEXT,created_at TEXT,decided_at TEXT,ttl_seconds INTEGER);").unwrap();
     let mut authority = old.clone();

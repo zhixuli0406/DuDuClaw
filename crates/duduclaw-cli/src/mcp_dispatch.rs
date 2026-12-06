@@ -6098,7 +6098,10 @@ effect = "forbid"
             }
         }
         for file in ["approvals.db", "custom_skills.db", "tasks.db"] {
-            assert!(!tmp.path().join(file).exists(), "unexpected write: {file}");
+            let path = if file == duduclaw_core::private_sqlite::APPROVALS_DB {
+                duduclaw_core::private_sqlite::approvals_db_path(tmp.path())
+            } else { tmp.path().join(file) };
+            assert!(!path.exists(), "unexpected write: {file}");
         }
     }
 
@@ -6146,7 +6149,10 @@ effect = "forbid"
                 "{result}"
             );
             for file in ["approvals.db", "tasks.db", "bus_queue.jsonl"] {
-                assert!(!tmp.path().join(file).exists(), "created {file}");
+                let path = if file == duduclaw_core::private_sqlite::APPROVALS_DB {
+                    duduclaw_core::private_sqlite::approvals_db_path(tmp.path())
+                } else { tmp.path().join(file) };
+                assert!(!path.exists(), "created {file}");
             }
         }
     }

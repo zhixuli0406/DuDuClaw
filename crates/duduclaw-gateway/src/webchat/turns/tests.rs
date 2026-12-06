@@ -352,7 +352,8 @@ async fn queued_cancel_keeps_fifo_and_never_creates_session() {
     finish_cancel(home.path(), None, &sessions, "s", "bot", &queued,
         &TurnSink::new(tx, "s", None, "2"), cleanup).await;
     assert!(sessions.session_agent("s").await.unwrap().is_none());
-    let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    crate::fs_safe::sqlite::ensure_private_directory_for_tests(home.path());
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cancelled_approval_turns')", [], |r| r.get(0)).unwrap();
     assert!(!exists, "never-started cancellation must not even open the approval store");
     let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text") };
@@ -449,7 +450,7 @@ async fn persistent_cancel_quota_refuses_admission_but_inflight_cancel_still_fen
     let broker = crate::approval::ApprovalBroker::open(home.path()).unwrap();
     assert!(crate::approval::scope_turn("session", &ticket.id,
         broker.request("bot", "test", "late", serde_json::Value::Null, 600)).await.is_err());
-    let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM cancelled_approval_turns WHERE principal='user:alice'", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 101);
     conn.execute("UPDATE cancelled_approval_turns SET cancelled_at=datetime('now','-61 minutes')", []).unwrap();
@@ -460,7 +461,7 @@ async fn persistent_cancel_quota_refuses_admission_but_inflight_cancel_still_fen
 async fn tombstone_row_cap_never_refuses_new_turns() {
     let home = tempfile::tempdir().unwrap();
     let broker = crate::approval::ApprovalBroker::open(home.path()).unwrap();
-    let conn = rusqlite::Connection::open(home.path().join("approvals.db")).unwrap();
+    let conn = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
     conn.execute("WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<100000)
         INSERT INTO cancelled_approval_turns(session_id,turn_id,cancelled_at)
         SELECT 'old',CAST(n AS TEXT),datetime('now') FROM ids", []).unwrap();

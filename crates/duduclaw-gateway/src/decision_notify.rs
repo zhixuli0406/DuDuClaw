@@ -1929,7 +1929,7 @@ pub(crate) mod native_loop_fixture {
         mode: &str,
     ) {
         if mode == "binding" {
-            let db = rusqlite::Connection::open(fixture.home.path().join("approvals.db")).unwrap();
+            let db = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(fixture.home.path())).unwrap();
             db.execute("UPDATE approvals SET binding_json='{'", [])
                 .unwrap();
             return;
@@ -1976,7 +1976,7 @@ pub(crate) mod native_loop_fixture {
     ) {
         use crate::approval::*;
         let broker = ApprovalBroker::open(fixture.home.path()).unwrap();
-        let raw = rusqlite::Connection::open(fixture.home.path().join("approvals.db")).unwrap();
+        let raw = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(fixture.home.path())).unwrap();
         let status: String = raw
             .query_row(
                 "SELECT status FROM approvals WHERE id=?1",

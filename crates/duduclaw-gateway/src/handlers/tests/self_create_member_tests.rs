@@ -5,12 +5,12 @@ use super::super::self_create_member_rpc::{METHODS, protected_mode_response};
 use std::collections::BTreeMap;
 
 struct Fixture {
-    home: tempfile::TempDir, h: MethodHandler, db: Arc<UserDb>, ctx: UserContext,
+    home: crate::fs_safe::GatewayTestHome, h: MethodHandler, db: Arc<UserDb>, ctx: UserContext,
     template: company::CompanyTemplate,
 }
 
 async fn fixture() -> Fixture {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::fs_safe::gateway_test_home();
     std::fs::write(home.path().join("config.toml"), "[member_self_create]\nenabled=true\n").unwrap();
     std::fs::create_dir(home.path().join("agents")).unwrap();
     let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
@@ -302,9 +302,10 @@ async fn self_create_delete_standing_send_failure_runs_every_cleanup_and_fences_
                 &agent, &seat, || std::fs::write(&profile, toml::to_string(&table).unwrap()).map_err(|e| e.to_string()),
                 || panic!("deletion should commit")).unwrap();
         }
-        let approvals = f.home.path().join("approvals.db");
+        let approvals = duduclaw_core::private_sqlite::approvals_db_path(f.home.path());
         let journal = crate::fs_safe::sqlite::database_path(f.home.path(), "standing_send_lifecycle.db");
         if failure == "corrupt_approvals" {
+            crate::fs_safe::sqlite::ensure_private_directory_for_tests(f.home.path());
             std::fs::write(&approvals, "corrupt approval ledger").unwrap();
             duduclaw_core::platform::set_owner_only(&approvals).unwrap();
         } else {
@@ -318,6 +319,10 @@ async fn self_create_delete_standing_send_failure_runs_every_cleanup_and_fences_
                  '{\"to\":[\"recipient@test.invalid\"],\"cc\":[],\"bcc\":[]}', 'exact','subject',1,'sample',
                  '2026-12-01T00:00:00Z','2026-12-31T00:00:00Z','active','revision')",
                 rusqlite::params![f.ctx.user_id, agent]).unwrap();
+            // Create the protected parent through the real opener before
+            // replacing the journal with an unreadable directory on Windows.
+            crate::approval::standing_send::lifecycle::ensure_journal_for_tests(f.home.path()).unwrap();
+            std::fs::remove_file(&journal).unwrap();
             std::fs::create_dir(&journal).unwrap();
         }
         let params = json!({"agent_name":agent,"confirm":true});
