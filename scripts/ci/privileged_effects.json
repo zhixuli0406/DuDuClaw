@@ -7074,6 +7074,22 @@
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
     },
     {
+      "symbol": "crates/duduclaw-gateway/src/fs_safe/sqlite_windows_migration_tests.rs::settled_status_and_secondary_opens_coexist_with_live_approval_store",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["side_effect"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped threads race store status checks and secondary SQLite opens against a live approval store."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/fs_safe/sqlite_windows_migration_tests.rs::status_does_not_wait_for_migration_lock",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["side_effect"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped threads query store status concurrently while a migration lock is held."
+    },
+    {
       "symbol": "crates/duduclaw-gateway/src/fs_safe/sqlite_windows_tests.rs::junction",
       "apis": {
         "command_constructor": 1,
@@ -7085,6 +7101,14 @@
       "identity": "test",
       "migration": "test_only",
       "rationale": "Test fixture or test helper; compiled/run only for regression verification, not a production employee execution entry point."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/fs_safe/sqlite_windows_tests.rs::migration_serializes_gateway_and_mcp_processes",
+      "apis": { "command_constructor": 1, "terminal_spawn": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only child processes race gateway and MCP migration of the same legacy approval database."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/fs_safe/sqlite.rs::tests::shared_range_locked_by_parent",
