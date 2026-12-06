@@ -628,7 +628,7 @@ mod tests {
         use duduclaw_migration::{confirmation::ConfirmationStore, contract::{ConfirmationCategory, ConfirmationStatus}};
         let source = tempfile::tempdir().unwrap();
         drop(ApprovalStore::open(source.path()).unwrap());
-        let conn = Connection::open(source.path().join("approvals.db")).unwrap();
+        let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(source.path())).unwrap();
         let user = "3f2afc12-4f13-4a28-8b7f-df31eadbb013";
         let id = uuid::Uuid::new_v4().to_string();
         let by = format!("chat-admin:{user}:telegram:totp");
@@ -672,7 +672,7 @@ mod tests {
             source_id:"old:approvals".into(), kind:duduclaw_import::SourceKind::AuthorityApprovalsSqlite,
             title:"approvals.db".into(), legacy_agent:None, has_wal:false, blob_handle:None };
         let extracted = duduclaw_import::authority::extract(&request,
-            std::fs::File::open(source.path().join("approvals.db")).unwrap(), None).unwrap();
+            std::fs::File::open(duduclaw_core::private_sqlite::approvals_db_path(source.path())).unwrap(), None).unwrap();
         let encoded = serde_json::to_string(&extracted).unwrap();
         assert!(!encoded.contains("execution_result"));
         assert!(!encoded.contains("SOURCE-EXECUTION-RESULT"));

@@ -165,12 +165,13 @@ struct CheckedStore {
     path: PathBuf,
     file: File,
     directories: Vec<File>,
-    _lock: crate::fs_lock::FileLockGuard,
+    _lock: Option<crate::fs_lock::FileLockGuard>,
 }
 
-// Shared by status and the lifecycle opener. Every decision is made under
-// the migration lock when secure-db exists; absent homes are never created.
-fn checked_store(home: &Path, name: &str, wait: std::time::Duration) -> io::Result<Option<CheckedStore>> {
+// Openers always supply a wait and retain the migration lock. Only the status
+// fallback uses None: it may report a validated, settled Present, never Absent.
+// It does not authorize a SQLite open; that still takes the lock and rechecks.
+fn checked_store(home: &Path, name: &str, wait: Option<std::time::Duration>) -> io::Result<Option<CheckedStore>> {
     if !matches!(name, "approvals.db" | "autopilot.db") { return Err(denied()); }
     let home = local_home(home)?;
     let Some(mut directories) = pin_directories(&home)? else { return Ok(None); };
@@ -184,20 +185,21 @@ fn checked_store(home: &Path, name: &str, wait: std::time::Duration) -> io::Resu
         Err(e) => return Err(e),
     };
     let user = token_information(TokenUser)?;
+    let has_private_directory = private.is_some();
     let lock = if let Some(private) = private {
         validate_entry(&private, true)?;
         validate_security(&private, &user, true)?;
         directories.push(private);
-        Some(migration_lock_within(directory_path, name, wait)?)
+        wait.map(|wait| migration_lock_within(directory_path, name, wait)).transpose()?
     } else { None };
     let legacy = present(&home.join(name))?;
-    let secure = lock.is_some() && present(&path)?;
+    let secure = has_private_directory && present(&path)?;
     if legacy && secure { return Err(split_state(name)); }
     if legacy { return Err(io::Error::other("legacy private database requires secure migration before this operation")); }
     for suffix in ["-wal", "-shm", "-journal"] {
         if present(&home.join(format!("{name}{suffix}")))? { return Err(denied()); }
     }
-    let Some(lock) = lock else { return Ok(None); };
+    if !has_private_directory { return Ok(None); }
     for suffix in [".migrating", ".migrating.verified", ".migrating.verified.next", ".migrating.source",
         ".migrating.identity", ".migrating.identity.next",
         ".migrating-wal", ".migrating-shm", ".migrating-journal",
@@ -216,11 +218,21 @@ fn checked_store(home: &Path, name: &str, wait: std::time::Duration) -> io::Resu
 
 pub fn store_status(home: &Path, name: &str) -> super::StoreStatus {
     // Status is also called on async workers: never wait for a migration.
-    match checked_store(home, name, std::time::Duration::ZERO) {
+    match checked_store(home, name, Some(std::time::Duration::ZERO)) {
         Ok(Some(_)) => super::StoreStatus::Present,
         Ok(None) => super::StoreStatus::Absent,
-        Err(error) if error.kind() == io::ErrorKind::TimedOut =>
-            super::StoreStatus::Unavailable("migration in progress".into()),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            // Ordinary reopens hold the migration lock too, including the
+            // detached card sync immediately after an AG-UI decision. Do not
+            // turn that benign overlap into a cancellation-fence denial.
+            // All path, ACL, legacy/debris and sidecar checks still apply.
+            // Missing state without the lock is NEVER proof of absence.
+            match checked_store(home, name, None) {
+                Ok(Some(_)) => super::StoreStatus::Present,
+                Ok(None) => super::StoreStatus::Unavailable("migration in progress".into()),
+                Err(error) => super::StoreStatus::Unavailable(error.to_string()),
+            }
+        }
         Err(error) => super::StoreStatus::Unavailable(error.to_string()),
     }
 }
@@ -228,14 +240,14 @@ pub fn store_status(home: &Path, name: &str) -> super::StoreStatus {
 /// Gateway existing-only readers share the same state check and keep its
 /// migration lock and pins until their own secure SQLite open finishes.
 pub fn with_existing_store<T>(home: &Path, name: &str, open: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let _store = checked_store(home, name, std::time::Duration::from_secs(30))?.ok_or_else(denied)?;
+    let _store = checked_store(home, name, Some(std::time::Duration::from_secs(30)))?.ok_or_else(denied)?;
     open()
 }
 
 /// Only verified absence returns None. Retain the migration lock through the
 /// SQLite open and both identity/sidecar checks.
 pub fn open_approvals(home: &Path) -> io::Result<Option<Connection>> {
-    let Some(store) = checked_store(home, super::APPROVALS_DB, std::time::Duration::from_secs(30))?
+    let Some(store) = checked_store(home, super::APPROVALS_DB, Some(std::time::Duration::from_secs(30)))?
         else { return Ok(None); };
     let user = token_information(TokenUser)?;
     let connection = rusqlite::Connection::open_with_flags(&store.path,

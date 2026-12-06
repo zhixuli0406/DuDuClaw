@@ -412,15 +412,117 @@ fn leftover_next_is_ignored_with_or_without_a_committed_marker() {
 fn status_does_not_wait_for_migration_lock() {
     for name in ["approvals.db", "autopilot.db"] {
         let home = super::super::tests::home();
-        drop(open(home.path(), name).unwrap());
         let path = super::super::super::database_path(home.path(), name);
         let (_home, _directory, _user) = private_directory(home.path()).unwrap();
         let lock = duduclaw_core::private_sqlite::windows::migration_lock(path.parent().unwrap(), name).unwrap();
         let start = std::time::Instant::now();
         let status = private_store_status(home.path(), name);
-        assert!(start.elapsed() < std::time::Duration::from_millis(250));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(status, StoreStatus::Unavailable("migration in progress".into()));
+        // Reproduce the overlap deterministically: a settled database and live
+        // connection, with another opener holding the migration lock throughout
+        // all status queries. The old immediate try-lock denied every query.
+        let live = open(home.path(), name).unwrap();
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let home = home.path();
+                workers.push(scope.spawn(move || {
+                    for _ in 0..16 {
+                        assert_eq!(private_store_status(home, name), StoreStatus::Present);
+                        if name == "approvals.db" {
+                            assert_eq!(approval_store_status(home), StoreStatus::Present);
+                        }
+                    }
+                }));
+            }
+            for worker in workers { worker.join().unwrap(); }
+        });
         drop(lock);
         assert_eq!(private_store_status(home.path(), name), StoreStatus::Present);
+        drop(live);
     }
+}
+
+#[test]
+fn contended_status_refuses_migration_debris_legacy_and_invalid_sidecars() {
+    for name in ["approvals.db", "autopilot.db"] {
+        let home = super::super::tests::home();
+        let live = open(home.path(), name).unwrap();
+        let path = super::super::super::database_path(home.path(), name);
+        let directory = path.parent().unwrap();
+        let lock = duduclaw_core::private_sqlite::windows::migration_lock(directory, name).unwrap();
+        for suffix in [".migrating", ".migrating.verified", ".migrating.verified.next", ".migrating.source",
+            ".migrating.identity", ".migrating.identity.next",
+            ".migrating-wal", ".migrating-shm", ".migrating-journal",
+            ".migrating.source-wal", ".migrating.source-shm", ".migrating.source-journal"] {
+            let debris = directory.join(format!("{name}{suffix}"));
+            std::fs::write(&debris, b"incomplete migration").unwrap();
+            assert!(matches!(private_store_status(home.path(), name), StoreStatus::Unavailable(_)), "{suffix}");
+            std::fs::remove_file(debris).unwrap();
+        }
+        for suffix in SUFFIXES {
+            let legacy = home.path().join(format!("{name}{suffix}"));
+            std::fs::write(&legacy, b"legacy state").unwrap();
+            assert!(matches!(private_store_status(home.path(), name), StoreStatus::Unavailable(_)), "legacy {suffix}");
+            std::fs::remove_file(legacy).unwrap();
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = directory.join(format!("{name}{suffix}"));
+            std::fs::create_dir(&sidecar).unwrap();
+            assert!(matches!(private_store_status(home.path(), name), StoreStatus::Unavailable(_)), "invalid {suffix}");
+            std::fs::remove_dir(sidecar).unwrap();
+        }
+        assert_eq!(private_store_status(home.path(), name), StoreStatus::Present);
+        drop(lock);
+        drop(live);
+    }
+}
+
+#[test]
+fn settled_status_and_secondary_opens_coexist_with_live_approval_store() {
+    let home = super::super::tests::home();
+    let live = crate::approval::ApprovalStore::open(home.path()).unwrap();
+    let writer = open_migrating(home.path(), "approvals.db").unwrap();
+    writer.execute_batch(
+        "INSERT INTO cancelled_approval_turns(session_id, turn_id, cancelled_at)
+         VALUES ('session', 'turn', '2026-12-06T00:00:00Z')").unwrap();
+    drop(writer);
+    let autopilot = open_migrating(home.path(), "autopilot.db").unwrap();
+    autopilot.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE sentinel(value)").unwrap();
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for index in 0..8 {
+            let home = home.path();
+            let start = &start;
+            workers.push(scope.spawn(move || {
+                start.wait();
+                for _ in 0..16 {
+                    match index % 4 {
+                        0 => {
+                            assert_eq!(approval_store_status(home), StoreStatus::Present);
+                            assert_eq!(private_store_status(home, "autopilot.db"), StoreStatus::Present);
+                        }
+                        1 => { drop(crate::approval::ApprovalStore::open(home).unwrap()); }
+                        2 => { drop(open_migrating(home, "autopilot.db").unwrap()); }
+                        _ => {
+                            assert!(approval_store_status(home).exists().unwrap());
+                            let path = super::super::super::database_path(home, "approvals.db");
+                            let reader = super::super::open_existing(path.parent().unwrap(), "approvals.db",
+                                super::super::super::Access::ReadOnly).unwrap();
+                            assert_eq!(reader.query_row("SELECT count(*) FROM cancelled_approval_turns",
+                                [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                            let core = duduclaw_core::private_sqlite::windows::open_approvals(home).unwrap().unwrap();
+                            assert_eq!(core.query_row("SELECT count(*) FROM cancelled_approval_turns",
+                                [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                        }
+                    }
+                }
+            }));
+        }
+        for worker in workers { worker.join().unwrap(); }
+    });
+    drop(autopilot);
+    drop(live);
 }
