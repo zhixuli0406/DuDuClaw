@@ -310,7 +310,9 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
     if !matches!(name, "approvals.db" | "autopilot.db") {
         return Err("unsupported private database migration".into());
     }
-    let run = || -> Result<Connection, String> {
+    // Diagnostic context only; migration decisions still use the pinned state.
+    let mut legacy_involved = false;
+    let mut run = || -> Result<Connection, String> {
         let (home, directory, user) = private_directory(home).map_err(|e| e.to_string())?;
         let private_path = super::super::database_path(&home, name);
         let _lock = duduclaw_core::private_sqlite::windows::migration_lock(
@@ -319,6 +321,7 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
         let legacy_directory = SafeDir::open_nofollow(&home, false).map_err(|e| e.to_string())?;
         let final_exists = directory.entry(name).map_err(|e| e.to_string())?.is_some();
         let legacy_exists = legacy_directory.entry(name).map_err(|e| e.to_string())?.is_some();
+        legacy_involved = legacy_exists;
         if final_exists && legacy_exists {
             return Err(duduclaw_core::private_sqlite::windows::split_state(name).to_string());
         }
@@ -331,7 +334,10 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
         }
         let mut recovery_pins = None;
         let verified = match read_marker(&directory, &marker, &user) {
-            Ok(value) => value,
+            Ok(value) => {
+                legacy_involved |= value.is_some();
+                value
+            }
             Err(error) if error.kind() == io::ErrorKind::InvalidData && legacy_exists && !final_exists => {
                 // The damaged marker cannot tell us whether a sidecar was
                 // deleted. Require the independent pre-deletion identity
@@ -347,9 +353,15 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
                 recovery_pins = Some(pins);
                 None
             }
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(format!(
-                "unparsable migration marker without intact legacy; administrator recovery required: {error}")),
-            Err(error) => return Err(error.to_string()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                legacy_involved = true;
+                return Err(format!(
+                    "unparsable migration marker without intact legacy; administrator recovery required: {error}"));
+            }
+            Err(error) => {
+                legacy_involved = true;
+                return Err(error.to_string());
+            }
         };
         if final_exists {
             if let Some(verified) = verified {
@@ -362,6 +374,7 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
             discard(&directory, name, &user).map_err(|e| e.to_string())?;
             for suffix in ["-wal", "-shm", "-journal"] {
                 if legacy_directory.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
+                    legacy_involved = true;
                     return Err("orphan legacy sidecar requires administrator recovery".into());
                 }
             }
@@ -393,6 +406,7 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
         if !legacy_exists {
             for suffix in ["-wal", "-shm", "-journal"] {
                 if legacy_directory.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
+                    legacy_involved = true;
                     return Err("orphan legacy sidecar requires administrator recovery".into());
                 }
             }
@@ -408,6 +422,7 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
                 ".migrating.source", ".migrating.source-wal", ".migrating.source-shm", ".migrating.source-journal",
                 ".migrating.identity", "-wal", "-shm", "-journal"] {
                 if directory.entry(&format!("{name}{suffix}")).map_err(|e| e.to_string())?.is_some() {
+                    legacy_involved = !matches!(suffix, "-wal" | "-shm" | "-journal");
                     return Err("unverified staging or sidecar without legacy database; administrator recovery required".into());
                 }
             }
@@ -469,7 +484,12 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
         // From this point every error retains the durable recovery commitment.
         publish(&home, &directory, &legacy_directory, name, &user)
     };
-    run().map_err(|e| failure(name, e))
+    run().map_err(|e| if legacy_involved {
+        failure(name, e)
+    } else {
+        format!("secure {name} database failed validation; administrator must check the permissions of {}: {e}",
+            home.join(PRIVATE_DIRECTORY).display())
+    })
 }
 
 #[cfg(test)]

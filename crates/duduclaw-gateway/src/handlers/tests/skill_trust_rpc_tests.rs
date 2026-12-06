@@ -453,7 +453,10 @@ async fn get_lists_trust_state_and_twenty_newest_auto_approvals() {
     payload(browser(&f, &f.admin, "skill_trust.pin", args()).await);
     let digest = "0".repeat(64);
     crate::fs_safe::sqlite::ensure_private_directory_for_tests(f.home.path());
+    #[cfg(not(windows))]
     let raw = rusqlite::Connection::open(duduclaw_core::private_sqlite::approvals_db_path(f.home.path())).unwrap();
+    #[cfg(windows)]
+    let raw = crate::fs_safe::sqlite::open(f.home.path(), "approvals.db").unwrap();
     let mut ids = Vec::new();
     for n in 0..23 {
         let id = approve(&f, &format!("pack-{n}"), json!([{"agent":"alice","name":"test","digest":digest}]), &policy()).await;

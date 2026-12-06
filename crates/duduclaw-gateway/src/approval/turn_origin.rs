@@ -745,20 +745,31 @@ mod tests {
     async fn webchat_cancel_quota_upgrades_legacy_tombstones_without_losing_fences() {
         let home = tempfile::tempdir().unwrap();
         crate::fs_safe::sqlite::ensure_private_directory_for_tests(home.path());
+        #[cfg(not(windows))]
         let conn = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
+        #[cfg(windows)]
+        let conn = crate::fs_safe::sqlite::open(home.path(), "approvals.db").unwrap();
         conn.execute_batch("CREATE TABLE cancelled_approval_turns (
             session_id TEXT NOT NULL, turn_id TEXT NOT NULL, cancelled_at TEXT NOT NULL,
             PRIMARY KEY(session_id,turn_id));
             INSERT INTO cancelled_approval_turns VALUES ('session','legacy',datetime('now'));").unwrap();
+        #[cfg(windows)]
+        drop(conn);
         let broker = ApprovalBroker::open(home.path()).unwrap();
         broker.check_webchat_turn_admission("user:alice").await.unwrap();
         broker.withdraw_turn_for_principal("session", "new", Some("user:alice")).await.unwrap();
+        #[cfg(windows)]
+        let conn = crate::fs_safe::sqlite::open_existing(
+            duduclaw_core::private_sqlite::approvals_db_path(home.path()).parent().unwrap(),
+            "approvals.db", crate::fs_safe::sqlite::Access::ReadOnly).unwrap();
         let principal: Option<String> = conn.query_row(
             "SELECT principal FROM cancelled_approval_turns WHERE turn_id='legacy'", [], |r| r.get(0)).unwrap();
         assert_eq!(principal, None);
         let principal: String = conn.query_row(
             "SELECT principal FROM cancelled_approval_turns WHERE turn_id='new'", [], |r| r.get(0)).unwrap();
         assert_eq!(principal, "user:alice");
+        #[cfg(windows)]
+        drop(conn);
         drop(broker);
         let reopened = ApprovalBroker::open(home.path()).unwrap();
         for turn in ["legacy", "new"] {
