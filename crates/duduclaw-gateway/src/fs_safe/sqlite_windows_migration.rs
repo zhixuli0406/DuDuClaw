@@ -488,7 +488,7 @@ fn open_migrating_with(home: &Path, name: &str, before_delete: impl FnOnce()) ->
         failure(name, e)
     } else {
         format!("secure {name} database failed validation; administrator must check the permissions of {}: {e}",
-            home.join(PRIVATE_DIRECTORY).display())
+            home.join(duduclaw_core::private_sqlite::PRIVATE_DIRECTORY).display())
     })
 }
 
