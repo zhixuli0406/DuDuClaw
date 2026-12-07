@@ -97,9 +97,15 @@ release job, and PyPI retains its separate Trusted Publisher OIDC permission.
 
 PR Rust CI runs only on Ubuntu. Main pushes, the daily 18:00 UTC schedule and
 manual CI runs cover Ubuntu, macOS and Windows. Ubuntu runs without partitioning;
-macOS runs workspace and gateway nextest in six parallel hash partitions; Windows
-runs both suites in three parallel hash partitions. Each OS runs doctests, OpenTelemetry, app-compat and edition-ceiling
-verification only in shard 1; required native Windows cases also run only there.
+two macOS build jobs compile the workspace and gateway nextest archives once, then
+six parallel hash partitions run both suites from those archives. macOS doctests,
+OpenTelemetry, app-compat and edition-ceiling verification run in the corresponding
+build job. Windows runs both suites in three parallel hash partitions. Ubuntu and
+Windows keep doctests, OpenTelemetry, app-compat and edition-ceiling verification
+in shard 1; required native Windows cases also run only there. For documentation
+and web-only changes, and for version-bump-only changes, the macOS shard jobs still
+run and conclude successfully while their test steps are skipped; version-bump
+checks run in the macOS build jobs.
 JUnit artifacts are named `nextest-<os>-shard<k>` (Ubuntu uses shard 1).
 Before any mutation, release preflight reads the remote main tip with `git ls-remote`
 and requires pre-bump HEAD to contain it. It queries the latest 100 `ci.yml` runs
@@ -109,11 +115,12 @@ run can be ignored only if a later run exists on a strictly newer main commit;
 a manual cancellation with no such successor blocks. Failures never fall back
 to older green runs. The selected run must be on remote main's tip or at most
 3 commits behind it, and no more than 36 hours old (including runs at the tip).
-All nine `Rust macos-latest (shard 1/6)` through `(shard 6/6)` and
+Both `Rust macos-latest (build workspace)` and `Rust macos-latest (build gateway)`,
+plus all nine `Rust macos-latest (shard 1/6)` through `(shard 6/6)` and
 `Rust windows-latest (shard 1/3)` through `(shard 3/3)` jobs must be present and successful;
 failed, cancelled, skipped or missing jobs block minor/major. A non-success run
-conclusion blocks even when all nine platform shards succeeded. The local `origin/main`
-tracking ref is not used as the remote-tip authority.
+conclusion blocks even when both macOS builds and all nine platform shards succeeded.
+The local `origin/main` tracking ref is not used as the remote-tip authority.
 Missing `gh`, authentication/query failures or absent coverage also block.
 Hotfix prints a warning and continues. `DUDUCLAW_RELEASE_IGNORE_PLATFORM_CI="reason"`
 explicitly overrides a minor/major block and the final summary records the reason.
