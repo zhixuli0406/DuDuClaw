@@ -240,11 +240,11 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertEqual(json.loads(expression[2]),
                                  [{"os": "ubuntu-latest", "shard": 1}] + [
                                      {"os": os_name, "shard": shard, "shards": shards}
-                                     for os_name, shards in (("macos-latest", 6), ("windows-latest", 3))
+                                     for os_name, shards in (("windows-latest", 3),)
                                      for shard in range(1, shards + 1)
                                  ])
         native_matrix = json.loads(expression[2])
-        for os_name, shards in (("macos-latest", 6), ("windows-latest", 3)):
+        for os_name, shards in (("windows-latest", 3),):
             with self.subTest(os=os_name):
                 entries = [entry for entry in native_matrix if entry["os"] == os_name]
                 self.assertEqual(len(entries), shards)
@@ -265,6 +265,128 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertNotIn("matrix.shard", step["if"])
                 self.assertNotIn("continue-on-error", step)
 
+    def test_macos_builds_archive_each_suite_once_with_native_checks(self):
+        full = "needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check'"
+        source_steps = {s.get("name"): s for s in self.jobs["rust"]["steps"] if "name" in s}
+        moved = {
+            "workspace": ["Verify edition ceiling in release artifacts with assertions",
+                          "Test cli with app-compat feature (OS-only surface)", "Test workspace doctests"],
+            "gateway": ["Check gateway with OpenTelemetry feature", "Test gateway doctests"],
+        }
+        for suite in ("workspace", "gateway"):
+            job_id = f"rust-macos-build-{suite}"
+            job = self.jobs[job_id]
+            with self.subTest(suite=suite):
+                self.assertEqual(job["needs"], "settle")
+                self.assertEqual(job["if"], "${{ !cancelled() && github.event_name != 'pull_request' }}")
+                self.assertEqual(job["runs-on"], "macos-latest")
+                self.assertEqual(job["name"], f"Rust macos-latest (build {suite})")
+                self.assertEqual(job["timeout-minutes"], "360")
+                self.assertEqual(job["env"]["NEXTEST_PROFILE"], "ci-native")
+                self.assertNotIn("rust_mode", job["if"])
+                self.assertEqual(next(s for s in job["steps"] if s.get("name") ==
+                                      "Skip Rust for documentation and web-only changes")["if"],
+                                 "${{ needs.settle.outputs.rust_mode == 'skip' }}")
+                if suite == "gateway":
+                    self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
+                steps = job["steps"]
+                by_name = {s.get("name"): s for s in steps if "name" in s}
+                for prefix in ("actions/checkout@", "dtolnay/rust-toolchain@", "Swatinem/rust-cache@"):
+                    source = next(s for s in self.jobs["rust"]["steps"] if s.get("uses", "").startswith(prefix))
+                    actual = next(s for s in steps if s.get("uses", "").startswith(prefix))
+                    expected = json.loads(json.dumps(source).replace("ci-${{ matrix.os }}", "ci-macos-latest"))
+                    self.assertEqual(actual, expected)
+                for name in ("Install nextest", "Stub dashboard assets for compile",
+                             "Skip Rust for documentation and web-only changes"):
+                    self.assertEqual(by_name[name], source_steps[name])
+                if suite == "workspace":
+                    self.assertEqual(by_name["Check release version bump"], source_steps["Check release version bump"])
+                commands = self.commands(job_id)
+                archives = [c for c in commands if c[:3] == ["cargo", "nextest", "archive"]]
+                args = (["--workspace", "--exclude", "duduclaw-bridge", "--exclude", "duduclaw-dashboard",
+                         "--exclude", "duduclaw-gateway"] if suite == "workspace" else
+                        ["-p", "duduclaw-gateway", "--no-default-features"])
+                self.assertEqual(archives, [["cargo", "nextest", "archive", "--locked", *args,
+                                            "--archive-file", f"nextest-macos-{suite}.tar.zst"]])
+                self.assertFalse(any(c[:2] == ["cargo", "build"] for c in commands))
+                archive = by_name[f"Archive nextest {suite}"]
+                self.assertEqual(archive["if"], "${{ " + full + " }}")
+                upload = by_name[f"Upload nextest {suite} archive"]
+                self.assertEqual(upload["if"], archive["if"])
+                self.assertEqual(upload["uses"], source_steps["Upload nextest JUnit reports"]["uses"])
+                self.assertEqual(upload["with"], {
+                    "name": f"nextest-macos-{suite}", "path": f"nextest-macos-{suite}.tar.zst",
+                    "retention-days": "3", "compression-level": "0", "if-no-files-found": "error",
+                })
+                for name in moved[suite]:
+                    expected = dict(source_steps[name])
+                    expected["if"] = expected["if"].replace(" && (matrix.shard == 1)", "").replace(
+                        f"steps.nextest_{suite}", f"steps.archive_{suite}")
+                    self.assertEqual(by_name[name], expected)
+                self.assertNotIn("continue-on-error", job)
+                for step in steps:
+                    self.assertNotIn("continue-on-error", step)
+
+    def test_macos_shards_only_run_archives_after_both_successful_builds(self):
+        job = self.jobs["rust-macos"]
+        self.assertEqual(job["needs"], ["settle", "rust-macos-build-workspace", "rust-macos-build-gateway"])
+        self.assertEqual(job["if"], "${{ !cancelled() && github.event_name != 'pull_request' && "
+                         "needs.rust-macos-build-workspace.result == 'success' && "
+                         "needs.rust-macos-build-gateway.result == 'success' }}")
+        self.assertEqual(job["name"], "Rust macos-latest (shard ${{ matrix.shard }}/6)")
+        self.assertEqual(job["runs-on"], "macos-latest")
+        self.assertEqual(job["strategy"], {"fail-fast": "false", "matrix": {
+            "shard": ["1", "2", "3", "4", "5", "6"], "shards": ["6"],
+        }})
+        self.assertEqual(job["timeout-minutes"], "90")
+        self.assertEqual(job["env"], {"NEXTEST_PROFILE": "ci-native"})
+        steps = job["steps"]
+        full = "needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check'"
+        self.assertEqual(steps[0]["name"], "Skip Rust for documentation and web-only changes")
+        self.assertEqual(steps[0]["if"], "${{ needs.settle.outputs.rust_mode == 'skip' }}")
+        self.assertEqual(steps[1]["name"], "Skip Rust tests for version-bump-only changes")
+        self.assertEqual(steps[1]["if"], "${{ needs.settle.outputs.rust_mode == 'check' }}")
+        self.assertIn("build jobs ran cargo check", steps[1]["run"])
+        self.assertTrue(steps[2]["uses"].startswith("actions/checkout@"))
+        self.assertEqual(steps[2]["if"], "${{ " + full + " }}")
+        self.assertEqual(steps[3]["uses"], "dtolnay/rust-toolchain@stable")
+        self.assertEqual(steps[3]["if"], "${{ " + full + " }}")
+        self.assertEqual(steps[4]["with"], {"tool": "nextest@0.9.150"})
+        self.assertEqual(steps[4]["if"], "${{ " + full + " }}")
+        downloads = [s for s in steps if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertEqual([s["with"]["name"] for s in downloads], ["nextest-macos-workspace", "nextest-macos-gateway"])
+        for download in downloads:
+            self.assertRegex(download["uses"], r"@[a-f0-9]{40}$")
+            self.assertEqual(download["if"], "${{ " + full + " }}")
+        commands = self.commands("rust-macos")
+        self.assertEqual(len(commands), 2)
+        source_gateway = next(s for s in self.jobs["rust"]["steps"] if s.get("id") == "nextest_gateway")
+        for suite, command in zip(("workspace", "gateway"), commands):
+            expected = ["cargo", "nextest", "run", "--archive-file", f"nextest-macos-{suite}.tar.zst",
+                        "--workspace-remap", ".", "--extract-to", "$GITHUB_WORKSPACE", "--extract-overwrite",
+                        "--no-fail-fast", "--partition", "hash:/"]
+            if suite == "gateway":
+                expected += ["-E", shlex.split(source_gateway["run"])[shlex.split(source_gateway["run"]).index("-E") + 1]]
+            self.assertEqual(command, expected)
+            run = next(s for s in steps if s.get("id") == f"nextest_{suite}")
+            self.assertEqual(run["if"], "${{ " + full + " }}")
+            self.assertIn("hash:${{ matrix.shard }}/${{ matrix.shards }}", run["run"])
+            summary = steps[steps.index(run) + 1]
+            self.assertEqual(summary["if"], "${{ always() && " + full + " }}")
+            self.assertEqual(summary["run"], f'python3 scripts/ci_nextest_summary.py "target/nextest/$NEXTEST_PROFILE/junit.xml" "target/nextest/reports/{suite}.xml"')
+        upload = steps[-1]
+        self.assertEqual(upload["if"], "${{ always() && " + full + " }}")
+        self.assertEqual(upload["with"]["name"], "nextest-macos-latest-shard${{ matrix.shard }}")
+        self.assertEqual(upload["with"]["path"], "target/nextest/reports/*.xml")
+        for step in steps[2:]:
+            if step.get("name", "").startswith("Summarize") or step.get("name", "").startswith("Upload"):
+                self.assertEqual(step["if"], "${{ always() && " + full + " }}")
+            else:
+                self.assertEqual(step["if"], "${{ " + full + " }}")
+        for step in steps:
+            self.assertNotIn("continue-on-error", step)
+            self.assertNotIn("rust-cache@", step.get("uses", ""))
+
     def test_ci_and_tag_docker_cache_write_policy(self):
         rust_caches = [
             step
@@ -272,12 +394,12 @@ class CiWorkflowTests(unittest.TestCase):
             for step in job.get("steps", [])
             if step.get("uses", "").startswith("Swatinem/rust-cache@")
         ]
-        self.assertEqual(len(rust_caches), 2)
+        self.assertEqual(len(rust_caches), 4)
         self.assertEqual(rust_caches[0]["with"], {
             "shared-key": "ci-${{ matrix.os }}",
             "save-if": "${{ github.ref == 'refs/heads/main' }}",
         })
-        self.assertEqual(rust_caches[1]["with"], {
+        self.assertEqual(rust_caches[-1]["with"], {
             "shared-key": "ci-ubuntu-latest", "save-if": "false",
         })
 

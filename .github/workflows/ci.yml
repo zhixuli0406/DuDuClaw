@@ -71,8 +71,9 @@ jobs:
       matrix:
         # PRs keep the required Linux check; native platform coverage runs
         # after merge, nightly and on demand for the release preflight.
-        # Linux stays unpartitioned; macOS runs six hash partitions and Windows runs three.
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","shard":1}]' || '[{"os":"ubuntu-latest","shard":1},{"os":"macos-latest","shard":1,"shards":6},{"os":"macos-latest","shard":2,"shards":6},{"os":"macos-latest","shard":3,"shards":6},{"os":"macos-latest","shard":4,"shards":6},{"os":"macos-latest","shard":5,"shards":6},{"os":"macos-latest","shard":6,"shards":6},{"os":"windows-latest","shard":1,"shards":3},{"os":"windows-latest","shard":2,"shards":3},{"os":"windows-latest","shard":3,"shards":3}]') }}
+        # Linux stays unpartitioned; Windows runs three hash partitions.
+        # macOS builds archives separately and runs them in rust-macos.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","shard":1}]' || '[{"os":"ubuntu-latest","shard":1},{"os":"windows-latest","shard":1,"shards":3},{"os":"windows-latest","shard":2,"shards":3},{"os":"windows-latest","shard":3,"shards":3}]') }}
     env:
       NEXTEST_PROFILE: ${{ (github.event_name == 'pull_request' || matrix.os == 'ubuntu-latest') && 'ci' || 'ci-native' }}
     steps:
@@ -249,6 +250,216 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nextest-${{ matrix.os }}-shard${{ matrix.shard }}
+          path: target/nextest/reports/*.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+  rust-macos-build-workspace:
+    needs: settle
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    name: Rust macos-latest (build workspace)
+    runs-on: macos-latest
+    timeout-minutes: 360
+    env:
+      NEXTEST_PROFILE: ci-native
+    steps:
+      - name: Skip Rust for documentation and web-only changes
+        if: ${{ needs.settle.outputs.rust_mode == 'skip' }}
+        run: echo "Only allowlisted documentation or web paths changed; Rust is skipped."
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
+        # NOTE: dtolnay/rust-toolchain is maintained by a trusted Rust community
+        # member and does not follow SHA-pinning conventions upstream. Pinning
+        # by tag is accepted here as a documented trust decision.
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
+        with:
+          shared-key: ci-macos-latest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Stub dashboard assets for compile
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
+        # `duduclaw-cli` has `default = ["dashboard"]`, so the workspace build
+        # compiles `duduclaw-dashboard` (via cli) even though it's `--exclude`d
+        # as a top-level target. Its `#[derive(RustEmbed)] #[folder="dist/"]`
+        # needs the folder to exist to generate `Asset::get`; the real assets
+        # are built by the Dashboard job's `npm run build`. A stub lets the
+        # core build compile without the frontend toolchain.
+        shell: bash
+        run: |
+          mkdir -p crates/duduclaw-dashboard/dist
+          printf '<!doctype html><title>ci-stub</title>' > crates/duduclaw-dashboard/dist/index.html
+      - name: Check release version bump
+        if: ${{ needs.settle.outputs.rust_mode == 'check' }}
+        run: cargo check --locked --workspace --exclude duduclaw-bridge --exclude duduclaw-dashboard
+      - name: Install nextest
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2
+        with:
+          tool: nextest@0.9.150
+      # Archive builds test targets and their integration-test dependencies;
+      # no later macOS step consumes a separate plain cargo build artifact.
+      - name: Archive nextest workspace
+        id: archive_workspace
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        run: cargo nextest archive --locked --workspace --exclude duduclaw-bridge --exclude duduclaw-dashboard --exclude duduclaw-gateway --archive-file nextest-macos-workspace.tar.zst
+      - name: Upload nextest workspace archive
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nextest-macos-workspace
+          path: nextest-macos-workspace.tar.zst
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+      - name: Verify edition ceiling in release artifacts with assertions
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
+        run: cargo test --locked --release -p duduclaw-core --test edition_license_ceiling
+      - name: Test cli with app-compat feature (OS-only surface)
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' && needs.settle.outputs.app_compat != 'false' }}
+        run: |
+          cargo test --locked -p duduclaw-core --lib --features app-compat -- compat_runners
+          cargo test --locked -p duduclaw-cli --lib --features app-compat -- compat
+      - name: Test workspace doctests
+        # Run doctests even after archive compilation or later checks fail.
+        if: ${{ !cancelled() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' && (steps.archive_workspace.outcome == 'success' || steps.archive_workspace.outcome == 'failure') }}
+        run: cargo test --locked --doc --no-fail-fast --workspace --exclude duduclaw-bridge --exclude duduclaw-dashboard --exclude duduclaw-gateway
+
+  rust-macos-build-gateway:
+    needs: settle
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    name: Rust macos-latest (build gateway)
+    runs-on: macos-latest
+    timeout-minutes: 360
+    env:
+      NEXTEST_PROFILE: ci-native
+      # Bound peak memory while compiling the gateway test targets.
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - name: Skip Rust for documentation and web-only changes
+        if: ${{ needs.settle.outputs.rust_mode == 'skip' }}
+        run: echo "Only allowlisted documentation or web paths changed; Rust is skipped."
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
+        # NOTE: dtolnay/rust-toolchain is maintained by a trusted Rust community
+        # member and does not follow SHA-pinning conventions upstream. Pinning
+        # by tag is accepted here as a documented trust decision.
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae  # v2
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
+        with:
+          shared-key: ci-macos-latest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Stub dashboard assets for compile
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
+        # `duduclaw-cli` has `default = ["dashboard"]`, so the workspace build
+        # compiles `duduclaw-dashboard` (via cli) even though it's `--exclude`d
+        # as a top-level target. Its `#[derive(RustEmbed)] #[folder="dist/"]`
+        # needs the folder to exist to generate `Asset::get`; the real assets
+        # are built by the Dashboard job's `npm run build`. A stub lets the
+        # core build compile without the frontend toolchain.
+        shell: bash
+        run: |
+          mkdir -p crates/duduclaw-dashboard/dist
+          printf '<!doctype html><title>ci-stub</title>' > crates/duduclaw-dashboard/dist/index.html
+      - name: Install nextest
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2
+        with:
+          tool: nextest@0.9.150
+      # Archive builds test targets and their integration-test dependencies;
+      # no later macOS step consumes a separate plain cargo build artifact.
+      - name: Archive nextest gateway
+        id: archive_gateway
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        run: cargo nextest archive --locked -p duduclaw-gateway --no-default-features --archive-file nextest-macos-gateway.tar.zst
+      - name: Upload nextest gateway archive
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nextest-macos-gateway
+          path: nextest-macos-gateway.tar.zst
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+      - name: Check gateway with OpenTelemetry feature
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        run: cargo check --locked -p duduclaw-gateway --no-default-features --features otel
+      - name: Test gateway doctests
+        # Run doctests even after archive compilation or later checks fail.
+        if: ${{ !cancelled() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' && (steps.archive_gateway.outcome == 'success' || steps.archive_gateway.outcome == 'failure') }}
+        run: cargo test --locked --doc --no-fail-fast -p duduclaw-gateway --no-default-features -- --skip three_page_pilot_ --skip security_race_tests --skip resume_tests --skip f1b_e2e_tests --skip f5a_e2e_tests
+
+  rust-macos:
+    needs: [settle, rust-macos-build-workspace, rust-macos-build-gateway]
+    # Explicit build results keep failures/cancellations from becoming green shards.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.rust-macos-build-workspace.result == 'success' && needs.rust-macos-build-gateway.result == 'success' }}
+    name: Rust macos-latest (shard ${{ matrix.shard }}/6)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+        shards: [6]
+    env:
+      NEXTEST_PROFILE: ci-native
+    steps:
+      - name: Skip Rust for documentation and web-only changes
+        if: ${{ needs.settle.outputs.rust_mode == 'skip' }}
+        run: echo "Only allowlisted documentation or web paths changed; Rust is skipped."
+      - name: Skip Rust tests for version-bump-only changes
+        if: ${{ needs.settle.outputs.rust_mode == 'check' }}
+        run: echo "Version-bump-only change; the build jobs ran cargo check."
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        # NOTE: dtolnay/rust-toolchain is maintained by a trusted Rust community
+        # member and does not follow SHA-pinning conventions upstream. Pinning
+        # by tag is accepted here as a documented trust decision.
+      - name: Install nextest
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2
+        with:
+          tool: nextest@0.9.150
+      - name: Download nextest workspace archive
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nextest-macos-workspace
+      - name: Download nextest gateway archive
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nextest-macos-gateway
+      # Keep the checkout root so baked CARGO_BIN_EXE paths and target/ match the build job.
+      - name: Test (no dashboard)
+        id: nextest_workspace
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        run: cargo nextest run --archive-file nextest-macos-workspace.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --no-fail-fast --partition hash:${{ matrix.shard }}/${{ matrix.shards }}
+      - name: Summarize nextest workspace
+        if: ${{ always() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        shell: bash
+        run: python3 scripts/ci_nextest_summary.py "target/nextest/$NEXTEST_PROFILE/junit.xml" "target/nextest/reports/workspace.xml"
+      # Keep the checkout root so baked CARGO_BIN_EXE paths and target/ match the build job.
+      - name: Test gateway
+        id: nextest_gateway
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        run: cargo nextest run --archive-file nextest-macos-gateway.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --no-fail-fast --partition hash:${{ matrix.shard }}/${{ matrix.shards }} -E 'not (test(three_page_pilot_) or test(security_race_tests) or test(resume_tests) or test(f1b_e2e_tests) or test(f5a_e2e_tests))'
+      - name: Summarize nextest gateway
+        if: ${{ always() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        shell: bash
+        run: python3 scripts/ci_nextest_summary.py "target/nextest/$NEXTEST_PROFILE/junit.xml" "target/nextest/reports/gateway.xml"
+      - name: Upload nextest JUnit reports
+        if: ${{ always() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nextest-macos-latest-shard${{ matrix.shard }}
           path: target/nextest/reports/*.xml
           retention-days: 7
           if-no-files-found: warn

@@ -15,6 +15,9 @@ PLATFORM_JOBS = tuple(
     f"Rust {os_name} (shard {shard}/{shards})"
     for os_name, shards in (("macos-latest", 6), ("windows-latest", 3))
     for shard in range(1, shards + 1)
+) + (
+    "Rust macos-latest (build workspace)",
+    "Rust macos-latest (build gateway)",
 )
 
 
