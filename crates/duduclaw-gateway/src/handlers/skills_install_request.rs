@@ -561,6 +561,9 @@ impl MethodHandler {
         req: &crate::install_requests::InstallRequest,
         decider: &str,
     ) -> Result<Value, String> {
+        if req.status != crate::install_requests::RequestStatus::Approved || req.admin_by.is_none() {
+            return Err("Install request requires final Admin approval".into());
+        }
         // SR5 item 1: a Personal employee's install runs only for its owner's
         // request, audited as a config write (protected mode; fail closed).
         if let Some(employee) = super::skills_install_target::request_employee(req) {
@@ -621,7 +624,7 @@ impl MethodHandler {
                 Ok(json!({ "skill_name": installed, "scope": scope }))
             }
             "mcp" => {
-                use duduclaw_agent::mcp_template::{McpServerDef, add_server_to_config};
+                use duduclaw_agent::mcp_template::{McpServerDef};
                 let agent_id = req
                     .payload
                     .get("agent_id")
@@ -651,17 +654,18 @@ impl MethodHandler {
                     ));
                 }
                 // SR5 item 1: live employee only (F6h gate + lifecycle read).
-                let agent_dir = super::skills_install_target::live_employee_dir(&self.home_dir, agent_id)
+                let _agent_dir = super::skills_install_target::live_employee_dir(&self.home_dir, agent_id)
                     .map_err(|e| format!("agent '{agent_id}': {e}"))?;
-                let ad = agent_dir.clone();
                 let sn = server_name.to_string();
                 let d = def.clone();
                 let home = self.home_dir.clone();
                 let aid = agent_id.to_string();
+                let actor = decider.to_owned();
                 tokio::task::spawn_blocking(move || {
                     let (installed, _) =
                         crate::remote_mcp::bridge_def::prepare_for_install(&home, &aid, &sn, &d)?;
-                    add_server_to_config(&ad, &sn, &installed)
+                    crate::company_tools_install::install_to_agent(&home, &aid, &sn, &installed, &actor,
+                        duduclaw_core::company_tools::Origin::Import)
                 })
                 .await
                 .map_err(|e| format!("join: {e}"))??;

@@ -91,6 +91,12 @@ fn transaction<T>(home: &Path, access: Access,
 pub struct RegistryWriter<'a> { tx: &'a Transaction<'a> }
 
 impl RegistryWriter<'_> {
+    /// Read under the same write transaction, so concurrent installs cannot
+    /// replace an existing source's policy with a new-install default.
+    pub fn source(&self, server: &str) -> Result<Option<ToolSource>, Unreadable> {
+        read_source(self.tx, server)
+    }
+
     pub fn upsert_source(&mut self, source: &ToolSource) -> Result<(), Unreadable> {
         source.validate()?;
         self.tx.execute("INSERT INTO tool_sources

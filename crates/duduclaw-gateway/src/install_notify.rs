@@ -608,6 +608,9 @@ pub async fn apply_install_request(
     decider: &str,
 ) -> Result<serde_json::Value, String> {
     use crate::handlers::skills_install_target as target;
+    if req.status != crate::install_requests::RequestStatus::Approved || req.admin_by.is_none() {
+        return Err("Install request requires final Admin approval".into());
+    }
     if let Some(employee) = target::request_employee(req) {
         target::authorize_requested_write(
             home_dir,
@@ -692,7 +695,7 @@ pub async fn apply_install_request(
             Ok(json!({ "skill_name": parsed.meta.name, "scope": scope }))
         }
         "mcp" => {
-            use duduclaw_agent::mcp_template::{McpServerDef, add_server_to_config};
+            use duduclaw_agent::mcp_template::{McpServerDef};
             let agent_id = req
                 .payload
                 .get("agent_id")
@@ -724,12 +727,18 @@ pub async fn apply_install_request(
                 ));
             }
             // SR5 item 1: live employee only (F6h gate + lifecycle read).
-            let agent_dir = target::live_employee_dir(home_dir, agent_id)
+            let _agent_dir = target::live_employee_dir(home_dir, agent_id)
                 .map_err(|e| format!("agent '{agent_id}': {e}"))?;
-            let ad = agent_dir.clone();
+            let home = home_dir.to_path_buf();
+            let aid = agent_id.to_owned();
+            let actor = decider.to_owned();
             let sn = server_name.to_string();
             let d = def.clone();
-            tokio::task::spawn_blocking(move || add_server_to_config(&ad, &sn, &d))
+            tokio::task::spawn_blocking(move || {
+                let (installed, _) = crate::remote_mcp::bridge_def::prepare_for_install(&home, &aid, &sn, &d)?;
+                crate::company_tools_install::install_to_agent(&home, &aid, &sn, &installed, &actor,
+                    duduclaw_core::company_tools::Origin::Import)
+            })
                 .await
                 .map_err(|e| format!("join: {e}"))??;
             Ok(json!({ "server_name": server_name, "agent_id": agent_id }))

@@ -823,6 +823,7 @@ pub mod credential_declaration;
 
 mod egress_registry;
 mod company_tools_gate;
+mod company_tools_install;
 
 pub(crate) mod live_events;
 

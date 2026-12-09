@@ -192,8 +192,32 @@ pub(crate) async fn probe(home: &Path, agent: &str, server: &str) -> StartStatus
     let Some(flight) = Flight::acquire(probe_key) else {
         return result_status(Err(ReasonCode::Busy));
     };
+    let started = chrono::Utc::now();
     let result = match prepare(home, agent, server) {
-        Ok((entry, _guard)) => probe_entry(&entry, Duration::from_secs(10)).await,
+        Ok((entry, _guard)) => match probe_entry_tools(&entry, Duration::from_secs(10)).await {
+            Ok(tools) => {
+                let count = tools.len();
+                // Only the gateway writes the company DB. The proxy still
+                // records its per-employee snapshot through tools/list.
+                // The proxy snapshot also contains tools hidden by explicit
+                // block rules. Prefer that complete, freshly observed list.
+                let observed = std::fs::read(home.join(crate::third_party_tools::SNAPSHOT_DIR)
+                    .join(agent).join(format!("{server}.json"))).ok()
+                    .and_then(|bytes| serde_json::from_slice::<crate::third_party_tools::ToolsSnapshot>(&bytes).ok())
+                    .filter(|snap| snap.server == server && snap.tools.len() <= 500
+                        && chrono::DateTime::parse_from_rfc3339(&snap.observed_at)
+                            .is_ok_and(|at| at >= started));
+                let snapshot = serde_json::to_value(observed.as_ref().map(|s| &s.tools).unwrap_or(&tools))
+                    .map_err(|_| ReasonCode::ProtocolError);
+                snapshot.and_then(|snapshot| {
+                    duduclaw_core::company_tools::store::write(home, |writer| {
+                        writer.set_snapshot(server, &chrono::Utc::now().to_rfc3339(), agent, &snapshot)
+                    }).map_err(|_| ReasonCode::PolicyDenied)?;
+                    Ok(count)
+                })
+            }
+            Err(reason) => Err(reason),
+        },
         Err(reason) => Err(reason),
     };
     let status = result_status(result);
@@ -225,7 +249,14 @@ async fn read_response<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, id: u
     }
 }
 
+#[cfg(test)]
 async fn probe_entry(entry: &Value, deadline: std::time::Duration) -> Result<usize, ReasonCode> {
+    probe_entry_tools(entry, deadline).await.map(|tools| tools.len())
+}
+
+async fn probe_entry_tools(entry: &Value, deadline: std::time::Duration)
+    -> Result<Vec<crate::third_party_tools::SnapshotTool>, ReasonCode>
+{
     let command = entry["command"].as_str().ok_or(ReasonCode::PolicyDenied)?;
     let args: Vec<String> = serde_json::from_value(entry["args"].clone()).map_err(|_| ReasonCode::PolicyDenied)?;
     let env: HashMap<String, String> = serde_json::from_value(entry["env"].clone()).map_err(|_| ReasonCode::PolicyDenied)?;
@@ -253,7 +284,18 @@ async fn probe_entry(entry: &Value, deadline: std::time::Duration) -> Result<usi
         input.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
             .await.map_err(|_| ReasonCode::UpstreamIoUnavailable)?;
         let result = read_response(&mut reader, 2).await?;
-        result["tools"].as_array().map(Vec::len).ok_or(ReasonCode::ProtocolError)
+        let tools = result["tools"].as_array().ok_or(ReasonCode::ProtocolError)?;
+        // Match the existing snapshot bounds and retain annotations solely as
+        // upstream claims; the company default policy still decides approval.
+        tools.iter().take(500).map(|tool| {
+            let name = tool["name"].as_str().ok_or(ReasonCode::ProtocolError)?;
+            Ok(crate::third_party_tools::SnapshotTool {
+                name: name.to_owned(),
+                description: duduclaw_core::truncate_chars(
+                    tool["description"].as_str().unwrap_or(""), 200).to_owned(),
+                annotations: duduclaw_core::tool_effect::ToolAnnotations::from_tool(tool),
+            })
+        }).collect()
         };
         tokio::pin!(exchange);
         tokio::select! {
