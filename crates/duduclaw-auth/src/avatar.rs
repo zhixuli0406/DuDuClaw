@@ -12,6 +12,11 @@ pub struct AvatarConflict {
 /// Authority for publishing a new Personal avatar; never accepted from client JSON.
 pub enum AvatarActor<'a> {
     Admin(&'a str),
+    MemberTemplate {
+        opening: &'a crate::self_create::TemplateOpening,
+        /// Revalidate server-selected avatar policy under the users transaction.
+        policy_check: &'a dyn Fn() -> Result<(), String>,
+    },
     SigninPolicy {
         revision: &'a str,
         /// Re-read strict gateway settings and require sign-in enabled at this
@@ -292,8 +297,8 @@ impl UserDb {
         self.publish_new_avatar_under_as(AvatarActor::Admin(actor), member, agent, admission, max, publish)
     }
 
-    /// Publish a NEW Personal avatar under live admin or Google onboarding
-    /// authority. All identity changes and onboarding completion commit together.
+    /// Publish a NEW Personal avatar under live admin, Google onboarding or
+    /// server-selected member template authority. All identity changes and onboarding completion commit together.
     /// The caller must remove its newly published directory on recount/commit failure.
     pub fn publish_new_avatar_under_as(
         &self, actor: AvatarActor<'_>, member: &str, agent: &str,
@@ -314,6 +319,15 @@ impl UserDb {
                 let admin: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1
                     AND role='admin' AND status='active')", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
                 if !admin { return Err("avatar_admin_required".into()); }
+            }
+            AvatarActor::MemberTemplate { opening, policy_check } => {
+                crate::self_create::require_self_create_member_in(&tx, member)?;
+                crate::self_create::require_opening_in(&tx, opening)?;
+                let existing: Option<String> = tx.query_row(
+                    "SELECT avatar_agent_id FROM users WHERE id=?1", [member], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                if existing.is_some() { return Err("self_create_avatar_exists".into()); }
+                policy_check()?;
             }
             AvatarActor::SigninPolicy { .. } => {
                 let signin: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM user_onboarding
@@ -345,6 +359,9 @@ impl UserDb {
             [member]).map_err(|e| e.to_string())?;
         let (audit_actor, detail) = match actor {
             AvatarActor::Admin(id) => (id, agent.to_owned()),
+            AvatarActor::MemberTemplate { opening, .. } => (member,
+                serde_json::json!({ "agent": agent, "source": "member_template",
+                    "template": opening.template_key, "revision": opening.revision }).to_string()),
             AvatarActor::SigninPolicy { revision, .. } => ("system:google_signin",
                 serde_json::json!({ "agent": agent, "revision": revision }).to_string()),
         };

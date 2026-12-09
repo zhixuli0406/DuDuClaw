@@ -1,7 +1,8 @@
 //! Creation core: the browser RPC delegates to this ordered gate sequence.
 use duduclaw_auth::{acl::ContextOrigin, UserContext, UserRole, UserStatus};
 use serde_json::{json, Value};
-use crate::{company_templates as company, google_signin::avatar::AvatarCreation,
+use crate::{company_templates as company,
+    google_signin::{config, avatar::{AvatarCreation, SigninAvatarError, SigninAvatarRequest}},
     handlers::MethodHandler, protocol::WsFrame};
 use super::{policy, settings::Settings};
 
@@ -70,6 +71,24 @@ impl MethodHandler {
         let opening = db.openings().map_err(|_| "self_create_template_changed")?.into_iter()
             .find(|o| o.template_key == key && o.revision == revision && template.revision == revision as u64)
             .ok_or("self_create_template_changed")?;
+        // Only the server's configured company template grants avatar authority.
+        // Never accept avatar flags, a member ID or permission overrides in JSON.
+        let (avatar_settings, config_hash) = config::read_with_hash(self.home_dir())
+            .map_err(|_| "self_create_retry")?;
+        if avatar_settings.avatar_template == config::AvatarTemplate::Invalid {
+            return Err("self_create_template_unavailable".into());
+        }
+        if let config::AvatarTemplate::Company { key: avatar_key, revision: avatar_revision } =
+            &avatar_settings.avatar_template {
+            if avatar_key == key {
+                if *avatar_revision != template.revision { return Err("self_create_template_changed".into()); }
+                if db.avatar_agent(member).map_err(|_| "self_create_retry")?.is_some() {
+                    return Err("self_create_avatar_exists".into());
+                }
+                return self.create_member_template_avatar(member, display, &opening,
+                    &avatar_settings.avatar_template, &config_hash, db).await;
+            }
+        }
         let reports_to = db.self_create_reports_to(member).map_err(|_| "self_create_retry")?;
         let policy_check = || {
             if crate::runtime_readiness::isolation_active() { return Err("self_create_protected_mode".into()); }
@@ -118,6 +137,65 @@ impl MethodHandler {
         }
         Err("self_create_retry".into())
     }
+
+    async fn create_member_template_avatar(&self, member: &str, display: &str,
+        opening: &duduclaw_auth::self_create::TemplateOpening, template: &config::AvatarTemplate,
+        config_hash: &str, db: &duduclaw_auth::UserDb) -> Result<Value, String> {
+        // This callback runs inside avatar publication's IMMEDIATE transaction.
+        // Database eligibility and the opening are checked by AvatarActor there.
+        let policy_check = || {
+            if crate::runtime_readiness::isolation_active() { return Err("self_create_protected_mode".into()); }
+            enabled_settings(self.home_dir())?;
+            let (current, hash) = config::read_with_hash(self.home_dir()).map_err(|_| "self_create_retry")?;
+            if hash != config_hash || &current.avatar_template != template {
+                return Err("self_create_template_changed".into());
+            }
+            let current = company::get(self.home_dir(), &opening.template_key)
+                .map_err(|_| "self_create_template_changed")?;
+            if current.revision != opening.revision as u64 || current.premium
+                || !current.members.is_empty() || current.parent_index.is_some() {
+                return Err("self_create_template_changed".into());
+            }
+            Ok(())
+        };
+        for _ in 0..5 {
+            let suffix: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
+            let name = format!("avatar-{suffix}");
+            if db.self_create_name_used(&name).map_err(|_| "self_create_retry")? { continue; }
+            let req = SigninAvatarRequest { member_id: member.into(), agent_name: name.clone(),
+                display_name: display.into(), template: template.clone(), settings_revision: config_hash.into() };
+            let avatar = AvatarCreation::MemberTemplate { member, opening, policy_check: &policy_check };
+            let frame = match self.create_policy_avatar(&req, avatar).await {
+                Ok(frame) => frame,
+                Err(SigninAvatarError::NameTaken) => continue,
+                Err(SigninAvatarError::TemplateChanged) => return Err("self_create_template_changed".into()),
+                Err(SigninAvatarError::TemplateInvalid) => return Err("self_create_template_unavailable".into()),
+                Err(SigninAvatarError::ProtectedMode) => return Err("self_create_protected_mode".into()),
+                Err(_) => return Err("self_create_retry".into()),
+            };
+            match frame {
+                WsFrame::Response { ok: true, .. } => return Ok(json!({
+                    "success": true, "agent_name": name, "display_name": display,
+                })),
+                WsFrame::Response { error: Some(error), .. } => {
+                    if error.is_object() {
+                        return Err(if error.get("code").and_then(Value::as_str)
+                            == Some(duduclaw_core::agent_seats::SEAT_LIMIT_ERROR_CODE) {
+                            "self_create_company_full"
+                        } else { "self_create_retry" }.into());
+                    }
+                    let code = error.as_str().unwrap_or("");
+                    let code = code.strip_prefix("AI 員工沒有建立：").unwrap_or(code);
+                    if code == duduclaw_core::agent_seats::AVATAR_SEAT_REFUSAL {
+                        return Err("self_create_company_full".into());
+                    }
+                    return Err(public_error(code).into());
+                }
+                _ => return Err("self_create_retry".into()),
+            }
+        }
+        Err("self_create_retry".into())
+    }
 }
 
 pub(crate) fn public_error(code: &str) -> &'static str {
@@ -132,6 +210,7 @@ pub(crate) fn public_error(code: &str) -> &'static str {
         "self_create_template_unavailable" => "self_create_template_unavailable",
         "self_create_tools_unbounded" => "self_create_tools_unbounded",
         "self_create_policy_violation" => "self_create_policy_violation",
+        "self_create_avatar_exists" => "self_create_avatar_exists",
         "self_create_member_limit" => "self_create_member_limit",
         "self_create_company_full" => "self_create_company_full",
         "self_create_protected_mode" => "self_create_protected_mode",

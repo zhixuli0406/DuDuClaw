@@ -95,7 +95,7 @@ impl MethodHandler {
             crate::runtime_readiness::isolation_active()) {
             return refused;
         }
-        if !avatar.is_signin() && !caller.is_some_and(UserContext::is_admin) {
+        if !avatar.is_policy_avatar() && !caller.is_some_and(UserContext::is_admin) {
             return WsFrame::error_response("", "Administrator required");
         }
         let avatar_db = if avatar.member().is_some() {
@@ -297,9 +297,9 @@ impl MethodHandler {
             Err(e) => return WsFrame::error_response("", &format!("Failed to create directory: {e}")),
         };
 
-        // Only onboarding uses this guard; existing template callers keep
+        // Policy-created avatars use this guard; existing template callers keep
         // their original rollback behaviour. Restore only switches we added.
-        let mut signin_skills = if avatar.is_signin() && !disabled_skills.is_empty() {
+        let mut signin_skills = if avatar.is_policy_avatar() && !disabled_skills.is_empty() {
             let before = duduclaw_agent::skill_state::read_disabled(&self.home_dir, &name);
             if before.error().is_some() {
                 return WsFrame::error_response("", "Unable to preserve disabled template skills");
@@ -419,7 +419,7 @@ impl MethodHandler {
                         prepared_org = true;
                         let admission = own_admission.as_ref().or(batch_admission)
                             .ok_or("Avatar seat admission unavailable")?;
-                        db.publish_new_avatar_under_as(actor, member, &name, admission, seat_cap, |conn| {
+                        let publish = || db.publish_new_avatar_under_as(actor, member, &name, admission, seat_cap, |conn| {
                             let result = staged.publish_in_users_transaction(&org, org_entry, conn);
                             published = match &publication {
                                 Some(proof) => proof.published(),
@@ -429,7 +429,16 @@ impl MethodHandler {
                                 },
                             };
                             result.map(|_| ()).map_err(|e| e.to_string())
-                        })
+                        });
+                        if let AvatarCreation::MemberTemplate { opening, .. } = avatar {
+                            // Match the ordinary member writer's lock order:
+                            // seat -> org -> template -> config -> users.
+                            crate::company_templates::with_current(&self.home_dir, &opening.template_key, |_| {
+                                duduclaw_core::with_file_lock(&self.home_dir.join("config.toml"), || {
+                                    Ok(publish())
+                                }).map_err(|_| "self_create_retry".to_owned())?
+                            })
+                        } else { publish() }
                     });
                 result.map_err(|mut error| {
                     if published || prepared_org {
@@ -449,7 +458,7 @@ impl MethodHandler {
             };
             if let Err(e) = result {
                 warn!(agent = %name, error = %e, "templates.create_agent refused: org authority not committed");
-                if !avatar.is_signin() && !disabled_skills.is_empty() {
+                if !avatar.is_policy_avatar() && !disabled_skills.is_empty() {
                     let _ = duduclaw_agent::skill_state::set_disabled(&self.home_dir, &name, disabled_skills, false);
                 }
                 // RM-027 round 5: the create did not happen — put back the
@@ -468,6 +477,9 @@ impl MethodHandler {
             }
         }
         if let Some(rollback) = &mut signin_skills { rollback.committed = true; }
+        if avatar.member().is_some() {
+            crate::personal_visibility::invalidate_owner_cache(&self.home_dir);
+        }
         drop(publication);
         drop(org);
         // Verify the effective artifact before either the own or batch
@@ -485,7 +497,10 @@ impl MethodHandler {
 
         // Same protections as agents.create: file-guard hook + registry rescan.
         alignment.audit(&self.home_dir, &name, "templates.create_agent",
-            caller.map(|ctx| ctx.user_id.as_str()).unwrap_or("system:google_signin"));
+            caller.map(|ctx| ctx.user_id.as_str()).unwrap_or(match avatar {
+                AvatarCreation::MemberTemplate { member, .. } => member,
+                _ => "system:google_signin",
+            }));
 
         let bin = crate::agent_hook_installer::resolve_duduclaw_bin();
         if let Err(e) =
