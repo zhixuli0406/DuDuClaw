@@ -1,0 +1,65 @@
+import { beforeEach, expect, it, vi } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { IntlProvider } from 'react-intl';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import en from '@/i18n/en.json';
+import { EditAgentPage } from './agent-form/EditAgentPage';
+import { useAuthStore } from '@/stores/auth-store';
+import { useAgentsStore } from '@/stores/agents-store';
+import { SidebarProvider } from '@/components/mds';
+import { mockWsClient } from '@/test/mocks';
+import { setConfirmedCallableAgents } from '@/test/callable-agents';
+import { setStandardProductPolicyFixture } from '@/test/product-policy';
+
+vi.mock('@/hooks/useAvailableModels', () => ({ useAvailableModels: () => ({
+  models: [], loading: false, error: null, discoveredAt: null, refreshing: false, refresh: vi.fn(),
+  brainCatalog: { max_fallback_hops: 3, runtimes: [
+    { id: 'claude', effort_levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { id: 'codex', effort_levels: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'grok', effort_levels: ['low', 'medium', 'high'] },
+    { id: 'kimi', effort_levels: [] },
+  ] },
+}) }));
+const detail = {
+  name: 'brain-bot', display_name: 'Brain Bot', role: 'specialist', status: 'active',
+  model: { preferred: 'gpt-test', api_mode: 'cli', effort: 'medium' },
+  runtime: { provider: 'codex', fallback: 'claude' },
+  settings: { model: { effort: 'medium', effort_by_runtime: { codex: 'xhigh', claude: 'max' } }, runtime: { fallback: 'claude', fallbacks: ['grok', 'kimi'] } },
+  budget: {}, permissions: {}, evolution: {}, heartbeat: {}, must_not: [], must_always: [], departments: [],
+};
+function mount() {
+  return render(<IntlProvider locale="en" messages={en}><MemoryRouter initialEntries={['/agents/brain-bot/edit?tab=brain']}><SidebarProvider><Routes><Route path="/agents/:id/edit" element={<EditAgentPage />} /></Routes></SidebarProvider></MemoryRouter></IntlProvider>);
+}
+beforeEach(() => {
+  vi.clearAllMocks();
+  setStandardProductPolicyFixture();
+  setConfirmedCallableAgents(true);
+  useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never);
+  useAgentsStore.setState({ agents: [detail], loaded: true, fetchAgents: vi.fn(), updateAgent: vi.fn().mockResolvedValue(undefined) } as never);
+  mockWsClient.call.mockResolvedValue(detail);
+});
+it('loads settings JSON, preserves saved effort on reorder, and saves the ordered multi-hop chain', async () => {
+  mount();
+  const add = await screen.findByRole('button', { name: 'Add AI service' });
+  expect(add).toBeDisabled();
+  await userEvent.click(screen.getByRole('button', { name: 'Set separately by AI service' }));
+  expect(screen.getByRole('combobox', { name: 'Codex thinking effort' })).toHaveTextContent('(current setting)');
+  expect(screen.queryByRole('combobox', { name: 'Kimi thinking effort' })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole('button', { name: 'Move Grok up' }));
+  await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { runtime: { fallback: 'grok', fallbacks: ['claude', 'kimi'] } }), { timeout: 3000 });
+});
+it('saves a per-service effort override without rewriting the default or other saved levels', async () => {
+  mount();
+  await userEvent.click(await screen.findByRole('button', { name: 'Set separately by AI service' }));
+  await userEvent.click(screen.getByRole('combobox', { name: 'Codex thinking effort' }));
+  await userEvent.click(screen.getByRole('option', { name: 'Follow default' }));
+  await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { effort_by_runtime: { claude: 'max' } } }), { timeout: 3000 });
+});
+it('shows the chain read-only to an employee owner', async () => {
+  useAuthStore.setState({ user: { id: 'owner', role: 'employee' }, bindings: [{ user_id: 'owner', agent_name: 'brain-bot', access_level: 'owner', bound_at: '' }] } as never);
+  mount();
+  expect(await screen.findByText('Set by an administrator')).toBeInTheDocument();
+  expect(screen.getByRole('list', { name: 'AI services to take over in order' }).children).toHaveLength(3);
+  expect(screen.queryByRole('button', { name: 'Add AI service' })).not.toBeInTheDocument();
+});

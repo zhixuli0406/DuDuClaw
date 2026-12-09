@@ -194,6 +194,7 @@ export const ADMIN_ONLY_FORM_PATHS_FALLBACK: ReadonlyArray<string> = [
   'odoo.',
   'runtime.provider',
   'runtime.fallback',
+  'runtime.fallbacks',
   'runtime.utility_provider',
   'form.reply_language',
   'form.memory_language',
@@ -368,6 +369,7 @@ export function buildUpdatePayload(
   const rt: Record<string, unknown> = {};
   if (has(dirty, 'runtime.provider')) rt.provider = s.runtime.provider;
   if (has(dirty, 'runtime.fallback')) rt.fallback = s.runtime.fallback;
+  if (has(dirty, 'runtime.fallbacks')) rt.fallbacks = s.runtime.fallbacks;
   // RM-205: '' clears it ("不使用其他服務").
   if (has(dirty, 'runtime.utility_provider')) rt.utility_provider = s.runtime.utility_provider;
   if (has(dirty, 'runtime.idle_timeout_secs')) rt.idle_timeout_secs = s.runtime.idle_timeout_secs;
@@ -439,6 +441,7 @@ export function buildUpdatePayload(
   // ── v1.68 sections ──
   if (has(dirty, 'v.daily_cap_cents')) put('budget', { daily_cap_cents: Math.max(0, Math.round(s.v.daily_cap_cents)) });
   if (has(dirty, 'v.effort')) put('model', { effort: s.v.effort as AgentEffort });
+  if (has(dirty, 'v.effort_by_runtime')) put('model', { ...out.model, effort_by_runtime: s.v.effort_by_runtime });
   if (has(dirty, 'v.fork_enabled')) put('fork', { enabled: s.v.fork_enabled });
   if (has(dirty, 'v.night_engine_enabled')) put('night_engine', { enabled: s.v.night_engine_enabled });
   if (has(dirty, 'v.goal_intent_enabled')) put('goal_intent', { enabled: s.v.goal_intent_enabled });

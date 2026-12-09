@@ -152,7 +152,7 @@ describe('new controls round-trip from inspect to payload', () => {
       model: { preferred: 'gpt-5.4', utility },
     });
     renderAt('/agents/my-bot/edit?tab=brain');
-    await screen.findByRole('combobox', { name: 'AI Backend (Provider)' });
+    await screen.findByRole('combobox', { name: 'Primary AI service' });
     expect(screen.queryByText(en['agents.adv.utility.mismatch'])).not.toBeInTheDocument();
   });
 
@@ -232,7 +232,7 @@ describe('new controls round-trip from inspect to payload', () => {
     const user = userEvent.setup();
     renderAt('/agents/my-bot/edit?tab=brain');
 
-    const effort = await screen.findByRole('combobox', { name: 'Reasoning effort' });
+    const effort = await screen.findByRole('combobox', { name: 'Thinking effort (default)' });
     await waitFor(() => expect(effort).toHaveTextContent('High'));
     expect(screen.getByRole('switch', { name: 'Slim startup context' })).not.toBeChecked();
     expect(screen.getByDisplayValue('gpt-5')).toBeInTheDocument();
@@ -255,7 +255,7 @@ describe('new controls round-trip from inspect to payload', () => {
   it('offers the generic command-line runtimes and notes the tool-limit gap', async () => {
     const user = userEvent.setup();
     renderAt('/agents/my-bot/edit?tab=brain');
-    await user.click(await screen.findByRole('combobox', { name: 'AI Backend (Provider)' }));
+    await user.click(await screen.findByRole('combobox', { name: 'Primary AI service' }));
     await user.click(await screen.findByRole('option', { name: 'Qwen (generic command-line tool)' }));
     expect(await screen.findAllByText(en['agents.v168.genericCli.note'])).not.toHaveLength(0);
     await waitFor(() => expect(updateAgent).toHaveBeenCalled(), { timeout: 3000 });
@@ -266,7 +266,7 @@ describe('new controls round-trip from inspect to payload', () => {
     useProductPolicyStore.setState({policy:{profile:'restricted',blocked_channels:['slack'],blocked_runtimes:['claude'],blocked_providers:['openai']}});
     const user = userEvent.setup();
     renderAt('/agents/my-bot/edit?tab=brain');
-    await user.click(await screen.findByRole('combobox', { name: 'AI Backend (Provider)' }));
+    await user.click(await screen.findByRole('combobox', { name: 'Primary AI service' }));
     expect(await screen.findByRole('option', { name: 'Qwen (generic command-line tool)' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: 'Claude' })).not.toBeInTheDocument();
   });
@@ -776,7 +776,7 @@ describe('RM-227 displayed runtime limits and external signals', () => {
 
   it('does not show the coarse tool-limit hint for Claude alone', async () => {
     renderAt('/agents/my-bot/edit?tab=brain');
-    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Reasoning effort' })).toHaveTextContent('High'));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Thinking effort (default)' })).toHaveTextContent('High'));
     expect(screen.queryByText(en['agents.v168.genericCli.note'])).not.toBeInTheDocument();
   });
 

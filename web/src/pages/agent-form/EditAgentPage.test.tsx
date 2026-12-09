@@ -18,6 +18,7 @@ import { useAuthStore } from '@/stores/auth-store';
 // needs a stable, empty list here.
 vi.mock('@/hooks/useAvailableModels', () => ({
   useAvailableModels: () => ({
+    brainCatalog: { max_fallback_hops: 3, runtimes: [] },
     models: [],
     loading: false,
     error: null,
@@ -336,7 +337,7 @@ describe('EditAgentPage', () => {
       const user = userEvent.setup();
       renderAt('/agents/my-bot/edit?tab=brain');
 
-      await user.click(await screen.findByRole('combobox', { name: 'AI Backend (Provider)' }));
+      await user.click(await screen.findByRole('combobox', { name: 'Primary AI service' }));
       expect(await screen.findByRole('option', { name: 'Codex' })).toBeInTheDocument();
       expect(screen.queryByRole('option', { name: /Gemini/ })).not.toBeInTheDocument();
     });
@@ -346,7 +347,7 @@ describe('EditAgentPage', () => {
       mockWsClient.call.mockResolvedValue({ ...DETAIL, runtime: { provider, fallback: '' } });
       renderAt('/agents/my-bot/edit?tab=brain');
 
-      const picker = await screen.findByRole('combobox', { name: 'AI Backend (Provider)' });
+      const picker = await screen.findByRole('combobox', { name: 'Primary AI service' });
       await waitFor(() => {
         expect(picker).toHaveTextContent(`${name} (removed)`);
       });
@@ -360,12 +361,9 @@ describe('EditAgentPage', () => {
       mockWsClient.call.mockResolvedValue({ ...DETAIL, runtime: { provider: 'claude', fallback: 'gemini' } });
       renderAt('/agents/my-bot/edit?tab=brain');
 
-      const picker = await screen.findByRole('combobox', { name: 'Fallback Backend' });
-      await waitFor(() => {
-        expect(picker).toHaveTextContent('Gemini (removed)');
-      });
-      await user.click(picker);
-      expect(await screen.findByRole('option', { name: 'Gemini (removed)' })).toBeInTheDocument();
+      expect(await screen.findByText('Gemini (removed)')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Remove Gemini (removed)' }));
+      expect(screen.queryByText('Gemini (removed)')).not.toBeInTheDocument();
     });
   });
 
@@ -412,10 +410,11 @@ describe('EditAgentPage', () => {
       mockWsClient.call.mockResolvedValue({ ...DETAIL, runtime: { provider: 'gemini', fallback: '' } });
       renderAt('/agents/my-bot/edit?tab=brain');
 
-      const provider = await screen.findByRole('combobox', { name: 'AI Backend (Provider)' });
+      const provider = await screen.findByRole('combobox', { name: 'Primary AI service' });
       await waitFor(() => expect(provider).toHaveTextContent('Gemini (removed)'));
 
-      await user.click(await screen.findByRole('combobox', { name: 'Fallback Backend' }));
+      await user.click(screen.getByRole('button', { name: 'Add AI service' }));
+      await user.click(screen.getByRole('combobox', { name: 'Choose an AI service to add' }));
       await user.click(await screen.findByRole('option', { name: 'Codex' }));
 
       await waitFor(
@@ -423,13 +422,13 @@ describe('EditAgentPage', () => {
           expect(updateAgent).toHaveBeenCalledWith(
             'my-bot',
             expect.objectContaining({
-              runtime: { fallback: 'codex' },
+              runtime: { fallback: 'codex', fallbacks: [] },
             }),
           );
         },
         { timeout: 3000 },
       );
-      expect(screen.getByRole('combobox', { name: 'AI Backend (Provider)' })).toHaveTextContent('Gemini (removed)');
+      expect(screen.getByRole('combobox', { name: 'Primary AI service' })).toHaveTextContent('Gemini (removed)');
     });
   });
 
