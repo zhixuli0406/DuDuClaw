@@ -13603,5 +13603,13 @@
   "brain.remove": "移除 {service}",
   "brain.catalogUnavailable": "暫時無法取得 AI 服務能力，請重新整理後再設定。",
   "brain.saveError": "設定未儲存，請檢查 AI 服務與推理力度後再試。",
-  "brain.fallbackModel.help": "同一個 AI 服務內改用的模型。首選模型不能用時才換。"
+  "brain.fallbackModel.help": "同一個 AI 服務內改用的模型。首選模型不能用時才換。",
+  "outage.banner.quota": "AI 服務用量已達上限（自 {since}），成員目前收不到回覆。",
+  "outage.banner.auth": "AI 服務登入已失效（自 {since}），成員目前收不到回覆。",
+  "outage.metadata": "服務：{vendor}。受影響 AI 員工：{count}。下次重試：{retry}。",
+  "outage.unknown": "未知",
+  "outage.accounts": "到 AI 帳號頁",
+  "outage.activity.quota": "AI 服務用量已達上限",
+  "outage.activity.auth": "AI 服務登入已失效",
+  "outage.activity.recovered": "AI 服務已恢復"
 }

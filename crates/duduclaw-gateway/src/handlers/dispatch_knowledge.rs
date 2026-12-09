@@ -512,6 +512,10 @@ impl MethodHandler {
             // ── System (admin only for config changes) ───────
             // Every role may read it; per-employee isolation readiness labels
             // (F3) only for the same Admin check `require_admin!` applies.
+            "system.outage_status" => {
+                require_admin!();
+                boxed_frame(|| self.handle_outage_status(ctx)).await
+            }
             "system.status" => {
                 let admin = acl::require_role(ctx, UserRole::Admin).is_ok();
                 boxed_frame(|| self.handle_system_status(admin)).await

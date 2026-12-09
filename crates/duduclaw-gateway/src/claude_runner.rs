@@ -4104,7 +4104,8 @@ async fn call_with_rotation(
     // install is dead until a human pastes a new token. Raise the alarm once
     // per outage. Non-fatal and non-blocking-by-design: `record_outage`
     // swallows its own errors, so the caller's error string is unchanged.
-    crate::auth_outage::record_dispatch_failure(home_dir, outage_agent_id(agent_id), &last_error).await;
+    let next_retry_at = rotator.next_retry_at("anthropic").await.map(|at| at.to_rfc3339());
+    crate::auth_outage::record_dispatch_failure(home_dir, outage_agent_id(agent_id), &last_error, Some("claude"), next_retry_at.as_deref()).await;
     Err(format!("All accounts exhausted. Last error: {last_error}"))
 }
 

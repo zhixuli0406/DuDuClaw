@@ -81,6 +81,15 @@ pub struct AuthOutageState {
     /// the outage itself is account-pool-wide, not agent-specific).
     #[serde(default)]
     pub agent_id: String,
+    /// Runtime family; unknown for records written before metadata was collected.
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// Observed affected agents, deduplicated internally; never returned by RPC.
+    #[serde(default)]
+    pub affected_agent_ids: Option<std::collections::BTreeSet<String>>,
+    /// Earliest known automatic retry, in RFC 3339 format.
+    #[serde(default)]
+    pub next_retry_at: Option<String>,
     /// Sanitized (newline-stripped, byte-truncated) provider error text.
     #[serde(default)]
     pub detail: String,
@@ -202,14 +211,14 @@ fn cause_phrase(detail: &str) -> String {
 
 fn outage_text(detail: &str) -> String {
     format!(
-        "⚠️ 所有 Claude 帳號的認證都失效了（原因：{}），排程與自動回覆已停擺。\
+        "⚠️ AI 服務帳號的認證已失效（原因：{}），排程與自動回覆已停擺。\
          請到 儀表板 → 設定 → 帳號 更新 token；更新後會自動恢復並再通知一次。",
         cause_phrase(detail)
     )
 }
 
 fn recovery_text() -> String {
-    "✅ Claude 帳號認證已恢復，排程與自動回覆重新運作。".to_string()
+    "✅ AI 服務帳號認證已恢復，排程與自動回覆重新運作。".to_string()
 }
 
 /// Quota outage alarm. Provider text is never shown: the cause is fixed.
@@ -351,13 +360,29 @@ pub(crate) fn reply_outage(home: &Path, quota: bool) -> Option<(String, NoticeDe
     Some((state.since, delivery))
 }
 
+/// Never expose arbitrary persisted vendor text (old files may contain raw errors).
+pub(crate) fn public_vendor(value: &str) -> Option<&'static str> {
+    duduclaw_core::runtime_catalog::spec_for(value).map(|spec| spec.id)
+}
+
+/// Read only the cooldown for the runtime whose call actually failed.
+pub(crate) async fn retry_at(home: &Path, vendor: Option<&str>) -> Option<String> {
+    let provider = match vendor? {
+        "claude" => "anthropic",
+        "codex" => "openai",
+        other => other,
+    };
+    crate::claude_runner::get_rotator_cached(home).await.ok()?
+        .next_retry_at(provider).await.map(|at| at.to_rfc3339())
+}
+
 /// Shared dispatch/cron total-failure hook.
-pub(crate) async fn record_dispatch_failure(home: &Path, agent: &str, error: &str) {
+pub(crate) async fn record_dispatch_failure(home: &Path, agent: &str, error: &str, vendor: Option<&str>, next_retry_at: Option<&str>) {
     let reason = crate::channel_reply::classify_cli_failure(error);
     if reason == crate::channel_reply::FailureReason::AuthFailed {
-        record_outage(home, agent, error).await;
+        record_outage_with_metadata(home, agent, error, vendor, next_retry_at).await;
     } else if crate::channel_reply::is_quota_exhaustion(reason) {
-        record_quota_outage(home, agent).await;
+        record_quota_outage_with_metadata(home, agent, vendor, next_retry_at).await;
     }
 }
 
@@ -377,7 +402,13 @@ async fn post_activity(home_dir: &Path, notice: &OutageNotice) -> bool {
         event_type: notice.event_type().to_string(),
         agent_id: notice.agent_id.clone(),
         task_id: None,
-        summary: notice.text.clone(),
+        // Activity is visible under existing agent ACLs; provider detail is
+        // only for the administrator notification, never the shared feed.
+        summary: match (notice.cause, notice.kind) {
+            (_, NoticeKind::Recovered) => "AI 服務已恢復",
+            (OutageCause::Auth, NoticeKind::Entered) => "AI 服務登入已失效",
+            (OutageCause::Quota, NoticeKind::Entered) => "AI 服務用量已達上限",
+        }.to_string(),
         timestamp: Utc::now().to_rfc3339(),
         metadata: None,
     };
@@ -393,8 +424,14 @@ async fn post_activity(home_dir: &Path, notice: &OutageNotice) -> bool {
 /// Record that a dispatch/reply ended with every account exhausted on an
 /// authentication failure. Only the inactive→active transition notifies.
 pub async fn record_outage(home_dir: &Path, agent_id: &str, detail: &str) -> OutageTransition {
+    record_outage_with_metadata(home_dir, agent_id, detail, None, None).await
+}
+
+pub(crate) async fn record_outage_with_metadata(
+    home_dir: &Path, agent_id: &str, detail: &str, vendor: Option<&str>, next_retry_at: Option<&str>,
+) -> OutageTransition {
     let home = home_dir.to_path_buf();
-    record_outage_with(home_dir, agent_id, detail, move |notice| async move {
+    record_outage_for_with_metadata(OutageCause::Auth, home_dir, agent_id, detail, vendor, next_retry_at, move |notice| async move {
         deliver(&home, notice).await
     })
     .await
@@ -433,8 +470,14 @@ pub async fn record_recovery(home_dir: &Path, agent_id: &str) -> OutageTransitio
 /// (Activity Feed row + one push), in its own state file; cleared by
 /// [`record_recovery`] on the next success.
 pub async fn record_quota_outage(home_dir: &Path, agent_id: &str) -> OutageTransition {
+    record_quota_outage_with_metadata(home_dir, agent_id, None, None).await
+}
+
+pub(crate) async fn record_quota_outage_with_metadata(
+    home_dir: &Path, agent_id: &str, vendor: Option<&str>, next_retry_at: Option<&str>,
+) -> OutageTransition {
     let home = home_dir.to_path_buf();
-    record_outage_for(OutageCause::Quota, home_dir, agent_id, "", move |notice| async move {
+    record_outage_for_with_metadata(OutageCause::Quota, home_dir, agent_id, "", vendor, next_retry_at, move |notice| async move {
         deliver(&home, notice).await
     })
     .await
@@ -489,6 +532,22 @@ where
     N: FnOnce(OutageNotice) -> F,
     F: std::future::Future<Output = NoticeDelivery>,
 {
+    record_outage_for_with_metadata(cause, home_dir, agent_id, detail, None, None, notify).await
+}
+
+/// Metadata shares the transition lock, including updates during an open outage.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_outage_for_with_metadata<N, F>(
+    cause: OutageCause, home_dir: &Path, agent_id: &str, detail: &str,
+    vendor: Option<&str>, next_retry_at: Option<&str>, notify: N,
+) -> OutageTransition
+where
+    N: FnOnce(OutageNotice) -> F,
+    F: std::future::Future<Output = NoticeDelivery>,
+{
+    let vendor = vendor.and_then(public_vendor).map(str::to_owned);
+    let next_retry_at = next_retry_at.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.to_rfc3339());
     let path = cause.path(home_dir);
     let clean = sanitize_detail(detail);
     let now = Utc::now().to_rfc3339();
@@ -497,8 +556,20 @@ where
     // exhaustion paths (cron and channel) cannot both decide they are the
     // first and both notify.
     let outcome = duduclaw_core::with_file_lock(&path, || {
-        let current = load(&path);
+        let mut current = load(&path);
         if current.active {
+            // A legacy population remains unknown: its first trigger is not a census.
+            if let Some(ids) = current.affected_agent_ids.as_mut() {
+                if !agent_id.trim().is_empty() && agent_id != "system" {
+                    ids.insert(agent_id.to_owned());
+                }
+            }
+            // A single kind may span multiple runtime families. Do not misattribute it.
+            if current.vendor != vendor {
+                current.vendor = None;
+            }
+            current.next_retry_at = next_retry_at.clone();
+            persist(&path, &current)?;
             return Ok(None);
         }
         let next = AuthOutageState {
@@ -506,6 +577,10 @@ where
             since: now.clone(),
             agent_id: agent_id.to_string(),
             detail: clean.clone(),
+            vendor: vendor.clone(),
+            affected_agent_ids: (!agent_id.trim().is_empty() && agent_id != "system")
+                .then(|| std::collections::BTreeSet::from([agent_id.to_owned()])),
+            next_retry_at: next_retry_at.clone(),
             notified_at: None,
             feed_recorded: false,
             delivery_recorded: false,
@@ -838,24 +913,26 @@ mod tests {
     async fn dispatch_quota_records_outage() {
         for error in ["rate limit exceeded", "insufficient_quota", "No accounts available: billing cooldown"] {
             let dir = home();
-            record_dispatch_failure(dir.path(), "scheduled-worker", error).await;
+            record_dispatch_failure(dir.path(), "scheduled-worker", error, Some("claude"), None).await;
             let state = load(&quota_state_path(dir.path()));
             assert!(state.active, "{error}");
             assert_eq!(state.agent_id, "scheduled-worker");
+            assert_eq!(state.vendor.as_deref(), Some("claude"));
+            assert_eq!(state.affected_agent_ids.as_ref().unwrap().len(), 1);
             assert!(state.feed_recorded);
             assert!(state.notified_at.is_none());
             assert!(!state_path(dir.path()).exists());
-            record_dispatch_failure(dir.path(), "scheduled-worker", error).await;
+            record_dispatch_failure(dir.path(), "scheduled-worker", error, Some("claude"), None).await;
             let store = crate::task_store::TaskStore::open(dir.path()).unwrap();
             let (rows, _) = store.list_activity(None, Some("quota_outage"), 50, 0).await.unwrap();
             assert_eq!(rows.len(), 1);
         }
         let dir = home();
-        record_dispatch_failure(dir.path(), "scheduled-worker", "spawn error").await;
+        record_dispatch_failure(dir.path(), "scheduled-worker", "spawn error", None, None).await;
         assert!(!quota_state_path(dir.path()).exists());
         // The runner's all-accounts-failed branch must retain this hook.
         assert!(include_str!("claude_runner.rs").contains(
-            "crate::auth_outage::record_dispatch_failure(home_dir, outage_agent_id(agent_id), &last_error).await"
+            "crate::auth_outage::record_dispatch_failure(home_dir, outage_agent_id(agent_id), &last_error, Some(\"claude\"), next_retry_at.as_deref()).await"
         ));
     }
 
@@ -905,6 +982,37 @@ mod tests {
         legacy.feed_recorded = false;
         persist(&quota_state_path(dir.path()), &legacy).unwrap();
         assert_eq!(reply_outage(dir.path(), true).unwrap().1, NoticeDelivery::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn outage_metadata_updates_without_duplicate_notice() {
+        let dir = home();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        for retry in [Some("2026-12-10T15:00:00Z"), Some("2026-12-10T16:00:00Z"), None] {
+            record_outage_for_with_metadata(OutageCause::Auth, dir.path(), "a", "auth",
+                Some("claude"), retry, capture(sink.clone())).await;
+            let state = load(&state_path(dir.path()));
+            assert_eq!(state.vendor.as_deref(), Some("claude"));
+            assert_eq!(state.affected_agent_ids.unwrap().len(), 1);
+            assert_eq!(state.next_retry_at, retry.map(|at|
+                chrono::DateTime::parse_from_rfc3339(at).unwrap().to_rfc3339()));
+        }
+        record_outage_for_with_metadata(OutageCause::Auth, dir.path(), "b", "auth",
+            Some("codex"), None, capture(sink.clone())).await;
+        let state = load(&state_path(dir.path()));
+        assert!(state.vendor.is_none(), "mixed families must not be attributed to one runtime");
+        assert_eq!(state.affected_agent_ids.unwrap().len(), 2);
+        assert_eq!(sink.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_outage_metadata_is_unknown() {
+        let state: AuthOutageState = serde_json::from_str(
+            r#"{"active":true,"since":"2026-12-09T14:20:00Z","agent_id":"old-agent"}"#,
+        ).unwrap();
+        assert!(state.vendor.is_none());
+        assert!(state.affected_agent_ids.is_none());
+        assert!(state.next_retry_at.is_none());
     }
 
     #[tokio::test]

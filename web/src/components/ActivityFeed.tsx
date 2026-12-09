@@ -21,6 +21,7 @@ import {
   EyeOff,
   Layers,
   RadioTower,
+  Info,
 } from 'lucide-react';
 
 type TypeConfig = {
@@ -35,7 +36,18 @@ const FALLBACK_CONFIG: TypeConfig = {
   bgColor: 'bg-muted',
 };
 
+const OUTAGE_MESSAGES: Partial<Record<ActivityType, string>> = {
+  quota_outage: 'outage.activity.quota',
+  auth_outage: 'outage.activity.auth',
+  quota_outage_recovered: 'outage.activity.recovered',
+  auth_outage_recovered: 'outage.activity.recovered',
+};
+
 const TYPE_CONFIG: Record<ActivityType, TypeConfig> = {
+  quota_outage: { icon: Info, color: 'text-info', bgColor: 'bg-info/10' },
+  auth_outage: { icon: Info, color: 'text-info', bgColor: 'bg-info/10' },
+  quota_outage_recovered: { icon: CheckCircle2, color: 'text-success', bgColor: 'bg-success/10' },
+  auth_outage_recovered: { icon: CheckCircle2, color: 'text-success', bgColor: 'bg-success/10' },
   'computer_session.started': { icon: Eye, color: 'text-brand', bgColor: 'bg-brand/10' },
   task_created: {
     icon: Plus,
@@ -141,6 +153,10 @@ const TYPE_CONFIG: Record<ActivityType, TypeConfig> = {
  */
 type Tier = 1 | 2 | 3;
 const TIER: Record<ActivityType, Tier> = {
+  quota_outage: 1,
+  auth_outage: 1,
+  quota_outage_recovered: 1,
+  auth_outage_recovered: 1,
   'computer_session.started': 2,
   task_created: 1,
   agent_created: 1,
@@ -167,6 +183,8 @@ const TIER: Record<ActivityType, Tier> = {
 };
 
 function ActivityItem({ event }: { event: ActivityEvent }) {
+  const intl = useIntl();
+  const outageMessage = OUTAGE_MESSAGES[event.type];
   const config = TYPE_CONFIG[event.type] ?? FALLBACK_CONFIG;
   const Icon = config.icon;
 
@@ -178,7 +196,7 @@ function ActivityItem({ event }: { event: ActivityEvent }) {
         <Icon className={cn('h-3.5 w-3.5', config.color)} />
       </div>
       <div className="min-w-0 flex-1">
-        <p className="text-sm text-foreground">{event.summary}</p>
+        <p className="text-sm text-foreground">{outageMessage ? intl.formatMessage({ id: outageMessage }) : event.summary}</p>
         <div className="mt-0.5 flex items-center gap-2">
           <span className="text-xs text-muted-foreground">{event.agent_id}</span>
           <span className="text-xs text-muted-foreground/50">·</span>
@@ -236,6 +254,7 @@ function foldRuns(events: ReadonlyArray<ActivityEvent>): Row[] {
     let j = i + 1;
     while (
       j < events.length &&
+      !OUTAGE_MESSAGES[events[i].type] && !OUTAGE_MESSAGES[events[j].type] &&
       events[j].agent_id === events[i].agent_id &&
       Math.abs(
         new Date(events[i].timestamp).getTime() - new Date(events[j].timestamp).getTime(),

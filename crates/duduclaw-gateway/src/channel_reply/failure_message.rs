@@ -511,9 +511,9 @@ mod audience_tests {
     #[test]
     fn quota_exhaustion_raises_the_outage_alarm() {
         let src = include_str!("inner.rs").replace("\r\n", "\n");
-        let auth = src.find("crate::auth_outage::record_outage(&ctx.home_dir, outage_agent").unwrap();
+        let auth = src.find("crate::auth_outage::record_outage_with_metadata(&ctx.home_dir, outage_agent").unwrap();
         let quota = src.find("} else if super::failure_message::is_quota_exhaustion(reason) {").unwrap();
-        let alarm = src.find("crate::auth_outage::record_quota_outage(&ctx.home_dir, outage_agent)").unwrap();
+        let alarm = src.find("crate::auth_outage::record_quota_outage_with_metadata(&ctx.home_dir, outage_agent").unwrap();
         assert!(auth < quota && quota < alarm);
         // Before the member's sentence is chosen.
         assert!(alarm < src.find("return end_user_failure_message(&name, reason").unwrap());

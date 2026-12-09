@@ -13603,5 +13603,13 @@
   "brain.remove": "Remove {service}",
   "brain.catalogUnavailable": "AI service capabilities are unavailable. Reload to try again.",
   "brain.saveError": "Settings were not saved. Check the AI services and thinking effort, then try again.",
-  "brain.fallbackModel.help": "An alternative model within the same AI service, used when the preferred model is unavailable."
+  "brain.fallbackModel.help": "An alternative model within the same AI service, used when the preferred model is unavailable.",
+  "outage.banner.quota": "AI service usage limit reached (since {since}). Members are currently unable to receive replies.",
+  "outage.banner.auth": "AI service sign-in is no longer valid (since {since}). Members are currently unable to receive replies.",
+  "outage.metadata": "Provider: {vendor}. Affected AI employees: {count}. Next retry: {retry}.",
+  "outage.unknown": "unknown",
+  "outage.accounts": "Go to AI accounts",
+  "outage.activity.quota": "AI service usage limit reached",
+  "outage.activity.auth": "AI service sign-in is no longer valid",
+  "outage.activity.recovered": "AI service has recovered"
 }

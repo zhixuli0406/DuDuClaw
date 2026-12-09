@@ -13603,5 +13603,13 @@
   "brain.remove": "{service} を削除",
   "brain.catalogUnavailable": "AI サービスの対応情報を取得できません。再読み込みしてください。",
   "brain.saveError": "設定を保存できませんでした。AI サービスと思考の深さを確認して再試行してください。",
-  "brain.fallbackModel.help": "優先モデルを利用できない場合に、同じ AI サービス内で使う代替モデルです。"
+  "brain.fallbackModel.help": "優先モデルを利用できない場合に、同じ AI サービス内で使う代替モデルです。",
+  "outage.banner.quota": "AI サービスの利用上限に達しました（{since} から）。現在、メンバーへの返信ができません。",
+  "outage.banner.auth": "AI サービスのログインが無効になりました（{since} から）。現在、メンバーへの返信ができません。",
+  "outage.metadata": "サービス：{vendor}。影響を受ける AI 従業員：{count}。次回の再試行：{retry}。",
+  "outage.unknown": "不明",
+  "outage.accounts": "AI アカウントページへ",
+  "outage.activity.quota": "AI サービスの利用上限に達しました",
+  "outage.activity.auth": "AI サービスのログインが無効になりました",
+  "outage.activity.recovered": "AI サービスが復旧しました"
 }

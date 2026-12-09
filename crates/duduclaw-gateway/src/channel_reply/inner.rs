@@ -4493,10 +4493,17 @@ async fn build_reply_with_session_inner_impl(
         agent_id.as_str()
     };
     if let Some(auth_error) = failure.claude_auth_error() {
-        crate::auth_outage::record_outage(&ctx.home_dir, outage_agent, auth_error).await;
+        let retry = crate::auth_outage::retry_at(&ctx.home_dir, Some("claude")).await;
+        crate::auth_outage::record_outage_with_metadata(&ctx.home_dir, outage_agent, auth_error, Some("claude"), retry.as_deref()).await;
+    } else if reason == FailureReason::AuthFailed {
+        let vendor = crate::auth_outage::public_vendor(failure.display_origin().telemetry_id());
+        let retry = crate::auth_outage::retry_at(&ctx.home_dir, vendor).await;
+        crate::auth_outage::record_outage_with_metadata(&ctx.home_dir, outage_agent, &err_str, vendor, retry.as_deref()).await;
     } else if super::failure_message::is_quota_exhaustion(reason) {
         // Same once-per-outage alarm; member copy uses the actual receipt.
-        crate::auth_outage::record_quota_outage(&ctx.home_dir, outage_agent).await;
+        let vendor = crate::auth_outage::public_vendor(failure.display_origin().telemetry_id());
+        let retry = crate::auth_outage::retry_at(&ctx.home_dir, vendor).await;
+        crate::auth_outage::record_quota_outage_with_metadata(&ctx.home_dir, outage_agent, vendor, retry.as_deref()).await;
     }
 
     // Append a structured audit line so the dashboard can surface failure trends.

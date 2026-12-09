@@ -131,6 +131,8 @@ mod compliance_rpc;
 mod distributor_rpc;
 mod cli_login_rpc;
 mod setup_token_rpc;
+#[path = "outage_status_rpc.rs"]
+mod outage_status;
 mod system_status;
 // RM-166 round 2: manual identity-token grace (Admin + step-up + audit).
 mod identity_grace_rpc;

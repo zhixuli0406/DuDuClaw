@@ -144,3 +144,28 @@ async fn utility_strict_pool_skips_cooldown_without_widening() {
     assert!(rotator.select_with_strict_pool_excluding(&["missing".into()], &[]).await.is_none());
     assert!(rotator.select_with_strict_pool_excluding(&pool, &["spare".into()]).await.is_none());
 }
+
+#[tokio::test]
+async fn outage_retry_uses_provider_cooldown_or_auth_probe() {
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    assert!(rotator.next_retry_at("anthropic").await.is_none());
+    let now = Utc::now();
+    let mut first = oauth_account("first");
+    first.cooldown_until = Some(now + chrono::Duration::minutes(10));
+    let mut second = oauth_account("second");
+    second.cooldown_until = Some(now + chrono::Duration::minutes(5));
+    let mut other = oauth_account("other");
+    other.provider = "openai".into();
+    other.cooldown_until = Some(now + chrono::Duration::minutes(1));
+    rotator.accounts.write().await.extend([first, second, other]);
+    assert_eq!(rotator.next_retry_at("anthropic").await, Some(now + chrono::Duration::minutes(5)));
+    {
+        let mut accounts = rotator.accounts.write().await;
+        accounts[1].credential_state = CredentialState::AuthDead(AuthFailureKind::InvalidToken);
+        accounts[1].next_probe_at = None;
+    }
+    assert_eq!(rotator.next_retry_at("anthropic").await, Some(now + chrono::Duration::minutes(5)));
+    rotator.accounts.write().await[1].next_probe_at = Some(now + chrono::Duration::minutes(2));
+    assert_eq!(rotator.next_retry_at("anthropic").await, Some(now + chrono::Duration::minutes(2)));
+    assert!(rotator.next_retry_at("grok").await.is_none());
+}

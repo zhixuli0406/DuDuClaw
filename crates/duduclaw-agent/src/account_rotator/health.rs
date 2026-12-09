@@ -179,6 +179,21 @@ impl AccountRotator {
         }
     }
 
+    /// Earliest known cooldown/probe for this provider. No credentials or ids escape.
+    pub async fn next_retry_at(&self, provider: &str) -> Option<DateTime<Utc>> {
+        let accounts = self.accounts.read().await;
+        let now = Utc::now();
+        accounts.iter().filter(|a| a.provider == provider && !a.is_available()
+            && !a.credential_state.is_blocking())
+            .flat_map(|a| {
+                // Either cooldown expiry or a scheduled credential probe can retry.
+                let probe = matches!(a.credential_state, CredentialState::AuthDead(_))
+                    .then_some(a.next_probe_at).flatten();
+                [a.cooldown_until, probe].into_iter().flatten()
+            })
+            .filter(|at| *at > now).min()
+    }
+
     pub async fn status(&self) -> Vec<AccountStatus> {
         let month = self.checked_month(Utc::now()).await;
         let accounts = self.accounts.read().await;

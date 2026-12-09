@@ -1645,7 +1645,11 @@ export type ActivityType =
   // resolution). Both existed on the wire before this type declared them —
   // they rendered with the generic fallback icon until now.
   | 'channel_send_failure_alert'
-  | 'channel_recovered';
+  | 'channel_recovered'
+  | 'quota_outage'
+  | 'quota_outage_recovered'
+  | 'auth_outage'
+  | 'auth_outage_recovered';
 
 export interface ActivityEvent {
   id: string;
