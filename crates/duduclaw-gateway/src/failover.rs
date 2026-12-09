@@ -372,6 +372,7 @@ impl FailoverManager {
                     RuntimePreflightKind::Budget, e.to_string()))?;
         warn!(agent=%context.agent_id,from_runtime=?primary,to_runtime=?fb,from_model=%context.model,to_model=%fb_model,model_source,"Explicit runtime fallback — substituting a compatible model");
         let mut fb_context=context.clone();fb_context.model=fb_model;
+        if let Some(native) = &mut fb_context.native { native.force_restart(crate::native_sessions::MismatchReason::Failover); }
         crate::on_behalf_of::access::check_main_runtime_attempt(*fb, &fb_context).await
             .map_err(|error| RuntimeDispatchFailure::preflight(Some(*fb), &fb_context.model,
                 RuntimePreflightKind::Config, error))?;
@@ -776,6 +777,7 @@ mod tests {
 
     fn stub_context() -> RuntimeContext {
         RuntimeContext {
+            native: None,
             agent_dir: None,
             system_prompt: String::new(),
             model: "grok-4.1-fast".to_string(),
@@ -1158,6 +1160,7 @@ mod tests {
         // claude-opus-4-6, and the verdict silently comes back from the
         // worker's own family. With the opt-out set, the hop is refused.
         let ctx = RuntimeContext {
+            native: None,
             allow_cross_family_failover: false,
             ..codex_context()
         };
@@ -1189,6 +1192,7 @@ mod tests {
         map.insert(RuntimeType::Claude, Box::new(EchoModelRuntime));
         let reg = RuntimeRegistry::with_runtimes(map);
         let ctx = RuntimeContext {
+            native: None,
             model: "claude-opus-4-6".to_string(),
             allow_cross_family_failover: false,
             ..stub_context()

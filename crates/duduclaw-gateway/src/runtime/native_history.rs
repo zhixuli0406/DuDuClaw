@@ -19,6 +19,10 @@ pub(crate) fn build(system_prompt: &str, history: &[ConversationTurn]) -> Native
         }
         system_prompt.push_str(crate::session_notice::HISTORY_FRAME);
     }
+    if capped.iter().any(crate::session_notice::is_thread_turn) {
+        system_prompt = system_prompt.replace(crate::session_notice::THREAD_HISTORY_FRAME, "");
+        system_prompt.push_str(crate::session_notice::THREAD_HISTORY_FRAME);
+    }
     let turns = capped.into_iter().filter(|turn| !turn.content.trim().is_empty())
         .map(|turn| (turn.role, crate::session_notice::context_text(&turn.content, turn.trusted_notice)))
         .collect();

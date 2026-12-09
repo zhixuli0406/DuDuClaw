@@ -217,7 +217,7 @@ fn frozen_table_order_and_coverage_per_file_kind() {
 
 #[test]
 fn dashboard_relaxations_are_frozen_for_employee_file_writes() {
-    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"), ("people", "member_threads"),
         ("dashboard", "task_webchat_writeback")] {
         let on = format!("[{section}]\n{key}=true\n");
         let off = format!("[{section}]\n{key}=false\n");

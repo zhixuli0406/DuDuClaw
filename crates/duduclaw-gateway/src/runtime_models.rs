@@ -33,6 +33,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+mod codex_catalog;
+
 /// Background refresh cadence: every 12 hours.
 pub const REFRESH_INTERVAL_SECS: u64 = 12 * 3600;
 
@@ -50,6 +52,12 @@ pub struct RuntimeModel {
     /// `claude` / `codex` / `gemini` — matches the UI grouping the old static
     /// list used.
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_level: Option<String>,
 }
 
 /// Where a provider's list came from. Serialized as snake_case so it lands in
@@ -61,6 +69,10 @@ pub enum DiscoverySource {
     LiveApi,
     /// A CLI subcommand that lists models (e.g. `codex models`).
     CliProbe,
+    /// Account-specific Codex catalogue.
+    CliCatalog,
+    /// Offline catalogue bundled with the installed Codex CLI.
+    CliBundled,
     /// Parsed from `<cli> --help` (aliases only — best effort).
     HelpParse,
     /// Driven the interactive REPL `/model` menu (opt-in, default off).
@@ -74,6 +86,8 @@ impl DiscoverySource {
         match self {
             DiscoverySource::LiveApi => "live_api",
             DiscoverySource::CliProbe => "cli_probe",
+            DiscoverySource::CliCatalog => "cli_catalog",
+            DiscoverySource::CliBundled => "cli_bundled",
             DiscoverySource::HelpParse => "help_parse",
             DiscoverySource::PtyProbe => "pty_probe",
             DiscoverySource::Fallback => "fallback",
@@ -106,6 +120,9 @@ fn m(id: &str, label: &str, provider: &str) -> RuntimeModel {
         id: id.into(),
         label: label.into(),
         provider: provider.into(),
+        priority: None,
+        reasoning_levels: Vec::new(),
+        default_reasoning_level: None,
     }
 }
 
@@ -181,7 +198,11 @@ pub async fn discover_all(home_dir: &Path) -> RuntimeModelsCache {
         // the UI can say the list is stale rather than pretending it is live).
         providers.insert(
             spec.id.to_string(),
-            discover_generic(spec.id, &bin, fallback_for(spec.id)).await,
+            if spec.id == "codex" {
+                codex_catalog::discover_codex(home_dir, &bin).await
+            } else {
+                discover_generic(spec.id, &bin, fallback_for(spec.id)).await
+            },
         );
     }
 
@@ -393,6 +414,71 @@ async fn run_probe(program: &str, args: &[&str], timeout: Duration) -> Option<St
         Err(_) => {
             // Timed out — the child future is dropped here; kill_on_drop reaps it.
             warn!("runtime_models: probe `{program}` timed out after {timeout:?}");
+            None
+        }
+    }
+}
+
+/// Catalogue probes parse stdout only; stderr is drained under the same byte
+/// budget. The bound applies while reading, before an oversized CLI can fill
+/// memory. Dropping the child on any error or timeout kills it.
+async fn run_probe_with_env(
+    program: &str,
+    args: &[&str],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncRead, AsyncReadExt};
+
+    async fn read_bounded(
+        mut reader: impl AsyncRead + Unpin,
+        used: &AtomicUsize,
+        max_bytes: usize,
+        capture: bool,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut output = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 { return Ok(output); }
+            let previous = used.fetch_add(n, Ordering::Relaxed);
+            if n > max_bytes.saturating_sub(previous) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "probe output limit"));
+            }
+            if capture { output.extend_from_slice(&buf[..n]); }
+        }
+    }
+
+    let mut cmd = tokio::process::Command::new(program);
+    duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
+    for (key, value) in extra_env {
+        // No general-purpose environment escape from the CLI allowlist.
+        if !matches!(*key, "CODEX_HOME" | "OPENAI_API_KEY") { return None; }
+        cmd.env(key, value);
+    }
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let used = AtomicUsize::new(0);
+    let result = tokio::time::timeout(timeout, async {
+        tokio::try_join!(
+            read_bounded(stdout, &used, max_bytes, true),
+            read_bounded(stderr, &used, max_bytes, false),
+            child.wait(),
+        )
+    }).await;
+    match result {
+        Ok(Ok((stdout, _, status))) if status.success() => String::from_utf8(stdout).ok(),
+        _ => {
+            // Reap before the private home guard removes files the CLI used.
+            let _ = child.kill().await;
             None
         }
     }

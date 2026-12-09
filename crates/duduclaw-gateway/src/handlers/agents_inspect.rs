@@ -270,6 +270,7 @@ impl MethodHandler {
                         // file so the dashboard tells "unset" from an explicit false
                         // (drives the PTY-pool OAuth default-enable materialization).
                         "runtime": runtime_json,
+                        "native_resume": crate::native_sessions::config::status(&self.home_dir, &a.dir),
                         "effective_max_turns": duduclaw_core::turn_limits::max_turns(&self.home_dir, Some(&self.home_dir.join("agents").join(&cfg.agent.name))),
                         "max_turns_limit": duduclaw_core::turn_limits::TurnPolicy::load(&self.home_dir).limit,
                         "default_max_turns": duduclaw_core::turn_limits::TurnPolicy::load(&self.home_dir).default,
