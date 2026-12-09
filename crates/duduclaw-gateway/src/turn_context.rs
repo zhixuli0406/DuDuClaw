@@ -85,9 +85,38 @@ impl Drop for TurnGuard {
             list.retain(|(id, ..)| *id != self.id);
             if list.is_empty() {
                 turns.remove(&self.key);
+                record_finished_dispatch_turn(self.key.0.clone(), self.key.1.clone(), std::time::SystemTime::now());
             }
         }
     }
+}
+
+// The last guard supplies positive completion evidence for barrier retention.
+// Maintenance snapshots this queue and acknowledges only persisted receipts.
+fn finished_dispatch_turns() -> &'static Mutex<HashMap<Key, std::time::SystemTime>> {
+    static FINISHED: OnceLock<Mutex<HashMap<Key, std::time::SystemTime>>> = OnceLock::new();
+    FINISHED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+pub(crate) fn record_finished_dispatch_turn(agent: String, turn: String, at: std::time::SystemTime) {
+    finished_dispatch_turns().lock().unwrap_or_else(|p| p.into_inner()).insert((agent, turn), at);
+}
+pub(crate) fn pending_finished_dispatch_turns() -> Vec<(String, String, std::time::SystemTime)> {
+    finished_dispatch_turns().lock().unwrap_or_else(|p| p.into_inner()).iter()
+        .map(|((agent, turn), at)| (agent.clone(), turn.clone(), *at)).collect()
+}
+/// Serialize the absence check with registration while a completion receipt
+/// or cleanup is committed. The callback is synchronous and must not re-enter
+/// the turn registry (or acquire the completion-queue lock).
+pub(crate) fn with_inactive_dispatch_turn<T>(agent: &str, turn: &str, commit: impl FnOnce() -> T) -> Option<T> {
+    let turns = registry().lock().unwrap_or_else(|p| p.into_inner());
+    if turns.contains_key(&(agent.to_owned(), turn.to_owned())) { return None; }
+    Some(commit())
+}
+
+pub(crate) fn acknowledge_finished_dispatch_turn(agent: &str, turn: &str, at: std::time::SystemTime) {
+    let mut pending = finished_dispatch_turns().lock().unwrap_or_else(|p| p.into_inner());
+    let key = (agent.to_owned(), turn.to_owned());
+    if pending.get(&key) == Some(&at) { pending.remove(&key); }
 }
 
 /// Record that `agent_id`'s turn `turn_id` answers in `reply_channel` until

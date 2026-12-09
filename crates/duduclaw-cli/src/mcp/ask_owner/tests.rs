@@ -119,12 +119,10 @@ async fn ask_owner_listed_iff_route_eligible() {
             let out = handle(&valid_args(), home.path(), RecordActor::Agent(&agent)).await;
             assert_eq!(out["isError"] != true, expected, "{out}");
             assert_eq!(server.backend.asks.lock().unwrap().len(), usize::from(expected));
-            if expected {
-                assert!(round_paused(home.path(), &agent).await);
-                assert!(!listed(home.path(), &agent).await);
-            } else {
-                assert!(!round_paused(home.path(), &agent).await);
-            }
+            // Reserving an ask pauses the turn before admission, even if the
+            // eventual eligibility check refuses submission.
+            assert!(round_paused(home.path(), &agent).await);
+            assert!(!listed(home.path(), &agent).await);
         }).await;
     }
 }
@@ -142,10 +140,10 @@ async fn ask_owner_hidden_when_route_unreachable() {
         assert!(!allowed(home.path(), "ask-offline").await);
         assert!(!round_paused(home.path(), "ask-offline").await);
         assert_eq!(handle(&valid_args(), home.path(), RecordActor::Agent("ask-offline")).await["isError"], true);
-        assert!(!round_paused(home.path(), "ask-offline").await);
+        assert!(round_paused(home.path(), "ask-offline").await);
         let tools = super::super::visible_tools_for_principal(&principal(), home.path(), "ask-offline", true,
             &duduclaw_core::ProcessLane::Explore, None).await;
-        assert!(tools.iter().any(|tool| tool.name == "plan_get"));
+        assert!(tools.is_empty());
     }).await;
 }
 
@@ -181,7 +179,11 @@ async fn ask_attempt_stays_paused_during_outage_only_for_its_turn() {
         }).await;
         server.task.abort();
         while !server.task.is_finished() { tokio::task::yield_now().await; }
-        // Fresh request scopes retain the exact turn latch despite route failure.
+        // Discard process memory as a fresh MCP process would. The durable
+        // attempt still closes this turn when the signed route is unavailable.
+        attempts().lock().unwrap().remove(&TurnKey {
+            home: home.path().into(), agent: agent.clone(), turn: "asked-turn".into(),
+        });
         in_turn(home.path(), &agent, "asked-turn", None, async {
             assert!(round_paused(home.path(), &agent).await);
             assert!(!allowed(home.path(), &agent).await);
@@ -256,4 +258,31 @@ fn goal_ask_description_has_deprecated_prefix() {
     let tool = duduclaw_core::mcp_tool_defs::tools().find(|t| t.name == "goal_ask").unwrap();
     assert!(tool.description.starts_with("[deprecated → ask_owner]"));
     assert!(tool.description.len() <= 200);
+}
+
+#[tokio::test]
+async fn removed_marker_still_blocks_tools_with_no_process_latch_or_gateway() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = format!("ask-{}", uuid::Uuid::new_v4().simple());
+    let server = serve(home.path(), &agent).await;
+    let _turn = register_turn(&agent, "asked-turn", true).await;
+    in_turn(home.path(), &agent, "asked-turn", None, async {
+        assert_ne!(handle(&valid_args(), home.path(), RecordActor::Agent(&agent)).await["isError"], true);
+    }).await;
+    // Locate the one host-owned turn without duplicating its hash algorithm.
+    let turn_dir = std::fs::read_dir(home.path().join("run/owner-ask").join(&agent))
+        .unwrap().map(Result::unwrap).find(|entry| entry.file_type().unwrap().is_dir()).unwrap().path();
+    std::fs::remove_file(turn_dir.join("attempted")).unwrap();
+    attempts().lock().unwrap().remove(&TurnKey {
+        home: home.path().into(), agent: agent.clone(), turn: "asked-turn".into(),
+    });
+    server.task.abort();
+    while !server.task.is_finished() { tokio::task::yield_now().await; }
+    in_turn(home.path(), &agent, "asked-turn", None, async {
+        with_dispatch_barrier(home.path(), &agent, "plan_get", async {
+            assert!(round_paused(home.path(), &agent).await);
+            assert!(!allowed(home.path(), &agent).await);
+            assert!(!listed(home.path(), &agent).await);
+        }).await.unwrap();
+    }).await;
 }

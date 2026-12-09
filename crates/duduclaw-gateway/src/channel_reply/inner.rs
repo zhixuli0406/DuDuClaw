@@ -229,6 +229,9 @@ async fn build_reply_with_session_inner_impl(
         return early_reply;
     }
 
+    if let Some(result) = crate::owner_ask::channel::incoming(ctx, session_id, user_id, text).await {
+        return live_only_notice(result.unwrap_or_else(|_| crate::owner_ask::chat::REFUSED.into()));
+    }
     let owner_answer = match crate::owner_ask::chat::incoming(ctx, session_id, user_id, text).await {
         Ok(answer) => answer,
         Err(_) => return live_only_notice(crate::owner_ask::chat::REFUSED.into()),

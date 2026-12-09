@@ -839,6 +839,17 @@ impl CronStore {
         Ok(changed)
     }
 
+    /// A question pauses one attempt; it is neither a delivered result nor a
+    /// successful/failed completed run, so counters are unchanged.
+    pub(crate) async fn record_awaiting_reply(&self, id: &str) -> Result<(), String> {
+        let mut guard = self.conn.lock().await;
+        let conn = begin_write(&mut guard)?;
+        conn.execute("UPDATE cron_tasks SET last_run_at=?2,last_status='awaiting_reply',
+            last_error=NULL,last_delivery_status=NULL,last_delivery_reason=NULL WHERE id=?1",
+            params![id, Utc::now().to_rfc3339()]).map_err(|e| e.to_string())?;
+        commit_write(conn)
+    }
+
     /// Record the outcome of a firing. Bumps `run_count` and (on failure) `failure_count`.
     pub async fn record_run(
         &self,

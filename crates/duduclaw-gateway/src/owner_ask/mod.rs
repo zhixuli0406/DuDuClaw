@@ -1,10 +1,13 @@
 //! Host-owned owner-question admission. Persistence and delivery are separate.
 pub mod route;
+pub mod dispatch_barrier;
 pub(crate) mod config;
 pub(crate) mod state;
 pub(crate) mod store;
 pub(crate) mod chat;
 mod backend;
+pub(crate) mod schedule;
+pub(crate) mod background;
 
 /// Explicit goal-run provenance, installed only by the gateway's goal driver.
 /// Accounting attribution and system sender names never establish this scope.
@@ -41,3 +44,11 @@ pub(crate) fn current_goal_for(agent: &str) -> Option<GoalSource> {
     GOAL_SOURCE.try_with(|(target, source)| (target == agent).then(|| source.clone()).flatten())
         .ok().flatten()
 }
+
+pub(crate) mod text;
+pub(crate) mod surface;
+pub(crate) mod channel;
+pub(crate) mod timeout;
+pub(crate) mod resume;
+#[cfg(test)]
+pub(crate) mod test_support;

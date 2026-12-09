@@ -574,3 +574,21 @@ mod human_answer_tests {
         assert!(!payload.contains(crate::task_store::HUMAN_ANSWER_PREFIX));
     }
 }
+
+#[cfg(test)]
+mod owner_answer_tests {
+    use super::*;
+
+    #[test]
+    fn next_round_sees_question_options_and_pick() {
+        let mut task = TaskRow::new("ask-round".into(), "Report".into(), "Prepare report".into(),
+            "medium".into(), "worker".into(), "owner".into());
+        task.judge_feedback = Some(format!("{}<owner_answer question=\"格式？\" options=\"[文字,表格]\" picked=\"1\" default=\"1\" by=\"owner\">表格</owner_answer>",
+            crate::task_store::HUMAN_ANSWER_PREFIX));
+        let prompt = build_goal_payload(&task, 2, "", None);
+        for expected in ["格式？", "文字,表格", "picked=\"1\"", "不改變你的權限", "原有授權與審批"] {
+            assert!(prompt.contains(expected), "missing {expected}");
+        }
+        assert!(!prompt.contains("上一輪驗收未"));
+    }
+}

@@ -21,15 +21,44 @@ impl Backend for DurableBackend {
         let home = self.home.clone();
         let store = self.store.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            let ask = tokio::task::spawn_blocking(move || {
                 let now = Utc::now();
                 let deadline = admitted(&home, &context, now).map_err(|_| ())?;
+                let mut context = context;
+                if context.kind == Kind::Goal && context.owner_user_id.is_none() {
+                    let conn = sqlite::open_existing(&home, "tasks.db", Access::ReadOnly).map_err(|_| ())?;
+                    let task = conn.query_row(&format!("SELECT {} FROM tasks WHERE id=?1", crate::task_store::TASK_COLUMNS),
+                        [&context.ref_id], crate::task_store::row_to_task).map_err(|_| ())?;
+                    context.owner_user_id = Some(super::surface::goal_owner(&home, &task).map_err(|_| ())?);
+                }
                 let ask = if context.kind == Kind::Chat {
                     let generation = super::chat::source_generation(&home, &context).map_err(|_| ())?;
                     store.create_chat(&context, &arguments, &generation, now)
                 } else { store.create(&context, &arguments, deadline, now) };
-                ask.map(|ask| ask.id).map_err(|_| ())
-            }).await.map_err(|_| ())?
+                let ask = ask.map_err(|_| ())?;
+                if context.kind == Kind::Chat && super::surface::bind_chat(&home, &ask).is_err() {
+                    let _ = store.cancel(&ask.id, now);
+                    return Err(());
+                }
+                if context.kind == Kind::Schedule {
+                    if super::schedule::bind(&home, &ask).is_err() {
+                        let _ = store.cancel(&ask.id, now);
+                        return Err(());
+                    }
+                }
+                Ok(ask)
+            }).await.map_err(|_| ())??;
+            if ask.kind == "goal" {
+                let result = match crate::task_store::TaskStore::open(&self.home) {
+                    Ok(tasks) => tasks.bind_owner_ask(&ask).await,
+                    Err(error) => Err(error),
+                };
+                if result.is_err() {
+                    let _ = self.store.cancel(&ask.id, Utc::now());
+                    return Err(());
+                }
+            }
+            Ok(ask.id)
         })
     }
 }
@@ -70,6 +99,7 @@ fn admitted(home: &Path, context: &ResolvedTurn, now: DateTime<Utc>) -> Result<O
                 || task.on_behalf_of.as_deref().and_then(|s| s.strip_prefix("user:")) != context.owner_user_id.as_deref() {
                 return Err("owner ask task no longer eligible".into());
             }
+            if context.owner_user_id.is_none() { super::surface::goal_owner(home, &task)?; }
             let deadline = task.deadline_at.as_deref().map(|s| DateTime::parse_from_rfc3339(s)
                 .map(|d| d.with_timezone(&Utc))).transpose().map_err(|_| "invalid task deadline")?;
             if deadline.is_some_and(|d| d <= now) { return Err("task deadline passed".into()); }
@@ -96,7 +126,9 @@ fn admitted(home: &Path, context: &ResolvedTurn, now: DateTime<Utc>) -> Result<O
                 }
                 _ => false,
             };
-            if !allowed { return Err("owner ask schedule no longer eligible".into()); }
+            if !allowed || !super::schedule::accepts(home, context)? {
+                return Err("owner ask schedule no longer eligible".into());
+            }
             Ok(None)
         }
     }

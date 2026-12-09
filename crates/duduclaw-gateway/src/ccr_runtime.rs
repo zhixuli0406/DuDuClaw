@@ -153,6 +153,15 @@ impl OneToOneAttestation {
         })
     }
 
+    /// Only after an authenticated channel lookup confirmed Discord type 1.
+    pub(crate) fn discord_dm(chat: &str, sender: &str) -> Option<Self> {
+        let snowflake = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u64>().is_ok_and(|id| id > 0);
+        (snowflake(chat) && snowflake(sender)).then(|| Self {
+            channel: "discord", chat: chat.into(), sender: sender.into(),
+        })
+    }
+
     /// Exact match on all three parts; an empty part never matches.
     pub fn matches(&self, channel: &str, chat: &str, sender: &str) -> bool {
         !sender.is_empty()

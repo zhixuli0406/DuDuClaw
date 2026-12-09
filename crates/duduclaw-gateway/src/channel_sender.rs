@@ -598,7 +598,39 @@ async fn send_with_markup_inner(
     http: &reqwest::Client, channel: &str, token: &str, chat_id: &str, text: &str,
     markup: serde_json::Value, untrusted: bool,
 ) -> Result<Option<crate::decision_card::PushedMessage>, String> {
-    let body = card_message_payload(channel, chat_id, text, markup, untrusted)?;
+    send_question_inner(http, channel, token, chat_id, text, Some(markup), untrusted, None, false, false).await
+}
+
+/// Owner-question delivery must never reinterpret a user id as a channel id
+/// after a failed Discord DM lookup. Preserve private Slack thread placement.
+pub(crate) async fn send_owner_question(
+    http: &reqwest::Client, channel: &str, token: &str, chat_id: &str, text: &str,
+    markup: Option<serde_json::Value>, thread: Option<&str>, direct: bool,
+) -> Result<Option<crate::decision_card::PushedMessage>, String> {
+    send_question_inner(http, channel, token, chat_id, text, markup, true, thread, true, direct).await
+}
+
+async fn send_question_inner(
+    http: &reqwest::Client, channel: &str, token: &str, chat_id: &str, text: &str,
+    markup: Option<serde_json::Value>, untrusted: bool, thread: Option<&str>, strict_dm: bool, direct: bool,
+) -> Result<Option<crate::decision_card::PushedMessage>, String> {
+    let plain = markup.is_none();
+    let mut body = card_message_payload(channel, chat_id, text, markup.unwrap_or(serde_json::Value::Null), untrusted)?;
+    if plain {
+        match channel {
+            "slack" => { body.as_object_mut().unwrap().remove("blocks"); }
+            "discord" => { body.as_object_mut().unwrap().remove("components"); }
+            "telegram" => { body.as_object_mut().unwrap().remove("reply_markup"); }
+            "line" => { body["messages"][0].as_object_mut().unwrap().remove("quickReply"); }
+            _ => {}
+        }
+    }
+    if channel == "slack" {
+        if let Some(thread) = thread {
+            if thread.is_empty() || !thread.bytes().all(|b| b.is_ascii_digit() || b == b'.') { return Err("invalid Slack thread".into()); }
+            body["thread_ts"] = json!(thread);
+        }
+    }
     match channel {
         "telegram" => {
             let url = format!("{}/sendMessage", crate::telegram::telegram_poll_api_base(token));
@@ -649,7 +681,20 @@ async fn send_with_markup_inner(
         "discord" => {
             // The linked id is the USER id — open (or reuse) the bot↔user DM
             // channel first; fall back to treating it as a channel id.
-            let dm_channel = match http
+            let dm_channel = if strict_dm && direct {
+                chat_id.to_owned()
+            } else if strict_dm {
+                let result = http.post("https://discord.com/api/v10/users/@me/channels")
+                    .header("Authorization", format!("Bot {token}"))
+                    .json(&json!({"recipient_id":chat_id})).send_authorized().await.map_err(|e| e.to_string())?;
+                if !result.status().is_success() { return Err("Discord DM lookup refused".into()); }
+                let data: serde_json::Value = result.json().await.map_err(|e| e.to_string())?;
+                if data["type"].as_u64() != Some(1)
+                    || !data["recipients"].as_array().is_some_and(|people| people.len() == 1 && people[0]["id"].as_str() == Some(chat_id)) {
+                    return Err("Discord recipient is not the owner's DM".into());
+                }
+                data["id"].as_str().filter(|id| !id.is_empty()).ok_or("Discord DM id missing")?.to_owned()
+            } else { match http
                 .post("https://discord.com/api/v10/users/@me/channels")
                 .header("Authorization", format!("Bot {token}"))
                 .json(&json!({ "recipient_id": chat_id }))
@@ -663,7 +708,7 @@ async fn send_with_markup_inner(
                     .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string))
                     .unwrap_or_else(|| chat_id.to_string()),
                 _ => chat_id.to_string(),
-            };
+            } };
             let url = format!("https://discord.com/api/v10/channels/{dm_channel}/messages");
             let resp = http
                 .post(&url)

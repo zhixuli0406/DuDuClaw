@@ -522,6 +522,16 @@ impl TaskStore {
         if !expected_updated_at.is_some_and(|revision| !revision.is_empty()) {
             return Err("expected_updated_at is required for answers".into());
         }
+        if let Some(task) = self.get_task(id).await? {
+            if let Some(ask_id) = task.pending_question_json.as_deref()
+                .and_then(|s| serde_json::from_str::<PendingQuestion>(s).ok())
+                .and_then(|q| q.owner_ask_id) {
+                let home = self.db_path.parent().ok_or("task home missing")?;
+                crate::owner_ask::background::answer(home, &ask_id, user, "goal_card",
+                    crate::owner_ask::state::Answer::Text(answer.into()), expected_updated_at).await?;
+                return Ok(true);
+            }
+        }
         self.resolve_needs_human_inner(id, "answer", answer, true, expected_updated_at, Some(user)).await
     }
 
@@ -551,7 +561,6 @@ impl TaskStore {
                 let stopped: bool = tx.query_row(&format!("SELECT {}", in_stop_tree_sql("?1")),
                     params![id], |r| r.get(0)).map_err(|e| e.to_string())?;
                 if stopped { return Err("goal task was stopped".into()); }
-                let feedback = super::goal_questions::human_answer_feedback(note)?;
                 let raw: Option<String> = tx.query_row(
                     "SELECT pending_question_json FROM tasks WHERE id = ?1
                      AND kind IN ('task','goal') AND goal_mode = 1 AND status = 'needs_human'
@@ -559,7 +568,9 @@ impl TaskStore {
                     params![id], |r| r.get(0)).optional().map_err(|e| e.to_string())?.flatten();
                 let question = raw.as_deref().and_then(|raw| serde_json::from_str::<PendingQuestion>(raw).ok())
                     .ok_or("task is not waiting for an answer")?;
+                if question.owner_ask_id.is_some() { return Err("unified answer requires owner-ask handler".into()); }
                 if question.expires_at <= Utc::now() { return Err("question has expired".into()); }
+                let feedback = super::goal_questions::question_answer_feedback(&question, note)?;
                 tx.execute("UPDATE tasks SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
                     lease_expires_at = NULL, result_summary = NULL, judge_feedback = ?2,
                     pause_reason = NULL, pending_question_json = NULL, updated_at = ?3 WHERE id = ?1",
@@ -823,7 +834,7 @@ impl TaskStore {
 
 /// Private receipt writer. Neither arbitrary Activity events nor public task
 /// mutation methods can enter this path. The caller owns the transition's tx.
-fn survival_decision_receipt_conn(conn: &Connection, task_id: &str, decision: &str) -> Result<(), String> {
+pub(super) fn survival_decision_receipt_conn(conn: &Connection, task_id: &str, decision: &str) -> Result<(), String> {
     conn.execute(
         "INSERT INTO task_survival_evidence(task_id,evidence_version)
          SELECT id,1 FROM tasks WHERE id=?1 AND goal_mode=1 AND kind IN ('task','goal')

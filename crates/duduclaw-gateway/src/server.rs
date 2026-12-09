@@ -1479,6 +1479,12 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                         Ok(rotator) => rotator.refresh_month().await,
                         Err(error) => warn!(%error, "Account month maintenance unavailable"),
                     }
+                    let home = hd.clone();
+                    match tokio::task::spawn_blocking(move || crate::owner_ask::dispatch_barrier::maintenance(&home)).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => warn!(%error, "owner ask dispatch cleanup deferred"),
+                        Err(error) => warn!(%error, "owner ask dispatch cleanup worker failed"),
+                    }
                 }
                 crate::cost_telemetry::adaptive_routing_check(&hd).await;
             }
@@ -1732,6 +1738,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
 
     // Store background task handles for graceful shutdown (BE-L4)
     let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    bg_handles.push(crate::owner_ask::resume::spawn(reply_ctx.clone()));
 
     // ── OS security line P0 (C1 producer 乙): SecurityPosture poll loop ──
     // Independent of the autopilot engine's own enable/disable gate below —

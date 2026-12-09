@@ -776,9 +776,14 @@ impl McpDispatcher {
         remote: Option<&crate::mcp::RemoteAccess>,
         human: Option<&str>,
     ) -> Value {
+        // Retain the cross-process lease across both the pause check and every
+        // execution path below, including external namespaces and ask aliases.
+        let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+        crate::mcp::ask_owner::with_dispatch_barrier(&self.home_dir, &self.default_agent, tool,
         crate::mcp::approval::with_odoo_approval_call(Box::pin(
             self.dispatch_admitted_in_approval_scope(principal, ns_ctx, params, id, remote, human),
-        )).await
+        ))).await.unwrap_or_else(|()| jsonrpc_error(id, -32003,
+            "無法確認輪次派送狀態；請結束本輪。不得繼續呼叫工具。"))
     }
 
     async fn dispatch_admitted_in_approval_scope(
