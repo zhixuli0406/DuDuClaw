@@ -197,6 +197,8 @@ pub(super) async fn drive_read(
 ) -> Result<DriveReadResult, GoogleApiError> {
     let template = NativeCallTemplate::for_api("drive_read");
     let mut io = LegacyIo { token };
+    // The legacy token-taking reader intentionally does not implement bytes().
+    // Binary documents receive the explicit unsupported notice from the program.
     program::drive_read(&mut io, &template, file_id).await
 }
 pub(super) async fn docs_read(
@@ -579,7 +581,11 @@ pub(crate) async fn handle(
     match result {
         Ok(value) => {
             let mut renderer = LegacyRenderer;
-            program::render(value, &mut renderer)
+            let mut result = program::render(value, &mut renderer);
+            if tool == "drive_read" {
+                super::drive_document::localize_result(&mut result, crate::trigger_route::texts::lang_for(home));
+            }
+            result
         }
         Err(e) => super::native_call::tool_error(&e.to_string()),
     }

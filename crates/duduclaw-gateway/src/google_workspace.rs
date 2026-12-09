@@ -26,6 +26,7 @@ use std::time::Duration;
 use crate::google_apps_script;
 pub mod chat_read;
 pub mod drive_write_policy;
+pub(crate) mod drive_document;
 pub mod chat_send;
 pub(crate) mod native_call;
 pub(crate) mod native_confirmation;
@@ -570,7 +571,7 @@ pub struct DriveReadResult {
     pub exported_as: Option<String>,
     pub content: String,
     pub truncated: bool,
-    /// Set when the file could not be rendered as text (binary type).
+    /// Extraction/truncation notice, or why the file could not be rendered as text.
     pub note: Option<String>,
 }
 

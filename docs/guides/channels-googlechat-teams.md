@@ -232,3 +232,7 @@ Direct messages reply in the main view by default. Messages written inside a thr
 After upgrading, existing mixed space history stays available as legacy history; new threads start empty, without copying old task notes or recently created item references. Ordinary DM history keeps its existing conversation. A missing group thread or a thread belonging to another space is refused.
 
 Google Docs/Sheets smart-chip links are included as untrusted message text, with duplicate links removed (up to 10 HTTPS links, each at most 2048 bytes; control characters are rejected). The gateway does not fetch these links. Chat read tools return a `links` array under the scanned data envelope. Missing names use readable placeholders; resource names and stored attachment paths are machine fields and must not be shown to users. Attachments retain their original filenames. No additional OAuth scopes are required.
+
+## Reading PDF and Office files from Drive
+
+An employee with an authorized native Google connection can use `drive_read` to extract PDF/Office text from Drive on Linux with the isolated document service available. See [formats and limits](mcp-tools.md#drive-document-text). Chat bot credentials alone do not authorize Drive reads, and this feature does not automatically use the sender’s Google connection for attachments.

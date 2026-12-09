@@ -30,7 +30,7 @@
 | `gtasks_create` | write | 在使用者的 Google Tasks 中建立一個真實任務。 |
 | `gtasks_complete` | write | 把一個任務標記為完成。 |
 | `drive_search` | read | 依**檔名與全文**搜尋 Drive（排除已丟到垃圾桶的檔案，最新的排在前面）。可選擇性用精確 MIME 篩選。 |
-| `drive_read` | read | 以文字形式讀取一份 Drive 檔案：Docs／Slides 匯出成純文字，Sheets 匯出成 CSV（**僅第一個工作表**），純文字類檔案照原樣讀取。二進位類型只回傳中繼資料與提示，絕不回傳二進位內容。 |
+| `drive_read` | read | 以文字讀取 Drive 檔案：Docs／Slides 匯出成純文字，Sheets 匯出成 CSV（**僅第一個工作表**），文字檔照原樣讀取。原生 Google 連線可透過 Linux 隔離文件服務擷取 PDF／Office 文字（輸入最多 20 MiB、輸出最多 60,000 字；[完整限制](mcp-tools.md#drive-document-text)）。格式不支援或服務無法使用時回傳中繼資料與說明。 |
 | `docs_read` | read | 依文件內的順序讀取 Google Doc 的文字內容，包含表格儲存格文字。 |
 | `docs_append` | write | 把文字附加到一份 Doc 的**結尾**。 |
 | `docs_create` | write | 在「我的雲端硬碟」根目錄建立文件，可附初始內文。 |
