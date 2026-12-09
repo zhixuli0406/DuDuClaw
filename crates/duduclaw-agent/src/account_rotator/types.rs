@@ -139,6 +139,10 @@ pub struct Account {
     /// provider's pool via [`AccountRotator::select_for_provider`].
     #[serde(default = "default_provider")]
     pub provider: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub allow_private_network: bool,
     pub priority: u32,
     /// `u64::MAX` represents an omitted (unlimited) budget. Zero is an explicit cap.
     pub monthly_budget_cents: u64,
@@ -298,6 +302,8 @@ pub struct AccountEnv {
     pub auth_method: AuthMethod,
     /// Provider this selection belongs to ("anthropic", "openai", ...).
     pub provider: String,
+    pub base_url: Option<String>,
+    pub allow_private_network: bool,
     /// Raw API key for direct-API callers. `Some` for API-key accounts (any
     /// provider); `None` for OAuth accounts (which have no static key).
     pub raw_key: Option<String>,
@@ -361,6 +367,8 @@ pub struct AccountStatus {
     /// "gemini", "deepseek", ...) — see [`Account::provider`]. Surfaced so
     /// `accounts.list` can show/filter by provider (WP-A).
     pub provider: String,
+    pub base_url: Option<String>,
+    pub allow_private_network: bool,
     pub priority: u32,
     pub is_healthy: bool,
     pub spent_this_month: u64,

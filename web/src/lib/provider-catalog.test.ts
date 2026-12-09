@@ -1,12 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { PROVIDER_CATALOG, DEFAULT_PROVIDER_ID, findProviderEntry, providerDisplayName } from './provider-catalog';
+import { PROVIDER_CATALOG, DEFAULT_PROVIDER_ID, findProviderEntry, providerDisplayName, supportsBaseUrl } from './provider-catalog';
 
 describe('provider-catalog (WP-A)', () => {
   it('every entry has a non-empty id, label, and keyUrl', () => {
     for (const p of PROVIDER_CATALOG) {
       expect(p.id.length).toBeGreaterThan(0);
       expect(p.label.length).toBeGreaterThan(0);
-      expect(p.keyUrl.startsWith('https://')).toBe(true);
+      if (p.id === 'compat') expect(p.keyUrl).toBeNull();
+      else expect(p.keyUrl?.startsWith('https://')).toBe(true);
     }
   });
 
@@ -39,4 +40,12 @@ describe('provider-catalog (WP-A)', () => {
     expect(providerDisplayName('openai')).toBe('OpenAI (GPT)');
     expect(providerDisplayName('some-future-provider')).toBe('some-future-provider');
   });
+});
+
+it('offers explicit compatible endpoints only for the supported API protocols', () => {
+  expect(findProviderEntry('compat')).toBeDefined();
+  for (const provider of ['compat', 'openai', 'xai', 'deepseek', 'minimax', 'groq', 'together', 'mistral', 'openrouter', 'qwen']) {
+    expect(supportsBaseUrl(provider)).toBe(true);
+  }
+  for (const provider of ['anthropic', 'gemini', 'google', 'azure', undefined]) expect(supportsBaseUrl(provider)).toBe(false);
 });

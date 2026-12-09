@@ -6,6 +6,8 @@ fn api_account(id: &str, provider: &str, key: &str) -> Account {
         id: id.to_string(),
         auth_method: AuthMethod::ApiKey,
         provider: provider.to_string(),
+        base_url: None,
+        allow_private_network: false,
         priority: 10,
         monthly_budget_cents: 5000,
         tags: vec![],
@@ -219,4 +221,18 @@ async fn unset_budget_never_blocks_and_explicit_budget_still_does() {
     rotator.on_success("limited", 1).await;
     assert!(rotator.select_for_provider_with_pool("anthropic", &["limited".into()]).await.is_none());
     assert!(rotator.select_for_provider_with_pool("xai", &["zero".into()]).await.is_none());
+}
+
+#[tokio::test]
+async fn custom_endpoint_keys_are_not_available_to_official_endpoint_callers() {
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    let mut account = api_account("self-hosted", "openai", "local-key");
+    account.base_url = Some("http://127.0.0.1:8080/v1".into());
+    account.allow_private_network = true;
+    rotator.push_account_for_test(account).await;
+    assert!(rotator.select_for_provider("openai").await.is_none());
+    let selected = rotator.select_for_compat("openai").await.unwrap();
+    assert_eq!(selected.raw_key.as_deref(), Some("local-key"));
+    assert_eq!(selected.base_url.as_deref(), Some("http://127.0.0.1:8080/v1"));
+    assert!(selected.allow_private_network);
 }

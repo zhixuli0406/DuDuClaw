@@ -660,3 +660,7 @@ addresses are accepted (fail-closed).
 | Cloudflare | `https://duduclaw.yourdomain.com` | Production |
 | Docker | `docker compose up -d` | Server deployment |
 | Service | `duduclaw service install` | Auto-start on boot |
+
+## Self-hosted and other compatible services
+
+Configure self-hosted inference from the administrator account page. See [self-hosted compatible accounts](../features/81-ai-accounts-and-model-tiers.md#self-hosted-and-other-compatible-services) for the URL, explicit LAN acknowledgement and API-key settings.

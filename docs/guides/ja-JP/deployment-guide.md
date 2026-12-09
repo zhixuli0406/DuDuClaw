@@ -668,3 +668,7 @@ gateway を選ぶとローカルの sidecar は解放されます（競合する
 | Cloudflare | `https://duduclaw.yourdomain.com` | 本番運用 |
 | Docker | `docker compose up -d` | サーバーデプロイ |
 | Service | `duduclaw service install` | 起動時に自動実行 |
+
+## 自前・その他の互換サービス
+
+管理者のアカウント画面から自前の推論サービスを追加します。URL、LAN の確認、API キーについては[互換サービスの設定](../../features/ja-JP/81-ai-accounts-and-model-tiers.md#自前その他の互換サービス)を参照してください。

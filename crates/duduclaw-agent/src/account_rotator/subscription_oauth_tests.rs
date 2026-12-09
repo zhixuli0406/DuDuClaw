@@ -12,6 +12,8 @@ fn oauth_seat(id: &str, provider: &str) -> Account {
         id: id.to_string(),
         auth_method: AuthMethod::OAuth,
         provider: provider.to_string(),
+        base_url: None,
+        allow_private_network: false,
         priority: 1,
         monthly_budget_cents: 0,
         tags: vec![],

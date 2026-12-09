@@ -316,3 +316,28 @@ describe('AccountsPage subscription risk disclosure', () => {
     expect((await screen.findAllByTestId('subscription-risk-note')).length).toBeGreaterThan(0);
   });
 });
+
+it('adds a labelled self-hosted account and resets LAN consent when its URL changes', async () => {
+  const user = userEvent.setup();
+  renderWithProviders(<AccountsPage />);
+  await user.click(screen.getByRole('button', { name: /Add account/i }));
+  const dialog = await screen.findByRole('dialog');
+  await user.click(within(dialog).getAllByRole('combobox')[0]);
+  await user.click(await screen.findByRole('option', { name: 'OpenAI-compatible (self-hosted)' }));
+  await user.type(within(dialog).getByPlaceholderText(/e\.g\. main/i), 'local-ai');
+  await user.type(within(dialog).getByRole('textbox', { name: 'Label' }), 'Office AI');
+  const url = within(dialog).getByRole('textbox', { name: 'Service URL' });
+  await user.type(url, 'http://127.0.0.1:8080');
+  const consent = within(dialog).getByRole('checkbox', { name: /I trust this self-hosted service/ });
+  expect(consent).not.toBeChecked();
+  await user.click(consent);
+  await user.type(url, '/v1');
+  expect(consent).not.toBeChecked();
+  await user.click(consent);
+  await user.type(within(dialog).getByPlaceholderText('API key'), 'fixture-local-key');
+  await user.click(within(dialog).getByRole('button', { name: /^Add Account$/ }));
+  expect(mockWsClient.call).toHaveBeenCalledWith('accounts.add', expect.objectContaining({
+    provider: 'compat', label: 'Office AI', base_url: 'http://127.0.0.1:8080/v1',
+    allow_private_network: true, key: 'fixture-local-key',
+  }));
+});

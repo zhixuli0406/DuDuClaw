@@ -13551,5 +13551,10 @@
   "redaction.leakTest.yes": "是",
   "redaction.leakTest.no": "否",
   "models.source.cliCatalog": "帳號即時清單",
-  "models.source.cliBundled": "CLI 內建清單"
+  "models.source.cliBundled": "CLI 內建清單",
+  "accounts.endpoint.url": "服務網址",
+  "accounts.endpoint.hint": "填 API 根網址（例如 /v1）。公開服務須使用 HTTPS；變更網址後請重新輸入金鑰。",
+  "accounts.endpoint.privateAck": "我確認這是可信任的自架服務，允許連線至本機或私有網路；若使用 HTTP，金鑰與內容會以明文傳送。",
+  "accounts.endpoint.required": "自架帳號須填顯示名稱、服務網址與 API 金鑰，並使用 API key 驗證。",
+  "accounts.endpoint.newKey": "此服務網址的 API 金鑰（請重新輸入）"
 }
