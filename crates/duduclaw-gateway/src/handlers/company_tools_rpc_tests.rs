@@ -239,6 +239,24 @@ async fn rebuild_requires_confirmation() {
     assert!(!company_tools::database_path(home.path()).exists());
 }
 
+#[tokio::test]
+async fn discard_rebuild_requires_separate_explicit_confirmation() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().into()).await;
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    for params in [
+        json!({"confirmed":true,"discard_old_registry":true}),
+        json!({"confirmed":true,"discard_old_registry":true,"discard_confirmed":false}),
+        json!({"confirmed":true,"discard_old_registry":true,"discard_confirmed":"true"}),
+        json!({"confirmed":false,"discard_old_registry":true,"discard_confirmed":true}),
+        json!({"confirmed":true,"discard_old_registry":"true","discard_confirmed":true}),
+    ] {
+        assert!(matches!(handler.handle("company_tools.rebuild", params, &UserContext::admin_fallback()).await,
+            WsFrame::Response { ok:false, .. }));
+        assert!(!company_tools::database_path(home.path()).exists());
+    }
+}
+
 fn save_company_definition(home: &Path, mode: AuthMode) {
     use crate::remote_mcp::{company_store::*, store::{AuthKind,ConnStatus}, member_store::MemberSecrets};
     use zeroize::Zeroizing;
@@ -302,4 +320,22 @@ async fn external_add_assign_protects_secrets_and_approves_effective_artifact() 
     assert_eq!(ext.env.iter().find(|(k,_)| k == "API_KEY").unwrap().1,"external-secret-marker");
     let fp = crate::company_tools_gate::external_fingerprint(home.path(),"alice",&ext).unwrap();
     assert!(registry(home.path()).unwrap().source_view("external","alice",Some(&fp)).denial_reason().is_none());
+}
+
+
+#[test]
+fn stdio_template_transplant_and_legacy_domain_are_refused_by_assignment() {
+    let home = fixture(SourceKind::Stdio, AuthMode::Company);
+    for server in ["one", "two"] {
+        call(home.path(), "company_tools.enable", json!({"server":server,"kind":"stdio",
+            "definition":{"command":"fixture","args":[],"env":{"API_KEY":"fixture-secret"}}})).unwrap();
+    }
+    let sealed = registry(home.path()).unwrap().meta("definition:one").unwrap().unwrap();
+    company_tools::store::write(home.path(), |w| w.set_meta("definition:two", &sealed)).unwrap();
+    assert!(call(home.path(), "company_tools.assign", json!({"server":"two","agent_id":"alice"})).is_err());
+    assert!(registry(home.path()).unwrap().assigned_agents("two").unwrap().is_empty());
+    let legacy = crate::config_crypto::encrypt_value(r#"{"command":"fixture","args":[],"env":{}}"#, home.path()).unwrap();
+    company_tools::store::write(home.path(), |w| w.set_meta("definition:one", &legacy)).unwrap();
+    assert!(call(home.path(), "company_tools.assign", json!({"server":"one","agent_id":"alice"})).is_err());
+    assert!(!home.path().join("agents/alice/.mcp.json").exists());
 }

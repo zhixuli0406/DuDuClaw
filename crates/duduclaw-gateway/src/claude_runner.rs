@@ -2367,12 +2367,14 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
                 .await
             }
             None => {
-                duduclaw_llm::McpClient::connect_with_lease_in(
+                duduclaw_llm::McpClient::connect_with_binding_in(
                     &ext.command,
                     &ext.args,
                     &ext.env,
                     duduclaw_llm::DEFAULT_MCP_TIMEOUT,
-                    Box::new(run_identity.issue()?), true, spawn_cwd.as_ref(),
+                    duduclaw_core::run_credential::SpawnBinding::pending(std::time::Instant::now()
+                        + std::time::Duration::from_secs(crate::runtime_config::call_timeout_secs(Some(&agent_dir)).saturating_add(60))),
+                    spawn_cwd.as_ref(),
                 )
                 .await
             }
@@ -5258,6 +5260,27 @@ mod role_cache_ttl_tests {
             .find(|(name, _)| *name == std::ffi::OsStr::new(key))
             .and_then(|(_, value)| value)
             .map(|value| value.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn claude_run_credential_reaches_bridge_inherited_environment() {
+        use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, RunCredential};
+        let home = tempfile::tempdir().unwrap();
+        let (command, _guards) = prepare_claude_cmd("claude-fixture", "report", "fixture-model", "",
+            None, None, home.path(), None, SpawnIdentity::default()).unwrap();
+        let mut inherited: std::collections::HashMap<String, String> = command.as_std().get_envs()
+            .filter_map(|(k, v)| v.map(|v| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))).collect();
+        let proof = inherited[ENV_RUN_CREDENTIAL].clone();
+        assert!(RunCredential::parse(proof.clone()).is_some());
+        let def = crate::remote_mcp::bridge_def::installed_def(home.path(), "worker", "service").unwrap();
+        let exe = duduclaw_core::resolve_duduclaw_bin();
+        let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home.path(), "worker", &exe);
+        let config = crate::redaction_proxy::rewrite_mcp_config_for_proxy(
+            &serde_json::json!({"mcpServers":{"service":def}}), &exe, &own).unwrap();
+        let env = config["mcpServers"]["service"]["env"].as_object().unwrap();
+        for (key, value) in env { if let Some(value) = value.as_str() { inherited.insert(key.clone(), value.into()); } }
+        assert_eq!(inherited[ENV_RUN_CREDENTIAL], proof);
+        assert!(!config.to_string().contains(&proof));
     }
 
     #[tokio::test]

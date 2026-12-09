@@ -108,8 +108,14 @@ impl MethodHandler {
                     if params.get("confirmed").and_then(Value::as_bool) != Some(true) {
                         return Err("重新建立可能重新啟用既有工具，請再次確認。".into());
                     }
-                    let report = crate::company_tools_migrate::rebuild(&home, &ctx,
-                        true).map_err(registry_error)?;
+                    // Discard is an additional explicit confirmation, never an
+                    // automatic fallback when the normal upgrade retry fails.
+                    let report = match params.get("discard_old_registry") {
+                        None | Some(Value::Bool(false)) => crate::company_tools_migrate::rebuild(&home, &ctx, true),
+                        Some(Value::Bool(true)) => crate::company_tools_migrate::discard_and_rebuild(&home, &ctx, true,
+                            params.get("discard_confirmed").and_then(Value::as_bool) == Some(true)),
+                        _ => return Err("放棄舊清單的選項無效。".into()),
+                    }.map_err(registry_error)?;
                     Ok(json!({"success":true,"report":report}))
                 }
                 _ => mutate_with_revocations(&home, &method, &params, &ctx, personal, &mut revocations),
@@ -278,9 +284,9 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
                             .map(str::to_owned).ok_or_else(|| Unreadable("顯示名稱無效。".into()))).transpose()?;
                         // Keep an unassigned stdio template encrypted; list never
                         // returns it. The install wrapper protects env on assign.
-                        let sealed = crate::config_crypto::encrypt_value(&serde_json::to_string(&def)
-                            .map_err(|_| Unreadable(REGISTRY_ERROR.into()))?, home)
-                            .ok_or_else(|| Unreadable(REGISTRY_ERROR.into()))?;
+                        let sealed = crate::company_tool_definition::seal(home, server, SourceKind::Stdio, &serde_json::to_string(&def)
+                            .map_err(|_| Unreadable(REGISTRY_ERROR.into()))?)
+                            .map_err(|_| Unreadable(REGISTRY_ERROR.into()))?;
                         writer.set_meta(&format!("definition:{server}"), &sealed)?;
                         ToolSource { server:server.into(), kind, display_name, enabled:true, auth_mode:auth,
                             default_policy:crate::company_tools_install::new_server_policy(home), origin:Origin::Manual,
@@ -353,7 +359,7 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
                 return Ok(json!({"success":true}));
             }
             let raw = registry(home)?.meta(&format!("definition:{server}")).map_err(registry_error)?
-                .map(|s| crate::config_crypto::decrypt_value(&s, home).ok_or(REGISTRY_ERROR))
+                .map(|s| crate::company_tool_definition::open(home, server, SourceKind::Stdio, &s).map_err(|_| REGISTRY_ERROR))
                 .transpose()?;
             let def: McpServerDef = match raw {
                 Some(raw) => serde_json::from_str(&raw).map_err(registry_error)?,

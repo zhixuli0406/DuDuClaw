@@ -114,6 +114,7 @@ pub fn upsert(home: &Path, mut record: MemberServerRecord, secrets: &MemberSecre
     secrets.validate()?;
     scoped_store::modify(home, STORE_FILE, |list: &mut Vec<MemberServerRecord>| {
         validate_records(list)?;
+        super::member_credential::invalidate(home, Some(&record.user_id), &record.server);
         record.has_refresh_token = secrets.refresh_token.is_some();
         record.secret_enc = scoped_store::seal(home, &record.aad()?, secrets)?;
         list.retain(|r| !(r.user_id == record.user_id && r.server == record.server));
@@ -162,6 +163,7 @@ pub fn update(
         if record.user_id != user_id || record.server != server {
             return Err("cannot change remote MCP member identity".into());
         }
+        super::member_credential::invalidate(home, Some(user_id), server);
         record.updated_at = now_rfc3339();
         record.has_refresh_token = secrets.refresh_token.is_some();
         record.validate()?;
@@ -175,6 +177,7 @@ pub fn remove(home: &Path, user_id: &str, server: &str) -> Result<bool, String> 
     validate_ids(user_id, server)?;
     scoped_store::modify(home, STORE_FILE, |list: &mut Vec<MemberServerRecord>| {
         validate_records(list)?;
+        super::member_credential::invalidate(home, Some(user_id), server);
         let before = list.len();
         list.retain(|r| !(r.user_id == user_id && r.server == server));
         let changed = list.len() != before;
@@ -188,6 +191,7 @@ pub fn remove_server(home: &Path, server: &str) -> Result<Vec<MemberServerRecord
     scoped_store::validate_server(server)?;
     scoped_store::modify(home, STORE_FILE, |list: &mut Vec<MemberServerRecord>| {
         validate_records(list)?;
+        super::member_credential::invalidate(home, None, server);
         let mut removed = Vec::new();
         list.retain(|r| {
             if r.server == server { removed.push(r.clone()); false } else { true }

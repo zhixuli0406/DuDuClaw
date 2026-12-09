@@ -467,3 +467,324 @@ fn missing_db_with_removed_false_or_wrong_marker_never_reimports() {
         }
     }
 }
+
+
+#[test]
+fn definition_failure_blocks_status_transports_mutations_and_assignments_until_commit() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    let bad = crate::company_tool_definition::seal(home.path(), "other", SourceKind::Stdio, "{}").unwrap();
+    store::write(home.path(), |w| w.set_meta("definition:files", &bad)).unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::load(home.path()).is_err());
+    assert_eq!(registry.source_view("crm", "sales", None), company_tools::CompanySourceView::Unreadable);
+    assert!(registry.assigned_agents("crm").is_err());
+    assert!(company_tools::authority::transport_lease(home.path()).is_err());
+    assert!(store::write(home.path(), |w| w.assign("crm", "support", AT, "admin")).is_err());
+
+    // Repairing the DB alone must not clear a recorded/persisted failure.
+    let conn = rusqlite::Connection::open(company_tools::database_path(home.path())).unwrap();
+    let fixed = crate::company_tool_definition::seal(home.path(), "files", SourceKind::Stdio, "{}").unwrap();
+    conn.execute("UPDATE meta SET value=?1 WHERE key='definition:files'", [&fixed]).unwrap();
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    conn.execute_batch("PRAGMA user_version=99").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    conn.execute_batch("PRAGMA user_version=1").unwrap();
+    drop(conn);
+    // Simulate loss of process-local diagnostics: the protected state still denies.
+    remember(home.path(), None);
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::load(home.path()).is_err());
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert!(registry.assigned_agents("crm").is_ok());
+    assert!(store::write(home.path(), |_| Ok(())).is_ok());
+}
+
+#[test]
+fn definition_migration_waits_for_config_commit_before_reporting_ready() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "invalid = [").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::load(home.path()).is_err());
+    std::fs::write(&path, config).unwrap();
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+}
+
+#[test]
+fn legacy_upgrade_requires_confirmed_admin_and_preserves_policy() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let old = crate::config_crypto::encrypt_value(&local_definition("vendor").to_string(), home.path()).unwrap();
+    let mut source = CompanyTools::load(home.path()).unwrap().source("files").unwrap().unwrap();
+    source.enabled = false;
+    store::write(home.path(), |w| { w.upsert_source(&source)?; w.set_meta("definition:files", &old) }).unwrap();
+    std::fs::write(home.path().join(".company-tools-authority/epoch"), "1").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    let admin = UserContext::admin_fallback();
+    let mut member = admin.clone();
+    member.role = UserRole::Employee;
+    assert!(rebuild(home.path(), &member, true).is_err());
+    assert!(rebuild(home.path(), &admin, false).is_err());
+    rebuild(home.path(), &admin, true).unwrap();
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(CompanyTools::load(home.path()).unwrap().source("files").unwrap().unwrap(), source);
+    assert!(rebuild(home.path(), &admin, true).is_err());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
+}
+
+#[test]
+fn legacy_decrypt_and_validation_failures_keep_registry_unready() {
+    for plaintext in [None, Some("not json"), Some(r#"{"command":42}"#)] {
+        let home = v187_home();
+        assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+        let sealed = plaintext.map(|s| crate::config_crypto::encrypt_value(s, home.path()).unwrap())
+            .unwrap_or_else(|| "corrupt".into());
+        store::write(home.path(), |w| w.set_meta("definition:files", &sealed)).unwrap();
+        std::fs::write(home.path().join(".company-tools-authority/epoch"), "1").unwrap();
+        duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+        assert!(rebuild(home.path(), &UserContext::admin_fallback(), true).is_err());
+        assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+        assert!(CompanyTools::load(home.path()).is_err());
+        assert!(store::write(home.path(), |_| Ok(())).is_err());
+    }
+}
+
+#[test]
+fn discard_old_registry_audit_failure_preserves_legacy_eligibility_and_files() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let old = crate::config_crypto::encrypt_value(&local_definition("old-vendor").to_string(), home.path()).unwrap();
+    store::write(home.path(), |w| w.set_meta("definition:files", &old)).unwrap();
+    let epoch = home.path().join(".company-tools-authority/epoch");
+    // An unconsumed legacy grant is not ready; a refused discard must preserve both.
+    std::fs::write(&epoch, "1:0:0").unwrap();
+    let original_epoch = std::fs::read(&epoch).unwrap();
+    let original_files: Vec<_> = database_files(home.path()).into_iter()
+        .map(|path| {
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("cannot read registry fixture: {e}"),
+            };
+            (path, bytes)
+        }).collect();
+    let config = std::fs::read(home.path().join("config.toml")).unwrap();
+    let audit = home.path().join("security_audit.jsonl");
+    std::fs::rename(&audit, home.path().join("security_audit.saved.jsonl")).unwrap();
+    std::fs::create_dir(&audit).unwrap();
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+
+    let error = discard_and_rebuild(home.path(), &UserContext::admin_fallback(), true, true).unwrap_err();
+    assert_eq!(error, "無法記錄公司工具清單放棄確認；未變更舊清單。");
+    assert_eq!(std::fs::read(&epoch).unwrap(), original_epoch);
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert_eq!(std::fs::read(home.path().join("config.toml")).unwrap(), config);
+    for (path, bytes) in original_files {
+        match bytes {
+            Some(bytes) => assert_eq!(std::fs::read(path).unwrap(), bytes),
+            None => assert!(!path.exists()),
+        }
+    }
+    let db = company_tools::database_path(home.path());
+    assert!(!std::fs::read_dir(db.parent().unwrap()).unwrap().flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("company-tools-recovery-")));
+    let conn = reader(home.path());
+    assert_eq!(conn.query_row("SELECT value FROM meta WHERE key='definition:files'", [],
+        |r| r.get::<_, String>(0)).unwrap(), old);
+}
+
+#[test]
+fn rebuild_success_audit_failure_keeps_registry_unready_until_boot_retry() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    let admin = UserContext::admin_fallback();
+    let import = collect(home.path()).unwrap();
+    // Exercise publication directly to fail only the success event, after the
+    // discard confirmation and destructive steps have already succeeded.
+    duduclaw_security::audit::try_append_audit_event(home.path(),
+        &duduclaw_security::audit::AuditEvent::new("company_tool_registry_discard_confirmed",
+            "system", duduclaw_security::audit::Severity::Warning,
+            json!({"actor":admin.user_id,"confirmed":true,"discard_confirmed":true}))).unwrap();
+    {
+        let _lease = company_tools::authority::rebuild_lease(home.path()).unwrap();
+        company_tools::authority::record_rebuild(home.path()).unwrap();
+        preserve_unreadable(home.path()).unwrap();
+    }
+    let epoch = home.path().join(".company-tools-authority/epoch");
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0:0");
+    let audit = home.path().join("security_audit.jsonl");
+    let saved_audit = home.path().join("security_audit.saved.jsonl");
+    std::fs::rename(&audit, &saved_audit).unwrap();
+    std::fs::create_dir(&audit).unwrap();
+
+    let error = publish_import(home.path(), import, &admin.user_id, true).unwrap_err();
+    assert_eq!(error, "無法記錄公司工具清單建立結果；清單尚未就緒。");
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert!(initialized(home.path()).unwrap());
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0:0");
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
+    assert!(company_tools::authority::transport_lease(home.path()).is_err());
+    assert!(CompanyTools::load(home.path()).is_err());
+
+    // Simulate a new process: erase the process-local error cache. The disk
+    // acknowledgement must independently prevent readiness while audit is broken.
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(company_tools::authority::transport_lease(home.path()).is_err());
+    assert_eq!(company_tools::authority::success_audit_state(home.path()).unwrap(), (2, false));
+
+    std::fs::remove_dir(&audit).unwrap();
+    std::fs::rename(&saved_audit, &audit).unwrap();
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:1:1");
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_ok());
+    assert!(company_tools::authority::transport_lease(home.path()).is_ok());
+    assert!(CompanyTools::load(home.path()).is_ok());
+    // Lost acknowledgement after append must not duplicate a rebuild event,
+    // nor reuse the earlier generation's migration success event.
+    std::fs::write(&epoch, "2:1:0:0").unwrap();
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let events = duduclaw_security::audit::read_recent_events(home.path(), 100);
+    let events: Vec<_> = events.iter().filter(|event| event.event_type == "company_tool_rebuilt").collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].details["actor"], admin.user_id);
+    assert_eq!(events[0].details["authority_generation"], 2);
+}
+
+#[test]
+fn migration_success_audit_failure_boot_retry_is_fail_closed_and_deduplicated() {
+    let home = v187_home();
+    let audit = home.path().join("security_audit.jsonl");
+    std::fs::create_dir(&audit).unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert!(initialized(home.path()).unwrap());
+    for _ in 0..2 {
+        remember(home.path(), None);
+        assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+        assert!(CompanyTools::load(home.path()).is_err());
+        assert!(company_tools::authority::transport_lease(home.path()).is_err());
+        assert_eq!(company_tools::authority::success_audit_state(home.path()).unwrap(), (1, false));
+    }
+    std::fs::remove_dir(&audit).unwrap();
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert!(CompanyTools::load(home.path()).is_ok());
+    assert_eq!(company_tools::authority::success_audit_state(home.path()).unwrap(), (1, true));
+
+    // Model a crash after durable append but before persisting the acknowledgement.
+    std::fs::write(home.path().join(".company-tools-authority/epoch"), "1:1:0:0").unwrap();
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let events = duduclaw_security::audit::read_recent_events(home.path(), 100);
+    let events: Vec<_> = events.iter().filter(|event| event.event_type == "company_tools_migrated").collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].details["actor"], MIGRATION_ACTOR);
+    assert_eq!(events[0].details["report"]["stdio"], 1);
+    assert_eq!(events[0].details["authority_generation"], 1);
+}
+
+#[test]
+fn consumed_legacy_grant_allows_confirmed_discard_rebuild_without_importing_ciphertext() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let old = crate::config_crypto::encrypt_value(&local_definition("old-vendor").to_string(), home.path()).unwrap();
+    let mut missing = CompanyTools::load(home.path()).unwrap().source("files").unwrap().unwrap();
+    missing.server = "missing_definition".into();
+    store::write(home.path(), |w| {
+        w.upsert_source(&missing)?;
+        w.set_meta("definition:files", &old)?;
+        w.set_meta("definition:missing_definition", "corrupt")
+    }).unwrap();
+    let epoch = home.path().join(".company-tools-authority/epoch");
+    std::fs::write(&epoch, "1").unwrap();
+    let admin = UserContext::admin_fallback();
+    let mut member = admin.clone();
+    member.role = UserRole::Employee;
+    assert!(discard_and_rebuild(home.path(), &admin, true, true).is_err()); // No gateway lock.
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    assert!(rebuild(home.path(), &admin, true).is_err());
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "1:1:0:0");
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    // Repairing the corrupt row does not restore import eligibility.
+    let conn = reader(home.path());
+    assert_eq!(conn.query_row("SELECT value FROM meta WHERE key='definition:files'", [],
+        |r| r.get::<_, String>(0)).unwrap(), old);
+    drop(conn);
+    let conn = rusqlite::Connection::open(company_tools::database_path(home.path())).unwrap();
+    conn.execute("UPDATE meta SET value=?1 WHERE key='definition:missing_definition'", [&old]).unwrap();
+    drop(conn);
+    assert!(rebuild(home.path(), &admin, true).is_err());
+    assert!(discard_and_rebuild(home.path(), &member, true, true).is_err());
+    assert!(discard_and_rebuild(home.path(), &admin, false, true).is_err());
+    assert!(discard_and_rebuild(home.path(), &admin, true, false).is_err());
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "1:1:0:0");
+
+    let config_path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, "invalid = [").unwrap();
+    assert!(discard_and_rebuild(home.path(), &admin, true, true).is_err());
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
+    std::fs::write(&config_path, config).unwrap();
+
+    let report = discard_and_rebuild(home.path(), &admin, true, true).unwrap();
+    assert!(report.needs_admin_review.iter().any(|r| r.server == "missing_definition"
+        && r.reason == "definition_needs_admin_review"));
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:1:1");
+    assert!(std::fs::read_to_string(home.path().join("config.toml")).unwrap().contains("registry_initialized = true"));
+    let registry = CompanyTools::load(home.path()).unwrap();
+    assert_eq!(registry.state_of("missing_definition"), SourceState::Disabled);
+    assert!(registry.assigned_agents("missing_definition").unwrap().is_empty());
+    assert!(registry.source("files").unwrap().unwrap().enabled);
+    assert!(registry.meta("definition:files").unwrap().is_none());
+    assert!(registry.meta("definition:missing_definition").unwrap().is_none());
+    let db = company_tools::database_path(home.path());
+    let backups: Vec<_> = std::fs::read_dir(db.parent().unwrap()).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("company-tools-recovery-")).collect();
+    assert_eq!(backups.len(), 1);
+    let evidence = rusqlite::Connection::open_with_flags(backups[0].path().join(company_tools::DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(evidence.query_row("SELECT value FROM meta WHERE key='definition:files'", [],
+        |r| r.get::<_, String>(0)).unwrap(), old);
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    assert!(audit.contains("company_tool_registry_discard_confirmed"));
+    assert!(audit.contains("company_tool_rebuilt"));
+    assert!(company_tools::authority::transport_lease(home.path()).is_ok());
+    // A healthy registry cannot be reset, even with both confirmations.
+    assert!(discard_and_rebuild(home.path(), &admin, true, true).is_err());
+    // Restoring legacy bytes after recovery must never reopen the import window.
+    store::write(home.path(), |w| w.set_meta("definition:files", &old)).unwrap();
+    assert!(crate::company_tool_definition::migrate(home.path(), true).is_err());
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0:1");
+    assert!(CompanyTools::load(home.path()).is_err());
+}
+
+
+#[test]
+fn recorded_migration_failure_closes_an_otherwise_readable_registry() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    remember(home.path(), Some("migration failed before transaction".into()));
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::load(home.path()).is_err());
+    assert!(store::write(home.path(), |_| Ok(())).is_err());
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+}

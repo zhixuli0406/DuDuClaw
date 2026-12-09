@@ -168,8 +168,9 @@ pub(super) async fn probe(handler: &MethodHandler, agent: &str, server: &str, ct
                 http_client(url, &ext.http_headers(), timeout).await?
             } else {
                 let cwd = company_tools::fingerprint::spawn_cwd(home, agent, &ext.registration_definition).map_err(registry_error)?;
-                let run = crate::run_identity::issue(home, agent, "company-tool-probe", 15).map_err(registry_error)?;
-                duduclaw_llm::McpClient::connect_with_lease_in(&ext.command, &ext.args, &ext.env, timeout, Box::new(run), true, cwd.as_ref())
+                let binding = duduclaw_core::run_credential::SpawnBinding::pending(
+                    std::time::Instant::now() + std::time::Duration::from_secs(15));
+                duduclaw_llm::McpClient::connect_with_binding_in(&ext.command, &ext.args, &ext.env, timeout, binding, cwd.as_ref())
                     .await.map_err(registry_error)?
             }
         } else if company_store::get(home, server).map_err(registry_error)?.is_none() {

@@ -319,6 +319,14 @@ fn strict_append(
         if let Some((since, present)) = once
             && present_since(path, since, present)?
         {
+            // The previous append may have failed during sync, after writing
+            // the line. A deduplicated acknowledgement must be durable too.
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                fs::File::open(parent)?.sync_all()?;
+            }
             return Ok(false);
         }
         chain_and_write(path, &file, record)?;

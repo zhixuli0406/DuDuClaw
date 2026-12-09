@@ -1519,6 +1519,14 @@ fn upstream_command(command: &str, args: &[String], env_pairs: Vec<(String, Stri
     if let Some(cwd) = cwd { cwd.apply(cmd.as_std_mut())?; }
     cmd.env_clear();
     cmd.envs(env_pairs);
+    // The scoped (Grok) base deliberately omits private env. Restore the host
+    // proof only for the exact native bridge, after removing all aliases from
+    // the effective environment. External MCP servers never receive it.
+    let run_env = [duduclaw_core::run_credential::ENV_RUN_CREDENTIAL,
+        duduclaw_core::run_credential::ENV_IDENTITY_ENDPOINT,
+        duduclaw_core::run_credential::ENV_IDENTITY_SERVER].into_iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)));
+    apply_bridge_run_env(&mut cmd, upstream_is_bridge, run_env);
     if upstream_is_bridge {
         // This is this executable's exact remote-bridge subcommand, not an
         // external server. It needs host identity to sign its ledger calls.
@@ -1541,6 +1549,24 @@ fn upstream_command(command: &str, args: &[String], env_pairs: Vec<(String, Stri
     cmd.kill_on_drop(true);
 
     Ok(cmd)
+}
+
+fn apply_bridge_run_env(cmd: &mut tokio::process::Command, is_bridge: bool,
+    inherited: impl IntoIterator<Item = (String, String)>)
+{
+    use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER, ENV_IDENTITY_URL};
+    let names = [ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER, ENV_IDENTITY_URL];
+    let aliases: Vec<_> = cmd.as_std().get_envs().filter(|(key, _)|
+        names.iter().any(|name| key.to_string_lossy().eq_ignore_ascii_case(name)))
+        .map(|(key, _)| key.to_owned()).collect();
+    for key in aliases { cmd.env_remove(key); }
+    if is_bridge {
+        for (key, value) in inherited {
+            if [ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER].contains(&key.as_str()) {
+                cmd.env(key, value);
+            }
+        }
+    }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -2296,7 +2322,7 @@ mod tests {
     }
 
     #[test]
-    fn run_proof_is_forwarded_but_declared_identity_cannot_override_it() {
+    fn run_proof_reaches_only_native_bridge_and_declared_identity_cannot_override_it() {
         use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER, RunCredential};
         let credential = RunCredential::from_bytes(&[31; 32]);
         let inherited = vec![(ENV_RUN_CREDENTIAL.into(), credential.expose().to_string()),
@@ -2307,7 +2333,7 @@ mod tests {
             ("DUDUCLAW_ON_BEHALF_OF".into(), "user-1".into()),
             ("DUDUCLAW_TURN_ID".into(), "turn-1".into())];
         let declared = r#"{"duduclaw_run_credential":"forged","DUDUCLAW_IDENTITY_ENDPOINT":"9999","duduclaw_identity_server":"v1:999:999","DUDUCLAW_AGENT_TOKEN":"forged"}"#;
-        let pairs = upstream_env(inherited, Some(declared));
+        let pairs = upstream_env(inherited.clone(), Some(declared));
         let map: HashMap<_, _> = pairs.iter().cloned().collect();
         assert!(map.get(ENV_RUN_CREDENTIAL).is_some_and(|v| v == credential.expose()));
         assert_eq!(map.get(ENV_IDENTITY_ENDPOINT).map(String::as_str), Some("http://127.0.0.1:12345/api/internal/identity/introspect"));
@@ -2315,8 +2341,16 @@ mod tests {
         assert_eq!(map.len(), 3);
         let cmd = upstream_command("never-spawned", &[], pairs, false, None).unwrap();
         let env: HashMap<_, _> = cmd.as_std().get_envs().collect();
-        assert!(env.contains_key(std::ffi::OsStr::new(ENV_RUN_CREDENTIAL)));
+        assert!(env.get(std::ffi::OsStr::new(ENV_RUN_CREDENTIAL)).is_none_or(|value| value.is_none()));
         assert!(!env.contains_key(std::ffi::OsStr::new("DUDUCLAW_AGENT_TOKEN")));
+        // Grok's allowlisted inherited half is empty of run identity. Verify
+        // the final native child still gets the host proof, without env files.
+        let mut bridge = tokio::process::Command::new("never-spawned");
+        bridge.env_clear().env("duduclaw_run_credential", "forged");
+        apply_bridge_run_env(&mut bridge, true, inherited);
+        let env: HashMap<_, _> = bridge.as_std().get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new(ENV_RUN_CREDENTIAL)].unwrap(), credential.expose());
+        assert!(env.get(std::ffi::OsStr::new("duduclaw_run_credential")).is_none_or(|value| value.is_none()));
     }
 
     /// A spawn-scoped proxy with no per-spawn directory starts nothing: the

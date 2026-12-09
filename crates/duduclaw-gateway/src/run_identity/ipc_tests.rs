@@ -28,6 +28,38 @@ fn process_tree_fixture() {
     let token = std::env::var(ENV_RUN_CREDENTIAL).unwrap();
     let results = std::path::PathBuf::from(std::env::var_os(RESULTS).unwrap());
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        if matches!(role.as_str(), "member-root" | "member-outsider" | "member-descendant") {
+            let member_proof = if role == "member-root" {
+                let mut bootstrap = ipc::read_frame(&mut tokio::io::stdin(), ipc::MAX_REQUEST).await.unwrap();
+                match bootstrap.get_mut("credential").map(serde_json::Value::take).unwrap() {
+                    serde_json::Value::String(value) => value, _ => panic!("missing bootstrap proof"),
+                }
+            } else { token.clone() };
+            let credential = crate::remote_mcp::member_credential::BridgeCredential::from_values(
+                member_proof.clone(), endpoint.clone(), server.clone()).unwrap();
+            let home = std::path::PathBuf::from(std::env::var_os("DUDUCLAW_FIXTURE_HOME").unwrap());
+            let result = credential.auth(&home, "worker", "service", false, None).await;
+            let received = result.is_ok_and(|auth| {
+                let upstream = crate::remote_mcp::connect::apply_upstream_headers(
+                    reqwest::Client::new().post(auth.url.clone()), &auth).build().unwrap();
+                assert!(upstream.headers().values().all(|value| !value.as_bytes().windows(token.len()).any(|v| v == token.as_bytes())));
+                auth.authorization.as_deref() == Some("Bearer alice-token") && auth.headers.is_empty()
+            });
+            std::fs::write(results.join(&role), if received { b"yes".as_slice() } else { b"no".as_slice() }).unwrap();
+            if role == "member-root" {
+                // Even a native descendant with a stolen capability is not the
+                // gateway-registered bridge process generation.
+                let mut descendant = command("member-descendant", &endpoint, &server, &member_proof, &results);
+                descendant.env("DUDUCLAW_FIXTURE_HOME", &home);
+                assert!(descendant.status().await.unwrap().success());
+                std::fs::write(results.join("ready"), b"ready").unwrap();
+                let mut retry = String::new();
+                assert!(std::io::stdin().read_line(&mut retry).unwrap() > 0);
+                assert!(credential.auth(&home, "worker", "service", false, None).await.is_err());
+                std::fs::write(results.join("member-revoked"), b"refused").unwrap();
+            }
+            return;
+        }
         if role == "fake-server" {
             fake_server(&endpoint, &results).await;
             return;
@@ -57,7 +89,7 @@ fn process_tree_fixture() {
             assert!(tokio::time::timeout(Duration::from_secs(15), child.wait()).await.unwrap().unwrap().success());
         }
     });
-    if role == "root" {
+    if role == "root" || role == "member-root" {
         std::fs::write(results.join("ready"), b"ready").unwrap();
         // Keep the bound root alive while the unrelated token holder is tested.
         let mut finish = String::new();
@@ -237,4 +269,49 @@ async fn legitimate_descendant_refuses_replaced_socket_or_impersonated_pipe_with
     assert!(tokio::time::timeout(Duration::from_secs(10), fake.wait()).await.unwrap().unwrap().success());
     assert!(results.path().join("refused").exists());
     assert!(std::fs::read(results.path().join("fake-bytes")).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_route_delivers_only_to_exact_bridge_not_native_descendant_or_sibling() {
+    let fixture = crate::remote_mcp::member_credential::tests::fixture();
+    let Principal::Human { user_id } = fixture.run.principal.clone() else { panic!() };
+    let home = fixture.home;
+    let results = tempfile::tempdir().unwrap();
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    let registry = Arc::new(Registry::default());
+    let _listener = start_listener_with(home.path(), registry.clone()).await.unwrap();
+    let lease = registry.issue(fixture.run, 60).unwrap();
+    let endpoint = lease.identity_endpoint.as_ref().unwrap();
+    let mut cmd = command("member-root", endpoint, &lease.identity_server, lease.credential.expose(), results.path());
+    cmd.env("DUDUCLAW_FIXTURE_HOME", home.path());
+    let mut child = cmd.spawn().unwrap();
+    lease.binding.bind_spawn(RootProcess::capture(child.id().unwrap()).unwrap()).unwrap();
+    let binding = SpawnBinding::pending(Instant::now() + Duration::from_secs(60));
+    binding.bind_spawn(RootProcess::capture(child.id().unwrap()).unwrap()).unwrap();
+    let (capability, _cap_guard) = registry.bridge_capability(lease.hash, binding, "service").unwrap();
+    ipc::write_frame(child.stdin.as_mut().unwrap(), &serde_json::json!({"credential":capability.expose()}), ipc::MAX_REQUEST).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !results.path().join("ready").exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(std::fs::read(results.path().join("member-root")).unwrap(), b"yes");
+    assert_eq!(std::fs::read(results.path().join("member-descendant")).unwrap(), b"no");
+    let mut thief = command("member-outsider", endpoint, &lease.identity_server, capability.expose(), results.path());
+    thief.env("DUDUCLAW_FIXTURE_HOME", home.path());
+    assert!(tokio::time::timeout(Duration::from_secs(10), thief.status()).await.unwrap().unwrap().success());
+    assert_eq!(std::fs::read(results.path().join("member-outsider")).unwrap(), b"no");
+    let write_home = home.path().to_owned();
+    tokio::task::spawn_blocking(move || duduclaw_core::company_tools::store::write(&write_home,
+        |w| w.set_consent(&user_id, "service", "worker", None))).await.unwrap().unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"retry\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !results.path().join("member-revoked").exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"finish\n").await.unwrap();
+    assert!(child.wait().await.unwrap().success());
 }

@@ -239,12 +239,40 @@ pub(crate) fn load_company_definition(home: &Path, server: &str) -> Result<Compa
 /// registry's mode; a stale company record cannot override member mode. This
 /// function never consults legacy agent records or a member record.
 pub fn load_company_credentials(home: &Path, server: &str, auth_mode: AuthMode) -> Result<CompanySecrets, String> {
+    load_company_connection(home, server, auth_mode).map(|(_, secrets)| secrets)
+}
+
+/// Return authenticated metadata and tokens from the same sealed snapshot.
+pub(super) fn load_company_connection(home: &Path, server: &str, auth_mode: AuthMode)
+    -> Result<(CompanyServerRecord, CompanySecrets), String>
+{
     if auth_mode != AuthMode::Company { return Err("shared remote MCP credentials are not allowed".into()); }
     let record = get(home, server)?.ok_or("remote MCP company definition missing")?;
     if record.auth_mode != AuthMode::Company || record.status != ConnStatus::Connected {
         return Err("remote MCP company credentials unavailable".into());
     }
-    open(home, &record)
+    let secrets = open(home, &record)?;
+    Ok((record, secrets))
+}
+
+/// Refresh commits only to the exact sealed row it read. Disconnect/reconnect,
+/// mode changes and definition replacements cannot resurrect an old grant.
+pub(super) fn update_if_current(home: &Path, expected: &CompanyServerRecord,
+    update: impl FnOnce(&mut CompanyServerRecord, &mut CompanySecrets)) -> Result<bool, String>
+{
+    scoped_store::modify(home, STORE_FILE, |list: &mut Vec<CompanyServerRecord>| {
+        validate_records(list)?;
+        let Some(record) = list.iter_mut().find(|r| r.server == expected.server) else { return Ok((false, false)); };
+        if record.secret_enc != expected.secret_enc || record.auth_mode != AuthMode::Company
+            || record.status != ConnStatus::Connected { return Ok((false, false)); }
+        let mut secrets = open(home, record)?;
+        update(record, &mut secrets);
+        record.updated_at = now_rfc3339();
+        record.validate()?;
+        validate_secrets(record, &secrets)?;
+        record.secret_enc = scoped_store::seal(home, &record.aad()?, &secrets)?;
+        Ok((true, true))
+    })
 }
 
 /// Only removes the definition. Company removal callers must first revoke

@@ -1,5 +1,5 @@
 //! Gateway-owned run registry with kernel-authenticated local IPC peers.
-//! Tokens authorize only the bound process root and its live descendants.
+//! Run proofs authorize a process tree; member grants require an exact bridge capability.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,6 +16,7 @@ use duduclaw_core::run_credential::discovery::DiscoveryDirectory;
 use duduclaw_core::run_credential::IDENTITY_ENDPOINT_FILE;
 use duduclaw_knowledge::requester::RequesterIdentity;
 
+pub const MEMBER_CREDENTIAL_ROUTE: &str = "/api/internal/remote-mcp/member-credential";
 pub const TOOL_REFS_ROUTE: &str = "/api/internal/identity/tool-reference";
 pub const ROUTE: &str = "/api/internal/identity/introspect";
 const MAX_RUNS: usize = 8192;
@@ -41,6 +42,10 @@ pub struct RunRecord {
     pub turn_id: String,
     pub task_id: Option<String>,
     pub runtime: String,
+    #[serde(skip_serializing)]
+    pub(crate) bridge_explore: bool,
+    #[serde(skip_serializing)]
+    pub(crate) bridge_egress_turn: Option<String>,
     pub issued_at: u64,
     #[serde(skip_serializing)]
     pub(crate) issued_at_exact: chrono::DateTime<chrono::Utc>,
@@ -53,6 +58,10 @@ pub struct Registry {
     // The only credential material retained here is its SHA-256 digest.
     runs: Mutex<HashMap<[u8; 32], Entry>>,
     invalid_rate: Mutex<(Instant, usize)>,
+    member_rate: Mutex<(Instant, usize)>,
+    member_junk: Mutex<HashMap<Option<(u32, u64)>, (Instant, usize)>>,
+    bridges: Mutex<HashMap<[u8; 32], bridge::BridgeEntry>>,
+    bridge_slots: tokio::sync::Semaphore,
     endpoint: Mutex<Option<String>>,
     #[cfg(test)]
     lookups: std::sync::atomic::AtomicUsize,
@@ -61,7 +70,9 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self { runs: Mutex::new(HashMap::new()), invalid_rate: Mutex::new((Instant::now(), 0)),
-            endpoint: Mutex::new(None),
+            endpoint: Mutex::new(None), member_rate: Mutex::new((Instant::now(), 0)),
+            member_junk: Mutex::new(HashMap::new()), bridges: Mutex::new(HashMap::new()),
+            bridge_slots: tokio::sync::Semaphore::new(MAX_CONNECTIONS / 2),
             #[cfg(test)]
             lookups: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -112,6 +123,7 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 mod issuer;
+pub(crate) mod bridge;
 pub use issuer::RunIssuer;
 
 impl RunGuard {
@@ -235,14 +247,21 @@ impl Registry {
 }
 
 fn allow_bucket(rate: &mut (Instant, usize)) -> bool {
+    allow_bucket_limit(rate, RATE_PER_MINUTE)
+}
+
+fn allow_bucket_limit(rate: &mut (Instant, usize), limit: usize) -> bool {
     if rate.0.elapsed() >= Duration::from_secs(60) { *rate = (Instant::now(), 0); }
-    if rate.1 >= RATE_PER_MINUTE { return false; }
+    if rate.1 >= limit { return false; }
     rate.1 += 1;
     true
 }
 
 fn principal(who: RequesterIdentity, fallback: &str) -> Principal {
     match who {
+        RequesterIdentity::ChannelUser { channel, .. }
+            if duduclaw_knowledge::requester::is_public_visitor_channel(&channel) =>
+                Principal::Background { kind: "public_visitor".into() },
         RequesterIdentity::DashboardUser { user_id }
         | RequesterIdentity::ChannelUser { user_id: Some(user_id), .. }
             if !user_id.is_empty() => Principal::Human { user_id },
@@ -281,7 +300,8 @@ pub fn issue(home: &Path, agent: &str, runtime: &str, timeout: u64) -> Result<Ru
             .or_else(|| dispatch.as_ref().map(|(session, _)| session.clone())),
         turn_id: turn.or_else(|| dispatch.map(|(_, run)| run)).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         task_id: crate::runtime::round_task_env().map(|(_, task)| task),
-        runtime: runtime.to_string(), issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: 0,
+        runtime: runtime.to_string(), bridge_explore: crate::explore_lane::in_explore(),
+        bridge_egress_turn: crate::runtime_turn::current(), issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: 0,
     };
     registry().issue(record, timeout)
 }
@@ -335,6 +355,7 @@ async fn start_listener_with(home: &Path, registry: Arc<Registry>) -> Result<Ide
     *endpoint = Some(descriptor);
     drop(endpoint);
     let state = registry.clone();
+    let home = home.to_path_buf();
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         #[cfg(windows)]
@@ -360,8 +381,9 @@ async fn start_listener_with(home: &Path, registry: Arc<Registry>) -> Result<Ide
                     };
                     let registry = state.clone();
                     let sessions = sessions.clone();
+                    let home = home.clone();
                     connections.spawn(async move {
-                        let _ = tokio::time::timeout(ipc::TIMEOUT, serve_connection(stream, registry, sessions)).await;
+                        serve_connection(stream, registry, sessions, &home).await;
                     });
                 }
             }
@@ -387,7 +409,7 @@ type LocalStream = tokio::net::UnixStream;
 #[cfg(windows)]
 type LocalStream = tokio::net::windows::named_pipe::NamedPipeServer;
 
-async fn serve_connection(mut stream: LocalStream, registry: Arc<Registry>, sessions: Arc<crate::session::SessionManager>) {
+async fn serve_connection(mut stream: LocalStream, registry: Arc<Registry>, sessions: Arc<crate::session::SessionManager>, home: &Path) {
     #[cfg(unix)]
     let peer = {
         use std::os::fd::{AsRawFd, BorrowedFd};
@@ -399,20 +421,47 @@ async fn serve_connection(mut stream: LocalStream, registry: Arc<Registry>, sess
         use std::os::windows::io::{AsRawHandle, BorrowedHandle};
         RootProcess::pipe_peer(unsafe { BorrowedHandle::borrow_raw(stream.as_raw_handle()) }).ok()
     };
-    let value = ipc::read_frame(&mut stream, ipc::MAX_REQUEST).await.unwrap_or(serde_json::Value::Null);
-    let response = dispatch(&registry, &sessions, peer.as_ref(), value).await;
-    if ipc::write_frame(&mut stream, &response, ipc::MAX_RESPONSE).await.is_ok() {
+    let value = match tokio::time::timeout(ipc::TIMEOUT, ipc::read_frame(&mut stream, ipc::MAX_REQUEST)).await {
+        Ok(value) => value.unwrap_or(serde_json::Value::Null),
+        Err(_) => return,
+    };
+    if value.get("operation").and_then(serde_json::Value::as_str) == Some(bridge::SPAWN_ROUTE) {
+        if bridge::serve(&mut stream, &registry, peer.as_ref(), value, home).await.is_err() {
+            let _ = tokio::time::timeout(ipc::TIMEOUT,
+                ipc::write_frame(&mut stream, &serde_json::json!({"active":false}), ipc::MAX_RESPONSE)).await;
+        }
+        return;
+    }
+    // Keep revocation serialized through the actual credential write, not just
+    // the authorization proposal. Admission is nonblocking and fails closed.
+    let member_request = value.get("operation").and_then(serde_json::Value::as_str) == Some(MEMBER_CREDENTIAL_ROUTE);
+    let lease = member_request.then(|| duduclaw_core::company_tools::authority::transport_lease(home));
+    let mut response = if lease.as_ref().is_some_and(Result::is_err) {
+        serde_json::json!({"active": false})
+    } else {
+        tokio::time::timeout(Duration::from_secs(30),
+            dispatch(&registry, &sessions, peer.as_ref(), value, Some(home))).await
+            .unwrap_or_else(|_| serde_json::json!({"active":false}))
+    };
+    if matches!(tokio::time::timeout(ipc::TIMEOUT, ipc::write_frame(&mut stream, &response, ipc::MAX_RESPONSE)).await, Ok(Ok(()))) {
         use tokio::io::AsyncReadExt;
         // Not another request: bounded receipt acknowledgement for named-pipe drain.
-        let _ = stream.read_u8().await;
+        let _ = tokio::time::timeout(ipc::TIMEOUT, stream.read_u8()).await;
     }
+    if let Some(serde_json::Value::String(secret)) = response.get_mut("authorization") {
+        zeroize::Zeroize::zeroize(secret);
+    }
+    drop(lease);
     // Exactly one frame. Dropping closes the stream, including after malformed input.
 }
 
 async fn dispatch(registry: &Registry, sessions: &crate::session::SessionManager,
-    peer: Option<&RootProcess>, mut value: serde_json::Value) -> serde_json::Value
+    peer: Option<&RootProcess>, mut value: serde_json::Value, home: Option<&Path>) -> serde_json::Value
 {
     let inactive = || serde_json::json!({"active": false});
+    if value.get("operation").and_then(serde_json::Value::as_str) == Some(MEMBER_CREDENTIAL_ROUTE) {
+        return bridge::dispatch_member(registry, peer, value, home).await;
+    }
     let credential = value.get_mut("credential").map(serde_json::Value::take)
         .and_then(|raw| match raw { serde_json::Value::String(raw) => RunCredential::parse(raw), _ => None });
     let Some(run) = registry.query(credential.as_ref(), peer) else { return inactive(); };
@@ -454,3 +503,17 @@ mod tests;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod ipc_tests;
+
+/// Isolated native-child fixture: no production/global registry mutation.
+#[cfg(test)]
+pub(crate) fn bridge_test_lease(runtime: &str) -> RunGuard {
+    let registry = Arc::new(Registry::default());
+    #[cfg(unix)]
+    let endpoint = "unix:v1:/tmp/duduclaw-fixture-socket";
+    #[cfg(windows)]
+    let endpoint = r"pipe:v1:\\.\pipe\duduclaw-identity-abcdef";
+    *registry.endpoint.lock().unwrap() = Some(endpoint.into());
+    let mut record = tests::record();
+    record.runtime = runtime.into();
+    registry.issue(record, 60).unwrap()
+}

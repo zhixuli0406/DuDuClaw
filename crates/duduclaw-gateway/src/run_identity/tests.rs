@@ -7,7 +7,7 @@ fn bind_fixture(lease: &RunGuard) {
 pub(super) fn record() -> RunRecord {
     RunRecord { agent_id: "alice".into(), employee_id: None, incarnation: None,
         principal: Principal::Human { user_id: "user-1".into() }, session_id: Some("session-1".into()),
-        turn_id: "turn-1".into(), task_id: None, runtime: "claude".into(), issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: 0 }
+        turn_id: "turn-1".into(), task_id: None, runtime: "claude".into(), bridge_explore: false, bridge_egress_turn: None, issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: 0 }
 }
 
 async fn query(registry: &Arc<Registry>, peer: Option<&str>, body: String) -> (u16, Vec<u8>) {
@@ -16,7 +16,7 @@ async fn query(registry: &Arc<Registry>, peer: Option<&str>, body: String) -> (u
     let peer = peer.filter(|p| matches!(*p, "127.0.0.1:1234" | "[::1]:1234" | "[::ffff:127.0.0.1]:1234"))
         .and_then(|_| RootProcess::capture(std::process::id()).ok());
     let value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-    let response = dispatch(registry, &sessions, peer.as_ref(), value).await;
+    let response = dispatch(registry, &sessions, peer.as_ref(), value, None).await;
     (200, serde_json::to_vec(&response).unwrap())
 }
 
@@ -33,7 +33,7 @@ async fn write_ref(registry: &Arc<Registry>, sessions: &Arc<crate::session::Sess
         "reference": { "tool_name": "docs_create", "ref_kind": "google_doc", "ref_id": "doc-1", "label": "Document" }
     });
     let peer = RootProcess::capture(std::process::id()).unwrap();
-    let response = dispatch(registry, sessions, Some(&peer), payload).await;
+    let response = dispatch(registry, sessions, Some(&peer), payload, None).await;
     if response["active"] == true { axum::http::StatusCode::NO_CONTENT } else { axum::http::StatusCode::FORBIDDEN }
 }
 
@@ -80,11 +80,11 @@ async fn both_operations_require_a_kernel_peer_and_protocol_version() {
     bind_fixture(&lease);
     for operation in ["introspect", "tool-reference"] {
         let value = serde_json::json!({"version": 1, "operation": operation, "credential": lease.credential.expose()});
-        assert_eq!(dispatch(&registry, &sessions, None, value).await["active"], false);
+        assert_eq!(dispatch(&registry, &sessions, None, value, None).await["active"], false);
     }
     let peer = RootProcess::capture(std::process::id()).unwrap();
     let value = serde_json::json!({"credential": lease.credential.expose(), "operation": "introspect"});
-    assert_eq!(dispatch(&registry, &sessions, Some(&peer), value).await["active"], false);
+    assert_eq!(dispatch(&registry, &sessions, Some(&peer), value, None).await["active"], false);
     assert!(ipc::endpoint_path("http://127.0.0.1:42/api/internal/identity/introspect").is_none());
 }
 
@@ -437,4 +437,28 @@ fn direct_api_issuer_uses_distinct_tokens_and_preserves_run_claims() {
     first.binding.revoke();
     assert!(registry.lookup(&first.credential).is_none());
     assert!(registry.lookup(&second.credential).is_some());
+}
+
+#[tokio::test]
+async fn member_route_charges_junk_to_peer_bucket_only() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let sessions = crate::session::SessionManager::new(file.path()).unwrap();
+    let registry = Arc::new(Registry::default());
+    let value = serde_json::json!({"version":1,"operation":MEMBER_CREDENTIAL_ROUTE,"credential":"invalid"});
+    for _ in 0..RATE_PER_MINUTE {
+        assert_eq!(dispatch(&registry, &sessions, None, value.clone(), None).await["active"], false);
+    }
+    assert_eq!(dispatch(&registry, &sessions, None, value, None).await["active"], false);
+    assert_eq!(registry.member_junk.lock().unwrap().get(&None).unwrap().1, RATE_PER_MINUTE);
+    assert_eq!(registry.member_rate.lock().unwrap().1, RATE_PER_MINUTE);
+    assert_eq!(registry.lookups.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn visitor_channel_cannot_become_a_human_even_with_a_user_id() {
+    for channel in ["widget", "odoolivechat"] {
+        let who = RequesterIdentity::ChannelUser { channel: channel.into(), chat: "chat".into(), sender: "sender".into(),
+            user_id: Some("someone".into()), attested_private: true };
+        assert!(matches!(principal(who, "unknown"), Principal::Background { .. }));
+    }
 }
