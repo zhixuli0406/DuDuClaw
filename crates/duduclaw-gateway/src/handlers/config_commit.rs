@@ -694,6 +694,21 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
             })();
             if let Err(error) = unchanged { return Ok(Err(error)); }
         }
+        match path.file_name().and_then(|n| n.to_str()) {
+            Some("agent.toml") => {
+                let validation = new_content.parse::<toml::Table>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|table| crate::native_sessions::config::validate_agent(&table));
+                if let Err(error) = validation { return Ok(Err(error)); }
+            }
+            Some("config.toml") => {
+                let validation = new_content.parse::<toml::Table>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|table| crate::native_sessions::config::validate_global(&table));
+                if let Err(error) = validation { return Ok(Err(error)); }
+            }
+            _ => {}
+        }
         if !org_chart_scope_write && path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
             if let Err(error) = refuse_org_chart_scope_text_edit(&current, &new_content) {
                 return Ok(Err(error));
@@ -1456,6 +1471,21 @@ pub(crate) fn prune_backups(dir: &Path, name: &str, keep: usize) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn native_resume_commit_rejects_unsandboxed_final_artifact() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.toml");
+        let before = "[runtime]\nprovider='codex'\nnative_resume=false\n[capabilities]\ncomputer_use=true\n";
+        std::fs::write(&path, before).unwrap();
+        let after = before.replace("native_resume=false", "native_resume=true");
+        let error = super::commit_text_locked(&path, &super::content_hash(before), &after).unwrap_err();
+        assert!(error.contains("requires a sandbox"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
     #[test]
     fn redaction_consistency_commits_are_scoped_guarded_and_hash_checked() {
         let home = tempfile::tempdir().unwrap();
