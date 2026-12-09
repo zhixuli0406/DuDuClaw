@@ -16,6 +16,27 @@ use duduclaw_gateway::isolation_mcp::VerificationError;
 pub(crate) struct CliDispatcherFactory;
 #[cfg(target_os = "linux")]
 impl DispatcherFactory for CliDispatcherFactory {
+    fn owner_ask_visible<'a>(&'a self, home: &'a std::path::Path, agent: &'a str,
+        lane: &'a duduclaw_core::ProcessLane, eligible: bool)
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let principal = duduclaw_gateway::mcp_internal_key::valid_internal_keys(home)
+                .into_iter().find_map(|raw| {
+                    let raw = zeroize::Zeroizing::new(raw);
+                    crate::mcp_auth::authenticate_with_key(raw.as_str(), home).ok()
+                        .filter(|principal| !principal.is_external
+                            && principal.client_id == duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID)
+                });
+            let Some(principal) = principal else { return false; };
+            let ingress_lane = if *lane == duduclaw_core::ProcessLane::Normal {
+                duduclaw_isolation::capability::Lane::Standard
+            } else { duduclaw_isolation::capability::Lane::Explore };
+            if !self.ingress_tools(home, agent, ingress_lane).is_ok_and(|tools|
+                tools.as_slice().iter().any(|tool| tool.as_str() == "ask_owner")) { return false; }
+            crate::mcp::protected_owner_ask_visible(&principal, home, agent, lane, eligible).await
+        })
+    }
+
     fn verify_producers(&self, execution: &dyn duduclaw_mcp_boundary::execution::ExecutionPlanFactory,
         worker: &dyn duduclaw_mcp_boundary::worker_execution::WorkerPlanFactory,
         connectors: &dyn BoundConnectorExecutor, selection: &dyn LiveConnectorSelectionPolicy) -> Result<(), VerificationError> {

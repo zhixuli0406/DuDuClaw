@@ -84,6 +84,19 @@ pub(crate) async fn with_owner_ask_for_cli(
     if crate::turn_context::owner_ask_turn(agent, &turn).is_none() {
         return prompt.to_string();
     }
+    #[cfg(target_os = "linux")]
+    if duduclaw_core::execution_gate::isolation_required() {
+        let eligible = crate::owner_ask::route::eligible_for_guidance(home, agent, &turn);
+        let visible = crate::isolation_mcp::owner_ask_visible(home, agent, eligible).await
+            && capabilities.is_none_or(|caps| duduclaw_core::tool_catalog::tool_list_verdict(
+                "ask_owner", &caps.disallowed_tools(), &caps.allowed_tools())
+                == duduclaw_core::tool_catalog::ToolListVerdict::Allowed);
+        let language = read_default_language(home).await;
+        return match listed_owner_ask_instruction(language.as_deref(), visible.then_some("ask_owner")) {
+            Some(instruction) => format!("{prompt}\n\n{instruction}"),
+            None => prompt.to_string(),
+        };
+    }
     let _requester = crate::knowledge::turn_requesters::register_current_turn(agent);
     let bin = duduclaw_core::resolve_duduclaw_bin();
     if !bin.is_absolute() { return prompt.to_string(); }

@@ -187,6 +187,19 @@ pub(super) fn resolve(agent: &str, turn: &str, snapshot: &crate::turn_context::O
     Some(context)
 }
 
+/// The host can ask the same backend without a subprocess/run credential.
+/// This is only an inventory decision; dispatch still rechecks every gate.
+#[cfg(target_os = "linux")]
+pub(crate) fn eligible_for_guidance(home: &std::path::Path, agent: &str, turn: &str) -> bool {
+    let Some(snapshot) = crate::turn_context::owner_ask_turn(agent, turn) else { return false; };
+    if snapshot.paused || super::dispatch_barrier::attempted(home, agent, turn).unwrap_or(true) {
+        return false;
+    }
+    let Some(context) = resolve(agent, turn, &snapshot) else { return false; };
+    let Ok(store) = super::store::Store::existing(home) else { return false; };
+    super::backend::DurableBackend::new(home.into(), store).available(&context)
+}
+
 fn refused() -> Value {
     // Unknown/unreadable/ended turns must stop dispatch, never report unpaused.
     json!({"ok":false,"eligible":false,"paused":true,"message":REFUSED})
