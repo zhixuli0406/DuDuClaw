@@ -130,7 +130,7 @@ impl Bridge {
             return self.legacy_sse_round_trip(frame, permit).await;
         }
         let body = frame.to_string();
-        let resp = self.post_with_refresh(&body, permit).await?;
+        let mut resp = self.post_with_refresh(&body, permit).await?;
         let status = resp.status().as_u16();
         let session_id = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty() && s.len() <= 1024 && s.chars().all(|c| c.is_ascii_graphic()))
