@@ -473,7 +473,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "autopilot_list",
-        description: "List company-wide automation rules (read-only for agents). By default, only enabled rules are listed; set enabled_only=false to list all rules, including disabled rules. The dashboard's manager page shows only the manager's department. Rule creation / edit is restricted to the web dashboard.",
+        description: "List company-wide automation rules. Enabled rules only by default; set enabled_only=false to include disabled rules.",
         params: &[ParamDef {
             name: "enabled_only",
             description: "Only show enabled rules (default: true)",
