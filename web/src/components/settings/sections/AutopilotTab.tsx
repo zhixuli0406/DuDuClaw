@@ -6,12 +6,13 @@ import { settingsRefusal } from '@/lib/settings-refusal';
 import { cn } from '@/lib/utils';
 import { api, type AutopilotRule, type AutopilotHistoryEntry } from '@/lib/api';
 import { useUserNames } from '@/lib/use-user-names';
-import { windowSummary, type ActiveWindow, ruleActionTarget } from '@/lib/autopilot-rules';
+import { driveFolderId, type DriveWatchList, type DriveWatchSummary, windowSummary, type ActiveWindow, ruleActionTarget } from '@/lib/autopilot-rules';
 import { canCancelRun, runStateMessageId, runReasonMessageId, type AutopilotRun, describeHistoryResult, HISTORY_TONE_CLASS } from '@/lib/autopilot-history';
 import { toast, formatError } from '@/lib/toast';
 import {
   useErrorMessage,
   Card,
+  Input,
   Button,
   Badge,
   Empty,
@@ -110,10 +111,12 @@ export function AutopilotTab({ departmentMode }: { departmentMode?: DepartmentRu
   return (
     <div className="space-y-6">
       {!departmentMode && <TickSourcesCard />}
+      <DriveWatchesCard />
 
       <div className="flex items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
           {intl.formatMessage({ id: 'autopilot.subtitle' })}
+          {!loading && !loadError && <span className="mt-1 block">{intl.formatMessage({ id: 'autopilot.ruleCounts' }, { total: rules.length, enabled: rules.filter(rule => rule.enabled).length, disabled: rules.filter(rule => !rule.enabled).length })}</span>}
         </p>
         <Button variant="brand" size="sm" onClick={() => setShowCreate(true)}>
           <Plus />
@@ -411,4 +414,86 @@ function RuleRuns({ rule }: { rule: AutopilotRule }) {
       {cancelError && <p role="alert" className="text-sm text-destructive">{t('autopilot.runs.cancelFailed')}</p>}
     </ConfirmDialog>
   </div>;
+}
+
+
+/** Admin mutations and Manager read-only visibility use the same public DTO. */
+export function DriveWatchesCard() {
+  const role = useAuthStore(state => state.user?.role);
+  const canRead = role === 'admin' || role === 'manager';
+  const canWrite = role === 'admin';
+  const intl = useIntl();
+  const t = (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values);
+  const [data, setData] = useState<DriveWatchList | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [folder, setFolder] = useState('');
+  const [remove, setRemove] = useState<DriveWatchSummary | null>(null);
+  const load = useCallback(async () => {
+    if (!canRead) return;
+    setLoading(true);
+    setLoadError(null);
+    try { setData(await api.driveWatch.list()); }
+    catch (error) { setLoadError(error); }
+    finally { setLoading(false); }
+  }, [canRead]);
+  useEffect(() => { void load(); }, [load]);
+  const reason = (code: string) => {
+    const key = `autopilot.drive.error.${code}`;
+    return intl.messages[key] ? t(key) : t('autopilot.drive.error.unavailable');
+  };
+  const act = async (operation: () => Promise<unknown>) => {
+    if (!canWrite || busy) return;
+    setBusy(true);
+    setActionError(null);
+    try { await operation(); await load(); }
+    catch (error) {
+      const message = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
+      const code = /^drive_watch\.([a-z_]+)$/.exec(message)?.[1];
+      setActionError(code ? reason(code) : t('autopilot.drive.actionFailed'));
+    } finally { setBusy(false); }
+  };
+  if (!canRead) return null;
+  return <Card className="space-y-4 p-4">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-medium">{t('autopilot.drive.title')}</h3>
+      <Button size="sm" variant="ghost" disabled={loading || busy} onClick={() => void load()}>{t('autopilot.drive.refresh')}</Button>
+    </div>
+    <p className="text-sm text-muted-foreground">{t('autopilot.drive.companyHint')}</p>
+    {!canWrite && <p className="text-sm text-muted-foreground">{t('autopilot.drive.readOnly')}</p>}
+    {loading && <p role="status" className="text-sm">{t('common.loading')}</p>}
+    {loadError != null && <p role="alert" className="text-sm text-destructive">{t('autopilot.drive.loadFailed')}</p>}
+    {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
+    {data?.connection_error && <p role="alert" className="text-sm text-destructive">{reason(data.connection_error)}</p>}
+    {data && <>
+      {!data.watches.length && <p className="text-sm text-muted-foreground">{t('autopilot.drive.empty')}</p>}
+      <ul className="space-y-3">{data.watches.map(watch => <li key={watch.id} className="flex flex-col gap-3 rounded-lg border border-surface-border p-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 space-y-1">
+          <p className="break-words font-medium">{watch.folder_name || watch.folder_id}</p>
+          <Badge variant="secondary">{t(`autopilot.drive.${watch.state === 'paused' ? 'paused' : watch.backoff_secs > 0 ? 'retrying' : 'active'}`)}</Badge>
+          <p className="text-xs text-muted-foreground">{t('autopilot.drive.lastOk', { time: watch.last_ok ? formatDateTime(watch.last_ok, { locale: intl.locale }) : t('autopilot.drive.never') })}</p>
+          {watch.last_error && <p className="break-words text-sm text-destructive">{watch.error_code ? reason(watch.error_code) : watch.last_error}</p>}
+          {watch.state === 'active' && watch.backoff_secs > 0 && <p className="text-xs text-muted-foreground">{t('autopilot.drive.retryAt', { time: formatDateTime(watch.next_poll_at * 1000, { locale: intl.locale }) })}</p>}
+        </div>
+        {canWrite && <div className="flex shrink-0 gap-2">
+          {watch.state === 'paused' && <Button size="sm" variant="outline" disabled={busy || loading} onClick={() => void act(() => api.driveWatch.resume(watch.id))}>{t('autopilot.drive.resume')}</Button>}
+          <Button size="sm" variant="ghost" disabled={busy || loading} onClick={() => setRemove(watch)}>{t('autopilot.drive.remove')}</Button>
+        </div>}
+      </li>)}</ul>
+      {data.watches.length >= data.limit && <p className="text-sm text-muted-foreground">{t('autopilot.drive.limit', { limit: data.limit })}</p>}
+      {canWrite && <form className="flex flex-col gap-2 sm:flex-row" onSubmit={event => {
+        event.preventDefault();
+        const folderId = driveFolderId(folder);
+        if (!folderId) { setActionError(t('autopilot.drive.invalidFolder')); return; }
+        void act(async () => { await api.driveWatch.add(folderId); setFolder(''); });
+      }}>
+        <Input aria-label={t('autopilot.drive.folderInput')} placeholder={t('autopilot.drive.folderInput')} value={folder} onChange={event => setFolder(event.target.value)} disabled={busy} />
+        <Button type="submit" size="sm" variant="outline" disabled={busy || loading || loadError != null || data.watches.length >= data.limit || !folder.trim()}>{t('autopilot.drive.add')}</Button>
+      </form>}
+    </>}
+    {remove && <ConfirmDialog open title={t('autopilot.drive.remove')} message={t('autopilot.drive.removeConfirm', { name: remove.folder_name || remove.folder_id })}
+      onConfirm={() => { const id = remove.id; setRemove(null); void act(() => api.driveWatch.remove(id)); }} onClose={() => setRemove(null)} />}
+  </Card>;
 }

@@ -91,6 +91,10 @@ pub trait DriveApi: Send + Sync {
 pub struct CompanyDrive;
 
 impl CompanyDrive {
+    pub(crate) async fn check_connection(home: &Path) -> Result<(), DriveError> {
+        Self::connect(home).await.map(|_| ())
+    }
+
     async fn connect(home: &Path) -> Result<(String, String), DriveError> {
         // Keep temporary config I/O errors distinct from a disabled/missing
         // integration; neither case may fall through to a different identity.
@@ -116,30 +120,34 @@ impl CompanyDrive {
         Ok((token, format!("company:{backend}:{id}")))
     }
 
+    async fn folder(token: &str, folder_id: &str) -> Result<(String, Option<String>), DriveError> {
+        let url = format!("https://www.googleapis.com/drive/v3/files/{folder_id}?fields=id,name,mimeType,trashed,driveId&supportsAllDrives=true");
+        let folder = google_workspace::api_get(token, &url).await?;
+        checked_folder(&folder, folder_id)
+    }
+
+    pub(crate) async fn verify_watch(home: &Path, watch: &store::DriveWatch) -> Result<(), DriveError> {
+        let (token, connection_id) = Self::connect(home).await?;
+        if connection_id != watch.connection_id { return Err(DriveError::ConnectionChanged); }
+        let (_, drive_id) = Self::folder(&token, &watch.folder_id).await?;
+        if drive_id != watch.drive_id { return Err(DriveError::ConnectionChanged); }
+        Ok(())
+    }
+
     /// P13's Admin-only add path calls this before `store::insert`. Capture the
     /// time before the start token request so newly created files cannot fall
     /// between the timestamp and the cursor. This does not write the store.
     pub(crate) async fn prepare_watch(home: &Path, folder_id: &str, created_by: &str) -> Result<store::DriveWatch, DriveError> {
         if !store::valid_id(folder_id) { return Err(DriveError::NotFolder); }
         let (token, connection_id) = Self::connect(home).await?;
-        let url = format!("https://www.googleapis.com/drive/v3/files/{folder_id}?fields=id,mimeType,trashed,driveId&supportsAllDrives=true");
-        let folder = google_workspace::api_get(&token, &url).await?;
-        if folder.get("id").and_then(|v| v.as_str()) != Some(folder_id)
-            || folder.get("mimeType").and_then(|v| v.as_str()) != Some("application/vnd.google-apps.folder")
-            || folder.get("trashed").and_then(|v| v.as_bool()) != Some(false) {
-            return Err(DriveError::NotFolder);
-        }
-        let drive_id = match folder.get("driveId") {
-            None => None,
-            Some(value) => Some(value.as_str().filter(|s| store::valid_id(s))
-                .ok_or(DriveError::InvalidResponse)?.to_owned()),
-        };
+        let (folder_name, drive_id) = Self::folder(&token, folder_id).await?;
         let created_at = chrono::Utc::now().to_rfc3339();
         let start = google_workspace::api_get(&token, changes_url(None, drive_id.as_deref())?.as_str()).await?;
         let cursor = start.get("startPageToken").and_then(|v| v.as_str())
             .filter(|s| store::valid_cursor(s)).ok_or(DriveError::InvalidResponse)?;
         let mut watch = store::DriveWatch::new(folder_id.into(), created_by.into(), connection_id, cursor.into(), created_at);
         watch.drive_id = drive_id;
+        watch.folder_name = folder_name;
         // Capture the cursor BEFORE the bounded baseline so changes during
         // enumeration are replayed. The initial replay also retains unknown
         // tombstones: enumeration can miss a member deleted before its page.
@@ -147,6 +155,23 @@ impl CompanyDrive {
         watch.validate().map_err(|_| DriveError::InvalidResponse)?;
         Ok(watch)
     }
+}
+
+/// Shared metadata gate for creation and resume; missing fields fail closed.
+pub(crate) fn checked_folder(folder: &serde_json::Value, folder_id: &str) -> Result<(String, Option<String>), DriveError> {
+    if !store::valid_id(folder_id)
+        || folder.get("id").and_then(|v| v.as_str()) != Some(folder_id)
+        || folder.get("mimeType").and_then(|v| v.as_str()) != Some("application/vnd.google-apps.folder")
+        || folder.get("trashed").and_then(|v| v.as_bool()) != Some(false) {
+        return Err(DriveError::NotFolder);
+    }
+    let name = folder.get("name").and_then(|v| v.as_str()).ok_or(DriveError::InvalidResponse)?;
+    let drive_id = match folder.get("driveId") {
+        None => None,
+        Some(value) => Some(value.as_str().filter(|s| store::valid_id(s))
+            .ok_or(DriveError::InvalidResponse)?.to_owned()),
+    };
+    Ok((clean_name(name), drive_id))
 }
 
 #[async_trait::async_trait]

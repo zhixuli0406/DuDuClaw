@@ -11,6 +11,7 @@ import { formatError, formatErrorDetail } from '@/lib/toast';
 import { channelLabel } from '@/lib/session-channel';
 import { glyphText } from '@/lib/agent-glyph';
 import {
+  DRIVE_EVENT_KINDS, driveSelection, driveConditionRows, type DriveWatchSummary,
   eventFieldLabel,
   paramPreview,
   type ActiveWindow,
@@ -166,6 +167,19 @@ export function AutopilotRuleDialog({
   const [issues, setIssues] = useState<BuildIssue[]>([]);
   const [serverError, setServerError] = useState<unknown>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [driveWatches, setDriveWatches] = useState<DriveWatchSummary[] | null>(null);
+  const [driveError, setDriveError] = useState<unknown>(null);
+  const [driveRetry, setDriveRetry] = useState(0);
+  useEffect(() => {
+    if (form.triggerEvent !== 'drive_file' || departmentMode) return;
+    let active = true;
+    setDriveWatches(null);
+    setDriveError(null);
+    api.driveWatch.list().then(result => { if (active) setDriveWatches(result.watches); })
+      .catch(error => { if (active) setDriveError(error); });
+    return () => { active = false; };
+  }, [form.triggerEvent, departmentMode, driveRetry]);
+  const drive = driveSelection(form);
   const datalistId = useId();
   const company = useCompanyTimeZone();
   const companyZone = company.status === 'set' ? company.zone : null;
@@ -262,6 +276,7 @@ export function AutopilotRuleDialog({
 
   const issueText = (issue: BuildIssue): string => {
     switch (issue.kind) {
+      case 'driveWatch': case 'driveKinds': case 'driveMime':
       case 'windowTime': case 'windowDays': case 'windowZone': case 'windowZoneInvalid':
       case 'paramCount': case 'paramName': case 'paramDuplicate': case 'paramSyntax': case 'paramLength': case 'paramFieldsUnavailable':
         return t(`autopilot.validation.${issue.kind}`);
@@ -298,7 +313,7 @@ export function AutopilotRuleDialog({
       if (restrictedIssues.length) { setIssues(restrictedIssues); return; }
     }
     if (rule) {
-      const { fields, issues: found } = buildUpdatePayload(form, rule, { companyZone, templateFields: availableFields });
+      const { fields, issues: found } = buildUpdatePayload(form, rule, { companyZone, templateFields: availableFields, driveWatchIds: driveWatches?.map(w => w.id) });
       setIssues(found);
       if (!fields) return;
       if (Object.keys(fields).length === 0) {
@@ -316,7 +331,7 @@ export function AutopilotRuleDialog({
       }
       return;
     }
-    const { payload, issues: found } = buildCreatePayload(form, { companyZone, templateFields: availableFields });
+    const { payload, issues: found } = buildCreatePayload(form, { companyZone, templateFields: availableFields, driveWatchIds: driveWatches?.map(w => w.id) });
     setIssues(found);
     if (!payload) return;
     setSubmitting(true);
@@ -328,7 +343,7 @@ export function AutopilotRuleDialog({
     } finally {
       setSubmitting(false);
     }
-  }, [form, rule, onSaved, companyZone, availableFields, departmentMode]);
+  }, [form, rule, onSaved, companyZone, availableFields, departmentMode, driveWatches]);
 
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose(); }}>
@@ -371,7 +386,9 @@ export function AutopilotRuleDialog({
           <DialogSelect
             label={t('autopilot.field.triggerEvent')}
             value={form.triggerEvent}
-            onChange={(v) => patch({ triggerEvent: v })}
+            onChange={(v) => patch({ triggerEvent: v, ...(v === 'drive_file'
+              ? { conditions: driveConditionRows('', [...DRIVE_EVENT_KINDS]), match: 'all' as const, conditionsTouched: true, conditionsLocked: false }
+              : form.triggerEvent === 'drive_file' ? { conditions: [], conditionsTouched: true, conditionsLocked: false } : {}) })}
             options={triggerOptions}
             disabled={form.sequenceRule}
           />
@@ -384,10 +401,32 @@ export function AutopilotRuleDialog({
 
           {departmentMode && <p className="text-sm text-muted-foreground">{t('routines.departmentRules.approvalNote')}</p>}
 
+          {form.triggerEvent === 'drive_file' && !form.sequenceRule && drive && <fieldset className="space-y-3 rounded-lg border border-surface-border p-3">
+            <legend className="text-sm font-medium">{t('autopilot.trigger.drive_file')}</legend>
+            {driveError != null && <p role="alert" className="text-sm text-destructive">{t('autopilot.drive.loadFailed')} <Button variant="ghost" size="sm" onClick={() => setDriveRetry(n => n + 1)}>{t('autopilot.drive.retry')}</Button></p>}
+            {driveWatches === null && driveError == null && <p role="status">{t('common.loading')}</p>}
+            {driveWatches?.length === 0 && <p className="text-sm text-muted-foreground">{t('autopilot.drive.emptyPicker')}</p>}
+            <DialogSelect label={t('autopilot.drive.folder')} value={drive.watchId}
+              disabled={driveWatches === null}
+              options={[{ value: '', label: t('autopilot.drive.choose') }, ...(driveWatches ?? []).map(w => ({ value: w.id, label: `${w.folder_name || w.folder_id}${w.state === 'paused' ? ` (${t('autopilot.drive.paused')})` : ''}` }))]}
+              onChange={watchId => patch({ conditions: driveConditionRows(watchId, drive.kinds, drive.mimePrefix), conditionsTouched: true })} />
+            {drive.watchId && driveWatches && !driveWatches.some(w => w.id === drive.watchId) && <p role="alert" className="text-sm text-destructive">{t('autopilot.validation.driveWatch')}</p>}
+            <fieldset className="flex flex-wrap gap-3"><legend className="mb-2 text-sm font-medium">{t('autopilot.drive.kinds')}</legend>
+              {DRIVE_EVENT_KINDS.map(kind => <label key={kind} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={drive.kinds.includes(kind)}
+                onChange={e => patch({ conditions: driveConditionRows(drive.watchId, e.target.checked ? [...drive.kinds, kind] : drive.kinds.filter(k => k !== kind), drive.mimePrefix), conditionsTouched: true })} />{t(`autopilot.drive.kind.${kind}`)}</label>)}
+            </fieldset>
+            <FieldBlock label={t('autopilot.drive.mime')} description={t('autopilot.drive.mimeHint')}>
+              <Input aria-label={t('autopilot.drive.mime')} value={drive.mimePrefix} placeholder="image/"
+                onChange={e => patch({ conditions: driveConditionRows(drive.watchId, drive.kinds, e.target.value), conditionsTouched: true })} />
+            </FieldBlock>
+          </fieldset>}
+
           {/* Conditions */}
           <fieldset className="space-y-2">
             <legend className="text-sm font-medium">{t('autopilot.field.conditions')}</legend>
-            {form.sequenceRule ? (
+            {form.triggerEvent === 'drive_file' && !form.sequenceRule ? (
+              <p className="text-xs text-muted-foreground">{t(drive ? 'autopilot.drive.conditionsHint' : 'autopilot.conditions.locked')}</p>
+            ) : form.sequenceRule ? (
               <p className="text-xs text-muted-foreground">{t('autopilot.sequence.locked')}</p>
             ) : form.conditionsLocked ? (
               <p className="text-xs text-muted-foreground">{t('autopilot.conditions.locked')}</p>

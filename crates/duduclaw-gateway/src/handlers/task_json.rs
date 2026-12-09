@@ -229,6 +229,7 @@ pub(crate) const AUTOPILOT_CREATE_TRIGGER_EVENTS: &[&str] = &[
     // 2026-10-08 — `autopilot_engine::AutopilotEvent::McpEvent`, MCP Events
     // webhook deliveries accepted by `crate::mcp_events`.
     "mcp_event",
+    "drive_file",
 ];
 
 /// Trigger events still accepted on stored rules (update / re-validation) but

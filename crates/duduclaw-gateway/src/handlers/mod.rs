@@ -245,6 +245,7 @@ mod approvals_decide;
 pub(crate) mod approval_decider;
 mod growth_rpc;
 mod autopilot_rpc;
+mod drive_watch_rpc;
 mod autopilot_department_rpc;
 mod autopilot_affecting_rpc;
 mod ticks_rpc;
@@ -802,6 +803,11 @@ impl MethodHandler {
 
         if method == "users.create" && params.get("invite").and_then(Value::as_bool) == Some(true) {
             return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
+        }
+
+        // Watches are gateway-owned; extensions cannot replace the role gate.
+        if method.split('.').next() == Some("drive_watch") {
+            return boxed_frame(|| self.handle_drive_watch_rpc(method, params, ctx)).await;
         }
 
         // Website passwords belong only to the gateway. Route before plugin

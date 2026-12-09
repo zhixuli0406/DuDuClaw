@@ -632,7 +632,7 @@ fn lookup_path(fields: &serde_json::Map<String, Value>, path: &str) -> Value {
 /// `match` condition shape at write time before any event ever reaches
 /// `apply_op`.
 pub const CONDITION_OPS: &[&str] = &[
-    "eq", "neq", "in", "not_in", "gt", "gte", "lt", "lte", "contains",
+    "eq", "neq", "in", "not_in", "gt", "gte", "lt", "lte", "contains", "starts_with",
 ];
 
 fn apply_op(op: &str, actual: Option<&Value>, expected: &Value) -> bool {
@@ -665,6 +665,11 @@ fn apply_op(op: &str, actual: Option<&Value>, expected: &Value) -> bool {
         "lte" => number_pair(actual, expected)
             .map(|(a, e)| a <= e)
             .unwrap_or(false),
+        // An anchored string prefix, used for Drive MIME families (e.g. image/).
+        "starts_with" => match (actual, expected) {
+            (Value::String(a), Value::String(e)) => !e.is_empty() && a.starts_with(e.as_str()),
+            _ => false,
+        },
         "contains" => match (actual, expected) {
             (Value::String(a), Value::String(e)) => a.contains(e.as_str()),
             (Value::Array(a), _) => a.iter().any(|v| v == expected),

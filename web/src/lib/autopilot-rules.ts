@@ -42,6 +42,7 @@ export const SERVER_TRIGGER_EVENTS = [
   'security_event',
   'odoo_event',
   'mcp_event',
+  'drive_file',
 ] as const;
 
 /**
@@ -71,6 +72,7 @@ export const CONDITION_OPS = [
   'lt',
   'lte',
   'contains',
+  'starts_with',
 ] as const;
 
 export type ConditionOp = (typeof CONDITION_OPS)[number];
@@ -118,6 +120,7 @@ export interface ParamDraft {
   type: 'text' | 'number' | 'id' | 'date';
 }
 export interface BuildContext {
+  driveWatchIds?: readonly string[];
   companyZone?: string | null;
   templateFields?: readonly string[];
 }
@@ -216,6 +219,7 @@ export const TRIGGER_FIELD_SUGGESTIONS: Record<AutopilotTriggerEvent, readonly s
   tick: ['source'],
   security_event: ['severity', 'event_type', 'agent_id', 'source'],
   odoo_event: ['event_type', 'model', 'record_id'],
+  drive_file: ['watch_id', 'kind', 'mime_type', 'file_id', 'name', 'modified_time', 'web_link'],
   mcp_event: ['server', 'name', 'agent_id', 'lane', 'suspicious'],
 };
 
@@ -292,6 +296,7 @@ export function emptyRuleForm(defaultAgent = ''): RuleFormState {
 // ── Value parsing ───────────────────────────────────────────
 
 export type BuildIssue =
+  | { kind: 'driveWatch' | 'driveKinds' | 'driveMime' }
   | { kind: 'windowTime' | 'windowDays' | 'windowZone' | 'windowZoneInvalid' }
   | { kind: 'paramCount' | 'paramName' | 'paramDuplicate' | 'paramSyntax' | 'paramLength'; step: number; row: number }
   | { kind: 'paramField'; step: number; row: number; name: string; path: string }
@@ -338,6 +343,7 @@ export function parseConditionValue(
       return { value: items.map(coerceScalar) };
     }
     case 'contains':
+    case 'starts_with':
       if (!s) return { issue: 'conditionValue' };
       return { value: s };
     default:
@@ -373,6 +379,73 @@ export function buildConditions(
   const conditions: AutopilotCondition =
     state.match === 'any' ? { any: leaves } : { all: leaves };
   return { conditions, issues };
+}
+
+export const DRIVE_EVENT_KINDS = ['created', 'modified', 'removed'] as const;
+export type DriveEventKind = (typeof DRIVE_EVENT_KINDS)[number];
+export interface DriveWatchSummary {
+  id: string;
+  folder_id: string;
+  folder_name: string;
+  state: 'active' | 'paused';
+  last_ok: string | null;
+  last_error: string | null;
+  error_code: string | null;
+  backoff_secs: number;
+  next_poll_at: number;
+}
+export function driveFolderId(input: string): string | null {
+  const text = input.trim();
+  const valid = (value: string) => /^[A-Za-z0-9_-]{1,256}$/.test(value);
+  if (valid(text)) return text;
+  try {
+    const url = new URL(text);
+    if (url.protocol !== 'https:' || url.hostname !== 'drive.google.com' || url.port || url.username || url.password) return null;
+    const match = /^\/drive\/(?:u\/\d+\/)?folders\/([A-Za-z0-9_-]{1,256})\/?$/.exec(url.pathname);
+    return match?.[1] ?? null;
+  } catch { return null; }
+}
+
+export interface DriveWatchList {
+  watches: DriveWatchSummary[];
+  limit: number;
+  connection_error: string | null;
+}
+
+/** Only edit the picker-shaped conjunction; preserve advanced saved trees. */
+export function driveSelection(state: Pick<RuleFormState, 'match' | 'conditions' | 'conditionsLocked'>) {
+  if (state.conditionsLocked || state.match !== 'all') return null;
+  const rows = state.conditions;
+  if (new Set(rows.map(row => row.field)).size !== rows.length || rows.some(row =>
+    !((row.field === 'watch_id' && row.op === 'eq') || (row.field === 'kind' && row.op === 'in')
+      || (row.field === 'mime_type' && row.op === 'starts_with')))) return null;
+  const watch = rows.find(row => row.field === 'watch_id');
+  const kind = rows.find(row => row.field === 'kind');
+  const mime = rows.find(row => row.field === 'mime_type');
+  const watchId = watch?.typedValue ?? watch?.valueText ?? '';
+  const kinds = kind?.typedValue ?? (kind?.valueText ? kind.valueText.split(',').map(v => v.trim()) : []);
+  const mimePrefix = mime?.typedValue ?? mime?.valueText ?? '';
+  if (typeof watchId !== 'string' || typeof mimePrefix !== 'string' || !Array.isArray(kinds)
+    || !kinds.every(k => DRIVE_EVENT_KINDS.includes(k))) return null;
+  return { watchId, kinds: kinds as DriveEventKind[], mimePrefix };
+}
+
+export function driveConditionRows(watchId: string, kinds: readonly DriveEventKind[], mimePrefix = ''): ConditionRow[] {
+  return [
+    { field: 'watch_id', op: 'eq', valueText: watchId, typedValue: watchId },
+    { field: 'kind', op: 'in', valueText: kinds.join(', '), typedValue: [...kinds] },
+    ...(mimePrefix ? [{ field: 'mime_type', op: 'starts_with' as const, valueText: mimePrefix, typedValue: mimePrefix }] : []),
+  ];
+}
+
+function validateDrive(state: RuleFormState, context: BuildContext): BuildIssue[] {
+  if (state.triggerEvent !== 'drive_file' || state.sequenceRule) return [];
+  const selection = driveSelection(state);
+  const issues: BuildIssue[] = [];
+  if (!selection || !context.driveWatchIds?.includes(selection.watchId)) issues.push({ kind: 'driveWatch' });
+  if (!selection?.kinds.length) issues.push({ kind: 'driveKinds' });
+  if (selection?.mimePrefix && !/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]*$/.test(selection.mimePrefix)) issues.push({ kind: 'driveMime' });
+  return issues;
 }
 
 /** Build steps without moving per-step approval or extras onto the envelope. */
@@ -453,7 +526,7 @@ export function buildCreatePayload(
   if (!state.name.trim()) issues.push({ kind: 'missing', field: 'name' });
   const cond = buildConditions(state);
   const act = buildAction(state, context);
-  issues.push(...cond.issues, ...act.issues, ...validateWindow(state, context));
+  issues.push(...cond.issues, ...act.issues, ...validateWindow(state, context), ...validateDrive(state, context));
   if (issues.length > 0) return { payload: null, issues };
   return {
     payload: {
@@ -516,6 +589,7 @@ export function buildUpdatePayload(
   }
 
   issues.push(...validateWindow(state, context));
+  if (state.conditionsTouched || state.triggerEvent !== original.trigger_event) issues.push(...validateDrive(state, context));
   if (state.windowTouched) {
     Object.assign(fields, windowPayload(state));
   }

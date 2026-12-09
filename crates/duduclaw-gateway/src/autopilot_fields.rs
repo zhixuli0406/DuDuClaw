@@ -26,6 +26,7 @@ const EVENT_FIELDS: &[(&str, &[&str])] = &[
     ("os_frontmost", &["app", "window_title"]),
     ("tick", &["source", "ts"]),
     ("odoo_event", &["event_type", "model", "record_id", "record.*"]),
+    ("drive_file", &["watch_id", "file_id", "name", "mime_type", "kind", "modified_time", "web_link"]),
     ("mcp_event", &["name", "server", "event_id", "data.*"]),
     ("security_event", &["severity", "event_type", "agent_id", "source"]),
     ("activity_new", &["activity.event_type", "activity.agent_id", "activity.summary"]),
