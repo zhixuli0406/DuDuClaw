@@ -978,27 +978,81 @@ pub struct RevocationTarget {
     pub policy: OutboundPolicy,
 }
 
+impl Drop for RevocationTarget {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.token.zeroize();
+        self.creds.client_id.zeroize();
+        self.creds.client_secret.zeroize();
+    }
+}
+
 pub fn revocation_target(home: &Path, agent_id: &str, server: &str) -> Option<RevocationTarget> {
     let rec = store::get(home, agent_id, server).ok()??;
     let secrets = store::open(home, &rec).ok()?;
     let o = secrets.oauth?;
-    let endpoint = Url::parse(o.revocation_endpoint.as_deref()?).ok()?;
-    let mcp_url = Url::parse(&secrets.url).ok()?;
-    let (token, hint) = match o.refresh_token {
-        Some(r) if !r.is_empty() => (r, "refresh_token"),
-        _ => (o.access_token, "access_token"),
+    make_revocation_target(
+        &secrets.url, o.revocation_endpoint.as_deref()?,
+        &o.client_id, o.client_secret.as_deref(), &o.token_endpoint_auth,
+        &o.access_token, o.refresh_token.as_deref(),
+    )
+}
+
+/// Shared target construction for employee and per-person OAuth grants.
+fn make_revocation_target(
+    url: &str, endpoint: &str, client_id: &str, client_secret: Option<&str>,
+    token_endpoint_auth: &str, access_token: &str, refresh_token: Option<&str>,
+) -> Option<RevocationTarget> {
+    let endpoint = Url::parse(endpoint).ok()?;
+    let mcp_url = Url::parse(url).ok()?;
+    let (token, hint) = match refresh_token.filter(|token| !token.is_empty()) {
+        Some(token) => (token, "refresh_token"),
+        None if !access_token.is_empty() => (access_token, "access_token"),
+        None => return None,
     };
     Some(RevocationTarget {
         endpoint,
         creds: ClientCredentials {
-            client_id: o.client_id,
-            client_secret: o.client_secret,
-            token_endpoint_auth: o.token_endpoint_auth,
+            client_id: client_id.to_string(),
+            client_secret: client_secret.map(str::to_string),
+            token_endpoint_auth: token_endpoint_auth.to_string(),
         },
-        token,
+        token: token.to_string(),
         hint,
         policy: OutboundPolicy::for_mcp_url(&mcp_url),
     })
+}
+
+/// Read before local removal if the caller needs provider-revocation metadata.
+/// Storage errors are errors, never a lookup of another person's/shared token.
+pub fn member_revocation_target(home: &Path, user_id: &str, server: &str) -> Result<Option<RevocationTarget>, String> {
+    let Some(record) = super::member_store::get(home, user_id, server)? else { return Ok(None); };
+    let tokens = super::member_store::open(home, &record)?;
+    let company = super::company_store::get(home, server)?.ok_or("remote MCP company definition missing")?;
+    if company.auth_mode != duduclaw_core::company_tools::AuthMode::Member {
+        return Err("remote MCP server does not use member authentication".into());
+    }
+    let definition = super::company_store::load_definition(home, server)?;
+    let client = definition.oauth.as_ref().ok_or("remote MCP OAuth client missing")?;
+    let Some(endpoint) = client.revocation_endpoint.as_ref() else { return Ok(None); };
+    Ok(make_revocation_target(
+        &definition.url, endpoint, &client.client_id,
+        client.client_secret.as_ref().map(|v| v.as_str()), &client.token_endpoint_auth,
+        &tokens.access_token, tokens.refresh_token.as_ref().map(|v| v.as_str()),
+    ))
+}
+
+/// Revoke local access even if decryption/provider metadata is unavailable.
+/// No decrypted-token cache exists in these stores; IPC cache invalidation is
+/// the responsibility of the caller that introduces that cache.
+pub fn disconnect_member(home: &Path, user_id: &str, server: &str) -> Result<bool, String> {
+    super::member_store::remove(home, user_id, server)
+}
+
+/// Local company removal primitive. Provider outcomes follow the same policy
+/// as `revoke_at_provider`, never an unverified claim of upstream revocation.
+pub fn disconnect_members_for_server(home: &Path, server: &str) -> Result<usize, String> {
+    Ok(super::member_store::remove_server(home, server)?.len())
 }
 
 /// Dynamic providers do not establish the upstream account or shared-grant
