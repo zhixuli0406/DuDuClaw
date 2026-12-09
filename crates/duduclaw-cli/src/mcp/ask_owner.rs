@@ -28,10 +28,19 @@ pub(crate) async fn with_dispatch_barrier<F: std::future::Future>(
         return Ok(future.await);
     }
     let lock_key = key.clone();
-    let _lease = tokio::task::spawn_blocking(move || {
+    let lease = tokio::task::spawn_blocking(move || {
         duduclaw_gateway::owner_ask::dispatch_barrier::acquire(
             &lock_key.home, &lock_key.agent, &lock_key.turn, exclusive)
-    }).await.map_err(|_| ())?.map_err(|_| ())?;
+    }).await;
+    let _lease = match lease {
+        Ok(Ok(lease)) => lease,
+        _ => {
+            // acquire publishes the durable pause on writer contention. Keep
+            // this client closed even if the worker panicked or storage failed.
+            if exclusive { attempts().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()); }
+            return Err(());
+        }
+    };
     DISPATCH_LEASE.scope((key, exclusive), async { Ok(future.await) }).await
 }
 

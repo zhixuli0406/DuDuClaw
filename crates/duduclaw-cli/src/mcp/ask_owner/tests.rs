@@ -261,3 +261,30 @@ fn goal_ask_description_has_deprecated_prefix() {
     assert!(tool.description.starts_with("[deprecated → ask_owner]"));
     assert!(tool.description.len() <= 200);
 }
+
+#[tokio::test]
+async fn removed_marker_still_blocks_tools_with_no_process_latch_or_gateway() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = format!("ask-{}", uuid::Uuid::new_v4().simple());
+    let server = serve(home.path(), &agent).await;
+    let _turn = register_turn(&agent, "asked-turn", true).await;
+    in_turn(home.path(), &agent, "asked-turn", None, async {
+        assert_ne!(handle(&valid_args(), home.path(), RecordActor::Agent(&agent)).await["isError"], true);
+    }).await;
+    // Locate the one host-owned turn without duplicating its hash algorithm.
+    let turn_dir = std::fs::read_dir(home.path().join("run/owner-ask").join(&agent))
+        .unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(turn_dir.join("attempted")).unwrap();
+    attempts().lock().unwrap().remove(&TurnKey {
+        home: home.path().into(), agent: agent.clone(), turn: "asked-turn".into(),
+    });
+    server.task.abort();
+    while !server.task.is_finished() { tokio::task::yield_now().await; }
+    in_turn(home.path(), &agent, "asked-turn", None, async {
+        with_dispatch_barrier(home.path(), &agent, "plan_get", async {
+            assert!(round_paused(home.path(), &agent).await);
+            assert!(!allowed(home.path(), &agent).await);
+            assert!(!listed(home.path(), &agent).await);
+        }).await.unwrap();
+    }).await;
+}

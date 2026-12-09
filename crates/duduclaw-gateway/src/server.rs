@@ -1458,6 +1458,14 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                         Err(error) => warn!(%error, "approval cancellation fence sweep worker failed"),
                     }
                 }
+                if duduclaw_core::gateway_instance::held(&hd) {
+                    let home = hd.clone();
+                    match tokio::task::spawn_blocking(move || crate::owner_ask::dispatch_barrier::maintenance(&home)).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => warn!(%error, "owner ask dispatch cleanup deferred"),
+                        Err(error) => warn!(%error, "owner ask dispatch cleanup worker failed"),
+                    }
+                }
                 crate::cost_telemetry::adaptive_routing_check(&hd).await;
             }
         });

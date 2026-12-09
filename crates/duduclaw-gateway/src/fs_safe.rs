@@ -549,6 +549,12 @@ mod imp {
             unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir).map_err(to_io)
         }
 
+        /// Remove only an empty, real child directory relative to this handle.
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            check_name(name)?;
+            unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::RemoveDir).map_err(to_io)
+        }
+
         /// Move entry `name` of this directory (whatever it is; a symlink is
         /// moved, never followed) to `target_name` in `target`, both relative
         /// to the pinned descriptors, and never replace an existing entry:
@@ -1069,6 +1075,12 @@ mod imp {
             delete(&file)
         }
 
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+            real_file(&file, true, false)?;
+            delete(&file)
+        }
+
         /// Modification time of entry `name` itself (never followed).
         /// `Ok(None)` when absent. Opened attribute-only and sharing DELETE
         /// ([`Self::relative_metadata`]), so it never makes a concurrent
@@ -1499,6 +1511,43 @@ pub(crate) use imp::SafeDir;
 mod windows_tests;
 
 impl SafeDir {
+    /// Create a private child at birth; never repair permissions on an existing
+    /// unsafe directory. Windows uses the same protected DACL as secure-db.
+    pub(crate) fn private_child_dir(&self, name: &str, create: bool) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some(dir) = self.child_dir(name, create)? else { return Ok(None); };
+            let meta = dir.metadata()?;
+            if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+                return Err(refused("private directory permissions required"));
+            }
+            Ok(Some(dir))
+        }
+        #[cfg(windows)]
+        {
+            use duduclaw_core::windows_sqlite_security::*;
+            let user = token_information(windows_sys::Win32::Security::TokenUser)?;
+            let dir = if create {
+                let security = descriptor(&user, true)?;
+                self.child_dir_secure(name, &security.descriptor)?
+            } else {
+                let Some(dir) = self.child_dir(name, false)? else { return Ok(None); };
+                dir
+            };
+            validate_entry(dir.directory_file(), true)?;
+            validate_security(dir.directory_file(), &user, true)?;
+            Ok(Some(dir))
+        }
+        #[cfg(not(any(unix, windows)))]
+        { let _ = (name, create); Err(refused("private directories unavailable")) }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn remove_empty_dir(&self, _name: &str) -> io::Result<()> {
+        Err(refused("safe directory removal unavailable"))
+    }
+
     /// Walk `components` from this directory, never following a symlink.
     /// `create` makes missing directories (0700). `Ok(None)` when a component
     /// is absent and `create` is false.
