@@ -54,7 +54,8 @@ pub enum LicenseCommands {
     /// Phone home to the DuDuClaw control-plane to refresh the license
     /// and reset the grace-period timer.
     ///
-    /// A changed machine binding requires account-holder approval in the console.
+    /// Same-Mac legacy UUID bindings can convert automatically; moving to
+    /// another machine requires account-holder approval in the console.
     Refresh,
 
     /// Print the current license to stdout for transfer to another machine.
@@ -75,8 +76,8 @@ pub enum LicenseCommands {
     /// Does not delete any other DuDuClaw data.
     Deactivate,
 
-    /// Request moving the installed license to this machine. The account holder
-    /// must approve the rebind in the console before it takes effect.
+    /// Request moving the installed license to this machine. Same-Mac legacy
+    /// UUID bindings can convert automatically; other moves need console approval.
     Rebind,
 
     /// Show this machine's subscription status from the control-plane
@@ -387,6 +388,44 @@ fn classify_binding(license_fp: &str, candidates: &[FingerprintCandidate]) -> Bi
 }
 
 const REBIND_PENDING_MESSAGE: &str = "需要帳號持有人到控制台核准換綁；原授權未變更。";
+const BINDING_UPDATED_MESSAGE: &str = "✓ 授權已轉為新式機器識別，之後變更電腦名稱不影響綁定。";
+
+fn binding_proof_for(license_path: &std::path::Path, installed: &str, proposed: &str)
+    -> Option<duduclaw_license::MigrationProof> {
+    installation_home(license_path).and_then(|home|
+        duduclaw_gateway::license_settings::binding_proof(home, installed, proposed))
+}
+
+/// Request-only data: callers must never log or persist the returned body.
+fn binding_request_body(installed: &License, proposed: &str, nonce: &str,
+    local_pubkey: Option<&str>, proof: Option<&duduclaw_license::MigrationProof>,
+    rebind: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "subscription_id": installed.subscription_id,
+        "nonce": nonce,
+    });
+    if rebind {
+        body["old_fingerprint"] = serde_json::json!(installed.machine_fingerprint);
+        body["new_fingerprint"] = serde_json::json!(proposed);
+    } else {
+        body["machine_fingerprint"] = serde_json::json!(installed.machine_fingerprint);
+        body["current_version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+        body["telemetry"] = serde_json::json!({});
+        if proposed != installed.machine_fingerprint {
+            body["new_fingerprint"] = serde_json::json!(proposed);
+        }
+    }
+    if proposed != installed.machine_fingerprint {
+        if let Some(proof) = proof.filter(|proof| proof.matches_proposal(proposed)) {
+            body["binding_proof"] = serde_json::json!(proof);
+        }
+    }
+    // An unknown installation key still needs separate owner approval.
+    if let Some(pubkey) = local_pubkey {
+        body["installation_pubkey"] = serde_json::json!(pubkey);
+    }
+    body
+}
 
 fn response_pending(status: reqwest::StatusCode, envelope: &serde_json::Value) -> bool {
     status == reqwest::StatusCode::ACCEPTED
@@ -519,25 +558,19 @@ async fn cmd_rebind() -> Result<()> {
         println!("License is already bound to this machine — nothing to rebind.");
         return Ok(());
     }
-    // A fingerprint is not an ownership credential. Only account-holder
-    // approval in the console authorizes the issuer to change the binding.
+    // Same-hardware derivation can convert automatically. Other moves still
+    // need account-holder approval; a fingerprint is not an ownership credential.
 
     let endpoint = format!("{}/v1/license/rebind", resolve_control_url(installed.control_url.as_deref()).trim_end_matches('/'));
     let nonce = uuid::Uuid::new_v4().to_string();
-    let mut body = serde_json::json!({
-        "subscription_id": installed.subscription_id,
-        "old_fingerprint": installed.machine_fingerprint,
-        "new_fingerprint": new_fp,
-        "nonce": nonce,
-    });
-    // The new machine's installation key; approval binds it with the move.
-    if let Some(pubkey) = installation_pubkey_for(&path) {
-        body["installation_pubkey"] = serde_json::json!(pubkey);
-    }
+    let binding_proof = binding_proof_for(&path, &installed.machine_fingerprint, &new_fp);
+    let local_pubkey = installation_pubkey_for(&path);
+    let body = binding_request_body(&installed, &new_fp, &nonce,
+        local_pubkey.as_deref(), binding_proof.as_ref(), true);
 
     let endpoint = validated_control_endpoint(&endpoint)?;
     let request = control_request(endpoint.as_str()).await?;
-    println!("→ 正在提出換綁申請；需要帳號持有人到控制台核准後才會生效。 ({endpoint})");
+    println!("→ 正在更新授權綁定；若無法確認為同一台 Mac，需由帳號持有人到控制台核准。 ({endpoint})");
     let resp = request
         .json(&body)
         .send()
@@ -562,7 +595,11 @@ async fn cmd_rebind() -> Result<()> {
     }
     let license = install_license_from_envelope(&envelope, &installed, &new_fp, &nonce, &path, &snapshot)?;
 
-    println!("✓ License rebound to this machine");
+    if binding_proof.is_some() && license.machine_fingerprint == new_fp {
+        println!("{BINDING_UPDATED_MESSAGE}");
+    } else {
+        println!("✓ License rebound to this machine");
+    }
     println!("  Tier:     {}", license.tier);
     println!("  Machine:  {new_fp}");
     Ok(())
@@ -948,26 +985,10 @@ async fn cmd_refresh() -> Result<()> {
     let proposed_fingerprint = duduclaw_license::fingerprint::refresh_fingerprint(&license.machine_fingerprint)
         .map_err(|e| DuDuClawError::License(format!("cannot refresh machine identity: {e}")))?;
     let nonce = uuid::Uuid::new_v4().to_string();
-    let mut request_body = serde_json::json!({
-        "subscription_id": license.subscription_id,
-        // Existing issuers authorize refresh against the installed binding.
-        "machine_fingerprint": license.machine_fingerprint,
-        "current_version": env!("CARGO_PKG_VERSION"),
-        "nonce": nonce,
-        // Phase 1: no telemetry yet — added in Phase 2 once gateway exposes counters.
-        "telemetry": {},
-    });
-    if proposed_fingerprint != license.machine_fingerprint {
-        // This proposal is only effective after the account holder approves
-        // the rebind in the console. The installed binding is not a secret.
-        request_body["new_fingerprint"] = serde_json::json!(proposed_fingerprint);
-    }
-    // Capability signal: the issuer only signs `installation_pubkey` into the
-    // license for requests that carry it; an unknown key awaits owner approval.
+    let binding_proof = binding_proof_for(&path, &license.machine_fingerprint, &proposed_fingerprint);
     let local_pubkey = installation_pubkey_for(&path);
-    if let Some(pubkey) = local_pubkey.as_deref() {
-        request_body["installation_pubkey"] = serde_json::json!(pubkey);
-    }
+    let request_body = binding_request_body(&license, &proposed_fingerprint, &nonce,
+        local_pubkey.as_deref(), binding_proof.as_ref(), false);
 
     let endpoint = validated_control_endpoint(&endpoint)?;
     let client = control_request(endpoint.as_str()).await?;
@@ -1014,6 +1035,9 @@ async fn cmd_refresh() -> Result<()> {
             save_response_if_current(&path, &snapshot, &new_license)?;
 
             println!("✓ License refreshed");
+            if binding_proof.is_some() && new_license.machine_fingerprint == proposed_fingerprint {
+                println!("{BINDING_UPDATED_MESSAGE}");
+            }
             println!("  Tier:           {}", new_license.tier);
             println!("  Days remaining: {}", new_license.days_until_expiry());
             println!("  Saved to:       {}", path.display());
@@ -1202,6 +1226,52 @@ async fn cmd_installation_key() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_and_rebind_bodies_carry_proof() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/fingerprint_migration_v1.json")).unwrap();
+        let vector = &fixture["vectors"][0];
+        let hostname = vector["binding_proof"]["hostname"].as_str().unwrap();
+        let uuid = vector["binding_proof"]["uuid"].as_str().unwrap();
+        let original = vector["original"].as_str().unwrap();
+        let proposed = vector["proposed"].as_str().unwrap();
+        let mut license = response_test_license();
+        for rebind in [false, true] {
+            for installed in [original, proposed, "", "mac-legacy", "other-machine"] {
+                license.machine_fingerprint = installed.into();
+                let proof = duduclaw_license::MigrationProof::for_test(installed, hostname, uuid);
+                let body = binding_request_body(&license, proposed, "nonce", Some("key"), proof.as_ref(), rebind);
+                assert_eq!(body.get("binding_proof").is_some(), installed == original);
+                assert_eq!(body[if rebind { "old_fingerprint" } else { "machine_fingerprint" }], installed);
+                assert_eq!(body["nonce"], "nonce");
+                assert_eq!(body["installation_pubkey"], "key");
+                if installed == original {
+                    assert_eq!(body["binding_proof"], serde_json::json!({
+                        "kind": "macos-uuid-legacy-v1", "hostname": hostname, "uuid": uuid,
+                    }));
+                    assert_eq!(body["new_fingerprint"], proposed);
+                }
+            }
+            license.machine_fingerprint = original.into();
+            let proof = duduclaw_license::MigrationProof::for_test(original, hostname, uuid).unwrap();
+            assert!(binding_request_body(&license, "macos-uuid-v2:other", "nonce", None,
+                Some(&proof), rebind).get("binding_proof").is_none());
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("license.json");
+            for config in [None, Some("[license]\nauto_binding_update = false"),
+                Some("[license]\nauto_binding_update = 'true'"), Some("[broken")] {
+                if let Some(config) = config {
+                    std::fs::write(home.path().join("config.toml"), config).unwrap();
+                }
+                let proof = binding_proof_for(&path, original, proposed);
+                assert!(proof.is_none());
+                let body = binding_request_body(&license, proposed, "nonce", None, proof.as_ref(), rebind);
+                assert!(body.get("binding_proof").is_none());
+                assert_eq!(body["new_fingerprint"], proposed);
+            }
+        }
+    }
 
     fn candidates() -> Vec<FingerprintCandidate> {
         vec![

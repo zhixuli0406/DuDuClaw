@@ -304,6 +304,7 @@ pub mod distributor_store;
 mod image_data;
 pub mod license_rev;
 pub mod license_runtime;
+pub mod license_settings;
 pub mod license_seed;
 pub mod license_serve;
 pub mod license_transport;

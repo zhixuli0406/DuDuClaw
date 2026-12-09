@@ -839,6 +839,16 @@ The move installs the app to `~/Applications/` (npm: inside the npm platform pac
 
 **Licence file.** `license.json` may be a symbolic link to a regular file, for example a mounted secret. Other special files and files larger than 64 KiB are refused. When the service or the CLI saves a new licence, it replaces the link with a regular file instead of writing through it, and it keeps no backup copy of the file the link pointed to. Responses from the vendor are limited to 256 KiB.
 
+### Automatic Mac binding update
+
+| File | Key | Default | Dashboard location |
+|---|---|---|---|
+| `config.toml` | `[license] auto_binding_update` | `true` in readable, valid configuration | Raw configuration editor only |
+
+On a Mac with a UUID-derived legacy license binding that still matches this computer, the gateway's license sync and `duduclaw license refresh` / `rebind` can attach a derivation proof to convert the binding to the hostname-independent format. The returned license must pass the existing signature and binding checks before it is installed. Moving to another computer still requires approval.
+
+**Privacy:** The proof contains the Mac's hardware UUID and computer hostname. It is sent over the license service's secure connection for that request's comparison only; the client does not log or save it, and the license service does not retain those values. Set `[license] auto_binding_update = false` to omit the proof and keep the existing approval process. A missing/unreadable configuration file, invalid TOML or an invalid setting type also omits the proof. Missing keys in readable, valid TOML use the default. The setting is read again for each request; no restart is needed.
+
 ## Thinking display
 
 No dedicated control yet; set these in the Advanced config editor (below). Both are read on every turn, so a change applies from the next reply.
