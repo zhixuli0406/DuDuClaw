@@ -13557,5 +13557,21 @@
   "redaction.leakTest.residuals_absent": "No remaining rule matches",
   "redaction.leakTest.reply_restored": "Reply restored",
   "redaction.leakTest.yes": "Yes",
-  "redaction.leakTest.no": "No"
+  "redaction.leakTest.no": "No",
+  "channels.googleChatFiles.title": "How to send AI-generated files",
+  "channels.googleChatFiles.help": "Changes apply immediately. Drive links require the company Google connection with Drive write consent.",
+  "channels.googleChatFiles.notice": "Text notice (default)",
+  "channels.googleChatFiles.driveLink": "Upload to Drive and send a link",
+  "channels.googleChatFiles.folder": "Drive folder ID or URL",
+  "channels.googleChatFiles.folderHelp": "Paste a folder ID or an https://drive.google.com/drive/folders/… URL. Format is checked here; availability and write access are checked when sending.",
+  "channels.googleChatFiles.invalidFolder": "Enter a valid Drive folder ID or HTTPS folder URL.",
+  "channels.googleChatFiles.share": "Share with the requester in one-to-one DMs",
+  "channels.googleChatFiles.shareHelp": "Only an active, verified member with a connected Google email is eligible.",
+  "channels.googleChatFiles.risk": "DuDuClaw does not change folder sharing. File access follows the folder permissions. Choose a folder visible only to intended recipients, such as a team folder on a shared drive.",
+  "channels.googleChatFiles.shareRisk": "This adds reader access for the member’s Google account.",
+  "channels.googleChatFiles.acknowledge": "I understand the file access and sharing implications.",
+  "channels.googleChatFiles.read": "Read DM attachments using the sender’s Google connection",
+  "channels.googleChatFiles.readHelp": "Only in one-to-one DMs with a linked member who enabled Drive reading in My Connections and consented to this AI employee.",
+  "channels.googleChatFiles.unavailable": "Settings could not be read safely. Editing is disabled.",
+  "myConnections.driveTools.chatAttachments": "Also used to read files you attach in Google Chat direct messages."
 }

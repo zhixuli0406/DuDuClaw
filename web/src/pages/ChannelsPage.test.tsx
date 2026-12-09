@@ -291,3 +291,88 @@ describe('ChannelsPage — Telegram table display setting', () => {
     expect(getRawConfig()).toContain('telegram_table_format = "rich"');
   });
 });
+
+describe('ChannelsPage — Google Chat files', () => {
+  const defaults = '[channels] # keep header\nother_setting = true\n[unrelated]\ngooglechat_file_delivery = "notice"\n[googlechat]\nother = "keep"\n';
+  function mockGoogle(raw = defaults, role = 'admin', incomplete = false) {
+    useAuthStore.setState({ user: { id: role, role, email: 'a@example.com', display_name: role, status: 'active' } } as never);
+    let content = raw;
+    mockWsClient.call.mockImplementation((method: string, params?: Record<string, unknown>) => {
+      if (method === 'channels.status') return Promise.resolve({ channels: [{ name: 'googlechat', connected: true }] });
+      if (method === 'channels.config_get') return Promise.resolve({ settings: { dm_reply_placement: 'main', mention_only: false, auto_thread: false, allowed_channels: [], allowed_guilds: [], agent_override: '', response_mode: 'auto', thread_archive_minutes: null }, scopes: [] });
+      if (method === 'config.raw.get') return Promise.resolve(incomplete ? { content } : { content, hash: 'google-hash' });
+      if (method === 'config.raw.set') { content = String(params?.content); return Promise.resolve({ success: true }); }
+      return Promise.resolve(null);
+    });
+    return () => content;
+  }
+  async function openGoogle() {
+    const user = userEvent.setup();
+    renderWithProviders(<ChannelsPage />);
+    await screen.findByText('googlechat');
+    await user.click(screen.getByRole('button', { name: /more/i }));
+    await user.click(await screen.findByText('Behavior & Access'));
+    return user;
+  }
+  async function chooseDrive(user: ReturnType<typeof userEvent.setup>) {
+    const select = await screen.findByRole('combobox', { name: 'How to send AI-generated files' });
+    await waitFor(() => expect(select).toBeEnabled());
+    await user.click(select);
+    await user.click(await screen.findByText('Upload to Drive and send a link'));
+  }
+  it.each([defaults, '[general]\nname = "Company"\n', '[channels]\ngooglechat_file_delivery = "notice"\ngooglechat_file_folder_id = "old"\ngooglechat_file_share_with_requester = false\n'])('saves all four settings with CAS, preserving other tables: %s', async raw => {
+    const getContent = mockGoogle(raw);
+    const user = await openGoogle();
+    await chooseDrive(user);
+    const save = screen.getAllByRole('button', { name: 'Save' })[0];
+    expect(save).toBeDisabled();
+    await user.clear(screen.getByRole('textbox', { name: 'Drive folder ID or URL' }));
+    await user.type(screen.getByRole('textbox', { name: 'Drive folder ID or URL' }), 'https://drive.google.com/drive/folders/team-folder?usp=sharing');
+    await user.click(screen.getByRole('switch', { name: 'Share with the requester in one-to-one DMs' }));
+    expect(screen.getByText('This adds reader access for the member’s Google account.')).toBeInTheDocument();
+    await user.click(screen.getByRole('switch', { name: 'Read DM attachments using the sender’s Google connection' }));
+    await user.click(screen.getByRole('checkbox', { name: /I understand the file access/ }));
+    await user.click(save);
+    await screen.findByText('Saved');
+    expect(mockWsClient.call).toHaveBeenCalledWith('config.raw.set', expect.objectContaining({ file: 'config', base_hash: 'google-hash' }));
+    const content = getContent();
+    expect(content).toContain('googlechat_file_delivery = "drive_link"');
+    expect(content).toContain('googlechat_file_folder_id = "team-folder"');
+    expect(content).toContain('googlechat_file_share_with_requester = true');
+    expect(content).toContain('read_attachments_as_sender = false');
+    if (raw === defaults) {
+      expect(content).toContain('[channels] # keep header');
+      expect(content).toContain('other_setting = true');
+      expect(content).toContain('[unrelated]\ngooglechat_file_delivery = "notice"');
+      expect(content).toContain('other = "keep"');
+    }
+  });
+  it.each(['https://drive.google.com.evil.com/drive/folders/team-folder', 'https://example.com/drive/folders/team-folder', 'folder/id', 'https://drive.google.com/file/d/team-folder/view', 'short', 'permissions'])('rejects invalid folder input %s', async folder => {
+    mockGoogle(); const user = await openGoogle(); await chooseDrive(user);
+    await user.type(screen.getByRole('textbox', { name: 'Drive folder ID or URL' }), folder);
+    await user.click(screen.getByRole('checkbox', { name: /I understand the file access/ }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a valid Drive folder ID');
+    expect(screen.getAllByRole('button', { name: 'Save' })[0]).toBeDisabled();
+  });
+  it('disables editing when the config hash is unavailable', async () => {
+    mockGoogle(defaults, 'admin', true); await openGoogle();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Settings could not be read safely');
+    expect(screen.getByRole('combobox', { name: 'How to send AI-generated files' })).toBeDisabled();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('config.raw.set', expect.anything());
+  });
+  it('shows a conflict without reporting success or retrying with a stale hash', async () => {
+    mockGoogle(); const user = await openGoogle();
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Save' })[0]).toBeEnabled());
+    const original = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation((method: string, params?: Record<string, unknown>) => method === 'config.raw.set' ? Promise.reject(new Error('Config changed; reload before saving')) : original(method, params));
+    await user.click(screen.getAllByRole('button', { name: 'Save' })[0]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Config changed; reload before saving');
+    expect(screen.queryByText('Saved')).not.toBeInTheDocument();
+  });
+  it('does not expose raw configuration settings to non-admins', async () => {
+    mockGoogle(defaults, 'employee'); await openGoogle();
+    await screen.findByText('DM reply placement');
+    expect(screen.queryByText('How to send AI-generated files')).not.toBeInTheDocument();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('config.raw.get', expect.anything());
+  });
+});

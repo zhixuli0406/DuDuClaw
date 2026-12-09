@@ -227,3 +227,9 @@ describe('P26 my mail authorizations', () => {
     expect(screen.queryByRole('button', { name: 'Revoke all' })).not.toBeInTheDocument();
   });
 });
+
+it('explains that Drive reading also covers Google Chat DM attachments', async () => {
+  renderWithProviders(<MyConnectionsPage />);
+  expect(await screen.findByText('Also used to read files you attach in Google Chat direct messages.')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Enable employee Drive tools' })).toBeDisabled();
+});

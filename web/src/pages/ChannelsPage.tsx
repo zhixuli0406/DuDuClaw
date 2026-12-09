@@ -14,6 +14,7 @@ import {
   type ChannelAccessSettings,
 } from '@/lib/api';
 import { client } from '@/lib/ws-client';
+import { parseTomlSubset } from '@/lib/config-toml';
 import { toast, formatError } from '@/lib/toast';
 import { useConnectionStore } from '@/stores/connection-store';
 import { useSystemStore } from '@/stores/system-store';
@@ -1073,6 +1074,134 @@ function TelegramTableFormatSettings() {
   );
 }
 
+/** Normalize only Drive folder IDs and HTTPS links on the exact Drive host. */
+function googleChatFolderId(value: string): string | null {
+  const text = value.trim();
+  if (/^[A-Za-z0-9_-]{10,128}$/.test(text) && !['permissions', 'revisions', 'comments', 'emptyTrash'].includes(text)) return text;
+  try {
+    const url = new URL(text);
+    if (url.protocol !== 'https:' || url.hostname !== 'drive.google.com' || url.port || url.username || url.password) return null;
+    const match = url.pathname.match(/^\/drive\/(?:u\/\d+\/)?folders\/([A-Za-z0-9_-]{10,128})\/?$/);
+    return match ? googleChatFolderId(match[1]) : null;
+  } catch { return null; }
+}
+
+/** Patch only the named table's scalar lines, preserving unrelated settings. */
+function setGoogleChatConfigValues(content: string, section: string, values: Record<string, string | boolean>): string {
+  const header = new RegExp(`^[ \t]*\\[(?:${section}|"${section}"|'${section}')\\][ \t]*(?:#.*)?\\r?$`, 'm');
+  const match = header.exec(content);
+  const lines = Object.entries(values).map(([key, value]) => `${key} = ${JSON.stringify(value)}`);
+  if (!match) return `${content}${content.endsWith('\n') || !content ? '' : '\n'}\n[${section}]\n${lines.join('\n')}\n`;
+  const start = match.index + match[0].length;
+  const rest = content.slice(start);
+  const end = rest.search(/^[ \t]*\[/m);
+  const body = end < 0 ? rest : rest.slice(0, end);
+  let next = body;
+  Object.keys(values).forEach((key, index) => {
+    const keyLine = new RegExp(`^[ \t]*(?:${key}|"${key}"|'${key}')[ \t]*=.*$`, 'm');
+    next = keyLine.test(next) ? next.replace(keyLine, () => lines[index]) : `${next}${next.endsWith('\n') ? '' : '\n'}${lines[index]}\n`;
+  });
+  return content.slice(0, start) + next + (end < 0 ? '' : rest.slice(end));
+}
+
+function GoogleChatFileSettings() {
+  const intl = useIntl();
+  const t = (key: string) => intl.formatMessage({ id: `channels.googleChatFiles.${key}` });
+  const [raw, setRaw] = useState<{ content: string; hash: string } | null>(null);
+  const [delivery, setDelivery] = useState('notice');
+  const [folder, setFolder] = useState('');
+  const [share, setShare] = useState(false);
+  const [read, setRead] = useState(false);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  const load = useCallback(async () => {
+    const result = await api.configRaw.get('config');
+    if (typeof result?.content !== 'string' || typeof result.hash !== 'string') throw new Error(t('unavailable'));
+    const tables = parseTomlSubset(result.content);
+    const channels = tables.channels ?? {};
+    const mode = channels.googlechat_file_delivery ?? 'notice';
+    const folderId = channels.googlechat_file_folder_id ?? '';
+    const sharing = channels.googlechat_file_share_with_requester ?? false;
+    const reading = tables.googlechat?.read_attachments_as_sender ?? true;
+    if (!['notice', 'drive_link'].includes(String(mode)) || typeof folderId !== 'string' || typeof sharing !== 'boolean' || typeof reading !== 'boolean') throw new Error(t('unavailable'));
+    setDelivery(String(mode)); setFolder(folderId); setShare(sharing); setRead(reading);
+    setRaw({ content: result.content, hash: result.hash });
+  // Reload only when the locale changes, never when the user edits the form.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [intl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    load().catch(reason => { if (!cancelled) setLoadError(formatError(reason)); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [load]);
+
+  const folderId = googleChatFolderId(folder);
+  const disabled = loading || saving || Boolean(loadError) || !raw;
+  const needsAcknowledgement = delivery === 'drive_link';
+  const changed = () => { setAcknowledged(false); setSaved(false); };
+  const save = async () => {
+    if (disabled || !raw || (needsAcknowledgement && (!folderId || !acknowledged))) return;
+    setSaving(true); setSaveError(null); setSaved(false);
+    try {
+      let content = setGoogleChatConfigValues(raw.content, 'channels', {
+        googlechat_file_delivery: delivery,
+        googlechat_file_folder_id: folderId ?? '',
+        googlechat_file_share_with_requester: share,
+      });
+      content = setGoogleChatConfigValues(content, 'googlechat', { read_attachments_as_sender: read });
+      await api.configRaw.set('config', content, raw.hash);
+      // Re-read the committed artifact and its new CAS token.
+      setRaw(null);
+      await load();
+      setAcknowledged(false); setSaved(true);
+    } catch (reason) { setSaveError(formatError(reason)); }
+    finally { setSaving(false); }
+  };
+
+  return <div className="space-y-3 border-b pb-4">
+    <SettingsRow label={t('title')} description={t('help')}>
+      <Select value={delivery} disabled={disabled} onValueChange={value => { if (value) { setDelivery(value); changed(); } }}>
+        <SelectTrigger aria-label={t('title')}><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="notice">{t('notice')}</SelectItem>
+          <SelectItem value="drive_link">{t('driveLink')}</SelectItem>
+        </SelectContent>
+      </Select>
+    </SettingsRow>
+    {delivery === 'drive_link' && <>
+      <SettingsRow label={t('folder')} description={t('folderHelp')} tier="text">
+        <Input aria-label={t('folder')} aria-invalid={!folderId} disabled={disabled} value={folder} onChange={event => { setFolder(event.target.value); changed(); }} />
+      </SettingsRow>
+      {!folderId && <p role="alert" className="text-xs text-destructive">{t('invalidFolder')}</p>}
+      <SettingsRow label={t('share')} description={t('shareHelp')}>
+        <Switch aria-label={t('share')} disabled={disabled} checked={share} onCheckedChange={value => { setShare(Boolean(value)); changed(); }} />
+      </SettingsRow>
+      <div className="space-y-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+        <p>{t('risk')}</p>
+        {share && <p>{t('shareRisk')}</p>}
+        <label className="flex items-start gap-2"><input type="checkbox" disabled={disabled} checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} /><span>{t('acknowledge')}</span></label>
+      </div>
+    </>}
+    <SettingsRow label={t('read')} description={t('readHelp')}>
+      <Switch aria-label={t('read')} disabled={disabled} checked={read} onCheckedChange={value => { setRead(Boolean(value)); changed(); }} />
+    </SettingsRow>
+    {loading && <p role="status">{intl.formatMessage({ id: 'common.loading' })}</p>}
+    {loadError && <p role="alert" className="text-xs text-destructive">{t('unavailable')} {loadError}</p>}
+    {saveError && <p role="alert" className="text-xs text-destructive">{saveError}</p>}
+    <div className="flex items-center justify-end gap-3">
+      {saved && <span role="status" className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'channels.detail.saved.inline' })}</span>}
+      <Button variant="outline" size="sm" disabled={disabled || (needsAcknowledgement && (!folderId || !acknowledged))} onClick={() => void save()}>{intl.formatMessage({ id: saving ? 'common.saving' : 'common.save' })}</Button>
+    </div>
+  </div>;
+}
+
 /** 行為 tab (E1) — `channels.config_get`/`channels.config_set`. */
 function ChannelBehaviorTab({ platform, active }: { platform: string; active: boolean }) {
   const role = useAuthStore((state) => state.user?.role);
@@ -1158,6 +1287,7 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
       <SettingsSection>
         <SettingsCard>
           {platform === 'telegram' && role === 'admin' && <TelegramTableFormatSettings />}
+          {platform === 'googlechat' && role === 'admin' && <GoogleChatFileSettings />}
           {platform === 'googlechat' && (
             <SettingsRow label={t('channels.detail.behavior.dmReplyPlacement')} description={t('channels.detail.behavior.dmReplyPlacement.help')}>
               <Select value={settings.dm_reply_placement ?? 'main'} onValueChange={(v) => update('dm_reply_placement', v as 'main' | 'thread')}>

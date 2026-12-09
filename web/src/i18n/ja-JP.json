@@ -13557,5 +13557,21 @@
   "redaction.leakTest.residuals_absent": "ルールに一致する残存値なし",
   "redaction.leakTest.reply_restored": "返信を復元済み",
   "redaction.leakTest.yes": "はい",
-  "redaction.leakTest.no": "いいえ"
+  "redaction.leakTest.no": "いいえ",
+  "channels.googleChatFiles.title": "AI が作成したファイルの送信方法",
+  "channels.googleChatFiles.help": "保存後すぐに反映されます。ドライブのリンクには、会社の Google 接続とドライブ書き込みへの同意が必要です。",
+  "channels.googleChatFiles.notice": "テキスト通知（既定）",
+  "channels.googleChatFiles.driveLink": "ドライブにアップロードしてリンクを送信",
+  "channels.googleChatFiles.folder": "ドライブのフォルダ ID または URL",
+  "channels.googleChatFiles.folderHelp": "フォルダ ID または https://drive.google.com/drive/folders/… の URL を貼り付けてください。ここでは形式を確認し、送信時にフォルダと書き込み権限を確認します。",
+  "channels.googleChatFiles.invalidFolder": "有効なドライブのフォルダ ID または HTTPS フォルダ URL を入力してください。",
+  "channels.googleChatFiles.share": "1 対 1 の DM で依頼したメンバーにファイルを共有",
+  "channels.googleChatFiles.shareHelp": "認証済みの紐付けがあり、Google 接続のメールアドレスを持つ有効なメンバーに限ります。",
+  "channels.googleChatFiles.risk": "DuDuClaw はフォルダの共有設定を変更しません。ファイルへのアクセスはフォルダの権限に従います。共有ドライブ内のチームフォルダなど、対象者だけが閲覧できるフォルダを選んでください。",
+  "channels.googleChatFiles.shareRisk": "メンバーの Google アカウントに閲覧権限を追加します。",
+  "channels.googleChatFiles.acknowledge": "ファイルへのアクセスと共有の影響を理解しました。",
+  "channels.googleChatFiles.read": "送信者本人の Google 接続で DM の添付ファイルを読む",
+  "channels.googleChatFiles.readHelp": "紐付け済みのメンバーとの 1 対 1 の DM で、本人が「自分の接続」でドライブ読み取りを有効にし、この AI 社員に同意している場合のみ読み取ります。",
+  "channels.googleChatFiles.unavailable": "設定を安全に読み取れないため、編集できません。",
+  "myConnections.driveTools.chatAttachments": "Google Chat の DM に添付したファイルの読み取りにも使用します。"
 }
