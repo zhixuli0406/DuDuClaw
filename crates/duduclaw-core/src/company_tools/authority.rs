@@ -39,7 +39,9 @@ pub fn transport_lease(home: &Path) -> Result<RegistryLease, Unreadable> {
     let _intent = crate::owner_lock::OwnerLock::new(intent);
     let file = namespace.file(RESOURCE).map_err(unreadable)?;
     fs2::FileExt::try_lock_shared(&file).map_err(unreadable)?;
-    Ok(RegistryLease { _lock: crate::owner_lock::OwnerLock::new(file), _intent: None, _namespace: namespace })
+    let lease = RegistryLease { _lock: crate::owner_lock::OwnerLock::new(file), _intent: None, _namespace: namespace };
+    require_migration_ready(home)?;
+    Ok(lease)
 }
 
 /// Call from a blocking worker; revocation may wait for active transports.
@@ -73,39 +75,91 @@ fn wait_until(until: std::time::Instant, mut attempt: impl FnMut() -> std::io::R
     }
 }
 
-fn generation(home: &Path, advance: bool) -> Result<u64, Unreadable> {
+// The definition generation shares the protected, backup-excluded tombstone.
+// Old numeric tombstones have no migration authority and are never ready.
+#[derive(Clone, Copy)]
+struct State { generation: u64, definitions: u64, ready: bool }
+
+fn state<T>(home: &Path, change: impl FnOnce(&mut State) -> Result<T, Unreadable>) -> Result<T, Unreadable> {
     let namespace = namespace(home)?;
     let file = namespace.file(EPOCH).map_err(unreadable)?;
     let _lock = crate::fs_lock::lock_handle_within(file, std::time::Duration::from_secs(2)).map_err(unreadable)?;
     let mut epoch = _lock.file();
+    if epoch.metadata().map_err(unreadable)?.len() > 96 { return Err(unreadable("invalid initialization tombstone")); }
     let mut text = String::new();
-    (&mut epoch).take(32).read_to_string(&mut text).map_err(unreadable)?;
-    let value = if text.is_empty() && namespace.epoch_created { 0 }
-        else { text.parse::<u64>().map_err(|_| unreadable("invalid initialization tombstone"))? };
-    let next = if advance { value.checked_add(1).ok_or_else(|| unreadable("generation exhausted"))? } else { value };
-    if text.is_empty() || advance {
+    epoch.read_to_string(&mut text).map_err(unreadable)?;
+    let parts: Vec<_> = text.split(':').collect();
+    let parse = |s: &str| s.parse::<u64>().map_err(|_| unreadable("invalid initialization tombstone"));
+    let mut value = match parts.as_slice() {
+        [generation] => State { generation: parse(generation)?, definitions: 0, ready: false },
+        [generation, definitions, ready] if matches!(*ready, "0" | "1") =>
+            State { generation: parse(generation)?, definitions: parse(definitions)?, ready: *ready == "1" },
+        _ => return Err(unreadable("invalid initialization tombstone")),
+    };
+    if value.definitions > 1 || (value.ready && (value.definitions != 1 || value.generation == 0)) {
+        return Err(unreadable("invalid definition migration state"));
+    }
+    let before = (value.generation, value.definitions, value.ready);
+    let result = change(&mut value)?;
+    if before != (value.generation, value.definitions, value.ready) {
+        let bytes = format!("{}:{}:{}", value.generation, value.definitions, u8::from(value.ready));
         epoch.seek(SeekFrom::Start(0)).map_err(unreadable)?;
-        let bytes = next.to_string();
         epoch.write_all(bytes.as_bytes()).map_err(unreadable)?;
         epoch.set_len(bytes.len() as u64).map_err(unreadable)?;
         epoch.sync_all().map_err(unreadable)?;
         namespace.sync().map_err(unreadable)?;
     }
-    Ok(next)
+    Ok(result)
 }
 
-pub fn initialized(home: &Path) -> Result<bool, Unreadable> { Ok(generation(home, false)? != 0) }
+pub fn initialized(home: &Path) -> Result<bool, Unreadable> {
+    state(home, |s| Ok(s.generation != 0))
+}
 
-/// Publish before the DB/config commit. A failed initialization requires
-/// explicit recovery rather than risking automatic reimport on next boot.
 pub fn record_initialized(home: &Path) -> Result<(), Unreadable> {
-    if !initialized(home)? { generation(home, true)?; }
-    Ok(())
+    state(home, |s| { if s.generation == 0 { s.generation = 1; } Ok(()) })
 }
 
-/// Called only by the confirmed Admin recovery path, with its write lease.
-/// Recovery advances the tombstone; it never opens an uninitialized window.
-pub fn record_rebuild(home: &Path) -> Result<(), Unreadable> { generation(home, true).map(|_| ()) }
+pub fn record_rebuild(home: &Path) -> Result<(), Unreadable> {
+    state(home, |s| {
+        s.generation = s.generation.checked_add(1).ok_or_else(|| unreadable("generation exhausted"))?;
+        s.ready = false;
+        Ok(())
+    })
+}
+
+pub fn require_migration_ready(home: &Path) -> Result<(), Unreadable> {
+    state(home, |s| if s.ready { Ok(()) } else { Err(unreadable("company tools migration not ready")) })
+}
+
+/// Caller holds the registry write lease. Only an explicit upgrade transaction
+/// may consume the one-time legacy import. Consume BEFORE decrypting/committing:
+/// crashes and failed imports must never reopen a legacy acceptance window.
+pub(crate) fn begin_migration(home: &Path, legacy_upgrade: bool) -> Result<bool, Unreadable> {
+    state(home, |s| {
+        let legacy = legacy_upgrade && s.generation != 0 && s.definitions == 0;
+        if legacy { s.definitions = 1; }
+        s.ready = false;
+        Ok(legacy)
+    })
+}
+
+/// Closing admission only narrows authority, so it does not need to drain
+/// existing leases. Also covers failures before a migration transaction starts.
+pub fn fail_migration(home: &Path) -> Result<(), Unreadable> {
+    state(home, |s| { s.ready = false; Ok(()) })
+}
+
+/// Publish only after the entire gateway migration (including config) commits.
+pub fn complete_migration(home: &Path) -> Result<(), Unreadable> {
+    let _lease = write_lease(home)?;
+    state(home, |s| {
+        if s.generation == 0 { return Err(unreadable("registry not initialized")); }
+        s.definitions = 1;
+        s.ready = true;
+        Ok(())
+    })
+}
 
 fn marker(text: &str) -> Result<Option<bool>, Unreadable> {
     let table: toml::Table = text.parse().map_err(unreadable)?;

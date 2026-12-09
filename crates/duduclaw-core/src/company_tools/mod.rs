@@ -246,6 +246,12 @@ impl CompanyTools {
         Ok(CompanySourceView::Enabled { default_policy: source.default_policy })
     }
 
+    /// Boot/recovery only: schema readability is not runtime authority.
+    pub fn check_storage(home: &Path) -> Result<(), Unreadable> {
+        let conn = open(home, Access::ReadOnly)?;
+        check_schema(&conn)
+    }
+
     pub fn load(home: &Path) -> Result<Self, Unreadable> {
         let registry = Self { home: home.to_path_buf() };
         registry.reader()?;
@@ -253,6 +259,7 @@ impl CompanyTools {
     }
 
     fn reader(&self) -> Result<PrivateConnection, Unreadable> {
+        authority::require_migration_ready(&self.home)?;
         let conn = open(&self.home, Access::ReadOnly)?;
         check_schema(&conn)?;
         Ok(conn)

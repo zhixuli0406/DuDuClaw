@@ -28,17 +28,16 @@ pub(crate) fn open(home: &Path, server: &str, kind: SourceKind, sealed: &str) ->
     String::from_utf8(plain).map(Zeroizing::new).map_err(|_| "invalid company template plaintext".into())
 }
 
-/// One explicit, transactional boot migration. Once marked, legacy ciphertext
-/// is never upgraded again, including after an attempted on-disk downgrade.
-pub(crate) fn migrate(home: &Path) -> Result<(), String> {
-    company_tools::store::write(home, |writer| {
-        let migrated = writer.meta(MIGRATION)?.is_some();
+/// Boot verifies bound definitions only. Legacy import requires the confirmed
+/// upgrade path and a one-time grant from installation-local authority.
+pub(crate) fn migrate(home: &Path, legacy_upgrade: bool) -> Result<(), String> {
+    company_tools::store::migrate(home, legacy_upgrade, |writer, allow_legacy| {
         for (server, kind, sealed) in writer.definition_templates()? {
             if sealed.starts_with(PREFIX) {
                 open(home, &server, kind, &sealed).map_err(Unreadable)?;
                 continue;
             }
-            if migrated { return Err(Unreadable("legacy company template after migration".into())); }
+            if !allow_legacy { return Err(Unreadable("legacy company template after migration".into())); }
             let plain = Zeroizing::new(crate::config_crypto::decrypt_value(&sealed, home)
                 .ok_or_else(|| Unreadable("cannot migrate company template".into()))?);
             // Reject malformed old data before granting it the new domain.
@@ -75,9 +74,8 @@ mod tests {
         assert!(open(home.path(), "one", SourceKind::Stdio, &format!("{PREFIX}{old}")).is_err());
     }
 
-    #[test]
-    fn legacy_migration_is_atomic_idempotent_and_rejects_downgrades() {
-        use company_tools::{ToolSource, AuthMode, DefaultPolicy, Origin, CompanyTools};
+    fn legacy_fixture(second: &str) -> (tempfile::TempDir, String) {
+        use company_tools::{ToolSource, AuthMode, DefaultPolicy, Origin};
         let home = tempfile::tempdir().unwrap();
         let plain = r#"{"command":"vendor","args":[],"env":{"KEY":"secret"}}"#;
         let old = crate::config_crypto::encrypt_value(plain, home.path()).unwrap();
@@ -87,21 +85,54 @@ mod tests {
                     enabled:true,auth_mode:AuthMode::Company,default_policy:DefaultPolicy::AskAll,origin:Origin::Manual,
                     added_at:"2026-12-09T00:00:00Z".into(),updated_at:"2026-12-09T00:00:00Z".into(),
                     added_by:"admin".into(),updated_by:"admin".into() })?;
-                w.set_meta(&format!("definition:{server}"), if server == "one" { &old } else { "corrupt" })?;
+                w.set_meta(&format!("definition:{server}"), if server == "one" || second.is_empty() { &old } else { second })?;
             }
             Ok(())
         }).unwrap();
-        assert!(migrate(home.path()).is_err());
-        assert_eq!(CompanyTools::load(home.path()).unwrap().meta("definition:one").unwrap().unwrap(), old);
-        company_tools::store::write(home.path(), |w| w.set_meta("definition:two", &old)).unwrap();
-        migrate(home.path()).unwrap();
-        migrate(home.path()).unwrap();
-        let registry = CompanyTools::load(home.path()).unwrap();
-        let sealed = registry.meta("definition:one").unwrap().unwrap();
-        assert_eq!(open(home.path(), "one", SourceKind::Stdio, &sealed).unwrap().as_str(), plain);
-        assert!(open(home.path(), "two", SourceKind::Stdio, &sealed).is_err());
-        drop(registry);
-        company_tools::store::write(home.path(), |w| w.set_meta("definition:one", &old)).unwrap();
-        assert!(migrate(home.path()).is_err());
+        // Model the pre-AAD authority format, not a current initialized home.
+        std::fs::write(home.path().join(".company-tools-authority/epoch"), "1").unwrap();
+        (home, old)
+    }
+
+    #[test]
+    fn deleted_marker_and_transplanted_legacy_ciphertext_are_refused() {
+        let (home, old) = legacy_fixture("");
+        assert!(migrate(home.path(), false).is_err());
+        migrate(home.path(), true).unwrap();
+        company_tools::authority::complete_migration(home.path()).unwrap();
+        migrate(home.path(), false).unwrap();
+        company_tools::authority::complete_migration(home.path()).unwrap();
+        let conn = rusqlite::Connection::open(company_tools::database_path(home.path())).unwrap();
+        conn.execute("DELETE FROM meta WHERE key=?1", [MIGRATION]).unwrap();
+        conn.execute("UPDATE meta SET value=?1 WHERE key='definition:two'", [&old]).unwrap();
+        assert!(migrate(home.path(), false).is_err());
+        // Even explicit recovery cannot spend the import grant again.
+        assert!(migrate(home.path(), true).is_err());
+        let retained: String = conn.query_row("SELECT value FROM meta WHERE key='definition:two'", [], |r| r.get(0)).unwrap();
+        assert_eq!(retained, old);
+    }
+
+    #[test]
+    fn failed_legacy_import_is_atomic_and_consumes_its_grant() {
+        let (home, old) = legacy_fixture("corrupt");
+        assert!(migrate(home.path(), true).is_err());
+        let conn = rusqlite::Connection::open(company_tools::database_path(home.path())).unwrap();
+        let retained: String = conn.query_row("SELECT value FROM meta WHERE key='definition:one'", [], |r| r.get(0)).unwrap();
+        assert_eq!(retained, old);
+        conn.execute("UPDATE meta SET value=?1 WHERE key='definition:two'", [&old]).unwrap();
+        assert!(migrate(home.path(), true).is_err());
+        assert!(company_tools::CompanyTools::load(home.path()).is_err());
+    }
+
+    #[test]
+    fn initialized_home_without_definition_state_refuses_legacy_on_boot() {
+        for missing_epoch in [false, true] {
+            let (home, _) = legacy_fixture("");
+            std::fs::write(home.path().join("config.toml"), "[company_tools]\nregistry_initialized=true\n").unwrap();
+            if missing_epoch { std::fs::remove_file(home.path().join(".company-tools-authority/epoch")).unwrap(); }
+            assert!(migrate(home.path(), false).is_err());
+            assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
+            if missing_epoch { assert!(migrate(home.path(), true).is_err()); }
+        }
     }
 }

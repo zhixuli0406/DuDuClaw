@@ -53,7 +53,11 @@ pub fn initialize<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) ->
     -> Result<T, Unreadable>
 {
     crate::identity_token::ensure_key(home).map_err(unreadable)?;
-    transaction(home, Access::Create, write)
+    let fresh = !super::authority::initialized(home)?;
+    if !fresh { super::authority::require_migration_ready(home)?; }
+    let result = transaction(home, Access::Create, write)?;
+    if fresh { super::authority::complete_migration(home)?; }
+    Ok(result)
 }
 
 /// Existing registry only. Missing/corrupt databases are never recreated here.
@@ -61,13 +65,32 @@ pub fn initialize<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) ->
 pub fn write<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>)
     -> Result<T, Unreadable>
 {
-    transaction(home, Access::ReadWrite, write)
+    let _lease = super::authority::write_lease(home)?;
+    super::authority::require_migration_ready(home)?;
+    transaction_locked(home, Access::ReadWrite, write)
 }
 
 fn transaction<T>(home: &Path, access: Access,
     write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>) -> Result<T, Unreadable>
 {
     let _lease = super::authority::write_lease(home)?;
+    transaction_locked(home, access, write)
+}
+
+/// Gateway boot/recovery only; ordinary mutations must use `write`.
+/// Readiness stays closed until the gateway commits all migration steps.
+pub fn migrate<T>(home: &Path, legacy_upgrade: bool,
+    write: impl FnOnce(&mut RegistryWriter<'_>, bool) -> Result<T, Unreadable>) -> Result<T, Unreadable>
+{
+    let _lease = super::authority::write_lease(home)?;
+    let allow_legacy = super::authority::begin_migration(home, legacy_upgrade)?;
+    crate::identity_token::ensure_key(home).map_err(unreadable)?;
+    transaction_locked(home, Access::Create, |writer| write(writer, allow_legacy))
+}
+
+fn transaction_locked<T>(home: &Path, access: Access,
+    write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>) -> Result<T, Unreadable>
+{
     // Secure open first: on Windows this also creates and pins secure-db with
     // the same protected, inheritable DACL used by the approval ledger.
     let mut conn = open(home, access)?;

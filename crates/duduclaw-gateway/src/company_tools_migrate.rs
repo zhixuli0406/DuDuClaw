@@ -54,6 +54,11 @@ fn failures() -> &'static Mutex<BTreeMap<PathBuf, String>> {
 }
 
 fn remember(home: &Path, error: Option<String>) {
+    if error.is_some() {
+        // Readers in bridge/proxy processes must deny too. If authority is
+        // unreadable, its own readiness check already fails closed.
+        let _ = company_tools::authority::fail_migration(home);
+    }
     if let Ok(mut failures) = failures().lock() {
         if let Some(error) = error { failures.insert(home.to_path_buf(), error); }
         else { failures.remove(home); }
@@ -62,11 +67,17 @@ fn remember(home: &Path, error: Option<String>) {
 
 /// Recheck disk on every call; a successful boot never caches authority.
 pub fn registry_status(home: &Path) -> RegistryStatus {
+    match failures().lock() {
+        Ok(failures) => if let Some(error) = failures.get(home) {
+            return RegistryStatus { registry_state: RegistryState::MigrationFailed, admin_error: Some(error.clone()) };
+        },
+        Err(_) => return RegistryStatus::new(RegistryState::MigrationFailed),
+    }
     if CompanyTools::load(home).is_ok() {
         return RegistryStatus::new(RegistryState::Ok);
     }
-    if let Some(error) = failures().lock().ok().and_then(|f| f.get(home).cloned()) {
-        return RegistryStatus { registry_state: RegistryState::MigrationFailed, admin_error: Some(error) };
+    if CompanyTools::check_storage(home).is_ok() {
+        return RegistryStatus::new(RegistryState::MigrationFailed);
     }
     RegistryStatus::new(match database_present(home) {
         Ok(false) => RegistryState::Missing,
@@ -211,22 +222,22 @@ pub fn initialize_on_boot(home: &Path) -> RegistryStatus {
     let result = locked(home, || {
         let present = match database_present(home) {
             Ok(present) => present,
-            Err(_) => return Ok(()), // Unsafe/unreadable state is not a fresh home.
+            Err(_) => return Ok(false), // Not a successful migration; retain failures.
         };
         if present {
-            if CompanyTools::load(home).is_err() { return Ok(()); }
-            // P1 owns schema validation/upgrades. No data is seeded here.
-            store::initialize(home, |_| Ok(())).map_err(|_| "公司工具清單版本無法讀取。".to_string())?;
-            crate::company_tool_definition::migrate(home)?;
+            if CompanyTools::check_storage(home).is_err() { return Ok(false); }
+            crate::company_tool_definition::migrate(home, false)?;
             config_commit::mark_company_tools_initialized(home)
                 .map_err(|_| "無法儲存公司工具初始化標記。".to_string())?;
-            return Ok(());
+            company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
+            return Ok(true);
         }
-        if initialized(home)? { return Ok(()); }
-        import_new(home, MIGRATION_ACTOR, false).map(|_| ())
+        if initialized(home)? { return Ok(false); }
+        import_new(home, MIGRATION_ACTOR, false).map(|_| true)
     });
     match result {
-        Ok(()) => remember(home, None),
+        Ok(true) => remember(home, None),
+        Ok(false) => {},
         Err(error) => remember(home, Some(format!("公司工具清單建立失敗：{error}"))),
     }
     registry_status(home)
@@ -242,9 +253,22 @@ pub fn rebuild(home: &Path, ctx: &UserContext, confirmed: bool) -> Result<Migrat
     if !duduclaw_core::gateway_instance::held(home) {
         return Err("請在持有啟動鎖定的閘道重新建立公司工具清單。".into());
     }
+    let mut attempted = false;
     let result = locked(home, || {
         if CompanyTools::load(home).is_ok() {
             return Err("公司工具清單可正常讀取，無需重新建立。".into());
+        }
+        attempted = true;
+        if CompanyTools::check_storage(home).is_ok() {
+            // Confirmed Admin recovery of a readable old registry is the only
+            // legacy upgrade entry point. Preserve rows, policy and assignments.
+            crate::company_tool_definition::migrate(home, true)?;
+            config_commit::mark_company_tools_initialized(home)?;
+            company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
+            duduclaw_security::audit::append_audit_event(home,
+                &duduclaw_security::audit::AuditEvent::new("company_tool_definitions_upgraded",
+                    "system", duduclaw_security::audit::Severity::Info, json!({"actor":ctx.user_id})));
+            return Ok(MigrationReport::default());
         }
         // Validate all input before moving the old registry out of the way.
         initialized(home)?;
@@ -259,7 +283,8 @@ pub fn rebuild(home: &Path, ctx: &UserContext, confirmed: bool) -> Result<Migrat
     });
     match &result {
         Ok(_) => remember(home, None),
-        Err(error) => remember(home, Some(error.clone())),
+        Err(error) if attempted => remember(home, Some(error.clone())),
+        Err(_) => {},
     }
     result
 }
@@ -273,7 +298,7 @@ fn publish_import(home: &Path, import: Import, actor: &str, rebuilt: bool) -> Re
     if database_present(home)? { return Err("公司工具清單已存在，未覆寫。".into()); }
     // Nothing is visible before P1 commits the schema, rows and meta together.
     // A crash before commit leaves an unreadable DB, requiring explicit recovery.
-    if store::initialize(home, |writer| import.write(writer)).is_err() {
+    if store::migrate(home, false, |writer, _| import.write(writer)).is_err() {
         remove_failed_import(home)?;
         return Err("無法寫入公司工具清單。".into());
     }
@@ -283,6 +308,7 @@ fn publish_import(home: &Path, import: Import, actor: &str, rebuilt: bool) -> Re
         remove_failed_import(home)?;
         return Err("無法儲存公司工具初始化標記。".into());
     }
+    company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
     for review in &import.report.needs_admin_review {
         duduclaw_security::audit::append_audit_event(home,
             &duduclaw_security::audit::AuditEvent::new("company_tool_needs_admin_review",

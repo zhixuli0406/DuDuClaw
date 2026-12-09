@@ -467,3 +467,104 @@ fn missing_db_with_removed_false_or_wrong_marker_never_reimports() {
         }
     }
 }
+
+
+#[test]
+fn definition_failure_blocks_status_transports_mutations_and_assignments_until_commit() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    let bad = crate::company_tool_definition::seal(home.path(), "other", SourceKind::Stdio, "{}").unwrap();
+    store::write(home.path(), |w| w.set_meta("definition:files", &bad)).unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::load(home.path()).is_err());
+    assert_eq!(registry.source_view("crm", "sales", None), company_tools::CompanySourceView::Unreadable);
+    assert!(registry.assigned_agents("crm").is_err());
+    assert!(company_tools::authority::transport_lease(home.path()).is_err());
+    assert!(store::write(home.path(), |w| w.assign("crm", "support", AT, "admin")).is_err());
+
+    // Repairing the DB alone must not clear a recorded/persisted failure.
+    let conn = rusqlite::Connection::open(company_tools::database_path(home.path())).unwrap();
+    let fixed = crate::company_tool_definition::seal(home.path(), "files", SourceKind::Stdio, "{}").unwrap();
+    conn.execute("UPDATE meta SET value=?1 WHERE key='definition:files'", [&fixed]).unwrap();
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    conn.execute_batch("PRAGMA user_version=99").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    conn.execute_batch("PRAGMA user_version=1").unwrap();
+    drop(conn);
+    // Simulate loss of process-local diagnostics: the protected state still denies.
+    remember(home.path(), None);
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::load(home.path()).is_err());
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert!(registry.assigned_agents("crm").is_ok());
+    assert!(store::write(home.path(), |_| Ok(())).is_ok());
+}
+
+#[test]
+fn definition_migration_waits_for_config_commit_before_reporting_ready() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "invalid = [").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::load(home.path()).is_err());
+    std::fs::write(&path, config).unwrap();
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+}
+
+#[test]
+fn legacy_upgrade_requires_confirmed_admin_and_preserves_policy() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let old = crate::config_crypto::encrypt_value(&local_definition("vendor").to_string(), home.path()).unwrap();
+    let mut source = CompanyTools::load(home.path()).unwrap().source("files").unwrap().unwrap();
+    source.enabled = false;
+    store::write(home.path(), |w| { w.upsert_source(&source)?; w.set_meta("definition:files", &old) }).unwrap();
+    std::fs::write(home.path().join(".company-tools-authority/epoch"), "1").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    let admin = UserContext::admin_fallback();
+    let mut member = admin.clone();
+    member.role = UserRole::Employee;
+    assert!(rebuild(home.path(), &member, true).is_err());
+    assert!(rebuild(home.path(), &admin, false).is_err());
+    rebuild(home.path(), &admin, true).unwrap();
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(CompanyTools::load(home.path()).unwrap().source("files").unwrap().unwrap(), source);
+    assert!(rebuild(home.path(), &admin, true).is_err());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
+}
+
+#[test]
+fn legacy_decrypt_and_validation_failures_keep_registry_unready() {
+    for plaintext in [None, Some("not json"), Some(r#"{"command":42}"#)] {
+        let home = v187_home();
+        assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+        let sealed = plaintext.map(|s| crate::config_crypto::encrypt_value(s, home.path()).unwrap())
+            .unwrap_or_else(|| "corrupt".into());
+        store::write(home.path(), |w| w.set_meta("definition:files", &sealed)).unwrap();
+        std::fs::write(home.path().join(".company-tools-authority/epoch"), "1").unwrap();
+        duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+        assert!(rebuild(home.path(), &UserContext::admin_fallback(), true).is_err());
+        assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+        assert!(CompanyTools::load(home.path()).is_err());
+        assert!(store::write(home.path(), |_| Ok(())).is_err());
+    }
+}
+
+
+#[test]
+fn recorded_migration_failure_closes_an_otherwise_readable_registry() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    remember(home.path(), Some("migration failed before transaction".into()));
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::load(home.path()).is_err());
+    assert!(store::write(home.path(), |_| Ok(())).is_err());
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+}
