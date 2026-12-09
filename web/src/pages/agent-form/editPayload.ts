@@ -194,6 +194,8 @@ export const ADMIN_ONLY_FORM_PATHS_FALLBACK: ReadonlyArray<string> = [
   'odoo.',
   'runtime.provider',
   'runtime.fallback',
+  'runtime.fallbacks',
+  'runtime.native_resume',
   'runtime.utility_provider',
   'form.reply_language',
   'form.memory_language',
