@@ -260,7 +260,7 @@ fn restricted_profile_ignores_non_admin_self_updates_and_preserves_legacy_admin_
         session.save(b"admin-login").unwrap();
         drop(session);
         preset::install_system_operator_preset(h, false).unwrap();
-        preset::bind(h, "alice", &h.join("agents/alice"), "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
+        crate::model_tier::save::bindings::fixture_bind(h, "alice", &h.join("agents/alice"), "system-operator", "test", "test").unwrap();
         let restricted = owners(h, "alice").unwrap().unwrap();
         assert_eq!(restricted.len(), 1);
         assert_eq!(restricted == old, !leftover);
@@ -279,7 +279,7 @@ fn restricted_profile_ignores_non_admin_self_updates_and_preserves_legacy_admin_
         assert_eq!(session.identity.profile_id, current_id);
         assert_eq!(session.restore().unwrap().0.unwrap().as_slice(), b"admin-login");
         drop(session);
-        preset::unbind(h, "alice", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
+        crate::model_tier::save::bindings::fixture_unbind(h, "alice", "test", "test").unwrap();
         assert_eq!(owners(h, "alice").unwrap().unwrap(), legacy_owner_fingerprint(h, "alice"));
     }
 }

@@ -218,7 +218,7 @@ async fn restricted_own_collection_hides_old_acl_before_chat_proposal() {
         [&cid],
     ).unwrap();
     preset::install_system_operator_preset(h, false).unwrap();
-    preset::bind(h, "hr-bot", &h.join("agents/hr-bot"), "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
+    crate::model_tier::save::bindings::fixture_bind(h, "hr-bot", &h.join("agents/hr-bot"), "system-operator", "test", "test").unwrap();
     let editor = RequesterIdentity::DashboardUser { user_id: f.editor.clone() };
     let broker = crate::approval::ApprovalBroker::open(h).unwrap();
     let unknown = handle(cmd(&f, editor.clone(), "nope", "Ue")).await;

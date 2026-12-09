@@ -165,8 +165,8 @@ fn clearing_override_checks_the_model_exposed_by_the_preset() {
     let dir = duduclaw_core::preset::preset_dir(f.path(), "tier-test");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("preset.toml"), "[preset]\nversion='1'\n[model]\npreferred='expensive'\n").unwrap();
-    duduclaw_core::preset::bind(f.path(), "worker", &f.path().join("agents/worker"),
-        "tier-test", "test", "fixture", |_, _| Ok(|| Ok(()))).unwrap();
+    crate::model_tier::save::bindings::fixture_bind(f.path(), "worker", &f.path().join("agents/worker"),
+        "tier-test", "test", "fixture").unwrap();
     let mut after: toml::Table = before.parse().unwrap();
     after["model"].as_table_mut().unwrap().remove("preferred");
     let error = refusal(write(&f, "admin", "raw_editor", &toml::to_string(&after).unwrap()));
@@ -268,8 +268,8 @@ fn allowed_preset_does_not_check_an_unused_raw_default() {
     let dir = duduclaw_core::preset::preset_dir(f.path(), "tier-test");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("preset.toml"), "[preset]\nversion='1'\n[model]\npreferred='cheap'\n").unwrap();
-    duduclaw_core::preset::bind(f.path(), "worker", &f.path().join("agents/worker"),
-        "tier-test", "test", "fixture", |_, _| Ok(|| Ok(()))).unwrap();
+    crate::model_tier::save::bindings::fixture_bind(f.path(), "worker", &f.path().join("agents/worker"),
+        "tier-test", "test", "fixture").unwrap();
     let before = current(&f);
     let mut after: toml::Table = before.parse().unwrap();
     after["model"].as_table_mut().unwrap().remove("preferred");
@@ -291,8 +291,7 @@ fn binding_over_ceiling_preset_is_refused_without_publication() {
     let f = Fixture::new();
     let dir = binding_fixture(&f, "expensive");
     let path = duduclaw_core::preset::bindings_path(f.path());
-    let result = duduclaw_core::preset::bind(f.path(), "worker", &dir, "tier-test", "admin", "test",
-        |before, after| bindings::check(f.path(), before, after));
+    let result = crate::model_tier::save::bindings::bind(f.path(), "worker", &dir, "tier-test", "admin", "test");
     assert!(result.unwrap_err().to_string().contains("ExceededRedacted"));
     assert!(!path.exists());
 }
@@ -309,12 +308,10 @@ fn unbind_exposing_over_ceiling_default_is_refused() {
     let mut config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
     config["model_tiers"]["assign"].as_table_mut().unwrap().insert(default, "advanced".into());
     std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
-    duduclaw_core::preset::bind(f.path(), "worker", &dir, "tier-test", "admin", "test",
-        |before, after| bindings::check(f.path(), before, after)).unwrap();
+    crate::model_tier::save::bindings::bind(f.path(), "worker", &dir, "tier-test", "admin", "test").unwrap();
     let path = duduclaw_core::preset::bindings_path(f.path());
     let before = std::fs::read_to_string(&path).unwrap();
-    let error = duduclaw_core::preset::unbind(f.path(), "worker", "admin", "test",
-        |before, after| bindings::check(f.path(), before, after)).unwrap_err();
+    let error = crate::model_tier::save::bindings::unbind(f.path(), "worker", "admin", "test").unwrap_err();
     assert_eq!(SaveRefusal::decode(&error.to_string()).unwrap().refusal.code(), "model_tier_exceeded");
     assert_eq!(std::fs::read_to_string(path).unwrap(), before);
 }
@@ -328,11 +325,9 @@ fn preset_binding_and_unbinding_within_ceiling_succeed() {
     let mut config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
     config["model_tiers"]["assign"].as_table_mut().unwrap().insert(default, "basic".into());
     std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
-    duduclaw_core::preset::bind(f.path(), "worker", &dir, "tier-test", "admin", "test",
-        |before, after| bindings::check(f.path(), before, after)).unwrap();
+    crate::model_tier::save::bindings::bind(f.path(), "worker", &dir, "tier-test", "admin", "test").unwrap();
     assert!(duduclaw_core::preset::load_bindings_checked(f.path()).unwrap().get("worker").is_some());
-    duduclaw_core::preset::unbind(f.path(), "worker", "admin", "test",
-        |before, after| bindings::check(f.path(), before, after)).unwrap();
+    crate::model_tier::save::bindings::unbind(f.path(), "worker", "admin", "test").unwrap();
     assert!(duduclaw_core::preset::load_bindings_checked(f.path()).unwrap().get("worker").is_none());
 }
 
@@ -342,8 +337,7 @@ fn corrupt_binding_store_is_not_rebuilt_or_published() {
     let dir = binding_fixture(&f, "cheap");
     let path = duduclaw_core::preset::bindings_path(f.path());
     std::fs::write(&path, "broken = [").unwrap();
-    assert!(duduclaw_core::preset::bind(f.path(), "worker", &dir, "tier-test", "admin", "test",
-        |before, after| bindings::check(f.path(), before, after)).is_err());
+    assert!(crate::model_tier::save::bindings::bind(f.path(), "worker", &dir, "tier-test", "admin", "test").is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "broken = [");
 }
 
@@ -417,4 +411,27 @@ async fn refusal_audience_survives_blocking_save_worker() {
         let payload = SaveRefusal::decode(&encoded).unwrap().payload();
         assert_eq!(payload["cap"]["id"], "basic");
     }).await;
+}
+
+#[test]
+fn unbind_removes_the_entry_and_records_history() {
+    let f = Fixture::new();
+    let dir = binding_fixture(&f, "cheap");
+    bindings::fixture_bind(f.path(), "worker", &dir, "tier-test", "tester", "test").unwrap();
+    let removed = bindings::fixture_unbind(f.path(), "worker", "tester", "cleanup").unwrap();
+    assert!(removed.is_some());
+    assert!(duduclaw_core::preset::load_bindings(f.path()).get("worker").is_none());
+    let history = std::fs::read_to_string(duduclaw_core::preset::bindings_history_path(f.path())).unwrap();
+    assert_eq!(history.lines().count(), 2, "one bind + one unbind entry");
+}
+
+#[test]
+fn binding_publication_advances_isolation_epoch() {
+    let f = Fixture::new();
+    let connection = rusqlite::Connection::open(f.path().join("users.db")).unwrap();
+    let epoch = || connection.query_row("SELECT value FROM auth_meta WHERE key='isolation_policy_epoch'", [],
+        |row| row.get::<_, i64>(0)).unwrap();
+    let before = epoch();
+    bindings::unbind(f.path(), "worker", "admin", "test").unwrap();
+    assert_eq!(epoch(), before + 1);
 }

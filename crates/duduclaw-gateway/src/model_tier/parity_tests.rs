@@ -322,11 +322,14 @@ pub(super) fn production_tokens(source: &str) -> Vec<String> {
                             "<" => angles += 1,
                             ">" => angles = angles.saturating_sub(1),
                             "," if angles == 0 => break,
+                            "}" | ")" => break,
                             _ => {},
                         }
                         item += 1;
                     }
-                    i = item + 1;
+                    // A final cfg(test) field need not have a trailing comma.
+                    // Preserve the enclosing production struct/argument delimiter.
+                    i = if all.get(item).is_some_and(|token| token == "}" || token == ")") { item } else { item + 1 };
                     continue;
                 }
                 // A cfg(test) statement can be a tail expression without a
@@ -452,4 +455,14 @@ fn parity_scanner_rejects_unguarded_site_and_ignores_comments_and_strings() {
     assert_eq!(bodies.len(), 2);
     assert!(!guarded(bodies[0].1));
     assert!(guarded(bodies[1].1));
+}
+
+#[tokio::test]
+async fn provider_guard_retains_tier_permit_after_scope_exits() {
+    let f = Fixture::new();
+    let tier = require(f.path(), Some("worker"), "cheap", TierSite::Primary).unwrap();
+    let guard = tier.scope(duduclaw_core::autonomy_handoff::admit()).await.unwrap();
+    assert!(guard.revalidate_model().is_ok());
+    f.db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::User, "member").unwrap();
+    assert!(guard.revalidate_model().is_err());
 }

@@ -446,9 +446,9 @@ async fn old_own_collection_acl_is_dynamically_hidden_and_restored() {
     for restricted in [false, true, false] {
         if restricted {
             preset::install_system_operator_preset(h, false).unwrap();
-            preset::bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
+            crate::model_tier::save::bindings::fixture_bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test").unwrap();
         } else {
-            preset::unbind(h, "sales", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
+            crate::model_tier::save::bindings::fixture_unbind(h, "sales", "test", "test").unwrap();
         }
         for who in [&viewer, &admin] {
             let visible = !restricted || who.is_admin();
@@ -493,7 +493,7 @@ fn restricted_own_collection_keeps_unattended_internal_reads() {
     conn.execute("INSERT INTO agent_own_collections (agent_id, collection_id, created_by, created_at) VALUES ('sales', ?1, 'admin', 't')", [&cid]).unwrap();
     conn.execute("INSERT INTO agent_own_collections (agent_id, collection_id, created_by, created_at) VALUES ('ordinary', ?1, 'admin', 't')", [&ordinary_cid]).unwrap();
     preset::install_system_operator_preset(h, false).unwrap();
-    preset::bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
+    crate::model_tier::save::bindings::fixture_bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test").unwrap();
     let employee = acl::AgentCtx { agent_id: "sales".into(), department: None, narrowing: acl::AgentNarrowing::All };
     let other = acl::AgentCtx { agent_id: "ordinary".into(), department: None, narrowing: acl::AgentNarrowing::All };
     let full = acl::HumanCtx::dashboard("viewer", None, false);

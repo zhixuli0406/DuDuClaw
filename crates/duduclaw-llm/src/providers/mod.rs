@@ -24,6 +24,19 @@ pub use openai_compat::{
 
 use crate::provider::{ApiAuth, ChatProvider};
 
+/// The only provider HTTP hand-off. The opaque guard comes from admission and
+/// retains the gateway's TierPermit check without a circular crate dependency.
+async fn send_model_request(request: reqwest::RequestBuilder,
+    mut permit: duduclaw_core::autonomy_handoff::HandoffGuard,
+) -> Result<reqwest::Response, crate::LlmError> {
+    use crate::LlmError;
+    permit.revalidate_model().map_err(LlmError::InvalidRequest)?;
+    permit.request_started();
+    let response = request.send().await.map_err(|error| crate::classify_transport(&error))?;
+    permit.handed_off();
+    Ok(response)
+}
+
 /// Build a boxed [`ChatProvider`] for a provider id + credentials.
 ///
 /// Native protocols route to their dedicated provider; every other id is

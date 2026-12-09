@@ -133,7 +133,7 @@ mod tests {
         );
         write_preset(h.path(), "sales-followup", PRESET);
         let dir = h.path().join("agents").join("bob");
-        duduclaw_core::preset::bind(h.path(), "bob", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(())))
+        crate::model_tier::save::bindings::fixture_bind(h.path(), "bob", &dir, "sales-followup", "tester", "test")
             .unwrap();
 
         let section = build_preset_section(h.path(), "bob").expect("must produce a section");
@@ -151,7 +151,7 @@ mod tests {
         write_agent(h.path(), "bob", "");
         write_preset(h.path(), "sales-followup", PRESET);
         let dir = h.path().join("agents").join("bob");
-        duduclaw_core::preset::bind(h.path(), "bob", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(())))
+        crate::model_tier::save::bindings::fixture_bind(h.path(), "bob", &dir, "sales-followup", "tester", "test")
             .unwrap();
 
         // The preset disappears out from under the binding.

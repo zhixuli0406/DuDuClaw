@@ -72,7 +72,9 @@ pub async fn admit() -> Result<HandoffGuard, String> {
         None => None,
     };
     crate::model_handoff::revalidate()?;
+    let tier = crate::model_handoff::capture();
     Ok(HandoffGuard {
+        tier,
         admission,
         hooks,
         request_started: false,
@@ -80,12 +82,20 @@ pub async fn admit() -> Result<HandoffGuard, String> {
 }
 
 pub struct HandoffGuard {
+    tier: Option<crate::model_handoff::Check>,
     admission: Option<AdmissionGuard>,
     hooks: Option<Hooks>,
     request_started: bool,
 }
 
 impl HandoffGuard {
+    /// Retain the gateway TierPermit check even if the task-local scope changes.
+    /// Only admit() can mint this capability; callers cannot supply a no-op guard.
+    pub fn revalidate_model(&self) -> Result<(), String> {
+        if let Some(check) = &self.tier { check()?; }
+        Ok(())
+    }
+
     /// A failed/cancelled HTTP send may already have reached the server. Keep
     /// the lease until send ends, but never later replay it as an unstarted turn.
     pub fn request_started(&mut self) {

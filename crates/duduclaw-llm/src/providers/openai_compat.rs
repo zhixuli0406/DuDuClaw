@@ -754,15 +754,10 @@ impl OpenAiCompatProvider {
         for (name, value) in &self.extra_headers {
             http = http.header(name, value);
         }
-        let mut admission = duduclaw_core::autonomy_handoff::admit().await
+        let admission = duduclaw_core::autonomy_handoff::admit().await
             .map_err(LlmError::InvalidRequest)?;
-        admission.request_started();
-        let response = http
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| classify_transport(&e))?;
-        admission.handed_off();
+        let response = super::send_model_request(http
+            .json(&body), admission).await?;
 
         let status = response.status();
         if !status.is_success() {

@@ -22,10 +22,14 @@ fn model_tier_save_parity() {
         ("agent_files/writer.rs", "commit_locked_inner", "check_text"),
         ("agent_files/writer.rs", "commit_locked_inner", "revalidate"),
         ("agent_files/writer.rs", "commit_locked_inner", "publish"),
-        ("../../duduclaw-core/src/preset.rs", "bind", "mutate_bindings"),
-        ("../../duduclaw-core/src/preset.rs", "unbind", "mutate_bindings"),
-        ("../../duduclaw-core/src/preset.rs", "mutate_bindings", "publish_bindings"),
-        ("../../duduclaw-core/src/preset.rs", "write_atomic", "revalidate"),
+        ("model_tier/save/bindings.rs", "bind", "check"),
+        ("model_tier/save/bindings.rs", "bind", "bind_inner"),
+        ("model_tier/save/bindings.rs", "bind_inner", "mutate_bindings"),
+        ("model_tier/save/bindings.rs", "unbind", "check"),
+        ("model_tier/save/bindings.rs", "unbind", "unbind_inner"),
+        ("model_tier/save/bindings.rs", "unbind_inner", "mutate_bindings"),
+        ("model_tier/save/bindings.rs", "mutate_bindings", "publish_bindings"),
+        ("model_tier/save/bindings.rs", "write_atomic", "revalidate"),
         ("model_tier/save.rs", "publish", "revalidate"),
         ("model_tier/save/bindings.rs", "check", "check_save"),
         ("handlers/config_raw_rpc.rs", "config_raw_set_inner", "commit_within"),
@@ -55,8 +59,8 @@ fn model_tier_save_parity() {
     for (root, edges) in [(&gateway, gateway_edges.as_slice()), (&cli, &[
         ("mcp/agent_update.rs", "handle_agent_update", "edit_agent_toml_guarded_within"),
         ("lib.rs", "cmd_agent_create", "cmd_preset_bind"),
-        ("preset_cmd.rs", "cmd_preset_bind", "check"),
-        ("preset_cmd.rs", "cmd_preset_unbind", "check"),
+        ("preset_cmd.rs", "cmd_preset_bind", "bind"),
+        ("preset_cmd.rs", "cmd_preset_unbind", "unbind"),
     ][..])] {
         for (file, function, callee) in edges {
             let source = std::fs::read_to_string(root.join(file)).unwrap();
@@ -68,4 +72,20 @@ fn model_tier_save_parity() {
         }
     }
     assert!(missing.is_empty(), "model-writing paths lost their shared save gate: {missing:?}");
+}
+
+#[test]
+fn binding_publication_is_sealed_in_the_save_gate() {
+    let core = production_tokens(include_str!("../../../../duduclaw-core/src/preset.rs"));
+    assert!(!functions(&core).iter().any(|(name, _)| matches!(name.as_str(), "bind" | "unbind" | "mutate_bindings" | "publish_bindings")));
+    assert!(!core.iter().any(|token| token == "BindingSavePermit"));
+    let gate = production_tokens(include_str!("bindings.rs"));
+    assert!(!sequence(&gate, &["pub", "enum", "BindingPermit"]));
+    assert!(!sequence(&gate, &["pub", "fn", "check"]));
+    assert!(!gate.iter().any(|token| token == "Fixture" || token == "fixture_bind" || token == "fixture_unbind"));
+    for (name, body) in functions(&gate) {
+        if sequence(body, &["BindingPermit", ":", ":", "Checked", "("]) {
+            assert_eq!(name, "check", "only the save gate may mint binding permits");
+        }
+    }
 }

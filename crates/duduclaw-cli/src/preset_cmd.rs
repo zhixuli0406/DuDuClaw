@@ -125,8 +125,7 @@ pub async fn cmd_preset_bind(agent: &str, preset_ref: &str, reason: &str) -> Res
     preset::load_preset(&home, preset_ref)
         .map_err(|e| DuDuClawError::Agent(preset_error_zh(&e)))?;
     crate::isolation_policy_init::prepare_existing_authority(&home)?;
-    let outcome = preset::bind(&home, agent, &dir, preset_ref, &actor(), reason,
-        |before, after| duduclaw_gateway::model_tier::save::bindings::check(&home, before, after))
+    let outcome = duduclaw_gateway::model_tier::save::bindings::bind(&home, agent, &dir, preset_ref, &actor(), reason)
         .map_err(|e| DuDuClawError::Agent(preset_error_zh(&e)))?;
 
     write_preset_mirror(&home, agent, &outcome.binding)
@@ -187,8 +186,7 @@ pub async fn cmd_preset_unbind(agent: &str, reason: &str) -> Result<()> {
     agent_dir_or_err(&home, agent)?;
 
     crate::isolation_policy_init::prepare_existing_authority(&home)?;
-    let removed = preset::unbind(&home, agent, &actor(), reason,
-        |before, after| duduclaw_gateway::model_tier::save::bindings::check(&home, before, after))
+    let removed = duduclaw_gateway::model_tier::save::bindings::unbind(&home, agent, &actor(), reason)
         .map_err(|e| DuDuClawError::Agent(format!("解除綁定失敗：{e}")))?;
     let Some(prev) = removed else {
         println!("「{agent}」目前沒有套用任何職務組合，無需解除。");

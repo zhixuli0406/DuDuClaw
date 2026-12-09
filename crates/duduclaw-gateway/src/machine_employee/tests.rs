@@ -29,8 +29,8 @@ async fn fixture() -> Fixture {
         );
     }
     preset::install_system_operator_preset(home.path(), false).unwrap();
-    preset::bind(home.path(), "operator", &home.path().join("agents/operator"),
-        "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
+    crate::model_tier::save::bindings::fixture_bind(home.path(), "operator", &home.path().join("agents/operator"),
+        "system-operator", "test", "test").unwrap();
     let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
     let account = |name: &str, role| {
         let user = db.create_user(&format!("{name}@test.invalid"), name, "Test-password-123!", role).unwrap();
@@ -244,8 +244,8 @@ async fn personal_machine_access_requires_single_owner_evidence() {
             &home.path().join("agents"), "operator", "Operator", "@operator", "main", "",
         );
         preset::install_system_operator_preset(home.path(), false).unwrap();
-        preset::bind(home.path(), "operator", &home.path().join("agents/operator"),
-            "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
+        crate::model_tier::save::bindings::fixture_bind(home.path(), "operator", &home.path().join("agents/operator"),
+            "system-operator", "test", "test").unwrap();
         let path = home.path().join("users.db");
         if scenario == "corrupt" {
             std::fs::write(&path, "not a SQLite database").unwrap();
