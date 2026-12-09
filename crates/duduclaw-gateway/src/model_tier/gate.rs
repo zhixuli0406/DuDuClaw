@@ -229,12 +229,12 @@ impl TierPermit {
     pub fn agent_id(&self) -> Option<&str> { self.agent_id.as_deref() }
     pub fn site(&self) -> TierSite { self.site }
 
-    /// Read only the persisted authority epoch. Missing, corrupt, pending or
-    /// changed authority always denies, even for cached/uncapped decisions.
+    /// Recheck the authority state, including database absence. Creating or
+    /// removing a database invalidates an employee's previously issued permit.
     pub fn revalidate(&self) -> Result<(), TierRefusal> {
         for parent in &self.parents { parent.revalidate()?; }
-        if let Some(epoch) = &self.epoch {
-            if caps::epoch(&self.home)? != *epoch { return Err(TierRefusal::CapsUnreadable); }
+        if self.agent_id.is_some() {
+            if caps::epoch(&self.home)? != self.epoch { return Err(TierRefusal::CapsUnreadable); }
         }
         Ok(())
     }
@@ -281,13 +281,13 @@ fn require_consistent(
     let Some(agent_id) = agent_id else { return Ok(permit); };
     if !duduclaw_core::is_valid_agent_id(agent_id) { return Err(TierRefusal::CapsUnreadable); }
     let epoch = caps::epoch(home)?;
-    permit.epoch = Some(epoch.clone());
+    permit.epoch = epoch.clone();
     let address = (home.to_path_buf(), agent_id.to_owned());
     let owners = caps::read(home, agent_id)?;
     #[cfg(test)]
     after_read(ReadPoint::Owners);
     let snapshot = if has_caps(&owners.members) {
-        let (raw, key) = read_config(home, Some(epoch))?;
+        let (raw, key) = read_config(home, epoch)?;
         let cached = key.as_ref().and_then(|key| {
             let cache = cache().lock().ok()?;
             let entry = cache.get(&address)?;
@@ -477,13 +477,54 @@ mod tests {
     }
 
     #[test]
+    fn missing_users_db_passes_without_creating_it() {
+        let home = tempfile::tempdir().unwrap();
+        for config in [None, Some("[model_tiers]\nlevels=[]"), Some("broken [")] {
+            if let Some(config) = config { std::fs::write(home.path().join("config.toml"), config).unwrap(); }
+            let permit = require(home.path(), Some("agent"), "unknown", TierSite::Primary).unwrap();
+            assert!(permit.epoch().is_none());
+            permit.revalidate().unwrap();
+        }
+        assert!(caps::read(home.path(), "agent").unwrap().members.is_empty());
+        assert!(!home.path().join("users.db").exists(), "gate must not create a database");
+        assert_eq!(require(home.path(), Some("../agent"), "unknown", TierSite::Primary), Err(TierRefusal::CapsUnreadable));
+    }
+
+    #[test]
+    fn missing_users_db_permit_refuses_database_appearance() {
+        for corrupt in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let permit = require(home.path(), Some("agent"), "unknown", TierSite::Primary).unwrap();
+            if corrupt { std::fs::write(home.path().join("users.db"), "not a database").unwrap(); }
+            else { UserDb::new(&home.path().join("users.db")).unwrap(); }
+            assert!(permit.revalidate().is_err());
+        }
+    }
+
+    #[test]
     fn users_db_unreadable_denies() {
         let home = tempfile::tempdir().unwrap();
         let check = || require(home.path(), Some("agent"), "local:test", TierSite::Primary).and_then(|p| p.revalidate());
-        assert_eq!(check(), Err(TierRefusal::CapsUnreadable));
-        assert!(!home.path().join("users.db").exists(), "gate must not create a database");
         std::fs::write(home.path().join("users.db"), "not a database").unwrap();
         assert!(matches!(check(), Err(TierRefusal::CapsUnreadable | TierRefusal::AuthorityRecoveryRequired)));
+    }
+
+    #[test]
+    fn existing_users_db_without_owners_still_requires_valid_schema() {
+        for table in ["users", "user_agent_bindings", "model_tier_caps", "auth_meta"] {
+            let f = Fixture::new();
+            f.conn().execute_batch(&format!("DROP TABLE {table}")).unwrap();
+            assert!(f.check("unknown").is_err(), "{table}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_users_db_symlink_is_not_an_absent_database() {
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(home.path().join("missing.db"), home.path().join("users.db")).unwrap();
+        assert_eq!(require(home.path(), Some("agent"), "unknown", TierSite::Primary), Err(TierRefusal::CapsUnreadable));
+        assert!(!home.path().join("missing.db").exists());
     }
 
     #[test]
@@ -710,7 +751,7 @@ mod tests {
         assert_eq!(f.check("expensive"), Ok(()));
         let generation = f.cached_key().generation;
         f.conn().execute("UPDATE model_tier_caps SET level_id='basic'", []).unwrap();
-        assert!(caps::epoch(f.path()).unwrap().counter > generation.counter);
+        assert!(caps::epoch(f.path()).unwrap().unwrap().counter > generation.counter);
         exceeded(f.check("expensive"), "basic", "advanced");
     }
 

@@ -15,6 +15,41 @@ fn refusal(result: Result<(), String>) -> SaveRefusal {
 }
 
 #[test]
+fn missing_users_db_allows_save_and_creation_without_creating_it() {
+    let home = tempfile::tempdir().unwrap();
+    let text = "[model]\npreferred='unknown'\n";
+    check_text(home.path(), "worker", "", text).unwrap().revalidate().unwrap();
+    check_create(home.path(), "worker", None, text).unwrap();
+    assert!(!home.path().join("users.db").exists());
+    assert!(check_create(home.path(), "worker", Some("member"), text).is_err());
+    assert!(!home.path().join("users.db").exists());
+
+    let permit = check_text(home.path(), "worker", "", text).unwrap();
+    std::fs::write(home.path().join("users.db"), "not a database").unwrap();
+    assert!(permit.revalidate().is_err());
+    assert!(check_text(home.path(), "worker", "", text).is_err());
+    assert!(check_create(home.path(), "worker", None, text).is_err());
+}
+
+#[test]
+fn preset_binding_without_users_db_is_allowed_but_corruption_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("agents/worker");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), "[agent]\nname='worker'\n").unwrap();
+    let preset = duduclaw_core::preset::preset_dir(home.path(), "tier-test");
+    std::fs::create_dir_all(&preset).unwrap();
+    std::fs::write(preset.join("preset.toml"), "[preset]\nversion='1'\n[model]\npreferred='unknown'\n").unwrap();
+    bindings::bind(home.path(), "worker", &dir, "tier-test", "admin", "test").unwrap();
+    assert!(!home.path().join("users.db").exists());
+    bindings::unbind(home.path(), "worker", "admin", "test").unwrap();
+    assert!(!home.path().join("users.db").exists());
+    std::fs::write(home.path().join("users.db"), "not a database").unwrap();
+    assert!(bindings::bind(home.path(), "worker", &dir, "tier-test", "admin", "test").is_err());
+    assert!(duduclaw_core::preset::load_bindings_checked(home.path()).unwrap().get("worker").is_none());
+}
+
+#[test]
 fn every_model_field_is_checked_on_the_final_artifact() {
     let f = Fixture::new();
     let before = current(&f);

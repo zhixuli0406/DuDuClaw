@@ -350,13 +350,21 @@ pub(crate) fn check_create_in(home: &Path, conn: &rusqlite::Connection, agent: &
 
 /// Ordinary creation has no pending binding but must still honor any existing Owners.
 pub(crate) fn check_create(home: &Path, agent: &str, owner: Option<&str>, text: &str) -> Result<(), SaveRefusal> {
+    if super::caps::database_missing(home).map_err(|e| SaveRefusal::new("model.preferred", e))? {
+        // A pending Owner must still resolve to an existing member. Ordinary
+        // personal-edition creation uses the same absence-aware save permits.
+        if owner.is_some() || !duduclaw_core::is_valid_agent_id(agent) {
+            return Err(SaveRefusal::new("model.preferred", TierRefusal::CapsUnreadable));
+        }
+        return check_text(home, agent, "", text)?.revalidate();
+    }
     let conn = crate::review_evidence::audience::readonly_db(&home.join("users.db"))
         .map_err(|_| SaveRefusal::new("model.preferred", TierRefusal::CapsUnreadable))?;
     let tx = conn.unchecked_transaction().map_err(|_| SaveRefusal::new("model.preferred", TierRefusal::CapsUnreadable))?;
     let epoch = duduclaw_auth::model_tier_epoch::read(&tx)
         .map_err(|_| SaveRefusal::new("model.preferred", TierRefusal::AuthorityRecoveryRequired))?;
     check_create_in(home, &tx, agent, owner, text)?;
-    if super::caps::epoch(home).map_err(|error| SaveRefusal::new("model.preferred", error))? != epoch {
+    if super::caps::epoch(home).map_err(|error| SaveRefusal::new("model.preferred", error))? != Some(epoch) {
         return Err(SaveRefusal::new("model.preferred", TierRefusal::CapsUnreadable));
     }
     Ok(())

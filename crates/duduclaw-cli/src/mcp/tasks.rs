@@ -1863,6 +1863,41 @@ mod live_assignee_tests {
 }
 
 #[cfg(test)]
+mod model_tier_storage_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tasks_create_without_users_db_is_allowed_and_does_not_create_it() {
+        let home = tempfile::tempdir().unwrap();
+        super::super::tests::create_test_agent(&home.path().join("agents"), "worker", "");
+        let reply = handle_tasks_create(&serde_json::json!({
+            "title":"work", "assigned_to":"worker", "kind":"task"
+        }), home.path(), RecordActor::Operator("worker")).await;
+        assert_ne!(reply["isError"], true, "{reply}");
+        let result: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        let id = result["task"]["id"].as_str().unwrap();
+        let store = duduclaw_gateway::task_store::TaskStore::open(home.path()).unwrap();
+        assert_eq!(store.get_task(id).await.unwrap().unwrap().assigned_to, "worker");
+        assert!(!home.path().join("users.db").exists());
+    }
+
+    #[tokio::test]
+    async fn tasks_create_with_corrupt_users_db_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        super::super::tests::create_test_agent(&home.path().join("agents"), "worker", "");
+        std::fs::write(home.path().join("users.db"), "not a database").unwrap();
+        let reply = handle_tasks_create(&serde_json::json!({
+            "title":"work", "assigned_to":"worker", "kind":"task"
+        }), home.path(), RecordActor::Operator("worker")).await;
+        assert_eq!(reply["isError"], true, "{reply}");
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("model_tier_caps_unreadable") || text.contains("model_tier_authority_recovery_required"), "{text}");
+        assert!(!home.path().join("tasks.db").exists());
+        assert_eq!(std::fs::read_to_string(home.path().join("users.db")).unwrap(), "not a database");
+    }
+}
+
+#[cfg(test)]
 mod entry_gate_tests {
     use super::*;
 

@@ -1,23 +1,30 @@
 //! Preset binding mutation and publication live with their save gate.
 //! No caller-supplied authorization callback crosses the public API.
-use std::{collections::BTreeSet, io, path::Path};
+use std::{collections::BTreeSet, io, path::{Path, PathBuf}};
 use duduclaw_core::preset::*;
 use duduclaw_core::with_file_lock;
 use super::{SavePermit, SaveRefusal, TierRefusal};
 
 struct BindingAuthority {
     permit: SavePermit,
-    connection: rusqlite::Connection,
-    epoch: duduclaw_auth::model_tier_epoch::AuthorityEpoch,
+    home: PathBuf,
+    connection: Option<rusqlite::Connection>,
+    epoch: Option<duduclaw_auth::model_tier_epoch::AuthorityEpoch>,
 }
 impl Drop for BindingAuthority {
-    fn drop(&mut self) { let _ = self.connection.execute_batch("ROLLBACK"); }
+    fn drop(&mut self) {
+        if let Some(connection) = &self.connection { let _ = connection.execute_batch("ROLLBACK"); }
+    }
 }
 impl BindingAuthority {
     fn revalidate(&self) -> io::Result<()> {
         self.permit.revalidate().map_err(io::Error::other)?;
-        let epoch = duduclaw_auth::model_tier_epoch::read(&self.connection)
-            .map_err(|_| io::Error::other(SaveRefusal::new("preset", TierRefusal::AuthorityRecoveryRequired)))?;
+        let epoch = match &self.connection {
+            Some(connection) => Some(duduclaw_auth::model_tier_epoch::read(connection)
+                .map_err(|_| io::Error::other(SaveRefusal::new("preset", TierRefusal::AuthorityRecoveryRequired)))?),
+            None => super::super::caps::epoch(&self.home)
+                .map_err(|e| io::Error::other(SaveRefusal::new("preset", e)))?,
+        };
         if epoch != self.epoch {
             return Err(io::Error::other(SaveRefusal::new("preset", TierRefusal::CapsUnreadable)));
         }
@@ -29,13 +36,19 @@ impl BindingAuthority {
 /// each changed directory against the prospective store, including removals.
 fn check(home: &Path, before: &PresetBindingStore, after: &PresetBindingStore) -> io::Result<BindingPermit> {
     let check = || -> Result<BindingPermit, SaveRefusal> {
-        let connection = rusqlite::Connection::open_with_flags(home.join("users.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .map_err(|_| super::malformed("preset"))?;
-        connection.execute_batch("BEGIN IMMEDIATE").map_err(|_| super::malformed("preset"))?;
-        let epoch = duduclaw_auth::model_tier_epoch::read(&connection)
-            .map_err(|_| SaveRefusal::new("preset", TierRefusal::AuthorityRecoveryRequired))?;
-        let mut permit = BindingAuthority { permit: SavePermit(Vec::new()), connection, epoch };
+        let (connection, epoch) = if super::super::caps::database_missing(home)
+            .map_err(|e| SaveRefusal::new("preset", e))? {
+            (None, None)
+        } else {
+            let connection = rusqlite::Connection::open_with_flags(home.join("users.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .map_err(|_| super::malformed("preset"))?;
+            connection.execute_batch("BEGIN IMMEDIATE").map_err(|_| super::malformed("preset"))?;
+            let epoch = duduclaw_auth::model_tier_epoch::read(&connection)
+                .map_err(|_| SaveRefusal::new("preset", TierRefusal::AuthorityRecoveryRequired))?;
+            (Some(connection), Some(epoch))
+        };
+        let mut permit = BindingAuthority { permit: SavePermit(Vec::new()), home: home.into(), connection, epoch };
         let global = super::global_text(home)?;
         let agents: BTreeSet<_> = before.iter().chain(after.iter()).map(|(id, _)| id.as_str()).collect();
         for agent in agents {
