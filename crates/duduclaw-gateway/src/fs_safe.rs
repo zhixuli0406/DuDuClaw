@@ -549,6 +549,12 @@ mod imp {
             unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir).map_err(to_io)
         }
 
+        /// Remove an empty child directory without resolving its path.
+        pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
+            check_name(name)?;
+            unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::RemoveDir).map_err(to_io)
+        }
+
         /// Move entry `name` of this directory (whatever it is; a symlink is
         /// moved, never followed) to `target_name` in `target`, both relative
         /// to the pinned descriptors, and never replace an existing entry:
@@ -1001,6 +1007,10 @@ mod imp {
         }
 
         fn rename(&self, file: &File, name: &str) -> io::Result<()> {
+            self.rename_with_replace(file, name, true)
+        }
+
+        fn rename_with_replace(&self, file: &File, name: &str, replace: bool) -> io::Result<()> {
             check_name(name)?;
             real_file(&self.dir, true, false)?;
             let wide: Vec<u16> = name.encode_utf16().collect();
@@ -1012,7 +1022,7 @@ mod imp {
             // SAFETY: aligned, zeroed buffer large enough for the header and name;
             // the source and target parent handles stay live for the synchronous call.
             unsafe {
-                (*rename).Anonymous.ReplaceIfExists = 1;
+                (*rename).Anonymous.ReplaceIfExists = u8::from(replace);
                 (*rename).RootDirectory = self.dir.as_raw_handle();
                 (*rename).FileNameLength = name_bytes;
                 let target = storage.as_mut_ptr().cast::<u8>()
@@ -1066,6 +1076,20 @@ mod imp {
         pub(crate) fn remove_file(&self, name: &str) -> io::Result<()> {
             let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE)?;
             real_file(&file, false, false)?;
+            delete(&file)
+        }
+
+        /// Handle-relative, no-replace move for files and directories.
+        pub(crate) fn rename_noreplace(&self, name: &str, target: &SafeDir, target_name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, 0)?;
+            let meta = file.metadata()?;
+            real_file(&file, meta.is_dir(), !meta.is_dir())?;
+            target.rename_with_replace(&file, target_name, false)
+        }
+
+        pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+            real_file(&file, true, false)?;
             delete(&file)
         }
 
@@ -1418,6 +1442,14 @@ mod imp {
         pub(crate) fn remove_file(&self, name: &str) -> io::Result<()> {
             check_name(name)?;
             std::fs::remove_file(self.path.join(name))
+        }
+
+        pub(crate) fn rename_noreplace(&self, _: &str, _: &SafeDir, _: &str) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "safe no-replace rename unavailable"))
+        }
+
+        pub(crate) fn remove_dir(&self, _: &str) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "safe directory removal unavailable"))
         }
 
         /// Modification time of entry `name` itself (`symlink_metadata`).
