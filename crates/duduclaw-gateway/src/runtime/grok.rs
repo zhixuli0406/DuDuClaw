@@ -178,12 +178,14 @@ pub fn resolve_user_home(duduclaw_home: &Path, env_home: Option<&str>) -> std::p
 /// `HOME` (Unix) + `USERPROFILE` (Windows) so a launchd/service/Docker parent
 /// env with a wrong or missing home can't misdirect `~/.grok` lookup, plus
 /// `GROK_HOME` forwarded verbatim when the operator set grok's own config-root
-/// override. Pure so the HOME injection is unit-testable without spawning.
+/// override. Cross-session memory is always disabled, including PTY retries.
+/// Pure so the HOME injection is unit-testable without spawning.
 pub fn build_home_env(user_home: &Path, grok_home_override: Option<&str>) -> Vec<(String, String)> {
     let home = user_home.to_string_lossy().to_string();
     let mut env = vec![
         ("HOME".to_string(), home.clone()),
         ("USERPROFILE".to_string(), home),
+        ("GROK_MEMORY".to_string(), "0".to_string()),
     ];
     if let Some(gh) = grok_home_override {
         let gh = gh.trim();
@@ -362,19 +364,13 @@ impl AgentRuntime for GrokRuntime {
         super::isolation_gate::require_integrated(super::isolation_gate::PendingRuntime::Grok)?;
         #[cfg(target_os = "linux")]
         if duduclaw_core::execution_gate::isolation_required() {
-            crate::explore_lane::refuse_unsupported_runtime("grok")?;
-            // RM-103 S3: the employee's native write/shell restrictions hold in
-            // protected mode too — refused before the isolated route.
-            super::protected_coarse_native_gate(context.capabilities.as_ref(), "grok", &context.agent_id)?;
-            let payload = checked_payload(context, prompt)?;
-            let out = crate::isolation_mcp::runtime::execute_native(
-                duduclaw_isolation::execution::RuntimeKind::Grok, payload.clone(), context).await?;
-            let stdout = std::str::from_utf8(&out).map_err(|_| "invalid isolated Grok output")?;
-            let content = salvage_pty_stdout(stdout, &[payload.clone()])?;
-            return Ok(RuntimeResponse { partial_timeout_secs: None,
-                input_tokens: crate::prompt_compression::estimate_tokens(&payload),
-                output_tokens: crate::prompt_compression::estimate_tokens(&content), content,
-                cache_read_tokens: 0, model_used: context.model.clone(), runtime_name: "grok".into() });
+            // TODO(211-P6): extend the protected grok-v1 adapter protocol with
+            // a ledgered UUID, memory disable and cleanup before reenabling.
+            // It currently receives only model/prompt, so dispatching here
+            // would bypass every retention control below. Never retry locally.
+            return Err(duduclaw_agent::mcp_spawn_gate::engine_local_spawn_gate_error(
+                "Grok 受保護模式尚未支援對話紀錄隔離，這次不啟動；請改用其他員工執行。",
+            ));
         }
         if crate::runtime_dispatch::in_utility_call() {
             return Err("Grok utility calls refused: no verified tool-free mode".into());
@@ -397,9 +393,17 @@ impl AgentRuntime for GrokRuntime {
         // Working directory: `agent_dir`, unless a caller overrode it (see the
         // `SPAWN_OVERRIDE` note further down). Resolved here because Grok
         // reads both its MCP config and the directory's `.mcp.json` from it.
-        let work_root: Option<std::path::PathBuf> =
-            super::resolve_spawn_work_dir(context.agent_dir.as_deref(), &context.agent_id);
+        let work_root = super::resolve_spawn_work_dir(context.agent_dir.as_deref(), &context.agent_id);
+        // Keep the existing authorization comparison on the caller's paths;
+        // canonicalizing /var to /private/var must not change its decision.
         let egress_args = egress_args(&context.home_dir, context.agent_dir.as_deref(), work_root.as_deref())?;
+        let cwd_overridden = work_root.is_some() && work_root != context.agent_dir;
+        let work_root = work_root
+            .map(Ok).unwrap_or_else(std::env::current_dir)
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| format!("cannot resolve Grok working directory: {e}"))?;
+        // Use the same physical cwd for session naming, primary and PTY retry.
+        let work_root = Some(work_root);
 
         // Third-party `.mcp.json` servers (2026-10-20, `third_party`): Grok
         // loads the working directory's `.mcp.json` by itself, so when it
@@ -481,6 +485,8 @@ impl AgentRuntime for GrokRuntime {
         // flags below keep the config as written.
         let sandbox_caps = sandbox_view.as_ref().or(caps);
         let mut args = egress_args;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        args.extend(session_files::privacy_args(&session_id)?);
 
         // Model — verified `-m, --model <MODEL>`.
         if !context.model.is_empty() {
@@ -549,12 +555,18 @@ impl AgentRuntime for GrokRuntime {
         // Environment integrity (headless-empty-output root cause): stamp the
         // user's REAL home so grok finds `~/.grok` credentials even under
         // launchd/Docker where the parent env's HOME is wrong/unset. Also forward
-        // `GROK_HOME` verbatim when the operator set it. Built once and reused by
+        // an absolute `GROK_HOME` when the operator set it. Built once and reused by
         // the PTY retry so both spawns look at the same credential root.
         let user_home = resolve_user_home(&context.home_dir, std::env::var("HOME").ok().as_deref());
         let grok_home_override = std::env::var("GROK_HOME").ok();
         third_party::refuse_global_sources(&user_home, grok_home_override.as_deref())?;
         let mut home_env = build_home_env(&user_home, grok_home_override.as_deref());
+        let cwd = work_root.as_deref().expect("physical cwd resolved above");
+        let grok_home = session_files::grok_home(&user_home, grok_home_override.as_deref(), cwd);
+        // An explicit absolute root prevents blank/relative ambient overrides
+        // from sending Grok and the ledger cleanup to different directories.
+        home_env.retain(|(key, _)| key != "GROK_HOME");
+        home_env.push(("GROK_HOME".into(), grok_home.to_str().ok_or("Grok home is not UTF-8")?.into()));
         // Folder-trust gate (2026-07-28, verified `grok inspect`: "Project
         // trusted: no"): the per-agent `.grok/config.toml` this runtime writes
         // only ACTIVATES once the folder is trusted — untrusted, the duduclaw
@@ -604,7 +616,6 @@ impl AgentRuntime for GrokRuntime {
         // otherwise the member would spawn with zero MCP tools and an
         // unresolvable sandbox profile name. Identity still travels
         // independently through the spawn env below.
-        let cwd_overridden = work_root.is_some() && work_root != context.agent_dir;
         if cwd_overridden {
             if let Some(ref root) = work_root {
                 // KNOWN LIMITATION, stated rather than discovered later: these
@@ -640,6 +651,10 @@ impl AgentRuntime for GrokRuntime {
                 }
             }
         }
+        let session = session_files::SessionGuard::begin(&context.home_dir, &grok_home, cwd, &session_id)?;
+        // Every result path finishes cleanup. Cancellation uses the guard's
+        // Drop path and keeps a ledger row for a later sweep.
+        let result = async {
         let (mut cmd, _run_identity) = self.prepare_run_command(
             &args, &home_env, &api_key, context, work_root.as_deref(), third_party_env.as_ref(),
         )?;
@@ -718,6 +733,7 @@ impl AgentRuntime for GrokRuntime {
             let retry_disabled =
                 crate::pty_runtime::is_pty_retry_disabled() || native_sandbox_active;
             if should_pty_retry_empty(true, true, is_auth, retry_disabled) {
+                session.prepare_retry()?;
                 match self
                     .pty_retry(
                         &args,
@@ -798,13 +814,14 @@ impl AgentRuntime for GrokRuntime {
             model_used: context.model.clone(),
             runtime_name: "grok".to_string(),
         })
+        }.await;
+        session.finish();
+        result
     }
 
     async fn is_available(&self) -> bool {
         if duduclaw_core::execution_gate::isolation_required() {
-            #[cfg(target_os = "linux")]
-            { return crate::isolation_mcp::runtime::available(duduclaw_isolation::execution::RuntimeKind::Grok).await; }
-            #[cfg(not(target_os = "linux"))]
+            // Keep discovery consistent with execute_prepared's retention gate.
             return false;
         }
         let mut cmd = tokio::process::Command::new(&self.grok_path);
@@ -1253,6 +1270,9 @@ impl GrokRuntime {
             .expect("profiles normalized to table above");
 
         let home = home_dir.to_string_lossy().to_string();
+        // TODO(211-P6): narrow the whole-home read_write grant with deny rules
+        // for run/native and Grok call parents, after P0 verifies whether Grok
+        // confines only tools or also its own session I/O (RM-211 §3.1.3).
         let mk = |base: &str| {
             let mut t = toml::map::Map::new();
             t.insert("extends".to_string(), toml::Value::String(base.to_string()));
@@ -1305,6 +1325,7 @@ impl GrokRuntime {
 }
 
 pub(crate) mod third_party;
+pub(crate) mod session_files;
 #[cfg(all(test, unix))]
 mod hooks_live_tests;
 
@@ -1327,6 +1348,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn grok_args_always_include_session_id_and_no_memory() {
+        // This preparation is unconditional: neither native_resume nor a
+        // NativeTurnRef is needed for retention and memory isolation.
+        let context = ctx("system", "fixture-model");
+        assert!(context.native.is_none());
+        let runtime = GrokRuntime { grok_path: "grok-fixture".into() };
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            let mut args = session_files::privacy_args(id).unwrap();
+            args.extend(["-p".into(), "fixture prompt".into()]);
+            let env = build_home_env(Path::new("/fixture"), Some("/fixture/grok"));
+            let command = runtime.prepare_command(&args, &env, "", &context, None, None);
+            let actual: Vec<_> = command.as_std().get_args().map(|a| a.to_str().unwrap()).collect();
+            assert_eq!(actual, ["-s", id.as_str(), "--no-memory", "--no-subagents", "-p", "fixture prompt"]);
+            assert!(command.as_std().get_envs().any(|(key, value)|
+                key == "GROK_MEMORY" && value == Some(std::ffi::OsStr::new("0"))));
+            // The retry receives these same args and env, not rebuilt values.
+            assert_eq!(session_files::privacy_args(id).unwrap(), args[..4]);
+        }
+        assert!(session_files::privacy_args("--resume").is_err());
+    }
 
     #[tokio::test]
     async fn local_backend_equivalence_grok() {

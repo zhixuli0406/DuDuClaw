@@ -549,6 +549,12 @@ mod imp {
             unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir).map_err(to_io)
         }
 
+        /// Remove one empty directory relative to this handle; never follow links.
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            check_name(name)?;
+            unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::RemoveDir).map_err(to_io)
+        }
+
         /// Move entry `name` of this directory (whatever it is; a symlink is
         /// moved, never followed) to `target_name` in `target`, both relative
         /// to the pinned descriptors, and never replace an existing entry:
@@ -1069,6 +1075,12 @@ mod imp {
             delete(&file)
         }
 
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+            real_file(&file, true, false)?;
+            delete(&file)
+        }
+
         /// Modification time of entry `name` itself (never followed).
         /// `Ok(None)` when absent. Opened attribute-only and sharing DELETE
         /// ([`Self::relative_metadata`]), so it never makes a concurrent
@@ -1418,6 +1430,10 @@ mod imp {
         pub(crate) fn remove_file(&self, name: &str) -> io::Result<()> {
             check_name(name)?;
             std::fs::remove_file(self.path.join(name))
+        }
+
+        pub(crate) fn remove_empty_dir(&self, _name: &str) -> io::Result<()> {
+            Err(refused("handle-relative directory removal unavailable"))
         }
 
         /// Modification time of entry `name` itself (`symlink_metadata`).
