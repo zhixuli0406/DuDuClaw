@@ -138,6 +138,7 @@ pub(crate) fn apply_agent_v168_keys(table: &mut toml::Table, params: &Value, is_
         ("team.enabled", "team", "enabled"),
         ("memory.decision_continuity", "memory", "decision_continuity"),
         ("runtime.minimal_context", "runtime", "minimal_context"),
+        ("runtime.native_resume", "runtime", "native_resume"),
     ] {
         if let Some(v) = bool_param(params, path)? {
             table_at_mut(table, &[section])?.insert(key.into(), toml::Value::Boolean(v));
@@ -375,7 +376,7 @@ pub(crate) fn agent_settings_json(raw: &toml::Table) -> Value {
         "heartbeat": pick(raw, "heartbeat", &["enabled", "interval_seconds", "cron", "cron_timezone", "max_concurrent_runs"]),
         "budget": pick(raw, "budget", &["monthly_limit_cents", "warn_threshold_percent", "hard_stop", "daily_cap_cents"]),
         "model": pick(raw, "model", &["preferred", "fallback", "api_mode", "account_pool", "utility", "effort", "effort_by_runtime"]),
-        "runtime": pick(raw, "runtime", &["provider", "fallback", "fallbacks", "minimal_context", "timeout_secs"]),
+        "runtime": pick(raw, "runtime", &["provider", "fallback", "fallbacks", "minimal_context", "native_resume", "timeout_secs"]),
         "fork": pick(raw, "fork", &["enabled"]),
         "team": team,
         "guardrails": pick(raw, "guardrails", &["enabled", "block_secrets", "block_injection_echo", "redact_pii", "deny_phrases"]),
