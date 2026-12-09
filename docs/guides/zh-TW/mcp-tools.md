@@ -695,3 +695,13 @@ ID 也可使用支援的 Google 檔案或資料夾網址。建立時省略 `pare
 「執行洩漏測試」位於既有去識別化設定頁（`/app/system/settings/advanced#redaction`），只對 Admin 顯示。填入員工、唯讀工具、KEY=VALUE 參數與選填文字，確認後完成密碼＋TOTP 驗證。`redaction.leak_test.run` 由 gateway 執行，開始前重驗目前 Admin 身分、拒絕並行測試，結果只回傳數量與布林檢查。勾選保留時，只保存 gateway 命名的 `.summary.json`，不保存原始請求。`duduclaw redaction leak-test` CLI 指令與待辦核准類型已移除。前置條件與涵蓋範圍見[實際模型請求驗證](../../features/zh-TW/55-data-sources.md#驗證實際模型請求)。
 
 這是 Dashboard RPC，不是 MCP 工具；員工 token 與會員 API 金鑰都無法呼叫。
+
+<a id="drive-document-text"></a>
+
+## 讀取雲端硬碟的 PDF 與 Office 文件
+
+`drive_read {file_id}` 可透過原生 Google 連線，擷取 PDF、Word（`.docx`）、PowerPoint（`.pptx`）及試算表（`.xlsx`、`.xls`、`.ods`）的文字。檔案大小必須可確認且不超過 20 MiB（20 × 1,024 × 1,024 位元組），下載時也會檢查實際大小。輸出最多 60,000 字；截斷時回傳 `truncated: true` 並附說明。隔離文件服務保留原有安全限制：30 秒、512 MiB 記憶體、PDF 最多 1,000 頁、壓縮檔展開上限及 128 KiB 的 UTF-8 擷取文字。超過服務限制會拒讀，不會把解析一半的結果當成完整內容回傳。
+
+二進位文件擷取目前需要 Linux 隔離文件服務。macOS、Windows，以及服務無法使用的 Linux 安裝會回傳說明，不會改在閘道行程中解析。這次變更的各平台執行結果尚未驗證。舊版直接傳入權杖的讀取介面與 Apps Script Bridge 不支援二進位擷取。格式不支援、服務無法使用或解析逾時，都不回傳文件文字。圖片與掃描文件不做 OCR。
+
+擷取文字視為不可信的工具結果。系統在截斷前檢查完整文字是否含注入指令、移除一次性驗證資訊，再沿用既有憑證遮蔽與已設定的工具結果去識別化流程。Google 原生文件匯出與文字檔維持原有行為；試算表匯出仍只涵蓋第一個工作表。
