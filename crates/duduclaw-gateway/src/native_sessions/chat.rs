@@ -71,7 +71,14 @@ pub(crate) async fn prepare(input: ChatTurn<'_>, sessions: &crate::session::Sess
                 turn.gateway_epoch = store.gateway_epoch().to_vec();
                 turn.session_key = store.session_key(input.session, &turn.generation).unwrap_or_default();
                 match store.load_for_resume(input.runtime.as_str(), input.agent_id, input.session, &turn.generation) {
-                    Ok(opened) => { turn.seal_valid = opened.is_some(); opened.map(|v| v.row) }
+                    Ok(mut opened) => {
+                        if let Some(opened) = opened.as_mut() {
+                            if let Some(id) = pending_assistant(&turn, sessions, &opened.row).await {
+                                if store.bind_assistant(opened, id).is_err() { turn.load_failure = Some(R::SealInvalid); }
+                            }
+                        }
+                        turn.seal_valid = opened.is_some(); opened.map(|v| v.row)
+                    }
                     Err(reason) => { turn.load_failure = Some(reason); None }
                 }
             }
@@ -84,6 +91,30 @@ pub(crate) async fn prepare(input: ChatTurn<'_>, sessions: &crate::session::Sess
     if history(&mut turn, sessions, row.as_ref()).await.is_err() { turn.history_valid = false; }
     turn.set_decision(eligibility(&turn, row.as_ref()));
     turn
+}
+
+/// A runtime result is not a delivered chat row. Bind its authenticated digest
+/// only to an exact, visible pair followed by this turn's sole new user row.
+/// Edited/guarded answers, failed delivery, notices and cancelled runs restart.
+pub(crate) async fn pending_assistant(turn: &NativeTurnRef,
+    sessions: &crate::session::SessionManager, row: &NativeThreadRow) -> Option<i64> {
+    if row.last_assistant_message_id != 0 || row.last_assistant_digest.len() != 32 { return None; }
+    let conn = sessions.acquire().await;
+    let (generation, summarized): (String, i64) = conn.query_row(
+        "SELECT created_at,summarized_through_turn FROM sessions WHERE id=?1", [&turn.session_id],
+        |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+    if generation != turn.generation || summarized != row.summarized_through_turn { return None; }
+    let mut stmt = conn.prepare("SELECT id,role,content,hidden,undone_at,notice_kind,delivery_pending
+        FROM session_messages WHERE session_id=?1 AND id>=?2 ORDER BY id LIMIT 4").ok()?;
+    let rows = stmt.query_map(rusqlite::params![turn.session_id, row.last_user_message_id], |r| Ok((
+        r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?,
+        r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, bool>(6)?,
+    ))).ok()?.collect::<Result<Vec<_>, _>>().ok()?;
+    if rows.len() != 3 || rows[0].0 != row.last_user_message_id || rows[0].1 != "user"
+        || rows[1].1 != "assistant" || rows[2].0 != turn.user_message_id || rows[2].1 != "user"
+        || rows.iter().any(|r| r.3 || r.4.is_some() || r.5.is_some() || r.6)
+        || digest(&rows[1].2) != row.last_assistant_digest { return None; }
+    Some(rows[1].0)
 }
 
 /// Inspect physical rows as well as visible history. Hidden failure notices,

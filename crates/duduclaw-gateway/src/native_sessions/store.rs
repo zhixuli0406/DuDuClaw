@@ -161,9 +161,27 @@ impl NativeSessionStore {
         row.gateway_epoch = self.key.epoch().to_vec();
         self.remove_key(&row.runtime, &row.agent_id, &row.session_key)?;
         let Some(archive) = pack(source, &row.runtime)? else { return Ok(SealOutcome::SkippedSizeCap); };
+        self.save_archive(row, &archive)
+    }
+
+    /// The runtime seals before chat delivery assigns an assistant row id.
+    /// Bind that id only after the chat layer verifies the exact persisted
+    /// user/assistant pair and digest. Re-authenticate all metadata in memory.
+    pub(crate) fn bind_assistant(&self, opened: &mut OpenedSession, assistant_id: i64) -> Result<(), String> {
+        self.check()?;
+        if opened.row.last_assistant_message_id != 0 || assistant_id <= opened.row.last_user_message_id
+            || opened.row.last_assistant_digest.len() != 32 { return Err("invalid native assistant anchor".into()); }
+        let mut row = opened.row.clone();
+        row.last_assistant_message_id = assistant_id;
+        self.save_archive(row.clone(), &opened.archive)?;
+        opened.row = row;
+        Ok(())
+    }
+
+    fn save_archive(&self, row: NativeThreadRow, archive: &[u8]) -> Result<SealOutcome, String> {
         // Store the tar archive with gzip; the size cap applies to its uncompressed contents.
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(archive.as_slice()).map_err(io_error)?;
+        encoder.write_all(archive).map_err(io_error)?;
         let compressed = Zeroizing::new(encoder.finish().map_err(io_error)?);
         if compressed.len() > MAX_ARCHIVE_BYTES { return Ok(SealOutcome::SkippedSizeCap); }
         let blob = self.key.seal(&row.aad()?, &compressed)?;

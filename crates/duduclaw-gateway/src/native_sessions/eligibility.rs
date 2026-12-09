@@ -180,9 +180,11 @@ impl NativeTurnRef {
         turn.exec_digest.extend(digest(account));
         let store = NativeSessionStore::open(&self.home).map_err(|_| R::SealInvalid)?;
         turn.gateway_epoch = store.gateway_epoch().to_vec();
-        let opened = store.load_for_resume(self.runtime.as_str(), &self.agent_id, &self.session_id, &self.generation)?;
+        let opened = match store.load_for_resume(self.runtime.as_str(), &self.agent_id, &self.session_id, &self.generation) {
+            Ok(opened) => { turn.load_failure = None; opened }
+            Err(reason) => { turn.load_failure = Some(reason); None }
+        };
         turn.seal_valid = opened.is_some();
-        turn.load_failure = None;
         let decision = eligibility(&turn, opened.as_ref().map(|v| &v.row));
         turn.finalized = decision.is_ok();
         turn.set_decision(decision);
