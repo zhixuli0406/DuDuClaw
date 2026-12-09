@@ -34,6 +34,7 @@ pub const JUDGE_PARSE_SHADOW_OUTCOMES: [&str; 5] = [
 pub struct MetricsRegistry {
     // Counters
     pub failover_total: AtomicU64,
+    pub failover_hops: [AtomicU64; 3],
 
     // Wiki RL Trust Feedback (review BLOCKER R4 m12 + R5 MUST-1).
     // `eviction_total` and `active_conversations` are read live from the
@@ -147,6 +148,7 @@ impl MetricsRegistry {
     fn new() -> Self {
         Self {
             failover_total: AtomicU64::new(0),
+            failover_hops: std::array::from_fn(|_| AtomicU64::new(0)),
             wiki_trust_signals_applied_total: AtomicU64::new(0),
             wiki_trust_signals_dropped_capped_total: AtomicU64::new(0),
             wiki_trust_signals_dropped_locked_total: AtomicU64::new(0),
@@ -395,8 +397,11 @@ impl MetricsRegistry {
     }
 
     /// Record a failover event.
-    pub fn record_failover(&self) {
-        self.failover_total.fetch_add(1, Ordering::Relaxed);
+    pub fn record_failover(&self, hop: u8) {
+        if let Some(counter) = hop.checked_sub(1).and_then(|index| self.failover_hops.get(index as usize)) {
+            self.failover_total.fetch_add(1, Ordering::Relaxed);
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Render all metrics in Prometheus text exposition format.
@@ -410,6 +415,13 @@ impl MetricsRegistry {
             "duduclaw_failover_total {}\n",
             self.failover_total.load(Ordering::Relaxed)
         ));
+
+        out.push_str("# HELP duduclaw_failover_hop_total Runtime fallback hops considered.\n");
+        out.push_str("# TYPE duduclaw_failover_hop_total counter\n");
+        for (index, count) in self.failover_hops.iter().enumerate() {
+            out.push_str(&format!("duduclaw_failover_hop_total{{hop=\"{}\"}} {}\n",
+                index + 1, count.load(Ordering::Relaxed)));
+        }
 
         // ── Wiki RL Trust Feedback (review BLOCKER R4 m12) ──────
         out.push_str(
@@ -790,6 +802,18 @@ pub fn render_fork_metrics_from(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failover_metrics_label_each_hop() {
+        let metrics = crate::metrics::MetricsRegistry::new();
+        for hop in [1, 2, 3] { metrics.record_failover(hop); }
+        let rendered = metrics.render().await;
+        assert!(rendered.contains("duduclaw_failover_total 3\n"));
+        for hop in [1, 2, 3] {
+            assert!(rendered.contains(&format!("duduclaw_failover_hop_total{{hop=\"{hop}\"}} 1\n")));
+        }
+    }
+
 
     #[test]
     fn fork_metrics_absent_store_is_empty() {

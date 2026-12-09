@@ -471,7 +471,7 @@ pub(crate) const MEMBER_KEY_CONVERSATION_HTTP_OPERATIONS: &[&str] = &[
 /// Contract membership is necessary, never sufficient: existing ACL and
 /// private-data gates still apply. Credential/step-up namespaces stay closed.
 pub(crate) fn member_key_method(method: &str) -> Option<MemberContractKind> {
-    let excluded = matches!(method, "users.change_password" | "users.change_email"
+    let excluded = matches!(method, "me.model_cap" | "users.change_password" | "users.change_email"
         | "me.google.write_connect_start" | "me.google.write_disconnect"
         | "me.google.disconnect" | "me.google.consents.set" | "me.google.chat_confirm"
         | "google.signin.get" | "google.signin.set"

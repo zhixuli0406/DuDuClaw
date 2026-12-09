@@ -436,9 +436,10 @@ pub(crate) async fn record_claude_runtime_success(home: &Path) {
 pub(crate) async fn run_claude_runtime_fallback<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
     req: AgentPrompt<'_, P>, error: &str,
 ) -> Option<Result<RuntimeResponse, RuntimeDispatchFailure>> {
-    let fallback = req.runtime_settings.map(|s| s.first_fallback())
-        .unwrap_or_else(|| req.agent_dir.and_then(crate::runtime_config::agent_runtime_fallback));
-    if !crate::failover::claude_runtime_fallback_eligible(error, fallback.as_ref()) {
+    let fallbacks = req.runtime_settings.map(|s| s.fallbacks.clone())
+        .unwrap_or_else(|| req.agent_dir.map(crate::runtime_config::load_runtime_settings)
+            .map(|settings| settings.fallbacks).unwrap_or_default());
+    if !crate::failover::claude_runtime_fallback_eligible(error, &fallbacks) {
         return None;
     }
     Some(CLAUDE_FALLBACK_SPAWN.scope((), run_agent_prompt_scoped(req, Some(error))).await)
@@ -554,6 +555,10 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
     // v1.84.0: a bare Claude alias saved on a prefixed non-Claude engine runs
     // with that engine's catalog default (warned once per agent) instead of
     // being refused; every other mismatch keeps the refusal below.
+    crate::model_tier::require(req.home_dir, crate::model_tier::agent(req.agent_dir, req.agent_id),
+        req.model, crate::model_tier::TierSite::Primary).and_then(|permit| permit.revalidate())
+        .map_err(|error| RuntimeDispatchFailure::preflight(Some(provider), req.model,
+            RuntimePreflightKind::Policy, error.into_error()))?;
     let runnable_model = crate::runtime_config::runnable_model(req.agent_id, req.model, provider);
     let model: &str = &runnable_model;
     crate::runtime_config::ensure_model_provider(model, provider).map_err(|error|
@@ -572,11 +577,15 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
             .and_then(|policy| crate::product_policy::require_substituted_catalog_model(policy, provider, model))
             .map_err(|error|RuntimeDispatchFailure::preflight(Some(provider),model,RuntimePreflightKind::Policy,error))?;
     }
+    crate::model_tier::require(req.home_dir,
+        crate::model_tier::agent(req.agent_dir, req.agent_id), model, crate::model_tier::TierSite::Primary)
+        .and_then(|permit| permit.revalidate()).map_err(|error| RuntimeDispatchFailure::preflight(
+            Some(provider), model, RuntimePreflightKind::Policy, error.into_error()))?;
     if in_utility_call() && !crate::runtime_config::utility_profile_supported(provider) {
         return Err(RuntimeDispatchFailure::preflight(Some(provider), model,
             RuntimePreflightKind::Config, crate::runtime_config::utility_profile_refusal(provider)));
     }
-    let fallback = if in_utility_call() { None } else { settings.first_fallback() };
+    let fallbacks = if in_utility_call() { &[][..] } else { settings.fallbacks.as_slice() };
 
     // Budget circuit breaker (cost *enforcement*, not just observation). Blocks
     // a new LLM call when the agent's rolling spend has hit its hard cap. Inert
@@ -642,7 +651,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
 
     // RFC-25 R1: route through the FailoverManager so provider health is tracked
     // (3 consecutive failures → cooldown) and a failing primary auto-falls back to
-    // the explicitly configured fallback (None means no extra runtime hop)
+    // the ordered configured fallbacks (an empty chain means no extra hop)
     // instead of the old one-shot `select().execute()` with no health memory.
     // Set by a producer that had to estimate this call's usage.
     let usage_estimated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -651,11 +660,11 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
             usage_estimated.clone(),
             RUNTIME_USAGE_REQUEST_TYPE.scope(req.request_type, async {
                 if let Some(error) = primary_error {
-                    failover(req.home_dir).after_claude_failure(&reg, fallback.as_ref(), req.prompt,
+                    failover(req.home_dir).after_claude_failure(&reg, fallbacks, req.prompt,
                         &ctx, &model_fallbacks, error).await
                 } else {
                     failover(req.home_dir).execute_with_failover_detailed(&reg, &provider,
-                        fallback.as_ref(), req.prompt, &ctx, &model_fallbacks).await
+                        fallbacks, req.prompt, &ctx, &model_fallbacks).await
                 }
             }),
         )
@@ -1348,6 +1357,17 @@ async fn dispatch_utility_prompt(
     } else {
         crate::product_policy::require_model(policy, &spec.model)?;
     }
+    let remote_permit = crate::model_tier::remote::authorize(home_dir, &spec.model).await
+        .map_err(|error| {
+            tracing::warn!(code = error.code(), agent = agent_id, "Gateway refused MCP utility model tier");
+            error.into_error()
+        })?;
+    let mut tier_permit = crate::model_tier::require(home_dir, agent_dir.map(|_| agent_id),
+        &spec.model, crate::model_tier::TierSite::Utility)
+        .map_err(|error| { tracing::warn!(code = error.code(), agent = agent_id, "Utility model tier refused"); error.into_error() })?;
+    if let Some(remote) = remote_permit { tier_permit.retain(remote); }
+    tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     #[cfg(test)]
     if utility_policy_tests::DENY_EXECUTION.try_with(|_| ()).is_ok() {
         return Err("test forbids utility execution".into());
@@ -1421,6 +1441,7 @@ async fn dispatch_utility_prompt(
             None => fut.await,
         }
     }
+    }).await
 }
 
 /// Hints identify operator-selected judge calls. Unsupported hinted providers

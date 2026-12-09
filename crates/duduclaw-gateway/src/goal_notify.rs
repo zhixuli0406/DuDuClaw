@@ -776,7 +776,8 @@ const TRAJECTORY_FEEDBACK_MAX_CHARS: usize = 300;
 /// before this feature existed.
 async fn build_needs_human_trajectory(home_dir: &Path, task: &TaskRow) -> Option<String> {
     if matches!(crate::pause_reason::PauseReason::from_stored(task.pause_reason.as_deref()),
-        crate::pause_reason::PauseReason::OperatorPaused | crate::pause_reason::PauseReason::AwaitingReply)
+        crate::pause_reason::PauseReason::OperatorPaused | crate::pause_reason::PauseReason::AwaitingReply
+            | crate::pause_reason::PauseReason::ModelTierExceeded)
     {
         return None;
     }

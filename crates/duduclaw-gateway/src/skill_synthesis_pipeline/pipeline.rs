@@ -536,9 +536,12 @@ async fn graduate_trajectories(
             };
             let llm_result: Result<String, String> =
                 if spec.provider == duduclaw_core::types::RuntimeType::Claude {
-                    call_direct_api(&api_key, &spec.model, system, &prompt, &[])
-                        .await
-                        .map(|resp| resp.text)
+                    match crate::model_tier::require(&config.home_dir, Some(&config.target_agent_id),
+                        &spec.model, crate::model_tier::TierSite::Utility) {
+                        Ok(permit) => permit.scope(call_direct_api(&api_key, &spec.model, system, &prompt, &[]))
+                            .await.map(|resp| resp.text),
+                        Err(error) => Err(error.into_error()),
+                    }
                 } else {
                     crate::runtime_dispatch::run_prepared_utility_prompt(
                         &config.home_dir,

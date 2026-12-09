@@ -6590,6 +6590,7 @@
   "goals.pauseReason.no_progress": "行き詰まり・進展なし",
   "goals.pauseReason.budget_exhausted": "回数・時間・費用の上限に到達",
   "goals.pauseReason.blocked_needs_decision": "あなたの判断待ち",
+  "goals.pauseReason.model_tier_exceeded": "モデルが利用可能な等級を超えています",
   "goals.pauseReason.infra": "システムの問題",
   "goals.pauseReason.restart": "再起動により一時停止",
   "goals.pauseReason.operator_paused": "管理者により一時停止",

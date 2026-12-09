@@ -42,12 +42,12 @@ use fallback_rule::{FallbackDecision,PrimaryFailure,classify_primary_failure};
 use crate::runtime::{RuntimeContext, RuntimeRegistry, RuntimeResponse, RuntimeType};
 
 /// Claude's caller keeps its existing stop handling when switching is refused.
-pub(crate) fn claude_runtime_fallback_eligible(error: &str, fallback: Option<&RuntimeType>) -> bool {
+pub(crate) fn claude_runtime_fallback_eligible(error: &str, fallbacks: &[RuntimeType]) -> bool {
     if error == crate::on_behalf_of::access::MAIN_TURN_REFUSAL { return false; }
-    fallback.is_some() && matches!(fallback_rule::apply_fallback_engine_limits(
+    !fallbacks.is_empty() && matches!(fallback_rule::apply_fallback_engine_limits(
         classify_primary_failure(PrimaryFailure::Error {
             error, autonomy_denied: crate::autonomous_runtime::was_denied(), kind: None,
-        }), fallback), FallbackDecision::Eligible(_))
+        }), fallbacks), FallbackDecision::Eligible(_))
 }
 
 /// Health status for a single provider/runtime.
@@ -155,7 +155,7 @@ impl FailoverManager {
     /// Execute a prompt with automatic failover.
     ///
     /// Tries primary runtime first. If it fails with a retryable error,
-    /// falls back to fallback_runtime. If that also fails, returns error.
+    /// tries up to three configured fallback runtimes in order.
     ///
     /// `model_fallbacks` is the agent's singular fallback followed by its plural chain
     /// (see [`crate::runtime_config::agent_model_fallbacks`]). It exists so the
@@ -172,23 +172,25 @@ impl FailoverManager {
         &self,
         registry: &RuntimeRegistry,
         primary: &RuntimeType,
-        fallback: Option<&RuntimeType>,
+        fallbacks: &[RuntimeType],
         prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext,
         model_fallbacks: &[String],
     ) -> Result<RuntimeResponse, String> {
-        self.execute_with_failover_detailed(registry,primary,fallback,prompt,context,model_fallbacks).await.map_err(|error|error.legacy_message())
+        self.execute_with_failover_detailed(registry,primary,fallbacks,prompt,context,model_fallbacks).await.map_err(|error|error.legacy_message())
     }
 
     /// Same execution/health lifecycle, retaining both attempted and skipped
     /// legs. The String API above never executes a second request.
     pub async fn execute_with_failover_detailed(
         &self, registry:&RuntimeRegistry, primary:&RuntimeType,
-        fallback:Option<&RuntimeType>, prompt:&(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized), context:&RuntimeContext,
+        fallbacks:&[RuntimeType], prompt:&(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized), context:&RuntimeContext,
         model_fallbacks:&[String],
     ) -> Result<RuntimeResponse,RuntimeDispatchFailure> {
         use RuntimeStepOutcome as Outcome;
         use RuntimeStepRole::Primary;
+        let fallbacks = bounded_chain(*primary, fallbacks);
+        let fallbacks = fallbacks.as_slice();
         let mut failure=RuntimeDispatchFailure::new(*primary,&context.model);
         let policy=crate::product_policy::load(&context.home_dir).map_err(|error|RuntimeDispatchFailure::preflight(Some(*primary),&context.model,RuntimePreflightKind::Policy,error))?;
         let primary_policy=(|| {
@@ -199,8 +201,13 @@ impl FailoverManager {
         })();
         if let Err(error)=primary_policy {
             return Err(RuntimeDispatchFailure::preflight(Some(*primary),&context.model,RuntimePreflightKind::Policy,error)
-                .skip_fallback(fallback,FallbackRefusal::Policy));
+                .skip_fallback(fallbacks,FallbackRefusal::Policy));
         }
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id),
+            &context.model, crate::model_tier::TierSite::Primary)
+            .map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
+                RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallbacks, FallbackRefusal::Policy))?;
         let primary_available={
             let mut health=self.health.write().await;
             health.entry(*primary).or_insert_with(||ProviderHealth::new(*primary)).check_cooldown()
@@ -216,9 +223,11 @@ impl FailoverManager {
             crate::on_behalf_of::access::check_main_runtime_attempt(*primary, context).await
                 .map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                     RuntimePreflightKind::Config, error))?;
-            let ((result, spawn_resource), recorded) = failure_kind::capture(
+            tier_permit.revalidate().map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
+                RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallbacks, FallbackRefusal::Policy))?;
+            let ((result, spawn_resource), recorded) = tier_permit.scope(failure_kind::capture(
                 crate::process_group::capture_spawn_failure(runtime.execute_prepared(&prompt.prompt_fragment(), context)),
-            ).await;
+            )).await;
             let result=match result {
                 Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,context).await,
                 Err(error) => Err(error),
@@ -238,11 +247,11 @@ impl FailoverManager {
                     if crate::entry_gate::background_refusal_code(&error).is_some()
                         || crate::credential_fingerprint::account_config_unavailable(&error) {
                         return Err(RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
-                            RuntimePreflightKind::Config, error).skip_fallback(fallback, FallbackRefusal::Policy));
+                            RuntimePreflightKind::Config, error).skip_fallback(fallbacks, FallbackRefusal::Policy));
                     }
                     if let Some(message) = crate::budget::budget_refusal_message(&error) {
                         return Err(RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
-                            RuntimePreflightKind::Budget, message.to_owned()).skip_fallback(fallback,FallbackRefusal::Budget));
+                            RuntimePreflightKind::Budget, message.to_owned()).skip_fallback(fallbacks,FallbackRefusal::Budget));
                     }
                     let decision=classify_primary_failure(PrimaryFailure::Error{
                         error:&error, autonomy_denied:crate::autonomous_runtime::was_denied(),
@@ -261,28 +270,30 @@ impl FailoverManager {
                         if trigger!=FallbackTrigger::EngineLocalConfig && trigger!=FallbackTrigger::PromptTooLarge) {
                         self.record_failure(primary).await;
                     }
-                    fallback_rule::apply_fallback_engine_limits(decision,fallback)
+                    decision
                 }
             }
         } else {
             failure.push(Primary,*primary,Some(&context.model),Outcome::NotRegistered);
             classify_primary_failure(PrimaryFailure::NotRegistered)
         };
-        self.run_fallback_leg(registry, primary, fallback, prompt, context, model_fallbacks,
+        self.run_fallback_chain(registry, primary, fallbacks, prompt, context, model_fallbacks,
             policy, failure, decision).await
     }
 
     /// Continue after the caller exhausted Claude's account rotation. Never run
     /// the primary again; preserve the same decision/health rules as layer 3.
     pub(crate) async fn after_claude_failure(
-        &self, registry: &RuntimeRegistry, fallback: Option<&RuntimeType>, prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
+        &self, registry: &RuntimeRegistry, fallbacks: &[RuntimeType], prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized),
         context: &RuntimeContext, model_fallbacks: &[String], error: &str,
     ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
         let primary = RuntimeType::Claude;
+        let fallbacks = bounded_chain(primary, fallbacks);
+        let fallbacks = fallbacks.as_slice();
         if crate::entry_gate::background_refusal_code(error).is_some()
             || crate::credential_fingerprint::account_config_unavailable(error) {
             return Err(RuntimeDispatchFailure::preflight(Some(primary), &context.model,
-                RuntimePreflightKind::Config, error.to_owned()).skip_fallback(fallback, FallbackRefusal::Policy));
+                RuntimePreflightKind::Config, error.to_owned()).skip_fallback(fallbacks, FallbackRefusal::Policy));
         }
         let mut failure = RuntimeDispatchFailure::new(primary, &context.model);
         let decision = classify_primary_failure(PrimaryFailure::Error {
@@ -299,120 +310,186 @@ impl FailoverManager {
         policy.require_runtime(primary.as_str())
             .and_then(|_| crate::product_policy::require_model(policy, &context.model))
             .map_err(|error| RuntimeDispatchFailure::preflight(Some(primary), &context.model,
-                RuntimePreflightKind::Policy, error).skip_fallback(fallback, FallbackRefusal::Policy))?;
-        self.run_fallback_leg(registry, &primary, fallback, prompt, context, model_fallbacks,
-            policy, failure, fallback_rule::apply_fallback_engine_limits(decision, fallback)).await
+                RuntimePreflightKind::Policy, error).skip_fallback(fallbacks, FallbackRefusal::Policy))?;
+        crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).and_then(|permit| permit.revalidate())
+            .map_err(|error| RuntimeDispatchFailure::preflight(Some(primary), &context.model,
+                RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallbacks, FallbackRefusal::Policy))?;
+        self.run_fallback_chain(registry, &primary, fallbacks, prompt, context, model_fallbacks,
+            policy, failure, decision).await
     }
 
-    /// Shared runtime-switch leg; every target executes its ordinary runtime
-    /// implementation, including its account selection and spawn gates.
+    /// Shared ordered runtime chain; every target uses its own model and gates.
     #[allow(clippy::too_many_arguments)]
-    async fn run_fallback_leg(
-        &self, registry: &RuntimeRegistry, primary: &RuntimeType, fallback: Option<&RuntimeType>,
+    async fn run_fallback_chain(
+        &self, registry: &RuntimeRegistry, primary: &RuntimeType, fallbacks: &[RuntimeType],
         prompt: &(impl duduclaw_core::prepared_prompt::PromptInput + ?Sized), context: &RuntimeContext, model_fallbacks: &[String],
         policy: crate::product_policy::ProductProfile, mut failure: RuntimeDispatchFailure,
         decision: FallbackDecision,
     ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
         use RuntimeStepOutcome as Outcome;
         use RuntimeStepRole::Fallback;
-        match decision {
-            FallbackDecision::Refused(reason)=>return Err(failure.skip_fallback(fallback,reason)),
-            FallbackDecision::Eligible(trigger)=>{
-                if trigger!=FallbackTrigger::Cooldown { crate::metrics::global_metrics().record_failover(); }
-                if let Some(fb)=fallback {
-                    info!(agent=%context.agent_id,from_runtime=?primary,to_runtime=?fb,trigger=?trigger,"Primary runtime failed — explicit runtime fallback is eligible");
+        let trigger = match fallback_rule::apply_fallback_engine_limits(decision, fallbacks) {
+            FallbackDecision::Refused(reason) => return Err(failure.skip_fallback(fallbacks, reason)),
+            FallbackDecision::Eligible(trigger) => trigger,
+        };
+        let discovered = crate::runtime_models::load_cache(&context.home_dir).await;
+        for (index, fb) in fallbacks.iter().take(3).enumerate() {
+            let hop = (index + 1) as u8;
+            crate::metrics::global_metrics().record_failover(hop);
+            info!(agent=%context.agent_id, from_runtime=?primary, to_runtime=?fb, hop, ?trigger,
+                "Trying configured runtime fallback");
+            if trigger == FallbackTrigger::PromptTooLarge
+                && crate::runtime::prompt_budget::runtime_has_single_argument_limit(*fb) {
+                failure.push(Fallback, *fb, None, Outcome::Skipped(FallbackRefusal::PromptTooLarge));
+                continue;
+            }
+            if let Err(error) = policy.require_runtime(fb.as_str()) {
+                failure.push(Fallback, *fb, None, Outcome::PolicyRefused(error));
+                continue;
+            }
+            let available = {
+                let mut health = self.health.write().await;
+                health.entry(*fb).or_insert_with(|| ProviderHealth::new(*fb)).check_cooldown()
+            };
+            if !available {
+                failure.push(Fallback, *fb, None, Outcome::Cooldown);
+                continue;
+            }
+            let Some(runtime) = registry.get(fb) else {
+                failure.push(Fallback, *fb, None, Outcome::NotRegistered);
+                continue;
+            };
+            let mut candidates = Vec::new();
+            for raw in model_fallbacks {
+                if let Some((model, source)) = resolve_fallback_model(fb, "", std::slice::from_ref(raw), discovered.as_ref()) {
+                    if source == "agent_fallbacks" { candidates.push((raw.clone(), model, source)); }
                 }
             }
-        }
-        let Some(fb)=fallback else { return Err(failure); };
-        if let Err(error)=policy.require_runtime(fb.as_str()) {
-            failure.push(Fallback,*fb,None,Outcome::PolicyRefused(error));return Err(failure);
-        }
-        let fb_available={
-            let mut health=self.health.write().await;
-            health.entry(*fb).or_insert_with(||ProviderHealth::new(*fb)).check_cooldown()
-        };
-        if !fb_available {failure.push(Fallback,*fb,None,Outcome::Cooldown);return Err(failure);}
-        let Some(runtime)=registry.get(fb) else {failure.push(Fallback,*fb,None,Outcome::NotRegistered);return Err(failure);};
-        let discovered = crate::runtime_models::load_cache(&context.home_dir).await;
-        let Some((fb_model,mut model_source))=resolve_fallback_model(fb,&context.model,model_fallbacks, discovered.as_ref()) else {
-            self.record_failure(fb).await;
-            failure.push(Fallback,*fb,None,Outcome::NoCompatibleModel);return Err(failure);
-        };
-        // The singular setting is first in the runtime candidate list. Tag it
-        // only when that candidate actually passed the family checks.
-        if model_source == "agent_fallbacks" {
-            if let Some(dir) = context.agent_dir.as_deref() {
-                let single = crate::runtime_dispatch::chat_fallback_model(dir);
-                if let Some(single) = single {
-                    let candidate = vec![single];
-                    if resolve_fallback_model(fb, "", &candidate, None)
+            if let Some((model, source)) = resolve_fallback_model(fb, &context.model, &[], discovered.as_ref()) {
+                candidates.push((model.clone(), model, source));
+            }
+            let mut selected = None;
+            let mut refused = None;
+            for (raw, model, source) in candidates {
+                if let Err(error) = require_fallback_model(policy, *fb, &model, source) {
+                    refused = Some((model, Outcome::PolicyRefused(error)));
+                    break;
+                }
+                // Keep both the qualified selector and the actual delivered model
+                // authorized; the retained permits are rechecked at hand-off.
+                let result = crate::model_tier::require(&context.home_dir,
+                    crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &raw,
+                    crate::model_tier::TierSite::FallbackHop(hop))
+                    .and_then(|selector_permit| {
+                        selector_permit.revalidate()?;
+                        let mut permit = crate::model_tier::require(&context.home_dir,
+                            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &model,
+                            crate::model_tier::TierSite::FallbackHop(hop))?;
+                        permit.retain(selector_permit);
+                        Ok(permit)
+                    });
+                match result {
+                    Ok(permit) => { selected = Some((model, source, permit)); break; }
+                    Err(error) => {
+                        let exceeded = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. });
+                        if !exceeded {
+                            failure.push(Fallback, *fb, Some(&model), Outcome::TierRefused(error.into_error()));
+                            return Err(failure);
+                        }
+                        refused = Some((model, Outcome::TierRefused(error.into_error())));
+                    }
+                }
+            }
+            let Some((fb_model, mut model_source, tier_permit)) = selected else {
+                if let Some((model, outcome)) = refused {
+                    failure.push(Fallback, *fb, Some(&model), outcome);
+                } else {
+                    self.record_failure(fb).await;
+                    failure.push(Fallback, *fb, None, Outcome::NoCompatibleModel);
+                }
+                continue;
+            };
+            if model_source == "agent_fallbacks" {
+                if let Some(single) = context.agent_dir.as_deref()
+                    .and_then(crate::runtime_dispatch::chat_fallback_model) {
+                    if resolve_fallback_model(fb, "", &[single], None)
                         .is_some_and(|(model, source)| source == "agent_fallbacks" && model == fb_model) {
                         model_source = "agent_fallback_model";
                     }
                 }
             }
-        }
-        // F5: catalog and discovered defaults are DuDuClaw substitutions, attributed
-        // to the fallback runtime's vendor; any other source keeps the v1.83.0 rule.
-        let fb_model_policy = require_fallback_model(policy, *fb, &fb_model, model_source);
-        if let Err(error)=fb_model_policy {
-            failure.push(Fallback,*fb,Some(&fb_model),Outcome::PolicyRefused(error));return Err(failure);
-        }
-        let family_known=crate::runtime_config::model_family(&context.model).is_some();
-        if !context.allow_cross_family_failover && (!family_known || !crate::runtime_config::same_model_family(&context.model,&fb_model)) {
-            failure.push(Fallback,*fb,Some(&fb_model),Outcome::CrossFamilyRefused);return Err(failure);
-        }
-        crate::budget::gate_before_spawn(&context.home_dir, context.agent_dir.as_deref(),
-            &context.agent_id, "runtime_fallback").await.map_err(|e|
-                RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
-                    RuntimePreflightKind::Budget, e.to_string()))?;
-        warn!(agent=%context.agent_id,from_runtime=?primary,to_runtime=?fb,from_model=%context.model,to_model=%fb_model,model_source,"Explicit runtime fallback — substituting a compatible model");
-        let mut fb_context=context.clone();fb_context.model=fb_model;
-        fb_context.effort = crate::runtime_dispatch::context_effort_for(context, *fb);
-        crate::on_behalf_of::access::check_main_runtime_attempt(*fb, &fb_context).await
-            .map_err(|error| RuntimeDispatchFailure::preflight(Some(*fb), &fb_context.model,
-                RuntimePreflightKind::Config, error))?;
-        #[cfg(test)] crate::model_call_probe::record("failover_execute");
-        let (result, spawn_resource) = crate::process_group::capture_spawn_failure(
-            runtime.execute_prepared(&prompt.prompt_fragment(), &fb_context),
-        ).await;
-        match {
-            match result {
-                Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,&fb_context).await,
+            let family_known = crate::runtime_config::model_family(&context.model).is_some();
+            if !context.allow_cross_family_failover
+                && (!family_known || !crate::runtime_config::same_model_family(&context.model, &fb_model)) {
+                failure.push(Fallback, *fb, Some(&fb_model), Outcome::CrossFamilyRefused);
+                continue;
+            }
+            if let Err(error) = crate::budget::gate_before_spawn(&context.home_dir, context.agent_dir.as_deref(),
+                &context.agent_id, "runtime_fallback").await {
+                failure.preflight = Some(RuntimePreflightFailure {
+                    kind: RuntimePreflightKind::Budget, error: error.to_string(),
+                });
+                failure.push(Fallback, *fb, Some(&fb_model), Outcome::Skipped(FallbackRefusal::Budget));
+                return Err(failure.skip_fallback(&fallbacks[index + 1..], FallbackRefusal::Budget));
+            }
+            warn!(agent=%context.agent_id, from_runtime=?primary, to_runtime=?fb, hop,
+                from_model=%context.model, to_model=%fb_model, model_source,
+                "Explicit runtime fallback — substituting a compatible model");
+            let mut fb_context = context.clone();
+            fb_context.model = fb_model;
+            fb_context.effort = crate::runtime_dispatch::context_effort_for(context, *fb);
+            if let Err(error) = crate::on_behalf_of::access::check_main_runtime_attempt(*fb, &fb_context).await {
+                failure.preflight = Some(RuntimePreflightFailure { kind: RuntimePreflightKind::Config, error });
+                failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::Skipped(FallbackRefusal::Policy));
+                return Err(failure.skip_fallback(&fallbacks[index + 1..], FallbackRefusal::Policy));
+            }
+            if let Err(error) = tier_permit.revalidate() {
+                let exceeded = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. });
+                failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::TierRefused(error.into_error()));
+                if !exceeded { return Err(failure); }
+                continue;
+            }
+            #[cfg(test)] crate::model_call_probe::record("failover_execute");
+            let (result, spawn_resource) = tier_permit.scope(crate::process_group::capture_spawn_failure(
+                runtime.execute_prepared(&prompt.prompt_fragment(), &fb_context),
+            )).await;
+            let result = match result {
+                Ok(response) => crate::runtime_dispatch::validate_runtime_response(response, &fb_context).await,
                 Err(error) => Err(error),
-            }
-        } {
-            Ok(response) if !response.content.trim().is_empty()=>{
-                self.record_success(fb).await;
-                record_successful_response(fb,&fb_context,&response);
-                Ok(response)
-            }
-            Ok(_)=>{
-                self.record_failure(fb).await;
-                failure.push(Fallback,*fb,Some(&fb_context.model),Outcome::Empty);Err(failure)
-            }
-            Err(error)=>{
-                if crate::entry_gate::background_refusal_code(&error).is_some() {
-                    return Err(RuntimeDispatchFailure::preflight(Some(*fb), &fb_context.model,
-                        RuntimePreflightKind::Config, error));
+            };
+            match result {
+                Ok(response) if !response.content.trim().is_empty() => {
+                    self.record_success(fb).await;
+                    record_successful_response(fb, &fb_context, &response);
+                    return Ok(response);
                 }
-                if let Some(message) = crate::budget::budget_refusal_message(&error) {
-                    return Err(RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
-                        RuntimePreflightKind::Budget, message.to_owned()));
+                Ok(_) => {
+                    self.record_failure(fb).await;
+                    failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::Empty);
                 }
-                if spawn_resource.is_some() {
+                Err(error) => {
+                    // Ordinary provider errors advance the chain. Global employee
+                    // refusals and native resource failures stop all further work.
+                    let stop = crate::entry_gate::background_refusal_code(&error).is_some()
+                        || crate::credential_fingerprint::account_config_unavailable(&error)
+                        || crate::budget::budget_refusal_message(&error).is_some()
+                        || crate::autonomous_runtime::was_denied()
+                        || error.starts_with("AUTONOMY_PAUSED:")
+                        || crate::work_outcome::is_work_result(&error)
+                        || error == crate::on_behalf_of::access::MAIN_TURN_REFUSAL
+                        || (duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&error)
+                            && !duduclaw_agent::mcp_spawn_gate::is_engine_local_spawn_gate_error(&error))
+                        || spawn_resource.is_some();
                     failure.spawn_resource = spawn_resource;
-                    failure.push(Fallback,*fb,Some(&fb_context.model),Outcome::ExecutionError(error));
-                    return Err(failure);
-                }
-                if crate::work_outcome::WorkOutcome::decode(&error).is_none()
-                    && !crate::autonomous_runtime::was_denied() && !error.starts_with("AUTONOMY_PAUSED:") {
+                    failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::ExecutionError(error));
+                    if stop { return Err(failure); }
                     self.record_failure(fb).await;
                 }
-                failure.push(Fallback,*fb,Some(&fb_context.model),Outcome::ExecutionError(error));Err(failure)
             }
         }
+        Err(failure)
     }
 
     pub(crate) async fn record_success(&self, runtime_type: &RuntimeType) {
@@ -435,6 +512,17 @@ impl FailoverManager {
     pub async fn health_summary(&self) -> Vec<ProviderHealth> {
         self.health.read().await.values().cloned().collect()
     }
+}
+
+fn bounded_chain(primary: RuntimeType, fallbacks: &[RuntimeType]) -> Vec<RuntimeType> {
+    let mut chain = Vec::new();
+    for runtime in fallbacks {
+        if *runtime != primary && !chain.contains(runtime) {
+            chain.push(*runtime);
+            if chain.len() == 3 { break; }
+        }
+    }
+    chain
 }
 
 fn require_fallback_model(
@@ -553,6 +641,13 @@ fn record_successful_response(runtime:&RuntimeType,context:&RuntimeContext,respo
 // ── Tests ───────────────────────────────────────────────────────
 
 #[cfg(test)]
+fn test_home() -> tempfile::TempDir {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    home
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -648,7 +743,7 @@ mod tests {
             let refused = if fallback_leg { RuntimeType::Claude } else { RuntimeType::Grok };
             runtimes.insert(refused, Box::new(WorkOutcomeRuntime(error.clone())));
             let registry = RuntimeRegistry::with_runtimes(runtimes);
-            let actual = mgr.execute_with_failover(&registry, &RuntimeType::Grok, Some(&RuntimeType::Claude),
+            let actual = mgr.execute_with_failover(&registry, &RuntimeType::Grok, &[RuntimeType::Claude],
                 "work", &stub_context(), &strings(&["claude-sonnet-4-6"])).await.unwrap_err();
             assert_eq!(actual, error);
             for health in mgr.health_summary().await {
@@ -658,7 +753,7 @@ mod tests {
             }
         }
         for text in [error.clone(), format!("All accounts exhausted. Last error: {error}")] {
-            assert!(!claude_runtime_fallback_eligible(&text, Some(&RuntimeType::Codex)));
+            assert!(!claude_runtime_fallback_eligible(&text, &[RuntimeType::Codex]));
         }
         assert!(FailoverManager::model_fallback_for("claude-sonnet-4-6", "claude-haiku-4-5", &error).is_none());
         assert!(crate::entry_gate::background_refusal_code(&format!("provider prose {error}")).is_none());
@@ -670,17 +765,17 @@ mod tests {
         assert_eq!(crate::entry_gate::background_refusal_code(error), None);
         assert_eq!(FailoverManager::model_fallback_for(
             "claude-sonnet-4-6", "claude-haiku-4-5", error), Some("claude-haiku-4-5"));
-        assert!(claude_runtime_fallback_eligible(error, Some(&RuntimeType::Codex)));
+        assert!(claude_runtime_fallback_eligible(error, &[RuntimeType::Codex]));
         let mgr = FailoverManager::new(300);
         let mut runtimes: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
         runtimes.insert(RuntimeType::Grok, Box::new(WorkOutcomeRuntime(error.into())));
         runtimes.insert(RuntimeType::Claude, Box::new(StubRuntime { content: "fallback ran" }));
         let registry = RuntimeRegistry::with_runtimes(runtimes);
-        let home = tempfile::tempdir().unwrap();
+        let home = test_home();
         let mut context = stub_context();
         context.home_dir = home.path().to_path_buf();
         let response = mgr.execute_with_failover(&registry, &RuntimeType::Grok,
-            Some(&RuntimeType::Claude), "work", &context, &strings(&["claude-sonnet-4-6"]))
+            &[RuntimeType::Claude], "work", &context, &strings(&["claude-sonnet-4-6"]))
             .await.unwrap();
         assert_eq!(response.content, "fallback ran");
         let primary = mgr.health_summary().await.into_iter()
@@ -701,7 +796,7 @@ mod tests {
             runtimes.insert(RuntimeType::Claude, Box::new(WorkOutcomeRuntime(outcome.encode())));
             let registry = RuntimeRegistry::with_runtimes(runtimes);
             for _ in 0..3 {
-                let error = mgr.execute_with_failover(&registry, &RuntimeType::Grok, Some(&RuntimeType::Claude),
+                let error = mgr.execute_with_failover(&registry, &RuntimeType::Grok, &[RuntimeType::Claude],
                     "task", &stub_context(), &strings(&["claude-sonnet-4-6"])).await.unwrap_err();
                 assert!(error.contains(&outcome.encode()));
             }
@@ -727,7 +822,7 @@ mod tests {
         runtimes.insert(RuntimeType::Grok, Box::new(WorkOutcomeRuntime("connection timed out".into())));
         runtimes.insert(RuntimeType::Claude, Box::new(StubRuntime { content:"recovered" }));
         let registry = RuntimeRegistry::with_runtimes(runtimes);
-        let response = mgr.execute_with_failover(&registry, &RuntimeType::Grok, Some(&RuntimeType::Claude),
+        let response = mgr.execute_with_failover(&registry, &RuntimeType::Grok, &[RuntimeType::Claude],
             "task", &stub_context(), &strings(&["claude-sonnet-4-6"])).await.unwrap();
         assert_eq!(response.content, "recovered");
         let primary = mgr.health_summary().await.into_iter()
@@ -740,9 +835,10 @@ mod tests {
         runtimes.insert(RuntimeType::Grok, Box::new(WorkOutcomeRuntime(run_limit.clone())));
         runtimes.insert(RuntimeType::Claude, Box::new(StubRuntime { content:"must not answer" }));
         let registry = RuntimeRegistry::with_runtimes(runtimes);
-        let failure = mgr.execute_with_failover_detailed(&registry, &RuntimeType::Grok, Some(&RuntimeType::Claude),
+        let failure = mgr.execute_with_failover_detailed(&registry, &RuntimeType::Grok, &[RuntimeType::Claude],
             "task", &stub_context(), &strings(&["claude-sonnet-4-6"])).await.unwrap_err();
-        assert_eq!(failure.steps.len(), 1);
+        assert_eq!(failure.steps.len(), 2);
+        assert!(matches!(failure.steps[1].outcome, RuntimeStepOutcome::Skipped(_)));
         assert_eq!(failure.fallback_skipped, Some(FallbackSkip { runtime: RuntimeType::Claude,
             reason: FallbackRefusal::WorkLimit(WorkLimitKind::TimeoutTotal) }));
         assert_eq!(failure.legacy_message(), run_limit);
@@ -787,7 +883,7 @@ mod tests {
             ..stub_context()
         };
         let res = FailoverManager::new(300)
-            .execute_with_failover(&reg, &RuntimeType::Grok, Some(&RuntimeType::Claude), "代號是什麼？", &ctx, &[])
+            .execute_with_failover(&reg, &RuntimeType::Grok, &[RuntimeType::Claude], "代號是什麼？", &ctx, &[])
             .await
             .expect("fallback answers");
         assert_eq!(res.content, "代號是藍鯨");
@@ -798,12 +894,16 @@ mod tests {
     }
 
     fn stub_context() -> RuntimeContext {
+        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let home = HOME.get_or_init(|| {
+            test_home()
+        });
         RuntimeContext {
             agent_dir: None,
             system_prompt: String::new(),
             model: "grok-4.1-fast".to_string(),
             max_tokens: 1024,
-            home_dir: std::path::PathBuf::from("/tmp"),
+            home_dir: home.path().to_path_buf(),
             agent_id: "test".to_string(),
             preferred_provider: None,
             conversation_history: vec![],
@@ -842,7 +942,7 @@ mod tests {
             .execute_with_failover(
                 &reg,
                 &RuntimeType::Grok,
-                Some(&RuntimeType::Claude),
+                &[RuntimeType::Claude],
                 "hi",
                 &stub_context(),
                 &[],
@@ -860,7 +960,7 @@ mod tests {
             .execute_with_failover(
                 &reg,
                 &RuntimeType::Grok,
-                Some(&RuntimeType::Claude),
+                &[RuntimeType::Claude],
                 "hi",
                 &stub_context(),
                 &[],
@@ -881,7 +981,7 @@ mod tests {
             .execute_with_failover(
                 &reg,
                 &RuntimeType::Grok,
-                Some(&RuntimeType::Claude),
+                &[RuntimeType::Claude],
                 "hi",
                 &stub_context(),
                 &[],
@@ -926,7 +1026,7 @@ mod tests {
             .execute_with_failover(
                 &reg,
                 &RuntimeType::Grok,
-                Some(&RuntimeType::Claude),
+                &[RuntimeType::Claude],
                 "hi",
                 &stub_context(),
                 &[],
@@ -949,7 +1049,7 @@ mod tests {
         let mgr = FailoverManager::new(300);
         let reg = RuntimeRegistry::with_runtimes(HashMap::new());
         let err = mgr
-            .execute_with_failover(&reg, &RuntimeType::Grok, None, "hi", &stub_context(), &[])
+            .execute_with_failover(&reg, &RuntimeType::Grok, &[], "hi", &stub_context(), &[])
             .await
             .expect_err("no primary registered and no fallback configured ⇒ error, not a panic");
         assert!(err.contains("unavailable"), "got: {err}");
@@ -1120,7 +1220,7 @@ mod tests {
         let reg = RuntimeRegistry::with_runtimes(map);
         let ctx = RuntimeContext { model: "opus".into(), ..stub_context() };
         let res = FailoverManager::new(300)
-            .execute_with_failover(&reg, &RuntimeType::Codex, Some(&RuntimeType::Grok), "hi", &ctx, &[])
+            .execute_with_failover(&reg, &RuntimeType::Codex, &[RuntimeType::Grok], "hi", &ctx, &[])
             .await
             .expect("grok answers");
         assert_eq!(res.model_used, RuntimeType::Grok.spec().fallback_models[0].0);
@@ -1180,7 +1280,7 @@ mod tests {
             ("unknown-house-model", "", RuntimeType::Grok.spec().fallback_models[0].0, "catalog_default"),
         ] {
             log.0.lock().unwrap().clear();
-            let home = tempfile::tempdir().unwrap();
+            let home = test_home();
             let dir = home.path().join("agents/worker");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("agent.toml"), format!(
@@ -1206,7 +1306,7 @@ mod tests {
     #[tokio::test]
     async fn fallback_hop_uses_target_runtime_effort() {
         use duduclaw_core::effort::Effort;
-        let home = tempfile::tempdir().unwrap();
+        let home = test_home();
         let calls: crate::runtime_dispatch::testing::RecordedFallback = Default::default();
         let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
         map.insert(RuntimeType::Codex, Box::new(crate::runtime_dispatch::testing::RecordingCodex(calls.clone())));
@@ -1219,7 +1319,7 @@ mod tests {
             context.default_effort = Some(Effort::Low);
             context.explicit_effort = explicit;
             context.effort_by_runtime.insert(RuntimeType::Codex, Effort::High);
-            FailoverManager::new(300).after_claude_failure(&registry, Some(&RuntimeType::Codex),
+            FailoverManager::new(300).after_claude_failure(&registry, &[RuntimeType::Codex],
                 "hi", &context, &strings(&["gpt-5.4"]), "network timeout").await.unwrap();
             assert_eq!(calls.lock().unwrap().last().unwrap().effort, Some(expected));
         }
@@ -1260,7 +1360,7 @@ mod tests {
             .execute_with_failover(
                 &cross_family_registry(),
                 &RuntimeType::Codex,
-                Some(&RuntimeType::Claude),
+                &[RuntimeType::Claude],
                 "hi",
                 &ctx,
                 &strings(&["anthropic/claude-sonnet-4-6"]),
@@ -1294,7 +1394,7 @@ mod tests {
                 // Primary is not registered ⇒ falls through to the fallback,
                 // which resolves a claude-family model for a claude runtime.
                 &RuntimeType::Codex,
-                Some(&RuntimeType::Claude),
+                &[RuntimeType::Claude],
                 "hi",
                 &ctx,
                 &strings(&["anthropic/claude-sonnet-4-6"]),
@@ -1317,7 +1417,7 @@ mod tests {
             .execute_with_failover(
                 &cross_family_registry(),
                 &RuntimeType::Codex,
-                Some(&RuntimeType::Claude),
+                &[RuntimeType::Claude],
                 "hi",
                 &codex_context(), // allow_cross_family_failover: true
                 &strings(&["anthropic/claude-sonnet-4-6"]),
@@ -1340,7 +1440,7 @@ mod tests {
             .execute_with_failover(
                 &reg,
                 &RuntimeType::Codex,
-                Some(&RuntimeType::Claude),
+                &[RuntimeType::Claude],
                 "hi",
                 &codex_context(),
                 &strings(&["anthropic/claude-sonnet-4-6"]),
@@ -1367,7 +1467,7 @@ mod tests {
             .execute_with_failover(
                 &reg,
                 &RuntimeType::Codex,
-                Some(&RuntimeType::Kiro),
+                &[RuntimeType::Kiro],
                 "hi",
                 &ctx,
                 &[],
@@ -1415,7 +1515,7 @@ mod tests {
 
     #[tokio::test]
     async fn autonomy_refusal_never_puts_a_runtime_into_cooldown() {
-        let home = tempfile::tempdir().unwrap();
+        let home = test_home();
         let dir = home.path().join("agents/alice");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("agent.toml"), "[agent]\nname = \"alice\"\nstatus = \"active\"\n").unwrap();
@@ -1436,7 +1536,7 @@ mod tests {
                 mgr.execute_with_failover(
                     &reg,
                     &RuntimeType::Grok,
-                    Some(&RuntimeType::Claude),
+                    &[RuntimeType::Claude],
                     "hi",
                     &ctx,
                     &[],
@@ -1464,7 +1564,7 @@ mod tests {
                 mgr.execute_with_failover(
                     &reg,
                     &RuntimeType::Grok,
-                    Some(&RuntimeType::Claude),
+                    &[RuntimeType::Claude],
                     "hi",
                     &ctx,
                     &[],
@@ -1487,6 +1587,10 @@ mod tests {
 #[cfg(test)]
 #[path="failover/routing_failure_tests.rs"]
 mod routing_failure_tests;
+
+#[cfg(test)]
+#[path="failover/chain_tests.rs"]
+mod chain_tests;
 
 #[cfg(test)]
 mod work_limit_tests {

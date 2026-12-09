@@ -148,6 +148,10 @@ pub(super) async fn spawn_claude_cli_with_env(
         return Err(no_employee_spawn_refusal());
     }
 
+    let tier_agent = work_dir.and_then(|dir| dir.file_name()).and_then(|id| id.to_str());
+    let tier_permit = crate::model_tier::require(home_dir, tier_agent, model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     let protected = duduclaw_core::execution_gate::isolation_required();
     if protected {
         if !env_vars.is_empty() || claude_session_id.is_some() || effort.is_some() {
@@ -1265,6 +1269,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     }
     return Ok(result_text);
     }
+    }).await
 }
 
 #[cfg(all(test, unix))]

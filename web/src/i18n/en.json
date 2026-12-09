@@ -6590,6 +6590,7 @@
   "goals.pauseReason.no_progress": "Stuck, no progress",
   "goals.pauseReason.budget_exhausted": "Rounds, time or cost limit reached",
   "goals.pauseReason.blocked_needs_decision": "Waiting on your decision",
+  "goals.pauseReason.model_tier_exceeded": "Model exceeds the permitted tier",
   "goals.pauseReason.infra": "System problem",
   "goals.pauseReason.restart": "Paused after a restart",
   "goals.pauseReason.operator_paused": "Paused by an operator",

@@ -13,6 +13,9 @@ pub enum RuntimeStepOutcome {
     NotRegistered,
     Cooldown,
     PolicyRefused(String),
+    TierRefused(String),
+    VendorBudgetRefused,
+    Skipped(super::fallback_rule::FallbackRefusal),
     NoCompatibleModel,
     CrossFamilyRefused,
 }
@@ -75,10 +78,15 @@ impl RuntimeDispatchFailure {
     /// Record that the configured `fallback` was not used for `reason`.
     pub(crate) fn skip_fallback(
         mut self,
-        fallback: Option<&RuntimeType>,
+        fallbacks: &[RuntimeType],
         reason: super::fallback_rule::FallbackRefusal,
     ) -> Self {
-        self.fallback_skipped = fallback.map(|runtime| FallbackSkip { runtime: *runtime, reason });
+        if self.fallback_skipped.is_none() {
+            self.fallback_skipped = fallbacks.first().map(|runtime| FallbackSkip { runtime: *runtime, reason });
+        }
+        for runtime in fallbacks.iter().take(3) {
+            self.push(RuntimeStepRole::Fallback, *runtime, None, RuntimeStepOutcome::Skipped(reason));
+        }
         self
     }
     pub(crate) fn preflight(
@@ -103,7 +111,7 @@ impl RuntimeDispatchFailure {
         model: Option<&str>,
         outcome: RuntimeStepOutcome,
     ) {
-        debug_assert!(self.steps.len() < 2);
+        debug_assert!(self.steps.len() < 4);
         self.steps.push(RuntimeStep {
             role,
             runtime,
@@ -115,16 +123,20 @@ impl RuntimeDispatchFailure {
     /// every secondary route. Typed callers retain all primary/fallback data.
     pub(crate) fn legacy_message(&self) -> String {
         if let Some(preflight) = &self.preflight {
-            if preflight.error == crate::on_behalf_of::access::MAIN_TURN_REFUSAL { return preflight.error.clone(); }
+            if preflight.error == crate::on_behalf_of::access::MAIN_TURN_REFUSAL
+                || crate::entry_gate::background_refusal_code(&preflight.error).is_some() { return preflight.error.clone(); }
             if preflight.kind == RuntimePreflightKind::Budget {
                 return format!("{}{}", crate::budget::BUDGET_REFUSAL_PREFIX, preflight.error);
             }
         }
         self.steps
             .iter()
+            .rev()
             .find_map(|step| match &step.outcome {
+                RuntimeStepOutcome::PolicyRefused(error) | RuntimeStepOutcome::TierRefused(error) if crate::entry_gate::background_refusal_code(error).is_some() => Some(error.clone()),
                 RuntimeStepOutcome::ExecutionError(error)
-                    if error == crate::on_behalf_of::access::MAIN_TURN_REFUSAL
+                    if crate::entry_gate::background_refusal_code(error).is_some()
+                        || error == crate::on_behalf_of::access::MAIN_TURN_REFUSAL
                         || crate::work_outcome::is_work_result(error)
                         || duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(error)
                         || crate::budget::budget_refusal_message(error).is_some()
@@ -138,7 +150,7 @@ impl RuntimeDispatchFailure {
     }
     /// Bounded metadata only: never echo a provider response/token/request.
     pub(crate) fn audit_steps(&self) -> serde_json::Value {
-        serde_json::Value::Array(self.steps.iter().take(2).map(|s|serde_json::json!({
+        serde_json::Value::Array(self.steps.iter().take(4).map(|s|serde_json::json!({
             "role":match s.role {RuntimeStepRole::Primary=>"primary",RuntimeStepRole::Fallback=>"explicit_fallback"},
             "runtime":s.runtime.as_str(),"model":s.model.as_deref().map(|m|duduclaw_core::truncate_chars(m,160)),
             "outcome":s.outcome.token(),
@@ -153,6 +165,9 @@ impl RuntimeStepOutcome {
             Self::NotRegistered => "not_registered",
             Self::Cooldown => "cooldown",
             Self::PolicyRefused(_) => "policy_refused",
+            Self::TierRefused(_) => "tier_refused",
+            Self::VendorBudgetRefused => "vendor_budget_refused",
+            Self::Skipped(_) => "skipped",
             Self::NoCompatibleModel => "no_compatible_model",
             Self::CrossFamilyRefused => "cross_family_refused",
         }
@@ -188,6 +203,9 @@ impl std::fmt::Display for RuntimeDispatchFailure {
                 RuntimeStepOutcome::NotRegistered => write!(f, "unavailable (not registered)")?,
                 RuntimeStepOutcome::Cooldown => write!(f, "unavailable (cooldown)")?,
                 RuntimeStepOutcome::PolicyRefused(error) => write!(f, "policy refused: {error}")?,
+                RuntimeStepOutcome::TierRefused(error) => write!(f, "tier refused: {error}")?,
+                RuntimeStepOutcome::VendorBudgetRefused => write!(f, "vendor budget refused")?,
+                RuntimeStepOutcome::Skipped(reason) => write!(f, "skipped: {}", reason.token())?,
                 RuntimeStepOutcome::NoCompatibleModel => {
                     write!(f, "no model configured for fallback runtime")?
                 }

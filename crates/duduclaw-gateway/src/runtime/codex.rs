@@ -1768,6 +1768,12 @@ impl AgentRuntime for CodexRuntime {
         let mut resolved_context = context.clone();
         resolved_context.effort = model_effort(context).await;
         let context = &resolved_context;
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         // Check unmanaged layers before preparing files or collecting output.
         require_mcp_isolation()?;
         #[cfg(not(target_os = "linux"))]
@@ -2037,6 +2043,7 @@ impl AgentRuntime for CodexRuntime {
         refuse_project_trust_override(&cmd, owned_config.as_deref())?;
 
         execute_codex_command_with_input(&mut cmd, context, Some(augmented_prompt.as_bytes()), Some(&work_root)).await
+        }).await
     }
 
     async fn is_available(&self) -> bool {
