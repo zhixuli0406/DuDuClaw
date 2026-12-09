@@ -119,6 +119,8 @@ const SYNC_OUTCOME_MESSAGE: Record<SyncOutcome, string> = {
   unchanged: 'license.sync.outcome.unchanged',
   revoked: 'license.sync.outcome.revoked',
   pending_rebind: 'license.sync.outcome.pendingRebind',
+  binding_invalid: 'license.sync.outcome.bindingInvalid',
+  rebind_requested: 'license.sync.rebind.unresolved',
   no_license: 'license.sync.outcome.noLicense',
   unreadable_license_file: 'license.sync.outcome.unreadableLicenseFile',
   offline: 'license.sync.outcome.offline',
@@ -126,11 +128,25 @@ const SYNC_OUTCOME_MESSAGE: Record<SyncOutcome, string> = {
   busy: 'license.sync.outcome.busy',
 };
 
+const REBIND_MESSAGE: Record<NonNullable<LicenseSyncResult['sync']['state']>, string> = {
+  pending: 'license.sync.rebind.pending',
+  pending_manufacturer: 'license.sync.rebind.pendingManufacturer',
+  rejected: 'license.sync.rebind.closed',
+  expired: 'license.sync.rebind.closed',
+  closed: 'license.sync.rebind.closed',
+  rate_limited: 'license.sync.rebind.rateLimited',
+  nfr_reissue_required: 'license.sync.rebind.nfrReissueRequired',
+  unavailable: 'license.sync.rebind.unresolved',
+  unresolved: 'license.sync.rebind.unresolved',
+};
+
 const SYNC_OUTCOME_TEXT: Record<SyncOutcome, string> = {
   updated: 'text-success',
   unchanged: 'text-success',
   revoked: 'text-destructive',
   pending_rebind: 'text-warning',
+  binding_invalid: 'text-warning',
+  rebind_requested: 'text-warning',
   no_license: 'text-muted-foreground',
   unreadable_license_file: 'text-warning',
   offline: 'text-warning',
@@ -269,7 +285,9 @@ export function LicensePage() {
       {syncResult && SYNC_OUTCOME_MESSAGE[syncResult.outcome] && (
         <p role="status" className={cn('text-sm', SYNC_OUTCOME_TEXT[syncResult.outcome])}>
           {intl.formatMessage(
-            { id: SYNC_OUTCOME_MESSAGE[syncResult.outcome] },
+            { id: syncResult.outcome === 'rebind_requested'
+              ? REBIND_MESSAGE[syncResult.state ?? 'unresolved'] ?? REBIND_MESSAGE.unresolved
+              : SYNC_OUTCOME_MESSAGE[syncResult.outcome] },
             { seconds: syncResult.retry_after_secs ?? 30 },
           )}
         </p>

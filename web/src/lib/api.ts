@@ -2770,6 +2770,8 @@ export interface LicenseSnapshot {
   fingerprint_strength?: 'hardware' | 'instance' | 'weak' | null;
   /** Admin-only validation failure reason; absent for a healthy or unlicensed host. */
   validation_warning?: string | null;
+  rebind_state?: LicenseRebindState | null;
+  binding_migration?: 'migrated' | 'pending_auto' | 'needs_approval' | null;
   /**
    * NFR (Not-For-Resale) internal-test license. Renders a badge that
    * must remain visible as the anti-resale watermark.
@@ -2790,6 +2792,11 @@ export interface LicenseSnapshot {
   avatars_exempt?: number | null;
 }
 
+/** Display-only hints from the issuer; never a grant of license permissions. */
+export type LicenseRebindState =
+  | 'pending' | 'pending_manufacturer' | 'rejected' | 'expired' | 'rate_limited'
+  | 'nfr_reissue_required' | 'closed' | 'unavailable' | 'unresolved';
+
 /** Result of `license.sync`: the refreshed snapshot plus what happened. */
 export interface LicenseSyncResult extends LicenseSnapshot {
   sync: {
@@ -2798,6 +2805,8 @@ export interface LicenseSyncResult extends LicenseSnapshot {
       | 'unchanged'
       | 'revoked'
       | 'pending_rebind'
+      | 'binding_invalid'
+      | 'rebind_requested'
       | 'no_license'
       | 'unreadable_license_file'
       | 'offline'
@@ -2807,6 +2816,7 @@ export interface LicenseSyncResult extends LicenseSnapshot {
     message: string;
     reason?: string;
     retry_after_secs?: number;
+    state?: LicenseRebindState;
   };
   /** The plan now resolves a different edition than the one the service booted with. */
   restart_recommended: boolean;

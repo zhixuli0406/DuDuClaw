@@ -352,9 +352,11 @@ const FLIGHT_WAIT: StdDuration = StdDuration::from_secs(75);
 /// Who is asking for a sync. Both kinds share one flight and one spacing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncCaller {
-    /// Dashboard `license.sync` or the change probe: inside the spacing
-    /// window the answer is `Busy` (no vendor call).
+    /// Dashboard `license.sync`: inside the spacing window the answer is
+    /// `Busy` (no vendor call).
     OnDemand,
+    /// Revision probes never initiate recovery requests.
+    Probe,
     /// The phone-home loop: inside the spacing window the sync that just
     /// ran (a refresh) counts as this cycle's; the loop then re-computes its
     /// next sleep from the stored `last_phone_home`.
@@ -554,6 +556,84 @@ async fn lock_and_read(ops: &StoreOps, path: PathBuf) -> Result<(storage::Locked
     }).await
 }
 
+/// Display-only hints. Unsigned warnings never participate in authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebindState {
+    Pending,
+    PendingManufacturer,
+    Rejected,
+    Expired,
+    RateLimited,
+    NfrReissueRequired,
+    Closed,
+    Unavailable,
+    Unresolved,
+}
+
+impl RebindState {
+    fn pending(nfr: bool) -> Self {
+        if nfr { Self::PendingManufacturer } else { Self::Pending }
+    }
+
+    fn from_warnings(body: &serde_json::Value, nfr: bool) -> Self {
+        let Some(warnings) = body.get("warnings").and_then(|v| v.as_array()) else {
+            return Self::Unresolved;
+        };
+        let mut result = None;
+        for warning in warnings {
+            let state = match warning.as_str() {
+                Some("rebind_pending") => Self::pending(nfr),
+                Some("rebind_closed") => Self::Closed,
+                Some("rebind_rate_limited") => Self::RateLimited,
+                Some("nfr_reissue_required") => Self::NfrReissueRequired,
+                Some("rebind_rejected") => Self::Rejected,
+                Some("rebind_expired") => Self::Expired,
+                _ => continue,
+            };
+            // Conflicting hints cannot claim a definite status.
+            if result.is_some_and(|previous| previous != state) { return Self::Unresolved; }
+            result = Some(state);
+        }
+        result.unwrap_or(Self::Unresolved)
+    }
+}
+
+fn recoverable_warning(reason: &str) -> bool {
+    matches!(reason, "machine_mismatch" | "weak_binding" | "grace_period_expired")
+}
+
+fn invalid_sync_outcome(reason: &'static str) -> SyncOutcome {
+    if recoverable_warning(reason) || reason == "hardware_identity_unavailable" {
+        SyncOutcome::BindingInvalid { reason }
+    } else {
+        SyncOutcome::UnreadableLicenseFile { reason }
+    }
+}
+
+/// A signed artifact eligible for contacting the issuer, never an entitlement.
+struct RecoveryCandidate {
+    license: License,
+}
+
+impl RecoveryCandidate {
+    fn from_store(registry: &PublicKeyRegistry, gate: &FeatureGate,
+        contents: &storage::StoreContents, enabled: bool, hardware_unavailable: bool,
+    ) -> Option<Self> {
+        if !enabled || hardware_unavailable || contents.revoked() { return None; }
+        let license = contents.license().ok()??;
+        registry.verify(&license).ok()?;
+        // Check every non-binding constraint independently: validate_any can
+        // stop at a mismatch before it reaches a later validation check.
+        license.validate(&license.machine_fingerprint, 0, 0).ok()?;
+        license.validate_tier_deployment_binding(is_self_host_deployment()).ok()?;
+        let error = license.validate_any(cached_candidates(),
+            gate.phone_home_interval_days(license.tier), gate.grace_period_days(license.tier)).err()?;
+        if !recoverable_warning(validation_warning(&error)) { return None; }
+        Some(Self { license })
+    }
+}
+
 /// What a dashboard / probe triggered sync ended with. Reason codes are fixed
 /// strings: never response bodies, licence contents or fingerprints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,6 +647,8 @@ pub enum SyncOutcome {
     Revoked,
     /// A rebind request awaits account-holder approval; licence unchanged.
     PendingRebind,
+    BindingInvalid { reason: &'static str },
+    RebindRequested { state: RebindState },
     /// No licence installed; nothing to sync.
     NoLicense,
     /// A licence file exists but is unusable; no vendor request was made.
@@ -588,6 +670,8 @@ impl SyncOutcome {
             Self::Unchanged => "unchanged",
             Self::Revoked => "revoked",
             Self::PendingRebind => "pending_rebind",
+            Self::BindingInvalid { .. } => "binding_invalid",
+            Self::RebindRequested { .. } => "rebind_requested",
             Self::NoLicense => "no_license",
             Self::UnreadableLicenseFile { .. } => "unreadable_license_file",
             Self::Offline { .. } => "offline",
@@ -609,6 +693,15 @@ impl SyncOutcome {
             Self::Unchanged => "已是最新：授權內容沒有變更。".to_string(),
             Self::Revoked => "授權已被撤銷，目前以開源模式執行。".to_string(),
             Self::PendingRebind => "等待原廠核准換機：帳號持有人在控制台核准後才會生效。".to_string(),
+            Self::BindingInvalid { .. } => "授權的機器綁定或離線寬限期未通過驗證，目前無法恢復商用功能。請確認自動換綁設定與網路，或聯絡經銷商。".to_string(),
+            Self::RebindRequested { state } => match state {
+                RebindState::Pending => "已送出換綁申請，等待帳號持有人核准；核准後會自動恢復。",
+                RebindState::PendingManufacturer => "NFR 測試授權的換綁申請已送出，等待原廠核准。",
+                RebindState::Closed | RebindState::Rejected | RebindState::Expired => "換綁申請已關閉、被拒絕或過期，請聯絡經銷商。",
+                RebindState::RateLimited => "換綁申請暫時達到次數上限，稍後會自動再試。",
+                RebindState::NfrReissueRequired => "NFR 測試授權需要原廠重新發放，請聯絡原廠。",
+                RebindState::Unavailable | RebindState::Unresolved => "尚無法確認換綁狀態，稍後會自動再試；若持續未恢復，請聯絡經銷商。",
+            }.to_string(),
             Self::NoLicense => "尚未安裝商用授權，沒有需要同步的內容。".to_string(),
             Self::UnreadableLicenseFile { .. } => "主機上有授權檔，但內容無法讀取。請重新匯入授權，或請管理員檢查該檔案。".to_string(),
             Self::Offline { .. } => "目前連不上原廠，稍後會自動再試。".to_string(),
@@ -621,7 +714,8 @@ impl SyncOutcome {
     pub fn to_json(&self) -> serde_json::Value {
         let mut value = json!({ "outcome": self.as_str(), "message": self.message() });
         match self {
-            Self::Offline { reason } | Self::Failed { reason } | Self::UnreadableLicenseFile { reason } => value["reason"] = json!(reason),
+            Self::Offline { reason } | Self::Failed { reason } | Self::UnreadableLicenseFile { reason } | Self::BindingInvalid { reason } => value["reason"] = json!(reason),
+            Self::RebindRequested { state } => value["state"] = json!(state),
             Self::Busy { retry_after_secs } => value["retry_after_secs"] = json!(retry_after_secs),
             _ => {}
         }
@@ -655,6 +749,8 @@ struct LicenseRuntimeInner {
     /// to callers in this state.
     license: Option<License>,
     validation_warning: Option<&'static str>,
+    rebind_state: Option<RebindState>,
+    binding_migrated: bool,
 
     /// HS13/D5: `generated_at` of the most recent *accepted* CRL. Used to
     /// reject replays of an older (e.g. pre-revocation) CRL. Loaded from disk
@@ -757,6 +853,7 @@ impl LicenseRuntime {
                 revision: 0,
                 license,
                 validation_warning,
+                rebind_state: None, binding_migrated: false,
                 last_seen_crl_at,
             })),
             gate,
@@ -870,6 +967,8 @@ impl LicenseRuntime {
         let inner = self.state.read().await;
         let tier = self.live_tier(inner.license.as_ref());
         let mut snapshot = LicenseSnapshot::from_state(inner.license.as_ref(), tier);
+        snapshot.rebind_state = inner.rebind_state;
+        snapshot.binding_migration = inner.binding_migrated.then_some("migrated");
         snapshot.validation_warning = inner.validation_warning.or_else(|| {
             inner.license.as_ref().and_then(|license| {
                 if license.is_expired() { Some("expired") }
@@ -955,6 +1054,8 @@ impl LicenseRuntime {
         // next fetch brings the new subscription's.
         crate::distributor_notice::runtime::reset(&self.home_dir);
         crate::distributor_brand::runtime::reset(&self.home_dir);
+        inner.rebind_state = None;
+        inner.binding_migrated = false;
         inner.license = validated;
         inner.validation_warning = validation_warning;
         inner.revision += 1;
@@ -1003,6 +1104,10 @@ pub struct LicenseSnapshot {
     pub installed: bool,
     /// Stable reason code, only exposed by license.status to Admin. No IDs or hashes.
     pub validation_warning: Option<&'static str>,
+    /// Admin-only, display-only rebind hint; never an authorization input.
+    pub rebind_state: Option<RebindState>,
+    /// Set only after a verified binding change was installed this process.
+    pub binding_migration: Option<&'static str>,
     pub customer_id: Option<String>,
     pub subscription_id: Option<String>,
     pub expires_at: Option<chrono::DateTime<Utc>>,
@@ -1025,7 +1130,11 @@ pub struct LicenseSnapshot {
 
 impl LicenseSnapshot {
     pub(crate) fn for_admin(mut self, is_admin: bool) -> Self {
-        if !is_admin { self.validation_warning = None; }
+        if !is_admin {
+            self.validation_warning = None;
+            self.rebind_state = None;
+            self.binding_migration = None;
+        }
         self
     }
 
@@ -1045,6 +1154,7 @@ impl LicenseSnapshot {
             },
             installed,
             validation_warning: None,
+            rebind_state: None, binding_migration: None,
             customer_id: license.map(|l| l.customer_id.clone()),
             subscription_id: license.map(|l| l.subscription_id.clone()),
             expires_at: license.map(|l| l.expires_at),
@@ -1546,7 +1656,11 @@ pub async fn agent_cap_from_disk(home_dir: &std::path::Path) -> AgentCap {
 // ── Phone-home loop ───────────────────────────────────────────
 
 async fn phone_home_loop(runtime: LicenseRuntime) {
-    let mut next_sleep = runtime.cadence_sleep().await;
+    // One startup recovery attempt after 2–5 minutes, then the daily cadence.
+    let mut next_sleep = if runtime.snapshot().await.validation_warning.is_some_and(recoverable_warning) {
+        let jitter = uuid::Uuid::new_v4().as_u128() % 181;
+        StdDuration::from_secs(120 + jitter as u64)
+    } else { runtime.cadence_sleep().await };
     loop {
         tokio::time::sleep(next_sleep).await;
 
@@ -1578,7 +1692,7 @@ impl LicenseRuntime {
         Fut: std::future::Future<Output = Result<PhoneHomeOk, PhoneHomeError>>,
     {
         match self.scheduled_phone_home(call).await {
-            SyncOutcome::Busy { .. } => {
+            SyncOutcome::Busy { .. } if self.state.read().await.license.is_some() => {
                 crate::license_rev::jittered(SCHEDULED_RETRY, crate::license_rev::PROBE_JITTER)
             }
             _ => self.cadence_sleep().await,
@@ -1617,21 +1731,22 @@ impl LicenseRuntime {
     }
 
     async fn do_phone_home_once(&self) -> Result<PhoneHomeOk, PhoneHomeError> {
+        self.do_phone_home_once_for(true).await
+    }
+
+    async fn do_phone_home_once_for(&self, allow_recovery: bool) -> Result<PhoneHomeOk, PhoneHomeError> {
         // The store first: when it is busy (every store permit taken by
         // operations still running) no other blocking work is submitted.
         let mut request = self.refresh_snapshot().await?;
+        if request.recovery && !allow_recovery { return Err(PhoneHomeError::NoLicense); }
         // Generated only when absent; any other key-store failure omits the
         // field (the refresh still renews the tier, the relay stays unbound).
         let key_home = self.home_dir.clone();
         request.installation_pubkey = tokio::task::spawn_blocking(move ||
             crate::installation_identity::ensure_public_key_hex(&key_home)).await.ok().flatten();
-        request.proposed_fingerprint = duduclaw_license::fingerprint::refresh_fingerprint(&request.machine_fingerprint)
-            .map_err(|e| PhoneHomeError::Rejected(e.to_string()))?;
-        request.binding_proof = crate::license_settings::binding_proof(
-            &self.home_dir, &request.machine_fingerprint, &request.proposed_fingerprint);
         let endpoint = format!(
             "{}/v1/license/refresh",
-            self.control_url.trim_end_matches('/')
+            request.control_url.trim_end_matches('/')
         );
 
         // Every response authenticates this fresh nonce and full request context.
@@ -1647,6 +1762,19 @@ impl LicenseRuntime {
 
         let status_code = response.status();
         if !status_code.is_success() {
+            if request.recovery {
+                let state = match status_code.as_u16() {
+                    409 => Some(RebindState::Closed),
+                    429 => Some(RebindState::RateLimited),
+                    403 => Some(RebindState::Unavailable),
+                    _ => None,
+                };
+                if let Some(state) = state {
+                    // HTTP errors are display hints only, never verified answers.
+                    self.record_rebind_hint(&request, Some(state)).await?;
+                    return Err(PhoneHomeError::RebindHint(state));
+                }
+            }
             return Err(PhoneHomeError::Http(format!(
                 "control-plane returned HTTP {status_code}"
             )));
@@ -1656,16 +1784,22 @@ impl LicenseRuntime {
             response, crate::license_transport::MAX_LICENSE_RESPONSE_BYTES,
         ).await.map_err(PhoneHomeError::Parse)?;
 
-        if status_code == reqwest::StatusCode::ACCEPTED
-            || body.get("status").and_then(|v| v.as_str()) == Some("pending") {
-            self.verify_status_response(&request, &nonce, &body, "pending")?;
+        self.handle_phone_home_response(&request, &nonce, &body).await
+    }
+
+    async fn handle_phone_home_response(&self, request: &RefreshSnapshot, nonce: &str,
+        body: &serde_json::Value) -> Result<PhoneHomeOk, PhoneHomeError> {
+        if body.get("status").and_then(|v| v.as_str()) == Some("pending") {
+            self.verify_status_response(request, nonce, body, "pending")?;
             info!("license rebind pending account-holder console approval; installed license unchanged");
-            return Ok(PhoneHomeOk::Pending);
+            let state = RebindState::pending(request.nfr);
+            self.record_rebind_hint(request, Some(state)).await?;
+            return Ok(if request.recovery { PhoneHomeOk::RebindRequested { state } } else { PhoneHomeOk::Pending });
         }
         match body.get("status").and_then(|v| v.as_str()) {
             Some("active") => {
                 // Reject unbound responses before artifact validation.
-                if !response_nonce_ok(&nonce, &body) {
+                if !response_nonce_ok(nonce, body) {
                     return Err(PhoneHomeError::NonceMismatch);
                 }
 
@@ -1675,34 +1809,47 @@ impl LicenseRuntime {
                 let new_license: License = serde_json::from_value(new_license_value.clone())
                     .map_err(|e| PhoneHomeError::Parse(e.to_string()))?;
 
-                // C4 / C4.4: a valid signature is necessary but NOT sufficient.
-                // The bootstrap path (`load_and_validate`) also enforces
-                // expiry / machine-fingerprint / grace via `validate()`; the
-                // refresh path previously skipped it, so a buggy/compromised
-                // control plane (or a replayed signed response) could install
-                // an expired or other-machine license. `accept_refreshed_license`
-                // composes signature-trust + `validate()` so the acceptance
-                // decision is pure and unit-testable.
+                // Authenticate the envelope and artifact before looking at any
+                // warning. Only the signed binding decides whether it is usable.
+                duduclaw_license::refresh::validate_response(&self.registry, &new_license, body, nonce,
+                    &request.subscription_id, &request.machine_fingerprint, &request.proposed_fingerprint)
+                    .map_err(|e| PhoneHomeError::Rejected(e.to_string()))?;
+                new_license.validate_tier_deployment_binding(request.is_self_host)
+                    .map_err(|e| PhoneHomeError::Rejected(e.to_string()))?;
+                new_license.validate(&new_license.machine_fingerprint, 0, 0)
+                    .map_err(|e| PhoneHomeError::Rejected(e.to_string()))?;
                 let phone_home = self.gate.phone_home_interval_days(new_license.tier);
                 let grace = self.gate.grace_period_days(new_license.tier);
+                let original_binding = new_license.machine_fingerprint == request.machine_fingerprint;
+                let rebind = (original_binding && request.proposed_fingerprint != request.machine_fingerprint)
+                    .then(|| RebindState::from_warnings(body, request.nfr));
+                if request.recovery && original_binding {
+                    if let Err(error) = new_license.validate_any(cached_candidates(), phone_home, grace) {
+                        if recoverable_warning(validation_warning(&error)) {
+                            let state = rebind.unwrap_or(RebindState::Unresolved);
+                            self.record_rebind_hint(request, Some(state)).await?;
+                            return Ok(PhoneHomeOk::RebindRequested { state });
+                        }
+                    }
+                }
                 let accepted = accept_refreshed_license(
                     &self.registry,
                     &new_license,
                     cached_candidates(),
                     phone_home,
                     grace,
-                    &request, &nonce, &body,
+                    request, nonce, body,
                 )?;
-                let changed = self.apply_refresh(&request, new_license, &accepted.matched).await?;
+                let changed = self.apply_refresh(request, new_license, &accepted.matched, rebind).await?;
                 info!(changed, "phone-home succeeded; license refreshed");
                 if let Some(reason) = accepted.relay_key_reason {
                     info!(reason,
                         "MFA email relay unavailable until the account owner approves this installation key in the license console");
                 }
-                Ok(PhoneHomeOk::Refreshed { changed })
+                Ok(PhoneHomeOk::Refreshed { changed, rebind })
             }
             Some("revoked") => {
-                self.apply_revocation_response(&request, &nonce, &body).await?;
+                self.apply_revocation_response(request, nonce, body).await?;
                 Ok(PhoneHomeOk::Revoked)
             }
             other => Err(PhoneHomeError::Parse(format!(
@@ -1725,29 +1872,47 @@ impl LicenseRuntime {
             // Busy / transient: the in-memory licence is left untouched.
             Err(error) => return Err(PhoneHomeError::from_store(error)),
         };
-        let same = match inner.license.as_ref() {
-            Some(license) => contents.same_license(license).unwrap_or(false),
-            None => false,
+        let validated = validate_store_contents(&self.registry, &self.gate, &contents);
+        let enabled = crate::license_settings::auto_binding_update(&self.home_dir);
+        let (license, recovery) = match validated {
+            Ok(Some(license)) => {
+                if !contents.same_license(inner.license.as_ref().unwrap_or(&license)).unwrap_or(false)
+                    || inner.license.is_none() {
+                    self.install_reconciled(&mut inner, Ok(Some(license)));
+                    return Err(PhoneHomeError::StaleResponse);
+                }
+                (license, false)
+            }
+            other => {
+                let warning = other.as_ref().err().copied();
+                if inner.license.is_some() || inner.validation_warning != warning {
+                    self.install_reconciled(&mut inner, other);
+                }
+                let candidate = RecoveryCandidate::from_store(&self.registry, &self.gate, &contents,
+                    enabled, duduclaw_license::fingerprint_hardware_unavailable())
+                    .ok_or(PhoneHomeError::NoLicense)?;
+                (candidate.license, true)
+            }
         };
-        if !same {
-            // A CLI writer cannot update our memory. Reconcile under the same
-            // lock before rejecting the old request, including durable denial.
-            let validated = validate_store_contents(&self.registry, &self.gate, &contents);
-            self.install_reconciled(&mut inner, validated);
-            drop(store);
-            return Err(if inner.license.is_some() { PhoneHomeError::StaleResponse } else { PhoneHomeError::NoLicense });
-        }
+        let proposed_fingerprint = if enabled {
+            duduclaw_license::fingerprint::refresh_fingerprint(&license.machine_fingerprint)
+                .map_err(|_| PhoneHomeError::Rejected("hardware_identity_unavailable".into()))?
+        } else { license.machine_fingerprint.clone() };
+        let binding_proof = crate::license_settings::binding_proof(
+            &self.home_dir, &license.machine_fingerprint, &proposed_fingerprint);
         drop(store);
-        let license = inner.license.as_ref().ok_or(PhoneHomeError::NoLicense)?;
         Ok(RefreshSnapshot {
             subscription_id: license.subscription_id.clone(),
             machine_fingerprint: license.machine_fingerprint.clone(),
-            proposed_fingerprint: license.machine_fingerprint.clone(),
+            proposed_fingerprint,
             revision: inner.revision,
             disk: contents.snapshot(),
             is_self_host: is_self_host_deployment(),
             installation_pubkey: None,
-            binding_proof: None,
+            binding_proof,
+            recovery,
+            nfr: license.nfr,
+            control_url: if recovery { resolve_control_url(Some(&license)) } else { self.control_url.clone() },
         })
     }
 
@@ -1762,6 +1927,8 @@ impl LicenseRuntime {
             Ok(license) => (license, None),
             Err(reason) => (None, Some(reason)),
         };
+        inner.rebind_state = None;
+        inner.binding_migrated = false;
         inner.license = license;
         inner.validation_warning = warning;
         inner.revision += 1;
@@ -1944,6 +2111,10 @@ impl LicenseRuntime {
         }).await
     }
 
+    pub(crate) async fn sync_from_probe(&self) -> SyncOutcome {
+        self.sync_gated_as(SyncCaller::Probe, || self.do_phone_home_once_for(false)).await
+    }
+
     async fn sync_gated<F, Fut>(&self, call: F) -> SyncOutcome
     where
         F: FnOnce() -> Fut,
@@ -1952,7 +2123,7 @@ impl LicenseRuntime {
         self.sync_gated_as(SyncCaller::OnDemand, call).await
     }
 
-    /// THE refresh primitive for both caller kinds: acquire the flight
+    /// THE refresh primitive for all caller kinds: acquire the flight
     /// (bounded wait), take a result that finished while waiting, check and
     /// record the last-start time, run, record the result.
     async fn sync_gated_as<F, Fut>(&self, caller: SyncCaller, call: F) -> SyncOutcome
@@ -1980,18 +2151,31 @@ impl LicenseRuntime {
             // scheduled caller takes only a verified answer; otherwise the
             // spacing check below answers `Busy` (retry in about an hour).
             if let Some(outcome) = self.sync.last_outcome() {
-                if caller == SyncCaller::OnDemand || outcome.is_verified_answer() {
+                if caller != SyncCaller::Scheduled || outcome.is_verified_answer() {
                     return outcome;
                 }
             }
         }
         self.reconcile_with_disk(true).await;
-        if self.notice_identity().await.is_none() {
-            let warning = self.state.read().await.validation_warning;
-            if let Some(reason) = warning {
-                return self.sync.finish(SyncOutcome::UnreadableLicenseFile { reason });
+        let snapshot = self.snapshot().await;
+        if snapshot.mode == "opensource" {
+            let eligible = caller != SyncCaller::Probe
+                && snapshot.validation_warning.is_some_and(recoverable_warning)
+                && crate::license_settings::auto_binding_update(&self.home_dir)
+                && !duduclaw_license::fingerprint_hardware_unavailable();
+            if !eligible {
+                return self.sync.finish(snapshot.validation_warning.map(invalid_sync_outcome)
+                    .unwrap_or(SyncOutcome::NoLicense));
             }
-            return self.sync.finish(SyncOutcome::NoLicense);
+            // A warning alone is not evidence of an eligible recovery artifact.
+            // Recheck the signed store here, and again immediately before I/O.
+            if let Err(error) = self.refresh_snapshot().await {
+                let outcome = if matches!(error, PhoneHomeError::NoLicense) {
+                    self.state.read().await.validation_warning.map(invalid_sync_outcome)
+                        .unwrap_or(SyncOutcome::NoLicense)
+                } else { sync_outcome(Err(error)) };
+                return self.sync.finish(outcome);
+            }
         }
         let now = tokio::time::Instant::now();
         if let Some(last) = *flight {
@@ -2020,7 +2204,7 @@ impl LicenseRuntime {
         // after the initial reconciliation. Report that published state too.
         if outcome == SyncOutcome::NoLicense {
             if let Some(reason) = self.state.read().await.validation_warning {
-                outcome = SyncOutcome::UnreadableLicenseFile { reason };
+                outcome = invalid_sync_outcome(reason);
             }
         }
         self.sync.finish(outcome)
@@ -2060,10 +2244,20 @@ impl LicenseRuntime {
             .map_err(|e| PhoneHomeError::Rejected(e.to_string()))
     }
 
+    async fn record_rebind_hint(&self, request: &RefreshSnapshot, state: Option<RebindState>)
+        -> Result<(), PhoneHomeError> {
+        let mut inner = self.state.write().await;
+        if !request.matches(&inner) { return Err(PhoneHomeError::StaleResponse); }
+        let (_store, contents) = self.locked_store().await.map_err(PhoneHomeError::from_store)?;
+        if contents.snapshot() != request.disk { return Err(PhoneHomeError::StaleResponse); }
+        inner.rebind_state = state;
+        Ok(())
+    }
+
     /// Returns whether the refreshed licence grants something different from
     /// the one it replaced ([`entitlement_changed`]).
     async fn apply_refresh(&self, request: &RefreshSnapshot, license: License,
-        matched: &duduclaw_license::FingerprintMatch) -> Result<bool, PhoneHomeError> {
+        matched: &duduclaw_license::FingerprintMatch, rebind: Option<RebindState>) -> Result<bool, PhoneHomeError> {
         let mut inner = self.state.write().await;
         if !request.matches(&inner) { return Err(PhoneHomeError::StaleResponse); }
         let (store, contents) = self.locked_store().await.map_err(PhoneHomeError::from_store)?;
@@ -2076,6 +2270,10 @@ impl LicenseRuntime {
             Ok(store)
         }).await.map_err(PhoneHomeError::from_store)?;
         let changed = inner.license.as_ref().is_none_or(|old| entitlement_changed(old, &license));
+        inner.binding_migrated |= license.machine_fingerprint != request.machine_fingerprint
+            && license.machine_fingerprint.strip_prefix("macos-uuid-v2:").is_some_and(|hash|
+                hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        inner.rebind_state = rebind;
         inner.license = Some(license);
         inner.validation_warning = None;
         inner.revision += 1;
@@ -2114,6 +2312,8 @@ impl LicenseRuntime {
         inner.license = None;
         inner.revision += 1;
         inner.validation_warning = Some("revoked");
+        inner.rebind_state = None;
+        inner.binding_migrated = false;
         clear_effective_fingerprint();
         crate::distributor_notice::runtime::reset(&self.home_dir);
         crate::distributor_brand::runtime::reset(&self.home_dir);
@@ -2135,6 +2335,8 @@ enum PhoneHomeError {
     StaleResponse,
     #[error("no license installed")]
     NoLicense,
+    #[error("control-plane rebind hint: {0:?}")]
+    RebindHint(RebindState),
     #[error("HTTP error: {0}")]
     Http(String),
     #[error("parse error: {0}")]
@@ -2169,7 +2371,8 @@ impl PhoneHomeError {
 enum PhoneHomeOk {
     /// A verified licence was installed; `changed` = it grants something
     /// different from the previous one.
-    Refreshed { changed: bool },
+    Refreshed { changed: bool, rebind: Option<RebindState> },
+    RebindRequested { state: RebindState },
     /// A verified revocation was applied.
     Revoked,
     /// A verified "rebind pending" answer; nothing installed.
@@ -2179,8 +2382,9 @@ enum PhoneHomeOk {
 /// Map a phone-home result onto the outcome a sync caller sees. Pure.
 fn sync_outcome(result: Result<PhoneHomeOk, PhoneHomeError>) -> SyncOutcome {
     match result {
-        Ok(PhoneHomeOk::Refreshed { changed: true }) => SyncOutcome::Updated,
-        Ok(PhoneHomeOk::Refreshed { changed: false }) => SyncOutcome::Unchanged,
+        Ok(PhoneHomeOk::Refreshed { changed: true, .. }) => SyncOutcome::Updated,
+        Ok(PhoneHomeOk::Refreshed { changed: false, .. }) => SyncOutcome::Unchanged,
+        Ok(PhoneHomeOk::RebindRequested { state }) | Err(PhoneHomeError::RebindHint(state)) => SyncOutcome::RebindRequested { state },
         Ok(PhoneHomeOk::Revoked) => SyncOutcome::Revoked,
         Ok(PhoneHomeOk::Pending) => SyncOutcome::PendingRebind,
         Err(PhoneHomeError::NoLicense) => SyncOutcome::NoLicense,
@@ -2221,6 +2425,9 @@ fn response_nonce_ok(sent: &str, body: &serde_json::Value) -> bool {
 /// Captured under the state lock before network I/O. Revision also fences an
 /// ABA change where a new installation restores the same subscription/binding.
 struct RefreshSnapshot {
+    recovery: bool,
+    nfr: bool,
+    control_url: String,
     subscription_id: String,
     machine_fingerprint: String,
     proposed_fingerprint: String,
@@ -2259,9 +2466,11 @@ fn phone_home_body(request: &RefreshSnapshot, nonce: &str) -> serde_json::Value 
 
 impl RefreshSnapshot {
     fn matches(&self, inner: &LicenseRuntimeInner) -> bool {
-        inner.revision == self.revision && inner.license.as_ref().is_some_and(|license|
-            license.subscription_id == self.subscription_id &&
-            license.machine_fingerprint == self.machine_fingerprint)
+        inner.revision == self.revision && match inner.license.as_ref() {
+            Some(license) => license.subscription_id == self.subscription_id
+                && license.machine_fingerprint == self.machine_fingerprint,
+            None => self.recovery && inner.validation_warning.is_some_and(recoverable_warning),
+        }
     }
 }
 
@@ -2605,7 +2814,7 @@ pub(crate) mod tests {
             let runtime = LicenseRuntime {
                 state: Arc::new(RwLock::new(LicenseRuntimeInner {
                 revision: 0,
-                    license: Some(fake_license(tier, "fp_mfa")), validation_warning: None, last_seen_crl_at: None,
+                    license: Some(fake_license(tier, "fp_mfa")), validation_warning: None, rebind_state: None, binding_migrated: false, last_seen_crl_at: None,
                 })),
                 gate: Arc::new(FeatureGate::from_str(EMBEDDED_FEATURES_TOML).unwrap()),
                 registry: Arc::new(PublicKeyRegistry::new()),
@@ -2663,6 +2872,7 @@ pub(crate) mod tests {
                 revision: 0,
                 license: Some(fake_license(LicenseTier::Oem, "fp_brand")),
                 validation_warning: None,
+                rebind_state: None, binding_migrated: false,
                 last_seen_crl_at: None,
             })),
             gate: Arc::new(FeatureGate::from_str(EMBEDDED_FEATURES_TOML).unwrap()),
@@ -3063,7 +3273,7 @@ pub(crate) mod tests {
     }
 
     fn test_refresh_snapshot(license: &License) -> RefreshSnapshot {
-        RefreshSnapshot { subscription_id: license.subscription_id.clone(),
+        RefreshSnapshot { recovery: false, nfr: license.nfr, control_url: String::new(), subscription_id: license.subscription_id.clone(),
             machine_fingerprint: license.machine_fingerprint.clone(),
             proposed_fingerprint: license.machine_fingerprint.clone(), revision: 0,
             disk: storage::LockedLicenseStore::acquire(&tempfile::tempdir().unwrap().path().join("license.json"))
@@ -3223,7 +3433,7 @@ pub(crate) mod tests {
         let license = valid_license_for("fp");
         let request = test_refresh_snapshot(&license);
         let mut inner = LicenseRuntimeInner { revision: 0, license: Some(license.clone()),
-            validation_warning: None, last_seen_crl_at: None };
+            validation_warning: None, rebind_state: None, binding_migrated: false, last_seen_crl_at: None };
         assert!(request.matches(&inner));
         inner.license.as_mut().unwrap().subscription_id = "other".into();
         assert!(!request.matches(&inner));
@@ -3258,7 +3468,7 @@ pub(crate) mod tests {
             runtime.install_and_reload(replacement).await.unwrap();
             let before = std::fs::read(home.path().join("license.json")).unwrap();
             let matched = license.validate_any(cached_candidates(), 7, 30).unwrap();
-            assert!(matches!(runtime.apply_refresh(&request, license, &matched).await,
+            assert!(matches!(runtime.apply_refresh(&request, license, &matched, None).await,
                 Err(PhoneHomeError::StaleResponse)));
             assert_eq!(std::fs::read(home.path().join("license.json")).unwrap(), before);
             let inner = runtime.state.read().await;
@@ -3287,7 +3497,7 @@ pub(crate) mod tests {
             storage::save_to(&replacement, &path).unwrap();
             let before = std::fs::read(&path).unwrap();
             let matched = license.validate_any(cached_candidates(), 7, 30).unwrap();
-            assert!(matches!(runtime.apply_refresh(&request, license, &matched).await,
+            assert!(matches!(runtime.apply_refresh(&request, license, &matched, None).await,
                 Err(PhoneHomeError::StaleResponse)));
             let revoked = signed_response(&kp, None, &request, "revoked", "n");
             assert!(matches!(runtime.apply_revocation_response(&request, "n", &revoked).await,
@@ -3711,15 +3921,346 @@ pub(crate) mod tests {
         assert_eq!(classify_expiry_urgency(365), Ok);
     }
 
+    async fn recovery_runtime(home: &Path, grace_expired: bool)
+        -> (LicenseRuntime, License, ring::signature::Ed25519KeyPair) {
+        let (kp, pubkey) = gen_issuer_keypair();
+        let registry = PublicKeyRegistry::new().with_key("v1", pubkey);
+        let mut license = valid_license_for(if grace_expired { TEST_HARDWARE_FINGERPRINT } else { "old-binding" });
+        if grace_expired {
+            license.last_phone_home = Utc::now() - ChronoDuration::days(90);
+        }
+        sign_license(&mut license, &kp);
+        std::fs::write(home.join("config.toml"), "[license]").unwrap();
+        storage::save_to(&license, &home.join("license.json")).unwrap();
+        let runtime = LicenseRuntime::bootstrap(home.into(), registry).await;
+        assert_eq!(runtime.current_tier().await, LicenseTier::OpenSource);
+        (runtime, license, kp)
+    }
+
+    fn active_response(kp: &ring::signature::Ed25519KeyPair, license: &License,
+        request: &RefreshSnapshot, warnings: serde_json::Value) -> serde_json::Value {
+        let mut body = signed_response(kp, Some(license), request, "active", "nonce");
+        body["license"] = json!(license);
+        body["warnings"] = warnings;
+        body
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_for_machine_mismatch_sends_installed_binding_and_proposal() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, license, _) = recovery_runtime(home.path(), false).await;
+            let request = runtime.refresh_snapshot().await.unwrap();
+            assert!(request.recovery);
+            let body = phone_home_body(&request, "nonce");
+            assert_eq!(body["machine_fingerprint"], license.machine_fingerprint);
+            assert_eq!(body["new_fingerprint"],
+                duduclaw_license::fingerprint::refresh_fingerprint(&license.machine_fingerprint).unwrap());
+            assert!(body.get("binding_proof").is_none());
+            assert_eq!(runtime.current_tier().await, LicenseTier::OpenSource);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_installs_license_bound_to_approved_proposal() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, mut license, kp) = recovery_runtime(home.path(), false).await;
+            let mut request = runtime.refresh_snapshot().await.unwrap();
+            // Isolate response acceptance from platform-specific fingerprint acquisition.
+            request.proposed_fingerprint = TEST_HARDWARE_FINGERPRINT.into();
+            license.machine_fingerprint = request.proposed_fingerprint.clone();
+            sign_license(&mut license, &kp);
+            let body = active_response(&kp, &license, &request, json!(["rebind_closed"]));
+            assert!(matches!(runtime.handle_phone_home_response(&request, "nonce", &body).await,
+                Ok(PhoneHomeOk::Refreshed { changed: true, rebind: None })));
+            assert_eq!(runtime.current_tier().await, LicenseTier::SelfHostPro);
+            assert_eq!(runtime.snapshot().await.rebind_state, None);
+            assert!(storage::LockedLicenseStore::acquire(&home.path().join("license.json"))
+                .unwrap().read_contents().unwrap().same_license(&license).unwrap());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_restores_grace_expired_binding() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, mut license, kp) = recovery_runtime(home.path(), true).await;
+            assert_eq!(runtime.snapshot().await.validation_warning, Some("grace_period_expired"));
+            let mut request = runtime.refresh_snapshot().await.unwrap();
+            request.proposed_fingerprint = license.machine_fingerprint.clone();
+            assert!(phone_home_body(&request, "nonce").get("new_fingerprint").is_none());
+            license.last_phone_home = Utc::now();
+            sign_license(&mut license, &kp);
+            let body = active_response(&kp, &license, &request, json!([]));
+            assert!(matches!(runtime.handle_phone_home_response(&request, "nonce", &body).await,
+                Ok(PhoneHomeOk::Refreshed { .. })));
+            assert_eq!(runtime.current_tier().await, LicenseTier::SelfHostPro);
+            assert_eq!(runtime.snapshot().await.validation_warning, None);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn active_bound_to_original_on_mismatch_is_not_written() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, mut license, kp) = recovery_runtime(home.path(), false).await;
+            let request = runtime.refresh_snapshot().await.unwrap();
+            let before = std::fs::read(home.path().join("license.json")).unwrap();
+            license.last_phone_home += ChronoDuration::minutes(1);
+            sign_license(&mut license, &kp);
+            for (warning, state) in [("rebind_pending", RebindState::Pending),
+                ("rebind_closed", RebindState::Closed), ("rebind_rate_limited", RebindState::RateLimited),
+                ("nfr_reissue_required", RebindState::NfrReissueRequired),
+                ("converted", RebindState::Unresolved)] {
+                let body = active_response(&kp, &license, &request, json!([warning]));
+                assert_eq!(runtime.handle_phone_home_response(&request, "nonce", &body).await.unwrap(),
+                    PhoneHomeOk::RebindRequested { state });
+                assert_eq!(runtime.snapshot().await.rebind_state, Some(state));
+                assert_eq!(runtime.current_tier().await, LicenseTier::OpenSource);
+                assert_eq!(std::fs::read(home.path().join("license.json")).unwrap(), before);
+            }
+            let mut body = active_response(&kp, &license, &request, json!(["rebind_pending"]));
+            body["response_signature"] = json!("invalid");
+            assert!(runtime.handle_phone_home_response(&request, "nonce", &body).await.is_err());
+            assert_eq!(runtime.snapshot().await.rebind_state, Some(RebindState::Unresolved));
+        }).await;
+    }
+
+    #[test]
+    fn unknown_warning_maps_to_unresolved() {
+        for warnings in [json!(["unknown"]), json!(null), json!([123]),
+            json!(["rebind_pending", "rebind_closed"])] {
+            assert_eq!(RebindState::from_warnings(&json!({"warnings": warnings}), false), RebindState::Unresolved);
+        }
+        assert_eq!(RebindState::from_warnings(&json!({"warnings": ["expired", "rebind_pending"]}), true),
+            RebindState::PendingManufacturer);
+        assert_eq!(RebindState::from_warnings(&json!({"warnings": ["nfr_reissue_required"]}), true),
+            RebindState::NfrReissueRequired);
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_skipped_when_setting_off_or_uuid_unavailable_or_revoked_or_expired() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, license, kp) = recovery_runtime(home.path(), false).await;
+            {
+                let (_store, contents) = runtime.locked_store().await.unwrap();
+                for (enabled, unavailable) in [(false, false), (true, true)] {
+                    assert!(RecoveryCandidate::from_store(&runtime.registry, &runtime.gate, &contents,
+                        enabled, unavailable).is_none());
+                }
+            }
+            std::fs::write(home.path().join("config.toml"), "[license]\nauto_binding_update = false").unwrap();
+            assert!(matches!(runtime.sync_gated(|| async { panic!("must not send") }).await,
+                SyncOutcome::BindingInvalid { .. }));
+            assert!(matches!(runtime.refresh_snapshot().await, Err(PhoneHomeError::NoLicense)));
+            std::fs::write(home.path().join("config.toml"), "[license]").unwrap();
+            for case in ["expired", "future", "signature", "deployment", "schema", "empty_binding"] {
+                let mut bad = license.clone();
+                match case {
+                    "expired" => bad.expires_at = Utc::now() - ChronoDuration::days(1),
+                    "future" => bad.issued_at = Utc::now() + ChronoDuration::days(1),
+                    "deployment" => bad.tier = LicenseTier::Business,
+                    "schema" => bad.version = u32::MAX,
+                    "empty_binding" => bad.machine_fingerprint.clear(),
+                    _ => {},
+                }
+                sign_license(&mut bad, &kp);
+                if case == "signature" { bad.signature = vec![0; 64]; }
+                storage::save_to(&bad, &home.path().join("license.json")).unwrap();
+                assert!(matches!(runtime.refresh_snapshot().await, Err(PhoneHomeError::NoLicense)), "{case}");
+                runtime.sync_gated(|| async { panic!("must not send: {case}") }).await;
+            }
+            storage::save_to(&license, &home.path().join("license.json")).unwrap();
+            storage::LockedLicenseStore::acquire(&home.path().join("license.json")).unwrap().revoke("test").unwrap();
+            assert!(matches!(runtime.refresh_snapshot().await, Err(PhoneHomeError::NoLicense)));
+            runtime.sync_gated(|| async { panic!("revoked must not send") }).await;
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn thirty_minute_probe_never_sends_recovery_sync() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, _, _) = recovery_runtime(home.path(), false).await;
+            assert!(matches!(runtime.sync_gated_as(SyncCaller::Probe,
+                || async { panic!("probe must not initiate recovery") }).await,
+                SyncOutcome::BindingInvalid { .. }));
+            // Also guard the race where the file becomes invalid after the gate.
+            assert!(matches!(runtime.do_phone_home_once_for(false).await, Err(PhoneHomeError::NoLicense)));
+            assert_eq!(runtime.cadence_sleep().await, StdDuration::from_secs(24 * 60 * 60));
+        }).await;
+    }
+
+    #[test]
+    fn binding_invalid_message_is_not_unreadable_file() {
+        for reason in ["machine_mismatch", "weak_binding", "grace_period_expired"] {
+            let outcome = invalid_sync_outcome(reason);
+            assert_eq!(outcome.to_json()["outcome"], "binding_invalid");
+            assert_eq!(outcome.to_json()["reason"], reason);
+            assert!(!outcome.message().contains("無法讀取"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_sync_is_spaced_and_scheduled_daily() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, _, _) = recovery_runtime(home.path(), false).await;
+            let state = RebindState::Pending;
+            assert_eq!(runtime.sync_gated(|| async { Ok(PhoneHomeOk::RebindRequested { state }) }).await,
+                SyncOutcome::RebindRequested { state });
+            assert!(matches!(runtime.sync_gated(|| async { panic!("spacing must hold") }).await,
+                SyncOutcome::Busy { .. }));
+            assert_eq!(runtime.scheduled_cycle(|| async { panic!("scheduled spacing must hold") }).await,
+                StdDuration::from_secs(24 * 60 * 60));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_pending_nfr_and_revocation_are_verified() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, mut license, kp) = recovery_runtime(home.path(), false).await;
+            license.nfr = true;
+            sign_license(&mut license, &kp);
+            storage::save_to(&license, &home.path().join("license.json")).unwrap();
+            let request = runtime.refresh_snapshot().await.unwrap();
+            let mut pending = signed_response(&kp, None, &request, "pending", "nonce");
+            pending["nonce"] = json!("replayed");
+            assert!(runtime.handle_phone_home_response(&request, "nonce", &pending).await.is_err());
+            assert_eq!(runtime.snapshot().await.rebind_state, None);
+            let pending = signed_response(&kp, None, &request, "pending", "nonce");
+            assert_eq!(runtime.handle_phone_home_response(&request, "nonce", &pending).await.unwrap(),
+                PhoneHomeOk::RebindRequested { state: RebindState::PendingManufacturer });
+            let snapshot = runtime.snapshot().await;
+            assert_eq!(snapshot.clone().for_admin(false).rebind_state, None);
+            assert_eq!(snapshot.for_admin(true).rebind_state, Some(RebindState::PendingManufacturer));
+            let revoked = signed_response(&kp, None, &request, "revoked", "nonce");
+            assert_eq!(runtime.handle_phone_home_response(&request, "nonce", &revoked).await.unwrap(), PhoneHomeOk::Revoked);
+            assert_eq!(runtime.snapshot().await.validation_warning, Some("revoked"));
+            assert_eq!(runtime.snapshot().await.rebind_state, None);
+            assert!(matches!(runtime.refresh_snapshot().await, Err(PhoneHomeError::NoLicense)));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_weak_binding_waits_for_approval() {
+        let candidates: &'static [FingerprintCandidate] = Box::leak(vec![
+            FingerprintCandidate::for_test(TEST_HARDWARE_FINGERPRINT, duduclaw_license::FingerprintStrength::Hardware),
+            FingerprintCandidate::for_test("old-binding", duduclaw_license::FingerprintStrength::Weak),
+        ].into_boxed_slice());
+        VALIDATION_CANDIDATES.scope(candidates, async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, license, kp) = recovery_runtime(home.path(), false).await;
+            assert_eq!(runtime.snapshot().await.validation_warning, Some("weak_binding"));
+            let request = runtime.refresh_snapshot().await.unwrap();
+            let body = active_response(&kp, &license, &request, json!(["rebind_pending"]));
+            assert_eq!(runtime.handle_phone_home_response(&request, "nonce", &body).await.unwrap(),
+                PhoneHomeOk::RebindRequested { state: RebindState::Pending });
+            assert_eq!(runtime.current_tier().await, LicenseTier::OpenSource);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_signed_conversion_exposes_admin_only_migrated_status() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/fingerprint_migration_v1.json")).unwrap();
+        let vector = &fixture["vectors"][0];
+        let proposed = vector["proposed"].as_str().unwrap();
+        let original = vector["original"].as_str().unwrap();
+        let candidates: &'static [FingerprintCandidate] = Box::leak(vec![
+            FingerprintCandidate::for_test(proposed, duduclaw_license::FingerprintStrength::Hardware),
+        ].into_boxed_slice());
+        VALIDATION_CANDIDATES.scope(candidates, async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, mut license, kp) = recovery_runtime(home.path(), false).await;
+            license.machine_fingerprint = original.into();
+            sign_license(&mut license, &kp);
+            storage::save_to(&license, &home.path().join("license.json")).unwrap();
+            let mut request = runtime.refresh_snapshot().await.unwrap();
+            request.proposed_fingerprint = proposed.into();
+            request.binding_proof = crate::license_settings::binding_proof_with(home.path(), original, proposed,
+                |fp| duduclaw_license::MigrationProof::for_test(fp,
+                    vector["binding_proof"]["hostname"].as_str().unwrap(),
+                    vector["binding_proof"]["uuid"].as_str().unwrap()));
+            assert_eq!(phone_home_body(&request, "nonce")["binding_proof"], vector["binding_proof"]);
+            license.machine_fingerprint = proposed.into();
+            sign_license(&mut license, &kp);
+            let body = active_response(&kp, &license, &request, json!(["rebind_pending"]));
+            runtime.handle_phone_home_response(&request, "nonce", &body).await.unwrap();
+            let snapshot = runtime.snapshot().await;
+            assert_eq!(snapshot.binding_migration, Some("migrated"));
+            assert_eq!(snapshot.rebind_state, None);
+            assert_eq!(snapshot.for_admin(false).binding_migration, None);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_warning_does_not_disable_valid_original_binding() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, license, kp) = licensed_runtime(home.path()).await;
+            let mut request = runtime.refresh_snapshot().await.unwrap();
+            request.proposed_fingerprint = "proposed-binding".into();
+            let body = active_response(&kp, &license, &request, json!(["rebind_closed"]));
+            assert!(matches!(runtime.handle_phone_home_response(&request, "nonce", &body).await,
+                Ok(PhoneHomeOk::Refreshed { rebind: Some(RebindState::Closed), .. })));
+            assert_eq!(runtime.current_tier().await, LicenseTier::SelfHostPro);
+            assert_eq!(runtime.snapshot().await.rebind_state, Some(RebindState::Closed));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_setting_off_keeps_valid_binding_without_proposal() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, _, _) = licensed_runtime(home.path()).await;
+            std::fs::write(home.path().join("config.toml"), "[license]\nauto_binding_update = false").unwrap();
+            let request = runtime.refresh_snapshot().await.unwrap();
+            assert!(!request.recovery);
+            let body = phone_home_body(&request, "nonce");
+            assert!(body.get("new_fingerprint").is_none());
+            assert!(body.get("binding_proof").is_none());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_sync_stale_response_cannot_overwrite_external_install() {
+        with_hardware_fixture(async {
+            let home = tempfile::tempdir().unwrap();
+            let (runtime, mut license, kp) = recovery_runtime(home.path(), false).await;
+            let mut request = runtime.refresh_snapshot().await.unwrap();
+            request.proposed_fingerprint = TEST_HARDWARE_FINGERPRINT.into();
+            license.machine_fingerprint = TEST_HARDWARE_FINGERPRINT.into();
+            sign_license(&mut license, &kp);
+            let body = active_response(&kp, &license, &request, json!([]));
+            let mut other = license.clone();
+            other.subscription_id = "other-subscription".into();
+            sign_license(&mut other, &kp);
+            storage::save_to(&other, &home.path().join("license.json")).unwrap();
+            assert!(matches!(runtime.handle_phone_home_response(&request, "nonce", &body).await,
+                Err(PhoneHomeError::StaleResponse)));
+            assert!(storage::LockedLicenseStore::acquire(&home.path().join("license.json"))
+                .unwrap().read_contents().unwrap().same_license(&other).unwrap());
+        }).await;
+    }
+
     // ── RM-175: sync_now / reload_from_disk_if_changed ─────────────────────
 
     #[test]
     fn sync_outcome_maps_every_phone_home_result() {
         use SyncOutcome::*;
-        assert_eq!(sync_outcome(Ok(PhoneHomeOk::Refreshed { changed: true })), Updated);
-        assert_eq!(sync_outcome(Ok(PhoneHomeOk::Refreshed { changed: false })), Unchanged);
+        assert_eq!(sync_outcome(Ok(PhoneHomeOk::Refreshed { changed: true, rebind: None })), Updated);
+        assert_eq!(sync_outcome(Ok(PhoneHomeOk::Refreshed { changed: false, rebind: None })), Unchanged);
         assert_eq!(sync_outcome(Ok(PhoneHomeOk::Revoked)), Revoked);
         assert_eq!(sync_outcome(Ok(PhoneHomeOk::Pending)), PendingRebind);
+        assert_eq!(sync_outcome(Ok(PhoneHomeOk::RebindRequested { state: RebindState::Pending })),
+            RebindRequested { state: RebindState::Pending });
+        assert_eq!(sync_outcome(Err(PhoneHomeError::RebindHint(RebindState::Closed))),
+            RebindRequested { state: RebindState::Closed });
+        assert!(!RebindRequested { state: RebindState::Closed }.is_verified_answer());
         assert_eq!(sync_outcome(Err(PhoneHomeError::NoLicense)), NoLicense);
         assert_eq!(sync_outcome(Err(PhoneHomeError::Http("x".into()))), Offline { reason: "network" });
         assert_eq!(sync_outcome(Err(PhoneHomeError::Parse("x".into()))), Offline { reason: "invalid_response" });
@@ -3789,13 +4330,13 @@ pub(crate) mod tests {
                 calls.fetch_add(1, Ordering::SeqCst);
                 entered.store(true, Ordering::SeqCst);
                 let _ = release_rx.await;
-                Ok(PhoneHomeOk::Refreshed { changed: true })
+                Ok(PhoneHomeOk::Refreshed { changed: true, rebind: None })
             });
             let second = async {
                 while !entered.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
                 runtime.sync_gated(move || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(PhoneHomeOk::Refreshed { changed: false })
+                    Ok(PhoneHomeOk::Refreshed { changed: false, rebind: None })
                 }).await
             };
             let release = async {
@@ -3812,7 +4353,7 @@ pub(crate) mod tests {
             tokio::time::advance(StdDuration::from_secs(10)).await;
             let busy = runtime.sync_gated(move || async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(PhoneHomeOk::Refreshed { changed: false })
+                Ok(PhoneHomeOk::Refreshed { changed: false, rebind: None })
             }).await;
             assert_eq!(busy, SyncOutcome::Busy { retry_after_secs: 20 });
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -3858,7 +4399,7 @@ pub(crate) mod tests {
             for _ in 0..2 {
                 let outcome = runtime.sync_gated(move || async move {
                     called.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(PhoneHomeOk::Refreshed { changed: true })
+                    Ok(PhoneHomeOk::Refreshed { changed: true, rebind: None })
                 }).await;
                 // Not Busy on the second call either: no vendor call was made.
                 assert_eq!(outcome, SyncOutcome::NoLicense);
@@ -4021,7 +4562,7 @@ pub(crate) mod tests {
             cli.max_agents = Some(4);
             sign_license(&mut cli, &kp);
             storage::save_to(&cli, &home.path().join("license.json")).unwrap();
-            let outcome = runtime.sync_gated(|| async { Ok(PhoneHomeOk::Refreshed { changed: false }) }).await;
+            let outcome = runtime.sync_gated(|| async { Ok(PhoneHomeOk::Refreshed { changed: false, rebind: None }) }).await;
             assert_eq!(outcome, SyncOutcome::Unchanged);
             assert_eq!(runtime.snapshot().await.max_agents, Some(4));
         }).await;
@@ -4095,7 +4636,7 @@ pub(crate) mod tests {
             let calls = &calls_counter;
             let vendor = |changed: bool| move || async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, PhoneHomeError>(PhoneHomeOk::Refreshed { changed })
+                Ok::<_, PhoneHomeError>(PhoneHomeOk::Refreshed { changed, rebind: None })
             };
 
             // On demand, then scheduled 5 s later: the scheduled run takes
@@ -4156,7 +4697,7 @@ pub(crate) mod tests {
             let started = tokio::time::Instant::now();
             let outcome = runtime.scheduled_phone_home(move || async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(PhoneHomeOk::Refreshed { changed: true })
+                Ok(PhoneHomeOk::Refreshed { changed: true, rebind: None })
             }).await;
             assert!(matches!(outcome, SyncOutcome::Busy { .. }), "{outcome:?}");
             assert!(started.elapsed() >= FLIGHT_WAIT && started.elapsed() < FLIGHT_WAIT + StdDuration::from_secs(1));
@@ -4164,7 +4705,7 @@ pub(crate) mod tests {
             // On-demand callers are bounded the same way.
             assert!(matches!(runtime.sync_gated(move || async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(PhoneHomeOk::Refreshed { changed: true })
+                Ok(PhoneHomeOk::Refreshed { changed: true, rebind: None })
             }).await, SyncOutcome::Busy { .. }));
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             drop(held);
@@ -4237,7 +4778,7 @@ pub(crate) mod tests {
             }
             // Forced (sync) path too, without blocking or calling the vendor.
             let outcome = tokio::time::timeout(StdDuration::from_secs(3),
-                runtime.sync_gated(|| async { Ok(PhoneHomeOk::Refreshed { changed: false }) })).await
+                runtime.sync_gated(|| async { Ok(PhoneHomeOk::Refreshed { changed: false, rebind: None }) })).await
                 .expect("sync returns promptly");
             assert_eq!(outcome, SyncOutcome::UnreadableLicenseFile { reason: "unreadable" });
             assert!(rejected_stamp(&runtime).is_some());
@@ -4553,7 +5094,7 @@ pub(crate) mod tests {
 
             // A forced sync ignores the refusal and reads once.
             let before = submitted();
-            let outcome = runtime.sync_gated(|| async { Ok(PhoneHomeOk::Refreshed { changed: false }) }).await;
+            let outcome = runtime.sync_gated(|| async { Ok(PhoneHomeOk::Refreshed { changed: false, rebind: None }) }).await;
             assert_eq!(outcome, SyncOutcome::UnreadableLicenseFile { reason: "unreadable" });
             assert_eq!(submitted(), before + 2, "a forced sync must read the store");
             assert_eq!(runtime.snapshot().await.tier, LicenseTier::OpenSource);
@@ -4575,7 +5116,7 @@ pub(crate) mod tests {
             let calls = &calls_counter;
             let refreshed = move || async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, PhoneHomeError>(PhoneHomeOk::Refreshed { changed: false })
+                Ok::<_, PhoneHomeError>(PhoneHomeOk::Refreshed { changed: false, rebind: None })
             };
 
             let offline = runtime.sync_gated(move || async move {
