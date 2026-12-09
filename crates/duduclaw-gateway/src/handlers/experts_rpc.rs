@@ -109,20 +109,19 @@ impl MethodHandler {
     /// full installer: its preview binds all written files and placement to
     /// the digest checked again during the real install. The CLI retains
     /// its AI-session refusal on both runs.
-    pub(crate) async fn spawn_confirmed_pack_cli(
-        &self,
-        args: &[std::ffi::OsString],
-        timeout_secs: u64,
-    ) -> Result<String, String> {
-        let bin = duduclaw_core::resolve_duduclaw_bin();
-        self.spawn_confirmed_pack_cli_with_bin(&bin, args, timeout_secs).await
-    }
-
+    #[cfg(test)]
     pub(crate) async fn spawn_confirmed_pack_cli_with_bin(
         &self,
         bin: &std::path::Path,
         args: &[std::ffi::OsString],
         timeout_secs: u64,
+    ) -> Result<String, String> {
+        self.spawn_confirmed_pack_cli_reporting(bin, args, timeout_secs, None).await
+    }
+
+    async fn spawn_confirmed_pack_cli_reporting(
+        &self, bin: &std::path::Path, args: &[std::ffi::OsString], timeout_secs: u64,
+        result_report: Option<&std::path::Path>,
     ) -> Result<String, String> {
         let report_path = crate::expert_admin::upload_dir(&self.home_dir)
             .join(format!("preview-{}.json", uuid::Uuid::new_v4()));
@@ -140,7 +139,27 @@ impl MethodHandler {
             .ok_or_else(|| "無法取得這份專家包的安裝預覽，未安裝".to_string())?;
         let mut install_args = args.to_vec();
         install_args.extend(["--confirm-profile".into(), digest.into()]);
+        if let Some(path) = result_report {
+            install_args.extend(["--report-json".into(), path.as_os_str().to_os_string()]);
+        }
         self.spawn_cli_group_with_bin(bin, "pack", &install_args, timeout_secs).await
+    }
+
+    pub(crate) async fn confirmed_pack_result(
+        &self, bin: &std::path::Path, args: &[std::ffi::OsString], timeout_secs: u64,
+    ) -> Value {
+        let path = crate::expert_admin::upload_dir(&self.home_dir)
+            .join(format!("result-{}.json", uuid::Uuid::new_v4()));
+        let outcome = self.spawn_confirmed_pack_cli_reporting(bin, args, timeout_secs, Some(&path)).await;
+        let report = std::fs::read(&path).ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+        let _ = std::fs::remove_file(&path);
+        match outcome {
+            Ok(output) => json!({"success":true,"output":output,"report":report}),
+            Err(error) => json!({"success":false,"error":error,
+                "error_code":report.as_ref().and_then(|r| r["error"]["code"].as_str()).unwrap_or("import.unknown"),
+                "report":report}),
+        }
     }
 
     async fn spawn_cli_group(
@@ -296,13 +315,10 @@ impl MethodHandler {
             args.extend(attach_args);
             args.extend(self.agent_cap_args().await);
             // The dashboard adds its own "安裝失敗" prefix: send the reason only.
-            return match self.spawn_confirmed_pack_cli(&args, 300).await {
-                Ok(output) => WsFrame::ok_response(
-                    "",
-                    json!({ "success": true, "slug": slug, "output": output }),
-                ),
-                Err(e) => WsFrame::error_response("", &e),
-            };
+            let bin = duduclaw_core::resolve_duduclaw_bin();
+            let mut result = self.confirmed_pack_result(&bin, &args, 300).await;
+            result["slug"] = json!(slug);
+            return WsFrame::ok_response("", result);
         }
 
         // Slug fence FIRST — traversal is rejected before license checks or
@@ -352,17 +368,10 @@ impl MethodHandler {
         let mut args = vec!["install".into(), cache_pack.into_os_string()];
         args.extend(attach_args);
         args.extend(self.agent_cap_args().await);
-        match self.spawn_confirmed_pack_cli(&args, 300).await {
-            Ok(output) => WsFrame::ok_response(
-                "",
-                json!({
-                    "success": true,
-                    "slug": eg::builtin_pack_slug(industry),
-                    "output": output,
-                }),
-            ),
-            Err(e) => WsFrame::error_response("", &e),
-        }
+        let bin = duduclaw_core::resolve_duduclaw_bin();
+        let mut result = self.confirmed_pack_result(&bin, &args, 300).await;
+        result["slug"] = json!(eg::builtin_pack_slug(industry));
+        WsFrame::ok_response("", result)
     }
 
     // LLM-guided authoring (experts.generate*, experts.install_draft) lives

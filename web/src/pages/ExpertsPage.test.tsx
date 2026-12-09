@@ -169,6 +169,26 @@ describe('ExpertsPage — built-in AI team catalog cards (P2-a)', () => {
   });
 });
 
+describe('ExpertsPage — per-step installation results', () => {
+  it('keeps cleanup-pending results visible after a built-in team fails', async () => {
+    mockCatalog([teamEntry]);
+    const implementation = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation((method, ...args) => method === 'experts.install_builtin'
+      ? Promise.resolve({ success: false, error_code: 'import.unknown', report: {
+        dry_run: false, meta: {}, counts: {}, items: [], details: { steps: [
+          { agent: 'childcare-lead', status: 'cleanup_pending', error_code: 'cleanup_failed' },
+        ] },
+      } }) : implementation(method, ...args));
+    renderPage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /Summon this team/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add to my team' }));
+    expect(await screen.findByText(en['teamCreation.pending'])).toBeInTheDocument();
+    expect(screen.getByText('childcare-lead')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: en['teamCreation.openAgents'] })).toHaveAttribute('href', '/agents');
+  });
+});
+
 describe('ExpertsPage — who may import', () => {
   it('tells a non-admin that importing needs an administrator and calls no experts.* RPC', async () => {
     useAuthStore.setState({ user: { display_name: 'E', role: 'employee' } as never });

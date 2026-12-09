@@ -143,11 +143,13 @@ export function ExpertsPage() {
     const entry = installTarget;
     setInstallingBuiltin(entry.slug);
     try {
-      await api.experts.installBuiltin(
+      const res = await api.experts.installBuiltin(
         entry.kind === 'expert' ? { slug: entry.slug } : { industry: entry.industry },
         attachUnder || undefined,
       );
-      toast.success(t('experts.install.success'));
+      setImportFlow({ phase: 'done', path: '', report: res.report ?? null,
+        failure: res.success ? null : failureOf(res) });
+      if (res.success) toast.success(t('experts.install.success'));
       setInstallTarget(null);
       await load();
     } catch (e) {

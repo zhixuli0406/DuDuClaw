@@ -1,4 +1,5 @@
 import { client } from './ws-client';
+import type { TeamCreationStep } from './team-creation';
 
 export interface LibraryTemplate {
   id: string;
@@ -48,7 +49,7 @@ export const templateLibrary = {
     client.call('templates.save', params) as Promise<LibraryTemplateDetail>,
   apply: (params: { reviewed: true; id: string; revision?: number; name: string; display_name: string; department: string; bound_users: string[] }) =>
     client.call('templates.apply', params) as Promise<{
-      success: boolean; agents: string[]; warning?: string; error?: string | null;
+      success: boolean; agents: string[]; warning?: string; error?: string | null; steps?: TeamCreationStep[];
       /** RM-149: present with `warning: 'seat_limit'` — the structured seat refusal. */
       seat_limit?: unknown;
     }>,

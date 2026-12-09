@@ -1,3 +1,4 @@
+import type { TeamCreationStep } from './team-creation';
 import type { OdooAccess, OdooAccessPatch } from './odoo-access';
 import type { AutopilotRun } from './autopilot-history';
 import type { DeptGrantsMineResult, GrantGroup, MeGrantFields } from './dept-grants-types';
@@ -4230,6 +4231,7 @@ export interface ExpertImportReport {
   details?: {
     replace?: ExpertReplaceInfo;
     replaced?: { agents: string[] };
+    steps?: TeamCreationStep[];
     profile_confirmation?: string;
     profile_preview?: AgentProfilePreview[];
     profile_install_plan?: Record<string, unknown>;
@@ -8019,7 +8021,10 @@ export const api = {
       ) as Promise<{
         success: boolean;
         slug: string;
-        output: string;
+        output?: string;
+        error?: string;
+        error_code?: string;
+        report?: ExpertImportReport | null;
       }>,
     /** Start a staged LLM generation of a custom expert-pack draft in the
      *  background; poll `generateStatus` for progress and the preview. */
@@ -8064,6 +8069,9 @@ export const api = {
         success: boolean;
         output: string;
         placement?: ExpertInstallPlacement;
+        error?: string;
+        error_code?: string;
+        report?: ExpertImportReport | null;
       }>,
   },
   gallery: {
