@@ -3597,13 +3597,17 @@ async fn get_rotator_from_cache(
         .map_err(|_| "invalid account configuration".to_owned())?;
     let config_table: toml::Table = config_content.parse()
         .map_err(|_| "invalid account configuration".to_owned())?;
+    static REJECTED_TIMEZONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if let Err(error) = duduclaw_agent::account_rotator::configured_timezone(&config_table) {
-        tracing::error!(%error, "Account timezone rejected; keeping previous configuration");
+        if !REJECTED_TIMEZONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(%error, "Account timezone rejected; keeping previous configuration");
+        }
         if let Some(cached) = cache.read().await.as_ref().filter(|cached| cached.home == home_dir) {
             return Ok(cached.rotator.clone());
         }
         return Err(error);
     }
+    REJECTED_TIMEZONE.store(false, std::sync::atomic::Ordering::Relaxed);
     // Ordinary configuration edits still refresh selection strategy/budgets,
     // but only the separate credential digest releases persisted backoff.
     use sha2::Digest;

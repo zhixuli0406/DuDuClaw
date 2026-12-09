@@ -415,6 +415,22 @@ Only administrators can change these three settings; the selectors are disabled 
 
 **New engines.** An engine installed from the dashboard can be used at once, without restarting the service. Re-detection (`runtime.detect`) rebuilds the engine list only when the detected engines changed, at most once a minute per data directory; when an employee's engine or fallback engine is missing, the list is checked again at most once a minute.
 
+### Account budget timezone
+
+Set `[account_budget] timezone = "Asia/Taipei"` in the raw config editor to choose an IANA timezone for account budgets. If omitted, the host timezone is used. Accounts keep their existing `[[accounts]]` format; no account migration is needed. For example:
+
+```toml
+[account_budget]
+timezone = "Asia/Taipei"
+
+[[accounts]]
+id = "openai-main"
+provider = "openai"
+```
+
+The raw editor checks the type and IANA name before saving and applies valid changes on the next account load. An invalid timezone loaded from an external edit keeps the previous valid account configuration and logs one error until a valid timezone is loaded. Metered account spend accumulates across restarts and resets at the start of each calendar month in this timezone. If the ledger cannot be read, accounts with a spending cap remain unavailable; subscription accounts and accounts without a cap remain usable.
+
+
 ## Settings → Advanced → Security and records → Memory: personal topics
 
 | Control | Key | Takes effect |

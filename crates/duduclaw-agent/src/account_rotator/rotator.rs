@@ -9,6 +9,7 @@ impl AccountRotator {
             accounts: Arc::new(RwLock::new(Vec::new())),
             inherit_host_credentials: AtomicBool::new(true),
             loaded_credential_fingerprint: std::sync::RwLock::new(None),
+            rejected_timezone: AtomicBool::new(false),
             month: tokio::sync::Mutex::new(month::MonthState::default()),
             strategy,
             round_robin_index: Arc::new(RwLock::new(0)),
@@ -84,11 +85,14 @@ impl AccountRotator {
     ) -> Result<usize, String> {
         let timezone = match config.as_ref() {
             Ok(table) => month::configured_timezone(table).map_err(|error| {
-                tracing::error!(%error, "Account timezone rejected; keeping previous configuration");
+                if !self.rejected_timezone.swap(true, Ordering::Relaxed) {
+                    tracing::error!(%error, "Account timezone rejected; keeping previous configuration");
+                }
                 error
             })?,
             Err(_) => None,
         };
+        self.rejected_timezone.store(false, Ordering::Relaxed);
         *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = None;
         let config = config.and_then(|table| {
             super::load::validate_account_config(table)?;
@@ -108,7 +112,7 @@ impl AccountRotator {
         let mut loaded = Vec::new();
 
         // 1. Load API key accounts from [[accounts]]
-        if let Some(accs) = account_entries(table) {
+        if let Some(accs) = table.get("accounts").and_then(|v| v.as_array()) {
             for acc in accs {
                 if let Some(acc_table) = acc.as_table() {
                     let id = acc_table.get("id").and_then(|v| v.as_str()).unwrap_or("unnamed");

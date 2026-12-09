@@ -56,24 +56,13 @@ impl MonthState {
     }
 }
 
-/// Legacy `[[accounts]]` remains supported. `[accounts] budget_timezone` uses
-/// `[[accounts.entries]]`, because TOML cannot make `accounts` both array and table.
-pub fn account_entries(config: &toml::Table) -> Option<&Vec<toml::Value>> {
-    let value = config.get("accounts")?;
-    value.as_array().or_else(|| value.get("entries")?.as_array())
-}
-
-pub fn account_entries_mut(config: &mut toml::Table) -> Option<&mut Vec<toml::Value>> {
-    let value = config.entry("accounts").or_insert_with(|| toml::Value::Array(Vec::new()));
-    if value.is_table() {
-        value.as_table_mut()?.entry("entries").or_insert_with(|| toml::Value::Array(Vec::new())).as_array_mut()
-    } else { value.as_array_mut() }
-}
-
+/// Budget settings are separate from the existing `[[accounts]]` array.
 pub fn configured_timezone(config: &toml::Table) -> Result<Option<chrono_tz::Tz>, String> {
-    let Some(value) = config.get("accounts").and_then(|v| v.as_table()).and_then(|v| v.get("budget_timezone")) else { return Ok(None); };
+    let Some(section) = config.get("account_budget") else { return Ok(None); };
+    let settings = section.as_table().ok_or("account_budget must be a table")?;
+    let Some(value) = settings.get("timezone") else { return Ok(None); };
     value.as_str().and_then(|name| name.parse().ok()).map(Some)
-        .ok_or_else(|| "Invalid accounts.budget_timezone (expected IANA timezone); previous configuration retained".into())
+        .ok_or_else(|| "Invalid account_budget.timezone (expected IANA timezone); previous configuration retained".into())
 }
 
 impl AccountRotator {

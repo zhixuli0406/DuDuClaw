@@ -633,14 +633,7 @@ pub(super) fn validate_account_config(config: &toml::Table) -> Result<(), String
         }
     }
     let Some(section) = config.get("accounts") else { return Ok(()); };
-    let entries = if section.is_table() {
-        if section.as_table().is_some_and(|settings| settings.keys().any(|key| !matches!(key.as_str(), "budget_timezone" | "entries"))) {
-            return Err(invalid());
-        }
-        if section.get("entries").is_some_and(|value| !value.is_array()) { return Err(invalid()); }
-        account_entries(config).map(Vec::as_slice).unwrap_or(&[])
-    } else { section.as_array().ok_or_else(invalid)?.as_slice() };
-    for account in entries {
+    for account in section.as_array().ok_or_else(invalid)? {
         let table = account.as_table().ok_or_else(invalid)?;
         for key in ["id", "type", "provider", "profile", "email", "subscription", "label", "expires_at",
             "anthropic_api_key", "anthropic_api_key_enc", "api_key", "api_key_enc", "oauth_token", "oauth_token_enc"] {

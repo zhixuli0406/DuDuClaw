@@ -876,7 +876,7 @@ async fn persist_qwen_seat_credential(
         .ok_or("無法加密 seat 憑證（keyfile 產生失敗？）")?;
 
     let mut found = false;
-    if let Some(arr) = duduclaw_agent::account_rotator::account_entries_mut(&mut table) {
+    if let Some(arr) = table.get_mut("accounts").and_then(|v| v.as_array_mut()) {
         for acc in arr.iter_mut() {
             if let Some(t) = acc.as_table_mut() {
                 if t.get("id").and_then(|v| v.as_str()) == Some(account_id) {

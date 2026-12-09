@@ -48,6 +48,7 @@ pub struct AccountRotator {
     inherit_host_credentials: AtomicBool,
     /// Digest of resolved credential material, published only after a successful load.
     loaded_credential_fingerprint: std::sync::RwLock<Option<[u8; 32]>>,
+    rejected_timezone: AtomicBool,
     month: tokio::sync::Mutex<month::MonthState>,
     strategy: RotationStrategy,
     round_robin_index: Arc<RwLock<usize>>,
@@ -59,7 +60,7 @@ pub struct AccountRotator {
 }
 
 pub use load::{create_from_config, known_subscription_providers};
-pub use month::{account_entries, account_entries_mut, configured_timezone, BudgetMonth, SpendReader};
+pub use month::{configured_timezone, BudgetMonth, SpendReader};
 pub use probe::CredentialReport;
 pub use types::{
     Account, AccountEnv, AccountStatus, AuthFailureKind, AuthMethod, CredentialState,

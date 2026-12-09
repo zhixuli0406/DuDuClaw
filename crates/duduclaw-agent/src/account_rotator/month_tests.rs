@@ -5,18 +5,18 @@ async fn fixture() -> AccountRotator {
     let config: toml::Table = r#"
         [account_loading]
         inherit_host_credentials = false
-        [accounts]
-        budget_timezone = "Asia/Taipei"
-        [[accounts.entries]]
+        [account_budget]
+        timezone = "Asia/Taipei"
+        [[accounts]]
         id = "limited@example.test"
         provider = "openai"
         api_key = "test-key"
         monthly_budget_cents = 100
-        [[accounts.entries]]
+        [[accounts]]
         id = "unlimited"
         provider = "xai"
         api_key = "test-key"
-        [[accounts.entries]]
+        [[accounts]]
         id = "subscription"
         type = "oauth"
         provider = "openai"
@@ -109,13 +109,13 @@ async fn bad_timezone_keeps_previous_config() {
     r.on_success("limited@example.test", 12).await;
     let before = r.credential_fingerprint();
     let home = tempfile::tempdir().unwrap();
-    let bad: toml::Table = "[accounts]\nbudget_timezone = 'Mars/Olympus'".parse().unwrap();
+    let bad: toml::Table = "[account_budget]\ntimezone = 'Mars/Olympus'".parse().unwrap();
     assert!(r.load_from_config_table_using(home.path(), &bad, || panic!("must not detect")).await.is_err());
     assert_eq!(r.status().await[0].spent_this_month, 12);
     assert_eq!(r.count().await, 3);
     assert_eq!(r.credential_fingerprint(), before);
     assert_eq!(r.month.lock().await.timezone, Some(chrono_tz::Asia::Taipei));
-    tokio::fs::write(home.path().join("config.toml"), "[accounts]\nbudget_timezone = 42").await.unwrap();
+    tokio::fs::write(home.path().join("config.toml"), "[account_budget]\ntimezone = 42").await.unwrap();
     assert!(r.load_from_config_using(home.path(), || None).await.is_err());
     assert_eq!(r.credential_fingerprint(), before);
 }
@@ -142,14 +142,22 @@ async fn refresh_preserves_pending_charges_and_retries_ledger() {
 }
 
 #[test]
-fn account_settings_edits_preserve_timezone_and_legacy_arrays() {
-    let mut settings: toml::Table = "[accounts]\nbudget_timezone = 'Asia/Taipei'".parse().unwrap();
-    account_entries_mut(&mut settings).unwrap().push(toml::Value::Table(toml::Table::new()));
-    assert_eq!(account_entries(&settings).unwrap().len(), 1);
+fn account_budget_timezone_preserves_accounts_array() {
+    let settings: toml::Table = "[account_budget]\ntimezone = 'Asia/Taipei'\n[[accounts]]\nid = 'existing'".parse().unwrap();
     assert_eq!(configured_timezone(&settings).unwrap(), Some(chrono_tz::Asia::Taipei));
     let roundtrip: toml::Table = toml::to_string(&settings).unwrap().parse().unwrap();
-    assert_eq!(account_entries(&roundtrip).unwrap().len(), 1);
-    let mut legacy: toml::Table = "[[accounts]]\nid = 'legacy'".parse().unwrap();
-    account_entries_mut(&mut legacy).unwrap().clear();
-    assert!(legacy["accounts"].is_array());
+    assert!(roundtrip["accounts"].is_array());
+    assert_eq!(roundtrip["accounts"][0]["id"].as_str(), Some("existing"));
+    assert_eq!(configured_timezone(&toml::Table::new()).unwrap(), None);
+    assert!(configured_timezone(&"account_budget = 42".parse().unwrap()).is_err());
+}
+
+#[tokio::test]
+async fn accounts_table_shape_is_rejected() {
+    for text in ["[accounts]", "[[accounts.entries]]\nid = 'unsupported'"] {
+        let r = fixture().await;
+        let home = tempfile::tempdir().unwrap();
+        let config = text.parse().unwrap();
+        assert!(r.load_from_config_table_using(home.path(), &config, || panic!("must not detect")).await.is_err());
+    }
 }

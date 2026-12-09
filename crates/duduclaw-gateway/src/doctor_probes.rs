@@ -294,7 +294,9 @@ fn bind_is_loopback(bind: &str) -> bool {
 /// Anthropic's policy, which does not cover them. Entries with no id are
 /// counted as `"(未命名)"` so the count stays honest.
 pub fn subscription_account_ids_of(table: &toml::Table) -> Vec<String> {
-    duduclaw_agent::account_rotator::account_entries(table)
+    table
+        .get("accounts")
+        .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|a| a.as_table())

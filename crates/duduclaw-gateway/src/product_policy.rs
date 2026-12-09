@@ -72,7 +72,7 @@ pub fn validate_table(policy: ProductProfile, table: &toml::Table) -> Result<(),
             }
         }
     }
-    if let Some(accounts) = duduclaw_agent::account_rotator::account_entries(table) {
+    if let Some(accounts) = table.get("accounts").and_then(|v| v.as_array()) {
         for account in accounts {
             if let Some(id) = account.get("provider").and_then(|v| v.as_str()) {
                 policy.require_provider(id)?;

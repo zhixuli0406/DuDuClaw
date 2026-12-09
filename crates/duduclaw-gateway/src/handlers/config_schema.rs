@@ -297,6 +297,7 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("voice", "stt_api_key", Str),
     ("voice", "stt_api_key_enc", Str),
     ("causal", "audit_ingest", Bool),
+    ("account_budget", "timezone", Str),
     ("account_loading", "inherit_host_credentials", Bool),
     ("goal_defaults", "baseline_boundary", Str),
     ("task_board", "review_wip_limit", UInt),
@@ -392,6 +393,13 @@ fn location(text: &str, section: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_budget_timezone_requires_string() {
+        check("[account_budget]\ntimezone = 'Asia/Taipei'\n").unwrap();
+        let error = check("[account_budget]\ntimezone = 42\n").unwrap_err();
+        assert!(error.contains("[account_budget] timezone") && error.contains("line 2"), "{error}");
+    }
 
     #[test]
     fn odoo_member_credentials_is_boolean() {
