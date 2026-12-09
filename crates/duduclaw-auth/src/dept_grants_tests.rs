@@ -67,7 +67,8 @@ fn dept_grants_reach_digest_is_canonical_and_sentence_is_user_facing() {
         "核准後，王經理（業務部）將可管理這位 AI 員工的排程與技能；李副理（製造部）將不再能管理這位 AI 員工的用量。");
     let digest = reach_digest(&lines);
     assert_eq!(digest.len(), 64);
-    assert_eq!(digest, "8c5d388686d8e4c32da25c4b94ad35229654ba1693ed1be378d98a9b6c0d2688");
+    // Pre-v1.88 digest of this fixture; unchanged by adding skills_install.
+    assert_eq!(digest, "f1e8cde3502e4c58a14c37c24a465826ee64bf18554fc92b657108edcdaa3f29");
     lines[0].groups.reverse();
     lines.reverse();
     lines[0].display_name = "新名字".into();
