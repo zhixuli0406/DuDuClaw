@@ -64,4 +64,37 @@ it('shows the chain read-only to an employee owner', async () => {
   expect(await screen.findByText('Set by an administrator')).toBeInTheDocument();
   expect(screen.getByRole('list', { name: 'AI services to take over in order' }).children).toHaveLength(3);
   expect(screen.queryByRole('button', { name: 'Add AI service' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('switch', { name: 'Resume native conversations' })).not.toBeInTheDocument();
+  expect(screen.getByText('Only an administrator can change this setting.')).toBeInTheDocument();
+});
+
+it('loads the stored native resume preference and saves an explicit opt-out only', async () => {
+  mockWsClient.call.mockResolvedValue({ ...detail,
+    settings: { ...detail.settings, runtime: { ...detail.settings.runtime, native_resume: true } },
+    native_resume: { enabled: true, supported: true, last_7d: { turns: 0, resumed: 0, top_reasons: [] } },
+  });
+  mount();
+  const toggle = await screen.findByRole('switch', { name: 'Resume native conversations' });
+  expect(toggle).toBeChecked();
+  await userEvent.click(toggle);
+  await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { runtime: { native_resume: false } }), { timeout: 3000 });
+});
+it('requires acknowledgement before saving native resume for Grok', async () => {
+  mockWsClient.call.mockResolvedValue({ ...detail, runtime: { provider: 'grok' },
+    native_resume: { enabled: false, supported: true },
+  });
+  mount();
+  await userEvent.click(await screen.findByRole('switch', { name: 'Resume native conversations' }));
+  expect(useAgentsStore.getState().updateAgent).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole('checkbox', { name: 'I understand' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Enable and save' }));
+  await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { runtime: { native_resume: true } }), { timeout: 3000 });
+});
+it('blocks native resume for full-access employees even with the legacy sandbox flag enabled', async () => {
+  mockWsClient.call.mockResolvedValue({ ...detail, sandbox_enabled: true, capabilities: { computer_use: true },
+    native_resume: { enabled: false, supported: false, unsupported_reason: 'unguarded' },
+  });
+  mount();
+  expect(await screen.findByRole('switch', { name: 'Resume native conversations' })).toBeDisabled();
+  expect(screen.getByText(/This employee has full access/)).toBeInTheDocument();
 });

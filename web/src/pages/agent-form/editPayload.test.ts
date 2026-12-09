@@ -518,3 +518,25 @@ it('writes only a dirty idle timeout including explicit disable and clear', () =
     expect(r.payload).toEqual({ runtime: { idle_timeout_secs } });
   }
 });
+
+
+describe('native conversation resume payload', () => {
+  it('defaults off, preserves untouched values, and writes explicit opt-in and opt-out only', () => {
+    expect(DEFAULT_RUNTIME.native_resume).toBe(false);
+    for (const native_resume of [true, false]) {
+      const s = state({ runtime: { ...DEFAULT_RUNTIME, native_resume } });
+      expect(buildUpdatePayload(s, new Set(), CTX).payload).toEqual({});
+      expect(buildUpdatePayload(s, new Set(['runtime.native_resume']), CTX).payload)
+        .toEqual({ runtime: { native_resume } });
+    }
+  });
+  it('requires admin even when an older gateway sends a list without the new field', () => {
+    expect(isAdminOnlyPath('runtime.native_resume')).toBe(true);
+    expect(isAdminOnlyPath('runtime.native_resume', ['runtime.provider'])).toBe(true);
+  });
+  it('provides the resume copy in all three languages', () => {
+    for (const key of Object.keys(en).filter(key => key.startsWith('brain.resume.'))) {
+      for (const locale of [en, zhTW, jaJP]) expect((locale as Record<string, string>)[key]).toBeTruthy();
+    }
+  });
+});

@@ -340,6 +340,7 @@ export interface AgentDetail extends AgentInfo {
     timeout_secs?: number | null;
     idle_timeout_secs?: number | null;
     max_turns?: number | null;
+    native_resume?: boolean;
   };
   /** [research] table — returned by agents.inspect so the automation tab's
    *  self-study toggle can prefill the agent's own value (belief loop ×
@@ -3916,7 +3917,16 @@ export type RuntimeProvider =
 /** The `runtime` object accepted by `agents.update`. All fields optional —
  *  the backend only writes fields that are present. An empty `fallback`
  *  string clears the fallback. */
+export interface NativeResumeStatus {
+  enabled: boolean;
+  supported: boolean;
+  unsupported_reason?: string;
+  last_7d?: { turns: number; resumed: number; top_reasons: { reason: string; count: number }[] };
+}
+
 export interface AgentRuntime {
+  /** Admin-only opt-in for sandboxed Codex/Grok employees. Default false. */
+  native_resume?: boolean;
   provider?: RuntimeProvider;
   /** Per-run CLI / per-request OpenAI-compatible API limit for all runtimes including Claude, from 30 seconds to the global ceiling. Null clears it. */
   timeout_secs?: number | null;
@@ -4016,6 +4026,7 @@ export interface AgentDetailV168 {
    *  "." are prefixes). Older gateways omit it; the page then uses
    *  `ADMIN_ONLY_FORM_PATHS_FALLBACK`. */
   admin_only_fields?: string[];
+  native_resume?: NativeResumeStatus;
   heartbeat?: {
     cron?: string;
     cron_timezone?: string;
