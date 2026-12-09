@@ -336,7 +336,7 @@ impl OpenAiCompatRuntime {
         if display.wants_live() || display.wants_answer_stream() {
             let auth = ApiAuth::new(api_key.to_string()).with_base_url(base_url.to_string());
             let provider = crate::thinking::llm_tap::ReasoningTap::new(
-                OpenAiCompatProvider::new("openai_compat".into(), auth, base_url.to_string())
+                OpenAiCompatProvider::new("openai_compat", auth, base_url.to_string())
                     .with_request_timeout(request_timeout(context)),
                 "openai_compat", crate::thinking::ThinkingKind::Raw, true,
             );
