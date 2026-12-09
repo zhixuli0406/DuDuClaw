@@ -10,8 +10,8 @@
 //! ever reach a chat that has a live turn of that same employee.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Longest accepted turn id.
 pub const MAX_TURN_ID_LEN: usize = 128;
@@ -22,7 +22,7 @@ type Key = (String, String);
 
 /// One registration: `(registration id, reply channel, decision context,
 /// trusted reply target, attended-input proof, host session id, reply
-/// sender, WebChat origin session, execution source)`. Every value is captured from gateway
+/// sender, WebChat origin session, execution source, owner-ask context)`. Every value is captured from gateway
 /// task-locals at [`register`]; none comes from an MCP process.
 type Entry = (
     u64,
@@ -34,7 +34,26 @@ type Entry = (
     Option<String>,
     Option<String>,
     Option<crate::execution_source::ExecutionSource>,
+    OwnerAskRegistration,
 );
+
+struct OwnerAskRegistration {
+    requester: duduclaw_knowledge::requester::RequesterIdentity,
+    goal: Option<crate::owner_ask::GoalSource>,
+    // Shared by overlapping spawns of the same turn, until its last guard ends.
+    claimed: Arc<AtomicBool>,
+}
+
+/// One coherent snapshot; separate lookups could mix overlapping registrations.
+pub(crate) struct OwnerAskTurn {
+    registration_id: u64,
+    pub session_id: Option<String>,
+    pub decision: Option<crate::approval::DecisionContext>,
+    pub requester: duduclaw_knowledge::requester::RequesterIdentity,
+    pub execution: Option<crate::execution_source::ExecutionSource>,
+    pub goal: Option<crate::owner_ask::GoalSource>,
+    pub paused: bool,
+}
 
 /// `(agent, turn) → [registration]`, newest last. Leaf lock, never held
 /// across an `.await`.
@@ -86,12 +105,11 @@ pub fn register(agent_id: &str, turn_id: &str, reply_channel: &str) -> Option<Tu
     }
     let key = (agent_id.to_string(), turn_id.to_string());
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    registry()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(key.clone())
-        .or_default()
-        .push((
+    let mut turns = registry().lock().ok()?;
+    let entries = turns.entry(key.clone()).or_default();
+    let claimed = entries.last().map(|entry| entry.9.claimed.clone())
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    entries.push((
             id,
             reply_channel.to_string(),
             crate::approval::CURRENT_DECISION_CONTEXT
@@ -113,7 +131,13 @@ pub fn register(agent_id: &str, turn_id: &str, reply_channel: &str) -> Option<Tu
             // could forge: schedule tools obtain it only from here.
             crate::scheduled_webchat::current_origin(),
             crate::execution_source::current_for(agent_id),
+            OwnerAskRegistration {
+                requester: crate::knowledge::turn_requesters::current_requester(),
+                goal: crate::owner_ask::current_goal_for(agent_id),
+                claimed,
+            },
         ));
+    drop(turns);
     Some(TurnGuard { key, id,
         _watch_socket: crate::computer_watch_links::delivery::register_socket(agent_id, turn_id),
     })
@@ -157,7 +181,7 @@ pub fn reply_sender_for(agent: &str, turn: &str) -> Option<String> {
     if !valid_turn_id(turn) { return None; }
     registry().lock().unwrap_or_else(|p| p.into_inner())
         .get(&(agent.into(), turn.into())).and_then(|entries| entries.last())
-        .and_then(|(_, _, _, _, _, _, sender, _, _)| sender.clone())
+        .and_then(|(_, _, _, _, _, _, sender, ..)| sender.clone())
 }
 
 /// The signed-in WebChat session `agent`'s live turn `turn` answers, as
@@ -167,7 +191,7 @@ pub fn webchat_origin_for(agent: &str, turn: &str) -> Option<String> {
     if !valid_turn_id(turn) { return None; }
     registry().lock().unwrap_or_else(|p| p.into_inner())
         .get(&(agent.into(), turn.into())).and_then(|entries| entries.last())
-        .and_then(|(_, _, _, _, _, _, _, origin, _)| origin.clone())
+        .and_then(|(_, _, _, _, _, _, _, origin, ..)| origin.clone())
         .filter(|origin| !origin.is_empty())
 }
 
@@ -297,7 +321,7 @@ pub fn decision_context_for(
         .unwrap_or_else(|p| p.into_inner())
         .get(&(agent_id.into(), turn_id.into()))
         .and_then(|v| v.last())
-        .and_then(|(_, _, c, _, _, _, _, _, _)| c.clone())
+        .and_then(|(_, _, c, ..)| c.clone())
 }
 
 /// Never reconstruct a transport from a chat id or an employee-supplied token.
@@ -313,7 +337,7 @@ pub(crate) fn target_for(
         .unwrap_or_else(|p| p.into_inner())
         .get(&(agent_id.into(), turn_id.into()))
         .and_then(|v| v.last())
-        .and_then(|(_, _, _, t, _, _, _, _, _)| t.clone())
+        .and_then(|(_, _, _, t, ..)| t.clone())
 }
 
 /// A verified inbound human message is still live for this exact employee and
@@ -322,7 +346,7 @@ pub(crate) fn attended_live_for(agent_id:&str,turn_id:&str)->bool {
     if !valid_turn_id(turn_id) {return false;}
     registry().lock().unwrap_or_else(|p|p.into_inner())
         .get(&(agent_id.into(),turn_id.into())).and_then(|list|list.last())
-        .and_then(|(_,_,_,_,proof,_,_,_,_)|proof.as_ref())
+        .and_then(|(_,_,_,_,proof,..)|proof.as_ref())
         .is_some_and(|proof|proof.valid_for(agent_id,turn_id))
 }
 
@@ -402,7 +426,7 @@ pub(crate) fn session_for(agent_id: &str, turn_id: &str) -> Option<String> {
     registry().lock().unwrap_or_else(|p| p.into_inner())
         .get(&(agent_id.into(), turn_id.into()))
         .and_then(|list| list.last())
-        .and_then(|(_, _, _, _, _, session, _, _, _)| session.clone())
+        .and_then(|(_, _, _, _, _, session, ..)| session.clone())
 }
 
 #[cfg(test)]
@@ -443,4 +467,25 @@ mod schedule_sender_tests {
 pub fn execution_source_for(agent: &str, turn: &str) -> Option<crate::execution_source::ExecutionSource> {
     if !duduclaw_core::is_valid_agent_id(agent) || !valid_turn_id(turn) { return None; }
     registry().lock().ok()?.get(&(agent.into(), turn.into()))?.last()?.8.clone()
+}
+
+pub(crate) fn owner_ask_turn(agent: &str, turn: &str) -> Option<OwnerAskTurn> {
+    if !duduclaw_core::is_valid_agent_id(agent) || !valid_turn_id(turn) { return None; }
+    let turns = registry().lock().ok()?;
+    let entry = turns.get(&(agent.into(), turn.into()))?.last()?;
+    Some(OwnerAskTurn {
+        registration_id: entry.0, session_id: entry.5.clone(), decision: entry.2.clone(),
+        requester: entry.9.requester.clone(), execution: entry.8.clone(), goal: entry.9.goal.clone(),
+        paused: entry.9.claimed.load(Ordering::Acquire),
+    })
+}
+
+/// Recheck the exact registration after async admission, then reserve once.
+/// Keep the pause even on uncertain persistence failure; retrying could create
+/// a second question. The next integration layer must reconcile durable state.
+pub(crate) fn claim_owner_ask(agent: &str, turn: &str, snapshot: &OwnerAskTurn) -> bool {
+    let Ok(turns) = registry().lock() else { return false; };
+    let Some(entry) = turns.get(&(agent.into(), turn.into())).and_then(|v| v.last()) else { return false; };
+    entry.0 == snapshot.registration_id
+        && entry.9.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
