@@ -134,7 +134,7 @@ impl AccountRotator {
                             auth_method: AuthMethod::ApiKey,
                             provider,
                             priority: acc_table.get("priority").and_then(|v| v.as_integer()).unwrap_or(10) as u32,
-                            monthly_budget_cents: acc_table.get("monthly_budget_cents").and_then(|v| v.as_integer()).unwrap_or(5000) as u64,
+                            monthly_budget_cents: acc_table.get("monthly_budget_cents").and_then(|v| v.as_integer()).map(|value| value.max(0) as u64).unwrap_or(u64::MAX),
                             tags: super::load::parse_account_tags(acc_table),
                             profile: String::new(),
                             email: String::new(),

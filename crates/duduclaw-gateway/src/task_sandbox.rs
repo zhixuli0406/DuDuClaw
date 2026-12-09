@@ -625,6 +625,7 @@ pub fn preflight(
 /// One credential that can enter the container, with the container env.
 struct Selected {
     account_id: String,
+    attribution: crate::cost_telemetry::AccountAttribution,
     env: BTreeMap<String, String>,
 }
 
@@ -674,6 +675,8 @@ async fn select_account(
             env.insert(adapter::CREDENTIAL_DEST_ENV.into(), dest.into());
         }
         return Some(Selected {
+            attribution: crate::cost_telemetry::AccountAttribution::managed(
+                &account.id, provider, &account.auth_method, family.name()),
             account_id: account.id,
             env,
         });
@@ -936,7 +939,9 @@ async fn execute(
     })
     .await;
     let summary = parse_stream(&transcript);
-    record_usage(spec, family, model, &summary).await;
+    crate::cost_telemetry::set_usage_account(selected.attribution.clone());
+    crate::cost_telemetry::with_usage_account(selected.attribution.clone(),
+        record_usage(spec, family, model, &summary)).await;
     if let Some(StopCause::ToolViolation(tool)) = &stop {
         audit(
             home,

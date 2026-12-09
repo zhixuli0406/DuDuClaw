@@ -140,6 +140,7 @@ pub struct Account {
     #[serde(default = "default_provider")]
     pub provider: String,
     pub priority: u32,
+    /// `u64::MAX` represents an omitted (unlimited) budget. Zero is an explicit cap.
     pub monthly_budget_cents: u64,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -245,6 +246,7 @@ impl Account {
         }
         // API key accounts have budget enforcement
         if self.auth_method == AuthMethod::ApiKey
+            && self.monthly_budget_cents != u64::MAX
             && self.spent_this_month >= self.monthly_budget_cents
         {
             return false;

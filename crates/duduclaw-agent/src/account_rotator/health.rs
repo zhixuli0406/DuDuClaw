@@ -31,7 +31,7 @@ impl AccountRotator {
             // nothing left to back off from.
             acc.probe_failures = 0;
             acc.next_probe_at = None;
-            acc.spent_this_month += cost_cents;
+            acc.spent_this_month = acc.spent_this_month.saturating_add(cost_cents);
             acc.total_requests += 1;
             acc.last_used = Some(Utc::now());
         }

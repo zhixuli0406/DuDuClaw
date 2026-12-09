@@ -687,7 +687,11 @@ where
         tried.push(selected.id.clone());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), attempt, "Channel CLI attempt");
 
-        match spawn(selected.env_vars.clone(), retry_hint.clone()).await {
+        let account = crate::cost_telemetry::AccountAttribution::managed(
+            &selected.id, &selected.provider, &selected.auth_method, "claude");
+        crate::cost_telemetry::set_usage_account(account.clone());
+        match crate::cost_telemetry::with_usage_account(account,
+            spawn(selected.env_vars.clone(), retry_hint.clone())).await {
             Ok(text) => {
                 // Channel calls don't extract token usage from streams, so cost
                 // is 0 (OAuth subscription) or a rough estimate (API key).

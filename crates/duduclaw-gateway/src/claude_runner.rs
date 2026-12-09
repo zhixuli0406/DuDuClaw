@@ -1788,9 +1788,18 @@ pub(crate) struct RecordingProvider {
     agent_id: String,
     request_type: crate::cost_telemetry::RequestType,
     cost_acc: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    account: crate::cost_telemetry::AccountAttribution,
+    charge: Option<(std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String)>,
 }
 
 impl RecordingProvider {
+    pub(crate) fn with_account(mut self, account: crate::cost_telemetry::AccountAttribution,
+        charge: Option<(std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String)>) -> Self {
+        self.account = account;
+        self.charge = charge;
+        self
+    }
+
     pub(crate) fn new(
         inner: Box<dyn duduclaw_llm::ChatProvider>,
         agent_id: &str,
@@ -1801,6 +1810,8 @@ impl RecordingProvider {
             agent_id: agent_id.to_string(),
             request_type,
             cost_acc: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            account: crate::cost_telemetry::usage_account(),
+            charge: None,
         }
     }
 }
@@ -1832,9 +1843,12 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
             crate::cost_telemetry::cost_for(&resp.model_used, &usage),
             std::sync::atomic::Ordering::Relaxed,
         );
+        if let Some((rotator, id)) = &self.charge {
+            rotator.on_success(id, crate::cost_telemetry::cost_for(&resp.model_used, &usage)).await;
+        }
         if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
             telemetry
-                .record(&self.agent_id, self.request_type, &resp.model_used, &usage)
+                .record_account(self.account.clone(), &self.agent_id, self.request_type, &resp.model_used, &usage)
                 .await;
         }
         Ok(resp)
@@ -2545,6 +2559,12 @@ async fn run_llm_provider(
         agent_id: agent_id.to_string(),
         request_type,
         cost_acc: cost_acc.clone(),
+        account: match &account_id {
+            Some(id) => crate::cost_telemetry::AccountAttribution::managed(id, provider_id,
+                &duduclaw_agent::account_rotator::AuthMethod::ApiKey, "openai_compat"),
+            None => crate::cost_telemetry::AccountAttribution::host("openai_compat", provider_id, true),
+        },
+        charge: None,
     };
 
     // G2: MCP tool registry (fail-safe → tools-less bare completion).
@@ -2651,6 +2671,10 @@ async fn run_llm_provider(
         None => provider.complete(&req).await,
     };
 
+    if let (Some(r), Some(id)) = (rotator, &account_id) {
+        let cost = cost_acc.load(std::sync::atomic::Ordering::Relaxed);
+        if outcome.is_ok() || cost > 0 { r.on_success(id, cost).await; }
+    }
     match outcome {
         Ok(resp) => {
             {
@@ -2663,10 +2687,6 @@ async fn run_llm_provider(
                     crate::otel::attrs::USAGE_OUTPUT_TOKENS,
                     resp.usage.output_tokens + resp.usage.reasoning_tokens,
                 );
-            }
-            if let (Some(r), Some(id)) = (rotator, &account_id) {
-                r.on_success(id, cost_acc.load(std::sync::atomic::Ordering::Relaxed))
-                    .await;
             }
             Ok(resp.text())
         }
@@ -2770,6 +2790,7 @@ async fn try_direct_api(
         .await;
     }
 
+    let mut selected_api_account = None;
     let mut api_key = get_api_key(home_dir).await;
     if api_key.is_empty() {
         // 2026-09-05 (DuDuClaw OS): a key added through `accounts.add` (the
@@ -2788,6 +2809,7 @@ async fn try_direct_api(
                     {
                         if !key.is_empty() {
                             info!(account = %duduclaw_agent::account_rotator::account_log_id(&env.id), "Direct API: using the stored [[accounts]] API key");
+                            selected_api_account = Some(env.id.clone());
                             api_key = key;
                         }
                     }
@@ -2815,6 +2837,16 @@ async fn try_direct_api(
     )
     .await?;
 
+    let account = match selected_api_account.as_deref() {
+        Some(id) => crate::cost_telemetry::AccountAttribution::managed(id, "anthropic",
+            &duduclaw_agent::account_rotator::AuthMethod::ApiKey, "claude"),
+        None => crate::cost_telemetry::AccountAttribution::host("claude", "anthropic", true),
+    };
+    if let (Some(rotator), Some(id)) = (rotator, selected_api_account.as_deref()) {
+        let cost = response.usage.as_ref().map(|usage| crate::cost_telemetry::cost_for(model, usage))
+            .unwrap_or_else(|| ((prompt.len() + response.text.len()) / 1000).max(1) as u64);
+        rotator.on_success(id, cost).await;
+    }
     // Record telemetry
     if let Some(ref usage) = response.usage {
         // OTel: record usage on the `chat` span.
@@ -2822,7 +2854,7 @@ async fn try_direct_api(
         span.record(crate::otel::attrs::USAGE_INPUT_TOKENS, usage.input_tokens);
         span.record(crate::otel::attrs::USAGE_OUTPUT_TOKENS, usage.output_tokens);
         if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
-            telemetry.record(agent_id, request_type, model, usage).await;
+            telemetry.record_account(account, agent_id, request_type, model, usage).await;
         }
     }
 
@@ -3834,7 +3866,9 @@ async fn call_with_rotation(
                 identity,
             ),
         );
-        match bare_scope.await {
+        let account = crate::cost_telemetry::AccountAttribution::managed(&selected.id, &selected.provider, &selected.auth_method, "claude");
+        crate::cost_telemetry::set_usage_account(account.clone());
+        match crate::cost_telemetry::with_usage_account(account.clone(), bare_scope).await {
             Ok(response) => {
                 // Use telemetry-based cost if usage available, else rough estimate
                 let cost = if let Some(ref usage) = response.usage {
@@ -3865,33 +3899,35 @@ async fn call_with_rotation(
                 // outage touches disk at most once per 60 s).
                 crate::auth_outage::record_recovery(home_dir, outage_agent_id(agent_id)).await;
 
-                // Record telemetry
-                if let Some(ref usage) = response.usage {
-                    crate::runtime::record_role_usage(crate::role_turns::RoleTurnUsage {
-                        usage_input_tokens: Some(usage.total_input()),
-                        usage_output_tokens: Some(usage.output_tokens),
-                        usage_cache_read_tokens: Some(usage.cache_read_tokens),
-                        usage_legs: None,
-                    });
-                    if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
-                        if let Ok(a) = crate::runtime::ROLE_COST_ATTRIBUTION.try_with(Clone::clone)
-                        {
-                            telemetry
-                                .record_team_role(
-                                    agent_id,
-                                    request_type,
-                                    a.role,
-                                    &a.episode_id,
-                                    model,
-                                    usage,
-                                )
-                                .await;
-                        } else {
-                            telemetry.record(agent_id, request_type, model, usage).await;
+                // Record telemetry with the selected credential, including direct callers.
+                crate::cost_telemetry::with_usage_account(account, async {
+                    if let Some(ref usage) = response.usage {
+                        crate::runtime::record_role_usage(crate::role_turns::RoleTurnUsage {
+                            usage_input_tokens: Some(usage.total_input()),
+                            usage_output_tokens: Some(usage.output_tokens),
+                            usage_cache_read_tokens: Some(usage.cache_read_tokens),
+                            usage_legs: None,
+                        });
+                        if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
+                            if let Ok(a) = crate::runtime::ROLE_COST_ATTRIBUTION.try_with(Clone::clone)
+                            {
+                                telemetry
+                                    .record_team_role(
+                                        agent_id,
+                                        request_type,
+                                        a.role,
+                                        &a.episode_id,
+                                        model,
+                                        usage,
+                                    )
+                                    .await;
+                            } else {
+                                telemetry.record(agent_id, request_type, model, usage).await;
+                            }
                         }
                     }
-                }
 
+                }).await;
                 return Ok(response.text);
             }
             Err(e) => {

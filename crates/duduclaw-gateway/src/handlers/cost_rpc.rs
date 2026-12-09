@@ -419,6 +419,7 @@ mod cost_since_tests {
             cache_efficiency: 0.0, cost_millicents: 0, cache_hit_rate: 0.0,
             cache_savings_millicents: 0, created_at: created_at.into(),
             compressed: false, compression_stages: String::new(),
+            account_id: None, runtime: None, vendor: None, billing: "unknown".into(),
         };
         let records = [
             record("2026-11-01T15:59:59.999Z", 300_000),

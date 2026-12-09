@@ -638,7 +638,9 @@ impl AttemptRunner for ClaudeAttemptRunner {
                 if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
                     crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(crate::runtime::GoalRoundAttribution {
                         episode_id: req.run_id.clone(), round: req.cell_id.strip_prefix('r').and_then(|v|v.split('-').next()).and_then(|v|v.parse().ok())
-                    }, telemetry.record(&req.agent_id, crate::cost_telemetry::RequestType::Dispatch,
+                    }, telemetry.record_account(crate::cost_telemetry::AccountAttribution::managed(
+                        &account.id, &account.provider, &account.auth_method, "claude"),
+                        &req.agent_id, crate::cost_telemetry::RequestType::Dispatch,
                         summary.model.as_deref().unwrap_or(""), usage)).await;
                 }
             }
@@ -873,7 +875,9 @@ impl AttemptRunner for ContainerAttemptRunner {
                 if let Some(telemetry)=crate::cost_telemetry::get_telemetry() {
                     crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(crate::runtime::GoalRoundAttribution {
                         episode_id:req.run_id.clone(),round:req.cell_id.strip_prefix('r').and_then(|v|v.split('-').next()).and_then(|v|v.parse().ok())
-                    },telemetry.record(&req.agent_id,crate::cost_telemetry::RequestType::Dispatch,summary.model.as_deref().unwrap_or(""),usage)).await;
+                    },telemetry.record_account(crate::cost_telemetry::AccountAttribution::managed(
+                        &account.id, &account.provider, &account.auth_method, family.name()),
+                        &req.agent_id,crate::cost_telemetry::RequestType::Dispatch,summary.model.as_deref().unwrap_or(""),usage)).await;
                 }
             }
             if let Err(AttemptInfraError::CleanupFailed(reason))=&result {return Err(AttemptInfraError::CleanupFailed(reason.clone()));}
