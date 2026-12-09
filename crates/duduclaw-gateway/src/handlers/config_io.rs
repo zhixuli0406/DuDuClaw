@@ -39,8 +39,8 @@ impl MethodHandler {
         } else {
             path.to_path_buf()
         };
-        if target.file_name().and_then(|n|n.to_str())==Some("config.toml") {
-            return Err(std::io::Error::other("config.toml requires snapshot-bound final commit"));
+        if matches!(target.file_name().and_then(|n|n.to_str()), Some("config.toml" | "agent.toml")) {
+            return Err(std::io::Error::other("config.toml and agent.toml require snapshot-bound final commit"));
         }
         refuse_overwriting_unparsable(&target).await?;
         // Edit the file as it stands rather than re-serialising the table, so

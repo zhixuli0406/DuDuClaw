@@ -395,7 +395,7 @@ impl FailoverManager {
                 match result {
                     Ok(permit) => { selected = Some((model, source, permit)); break; }
                     Err(error) => {
-                        let exceeded = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. });
+                        let exceeded = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. } | crate::model_tier::TierRefusal::ExceededRedacted);
                         if !exceeded {
                             failure.push(Fallback, *fb, Some(&model), Outcome::TierRefused(error.into_error()));
                             return Err(failure);
@@ -451,7 +451,7 @@ impl FailoverManager {
                 return Err(failure.skip_fallback(&fallbacks[index + 1..], FallbackRefusal::Policy));
             }
             if let Err(error) = tier_permit.revalidate() {
-                let exceeded = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. });
+                let exceeded = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. } | crate::model_tier::TierRefusal::ExceededRedacted);
                 failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::TierRefused(error.into_error()));
                 if !exceeded { return Err(failure); }
                 continue;
@@ -574,7 +574,7 @@ fn require_fallback_model(
 ///
 /// [`RuntimeSpec::fallback_models`]: duduclaw_core::runtime_catalog::RuntimeSpec::fallback_models
 /// [`runtime_catalog::runtime_for_model`]: duduclaw_core::runtime_catalog::runtime_for_model
-fn resolve_fallback_model(
+pub(crate) fn resolve_fallback_model(
     to: &RuntimeType,
     current_model: &str,
     model_fallbacks: &[String],

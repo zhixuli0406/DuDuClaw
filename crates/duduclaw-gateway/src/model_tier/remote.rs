@@ -93,8 +93,9 @@ fn accept_answer(home: &Path, agent: &str, model: &str, answer: Answer) -> Resul
     if answer.agent != agent || answer.model != model { return Err(TierRefusal::CapsUnreadable); }
     if let Some(error) = answer.refusal { return Err(error); }
     let permit = crate::model_tier::require(home, Some(agent), model, TierSite::Utility)?;
-    let epoch = permit.epoch().ok_or(TierRefusal::CapsUnreadable)?;
-    if answer.incarnation.as_deref() != Some(epoch.incarnation.as_str()) || answer.counter != Some(epoch.counter) {
+    let epoch = permit.epoch();
+    if answer.incarnation.as_deref() != epoch.map(|e| e.incarnation.as_str())
+        || answer.counter != epoch.map(|e| e.counter) {
         return Err(TierRefusal::CapsUnreadable);
     }
     permit.revalidate()?;
@@ -110,11 +111,15 @@ mod tests {
     const KEY: &str = "ddc_prod_0123456789abcdef0123456789abcdef";
 
     fn state(f: &Fixture) -> Arc<RouteState> {
-        duduclaw_core::ensure_identity_key(f.path()).unwrap();
-        let path = f.path().join("config.toml");
+        state_at(f.path())
+    }
+
+    fn state_at(home: &Path) -> Arc<RouteState> {
+        duduclaw_core::ensure_identity_key(home).unwrap();
+        let path = home.join("config.toml");
         let config = std::fs::read_to_string(&path).unwrap();
         std::fs::write(path, format!("{config}\n[mcp_keys.\"{KEY}\"]\nclient_id='gateway-internal'\nis_external=false\ncreated_at='{}'\nscopes=['admin']\n", chrono::Utc::now().to_rfc3339())).unwrap();
-        Arc::new(RouteState { home: f.path().into(), replay: ReplayGuard::default(), rate: RateLimiter::default() })
+        Arc::new(RouteState { home: home.into(), replay: ReplayGuard::default(), rate: RateLimiter::default() })
     }
 
     fn signed_headers(home: &Path, body: &[u8], nonce: &str) -> HeaderMap {
@@ -134,6 +139,51 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn signed_mcp_allows_missing_users_db_and_refuses_corruption() {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        std::fs::write(home.path().join("config.toml"), "").unwrap();
+        let dir = home.path().join("agents/worker");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "[agent]\nname='worker'\nstatus='active'\n").unwrap();
+        let state = state_at(home.path());
+        for corrupt in [false, true] {
+            if corrupt { std::fs::write(home.path().join("users.db"), "not a database").unwrap(); }
+            let body = serde_json::to_vec(&Request { model: "unknown".into() }).unwrap();
+            let headers = signed_headers(home.path(), &body, &uuid::Uuid::new_v4().simple().to_string());
+            let remote = answer(handle(State(state.clone()), ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+                headers, body.into()).await).await;
+            assert!(remote.incarnation.is_none());
+            assert!(remote.counter.is_none());
+            assert_eq!(remote.refusal.is_some(), corrupt);
+            let local = accept_answer(home.path(), "worker", "unknown", remote);
+            assert_eq!(local.is_err(), corrupt);
+            if !corrupt {
+                local.unwrap().revalidate().unwrap();
+                assert!(!home.path().join("users.db").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_absent_authority_answer_must_match_local_absence() {
+        let home = tempfile::tempdir().unwrap();
+        let make = || Answer { agent: "worker".into(), model: "unknown".into(),
+            incarnation: None, counter: None, refusal: None };
+        accept_answer(home.path(), "worker", "unknown", make()).unwrap();
+        let mut wrong = make(); wrong.counter = Some(0);
+        assert!(accept_answer(home.path(), "worker", "unknown", wrong).is_err());
+        let mut wrong = make(); wrong.incarnation = Some("a".repeat(32));
+        assert!(accept_answer(home.path(), "worker", "unknown", wrong).is_err());
+        let mut wrong = make(); wrong.agent = "other".into();
+        assert!(accept_answer(home.path(), "worker", "unknown", wrong).is_err());
+        let mut wrong = make(); wrong.model = "other".into();
+        assert!(accept_answer(home.path(), "worker", "unknown", wrong).is_err());
+        assert!(!home.path().join("users.db").exists());
+        duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        assert!(accept_answer(home.path(), "worker", "unknown", make()).is_err());
     }
 
     #[tokio::test]

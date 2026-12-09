@@ -292,7 +292,7 @@ impl ExecutionBackend for LocalBackend {
             }
             // Input preparation can await; revalidate only after it completes,
             // with no await between this host check and the native spawn.
-            if let Err(reason) = crate::model_handoff::revalidate() {
+            if let Err(reason) = crate::model_handoff::revalidate_inherited_model() {
                 entry.spawn_error = Some(std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason));
                 return Err(BackendError::Denied);
             }

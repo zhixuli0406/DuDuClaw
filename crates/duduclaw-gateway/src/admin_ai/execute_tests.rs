@@ -531,7 +531,7 @@ impl Fixture {
         std::fs::create_dir_all(&preset_dir).unwrap();
         std::fs::write(preset_dir.join("preset.toml"),
             "[preset]\nversion='1.0.0'\n[agent]\ndisplay_name='Ignored'\ntrigger='@ignored'\nstatus='terminated'\n").unwrap();
-        duduclaw_core::preset::bind(self.home.path(), id, &dir, "identity-test", "tester", "regression").unwrap();
+        crate::model_tier::save::bindings::fixture_bind(self.home.path(), id, &dir, "identity-test", "tester", "regression").unwrap();
         let mut registry = duduclaw_agent::registry::AgentRegistry::new(self.home.path().join("agents"));
         registry.scan().await.unwrap();
         assert!(registry.get(id).is_some());

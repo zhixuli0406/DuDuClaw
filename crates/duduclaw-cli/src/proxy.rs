@@ -562,13 +562,19 @@ async fn completions_handler(
         Err(e) => return err_json(StatusCode::BAD_REQUEST, &e),
     };
 
+    // SAFETY: this handler has authenticated the host proxy key and checked
+    // product policy. It is a host API, not an employee dispatch endpoint.
+    let host_permit = unsafe {
+        duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+            std::sync::Arc::new(|| Ok(())))
+    };
     let account_id = sel.id.clone();
     let model_echo = model.to_string();
     let id = new_completion_id();
     let created = now_ts();
 
     if wants_stream(&body) {
-        let upstream = match client.stream(&req).await {
+        let upstream = match host_permit.clone().scope(client.stream(&req)).await {
             Ok(s) => s,
             Err(e) => {
                 let (status, msg) = on_upstream_error(&st.rotator, &account_id, &e).await;
@@ -645,7 +651,7 @@ async fn completions_handler(
     }
 
     // Buffered path.
-    match client.complete(&req).await {
+    match host_permit.scope(client.complete(&req)).await {
         Ok(resp) => {
             let model = if resp.model_used.is_empty() { &model_echo } else { &resp.model_used };
             record_proxy_usage(&st, &account_id, &provider, model, resp.usage.clone(), false, false).await;

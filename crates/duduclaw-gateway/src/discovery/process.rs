@@ -103,7 +103,7 @@ where
         cmd.as_std_mut().process_group(0);
     }
     let admission = if admit_start {
-        Some(duduclaw_core::autonomy_handoff::admit().await
+        Some(duduclaw_core::autonomy_handoff::admit_autonomy().await
             .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?)
     } else { None };
     let mut child = duduclaw_core::execution_gate::spawn(&mut cmd,

@@ -186,7 +186,7 @@ mod tests {
         assert!(ok(&f.handler.handle_runs_subscription(json!({"run_id":step.run_id}), &f.bob).await));
         assert!(f.handler.may_push_run_step(&step, &f.bob).await);
         duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
-        duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
+        crate::model_tier::save::bindings::fixture_bind(&f.home, "sales", &f.home.join("agents/sales"),
             "system-operator", "test", "test").unwrap();
         for _ in 0..2 {
             assert!(!ok(&f.handler.handle_runs_subscription(json!({"run_id":step.run_id}), &f.bob).await));
@@ -222,7 +222,7 @@ mod tests {
         assert!(ok(&f.handler.handle_runs_subscription(json!({"run_id":step.run_id}), &f.bob).await));
         assert!(f.handler.may_push_run_step(&step, &f.bob).await);
         duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
-        duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
+        crate::model_tier::save::bindings::fixture_bind(&f.home, "sales", &f.home.join("agents/sales"),
             "system-operator", "test", "test").unwrap();
         assert!(!ok(&f.handler.handle_runs_subscription(json!({"run_id":step.run_id}), &f.bob).await));
         assert!(!f.handler.may_push_run_step(&step, &f.bob).await);

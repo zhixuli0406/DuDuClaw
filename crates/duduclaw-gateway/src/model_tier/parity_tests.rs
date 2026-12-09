@@ -319,7 +319,7 @@ fn closing(tokens: &[String], start: usize, open: &str, close: &str) -> usize {
     }
     panic!("unbalanced source item at {start}")
 }
-fn production_tokens(source: &str) -> Vec<String> {
+pub(super) fn production_tokens(source: &str) -> Vec<String> {
     let all = tokens(source);
     let mut result = Vec::new();
     let mut i = 0;
@@ -333,8 +333,51 @@ fn production_tokens(source: &str) -> Vec<String> {
             if test {
                 let mut item = end + 1;
                 while all.get(item) == Some(&"#".to_string()) { item = closing(&all, item + 1, "[", "]") + 1; }
-                while item < all.len() && all[item] != "{" && all[item] != ";" { item += 1; }
-                i = if all.get(item).is_some_and(|t| t == "{") { closing(&all, item, "{", "}") + 1 } else { item + 1 };
+                if all.get(item).is_some_and(|t| t == "mut") { item += 1; }
+                if all.get(item + 1).is_some_and(|t| t == ",") {
+                    i = item + 2;
+                    continue;
+                }
+                // cfg(test) also annotates struct fields/initializers. Do not
+                // consume the surrounding production function looking for a block.
+                if all.get(item + 1).is_some_and(|t| t == ":")
+                    && all.get(item + 2).is_none_or(|t| t != ":") {
+                    let mut angles = 0usize;
+                    while item < all.len() {
+                        match all[item].as_str() {
+                            "(" => item = closing(&all, item, "(", ")"),
+                            "[" => item = closing(&all, item, "[", "]"),
+                            "{" => item = closing(&all, item, "{", "}"),
+                            "<" => angles += 1,
+                            ">" => angles = angles.saturating_sub(1),
+                            "," if angles == 0 => break,
+                            "}" | ")" => break,
+                            _ => {},
+                        }
+                        item += 1;
+                    }
+                    // A final cfg(test) field need not have a trailing comma.
+                    // Preserve the enclosing production struct/argument delimiter.
+                    i = if all.get(item).is_some_and(|token| token == "}" || token == ")") { item } else { item + 1 };
+                    continue;
+                }
+                // A cfg(test) statement can be a tail expression without a
+                // semicolon. Keep its enclosing production delimiter intact.
+                let mut angles = 0usize;
+                while item < all.len() {
+                    match all[item].as_str() {
+                        "(" => item = closing(&all, item, "(", ")") + 1,
+                        "[" => item = closing(&all, item, "[", "]") + 1,
+                        "{" => { item = closing(&all, item, "{", "}") + 1; break; },
+                        "}" | ")" => break,
+                        ";" => { item += 1; break; },
+                        "," if angles == 0 => { item += 1; break; },
+                        "<" => { angles += 1; item += 1; },
+                        ">" => { angles = angles.saturating_sub(1); item += 1; },
+                        _ => item += 1,
+                    }
+                }
+                i = item;
                 continue;
             }
         }
@@ -342,7 +385,7 @@ fn production_tokens(source: &str) -> Vec<String> {
     }
     result
 }
-fn functions(tokens: &[String]) -> Vec<(String, &[String])> {
+pub(super) fn functions(tokens: &[String]) -> Vec<(String, &[String])> {
     let mut result = Vec::new();
     for i in 0..tokens.len().saturating_sub(1) {
         if tokens[i] != "fn" || tokens[i + 1] == "(" { continue; }
@@ -360,11 +403,11 @@ fn functions(tokens: &[String]) -> Vec<(String, &[String])> {
     }
     result
 }
-fn sequence(tokens: &[String], wanted: &[&str]) -> bool {
+pub(super) fn sequence(tokens: &[String], wanted: &[&str]) -> bool {
     tokens.windows(wanted.len()).any(|part| part.iter().map(String::as_str).eq(wanted.iter().copied()))
 }
 fn guarded(body: &[String]) -> bool { sequence(body, &["model_tier", ":", ":", "require", "("]) }
-fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
+pub(super) fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() { walk(&path, paths); }
@@ -428,7 +471,8 @@ fn model_tier_gate_parity() {
         let code = production_tokens(&std::fs::read_to_string(root.join(file)).unwrap());
         let items = functions(&code);
         let (_, body) = items.iter().find(|(name, _)| name == function).expect("transport boundary exists");
-        assert!(sequence(body, &["model_handoff", ":", ":", "revalidate", "("]),
+        let check = if file.contains("duduclaw-execution") { "revalidate_inherited_model" } else { "revalidate" };
+        assert!(sequence(body, &["model_handoff", ":", ":", check, "("]),
             "missing final transport revalidation: {file}::{function}");
     }
 }
@@ -443,4 +487,48 @@ fn parity_scanner_rejects_unguarded_site_and_ignores_comments_and_strings() {
     assert_eq!(bodies.len(), 2);
     assert!(!guarded(bodies[0].1));
     assert!(guarded(bodies[1].1));
+}
+
+#[tokio::test]
+async fn provider_guard_retains_tier_permit_after_scope_exits() {
+    let f = Fixture::new();
+    let tier = require(f.path(), Some("worker"), "cheap", TierSite::Primary).unwrap();
+    let guard = tier.scope(duduclaw_core::autonomy_handoff::admit()).await.unwrap();
+    assert!(guard.revalidate_model().is_ok());
+    f.db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::User, "member").unwrap();
+    assert!(guard.revalidate_model().is_err());
+}
+
+#[tokio::test]
+async fn detached_transport_without_capture_restore_is_refused() {
+    let f = Fixture::new();
+    let permit = require(f.path(), Some("worker"), "cheap", TierSite::Primary).unwrap();
+    permit.scope(async {
+        assert!(duduclaw_core::autonomy_handoff::admit().await.is_ok());
+        tokio::spawn(async {
+            assert_eq!(duduclaw_core::model_handoff::revalidate().unwrap_err(), "model_call_scope_missing");
+            assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+        }).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn explicit_host_permit_allows_utility_but_does_not_replace_employee_authority() {
+    let f = Fixture::new();
+    assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+    let host = require(f.path(), None, "cheap", TierSite::Utility).unwrap();
+    host.clone().scope(async {
+        assert!(duduclaw_core::autonomy_handoff::admit().await.is_ok());
+        let captured = duduclaw_core::autonomy_handoff::capture();
+        assert!(tokio::spawn(duduclaw_core::autonomy_handoff::restore(captured, async {
+            duduclaw_core::autonomy_handoff::admit().await.is_ok()
+        })).await.unwrap());
+    }).await;
+    let employee = require(f.path(), Some("worker"), "cheap", TierSite::Primary).unwrap();
+    employee.scope(async {
+        f.db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::User, "member").unwrap();
+        host.scope(async {
+            assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+        }).await;
+    }).await;
 }

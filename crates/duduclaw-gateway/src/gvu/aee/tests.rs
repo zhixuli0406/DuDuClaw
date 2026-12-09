@@ -547,7 +547,7 @@ async fn autonomy_pause_prevents_second_generator_round() {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let home = home.path().to_path_buf();
                 async move {
-                    duduclaw_core::autonomy_handoff::admit().await.unwrap().handed_off();
+                    duduclaw_core::autonomy_handoff::admit_autonomy().await.unwrap().handed_off();
                     let paused = tokio::time::timeout(std::time::Duration::from_secs(1),
                         duduclaw_core::autonomy_gate::mutate_async(&home, Some("agent-aee"), Some(
                             duduclaw_core::autonomy_gate::PauseEntry {

@@ -1804,3 +1804,118 @@ mod admin_ai_update_tests {
         assert_eq!(row["details"]["approval_id"], "approved-2");
     }
 }
+
+#[cfg(test)]
+mod tier {
+    use super::*;
+
+    async fn fixture() -> (tempfile::TempDir, MethodHandler, Arc<duduclaw_auth::UserDb>) {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let db = Arc::new(duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap());
+        std::fs::write(home.path().join("config.toml"), "[model_tiers]\nlevels=[{id='basic',label='基本'},{id='advanced',label='進階'}]\n[model_tiers.assign]\n'claude-haiku-4-5'='basic'\n'claude-sonnet-4-6'='advanced'\n").unwrap();
+        let handler = MethodHandler::new(home.path().into()).await;
+        handler.set_user_db(db.clone(), Arc::new(duduclaw_auth::JwtConfig::new(b"tier-save-test-secret-123456789012"))).await;
+        let created = handler.handle_agents_create_as(json!({"name":"tier-worker", "model_preferred":"claude-haiku-4-5"}),
+            Some(&UserContext::admin_fallback())).await;
+        assert!(matches!(created, WsFrame::Response { ok: true, .. }), "{created:?}");
+        rusqlite::Connection::open(home.path().join("users.db")).unwrap().execute(
+            "INSERT INTO users(id,email,display_name,password_hash,role,status,created_at,updated_at) VALUES('member','member@test.invalid','Member','unused','employee','active','now','now')", []).unwrap();
+        db.bind_agent("member", "tier-worker", duduclaw_auth::AccessLevel::Owner).unwrap();
+        db.set_model_tier_cap(&UserContext::admin_fallback(), duduclaw_auth::model_tier_caps::CapScope::User,
+            "member", "basic", || Ok(())).unwrap();
+        (home, handler, db)
+    }
+
+    async fn refused(admin: bool, params: Value) {
+        let (home, handler, db) = fixture().await;
+        let path = home.path().join("agents/tier-worker/agent.toml");
+        let before = std::fs::read(&path).unwrap();
+        let mut caller = UserContext::admin_fallback();
+        if !admin {
+            caller = db.live_user_context("member").unwrap().unwrap();
+        }
+        let frame = handler.handle_agents_update_as(params, Some(&caller)).await;
+        match frame {
+            WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error["code"], "model_tier_exceeded", "{error}"),
+            other => panic!("expected tier refusal: {other:?}"),
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn owner_update_over_cap_rejected() {
+        refused(false, json!({"agent_id":"tier-worker", "preferred":"claude-sonnet-4-6"})).await;
+    }
+    #[tokio::test]
+    async fn admin_update_over_cap_rejected() {
+        refused(true, json!({"agent_id":"tier-worker", "preferred":"claude-sonnet-4-6"})).await;
+    }
+    #[tokio::test]
+    async fn team_role_model_over_cap_rejected() {
+        refused(true, json!({"agent_id":"tier-worker", "team":{"roles":{"planner":{"runtime":"claude", "model":"claude-sonnet-4-6"}}}})).await;
+    }
+    #[tokio::test]
+    async fn advanced_fallback_over_cap_rejected() {
+        refused(true, json!({"agent_id":"tier-worker", "advanced_kv":[{
+            "section":"model", "key":"fallbacks", "type":"string_array", "value":["claude-sonnet-4-6"]}]})).await;
+    }
+
+    #[tokio::test]
+    async fn admin_ai_proposal_over_cap_rejected() {
+        let (home, handler, _db) = fixture().await;
+        let path = home.path().join("agents/tier-worker/agent.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let admin = UserContext::admin_fallback();
+        let hash = crate::admin_ai::proposal::hash_text(&before);
+        let frame = handler.agents_update_inner(
+            json!({"agent_id":"tier-worker", "preferred":"claude-sonnet-4-6"}), Some(&admin), Some(&admin),
+            UpdateOrigin::AdminAi { approval_id: "tier-approved".into(),
+                expected_snapshot: Some(crate::agent_files::writer::AdminAiSnapshot {
+                    effective_hash: hash.clone(), raw_hash: hash,
+                }) }).await;
+        assert!(matches!(frame, WsFrame::Response { ok: false, error: Some(ref e), .. }
+            if e["code"] == "model_tier_exceeded"), "{frame:?}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn avatar_create_over_cap_rejected() {
+        let (home, handler, db) = fixture().await;
+        handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
+        let user = db.create_user("tier-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+        let admin = db.live_user_context(&user.id).unwrap().unwrap();
+        let frame = handler.handle_agents_create_as(json!({"name":"tier-avatar",
+            "avatar_for_user":"member", "model_preferred":"claude-sonnet-4-6"}),
+            Some(&admin)).await;
+        assert!(matches!(frame, WsFrame::Response { ok: false, error: Some(ref e), .. }
+            if e["code"] == "model_tier_exceeded"), "{frame:?}");
+        assert!(!home.path().join("agents/tier-avatar").exists());
+        assert!(db.avatar_agent("member").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_config_editor_over_cap_rejected() {
+        let (home, handler, db) = fixture().await;
+        let user = db.create_user("raw-admin@test.invalid", "Admin", "password123", UserRole::Admin).unwrap();
+        let admin = db.live_user_context(&user.id).unwrap().unwrap();
+        let path = home.path().join("agents/tier-worker/agent.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let after = before.replace("claude-haiku-4-5", "claude-sonnet-4-6");
+        let frame = handler.handle_config_raw_set(json!({"file":"agent:tier-worker",
+            "content":after, "base_hash":super::super::config_commit::content_hash(&before)}), &admin).await;
+        assert!(matches!(frame, WsFrame::Response { ok: false, error: Some(ref e), .. }
+            if e["code"] == "model_tier_exceeded"), "{frame:?}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn within_cap_saves() {
+        let (home, handler, _db) = fixture().await;
+        let frame = handler.handle_agents_update_as(json!({"agent_id":"tier-worker", "fallback":"local:tier-test"}),
+            Some(&UserContext::admin_fallback())).await;
+        assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+        let text = std::fs::read_to_string(home.path().join("agents/tier-worker/agent.toml")).unwrap();
+        let table: toml::Table = text.parse().unwrap();
+        assert_eq!(table["model"]["fallback"].as_str(), Some("local:tier-test"));
+    }
+}

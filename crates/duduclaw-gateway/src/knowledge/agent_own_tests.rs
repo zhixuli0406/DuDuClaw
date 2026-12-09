@@ -109,9 +109,9 @@ fn restricted_default_readers_include_only_active_admins_without_changing_bindin
     let old = default_readers(h, Some(&db), "sales", false);
     assert_eq!(old.len(), 2);
     duduclaw_core::preset::install_system_operator_preset(h, false).unwrap();
-    duduclaw_core::preset::bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test").unwrap();
+    crate::model_tier::save::bindings::fixture_bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test").unwrap();
     assert_eq!(default_readers(h, Some(&db), "sales", false), vec![(PrincipalKind::User, admin.id, Role::Owner)]);
     assert_eq!(db.get_agent_users("sales").unwrap().len(), 2);
-    duduclaw_core::preset::unbind(h, "sales", "test", "test").unwrap();
+    crate::model_tier::save::bindings::fixture_unbind(h, "sales", "test", "test").unwrap();
     assert_eq!(default_readers(h, Some(&db), "sales", false), old);
 }

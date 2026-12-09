@@ -28,7 +28,7 @@ pub enum TierSite {
 
 /// Closed refusal set shared by dispatch and configuration writers. Details
 /// contain validated tier IDs/labels, never database or filesystem errors.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum TierRefusal {
     CapsUnreadable,
@@ -36,6 +36,22 @@ pub enum TierRefusal {
     ConfigUnreadable,
     UnknownLevel,
     Exceeded { cap: TierLevel, level: TierLevel },
+    ExceededRedacted,
+}
+
+impl serde::Serialize for TierRefusal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value = match self {
+            Self::Exceeded { cap, level } if super::disclosure::may_disclose(cap) =>
+                serde_json::json!({"Exceeded": {"cap": cap, "level": level}}),
+            Self::Exceeded { .. } | Self::ExceededRedacted => serde_json::json!("ExceededRedacted"),
+            Self::CapsUnreadable => serde_json::json!("CapsUnreadable"),
+            Self::AuthorityRecoveryRequired => serde_json::json!("AuthorityRecoveryRequired"),
+            Self::ConfigUnreadable => serde_json::json!("ConfigUnreadable"),
+            Self::UnknownLevel => serde_json::json!("UnknownLevel"),
+        };
+        serde::Serialize::serialize(&value, serializer)
+    }
 }
 
 impl TierRefusal {
@@ -49,13 +65,21 @@ impl TierRefusal {
             Self::AuthorityRecoveryRequired => duduclaw_auth::model_tier_epoch::RECOVERY_CODE,
             Self::ConfigUnreadable => "model_tier_config_unreadable",
             Self::UnknownLevel => "model_tier_unknown_level",
-            Self::Exceeded { .. } => "model_tier_exceeded",
+            Self::Exceeded { .. } | Self::ExceededRedacted => "model_tier_exceeded",
         }
     }
 }
 
 impl TierRefusal {
     pub fn user_text(&self, language: Option<&str>) -> String {
+        if matches!(self, Self::ExceededRedacted)
+            || matches!(self, Self::Exceeded { cap, .. } if !super::disclosure::may_disclose(cap)) {
+            return match language.unwrap_or("zh-TW") {
+                "en" => "This model is not permitted. Choose an allowed model or contact your administrator.",
+                "ja" | "ja-JP" => "このモデルは利用できません。利用可能なモデルを選ぶか、管理者に連絡してください。",
+                _ => "無法使用這個模型，請改選可用模型，或聯絡管理員。",
+            }.into();
+        }
         match (language.unwrap_or("zh-TW"), self) {
             ("en", Self::Exceeded { cap, level }) => format!("This AI's model exceeds your permitted tier (limit: {}; model: {}). Choose an allowed model in AI settings or contact your administrator.", cap.label, level.label),
             ("ja" | "ja-JP", Self::Exceeded { cap, level }) => format!("この AI のモデルは利用可能な等級を超えています（上限：{}、モデル：{}）。AI 設定で範囲内のモデルを選ぶか、管理者に連絡してください。", cap.label, level.label),
@@ -167,7 +191,7 @@ fn read_config(home: &Path, generation: Option<AuthorityEpoch>) -> Result<(Strin
 /// (including seeded models.toml prices) require quiescing dispatch first;
 /// they are read on the next require(), but cannot publish this managed epoch.
 #[must_use = "call revalidate immediately before runtime/CLI delivery"]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierPermit {
     epoch: Option<AuthorityEpoch>,
     home: PathBuf,
@@ -179,8 +203,23 @@ pub struct TierPermit {
 
 impl TierPermit {
     pub(crate) fn scope<F: std::future::Future>(self, future: F) -> impl std::future::Future<Output = F::Output> {
-        duduclaw_core::model_handoff::scope(std::sync::Arc::new(move ||
-            self.revalidate().map_err(TierRefusal::into_error)), future)
+        // Only a successful require() with no employee ancestry is host work.
+        // A utility label alone never grants a HostCallPermit.
+        let host = self.agent_id.is_none() && self.parents.is_empty();
+        let check: std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
+            std::sync::Arc::new(move || self.revalidate().map_err(TierRefusal::into_error));
+        let future = Box::pin(future);
+        async move {
+            if host {
+                // SAFETY: require() resolved the identity and all initiating owners.
+                let permit = unsafe { duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(check) };
+                permit.scope(future).await
+            } else {
+                // SAFETY: this closure owns the exact selected TierPermit.
+                let permit = unsafe { duduclaw_core::model_handoff::Check::from_tier_permit(check) };
+                duduclaw_core::model_handoff::scope(permit, future).await
+            }
+        }
     }
 
     pub(crate) fn retain(&mut self, permit: TierPermit) { self.parents.push(permit); }
@@ -190,12 +229,12 @@ impl TierPermit {
     pub fn agent_id(&self) -> Option<&str> { self.agent_id.as_deref() }
     pub fn site(&self) -> TierSite { self.site }
 
-    /// Read only the persisted authority epoch. Missing, corrupt, pending or
-    /// changed authority always denies, even for cached/uncapped decisions.
+    /// Recheck the authority state, including database absence. Creating or
+    /// removing a database invalidates an employee's previously issued permit.
     pub fn revalidate(&self) -> Result<(), TierRefusal> {
         for parent in &self.parents { parent.revalidate()?; }
-        if let Some(epoch) = &self.epoch {
-            if caps::epoch(&self.home)? != *epoch { return Err(TierRefusal::CapsUnreadable); }
+        if self.agent_id.is_some() {
+            if caps::epoch(&self.home)? != self.epoch { return Err(TierRefusal::CapsUnreadable); }
         }
         Ok(())
     }
@@ -242,13 +281,13 @@ fn require_consistent(
     let Some(agent_id) = agent_id else { return Ok(permit); };
     if !duduclaw_core::is_valid_agent_id(agent_id) { return Err(TierRefusal::CapsUnreadable); }
     let epoch = caps::epoch(home)?;
-    permit.epoch = Some(epoch.clone());
+    permit.epoch = epoch.clone();
     let address = (home.to_path_buf(), agent_id.to_owned());
     let owners = caps::read(home, agent_id)?;
     #[cfg(test)]
     after_read(ReadPoint::Owners);
     let snapshot = if has_caps(&owners.members) {
-        let (raw, key) = read_config(home, Some(epoch))?;
+        let (raw, key) = read_config(home, epoch)?;
         let cached = key.as_ref().and_then(|key| {
             let cache = cache().lock().ok()?;
             let entry = cache.get(&address)?;
@@ -438,13 +477,54 @@ mod tests {
     }
 
     #[test]
+    fn missing_users_db_passes_without_creating_it() {
+        let home = tempfile::tempdir().unwrap();
+        for config in [None, Some("[model_tiers]\nlevels=[]"), Some("broken [")] {
+            if let Some(config) = config { std::fs::write(home.path().join("config.toml"), config).unwrap(); }
+            let permit = require(home.path(), Some("agent"), "unknown", TierSite::Primary).unwrap();
+            assert!(permit.epoch().is_none());
+            permit.revalidate().unwrap();
+        }
+        assert!(caps::read(home.path(), "agent").unwrap().members.is_empty());
+        assert!(!home.path().join("users.db").exists(), "gate must not create a database");
+        assert_eq!(require(home.path(), Some("../agent"), "unknown", TierSite::Primary), Err(TierRefusal::CapsUnreadable));
+    }
+
+    #[test]
+    fn missing_users_db_permit_refuses_database_appearance() {
+        for corrupt in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let permit = require(home.path(), Some("agent"), "unknown", TierSite::Primary).unwrap();
+            if corrupt { std::fs::write(home.path().join("users.db"), "not a database").unwrap(); }
+            else { UserDb::new(&home.path().join("users.db")).unwrap(); }
+            assert!(permit.revalidate().is_err());
+        }
+    }
+
+    #[test]
     fn users_db_unreadable_denies() {
         let home = tempfile::tempdir().unwrap();
         let check = || require(home.path(), Some("agent"), "local:test", TierSite::Primary).and_then(|p| p.revalidate());
-        assert_eq!(check(), Err(TierRefusal::CapsUnreadable));
-        assert!(!home.path().join("users.db").exists(), "gate must not create a database");
         std::fs::write(home.path().join("users.db"), "not a database").unwrap();
         assert!(matches!(check(), Err(TierRefusal::CapsUnreadable | TierRefusal::AuthorityRecoveryRequired)));
+    }
+
+    #[test]
+    fn existing_users_db_without_owners_still_requires_valid_schema() {
+        for table in ["users", "user_agent_bindings", "model_tier_caps", "auth_meta"] {
+            let f = Fixture::new();
+            f.conn().execute_batch(&format!("DROP TABLE {table}")).unwrap();
+            assert!(f.check("unknown").is_err(), "{table}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_users_db_symlink_is_not_an_absent_database() {
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(home.path().join("missing.db"), home.path().join("users.db")).unwrap();
+        assert_eq!(require(home.path(), Some("agent"), "unknown", TierSite::Primary), Err(TierRefusal::CapsUnreadable));
+        assert!(!home.path().join("missing.db").exists());
     }
 
     #[test]
@@ -671,7 +751,7 @@ mod tests {
         assert_eq!(f.check("expensive"), Ok(()));
         let generation = f.cached_key().generation;
         f.conn().execute("UPDATE model_tier_caps SET level_id='basic'", []).unwrap();
-        assert!(caps::epoch(f.path()).unwrap().counter > generation.counter);
+        assert!(caps::epoch(f.path()).unwrap().unwrap().counter > generation.counter);
         exceeded(f.check("expensive"), "basic", "advanced");
     }
 
@@ -792,6 +872,6 @@ mod tests {
         let refusal = TierRefusal::Exceeded { cap: TierLevel { id: "basic".into(), label: "基本".into() },
             level: TierLevel { id: "advanced".into(), label: "進階".into() } };
         assert_eq!(refusal.code(), "model_tier_exceeded");
-        assert_eq!(refusal.to_string(), "這位 AI 設定的模型超過你可使用的等級（上限：基本，此模型：進階）。請到 AI 設定改選範圍內的模型，或請管理員調整。");
+        assert_eq!(refusal.to_string(), "無法使用這個模型，請改選可用模型，或聯絡管理員。");
     }
 }

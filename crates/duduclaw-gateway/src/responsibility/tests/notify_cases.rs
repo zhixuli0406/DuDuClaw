@@ -273,7 +273,7 @@ async fn pause_after_notice_preflight_prevents_scorer_model_handoff() {
                 }),
             ).await;
             assert!(matches!(outcome, duduclaw_core::autonomy_gate::MutationOutcome::Applied(_)));
-            match duduclaw_core::autonomy_handoff::admit().await {
+            match duduclaw_core::autonomy_handoff::admit_autonomy().await {
                 Ok(admission) => {
                     self.model_calls.fetch_add(1, Ordering::SeqCst);
                     admission.handed_off();

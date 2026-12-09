@@ -40,7 +40,7 @@ impl OpenAiCompatRuntime {
             crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id),
             &context.model, crate::model_tier::TierSite::Primary)
             .map_err(crate::model_tier::TierRefusal::into_error)?;
-        tier_permit.scope(async {
+        tier_permit.clone().scope(async {
 
         // No silent loss of host interceptors or disclosure leases. These modes
         // need a separate typed worker adapter before protected API execution.
@@ -202,6 +202,18 @@ fn completion_transport_error(phase: &str, error: reqwest::Error, context: &Runt
     transport_error(phase, error)
 }
 
+/// Every raw HTTP model request requires the exact checked model permit.
+async fn send_model_request(request: reqwest::RequestBuilder, permit: &crate::model_tier::TierPermit,
+    context: &RuntimeContext, phase: &str) -> Result<reqwest::Response, String> {
+    if permit.model() != context.model || permit.agent_id() !=
+        crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id) {
+        return Err(crate::model_tier::TierRefusal::CapsUnreadable.into_error());
+    }
+    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    duduclaw_core::model_handoff::revalidate()?;
+    request.send().await.map_err(|error| completion_transport_error(phase, error, context, ""))
+}
+
 // ── AgentRuntime impl ───────────────────────────────────────────
 
 #[async_trait]
@@ -231,7 +243,7 @@ impl AgentRuntime for OpenAiCompatRuntime {
             crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id),
             &context.model, crate::model_tier::TierSite::Primary)
             .map_err(crate::model_tier::TierRefusal::into_error)?;
-        tier_permit.scope(async {
+        tier_permit.clone().scope(async {
 
         let resolved = resolve_account_config(&context.home_dir, context.preferred_provider.as_deref()).await?;
         let (api_key, base_url, provider_name) = (&resolved.api_key, &resolved.base_url, &resolved.provider);
@@ -270,7 +282,7 @@ impl AgentRuntime for OpenAiCompatRuntime {
                 Err(e) => return Err(e),
             }
 
-            self.execute_plain(prompt, context, &api_key, &base_url, resolved.allow_private)
+            self.execute_plain(prompt, context, &api_key, &base_url, resolved.allow_private, &tier_permit)
                 .await
         }.await;
         resolved.finish(result).await
@@ -318,6 +330,7 @@ impl OpenAiCompatRuntime {
         api_key: &str,
         base_url: &str,
         allow_private: bool,
+        tier_permit: &crate::model_tier::TierPermit,
     ) -> Result<RuntimeResponse, String> {
         info!(
             agent = %context.agent_id,
@@ -339,13 +352,10 @@ impl OpenAiCompatRuntime {
         let admission = crate::autonomous_runtime::admit_current().await?;
         duduclaw_core::model_handoff::revalidate()?;
         crate::autonomous_runtime::mark_handoff();
-        let response = completion_request(base_url, allow_private, context).await?
+        let response = send_model_request(completion_request(base_url, allow_private, context).await?
             .bearer_auth(api_key)
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| completion_transport_error("HTTP request", e, context, ""))?;
+            .json(&body), tier_permit, context, "HTTP request").await?;
 
         drop(admission);
         let status = response.status();
@@ -991,7 +1001,7 @@ impl OpenAiCompatRuntime {
             crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id),
             &context.model, crate::model_tier::TierSite::Primary)
             .map_err(crate::model_tier::TierRefusal::into_error)?;
-        tier_permit.scope(async {
+        tier_permit.clone().scope(async {
 
         let resolved = resolve_account_config(&context.home_dir, context.preferred_provider.as_deref()).await?;
         let (api_key, base_url, _provider_name) = (&resolved.api_key, &resolved.base_url, &resolved.provider);
@@ -1016,13 +1026,10 @@ impl OpenAiCompatRuntime {
             duduclaw_core::model_handoff::revalidate()?;
             crate::autonomous_runtime::mark_handoff();
             let total_deadline = tokio::time::Instant::now() + request_timeout(context);
-            let response = completion_request(base_url, resolved.allow_private, context).await?
+            let response = send_model_request(completion_request(base_url, resolved.allow_private, context).await?
                 .bearer_auth(api_key)
                 .header("Content-Type", "application/json")
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| completion_transport_error("SSE request", e, context, ""))?;
+                .json(&body), &tier_permit, context, "SSE request").await?;
 
             drop(admission);
             if !response.status().is_success() {

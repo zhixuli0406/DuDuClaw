@@ -1027,7 +1027,7 @@ impl CliSpawner for ClaudeCliSpawner {
                 outcome: SpawnOutcome::Failed,
             };
         }
-        let admission = match duduclaw_core::autonomy_handoff::admit().await {
+        let admission = match duduclaw_core::autonomy_handoff::admit_autonomy().await {
             Ok(admission) => admission,
             Err(error) => return CliRunOutput {
                 output: error,
@@ -2067,7 +2067,7 @@ mod tests {
                     }),
                 ).await;
                 assert!(matches!(outcome, duduclaw_core::autonomy_gate::MutationOutcome::Applied(_)));
-                match duduclaw_core::autonomy_handoff::admit().await {
+                match duduclaw_core::autonomy_handoff::admit_autonomy().await {
                     Ok(admission) => {
                         self.model_calls.fetch_add(1, Ordering::SeqCst);
                         admission.handed_off();

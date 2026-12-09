@@ -1202,6 +1202,15 @@ denied_tools = []
         assert_eq!(loaded.instructions.as_deref(), Some("# 工作規則\n先讀 SOUL.md。\n"));
     }
 
+    fn seed_preset_binding(home: &std::path::Path, agent: &str, id: &str) {
+        let parsed = preset::load_preset(home, id).unwrap();
+        let mut store = preset::PresetBindingStore::new();
+        store.set(agent.to_owned(), preset::PresetBinding { preset_id: parsed.meta.id,
+            version: parsed.meta.version, content_sha256: parsed.content_sha256,
+            bound_at: "test".into(), bound_by: "tester".into(), reason: "fixture".into() });
+        std::fs::write(preset::bindings_path(home), preset::serialize_bindings(&store)).unwrap();
+    }
+
     /// R1.2: an agent with no `[preset]` binding must load byte-identical to
     /// a direct `toml::from_str::<AgentConfig>` of its own file — proven by
     /// comparing the merged-agent path against the pre-preset code path.
@@ -1233,7 +1242,7 @@ denied_tools = []
         let agents_dir = tmp.path().join("agents");
         let dir = write_agent(&agents_dir, "clinic-sales", AGENT_TOML);
         write_preset(tmp.path(), "sales-followup", PRESET_TOML);
-        preset::bind(tmp.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
+        seed_preset_binding(tmp.path(), "clinic-sales", "sales-followup");
 
         let loaded = AgentRegistry::load_agent(&dir).await.unwrap();
         assert!(matches!(loaded.preset_resolution, PresetResolution::Applied { .. }));
@@ -1259,7 +1268,7 @@ denied_tools = []
         let agents_dir = tmp.path().join("agents");
         let dir = write_agent(&agents_dir, "clinic-sales", AGENT_TOML);
         write_preset(tmp.path(), "sales-followup", PRESET_TOML);
-        preset::bind(tmp.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
+        seed_preset_binding(tmp.path(), "clinic-sales", "sales-followup");
 
         // First load: Applied, artifact written.
         AgentRegistry::load_agent(&dir).await.unwrap();

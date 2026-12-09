@@ -586,7 +586,7 @@ mod live_event_tests {
             assert!(manager.filter_live(line, &f.handler).await.is_some(), "normal employee");
         }
         duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
-        duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
+        crate::model_tier::save::bindings::fixture_bind(&f.home, "sales", &f.home.join("agents/sales"),
             "system-operator", "test", "test").unwrap();
         for line in &lines {
             let shared = std::sync::Arc::new(PreparedPush::prepare(f.home.clone(), line.clone()).await.unwrap());

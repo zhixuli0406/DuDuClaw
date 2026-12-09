@@ -479,7 +479,7 @@ async fn protected(native: NativeCommandSnapshot, class: ExecutionClass, pty: bo
     }
     prepared.mcp = policy.capabilities.mcp_bridge;
     prepared.io_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(policy.timeouts.queue_ms.saturating_add(policy.timeouts.startup_ms));
-    if let Err(reason) = crate::model_handoff::revalidate() {
+    if let Err(reason) = crate::model_handoff::revalidate_inherited_model() {
         rollback(&backend, run, lifecycle.as_ref()).await;
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
     }

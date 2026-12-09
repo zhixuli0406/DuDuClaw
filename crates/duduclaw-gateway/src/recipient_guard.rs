@@ -534,11 +534,11 @@ mod restricted_owner_tests {
         assert_eq!(before, ["line:admin", "line:old-owner"]);
         assert_eq!(scheduled_decision(h, "sales", &["line:old-owner".into()], None).unwrap(), Decision::Allow);
         duduclaw_core::preset::install_system_operator_preset(h, false).unwrap();
-        duduclaw_core::preset::bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test").unwrap();
+        crate::model_tier::save::bindings::fixture_bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test").unwrap();
         assert_eq!(owners(h, "sales").unwrap(), ["line:admin"]);
         assert_eq!(scheduled_decision(h, "sales", &["line:old-owner".into()], None).unwrap(), Decision::Ask);
         assert_eq!(scheduled_decision(h, "sales", &["line:admin".into()], None).unwrap(), Decision::Allow);
-        duduclaw_core::preset::unbind(h, "sales", "test", "test").unwrap();
+        crate::model_tier::save::bindings::fixture_unbind(h, "sales", "test", "test").unwrap();
         assert_eq!(owners(h, "sales").unwrap(), before);
     }
 }

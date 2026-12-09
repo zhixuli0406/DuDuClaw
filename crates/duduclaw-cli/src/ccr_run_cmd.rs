@@ -424,7 +424,13 @@ pub async fn run(path: &Path, evidence_out: Option<&Path>, base_url: Option<&str
     }
     let provider =
         build_provider(provider_id, auth).ok_or_else(|| error("unsupported provider adapter"))?;
-    let (report, evidence) = run_with_provider(input, provider.as_ref()).await?;
+    // SAFETY: explicit local CLI operation with host credentials and replay
+    // authorization validated by run_with_provider, not an employee dispatch.
+    let host_permit = unsafe {
+        duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+            std::sync::Arc::new(|| Ok(())))
+    };
+    let (report, evidence) = host_permit.scope(run_with_provider(input, provider.as_ref())).await?;
     if let Some(path) = evidence_out {
         write_private_evidence(path, &evidence)?;
     }

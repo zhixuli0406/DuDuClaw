@@ -5342,7 +5342,7 @@ json_fields = { secret = "/secret" }
                     at: chrono::Utc::now().to_rfc3339(),
                 })).await;
                 assert!(matches!(outcome, MutationOutcome::Applied(_)));
-                duduclaw_core::autonomy_handoff::admit().await?.handed_off();
+                duduclaw_core::autonomy_handoff::admit_autonomy().await?.handed_off();
                 self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok("YES".into())
             }

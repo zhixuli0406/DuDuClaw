@@ -768,17 +768,16 @@ impl OpenAiCompatProvider {
         for (name, value) in &self.extra_headers {
             http = http.header(name, value);
         }
-        let mut admission = duduclaw_core::autonomy_handoff::admit().await
+        let admission = duduclaw_core::autonomy_handoff::admit().await
             .map_err(LlmError::InvalidRequest)?;
-        admission.request_started();
-        let response = http
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| if self.guarded_endpoint.is_some() {
-                if e.is_timeout() { LlmError::Timeout } else { LlmError::Network("endpoint transport failed".into()) }
-            } else { classify_transport(&e) })?;
-        admission.handed_off();
+        let response = super::send_model_request(http.json(&body), admission).await
+            .map_err(|error| match error {
+                // Guarded endpoints must not expose URLs or credentials in
+                // transport errors; preserve capability refusals unchanged.
+                LlmError::Network(_) if self.guarded_endpoint.is_some() =>
+                    LlmError::Network("endpoint transport failed".into()),
+                error => error,
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -863,6 +862,23 @@ mod tests {
     use super::*;
     use crate::types::{ChatMessage, SystemBlock, ToolDef};
 
+    #[tokio::test]
+    async fn detached_provider_without_capture_restore_is_refused_before_http() {
+        // SAFETY: isolated host fixture; deliberately do not restore its scope
+        // inside the spawned task. Failure must precede any HTTP attempt.
+        let host = unsafe { duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+            std::sync::Arc::new(|| Ok(()))) };
+        host.scope(async {
+            tokio::spawn(async {
+                let provider = OpenAiCompatProvider::new("local", ApiAuth::new(""), "http://127.0.0.1:9");
+                let mut request = ChatRequest::new("fake");
+                request.messages.push(ChatMessage::user("hello"));
+                let error = provider.complete(&request).await.unwrap_err();
+                assert!(matches!(error, LlmError::InvalidRequest(ref reason) if reason == "model_call_scope_missing"));
+            }).await.unwrap();
+        }).await;
+    }
+
     tokio::task_local! {
         static ADMISSION_HOME: std::path::PathBuf;
         static HANDOFF_NOTICE: std::sync::Arc<tokio::sync::Notify>;
@@ -936,7 +952,10 @@ mod tests {
         let notice = std::sync::Arc::new(tokio::sync::Notify::new());
         let call_home = home.path().to_path_buf();
         let call_notice = notice.clone();
-        let call = tokio::spawn(ADMISSION_HOME.scope(call_home,
+        // SAFETY: isolated fixture for the fake local HTTP server.
+        let host_permit = unsafe { duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+            std::sync::Arc::new(|| Ok(()))) };
+        let call = tokio::spawn(host_permit.scope(ADMISSION_HOME.scope(call_home,
             HANDOFF_NOTICE.scope(call_notice, duduclaw_core::autonomy_handoff::scope(
                 test_admission, test_handoff, async move {
                     let provider = OpenAiCompatProvider::new("local", ApiAuth::new(""), url);
@@ -947,7 +966,7 @@ mod tests {
                     assert_eq!(tools.0.load(std::sync::atomic::Ordering::SeqCst), 1);
                 },
             )),
-        ));
+        )));
         tokio::time::timeout(Duration::from_secs(2), notice.notified()).await.unwrap();
         let paused = tokio::time::timeout(Duration::from_secs(2),
             duduclaw_core::autonomy_gate::mutate_async(home.path(), Some("alice"), Some(

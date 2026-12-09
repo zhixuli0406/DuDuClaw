@@ -10,7 +10,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let home = crate::fs_safe::gateway_test_home();
+    let home = crate::fs_safe::gateway_private_test_home();
     std::fs::write(home.path().join("config.toml"), "[member_self_create]\nenabled=true\n").unwrap();
     std::fs::create_dir(home.path().join("agents")).unwrap();
     let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
@@ -55,6 +55,21 @@ fn count(f: &Fixture, table: &str) -> i64 {
         _ => panic!("unknown test count"),
     };
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn self_create_over_cap_rejected() {
+    let f = fixture().await;
+    std::fs::write(f.home.path().join("config.toml"), "[member_self_create]\nenabled=true\n[model_tiers]\nlevels=[{id='basic',label='基本'},{id='advanced',label='進階'}]\nassign={}\n").unwrap();
+    f.db.set_model_tier_cap(&UserContext::admin_fallback(),
+        duduclaw_auth::model_tier_caps::CapScope::User, &f.ctx.user_id, "basic", || Ok(())).unwrap();
+    let response = error(f.h.handle("me.self_create.create", request(&f), &f.ctx).await);
+    assert_eq!(response["code"], "model_tier_exceeded", "{response}");
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap().is_empty());
+    assert_eq!(count(&f, "created"), 0);
+    assert_eq!(count(&f, "refused"), 1);
+    assert!(std::fs::read_dir(f.home.path().join("agents")).unwrap().all(|entry|
+        !entry.unwrap().path().join("agent.toml").exists()));
 }
 
 #[tokio::test]

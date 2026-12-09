@@ -324,6 +324,14 @@ fn commit_locked_inner(
         {
             return Ok(Locked::Err(CommitError::Refused(e)));
         }
+        // Covers structured updates, advanced KV, raw edits, AI proposals,
+        // history restores and the out-of-process MCP writer under the same lock.
+        let tier_permit = if c.key == FileKey::AgentToml {
+            match crate::model_tier::save::check_text(c.home, c.agent_id, &current, &new) {
+                Ok(permit) => Some(permit),
+                Err(error) => return Ok(Locked::Err(CommitError::Refused(error.encode()))),
+            }
+        } else { None };
         if c.key == FileKey::AgentToml {
             let table = match new.parse::<toml::Table>() {
                 Ok(table) => table,
@@ -378,8 +386,16 @@ fn commit_locked_inner(
                     return Ok(Locked::Err(CommitError::Refused(e)));
                 }
             }
+            if let Some(permit) = &tier_permit {
+                if let Err(error) = permit.revalidate() {
+                    return Ok(Locked::Err(CommitError::Refused(error.encode())));
+                }
+            }
             if let Some(publish) = transactional_publication {
-                if let Err(error) = publish(&path, &current, &new) {
+                let result = if let Some(permit) = &tier_permit {
+                    crate::model_tier::save::publish(permit, || publish(&path, &current, &new))
+                } else { publish(&path, &current, &new) };
+                if let Err(error) = result {
                     return Ok(Locked::Err(CommitError::Failed(error)));
                 }
                 if let Err(error) = history::finalize(c.home, c.agent_id, &c.key, &version_id, keep) {
@@ -387,7 +403,14 @@ fn commit_locked_inner(
                     history_warning = Some(error);
                 }
             } else {
-                crate::handlers::config_commit::replace_owner_only(&path, &new)?;
+                if let Some(permit) = &tier_permit {
+                    if let Err(error) = crate::model_tier::save::publish(permit, ||
+                        crate::handlers::config_commit::replace_owner_only(&path, &new).map_err(|error| error.to_string())) {
+                        return Ok(Locked::Err(CommitError::Refused(error)));
+                    }
+                } else {
+                    crate::handlers::config_commit::replace_owner_only(&path, &new)?;
+                }
             }
         }
         // The file already landed. Skip derived baseline work if authority was revoked.

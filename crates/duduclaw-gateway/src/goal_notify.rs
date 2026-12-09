@@ -2367,7 +2367,7 @@ mod tests {
                     }),
                 ).await;
                 assert!(matches!(outcome, duduclaw_core::autonomy_gate::MutationOutcome::Applied(_)));
-                let admission = duduclaw_core::autonomy_handoff::admit().await?;
+                let admission = duduclaw_core::autonomy_handoff::admit_autonomy().await?;
                 model_calls.fetch_add(1, Ordering::SeqCst);
                 admission.handed_off();
                 Ok("unexpected model result".into())

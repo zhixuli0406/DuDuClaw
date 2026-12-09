@@ -145,7 +145,7 @@ pub async fn oneshot_pty_invoke(invocation: OneshotInvocation) -> Result<Oneshot
         pty_cmd = pty_cmd.env(k, v);
     }
 
-    let admission = duduclaw_core::autonomy_handoff::admit().await
+    let admission = duduclaw_core::autonomy_handoff::admit_autonomy().await
         .map_err(|error| PtyError::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, error)))?;
     let pty = PtyHandle::spawn_with_binding(pty_cmd, invocation.spawn_binding, || admission.handed_off()).await?;
     let start = Instant::now();

@@ -311,6 +311,10 @@ impl MethodHandler {
             })
         } else { None };
 
+        if let Err(error) = crate::model_tier::save::check_create(&self.home_dir, &name, avatar.member(), &agent_toml) {
+            return WsFrame::error_response("", &error.encode());
+        }
+
         // Write SOUL.md / CONTRACT.toml / extras / agent.toml into the
         // staging directory; the directory rename after the authority commit
         // is the single registry-visible commit point. Any failure before it
@@ -420,6 +424,10 @@ impl MethodHandler {
                         let admission = own_admission.as_ref().or(batch_admission)
                             .ok_or("Avatar seat admission unavailable")?;
                         let publish = || db.publish_new_avatar_under_as(actor, member, &name, admission, seat_cap, |conn| {
+                            let final_toml = crate::model_tier::save::staged_text(&stage_dir.join("agent.toml"), &agent_toml)
+                                .map_err(|error| error.encode())?;
+                            crate::model_tier::save::check_create_in(&self.home_dir, conn, &name, Some(member), &final_toml)
+                                .map_err(|error| error.encode())?;
                             let result = staged.publish_in_users_transaction(&org, org_entry, conn);
                             published = match &publication {
                                 Some(proof) => proof.published(),
@@ -454,7 +462,10 @@ impl MethodHandler {
                     error
                 })
             } else {
-                staged.publish(&org, org_entry).map(|_| ()).map_err(|e| e.to_string())
+                crate::model_tier::save::staged_text(&stage_dir.join("agent.toml"), &agent_toml)
+                    .and_then(|text| crate::model_tier::save::check_create(&self.home_dir, &name, None, &text))
+                    .map_err(|error| error.encode()).and_then(|()|
+                        staged.publish(&org, org_entry).map(|_| ()).map_err(|e| e.to_string()))
             };
             if let Err(e) = result {
                 warn!(agent = %name, error = %e, "templates.create_agent refused: org authority not committed");
@@ -760,6 +771,13 @@ impl MethodHandler {
                             Ok(settings.per_member_limit)
                         }, |conn| {
                             writer.write_staged(verified, &stage, context, opening, conn)?;
+                            // Validate the actual staged bytes, not the earlier template proposal.
+                            let final_text = std::fs::read_to_string(stage.join("agent.toml"))
+                                .map_err(|_| crate::model_tier::save::SaveRefusal {
+                                    field: "agent.toml".into(), refusal: crate::model_tier::TierRefusal::ConfigUnreadable,
+                                }.encode())?;
+                            crate::model_tier::save::check_create_in(self.home_dir(), conn, name, Some(member), &final_text)
+                                .map_err(|error| error.encode())?;
                             staged.publish_in_users_transaction(&org, entry, conn)
                                 .map(|_| ()).map_err(|_| "self_create_retry".into())
                         }))
@@ -779,6 +797,7 @@ impl MethodHandler {
                 warn!(agent = name, "self create compensation incomplete; administrator cleanup required");
                 return Err("self_create_retry".into());
             }
+            if crate::model_tier::save::SaveRefusal::decode(&error).is_some() { return Err(error); }
             return Err(crate::member_self_create::create::public_error(&error).into());
         }
         skill_rollback.committed = true;

@@ -9063,8 +9063,14 @@ async fn handle_causal_extract(
     ) else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Authorized admin operation with no employee identity. require() still
+    // retains any initiating employee ancestry before minting host authority.
+    let permit = match crate::model_tier::require(&state.home_dir, None, policy.model(), crate::model_tier::TierSite::Utility) {
+        Ok(permit) => permit,
+        Err(_) => return axum::http::StatusCode::FORBIDDEN.into_response(),
+    };
     let store = CausalStore::new(state.home_dir.join("memory.db"));
-    match crate::autonomous_runtime::human_interactive(&state.home_dir,
+    match permit.scope(crate::autonomous_runtime::human_interactive(&state.home_dir,
         crate::causal_extraction_runner::extract_candidates_with_provider(
         &store,
         &scope,
@@ -9074,7 +9080,7 @@ async fn handle_causal_extract(
         provider.as_ref(),
         |scope, provider, model| policy.allows(scope, provider, model),
     )
-    )
+    ))
     .await
     {
         Ok(run) => Json(serde_json::json!({ "run": run })).into_response(),

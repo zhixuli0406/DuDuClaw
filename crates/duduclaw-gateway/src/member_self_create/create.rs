@@ -43,7 +43,8 @@ impl MethodHandler {
         // G13 onward: exactly one refusal audit, including failed staging/commit.
         let result = self.create_member_after_attempt(params, &user.id, &db, &settings).await;
         if let Err(code) = &result {
-            db.record_self_create_refusal(&user.id, code,
+            let tier = crate::model_tier::save::SaveRefusal::decode(code);
+            db.record_self_create_refusal(&user.id, tier.as_ref().map(|e| e.refusal.code()).unwrap_or(code),
                 params.get("template_id").and_then(Value::as_str).unwrap_or(""),
                 params.get("revision").and_then(Value::as_i64)).map_err(|_| "self_create_retry")?;
         }
@@ -128,6 +129,9 @@ impl MethodHandler {
             match frame {
                 WsFrame::Response { ok: true, payload: Some(value), .. } => return Ok(value),
                 WsFrame::Response { error: Some(error), .. } => {
+                    if let Some(encoded) = error.get("tier_refusal").and_then(Value::as_str) {
+                        if crate::model_tier::save::SaveRefusal::decode(encoded).is_some() { return Err(encoded.into()); }
+                    }
                     let code = error.as_str().unwrap_or("self_create_retry");
                     if code == "self_create_name_taken" { continue; }
                     return Err(public_error(code).into());

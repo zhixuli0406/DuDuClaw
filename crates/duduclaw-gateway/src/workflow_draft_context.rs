@@ -160,7 +160,7 @@ mod tests {
         let preset_dir = duduclaw_core::preset::preset_dir(home.path(), "narrow");
         std::fs::create_dir_all(&preset_dir).unwrap();
         std::fs::write(preset_dir.join(duduclaw_core::preset::PRESET_FILE), PRESET).unwrap();
-        duduclaw_core::preset::bind(home.path(), "alice", &dir, "narrow", "tester", "test")
+        crate::model_tier::save::bindings::fixture_bind(home.path(), "alice", &dir, "narrow", "tester", "test")
             .unwrap();
         // The registry publishes the resolution exactly as it does at boot.
         duduclaw_agent::registry::AgentRegistry::load_agent(&dir)
