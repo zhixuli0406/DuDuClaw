@@ -602,7 +602,7 @@ fn discard_old_registry_audit_failure_preserves_legacy_eligibility_and_files() {
 }
 
 #[test]
-fn rebuild_success_audit_failure_keeps_registry_unready_until_retry() {
+fn rebuild_success_audit_failure_keeps_registry_unready_until_boot_retry() {
     let home = v187_home();
     assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
     duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
@@ -620,7 +620,7 @@ fn rebuild_success_audit_failure_keeps_registry_unready_until_retry() {
         preserve_unreadable(home.path()).unwrap();
     }
     let epoch = home.path().join(".company-tools-authority/epoch");
-    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0");
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0:0");
     let audit = home.path().join("security_audit.jsonl");
     let saved_audit = home.path().join("security_audit.saved.jsonl");
     std::fs::rename(&audit, &saved_audit).unwrap();
@@ -630,22 +630,72 @@ fn rebuild_success_audit_failure_keeps_registry_unready_until_retry() {
     assert_eq!(error, "無法記錄公司工具清單建立結果；清單尚未就緒。");
     assert!(CompanyTools::check_storage(home.path()).is_ok());
     assert!(initialized(home.path()).unwrap());
-    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0");
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0:0");
     assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
     assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
     assert!(company_tools::authority::transport_lease(home.path()).is_err());
     assert!(CompanyTools::load(home.path()).is_err());
 
+    // Simulate a new process: erase the process-local error cache. The disk
+    // acknowledgement must independently prevent readiness while audit is broken.
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(company_tools::authority::transport_lease(home.path()).is_err());
+    assert_eq!(company_tools::authority::success_audit_state(home.path()).unwrap(), (2, false));
+
     std::fs::remove_dir(&audit).unwrap();
     std::fs::rename(&saved_audit, &audit).unwrap();
-    discard_and_rebuild(home.path(), &admin, true, true).unwrap();
-    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
-    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "3:1:1");
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:1:1");
     assert!(company_tools::authority::require_migration_ready(home.path()).is_ok());
     assert!(company_tools::authority::transport_lease(home.path()).is_ok());
     assert!(CompanyTools::load(home.path()).is_ok());
+    // Lost acknowledgement after append must not duplicate a rebuild event,
+    // nor reuse the earlier generation's migration success event.
+    std::fs::write(&epoch, "2:1:0:0").unwrap();
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
     let events = duduclaw_security::audit::read_recent_events(home.path(), 100);
-    assert_eq!(events.iter().filter(|event| event.event_type == "company_tool_rebuilt").count(), 1);
+    let events: Vec<_> = events.iter().filter(|event| event.event_type == "company_tool_rebuilt").collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].details["actor"], admin.user_id);
+    assert_eq!(events[0].details["authority_generation"], 2);
+}
+
+#[test]
+fn migration_success_audit_failure_boot_retry_is_fail_closed_and_deduplicated() {
+    let home = v187_home();
+    let audit = home.path().join("security_audit.jsonl");
+    std::fs::create_dir(&audit).unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert!(initialized(home.path()).unwrap());
+    for _ in 0..2 {
+        remember(home.path(), None);
+        assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+        assert!(CompanyTools::load(home.path()).is_err());
+        assert!(company_tools::authority::transport_lease(home.path()).is_err());
+        assert_eq!(company_tools::authority::success_audit_state(home.path()).unwrap(), (1, false));
+    }
+    std::fs::remove_dir(&audit).unwrap();
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert!(CompanyTools::load(home.path()).is_ok());
+    assert_eq!(company_tools::authority::success_audit_state(home.path()).unwrap(), (1, true));
+
+    // Model a crash after durable append but before persisting the acknowledgement.
+    std::fs::write(home.path().join(".company-tools-authority/epoch"), "1:1:0:0").unwrap();
+    remember(home.path(), None);
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let events = duduclaw_security::audit::read_recent_events(home.path(), 100);
+    let events: Vec<_> = events.iter().filter(|event| event.event_type == "company_tools_migrated").collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].details["actor"], MIGRATION_ACTOR);
+    assert_eq!(events[0].details["report"]["stdio"], 1);
+    assert_eq!(events[0].details["authority_generation"], 1);
 }
 
 #[test]
@@ -668,7 +718,7 @@ fn consumed_legacy_grant_allows_confirmed_discard_rebuild_without_importing_ciph
     assert!(discard_and_rebuild(home.path(), &admin, true, true).is_err()); // No gateway lock.
     duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
     assert!(rebuild(home.path(), &admin, true).is_err());
-    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "1:1:0");
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "1:1:0:0");
     assert!(CompanyTools::check_storage(home.path()).is_ok());
     assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
     // Repairing the corrupt row does not restore import eligibility.
@@ -683,7 +733,7 @@ fn consumed_legacy_grant_allows_confirmed_discard_rebuild_without_importing_ciph
     assert!(discard_and_rebuild(home.path(), &member, true, true).is_err());
     assert!(discard_and_rebuild(home.path(), &admin, false, true).is_err());
     assert!(discard_and_rebuild(home.path(), &admin, true, false).is_err());
-    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "1:1:0");
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "1:1:0:0");
 
     let config_path = home.path().join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
@@ -697,7 +747,7 @@ fn consumed_legacy_grant_allows_confirmed_discard_rebuild_without_importing_ciph
     assert!(report.needs_admin_review.iter().any(|r| r.server == "missing_definition"
         && r.reason == "definition_needs_admin_review"));
     assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
-    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:1");
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:1:1");
     assert!(std::fs::read_to_string(home.path().join("config.toml")).unwrap().contains("registry_initialized = true"));
     let registry = CompanyTools::load(home.path()).unwrap();
     assert_eq!(registry.state_of("missing_definition"), SourceState::Disabled);
@@ -722,7 +772,7 @@ fn consumed_legacy_grant_allows_confirmed_discard_rebuild_without_importing_ciph
     // Restoring legacy bytes after recovery must never reopen the import window.
     store::write(home.path(), |w| w.set_meta("definition:files", &old)).unwrap();
     assert!(crate::company_tool_definition::migrate(home.path(), true).is_err());
-    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0");
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0:1");
     assert!(CompanyTools::load(home.path()).is_err());
 }
 

@@ -220,7 +220,7 @@ fn locked<T>(home: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, St
 
 /// Caller must hold gateway.lock. Kept synchronous for startup spawn_blocking.
 /// A completed DB with a missing marker is a crash between the two commits:
-/// finish only the marker, never import again or overwrite a disabled source.
+/// finish the marker and success audit, never reimport or overwrite a disabled source.
 pub fn initialize_on_boot(home: &Path) -> RegistryStatus {
     let result = locked(home, || {
         let present = match database_present(home) {
@@ -232,6 +232,7 @@ pub fn initialize_on_boot(home: &Path) -> RegistryStatus {
             crate::company_tool_definition::migrate(home, false)?;
             config_commit::mark_company_tools_initialized(home)
                 .map_err(|_| "無法儲存公司工具初始化標記。".to_string())?;
+            ensure_success_audit(home)?;
             company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
             return Ok(true);
         }
@@ -283,6 +284,7 @@ fn rebuild_inner(home: &Path, ctx: &UserContext, confirmed: bool, discard: bool)
             // legacy upgrade entry point. Preserve rows, policy and assignments.
             crate::company_tool_definition::migrate(home, true)?;
             config_commit::mark_company_tools_initialized(home)?;
+            ensure_success_audit(home)?;
             company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
             duduclaw_security::audit::append_audit_event(home,
                 &duduclaw_security::audit::AuditEvent::new("company_tool_definitions_upgraded",
@@ -339,7 +341,15 @@ fn publish_import(home: &Path, import: Import, actor: &str, rebuilt: bool) -> Re
     if database_present(home)? { return Err("公司工具清單已存在，未覆寫。".into()); }
     // Nothing is visible before P1 commits the schema, rows and meta together.
     // A crash before commit leaves an unreadable DB, requiring explicit recovery.
-    if store::migrate(home, false, |writer, _| import.write(writer)).is_err() {
+    let success = duduclaw_security::audit::AuditEvent::new(
+        if rebuilt { "company_tool_rebuilt" } else { "company_tools_migrated" },
+        "system", duduclaw_security::audit::Severity::Info,
+        json!({"actor": actor, "report": import.report}));
+    if store::migrate(home, false, |writer, _| {
+        import.write(writer)?;
+        writer.set_meta("migration_success_event", &serde_json::to_string(&success)
+            .map_err(|_| Unreadable("invalid success event".into()))?)
+    }).is_err() {
         remove_failed_import(home)?;
         return Err("無法寫入公司工具清單。".into());
     }
@@ -355,14 +365,40 @@ fn publish_import(home: &Path, import: Import, actor: &str, rebuilt: bool) -> Re
                 &review.agent, duduclaw_security::audit::Severity::Warning,
                 json!({"actor":actor,"agent":review.agent,"server":review.server,"reason":review.reason})));
     }
-    let details = json!({"actor": actor, "report": import.report});
-    duduclaw_security::audit::try_append_audit_event(home,
-        &duduclaw_security::audit::AuditEvent::new(
-            if rebuilt { "company_tool_rebuilt" } else { "company_tools_migrated" },
-            "system", duduclaw_security::audit::Severity::Info, details))
-        .map_err(|_| "無法記錄公司工具清單建立結果；清單尚未就緒。".to_string())?;
+    ensure_success_audit(home)?;
     company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
     Ok(import.report)
+}
+
+/// Caller holds the migration lock. Persist the acknowledgement only after a
+/// strict, generation-deduplicated audit write, including crash recovery.
+fn ensure_success_audit(home: &Path) -> Result<(), String> {
+    let (generation, recorded) = company_tools::authority::success_audit_state(home)
+        .map_err(|e| e.to_string())?;
+    if recorded { return Ok(()); }
+    let raw = store::migrate(home, false, |writer, _| writer.meta("migration_success_event"))
+        .map_err(|e| e.to_string())?;
+    let mut event = match raw {
+        Some(raw) => serde_json::from_str::<duduclaw_security::audit::AuditEvent>(&raw)
+            .map_err(|_| "無法讀取公司工具清單建立結果。".to_string())?,
+        // Older registries have no saved event or acknowledgement. Record the
+        // recovery explicitly rather than treating readability as audit proof.
+        None => duduclaw_security::audit::AuditEvent::new(
+            if generation > 1 { "company_tool_rebuilt" } else { "company_tools_migrated" },
+            "system", duduclaw_security::audit::Severity::Info,
+            json!({"actor":MIGRATION_ACTOR,"recovered_on_boot":true})),
+    };
+    if !matches!(event.event_type.as_str(), "company_tool_rebuilt" | "company_tools_migrated")
+        || !event.details.is_object()
+    {
+        return Err("無法讀取公司工具清單建立結果。".into());
+    }
+    event.details["authority_generation"] = json!(generation);
+    duduclaw_security::audit::try_append_audit_event_once(home, &event, 0, &|line| {
+        line["event_type"] == event.event_type
+            && line["details"]["authority_generation"] == generation
+    }).map_err(|_| "無法記錄公司工具清單建立結果；清單尚未就緒。".to_string())?;
+    company_tools::authority::record_success_audit(home, generation).map_err(|e| e.to_string())
 }
 
 fn database_files(home: &Path) -> Vec<PathBuf> {

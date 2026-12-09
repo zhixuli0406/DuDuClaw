@@ -78,7 +78,7 @@ fn wait_until(until: std::time::Instant, mut attempt: impl FnMut() -> std::io::R
 // The definition generation shares the protected, backup-excluded tombstone.
 // Old numeric tombstones have no migration authority and are never ready.
 #[derive(Clone, Copy)]
-struct State { generation: u64, definitions: u64, ready: bool }
+struct State { generation: u64, definitions: u64, ready: bool, success_audit_recorded: bool }
 
 fn state<T>(home: &Path, change: impl FnOnce(&mut State) -> Result<T, Unreadable>) -> Result<T, Unreadable> {
     let namespace = namespace(home)?;
@@ -91,18 +91,20 @@ fn state<T>(home: &Path, change: impl FnOnce(&mut State) -> Result<T, Unreadable
     let parts: Vec<_> = text.split(':').collect();
     let parse = |s: &str| s.parse::<u64>().map_err(|_| unreadable("invalid initialization tombstone"));
     let mut value = match parts.as_slice() {
-        [generation] => State { generation: parse(generation)?, definitions: 0, ready: false },
+        [generation] => State { generation: parse(generation)?, definitions: 0, ready: false, success_audit_recorded: false },
         [generation, definitions, ready] if matches!(*ready, "0" | "1") =>
-            State { generation: parse(generation)?, definitions: parse(definitions)?, ready: *ready == "1" },
+            State { generation: parse(generation)?, definitions: parse(definitions)?, ready: *ready == "1", success_audit_recorded: false },
+        [generation, definitions, ready, audited] if matches!(*ready, "0" | "1") && matches!(*audited, "0" | "1") =>
+            State { generation: parse(generation)?, definitions: parse(definitions)?, ready: *ready == "1", success_audit_recorded: *audited == "1" },
         _ => return Err(unreadable("invalid initialization tombstone")),
     };
     if value.definitions > 1 || (value.ready && (value.definitions != 1 || value.generation == 0)) {
         return Err(unreadable("invalid definition migration state"));
     }
-    let before = (value.generation, value.definitions, value.ready);
+    let before = (value.generation, value.definitions, value.ready, value.success_audit_recorded);
     let result = change(&mut value)?;
-    if before != (value.generation, value.definitions, value.ready) {
-        let bytes = format!("{}:{}:{}", value.generation, value.definitions, u8::from(value.ready));
+    if before != (value.generation, value.definitions, value.ready, value.success_audit_recorded) {
+        let bytes = format!("{}:{}:{}:{}", value.generation, value.definitions, u8::from(value.ready), u8::from(value.success_audit_recorded));
         epoch.seek(SeekFrom::Start(0)).map_err(unreadable)?;
         epoch.write_all(bytes.as_bytes()).map_err(unreadable)?;
         epoch.set_len(bytes.len() as u64).map_err(unreadable)?;
@@ -126,7 +128,22 @@ pub fn record_rebuild(home: &Path) -> Result<(), Unreadable> {
         // Discarding a registry permanently forfeits any remaining legacy grant,
         // even if rebuilding or the later config commit fails.
         s.definitions = 1;
+        s.success_audit_recorded = false;
         s.ready = false;
+        Ok(())
+    })
+}
+
+/// The audit acknowledgement belongs to this installation-local rebuild generation.
+pub fn success_audit_state(home: &Path) -> Result<(u64, bool), Unreadable> {
+    state(home, |s| Ok((s.generation, s.success_audit_recorded)))
+}
+
+/// Call only after the success event has been durably recorded.
+pub fn record_success_audit(home: &Path, generation: u64) -> Result<(), Unreadable> {
+    state(home, |s| {
+        if generation == 0 || s.generation != generation { return Err(unreadable("audit generation changed")); }
+        s.success_audit_recorded = true;
         Ok(())
     })
 }
