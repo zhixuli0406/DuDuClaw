@@ -1,0 +1,229 @@
+//! Company-owned third-party MCP registry. Readers never create or repair it.
+//! Load for each gate decision; errors and malformed rows confer no authority.
+//! Only the gateway may call the writer API in [`store`].
+
+pub mod fingerprint;
+pub mod store;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use rusqlite::{Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use crate::private_sqlite::{self, Access};
+
+pub const DATABASE: &str = "company_tools.db";
+pub const SCHEMA_VERSION: i64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("company tools registry unreadable: {0}")]
+pub struct Unreadable(pub String);
+
+pub(super) fn unreadable(error: impl std::fmt::Display) -> Unreadable {
+    Unreadable(error.to_string())
+}
+
+macro_rules! registry_enum {
+    ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name { $(#[serde(rename = $value)] $variant),+ }
+        impl $name {
+            pub fn as_str(self) -> &'static str { match self { $(Self::$variant => $value),+ } }
+            fn parse(value: &str) -> Result<Self, Unreadable> {
+                match value { $($value => Ok(Self::$variant),)+ _ => Err(unreadable(concat!("invalid ", stringify!($name)))) }
+            }
+        }
+    };
+}
+registry_enum!(SourceKind { Stdio => "stdio", Remote => "remote", External => "external" });
+registry_enum!(AuthMode { Company => "company", Member => "member", None => "none" });
+registry_enum!(DefaultPolicy { Legacy => "legacy", AskAll => "ask_all", Allow => "allow" });
+registry_enum!(Origin {
+    Migrated => "migrated", Catalog => "catalog", Registry => "registry",
+    Import => "import", Manual => "manual", Remote => "remote",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSource {
+    pub server: String,
+    pub kind: SourceKind,
+    pub display_name: Option<String>,
+    pub enabled: bool,
+    pub auth_mode: AuthMode,
+    pub default_policy: DefaultPolicy,
+    pub origin: Origin,
+    pub added_at: String,
+    pub added_by: String,
+    pub updated_at: String,
+    pub updated_by: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceState {
+    Enabled { auth_mode: AuthMode, default_policy: DefaultPolicy },
+    Disabled,
+    NotRegistered,
+}
+
+/// Same syntax as the MCP scanner, with the built-in slot excluded.
+pub fn is_valid_server_name(server: &str) -> bool {
+    is_valid_mcp_server_name(server) && server != "duduclaw"
+}
+
+/// Shared with the gateway scanner so registration cannot drift from installation.
+pub fn is_valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn database_path(home: &Path) -> PathBuf {
+    private_sqlite::private_db_path(home, DATABASE)
+}
+
+#[cfg(not(windows))]
+pub(super) type PrivateConnection = Connection;
+#[cfg(windows)]
+pub(super) type PrivateConnection = private_sqlite::windows::Connection;
+
+pub(super) fn open(home: &Path, access: Access) -> Result<PrivateConnection, Unreadable> {
+    #[cfg(not(windows))]
+    let connection = private_sqlite::open(home, DATABASE, access).map_err(unreadable)?;
+    #[cfg(windows)]
+    let connection = private_sqlite::windows::open_company_tools(home, access).map_err(unreadable)?;
+    let connection = connection.ok_or_else(|| unreadable("database missing"))?;
+    connection.busy_timeout(Duration::from_secs(2)).map_err(unreadable)?;
+    Ok(connection)
+}
+
+pub(super) const SOURCE_COLUMNS: &str = "server, kind, display_name, enabled, auth_mode, default_policy, origin, added_at, added_by, updated_at, updated_by";
+
+pub(super) fn check_schema(conn: &Connection) -> Result<(), Unreadable> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(unreadable)?;
+    if version != SCHEMA_VERSION { return Err(unreadable("unknown schema version")); }
+    // Preparing every projection detects missing tables/columns even in an empty registry.
+    for sql in [
+        format!("SELECT {SOURCE_COLUMNS} FROM tool_sources LIMIT 0"),
+        "SELECT server, fingerprint, approved_at, approved_by FROM tool_fingerprints LIMIT 0".into(),
+        "SELECT server, agent_id, assigned_at, assigned_by FROM tool_assignments LIMIT 0".into(),
+        "SELECT server, observed_at, seen_by, tools_json FROM tool_snapshots LIMIT 0".into(),
+        "SELECT user_id, server, agent_id, granted_at FROM member_consents LIMIT 0".into(),
+        "SELECT key, value FROM meta LIMIT 0".into(),
+    ] {
+        conn.prepare(&sql).map_err(unreadable)?;
+    }
+    Ok(())
+}
+
+fn text(row: &Row<'_>, index: usize) -> Result<String, Unreadable> {
+    row.get(index).map_err(unreadable)
+}
+
+pub(super) fn nonempty(value: &str) -> bool {
+    !value.trim().is_empty() && !value.contains('\0')
+}
+
+pub(super) fn valid_time(value: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(value).is_ok()
+}
+
+impl ToolSource {
+    pub(super) fn validate(&self) -> Result<(), Unreadable> {
+        if !is_valid_server_name(&self.server) || !valid_time(&self.added_at)
+            || !valid_time(&self.updated_at) || !nonempty(&self.added_by) || !nonempty(&self.updated_by)
+            || (self.auth_mode == AuthMode::Member && self.kind != SourceKind::Remote)
+        { return Err(unreadable("invalid source row")); }
+        Ok(())
+    }
+
+    fn from_row(row: &Row<'_>) -> Result<Self, Unreadable> {
+        let source = Self {
+            server: text(row, 0)?, kind: SourceKind::parse(&text(row, 1)?)?,
+            display_name: row.get(2).map_err(unreadable)?,
+            enabled: match row.get::<_, i64>(3).map_err(unreadable)? {
+                0 => false, 1 => true, _ => return Err(unreadable("invalid enabled flag")),
+            },
+            auth_mode: AuthMode::parse(&text(row, 4)?)?,
+            default_policy: DefaultPolicy::parse(&text(row, 5)?)?,
+            origin: Origin::parse(&text(row, 6)?)?,
+            added_at: text(row, 7)?, added_by: text(row, 8)?,
+            updated_at: text(row, 9)?, updated_by: text(row, 10)?,
+        };
+        source.validate()?;
+        Ok(source)
+    }
+}
+
+fn read_source(conn: &Connection, server: &str) -> Result<Option<ToolSource>, Unreadable> {
+    if !is_valid_server_name(server) { return Err(unreadable("invalid server name")); }
+    let mut statement = conn.prepare(&format!("SELECT {SOURCE_COLUMNS} FROM tool_sources WHERE server=?1"))
+        .map_err(unreadable)?;
+    let mut rows = statement.query([server]).map_err(unreadable)?;
+    let source = rows.next().map_err(unreadable)?.map(ToolSource::from_row).transpose()?;
+    if rows.next().map_err(unreadable)?.is_some() { return Err(unreadable("duplicate source")); }
+    Ok(source)
+}
+
+/// This handle holds only the home, never cached authority or an open database.
+/// Each read reopens the current file: deletion, replacement and revocation take
+/// effect even when the caller retains a CompanyTools handle across requests.
+#[derive(Debug, Clone)]
+pub struct CompanyTools { home: PathBuf }
+
+impl CompanyTools {
+    pub fn load(home: &Path) -> Result<Self, Unreadable> {
+        let registry = Self { home: home.to_path_buf() };
+        registry.reader()?;
+        Ok(registry)
+    }
+
+    fn reader(&self) -> Result<PrivateConnection, Unreadable> {
+        let conn = open(&self.home, Access::ReadOnly)?;
+        check_schema(&conn)?;
+        Ok(conn)
+    }
+
+    pub fn source(&self, server: &str) -> Result<Option<ToolSource>, Unreadable> {
+        let conn = self.reader()?;
+        read_source(&conn, server)
+    }
+
+    pub fn state_of(&self, server: &str) -> SourceState {
+        match self.source(server) {
+            Ok(Some(source)) if source.enabled => SourceState::Enabled {
+                auth_mode: source.auth_mode, default_policy: source.default_policy,
+            },
+            Ok(Some(_)) => SourceState::Disabled,
+            Ok(None) | Err(_) => SourceState::NotRegistered,
+        }
+    }
+
+    /// Check state and approval in one read transaction. Gate callers should
+    /// use this method, so an enabled name alone never authorizes a definition.
+    pub fn state_for_fingerprint(&self, server: &str, fingerprint: &str) -> SourceState {
+        self.checked_state(server, fingerprint).unwrap_or(SourceState::NotRegistered)
+    }
+
+    pub fn fingerprint_ok(&self, server: &str, fingerprint: &str) -> bool {
+        matches!(self.state_for_fingerprint(server, fingerprint), SourceState::Enabled { .. })
+    }
+
+    fn checked_state(&self, server: &str, fingerprint: &str) -> Result<SourceState, Unreadable> {
+        if !fingerprint::is_valid(fingerprint) { return Err(unreadable("invalid fingerprint")); }
+        let mut conn = self.reader()?;
+        let tx = conn.transaction().map_err(unreadable)?;
+        let Some(source) = read_source(&tx, server)? else { return Ok(SourceState::NotRegistered); };
+        if !source.enabled { return Ok(SourceState::Disabled); }
+        let approval: Option<(String, String)> = tx.query_row(
+            "SELECT approved_at, approved_by FROM tool_fingerprints WHERE server=?1 AND fingerprint=?2",
+            [server, fingerprint], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(unreadable)?;
+        match approval {
+            Some((at, by)) if valid_time(&at) && nonempty(&by) => Ok(SourceState::Enabled {
+                auth_mode: source.auth_mode, default_policy: source.default_policy,
+            }),
+            _ => Ok(SourceState::NotRegistered),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -89,11 +89,7 @@ fn has_shell_metachars(s: &str) -> bool {
 
 /// Validate a proposed server name (used as the `.mcp.json` key).
 pub fn is_valid_mcp_server_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    duduclaw_core::company_tools::is_valid_mcp_server_name(name)
 }
 
 /// Scan an MCP server definition. Deterministic, zero LLM cost.

@@ -705,9 +705,11 @@ fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Ta
 }
 
 /// Keys that name a command, a binary or an outbound path. Changing any of
-/// them is audited as `config_protected_key_changed`; the two operator-only
-/// executables are refused here outright (terminal only).
-const RAW_REFUSED_KEYS: &[&str] = &["dispatch.judge_command", "evolution.eval_binary"];
+/// them is audited as `config_protected_key_changed`. Operator executables
+/// and the gateway-owned registry marker cannot be changed in the raw editor.
+const RAW_REFUSED_KEYS: &[&str] = &[
+    "dispatch.judge_command", "evolution.eval_binary", "company_tools.registry_initialized",
+];
 const RAW_CONFIG_SENSITIVE_KEYS: &[&str] = &[
     "knowledge.owner_self_add",
     "people.manager_team_history",
@@ -751,6 +753,9 @@ pub(crate) fn sensitive_key_changes(
         RawFile::Config => {
             for key in RAW_REFUSED_KEYS {
                 if toml_at_json(before, key) != toml_at_json(after, key) {
+                    if *key == "company_tools.registry_initialized" {
+                        return Err("公司工具初始化標記由系統管理，不能從原始設定編輯器修改。".into());
+                    }
                     return Err(format!(
                         "`{key}` names an executable and can only be changed from the operator terminal (edit config.toml directly)"
                     ));
@@ -1620,6 +1625,23 @@ impl MethodHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_editor_refuses_company_tools_registry_initialized_changes() {
+        let parse = |text: &str| text.parse::<toml::Table>().unwrap();
+        let empty = parse("");
+        let initialized = parse("[company_tools]\nregistry_initialized = true");
+        let dotted = parse("company_tools.registry_initialized = true");
+        for after in ["", "[company_tools]\nregistry_initialized = false",
+            "company_tools.registry_initialized = false", "company_tools = {}",
+            "company_tools = 'invalid'", "[company_tools]\nregistry_initialized = 'true'"] {
+            assert!(sensitive_key_changes(&RawFile::Config, &initialized, &parse(after)).is_err());
+        }
+        assert!(sensitive_key_changes(&RawFile::Config, &empty, &initialized).is_err());
+        assert!(sensitive_key_changes(&RawFile::Config, &initialized, &dotted).is_ok());
+        let unrelated = parse("[company_tools]\nregistry_initialized = true\nnew_server_default = 'ask'");
+        assert!(sensitive_key_changes(&RawFile::Config, &initialized, &unrelated).is_ok());
+    }
 
     #[tokio::test]
     async fn employee_tasks_raw_write_audits_deprecation() {

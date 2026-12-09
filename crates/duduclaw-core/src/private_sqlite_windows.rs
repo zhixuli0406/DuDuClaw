@@ -172,7 +172,7 @@ struct CheckedStore {
 // fallback uses None: it may report a validated, settled Present, never Absent.
 // It does not authorize a SQLite open; that still takes the lock and rechecks.
 fn checked_store(home: &Path, name: &str, wait: Option<std::time::Duration>) -> io::Result<Option<CheckedStore>> {
-    if !matches!(name, "approvals.db" | "autopilot.db") { return Err(denied()); }
+    if !matches!(name, "approvals.db" | "autopilot.db" | "company_tools.db") { return Err(denied()); }
     let home = local_home(home)?;
     let Some(mut directories) = pin_directories(&home)? else { return Ok(None); };
     let path = super::private_db_path(&home, name);
@@ -249,14 +249,88 @@ pub fn with_existing_store<T>(home: &Path, name: &str, open: impl FnOnce() -> io
 pub fn open_approvals(home: &Path) -> io::Result<Option<Connection>> {
     let Some(store) = checked_store(home, super::APPROVALS_DB, Some(std::time::Duration::from_secs(30)))?
         else { return Ok(None); };
+    open_checked(store, super::APPROVALS_DB, super::Access::ReadWrite).map(Some)
+}
+
+fn open_checked(store: CheckedStore, name: &str, access: super::Access) -> io::Result<Connection> {
     let user = token_information(TokenUser)?;
+    let access = match access {
+        super::Access::ReadOnly => rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        super::Access::ReadWrite | super::Access::Create => rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    };
     let connection = rusqlite::Connection::open_with_flags(&store.path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+        access | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
             | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(io::Error::other)?;
     let fresh = checked_file(&store.path, &user, true)?.ok_or_else(denied)?;
     if identity(&store.file)? != identity(&fresh)? { return Err(denied()); }
     for suffix in ["-wal", "-shm", "-journal"] {
-        checked_file(&store.path.with_file_name(format!("{}{suffix}", super::APPROVALS_DB)), &user, false)?;
+        checked_file(&store.path.with_file_name(format!("{name}{suffix}")), &user, false)?;
     }
-    Ok(Some(Connection { connection, _file: store.file, _directories: store.directories }))
+    Ok(Connection { connection, _file: store.file, _directories: store.directories })
+}
+
+/// New registries start in secure-db; legacy root files and migration debris
+/// are refused. Readers never create directories or a database. Keep the same
+/// owner/DACL, no-reparse and pinned-handle rules as the approval ledger.
+pub fn open_company_tools(home: &Path, access: super::Access) -> io::Result<Option<Connection>> {
+    let name = "company_tools.db";
+    let wait = Some(std::time::Duration::from_secs(2));
+    if let Some(store) = checked_store(home, name, wait)? {
+        return open_checked(store, name, access).map(Some);
+    }
+    if access != super::Access::Create { return Ok(None); }
+    create_company_tools(home)?;
+    let store = checked_store(home, name, wait)?.ok_or_else(denied)?;
+    open_checked(store, name, access).map(Some)
+}
+
+fn create_company_tools(home: &Path) -> io::Result<()> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{Foundation::{ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE}, Security::SECURITY_ATTRIBUTES};
+    let home = local_home(home)?;
+    let mut directories = pin_directories(&home)?.ok_or_else(denied)?;
+    let user = token_information(TokenUser)?;
+    let security = descriptor(&user, true)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::from_ref(&security.descriptor).cast_mut().cast(),
+        bInheritHandle: 0,
+    };
+    let directory = home.join(super::PRIVATE_DIRECTORY);
+    let wide: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Ancestors are already pinned. Existing directories are validated below,
+    // never repaired or granted a new ACL.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) { return Err(error); }
+    }
+    let private = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(&directory)?;
+    validate_entry(&private, true)?;
+    validate_security(&private, &user, true)?;
+    directories.push(private);
+    let _lock = migration_lock_within(&directory, "company_tools.db", std::time::Duration::from_secs(2))?;
+    // Recheck legacy/sidecar state after acquiring the creation lock.
+    for base in [&home, &directory] {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if present(&base.join(format!("company_tools.db{suffix}")))? { return Err(denied()); }
+        }
+    }
+    if present(&home.join("company_tools.db"))? { return Err(denied()); }
+    let security = descriptor(&user, false)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::from_ref(&security.descriptor).cast_mut().cast(),
+        bInheritHandle: 0,
+    };
+    let path: Vec<u16> = directory.join("company_tools.db").as_os_str().encode_wide().chain(Some(0)).collect();
+    let raw = unsafe { CreateFileW(path.as_ptr(), FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, OPEN_ALWAYS,
+        FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
+    if raw == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+    let file = unsafe { File::from_raw_handle(raw) };
+    validate_entry(&file, false)?;
+    validate_security(&file, &user, true)?;
+    Ok(())
 }
