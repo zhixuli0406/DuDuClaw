@@ -19,7 +19,7 @@ fn command(role: &str, endpoint: &str, server: &str, token: &str, results: &Path
 #[test]
 fn process_tree_fixture() {
     let Ok(role) = std::env::var(ROLE) else { return; };
-    if role == "root" || role == "redirected-client" || role == "member-root" {
+    if role == "root" || role == "redirected-client" {
         let mut go = String::new();
         assert!(std::io::stdin().read_line(&mut go).unwrap() > 0);
     }
@@ -28,8 +28,15 @@ fn process_tree_fixture() {
     let token = std::env::var(ENV_RUN_CREDENTIAL).unwrap();
     let results = std::path::PathBuf::from(std::env::var_os(RESULTS).unwrap());
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-        if role == "member-root" || role == "member-outsider" {
-            let credential = crate::remote_mcp::member_credential::BridgeCredential::from_env().unwrap();
+        if matches!(role.as_str(), "member-root" | "member-outsider" | "member-descendant") {
+            let member_proof = if role == "member-root" {
+                let mut bootstrap = ipc::read_frame(&mut tokio::io::stdin(), ipc::MAX_REQUEST).await.unwrap();
+                match bootstrap.get_mut("credential").map(serde_json::Value::take).unwrap() {
+                    serde_json::Value::String(value) => value, _ => panic!("missing bootstrap proof"),
+                }
+            } else { token.clone() };
+            let credential = crate::remote_mcp::member_credential::BridgeCredential::from_values(
+                member_proof.clone(), endpoint.clone(), server.clone()).unwrap();
             let home = std::path::PathBuf::from(std::env::var_os("DUDUCLAW_FIXTURE_HOME").unwrap());
             let result = credential.auth(&home, "worker", "service", false, None).await;
             let received = result.is_ok_and(|auth| {
@@ -40,6 +47,11 @@ fn process_tree_fixture() {
             });
             std::fs::write(results.join(&role), if received { b"yes".as_slice() } else { b"no".as_slice() }).unwrap();
             if role == "member-root" {
+                // Even a native descendant with a stolen capability is not the
+                // gateway-registered bridge process generation.
+                let mut descendant = command("member-descendant", &endpoint, &server, &member_proof, &results);
+                descendant.env("DUDUCLAW_FIXTURE_HOME", &home);
+                assert!(descendant.status().await.unwrap().success());
                 std::fs::write(results.join("ready"), b"ready").unwrap();
                 let mut retry = String::new();
                 assert!(std::io::stdin().read_line(&mut retry).unwrap() > 0);
@@ -260,7 +272,7 @@ async fn legitimate_descendant_refuses_replaced_socket_or_impersonated_pipe_with
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn member_route_delivers_only_to_native_bridge_in_bound_tree() {
+async fn member_route_delivers_only_to_exact_bridge_not_native_descendant_or_sibling() {
     let fixture = crate::remote_mcp::member_credential::tests::fixture();
     let Principal::Human { user_id } = fixture.run.principal.clone() else { panic!() };
     let home = fixture.home;
@@ -274,7 +286,10 @@ async fn member_route_delivers_only_to_native_bridge_in_bound_tree() {
     cmd.env("DUDUCLAW_FIXTURE_HOME", home.path());
     let mut child = cmd.spawn().unwrap();
     lease.binding.bind_spawn(RootProcess::capture(child.id().unwrap()).unwrap()).unwrap();
-    child.stdin.as_mut().unwrap().write_all(b"go\n").await.unwrap();
+    let binding = SpawnBinding::pending(Instant::now() + Duration::from_secs(60));
+    binding.bind_spawn(RootProcess::capture(child.id().unwrap()).unwrap()).unwrap();
+    let (capability, _cap_guard) = registry.bridge_capability(lease.hash, binding, "service").unwrap();
+    ipc::write_frame(child.stdin.as_mut().unwrap(), &serde_json::json!({"credential":capability.expose()}), ipc::MAX_REQUEST).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while !results.path().join("ready").exists() {
             assert!(child.try_wait().unwrap().is_none());
@@ -282,7 +297,8 @@ async fn member_route_delivers_only_to_native_bridge_in_bound_tree() {
         }
     }).await.unwrap();
     assert_eq!(std::fs::read(results.path().join("member-root")).unwrap(), b"yes");
-    let mut thief = command("member-outsider", endpoint, &lease.identity_server, lease.credential.expose(), results.path());
+    assert_eq!(std::fs::read(results.path().join("member-descendant")).unwrap(), b"no");
+    let mut thief = command("member-outsider", endpoint, &lease.identity_server, capability.expose(), results.path());
     thief.env("DUDUCLAW_FIXTURE_HOME", home.path());
     assert!(tokio::time::timeout(Duration::from_secs(10), thief.status()).await.unwrap().unwrap().success());
     assert_eq!(std::fs::read(results.path().join("member-outsider")).unwrap(), b"no");

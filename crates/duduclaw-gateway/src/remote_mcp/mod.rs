@@ -28,6 +28,7 @@ pub mod connect;
 pub mod http;
 pub mod member_store;
 pub(crate) mod member_credential;
+mod bridge_relay;
 mod scoped_auth;
 pub mod oauth;
 mod scoped_store;

@@ -178,7 +178,7 @@ mod tests {
                 agent_id: agent.into(), employee_id: None, incarnation: None,
                 principal: crate::run_identity::Principal::Background { kind: "test".into() },
                 session_id: Some(session.into()), turn_id: "test-turn".into(), task_id: None,
-                runtime: "test".into(), issued_at: 0, expires_at: u64::MAX,
+                runtime: "test".into(), bridge_explore: false, bridge_egress_turn: None, issued_at: 0, expires_at: u64::MAX,
                 issued_at_exact: chrono::Utc::now(),
             };
             self.record_run_tool_reference(&run, reference).await.map(|_| ())

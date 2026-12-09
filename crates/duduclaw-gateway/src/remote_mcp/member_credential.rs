@@ -7,8 +7,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 use crate::run_identity::{Principal, RunRecord};
 use super::{company_store, member_store, scoped_auth, store::ConnStatus, connect::{AuthError, UpstreamAuth}};
-mod peer;
-pub(crate) use peer::trusted_peer;
+
 
 pub(crate) const CONNECT_ACCOUNT: &str = "這個工具要用你自己的帳號。請到『我的連線 → 工具帳號』連線，並允許這位 AI 員工使用。";
 const CACHE_TTL: Duration = Duration::from_secs(60);
@@ -59,7 +58,7 @@ fn load_grant(home: &Path, user: &str, server: &str) -> Result<Grant, &'static s
     Ok(grant)
 }
 
-fn authorize<'a>(home: &Path, run: &'a RunRecord, request: &Request) -> Result<&'a str, &'static str> {
+pub(crate) fn authorize<'a>(home: &Path, run: &'a RunRecord, request: &Request) -> Result<&'a str, &'static str> {
     // T5 applies to the native protected host even without a spawnd install.
     if duduclaw_core::protected_mode::active() { return Err("protected_mode"); }
     super::store::validate_ids(&request.agent, &request.server).map_err(|_| "registry")?;
@@ -157,19 +156,29 @@ async fn deliver_inner(home: &Path, run: &RunRecord, request: &Request, live: &i
     Ok(grant)
 }
 
-/// Captured once from the native bridge's environment, never from MCP input or
-/// the upstream definition. The proof is used only for pinned local IPC.
+/// A dedicated capability read once from the gateway-owned stdin bootstrap.
+/// Run credentials in the environment cannot authorize this route.
 pub(crate) struct BridgeCredential {
     credential: RunCredential,
     endpoint: String,
     server_identity: String,
 }
 impl BridgeCredential {
-    pub(crate) fn from_env() -> Option<Self> {
-        Self::from_values(std::env::var(run_credential::ENV_RUN_CREDENTIAL).ok()?,
-            std::env::var(run_credential::ENV_IDENTITY_ENDPOINT).ok()?,
-            std::env::var(run_credential::ENV_IDENTITY_SERVER).ok()?)
+    pub(crate) async fn from_bootstrap(input: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Self> {
+        let mut value = tokio::time::timeout(run_credential::ipc::TIMEOUT,
+            run_credential::ipc::read_frame(input, run_credential::ipc::MAX_REQUEST)).await.ok()?.ok()?;
+        let credential = match value.get_mut("credential").map(serde_json::Value::take)? {
+            serde_json::Value::String(raw) => raw, _ => return None,
+        };
+        // Parse first so every failure wipes the proof.
+        let credential = RunCredential::parse(credential)?;
+        let endpoint = value["endpoint"].as_str()?.to_owned();
+        let server_identity = value["server_identity"].as_str()?.to_owned();
+        run_credential::ipc::endpoint_path(&endpoint)?;
+        run_credential::ipc::server_identity(&server_identity)?;
+        Some(Self { credential, endpoint, server_identity })
     }
+    #[cfg(test)]
     pub(crate) fn from_values(credential: String, endpoint: String, server_identity: String) -> Option<Self> {
         let credential = RunCredential::parse(credential)?;
         run_credential::ipc::endpoint_path(&endpoint)?;

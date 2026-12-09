@@ -30,7 +30,7 @@ pub(super) fn register(home: &Path, writer: &mut company_tools::store::RegistryW
     if auth == AuthMode::Member { return Err(Unreadable("本機工具不支援每人授權。".into())); }
     let display = params.get("display_name").map(|v| v.as_str().filter(|s| super::super::config_commit::is_plain_text(s, 200))
         .map(str::to_string).ok_or_else(|| Unreadable("顯示名稱無效。".into()))).transpose()?;
-    let sealed = crate::config_crypto::encrypt_value(&definition.to_string(), home).ok_or_else(|| Unreadable(REGISTRY_ERROR.into()))?;
+    let sealed = crate::company_tool_definition::seal(home, server, SourceKind::External, &definition.to_string()).map_err(|_| Unreadable(REGISTRY_ERROR.into()))?;
     writer.set_meta(&format!("definition:{server}"), &sealed)?;
     writer.upsert_source(&ToolSource { server:server.into(), kind:SourceKind::External, display_name:display,
         enabled:true, auth_mode:auth, default_policy:crate::company_tools_install::new_server_policy(home), origin:Origin::Manual,
@@ -40,7 +40,7 @@ pub(super) fn register(home: &Path, writer: &mut company_tools::store::RegistryW
 pub(super) fn assign(home: &Path, agent: &str, server: &str, params: &Value, actor: &str) -> Result<(), String> {
     let template = registry(home)?.meta(&format!("definition:{server}")).map_err(registry_error)?;
     let value = match template {
-        Some(raw) => serde_json::from_str(&crate::config_crypto::decrypt_value(&raw, home).ok_or(REGISTRY_ERROR)?).map_err(registry_error)?,
+        Some(raw) => serde_json::from_str(&crate::company_tool_definition::open(home, server, SourceKind::External, &raw).map_err(|_| REGISTRY_ERROR)?).map_err(registry_error)?,
         None => params["definition"].clone(),
     };
     let mut value = definition(server, &value)?;

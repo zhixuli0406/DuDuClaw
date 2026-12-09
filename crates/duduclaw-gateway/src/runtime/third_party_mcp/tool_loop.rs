@@ -388,8 +388,13 @@ mod credential_delivery_tests {
     #[ignore = "native bridge environment fixture, started by the parent test"]
     fn native_bridge_fixture() {
         println!();
-        let credential = crate::remote_mcp::member_credential::BridgeCredential::from_env();
-        assert!(credential.is_some(), "bridge must receive proof, endpoint and server pin");
+        // The runtime-side bridge receives a run proof only to request the
+        // gateway relay; it never receives the dedicated member capability.
+        assert!(duduclaw_core::run_credential::RunCredential::parse(std::env::var(ENV_RUN_CREDENTIAL).unwrap()).is_some());
+        assert!(duduclaw_core::run_credential::ipc::endpoint_path(
+            &std::env::var(duduclaw_core::run_credential::ENV_IDENTITY_ENDPOINT).unwrap()).is_some());
+        assert!(duduclaw_core::run_credential::ipc::server_identity(
+            &std::env::var(duduclaw_core::run_credential::ENV_IDENTITY_SERVER).unwrap()).is_some());
         let proof = std::env::var(ENV_RUN_CREDENTIAL).unwrap();
         let expected = std::env::var("DUDUCLAW_FIXTURE_PROOF").unwrap();
         assert_eq!(proof, expected);

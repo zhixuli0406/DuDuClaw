@@ -56,6 +56,44 @@ pub async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), value: &serde_j
     stream.flush().await
 }
 
+#[cfg(unix)]
+pub type LocalClient = tokio::net::UnixStream;
+#[cfg(windows)]
+pub type LocalClient = tokio::net::windows::named_pipe::NamedPipeClient;
+
+/// Connect and retain the authenticated server generation for streaming IPC.
+pub async fn connect_pinned(endpoint: &str, server: &str) -> io::Result<(LocalClient, super::RootProcess)> {
+    let expected = server_identity(server).ok_or(io::ErrorKind::PermissionDenied)?;
+    let path = endpoint_path(endpoint).ok_or(io::ErrorKind::InvalidInput)?;
+    #[cfg(unix)]
+    let stream = tokio::net::UnixStream::connect(path).await?;
+    #[cfg(windows)]
+    let stream = loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+            Ok(stream) => break stream,
+            Err(e) if e.raw_os_error() == Some(231) => tokio::time::sleep(Duration::from_millis(10)).await,
+            Err(e) => return Err(e),
+        }
+    };
+    #[cfg(unix)]
+    let peer = {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        // SAFETY: the connected client owns the descriptor throughout capture.
+        super::RootProcess::unix_peer(unsafe { BorrowedFd::borrow_raw(stream.as_raw_fd()) })?
+    };
+    #[cfg(windows)]
+    let peer = {
+        use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+        // SAFETY: the connected client owns the handle throughout capture.
+        super::RootProcess::pipe_server(unsafe { BorrowedHandle::borrow_raw(stream.as_raw_handle()) })?
+    };
+    // No bytes may be sent before the kernel identity matches the pin.
+    if peer.identity() != expected || !peer.is_current() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok((stream, peer))
+}
+
 /// The caller opens a fresh connection itself so the kernel identifies it.
 pub async fn request(endpoint: &str, server: &str, value: &serde_json::Value) -> io::Result<serde_json::Value> {
     request_with_timeout(endpoint, server, value, TIMEOUT).await
@@ -64,36 +102,8 @@ pub async fn request(endpoint: &str, server: &str, value: &serde_json::Value) ->
 /// Credential refresh can require a provider exchange; callers may extend the
 /// bounded exchange timeout, never the peer pin or framing limits.
 pub async fn request_with_timeout(endpoint: &str, server: &str, value: &serde_json::Value, timeout: Duration) -> io::Result<serde_json::Value> {
-    let expected = server_identity(server).ok_or(io::ErrorKind::PermissionDenied)?;
-    let path = endpoint_path(endpoint).ok_or(io::ErrorKind::InvalidInput)?;
     tokio::time::timeout(timeout.min(Duration::from_secs(30)), async {
-        #[cfg(unix)]
-        let mut stream = tokio::net::UnixStream::connect(path).await?;
-        #[cfg(windows)]
-        let mut stream = loop {
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
-                Ok(stream) => break stream,
-                Err(e) if e.raw_os_error() == Some(231) => tokio::time::sleep(Duration::from_millis(10)).await,
-                Err(e) => return Err(e),
-            }
-        };
-        #[cfg(unix)]
-        let peer = {
-            use std::os::fd::{AsRawFd, BorrowedFd};
-            // SAFETY: the connected client owns the descriptor throughout capture.
-            super::RootProcess::unix_peer(unsafe { BorrowedFd::borrow_raw(stream.as_raw_fd()) })?
-        };
-        #[cfg(windows)]
-        let peer = {
-            use std::os::windows::io::{AsRawHandle, BorrowedHandle};
-            // SAFETY: the connected client owns the handle throughout capture.
-            super::RootProcess::pipe_server(unsafe { BorrowedHandle::borrow_raw(stream.as_raw_handle()) })?
-        };
-        // Retain the process handle/pidfd until the exchange ends. No frame header
-        // or credential bytes are written until both PID and generation match.
-        if peer.identity() != expected || !peer.is_current() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        let (mut stream, _peer) = connect_pinned(endpoint, server).await?;
         write_frame(&mut stream, value, MAX_REQUEST).await?;
         let response = read_frame(&mut stream, MAX_RESPONSE).await?;
         // Acknowledge receipt before the Windows server closes its pipe handle.

@@ -7,7 +7,7 @@ fn bind_fixture(lease: &RunGuard) {
 pub(super) fn record() -> RunRecord {
     RunRecord { agent_id: "alice".into(), employee_id: None, incarnation: None,
         principal: Principal::Human { user_id: "user-1".into() }, session_id: Some("session-1".into()),
-        turn_id: "turn-1".into(), task_id: None, runtime: "claude".into(), issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: 0 }
+        turn_id: "turn-1".into(), task_id: None, runtime: "claude".into(), bridge_explore: false, bridge_egress_turn: None, issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: 0 }
 }
 
 async fn query(registry: &Arc<Registry>, peer: Option<&str>, body: String) -> (u16, Vec<u8>) {
@@ -440,7 +440,7 @@ fn direct_api_issuer_uses_distinct_tokens_and_preserves_run_claims() {
 }
 
 #[tokio::test]
-async fn member_route_limits_invalid_proofs_before_lookup() {
+async fn member_route_charges_junk_to_peer_bucket_only() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let sessions = crate::session::SessionManager::new(file.path()).unwrap();
     let registry = Arc::new(Registry::default());
@@ -448,9 +448,10 @@ async fn member_route_limits_invalid_proofs_before_lookup() {
     for _ in 0..RATE_PER_MINUTE {
         assert_eq!(dispatch(&registry, &sessions, None, value.clone(), None).await["active"], false);
     }
-    let before = registry.lookups.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(dispatch(&registry, &sessions, None, value, None).await["active"], false);
-    assert_eq!(registry.lookups.load(std::sync::atomic::Ordering::Relaxed), before);
+    assert_eq!(registry.member_junk.lock().unwrap().get(&None).unwrap().1, RATE_PER_MINUTE);
+    assert_eq!(registry.member_rate.lock().unwrap().1, RATE_PER_MINUTE);
+    assert_eq!(registry.lookups.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[test]

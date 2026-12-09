@@ -226,6 +226,24 @@ impl RegistryWriter<'_> {
         Ok(())
     }
 
+    pub fn meta(&self, key: &str) -> Result<Option<String>, Unreadable> {
+        self.tx.query_row("SELECT value FROM meta WHERE key=?1", [key], |row| row.get(0))
+            .optional().map_err(unreadable)
+    }
+
+    /// Migration reads must share the transaction that replaces the ciphertext.
+    pub fn definition_templates(&self) -> Result<Vec<(String, SourceKind, String)>, Unreadable> {
+        let mut stmt = self.tx.prepare("SELECT s.server, s.kind, m.value FROM meta m
+            LEFT JOIN tool_sources s ON m.key = 'definition:' || s.server
+            WHERE substr(m.key,1,11) = 'definition:'").map_err(unreadable)?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?, row.get::<_, String>(2)?))).map_err(unreadable)?;
+        rows.map(|row| {
+            let (server, kind, sealed) = row.map_err(unreadable)?;
+            Ok((server, SourceKind::parse(&kind)?, sealed))
+        }).collect()
+    }
+
     pub fn set_meta(&mut self, key: &str, value: &str) -> Result<(), Unreadable> {
         if !nonempty(key) { return Err(unreadable("invalid metadata key")); }
         self.tx.execute("INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

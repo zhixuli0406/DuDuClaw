@@ -2330,12 +2330,14 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
                 .await
             }
             None => {
-                duduclaw_llm::McpClient::connect_with_lease_in(
+                duduclaw_llm::McpClient::connect_with_binding_in(
                     &ext.command,
                     &ext.args,
                     &ext.env,
                     duduclaw_llm::DEFAULT_MCP_TIMEOUT,
-                    Box::new(run_identity.issue()?), true, spawn_cwd.as_ref(),
+                    duduclaw_core::run_credential::SpawnBinding::pending(std::time::Instant::now()
+                        + std::time::Duration::from_secs(crate::runtime_config::call_timeout_secs(Some(&agent_dir)).saturating_add(60))),
+                    spawn_cwd.as_ref(),
                 )
                 .await
             }

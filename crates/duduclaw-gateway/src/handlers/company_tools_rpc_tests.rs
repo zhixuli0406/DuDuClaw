@@ -303,3 +303,21 @@ async fn external_add_assign_protects_secrets_and_approves_effective_artifact() 
     let fp = crate::company_tools_gate::external_fingerprint(home.path(),"alice",&ext).unwrap();
     assert!(registry(home.path()).unwrap().source_view("external","alice",Some(&fp)).denial_reason().is_none());
 }
+
+
+#[test]
+fn stdio_template_transplant_and_legacy_domain_are_refused_by_assignment() {
+    let home = fixture(SourceKind::Stdio, AuthMode::Company);
+    for server in ["one", "two"] {
+        call(home.path(), "company_tools.enable", json!({"server":server,"kind":"stdio",
+            "definition":{"command":"fixture","args":[],"env":{"API_KEY":"fixture-secret"}}})).unwrap();
+    }
+    let sealed = registry(home.path()).unwrap().meta("definition:one").unwrap().unwrap();
+    company_tools::store::write(home.path(), |w| w.set_meta("definition:two", &sealed)).unwrap();
+    assert!(call(home.path(), "company_tools.assign", json!({"server":"two","agent_id":"alice"})).is_err());
+    assert!(registry(home.path()).unwrap().assigned_agents("two").unwrap().is_empty());
+    let legacy = crate::config_crypto::encrypt_value(r#"{"command":"fixture","args":[],"env":{}}"#, home.path()).unwrap();
+    company_tools::store::write(home.path(), |w| w.set_meta("definition:one", &legacy)).unwrap();
+    assert!(call(home.path(), "company_tools.assign", json!({"server":"one","agent_id":"alice"})).is_err());
+    assert!(!home.path().join("agents/alice/.mcp.json").exists());
+}

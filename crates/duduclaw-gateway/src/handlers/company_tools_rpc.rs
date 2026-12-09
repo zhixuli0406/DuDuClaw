@@ -278,9 +278,9 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
                             .map(str::to_owned).ok_or_else(|| Unreadable("顯示名稱無效。".into()))).transpose()?;
                         // Keep an unassigned stdio template encrypted; list never
                         // returns it. The install wrapper protects env on assign.
-                        let sealed = crate::config_crypto::encrypt_value(&serde_json::to_string(&def)
-                            .map_err(|_| Unreadable(REGISTRY_ERROR.into()))?, home)
-                            .ok_or_else(|| Unreadable(REGISTRY_ERROR.into()))?;
+                        let sealed = crate::company_tool_definition::seal(home, server, SourceKind::Stdio, &serde_json::to_string(&def)
+                            .map_err(|_| Unreadable(REGISTRY_ERROR.into()))?)
+                            .map_err(|_| Unreadable(REGISTRY_ERROR.into()))?;
                         writer.set_meta(&format!("definition:{server}"), &sealed)?;
                         ToolSource { server:server.into(), kind, display_name, enabled:true, auth_mode:auth,
                             default_policy:crate::company_tools_install::new_server_policy(home), origin:Origin::Manual,
@@ -353,7 +353,7 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
                 return Ok(json!({"success":true}));
             }
             let raw = registry(home)?.meta(&format!("definition:{server}")).map_err(registry_error)?
-                .map(|s| crate::config_crypto::decrypt_value(&s, home).ok_or(REGISTRY_ERROR))
+                .map(|s| crate::company_tool_definition::open(home, server, SourceKind::Stdio, &s).map_err(|_| REGISTRY_ERROR))
                 .transpose()?;
             let def: McpServerDef = match raw {
                 Some(raw) => serde_json::from_str(&raw).map_err(registry_error)?,

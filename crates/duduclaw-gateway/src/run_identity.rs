@@ -1,5 +1,5 @@
 //! Gateway-owned run registry with kernel-authenticated local IPC peers.
-//! Tokens authorize only the bound process root and its live descendants.
+//! Run proofs authorize a process tree; member grants require an exact bridge capability.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -42,6 +42,10 @@ pub struct RunRecord {
     pub turn_id: String,
     pub task_id: Option<String>,
     pub runtime: String,
+    #[serde(skip_serializing)]
+    pub(crate) bridge_explore: bool,
+    #[serde(skip_serializing)]
+    pub(crate) bridge_egress_turn: Option<String>,
     pub issued_at: u64,
     #[serde(skip_serializing)]
     pub(crate) issued_at_exact: chrono::DateTime<chrono::Utc>,
@@ -55,6 +59,9 @@ pub struct Registry {
     runs: Mutex<HashMap<[u8; 32], Entry>>,
     invalid_rate: Mutex<(Instant, usize)>,
     member_rate: Mutex<(Instant, usize)>,
+    member_junk: Mutex<HashMap<Option<(u32, u64)>, (Instant, usize)>>,
+    bridges: Mutex<HashMap<[u8; 32], bridge::BridgeEntry>>,
+    bridge_slots: tokio::sync::Semaphore,
     endpoint: Mutex<Option<String>>,
     #[cfg(test)]
     lookups: std::sync::atomic::AtomicUsize,
@@ -64,6 +71,8 @@ impl Default for Registry {
     fn default() -> Self {
         Self { runs: Mutex::new(HashMap::new()), invalid_rate: Mutex::new((Instant::now(), 0)),
             endpoint: Mutex::new(None), member_rate: Mutex::new((Instant::now(), 0)),
+            member_junk: Mutex::new(HashMap::new()), bridges: Mutex::new(HashMap::new()),
+            bridge_slots: tokio::sync::Semaphore::new(MAX_CONNECTIONS / 2),
             #[cfg(test)]
             lookups: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -114,6 +123,7 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 mod issuer;
+pub(crate) mod bridge;
 pub use issuer::RunIssuer;
 
 impl RunGuard {
@@ -237,8 +247,12 @@ impl Registry {
 }
 
 fn allow_bucket(rate: &mut (Instant, usize)) -> bool {
+    allow_bucket_limit(rate, RATE_PER_MINUTE)
+}
+
+fn allow_bucket_limit(rate: &mut (Instant, usize), limit: usize) -> bool {
     if rate.0.elapsed() >= Duration::from_secs(60) { *rate = (Instant::now(), 0); }
-    if rate.1 >= RATE_PER_MINUTE { return false; }
+    if rate.1 >= limit { return false; }
     rate.1 += 1;
     true
 }
@@ -286,7 +300,8 @@ pub fn issue(home: &Path, agent: &str, runtime: &str, timeout: u64) -> Result<Ru
             .or_else(|| dispatch.as_ref().map(|(session, _)| session.clone())),
         turn_id: turn.or_else(|| dispatch.map(|(_, run)| run)).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         task_id: crate::runtime::round_task_env().map(|(_, task)| task),
-        runtime: runtime.to_string(), issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: 0,
+        runtime: runtime.to_string(), bridge_explore: crate::explore_lane::in_explore(),
+        bridge_egress_turn: crate::runtime_turn::current(), issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: 0,
     };
     registry().issue(record, timeout)
 }
@@ -368,7 +383,7 @@ async fn start_listener_with(home: &Path, registry: Arc<Registry>) -> Result<Ide
                     let sessions = sessions.clone();
                     let home = home.clone();
                     connections.spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_secs(33), serve_connection(stream, registry, sessions, &home)).await;
+                        serve_connection(stream, registry, sessions, &home).await;
                     });
                 }
             }
@@ -410,6 +425,13 @@ async fn serve_connection(mut stream: LocalStream, registry: Arc<Registry>, sess
         Ok(value) => value.unwrap_or(serde_json::Value::Null),
         Err(_) => return,
     };
+    if value.get("operation").and_then(serde_json::Value::as_str) == Some(bridge::SPAWN_ROUTE) {
+        if bridge::serve(&mut stream, &registry, peer.as_ref(), value, home).await.is_err() {
+            let _ = tokio::time::timeout(ipc::TIMEOUT,
+                ipc::write_frame(&mut stream, &serde_json::json!({"active":false}), ipc::MAX_RESPONSE)).await;
+        }
+        return;
+    }
     // Keep revocation serialized through the actual credential write, not just
     // the authorization proposal. Admission is nonblocking and fails closed.
     let member_request = value.get("operation").and_then(serde_json::Value::as_str) == Some(MEMBER_CREDENTIAL_ROUTE);
@@ -417,9 +439,11 @@ async fn serve_connection(mut stream: LocalStream, registry: Arc<Registry>, sess
     let mut response = if lease.as_ref().is_some_and(Result::is_err) {
         serde_json::json!({"active": false})
     } else {
-        dispatch(&registry, &sessions, peer.as_ref(), value, Some(home)).await
+        tokio::time::timeout(Duration::from_secs(30),
+            dispatch(&registry, &sessions, peer.as_ref(), value, Some(home))).await
+            .unwrap_or_else(|_| serde_json::json!({"active":false}))
     };
-    if ipc::write_frame(&mut stream, &response, ipc::MAX_RESPONSE).await.is_ok() {
+    if matches!(tokio::time::timeout(ipc::TIMEOUT, ipc::write_frame(&mut stream, &response, ipc::MAX_RESPONSE)).await, Ok(Ok(()))) {
         use tokio::io::AsyncReadExt;
         // Not another request: bounded receipt acknowledgement for named-pipe drain.
         let _ = tokio::time::timeout(ipc::TIMEOUT, stream.read_u8()).await;
@@ -435,11 +459,8 @@ async fn dispatch(registry: &Registry, sessions: &crate::session::SessionManager
     peer: Option<&RootProcess>, mut value: serde_json::Value, home: Option<&Path>) -> serde_json::Value
 {
     let inactive = || serde_json::json!({"active": false});
-    // Charge the whole credential route before any token lookup or peer walk,
-    // including malformed/unknown proofs, in addition to the per-run bucket.
     if value.get("operation").and_then(serde_json::Value::as_str) == Some(MEMBER_CREDENTIAL_ROUTE) {
-        let Ok(mut rate) = registry.member_rate.lock() else { return inactive(); };
-        if !allow_bucket(&mut rate) { return inactive(); }
+        return bridge::dispatch_member(registry, peer, value, home).await;
     }
     let credential = value.get_mut("credential").map(serde_json::Value::take)
         .and_then(|raw| match raw { serde_json::Value::String(raw) => RunCredential::parse(raw), _ => None });
@@ -450,20 +471,6 @@ async fn dispatch(registry: &Registry, sessions: &crate::session::SessionManager
             let Ok(mut response) = serde_json::to_value(run) else { return inactive(); };
             response["active"] = serde_json::json!(true);
             response
-        },
-        Some(MEMBER_CREDENTIAL_ROUTE) => {
-            let (Some(home), Some(peer), Some(credential)) = (home, peer, credential.as_ref()) else { return inactive(); };
-            if !crate::remote_mcp::member_credential::trusted_peer(peer) { return inactive(); }
-            let request = value.get_mut("params").map(serde_json::Value::take)
-                .and_then(|v| serde_json::from_value(v).ok());
-            let Some(request) = request else { return inactive(); };
-            let live = || matches!(registry.lookup_hash(digest(credential), true, false, Some(peer)), Ok(Some(_)))
-                && crate::remote_mcp::member_credential::trusted_peer(peer);
-            match crate::remote_mcp::member_credential::deliver(home, &run, request, &live).await {
-                Ok(grant) if live() => serde_json::json!({"active": true,
-                    "authorization": grant.authorization.as_str(), "expires_at": grant.expires_at}),
-                _ => inactive(),
-            }
         },
         Some("tool-reference") => {
             let reference = value.get_mut("reference").map(serde_json::Value::take)

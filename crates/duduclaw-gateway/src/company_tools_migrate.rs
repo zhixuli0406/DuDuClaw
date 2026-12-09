@@ -217,6 +217,7 @@ pub fn initialize_on_boot(home: &Path) -> RegistryStatus {
             if CompanyTools::load(home).is_err() { return Ok(()); }
             // P1 owns schema validation/upgrades. No data is seeded here.
             store::initialize(home, |_| Ok(())).map_err(|_| "公司工具清單版本無法讀取。".to_string())?;
+            crate::company_tool_definition::migrate(home)?;
             config_commit::mark_company_tools_initialized(home)
                 .map_err(|_| "無法儲存公司工具初始化標記。".to_string())?;
             return Ok(());

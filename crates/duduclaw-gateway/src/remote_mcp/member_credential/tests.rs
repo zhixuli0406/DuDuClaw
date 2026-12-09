@@ -23,7 +23,7 @@ pub(crate) fn fixture() -> Fixture {
     member_store::upsert(home.path(), MemberServerRecord::new(&user.id, "service", None), &tokens("alice-token")).unwrap();
     Fixture { home, run: RunRecord { agent_id: "worker".into(), employee_id: None, incarnation: None,
         principal: Principal::Human { user_id: user.id }, session_id: None, turn_id: "member-turn".into(), task_id: None,
-        runtime: "claude".into(), issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: u64::MAX } }
+        runtime: "claude".into(), bridge_explore: false, bridge_egress_turn: None, issued_at: 0, issued_at_exact: chrono::Utc::now(), expires_at: u64::MAX } }
 }
 fn user(f: &Fixture) -> &str { match &f.run.principal { Principal::Human { user_id } => user_id, _ => panic!() } }
 fn tokens(token: &str) -> MemberSecrets {
@@ -196,4 +196,27 @@ async fn changed_cached_record_cannot_skip_authenticated_metadata() {
     file["servers"][0]["access_expires_at"] = json!(chrono::Utc::now().timestamp() + 3600);
     std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
     assert_eq!(failure(grant(&f).await), "not_connected");
+}
+
+
+#[tokio::test]
+async fn bridge_bootstrap_consumes_private_frame_before_mcp_input() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use duduclaw_core::run_credential::{ipc, ProcessIdentity};
+    let capability = RunCredential::from_bytes(&[91; 32]);
+    #[cfg(unix)]
+    let endpoint = "unix:v1:/tmp/bridge-bootstrap-test";
+    #[cfg(windows)]
+    let endpoint = r"pipe:v1:\\.\pipe\duduclaw-identity-abcdef";
+    let pin = ipc::encode_server_identity(ProcessIdentity::read(std::process::id()).unwrap());
+    let (mut sender, mut receiver) = tokio::io::duplex(4096);
+    ipc::write_frame(&mut sender, &json!({"credential":capability.expose(),"endpoint":endpoint,"server_identity":pin}), ipc::MAX_REQUEST).await.unwrap();
+    sender.write_all(b"MCP").await.unwrap();
+    let credential = BridgeCredential::from_bootstrap(&mut receiver).await.unwrap();
+    assert_eq!(credential.credential.expose(), capability.expose());
+    let mut next = [0u8; 3];
+    receiver.read_exact(&mut next).await.unwrap();
+    assert_eq!(&next, b"MCP");
+    ipc::write_frame(&mut sender, &json!({"credential":capability.expose(),"endpoint":"https://invalid","server_identity":"v1:1:1"}), ipc::MAX_REQUEST).await.unwrap();
+    assert!(BridgeCredential::from_bootstrap(&mut receiver).await.is_none());
 }

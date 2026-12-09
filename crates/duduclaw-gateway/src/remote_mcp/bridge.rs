@@ -776,7 +776,7 @@ pub(crate) fn event_data(event: &[u8]) -> Option<String> {
 /// `agent_token` must be the host-signed token for `agent_id`; the CLI obtains
 /// it only after checking the ambient identity against --agent. Library callers
 /// must supply the same credential. Every use rechecks the current signing key.
-pub async fn run_bridge<R, W>(home: &Path, agent_id: &str, server: &str, agent_token: &str, input: R, mut output: W) -> i32
+pub async fn run_bridge<R, W>(home: &Path, agent_id: &str, server: &str, agent_token: &str, mut input: R, mut output: W) -> i32
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -799,6 +799,22 @@ where
         tracing::warn!(agent = agent_id, server, "mcp-remote-bridge: company registry refused startup");
         return 2;
     }
+    let run_credential = if std::env::var(crate::run_identity::bridge::BOOTSTRAP_ENV).as_deref() == Ok("1") {
+        // This header is consumed before any MCP input. Only the gateway has
+        // the write end of this child's stdin when the capability is delivered.
+        let Some(cap) = super::member_credential::BridgeCredential::from_bootstrap(&mut input).await else { return 2; };
+        Some(cap)
+    } else {
+        use duduclaw_core::company_tools::{CompanyTools, AuthMode};
+        let source = CompanyTools::load(home).and_then(|registry| registry.source(server));
+        match source {
+            Ok(Some(source)) if source.auth_mode == AuthMode::Member => {
+                return super::bridge_relay::relay(agent_id, server, input, output).await;
+            },
+            Ok(Some(_)) => None,
+            _ => return 2,
+        }
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
@@ -814,7 +830,7 @@ where
         home: home.to_path_buf(),
         agent_id: agent_id.to_string(),
         agent_token: agent_token.to_string(),
-        run_credential: super::member_credential::BridgeCredential::from_env(),
+        run_credential,
         server: server.to_string(),
         session: Mutex::new(Session { session_id: None, protocol_version: None, discovery: None, requires_restart: false, downstream_capabilities: json!({}), legacy_endpoint: None, legacy_source: None }),
         clients: Mutex::new(ClientCache { client: None }),
