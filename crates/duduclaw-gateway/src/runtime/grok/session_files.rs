@@ -147,6 +147,19 @@ pub(super) struct SessionGuard {
 }
 
 impl SessionGuard {
+    pub(super) fn path(&self) -> PathBuf {
+        self.root.join("sessions").join(&self.cwd).join(&self.id)
+    }
+
+    /// Create only our ledgered UUID under the fresh private call home.
+    pub(super) fn create_directory(&self) -> Result<PathBuf, String> {
+        let root = SafeDir::open_nofollow(&self.root, false).map_err(fs_error)?;
+        let sessions = root.child_dir("sessions", true).map_err(fs_error)?.ok_or("missing sessions directory")?;
+        let cwd = sessions.child_dir(&self.cwd, true).map_err(fs_error)?.ok_or("missing cwd directory")?;
+        cwd.child_dir(&self.id, true).map_err(fs_error)?.ok_or("missing UUID directory")?;
+        Ok(self.root.join("sessions").join(&self.cwd).join(&self.id))
+    }
+
     /// Must succeed before handing any prompt to Grok. Neither a disabled
     /// native_resume nor an unreadable ledger may bypass retention controls.
     pub(super) fn begin(home: &Path, root: &Path, cwd: &Path, id: &str) -> Result<Self, String> {

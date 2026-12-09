@@ -45,6 +45,8 @@ pub(crate) const CALL_PREFIX: &str = "call-";
 pub(crate) const UTILITY_PREFIX: &str = "utility-";
 /// One-shot model catalogue probe directory.
 pub(crate) const PROBE_PREFIX: &str = "probe-";
+/// Grok uses the same private call-directory ownership and stale sweep.
+pub(crate) const GROK_PREFIX: &str = "grok-";
 /// Hex characters after the prefix (16 random bytes).
 const NAME_HEX_LEN: usize = 32;
 /// An unlocked entry this old belongs to no running call.
@@ -580,7 +582,7 @@ fn random_name(prefix: &str) -> String {
 
 /// Does `name` follow this module's naming scheme exactly?
 pub(crate) fn matches_scheme(name: &str) -> bool {
-    [CALL_PREFIX, UTILITY_PREFIX, PROBE_PREFIX].iter().any(|prefix| {
+    [CALL_PREFIX, UTILITY_PREFIX, PROBE_PREFIX, GROK_PREFIX].iter().any(|prefix| {
         name.strip_prefix(prefix).is_some_and(|rest| rest.len() == NAME_HEX_LEN
             && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     })
