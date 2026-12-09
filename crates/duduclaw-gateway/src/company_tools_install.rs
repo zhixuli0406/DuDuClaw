@@ -76,7 +76,7 @@ pub(crate) async fn install_probe_result(home: &Path, agent: &str, server: &str)
     })
 }
 
-fn new_server_policy(home: &Path) -> DefaultPolicy {
+pub(crate) fn new_server_policy(home: &Path) -> DefaultPolicy {
     let allow = std::fs::read_to_string(home.join("config.toml")).ok()
         .and_then(|raw| raw.parse::<toml::Value>().ok())
         .is_some_and(|config| config.get("company_tools").and_then(|v| v.get("new_server_default"))

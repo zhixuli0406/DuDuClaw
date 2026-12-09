@@ -188,6 +188,7 @@ impl RegistryWriter<'_> {
         for table in ["tool_fingerprints", "tool_assignments", "tool_snapshots", "member_consents", "tool_sources"] {
             self.tx.execute(&format!("DELETE FROM {table} WHERE server=?1"), [server]).map_err(unreadable)?;
         }
+        self.tx.execute("DELETE FROM meta WHERE key=?1", [format!("definition:{server}")]).map_err(unreadable)?;
         Ok(())
     }
 

@@ -24,11 +24,14 @@ async fn dashboard_scope_unknown_methods_are_denied_before_extension() {
         let mut ctx = UserContext::admin_fallback();
         ctx.role = role;
         for method in ["cron.future", "reminders.future", "assign_schedules.future",
-            "agents.org_chart.future", "org.chart.future", "skills.recent.future"] {
+            "agents.org_chart.future", "org.chart.future", "skills.recent.future", "company_tools.future"] {
             assert!(matches!(handler.handle(method, json!({}), &ctx).await,
                 WsFrame::Response { ok: false, .. }), "{method}");
         }
     }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(handler.handle("company_tools.future", json!({}), &UserContext::admin_fallback()).await,
+        WsFrame::Response { ok: false, .. }));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(matches!(handler.handle("cron.future", json!({}), &UserContext::admin_fallback()).await,
         WsFrame::Response { ok: false, .. }));

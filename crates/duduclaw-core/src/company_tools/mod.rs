@@ -263,6 +263,51 @@ impl CompanyTools {
         read_source(&conn, server)
     }
 
+    /// Admin projections still use the private, read-only, schema-checked opener.
+    pub fn sources(&self) -> Result<Vec<ToolSource>, Unreadable> {
+        let conn = self.reader()?;
+        let mut statement = conn.prepare(&format!("SELECT {SOURCE_COLUMNS} FROM tool_sources ORDER BY server"))
+            .map_err(unreadable)?;
+        let mut rows = statement.query([]).map_err(unreadable)?;
+        let mut sources = Vec::new();
+        while let Some(row) = rows.next().map_err(unreadable)? { sources.push(ToolSource::from_row(row)?); }
+        Ok(sources)
+    }
+
+    pub fn assigned_agents(&self, server: &str) -> Result<Vec<String>, Unreadable> {
+        let conn = self.reader()?;
+        let mut statement = conn.prepare("SELECT agent_id, assigned_at, assigned_by FROM tool_assignments WHERE server=?1 ORDER BY agent_id")
+            .map_err(unreadable)?;
+        let mut rows = statement.query([server]).map_err(unreadable)?;
+        let mut agents = Vec::new();
+        while let Some(row) = rows.next().map_err(unreadable)? {
+            let agent = text(row, 0)?;
+            if !crate::is_valid_agent_id(&agent) || !valid_time(&text(row, 1)?) || !nonempty(&text(row, 2)?) {
+                return Err(unreadable("invalid assignment"));
+            }
+            agents.push(agent);
+        }
+        Ok(agents)
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>, Unreadable> {
+        self.reader()?.query_row("SELECT value FROM meta WHERE key=?1", [key], |row| row.get(0))
+            .optional().map_err(unreadable)
+    }
+
+    pub fn snapshot_summary(&self, server: &str) -> Result<Option<(String, usize)>, Unreadable> {
+        let conn = self.reader()?;
+        let row: Option<(String, String)> = conn.query_row(
+            "SELECT observed_at, tools_json FROM tool_snapshots WHERE server=?1", [server],
+            |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(unreadable)?;
+        row.map(|(at, tools)| {
+            let tools: serde_json::Value = serde_json::from_str(&tools).map_err(unreadable)?;
+            let tools = tools.as_array().ok_or_else(|| unreadable("invalid snapshot"))?;
+            if !valid_time(&at) || tools.len() > 500 { return Err(unreadable("invalid snapshot")); }
+            Ok((at, tools.len()))
+        }).transpose()
+    }
+
     pub fn state_of(&self, server: &str) -> SourceState {
         match self.source(server) {
             Ok(Some(source)) if source.enabled => SourceState::Enabled {
@@ -281,6 +326,21 @@ impl CompanyTools {
 
     pub fn fingerprint_ok(&self, server: &str, fingerprint: &str) -> bool {
         matches!(self.state_for_fingerprint(server, fingerprint), SourceState::Enabled { .. })
+    }
+
+    /// Administrative approval projection, independent of the enable switch.
+    /// Runtime admission must continue to use fingerprint_ok/source_view.
+    pub fn fingerprint_approved(&self, server: &str, fingerprint: &str) -> Result<bool, Unreadable> {
+        if !fingerprint::is_valid(fingerprint) { return Err(unreadable("invalid fingerprint")); }
+        let conn = self.reader()?;
+        let approval: Option<(String, String)> = conn.query_row(
+            "SELECT approved_at, approved_by FROM tool_fingerprints WHERE server=?1 AND fingerprint=?2",
+            [server, fingerprint], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(unreadable)?;
+        match approval {
+            None => Ok(false),
+            Some((at, by)) if valid_time(&at) && nonempty(&by) => Ok(true),
+            _ => Err(unreadable("invalid approval")),
+        }
     }
 
     fn checked_state(&self, server: &str, fingerprint: &str) -> Result<SourceState, Unreadable> {
