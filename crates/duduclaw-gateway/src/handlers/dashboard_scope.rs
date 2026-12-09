@@ -38,6 +38,7 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if method.split('.').next() == Some("model_tiers") || method == "me.model_cap" {
         return Some(super::model_tiers_rpc::minimum_role(method).unwrap_or(UserRole::Admin));
     }
+    if method == "accounts.refresh_models" { return Some(UserRole::Admin); }
     if matches!(method, "approvals.confirm_policy.get" | "approvals.confirm_policy.set")
         || method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
         return Some(UserRole::Admin);

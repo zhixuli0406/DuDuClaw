@@ -1,3 +1,15 @@
+## v1.88 帳號模型探測（035-P3，實作待驗證）
+
+- `core/runtime_catalog.rs` 新增 `RuntimeSpec.vendor`、`vendor_for_runtime`、`runtimes_for_vendor`；`product_policy` 沿用原先只針對 Claude／Codex／Grok 靜態替代模型檢查廠商的範圍。
+- `gateway/account_models/{mod,http,cli,store}.rs` 負責逐帳號探測與 `account_models.json`。官方 HTTP 端點固定、禁轉址及環境代理、10 秒、2 MiB、四個並行；只接受 200 JSON，錯誤不帶回應內容或金鑰。`base_url` 不在本包啟用；含該欄位的帳號直接標記 `unsupported_endpoint`。
+- `[[accounts]].probe_models` 預設 true；false 只用同廠商價目表。沿用既有 SecretRef 金鑰解析，不更動帳號結構、預算或時區。來源與成功時間保留，失敗另記 `attempted_at`／`error`／`http_status`，不呼叫 rotator 健康或花費 mutation。
+- `runtime_models::spawn_periodic_refresh` 同一迴圈啟動及每 12 小時更新；`accounts.add/update` 排入單帳號更新；管理員 `accounts.refresh_models` 支援選填 `account_id`。`accounts.list/budget_summary` 附帶探測資訊，CLI／環境帳號回唯讀列。`models.list` 合併及 UI 過濾留給 035-P7。
+- 未驗證：依交辦沒有執行 build、cargo fmt 或測試；Claude 執行 `--lib account_models`、core `--lib runtime_catalog`、gateway `--lib product_policy`。另新增 `account_models_opt_out_round_trips_without_reformatting_accounts` 與 `account_models_refresh_requires_admin`。真實廠商及跨平台尚未驗證，Daybreak 安全審查由 Claude 安排。
+- 新增測試名稱：`parse_vendor_responses`、`probe_respects_size_and_timeout`、`probe_no_cross_host_redirect`、`account_key_is_in_header_only_and_status_is_sanitized`、`official_endpoints_only`、`echoed_key_is_not_a_model_or_label`、`store_has_no_secrets`、`probe_models_false_uses_price_table`、`auth_error_recorded_not_applied_to_rotator`、`account_own_keys_and_opt_out_are_isolated`、`custom_url_never_receives_or_resolves_key`、`malformed_opt_out_fails_closed_and_vendor_aliases_match`、`single_account_refresh_preserves_other_cached_results`、`missing_config_refuses_discovery`、`vendor_map_covers_every_runtime_and_alias`、`vendor_map_matches_policy_attribution`、`account_models_opt_out_round_trips_without_reformatting_accounts`、`account_models_refresh_requires_admin`。
+- 修改檔案：agent `account_rotator/{load,mod}.rs`；core `runtime_catalog.rs`；gateway 新 `account_models/{mod,http,cli,store}.rs`、`lib.rs`、`product_policy.rs`、`runtime_models.rs`、`runtime_models/codex_catalog.rs`、`runtime/generic_cli.rs`、`handlers/{accounts_add_rpc,accounts_basic,dashboard_scope,dispatch_core,tools_catalog}.rs`、`handlers/tests/accounts_add_tests.rs`；`CHANGELOG.md`、`docs/README.md`、三語 `07-account-rotation.md`／新 `81-ai-accounts-and-model-tiers.md`、本檔。
+- 實際指令：`cat`／`sed`／`rg` 讀取交辦規則與必要程式；`git status --short --branch` 確認既有工作分支；以 Python／shell 寫入上述檔案；`git diff --check` 通過。沒有 commit、push、測試或真實憑證請求。新頁暫用當前下一個空號 81，後續合併若撞號由合併者調整。
+
+
 ## 我的任務（060-P12，實作待驗證）
 
 - `web/src/pages/MyTasksPage.tsx`：`/my-tasks`，三個分頁列出本人交辦的未封存目標任務；沿用 `tasks.list_page { on_behalf_of: "me", goal_mode: true }`，讀完後端分頁後分類，畫面每次顯示 20 筆。`task_entries` 必須明確為 `true`，否則轉 `/chat`；一般、同仁、個人版導覽都有 `newIn: '1.87.0'`。

@@ -349,3 +349,9 @@ Claude utilities retain the tool-free, single-turn profile and fixed medium effo
 Account changes and rotator reloads make deferred summaries eligible again. Login/account-configuration failures wait at most one minute before becoming eligible, so a keychain login fix is retried on the next normal ten-minute scheduler pass. Other failures keep the existing escalating backoff. Diagnostics retain a category and canonical, sanitized message; provider text and credentials are never stored in the status view.
 
 Administrators can open **Settings → General → Background job failures** to view each failed summary, compression, history summary or title job, its employee, latest reason, consecutive count and last failure time. The view refreshes every minute and successful retries clear the record. The read-only `system.background_failures` RPC requires a live Admin identity; missing identity data or unreadable status is an error, not an empty healthy result.
+
+## Per-account model catalogues
+
+Each configured API-key account queries its vendor's fixed official model endpoint with its own key. OAuth/subscription accounts use the existing CLI catalogue paths. The gateway refreshes at startup and every 12 hours; adding or updating an account queues a refresh for that account. Administrators can call `accounts.refresh_models` with an optional `account_id`.
+
+Set `probe_models = false` on an existing `[[accounts]]` entry to disable its probes and use only that vendor's pricing-table models (`source: "price_table"`). Other account fields and the `[account_budget] timezone` setting are unchanged. A model-list error does not disable the account: previous results remain available, with the latest failure recorded separately. See [AI accounts and model catalogues](81-ai-accounts-and-model-tiers.md).

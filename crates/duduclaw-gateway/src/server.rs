@@ -1474,6 +1474,12 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                         Err(error) => warn!(%error, "approval cancellation fence sweep worker failed"),
                     }
                 }
+                if duduclaw_core::gateway_instance::held(&hd) {
+                    match crate::claude_runner::get_rotator_cached(&hd).await {
+                        Ok(rotator) => rotator.refresh_month().await,
+                        Err(error) => warn!(%error, "Account month maintenance unavailable"),
+                    }
+                }
                 crate::cost_telemetry::adaptive_routing_check(&hd).await;
             }
         });

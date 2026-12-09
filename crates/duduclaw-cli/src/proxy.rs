@@ -575,8 +575,27 @@ async fn completions_handler(
                 return err_json(status, &msg);
             }
         };
-        // Optimistic success accounting: the stream was accepted upstream.
-        st.rotator.on_success(&account_id, 0).await;
+        let billing_state = st.clone();
+        let billing_account = account_id.clone();
+        let billing_vendor = provider.clone();
+        let billing_model = model_echo.clone();
+        let upstream = upstream.then(move |item| {
+            let state = billing_state.clone();
+            let id = billing_account.clone();
+            let vendor = billing_vendor.clone();
+            let model = billing_model.clone();
+            async move {
+                match &item {
+                    Ok(StreamEvent::Done(resp)) => {
+                        let model = if resp.model_used.is_empty() { &model } else { &resp.model_used };
+                        record_proxy_usage(&state, &id, &vendor, model, resp.usage.clone(), false, false).await;
+                    }
+                    Err(error) => { let _ = on_upstream_error(&state.rotator, &id, error).await; }
+                    _ => {}
+                }
+                item
+            }
+        });
 
         // Buffered providers (OpenAI Responses / Gemini) stream no text deltas —
         // their whole answer arrives inside the terminal Done event. For those we
@@ -628,13 +647,74 @@ async fn completions_handler(
     // Buffered path.
     match client.complete(&req).await {
         Ok(resp) => {
-            st.rotator.on_success(&account_id, 0).await;
+            let model = if resp.model_used.is_empty() { &model_echo } else { &resp.model_used };
+            record_proxy_usage(&st, &account_id, &provider, model, resp.usage.clone(), false, false).await;
             Json(chat_response_to_openai(&resp, &model_echo, &id, created)).into_response()
         }
         Err(e) => {
             let (status, msg) = on_upstream_error(&st.rotator, &account_id, &e).await;
             err_json(status, &msg)
         }
+    }
+}
+
+/// Price only known models; unknown pricing must not invent another vendor's rate.
+fn proxy_cost_cents(registry: &ModelRegistry, model: &str, usage: &duduclaw_llm::NormalizedUsage) -> Option<u64> {
+    registry.get(model).map(|info| registry.cost_millicents(usage, info).saturating_add(500) / 1000)
+}
+
+async fn record_proxy_usage(st: &ProxyState, id: &str, vendor: &str, model: &str,
+    usage: duduclaw_llm::NormalizedUsage, subscription: bool, estimated: bool) {
+    let pricing_vendor = if vendor == "google" { "gemini" } else { vendor };
+    let priced_model = if split_model_id(model).0.is_some() { model.to_owned() }
+        else { format!("{pricing_vendor}/{model}") };
+    let cost = if subscription { 0 } else { proxy_cost_cents(&st.registry, &priced_model, &usage).unwrap_or(0) };
+    st.rotator.on_success(id, cost).await;
+    let account = duduclaw_agent::account_rotator::account_log_id(id);
+    let home = st.home.clone();
+    let vendor = vendor.to_owned();
+    let model = model.to_owned();
+    let write = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = rusqlite::Connection::open(home.join("cost_telemetry.db")).map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+            CREATE TABLE IF NOT EXISTS token_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL,
+                request_type TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+                input_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_efficiency REAL NOT NULL DEFAULT 0.0, cost_millicents INTEGER NOT NULL DEFAULT 0,
+                cache_hit_rate REAL NOT NULL DEFAULT 0.0, cache_savings_millicents INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL);") .map_err(|e| e.to_string())?;
+        // The proxy may be the first process to open the ledger. Use the same
+        // additive M88-C1 migration as the gateway, never recreate an old table.
+        for stmt in [
+            "ALTER TABLE token_usage ADD COLUMN account_id TEXT",
+            "ALTER TABLE token_usage ADD COLUMN runtime TEXT",
+            "ALTER TABLE token_usage ADD COLUMN vendor TEXT",
+            "ALTER TABLE token_usage ADD COLUMN billing TEXT NOT NULL DEFAULT 'unknown'",
+            "ALTER TABLE token_usage ADD COLUMN usage_estimated INTEGER NOT NULL DEFAULT 0",
+        ] {
+            if let Err(e) = conn.execute(stmt, []) {
+                if !e.to_string().contains("duplicate column name") { return Err(e.to_string()); }
+            }
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_token_usage_account_time ON token_usage(account_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_token_usage_vendor_time ON token_usage(vendor, created_at);")
+            .map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO token_usage (agent_id, request_type, model, input_tokens,
+            cache_read_tokens, cache_creation_tokens, output_tokens, cost_millicents, created_at,
+            account_id, runtime, vendor, billing, usage_estimated)
+            VALUES ('proxy', 'proxy', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'proxy', ?9, ?10, ?11)",
+            rusqlite::params![model, usage.input_tokens, usage.cache_read_tokens, usage.cache_write_tokens,
+                usage.output_tokens.saturating_add(usage.reasoning_tokens), cost, chrono::Utc::now().to_rfc3339(),
+                account, vendor, if subscription { "subscription" } else { "metered" }, estimated as i64])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }).await;
+    match write {
+        Ok(Ok(())) => {},
+        Ok(Err(error)) => warn!(%error, "Proxy cost ledger write failed"),
+        Err(error) => warn!(%error, "Proxy cost ledger writer failed"),
     }
 }
 
@@ -812,7 +892,7 @@ async fn persist_qwen_seat_credential(
         }
     }
     if !found {
-        return Err(format!("config.toml 中找不到帳號 `{account_id}`"));
+        return Err("config.toml 中找不到選定帳號".into());
     }
 
     let serialized =
@@ -883,7 +963,7 @@ async fn forward_seat(
                         if let Err(e) =
                             persist_qwen_seat_credential(&st.home, account_id, &credential).await
                         {
-                            warn!(account = %account_id, error = %e,
+                            warn!(account = %duduclaw_agent::account_rotator::account_log_id(account_id), error = %e,
                                 "Qwen seat refreshed but persisting the rotated credential failed");
                         }
                         st.rotator.update_seat_token(account_id, &credential).await;
@@ -972,7 +1052,8 @@ async fn forward_seat(
         return err_json(axum_status, &format!("座位上游回應 {status}：{snippet}"));
     }
 
-    st.rotator.on_success(account_id, 0).await;
+    record_proxy_usage(st, account_id, provider, bare,
+        duduclaw_llm::NormalizedUsage::default(), true, true).await;
 
     if stream {
         // True SSE passthrough: stream upstream bytes verbatim.
@@ -1066,9 +1147,13 @@ pub async fn run(
         .build()
         .map_err(|e| DuDuClawError::Gateway(format!("HTTP client 建立失敗：{e}")))?;
 
+    let mut registry = ModelRegistry::vendored();
+    if let Err(error) = registry.load_override(&home.join("models.toml")) {
+        warn!(%error, "Proxy model pricing override failed; using vendored prices");
+    }
     let state = ProxyState {
         rotator: Arc::new(rotator),
-        registry: Arc::new(ModelRegistry::vendored()),
+        registry: Arc::new(registry),
         proxy_key: Arc::new(proxy_key),
         default_provider: Arc::new(default_provider.clone()),
         limiter: Arc::new(RateLimiter::new()),
@@ -1114,6 +1199,43 @@ pub async fn run(
 mod tests {
     use super::*;
     use duduclaw_llm::NormalizedUsage;
+
+    #[test]
+    fn proxy_records_real_cost_when_price_is_known() {
+        let registry = ModelRegistry::vendored();
+        let usage = NormalizedUsage { input_tokens: 1_000_000, output_tokens: 100_000,
+            reasoning_tokens: 50_000, ..Default::default() };
+        let info = registry.get("gpt-5.4").unwrap();
+        let expected = (registry.cost_millicents(&usage, info) + 500) / 1000;
+        assert!(expected > 0);
+        assert_eq!(proxy_cost_cents(&registry, "gpt-5.4", &usage), Some(expected));
+        assert_eq!(proxy_cost_cents(&registry, "unknown-model", &usage), None);
+    }
+
+    #[tokio::test]
+    async fn proxy_usage_records_account_and_charges_once() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='alice@example.test'\nprovider='openai'\napi_key='fixture'\n").unwrap();
+        let config: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+        let rotator = Arc::new(create_from_config(&config));
+        rotator.load_from_config(home.path()).await.unwrap();
+        let st = ProxyState {
+            rotator: rotator.clone(), registry: Arc::new(ModelRegistry::vendored()),
+            proxy_key: Arc::new("fixture".into()), default_provider: Arc::new("openai".into()),
+            limiter: Arc::new(RateLimiter::new()), http: Arc::new(reqwest::Client::new()),
+            copilot_cache: Arc::new(CopilotTokenCache::default()), home: Arc::new(home.path().into()),
+        };
+        let usage = NormalizedUsage { input_tokens: 1_000_000, ..Default::default() };
+        let expected = proxy_cost_cents(&st.registry, "gpt-5.4", &usage).unwrap();
+        record_proxy_usage(&st, "alice@example.test", "openai", "gpt-5.4", usage, false, false).await;
+        let conn = rusqlite::Connection::open(home.path().join("cost_telemetry.db")).unwrap();
+        let row: (String, u64, String) = conn.query_row(
+            "SELECT account_id, cost_millicents, billing FROM token_usage", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(row, (duduclaw_agent::account_rotator::account_log_id("alice@example.test"), expected, "metered".into()));
+        assert_eq!(rotator.status().await[0].spent_this_month, expected);
+    }
 
     #[test]
     fn resolve_provider_prefix_wins_else_default() {

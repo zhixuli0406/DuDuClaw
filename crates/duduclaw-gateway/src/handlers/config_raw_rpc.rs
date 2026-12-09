@@ -538,6 +538,7 @@ fn mark_permissions_if_edited(new_text: &str, stored: &str) -> Result<String, St
 /// Validate a `config.toml` with the section validators the gateway itself
 /// applies when it reads each section.
 pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
+    duduclaw_agent::account_rotator::configured_timezone(table)?;
     if let Some(security) = table.get("security") {
         let security = security.as_table().ok_or("[security] must be a table")?;
         if security.get("mail_requester_approval").is_some_and(|v| !v.is_bool()) {
@@ -1553,7 +1554,7 @@ impl MethodHandler {
                 if key_changed(before, after, "knowledge.max_source_bytes") {
                     restart.push("knowledge.max_source_bytes".into());
                 }
-                if has("rotation") || has("accounts") || has("account_loading") || has("api") {
+                if has("rotation") || has("accounts") || has("account_loading") || has("account_budget") || has("api") {
                     crate::claude_runner::invalidate_rotator_cache().await;
                     hot.push("rotation".into());
                 }
@@ -1664,6 +1665,21 @@ mod tests {
         assert_eq!(deprecated.len(), 2);
         assert!(audit.contains("dashboard.task_entries"));
         assert!(audit.contains("1.89.0"));
+    }
+
+    #[test]
+    fn account_budget_timezone_raw_validation() {
+        for settings in ["", "[account_budget]", "[account_budget]\ntimezone = 'Asia/Taipei'", "[account_budget]\ntimezone = 'America/New_York'"] {
+            let text = format!("{settings}\n[[accounts]]\nid = 'existing'\nprovider = 'openai'\n");
+            let table = validate_raw(&RawFile::Config, &text).unwrap();
+            assert!(table["accounts"].is_array());
+        }
+        for text in ["account_budget = 42", "[[account_budget]]\ntimezone = 'Asia/Taipei'",
+            "[account_budget]\ntimezone = 'Mars/Olympus'", "[account_budget]\ntimezone = 42",
+            "[account_budget]\ntimezone = true", "[account_budget]\ntimezone = []"] {
+            assert!(validate_raw(&RawFile::Config, text).is_err(), "{text}");
+            assert!(validate_config_table(&text.parse().unwrap()).is_err(), "{text}");
+        }
     }
 
     #[test]

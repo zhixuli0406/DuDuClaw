@@ -496,6 +496,13 @@ pub async fn run_agent_prompt<P: duduclaw_core::prepared_prompt::PromptInput + ?
 async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
     req: AgentPrompt<'_, P>, primary_error: Option<&str>,
 ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
+    crate::cost_telemetry::with_usage_account(Default::default(),
+        run_agent_prompt_inner_accounted(req, primary_error)).await
+}
+
+async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
+    req: AgentPrompt<'_, P>, primary_error: Option<&str>,
+) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
     // Every runtime (Codex, Grok, OpenAI-compatible, generic CLIs, Claude via
     // failover) would otherwise start an employee's work with no employee
     // directory: gateway cwd, no MCP config, no hook. The caller's stated
@@ -675,6 +682,8 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
     if let Some(native) = &ctx.native { native.record(); }
     let resp = resp?;
     let usage_estimated = usage_estimated.load(std::sync::atomic::Ordering::Relaxed);
+    let account = crate::cost_telemetry::answering_account(&resp.runtime_name);
+    crate::cost_telemetry::set_usage_account(account.clone());
     // OTel: record the provider that actually answered (post-failover) and
     // usage on the `chat` span (see `crate::otel`). `gen_ai.request.model`
     // stays the *requested* model per semconv; `resp.model_used` may differ
@@ -729,7 +738,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
             let goal_round = crate::runtime::GOAL_ROUND_ATTRIBUTION
                 .try_with(Clone::clone)
                 .ok();
-            tokio::spawn(async move {
+            tokio::spawn(crate::cost_telemetry::with_usage_account(account, async move {
                 let write = record_usage(
                     home,
                     agent_id,
@@ -743,7 +752,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
                     Some(g) => crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(g, write).await,
                     None => write.await,
                 }
-            });
+            }));
         }
     }
     Ok(resp)
@@ -866,11 +875,13 @@ pub(crate) async fn record_discarded_runtime_usage(context: &RuntimeContext, res
     let role = crate::runtime::ROLE_COST_ATTRIBUTION.try_with(Clone::clone).ok();
     let estimated = crate::cost_telemetry::USAGE_ESTIMATED
         .try_with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false);
-    record_usage(context.home_dir.clone(), context.agent_id.clone(), request_type,
+    crate::cost_telemetry::with_usage_account(
+        crate::cost_telemetry::answering_account(&response.runtime_name),
+        record_usage(context.home_dir.clone(), context.agent_id.clone(), request_type,
         response.model_used.clone(), TokenUsage {
             input_tokens: response.input_tokens, output_tokens: response.output_tokens,
             cache_read_tokens: response.cache_read_tokens, cache_creation_tokens: 0,
-        }, role, estimated).await;
+        }, role, estimated)).await;
 }
 
 pub(crate) async fn validate_runtime_response(

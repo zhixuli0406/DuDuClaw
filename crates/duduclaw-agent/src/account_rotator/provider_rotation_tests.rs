@@ -184,3 +184,39 @@ async fn gemini_alias_env_emits_canonical_name() {
 
     unsafe { std::env::remove_var("GOOGLE_API_KEY") };
 }
+
+#[tokio::test]
+async fn unset_budget_never_blocks_and_explicit_budget_still_does() {
+    let home = tempfile::tempdir().unwrap();
+    let table: toml::Table = r#"
+        [account_loading]
+        inherit_host_credentials = false
+        [[accounts]]
+        id = "unlimited"
+        provider = "openai"
+        api_key = "test-unlimited"
+        [[accounts]]
+        id = "limited"
+        provider = "anthropic"
+        api_key = "test-limited"
+        monthly_budget_cents = 25
+        [[accounts]]
+        id = "zero"
+        provider = "xai"
+        api_key = "test-zero"
+        monthly_budget_cents = 0
+    "#.parse().unwrap();
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    rotator.load_from_config_table_using(home.path(), &table, || None).await.unwrap();
+    rotator.on_success("unlimited", 5001).await;
+    assert!(rotator.select_for_provider_with_pool("openai", &["unlimited".into()]).await.is_some());
+    // Saturating accounting cannot turn unlimited into a hidden cap or panic.
+    rotator.on_success("unlimited", u64::MAX).await;
+    assert!(rotator.select_for_provider_with_pool("openai", &["unlimited".into()]).await.is_some());
+    rotator.on_success("limited", 24).await;
+    // Separate providers prevent an exhausted pool from falling back to unlimited.
+    assert!(rotator.select_for_provider_with_pool("anthropic", &["limited".into()]).await.is_some());
+    rotator.on_success("limited", 1).await;
+    assert!(rotator.select_for_provider_with_pool("anthropic", &["limited".into()]).await.is_none());
+    assert!(rotator.select_for_provider_with_pool("xai", &["zero".into()]).await.is_none());
+}

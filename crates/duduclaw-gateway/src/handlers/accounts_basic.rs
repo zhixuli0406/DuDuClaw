@@ -9,8 +9,47 @@ impl MethodHandler {
     pub(crate) async fn handle_accounts_list(&self) -> WsFrame {
         let rotator = self.cached_rotator().await;
         let accounts = rotator.status().await;
-        let accounts_json: Vec<Value> = accounts.iter().map(account_status_to_json).collect();
+        let mut accounts_json: Vec<Value> = accounts.iter().map(account_status_to_json).collect();
+        self.attach_account_models(&mut accounts_json).await;
         WsFrame::ok_response("", json!({ "accounts": accounts_json }))
+    }
+
+    pub(crate) async fn handle_accounts_refresh_models(&self, params: Value) -> WsFrame {
+        let only = match params.get("account_id") {
+            None => None,
+            Some(value) => match value.as_str().filter(|id| !id.is_empty()) {
+                Some(id) => Some(id),
+                None => return WsFrame::error_response("", "'account_id' must be a nonempty string"),
+            },
+        };
+        match crate::account_models::refresh(&self.home_dir, only).await {
+            Ok(cache) => WsFrame::ok_response("", json!({ "accounts": cache.accounts })),
+            Err(error) => WsFrame::error_response("", error),
+        }
+    }
+
+    async fn attach_account_models(&self, rows: &mut Vec<Value>) {
+        let cache = crate::account_models::store::load_cache(&self.home_dir).await.unwrap_or_default();
+        let settings = crate::account_models::probe_settings(&self.home_dir).await;
+        for row in rows.iter_mut() {
+            let id = row["id"].as_str().unwrap_or("").to_owned();
+            let vendor = crate::account_models::vendor_for_account(row["provider"].as_str().unwrap_or("anthropic")).to_owned();
+            row["vendor"] = json!(vendor);
+            row["probe_models"] = json!(settings.get(&id).copied().unwrap_or(true));
+            if let Some(models) = cache.accounts.get(&id).filter(|entry| entry.vendor == vendor) {
+                row["models"] = json!(models.models);
+                row["probe"] = json!({ "source": models.source, "fetched_at": models.fetched_at,
+                    "attempted_at": models.attempted_at, "error": models.error, "http_status": models.http_status });
+            }
+        }
+        for (id, models) in &cache.accounts {
+            let Some((kind, _)) = id.split_once(':') else { continue; };
+            if !matches!(kind, "cli" | "env") || rows.iter().any(|row| row["id"].as_str() == Some(id)) { continue; }
+            rows.push(json!({ "id": id, "provider": models.vendor, "vendor": models.vendor, "read_only": true,
+                "auth_method": if kind == "cli" { "oauth" } else { "apikey" },
+                "models": models.models, "probe": { "source": models.source, "fetched_at": models.fetched_at,
+                    "attempted_at": models.attempted_at, "error": models.error, "http_status": models.http_status } }));
+        }
     }
 
     /// `accounts.cli_credentials` — see the dispatch comment. Presence + mtime
@@ -34,17 +73,11 @@ impl MethodHandler {
     pub(crate) async fn handle_budget_summary(&self) -> WsFrame {
         let rotator = self.cached_rotator().await;
         let accounts = rotator.status().await;
-        let total_budget: u64 = accounts.iter().map(|a| a.monthly_budget_cents).sum();
+        let total_budget: u64 = accounts.iter()
+            .filter(|a| a.auth_method == "apikey" && a.monthly_budget_cents != u64::MAX)
+            .fold(0u64, |total, a| total.saturating_add(a.monthly_budget_cents));
 
-        // Headline "spent" comes from CostTelemetry (persistent, real) rather
-        // than summing the rotator's in-memory per-account counters, which reset
-        // on restart / rebuild and stay 0 for OAuth-subscription accounts.
-        //
-        // CostTelemetry attributes cost per AGENT, not per ACCOUNT (API key), so
-        // there is no faithful per-account breakdown — `spent_this_month` on each
-        // account card stays the rotator's best-effort value, but the aggregate
-        // bar (the figure users actually read) is now correct.
-        let total_spent = self.telemetry_spent_cents_total().await;
+        let total_spent = accounts.iter().fold(0u64, |total, a| total.saturating_add(a.spent_this_month));
 
         // WP-A: use the same row shape as `accounts.list` (`account_status_to_json`)
         // instead of a second, narrower hand-rolled subset — the dashboard's
@@ -54,7 +87,8 @@ impl MethodHandler {
         // calls for its account cards) never sent them, so they always read
         // as `undefined` at runtime. Widening this to the full row fixes that
         // latent gap for free and lets `provider` reach the accounts table.
-        let accounts_json: Vec<Value> = accounts.iter().map(account_status_to_json).collect();
+        let mut accounts_json: Vec<Value> = accounts.iter().map(account_status_to_json).collect();
+        self.attach_account_models(&mut accounts_json).await;
 
         WsFrame::ok_response(
             "",
@@ -136,6 +170,7 @@ impl MethodHandler {
                 let config_table: toml::Table = config_content.parse().unwrap_or_default();
                 let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
                 let _ = rotator.load_from_config(&self.home_dir).await;
+                crate::cost_telemetry::seed_account_spend(&rotator, &self.home_dir).await;
                 std::sync::Arc::new(rotator)
             }
         }
@@ -143,15 +178,6 @@ impl MethodHandler {
 
     /// Real month-to-date spend in **cents** across all agents, sourced from
     /// `CostTelemetry` (the persistent SQLite ledger).
-    ///
-    /// The `AccountRotator`'s `spent_this_month` counter is in-memory only: it
-    /// resets to 0 on every gateway restart and every rotator rebuild — which
-    /// now happens on the next call after any `[[accounts]]` write
-    /// (invalidate-on-write, WP-8A) or, for a write this process has no
-    /// invalidate hook for, after the 30-minute backstop TTL — and stays 0
-    /// for OAuth-subscription accounts (which have no per-call cost).
-    /// CostTelemetry records every request's real token cost keyed by agent, so
-    /// it is the correct source for "how much was actually used this month".
     pub(crate) async fn telemetry_spent_cents_total(&self) -> u64 {
         let Some(telemetry) = crate::cost_telemetry::get_telemetry() else {
             return 0;

@@ -18,6 +18,8 @@ pub(crate) fn account_status_to_json(a: &duduclaw_agent::account_rotator::Accoun
         "priority": a.priority,
         "is_healthy": a.is_healthy,
         "spent_this_month": a.spent_this_month,
+        "month_key": a.month_key,
+        "budget_detail": a.budget_detail,
         "monthly_budget_cents": a.monthly_budget_cents,
         "total_requests": a.total_requests,
         "is_available": a.is_available,

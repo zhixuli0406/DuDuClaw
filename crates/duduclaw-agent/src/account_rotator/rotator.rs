@@ -9,6 +9,8 @@ impl AccountRotator {
             accounts: Arc::new(RwLock::new(Vec::new())),
             inherit_host_credentials: AtomicBool::new(true),
             loaded_credential_fingerprint: std::sync::RwLock::new(None),
+            rejected_timezone: AtomicBool::new(false),
+            month: tokio::sync::Mutex::new(month::MonthState::default()),
             strategy,
             round_robin_index: Arc::new(RwLock::new(0)),
             cooldown_seconds,
@@ -58,7 +60,6 @@ impl AccountRotator {
         home_dir: &Path,
         detector: impl FnOnce() -> Option<Account> + Send + 'static,
     ) -> Result<usize, String> {
-        *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = None;
         let config_path = home_dir.join("config.toml");
         let config = async {
             let content = match tokio::fs::read_to_string(&config_path).await {
@@ -82,6 +83,16 @@ impl AccountRotator {
         config: Result<&toml::Table, String>,
         detector: impl FnOnce() -> Option<Account> + Send + 'static,
     ) -> Result<usize, String> {
+        let timezone = match config.as_ref() {
+            Ok(table) => month::configured_timezone(table).map_err(|error| {
+                if !self.rejected_timezone.swap(true, Ordering::Relaxed) {
+                    tracing::error!(%error, "Account timezone rejected; keeping previous configuration");
+                }
+                error
+            })?,
+            Err(_) => None,
+        };
+        self.rejected_timezone.store(false, Ordering::Relaxed);
         *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = None;
         let config = config.and_then(|table| {
             super::load::validate_account_config(table)?;
@@ -134,7 +145,7 @@ impl AccountRotator {
                             auth_method: AuthMethod::ApiKey,
                             provider,
                             priority: acc_table.get("priority").and_then(|v| v.as_integer()).unwrap_or(10) as u32,
-                            monthly_budget_cents: acc_table.get("monthly_budget_cents").and_then(|v| v.as_integer()).unwrap_or(5000) as u64,
+                            monthly_budget_cents: acc_table.get("monthly_budget_cents").and_then(|v| v.as_integer()).map(|value| value.max(0) as u64).unwrap_or(u64::MAX),
                             tags: super::load::parse_account_tags(acc_table),
                             profile: String::new(),
                             email: String::new(),
@@ -274,7 +285,7 @@ impl AccountRotator {
                         auth_method: AuthMethod::ApiKey,
                         provider: "anthropic".to_string(),
                         priority: 1,
-                        monthly_budget_cents: 10000,
+                        monthly_budget_cents: u64::MAX,
                         tags: Vec::new(),
                         profile: String::new(),
                         email: String::new(),
@@ -306,7 +317,7 @@ impl AccountRotator {
                         auth_method: AuthMethod::ApiKey,
                         provider: "anthropic".to_string(),
                         priority: 99,
-                        monthly_budget_cents: 10000,
+                        monthly_budget_cents: u64::MAX,
                         tags: Vec::new(),
                         profile: String::new(),
                         email: String::new(),
@@ -358,11 +369,18 @@ impl AccountRotator {
         }
 
         info!(total = count, oauth = oauth_count, api_key = apikey_count, strategy = ?self.strategy, "Accounts loaded");
+        let mut month = self.month.lock().await;
+        month.timezone = timezone;
+        month.window = BudgetMonth::at(Utc::now(), timezone);
+        // A reload must be seeded again before a capped account can be selected.
+        month.readable = month.reader.is_none();
         let mut accounts = self.accounts.write().await;
         let fingerprint = super::load::resolved_credential_fingerprint(table, &loaded, inherit_host_credentials);
         *accounts = loaded;
         *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = fingerprint;
         self.inherit_host_credentials.store(inherit_host_credentials, Ordering::Relaxed);
+        drop(accounts);
+        self.read_month_locked(&mut month, false).await;
         Ok(count)
     }
 }

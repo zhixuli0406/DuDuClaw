@@ -25,6 +25,7 @@ Detailed introductions to DuDuClaw's standout features, with metaphors and flow 
 
 | Document | Description |
 |----------|-------------|
+| [AI accounts and model catalogues](features/81-ai-accounts-and-model-tiers.md) · [繁體中文](features/zh-TW/81-ai-accounts-and-model-tiers.md) · [日本語](features/ja-JP/81-ai-accounts-and-model-tiers.md) | Per-account model discovery, refresh and opt-out |
 | [features/README.md](features/README.md) | Feature index + full inventory |
 | [Channel conversation records](features/80-channel-conversation-record.md) · [繁體中文](features/zh-TW/80-channel-conversation-record.md) · [日本語](features/ja-JP/80-channel-conversation-record.md) | v1.87 personal-channel reads, dashboard history controls and continuation |
 | [features/feature-inventory.md](features/feature-inventory.md) | Complete feature inventory — one table row per shipped capability, grouped by area (also in `zh-TW/` and `ja-JP/`) |

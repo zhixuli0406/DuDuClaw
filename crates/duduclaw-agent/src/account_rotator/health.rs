@@ -6,6 +6,7 @@ use super::*;
 
 impl AccountRotator {
     pub async fn on_success(&self, account_id: &str, cost_cents: u64) {
+        let _month = self.checked_month(Utc::now()).await;
         let mut accounts = self.accounts.write().await;
         if let Some(acc) = accounts.iter_mut().find(|a| a.id == account_id) {
             acc.consecutive_errors = 0;
@@ -31,7 +32,9 @@ impl AccountRotator {
             // nothing left to back off from.
             acc.probe_failures = 0;
             acc.next_probe_at = None;
-            acc.spent_this_month += cost_cents;
+            if acc.auth_method == AuthMethod::ApiKey {
+                acc.spent_this_month = acc.spent_this_month.saturating_add(cost_cents);
+            }
             acc.total_requests += 1;
             acc.last_used = Some(Utc::now());
         }
@@ -147,13 +150,6 @@ impl AccountRotator {
         }
     }
 
-    pub async fn reset_monthly(&self) {
-        let mut accounts = self.accounts.write().await;
-        for acc in accounts.iter_mut() {
-            acc.spent_this_month = 0;
-        }
-    }
-
     /// WP10 M4 — why is nothing selectable right now?
     ///
     /// Called on the "no account available" path so the user-facing message can
@@ -184,6 +180,7 @@ impl AccountRotator {
     }
 
     pub async fn status(&self) -> Vec<AccountStatus> {
+        let month = self.checked_month(Utc::now()).await;
         let accounts = self.accounts.read().await;
         accounts.iter().map(|a| AccountStatus {
             id: a.id.clone(),
@@ -194,7 +191,9 @@ impl AccountRotator {
             spent_this_month: a.spent_this_month,
             monthly_budget_cents: a.monthly_budget_cents,
             total_requests: a.total_requests,
-            is_available: a.is_available(),
+            is_available: a.is_available() && month.allows(a),
+            month_key: month.window.month_key.clone(),
+            budget_detail: (!month.allows(a)).then_some("帳本無法讀取，無法確認本月花費，此預算帳號暫停使用"),
             email: mask_email(&a.email),
             subscription: a.subscription.clone(),
             label: a.label.clone(),

@@ -107,11 +107,12 @@ impl AccountRotator {
     async fn select_pool_candidates(
         &self, provider: &str, pool: &[String], exclude: &[String], strict: bool,
     ) -> Option<AccountEnv> {
+        let month = self.checked_month(Utc::now()).await;
         let accounts = self.accounts.read().await;
         let has_any_for_provider = accounts.iter().any(|a| a.provider == provider);
         let mut available: Vec<&Account> = accounts
             .iter()
-            .filter(|a| a.provider == provider && a.is_available())
+            .filter(|a| a.provider == provider && a.is_available() && month.allows(a))
             .collect();
 
         // Candidate-set narrowing by the agent's account pool (fail-open).

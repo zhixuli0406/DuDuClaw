@@ -643,6 +643,8 @@ async fn accounts_add_rejects_unknown_type() {
 #[test]
 fn accounts_list_row_surfaces_provider() {
     let status = duduclaw_agent::account_rotator::AccountStatus {
+        month_key: String::new(),
+        budget_detail: None,
         id: "acct-gemini".to_string(),
         auth_method: "api_key".to_string(),
         provider: "gemini".to_string(),
@@ -973,4 +975,34 @@ async fn home_snapshot_handler_refuses_external_target_and_preserves_bad_read() 
     std::fs::create_dir(&path).unwrap();
     assert!(handler.read_toml_write_snapshot(&path).await.is_err());
     assert!(path.is_dir());
+}
+
+#[tokio::test]
+async fn account_models_opt_out_round_trips_without_reformatting_accounts() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let response = handler.handle_accounts_add(json!({
+        "id": "probe-opt-out", "type": "api_key", "provider": "openai",
+        "key": "fixture-openai-key", "probe_models": false,
+    })).await;
+    assert!(matches!(response, WsFrame::Response { ok: true, .. }));
+    let before: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+    let old = &before["accounts"].as_array().unwrap()[0];
+    assert_eq!(old["probe_models"].as_bool(), Some(false));
+    assert_eq!(old["provider"].as_str(), Some("openai"));
+    let response = handler.handle_accounts_update(json!({"account_id":"probe-opt-out", "probe_models":true})).await;
+    assert!(matches!(response, WsFrame::Response { ok: true, .. }));
+    let after: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+    let mut expected = old.clone();
+    expected.as_table_mut().unwrap().insert("probe_models".into(), toml::Value::Boolean(true));
+    assert_eq!(after["accounts"].as_array().unwrap()[0], expected);
+    let response = handler.handle_accounts_update(json!({"account_id":"probe-opt-out", "probe_models":"false"})).await;
+    assert!(matches!(response, WsFrame::Response { ok: false, .. }));
+    let current: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+    assert_eq!(current, after);
+}
+
+#[test]
+fn account_models_refresh_requires_admin() {
+    assert_eq!(super::super::dashboard_scope::minimum_role("accounts.refresh_models"), Some(UserRole::Admin));
 }
