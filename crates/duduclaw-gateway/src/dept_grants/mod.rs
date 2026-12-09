@@ -104,6 +104,12 @@ impl DeptGrantView {
             department_grant_allows(&view, agent, GrantGroup::EgressReview, GrantAction::Read))
     }
 
+    /// Only for an approver already resolved through a verified channel binding
+    /// or a durable decision attributed to that authenticated account.
+    pub(crate) fn load_verified_approver(home: &std::path::Path, user: &str) -> Self {
+        Self::load_home_account(home, user, None).unwrap_or_default()
+    }
+
     fn load_home_account(home: &std::path::Path, user: &str, session: Option<&UserContext>) -> Option<Self> {
         if !crate::team_edition::team_grants_enabled(home) { return None; }
         let db = crate::decision_notify::open_user_db_read_only(home).ok()??;
@@ -344,6 +350,10 @@ pub(crate) fn action_allowed(g: GrantGroup, a: GrantAction) -> bool {
         GrantGroup::Skills => match a {
             Read | Toggle | Remove | Restore | RequestInstall => true,
             Create | Edit | RunNow | Decide => false,
+        },
+        GrantGroup::SkillsInstall => match a {
+            Read | Create | Decide => true,
+            Edit | Toggle | Remove | Restore | RunNow | RequestInstall => false,
         },
         GrantGroup::Cost => match a {
             Read => true,

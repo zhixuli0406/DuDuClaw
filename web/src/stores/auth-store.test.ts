@@ -358,12 +358,12 @@ describe('department grant state', () => {
     useAuthStore.setState({ isAuthenticated: true, user: ME_OK.user as never, jwt: 'jwt-1' });
     mockWsClient.call.mockResolvedValueOnce({
       ...ME_OK,
-      dept_grants: [{ department: 'sales', groups: ['schedules', 'future'] }],
+      dept_grants: [{ department: 'sales', groups: ['schedules', 'skills_install', 'future'] }],
       main_agent_access: true,
     });
     await useAuthStore.getState().refreshMe();
     expect(mockWsClient.call).toHaveBeenCalledWith('users.me');
-    expect([...useAuthStore.getState().deptGroups]).toEqual(['schedules']);
+    expect([...useAuthStore.getState().deptGroups]).toEqual(['schedules', 'skills_install']);
     expect(useAuthStore.getState().mainAgentAccess).toBe(true);
   });
 

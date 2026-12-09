@@ -1,5 +1,5 @@
 /** Department-management grants shared by the RPC client and navigation. */
-export type GrantGroup = 'schedules' | 'automation' | 'skills' | 'cost' | 'egress_review';
+export type GrantGroup = 'schedules' | 'automation' | 'skills' | 'skills_install' | 'cost' | 'egress_review';
 
 export interface DepartmentGrant {
   department: string;
@@ -20,6 +20,6 @@ export interface DeptGrantsMineResult {
 }
 
 export function isGrantGroup(group: string): group is GrantGroup {
-  return group === 'schedules' || group === 'automation' || group === 'skills'
+  return group === 'schedules' || group === 'automation' || group === 'skills' || group === 'skills_install'
     || group === 'cost' || group === 'egress_review';
 }

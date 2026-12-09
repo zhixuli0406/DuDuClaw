@@ -10,7 +10,7 @@ use super::*;
 use crate::dept_grants::{department_grant_allows, DeptGrantView, GrantAction, GrantGroup};
 
 const UNAVAILABLE: &str = "無法讀取部門管理授權，請稍後再試。";
-const INVALID_GROUP: &str = "請選擇有效的管理功能：排程、自動化規則、技能、用量或對外傳送審核。";
+const INVALID_GROUP: &str = "請選擇有效的管理功能：排程、自動化規則、技能、直接安裝技能、用量或對外傳送審核。";
 
 pub(super) fn acknowledgement_required() -> WsFrame {
     WsFrame::Response {

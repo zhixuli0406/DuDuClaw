@@ -7,7 +7,7 @@ import { settingsRefusal } from '@/lib/settings-refusal';
 import { ConfirmDialog, RiskConfirmDialog } from '@/components/settings/controls';
 import { Badge, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, useErrorMessage } from '@/components/mds';
 
-const GROUPS: GrantGroup[] = ['schedules', 'automation', 'skills', 'cost', 'egress_review'];
+const GROUPS: GrantGroup[] = ['schedules', 'automation', 'skills', 'skills_install', 'cost', 'egress_review'];
 type Change = { department: string; groups: GrantGroup[] };
 
 export function DeptGrantsDialog({ user, onClose, onUpdated }: {
@@ -130,7 +130,7 @@ export function DeptGrantsDialog({ user, onClose, onUpdated }: {
     </Dialog>
     {risk && <RiskConfirmDialog open onClose={() => { if (!pending.current) { setRisk(null); setError(null); } }} onConfirm={() => void save(risk, true)} busy={busy} error={error}
       title={t('riskTitle', { name: user.display_name, department: risk.department })}
-      body={t('riskBody', { name: user.display_name, department: risk.department, count: count(risk.department) ?? 0, groups: intl.formatList(risk.groups.map(group => t(`group.${group}`)), { type: 'conjunction' }) })}
+      body={(risk.groups.includes('skills_install') ? `${t('description.skills_install')} ` : '') + t('riskBody', { name: user.display_name, department: risk.department, count: count(risk.department) ?? 0, groups: intl.formatList(risk.groups.map(group => t(`group.${group}`)), { type: 'conjunction' }) })}
       acknowledgeLabel={t('acknowledge')} auditNote={t('audit')} confirmLabel={t('confirm')} />}
     {revoke && <ConfirmDialog open onClose={() => { if (!pending.current) { setRevoke(null); setError(null); } }} onConfirm={() => void save(revoke)} busy={busy}
       title={t('revokeTitle', { department: revoke.department })} message={t('revokeBody')} confirmLabel={t('revoke')}>
