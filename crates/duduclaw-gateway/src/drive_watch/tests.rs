@@ -127,6 +127,10 @@ async fn cursor_advances_after_event_write() {
 #[tokio::test]
 async fn non_watched_parent_ignored() {
     let (dir, watch) = setup(true);
+    // Outside initial catch-up, unrelated unknown tombstones stay out of scope.
+    let mut steady = watch.clone();
+    steady.baseline_replay_pending = false;
+    store::replace(dir.path(), &watch, steady).unwrap();
     let mut missing = change("missing", "folder_1", "removed");
     missing.file = None;
     missing.removed = true;
@@ -414,4 +418,89 @@ fn legacy_watches_migrate_once_and_require_new_baseline() {
     assert_eq!(migrated.cursor, watch.cursor);
     store::remove(dir.path(), &watch.id).unwrap();
     assert!(store::load_all(dir.path()).unwrap().is_empty(), "old JSON must not resurrect a removed watch");
+}
+
+async fn baseline_tombstone_during_pagination(file_id: &str) {
+    let (dir, watch) = setup(true); // start token exists before enumeration
+    let mut listing_page = 0;
+    let mut changes = Vec::new();
+    let members = CompanyDrive::members_with("folder_1", None, |url| {
+        let page = if listing_page == 0 {
+            assert!(!url.query_pairs().any(|(key, _)| key == "pageToken"));
+            serde_json::json!({"nextPageToken":"listing-2", "files":[{
+                "id":"listed", "name":"listed.txt", "mimeType":"text/plain",
+                "parents":["folder_1"], "trashed":false,
+                "createdTime":"2025-01-01T00:00:00Z", "modifiedTime":"2025-01-01T00:00:00Z"
+            }]})
+        } else {
+            assert!(url.query_pairs().any(|(key, value)| key == "pageToken" && value == "listing-2"));
+            // Before this page is enumerated, an existing member is deleted or
+            // loses access. Drive no longer lists it and only returns a tombstone.
+            changes.push(DriveChange { file_id: file_id.into(), removed: true,
+                time: "2026-01-02T00:00:00Z".into(), file: None });
+            serde_json::json!({"files":[]})
+        };
+        listing_page += 1;
+        std::future::ready(Ok(page))
+    }).await.unwrap();
+    assert_eq!(listing_page, 2);
+    assert!(!members.contains_key(file_id));
+    let mut baseline = watch.clone();
+    baseline.members = members;
+    baseline.kinds = vec![store::ChangeKind::Removed];
+    // A tombstone's unknown MIME must not silently hide the removal.
+    baseline.mime_prefixes = vec!["text/".into()];
+    store::replace(dir.path(), &watch, baseline).unwrap();
+
+    // The first catch-up can cross the per-round page cap and a restart.
+    let pages = (0..poll::MAX_PAGES).map(|i| Ok(ChangesPage {
+        changes: Vec::new(), next_page_token: Some(format!("replay-{i}")), new_start_page_token: None,
+    })).collect();
+    poll_with(dir.path(), &watch.id, &FakeDrive::new(pages), &DurableEvents).await.unwrap();
+    let saved = store::get(dir.path(), &watch.id).unwrap().unwrap();
+    assert!(saved.baseline_replay_pending);
+    assert_eq!(saved.members.len(), 1);
+    due(dir.path(), &watch.id);
+    let terminal = page(changes.clone(), "caught-up");
+    let writer = CheckedWriter(Mutex::new(VecDeque::from([WriteMode::FailBeforeWrite])));
+    assert!(poll_with(dir.path(), &watch.id, &FakeDrive::new(vec![Ok(terminal.clone())]), &writer).await.is_err());
+    assert!(store::get(dir.path(), &watch.id).unwrap().unwrap().baseline_replay_pending);
+    assert!(store::pending_events(dir.path(), 100).unwrap().is_empty());
+    due(dir.path(), &watch.id);
+    poll_with(dir.path(), &watch.id, &FakeDrive::new(vec![Ok(terminal)]), &DurableEvents).await.unwrap();
+    let saved = store::get(dir.path(), &watch.id).unwrap().unwrap();
+    assert!(!saved.baseline_replay_pending);
+    assert_eq!(saved.cursor, "caught-up");
+    let rows = store::pending_events(dir.path(), 100).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(auth::verified_event(dir.path(), &rows[0]));
+    let payload: serde_json::Value = serde_json::from_str(&rows[0].payload).unwrap();
+    assert_eq!(payload["file_id"], file_id);
+    assert_eq!(payload["kind"], "removed");
+    assert_eq!(payload["name"], "Unavailable Drive file");
+    assert_eq!(payload["mime_type"], "application/octet-stream");
+    // After catch-up an unrelated tombstone is once again ignored.
+    due(dir.path(), &watch.id);
+    poll_with(dir.path(), &watch.id, &FakeDrive::new(vec![Ok(page(changes, "steady"))]), &DurableEvents).await.unwrap();
+    assert_eq!(store::pending_events(dir.path(), 100).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn delete_during_baseline_pagination_emits_unknown_removal() {
+    baseline_tombstone_during_pagination("deleted_before_listing").await;
+}
+
+#[tokio::test]
+async fn permission_loss_during_baseline_emits_unknown_removal() {
+    baseline_tombstone_during_pagination("access_revoked_before_listing").await;
+}
+
+#[tokio::test]
+async fn baseline_unknown_tombstone_validates_file_id_before_cursor_commit() {
+    let (dir, watch) = setup(true);
+    let invalid = DriveChange { file_id: "bad/id".into(), removed: true,
+        time: "2026-01-02T00:00:00Z".into(), file: None };
+    assert!(poll_with(dir.path(), &watch.id, &FakeDrive::new(vec![Ok(page(vec![invalid], "next"))]), &DurableEvents).await.is_err());
+    assert_eq!(store::get(dir.path(), &watch.id).unwrap().unwrap().cursor, "start");
+    assert!(store::pending_events(dir.path(), 100).unwrap().is_empty());
 }

@@ -72,7 +72,13 @@ fn prepare_page(watch: &DriveWatch, page: &ChangesPage) -> Result<(DriveWatch, V
         let direct = change.file.as_ref().is_some_and(|file| file.parents.iter().any(|p| p == &watch.folder_id));
         let removed = change.removed || change.file.is_none()
             || !direct || change.file.as_ref().is_some_and(|file| file.trashed);
-        if known.is_none() && !direct { continue; }
+        // Drive tombstones omit parents/name on deletion and permission loss.
+        // Baseline listing is not a snapshot: an unseen file can disappear
+        // after startPageToken but before its listing page. Conservatively
+        // retain unknown removals throughout the initial log catch-up.
+        let unknown_removal = known.is_none() && !direct && change.removed
+            && watch.baseline_replay_pending && !change.file_id.is_empty();
+        if known.is_none() && !direct && !unknown_removal { continue; }
         if !store::valid_id(&change.file_id)
             || change.file.as_ref().is_some_and(|file| file.id != change.file_id)
             || chrono::DateTime::parse_from_rfc3339(&change.time).is_err() {
@@ -81,6 +87,11 @@ fn prepare_page(watch: &DriveWatch, page: &ChangesPage) -> Result<(DriveWatch, V
         let (metadata, kind) = if removed {
             let mut metadata = match known {
                 Some(member) => member,
+                None if unknown_removal => store::Member {
+                    name: "Unavailable Drive file".into(),
+                    mime_type: "application/octet-stream".into(),
+                    modified_time: change.time.clone(),
+                },
                 None => store::Member::from_file(change.file.as_ref().ok_or(DriveError::InvalidResponse)?)?,
             };
             metadata.modified_time = change.time.clone();
@@ -105,7 +116,8 @@ fn prepare_page(watch: &DriveWatch, page: &ChangesPage) -> Result<(DriveWatch, V
         if !watch.kinds.contains(&kind) { continue; }
         // This is the explicitly configured MIME prefix filter, not an
         // identity, origin, authorization, or routing substring decision.
-        if !watch.mime_prefixes.is_empty()
+        // Unknown tombstone MIME cannot safely prove a configured exclusion.
+        if !unknown_removal && !watch.mime_prefixes.is_empty()
             && !watch.mime_prefixes.iter().any(|prefix| metadata.mime_type.starts_with(prefix)) { continue; }
         // Do not let a provider field inject arbitrary URLs into notifications.
         // The canonical link uses only a validated Drive file id.
@@ -117,6 +129,7 @@ fn prepare_page(watch: &DriveWatch, page: &ChangesPage) -> Result<(DriveWatch, V
             origin: EventOrigin::gateway(),
         });
     }
+    if page.next_page_token.is_none() { next.baseline_replay_pending = false; }
     next.cursor = cursor.clone();
     Ok((next, events))
 }

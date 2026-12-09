@@ -141,7 +141,8 @@ impl CompanyDrive {
         let mut watch = store::DriveWatch::new(folder_id.into(), created_by.into(), connection_id, cursor.into(), created_at);
         watch.drive_id = drive_id;
         // Capture the cursor BEFORE the bounded baseline so changes during
-        // enumeration are replayed, including members subsequently removed.
+        // enumeration are replayed. The initial replay also retains unknown
+        // tombstones: enumeration can miss a member deleted before its page.
         watch.members = Self::members(&token, folder_id, watch.drive_id.as_deref()).await?;
         watch.validate().map_err(|_| DriveError::InvalidResponse)?;
         Ok(watch)
@@ -184,6 +185,16 @@ fn changes_url(cursor: Option<&str>, drive_id: Option<&str>) -> Result<reqwest::
 
 impl CompanyDrive {
     async fn members(token: &str, folder: &str, drive_id: Option<&str>) -> Result<std::collections::BTreeMap<String, store::Member>, DriveError> {
+        Self::members_with(folder, drive_id, |url| async move {
+            google_workspace::api_get(token, url.as_str()).await.map_err(DriveError::from)
+        }).await
+    }
+
+    async fn members_with<F, Fut>(folder: &str, drive_id: Option<&str>, mut get: F)
+        -> Result<std::collections::BTreeMap<String, store::Member>, DriveError>
+    where F: FnMut(reqwest::Url) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value, DriveError>>,
+    {
         let mut members = std::collections::BTreeMap::new();
         let mut cursor: Option<String> = None;
         let mut seen = std::collections::BTreeSet::new();
@@ -197,7 +208,7 @@ impl CompanyDrive {
                 .append_pair("fields", "nextPageToken,incompleteSearch,files(id,name,mimeType,parents,trashed,createdTime,modifiedTime)");
             if let Some(id) = drive_id { url.query_pairs_mut().append_pair("corpora", "drive").append_pair("driveId", id); }
             if let Some(cursor) = &cursor { url.query_pairs_mut().append_pair("pageToken", cursor); }
-            let page = google_workspace::api_get(token, url.as_str()).await?;
+            let page = get(url).await?;
             if page.get("incompleteSearch").and_then(|v| v.as_bool()) == Some(true) { return Err(DriveError::Unavailable); }
             let files = page.get("files").and_then(|v| v.as_array()).ok_or(DriveError::InvalidResponse)?;
             if files.len() > 1000 { return Err(DriveError::InvalidResponse); }

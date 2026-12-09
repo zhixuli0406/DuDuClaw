@@ -55,6 +55,11 @@ pub struct DriveWatch {
     pub drive_id: Option<String>,
     #[serde(default)]
     pub members: BTreeMap<String, Member>,
+    /// Initial change-log catch-up spans baseline enumeration and all replay
+    /// pages, including retries/restarts. Unknown tombstones are conservative
+    /// removals until the first terminal changes page commits.
+    #[serde(default = "baseline_pending")]
+    pub baseline_replay_pending: bool,
     pub recursive: bool,
     pub kinds: Vec<ChangeKind>,
     pub mime_prefixes: Vec<String>,
@@ -79,12 +84,14 @@ pub struct DriveWatch {
     pub observed_new_files: BTreeSet<String>,
 }
 
+fn baseline_pending() -> bool { true }
+
 impl DriveWatch {
     pub fn new(folder_id: String, created_by: String, connection_id: String,
         start_page_token: String, created_at: String) -> Self {
         Self {
             id: format!("dw_{}", uuid::Uuid::new_v4().simple()), folder_id,
-            recursive: false, drive_id: None, members: BTreeMap::new(),
+            recursive: false, drive_id: None, members: BTreeMap::new(), baseline_replay_pending: true,
             kinds: vec![ChangeKind::Created, ChangeKind::Modified, ChangeKind::Removed],
             mime_prefixes: Vec::new(), created_by, connection_id, created_at,
             cursor: start_page_token.clone(), start_page_token, state: WatchState::Active,

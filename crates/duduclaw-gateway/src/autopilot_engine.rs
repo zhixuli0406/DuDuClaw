@@ -41,6 +41,8 @@ mod runs;
 #[cfg(test)]
 mod runs_tests;
 #[cfg(test)]
+mod drive_delivery_tests;
+#[cfg(test)]
 mod approval_gate_tests;
 
 const DEPARTMENT_CONTAINMENT_SKIP: &str = "部門範圍不符，已略過";
@@ -1305,12 +1307,20 @@ impl AutopilotEngine {
         }
         let mut resume = tokio::time::interval(crate::autopilot_approval::RESUME_INTERVAL);
         resume.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut drive = tokio::time::interval(Duration::from_secs(2));
+        drive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             // The select only picks what happened; the handling below runs
-            // after both branch futures are dropped.
+            // after the select branch futures are dropped.
             let next = tokio::select! {
                 received = self.event_rx.recv() => Some(received),
                 _ = resume.tick() => None,
+                _ = drive.tick() => {
+                    if let Err(error) = self.process_drive_outbox().await {
+                        warn!(%error, "Drive event delivery deferred");
+                    }
+                    continue;
+                },
             };
             let Some(received) = next else {
                 // Approved autopilot actions are executed only by the process
@@ -1378,6 +1388,14 @@ impl AutopilotEngine {
     }
 
     async fn process_event(&self, event: &AutopilotEvent) -> Result<(), String> {
+        self.process_event_delivery(event, None).await
+    }
+
+    async fn process_event_delivery(&self, event: &AutopilotEvent, drive_row: Option<i64>) -> Result<(), String> {
+        // Drive delivery belongs exclusively to the private outbox consumer.
+        if matches!(event, AutopilotEvent::DriveFileEvent { .. }) && drive_row.is_none() {
+            return Ok(());
+        }
         // v1.82: a gateway-only event (`security_event`) that did not come
         // from inside the gateway is never matched against any rule.
         if !event.admissible() {
@@ -1449,7 +1467,8 @@ impl AutopilotEngine {
             if !evaluate(&conditions, &fields) {
                 continue;
             }
-            self.fire_matched_rule(event.origin(), rule, event_name, &fields).await;
+            self.fire_matched_rule_delivery(event.origin(), rule, event_name, &fields,
+                chrono::Utc::now(), drive_row).await?;
         }
         Ok(())
     }
@@ -1514,7 +1533,27 @@ impl AutopilotEngine {
         fields: &serde_json::Map<String, Value>,
         now: chrono::DateTime<chrono::Utc>,
     ) {
-        if !self.admit_department_rule(origin, rule, fields, now).await { return; }
+        if let Err(error) = self.fire_matched_rule_delivery(origin, rule, event_name, fields, now, None).await {
+            warn!(rule_id = %rule.id, %error, "autopilot: rule delivery failed");
+        }
+    }
+
+    async fn fire_matched_rule_delivery(
+        &self, origin: EventOrigin,
+        rule: &AutopilotRuleRow,
+        event_name: &str,
+        fields: &serde_json::Map<String, Value>,
+        now: chrono::DateTime<chrono::Utc>,
+        drive_row: Option<i64>,
+    ) -> Result<(), String> {
+        if let Some(id) = drive_row {
+            // A retry after durable acceptance must not consume another circuit
+            // slot or re-screen/re-fire, even if the rule changed before ACK.
+            if self.store.get_run(&format!("drive-outbox:{id}:{}", rule.id)).await?.is_some() {
+                return Ok(());
+            }
+        }
+        if !self.admit_department_rule(origin, rule, fields, now).await { return Ok(()); }
         debug!(rule = %rule.name, event = event_name, "autopilot: rule matched");
 
         if rule.active_window.is_some() {
@@ -1536,7 +1575,7 @@ impl AutopilotEngine {
                 }).await {
                     warn!(rule_id = %rule.id, %error, "autopilot: window history write failed");
                 }
-                return;
+                return Ok(());
             }
         }
 
@@ -1550,7 +1589,7 @@ impl AutopilotEngine {
                 result: "skipped".into(),
                 details: Some(reason),
             }).await;
-            return;
+            return Ok(());
         }
 
         // Circuit breaker — protects against self-reinforcing loops
@@ -1633,7 +1672,8 @@ impl AutopilotEngine {
             }
         }
         if !allowed {
-            return;
+            if drive_row.is_some() { return Err("Drive admission deferred by circuit breaker".into()); }
+            return Ok(());
         }
 
         // ── WP3 local-model screening ─────────────────────────
@@ -1684,7 +1724,7 @@ impl AutopilotEngine {
                     details: Some(format!("{detail}（{event_name}）")),
                 })
                 .await;
-            return;
+            return Ok(());
         }
         // Passing screens annotate the ordinary outcome row rather than
         // adding a second one — `append_history` also bumps `trigger_count`,
@@ -1703,12 +1743,14 @@ impl AutopilotEngine {
         }
 
         // Recheck after awaited screening before filing approvals or actions.
-        if !self.admit_department_rule(origin, rule, fields, now).await { return; }
+        if !self.admit_department_rule(origin, rule, fields, now).await { return Ok(()); }
+        if let Some(row_id) = drive_row {
+            // Acceptance is durable and deduped by private outbox row + rule.
+            // Execution is resumed separately, after the consumer may ACK.
+            return self.accept_drive_run(origin, rule, event_name, fields, now, row_id).await;
+        }
         if action.get("type").and_then(Value::as_str) == Some("steps") {
-            if let Err(error) = self.start_run(origin, rule, event_name, fields, now).await {
-                warn!(rule_id = %rule.id, %error, "autopilot: start run failed");
-            }
-            return;
+            return self.start_run(origin, rule, event_name, fields, now).await;
         }
 
         // ── v1.82 HITL approval gate (fail closed) ────────────
@@ -1718,7 +1760,7 @@ impl AutopilotEngine {
         if crate::approval::rule_requires_approval(&action) {
             self.gate_on_approval(origin, rule, event_name, &action, fields, screen_note)
                 .await;
-            return;
+            return Ok(());
         }
 
         let outcome = self
@@ -1770,6 +1812,7 @@ impl AutopilotEngine {
                 ),
             })
             .await;
+        Ok(())
     }
 
     /// WP3: run the rule's optional local screening layer.
@@ -2885,29 +2928,27 @@ fn drive_row_to_event(home: &Path, row: &crate::events_store::EventRow) -> Optio
     })
 }
 
-/// Acknowledgement is durable. A crash between broadcast and acknowledgement
-/// can redeliver (at-least-once); an unacknowledged page survives restart.
-fn dispatch_drive_outbox(home: &Path, tx: &broadcast::Sender<AutopilotEvent>) -> Result<(), String> {
-    for row in crate::drive_watch::store::pending_events(home, EVENTS_POLL_BATCH)? {
-        // Share removal's lock: once remove returns, no pending event for that
-        // watch may be broadcast. Do not let unauthenticated content pick locks.
-        if !crate::drive_watch::auth::verified_event(home, &row) {
-            warn!("Drive outbox: dropped unauthenticated record");
-            crate::drive_watch::store::acknowledge_event(home, row.id)?;
-            continue;
+impl AutopilotEngine {
+    /// The rules consumer owns delivery and ACK. No broadcast receiver count,
+    /// channel capacity or lag can retire a private outbox row. A failed durable
+    /// admission leaves the row for restart/retry; already accepted rules dedupe.
+    async fn process_drive_outbox(&self) -> Result<(), String> {
+        if !duduclaw_core::gateway_instance::held(&self.home_dir) { return Ok(()); }
+        for row in crate::drive_watch::store::pending_events(&self.home_dir, 100)? {
+            let Some(event) = drive_row_to_event(&self.home_dir, &row) else {
+                // Invalid records cannot authorize rules, including lock paths.
+                crate::drive_watch::store::acknowledge_event(&self.home_dir, row.id)?;
+                continue;
+            };
+            let AutopilotEvent::DriveFileEvent { ref watch_id, .. } = event else { continue; };
+            let Some(_guard) = crate::drive_watch::store::try_watch_lock(&self.home_dir, watch_id)? else { break; };
+            if crate::drive_watch::store::get(&self.home_dir, watch_id)?.is_some() {
+                self.process_event_delivery(&event, Some(row.id)).await?;
+            }
+            crate::drive_watch::store::acknowledge_event(&self.home_dir, row.id)?;
         }
-        let Some(event) = drive_row_to_event(home, &row) else {
-            crate::drive_watch::store::acknowledge_event(home, row.id)?;
-            continue;
-        };
-        let AutopilotEvent::DriveFileEvent { ref watch_id, .. } = event else { continue; };
-        let Some(_guard) = crate::drive_watch::store::try_watch_lock(home, watch_id)? else { break; };
-        if crate::drive_watch::store::get(home, watch_id)?.is_some() && tx.send(event).is_err() {
-            break;
-        }
-        crate::drive_watch::store::acknowledge_event(home, row.id)?;
+        Ok(())
     }
-    Ok(())
 }
 
 /// Convert a `(event, payload)` row from `events.db` into a typed
@@ -3142,14 +3183,6 @@ pub(crate) fn spawn_events_db_poll_ready(
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
 
-            if let Some(tx) = &tx {
-                if duduclaw_core::gateway_instance::held(store.home_dir()) {
-                    if dispatch_drive_outbox(store.home_dir(), tx).is_err() {
-                        warn!("Drive event delivery deferred");
-                    }
-                }
-            }
-
             match store.fetch_since(last_seen_id, EVENTS_POLL_BATCH).await {
                 Ok(rows) if !rows.is_empty() => {
                     let batch_size = rows.len();
@@ -3260,15 +3293,14 @@ mod tests {
             rusqlite::params![payload, ts, tag]).unwrap();
         conn.execute("INSERT INTO drive_watch_outbox(id,event,payload,ts,source) VALUES(2,'drive_file',?1,?2,'internal_broadcast')",
             rusqlite::params![payload, ts]).unwrap();
-        let (tx, mut rx) = broadcast::channel(16);
-        dispatch_drive_outbox(home.path(), &tx).unwrap();
-        let event = rx.try_recv().unwrap();
-        assert!(event.admissible());
-        assert_eq!(event.to_fields()["kind"], "removed");
-        assert!(rx.try_recv().is_err());
+        duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+        let (_tx, rx) = broadcast::channel(16);
+        let engine = AutopilotEngine::new(home.path().into(),
+            Arc::new(AutopilotStore::open(home.path()).unwrap()),
+            Arc::new(TaskStore::open(home.path()).unwrap()), None, rx);
+        engine.process_drive_outbox().await.unwrap();
         assert!(crate::drive_watch::store::pending_events(home.path(), 100).unwrap().is_empty());
-        dispatch_drive_outbox(home.path(), &tx).unwrap();
-        assert!(rx.try_recv().is_err());
+        engine.process_drive_outbox().await.unwrap();
         // Even a copy of an authentic private record is rejected by the public bridge.
         assert!(row_to_event("drive_file", &payload).is_none());
     }
