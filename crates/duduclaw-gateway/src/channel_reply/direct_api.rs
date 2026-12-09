@@ -126,13 +126,13 @@ pub(super) async fn try_operator_direct_api_tool_loop(
 
     let auth = duduclaw_llm::ApiAuth::new(api_key.to_string());
     // Thinking display: a read-only tap reports each round's thinking blocks
-    // after the fact (summaries, omitted, redacted); the parts the loop
+    // and streams answers through the shared gate; the parts the loop
     // replays — signatures and redacted data included — are untouched.
     let provider = crate::thinking::llm_tap::ReasoningTap::new(
         duduclaw_llm::providers::AnthropicProvider::new(auth),
         "anthropic_api",
         crate::thinking::ThinkingKind::Summary,
-        false,
+        true,
     );
 
     let mut req = build_operator_tool_chat_request(model, system_prompt, user_prompt, tools);

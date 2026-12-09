@@ -1736,12 +1736,19 @@ fn build_llm_provider_with_key(
     provider_id: &str,
     key: &str,
 ) -> Result<Box<dyn duduclaw_llm::ChatProvider>, String> {
+    // Keep the display tap INSIDE RecordingProvider: the outer complete()
+    // still records each round's final usage when the inner tap drains SSE.
+    fn tapped<P: duduclaw_llm::ChatProvider + 'static>(
+        provider: P, kind: crate::thinking::ThinkingKind,
+    ) -> Box<dyn duduclaw_llm::ChatProvider> {
+        Box::new(crate::thinking::llm_tap::ReasoningTap::new(provider, "direct_api", kind, true))
+    }
     let auth = duduclaw_llm::ApiAuth::new(key.to_string());
     match provider_id {
-        "openai" => Ok(Box::new(duduclaw_llm::providers::OpenAiProvider::new(auth))),
-        "gemini" | "google" => Ok(Box::new(duduclaw_llm::providers::GeminiProvider::new(auth))),
+        "openai" => Ok(tapped(duduclaw_llm::providers::OpenAiProvider::new(auth), crate::thinking::ThinkingKind::Summary)),
+        "gemini" | "google" => Ok(tapped(duduclaw_llm::providers::GeminiProvider::new(auth), crate::thinking::ThinkingKind::Summary)),
         other => duduclaw_llm::providers::OpenAiCompatProvider::from_preset(other, auth)
-            .map(|p| Box::new(p) as Box<dyn duduclaw_llm::ChatProvider>)
+            .map(|p| tapped(p, crate::thinking::ThinkingKind::Raw))
             // Fail closed: no preset → no guessed base URL.
             .ok_or_else(|| format!("no direct-API preset for provider {other}")),
     }
