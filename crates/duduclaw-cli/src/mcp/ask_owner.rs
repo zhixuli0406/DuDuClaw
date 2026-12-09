@@ -1,0 +1,120 @@
+//! Questions and pause checks use the gateway's authenticated live-turn registry.
+//! No process-local question state: separate MCP clients must observe the same pause.
+use std::path::Path;
+use serde_json::Value;
+use duduclaw_gateway::owner_ask::route::{AskArguments, Operation, Request, ROUTE,
+    MAX_BODY_BYTES, RESPONSE_DOMAIN, RESPONSE_HEADER};
+use super::{RecordActor, tool_error, tool_text};
+
+const REFUSED: &str = "這裡無法暫停詢問，請直接在回覆中提問。";
+const UNAVAILABLE: &str = "無法確認詢問狀態，請立即結束本輪，不得繼續呼叫工具。";
+
+/// Only the conversation identity belongs to turn_context. The execution-only
+/// egress alias must never substitute for it (including schedule/goal turns).
+fn turn(home: &Path, agent: &str) -> Result<Option<String>, ()> {
+    if let Some(call) = crate::mcp_isolation::current() {
+        if call.home != home || call.agent != agent { return Err(()); }
+        return duduclaw_gateway::isolation_egress::resolved_identity()
+            .map(|(turn, _)| checked_turn(turn)).transpose();
+    }
+    match crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_TURN_ID) {
+        Ok(turn) => checked_turn(turn).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn checked_turn(turn: String) -> Result<String, ()> {
+    if duduclaw_gateway::computer_use_sessions::turns::valid_turn_id(&turn) { Ok(turn) }
+    else { Err(()) }
+}
+
+pub(crate) async fn allowed(home: &Path, agent: &str) -> bool {
+    query(home, agent, Operation::Eligible, None).await
+        .is_ok_and(|value| value["ok"] == true && value["eligible"] == true && value["paused"] == false)
+}
+
+/// No turn means an ordinary operator/legacy caller; its existing gates still
+/// apply. A present but invalid, ended or unreachable turn always stops tools.
+pub(crate) async fn round_paused(home: &Path, agent: &str) -> bool {
+    match turn(home, agent) {
+        Ok(None) => false,
+        Err(()) => true,
+        Ok(Some(_)) => !query(home, agent, Operation::Paused, None).await
+            .is_ok_and(|value| value["ok"] == true && value["paused"] == false),
+    }
+}
+
+fn arguments(value: &Value) -> Result<AskArguments, &'static str> {
+    // deny_unknown_fields also refuses approval_id and caller-supplied identity.
+    let args: AskArguments = serde_json::from_value(value.clone()).map_err(|_| "invalid ask_owner arguments")?;
+    let valid_text = |text: &str, max: usize| !text.trim().is_empty()
+        && text.chars().count() <= max && !text.contains('\0');
+    if !valid_text(&args.question, 1000) { return Err("question must contain 1–1000 characters"); }
+    if !(2..=4).contains(&args.options.len()) || args.options.iter().any(|text| !valid_text(text, 60)) {
+        return Err("options must contain 2–4 strings of 1–60 characters");
+    }
+    if args.default_option >= args.options.len() { return Err("default_option must index an option"); }
+    Ok(args)
+}
+
+pub(crate) async fn handle(value: &Value, home: &Path, actor: RecordActor<'_>) -> Value {
+    let args = match arguments(value) { Ok(args) => args, Err(reason) => return tool_error(reason) };
+    let Some(agent) = actor.agent() else { return tool_error(REFUSED); };
+    if !allowed(home, agent).await { return tool_error(REFUSED); }
+    match query(home, agent, Operation::Ask, Some(args)).await {
+        Ok(mut response) if response["ok"] == true && response["paused"] == true
+            && response["end_round"] == true && response["id"].as_str().is_some_and(|id| !id.is_empty()) => {
+            response["message"] = Value::String("問題已記錄，請立即結束本輪，不要等待或繼續執行；回答會在下一輪以資料帶入，不代表任何審批授權。".into());
+            tool_text(&response.to_string())
+        }
+        // The gateway may have persisted the question before a lost response.
+        // Never fall back to local writes or retry an uncertain ask.
+        _ => tool_error(UNAVAILABLE),
+    }
+}
+
+async fn query(home: &Path, agent: &str, op: Operation, arguments: Option<AskArguments>) -> Result<Value, ()> {
+    let turn_id = turn(home, agent)?.ok_or(())?;
+    let env = |name| crate::mcp_isolation_identity::var(name).map_err(|_| ());
+    if env(duduclaw_core::ENV_AGENT_ID)? != agent { return Err(()); }
+    let key = env(duduclaw_core::ENV_MCP_API_KEY)?;
+    let token = env(duduclaw_core::ENV_AGENT_TOKEN)?;
+    post(home, agent, &key, &token, &Request { op, turn_id, arguments }).await
+}
+
+async fn post(home: &Path, agent: &str, key: &str, token: &str, request: &Request) -> Result<Value, ()> {
+    if key.is_empty() || token.is_empty() || !duduclaw_core::is_valid_agent_id(agent) { return Err(()); }
+    let bytes = serde_json::to_vec(request).map_err(|_| ())?;
+    if bytes.len() > MAX_BODY_BYTES { return Err(()); }
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ())?.as_secs();
+    let nonce: [u8; 16] = rand::random();
+    let (port, _) = duduclaw_core::gateway_port_for_home(home);
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5)).build().map_err(|_| ())?;
+    let mut post = client.post(format!("http://127.0.0.1:{port}{ROUTE}"))
+        .header("Content-Type", "application/json");
+    for (name, value) in super::computer_use_client::signed_headers(key, agent, token, timestamp, &nonce, &bytes) {
+        post = post.header(name, value);
+    }
+    let mut response = post.body(bytes).send().await.map_err(|_| ())?;
+    if !response.status().is_success() { return Err(()); }
+    let signature = response.headers().get(RESPONSE_HEADER).and_then(|v| v.to_str().ok())
+        .ok_or(())?.to_owned();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if bytes.len() + chunk.len() > MAX_BODY_BYTES { return Err(()); }
+        bytes.extend_from_slice(&chunk);
+    }
+    interpret(key, agent, token, &hex::encode(nonce), &bytes, &signature)
+}
+
+fn interpret(key: &str, agent: &str, token: &str, nonce: &str, bytes: &[u8], signature: &str) -> Result<Value, ()> {
+    if !duduclaw_core::verify_internal_request_signature(key.as_bytes(), agent, token,
+        RESPONSE_DOMAIN, nonce, bytes, signature) { return Err(()); }
+    serde_json::from_slice(bytes).map_err(|_| ())
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

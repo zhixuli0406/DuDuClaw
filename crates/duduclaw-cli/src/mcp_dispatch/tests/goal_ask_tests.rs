@@ -58,7 +58,7 @@ async fn list_and_call(home: &Path, dispatcher: &McpDispatcher, expected: bool) 
     let visible = listed.iter().any(|tool| tool.name == "goal_ask");
     assert_eq!(visible, expected);
     let result = dispatcher.dispatch_tool_call(&principal, &make_ns_ctx(false),
-        &make_params("goal_ask", json!({"question":"要選哪一個？", "options":["甲", "乙"]})),
+        &make_params("goal_ask", json!({"question":"要選哪一個？", "options":["甲"]})),
         &json!(1)).await;
     let callable = result.get("error").is_none() && result["result"]["isError"] != true;
     assert_eq!(callable, visible, "{result}");
@@ -120,4 +120,73 @@ async fn list_and_dispatch_agree() {
     let other = tempfile::tempdir().unwrap();
     ISOLATED_CALL.scope(round(other.path(), Some("ask-task"), true),
         list_and_call(home.path(), &dispatcher, false)).await;
+}
+
+#[tokio::test]
+async fn goal_ask_forwards_to_ask_owner() {
+    use crate::mcp::ask_owner::tests::{serve, register_turn, in_turn};
+    for count in 2..=4 {
+        let (home, _) = fixture("dudu", true, "in_progress").await;
+        let server = serve(home.path(), "dudu").await;
+        let turn = format!("forward-{}", uuid::Uuid::new_v4().simple());
+        let _turn = register_turn("dudu", &turn, true).await;
+        in_turn(home.path(), "dudu", &turn, Some("ask-task"), async {
+            let options: Vec<_> = (0..count).map(|n| format!("選項{n}")).collect();
+            let result = crate::mcp::goal_ask::handle(&json!({"question":"哪一個？", "options":options, "ttl_secs":61}),
+                home.path(), crate::mcp::RecordActor::Agent("dudu")).await;
+            assert_ne!(result["isError"], true, "{result}");
+            let asks = server.backend.asks.lock().unwrap();
+            assert_eq!(asks.len(), 1);
+            assert_eq!(asks[0].question, "哪一個？");
+            assert_eq!(asks[0].options, options);
+            assert_eq!(asks[0].default_option, 0);
+            assert_eq!(asks[0].wait_mins, Some(2));
+            drop(asks);
+            // No second legacy question is written during forwarding. The goal
+            // projection is the separate gateway integration package's job.
+            let store = duduclaw_gateway::task_store::TaskStore::open(home.path()).unwrap();
+            assert!(store.get_task("ask-task").await.unwrap().unwrap().pending_question_json.is_none());
+            assert!(crate::mcp::ask_owner::round_paused(home.path(), "dudu").await);
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn goal_ask_keeps_zero_and_one_option_legacy_calls() {
+    for options in [json!([]), json!(["一個選項"])] {
+        let (home, _) = fixture("dudu", true, "in_progress").await;
+        ISOLATED_CALL.scope(round(home.path(), Some("ask-task"), true), async {
+            let result = crate::mcp::goal_ask::handle(&json!({"question":"請補充說明", "options":options}),
+                home.path(), crate::mcp::RecordActor::Agent("dudu")).await;
+            assert_ne!(result["isError"], true, "{result}");
+            assert!(crate::mcp::goal_ask::round_paused(home.path()).await);
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn tools_blocked_after_ask_in_same_turn() {
+    use crate::mcp::ask_owner::tests::{serve, register_turn, in_turn, principal};
+    let home = tempfile::tempdir().unwrap();
+    let dispatcher = make_dispatcher(&home).await;
+    let _server = serve(home.path(), "dudu").await;
+    let turn = format!("pause-{}", uuid::Uuid::new_v4().simple());
+    let _turn = register_turn("dudu", &turn, true).await;
+    in_turn(home.path(), "dudu", &turn, None, async {
+        let out = crate::mcp::ask_owner::handle(&json!({"question":"要繼續嗎？", "options":["繼續","停止"], "default_option":1}),
+            home.path(), crate::mcp::RecordActor::Agent("dudu")).await;
+        assert_ne!(out["isError"], true, "{out}");
+    }).await;
+    // A fresh request scope must see the pause through the signed route;
+    // state in the previous handler or MCP client is insufficient.
+    in_turn(home.path(), "dudu", &turn, None, async {
+        assert!(crate::mcp::visible_tools_for_principal(&principal(), home.path(), "dudu", true,
+            &duduclaw_core::ProcessLane::Explore, None).await.is_empty());
+        for tool in ["ask_owner", "goal_ask", "plan_get", "send_message"] {
+            let out = dispatcher.dispatch_tool_call(&principal(), &make_ns_ctx(false),
+                &make_params(tool, json!({})), &json!(1)).await;
+            assert_eq!(out["error"]["code"], -32003, "{tool}: {out}");
+            assert!(out["error"]["message"].as_str().unwrap().contains("請結束本輪"));
+        }
+    }).await;
 }

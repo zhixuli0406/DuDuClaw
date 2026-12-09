@@ -1,5 +1,13 @@
 # 棄用與移除
 
+## 詢問主人的 MCP 工具
+
+| 棄用名稱 | 替代名稱 | 開始棄用 | 預計移除 |
+|---|---|---|---|
+| `goal_ask` | `ask_owner` | v1.88.0 | v1.90.0 |
+
+`goal_ask` 在 v1.89.x 以前仍依原有目標任務資格列出與接受呼叫，描述加上 `[deprecated → ask_owner]`。2～4 個選項會轉交 `ask_owner`，以第 0 個選項為預設，`ttl_secs` 無條件進位成分鐘後再套用閘道的等待時間限制；0～1 個選項保留舊流程。新呼叫端請使用 `ask_owner` 並明確提供必填的 `default_option`。詳見 [MCP 工具](mcp-tools.md)。
+
 ## 舊版員工記憶檔
 
 `MEMORY.md` 標為 legacy，互動式 agent runner 與 `claude_runner` 路徑仍會注入，頻道、精簡模式與任務沙箱不讀取，也不包含在 Agent File 匯出中。管理者維護的服務對象介紹請使用原生 `USER.md`；學到的事實使用既有記憶工具。既有檔案不搬移、不刪除，目前沒有排定移除版本。
