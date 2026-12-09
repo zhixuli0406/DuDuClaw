@@ -96,6 +96,16 @@ pub enum FingerprintStrength {
     Weak,
 }
 
+/// The local input used to derive a candidate, independent of its strength.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateSource {
+    StableUuid,
+    LegacyUuid,
+    LegacyMac,
+    LegacyAbsent,
+}
+
 /// A fingerprint and the strength of the local observation that produced it.
 /// Strength is never read from the license or a control-plane response.
 /// The observed fingerprint and its strength cannot be replaced by callers.
@@ -112,6 +122,7 @@ pub enum FingerprintStrength {
 pub struct FingerprintCandidate {
     fingerprint: String,
     strength: FingerprintStrength,
+    source: CandidateSource,
 }
 
 impl FingerprintCandidate {
@@ -119,10 +130,12 @@ impl FingerprintCandidate {
 
     pub fn strength(&self) -> FingerprintStrength { self.strength }
 
+    pub fn source(&self) -> CandidateSource { self.source }
+
     /// Synthetic evidence for tests only. Never enable test-support in production.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(fingerprint: impl Into<String>, strength: FingerprintStrength) -> Self {
-        Self { fingerprint: fingerprint.into(), strength }
+        Self { fingerprint: fingerprint.into(), strength, source: CandidateSource::LegacyAbsent }
     }
 }
 
@@ -174,23 +187,99 @@ pub fn fingerprint_candidates() -> Vec<FingerprintCandidate> {
 
 const STABLE_UUID_PREFIX: &str = "macos-uuid-v2:";
 
+/// Derive the historical UUID fingerprint from the exact input bytes.
+/// This does not validate or normalize inputs and does not establish hardware
+/// evidence. Live UUID inputs must come from the local UUID probe.
+pub fn derive_legacy_uuid_fingerprint(hostname: &str, uuid: &str) -> String {
+    compute_fingerprint(&format!("{hostname}::{UUID_IDENTITY_PREFIX}{uuid}"))
+}
+
+/// Derive the versioned UUID fingerprint without hostname dependence.
+/// Like [`derive_legacy_uuid_fingerprint`], this only hashes exact input bytes;
+/// callers must not treat its output as proof of a valid hardware identity.
+pub fn derive_stable_uuid_fingerprint(uuid: &str) -> String {
+    format!("{STABLE_UUID_PREFIX}{}",
+        compute_fingerprint(&format!("duduclaw:machine:v2::{UUID_IDENTITY_PREFIX}{uuid}")))
+}
+
+/// In-memory derivation inputs for an installed legacy UUID binding.
+/// Serialize only into an authorized migration request; never log or persist
+/// the serialized value. Debug intentionally exposes only the protocol kind.
+#[derive(Clone, serde::Serialize)]
+pub struct MigrationProof {
+    kind: &'static str,
+    hostname: String,
+    uuid: String,
+}
+
+impl std::fmt::Debug for MigrationProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigrationProof").field("kind", &self.kind).finish_non_exhaustive()
+    }
+}
+
+/// Produce a proof only for this Mac's currently reproducible legacy UUID
+/// binding. Unbound, MAC, stable and pre-rename bindings return `None`.
+/// The caller must honor the auto-binding-update setting before sending it.
+pub fn migration_proof(installed: &str) -> Option<MigrationProof> {
+    migration_proof_for(installed, &hostname_string(), identity())
+}
+
+fn migration_proof_for(installed: &str, hostname: &str, identity: &Identity) -> Option<MigrationProof> {
+    if identity.platform != IdentityPlatform::Macos || hostname.is_empty()
+        || hostname.len() > 255 || hostname.chars().any(char::is_control)
+    {
+        return None;
+    }
+    // Use one hostname snapshot for both candidate matching and the proof.
+    let candidates = build_fingerprint_candidates(hostname, identity);
+    let preferred = candidates.first()?;
+    if preferred.source != CandidateSource::StableUuid
+        || !candidates.iter().any(|candidate| candidate.fingerprint == installed
+            && candidate.source == CandidateSource::LegacyUuid
+            && candidate.strength == FingerprintStrength::Hardware)
+    {
+        return None;
+    }
+    let uuid = identity.candidates.iter()
+        .filter_map(|id| id.strip_prefix(UUID_IDENTITY_PREFIX))
+        .find(|uuid| is_canonical_uuid(uuid) && !uuid.bytes().any(|b| b.is_ascii_lowercase())
+            && is_hardware_uuid(uuid)
+            && derive_legacy_uuid_fingerprint(hostname, uuid) == installed
+            && derive_stable_uuid_fingerprint(uuid) == preferred.fingerprint)?;
+    Some(MigrationProof {
+        kind: "macos-uuid-legacy-v1",
+        hostname: hostname.to_owned(),
+        uuid: uuid.to_string(),
+    })
+}
+
 fn build_fingerprint_candidates(hostname: &str, identity: &Identity) -> Vec<FingerprintCandidate> {
     let mut out = Vec::new();
-    if let Some(uuid_identity) = identity.candidates.iter()
-        .find(|id| is_uuid_identity(id))
+    if let Some(uuid) = identity.candidates.iter()
+        .filter_map(|id| id.strip_prefix(UUID_IDENTITY_PREFIX))
+        .find(|uuid| is_hardware_uuid(uuid))
     {
         // Both the hash domain and the wire value are versioned. The wire
         // prefix makes this disjoint from all historical 32-hex fingerprints.
         out.push(FingerprintCandidate {
-            fingerprint: format!("{STABLE_UUID_PREFIX}{}",
-                compute_fingerprint(&format!("duduclaw:machine:v2::{uuid_identity}"))),
+            fingerprint: derive_stable_uuid_fingerprint(uuid),
             strength: FingerprintStrength::Hardware,
+            source: CandidateSource::StableUuid,
         });
     }
     for id in &identity.candidates {
+        let (fingerprint, source) = if let Some(uuid) = id.strip_prefix(UUID_IDENTITY_PREFIX) {
+            (derive_legacy_uuid_fingerprint(hostname, uuid), CandidateSource::LegacyUuid)
+        } else {
+            (compute_fingerprint(&format!("{hostname}::{id}")),
+                if id == LEGACY_ABSENT_MAC { CandidateSource::LegacyAbsent }
+                else { CandidateSource::LegacyMac })
+        };
         let candidate = FingerprintCandidate {
-            fingerprint: compute_fingerprint(&format!("{hostname}::{id}")),
+            fingerprint,
             strength: identity_strength(id, identity.platform),
+            source,
         };
         if !out.iter().any(|existing| existing.fingerprint == candidate.fingerprint) {
             out.push(candidate);
@@ -543,6 +632,195 @@ fn legacy_mac_string() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIGRATION_FIXTURE: &str = include_str!("../../../tests/fixtures/fingerprint_migration_v1.json");
+
+    #[test]
+    fn migration_vectors_match_shared_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(MIGRATION_FIXTURE).unwrap();
+        assert_eq!(fixture["legacy_input_format"], "{hostname}::ioplatformuuid:{UUID}");
+        assert_eq!(fixture["v2_input_format"], "duduclaw:machine:v2::ioplatformuuid:{UUID}");
+        assert_eq!(fixture["truncate_bytes"], 16);
+        assert_eq!(fixture["hex_case"], "lower");
+        let vectors = fixture["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 13);
+        assert_eq!(vectors.iter().filter(|v| v["expected"] == "convert").count(), 4);
+        let mut mismatches = Vec::new();
+        for vector in vectors {
+            let hostname = vector["binding_proof"]["hostname"].as_str().unwrap();
+            let uuid = vector["binding_proof"]["uuid"].as_str().unwrap();
+            // Start with the existing Rust algorithm, including invalid raw
+            // inputs. Hash derivation is separate from proof admissibility.
+            let legacy = compute_fingerprint(&format!("{hostname}::ioplatformuuid:{uuid}"));
+            let stable = format!("{STABLE_UUID_PREFIX}{}",
+                compute_fingerprint(&format!("duduclaw:machine:v2::ioplatformuuid:{uuid}")));
+            assert_eq!(derive_legacy_uuid_fingerprint(hostname, uuid), legacy);
+            assert_eq!(derive_stable_uuid_fingerprint(uuid), stable);
+            for (field, actual) in [("derived_legacy", &legacy), ("derived_stable", &stable)] {
+                if vector[field].as_str() != Some(actual.as_str()) {
+                    mismatches.push(format!("{} {field}: expected {}, Rust {actual}",
+                        vector["id"], vector[field]));
+                }
+            }
+            if vector["expected"] == "convert" {
+                assert_eq!(vector["original"], legacy, "{}", vector["id"]);
+                assert_eq!(vector["proposed"], stable, "{}", vector["id"]);
+            }
+            let identity = Identity {
+                platform: IdentityPlatform::Macos,
+                candidates: build_identity_candidates(
+                    Some(format!("{UUID_IDENTITY_PREFIX}{uuid}")), None, None),
+                hardware_bound: is_hardware_uuid(uuid),
+            };
+            let proof = migration_proof_for(vector["original"].as_str().unwrap(), hostname, &identity);
+            match vector["expected"].as_str().unwrap() {
+                "convert" => assert_eq!(serde_json::to_value(proof.unwrap()).unwrap(), vector["binding_proof"]),
+                "new_mismatch" => {
+                    // R5's supplied proposal is a server-side check: the client
+                    // API accepts only an installed binding and proposes its own UUID.
+                    let proof = proof.unwrap();
+                    assert_eq!(serde_json::to_value(&proof).unwrap(), vector["binding_proof"]);
+                    assert_eq!(vector["original"], legacy);
+                    assert_ne!(vector["proposed"], derive_stable_uuid_fingerprint(&proof.uuid));
+                }
+                "uuid_not_canonical" | "uuid_not_hardware" | "legacy_mismatch"
+                | "hostname_invalid" | "original_not_legacy" => {
+                    assert!(proof.is_none(), "{}", vector["id"]);
+                }
+                reason => panic!("unexpected fixture outcome: {reason}"),
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn migration_fixture_digest_is_pinned() {
+        // The control plane must pin this same digest when copying the fixture.
+        assert_eq!(hex::encode(Sha256::digest(MIGRATION_FIXTURE.as_bytes())),
+            "4051f8d53c6166501ec7c37271e0ea12931a6970740dcf2b336bf86698f4728e");
+    }
+
+    #[test]
+    fn migration_proof_only_for_uuid_derived_legacy_binding() {
+        let identity = sample_identity(true);
+        let uuid = identity.candidates[0].strip_prefix(UUID_IDENTITY_PREFIX).unwrap();
+        for hostname in ["Mac-mini.local", "會議室-Mac.local"] {
+            let installed = derive_legacy_uuid_fingerprint(hostname, uuid);
+            let proof = migration_proof_for(&installed, hostname, &identity).unwrap();
+            assert_eq!(serde_json::to_value(proof).unwrap(), serde_json::json!({
+                "kind": "macos-uuid-legacy-v1", "hostname": hostname, "uuid": uuid,
+            }));
+            assert!(migration_proof_for(&installed, "renamed.local", &identity).is_none());
+        }
+        // Even two valid UUID inputs must not pair a legacy hash with a
+        // preferred stable fingerprint derived from a different UUID.
+        let mut multiple = sample_identity(true);
+        let other = "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C";
+        multiple.candidates.push(format!("{UUID_IDENTITY_PREFIX}{other}"));
+        assert!(migration_proof_for(&derive_legacy_uuid_fingerprint("host", other), "host", &multiple).is_none());
+    }
+
+    #[test]
+    fn migration_proof_none_for_mac_legacy_stable_and_unbound() {
+        let hostname = "Mac-mini.local";
+        for has_uuid in [false, true] {
+            let identity = sample_identity(has_uuid);
+            for candidate in build_fingerprint_candidates(hostname, &identity) {
+                if candidate.source() != CandidateSource::LegacyUuid {
+                    assert!(migration_proof_for(candidate.fingerprint(), hostname, &identity).is_none());
+                }
+            }
+            for installed in ["", "foreign-binding"] {
+                assert!(migration_proof_for(installed, hostname, &identity).is_none());
+            }
+        }
+        for platform in [IdentityPlatform::Linux, IdentityPlatform::Windows, IdentityPlatform::Other] {
+            let mut identity = sample_identity(true);
+            identity.platform = platform;
+            let legacy = build_fingerprint_candidates(hostname, &identity).into_iter()
+                .find(|candidate| candidate.source() == CandidateSource::LegacyUuid).unwrap();
+            assert!(migration_proof_for(legacy.fingerprint(), hostname, &identity).is_none());
+        }
+    }
+
+    #[test]
+    fn migration_proof_refuses_control_char_or_oversized_hostname() {
+        let identity = sample_identity(true);
+        let uuid = identity.candidates[0].strip_prefix(UUID_IDENTITY_PREFIX).unwrap();
+        for hostname in [String::new(), "a".repeat(256), "會".repeat(86),
+            "host\n".into(), "host\r".into(), "host\t".into(), "host\0".into(),
+            "host\u{7f}".into(), "host\u{85}".into()]
+        {
+            let installed = derive_legacy_uuid_fingerprint(&hostname, uuid);
+            assert!(migration_proof_for(&installed, &hostname, &identity).is_none());
+        }
+        for hostname in ["a".to_string(), "a".repeat(255), "會".repeat(85)] {
+            let installed = derive_legacy_uuid_fingerprint(&hostname, uuid);
+            assert!(migration_proof_for(&installed, &hostname, &identity).is_some());
+        }
+    }
+
+    #[test]
+    fn migration_proof_debug_redacts_uuid_and_hostname() {
+        let identity = sample_identity(true);
+        let uuid = identity.candidates[0].strip_prefix(UUID_IDENTITY_PREFIX).unwrap();
+        let hostname = "private-hostname.local";
+        let proof = migration_proof_for(&derive_legacy_uuid_fingerprint(hostname, uuid), hostname, &identity).unwrap();
+        assert_eq!(format!("{proof:?}"), "MigrationProof { kind: \"macos-uuid-legacy-v1\", .. }");
+        for debug in [format!("{proof:?}"), format!("{proof:#?}"), format!("{:?}", proof.clone())] {
+            assert!(!debug.contains(hostname));
+            assert!(!debug.contains(uuid));
+        }
+    }
+
+    #[test]
+    fn migration_proof_refuses_noncanonical_or_placeholder_uuid() {
+        let hostname = "Mac-mini.local";
+        let mut uuids = vec![
+            "03000200-0400-0500-0006-000700080009".to_string(),
+            "00020003-0004-0005-0006-000700080009".to_string(),
+            "12345678-1234-5678-1234-567812345678".to_string(),
+            "01234567-89AB-CDEF-0123-456789ABCDEF".to_string(),
+        ];
+        for digit in "0123456789ABCDEF".chars() {
+            let part = digit.to_string();
+            uuids.push(format!("{}-{}-{}-{}-{}", part.repeat(8), part.repeat(4),
+                part.repeat(4), part.repeat(4), part.repeat(12)));
+        }
+        uuids.push("8f3a2c1e-5b7d-4e9f-a1c3-2d4e6f8a0b1c".into());
+        uuids.push("8F3A2C1E5B7D4E9FA1C32D4E6F8A0B1C".into());
+        uuids.push("invalid-uuid".into());
+        for uuid in uuids {
+            let identity = Identity {
+                platform: IdentityPlatform::Macos,
+                candidates: build_identity_candidates(Some(format!("{UUID_IDENTITY_PREFIX}{uuid}")), None, None),
+                hardware_bound: true,
+            };
+            assert!(migration_proof_for(&derive_legacy_uuid_fingerprint(hostname, &uuid), hostname, &identity).is_none());
+        }
+        // Real probe inputs are uppercased before generating candidates/proofs.
+        let uuid = parse_ioplatform_uuid("IOPlatformUUID=8f3a2c1e-5b7d-4e9f-a1c3-2d4e6f8a0b1c").unwrap();
+        let identity = Identity {
+            platform: IdentityPlatform::Macos,
+            candidates: build_identity_candidates(Some(format!("{UUID_IDENTITY_PREFIX}{uuid}")), None, None),
+            hardware_bound: true,
+        };
+        let proof = migration_proof_for(&derive_legacy_uuid_fingerprint(hostname, &uuid), hostname, &identity).unwrap();
+        assert_eq!(proof.uuid, "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C");
+    }
+
+    #[test]
+    fn fingerprint_candidates_preserve_sources() {
+        let candidates = build_fingerprint_candidates("host", &sample_identity(true));
+        assert_eq!(candidates.iter().map(FingerprintCandidate::source).collect::<Vec<_>>(), vec![
+            CandidateSource::StableUuid, CandidateSource::LegacyUuid, CandidateSource::LegacyMac,
+            CandidateSource::LegacyMac, CandidateSource::LegacyAbsent,
+        ]);
+        let candidates = build_fingerprint_candidates("host", &sample_identity(false));
+        assert_eq!(candidates.iter().map(FingerprintCandidate::source).collect::<Vec<_>>(), vec![
+            CandidateSource::LegacyMac, CandidateSource::LegacyMac, CandidateSource::LegacyAbsent,
+        ]);
+    }
 
     /// Verbatim shape of `ioreg -rd1 -c IOPlatformExpertDevice` output.
     const IOREG_SAMPLE: &str = r#"

@@ -41,7 +41,8 @@ pub use crl::SignedCrl;
 pub use error::{LicenseError, Result};
 pub use fingerprint::{
     FingerprintCandidate, FingerprintStrength, FingerprintMatch, fingerprint_hardware_unavailable, fingerprint_candidates, fingerprint_is_hostname_only, generate_fingerprint,
-    select_primary_mac,
+    select_primary_mac, CandidateSource, MigrationProof, migration_proof,
+    derive_legacy_uuid_fingerprint, derive_stable_uuid_fingerprint,
 };
 pub use gate::{FeatureGate, SERVICE_COMMITMENTS, is_service_commitment};
 pub use key::{verify_license, PublicKeyRegistry};
