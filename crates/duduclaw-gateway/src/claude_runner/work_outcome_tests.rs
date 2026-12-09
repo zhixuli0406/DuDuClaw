@@ -6,6 +6,8 @@ fn fake_oauth_account(id: &str, priority: u32) -> Account {
         id: id.to_string(),
         auth_method: AuthMethod::OAuth,
         provider: "anthropic".to_string(),
+        base_url: None,
+        allow_private_network: false,
         priority,
         monthly_budget_cents: 0,
         tags: vec![],

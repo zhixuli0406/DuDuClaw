@@ -648,6 +648,8 @@ fn accounts_list_row_surfaces_provider() {
         id: "acct-gemini".to_string(),
         auth_method: "api_key".to_string(),
         provider: "gemini".to_string(),
+        base_url: None,
+        allow_private_network: false,
         priority: 1,
         is_healthy: true,
         spent_this_month: 0,

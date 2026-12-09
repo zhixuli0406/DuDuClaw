@@ -912,7 +912,7 @@ mod tests {
         let credential = provider_credential_with_host_lookup(Ok(rotator.clone()), "openai", &[],
             || panic!("managed key must be selected")).await.unwrap().unwrap();
         assert_eq!(credential.account.billing, "metered");
-        let provider = crate::claude_runner::RecordingProvider::new(Box::new(FixtureProvider), "worker",
+        let provider = crate::claude_runner::RecordingProvider::new(Box::new(FixtureProvider), home.path(), "worker",
             crate::cost_telemetry::RequestType::Chat).with_account(credential.account, credential.charge);
         let req = ChatRequest::new("gpt-5.4");
         provider.complete(&req).await.unwrap();

@@ -65,6 +65,14 @@ pub(super) struct ReplyFailure {
     runtime: Option<RuntimeDispatchFailure>,
     secondary: Option<(ReplyOrigin, String)>,
 }
+impl std::fmt::Debug for ReplyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Error strings can contain sensitive provider or subprocess output.
+        f.debug_struct("ReplyFailure")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
 impl std::ops::Deref for ReplyFailure {
     type Target = str;
     fn deref(&self) -> &str {
