@@ -313,6 +313,7 @@ pub mod notify_governance;
 // modules (goal / approval / install / autopilot) share. Authorization and
 // card rendering deliberately stay with them.
 pub(crate) mod history_privacy;
+pub(crate) mod member_thread;
 pub(crate) mod notify_push;
 pub mod notify_stats;
 pub mod posture_watch;

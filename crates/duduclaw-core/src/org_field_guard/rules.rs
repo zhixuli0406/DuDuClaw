@@ -500,7 +500,7 @@ pub(super) const FROZEN_FIELDS: &[FrozenField] = &[
     },
     FrozenField {
         kind: ProtectedTomlKind::HomeConfigToml,
-        shape: FrozenShape::ValueKeys { section: "people", keys: &["own_channel_history"] },
+        shape: FrozenShape::ValueKeys { section: "people", keys: &["own_channel_history", "member_threads"] },
         verdict: FrozenVerdict::ProtectedSection,
         callers: FrozenCallers::AgentsOnly,
     },
