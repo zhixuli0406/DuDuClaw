@@ -1,5 +1,9 @@
 //! Host-owned owner-question admission. Persistence and delivery are separate.
 pub mod route;
+pub(crate) mod config;
+pub(crate) mod state;
+pub(crate) mod store;
+mod backend;
 
 /// Explicit goal-run provenance, installed only by the gateway's goal driver.
 /// Accounting attribution and system sender names never establish this scope.

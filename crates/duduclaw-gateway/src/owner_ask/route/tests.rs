@@ -99,6 +99,57 @@ fn execution(kind: &str) -> crate::execution_source::ExecutionSource {
 }
 
 #[tokio::test]
+async fn production_route_persists_ask_before_success() {
+    use tower::ServiceExt;
+    let f = Fixture::new();
+    let _turn = channel_turn(&f.agent, "durable-turn", "42", "42").await;
+    let app = router(f.state.home.clone());
+    let (headers, body, nonce) = f.signed(&f.agent, &request(Operation::Ask, "durable-turn"));
+    let mut http_request = axum::http::Request::builder().method("POST").uri(ROUTE)
+        .body(axum::body::Body::from(body)).unwrap();
+    *http_request.headers_mut() = headers;
+    http_request.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    let response = app.oneshot(http_request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let signature = response.headers()[RESPONSE_HEADER].to_str().unwrap().to_owned();
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY_BYTES).await.unwrap();
+    let token = duduclaw_core::current_agent_token(&f.state.home, &f.identity, &f.agent).unwrap();
+    assert!(duduclaw_core::verify_internal_request_signature(f.key.as_bytes(), &f.agent, &token,
+        RESPONSE_DOMAIN, &nonce, &bytes, &signature));
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["paused"], true);
+    let store = crate::owner_ask::store::Store::open(&f.state.home).unwrap();
+    let ask = store.get(value["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(ask.agent_id, f.agent);
+    assert_eq!(ask.turn_id, "durable-turn");
+    assert_eq!(ask.owner_user_id.as_deref(), Some("owner"));
+    assert_eq!(ask.state, crate::owner_ask::state::State::Waiting);
+    assert_eq!(ask.timeout_action, crate::owner_ask::config::TimeoutAction::Pause);
+    assert!(crate::turn_context::owner_ask_turn(&f.agent, "durable-turn").unwrap().paused);
+}
+
+#[tokio::test]
+async fn durable_backend_rechecks_config_and_missing_database() {
+    let f = Fixture::new();
+    let _turn = channel_turn(&f.agent, "durable-gates", "42", "42").await;
+    let store = crate::owner_ask::store::Store::open(&f.state.home).unwrap();
+    let backend = crate::owner_ask::backend::DurableBackend::new(f.state.home.clone(), store);
+    let snapshot = crate::turn_context::owner_ask_turn(&f.agent, "durable-gates").unwrap();
+    let context = resolve(&f.agent, "durable-gates", &snapshot).unwrap();
+    assert!(backend.available(&context));
+    std::fs::write(f.state.home.join("config.toml"), "[owner_ask]\nenabled=false\n").unwrap();
+    assert!(!backend.available(&context));
+    assert!(backend.ask(context.clone(), request(Operation::Ask, "durable-gates").arguments.unwrap()).await.is_err());
+    std::fs::write(f.state.home.join("config.toml"), "").unwrap();
+    let path = crate::fs_safe::sqlite::database_path(&f.state.home, crate::owner_ask::store::DATABASE);
+    std::fs::rename(&path, path.with_extension("saved")).unwrap();
+    assert!(!backend.available(&context));
+    assert!(backend.ask(context, request(Operation::Ask, "durable-gates").arguments.unwrap()).await.is_err());
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn route_rejects_bad_signature() {
     let f = Fixture::new();
     let _turn = channel_turn(&f.agent, "turn", "42", "42").await;

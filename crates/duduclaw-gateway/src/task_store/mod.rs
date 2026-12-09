@@ -128,7 +128,7 @@ impl TaskKind {
 
 /// Derived text may itself be JSON. Preserve its shape while masking values
 /// instead of running a text replacement over JSON punctuation.
-fn mask_derived_text(text: &str) -> String {
+pub(crate) fn mask_derived_text(text: &str) -> String {
     if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) {
         let original = value.clone();
         duduclaw_security::credential_detect::mask_json(&mut value);

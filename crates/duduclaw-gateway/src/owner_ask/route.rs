@@ -41,7 +41,7 @@ pub struct AskArguments {
 pub enum Kind { Chat, Goal, Schedule }
 
 /// Host-resolved context handed to persistence, never deserialized from a client.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedTurn {
     pub agent_id: String,
     pub turn_id: String,
@@ -54,8 +54,7 @@ pub struct ResolvedTurn {
 
 /// Persistence integration point. `available` must include configuration and
 /// source admission; `ask` must repeat mutable gates and persist before success.
-/// No backend is installed by this route-only package, so production refuses
-/// eligibility and asks until the durable implementation is connected.
+/// Production installs the durable store; initialization errors refuse asks.
 pub trait Backend: Send + Sync {
     fn available(&self, context: &ResolvedTurn) -> bool;
     fn ask<'a>(&'a self, context: ResolvedTurn, arguments: AskArguments)
@@ -70,7 +69,14 @@ struct RouteState {
 }
 
 pub fn router(home: PathBuf) -> Router {
-    router_with_backend(home, None)
+    let backend = match super::store::Store::open(&home) {
+        Ok(store) => Some(Arc::new(super::backend::DurableBackend::new(home.clone(), store)) as Arc<dyn Backend>),
+        Err(error) => {
+            tracing::warn!(%error, "owner ask store unavailable");
+            None
+        }
+    };
+    router_with_backend(home, backend)
 }
 
 pub fn router_with_backend(home: PathBuf, backend: Option<Arc<dyn Backend>>) -> Router {
@@ -123,7 +129,7 @@ async fn handle(State(state): State<Arc<RouteState>>, ConnectInfo(peer): Connect
     ([("content-type", "application/json"), (RESPONSE_HEADER, signature.as_str())], bytes).into_response()
 }
 
-fn resolve(agent: &str, turn: &str, snapshot: &crate::turn_context::OwnerAskTurn) -> Option<ResolvedTurn> {
+pub(super) fn resolve(agent: &str, turn: &str, snapshot: &crate::turn_context::OwnerAskTurn) -> Option<ResolvedTurn> {
     use duduclaw_knowledge::requester::{is_public_visitor_channel, RequesterIdentity};
     let mut context = ResolvedTurn { agent_id: agent.into(), turn_id: turn.into(), kind: Kind::Chat,
         ref_id: String::new(), session_id: snapshot.session_id.clone(), owner_user_id: None,
