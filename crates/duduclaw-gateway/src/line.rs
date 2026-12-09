@@ -1379,6 +1379,24 @@ async fn handle_postback(event: &LineEvent, state: &LineState, token: &str) {
 
     info!("LINE postback received");
 
+    if crate::decision_action::parse(data).is_some_and(|a| a.source == crate::decision_action::DecisionSource::OwnerAsk) {
+        let result = if let Ok(Some(context)) = crate::approval::CURRENT_DECISION_CONTEXT.try_with(Clone::clone) {
+            crate::decision_notify::route_verified_bound_press(&state.ctx, &context, data,
+                crate::decision_notify::DecisionAccessScope {
+                    channel_id: source.as_ref().and_then(|s| s.group_id.as_deref().or(s.room_id.as_deref())),
+                    guild_id: None, session_id: None },
+                &crate::approval::chat_admin::press::PressOrigin {
+                    message_id: None,
+                    private: source.as_ref().is_some_and(|s| s.source_type.as_deref() == Some("user")
+                        && s.group_id.is_none() && s.room_id.is_none() && s.user_id.as_deref() == Some(sender)),
+                    account: crate::chat_link_intercept::account_label("line", None), dm: context.conversation_id.clone(),
+                }).await.map(crate::approval::chat_admin::press::PressOutcome::into_reply)
+        } else { None };
+        let text = result.unwrap_or_else(|| Err(crate::owner_ask::chat::REFUSED.into())).unwrap_or_else(|e| e);
+        let _ = send_reply_rich(&state.http, token, reply_token, vec![serde_json::json!({"type":"text","text":text})]).await;
+        return;
+    }
+
     // Decision buttons — every "a human must decide this" card, whichever
     // store backs it. `None` ⇒ not a decision button, fall through to the
     // other postback actions below.

@@ -26,7 +26,11 @@ impl AnswerRequest {
     }
 }
 tokio::task_local! { pub(crate) static ANSWER_REQUEST: AnswerRequest; }
-pub(crate) fn rpc_turn() -> bool { ANSWER_REQUEST.try_with(|_| ()).is_ok() }
+pub(crate) fn rpc_turn() -> bool {
+    ANSWER_REQUEST.try_with(|_| ()).is_ok()
+        || (super::resume::RESOLVED.try_with(|_| ()).is_ok()
+            && crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.try_with(|_| ()).is_ok())
+}
 
 /// Adapter decision fastlanes run before the chat pipeline. Reserve pending
 /// question text there too; failures deny decisions rather than approving.
@@ -34,7 +38,20 @@ pub(crate) fn reserves_decision_text(home: &Path, context: &crate::approval::Dec
     let path = crate::fs_safe::sqlite::database_path(home, super::store::DATABASE);
     if !path.exists() { return Ok(false); }
     let expected = format!("{}:{}", context.channel, context.conversation_id);
-    let sessions = Store::existing(home)?.pending_chat_sessions()?;
+    let store = Store::existing(home)?;
+    let conn = store.connection()?;
+    let mut statement = conn.prepare("SELECT c.target_json,c.actual_chat FROM owner_ask_cards c JOIN owner_asks a ON a.id=c.ask_id
+        WHERE c.delivered=1 AND a.state IN ('waiting','sending','timeout_paused')").map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    for row in rows {
+        let (raw, chat) = row.map_err(|e| e.to_string())?;
+        let target: super::surface::Target = serde_json::from_str(&raw).map_err(|_| REFUSED)?;
+        let conversation = if target.channel == "slack" {
+            target.thread.map(|t| format!("{chat}:{t}")).unwrap_or(chat)
+        } else { chat };
+        if target.channel == context.channel && conversation == context.conversation_id { return Ok(true); }
+    }
+    let sessions = store.pending_chat_sessions()?;
     Ok(sessions.iter().any(|session| {
         let base = duduclaw_core::session_conversation(session);
         base == expected || (context.channel == "googlechat"
@@ -78,6 +95,7 @@ pub(crate) struct Incoming {
     generation: String,
     user: String,
     answer: Answer,
+    resolved: bool,
 }
 
 /// Runs before the approval text fastlane. Only a verified owner may consume
@@ -88,6 +106,20 @@ pub(crate) async fn incoming(ctx: &ReplyContext, session: &str, sender: &str, te
     let path = crate::fs_safe::sqlite::database_path(&ctx.home_dir, super::store::DATABASE);
     if !path.exists() && request.is_none() { return Ok(None); }
     let store = Store::existing(&ctx.home_dir)?;
+    if let Ok(id) = super::resume::RESOLVED.try_with(Clone::clone) {
+        if !super::resume::claimed(&ctx.home_dir, &id)? { return Err(REFUSED.into()); }
+        let ask = store.get(&id)?.ok_or(REFUSED)?;
+        if ask.kind != "chat" || ask.session_id.as_deref() != Some(session)
+            || !matches!(ask.state, super::state::State::AnsweredOption | super::state::State::AnsweredText | super::state::State::TimeoutDefault)
+            || (ask.state == super::state::State::TimeoutDefault && !super::timeout::continuation_ready(&ctx.home_dir, &id)?) {
+            return Err(REFUSED.into());
+        }
+        let target = super::surface::candidates(&ctx.home_dir, &ask, Utc::now()).await?.into_iter().next().ok_or(REFUSED)?;
+        super::surface::validate(&ctx.home_dir, &ask, &target)?;
+        let generation = store.chat_generation(&id)?.ok_or(REFUSED)?;
+        let user = ask.owner_user_id.clone().ok_or(REFUSED)?;
+        return Ok(Some(Incoming { ask, generation, user, answer: Answer::Text(String::new()), resolved: true }));
+    }
     let ask = if let Some(request) = &request {
         store.get(&request.id)?.ok_or(REFUSED)?
     } else {
@@ -107,6 +139,10 @@ pub(crate) async fn incoming(ctx: &ReplyContext, session: &str, sender: &str, te
     }
     let who = crate::knowledge::requester_map::requester_for_reply(&ctx.home_dir, target, sender).await;
     let user = authorize(&ask, target, &who, crate::webchat::main_credential_origin())?;
+    if target.split(':').next() != Some("webchat") {
+        let surface = super::surface::candidates(&ctx.home_dir, &ask, Utc::now()).await?.into_iter().next().ok_or(REFUSED)?;
+        if !super::channel::matches_inbound(&ctx.home_dir, &ask, &surface, session)? { return Err(REFUSED.into()); }
+    }
     let generation = store.chat_generation(&ask.id)?.ok_or(REFUSED)?;
     let conn = ctx.session_manager.acquire().await;
     if session_generation(&conn, target, &ask.agent_id, &user).ok().as_deref() != Some(&generation) {
@@ -115,9 +151,10 @@ pub(crate) async fn incoming(ctx: &ReplyContext, session: &str, sender: &str, te
     }
     if ask.delivered_surface.is_none() { return Err(REFUSED.into()); }
     let answer = request.map(|r| r.answer()).unwrap_or_else(|| {
-        AnswerRequest { id: ask.id.clone(), picked_index: None, free_text: Some(text.into()) }.answer()
+        if target.split(':').next() == Some("webchat") { Ok(Answer::Text(text.into())) }
+        else { super::channel::parse_answer(text, ask.options.len()) }
     })?;
-    Ok(Some(Incoming { ask, generation, user, answer }))
+    Ok(Some(Incoming { ask, generation, user, answer, resolved: false }))
 }
 
 pub(crate) fn answer_prompt(ask: &Ask) -> PreparedPrompt {
@@ -145,8 +182,17 @@ impl Incoming {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         if session_generation(&tx, session, agent, &self.user)? != self.generation { return Err(REFUSED.into()); }
         let store = Store::existing(&ctx.home_dir)?;
-        let ask = store.answer(&self.ask.id, VerifiedAnswer { by: &self.user, surface: session,
-            answer: self.answer, elsewhere: false }, Utc::now())?.ok_or(REFUSED)?;
+        let ask = if self.resolved {
+            if self.ask.state == super::state::State::TimeoutDefault
+                && !super::timeout::continuation_ready(&ctx.home_dir, &self.ask.id)? { return Err(REFUSED.into()); }
+            let ask = store.get(&self.ask.id)?.ok_or(REFUSED)?;
+            if ask.state != self.ask.state { return Err(REFUSED.into()); }
+            super::resume::record(&ctx.home_dir, &ask.id)?;
+            ask
+        } else {
+            store.answer(&self.ask.id, VerifiedAnswer { by: &self.user, surface: session,
+                answer: self.answer, elsewhere: false }, Utc::now())?.ok_or(REFUSED)?
+        };
         let prompt = answer_prompt(&ask);
         tx.execute("INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind,client_msg_id)
             VALUES (?1,'user',?2,0,?3,?5,?4)",
@@ -159,9 +205,7 @@ impl Incoming {
 }
 
 pub(crate) fn question_text(ask: &Ask) -> String {
-    let options = ask.options.iter().enumerate().map(|(i, option)| format!("{}. {}{}", i + 1, option,
-        if i == ask.default_index { "（預設）" } else { "" })).collect::<Vec<_>>().join("\n");
-    format!("{}\n\n{}\n\n請選擇選項，或直接輸入回答。回答不會核准任何待審批動作。", ask.question, options)
+    super::text::Language::ZhTw.card(ask)
 }
 
 /// Called only after the runtime exits, before any post-turn model work.
@@ -172,6 +216,8 @@ pub(crate) async fn finish_turn(ctx: &ReplyContext, session: &str, agent: &str, 
     let store = Store::existing(&ctx.home_dir)?;
     let Some(ask) = store.chat_questions(session)?.into_iter().find(|a| a.agent_id == agent && a.turn_id == turn) else { return Ok(None); };
     let bound = store.chat_generation(&ask.id)?.ok_or(REFUSED)?;
+    let text = super::text::Language::load(&ctx.home_dir).await.card(&ask);
+    let id = {
     let mut conn = ctx.session_manager.acquire().await;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     if generation != Some(bound.as_str()) || session_generation(&tx, session, agent, ask.owner_user_id.as_deref().ok_or(REFUSED)?).ok().as_deref() != Some(&bound) {
@@ -179,7 +225,6 @@ pub(crate) async fn finish_turn(ctx: &ReplyContext, session: &str, agent: &str, 
         return Err(REFUSED.into());
     }
     if ask.delivered_surface.is_some() || !store.begin_sending(&ask.id)? { return Ok(None); }
-    let text = question_text(&ask);
     let body = crate::session_notice::format_notice(crate::session_notice::NoticeKind::OwnerQuestion,
         "chat", "", agent, &Utc::now().to_rfc3339(), &text);
     let card = serde_json::to_string(&crate::session::StoredCardRef {
@@ -191,6 +236,17 @@ pub(crate) async fn finish_turn(ctx: &ReplyContext, session: &str, agent: &str, 
             pending.then(|| Utc::now().to_rfc3339())]).map_err(|e| e.to_string())?;
     let id = tx.last_insert_rowid();
     tx.commit().map_err(|e| e.to_string())?;
+    id
+    };
+    if session.split(':').next() != Some("webchat") {
+        let target = super::surface::candidates(&ctx.home_dir, &ask, Utc::now()).await?.into_iter().next().ok_or(REFUSED)?;
+        super::channel::send(&ctx.home_dir, &ask, &target, &text, true).await?;
+        super::surface::record(&ctx.home_dir, &ask, &target)?;
+        store.finish_sending(&ask.id, &target.key())?;
+        // The native card is already sent. Return a short fixed acknowledgement
+        // to the ordinary adapter; an empty reply is treated as runtime failure.
+        return Ok(Some((id, super::text::Language::load(&ctx.home_dir).await.awaiting().into())));
+    }
     store.finish_sending(&ask.id, session)?;
     Ok(Some((id, text)))
 }

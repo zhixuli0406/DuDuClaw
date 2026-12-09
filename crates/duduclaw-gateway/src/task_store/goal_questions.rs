@@ -91,8 +91,8 @@ impl TaskStore {
             [&ask.ref_id], row_to_task).map_err(|e| e.to_string())?;
         let stopped: bool = tx.query_row(&format!("SELECT {}", in_stop_tree_sql("?1")),
             [&ask.ref_id], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if !eligible_task(&task, &ask.agent_id, Utc::now()) || stopped
-            || task.on_behalf_of.as_deref().and_then(|p| p.strip_prefix("user:")) != ask.owner_user_id.as_deref() {
+        if ask.owner_user_id.is_none() || !eligible_task(&task, &ask.agent_id, Utc::now()) || stopped
+            || crate::owner_ask::surface::goal_owner(self.db_path.parent().ok_or("task home missing")?, &task).ok().as_deref() != ask.owner_user_id.as_deref() {
             return Err("goal ask source changed".into());
         }
         let pending = PendingQuestion { question: ask.question.clone(), options: ask.options.clone(),
@@ -112,6 +112,10 @@ impl TaskStore {
     pub(crate) async fn apply_owner_ask_resolution(&self, ask: &crate::owner_ask::store::Ask) -> Result<bool, String> {
         use crate::owner_ask::state::State;
         if ask.kind != "goal" { return Err("not a goal ask".into()); }
+        if ask.state == State::TimeoutDefault {
+            let home = self.db_path.parent().ok_or("task home missing")?;
+            if !crate::owner_ask::timeout::continuation_ready(home, &ask.id)? { return Ok(false); }
+        }
         let mut conn = self.conn.lock().await;
         verify_live_io()?;
         let tx = begin_live_write(&mut conn)?;
@@ -120,8 +124,8 @@ impl TaskStore {
         let Some(task) = task else { return Ok(false); };
         let question = task.pending_question_json.as_deref()
             .and_then(|s| serde_json::from_str::<PendingQuestion>(s).ok());
-        if task.assigned_to != ask.agent_id || task.status != "needs_human"
-            || task.on_behalf_of.as_deref().and_then(|p| p.strip_prefix("user:")) != ask.owner_user_id.as_deref()
+        if ask.owner_user_id.is_none() || task.assigned_to != ask.agent_id || task.status != "needs_human"
+            || crate::owner_ask::surface::goal_owner(self.db_path.parent().ok_or("task home missing")?, &task).ok().as_deref() != ask.owner_user_id.as_deref()
             || !matches!(task.pause_reason.as_deref(), Some("awaiting_reply" | "blocked_needs_decision"))
             || question.as_ref().and_then(|q| q.owner_ask_id.as_deref()) != Some(ask.id.as_str()) {
             return Ok(false);
@@ -310,13 +314,15 @@ mod owner_ask_tests {
 
     #[tokio::test]
     async fn goal_timeout_default_resumes_task() {
-        let (_home, tasks, asks, ask) = fixture("default").await;
+        let (home, tasks, asks, ask) = fixture("default").await;
         let resolved = asks.timeout(&ask.id, DateTime::from_timestamp_millis(ask.expires_at).unwrap()).unwrap().unwrap();
         assert_eq!(resolved.state, State::TimeoutDefault);
         tasks.reconcile_owner_asks().await.unwrap();
         assert_eq!(tasks.get_task(&ask.ref_id).await.unwrap().unwrap().status, "needs_human",
             "automatic sweep must wait for P9's notification");
-        // P9's post-notification hook.
+        assert!(!tasks.apply_owner_ask_resolution(&resolved).await.unwrap());
+        // Simulate the successful notification delivery fence.
+        crate::owner_ask::timeout::mark_notice_sent(home.path(), &ask.id).unwrap();
         assert!(tasks.apply_owner_ask_resolution(&resolved).await.unwrap());
         let task = tasks.get_task(&ask.ref_id).await.unwrap().unwrap();
         assert_eq!(task.status, "pending");

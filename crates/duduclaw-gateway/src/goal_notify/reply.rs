@@ -107,6 +107,11 @@ async fn validate(home: &Path, receipt: &Receipt, channel: &str, principal: &str
     let task = TaskStore::open(home).map_err(|_| REFUSED)?.get_task(&receipt.task).await?.ok_or(REFUSED)?;
     if task.status != "needs_human" || task.updated_at != receipt.revision || task.assigned_to != receipt.agent
     { return Err(REFUSED.into()); }
+    // Unified questions use only their private, owner-bound receipt namespace.
+    // A legacy Goal callback cannot bypass that gate, even on an older card.
+    if task.pending_question_json.as_deref()
+        .and_then(|raw| serde_json::from_str::<crate::task_store::PendingQuestion>(raw).ok())
+        .is_some_and(|question| question.owner_ask_id.is_some()) { return Err(REFUSED.into()); }
     authorize(home, &task, channel, principal)
 }
 
@@ -123,6 +128,18 @@ pub(crate) fn check_origin(home: &Path, token: &str, context: &crate::approval::
 ) -> Result<(), String> {
     context.validate().map_err(|_| REFUSED)?;
     let row = receipt(home, token)?;
+    // Legacy goal-question receipts cannot bypass the owner-question namespace.
+    let path = crate::fs_safe::sqlite::database_path(home, crate::owner_ask::store::DATABASE);
+    if path.exists() {
+        for ask in crate::owner_ask::store::Store::existing(home)?.source_questions("goal")? {
+            if ask.ref_id != row.task || !ask.state.answerable() { continue; }
+            let users = crate::decision_notify::open_user_db_read_only(home)?.ok_or(REFUSED)?;
+            if ask.owner_user_id.is_none() || !origin.private || crate::googlechat_identity::verified_user_id(home, &users,
+                &context.channel, &context.principal_id)?.as_deref() != ask.owner_user_id.as_deref() {
+                return Err(REFUSED.into());
+            }
+        }
+    }
     if row.channel != context.channel || row.chat != origin.dm || row.chat != context.conversation_id
         || row.account != origin.account || row.message.as_deref() != origin.message_id.as_deref()
         || row.message.is_none()
@@ -228,16 +245,26 @@ pub(crate) async fn question_markup(home: &Path, token: &str, channel: &str) -> 
     if task.updated_at != row.revision || task.assigned_to != row.agent || task.status != "needs_human" { return Err(REFUSED.into()); }
     if task.pause_reason.as_deref() != Some("awaiting_reply") { return Ok(None); }
     let q = question(&task)?;
-    Ok(Some(render_question_markup(channel, token, &q.options).ok_or(REFUSED)?))
+    Ok(Some(render_question_markup_for(channel, token, &q.options, crate::decision_action::DecisionSource::Goal, crate::owner_ask::text::Language::load(home).await).ok_or(REFUSED)?))
 }
 
 fn render_question_markup(channel: &str, token: &str, options: &[String]) -> Option<serde_json::Value> {
+    render_question_markup_for(channel, token, options, crate::decision_action::DecisionSource::Goal,
+        crate::owner_ask::text::Language::ZhTw)
+}
+
+pub(crate) fn render_question_markup_for(channel: &str, token: &str, options: &[String],
+    source: crate::decision_action::DecisionSource, language: crate::owner_ask::text::Language,
+) -> Option<serde_json::Value> {
     use serde_json::json;
+    if !crate::channel_capabilities::supports(channel, crate::channel_capabilities::Capability::InteractiveButtons) {
+        return None;
+    }
     let mut buttons: Vec<(String, String)> = options.iter().enumerate().map(|(i, option)|
         (format!("{}. {}", i + 1, duduclaw_core::truncate_chars(option, 16)), format!("{token}.{i}"))).collect();
-    buttons.push(("自由回答".into(), token.into()));
+    buttons.push((language.free().into(), token.into()));
     let actions: Vec<_> = buttons.iter().map(|(label, id)| {
-        let action = crate::decision_action::encode(crate::decision_action::DecisionSource::Goal, DecisionAct::Reply, id);
+        let action = crate::decision_action::encode(source, DecisionAct::Reply, id);
         match channel {
             "telegram" => json!({"text": label, "callback_data": action}),
             "discord" => json!({"type":2, "style":2, "label":label, "custom_id":action}),
@@ -516,5 +543,68 @@ mod tests {
         assert!(validate_note(&"中".repeat(2000)).is_ok());
         UserDb::new(&home.path().join("users.db")).unwrap().unbind_channel_identity("telegram", "42").unwrap();
         assert!(checked_press(home.path(), "telegram", "42", &token).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod owner_ask_tests {
+    use super::*;
+    use crate::owner_ask::text::Language;
+    use crate::decision_action::DecisionSource;
+
+    #[test]
+    fn owner_ask_markup_per_channel() {
+        let options = vec!["文字".into(), "Table".into(), "日本語".into(), "😀".repeat(60)];
+        let token = format!("q{}", uuid::Uuid::new_v4().simple());
+        for entry in crate::channel_capabilities::all_channels() {
+            let markup = render_question_markup_for(entry.channel, &token, &options, DecisionSource::OwnerAsk, Language::En);
+            assert_eq!(markup.is_some(), crate::channel_capabilities::supports(entry.channel,
+                crate::channel_capabilities::Capability::InteractiveButtons), "{}", entry.channel);
+            if let Some(markup) = markup {
+                let raw = markup.to_string();
+                assert!(raw.contains("Other answer"));
+                for index in 0..4 {
+                    let action = crate::decision_action::encode(DecisionSource::OwnerAsk, DecisionAct::Reply, &format!("{token}.{index}"));
+                    assert!(action.len() <= 64);
+                    assert!(raw.contains(&action));
+                    let parsed = crate::decision_action::parse(&action).unwrap();
+                    assert_eq!(parsed.source, DecisionSource::OwnerAsk);
+                    assert_eq!(parsed.act, DecisionAct::Reply);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_requires_verified_identity() {
+        crate::owner_ask::channel::tests::callback_requires_verified_identity().await;
+    }
+
+    #[tokio::test]
+    async fn stale_revision_rejected() {
+        crate::owner_ask::channel::tests::stale_revision_rejected().await;
+    }
+
+    #[tokio::test]
+    async fn card_text_follows_default_language() {
+        let f = crate::owner_ask::test_support::Fixture::new(crate::owner_ask::route::Kind::Chat).await;
+        for (language, heading, default, notice) in [
+            ("zh-TW", "等你回答", "（預設）", "採用預設選項"),
+            ("en", "Waiting for your answer", "(default)", "Adopted default option"),
+            ("ja", "回答をお待ちしています", "（既定）", "既定の選択肢を採用"),
+        ] {
+            std::fs::write(f.home.path().join("config.toml"), format!("[general]\ndefault_language='{language}'\n")).unwrap();
+            let language = Language::load(f.home.path()).await;
+            let text = language.card(&f.ask);
+            assert!(text.contains(heading) && text.contains(default));
+            let mut timed_out = f.ask.clone();
+            timed_out.state = crate::owner_ask::state::State::TimeoutDefault;
+            assert!(language.timeout(&timed_out).contains(notice));
+            let mut task = TaskRow::new("id".into(), "title".into(), "goal".into(), "medium".into(), "worker".into(), "owner".into());
+            task.status = "needs_human".into(); task.pause_reason = Some("awaiting_reply".into());
+            task.pending_question_json = Some(serde_json::json!({"question":"Which format?", "options":["Text","Table"],
+                "default_index":1, "asked_at":"2026-12-09T00:00:00Z", "expires_at":"2026-12-09T00:30:00Z"}).to_string());
+            assert!(super::super::needs_human_body_in(&task, None, "telegram", language).contains(heading));
+        }
     }
 }

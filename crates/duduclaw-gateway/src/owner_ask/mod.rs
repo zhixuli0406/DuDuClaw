@@ -43,3 +43,11 @@ pub(crate) fn current_goal_for(agent: &str) -> Option<GoalSource> {
     GOAL_SOURCE.try_with(|(target, source)| (target == agent).then(|| source.clone()).flatten())
         .ok().flatten()
 }
+
+pub(crate) mod text;
+pub(crate) mod surface;
+pub(crate) mod channel;
+pub(crate) mod timeout;
+pub(crate) mod resume;
+#[cfg(test)]
+pub(crate) mod test_support;

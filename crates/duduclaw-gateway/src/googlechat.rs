@@ -1055,6 +1055,16 @@ async fn handle_message(
     let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str).unwrap_or("");
     let context = crate::approval::DecisionContext { channel: "googlechat".into(),
         account_id: state.creds.client_email().into(), conversation_id: conversation.space().into(), principal_id: principal.into() };
+    if verified_http && is_human_message(&event["message"])
+        && !crate::googlechat_space_kind::carried_spaces_conflict(conversation.space(), &event["message"], event) {
+        if let Some(result) = crate::owner_ask::channel::text_reply(&state.ctx, &context, &origin,
+            crate::decision_notify::DecisionAccessScope { channel_id: (!conversation.is_dm()).then_some(conversation.space()),
+                guild_id: None, session_id: None },
+            event.pointer("/message/text").and_then(serde_json::Value::as_str).unwrap_or("")).await {
+            let _ = post_message(&state.creds, conversation.space(), None, &result.unwrap_or_else(|e| e)).await;
+            return;
+        }
+    }
     if crate::goal_notify::reply::recognizes(&state.ctx.home_dir, &context, &origin) {
         if !verified_http || !is_human_message(&event["message"])
             || crate::googlechat_space_kind::carried_spaces_conflict(conversation.space(), &event["message"], event)
@@ -2080,6 +2090,21 @@ pub(crate) async fn send_card_to_space_as(
     cards_v2: serde_json::Value,
 ) -> Result<(), GoogleChatSendError> {
     send_card_to_space_as_with_id(home_dir, agent, space, markdown, cards_v2).await.map(|_| ())
+}
+
+/// Question cards preserve the originating thread and keep all model text as data.
+pub(crate) async fn send_owner_question(home: &Path, agent: &str, space: &str, thread: Option<&str>,
+    text: &str, markup: Option<serde_json::Value>) -> Result<Option<String>, GoogleChatSendError> {
+    if !crate::google_workspace::chat_read::valid_space(space)
+        || thread.is_some_and(|t| crate::googlechat_conversation::permission_session(&format!("googlechat:{space}:thread:{t}")).is_none()) {
+        return Err(GoogleChatSendError::InvalidTarget);
+    }
+    let (creds, _) = sending_creds(home, Some(agent), space).await.map_err(GoogleChatSendError::Configuration)?;
+    let mut body = serde_json::json!({"text": crate::goal_state::xml_escape(text)});
+    if let Some(markup) = markup { body["cardsV2"] = markup; }
+    post_message_json(&creds, space, thread, body, None).await.map_err(|status| match status {
+        Some(status) => GoogleChatSendError::Http { status }, None => GoogleChatSendError::Transport,
+    })
 }
 
 pub(crate) async fn send_card_to_space_as_with_id(

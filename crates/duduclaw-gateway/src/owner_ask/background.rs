@@ -36,8 +36,8 @@ pub(crate) async fn answer(home: &Path, id: &str, user: &str, surface: &str, ans
             let task = tasks.get_task(&ask.ref_id).await?.ok_or(REFUSED)?;
             let question = task.pending_question_json.as_deref()
                 .and_then(|s| serde_json::from_str::<crate::task_store::PendingQuestion>(s).ok()).ok_or(REFUSED)?;
-            if task.status != "needs_human" || task.assigned_to != ask.agent_id
-                || task.on_behalf_of.as_deref().and_then(|p| p.strip_prefix("user:")) != ask.owner_user_id.as_deref()
+            if ask.owner_user_id.is_none() || task.status != "needs_human" || task.assigned_to != ask.agent_id
+                || super::surface::goal_owner(home, &task).ok().as_deref() != ask.owner_user_id.as_deref()
                 || question.owner_ask_id.as_deref() != Some(id)
                 || expected_revision.is_some_and(|revision| revision != task.updated_at) {
                 return Err(REFUSED.into());

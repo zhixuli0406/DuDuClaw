@@ -142,6 +142,7 @@ pub(crate) fn active_runs(home: &Path) -> Result<Vec<Run>, String> {
 /// P9 sets this only after successfully sending its fixed timeout notification.
 /// Merely observing TimeoutDefault must never implicitly authorize a resume.
 pub(crate) fn timeout_notice_delivered(home: &Path, ask_id: &str) -> Result<(), String> {
+    if !super::timeout::continuation_ready(home, ask_id)? { return Err("timeout notice not delivered".into()); }
     Store::existing(home)?.connection()?.execute("UPDATE owner_ask_schedule_runs SET timeout_ready=1
         WHERE ask_id=?1 AND state='awaiting_reply' AND EXISTS(SELECT 1 FROM owner_asks
             WHERE id=?1 AND state='timeout_default')", [ask_id]).map_err(|e| e.to_string())?;
@@ -149,6 +150,10 @@ pub(crate) fn timeout_notice_delivered(home: &Path, ask_id: &str) -> Result<(), 
 }
 
 pub(crate) fn claim(home: &Path, run: &Run) -> Result<bool, String> {
+    if let Some(id) = &run.ask_id {
+        if Store::existing(home)?.get(id)?.is_some_and(|a| a.state == State::TimeoutDefault)
+            && !super::timeout::continuation_ready(home, id)? { return Ok(false); }
+    }
     let n = Store::existing(home)?.connection()?.execute("UPDATE owner_ask_schedule_runs SET state='claimed'
         WHERE id=?1 AND state='awaiting_reply' AND EXISTS(SELECT 1 FROM owner_asks
             WHERE id=owner_ask_schedule_runs.ask_id AND (state IN ('answered_option','answered_text','answered_elsewhere')

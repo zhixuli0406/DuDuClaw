@@ -140,6 +140,10 @@ impl Store {
             CREATE TRIGGER IF NOT EXISTS owner_ask_chat_delete AFTER DELETE ON owner_asks
             BEGIN DELETE FROM owner_ask_chat WHERE ask_id=OLD.id; END;").map_err(sql_error)?;
         super::schedule::migrate(&tx)?;
+        super::surface::migrate(&tx)?;
+        super::channel::migrate(&tx)?;
+        super::timeout::migrate(&tx)?;
+        super::resume::migrate(&tx)?;
         tx.commit().map_err(sql_error)?;
         let store = Self { home: home.into() };
         store.connection()?;
@@ -291,9 +295,18 @@ impl Store {
     /// Returns None when another resolver already won. Identity/role checks
     /// belong to the authenticated answer handler, before constructing this input.
     pub fn answer(&self, id: &str, input: VerifiedAnswer<'_>, now: DateTime<Utc>) -> Result<Option<Ask>> {
+        self.answer_inner(id, input, now, false)
+    }
+
+    pub(crate) fn answer_and_queue_chat(&self, id: &str, input: VerifiedAnswer<'_>, now: DateTime<Utc>) -> Result<Option<Ask>> {
+        self.answer_inner(id, input, now, true)
+    }
+
+    fn answer_inner(&self, id: &str, input: VerifiedAnswer<'_>, now: DateTime<Utc>, queue_chat: bool) -> Result<Option<Ask>> {
         if duduclaw_core::HumanPrincipal::user(input.by).is_none() { return Err("invalid answer identity".into()); }
         validate_label(input.surface)?;
-        self.resolve(id, now, |ask| {
+        self.resolve(id, now, queue_chat, |ask| {
+            if queue_chat && ask.kind != "chat" { return Err("not a chat ask".into()); }
             if !ask.state.answerable() { return Ok(false); }
             match input.answer {
                 Answer::Option(index) => {
@@ -316,7 +329,7 @@ impl Store {
     }
 
     pub fn timeout(&self, id: &str, now: DateTime<Utc>) -> Result<Option<Ask>> {
-        self.resolve(id, now, |ask| {
+        self.resolve(id, now, false, |ask| {
             if !ask.state.pending() || ask.expires_at > now.timestamp_millis() { return Ok(false); }
             // Re-read mutable admin policy. Once narrowed, an existing question
             // cannot acquire automatic continuation through a later widening.
@@ -331,7 +344,7 @@ impl Store {
     }
 
     pub fn cancel(&self, id: &str, now: DateTime<Utc>) -> Result<Option<Ask>> {
-        self.resolve(id, now, |ask| {
+        self.resolve(id, now, false, |ask| {
             if !ask.state.answerable() { return Ok(false); }
             ask.state = State::Cancelled;
             Ok(true)
@@ -341,14 +354,38 @@ impl Store {
     /// Work cancellation may race an answer; resolved data must not resurrect
     /// a stopped/deleted source. Aggregate answer counts remain historical.
     pub(crate) fn cancel_work(&self, id: &str, now: DateTime<Utc>) -> Result<Option<Ask>> {
-        self.resolve(id, now, |ask| {
+        self.resolve(id, now, false, |ask| {
             if ask.kind == "chat" || ask.state == State::Cancelled { return Ok(false); }
             ask.state = State::Cancelled;
             Ok(true)
         })
     }
 
-    fn resolve(&self, id: &str, now: DateTime<Utc>, change: impl FnOnce(&mut Ask) -> Result<bool>)
+    /// Admin changes can narrow even a resolved-but-not-yet-consumed default.
+    pub(crate) fn restrict_timeout(&self, id: &str) -> Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
+        let Some(ask) = get(&tx, id)? else { return Ok(()); };
+        let config = Config::load(&self.home, &ask.agent_id);
+        if ask.state != State::TimeoutDefault || (config.enabled && config.timeout_action == TimeoutAction::Default) { return Ok(()); }
+        tx.execute("UPDATE owner_asks SET state='timeout_paused',picked_index=NULL WHERE id=?1 AND state='timeout_default'", [id]).map_err(sql_error)?;
+        tx.execute("UPDATE owner_ask_daily SET timeout_default=timeout_default-1,timeout_paused=timeout_paused+1
+            WHERE agent_id=?1 AND day=?2", params![ask.agent_id, cohort(&ask)?]).map_err(sql_error)?;
+        tx.execute("UPDATE owner_ask_timeouts SET notice_sent=0,done=0 WHERE ask_id=?1", [id]).map_err(sql_error)?;
+        let mut paused = ask; paused.state = State::TimeoutPaused; paused.picked_index = None;
+        audit(&tx, &paused, "owner_ask_timeout", Utc::now())?;
+        tx.commit().map_err(sql_error)
+    }
+
+    pub(crate) fn cancel_resolved(&self, id: &str, now: DateTime<Utc>) -> Result<Option<Ask>> {
+        self.resolve(id, now, false, |ask| {
+            if ask.state == State::Cancelled { return Ok(false); }
+            ask.state = State::Cancelled;
+            Ok(true)
+        })
+    }
+
+    fn resolve(&self, id: &str, now: DateTime<Utc>, queue_chat: bool, change: impl FnOnce(&mut Ask) -> Result<bool>)
         -> Result<Option<Ask>> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
@@ -377,6 +414,12 @@ impl Store {
                 (ask.state == State::TimeoutPaused) as i64 - (previous == State::TimeoutPaused) as i64])
             .map_err(sql_error)?;
         if updated != 1 { return Err("owner ask daily cohort missing".into()); }
+        if queue_chat && answered {
+            tx.execute("INSERT OR IGNORE INTO owner_ask_chat_resume(ask_id,state) VALUES (?1,'pending')", [id]).map_err(sql_error)?;
+        }
+        if matches!(ask.state, State::TimeoutDefault | State::TimeoutPaused) {
+            tx.execute("INSERT OR IGNORE INTO owner_ask_timeouts(ask_id) VALUES (?1)", [id]).map_err(sql_error)?;
+        }
         audit(&tx, &ask, event, now)?;
         tx.commit().map_err(sql_error)?;
         self.publish_audit(&ask, event);

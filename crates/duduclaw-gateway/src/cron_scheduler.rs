@@ -1429,21 +1429,8 @@ async fn resume_owner_asks(home: &Path, store: &Arc<CronStore>, registry: &Arc<R
 
 async fn deliver_schedule_question(home: &Path, registry: &Arc<RwLock<AgentRegistry>>,
     task: &CronTaskRow, ask: &crate::owner_ask::store::Ask) -> Result<(), String> {
-    let store = crate::owner_ask::store::Store::existing(home)?;
-    if !store.begin_sending(&ask.id)? { return Ok(()); }
-    let mut target = task.clone();
-    if !target.has_notify_target() {
-        let (channel, chat) = crate::goal_notify::agent_notify_target(home, &task.agent_id)
-            .ok_or("owner question destination unavailable")?;
-        target.notify_channel = Some(channel);
-        target.notify_chat_id = Some(chat);
-        target.notify_thread_id = None;
-    }
-    let text = format!("{}\n\n問題編號：{}", crate::owner_ask::chat::question_text(ask), ask.id);
-    deliver_cron_message(home, &target, &text, Some(registry), Some(ask)).await.map_err(|e| e.to_string())?;
-    store.finish_sending(&ask.id, &format!("{}:{}", target.notify_channel.as_deref().unwrap_or(""),
-        target.notify_chat_id.as_deref().unwrap_or("")))?;
-    Ok(())
+    let _ = (registry, task);
+    crate::owner_ask::channel::deliver(home, ask).await.map(|_| ())
 }
 
 /// Deliver a successful cron task's response text to the configured

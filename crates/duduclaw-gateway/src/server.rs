@@ -1710,6 +1710,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
 
     // Store background task handles for graceful shutdown (BE-L4)
     let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    bg_handles.push(crate::owner_ask::resume::spawn(reply_ctx.clone()));
 
     // ── OS security line P0 (C1 producer 乙): SecurityPosture poll loop ──
     // Independent of the autopilot engine's own enable/disable gate below —

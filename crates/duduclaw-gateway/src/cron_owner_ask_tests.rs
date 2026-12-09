@@ -184,6 +184,7 @@ async fn schedule_timeout_default_waits_for_notice_hook() {
     asks.timeout(&ask.id, DateTime::from_timestamp_millis(ask.expires_at).unwrap()).unwrap().unwrap();
     resume_owner_asks(f.home.path(), &f.store, &f.registry, &f.invoker).await.unwrap();
     assert_eq!(f.invoker.prompts.lock().unwrap().len(), 1);
+    crate::owner_ask::timeout::mark_notice_sent(f.home.path(), &ask.id).unwrap();
     schedule::timeout_notice_delivered(f.home.path(), &ask.id).unwrap();
     resume_owner_asks(f.home.path(), &f.store, &f.registry, &f.invoker).await.unwrap();
     let prompts = f.invoker.prompts.lock().unwrap();

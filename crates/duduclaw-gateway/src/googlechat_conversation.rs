@@ -122,6 +122,11 @@ pub(crate) fn space_from_session(session: &str) -> Option<&str> {
     permission_session(session)?.strip_prefix("googlechat:")
 }
 
+pub(crate) fn thread_from_session(session: &str) -> Option<&str> {
+    permission_session(session)?;
+    session.split("#agent:").next()?.split_once(":thread:").map(|(_, thread)| thread)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
