@@ -192,7 +192,7 @@ async fn tools_blocked_after_ask_in_same_turn() {
 }
 
 #[tokio::test]
-async fn concurrent_tool_waits_for_ask_claim_across_clients() {
+async fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
     use crate::mcp::ask_owner::{with_dispatch_barrier, tests::{serve, register_turn, in_turn, principal}};
     // Independent dispatchers share only the home and authenticated turn.
     let home = tempfile::tempdir().unwrap();
@@ -218,16 +218,11 @@ async fn concurrent_tool_waits_for_ask_claim_across_clients() {
             reader.dispatch_tool_call(&principal(), &make_ns_ctx(false),
                 &make_params("plan_get", json!({})), &json!(2)).await
         });
-        tokio::pin!(call);
-        tokio::select! {
-            out = &mut call => panic!("tool crossed the pre-claim barrier: {out}"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
-        }
-        assert!(server.backend.asks.lock().unwrap().is_empty());
-        proceed.notify_one();
         let out = call.await;
         assert_eq!(out["error"]["code"], -32003, "{out}");
         assert!(out["error"]["message"].as_str().unwrap().contains("請結束本輪"));
+        assert!(server.backend.asks.lock().unwrap().is_empty());
+        proceed.notify_one();
     };
     let (out, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(ask, tool)

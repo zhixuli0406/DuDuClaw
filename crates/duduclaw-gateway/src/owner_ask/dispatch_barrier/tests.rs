@@ -25,10 +25,8 @@ fn dispatch_barrier_child() {
     let contender = dir.open_read_checked("dispatch.lock", true).unwrap().unwrap();
     assert!(FileExt::try_lock_shared(&contender).is_err());
     drop(contender);
-    std::fs::write(home.join("child-ready"), b"ready").unwrap();
-    let _lease = acquire(&home, "worker", "turn", false).unwrap();
+    assert!(acquire(&home, "worker", "turn", false).is_err());
     assert!(attempted(&home, "worker", "turn").unwrap());
-    std::fs::write(home.join("child-acquired"), b"paused").unwrap();
 }
 
 #[test]
@@ -36,32 +34,15 @@ fn dispatch_barrier_and_attempt_survive_client_process_boundary() {
     let home = crate::fs_safe::private_test_home().unwrap();
     std::fs::create_dir_all(home.path().join("agents/worker")).unwrap();
     let lease = acquire(home.path(), "worker", "turn", true).unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = Child(std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "owner_ask::dispatch_barrier::tests::dispatch_barrier_child"])
-        .env("DUDUCLAW_OWNER_ASK_BARRIER_TEST_HOME", home.path()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !home.path().join("child-ready").exists() {
-        if Instant::now() >= deadline {
-            let _ = child.kill(); let _ = child.wait();
-            panic!("child never reached dispatch");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!home.path().join("child-acquired").exists());
+        .env("DUDUCLAW_OWNER_ASK_BARRIER_TEST_HOME", home.path()).spawn().unwrap());
+    // The new process sees the reservation even before submission.
+    child.success();
+    assert!(!lease.attempted().unwrap());
     assert!(mark_attempt(home.path(), "worker", "turn").unwrap());
+    assert!(lease.attempted().unwrap());
     drop(lease);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill(); let _ = child.wait();
-            panic!("child did not finish after releasing the barrier");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(home.path().join("child-acquired").exists());
     assert!(!attempted(home.path(), "worker", "other-turn").unwrap());
 }
 
@@ -143,7 +124,7 @@ fn writer_timeout_durably_pauses_without_exclusive_lease() {
     let mut child = Child::spawn(home.path(), "paused", "timeout");
     child.success();
     drop(holder);
-    let _next = acquire(home.path(), "worker", "turn", false).unwrap();
+    assert!(acquire(home.path(), "worker", "turn", false).is_err());
     assert!(attempted(home.path(), "worker", "turn").unwrap());
 }
 
@@ -181,7 +162,17 @@ fn reader_stream_child() {
     let home = std::path::PathBuf::from(home);
     let id = std::env::var("DUDUCLAW_DISPATCH_STREAM_ID").unwrap();
     match std::env::var("DUDUCLAW_DISPATCH_STREAM_ROLE").unwrap().as_str() {
-        "paused" => assert!(attempted(&home, "worker", "turn").unwrap()),
+        "paused" => {
+            assert!(attempted(&home, "worker", "turn").unwrap());
+            for exclusive in [false, true] {
+                assert_eq!(acquire_for(&home, "worker", "turn", exclusive, Duration::from_millis(30))
+                    .err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+        "admission-writer" => {
+            assert_eq!(acquire_for(&home, "worker", "turn", true, Duration::from_millis(30))
+                .err().unwrap().kind(), io::ErrorKind::TimedOut);
+        }
         "writer" => {
             let _lease = acquire_with(&home, "worker", "turn", true, Duration::from_secs(5), || {}, || {
                 std::fs::write(home.join("writer-intent"), b"ready").unwrap();
@@ -193,7 +184,14 @@ fn reader_stream_child() {
             let until = Instant::now() + Duration::from_secs(8);
             loop {
                 assert!(Instant::now() < until, "reader never observed writer pause");
-                let _lease = acquire_for(&home, "worker", "turn", false, Duration::from_secs(5)).unwrap();
+                let _lease = match acquire_for(&home, "worker", "turn", false, Duration::from_secs(5)) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                        assert!(attempted(&home, "worker", "turn").unwrap());
+                        return;
+                    }
+                };
                 if attempted(&home, "worker", "turn").unwrap() { return; }
                 std::fs::write(home.join(format!("reader-{id}")), b"ready").unwrap();
                 std::thread::sleep(Duration::from_millis(20));
@@ -212,9 +210,9 @@ fn multiprocess_reader_stream_cannot_starve_writer() {
     let mut writer = Child::spawn(home.path(), "writer", "writer");
     await_file(&home.path().join("writer-intent"));
     // Keep an old reader active to make writer-intent observable. A later
-    // reader must time out instead of passing that waiting writer.
+    // reader must observe the sticky fence instead of passing that writer.
     assert_eq!(acquire_for(home.path(), "worker", "turn", false, Duration::from_millis(50))
-        .err().unwrap().kind(), io::ErrorKind::TimedOut);
+        .err().unwrap().kind(), io::ErrorKind::PermissionDenied);
     assert!(!home.path().join("writer-done").exists());
     drop(holder);
     writer.success();
@@ -263,4 +261,115 @@ fn cleanup_keeps_turns_without_positive_completion_evidence() {
     drop(acquire(home.path(), "worker", "orphan", false).unwrap());
     sweep(home.path(), SystemTime::now() + GRACE + GRACE).unwrap();
     assert!(directory(home.path(), "worker", "orphan", false).unwrap().is_some());
+}
+
+#[test]
+fn admission_timeout_pauses_a_fresh_process_before_and_after_unlock() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    let root = namespace(home.path(), true).unwrap().unwrap();
+    let admission = root_lock(&root, "admission.lock", true).unwrap();
+    let mut writer = Child::spawn(home.path(), "admission-writer", "timeout");
+    writer.success();
+    let dir = directory(home.path(), "worker", "turn", false).unwrap().unwrap();
+    assert!(dir.entry("state").unwrap().is_none(), "writer never reached catalog initialization");
+    let mut blocked = Child::spawn(home.path(), "paused", "admission-held");
+    blocked.success();
+    drop(admission);
+    let mut later = Child::spawn(home.path(), "paused", "admission-released");
+    later.success();
+    assert!(acquire(home.path(), "worker", "other-turn", false).is_ok());
+}
+
+#[test]
+fn missing_pause_state_cannot_unpause_a_turn() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    drop(acquire(home.path(), "worker", "turn", true).unwrap());
+    let dir = directory(home.path(), "worker", "turn", false).unwrap().unwrap();
+    dir.remove_file("pause").unwrap();
+    assert!(attempted(home.path(), "worker", "turn").unwrap_or(true));
+    assert!(acquire(home.path(), "worker", "turn", false).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_pause_lock_cannot_unpause_a_turn() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    drop(acquire(home.path(), "worker", "turn", true).unwrap());
+    let dir = directory(home.path(), "worker", "turn", false).unwrap().unwrap();
+    let _original = open(&dir, "pause.lock").unwrap();
+    dir.remove_file("pause.lock").unwrap();
+    dir.create_file_new("pause.lock", b"").unwrap();
+    assert!(attempted(home.path(), "worker", "turn").unwrap_or(true));
+    assert!(acquire(home.path(), "worker", "turn", false).is_err());
+}
+
+#[test]
+fn reader_rechecks_pause_after_waiting_for_dispatch() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    let result = acquire_with(home.path(), "worker", "turn", false, WAIT, || {}, || {
+        // This reader has passed admission and holds intent. The writer can
+        // still publish its pause independently, then times out on intent.
+        assert_eq!(acquire_for(home.path(), "worker", "turn", true, Duration::from_millis(30))
+            .err().unwrap().kind(), io::ErrorKind::TimedOut);
+    });
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn cleanup_scan_never_holds_global_admission() {
+    let _serial = SWEEP_TEST.lock().unwrap();
+    let home = crate::fs_safe::private_test_home().unwrap();
+    drop(acquire(home.path(), "worker", "turn", false).unwrap());
+    let dir = directory(home.path(), "worker", "turn", false).unwrap().unwrap();
+    dir.write_file_atomic("finished", "1").unwrap();
+    drop(dir);
+    let root = namespace(home.path(), false).unwrap().unwrap();
+    let mut scans = 0;
+    sweep_with(home.path(), SystemTime::now(), || {
+        let admission = open(&root, "admission.lock").unwrap();
+        FileExt::try_lock_exclusive(&admission).expect("scan must not hold global admission");
+        drop(admission);
+        drop(acquire_for(home.path(), "unrelated", "turn", false, Duration::from_millis(30)).unwrap());
+        scans += 1;
+    }).unwrap();
+    assert!(scans > 1);
+    assert!(directory(home.path(), "worker", "turn", false).unwrap().is_none());
+}
+
+#[test]
+fn cleanup_cursor_bounds_batch_and_reaches_later_turns() {
+    let _serial = SWEEP_TEST.lock().unwrap();
+    let home = crate::fs_safe::private_test_home().unwrap();
+    let total = SWEEP_BATCH + 5;
+    for index in 0..total {
+        let turn = format!("turn-{index}");
+        drop(acquire(home.path(), "worker", &turn, false).unwrap());
+        let dir = directory(home.path(), "worker", &turn, false).unwrap().unwrap();
+        dir.write_file_atomic("finished", "1").unwrap();
+    }
+    let root = namespace(home.path(), false).unwrap().unwrap();
+    let parent = root.private_child_dir("worker", false).unwrap().unwrap();
+    let remaining = || parent.list().unwrap().into_iter()
+        .filter(|entry| entry.kind == crate::fs_safe::EntryKind::Dir).count();
+    sweep(home.path(), SystemTime::now()).unwrap();
+    assert!(remaining() > 0);
+    assert!(total - remaining() <= SWEEP_BATCH);
+    for _ in 0..4 { sweep(home.path(), SystemTime::now()).unwrap(); }
+    assert_eq!(remaining(), 0);
+}
+
+#[test]
+fn cleanup_reclaims_completed_pause_only_turn_after_admission_timeout() {
+    let _serial = SWEEP_TEST.lock().unwrap();
+    let home = crate::fs_safe::private_test_home().unwrap();
+    let root = namespace(home.path(), true).unwrap().unwrap();
+    let admission = root_lock(&root, "admission.lock", true).unwrap();
+    assert_eq!(acquire_for(home.path(), "worker", "turn", true, Duration::from_millis(30))
+        .err().unwrap().kind(), io::ErrorKind::TimedOut);
+    drop(admission);
+    let dir = directory(home.path(), "worker", "turn", false).unwrap().unwrap();
+    dir.write_file_atomic("finished", "1").unwrap();
+    drop(dir);
+    sweep(home.path(), SystemTime::now()).unwrap();
+    assert!(directory(home.path(), "worker", "turn", false).unwrap().is_none());
 }
