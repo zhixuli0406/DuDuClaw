@@ -160,7 +160,7 @@ mod tests {
             let policy = duduclaw_core::agent_toml::load_third_party_policy_in(home.path(), "alice", "crm");
             let annotations = duduclaw_core::tool_effect::ToolAnnotations::from_tool(
                 &json!({"annotations":{"readOnlyHint":true}}));
-            assert_eq!(policy.decide("crm", "read", &annotations, "read"),
+            assert_eq!(policy.decide("crm", "read", &annotations, &duduclaw_core::ProcessLane::Normal),
                 duduclaw_core::tool_effect::ThirdPartyDecision::Ask);
         }
     }

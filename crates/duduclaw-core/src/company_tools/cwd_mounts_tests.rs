@@ -46,10 +46,19 @@ fn every_matching_ancestor_mount_is_checked() {
 }
 
 #[test]
+fn cross_device_nested_mount_does_not_hide_subtree_bind() {
+    let input = b"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+        42 21 8:1 /agents/bob/work /mnt/bob-work rw - ext4 /dev/sda1 rw\n\
+        43 42 0:55 / /mnt/bob-work/nested rw - tmpfs tmpfs rw\n";
+    for path in ["/mnt/bob-work/nested", "/mnt/bob-work/nested/child"] {
+        needs_review(approve_mountinfo(Path::new(path), (0, 55), Ok(input.to_vec())));
+    }
+}
+
+#[test]
 fn normal_mount_allows_outside_tools_and_matches_components_and_device() {
     let input = b"21 1 8:1 / / rw shared:1 future:tag - ext4 /dev/sda1 rw\n\
-        42 21 8:1 /agents/bob/work /opt/tool rw - ext4 /dev/sda1 rw\n\
-        43 21 8:2 /agents/bob/work /opt/tools rw - ext4 /dev/sdb1 rw\n";
+        42 21 8:1 /agents/bob/work /opt/tool rw - ext4 /dev/sda1 rw\n";
     assert!(approve_mountinfo(Path::new("/opt/tools"), (8, 1), Ok(input.to_vec())).is_ok());
     needs_review(approve_mountinfo(Path::new("/opt/tools"), (8, 2), Ok(input.to_vec())));
     needs_review(approve_mountinfo(Path::new("/opt/tools"), (9, 1), Ok(input.to_vec())));

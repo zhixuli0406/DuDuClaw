@@ -1069,6 +1069,7 @@ mod tests {
             "config.toml.lock",
             "locks",
             ".google-authority",
+            ".company-tools-authority",
             duduclaw_core::autonomy_gate::ADMISSION_LOCK_FILE,
         ]
             .into_iter()

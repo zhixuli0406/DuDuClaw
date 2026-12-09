@@ -96,10 +96,11 @@ fn approve_mountinfo(path: &Path, device: (u32, u32), input: io::Result<Vec<u8>>
     let mut matched = false;
     for mount in mounts {
         // Path::strip_prefix compares whole components, not string prefixes.
-        if mount.device == device && path.strip_prefix(&mount.point).is_ok() {
-            matched = true;
+        if path.strip_prefix(&mount.point).is_ok() {
+            matched |= mount.device == device;
             // mountinfo does not label bind mounts explicitly. Any non-root
             // filesystem subtree is insufficient evidence, including subvolumes.
+            // Check across devices: a nested filesystem can hide an outer bind.
             if mount.root != Path::new("/") { return Err(denied()); }
         }
     }
