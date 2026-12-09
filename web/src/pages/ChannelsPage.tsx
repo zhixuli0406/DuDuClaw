@@ -1121,14 +1121,14 @@ function GoogleChatFileSettings() {
 
   const load = useCallback(async () => {
     const result = await api.configRaw.get('config');
-    if (typeof result?.content !== 'string' || typeof result.hash !== 'string') throw new Error(t('unavailable'));
+    if (typeof result?.content !== 'string' || typeof result.hash !== 'string' || !result.hash.trim()) throw new Error(t('unavailable'));
     const tables = parseTomlSubset(result.content);
     const channels = tables.channels ?? {};
     const mode = channels.googlechat_file_delivery ?? 'notice';
     const folderId = channels.googlechat_file_folder_id ?? '';
     const sharing = channels.googlechat_file_share_with_requester ?? false;
     const reading = tables.googlechat?.read_attachments_as_sender ?? true;
-    if (!['notice', 'drive_link'].includes(String(mode)) || typeof folderId !== 'string' || typeof sharing !== 'boolean' || typeof reading !== 'boolean') throw new Error(t('unavailable'));
+    if (typeof mode !== 'string' || !['notice', 'drive_link'].includes(mode) || typeof folderId !== 'string' || typeof sharing !== 'boolean' || typeof reading !== 'boolean') throw new Error(t('unavailable'));
     setDelivery(String(mode)); setFolder(folderId); setShare(sharing); setRead(reading);
     setRaw({ content: result.content, hash: result.hash });
   // Reload only when the locale changes, never when the user edits the form.
@@ -1165,7 +1165,7 @@ function GoogleChatFileSettings() {
     finally { setSaving(false); }
   };
 
-  return <div className="space-y-3 border-b pb-4">
+  return <section aria-label={t('title')} className="space-y-3 border-b pb-4">
     <SettingsRow label={t('title')} description={t('help')}>
       <Select value={delivery} disabled={disabled} onValueChange={value => { if (value) { setDelivery(value); changed(); } }}>
         <SelectTrigger aria-label={t('title')}><SelectValue /></SelectTrigger>
@@ -1199,7 +1199,7 @@ function GoogleChatFileSettings() {
       {saved && <span role="status" className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'channels.detail.saved.inline' })}</span>}
       <Button variant="outline" size="sm" disabled={disabled || (needsAcknowledgement && (!folderId || !acknowledged))} onClick={() => void save()}>{intl.formatMessage({ id: saving ? 'common.saving' : 'common.save' })}</Button>
     </div>
-  </div>;
+  </section>;
 }
 
 /** 行為 tab (E1) — `channels.config_get`/`channels.config_set`. */
@@ -1230,6 +1230,9 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
           || !isStringList(next.allowed_channels) || !isStringList(next.allowed_guilds)
           || typeof next.mention_only !== 'boolean' || typeof next.auto_thread !== 'boolean'
           || typeof next.agent_override !== 'string'
+          || (next.dm_reply_placement !== undefined && !['main', 'thread'].includes(next.dm_reply_placement))
+          || (next.shared_bot_binding !== undefined && typeof next.shared_bot_binding !== 'boolean')
+          || (next.unbound_reply !== undefined && typeof next.unbound_reply !== 'string')
           || !['auto', 'embed', 'plain'].includes(next.response_mode)
           || (next.thread_archive_minutes !== null && typeof next.thread_archive_minutes !== 'string')) {
           setSettings(null);

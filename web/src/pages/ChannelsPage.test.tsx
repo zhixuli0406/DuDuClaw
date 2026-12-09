@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { mockWsClient } from '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
@@ -294,14 +294,16 @@ describe('ChannelsPage — Telegram table display setting', () => {
 
 describe('ChannelsPage — Google Chat files', () => {
   const defaults = '[channels] # keep header\nother_setting = true\n[unrelated]\ngooglechat_file_delivery = "notice"\n[googlechat]\nother = "keep"\n';
-  function mockGoogle(raw = defaults, role = 'admin', incomplete = false) {
+  const configSettings = { dm_reply_placement: 'main', mention_only: false, auto_thread: false, allowed_channels: [], allowed_guilds: [], agent_override: '', response_mode: 'auto', thread_archive_minutes: null };
+  function mockGoogle(raw = defaults, role = 'admin', rawResult?: unknown, settings: unknown = configSettings) {
     useAuthStore.setState({ user: { id: role, role, email: 'a@example.com', display_name: role, status: 'active' } } as never);
     let content = raw;
+    let hash = 'google-hash';
     mockWsClient.call.mockImplementation((method: string, params?: Record<string, unknown>) => {
-      if (method === 'channels.status') return Promise.resolve({ channels: [{ name: 'googlechat', connected: true }] });
-      if (method === 'channels.config_get') return Promise.resolve({ settings: { dm_reply_placement: 'main', mention_only: false, auto_thread: false, allowed_channels: [], allowed_guilds: [], agent_override: '', response_mode: 'auto', thread_archive_minutes: null }, scopes: [] });
-      if (method === 'config.raw.get') return Promise.resolve(incomplete ? { content } : { content, hash: 'google-hash' });
-      if (method === 'config.raw.set') { content = String(params?.content); return Promise.resolve({ success: true }); }
+      if (method === 'channels.status') return Promise.resolve({ channels: [{ name: 'googlechat', connected: true, last_connected: null, error: null }] });
+      if (method === 'channels.config_get') return Promise.resolve({ success: true, channel: 'googlechat', scope_id: 'global', settings, scopes: [] });
+      if (method === 'config.raw.get') return Promise.resolve(rawResult === undefined ? { file: 'config', content, hash } : rawResult);
+      if (method === 'config.raw.set') { content = String(params?.content); hash = 'google-hash-2'; return Promise.resolve({ success: true, hash }); }
       return Promise.resolve(null);
     });
     return () => content;
@@ -312,19 +314,25 @@ describe('ChannelsPage — Google Chat files', () => {
     await screen.findByText('googlechat');
     await user.click(screen.getByRole('button', { name: /more/i }));
     await user.click(await screen.findByText('Behavior & Access'));
+    const dialog = await screen.findByRole('dialog', { name: 'Google Chat settings' });
+    await user.click(within(dialog).getByRole('tab', { name: 'Behavior' }));
+    expect(mockWsClient.call).toHaveBeenCalledWith('channels.config_get', expect.objectContaining({ channel: 'googlechat' }));
     return user;
+  }
+  function fileSettings() {
+    return within(screen.getByRole('region', { name: 'How to send AI-generated files' }));
   }
   async function chooseDrive(user: ReturnType<typeof userEvent.setup>) {
     const select = await screen.findByRole('combobox', { name: 'How to send AI-generated files' });
     await waitFor(() => expect(select).toBeEnabled());
     await user.click(select);
-    await user.click(await screen.findByText('Upload to Drive and send a link'));
+    await user.click(await screen.findByRole('option', { name: 'Upload to Drive and send a link' }));
   }
   it.each([defaults, '[general]\nname = "Company"\n', '[channels]\ngooglechat_file_delivery = "notice"\ngooglechat_file_folder_id = "old"\ngooglechat_file_share_with_requester = false\n'])('saves all four settings with CAS, preserving other tables: %s', async raw => {
     const getContent = mockGoogle(raw);
     const user = await openGoogle();
     await chooseDrive(user);
-    const save = screen.getAllByRole('button', { name: 'Save' })[0];
+    const save = fileSettings().getByRole('button', { name: 'Save' });
     expect(save).toBeDisabled();
     await user.clear(screen.getByRole('textbox', { name: 'Drive folder ID or URL' }));
     await user.type(screen.getByRole('textbox', { name: 'Drive folder ID or URL' }), 'https://drive.google.com/drive/folders/team-folder?usp=sharing');
@@ -352,22 +360,50 @@ describe('ChannelsPage — Google Chat files', () => {
     await user.type(screen.getByRole('textbox', { name: 'Drive folder ID or URL' }), folder);
     await user.click(screen.getByRole('checkbox', { name: /I understand the file access/ }));
     expect(screen.getByRole('alert')).toHaveTextContent('Enter a valid Drive folder ID');
-    expect(screen.getAllByRole('button', { name: 'Save' })[0]).toBeDisabled();
+    expect(fileSettings().getByRole('button', { name: 'Save' })).toBeDisabled();
   });
-  it('disables editing when the config hash is unavailable', async () => {
-    mockGoogle(defaults, 'admin', true); await openGoogle();
+  it.each([
+    ['missing lists', {}],
+    ['null settings', null],
+    ['invalid list', { ...configSettings, allowed_channels: 'all' }],
+    ['invalid DM placement', { ...configSettings, dm_reply_placement: {} }],
+    ['invalid shared binding', { ...configSettings, shared_bot_binding: {} }],
+    ['invalid unbound reply', { ...configSettings, unbound_reply: {} }],
+  ])('keeps the page open without editable defaults for %s', async (_name, settings) => {
+    mockGoogle(defaults, 'admin', undefined, settings);
+    await openGoogle();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Failed to load settings');
+    expect(screen.getByRole('dialog', { name: 'Google Chat settings' })).toBeInTheDocument();
+    expect(screen.getByText('Channel Management')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('channels.config_set', expect.anything());
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('config.raw.get', expect.anything());
+  });
+  it('disables file editing for a malformed delivery setting', async () => {
+    mockGoogle('[channels]\ngooglechat_file_delivery = ["notice"]\n');
+    await openGoogle();
     expect(await screen.findByRole('alert')).toHaveTextContent('Settings could not be read safely');
+    expect(fileSettings().getByRole('combobox', { name: 'How to send AI-generated files' })).toBeDisabled();
+    expect(fileSettings().getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('config.raw.set', expect.anything());
+  });
+  it.each([null, {}, { content: defaults }, { content: defaults, hash: '' }, { content: defaults, hash: 123 }])('disables editing when raw config is incomplete: %j', async rawResult => {
+    mockGoogle(defaults, 'admin', rawResult); await openGoogle();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Settings could not be read safely');
+    expect(screen.getByRole('dialog', { name: 'Google Chat settings' })).toBeInTheDocument();
+    expect(fileSettings().getByRole('button', { name: 'Save' })).toBeDisabled();
     expect(screen.getByRole('combobox', { name: 'How to send AI-generated files' })).toBeDisabled();
     expect(mockWsClient.call).not.toHaveBeenCalledWith('config.raw.set', expect.anything());
   });
   it('shows a conflict without reporting success or retrying with a stale hash', async () => {
     mockGoogle(); const user = await openGoogle();
-    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Save' })[0]).toBeEnabled());
+    await waitFor(() => expect(fileSettings().getByRole('button', { name: 'Save' })).toBeEnabled());
     const original = mockWsClient.call.getMockImplementation()!;
     mockWsClient.call.mockImplementation((method: string, params?: Record<string, unknown>) => method === 'config.raw.set' ? Promise.reject(new Error('Config changed; reload before saving')) : original(method, params));
-    await user.click(screen.getAllByRole('button', { name: 'Save' })[0]);
+    await user.click(fileSettings().getByRole('button', { name: 'Save' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Config changed; reload before saving');
     expect(screen.queryByText('Saved')).not.toBeInTheDocument();
+    expect(mockWsClient.call.mock.calls.filter(([method]) => method === 'config.raw.set')).toHaveLength(1);
   });
   it('does not expose raw configuration settings to non-admins', async () => {
     mockGoogle(defaults, 'employee'); await openGoogle();
