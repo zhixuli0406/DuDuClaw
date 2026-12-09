@@ -943,6 +943,8 @@ struct CodexUsage {
     input_tokens: u64,
     #[serde(default)]
     output_tokens: u64,
+    #[serde(default)]
+    cached_input_tokens: u64,
 }
 
 /// Parse a complete `codex exec --json` stdout buffer into `(content,
@@ -1156,6 +1158,9 @@ tokio::task_local! { static CODEX_IDLE_TIMEOUT: u64; }
 
 #[derive(Default)]
 struct CodexOutput {
+    output_started: bool,
+    thread_id: Option<String>,
+    cache_read_tokens: u64,
     reasoning: Option<crate::thinking::Recorder>,
     reasoning_tokens: Option<u64>,
     idle: Option<crate::work_outcome::IdleWatch>,
@@ -1224,6 +1229,8 @@ impl CodexOutput {
     }
 
     fn stdout_bytes(&mut self, bytes: &[u8]) {
+        // Even malformed/truncated output prevents replay of possible work.
+        self.output_started |= !bytes.is_empty();
         for &byte in bytes {
             if self.dropping_line {
                 if byte == b'\n' { self.dropping_line = false; }
@@ -1255,6 +1262,7 @@ impl CodexOutput {
         // retention cap. In particular, final usage must not disappear merely
         // because earlier tool output consumed the raw-log budget.
         if let Ok(event) = serde_json::from_str::<CodexEvent>(&line) {
+            if let Some(id) = native_resume::observe(&event) { self.thread_id = Some(id); }
             self.process_event(&event);
             if event.event_type == "turn.completed" && self.terminal_at.is_none() {
                 self.terminal_at = Some(tokio::time::Instant::now());
@@ -1268,6 +1276,9 @@ impl CodexOutput {
             {
                 self.input_tokens = input;
                 self.output_tokens = output;
+                self.cache_read_tokens = event.extra.get("usage")
+                    .and_then(|u| serde_json::from_value::<CodexUsage>(u.clone()).ok())
+                    .map(|u| u.cached_input_tokens).unwrap_or_default();
             }
             if event.event_type == "item.completed" {
                 if let Some(item) = event.extra.get("item") {
@@ -1444,7 +1455,12 @@ async fn collect_codex_output_bound(
                 } => { break; }
                 _ = output.idle.as_ref().expect("collector idle clock").expired() => { idle_stopped = true; break; }
                 written = &mut writer, if !writer_done => {
-                    written?;
+                    // A CLI may reject a missing session before reading stdin.
+                    // Still drain its diagnostic; only a verified missing-id
+                    // failure with no stdout can authorize the caller's retry.
+                    if let Err(error) = written {
+                        if error.kind() != std::io::ErrorKind::BrokenPipe { return Err(error); }
+                    }
                     writer_done = true;
                 }
                 read = stdout.read(&mut stdout_buffer), if !stdout_done => {
@@ -1534,6 +1550,8 @@ pub(crate) use external_config::MCP_CONFIG_TEST_PATHS;
 
 #[path = "codex/owned_home.rs"]
 pub(crate) mod owned_home;
+#[path = "codex/native_resume.rs"]
+mod native_resume;
 use owned_home::prepare_owned_codex_home_with_auth;
 
 /// Each launch gets a private config root. Only the auth file is shared;
@@ -1558,6 +1576,10 @@ use owned_home::prepare_owned_codex_home_with_auth;
 /// read exposure needs a credential broker (the token outside every
 /// employee-readable path), which this change does not add.
 fn prepare_owned_codex_home(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    #[cfg(all(test, unix))]
+    if let Ok(host) = native_resume_tests::AUTH_HOME.try_with(Clone::clone) {
+        return prepare_owned_codex_home_with_auth(root, Some(&host));
+    }
     #[cfg(test)]
     if tests::UTILITY_PROMPT_CAPTURE.try_with(|_| ()).is_ok() {
         return prepare_owned_codex_home_with_auth(root, None);
@@ -1756,16 +1778,23 @@ impl AgentRuntime for CodexRuntime {
             let out = crate::isolation_mcp::runtime::execute_native(
                 duduclaw_isolation::execution::RuntimeKind::Codex, payload, context).await?;
             let stdout = std::str::from_utf8(&out).map_err(|_| "invalid isolated Codex output")?;
-            let (content, input_tokens, output_tokens, _) = parse_codex_stdout(stdout);
+            let mut parsed = CodexOutput::default();
+            parsed.stdout_bytes(stdout.as_bytes());
+            parsed.finish_line();
+            let (content, input_tokens, output_tokens) = (parsed.content, parsed.input_tokens, parsed.output_tokens);
             if content.trim().is_empty() { return Err("isolated Codex returned no answer".into()); }
             return Ok(RuntimeResponse { partial_timeout_secs: None, content, input_tokens, output_tokens,
-                cache_read_tokens: 0, model_used: context.model.clone(), runtime_name: "codex".into() });
+                cache_read_tokens: parsed.cache_read_tokens, model_used: context.model.clone(), runtime_name: "codex".into() });
         }
         if crate::runtime_dispatch::in_utility_call() {
             let (mut cmd, _work_dir, work_root) = self.prepare_utility_command(prompt, context)?;
             let payload = utility_stdin_payload(prompt, &context.system_prompt);
             return execute_codex_command_with_input(&mut cmd, context, Some(payload.as_bytes()), Some(&work_root)).await;
         }
+        // A missing native session may restart this exact turn once, locally.
+        // Each attempt builds a fresh private home, instructions and command.
+        let mut native_disabled = false;
+        for attempt in 0..2 {
         // Explore lane: `-s read-only` whatever the capability level, and the
         // duduclaw MCP server registered with the lane variable (below).
         let explore = crate::explore_lane::in_explore();
@@ -1774,7 +1803,6 @@ impl AgentRuntime for CodexRuntime {
         // RM-204: the system prompt goes to the per-call owned
         // `CODEX_HOME/AGENTS.md` (below), which Codex loads whole — no argv,
         // no 32 KiB project-doc cap — so it is not truncated here any more.
-        let system_prompt: &str = &context.system_prompt;
 
         // W1 (capability enforcement): derive sandbox/approval flags from the
         // agent's capabilities instead of the former blanket `--full-auto`.
@@ -1872,9 +1900,6 @@ impl AgentRuntime for CodexRuntime {
         // concurrent conversations of one employee no longer overwrite each
         // other. `-c project_doc_max_bytes=0` (employee_base_command) keeps
         // any working-directory / ancestor AGENTS.md out of the request.
-        if !system_prompt.is_empty() {
-            write_owned_instructions(&codex_home, system_prompt)?;
-        }
         let mut cmd = employee_base_command_with_caps(&self.codex_path, &context.model, caps);
         cmd.env("CODEX_HOME", duduclaw_core::path_compare::spawn_path(&codex_home));
         let egress_mode = duduclaw_core::egress_guard::effective_mode(&context.home_dir, context.agent_dir.as_deref());
@@ -1978,22 +2003,67 @@ impl AgentRuntime for CodexRuntime {
             duduclaw_core::ns_guard::is_active(),
         ));
 
-        // The system prompt was written to the owned CODEX_HOME above, for an
-        // overridden working root too (it used to travel inline there so the
-        // employee's own AGENTS.md was not clobbered; the owned home has no
-        // such conflict). An override only moves `--cd` now.
-
-        // Prepend conversation history to prompt (Codex exec has no native multi-turn)
-        let augmented_prompt = super::format_history_as_prompt(&context.conversation_history, prompt);
+        work_root.apply_to_command(&mut cmd);
+        cmd.args(["-c", "shell_environment_policy.inherit=\"all\""]);
+        // All permission, effort and MCP overrides are now concrete. Hash
+        // generated file contents instead of per-call randomized file names.
+        let schema_path = config_root.path().join("output-schema.json");
+        let mut evidence_files: Vec<&std::path::Path> = _third_party_env_files.iter()
+            .map(|file| file.as_ref()).collect();
+        if schema_path.exists() { evidence_files.push(&schema_path); }
+        let finalized = if let Some(native) = context.native.as_ref().filter(|_| !native_disabled) {
+            let execution = native_resume::execution(&cmd, &self.codex_path, context, &codex_home,
+                &work_root, cfg!(unix) && !explore
+                    && sandbox_level_for(effective_caps) != duduclaw_core::types::SandboxLevel::FullAccess,
+                &evidence_files, egress_mode).await;
+            let mut native = native.clone();
+            if attempt != 0 { native.retry_after_failure = true; }
+            native.finalize(context, &execution).ok().filter(|(turn, _)|
+                turn.sandboxed && !turn.protected && !turn.explore && !turn.team_role && !turn.failover
+                    && !turn.cli_version.is_empty() && !turn.model.is_empty() && turn.base_digest.len() == 32)
+        } else { None };
+        let mut native_call = None;
+        let mut resumed_input = None;
+        if let Some((turn, archive)) = finalized {
+            let resume_id = archive.as_ref().map(|archive| archive.row.native_id.clone());
+            if let Some(archive) = archive {
+                if archive.restore(&codex_home).is_err() {
+                    turn.set_decision(Err(crate::native_sessions::MismatchReason::SealInvalid));
+                    // Never spawn against a partially restored home.
+                    continue;
+                }
+                resumed_input = turn.resume_input(context);
+                if resumed_input.is_none() { return Err("Codex resume input authorization unavailable".into()); }
+            }
+            match native_resume::Call::new(turn, &codex_home, resume_id) {
+                Ok(call) => native_call = Some(call),
+                Err(error) => {
+                    warn!(%error, "Codex native store unavailable; restarting with full context");
+                    native_disabled = true;
+                    if let Some(native) = &context.native {
+                        native.set_decision(Err(crate::native_sessions::MismatchReason::SealInvalid));
+                    }
+                    if resumed_input.is_some() { continue; }
+                }
+            }
+        }
+        let call_context = resumed_input.as_ref().map(|(ctx, _)| ctx).unwrap_or(context);
+        if !call_context.system_prompt.is_empty() {
+            write_owned_instructions(&codex_home, &call_context.system_prompt)?;
+        }
+        let augmented_prompt = match &resumed_input {
+            Some((_, prompt)) => prompt.as_str().to_owned(),
+            None => super::format_history_as_prompt(&context.conversation_history, prompt),
+        };
 
         // RM-204: `-` makes `codex exec` read the prompt from stdin, byte-exact
         // (history + recap + message can exceed the Linux 128 KiB
         // single-argument limit). No conversation bytes enter argv, so a
         // prompt starting with '-' can no longer be parsed as a flag either.
+        if let Some(id) = native_call.as_ref().and_then(|call| call.resume_id.as_deref()) {
+            cmd.arg("resume").arg(id);
+        }
         cmd.arg("-");
-
-        // One gate result supplies both CLI and OS working directories.
-        work_root.apply_to_command(&mut cmd);
 
         // stdin carries the prompt and is closed after it (the collector
         // pipes it); an inherited open pipe would stall the run until EOF.
@@ -2011,7 +2081,15 @@ impl AgentRuntime for CodexRuntime {
         // only for trusted projects; DuDuClaw never grants trust.
         refuse_project_trust_override(&cmd, owned_config.as_deref())?;
 
-        execute_codex_command_with_input(&mut cmd, context, Some(augmented_prompt.as_bytes()), Some(&work_root)).await
+        match execute_codex_native_command(&mut cmd, context, Some(augmented_prompt.as_bytes()),
+            Some(&work_root), native_call.as_mut()).await {
+            Err(CodexCallError::MissingSession) if attempt == 0 => {
+                if let Some(call) = &mut native_call { call.discard(); }
+            }
+            result => return result.map_err(|error| error.message()),
+        }
+        }
+        Err("Codex native session could not be restored".into())
     }
 
     async fn is_available(&self) -> bool {
@@ -2049,20 +2127,51 @@ async fn execute_codex_command_with_input(
     input: Option<&[u8]>,
     work_root: Option<&owned_home::CheckedWorkRoot>,
 ) -> Result<RuntimeResponse, String> {
+    cmd.args(["-c", "shell_environment_policy.inherit=\"all\""]);
+    execute_codex_native_command(cmd, context, input, work_root, None).await
+        .map_err(|error| error.message())
+}
+
+enum CodexCallError { MissingSession, Failed(String) }
+
+impl CodexCallError {
+    fn message(self) -> String {
+        match self { Self::MissingSession => "Codex native session missing".into(), Self::Failed(error) => error }
+    }
+}
+
+impl From<String> for CodexCallError {
+    fn from(error: String) -> Self { Self::Failed(error) }
+}
+
+async fn execute_codex_native_command(
+    cmd: &mut tokio::process::Command,
+    context: &RuntimeContext,
+    input: Option<&[u8]>,
+    work_root: Option<&owned_home::CheckedWorkRoot>,
+    mut native: Option<&mut native_resume::Call>,
+) -> Result<RuntimeResponse, CodexCallError> {
     let timeout_secs = crate::runtime_config::call_timeout_secs(context.agent_dir.as_deref());
     let agent = if context.agent_id.is_empty() && crate::runtime_dispatch::in_utility_call() { "system" } else { &context.agent_id };
     let _run_identity = crate::run_identity::issue(&context.home_dir, agent, "codex", timeout_secs)?;
     _run_identity.apply(cmd);
     // Include lists are restrictive; inherit all keeps the existing shell
     // environment and its default KEY/SECRET/TOKEN exclusions intact.
-    cmd.args(["-c", "shell_environment_policy.inherit=\"all\""]);
     let idle = crate::runtime_config::idle_timeout_secs(&context.home_dir, context.agent_dir.as_deref());
     // Codex's native command_execution surface has a fixed display identity;
     // item.name and other model-produced fields can never add tools here.
     crate::thinking::set_step_tools(["shell"]);
-    let output = CODEX_IDLE_TIMEOUT.scope(idle, collect_codex_output_bound(
+    let collect = CODEX_IDLE_TIMEOUT.scope(idle, collect_codex_output_bound(
         cmd, std::time::Duration::from_secs(timeout_secs), input, work_root, Some(_run_identity.spawn_binding()),
-    )).await?;
+    ));
+    let output = match native.as_ref() {
+        Some(call) => native_resume::THREAD_ID.scope(call.thread.clone(), collect).await?,
+        None => collect.await?,
+    };
+    if native.as_ref().and_then(|call| call.resume_id.as_deref())
+        .is_some_and(|id| native_resume::missing_session(&output, id)) {
+        return Err(CodexCallError::MissingSession);
+    }
 
     if let Some(status) = output.status {
         if output.terminal_at.is_none() && !status.success() {
@@ -2072,7 +2181,7 @@ async fn execute_codex_command_with_input(
                 "Codex CLI exited with {}: {}",
                 status,
                 stderr.chars().take(500).collect::<String>()
-            ));
+            ).into());
         }
     }
 
@@ -2082,7 +2191,7 @@ async fn execute_codex_command_with_input(
         content: output.content.clone(),
         input_tokens: output.input_tokens,
         output_tokens: output.output_tokens,
-        cache_read_tokens: 0,
+        cache_read_tokens: output.cache_read_tokens,
         model_used: context.model.clone(),
         runtime_name: "codex".to_string(),
     };
@@ -2102,7 +2211,7 @@ async fn execute_codex_command_with_input(
     if output.status.is_none() && output.terminal_at.is_none() {
         crate::runtime_dispatch::record_discarded_runtime_usage(context, &response).await;
         return Err(crate::work_outcome::WorkOutcome::TimeoutTotal { seconds: timeout_secs,
-            partial: output.completed.last().cloned().unwrap_or_default() }.encode());
+            partial: output.completed.last().cloned().unwrap_or_default() }.encode().into());
     }
 
     // JSONL metadata/reasoning lines are never fallback answers.
@@ -2116,9 +2225,10 @@ async fn execute_codex_command_with_input(
         return Err(format!(
             "Empty response from Codex CLI (exit 0); stderr tail: {}",
             duduclaw_core::truncate_bytes(stderr.trim(), 300)
-        ));
+        ).into());
     }
 
+    if let Some(call) = native.as_mut() { call.complete(&response, &output); }
     Ok(response)
 }
 
@@ -2131,6 +2241,10 @@ mod timeout_usage_tests;
 #[cfg(test)]
 #[path = "codex_process_tests.rs"]
 mod process_tests;
+
+#[cfg(all(test, unix))]
+#[path = "codex/native_resume_tests.rs"]
+mod native_resume_tests;
 
 impl CodexRuntime {
     /// Execute and return chunks. Codex CLI does not support true streaming,

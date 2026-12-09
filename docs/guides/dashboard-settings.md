@@ -1,5 +1,31 @@
 # Dashboard settings map (v1.87.0)
 
+## Native conversation resume (v1.88.0)
+
+The administrator-only employee setting `[runtime] native_resume = true` opts a
+sandboxed Codex employee into native conversation resume. It defaults to `false`.
+The global `[native_sessions] enabled` switch must also be enabled. Full-access
+employees, protected execution, utility calls, explore and team roles do not
+resume. The Codex integration currently enables resume on Unix; Windows permission
+profiles remain unverified and restart with full context.
+
+**Risk notice for the native resume switch:** Native records are encrypted while
+idle, with a key held only in gateway memory. During a call they are decrypted into
+that call's private directory. Other employees or processes running as the same
+operating-system user may be able to read that plaintext while the call runs;
+directory permissions and the Codex profile do not guarantee read isolation.
+Enable this setting only for sandboxed employees when that exposure is acceptable.
+Success, errors, timeout and cancellation seal the updated state and remove the
+call directory. Interrupted or unconfirmed replies are never resumed. A process
+crash can leave plaintext until stale-call cleanup runs.
+
+Resume requires unchanged instructions, model, CLI version, account, working
+directory, permissions and a matching delivered conversation. A mismatch starts a
+new native conversation with full context. A missing native session is retried
+once with full context only if Codex has produced no output. After output starts,
+errors follow the normal failure path. Archives above the 64 MiB limit are skipped.
+Codex usage includes cached input tokens whether or not native resume is enabled.
+
 
 ## Org chart visibility (Enterprise)
 
