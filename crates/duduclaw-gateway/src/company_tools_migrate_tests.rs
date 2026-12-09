@@ -1,0 +1,296 @@
+use super::*;
+use duduclaw_core::company_tools::SourceState;
+
+const AT: &str = "2026-10-01T00:00:00Z";
+const REMOTE_URL: &str = "https://mcp.example.com/private-path-fixture?key=fixture-url-secret";
+
+fn employee(home: &Path, agent: &str, servers: Value, external: &str) {
+    let dir = home.join("agents").join(agent);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".mcp.json"), json!({"mcpServers": servers}).to_string()).unwrap();
+    std::fs::write(dir.join("agent.toml"), external).unwrap();
+}
+
+fn local_definition(command: &str) -> Value {
+    json!({"command": command, "args": ["-y", "example-mcp"],
+        "env": {"TOKEN": "fixture-env-secret"}})
+}
+
+fn legacy_remote(home: &Path, agent: &str, server: &str) -> Value {
+    let secrets = remote_store::RemoteSecrets {
+        url: REMOTE_URL.into(), bearer: Some("fixture-bearer-secret".into()), ..Default::default()
+    };
+    remote_store::upsert(home, remote_store::RemoteServerRecord {
+        agent_id: agent.into(), server: server.into(), auth: remote_store::AuthKind::Bearer,
+        host: "mcp.example.com".into(), status: remote_store::ConnStatus::Connected,
+        created_at: AT.into(), updated_at: AT.into(), access_expires_at: None,
+        has_refresh_token: false, server_stream: false, header_names: vec![],
+        secret_enc: remote_store::seal(home, &secrets).unwrap(),
+    }).unwrap();
+    serde_json::to_value(bridge_def::installed_def(home, agent, server).unwrap()).unwrap()
+}
+
+/// Representative on-disk v1.87 home: per-agent JSON, encrypted remote store,
+/// external mounts, snapshots and unrelated config, with no company registry.
+/// Encryption is generated for this isolated home; no real credentials fixture.
+fn v187_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"),
+        "# Keep this comment\n[integrations]\ngoogle_workspace = false\n[company_tools]\nnew_server_default = 'ask'\n").unwrap();
+    let remote = legacy_remote(home.path(), "sales", "crm");
+    employee(home.path(), "sales", json!({
+        "files": local_definition("npx"), "crm": remote,
+        "duduclaw": {"command":"duduclaw", "args":["mcp-server"]}
+    }), "[[mcp.external]]\nname='erp'\ncommand='erp-mcp'\nenv={TOKEN='secret://local/erp'}\n\
+        [[mcp.external]]\nname='public_api'\nurl='https://api.example.com/mcp'\n");
+    employee(home.path(), "support", json!({"files": local_definition("node")}), "");
+    employee(home.path(), ".ephemeral/temporary", json!({"temporary": local_definition("npx")}), "");
+    snapshot(home.path(), "sales", "files", "2026-10-01T00:00:00Z", "old");
+    // Timestamp ordering must use instants, not the RFC3339 string ordering.
+    snapshot(home.path(), "support", "files", "2026-09-30T23:30:00-02:00", "new");
+    home
+}
+
+fn snapshot(home: &Path, agent: &str, server: &str, at: &str, tool: &str) {
+    let dir = home.join(SNAPSHOT_DIR).join(agent);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{server}.json")), json!({
+        "server":server, "seen_by":"proxy", "observed_at":at,
+        "tools":[{"name":tool,"description":"Fixture tool"}]
+    }).to_string()).unwrap();
+}
+
+fn reader(home: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(company_tools::database_path(home),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+fn assert_legacy(registry: &CompanyTools, server: &str, kind: SourceKind, auth: AuthMode) {
+    let source = registry.source(server).unwrap().unwrap();
+    assert_eq!(source.kind, kind);
+    assert_eq!(source.auth_mode, auth);
+    assert!(source.enabled);
+    assert_eq!(source.default_policy, DefaultPolicy::Legacy);
+    assert_eq!(source.origin, Origin::Migrated);
+    assert_eq!(source.added_by, MIGRATION_ACTOR);
+}
+
+#[test]
+fn migration_registers_existing_stdio_remote_external_as_legacy() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert!(initialized(home.path()).unwrap());
+    let registry = CompanyTools::load(home.path()).unwrap();
+    assert_legacy(&registry, "files", SourceKind::Stdio, AuthMode::Company);
+    assert_legacy(&registry, "crm", SourceKind::Remote, AuthMode::Company);
+    assert_legacy(&registry, "erp", SourceKind::External, AuthMode::Company);
+    assert_legacy(&registry, "public_api", SourceKind::External, AuthMode::None);
+    assert_eq!(registry.state_of("temporary"), SourceState::NotRegistered);
+    assert_eq!(registry.state_of("duduclaw"), SourceState::NotRegistered);
+    let conn = reader(home.path());
+    assert_eq!(conn.query_row("SELECT count(*) FROM tool_assignments", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+    let report: String = conn.query_row("SELECT value FROM meta WHERE key='migration_report'", [], |r| r.get(0)).unwrap();
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["stdio"], 1);
+    assert_eq!(report["remote"], 1);
+    assert_eq!(report["external"], 2);
+    let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(config.contains("# Keep this comment"));
+    let config: toml::Table = config.parse().unwrap();
+    assert_eq!(config_commit::toml_at(&config, "integrations.google_workspace").and_then(toml::Value::as_bool), Some(false));
+}
+
+#[test]
+fn migration_keeps_all_fingerprints_for_same_name() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    let exe = duduclaw_core::resolve_duduclaw_bin();
+    for command in ["npx", "node"] {
+        let fp = fingerprint::of_mcp("files", &local_definition(command), &exe, None).unwrap();
+        assert!(registry.fingerprint_ok("files", &fp));
+    }
+    let conn = reader(home.path());
+    assert_eq!(conn.query_row("SELECT count(*) FROM tool_fingerprints WHERE server='files'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn missing_db_with_marker_does_not_auto_rebuild() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    let mut source = registry.source("files").unwrap().unwrap();
+    source.enabled = false;
+    store::write(home.path(), |w| w.upsert_source(&source)).unwrap();
+    remove_failed_import(home.path()).unwrap();
+    for _ in 0..2 {
+        let status = initialize_on_boot(home.path());
+        assert_eq!(status.registry_state, RegistryState::Missing);
+        assert!(status.admin_error.unwrap().contains("遺失"));
+        assert!(!database_present(home.path()).unwrap());
+        assert!(initialized(home.path()).unwrap());
+        assert!(CompanyTools::load(home.path()).is_err());
+    }
+}
+
+#[test]
+fn migration_failure_leaves_no_db_and_no_marker() {
+    // Corrupt remote records abort before any authority is published.
+    let home = v187_home();
+    std::fs::write(remote_store::store_path(home.path()), "invalid JSON").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(!database_present(home.path()).unwrap());
+    assert!(!initialized(home.path()).unwrap());
+
+    // Failure after the first source was inserted rolls back every table and
+    // schema, then removes only this attempt's empty database.
+    let home = v187_home();
+    let mut import = collect(home.path()).unwrap();
+    import.sources.get_mut("public_api").unwrap().added_at = "invalid".into();
+    assert!(publish_import(home.path(), import, MIGRATION_ACTOR, false).is_err());
+    assert!(!database_present(home.path()).unwrap());
+    assert!(!initialized(home.path()).unwrap());
+
+    // The DB commits, but the config writer cannot navigate a scalar section.
+    let home = v187_home();
+    std::fs::write(home.path().join("config.toml"), "company_tools = 'invalid table'\n").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(!database_present(home.path()).unwrap());
+    assert!(!initialized(home.path()).unwrap());
+}
+
+#[test]
+fn migration_is_idempotent() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    let mut source = registry.source("files").unwrap().unwrap();
+    source.enabled = false;
+    source.default_policy = DefaultPolicy::AskAll;
+    store::write(home.path(), |w| w.upsert_source(&source)).unwrap();
+    let report_before: String = reader(home.path()).query_row(
+        "SELECT value FROM meta WHERE key='migration_report'", [], |r| r.get(0)).unwrap();
+    employee(home.path(), "new_employee", json!({"new_tool":local_definition("npx")}), "");
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(registry.source("files").unwrap().unwrap(), source);
+    assert_eq!(registry.state_of("new_tool"), SourceState::NotRegistered);
+    let report_after: String = reader(home.path()).query_row(
+        "SELECT value FROM meta WHERE key='migration_report'", [], |r| r.get(0)).unwrap();
+    assert_eq!(report_before, report_after);
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    assert_eq!(audit.lines().filter(|line| line.contains("company_tools_migrated")).count(), 1);
+}
+
+#[test]
+fn upgrade_from_v187_home_keeps_every_server_callable() {
+    let home = v187_home();
+    let expected = collect(home.path()).unwrap();
+    let remote_before = std::fs::read(remote_store::store_path(home.path())).unwrap();
+    let agent_before = std::fs::read(home.path().join("agents/sales/.mcp.json")).unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    for (server, fp) in &expected.fingerprints {
+        // This is the P1 authority predicate P3 will compose with the unchanged
+        // action/lane gates. No live server is executed by this fixture test.
+        assert!(matches!(registry.state_for_fingerprint(server, fp),
+            SourceState::Enabled { default_policy: DefaultPolicy::Legacy, .. }), "{server}");
+    }
+    for (server, agent) in &expected.assignments {
+        let count: i64 = reader(home.path()).query_row(
+            "SELECT count(*) FROM tool_assignments WHERE server=?1 AND agent_id=?2",
+            [server, agent], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+    assert_eq!(std::fs::read(remote_store::store_path(home.path())).unwrap(), remote_before);
+    assert_eq!(std::fs::read(home.path().join("agents/sales/.mcp.json")).unwrap(), agent_before);
+    let record = remote_store::get(home.path(), "sales", "crm").unwrap().unwrap();
+    assert_eq!(record.status, remote_store::ConnStatus::Connected);
+    assert_eq!(remote_store::open(home.path(), &record).unwrap().bearer.as_deref(), Some("fixture-bearer-secret"));
+    let tools: String = reader(home.path()).query_row(
+        "SELECT tools_json FROM tool_snapshots WHERE server='files'", [], |r| r.get(0)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&tools).unwrap()[0]["name"], "new");
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    let report: String = reader(home.path()).query_row(
+        "SELECT value FROM meta WHERE key='migration_report'", [], |r| r.get(0)).unwrap();
+    for secret in [REMOTE_URL, "fixture-bearer-secret", "fixture-env-secret", "private-path-fixture"] {
+        assert!(!audit.contains(secret));
+        assert!(!report.contains(secret));
+    }
+}
+
+#[test]
+fn invalid_json_and_direct_url_entries_never_gain_approval() {
+    let home = tempfile::tempdir().unwrap();
+    employee(home.path(), "sales", json!({
+        "direct": {"type":"http", "url":"https://example.com/mcp"},
+        "mixed": {"command":"npx", "url":"https://example.com/mcp"},
+        "valid": local_definition("npx")
+    }), "");
+    let bridge = legacy_remote(home.path(), "broken", "remote_from_broken_json");
+    employee(home.path(), "broken", json!({"remote_from_broken_json":bridge}), "");
+    std::fs::write(home.path().join("agents/broken/.mcp.json"), "invalid JSON").unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    for server in ["direct", "mixed", "remote_from_broken_json"] {
+        assert_eq!(registry.state_of(server), SourceState::NotRegistered);
+    }
+    assert!(registry.source("valid").unwrap().is_some());
+}
+
+#[test]
+fn existing_corrupt_or_unknown_schema_is_never_auto_rebuilt() {
+    for corrupt in [false, true] {
+        let home = v187_home();
+        assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+        if corrupt {
+            std::fs::write(company_tools::database_path(home.path()), "corrupt registry").unwrap();
+        } else {
+            let conn = rusqlite::Connection::open(company_tools::database_path(home.path())).unwrap();
+            conn.execute_batch("PRAGMA user_version=99").unwrap();
+        }
+        let before = std::fs::read(company_tools::database_path(home.path())).unwrap();
+        assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Unreadable);
+        assert_eq!(std::fs::read(company_tools::database_path(home.path())).unwrap(), before);
+        assert!(initialized(home.path()).unwrap());
+    }
+}
+
+#[test]
+fn committed_registry_without_marker_only_repairs_marker() {
+    let home = v187_home();
+    let mut import = collect(home.path()).unwrap();
+    import.sources.get_mut("files").unwrap().enabled = false;
+    store::initialize(home.path(), |w| import.write(w)).unwrap();
+    employee(home.path(), "late", json!({"late":local_definition("npx")}), "");
+    assert!(!initialized(home.path()).unwrap());
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    assert!(initialized(home.path()).unwrap());
+    let registry = CompanyTools::load(home.path()).unwrap();
+    assert_eq!(registry.state_of("files"), SourceState::Disabled);
+    assert_eq!(registry.state_of("late"), SourceState::NotRegistered);
+}
+
+#[test]
+fn rebuild_requires_admin_confirmation_and_preserves_corrupt_database() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    std::fs::write(company_tools::database_path(home.path()), "corrupt registry").unwrap();
+    let admin = UserContext::admin_fallback();
+    let mut member = admin.clone();
+    member.role = UserRole::Employee;
+    assert!(rebuild(home.path(), &member, true).is_err());
+    assert!(rebuild(home.path(), &admin, false).is_err());
+    assert_eq!(std::fs::read_to_string(company_tools::database_path(home.path())).unwrap(), "corrupt registry");
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    assert!(rebuild(home.path(), &admin, true).is_ok());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
+    let db = company_tools::database_path(home.path());
+    let backups: Vec<_> = std::fs::read_dir(db.parent().unwrap()).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("company-tools-recovery-")).collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read_to_string(backups[0].path().join(company_tools::DATABASE)).unwrap(), "corrupt registry");
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    assert!(audit.contains("company_tool_rebuilt"));
+    // A second confirmed request must not reset a healthy registry.
+    assert!(rebuild(home.path(), &admin, true).is_err());
+}

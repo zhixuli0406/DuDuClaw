@@ -197,6 +197,7 @@ pub mod display_bridge;
 pub mod audio_bridge;
 // ── H3g-b: surface a failed /data migration (H3g) to the dashboard ───────
 pub mod migration_alert;
+pub mod company_tools_migrate;
 // ── D4a: network settings (Wi-Fi over iwd D-Bus) — `network.*` RPCs +
 // `/api/first-run/network/*` OOBE pre-auth endpoints ─────────────────────
 pub mod network;

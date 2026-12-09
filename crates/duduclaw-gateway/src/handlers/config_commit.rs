@@ -348,6 +348,21 @@ pub(crate) fn commit_rendered_locked(
 ) -> Result<(), String> {
     commit_rendered_policy(path,expected_hash,render,true,None)
 }
+
+/// Gateway migration only: this is a monotonic marker, never a user setting.
+/// Call after the registry transaction commits. Preserve unrelated settings and
+/// use the same CAS, authority fences and atomic replacement as other writers.
+pub(crate) fn mark_company_tools_initialized(home: &Path) -> Result<(), String> {
+    let path = home.join("config.toml");
+    let current = read_text_or_empty(&path)?;
+    commit_rendered_locked(&path, &content_hash(&current), |current| {
+        let mut table = current.parse::<toml::Table>()
+            .map_err(|_| "無法讀取設定，公司工具清單尚未完成初始化。".to_string())?;
+        table_at_mut(&mut table, &["company_tools"])?
+            .insert("registry_initialized".into(), toml::Value::Boolean(true));
+        render_preserving(current, &table)
+    })
+}
 /// Used by backup restore and CLI import, including final publication validation.
 pub fn refuse_drive_write_text_edit(before: &str, after: &str) -> Result<(), String> {
     let parse = |text: &str| text.parse::<toml::Table>()
