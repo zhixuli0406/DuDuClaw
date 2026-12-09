@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { mockWsClient } from '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { ChannelsPage } from './ChannelsPage';
 import { useConnectionStore } from '@/stores/connection-store';
 import { useSystemStore } from '@/stores/system-store';
+import { useAuthStore } from '@/stores/auth-store';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -189,5 +190,104 @@ describe('ChannelsPage — behavior & access detail dialog', () => {
       'channels.pairing_revoke',
       expect.objectContaining({ subject: 'u-alice' }),
     );
+  });
+});
+
+describe('ChannelsPage — Telegram table display setting', () => {
+  const configSettings = {
+    dm_reply_placement: 'main',
+    mention_only: false,
+    auto_thread: false,
+    allowed_channels: [],
+    allowed_guilds: [],
+    agent_override: '',
+    response_mode: 'auto',
+    thread_archive_minutes: null,
+  };
+
+  function mockRpcs(settings: unknown = configSettings, rawResult?: { content?: string; hash?: string } | null) {
+    useAuthStore.setState({ user: { id: 'admin', email: 'admin@example.com', display_name: 'Admin', role: 'admin', status: 'active' } } as never);
+    let rawConfig = '[channels]\nother_setting = true\n';
+    let hash = 'hash-1';
+    mockWsClient.call.mockImplementation((method: string, params?: Record<string, unknown>) => {
+      if (method === 'channels.status') return Promise.resolve({ channels: [{ name: 'telegram', connected: true, last_connected: null, error: null }] });
+      if (method === 'channels.config_get') return Promise.resolve({ success: true, channel: 'telegram', scope_id: 'global', settings, scopes: [] });
+      if (method === 'channels.access_get') return Promise.resolve({ success: true, channel: 'telegram', settings: { require_pairing: false, allowed_users: [], blocked_users: [], admin_users: [] } });
+      if (method === 'config.raw.get') return Promise.resolve(rawResult === undefined ? { file: 'config', content: rawConfig, hash } : rawResult);
+      if (method === 'config.raw.set') {
+        rawConfig = String(params?.content);
+        hash = 'hash-2';
+        return Promise.resolve({ success: true, hash });
+      }
+      return Promise.resolve(null);
+    });
+    return () => rawConfig;
+  }
+
+  async function openDetailDialog(user: ReturnType<typeof userEvent.setup>) {
+    renderWithProviders(<ChannelsPage />);
+    await screen.findByText('telegram');
+    await user.click(screen.getByRole('button', { name: /more/i }));
+    await user.click(await screen.findByText('Behavior & Access'));
+  }
+
+  it.each([
+    ['missing lists', {}],
+    ['null settings', null],
+    ['invalid list', { ...configSettings, allowed_channels: 'all' }],
+    ['invalid list item', { ...configSettings, allowed_channels: [{}] }],
+  ])('shows a load error without unmounting the page for %s', async (_name, settings) => {
+    const user = userEvent.setup();
+    mockRpcs(settings);
+
+    await openDetailDialog(user);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Failed to load settings');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByText('Channel Management')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('channels.config_set', expect.anything());
+  });
+
+  it.each([null, {}, { content: '[channels]\n' }])('keeps the dialog open and disables table editing for an incomplete raw config: %j', async (rawResult) => {
+    const user = userEvent.setup();
+    mockRpcs(configSettings, rawResult);
+
+    await openDetailDialog(user);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('This setting could not be read safely');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('combobox')).toBeDisabled();
+    expect(screen.getAllByRole('button', { name: 'Save' })[0]).toBeDisabled();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('config.raw.set', expect.anything());
+  });
+
+  it('requires risk acknowledgement before saving native tables through the config commit RPC', async () => {
+    const user = userEvent.setup();
+    const getRawConfig = mockRpcs();
+
+    await openDetailDialog(user);
+    await screen.findByText('Table display');
+    await waitFor(() => expect(screen.getByRole('combobox')).toBeEnabled());
+    expect(mockWsClient.call).toHaveBeenCalledWith('config.raw.get', { file: 'config' });
+
+    await user.click(screen.getByRole('combobox'));
+    await user.click(await screen.findByText('Telegram native tables'));
+    expect(screen.getByText(/A recent Telegram version is required/)).toBeInTheDocument();
+    const saveButton = screen.getAllByRole('button', { name: 'Save' })[0];
+    expect(saveButton).toBeDisabled();
+
+    await user.click(screen.getByRole('checkbox', { name: /I understand the impact/ }));
+    expect(saveButton).toBeEnabled();
+    await user.click(saveButton);
+    await screen.findByText('Saved');
+
+    expect(mockWsClient.call).toHaveBeenCalledWith('config.raw.set', expect.objectContaining({
+      file: 'config',
+      base_hash: 'hash-1',
+      content: expect.stringContaining('telegram_table_format = "rich"'),
+    }));
+    expect(getRawConfig()).toContain('other_setting = true');
+    expect(getRawConfig()).toContain('telegram_table_format = "rich"');
   });
 });
