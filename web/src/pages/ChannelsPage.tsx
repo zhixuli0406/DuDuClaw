@@ -971,6 +971,108 @@ function TagListEditor({
   );
 }
 
+/** Global Telegram table style stored in config.toml through the guarded raw-config commit path. */
+function TelegramTableFormatSettings() {
+  const intl = useIntl();
+  const t = (id: string) => intl.formatMessage({ id });
+  const [format, setFormat] = useState<'list' | 'rich' | 'pre'>('list');
+  const [content, setContent] = useState<string | null>(null);
+  const [baseHash, setBaseHash] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.configRaw.get('config').then((result) => {
+      if (cancelled) return;
+      // Older gateways and partial RPC responses may omit fields. Keep the
+      // editor unavailable unless both the text and CAS token are present.
+      if (typeof result?.content !== 'string' || typeof result.hash !== 'string') {
+        setError(t('channels.telegramTable.unavailable'));
+        return;
+      }
+      const match = result.content.match(/^telegram_table_format\s*=\s*["'](list|rich|pre)["']\s*$/m);
+      setFormat((match?.[1] as 'list' | 'rich' | 'pre' | undefined) ?? 'list');
+      setContent(result.content);
+      setBaseHash(result.hash);
+    }).catch((reason) => {
+      if (!cancelled) setError(formatError(reason));
+    }).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  const save = async () => {
+    if (content === null || baseHash === null || (format === 'rich' && !acknowledged)) return;
+    setSaving(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const channelsHeader = /^\[channels\]\s*$/m;
+      const table = content.match(/^\[channels\]\s*\n([\s\S]*?)(?=^\[|$(?![\s\S]))/m);
+      let nextContent: string;
+      if (table) {
+        const body = table[1];
+        const keyLine = /^telegram_table_format\s*=.*$/m;
+        const nextBody = keyLine.test(body)
+          ? body.replace(keyLine, `telegram_table_format = "${format}"`)
+          : `${body}${body.endsWith('\n') || body.length === 0 ? '' : '\n'}telegram_table_format = "${format}"\n`;
+        nextContent = content.replace(table[0], `[channels]\n${nextBody}`);
+      } else if (channelsHeader.test(content)) {
+        nextContent = content.replace(channelsHeader, `[channels]\ntelegram_table_format = "${format}"`);
+      } else {
+        nextContent = `${content}${content.endsWith('\n') || content.length === 0 ? '' : '\n'}\n[channels]\ntelegram_table_format = "${format}"\n`;
+      }
+      await api.configRaw.set('config', nextContent, baseHash);
+      const fresh = await api.configRaw.get('config');
+      if (typeof fresh?.content !== 'string' || typeof fresh.hash !== 'string') throw new Error(t('channels.telegramTable.unavailable'));
+      setContent(fresh.content);
+      setBaseHash(fresh.hash);
+      setAcknowledged(false);
+      setSaved(true);
+      toast.success(t('channels.detail.saved'));
+    } catch (reason) {
+      setError(formatError(reason));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3 border-b pb-4">
+      <SettingsRow label={t('channels.telegramTable.title')} description={t('channels.telegramTable.help')}>
+        <Select value={format} disabled={loading || Boolean(error)} onValueChange={(value) => { setFormat(value as 'list' | 'rich' | 'pre'); setSaved(false); }}>
+          <SelectTrigger><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="list">{t('channels.telegramTable.list')}</SelectItem>
+            <SelectItem value="rich">{t('channels.telegramTable.rich')}</SelectItem>
+            <SelectItem value="pre">{t('channels.telegramTable.pre')}</SelectItem>
+          </SelectContent>
+        </Select>
+      </SettingsRow>
+      {format === 'rich' && <div className="space-y-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+        <p>{t('channels.telegramTable.risk')}</p>
+        <label className="flex items-start gap-2">
+          <input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
+          <span>{t('channels.telegramTable.acknowledge')}</span>
+        </label>
+      </div>}
+      {loading && <p role="status" className="text-xs text-muted-foreground">{t('common.loading')}</p>}
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      <div className="flex items-center justify-end gap-3">
+        {saved && <span role="status" className="text-xs text-muted-foreground">{t('channels.detail.saved.inline')}</span>}
+        <Button variant="outline" size="sm" onClick={() => void save()} disabled={loading || saving || Boolean(error) || (format === 'rich' && !acknowledged)}>
+          {saving ? t('common.saving') : t('common.save')}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /** 行為 tab (E1) — `channels.config_get`/`channels.config_set`. */
 function ChannelBehaviorTab({ platform, active }: { platform: string; active: boolean }) {
   const role = useAuthStore((state) => state.user?.role);
@@ -987,7 +1089,25 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
     setLoading(true);
     setLoadError(null);
     api.channels.configGet(platform)
-      .then((r) => { if (!cancelled) setSettings(r.settings); })
+      .then((r) => {
+        if (cancelled) return;
+        const next = r?.settings;
+        // Do not render or save partial settings: treating missing allowlists
+        // as empty could overwrite restrictions, and malformed lists crash
+        // TagListEditor during render (outside this promise's catch handler).
+        const isStringList = (value: unknown): value is string[] =>
+          Array.isArray(value) && value.every((item) => typeof item === 'string');
+        if (!next || r.success !== true
+          || !isStringList(next.allowed_channels) || !isStringList(next.allowed_guilds)
+          || typeof next.mention_only !== 'boolean' || typeof next.auto_thread !== 'boolean'
+          || typeof next.agent_override !== 'string'
+          || !['auto', 'embed', 'plain'].includes(next.response_mode)
+          || (next.thread_archive_minutes !== null && typeof next.thread_archive_minutes !== 'string')) {
+          setSettings(null);
+          return;
+        }
+        setSettings(next);
+      })
       .catch((e) => { if (!cancelled) setLoadError(formatError(e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
@@ -1020,7 +1140,7 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
   }
   if (loadError || !settings) {
     return (
-      <div className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+      <div role="alert" className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
         <AlertTriangle className="mt-0.5 size-3 shrink-0" />
         <span>{loadError ?? t('channels.detail.loadFailed')}</span>
       </div>
@@ -1037,6 +1157,7 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
     <div className="space-y-5">
       <SettingsSection>
         <SettingsCard>
+          {platform === 'telegram' && role === 'admin' && <TelegramTableFormatSettings />}
           {platform === 'googlechat' && (
             <SettingsRow label={t('channels.detail.behavior.dmReplyPlacement')} description={t('channels.detail.behavior.dmReplyPlacement.help')}>
               <Select value={settings.dm_reply_placement ?? 'main'} onValueChange={(v) => update('dm_reply_placement', v as 'main' | 'thread')}>
@@ -1197,7 +1318,7 @@ function ChannelAccessTab({ platform, active }: { platform: string; active: bool
   const loadPairing = useCallback(() => {
     setPairingLoading(true);
     api.channels.pairingList()
-      .then((r) => setApproved(r.approved ?? []))
+      .then((r) => setApproved(Array.isArray(r?.approved) ? r.approved : []))
       .catch((e) => toast.error(formatError(e)))
       .finally(() => setPairingLoading(false));
   }, []);

@@ -1523,7 +1523,23 @@ impl MethodHandler {
         match kind {
             RawFile::Config => {
                 for s in CONFIG_BOOT_SECTIONS {
-                    if has(s) {
+                    // Telegram table formatting is read from config.toml at
+                    // send time, so this one key does not require a restart.
+                    let telegram_table_format_only = if *s == "channels" && has("channels") {
+                        key_changed(before, after, "channels.telegram_table_format")
+                            && before.get("channels").and_then(toml::Value::as_table)
+                                .zip(after.get("channels").and_then(toml::Value::as_table))
+                                .is_some_and(|(b, a)| {
+                                    let mut b = b.clone();
+                                    let mut a = a.clone();
+                                    b.remove("telegram_table_format");
+                                    a.remove("telegram_table_format");
+                                    b == a
+                                })
+                    } else {
+                        false
+                    };
+                    if has(s) && !telegram_table_format_only {
                         restart.push((*s).to_string());
                     }
                 }

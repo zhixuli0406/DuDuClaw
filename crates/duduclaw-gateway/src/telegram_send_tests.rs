@@ -430,3 +430,45 @@ async fn partial_visitor_delivery_sets_flag_without_incomplete_notice() {
     assert_eq!(result.unwrap_err().delivered_chunks, 1);
     assert_eq!(provider.requests().len(), 2);
 }
+
+#[tokio::test]
+async fn rich_sent_when_table() { crate::telegram_rich::tests::check_rich_sent_when_table(true).await; }
+
+#[tokio::test]
+async fn rejected_falls_back_to_list() { crate::telegram_rich::tests::check_rejected_falls_back_to_list(true).await; }
+
+#[tokio::test]
+async fn no_table_uses_html() { crate::telegram_rich::tests::check_no_table_uses_html(true).await; }
+
+#[tokio::test]
+async fn thread_and_reply_preserved() { crate::telegram_rich::tests::check_thread_and_reply_preserved(true).await; }
+
+#[tokio::test]
+async fn group_buffer_records_source() { crate::telegram_rich::tests::check_group_buffer_records_source(true).await; }
+
+#[tokio::test]
+async fn cron_rich_preserves_literal_prefix_and_thread() {
+    for rejected in [false, true] {
+        let provider = TestChannelProvider::start().await;
+        if rejected { provider.enqueue_response("sendRichMessage", json!({"__status":400,"ok":false})); }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[channels]\ntelegram_table_format = 'rich'\n").unwrap();
+        let source = "| Name | Value |\n| --- | --- |\n| 貓 | 42 |";
+        let client = reqwest::Client::new();
+        let base = crate::telegram::telegram_poll_api_base(&provider.token);
+        send_cron_in_thread(&client, &base, "-123", source, "daily_report", "cron-rich", home.path(), Some(12)).await.unwrap();
+        let requests = provider.requests();
+        assert_eq!(requests.len(), if rejected {2} else {1});
+        assert!(requests[0].path.ends_with("/sendRichMessage"));
+        let markdown = requests[0].body["rich_message"]["markdown"].as_str().unwrap();
+        assert!(markdown.ends_with(source));
+        assert!(markdown.contains("daily\\_report"));
+        assert!(markdown.contains("\n\n| Name"));
+        for request in &requests { assert_eq!(request.body["message_thread_id"], 12); }
+        if rejected {
+            let html = requests[1].body["text"].as_str().unwrap();
+            assert!(html.starts_with("⏰ [daily_report] "));
+            assert!(html.contains("<b>Name: 貓</b>"));
+        }
+    }
+}

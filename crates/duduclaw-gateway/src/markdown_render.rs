@@ -5,7 +5,7 @@
 //!
 //! | Platform    | Bold        | Code block         | Table             | Headers   |
 //! |-------------|-------------|--------------------|-------------------|-----------|
-//! | Telegram    | HTML `<b>`  | `<pre><code>`      | none → `<pre>`    | none → `<b>` |
+//! | Telegram    | HTML `<b>`  | `<pre><code>`      | key-value / `<pre>` / rich | none → `<b>` |
 //! | Discord     | `**x**`     | native fence       | none → fence      | native `#` |
 //! | Slack       | markdown block (native) or mrkdwn `*x*` | native | native (markdown block) | bold |
 //! | WhatsApp    | `*x*`       | ``` fence          | none → fence      | none → `*x*` |
@@ -298,6 +298,54 @@ fn truncate_display(s: &str, max_cells: usize) -> String {
 /// Max display cells per table column (monospace rendering).
 const TABLE_COL_CAP: usize = 28;
 
+/// Company-wide Telegram table presentation. Rich delivery falls back to List HTML.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TableStyle {
+    #[default]
+    List,
+    Rich,
+    Pre,
+}
+
+/// The `rich_message` payload for sendRichMessage; transport belongs to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TelegramRichPlan<'a> {
+    pub markdown: &'a str,
+}
+
+/// Plan a whole rich message only when it contains a table and fits the limits.
+/// Source length is a conservative bound on rendered UTF-8 character count.
+/// Block counts include the table container, header and each data row; for other
+/// blocks each nonempty source line is counted to cover lists within paragraphs.
+/// This is a preflight estimate, not Telegram's Markdown parser. API rejection
+/// must still fall back to List at the transport layer.
+/// Limits: https://core.telegram.org/bots/api#rich-message-limits (2026-12-09).
+pub fn telegram_rich_plan(text: &str) -> Option<TelegramRichPlan<'_>> {
+    if text.chars().count() > 32_768 {
+        return None;
+    }
+    let mut has_table = false;
+    let mut block_count = 0usize;
+    for block in parse_markdown_blocks(text) {
+        block_count += match block {
+            MdBlock::Table { headers, rows } => {
+                has_table = true;
+                if headers.len() > 20 || rows.iter().any(|row| row.len() > 20) {
+                    return None;
+                }
+                rows.len() + 2
+            }
+            MdBlock::Paragraph(p) => p.lines().filter(|line| !line.trim().is_empty()).count(),
+            MdBlock::Quote(q) => 1 + q.lines().count(),
+            _ => 1,
+        };
+        if block_count > 500 {
+            return None;
+        }
+    }
+    has_table.then_some(TelegramRichPlan { markdown: text })
+}
+
 /// Render a table as aligned monospace text (for code-block contexts:
 /// Telegram `<pre>`, Discord/WhatsApp ``` fences).
 pub fn render_table_monospace(headers: &[String], rows: &[Vec<String>]) -> String {
@@ -386,6 +434,40 @@ pub fn render_table_kv(headers: &[String], rows: &[Vec<String>]) -> String {
         out = headers.join(" / ");
     }
     out
+}
+
+/// Render complete cell values as HTML-escaped vertical records.
+pub fn render_table_kv_html(headers: &[String], rows: &[Vec<String>]) -> String {
+    if rows.is_empty() {
+        return escape_html(&headers.join(" / "));
+    }
+    let mut records = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let title = row.first().map(String::as_str).unwrap_or("");
+        let key = headers.first().map(String::as_str).unwrap_or("");
+        let title = if title.is_empty() {
+            format!("#{}", index + 1)
+        } else if key.is_empty() {
+            title.to_string()
+        } else {
+            format!("{key}: {title}")
+        };
+        let mut record = format!("<b>{}</b>", escape_html(&title));
+        for (column, value) in row.iter().enumerate().skip(1) {
+            if value.trim().is_empty() {
+                continue;
+            }
+            record.push('\n');
+            let key = headers.get(column).map(String::as_str).unwrap_or("");
+            if !key.is_empty() {
+                record.push_str(&escape_html(key));
+                record.push('：');
+            }
+            record.push_str(&escape_html(value));
+        }
+        records.push(record);
+    }
+    records.join("\n\n")
 }
 
 // ── Inline conversion ──────────────────────────────────────────
@@ -616,6 +698,12 @@ fn prettify_bullets(line: &str) -> String {
 /// Uses only entities in the Bot API HTML subset: `<b> <i> <s> <code>
 /// <pre> <a> <blockquote>`; everything else is escaped text.
 pub fn to_telegram_html(text: &str) -> String {
+    to_telegram_html_with(text, TableStyle::Pre)
+}
+
+/// Render Telegram HTML with an explicit table style. Rich uses List here so
+/// callers have a safe fallback when rich planning or delivery is rejected.
+pub fn to_telegram_html_with(text: &str, table_style: TableStyle) -> String {
     let blocks = parse_markdown_blocks(text);
     let mut parts: Vec<String> = Vec::new();
     for block in blocks {
@@ -646,10 +734,13 @@ pub fn to_telegram_html(text: &str) -> String {
                 }
             }
             MdBlock::Table { headers, rows } => {
-                parts.push(format!(
-                    "<pre>{}</pre>",
-                    escape_html(&render_table_monospace(&headers, &rows))
-                ));
+                parts.push(match table_style {
+                    TableStyle::Pre => format!(
+                        "<pre>{}</pre>",
+                        escape_html(&render_table_monospace(&headers, &rows))
+                    ),
+                    TableStyle::List | TableStyle::Rich => render_table_kv_html(&headers, &rows),
+                });
             }
             MdBlock::Quote(q) => {
                 // Expandable blockquote for long quotes keeps messages compact.
@@ -888,6 +979,76 @@ pub fn to_teams_markdown(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_list_no_truncation() {
+        let value = "完整的繁體中文表格內容😀".repeat(10);
+        let input = format!("| 名稱 | 說明 |\n| --- | --- |\n| 第一筆 | {value} |\n| 第二筆 | 保留 |\n");
+        let html = to_telegram_html_with(&input, TableStyle::List);
+        assert_eq!(html, format!("<b>名稱: 第一筆</b>\n說明：{value}\n\n<b>名稱: 第二筆</b>\n說明：保留"));
+        assert_eq!(to_telegram_html_with(&input, TableStyle::Rich), html);
+    }
+
+    #[test]
+    fn list_escapes_html() {
+        let html = to_telegram_html_with(
+            "| <名稱> | A&B |\n| --- | --- |\n| <script>& | </b><i>攻擊</i> |",
+            TableStyle::List,
+        );
+        assert_eq!(html, "<b>&lt;名稱&gt;: &lt;script&gt;&amp;</b>\nA&amp;B：&lt;/b&gt;&lt;i&gt;攻擊&lt;/i&gt;");
+        assert_eq!(render_table_kv_html(&["<&>".into()], &[]), "&lt;&amp;&gt;");
+        assert_eq!(render_table_kv_html(&[], &[vec![String::new(), "<&>".into()]]), "<b>#1</b>\n&lt;&amp;&gt;");
+    }
+
+    fn rich_table(columns: usize) -> String {
+        format!("|{}|\n|{}|\n|{}|", vec!["欄"; columns].join("|"),
+            vec!["---"; columns].join("|"), vec!["值"; columns].join("|"))
+    }
+
+    #[test]
+    fn rich_plan_rejects_21_columns() {
+        assert!(telegram_rich_plan(&rich_table(20)).is_some());
+        assert!(telegram_rich_plan(&rich_table(21)).is_none());
+        let ragged = format!("{}\n|{}|", rich_table(2), vec!["值"; 21].join("|"));
+        assert!(telegram_rich_plan(&ragged).is_none());
+    }
+
+    #[test]
+    fn rich_plan_rejects_oversize() {
+        let table = rich_table(2);
+        let prefix = format!("{table}\n\n");
+        let at_limit = format!("{prefix}{}", "字".repeat(32_768 - prefix.chars().count()));
+        assert!(telegram_rich_plan(&at_limit).is_some());
+        assert!(telegram_rich_plan(&format!("{at_limit}😀")).is_none());
+        // Table container + header + 498 rows = 500 blocks.
+        let at_block_limit = format!("| A | B |\n| --- | --- |\n{}", "| 1 | 2 |\n".repeat(498));
+        assert!(telegram_rich_plan(&at_block_limit).is_some());
+        assert!(telegram_rich_plan(&format!("{at_block_limit}| 3 | 4 |\n")).is_none());
+        assert!(telegram_rich_plan(&format!("{at_block_limit}\nparagraph")).is_none());
+        let lists = format!("{table}\n\n{}", "- item\n".repeat(500));
+        assert!(telegram_rich_plan(&lists).is_none());
+    }
+
+    #[test]
+    fn rich_plan_preserves_source_and_requires_table() {
+        let source = format!("# 標題\n\n{}\n\n**結尾** & <text>", rich_table(2));
+        let plan = telegram_rich_plan(&source).unwrap();
+        assert_eq!(plan.markdown, source);
+        assert_eq!(serde_json::to_value(plan).unwrap(), serde_json::json!({"markdown": source}));
+        for input in ["", "plain text", "```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```"] {
+            assert!(telegram_rich_plan(input).is_none());
+        }
+    }
+
+    #[test]
+    fn pre_unchanged() {
+        let source = "| A | B |\n| --- | --- |\n| first | 123456789012345678901234567890 |";
+        let expected = format!("<pre>A     | B\n{}-+-{}\nfirst | 123456789012345678901234567…</pre>",
+            "-".repeat(5), "-".repeat(28));
+        assert_eq!(to_telegram_html_with(source, TableStyle::Pre), expected);
+        assert_eq!(to_telegram_html(source), expected);
+        assert_eq!(to_telegram_html_with(SAMPLE, TableStyle::Pre), to_telegram_html(SAMPLE));
+    }
 
     #[test]
     fn telegram_fence_language_rejects_attribute_injection() {
