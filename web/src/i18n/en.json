@@ -13549,5 +13549,13 @@
   "redaction.leakTest.residuals_absent": "No remaining rule matches",
   "redaction.leakTest.reply_restored": "Reply restored",
   "redaction.leakTest.yes": "Yes",
-  "redaction.leakTest.no": "No"
+  "redaction.leakTest.no": "No",
+  "outage.banner.quota": "AI service usage limit reached (since {since}). Members are currently unable to receive replies.",
+  "outage.banner.auth": "AI service sign-in is no longer valid (since {since}). Members are currently unable to receive replies.",
+  "outage.metadata": "Provider: {vendor}. Affected AI employees: {count}. Next retry: {retry}.",
+  "outage.unknown": "unknown",
+  "outage.accounts": "Go to AI accounts",
+  "outage.activity.quota": "AI service usage limit reached",
+  "outage.activity.auth": "AI service sign-in is no longer valid",
+  "outage.activity.recovered": "AI service has recovered"
 }

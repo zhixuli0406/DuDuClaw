@@ -2,6 +2,7 @@ import { cn } from '@/lib/utils';
 import { ProductPolicyNotice } from '@/components/ProductPolicyNotice';
 import { Suspense, useEffect } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router';
+import { OutageBanner } from './OutageBanner';
 import { AppSidebar } from './AppSidebar';
 import { RouteErrorBoundary } from './RouteErrorBoundary';
 import { useAuthStore } from '@/stores/auth-store';
@@ -160,6 +161,7 @@ function AppShell() {
 
         <div className={cn('flex min-h-0 flex-1 flex-col', isInbox ? 'overflow-hidden' : 'overflow-y-auto')}>
           <div className="empty:hidden [&>*+*]:mt-2 [&:not(:empty)]:px-4 [&:not(:empty)]:pt-3 md:[&:not(:empty)]:px-6">
+            <OutageBanner />
             <ProductPolicyNotice />
             <IsolationReadinessBanner />
             <SoftLimitBanner />

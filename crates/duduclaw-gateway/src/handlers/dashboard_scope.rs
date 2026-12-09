@@ -64,6 +64,9 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if MANAGER_METHODS.contains(&method) {
         return Some(UserRole::Manager);
     }
+    if method == "system.outage_status" {
+        return Some(UserRole::Admin);
+    }
     let namespace = method.split('.').next().unwrap_or("");
     // Isolation connector lifecycle: Admin, plus step-up in its handler.
     if method.strip_prefix("isolation.").is_some_and(|rest| rest.starts_with("connector_")) {

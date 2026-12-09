@@ -13549,5 +13549,13 @@
   "redaction.leakTest.residuals_absent": "ルールに一致する残存値なし",
   "redaction.leakTest.reply_restored": "返信を復元済み",
   "redaction.leakTest.yes": "はい",
-  "redaction.leakTest.no": "いいえ"
+  "redaction.leakTest.no": "いいえ",
+  "outage.banner.quota": "AI サービスの利用上限に達しました（{since} から）。現在、メンバーへの返信ができません。",
+  "outage.banner.auth": "AI サービスのログインが無効になりました（{since} から）。現在、メンバーへの返信ができません。",
+  "outage.metadata": "サービス：{vendor}。影響を受ける AI 従業員：{count}。次回の再試行：{retry}。",
+  "outage.unknown": "不明",
+  "outage.accounts": "AI アカウントページへ",
+  "outage.activity.quota": "AI サービスの利用上限に達しました",
+  "outage.activity.auth": "AI サービスのログインが無効になりました",
+  "outage.activity.recovered": "AI サービスが復旧しました"
 }
