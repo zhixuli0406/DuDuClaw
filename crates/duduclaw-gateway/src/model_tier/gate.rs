@@ -218,9 +218,9 @@ pub fn require(home: &Path, agent_id: Option<&str>, model: &str, site: TierSite)
     subjects.extend(crate::autonomous_runtime::model_subjects(home).map_err(|_| TierRefusal::CapsUnreadable)?);
     subjects.sort();
     subjects.dedup();
-    for parent in subjects {
+    for parent in &subjects {
         if Some(parent.as_str()) != agent_id {
-            permit.parents.push(check(Some(&parent))?);
+            permit.parents.push(check(Some(parent))?);
         }
     }
     Ok(permit)
