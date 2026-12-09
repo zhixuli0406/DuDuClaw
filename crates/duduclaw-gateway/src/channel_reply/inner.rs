@@ -1348,6 +1348,9 @@ async fn build_reply_with_session_inner_impl(
         Ok(snapshot) => {
             let (summary, history) = crate::session_summarizer::session_history(
                 session_id, &snapshot.messages, &snapshot.rolling_summary, snapshot.summarized_through_turn);
+            let thread = super::history::thread_history(&ctx.home_dir, session_mgr,
+                session_id, &agent_id, user_id, &snapshot, &history).await;
+            let history = thread.history.unwrap_or(history);
             (snapshot.compression_summary, summary, history)
         }
         Err(e) => {

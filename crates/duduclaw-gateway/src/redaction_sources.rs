@@ -219,6 +219,18 @@ pub fn redact_outbound_notice(
     }
 }
 
+/// Re-key foreign context into the asking session's vault before prompt
+/// encoding. Poisoned state never falls back to restored plaintext.
+pub(crate) fn redact_thread_turn(state: &RedactionState, agent: &str,
+    source_session: &str, target_session: &str, text: &str) -> String {
+    let manager = match state.manager() {
+        Ok(manager) => manager,
+        Err(_) => return OUTBOUND_NOTICE_WITHHELD.to_owned(),
+    };
+    let restored = restore_for_user(manager, agent, Some(source_session), text.to_owned());
+    redact_outbound_notice(state, agent, target_session, agent, &restored)
+}
+
 /// Restore tokens in text bound for the end user's channel (owner caller).
 /// Errors return the text unchanged (tokens stay opaque, which is safe).
 pub fn restore_for_user(
@@ -362,6 +374,20 @@ mod tests {
         assert_eq!(notice["agent_id"], "agnes");
         assert_eq!(notice["session_id"], "telegram:1");
         assert_eq!(notice["source_detail"], "sender");
+    }
+
+    #[test]
+    fn foreign_turn_redaction_restores_in_target_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manager(tmp.path(), "", "");
+        let source = redact_text(Some(&m), "sales", Some("telegram:123"), EMAIL_TEXT, &Source::CronContext).unwrap();
+        let state = RedactionState::Active(m.clone());
+        let target = redact_thread_turn(&state, "sales", "telegram:123", "webchat:thread", &source);
+        assert!(!target.contains("alice@example.com"));
+        assert!(target.contains(duduclaw_redaction::token::TOKEN_PREFIX));
+        assert_eq!(restore_for_user(Some(&m), "sales", Some("webchat:thread"), target), EMAIL_TEXT);
+        assert_eq!(redact_thread_turn(&RedactionState::Poisoned, "sales", "source", "target", EMAIL_TEXT),
+            OUTBOUND_NOTICE_WITHHELD);
     }
 
     #[test]
