@@ -5,6 +5,8 @@ pub(crate) mod state;
 pub(crate) mod store;
 pub(crate) mod chat;
 mod backend;
+pub(crate) mod schedule;
+pub(crate) mod background;
 
 /// Explicit goal-run provenance, installed only by the gateway's goal driver.
 /// Accounting attribution and system sender names never establish this scope.

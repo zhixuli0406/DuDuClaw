@@ -139,13 +139,14 @@ impl Store {
             ask_id TEXT PRIMARY KEY, generation TEXT NOT NULL);
             CREATE TRIGGER IF NOT EXISTS owner_ask_chat_delete AFTER DELETE ON owner_asks
             BEGIN DELETE FROM owner_ask_chat WHERE ask_id=OLD.id; END;").map_err(sql_error)?;
+        super::schedule::migrate(&tx)?;
         tx.commit().map_err(sql_error)?;
         let store = Self { home: home.into() };
         store.connection()?;
         Ok(store)
     }
 
-    fn connection(&self) -> Result<Connection> {
+    pub(super) fn connection(&self) -> Result<Connection> {
         let path = sqlite::database_path(&self.home, DATABASE);
         let conn = sqlite::open_existing(path.parent().ok_or("invalid owner ask path")?, DATABASE, Access::ReadWrite)?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql_error)?;
@@ -169,6 +170,14 @@ impl Store {
         let store = Self { home: home.into() };
         store.connection()?;
         Ok(store)
+    }
+
+    pub fn source_questions(&self, kind: &str) -> Result<Vec<Ask>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM owner_asks
+            WHERE kind=?1 AND state!='cancelled' ORDER BY asked_at,id")).map_err(sql_error)?;
+        let rows = stmt.query_map([kind], row).map_err(sql_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)
     }
 
     pub fn chat_generation(&self, id: &str) -> Result<Option<String>> {
@@ -324,6 +333,16 @@ impl Store {
     pub fn cancel(&self, id: &str, now: DateTime<Utc>) -> Result<Option<Ask>> {
         self.resolve(id, now, |ask| {
             if !ask.state.answerable() { return Ok(false); }
+            ask.state = State::Cancelled;
+            Ok(true)
+        })
+    }
+
+    /// Work cancellation may race an answer; resolved data must not resurrect
+    /// a stopped/deleted source. Aggregate answer counts remain historical.
+    pub(crate) fn cancel_work(&self, id: &str, now: DateTime<Utc>) -> Result<Option<Ask>> {
+        self.resolve(id, now, |ask| {
+            if ask.kind == "chat" || ask.state == State::Cancelled { return Ok(false); }
             ask.state = State::Cancelled;
             Ok(true)
         })

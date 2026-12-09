@@ -149,9 +149,14 @@ impl MethodHandler {
                     CardKind::OwnerAsk => {
                         if fresh.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession { continue; }
                         let Some(rc) = self.reply_ctx.read().await.clone() else { continue; };
-                        let Ok(ask) = crate::owner_ask::chat::webchat_question(&self.home_dir,
-                            &rc.session_manager, &card.id, &fresh.user_id).await else { continue; };
-                        if ask.session_id.as_deref() != Some(session) { continue; }
+                        let Ok(store) = crate::owner_ask::store::Store::existing(&self.home_dir) else { continue; };
+                        let Ok(Some(ask)) = store.get(&card.id) else { continue; };
+                        if ask.kind == "chat" {
+                            if crate::owner_ask::chat::webchat_question(&self.home_dir,
+                                &rc.session_manager, &card.id, &fresh.user_id).await.is_err()
+                                || ask.session_id.as_deref() != Some(session) { continue; }
+                        } else if crate::owner_ask::background::question_in_session(&self.home_dir,
+                            &ask, session, &fresh.user_id).is_err() { continue; }
                         let Some(at) = chrono::DateTime::from_timestamp_millis(ask.asked_at) else { continue; };
                         at.to_rfc3339()
                     }

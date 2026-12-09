@@ -190,3 +190,19 @@ async fn tools_blocked_after_ask_in_same_turn() {
         }
     }).await;
 }
+
+#[tokio::test]
+async fn goal_ask_alias_forwards_without_legacy_goal_capability() {
+    use crate::mcp::ask_owner::tests::{serve, register_turn, in_turn};
+    let (home, _) = fixture("dudu", true, "in_progress").await;
+    let server = serve(home.path(), "dudu").await;
+    let turn = format!("alias-{}", uuid::Uuid::new_v4().simple());
+    let _turn = register_turn("dudu", &turn, true).await;
+    in_turn(home.path(), "dudu", &turn, None, async {
+        assert!(crate::mcp::goal_ask::allowed(home.path(), "dudu").await);
+        let result = crate::mcp::goal_ask::handle(&json!({"question":"格式？", "options":["文字", "表格"]}),
+            home.path(), crate::mcp::RecordActor::Agent("dudu")).await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(server.backend.asks.lock().unwrap().len(), 1);
+    }).await;
+}

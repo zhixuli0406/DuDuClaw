@@ -687,7 +687,8 @@ fn pending_question_text(task: &TaskRow) -> Option<String> {
     let question: crate::task_store::PendingQuestion = serde_json::from_str(task.pending_question_json.as_deref()?).ok()?;
     let mut text = duduclaw_core::truncate_chars(&question.question, 1000);
     for (index, option) in question.options.iter().take(5).enumerate() {
-        text.push_str(&format!("\n{}. {}", index + 1, duduclaw_core::truncate_chars(option, 60)));
+        text.push_str(&format!("\n{}. {}{}", index + 1, duduclaw_core::truncate_chars(option, 60),
+            if question.default_index == Some(index) { "（預設）" } else { "" }));
     }
     Some(text)
 }

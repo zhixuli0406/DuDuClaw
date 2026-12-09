@@ -16,6 +16,20 @@ impl MethodHandler {
         let rc = self.reply_ctx.read().await.clone().ok_or(chat::REFUSED)?;
         let db = self.user_db.read().await.clone().ok_or(chat::REFUSED)?;
         let id = params.get("id").and_then(Value::as_str).ok_or(chat::REFUSED)?;
+        let stored = crate::owner_ask::store::Store::existing(&self.home_dir)?.get(id)?.ok_or(chat::REFUSED)?;
+        if stored.kind != "chat" {
+            crate::owner_ask::background::authorize(&self.home_dir, &stored, &ctx.user_id)?;
+            if method == "owner_asks.get" {
+                return Ok(json!({"id":stored.id,"agent_id":stored.agent_id,"kind":stored.kind,
+                    "ref_id":stored.ref_id,"question":stored.question,"options":stored.options,
+                    "default_index":stored.default_index,"expires_at":stored.expires_at,
+                    "state":stored.state,"picked_index":stored.picked_index,"free_text":stored.free_text}));
+            }
+            let request: AnswerRequest = serde_json::from_value(params).map_err(|_| chat::REFUSED)?;
+            crate::owner_ask::background::answer(&self.home_dir, &stored.id, &ctx.user_id,
+                "dashboard", request.answer()?, None).await?;
+            return Ok(json!({"id":stored.id,"accepted":true,"resume_pending":true}));
+        }
         let ask = chat::webchat_question(&self.home_dir, &rc.session_manager, id, &ctx.user_id).await?;
         let generation = db.acl_generation().map_err(|_| chat::REFUSED)?;
         let policy = crate::webchat::access::authorize_resume_target(&rc, db.clone(), &ctx.user_id, &ask.agent_id)

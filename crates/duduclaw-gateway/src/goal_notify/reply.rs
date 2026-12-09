@@ -187,6 +187,13 @@ pub(crate) async fn answer_press(home: &Path, channel: &str, principal: &str,
         };
         let index: usize = index.parse().map_err(|_| REFUSED)?;
         let option = question.options.get(index).ok_or(REFUSED)?;
+        if let Some(id) = question.owner_ask_id.as_deref() {
+            let db = crate::decision_notify::open_user_db_read_only(home)?.ok_or(REFUSED)?;
+            let user = crate::googlechat_identity::verified_user_id(home, &db, channel, principal)?.ok_or(REFUSED)?;
+            crate::owner_ask::background::answer(home, id, &user, channel,
+                crate::owner_ask::state::Answer::Option(index), Some(&row.revision)).await?;
+            return Ok("已收到回答，等待下一輪執行".into());
+        }
         answer(home, &row, channel, principal, option).await
     }.await)
 }
@@ -194,7 +201,7 @@ pub(crate) async fn answer_press(home: &Path, channel: &str, principal: &str,
 fn question(task: &TaskRow) -> Result<crate::task_store::PendingQuestion, String> {
     let question: crate::task_store::PendingQuestion = serde_json::from_str(
         task.pending_question_json.as_deref().ok_or(REFUSED)?).map_err(|_| REFUSED)?;
-    if question.expires_at <= chrono::Utc::now() || question.options.len() > 5 { return Err(REFUSED.into()); }
+    if (question.owner_ask_id.is_none() && question.expires_at <= chrono::Utc::now()) || question.options.len() > 5 { return Err(REFUSED.into()); }
     Ok(question)
 }
 

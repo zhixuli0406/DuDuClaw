@@ -21,15 +21,33 @@ impl Backend for DurableBackend {
         let home = self.home.clone();
         let store = self.store.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            let ask = tokio::task::spawn_blocking(move || {
                 let now = Utc::now();
                 let deadline = admitted(&home, &context, now).map_err(|_| ())?;
                 let ask = if context.kind == Kind::Chat {
                     let generation = super::chat::source_generation(&home, &context).map_err(|_| ())?;
                     store.create_chat(&context, &arguments, &generation, now)
                 } else { store.create(&context, &arguments, deadline, now) };
-                ask.map(|ask| ask.id).map_err(|_| ())
-            }).await.map_err(|_| ())?
+                let ask = ask.map_err(|_| ())?;
+                if context.kind == Kind::Schedule {
+                    if super::schedule::bind(&home, &ask).is_err() {
+                        let _ = store.cancel(&ask.id, now);
+                        return Err(());
+                    }
+                }
+                Ok(ask)
+            }).await.map_err(|_| ())??;
+            if ask.kind == "goal" {
+                let result = match crate::task_store::TaskStore::open(&self.home) {
+                    Ok(tasks) => tasks.bind_owner_ask(&ask).await,
+                    Err(error) => Err(error),
+                };
+                if result.is_err() {
+                    let _ = self.store.cancel(&ask.id, Utc::now());
+                    return Err(());
+                }
+            }
+            Ok(ask.id)
         })
     }
 }
@@ -96,7 +114,9 @@ fn admitted(home: &Path, context: &ResolvedTurn, now: DateTime<Utc>) -> Result<O
                 }
                 _ => false,
             };
-            if !allowed { return Err("owner ask schedule no longer eligible".into()); }
+            if !allowed || !super::schedule::accepts(home, context)? {
+                return Err("owner ask schedule no longer eligible".into());
+            }
             Ok(None)
         }
     }
