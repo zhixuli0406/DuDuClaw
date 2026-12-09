@@ -55,6 +55,16 @@ pub struct JournalOrgEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReplaceJournal {
     pub slug: String,
+    /// A fresh creation has no previous version to restore.
+    #[serde(default)]
+    pub fresh_creation: bool,
+    #[serde(default)]
+    pub team_creation: bool,
+    #[serde(default)]
+    pub creation_finished: bool,
+    /// Binding intents are durable before users.db is changed.
+    #[serde(default)]
+    pub user_bindings: Vec<(String, String)>,
     /// The installer's process id.
     pub pid: u32,
     pub started_at: String,
@@ -93,6 +103,69 @@ impl ReplaceJournal {
             backup: rel(home, backup),
             ..Default::default()
         }
+    }
+
+    /// Start an application-level creation transaction. Callers hold seat
+    /// admission until commit/rollback, including all user binding mutations.
+    pub fn creation(home: &Path, slug: &str) -> std::io::Result<Self> {
+        let backup = experts_dir(home).join(REPLACED_DIR)
+            .join(format!("creation-{}", uuid::Uuid::new_v4()));
+        let mut journal = Self::new(home, slug, &backup);
+        journal.fresh_creation = true;
+        journal.save(home)?;
+        Ok(journal)
+    }
+
+    /// Only journal absent artifacts: never adopt somebody else's employee,
+    /// skill, channel configuration or schedule as part of this transaction.
+    pub fn record_new_path(&mut self, home: &Path, path: &Path) -> std::io::Result<()> {
+        let relative = path.strip_prefix(home).map_err(std::io::Error::other)?;
+        if relative.as_os_str().is_empty()
+            || !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+            return Err(std::io::Error::other("invalid creation path"));
+        }
+        let r = rel(home, path);
+        if self.written_paths.contains(&r) { return Ok(()); }
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            _ => return Err(std::io::Error::other("creation artifact already exists or is unreadable")),
+        }
+        self.note_path(home, path);
+        self.save(home)
+    }
+
+    pub fn record_new_agent(&mut self, home: &Path, id: &str) -> std::io::Result<()> {
+        if !duduclaw_core::is_valid_agent_id(id) || duduclaw_core::is_reserved_agent_id(id) {
+            return Err(std::io::Error::other("invalid creation identity"));
+        }
+        self.record_new_path(home, &home.join("agents").join(id))?;
+        if !self.written_agents.iter().any(|agent| agent == id) {
+            self.written_agents.push(id.into());
+        }
+        self.save(home)
+    }
+
+    pub fn record_binding(&mut self, home: &Path, user: &str, agent: &str) -> std::io::Result<()> {
+        if !self.written_agents.iter().any(|id| id == agent) {
+            return Err(std::io::Error::other("binding does not belong to creation"));
+        }
+        self.user_bindings.push((user.into(), agent.into()));
+        self.save(home)
+    }
+
+    /// Persist the terminal state BEFORE unlinking. An unlink failure must
+    /// never turn a successful creation (or rollback) into a boot rollback.
+    pub fn finish_creation(&self, home: &Path) -> std::io::Result<()> {
+        let mut finished = self.clone();
+        finished.creation_finished = true;
+        if let Err(error) = finished.save(home) {
+            for agent in &self.written_agents {
+                let _ = duduclaw_core::employee_incarnation::mark_cleanup_pending(home, agent);
+            }
+            return Err(error);
+        }
+        finished.remove(home);
+        Ok(())
     }
 
     pub fn plan_move(&mut self, home: &Path, from: &Path, to: &Path) {
@@ -158,8 +231,14 @@ impl ReplaceJournal {
         }
         let tmp = path.with_extension("tmp");
         let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &path)
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        #[cfg(unix)]
+        std::fs::File::open(path.parent().unwrap())?.sync_all()?;
+        Ok(())
     }
 
     /// The replace finished (installed, or rolled back): drop the journal.
@@ -176,6 +255,10 @@ impl ReplaceJournal {
             if p.is_empty() || !Path::new(p).components().all(|c| matches!(c, Component::Normal(_))) {
                 return Err(format!("journal path {} is not a plain home-relative path", p.escape_debug()));
             }
+        }
+        if self.fresh_creation && (!self.moves.is_empty() || !self.org_before.is_empty()
+            || self.user_bindings.iter().any(|(_, agent)| !self.written_agents.contains(agent))) {
+            return Err("invalid creation ownership journal".into());
         }
         if !self.backup.starts_with(&format!("experts/{REPLACED_DIR}/")) {
             return Err("journal backup is outside experts/_replaced".into());
@@ -308,6 +391,66 @@ fn undo_locked(home: &Path, j: &ReplaceJournal, org: &org_store::OrgMutationGuar
     // Only removes the backup folder when nothing is left in it.
     for sub in ["skills", "wiki", ""] {
         let _ = std::fs::remove_dir(backup.join(sub));
+    }
+    out
+}
+
+/// Undo fresh artifacts under the SAME seat admission as their creation.
+/// Failed cleanup keeps both its journal and the incarnation fence for boot retry.
+pub fn undo_creation(home: &Path, j: &ReplaceJournal,
+    admission: &duduclaw_core::agent_seats::SeatAdmission) -> UndoOutcome {
+    let mut out = UndoOutcome::default();
+    if !j.fresh_creation || admission.home() != home {
+        out.failures.push("invalid creation admission".into());
+        return out;
+    }
+    if let Err(e) = j.checked() { out.failures.push(e); return out; }
+    for relative in j.written_paths.iter().chain(std::iter::once(&j.backup)) {
+        let mut path = home.to_path_buf();
+        for part in Path::new(relative).components() {
+            if part.as_os_str().to_string_lossy().contains('\\') {
+                out.failures.push("invalid creation path component".into());
+                return out;
+            }
+            path.push(part);
+            if path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
+                out.failures.push("linked creation artifact".into());
+                return out;
+            }
+        }
+    }
+    for agent in &j.written_agents {
+        if let Err(e) = duduclaw_core::employee_incarnation::mark_cleanup_pending(home, agent) {
+            out.failures.push(format!("{agent}: {e}"));
+        }
+    }
+    // Reverse the binding writes before retiring their employee directories.
+    if !j.user_bindings.is_empty() {
+        match duduclaw_auth::UserDb::new(&home.join("users.db")) {
+            Ok(db) => for (user, agent) in j.user_bindings.iter().rev() {
+                if let Err(e) = db.unbind_agent_under(user, agent, Some((admission, 0))) {
+                    out.failures.push(format!("{agent}: {e}"));
+                }
+            },
+            Err(e) => out.failures.push(e),
+        }
+    }
+    let paths = undo(home, j);
+    out.restored = paths.restored;
+    out.moved_aside = paths.moved_aside;
+    out.failed_record = paths.failed_record;
+    out.failures.extend(paths.failures);
+    for agent in j.written_agents.iter().rev() {
+        if let Err(e) = duduclaw_core::employee_incarnation::deleted(home, agent) {
+            out.failures.push(format!("{agent}: {e}"));
+        }
+    }
+    if out.failures.is_empty() {
+        for agent in &j.written_agents {
+            if let Err(e) = duduclaw_core::employee_incarnation::complete_cleanup(home, agent) {
+                out.failures.push(format!("{agent}: {e}"));
+            }
+        }
     }
     out
 }
@@ -445,10 +588,24 @@ pub fn list(home: &Path) -> Vec<ReplaceJournal> {
 pub async fn recover_interrupted(home: &Path, scope: RecoverScope) -> Vec<Recovered> {
     let mut done = Vec::new();
     for j in list(home) {
-        if !abandoned(&j, scope) {
+        if j.creation_finished { j.remove(home); continue; }
+        if j.team_creation || !abandoned(&j, scope) {
             continue;
         }
-        let outcome = undo(home, &j);
+        let outcome = if j.fresh_creation {
+            let admission = match duduclaw_core::agent_seats::SeatAdmission::acquire_async(home).await {
+                Ok(admission) => admission,
+                Err(e) => { tracing::warn!(%e, "creation recovery admission unavailable"); continue; }
+            };
+            // Re-read under admission: the owner may have committed while
+            // recovery was waiting for it. Never replay a closed journal.
+            if !j.path(home).is_file() { continue; }
+            let outcome = undo_creation(home, &j, &admission);
+            if outcome.failures.is_empty() {
+                if let Err(e) = j.finish_creation(home) { tracing::warn!(%e, "cannot close creation recovery"); }
+            }
+            outcome
+        } else { undo(home, &j) };
         let withdrawn = match &outcome.failed_record {
             Some(dir) => withdraw_pending(home, dir, "import_interrupted").await,
             None => 0,
@@ -480,7 +637,7 @@ pub async fn recover_interrupted(home: &Path, scope: RecoverScope) -> Vec<Recove
         );
         // A journal whose undo could not even start (unsafe paths) stays
         // for a person to look at.
-        if outcome.restored > 0 || outcome.moved_aside > 0 || outcome.failures.is_empty() {
+        if !j.fresh_creation && outcome.failures.is_empty() {
             j.remove(home);
         }
         done.push(Recovered { slug: j.slug.clone(), outcome, withdrawn_approvals: withdrawn });
@@ -622,5 +779,43 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert!(!done[0].outcome.failures.is_empty());
         assert!(j.path(h).exists(), "kept for a person to look at");
+    }
+}
+
+#[cfg(test)]
+mod creation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fresh_creation_boot_reverses_bindings_and_skills() {
+        use duduclaw_auth::models::{AccessLevel, UserRole};
+        let home = tempfile::tempdir().unwrap();
+        let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = db.create_user("creation@example.com", "Member", "password123", UserRole::Employee).unwrap();
+        let mut journal = ReplaceJournal::creation(home.path(), "fixture").unwrap();
+        journal.record_new_agent(home.path(), "new-employee").unwrap();
+        let agent = home.path().join("agents/new-employee");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("agent.toml"), "[agent]\nname='new-employee'\nrole='specialist'\n").unwrap();
+        journal.record_binding(home.path(), &user.id, "new-employee").unwrap();
+        db.bind_agent(&user.id, "new-employee", AccessLevel::Operator).unwrap();
+        let skill = home.path().join("skills/new-skill");
+        journal.record_new_path(home.path(), &skill).unwrap();
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "Retained in rollback archive").unwrap();
+        let existing = home.path().join("skills/existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        assert!(journal.record_new_path(home.path(), &existing).is_err());
+        journal.pid = 0;
+        journal.save(home.path()).unwrap();
+        let recovered = recover_interrupted(home.path(), RecoverScope::Abandoned).await;
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].outcome.failures.is_empty(), "{:?}", recovered[0].outcome.failures);
+        assert!(db.get_user_agents(&user.id).unwrap().is_empty());
+        assert!(!agent.exists());
+        assert!(!skill.exists());
+        assert!(existing.is_dir());
+        assert!(home.path().join(&journal.backup).join("failed-new/skills/new-skill/SKILL.md").is_file());
+        assert!(list(home.path()).is_empty());
     }
 }

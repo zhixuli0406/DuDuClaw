@@ -321,23 +321,17 @@ async fn install_inner(home: &Path, source: &str, opts: &PipelineOpts, report: &
         other => other,
     };
     let dispatched = match dispatched {
-        Ok(record) => match ctx.recount_seats().await {
-            Ok(()) => Ok(record),
-            Err(error) => {
-                // Replacements use their existing journal below. A fresh
-                // import has no old version: quarantine only its own newly
-                // published agents while admission is still held.
-                if state.retired.is_none() {
-                    quarantine_failed_seat_import(home, &record.agents)
-                        .map_err(|cleanup| cfg_err(format!("{error}；新匯入 AI 的隔離未完成：{cleanup}")))?;
-                }
-                Err(error)
-            }
-        },
+        Ok(record) => ctx.recount_seats().await.map(|()| record),
         Err(error) => Err(error),
     };
     let record = match dispatched.and_then(|r| {
-        if dry_run { Ok(r) } else { super::write_record(home, &r).map(|()| r) }
+        if !dry_run {
+            super::write_record(home, &r)?;
+            if let Some(journal) = &state.creation {
+                journal.finish_creation(home).map_err(|e| cfg_err(e.to_string()))?;
+            }
+        }
+        Ok(r)
     }) {
         Ok(r) => r,
         Err(e) => {
@@ -354,11 +348,37 @@ async fn install_inner(home: &Path, source: &str, opts: &PipelineOpts, report: &
                 );
                 report.detail("rolled_back", serde_json::json!({ "withdrawn_approvals": n }));
             }
+            if let Some(journal) = &state.creation {
+                // The dispatch may have failed before producing an InstallRecord:
+                // the write-ahead journal is the source of owned artifacts.
+                let held = ctx.seat_admission.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let admission = match held {
+                    Some(admission) => admission,
+                    None => duduclaw_core::agent_seats::SeatAdmission::acquire_async(home).await
+                        .map_err(|error| cfg_err(error.to_string()))?,
+                };
+                let outcome = duduclaw_gateway::expert_replace_journal::undo_creation(home, journal, &admission);
+                report.detail("steps", serde_json::json!(journal.written_agents.iter().map(|id|
+                    serde_json::json!({"agent":id,"status":if outcome.failures.is_empty() {"rolled_back"} else {"cleanup_pending"},
+                        "error_code":if outcome.failures.is_empty() {None} else {Some("cleanup_failed")}})).collect::<Vec<_>>()));
+                report.detail("rolled_back", serde_json::json!({"failures":outcome.failures,"backup":journal.backup}));
+                if outcome.failures.is_empty() {
+                    journal.finish_creation(home).map_err(|error| cfg_err(error.to_string()))?;
+                }
+                // Hold admission through journal closure and seat release.
+                if !outcome.failures.is_empty() {
+                    return Err(cfg_err(format!("{e}；新匯入資料清理待處理：{}", outcome.failures.join("; "))));
+                }
+            }
             return Err(e);
         }
     };
     // Every employee of the import is written (a failure above rolled back
     // while still holding it): the next seat admission may count them.
+    if let Some(journal) = &state.creation {
+        report.detail("steps", serde_json::json!(journal.written_agents.iter().map(|id|
+            serde_json::json!({"agent":id,"status":"created","error_code":null})).collect::<Vec<_>>()));
+    }
     ctx.release_seats();
     let retired = state.retired;
     // The record is written: the replace has happened, its journal goes.
@@ -408,6 +428,7 @@ async fn install_inner(home: &Path, source: &str, opts: &PipelineOpts, report: &
     Ok(())
 }
 
+#[cfg(test)]
 fn quarantine_failed_seat_import(home: &Path, agents: &[String]) -> std::io::Result<()> {
     if agents.is_empty() { return Ok(()); }
     let backup = home.join("agents/_trash").join(format!("seat-refusal-{}", uuid::Uuid::new_v4()));
@@ -661,7 +682,7 @@ async fn install_native(
         if ctx.stopping() { return Err(interrupted()); }
         let id = &planned.scaffold.name;
         if !ctx.dry_run {
-            ctx.note_agent(id);
+            ctx.note_agent(id)?;
             crate::scaffold_planned_agent_dir(&ctx.home, &planned.scaffold, &planned.files).await?;
             // Global org lock first (RM-027 round 3); the write is cycle-checked.
             duduclaw_core::org_store::with_org_lock(&ctx.home, |org| {
@@ -682,7 +703,7 @@ async fn install_native(
     for (rel, bytes) in wiki {
         if !ctx.dry_run {
             let dest = ctx.home.join("shared/wiki").join(&rel);
-            ctx.note_path(&dest);
+            ctx.note_path(&dest)?;
             write_planned_file(&ctx.home, &format!("shared/wiki/{rel}"), &bytes)?;
         }
         report.imported("wiki", &rel);
@@ -1048,40 +1069,41 @@ pub(super) fn install_skill_global(
     name: &str,
     report: &mut Report,
     record: &mut InstallRecord,
-) {
+) -> Result<()> {
     let skill_md = src.join("SKILL.md");
     let content = match std::fs::read_to_string(&skill_md) {
         Ok(c) => c,
         Err(_) => {
             report.skipped("skill", name, "找不到 SKILL.md");
-            return;
+            return Ok(());
         }
     };
     if !duduclaw_agent::skill_loader::is_safe_skill_name(name) {
         report.skipped("skill", name, "非安全技能名稱");
-        return;
+        return Ok(());
     }
     if let ScanVerdict::Blocked(reason) = scan_external(&content) {
         report.skipped("skill", name, format!("security: {reason}"));
-        return;
+        return Ok(());
     }
     let dest = ctx.home.join("skills").join(name);
     if dest.exists() {
         report.conflict("skill", name, "全域已有同名技能，不覆蓋");
-        return;
+        return Ok(());
     }
     if ctx.dry_run {
         report.imported("skill", name);
-        return;
+        return Ok(());
     }
-    ctx.note_path(&dest);
+    ctx.note_path(&dest)?;
     match copy_dir(src, &dest) {
         Ok(()) => {
             report.imported("skill", name);
             record.global_skills.push(name.to_string());
         }
-        Err(err) => report.skipped("skill", name, format!("複製失敗: {err}")),
+        Err(err) => return Err(io_err(format!("技能複製失敗：{err}"))),
     }
+    Ok(())
 }
 
 // ─────────────────────────── export ───────────────────────────
@@ -1326,7 +1348,7 @@ mod native_plan_tests {
         }
     }
 
-    fn source(root: &Path) {
+    pub(super) fn source(root: &Path) {
         std::fs::create_dir_all(root.join("agents/helper")).unwrap();
         std::fs::create_dir_all(root.join("skills/review")).unwrap();
         std::fs::write(root.join("expert.toml"),
@@ -1449,5 +1471,38 @@ mod native_plan_tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join("shared/wiki")).unwrap();
         assert!(write_planned_file(root.path(), "shared/wiki/outside.md", b"outside").is_err());
         assert!(!outside.path().join("outside.md").exists());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fresh_install_any_error_quarantines() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        super::native_plan_tests::source(root.path());
+        let existing = home.path().join("agents/existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("agent.toml"), "[agent]\nname='existing'\nrole='specialist'\n").unwrap();
+        let mut preview = Report::default();
+        install_inner(home.path(), root.path().to_str().unwrap(),
+            &PipelineOpts { dry_run: true, ..Default::default() }, &mut preview).await.unwrap();
+        let confirm = preview.to_json(true)["details"]["profile_confirmation"].as_str().unwrap().to_string();
+        let mut report = Report::default();
+        let error = install_inner(home.path(), root.path().to_str().unwrap(),
+            &PipelineOpts { confirm_profile: Some(confirm), fail_after_dispatch: true, ..Default::default() },
+            &mut report).await.unwrap_err();
+        assert!(error.to_string().contains("injected failure"));
+        assert!(!home.path().join("agents/helper").exists());
+        assert!(existing.join("agent.toml").is_file());
+        assert_eq!(report.to_json(false)["details"]["steps"][0]["status"], "rolled_back");
+        assert!(duduclaw_gateway::expert_replace_journal::list(home.path()).is_empty());
+        assert!(duduclaw_core::agent_seats::seat_holders(home.path()).unwrap().iter()
+            .all(|seat| seat.id != "helper"));
+        let backup = std::fs::read_dir(home.path().join("experts/_replaced")).unwrap()
+            .filter_map(|entry| entry.ok()).find(|entry| entry.path().is_dir()).unwrap().path();
+        assert!(backup.join("failed-new/agents/helper/SOUL.md").is_file());
     }
 }

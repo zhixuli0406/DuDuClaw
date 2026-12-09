@@ -74,6 +74,8 @@ pub struct ReplaceTarget {
 #[derive(Debug, Default)]
 pub struct ReplaceState {
     pub retired: Option<RetireLog>,
+    pub creation: Option<duduclaw_gateway::expert_replace_journal::ReplaceJournal>,
+    pub creation_slug: Option<String>,
 }
 
 /// Per-employee changes since the import (what a replace would move away).
@@ -345,7 +347,20 @@ impl crate::expert::install::InstallCtx {
         if self.stopping() {
             return Err(crate::expert::install::interrupted());
         }
-        let Some(target) = self.replace.as_ref().filter(|_| !self.dry_run) else {
+        if self.dry_run { return Ok(()); }
+        let Some(target) = self.replace.as_ref() else {
+            let mut state = self.replace_state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.creation.is_none() {
+                let slug = state.creation_slug.clone().ok_or_else(|| super::cfg_err("missing creation identity".into()))?;
+                let mut journal = duduclaw_gateway::expert_replace_journal::ReplaceJournal::creation(&self.home, &slug)
+                    .map_err(|e| super::cfg_err(e.to_string()))?;
+                // Keep the journal reachable even if recording a later artifact fails.
+                state.creation = Some(journal.clone());
+                for path in [self.home.join("experts").join(&slug), self.home.join("imported").join(&slug)] {
+                    journal.record_new_path(&self.home, &path).map_err(|e| super::cfg_err(e.to_string()))?;
+                    state.creation = Some(journal.clone());
+                }
+            }
             return Ok(());
         };
         let mut state = self.replace_state.lock().unwrap_or_else(|p| p.into_inner());
@@ -357,19 +372,29 @@ impl crate::expert::install::InstallCtx {
 
     /// The new version is about to create employee `id` (a failed replace
     /// moves it aside and drops its org entry).
-    pub fn note_agent(&self, id: &str) {
+    pub fn note_agent(&self, id: &str) -> Result<()> {
         let mut state = self.replace_state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(log) = state.retired.as_mut() {
             log.note_agent(id);
+        } else if let Some(journal) = state.creation.as_mut() {
+            journal.record_new_agent(&self.home, id).map_err(|e| super::cfg_err(e.to_string()))?;
+        } else if !self.dry_run {
+            return Err(super::cfg_err("creation journal unavailable".into()));
         }
+        Ok(())
     }
 
     /// The new version is about to create `path` (a skill, a knowledge page).
-    pub fn note_path(&self, path: &Path) {
+    pub fn note_path(&self, path: &Path) -> Result<()> {
         let mut state = self.replace_state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(log) = state.retired.as_mut() {
             log.note_path(path);
+        } else if let Some(journal) = state.creation.as_mut() {
+            journal.record_new_path(&self.home, path).map_err(|e| super::cfg_err(e.to_string()))?;
+        } else if !self.dry_run {
+            return Err(super::cfg_err("creation journal unavailable".into()));
         }
+        Ok(())
     }
 
     /// The bookkeeping, taken once the importer is done.
@@ -379,7 +404,12 @@ impl crate::expert::install::InstallCtx {
 
     /// [`claim_slug`] for this run.
     pub fn claim_slug(&self, slug: &str) -> Result<String> {
-        claim_slug(&self.home, &self.reimport, slug)
+        let slug = claim_slug(&self.home, &self.reimport, slug)?;
+        if !self.dry_run && self.replace.is_none() {
+            let mut state = self.replace_state.lock().unwrap_or_else(|p| p.into_inner());
+            state.creation_slug = Some(slug.clone());
+        }
+        Ok(slug)
     }
 
     /// Refuse when adding `adding` employees would exceed the agent cap.
