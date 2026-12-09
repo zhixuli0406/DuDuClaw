@@ -35,13 +35,13 @@ enum State {
     Done,
 }
 
-/// Streaming splitter for content deltas. Returns the reasoning part of each
-/// delta (possibly empty); the content part is not needed by any caller and
-/// is not returned.
+/// Streaming splitter for content deltas. Reasoning and answer are separated
+/// before either is reported; a partial leading tag is never answer text.
 #[derive(Debug)]
 pub struct ThinkSplitter {
     state: State,
     buf: String,
+    answer: String,
 }
 
 impl Default for ThinkSplitter {
@@ -55,13 +55,19 @@ impl ThinkSplitter {
         Self {
             state: State::Undecided,
             buf: String::new(),
+            answer: String::new(),
         }
     }
 
     /// Feed one content delta; returns the reasoning text it completes.
     pub fn push(&mut self, delta: &str) -> String {
+        // Reasoning-only callers need not retain or consume answer copies.
+        self.answer.clear();
         match self.state {
-            State::Done => String::new(),
+            State::Done => {
+                self.answer.push_str(delta);
+                String::new()
+            }
             State::Undecided => {
                 self.buf.push_str(delta);
                 let trimmed = self.buf.trim_start();
@@ -75,7 +81,7 @@ impl ThinkSplitter {
                         return String::new();
                     }
                     self.state = State::Done;
-                    self.buf.clear();
+                    self.answer.push_str(&std::mem::take(&mut self.buf));
                     String::new()
                 }
             }
@@ -95,10 +101,19 @@ impl ThinkSplitter {
         out
     }
 
+    /// Take only confirmed answer text. Unresolved prefixes and an unclosed
+    /// reasoning block stay withheld at EOF.
+    pub fn take_answer(&mut self) -> String {
+        std::mem::take(&mut self.answer)
+    }
+
     fn push_in_think(&mut self, delta: &str) -> String {
         self.buf.push_str(delta);
         if let Some(end) = self.buf.find(THINK_CLOSE) {
             let reasoning = self.buf[..end].to_string();
+            if let Some(answer) = self.buf.get(end + THINK_CLOSE.len()..) {
+                self.answer.push_str(answer);
+            }
             self.buf.clear();
             self.state = State::Done;
             return reasoning;

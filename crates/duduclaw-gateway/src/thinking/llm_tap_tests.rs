@@ -50,6 +50,153 @@ fn scripted(parts: Vec<ContentPart>, events: Vec<StreamEvent>) -> Scripted {
     }
 }
 
+fn answers(events: &[ProgressEvent]) -> String {
+    events.iter().filter_map(|event| match event {
+        ProgressEvent::AnswerDelta(delta) => Some(delta.text.as_str()), _ => None,
+    }).collect()
+}
+
+#[tokio::test]
+async fn text_delta_emits_answer() {
+    for (source, kind) in [
+        ("openai_compat", ThinkingKind::Raw), ("anthropic_api", ThinkingKind::Summary),
+        ("openai_responses", ThinkingKind::Summary), ("gemini", ThinkingKind::Summary),
+    ] {
+        let home = super::super::answer_stream::tests::home();
+        let (sink, got) = super::super::answer_stream::tests::rig(home.path());
+        scope_turn(Some(Arc::new(sink)), async {
+            let done = resp(vec![ContentPart::Text("逐字答案🐾".into())]);
+            let tap = ReasoningTap::new(scripted(vec![], vec![
+                StreamEvent::ReasoningDelta("PRIVATE-REASONING".into()),
+                StreamEvent::TextDelta("逐字".into()),
+                StreamEvent::TextDelta("答案🐾".into()), StreamEvent::Done(done.clone()),
+            ]), source, kind, true);
+            let out = tap.complete(&ChatRequest::new("m")).await.unwrap();
+            assert_eq!(out.parts, done.parts);
+            assert_eq!(*tap.inner.calls.lock().unwrap(), ["stream"], "thinking is off; answers still stream");
+        }).await;
+        assert_eq!(answers(&got.lock().unwrap()), "逐字答案🐾", "{source}");
+    }
+}
+
+#[tokio::test]
+async fn raw_think_split_answer_only() {
+    for (pieces, expected) in [
+        (vec!["  <th", "ink>PRIVATE", "-REASONING</th", "ink>答案", "🐾"], "答案🐾"),
+        (vec!["<think>PRIVATE", "-REASONING</thi"], ""),
+        (vec!["<thi"], ""),
+    ] {
+        let home = super::super::answer_stream::tests::home();
+        let (sink, got) = super::super::answer_stream::tests::rig(home.path());
+        scope_turn(Some(Arc::new(sink)), async {
+            let done = resp(vec![ContentPart::Text(pieces.concat())]);
+            let mut events: Vec<_> = pieces.iter().map(|piece| StreamEvent::TextDelta((*piece).into())).collect();
+            events.push(StreamEvent::Done(done.clone()));
+            let tap = ReasoningTap::new(scripted(vec![], events), "openai_compat", ThinkingKind::Raw, true);
+            assert_eq!(tap.complete(&ChatRequest::new("m")).await.unwrap().parts, done.parts);
+        }).await;
+        assert_eq!(answers(&got.lock().unwrap()), expected);
+    }
+}
+
+#[tokio::test]
+async fn tool_round_text_becomes_prior_block() {
+    struct Rounds(Mutex<std::collections::VecDeque<Vec<StreamEvent>>>);
+    #[async_trait]
+    impl ChatProvider for Rounds {
+        fn id(&self) -> &str { "rounds" }
+        async fn complete(&self, _: &ChatRequest) -> Result<ChatResponse, LlmError> { panic!("expected streaming") }
+        async fn stream(&self, _: &ChatRequest) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
+            Ok(Box::pin(futures_util::stream::iter(self.0.lock().unwrap().pop_front().unwrap().into_iter().map(Ok))))
+        }
+    }
+    let home = super::super::answer_stream::tests::home();
+    let (sink, got) = super::super::answer_stream::tests::rig(home.path());
+    scope_turn(Some(Arc::new(sink)), async {
+        let mut tool = resp(vec![ContentPart::Text("先查詢".into()), ContentPart::ToolCall {
+            id: "t".into(), name: "lookup".into(), args: serde_json::json!({}),
+        }]);
+        tool.stop = StopReason::ToolUse;
+        let done = resp(vec![ContentPart::Text("查詢結果".into())]);
+        let tap = ReasoningTap::new(Rounds(Mutex::new(std::collections::VecDeque::from([
+            vec![StreamEvent::TextDelta("先查詢".into()),
+                StreamEvent::ToolCallStart { index: 0, id: "t".into(), name: "lookup".into() },
+                StreamEvent::Done(tool.clone())],
+            vec![StreamEvent::TextDelta("查詢結果".into()), StreamEvent::Done(done.clone())],
+        ]))), "anthropic_api", ThinkingKind::Summary, true);
+        let req = ChatRequest::new("m");
+        assert_eq!(tap.complete(&req).await.unwrap().parts, tool.parts);
+        assert_eq!(answers(&got.lock().unwrap()), "先查詢");
+        assert_eq!(tap.complete(&req).await.unwrap().parts, done.parts);
+    }).await;
+    let events = got.lock().unwrap();
+    let blocks: Vec<_> = events.iter().filter_map(|event| match event {
+        ProgressEvent::AnswerDelta(delta) => Some((delta.block, delta.text.as_str())), _ => None,
+    }).collect();
+    assert_eq!(blocks, [(0, "先查詢"), (1, "查詢結果")]);
+}
+
+#[tokio::test]
+async fn stream_unsupported_falls_back() {
+    let home = super::super::answer_stream::tests::home();
+    let (sink, got) = super::super::answer_stream::tests::rig(home.path());
+    scope_turn(Some(Arc::new(sink)), async {
+        let tap = ReasoningTap::new(NoStream(scripted(vec![ContentPart::Text("最後答案".into())], vec![])),
+            "openai_compat", ThinkingKind::Raw, true);
+        assert_eq!(tap.complete(&ChatRequest::new("m")).await.unwrap().text(), "最後答案");
+        assert_eq!(*tap.inner.0.calls.lock().unwrap(), ["stream-refused", "complete"]);
+    }).await;
+    assert!(answers(&got.lock().unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn answer_epoch_change_stops_old_tap_and_preserves_new_pending() {
+    let home = super::super::answer_stream::tests::home();
+    let (sink, got) = super::super::answer_stream::tests::rig(home.path());
+    scope_turn(Some(Arc::new(sink)), async {
+        let tap = ReasoningTap::new(scripted(vec![], vec![]), "openai_compat", ThinkingKind::Raw, true);
+        let events = futures_util::stream::iter([
+            StreamEvent::TextDelta("未送前綴".into()),
+            StreamEvent::TextDelta("舊答案。 ".into()),
+            StreamEvent::Done(resp(vec![ContentPart::Text("未送前綴舊答案。 ".into())])),
+        ]).enumerate().map(|(index, event)| {
+            if index == 1 {
+                crate::thinking::attempt_started("fixture");
+                crate::thinking::emit_answer_delta("新答案", 0, "fixture");
+            }
+            Ok(event)
+        });
+        tap.drain(&ChatRequest::new("m"), Box::pin(events), 0).await.unwrap();
+        assert!(answers(&got.lock().unwrap()).is_empty(), "old Done must not flush new pending text");
+        crate::thinking::flush_answer_block();
+    }).await;
+    let events = got.lock().unwrap();
+    assert_eq!(answers(&events), "新答案");
+    assert!(events.iter().all(|event| matches!(event, ProgressEvent::AnswerDelta(d) if d.epoch == 1)));
+}
+
+#[tokio::test]
+async fn answer_deltas_use_cross_chunk_contract_and_marker_gate() {
+    for (pieces, expected) in [
+        (vec!["private ", "report"], ""),
+        (vec!["<thi", "nking>PRIVATE</thinking>", "答案"], "答案"),
+    ] {
+        let home = super::super::answer_stream::tests::home();
+        let (sink, got) = super::super::answer_stream::tests::rig(home.path());
+        scope_turn(Some(Arc::new(sink)), async {
+            let mut events: Vec<_> = pieces.iter().map(|piece| StreamEvent::TextDelta((*piece).into())).collect();
+            events.push(StreamEvent::Done(resp(vec![ContentPart::Text(pieces.concat())])));
+            let tap = ReasoningTap::new(scripted(vec![], events), "anthropic_api", ThinkingKind::Summary, true);
+            tap.complete(&ChatRequest::new("m")).await.unwrap();
+        }).await;
+        let events = got.lock().unwrap();
+        assert_eq!(answers(&events), expected);
+        if expected.is_empty() {
+            assert!(events.iter().any(|event| matches!(event, ProgressEvent::AnswerReset { reason: "withheld" })));
+        }
+    }
+}
+
 fn collecting() -> (Recorder, Arc<Mutex<Vec<ThinkingEvent>>>) {
     let got = Arc::new(Mutex::new(Vec::new()));
     let g = Arc::clone(&got);

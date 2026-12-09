@@ -3,7 +3,13 @@
 //! Codex CLI outputs JSONL events on stdout when invoked with `--json`:
 //!   - `thread.started` — session created
 //!   - `turn.started` / `turn.completed` — contains token usage
-//!   - `item.completed` (type=message) — assistant text content
+//!   - `item.completed` (type=agent_message) — message-level answer streaming
+//!
+//! Codex 0.175.0 `exec --help` confirms JSONL but does not specify delta
+//! shapes. Completed messages are the baseline; cumulative `item.updated`
+//! agent messages are supported defensively, not claimed as live-verified.
+//! Run `scripts/live-test/codex-stream-probe.sh` manually to capture evidence.
+//! Protected execution still buffers stdout and does not stream answers.
 //!
 //! Authentication: `OPENAI_API_KEY` environment variable.
 
@@ -1177,10 +1183,96 @@ const MAX_STDERR_BYTES: usize = 64 * 1024;
 tokio::task_local! { static CODEX_IDLE_TIMEOUT: u64; }
 
 #[derive(Default)]
+struct CodexAnswerStream {
+    producer: crate::thinking::answer_stream::AnswerProducer,
+    // Bound retained cumulative text and ids independently of the stdout log.
+    messages: std::collections::HashMap<String, (String, usize, bool)>,
+    retained: usize,
+    next_block: usize,
+    stopped: bool,
+}
+
+impl CodexAnswerStream {
+    fn observe(&mut self, event: &CodexEvent) {
+        if self.stopped || self.producer.is_stale()
+            || !crate::thinking::policy().wants_answer_stream()
+            || duduclaw_core::execution_gate::isolation_required() { return; }
+        if event.event_type == "turn.completed" {
+            self.producer.flush();
+            return;
+        }
+        if event.event_type == "item.started"
+            && matches!(event.extra.pointer("/item/type").and_then(serde_json::Value::as_str),
+                Some("command_execution" | "mcp_tool_call")) {
+            self.producer.flush();
+            return;
+        }
+        if !matches!(event.event_type.as_str(), "item.updated" | "item.completed") { return; }
+        let Some(item) = event.extra.get("item") else { return; };
+        let allowed_tag = |key: &str, allowed: &[&str]| {
+            item.get(key).is_none_or(|value| value.as_str().is_some_and(|value| allowed.contains(&value)))
+        };
+        if event.extra.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+            || item.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+            || item.get("type").and_then(serde_json::Value::as_str) != Some("agent_message")
+            || !allowed_tag("phase", &["final_answer"])
+            || !allowed_tag("channel", &["final", "final_answer"])
+            || !allowed_tag("role", &["assistant"])
+        {
+            if item.get("id").and_then(serde_json::Value::as_str).is_some_and(|id| self.messages.contains_key(id)) {
+                self.stopped = true;
+                self.producer.withhold("codex_message_reclassified");
+            }
+            return;
+        }
+        let Some(text) = item.get("text").and_then(serde_json::Value::as_str) else { return; };
+        let completed = event.event_type == "item.completed";
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()) else {
+            // No id means updates cannot be safely deduplicated against Done.
+            if completed {
+                self.producer.emit(text, self.next_block, "codex");
+                self.producer.flush();
+                self.next_block = self.next_block.saturating_add(1);
+            }
+            return;
+        };
+        let (delta, block, charge) = if let Some((previous, block, done)) = self.messages.get(id) {
+            let Some(delta) = text.strip_prefix(previous.as_str()) else {
+                self.stopped = true;
+                self.producer.withhold("codex_non_append_update");
+                return;
+            };
+            if *done {
+                if !delta.is_empty() {
+                    self.stopped = true;
+                    self.producer.withhold("codex_update_after_completion");
+                }
+                return;
+            }
+            (delta, *block, delta.len())
+        } else {
+            let block = self.next_block;
+            self.next_block = self.next_block.saturating_add(1);
+            (text, block, id.len().saturating_add(text.len()).saturating_add(128))
+        };
+        if self.retained.saturating_add(charge) > MAX_STDOUT_BYTES {
+            self.stopped = true;
+            self.producer.withhold("codex_tracking_limit");
+            return;
+        }
+        self.retained += charge;
+        if !delta.is_empty() { self.producer.emit(delta, block, "codex"); }
+        if completed { self.producer.flush(); }
+        self.messages.insert(id.to_string(), (text.to_string(), block, completed));
+    }
+}
+
+#[derive(Default)]
 struct CodexOutput {
     output_started: bool,
     thread_id: Option<String>,
     cache_read_tokens: u64,
+    answer: CodexAnswerStream,
     reasoning: Option<crate::thinking::Recorder>,
     reasoning_tokens: Option<u64>,
     idle: Option<crate::work_outcome::IdleWatch>,
@@ -1204,6 +1296,12 @@ impl CodexOutput {
     /// Observe only known process-event shapes; answer parsing stays separate.
     fn process_event(&mut self, event: &CodexEvent) {
         use crate::channel_reply::{StepEvent, StepPhase};
+        if self.answer.producer.is_stale() { return; }
+        if event.extra.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+            || event.extra.pointer("/item/parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+            return;
+        }
+        self.answer.observe(event);
         if event.event_type == "turn.completed" {
             if let Some(tokens) = event.extra.pointer("/usage/reasoning_output_tokens")
                 .and_then(serde_json::Value::as_u64)
