@@ -84,12 +84,17 @@ pub struct AuthOutageState {
     /// Sanitized (newline-stripped, byte-truncated) provider error text.
     #[serde(default)]
     pub detail: String,
-    /// RFC 3339 timestamp of the one notification sent for this outage.
+    /// RFC 3339 timestamp after a notification was delivered or queued.
     /// `None` means "entered but the push never went out" — the debounce
     /// keys off `active`, not off this field, so a failed push does not
     /// re-arm the alarm.
     #[serde(default)]
     pub notified_at: Option<String>,
+    /// Whether the dashboard reminder was actually stored.
+    #[serde(default)]
+    pub feed_recorded: bool,
+    #[serde(default)]
+    pub delivery_recorded: bool,
 }
 
 /// What one [`record_outage`] / [`record_recovery`] call actually changed.
@@ -279,51 +284,92 @@ impl OutageNotice {
     }
 }
 
-/// Real delivery: Activity Feed row + one channel push. Both are best-effort
-/// — an alarm that panics is worse than an alarm that misses. The Activity
-/// Feed row is written first and unconditionally, so the dashboard shows the
-/// alarm even when nobody has a channel it could be pushed to.
-async fn deliver(home_dir: &Path, notice: OutageNotice) {
-    post_activity(home_dir, &notice).await;
+/// Actual notification result, also used to choose honest member copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeDelivery {
+    Delivered,
+    DeliveredWithoutFeed,
+    FeedOnly,
+    Unavailable,
+}
 
+async fn deliver(home_dir: &Path, notice: OutageNotice) -> NoticeDelivery {
+    let feed_recorded = post_activity(home_dir, &notice).await;
     let outcome = crate::goal_notify::notify_agent_plain(
-        home_dir,
-        &notice.agent_id,
-        notice.kind.level(),
-        notice.event_type(),
-        &notice.text,
-    )
-    .await;
-    match outcome {
-        crate::goal_notify::NotifyOutcome::NoTarget => {
-            info!(
-                agent = %notice.agent_id,
-                event = notice.event_type(),
-                "account outage: no notification target configured (feed row only)"
-            );
-        }
-        crate::goal_notify::NotifyOutcome::SendFailed => {
-            warn!(
-                agent = %notice.agent_id,
-                event = notice.event_type(),
-                "account outage: channel push failed (non-fatal)"
-            );
-        }
-        other => {
-            debug!(agent = %notice.agent_id, outcome = ?other, "auth outage notice delivered");
-        }
+        home_dir, &notice.agent_id, notice.kind.level(), notice.event_type(), &notice.text,
+    ).await;
+    let delivery = deliver_with_fallback(outcome, feed_recorded, || async {
+        let targets = match crate::notify_push::admin_targets(home_dir) {
+            Ok(targets) => targets,
+            Err(error) => {
+                warn!(%error, "account outage: admin targets unavailable");
+                return false;
+            }
+        };
+        let receipt = crate::notify_push::push_plain_notice(
+            home_dir, notice.event_type(), &notice.text, targets,
+        ).await;
+        receipt.delivered.is_some()
+    }).await;
+    if matches!(delivery, NoticeDelivery::FeedOnly | NoticeDelivery::Unavailable) {
+        warn!(agent = %notice.agent_id, ?outcome, "account outage: no push delivered or queued");
+    }
+    delivery
+}
+
+async fn deliver_with_fallback<N, F>(
+    outcome: crate::goal_notify::NotifyOutcome, feed_recorded: bool, fallback: N,
+) -> NoticeDelivery
+where
+    N: FnOnce() -> F,
+    F: std::future::Future<Output = bool>,
+{
+    use crate::goal_notify::NotifyOutcome;
+    let delivered = match outcome {
+        NotifyOutcome::Sent | NotifyOutcome::Deferred => true,
+        NotifyOutcome::NoTarget => fallback().await,
+        NotifyOutcome::SendFailed => false,
+    };
+    if delivered && feed_recorded { NoticeDelivery::Delivered }
+    else if delivered { NoticeDelivery::DeliveredWithoutFeed }
+    else if feed_recorded { NoticeDelivery::FeedOnly }
+    else { NoticeDelivery::Unavailable }
+}
+
+/// Read only confirmed delivery state; legacy timestamps are not proof of delivery.
+pub(crate) fn reply_outage(home: &Path, quota: bool) -> Option<(String, NoticeDelivery)> {
+    let cause = if quota { OutageCause::Quota } else { OutageCause::Auth };
+    let state = load(&cause.path(home));
+    if !state.active { return None; }
+    let delivery = if state.delivery_recorded && state.notified_at.is_some() {
+        NoticeDelivery::Delivered
+    } else if state.feed_recorded {
+        NoticeDelivery::FeedOnly
+    } else {
+        NoticeDelivery::Unavailable
+    };
+    Some((state.since, delivery))
+}
+
+/// Shared dispatch/cron total-failure hook.
+pub(crate) async fn record_dispatch_failure(home: &Path, agent: &str, error: &str) {
+    let reason = crate::channel_reply::classify_cli_failure(error);
+    if reason == crate::channel_reply::FailureReason::AuthFailed {
+        record_outage(home, agent, error).await;
+    } else if crate::channel_reply::is_quota_exhaustion(reason) {
+        record_quota_outage(home, agent).await;
     }
 }
 
 /// Best-effort Activity Feed append. Mirrors
 /// `gvu::stagnation::StagnationMonitor::post_activity` — telemetry, not
 /// control flow.
-async fn post_activity(home_dir: &Path, notice: &OutageNotice) {
+async fn post_activity(home_dir: &Path, notice: &OutageNotice) -> bool {
     let store = match crate::task_store::TaskStore::open(home_dir) {
         Ok(s) => s,
         Err(e) => {
             debug!(error = %e, "auth outage: failed to open task store (non-fatal)");
-            return;
+            return false;
         }
     };
     let row = crate::task_store::ActivityRow {
@@ -337,7 +383,9 @@ async fn post_activity(home_dir: &Path, notice: &OutageNotice) {
     };
     if let Err(e) = store.append_activity(&row).await {
         debug!(error = %e, "auth outage: activity append failed (non-fatal)");
+        return false;
     }
+    true
 }
 
 // ── Public API ───────────────────────────────────────────────────────────
@@ -347,7 +395,7 @@ async fn post_activity(home_dir: &Path, notice: &OutageNotice) {
 pub async fn record_outage(home_dir: &Path, agent_id: &str, detail: &str) -> OutageTransition {
     let home = home_dir.to_path_buf();
     record_outage_with(home_dir, agent_id, detail, move |notice| async move {
-        deliver(&home, notice).await;
+        deliver(&home, notice).await
     })
     .await
 }
@@ -368,26 +416,26 @@ pub async fn record_recovery(home_dir: &Path, agent_id: &str) -> OutageTransitio
     }
     let home = home_dir.to_path_buf();
     let auth = record_recovery_with(home_dir, agent_id, move |notice| async move {
-        deliver(&home, notice).await;
+        deliver(&home, notice).await
     })
     .await;
     // A success also ends a quota outage (any account answered again).
     let home = home_dir.to_path_buf();
     let quota = record_recovery_for(OutageCause::Quota, home_dir, agent_id, move |notice| async move {
-        deliver(&home, notice).await;
+        deliver(&home, notice).await
     })
     .await;
     if auth == OutageTransition::Ignored { quota } else { auth }
 }
 
-/// Record that a reply ended with every account out of quota (usage limit,
+/// Record that a dispatch/reply ended with every account out of quota (usage limit,
 /// rate limit, credit). Same once-per-outage alarm as [`record_outage`]
 /// (Activity Feed row + one push), in its own state file; cleared by
 /// [`record_recovery`] on the next success.
 pub async fn record_quota_outage(home_dir: &Path, agent_id: &str) -> OutageTransition {
     let home = home_dir.to_path_buf();
     record_outage_for(OutageCause::Quota, home_dir, agent_id, "", move |notice| async move {
-        deliver(&home, notice).await;
+        deliver(&home, notice).await
     })
     .await
 }
@@ -424,7 +472,7 @@ pub(crate) async fn record_outage_with<N, F>(
 ) -> OutageTransition
 where
     N: FnOnce(OutageNotice) -> F,
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = NoticeDelivery>,
 {
     record_outage_for(OutageCause::Auth, home_dir, agent_id, detail, notify).await
 }
@@ -439,7 +487,7 @@ pub(crate) async fn record_outage_for<N, F>(
 ) -> OutageTransition
 where
     N: FnOnce(OutageNotice) -> F,
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = NoticeDelivery>,
 {
     let path = cause.path(home_dir);
     let clean = sanitize_detail(detail);
@@ -458,7 +506,9 @@ where
             since: now.clone(),
             agent_id: agent_id.to_string(),
             detail: clean.clone(),
-            notified_at: Some(now.clone()),
+            notified_at: None,
+            feed_recorded: false,
+            delivery_recorded: false,
         };
         persist(&path, &next)?;
         Ok(Some(next))
@@ -477,13 +527,28 @@ where
                 ?cause,
                 "all accounts failed — entering account outage"
             );
-            notify(OutageNotice {
+            let delivery = notify(OutageNotice {
                 agent_id: agent_id.to_string(),
                 kind: NoticeKind::Entered,
                 cause,
                 text: entered_text(cause, detail),
             })
             .await;
+            // Delivery runs outside the lock. Never resurrect an outage that
+            // recovered, or stamp a newer outage with this one's receipt.
+            if let Err(error) = duduclaw_core::with_file_lock(&path, || {
+                let mut state = load(&path);
+                if state.active && state.since == now {
+                    state.feed_recorded = matches!(delivery, NoticeDelivery::Delivered | NoticeDelivery::FeedOnly);
+                    state.delivery_recorded = true;
+                    state.notified_at = matches!(delivery, NoticeDelivery::Delivered | NoticeDelivery::DeliveredWithoutFeed)
+                        .then(|| Utc::now().to_rfc3339());
+                    persist(&path, &state)?;
+                }
+                Ok(())
+            }) {
+                warn!(%error, "account outage: delivery receipt write failed");
+            }
             OutageTransition::EnteredOutage
         }
         Err(e) => {
@@ -503,7 +568,7 @@ pub(crate) async fn record_recovery_with<N, F>(
 ) -> OutageTransition
 where
     N: FnOnce(OutageNotice) -> F,
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = NoticeDelivery>,
 {
     record_recovery_for(OutageCause::Auth, home_dir, agent_id, notify).await
 }
@@ -517,7 +582,7 @@ pub(crate) async fn record_recovery_for<N, F>(
 ) -> OutageTransition
 where
     N: FnOnce(OutageNotice) -> F,
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = NoticeDelivery>,
 {
     let path = cause.path(home_dir);
 
@@ -539,6 +604,7 @@ where
         Ok(false) => OutageTransition::Ignored,
         Ok(true) => {
             MAYBE_ACTIVE.store(false, Ordering::Relaxed);
+            crate::channel_reply::outage_reply_gate::clear(home_dir);
             info!(agent = %agent_id, ?cause, "accounts recovered — clearing account outage");
             notify(OutageNotice {
                 agent_id: agent_id.to_string(),
@@ -566,10 +632,10 @@ mod tests {
     /// Capturing notifier: records the would-be notice instead of sending.
     fn capture(
         sink: Arc<Mutex<Vec<OutageNotice>>>,
-    ) -> impl FnOnce(OutageNotice) -> std::future::Ready<()> {
+    ) -> impl FnOnce(OutageNotice) -> std::future::Ready<NoticeDelivery> {
         move |notice| {
             sink.lock().unwrap().push(notice);
-            std::future::ready(())
+            std::future::ready(NoticeDelivery::Delivered)
         }
     }
 
@@ -766,6 +832,79 @@ mod tests {
         let store = crate::task_store::TaskStore::open(dir.path()).unwrap();
         let (rows, _) = store.list_activity(None, Some("quota_outage"), 50, 0).await.unwrap();
         assert_eq!(rows.len(), 1, "one Activity Feed row per outage, no push target needed");
+    }
+
+    #[tokio::test]
+    async fn dispatch_quota_records_outage() {
+        for error in ["rate limit exceeded", "insufficient_quota", "No accounts available: billing cooldown"] {
+            let dir = home();
+            record_dispatch_failure(dir.path(), "scheduled-worker", error).await;
+            let state = load(&quota_state_path(dir.path()));
+            assert!(state.active, "{error}");
+            assert_eq!(state.agent_id, "scheduled-worker");
+            assert!(state.feed_recorded);
+            assert!(state.notified_at.is_none());
+            assert!(!state_path(dir.path()).exists());
+            record_dispatch_failure(dir.path(), "scheduled-worker", error).await;
+            let store = crate::task_store::TaskStore::open(dir.path()).unwrap();
+            let (rows, _) = store.list_activity(None, Some("quota_outage"), 50, 0).await.unwrap();
+            assert_eq!(rows.len(), 1);
+        }
+        let dir = home();
+        record_dispatch_failure(dir.path(), "scheduled-worker", "spawn error").await;
+        assert!(!quota_state_path(dir.path()).exists());
+        // The runner's all-accounts-failed branch must retain this hook.
+        assert!(include_str!("claude_runner.rs").contains(
+            "crate::auth_outage::record_dispatch_failure(home_dir, outage_agent_id(agent_id), &last_error).await"
+        ));
+    }
+
+    #[tokio::test]
+    async fn no_target_falls_back_to_admins() {
+        use crate::goal_notify::NotifyOutcome;
+        let called = std::cell::Cell::new(false);
+        let delivery = deliver_with_fallback(NotifyOutcome::NoTarget, true, || async {
+            called.set(true);
+            true // A verified-admin push was delivered or durably queued.
+        }).await;
+        assert!(called.get());
+        assert_eq!(delivery, NoticeDelivery::Delivered);
+        for outcome in [NotifyOutcome::Sent, NotifyOutcome::Deferred] {
+            let delivery = deliver_with_fallback(outcome, false, || async {
+                panic!("already delivered/queued: no duplicate admin push");
+            }).await;
+            assert_eq!(delivery, NoticeDelivery::DeliveredWithoutFeed);
+        }
+        let delivery = deliver_with_fallback(NotifyOutcome::SendFailed, true, || async {
+            panic!("fallback only applies when no target exists");
+        }).await;
+        assert_eq!(delivery, NoticeDelivery::FeedOnly);
+    }
+
+    #[tokio::test]
+    async fn no_admin_target_message_variant() {
+        use crate::goal_notify::NotifyOutcome;
+        let dir = home();
+        record_quota_outage(dir.path(), "worker").await;
+        let (_, delivery) = reply_outage(dir.path(), true).unwrap();
+        assert_eq!(delivery, NoticeDelivery::FeedOnly);
+        assert!(load(&quota_state_path(dir.path())).notified_at.is_none());
+        let text = crate::channel_reply::quota_failure_message(None, delivery);
+        assert!(text.contains("已在管理介面留下提醒"));
+        assert!(!text.contains("已通知管理員"));
+        let unavailable = deliver_with_fallback(NotifyOutcome::NoTarget, false, || async { false }).await;
+        assert_eq!(unavailable, NoticeDelivery::Unavailable);
+        let text = crate::channel_reply::quota_failure_message(None, unavailable);
+        assert!(!text.contains("已在管理介面留下提醒"));
+        assert!(text.contains("尚未成功通知管理員"));
+
+        // Old versions wrote a timestamp before attempting any delivery.
+        let mut legacy = load(&quota_state_path(dir.path()));
+        legacy.notified_at = Some(legacy.since.clone());
+        legacy.delivery_recorded = false;
+        legacy.feed_recorded = false;
+        persist(&quota_state_path(dir.path()), &legacy).unwrap();
+        assert_eq!(reply_outage(dir.path(), true).unwrap().1, NoticeDelivery::Unavailable);
     }
 
     #[tokio::test]

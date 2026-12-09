@@ -4410,9 +4410,7 @@ async fn build_reply_with_session_inner_impl(
     if let Some(auth_error) = failure.claude_auth_error() {
         crate::auth_outage::record_outage(&ctx.home_dir, outage_agent, auth_error).await;
     } else if super::failure_message::is_quota_exhaustion(reason) {
-        // Same immediate, once-per-outage alarm for "every account is out of
-        // quota" (Activity Feed row + one push); the member is told an
-        // administrator was notified.
+        // Same once-per-outage alarm; member copy uses the actual receipt.
         crate::auth_outage::record_quota_outage(&ctx.home_dir, outage_agent).await;
     }
 
@@ -4468,6 +4466,16 @@ async fn build_reply_with_session_inner_impl(
         ),
     }
 
+    let quota_outage = super::failure_message::is_quota_exhaustion(reason);
+    let outage = crate::auth_outage::reply_outage(&ctx.home_dir, quota_outage);
+    if (quota_outage || failure.claude_auth_error().is_some()) && outage.as_ref().is_some_and(|(since, _)| {
+        !super::outage_reply_gate::allow(&ctx.home_dir, session_id, since)
+    }) {
+        return String::new();
+    }
+    let quota_delivery = outage.map(|(_, delivery)| delivery)
+        .unwrap_or(crate::auth_outage::NoticeDelivery::Unavailable);
+
     let language = crate::prompt_identity::resolve_fixed_message_language_for_id(&ctx.home_dir, &agent_id).await;
     let visitor = super::assembly::public_session(session_id);
     let reference = super::failure_notice::notice_suffix(language.as_deref(), (!visitor).then_some(reason_code), &turn_id);
@@ -4507,6 +4515,9 @@ async fn build_reply_with_session_inner_impl(
             ) {
                 return text;
             }
+        }
+        if quota_outage {
+            return super::failure_message::quota_failure_message(language.as_deref(), quota_delivery);
         }
         return end_user_failure_message(&name, reason, language.as_deref());
     }

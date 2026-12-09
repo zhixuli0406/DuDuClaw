@@ -3937,16 +3937,12 @@ async fn call_with_rotation(
     // Note: the AccountRotator already includes env-var and [api]-section keys
     // as accounts, so retrying with get_api_key() here would be redundant.
     //
-    // D7 (2026-09-08 incident): when the last error is an *authentication*
-    // failure, this is not "a bad minute" — every scheduled job in the
+    // D7 (2026-09-08 incident): when the last error is an authentication
+    // or quota failure, this is not "a bad minute" — every scheduled job in the
     // install is dead until a human pastes a new token. Raise the alarm once
     // per outage. Non-fatal and non-blocking-by-design: `record_outage`
     // swallows its own errors, so the caller's error string is unchanged.
-    if crate::channel_reply::classify_cli_failure(&last_error)
-        == crate::channel_reply::FailureReason::AuthFailed
-    {
-        crate::auth_outage::record_outage(home_dir, outage_agent_id(agent_id), &last_error).await;
-    }
+    crate::auth_outage::record_dispatch_failure(home_dir, outage_agent_id(agent_id), &last_error).await;
     Err(format!("All accounts exhausted. Last error: {last_error}"))
 }
 

@@ -418,19 +418,40 @@ pub(crate) fn is_quota_exhaustion(reason: FailureReason) -> bool {
     )
 }
 
+/// Only a confirmed delivery/queue receipt permits a notification claim.
+pub(crate) fn quota_failure_message(language: Option<&str>, delivery: crate::auth_outage::NoticeDelivery) -> String {
+    use crate::auth_outage::NoticeDelivery;
+    let notified = matches!(delivery, NoticeDelivery::Delivered | NoticeDelivery::DeliveredWithoutFeed);
+    let (limit, status, retry) = match language.unwrap_or("zh-TW") {
+        "zh-CN" | "zh_CN" => (
+            "目前 AI 服务用量已达上限，暂时无法回应。",
+            if notified { "已通知管理员。" } else if delivery == NoticeDelivery::FeedOnly { "已在管理界面留下提醒，尚未成功通知管理员。" } else { "尚未成功通知管理员，请联系管理员。" },
+            "请稍后再试。",
+        ),
+        "en" => (
+            "The AI service has reached its usage limit and cannot respond right now. ",
+            if notified { "An administrator has been notified. " } else if delivery == NoticeDelivery::FeedOnly { "A reminder was saved in the dashboard, but an administrator has not been notified. " } else { "An administrator has not been notified; please contact an administrator. " },
+            "Please try again later.",
+        ),
+        "ja" | "ja-JP" => (
+            "AI サービスの利用上限に達したため、現在応答できません。",
+            if notified { "管理者に通知しました。" } else if delivery == NoticeDelivery::FeedOnly { "管理画面にお知らせを残しましたが、管理者への通知は成功していません。" } else { "管理者への通知は成功していません。管理者に連絡してください。" },
+            "しばらくしてからもう一度お試しください。",
+        ),
+        _ => (
+            "目前 AI 服務用量已達上限，暫時無法回應。",
+            if notified { "已通知管理員。" } else if delivery == NoticeDelivery::FeedOnly { "已在管理介面留下提醒，尚未成功通知管理員。" } else { "尚未成功通知管理員，請聯絡管理員。" },
+            "請稍後再試。",
+        ),
+    };
+    format!("{limit}{status}{retry}")
+}
+
 /// What a member (not an operator, not a public visitor) is told when no
 /// account could answer. No account names, provider text or links.
 pub(super) fn end_user_failure_message(agent: &str, reason: FailureReason, language: Option<&str>) -> String {
     if is_quota_exhaustion(reason) {
-        // The quota alarm (`auth_outage::record_quota_outage`) has fired
-        // for this failure, so "已通知管理員" is true.
-        return match language.unwrap_or("zh-TW") {
-            "zh-CN" | "zh_CN" => "目前 AI 服务用量已达上限，暂时无法回应。已通知管理员，请稍后再试。",
-            "en" => "The AI service has reached its usage limit and cannot respond right now. An administrator has been notified; please try again later.",
-            "ja" | "ja-JP" => "AI サービスの利用上限に達したため、現在応答できません。管理者に通知しました。しばらくしてからもう一度お試しください。",
-            _ => "目前 AI 服務用量已達上限，暫時無法回應。已通知管理員，請稍後再試。",
-        }
-        .to_string();
+        return quota_failure_message(language, crate::auth_outage::NoticeDelivery::Unavailable);
     }
     if matches!(reason, FailureReason::MaxTurns | FailureReason::TimeoutTotal | FailureReason::TimeoutNoProgress) {
         return super::TurnFailureReason::from(reason).text(language).to_string();
@@ -453,7 +474,7 @@ mod audience_tests {
 
     #[test]
     fn quota_exhaustion_gets_its_own_member_sentence() {
-        const QUOTA: &str = "目前 AI 服務用量已達上限，暫時無法回應。已通知管理員，請稍後再試。";
+        const QUOTA: &str = "目前 AI 服務用量已達上限，暫時無法回應。尚未成功通知管理員，請聯絡管理員。請稍後再試。";
         for reason in [
             FailureReason::RateLimited,
             FailureReason::Billing,
@@ -496,6 +517,28 @@ mod audience_tests {
         assert!(auth < quota && quota < alarm);
         // Before the member's sentence is chosen.
         assert!(alarm < src.find("return end_user_failure_message(&name, reason").unwrap());
+    }
+
+    #[test]
+    fn quota_delivery_copy_in_all_four_languages() {
+        use crate::auth_outage::NoticeDelivery;
+        for (language, delivered, saved, failed) in [
+            ("zh-TW", "已通知管理員", "已在管理介面留下提醒", "尚未成功通知管理員"),
+            ("zh-CN", "已通知管理员", "已在管理界面留下提醒", "尚未成功通知管理员"),
+            ("en", "An administrator has been notified", "A reminder was saved in the dashboard", "An administrator has not been notified"),
+            ("ja-JP", "管理者に通知しました", "管理画面にお知らせを残しました", "管理者への通知は成功していません"),
+        ] {
+            for status in [NoticeDelivery::Delivered, NoticeDelivery::DeliveredWithoutFeed] {
+                assert!(quota_failure_message(Some(language), status).contains(delivered));
+            }
+            let text = quota_failure_message(Some(language), NoticeDelivery::FeedOnly);
+            assert!(text.contains(saved));
+            assert!(!text.contains(delivered));
+            let text = quota_failure_message(Some(language), NoticeDelivery::Unavailable);
+            assert!(text.contains(failed));
+            assert!(!text.contains(saved));
+            assert!(!text.contains(delivered));
+        }
     }
 
     #[test]
