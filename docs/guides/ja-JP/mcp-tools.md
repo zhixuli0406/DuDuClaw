@@ -23,6 +23,10 @@ DuDuClaw の MCP サーバーは標準の `tools/list` でツールを宣言し�
 
 ツールを追加する場合は先に [custom-mcp-tool.md](../custom-mcp-tool.md) を読んでください。このページは実装ではなく宣言面の話です。gateway なしで MCP サーバーだけを使う場合は [mcp-standalone.md](mcp-standalone.md) を参照してください。
 
+## 自動化ルール
+
+`autopilot_list` はルール一覧とともに、全社のルール数（`total`、`enabled`、`disabled`）を返します。既定では有効なルールのみを表示します。`{"enabled_only": false}` を渡すと無効なルールも含めて表示します。ダッシュボードのマネージャー画面は担当部門だけを表示するため、一覧はこの MCP ツールの全社集計と異なる場合があります。
+
 
 ## 設定の適用範囲と起動結果
 
