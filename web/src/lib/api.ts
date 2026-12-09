@@ -9210,6 +9210,10 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
+          vendor?: string;
+          has_account?: boolean;
+          account_count?: number;
+          tier?: { id: string; label: string } | null;
           /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
           source?: string;
           /** RFC3339 timestamp of the last probe for this provider. */
@@ -9229,6 +9233,10 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
+          vendor?: string;
+          has_account?: boolean;
+          account_count?: number;
+          tier?: { id: string; label: string } | null;
           source?: string;
           fetched_at?: string;
           file?: string;

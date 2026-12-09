@@ -23,3 +23,11 @@ API-key accounts send their own key to a fixed official endpoint. OAuth/subscrip
 HTTP discovery has a 10-second timeout, a 2 MiB response limit and at most four concurrent account probes. Only HTTP 200 JSON responses are accepted. Redirects and environment proxies are disabled; keys are sent in headers, never query strings. Unsupported providers and accounts with `base_url` do not send requests through this path.
 
 The private `account_models.json` cache contains model metadata, source, timestamps and sanitized errors. It is replaced atomically, with mode 0600 on Unix. It stores neither credentials nor endpoint URLs. The existing runtime catalogue cache remains separate.
+
+## Model pickers
+
+Model pickers in employee forms, templates and personal AI settings show cloud models with an available account by default. Local models remain visible. Select **Show all** to include the remaining models; the browser remembers this preference separately for each signed-in viewer. If browser storage is unavailable, the toggle still works for the current picker.
+
+A saved model without an available account stays at the top as **Current setting (no available account)**. Opening the picker never clears that setting. When no models have an account, use Show all or ask an administrator to add an AI account. Administrators can follow the account-page link.
+
+The catalogue merges engine discovery with current accounts' model results. Each cloud row carries `vendor`, `has_account`, `account_count`, `source` and `fetched_at`; account identifiers are never included. Codex and Grok count host CLI logins, inherited environment credentials and managed API accounts enabled for CLI use. An API account without CLI use does not make a Codex or Grok model available. The latest model discovery supplies the source label.

@@ -153,11 +153,13 @@ fn check_model(agent: &str, model: &str, provider: duduclaw_core::types::Runtime
     // runtime-family checks even when discovery fell back to that list.
     let codex_fallback = provider == duduclaw_core::types::RuntimeType::Codex
         && models.iter().any(|row| row["provider"] == "codex" && row["source"] == "fallback")
+        && !models.iter().any(|row| row["provider"] == "codex" && row["source"] != "fallback")
         && model.strip_prefix("gpt-").is_some()
         && duduclaw_core::runtime_catalog::runtime_for_model(model).is_some_and(|spec| spec.id == "codex");
     if !crate::runtime_config::model_matches_provider(model, provider)
         || crate::runtime_config::runnable_model(agent, model, provider).as_ref() != model
-        || !(codex_fallback || models.iter().any(|row| row["id"].as_str() == Some(model))) {
+        || !(codex_fallback || models.iter().any(|row| row["id"].as_str() == Some(model)
+            && row["provider"].as_str() == Some(provider.as_str()))) {
         return Err(refused("admin_ai_model_refused"));
     }
     Ok(())
@@ -199,7 +201,7 @@ pub(super) async fn prepare(home: &Path, turn: &AdminTurn, proposal: Proposal) -
         all_hashes.insert(format!("agent_raw:{id}"), hash_text(&raw));
         tables.insert(id.clone(), table);
     }
-    let models = crate::runtime_models::merged_models(&crate::runtime_models::load_cache(home).await.unwrap_or_default());
+    let models = crate::account_models::catalog::merged_models(home, &crate::runtime_models::load_cache(home).await.unwrap_or_default()).await;
     let policy = crate::product_policy::load(home).map_err(failure)?;
     let models: Vec<Value> = models.into_iter().filter(|row| row["provider"].as_str().is_some_and(|provider|
         policy.require_runtime(provider).is_ok() && policy.require_provider(provider).is_ok())).collect();
@@ -406,6 +408,18 @@ mod tests {
             assert!(check_model("worker", "gpt-not-listed", RuntimeType::Codex, &models).is_err());
             assert!(check_model("worker", "gpt-live-new", RuntimeType::Grok, &models).is_err());
         }
+    }
+
+    #[test]
+    fn admin_ai_merged_account_list_is_strict_and_matches_runtime() {
+        let models = vec![
+            json!({"id":"gpt-old", "provider":"codex", "source":"fallback"}),
+            json!({"id":"gpt-account-new", "provider":"codex", "source":"account_api"}),
+            json!({"id":"gpt-other-account", "provider":"openai_compat", "source":"account_api"}),
+        ];
+        assert!(check_model("worker", "gpt-account-new", RuntimeType::Codex, &models).is_ok());
+        assert!(check_model("worker", "gpt-future", RuntimeType::Codex, &models).is_err());
+        assert!(check_model("worker", "gpt-other-account", RuntimeType::Codex, &models).is_err());
     }
 
     #[test]

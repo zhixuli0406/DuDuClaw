@@ -14,12 +14,14 @@ it('useAvailableModels preserves Codex source on list and refresh', async () => 
   } });
   mockWsClient.call.mockImplementation((method: string) => Promise.resolve({
     models: [{ id: 'gpt-new', label: 'New GPT', type: 'cloud', provider: 'codex',
+      vendor: 'openai', has_account: true, account_count: 2, tier: null,
       source: method === 'models.refresh' ? 'cli_bundled' : 'cli_catalog' }],
     discovered_at: '2026-12-09T00:00:00Z',
   }));
   const { result } = renderHook(() => useAvailableModels());
   await waitFor(() => expect(result.current.loading).toBe(false));
   expect(result.current.models[0].source).toBe('cli_catalog');
+  expect(result.current.models[0]).toMatchObject({ vendor: 'openai', has_account: true, account_count: 2, tier: null });
   await act(async () => { await result.current.refresh(); });
   expect(result.current.models[0].source).toBe('cli_bundled');
   expect(mockWsClient.call).toHaveBeenCalledWith('models.refresh');

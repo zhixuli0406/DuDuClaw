@@ -1,6 +1,7 @@
 //! Per-account discovery, independent of credential health and budget selection.
 
 mod cli;
+pub(crate) mod catalog;
 pub(crate) mod http;
 pub mod store;
 

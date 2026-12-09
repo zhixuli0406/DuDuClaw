@@ -355,3 +355,11 @@ Administrators can open **Settings → General → Background job failures** to 
 Each configured API-key account queries its vendor's fixed official model endpoint with its own key. OAuth/subscription accounts use the existing CLI catalogue paths. The gateway refreshes at startup and every 12 hours; adding or updating an account queues a refresh for that account. Administrators can call `accounts.refresh_models` with an optional `account_id`.
 
 Set `probe_models = false` on an existing `[[accounts]]` entry to disable its probes and use only that vendor's pricing-table models (`source: "price_table"`). Other account fields and the `[account_budget] timezone` setting are unchanged. A model-list error does not disable the account: previous results remain available, with the latest failure recorded separately. See [AI accounts and model catalogues](81-ai-accounts-and-model-tiers.md).
+
+## Model pickers
+
+Model pickers in employee forms, templates and personal AI settings show cloud models with an available account by default. Local models remain visible. Select **Show all** to include the remaining models; the browser remembers this preference separately for each signed-in viewer. If browser storage is unavailable, the toggle still works for the current picker.
+
+A saved model without an available account stays at the top as **Current setting (no available account)**. Opening the picker never clears that setting. When no models have an account, use Show all or ask an administrator to add an AI account. Administrators can follow the account-page link.
+
+The catalogue merges engine discovery with current accounts' model results. Each cloud row carries `vendor`, `has_account`, `account_count`, `source` and `fetched_at`; account identifiers are never included. Codex and Grok count host CLI logins, inherited environment credentials and managed API accounts enabled for CLI use. An API account without CLI use does not make a Codex or Grok model available. The latest model discovery supplies the source label.

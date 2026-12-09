@@ -2,6 +2,8 @@ import { useAuthStore } from '@/stores/auth-store';
 import { hasMinRole } from '@/lib/roles';
 import { useProductPolicy } from '@/lib/product-policy';
 import { useState } from 'react';
+import { Link } from 'react-router';
+import { filterModels, hasModelAccount, modelPreferenceKey, readShowAll, writeShowAll } from './model-picker-filter';
 import { useIntl } from 'react-intl';
 import { RefreshCw } from 'lucide-react';
 import { inputClass, selectClass } from './controlClass';
@@ -62,14 +64,22 @@ export function ModelSelect({
   refreshing,
   onRefresh,
 }: ModelSelectProps) {
-  const canRefresh = hasMinRole(useAuthStore(s => s.user?.role), 'manager');
+  const user = useAuthStore(s => s.user);
+  const canRefresh = hasMinRole(user?.role, 'manager');
+  const preferenceKey = modelPreferenceKey(user?.id ?? 'anonymous');
+  const [preference, setPreference] = useState(() => ({ key: preferenceKey, showAll: readShowAll(preferenceKey) }));
+  const showAll = preference.key === preferenceKey ? preference.showAll : readShowAll(preferenceKey);
   const policy = useProductPolicy();
   const intl = useIntl();
   const [custom, setCustom] = useState(false);
 
-  const cloud = models.filter((m) => m.type === 'cloud' && policy.allows('providers', m.provider ?? ''));
-  const local = models.filter((m) => m.type === 'local');
-  const known = models.some((m) => m.id === value);
+  const allowed = filterModels(models, [m => m.type === 'local' || policy.allows('providers', m.provider ?? '')]);
+  const visible = filterModels(allowed, showAll ? [] : [hasModelAccount]);
+  const current = allowed.find(m => m.id === value);
+  const currentWithoutAccount = value !== '' && (!current || !hasModelAccount(current));
+  const cloud = visible.filter(m => m.type === 'cloud' && !(currentWithoutAccount && m.id === value));
+  const local = visible.filter(m => m.type === 'local');
+  const empty = !loading && visible.length === 0;
   const noList = Boolean(error) || (!loading && models.length === 0);
 
   // Group cloud models by provider so a provider whose live discovery failed
@@ -167,9 +177,9 @@ export function ModelSelect({
         {!loading && value === '' && (
           <option value="">{intl.formatMessage({ id: 'model.select.placeholder' })}</option>
         )}
-        {value !== '' && !known && (
+        {currentWithoutAccount && (
           <option value={value}>
-            {intl.formatMessage({ id: 'model.select.customLabel' }, { model: value })}
+            {intl.formatMessage({ id: 'model.select.currentWithoutAccount' }, { model: current?.label ?? value })}
           </option>
         )}
         {providerOrder.map((provider) => {
@@ -182,9 +192,11 @@ export function ModelSelect({
             : source ? `${providerLabel} · ${intl.formatMessage({ id: `models.source.${source}` })}` : providerLabel;
           return (
             <optgroup key={provider} label={label}>
-              {group.map((m) => (
-                <option key={m.id} value={m.id}>{m.label}</option>
-              ))}
+              {group.map((m) => {
+                const sourceKey = ({ account_api: 'accountApi', cli_help: 'cliHelp', cli_catalog: 'cliCatalog', cli_bundled: 'cliBundled', price_table: 'priceTable', fallback: 'fallback', cli_probe: 'cliProbe', live_api: 'accountApi', help_parse: 'cliHelp', pty_probe: 'cliProbe' } as Record<string, string>)[m.source ?? ''];
+                const label = sourceKey ? `${m.label} · ${intl.formatMessage({ id: `models.source.${sourceKey}` })}` : m.label;
+                return <option key={`${m.vendor}:${m.id}`} value={m.id}>{label}</option>;
+              })}
             </optgroup>
           );
         })}
@@ -197,6 +209,20 @@ export function ModelSelect({
         )}
         <option value={CUSTOM}>{intl.formatMessage({ id: 'model.select.custom' })}</option>
       </select>
+      {empty && (
+        <p className="text-xs text-muted-foreground">
+          {intl.formatMessage({ id: user?.role === 'admin' ? 'model.select.noAccounts' : 'model.select.noAccountsMember' })}
+          {user?.role === 'admin' && <> <Link className="text-brand hover:underline" to="/app/system/accounts">{intl.formatMessage({ id: 'model.select.addAccount' })}</Link></>}
+        </p>
+      )}
+      <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+        <input type="checkbox" checked={showAll} onChange={e => {
+          const next = e.target.checked;
+          setPreference({ key: preferenceKey, showAll: next });
+          writeShowAll(preferenceKey, next);
+        }} />
+        {intl.formatMessage({ id: 'model.select.showAll' })}
+      </label>
     </div>
   );
 }

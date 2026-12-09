@@ -173,10 +173,11 @@ impl MethodHandler {
         let policy = match crate::product_policy::load(&self.home_dir) {
             Ok(p) => p, Err(e) => return WsFrame::error_response("", &e),
         };
-        let mut models = crate::runtime_models::merged_models(cache);
+        let mut models = crate::account_models::catalog::merged_models(&self.home_dir, cache).await;
         models.retain(|model| {
             let provider = model.get("provider").and_then(|v| v.as_str()).unwrap_or("");
             policy.require_runtime(provider).is_ok() && policy.require_provider(provider).is_ok()
+                && model["vendor"].as_str().is_some_and(|vendor| policy.require_provider(vendor).is_ok())
         });
 
         // Local models: scan ~/.duduclaw/models/ for GGUF files
@@ -198,6 +199,7 @@ impl MethodHandler {
                     "id": format!("local:{name}"),
                     "label": format!("{name} ({size_gb:.1}GB)"),
                     "type": "local",
+                    "vendor": "local", "has_account": true, "account_count": 0, "tier": null,
                     "file": name,
                     "size_bytes": size,
                 }));
@@ -355,18 +357,24 @@ mod claude_account_ready_tests {
 
 #[cfg(test)]
 mod model_source_tests {
-    #[test]
-    fn models_list_preserves_codex_catalog_source() {
-        // build_models_response forwards these merged rows without replacing
-        // their per-provider discovery source.
+    #[tokio::test]
+    async fn models_list_preserves_codex_catalog_source() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials = false\n").await.unwrap();
+        // The public assembler adds account metadata while preserving discovery.
+
         for source in ["cli_catalog", "cli_bundled", "fallback"] {
             let cache: crate::runtime_models::RuntimeModelsCache = serde_json::from_value(serde_json::json!({
                 "providers": {"codex": {"models": [
                     {"id": "gpt-new", "label": "New GPT", "provider": "codex"}
                 ], "source": source, "fetched_at": "now"}}, "fetched_at": "now"
             })).unwrap();
-            let models = crate::runtime_models::merged_models(&cache);
+            let models = crate::account_models::catalog::merged_models(home.path(), &cache).await;
             assert_eq!(models[0]["source"], source);
+            assert_eq!(models[0]["vendor"], "openai");
+            assert_eq!(models[0]["has_account"], false);
+            assert_eq!(models[0]["account_count"], 0);
+            assert!(models[0].get("within_cap").is_none());
         }
     }
 }
