@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use hmac::{Hmac, Mac};
+use zeroize::Zeroizing;
 use super::{is_valid_server_name, nonempty, unreadable, Unreadable};
 
 pub fn is_valid(fingerprint: &str) -> bool {
@@ -32,21 +33,25 @@ fn args(definition: &Value) -> Result<Vec<String>, Unreadable> {
     }
 }
 
-fn value_identity(home: &Path, value: &str) -> Result<Value, Unreadable> {
+fn value_identity(home: &Path, key: &mut Option<Zeroizing<Vec<u8>>>, value: &str) -> Result<Value, Unreadable> {
     if value.split_once("://").is_some_and(|(scheme, _)| matches!(scheme, "secret" | "env" | "oauth")) {
         return Ok(json!({"reference":value}));
     }
     // Treat every literal as potentially secret. Domain separation prevents
     // these tags from being reused as employee identity tokens.
-    let key = crate::identity_token::load_key(home).ok_or_else(|| unreadable("fingerprint key unavailable"))?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(unreadable)?;
+    if key.is_none() {
+        *key = Some(crate::identity_token::load_key(home).map(Zeroizing::new)
+            .ok_or_else(|| unreadable("fingerprint key unavailable"))?);
+    }
+    let key = key.as_ref().ok_or_else(|| unreadable("fingerprint key unavailable"))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_slice()).map_err(unreadable)?;
     mac.update(b"company-tools-literal-v1\0");
     mac.update(value.as_bytes());
     let tag: String = mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(json!({"literal_hmac":tag}))
 }
 
-fn values(home: &Path, definition: &Value, field: &str) -> Result<std::collections::BTreeMap<String, Value>, Unreadable> {
+fn values(home: &Path, identity_key: &mut Option<Zeroizing<Vec<u8>>>, definition: &Value, field: &str) -> Result<std::collections::BTreeMap<String, Value>, Unreadable> {
     let mut values = std::collections::BTreeMap::new();
     if let Some(map) = definition.get(field) {
         for (key, value) in map.as_object().ok_or_else(|| unreadable("invalid definition map"))? {
@@ -54,7 +59,7 @@ fn values(home: &Path, definition: &Value, field: &str) -> Result<std::collectio
                 .ok_or_else(|| unreadable("invalid definition value"))?;
             if !nonempty(key) || key.contains('=') { return Err(unreadable("invalid definition key")); }
             let key = if field == "headers" { key.to_ascii_lowercase() } else { key.clone() };
-            if values.insert(key, value_identity(home, value)?).is_some() {
+            if values.insert(key, value_identity(home, identity_key, value)?).is_some() {
                 return Err(unreadable("duplicate definition header"));
             }
         }
@@ -87,10 +92,31 @@ pub fn canonical_cwd(definition: &Value) -> Result<Option<std::path::PathBuf>, U
     }).transpose()
 }
 
+/// Closed reason persisted by migration; never include a configured path.
+pub const CWD_NEEDS_ADMIN_REVIEW: &str = "cwd_needs_admin_review";
+
+/// A third-party cwd may access its owner's directory or a directory wholly
+/// outside home. Path::starts_with compares components, after resolving links.
+pub fn authorized_cwd(home: &Path, agent: &str, definition: &Value)
+    -> Result<Option<std::path::PathBuf>, Unreadable>
+{
+    if !crate::is_valid_agent_id(agent) { return Err(unreadable(CWD_NEEDS_ADMIN_REVIEW)); }
+    let cwd = canonical_cwd(definition).map_err(|_| unreadable(CWD_NEEDS_ADMIN_REVIEW))?;
+    let Some(path) = &cwd else { return Ok(None); };
+    let home = home.canonicalize().map_err(|_| unreadable(CWD_NEEDS_ADMIN_REVIEW))?;
+    let owner = home.join("agents").join(agent);
+    // Do not let a symlinked employee directory redefine ownership as Bob.
+    if path.starts_with(&home) && (!path.starts_with(&owner)
+        || owner.canonicalize().map_err(|_| unreadable(CWD_NEEDS_ADMIN_REVIEW))? != owner) {
+        return Err(unreadable(CWD_NEEDS_ADMIN_REVIEW));
+    }
+    Ok(cwd)
+}
+
 /// Bare executable names use PATH. Only relative executable paths require a
 /// cwd pin; arguments are opaque argv, not necessarily filesystem paths.
-pub fn spawn_cwd(definition: &Value) -> Result<Option<std::path::PathBuf>, Unreadable> {
-    let cwd = canonical_cwd(definition)?;
+pub fn spawn_cwd(home: &Path, agent: &str, definition: &Value) -> Result<Option<std::path::PathBuf>, Unreadable> {
+    let cwd = authorized_cwd(home, agent, definition)?;
     if cwd.is_some() { return Ok(cwd); }
     let command = optional_string(definition, "command")?.ok_or_else(|| unreadable("missing command"))?;
     let path = Path::new(command);
@@ -115,7 +141,8 @@ pub fn of_mcp(home: &Path, server: &str, definition: &Value, self_exe: &Path, re
     { return Err(unreadable("invalid MCP definition")); }
     let command = optional_string(definition, "command")?.ok_or_else(|| unreadable("missing command"))?;
     let args = args(definition)?;
-    let env = values(home, definition, "env")?;
+    let mut identity_key = None;
+    let env = values(home, &mut identity_key, definition, "env")?;
     let cwd = canonical_cwd(definition)?;
     if crate::mcp_proxy_rewrite::is_remote_bridge_invocation(command, &args, self_exe) {
         // Match the host-generated argv exactly. Only --agent differs between
@@ -137,6 +164,7 @@ pub fn of_mcp(home: &Path, server: &str, definition: &Value, self_exe: &Path, re
 /// Exactly one of command/url identifies the transport. Hash the full endpoint
 /// and ordered argv; JSON object/env insertion order is irrelevant.
 pub fn of_external(home: &Path, server: &str, definition: &Value) -> Result<String, Unreadable> {
+    let mut identity_key = None;
     if !is_valid_server_name(server) || !definition.is_object() || definition.get("preset").is_some() {
         return Err(unreadable("expected resolved external definition"));
     }
@@ -148,10 +176,27 @@ pub fn of_external(home: &Path, server: &str, definition: &Value) -> Result<Stri
         _ => return Err(unreadable("ambiguous external transport")),
     };
     hash(json!({"kind":"external", "transport":transport, "command":command,
-        "url":url, "args":args(definition)?, "env":values(home, definition, "env")?,
-        "headers":values(home, definition, "headers")?,
-        "bearer_token":optional_string(definition, "bearer_token")?.map(|v| value_identity(home, v)).transpose()?,
+        "url":url, "args":args(definition)?, "env":values(home, &mut identity_key, definition, "env")?,
+        "headers":values(home, &mut identity_key, definition, "headers")?,
+        "bearer_token":optional_string(definition, "bearer_token")?.map(|v| value_identity(home, &mut identity_key, v)).transpose()?,
         "allowed_tools":filter(definition, "allowed_tools")?,
         "denied_tools":filter(definition, "denied_tools")?,
         "cwd":canonical_cwd(definition)?}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_identity_reuses_zeroizing_key_until_computation_ends() {
+        let home = tempfile::tempdir().unwrap();
+        crate::identity_token::ensure_key(home.path()).unwrap();
+        let mut key = None;
+        let first = value_identity(home.path(), &mut key, "literal").unwrap();
+        std::fs::remove_file(crate::identity_token::identity_key_path(home.path())).unwrap();
+        assert_eq!(value_identity(home.path(), &mut key, "literal").unwrap(), first);
+        drop(key);
+        assert!(value_identity(home.path(), &mut None, "literal").is_err());
+    }
 }

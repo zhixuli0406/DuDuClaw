@@ -1592,7 +1592,8 @@ mod tests {
     async fn spawn_uses_registered_cwd() {
         let directory = tempfile::tempdir().unwrap();
         let definition = json!({"command":"/bin/pwd", "cwd":directory.path()});
-        let cwd = duduclaw_core::company_tools::fingerprint::spawn_cwd(&definition).unwrap().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cwd = duduclaw_core::company_tools::fingerprint::spawn_cwd(home.path(), "alice", &definition).unwrap().unwrap();
         let mut command = upstream_command("/bin/pwd", &[], vec![], false, Some(&cwd));
         assert_eq!(command.as_std().get_current_dir(), Some(cwd.as_path()));
         let output = command.output().await.unwrap();

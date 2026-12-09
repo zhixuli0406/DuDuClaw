@@ -635,16 +635,16 @@ mod tests {
              env={TOKEN='secret://vault/env'}\nallowed_tools=['read']\n"
         );
         let mut server = servers.remove(0);
-        let before = crate::company_tools_gate::external_fingerprint(home.path(), &server).unwrap();
+        let before = crate::company_tools_gate::external_fingerprint(home.path(), "alice", &server).unwrap();
         server.bearer_token = Some("rotated-secret".into());
         server.env[0].1 = "rotated-env-secret".into();
         server.headers.iter_mut().find(|(key, _)| key == "X-Key").unwrap().1 = "rotated-header-secret".into();
-        assert_eq!(crate::company_tools_gate::external_fingerprint(home.path(), &server).unwrap(), before);
+        assert_eq!(crate::company_tools_gate::external_fingerprint(home.path(), "alice", &server).unwrap(), before);
         server.filter.allowed.clear();
-        assert_ne!(crate::company_tools_gate::external_fingerprint(home.path(), &server).unwrap(), before);
+        assert_ne!(crate::company_tools_gate::external_fingerprint(home.path(), "alice", &server).unwrap(), before);
         server.filter.allowed.push("read".into());
         server.headers.iter_mut().find(|(key, _)| key == "X-Tenant").unwrap().1 = "two".into();
-        assert_ne!(crate::company_tools_gate::external_fingerprint(home.path(), &server).unwrap(), before);
+        assert_ne!(crate::company_tools_gate::external_fingerprint(home.path(), "alice", &server).unwrap(), before);
     }
 
     #[test]

@@ -232,7 +232,7 @@ mod tests {
         std::fs::write(dir.join("agent.toml"),
             "[[mcp.external]]\nname='crm'\nurl='https://example.test/mcp'\nheaders={X-Key='fixture-header'}\nbearer_token='fixture-bearer'\n").unwrap();
         let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
-        let fp = crate::company_tools_gate::external_fingerprint(home.path(), &ext).unwrap();
+        let fp = crate::company_tools_gate::external_fingerprint(home.path(), "bot", &ext).unwrap();
         crate::company_tools_gate::fixtures::register(home.path(), "bot", "crm", &fp,
             duduclaw_core::company_tools::SourceKind::External, duduclaw_core::company_tools::DefaultPolicy::Legacy);
         let boundary = RegistryBoundary::for_external(home.path(), "bot", &ext).unwrap();
@@ -271,7 +271,7 @@ mod tests {
             std::fs::write(dir.join("agent.toml"), format!("[[mcp.external]]\nname='crm'\n{transport}\n")).unwrap();
             let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
             assert!(RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
-            let fp = crate::company_tools_gate::external_fingerprint(home.path(), &ext).unwrap();
+            let fp = crate::company_tools_gate::external_fingerprint(home.path(), "bot", &ext).unwrap();
             crate::company_tools_gate::fixtures::register(home.path(), "bot", "crm", &fp,
                 duduclaw_core::company_tools::SourceKind::External, duduclaw_core::company_tools::DefaultPolicy::Legacy);
             let boundary = RegistryBoundary::for_external(home.path(), "bot", &ext).unwrap();
@@ -298,7 +298,7 @@ mod tests {
             )).unwrap();
             let servers = crate::mcp_external::load_external_mcp_servers(&dir);
             assert_eq!(servers.len(), 1);
-            let fp = crate::company_tools_gate::external_fingerprint(home.path(), &servers[0]).unwrap();
+            let fp = crate::company_tools_gate::external_fingerprint(home.path(), "bot", &servers[0]).unwrap();
             crate::company_tools_gate::fixtures::register(home.path(), "bot", "crm", &fp,
                 duduclaw_core::company_tools::SourceKind::External, duduclaw_core::company_tools::DefaultPolicy::Legacy);
             let boundary = RegistryBoundary::for_external(home.path(), "bot", &servers[0]).unwrap();

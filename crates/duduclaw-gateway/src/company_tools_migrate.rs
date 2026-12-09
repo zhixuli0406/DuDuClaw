@@ -85,6 +85,14 @@ pub struct MigrationReport {
     pub assignments: usize,
     pub snapshots: usize,
     pub skipped: BTreeMap<String, usize>,
+    pub needs_admin_review: Vec<MigrationReview>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrationReview {
+    pub agent: String,
+    pub server: String,
+    pub reason: &'static str,
 }
 
 impl MigrationReport {
@@ -101,7 +109,8 @@ struct Import {
 }
 
 impl Import {
-    fn add(&mut self, agent: &str, server: &str, kind: SourceKind, auth: AuthMode, fp: String) {
+    fn source(&mut self, agent: &str, server: &str, kind: SourceKind, auth: AuthMode) -> &mut ToolSource {
+        self.assignments.insert((server.to_owned(), agent.to_owned()));
         let now = chrono::Utc::now().to_rfc3339();
         let source = self.sources.entry(server.to_owned()).or_insert_with(|| ToolSource {
             server: server.to_owned(), kind, display_name: None, enabled: true,
@@ -113,8 +122,20 @@ impl Import {
         // approvals. Remote wins the display kind so its company auth survives.
         if kind == SourceKind::Remote { source.kind = kind; }
         if auth == AuthMode::Company { source.auth_mode = auth; }
+        source
+    }
+
+    fn add(&mut self, agent: &str, server: &str, kind: SourceKind, auth: AuthMode, fp: String) {
+        self.source(agent, server, kind, auth);
         self.fingerprints.insert((server.to_owned(), fp));
-        self.assignments.insert((server.to_owned(), agent.to_owned()));
+    }
+
+    fn review_cwd(&mut self, agent: &str, server: &str, kind: SourceKind) {
+        // A shared server name stays disabled regardless of import order.
+        self.source(agent, server, kind, AuthMode::Company).enabled = false;
+        self.report.needs_admin_review.push(MigrationReview {
+            agent: agent.into(), server: server.into(), reason: fingerprint::CWD_NEEDS_ADMIN_REVIEW,
+        });
     }
 
     fn finish(&mut self) {
@@ -261,6 +282,12 @@ fn publish_import(home: &Path, import: Import, actor: &str, rebuilt: bool) -> Re
         remove_failed_import(home)?;
         return Err("無法儲存公司工具初始化標記。".into());
     }
+    for review in &import.report.needs_admin_review {
+        duduclaw_security::audit::append_audit_event(home,
+            &duduclaw_security::audit::AuditEvent::new("company_tool_needs_admin_review",
+                &review.agent, duduclaw_security::audit::Severity::Warning,
+                json!({"actor":actor,"agent":review.agent,"server":review.server,"reason":review.reason})));
+    }
     let details = json!({"actor": actor, "report": import.report});
     duduclaw_security::audit::append_audit_event(home,
         &duduclaw_security::audit::AuditEvent::new(
@@ -346,7 +373,8 @@ fn employees(home: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 }
 
 /// Pin before approving; a failed publication leaves no fingerprint that could
-/// authorize the old artifact. Existing explicit cwd pins are preserved.
+/// authorize the old artifact. Rejected definitions remain unchanged, including
+/// their literal env values; only eligible definitions enter secret protection.
 fn pin_mcp_cwds(home: &Path, agent: &str, dir: &Path) -> Result<(), String> {
     let path = dir.join(".mcp.json");
     duduclaw_agent::mcp_template::with_mcp_config_lock(&path, || {
@@ -354,17 +382,26 @@ fn pin_mcp_cwds(home: &Path, agent: &str, dir: &Path) -> Result<(), String> {
         let Ok(mut config) = serde_json::from_str::<Value>(&raw) else { return Ok(()); };
         if !config.get("mcpServers").is_some_and(Value::is_object) { return Ok(()); }
         let before = config.clone();
+        let mut rejected = serde_json::Map::new();
+        if let Some(servers) = config.get_mut("mcpServers").and_then(Value::as_object_mut) {
+            let names: Vec<String> = servers.iter().filter(|(_, def)|
+                fingerprint::authorized_cwd(home, agent, def).is_err()).map(|(name, _)| name.clone()).collect();
+            for name in names {
+                if let Some(def) = servers.remove(&name) { rejected.insert(name, def); }
+            }
+        }
         duduclaw_agent::mcp_template::protect_mcp_config_env(home, agent, &mut config)?;
         let Some(servers) = config.get_mut("mcpServers").and_then(Value::as_object_mut) else { return Ok(()); };
         let cwd = dir.canonicalize().map_err(|_| "無法固定工具工作目錄。")?;
         let mut changed = false;
-        for (name, def) in servers {
+        for (name, def) in servers.iter_mut() {
             if duduclaw_core::mcp_proxy_rewrite::is_builtin_slot_name(name)
                 || !company_tools::is_valid_server_name(name) || def.get("command").and_then(Value::as_str).is_none()
                 || def.get("url").is_some() || def.get("cwd").is_some() { continue; }
             def["cwd"] = json!(cwd);
             changed = true;
         }
+        servers.extend(rejected);
         if changed || config != before {
             let text = serde_json::to_string_pretty(&config).map_err(|_| "無法儲存工具工作目錄。")?;
             config_commit::commit_text_locked(&path, &config_commit::content_hash(&raw), &text)?;
@@ -440,6 +477,10 @@ fn collect(home: &Path) -> Result<Import, String> {
                 }
                 let bridge = serde_json::from_value::<duduclaw_agent::mcp_template::McpServerDef>(def.clone())
                     .ok().is_some_and(|d| bridge_def::is_bridge_def(&d));
+                if fingerprint::authorized_cwd(home, agent, def).is_err() {
+                    import.review_cwd(agent, server, if bridge { SourceKind::Remote } else { SourceKind::Stdio });
+                    continue;
+                }
                 if bridge {
                     // Bind both the installed argv and the encrypted record to
                     // this employee. Do not bless candidate/direct URL entries.
@@ -479,6 +520,10 @@ fn collect(home: &Path) -> Result<Import, String> {
 fn import_remote(home: &Path, exe: &Path, record: &remote_store::RemoteServerRecord,
     def: &Value, import: &mut Import) -> Result<(), String>
 {
+    if fingerprint::authorized_cwd(home, &record.agent_id, def).is_err() {
+        import.review_cwd(&record.agent_id, &record.server, SourceKind::Remote);
+        return Ok(());
+    }
     let secrets = remote_store::open(home, record).map_err(|_| "無法解密既有遠端工具紀錄。")?;
     // URL validation is local only; migration never connects to an endpoint or
     // refreshes a token. The existing encrypted per-agent record stays intact.
@@ -500,10 +545,28 @@ fn collect_external(home: &Path, agent: &str, dir: &Path, import: &mut Import) -
         _ => { import.report.skip("unreadable_agent_config"); return Ok(()); }
     };
     let sections = duduclaw_core::agent_toml::parse(&raw);
+    // Check the source before the runtime parser can discard an invalid cwd or
+    // resolve it into a different representation. Preserve the source artifact.
+    let mut rejected = BTreeSet::new();
+    for entry in &sections.mcp.external {
+        let Some(cwd) = &entry.cwd else { continue; };
+        let name = entry.name.as_deref().filter(|name| !name.trim().is_empty())
+            .or_else(|| entry.preset.as_deref().map(str::trim).filter(|name| !name.is_empty()));
+        let Some(name) = name.filter(|name| company_tools::is_valid_server_name(name)) else { continue; };
+        if fingerprint::authorized_cwd(home, agent, &json!({"cwd":cwd})).is_err() {
+            import.review_cwd(agent, name, SourceKind::External);
+            rejected.insert(name.to_owned());
+        }
+    }
     let external = crate::mcp_external::parse_external_servers(&sections);
     for _ in external.len()..sections.mcp.external.len() { import.report.skip("inactive_external_definition"); }
     for server in external {
-        match crate::company_tools_gate::external_fingerprint(home, &server) {
+        if rejected.contains(&server.name) { continue; }
+        if fingerprint::authorized_cwd(home, agent, &server.registration_definition).is_err() {
+            import.review_cwd(agent, &server.name, SourceKind::External);
+            continue;
+        }
+        match crate::company_tools_gate::external_fingerprint(home, agent, &server) {
             Some(fp) => import.add(agent, &server.name, SourceKind::External,
                 if !server.env.is_empty() || !server.headers.is_empty() || server.bearer_token.is_some()
                     { AuthMode::Company } else { AuthMode::None }, fp),

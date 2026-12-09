@@ -76,6 +76,119 @@ fn assert_legacy(registry: &CompanyTools, server: &str, kind: SourceKind, auth: 
 }
 
 #[test]
+fn spawn_rejects_cross_employee_cwd_even_with_old_approval() {
+    let home = tempfile::tempdir().unwrap();
+    let bob = home.path().join("agents/bob");
+    std::fs::create_dir_all(&bob).unwrap();
+    let def = json!({"command":"node", "args":[], "cwd":bob});
+    employee(home.path(), "alice", json!({"local":def.clone()}),
+        &format!("[[mcp.external]]\nname='external'\ncommand='node'\ncwd={}\n",
+            toml::Value::String(bob.to_str().unwrap().to_owned())));
+    // Seed the old, path-only digest as if approved before this boundary existed.
+    let fp = fingerprint::of_mcp(home.path(), "local", &def,
+        &duduclaw_core::resolve_duduclaw_bin(), None).unwrap();
+    crate::company_tools_gate::fixtures::register(home.path(), "alice", "local", &fp,
+        SourceKind::Stdio, DefaultPolicy::Legacy);
+    let external_fp = fingerprint::of_external(home.path(), "external", &def).unwrap();
+    crate::company_tools_gate::fixtures::register(home.path(), "alice", "external", &external_fp,
+        SourceKind::External, DefaultPolicy::Legacy);
+    let gate = crate::third_party_tools::ThirdPartyGate::new(home.path(), "alice", "local", "proxy");
+    assert!(!gate.registered_for_spawn());
+    assert!(gate.upstream_cwd("node", &[], &json!({})).is_err());
+    assert!(gate.transport_lease().is_err());
+    let ext = crate::mcp_external::load_external_mcp_servers(&home.path().join("agents/alice")).remove(0);
+    let external_gate = crate::third_party_tools::ThirdPartyGate::for_external(home.path(), "alice", &ext);
+    assert!(!external_gate.registered_for_spawn());
+    assert!(external_gate.transport_lease().is_err());
+}
+
+#[test]
+fn migration_cwd_review_is_not_reenabled_by_shared_name_order() {
+    for rejected_agent in ["alice", "zoe"] {
+        let home = tempfile::tempdir().unwrap();
+        let blocked = home.path().join("run");
+        std::fs::create_dir_all(&blocked).unwrap();
+        for agent in ["alice", "zoe"] {
+            let own = home.path().join("agents").join(agent);
+            std::fs::create_dir_all(&own).unwrap();
+            let cwd = if agent == rejected_agent { &blocked } else { &own };
+            employee(home.path(), agent, json!({"shared":{"command":"node", "cwd":cwd}}), "");
+        }
+        assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+        assert_eq!(CompanyTools::load(home.path()).unwrap().state_of("shared"), SourceState::Disabled);
+    }
+}
+
+#[test]
+fn migration_cwd_ownership_matrix_preserves_rejected_configs() {
+    for target in ["agents/bob/work", "agents/alice-evil", "secure-db", "run", "agents/alice/work", "outside"] {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cwd = if target == "outside" { outside.path().to_path_buf() } else { home.path().join(target) };
+        std::fs::create_dir_all(&cwd).unwrap();
+        let allowed = matches!(target, "agents/alice/work" | "outside");
+        assert_migrated_cwd(home.path(), &cwd, allowed);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_cwd_symlink_to_other_employee_needs_review() {
+    let home = tempfile::tempdir().unwrap();
+    let alice = home.path().join("agents/alice");
+    let bob = home.path().join("agents/bob/work");
+    std::fs::create_dir_all(&alice).unwrap();
+    std::fs::create_dir_all(&bob).unwrap();
+    let link = alice.join("linked");
+    std::os::unix::fs::symlink(&bob, &link).unwrap();
+    assert_migrated_cwd(home.path(), &link, false);
+}
+
+fn assert_migrated_cwd(home: &Path, cwd: &Path, allowed: bool) {
+    employee(home, "alice", json!({"local":{
+        "command":"node", "args":[], "env":{"TOKEN":"fixture-private-value"}, "cwd":cwd
+    }}), &format!("[[mcp.external]]\nname='external'\ncommand='node'\ncwd={}\n",
+        toml::Value::String(cwd.to_str().unwrap().to_owned())));
+    let dir = home.join("agents/alice");
+    let original_mcp = std::fs::read(dir.join(".mcp.json")).unwrap();
+    let original_agent = std::fs::read(dir.join("agent.toml")).unwrap();
+    assert_eq!(initialize_on_boot(home).registry_state, RegistryState::Ok);
+    let registry = CompanyTools::load(home).unwrap();
+    let gate = crate::third_party_tools::ThirdPartyGate::new(home, "alice", "local", "proxy");
+    let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
+    let external_gate = crate::third_party_tools::ThirdPartyGate::for_external(home, "alice", &ext);
+    assert_eq!(gate.registered_for_spawn(), allowed);
+    assert_eq!(external_gate.registered_for_spawn(), allowed);
+    if allowed {
+        let installed = crate::company_tools_gate::current_mcp_definition(home, "alice", "local").unwrap();
+        let lease = gate.transport_lease().unwrap();
+        assert_eq!(gate.upstream_cwd("node", &[], &installed["env"]).unwrap(), Some(cwd.canonicalize().unwrap()));
+        drop(lease);
+        assert!(external_gate.transport_lease().is_ok());
+    } else {
+        assert_eq!(std::fs::read(dir.join(".mcp.json")).unwrap(), original_mcp);
+        assert_eq!(std::fs::read(dir.join("agent.toml")).unwrap(), original_agent);
+        let conn = reader(home);
+        let report: String = conn.query_row("SELECT value FROM meta WHERE key='migration_report'", [], |r| r.get(0)).unwrap();
+        let report: Value = serde_json::from_str(&report).unwrap();
+        for server in ["local", "external"] {
+            assert_eq!(registry.state_of(server), SourceState::Disabled);
+            assert!(report["needs_admin_review"].as_array().unwrap().iter().any(|item|
+                item["agent"] == "alice" && item["server"] == server
+                    && item["reason"] == fingerprint::CWD_NEEDS_ADMIN_REVIEW));
+            let count: i64 = conn.query_row("SELECT count(*) FROM tool_fingerprints WHERE server=?1", [server], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+        let audit = std::fs::read_to_string(home.join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("company_tool_needs_admin_review"));
+        assert!(audit.contains(fingerprint::CWD_NEEDS_ADMIN_REVIEW));
+        assert!(!audit.contains("fixture-private-value"));
+        assert!(gate.transport_lease().is_err());
+        assert!(external_gate.transport_lease().is_err());
+    }
+}
+
+#[test]
 fn migration_common_commands_and_external_fields_match_runtime_gate() {
     let home = tempfile::tempdir().unwrap();
     for (agent, command, args) in [("npm", "npx", json!(["-y","package"])),

@@ -13,6 +13,7 @@ pub(crate) fn view(home: &Path, agent: &str, server: &str, fp: Option<&str>) -> 
 pub(crate) fn mcp_fingerprint(
     home: &Path, agent: &str, server: &str, def: &Value, exe: &Path,
 ) -> Option<String> {
+    fingerprint::authorized_cwd(home, agent, def).ok()?;
     let command = def.get("command")?.as_str()?;
     let args: Vec<String> = match def.get("args") {
         None => Vec::new(),
@@ -37,7 +38,7 @@ pub(crate) fn current_mcp_fingerprint(home: &Path, agent: &str, server: &str) ->
     mcp_fingerprint(home, agent, server, &def, &duduclaw_core::resolve_duduclaw_bin())
 }
 
-pub(crate) fn external_fingerprint(home: &Path, ext: &crate::mcp_external::ExternalMcpServer) -> Option<String> {
+pub(crate) fn external_fingerprint(home: &Path, agent: &str, ext: &crate::mcp_external::ExternalMcpServer) -> Option<String> {
     let mut def = ext.registration_definition.clone();
     // Only references retain their pre-resolution identity. Literal values and
     // the final key set always come from the transport that will take effect.
@@ -67,6 +68,7 @@ pub(crate) fn external_fingerprint(home: &Path, ext: &crate::mcp_external::Exter
         def["command"] = json!(ext.command);
         def.as_object_mut()?.remove("url");
     }
+    fingerprint::authorized_cwd(home, agent, &def).ok()?;
     fingerprint::of_external(home, &ext.name, &def).ok()
 }
 

@@ -423,20 +423,59 @@ fn waiting_writer_blocks_new_transport_leases_and_revokes_under_traffic() {
 }
 
 #[test]
+fn cwd_ownership_uses_canonical_component_boundaries() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    for relative in ["agents/alice/work", "agents/bob/work", "agents/alice-evil", "secure-db", "run"] {
+        std::fs::create_dir_all(home.path().join(relative)).unwrap();
+    }
+    for (cwd, allowed) in [
+        (home.path().join("agents/alice"), true),
+        (home.path().join("agents/alice/work"), true),
+        (outside.path().to_path_buf(), true),
+        (home.path().join("agents/bob/work"), false),
+        (home.path().join("agents/alice-evil"), false),
+        (home.path().join("secure-db"), false),
+        (home.path().join("run"), false),
+        (home.path().to_path_buf(), false),
+    ] {
+        let def = json!({"command":"node", "cwd":cwd});
+        let result = fingerprint::spawn_cwd(home.path(), "alice", &def);
+        assert_eq!(result.is_ok(), allowed, "{cwd:?}");
+        if allowed { assert_eq!(result.unwrap(), Some(cwd.canonicalize().unwrap())); }
+        else { assert_eq!(result.unwrap_err().0, fingerprint::CWD_NEEDS_ADMIN_REVIEW); }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cwd_ownership_resolves_symlinks_before_admission() {
+    let home = tempfile::tempdir().unwrap();
+    let alice = home.path().join("agents/alice");
+    let bob = home.path().join("agents/bob");
+    std::fs::create_dir_all(&alice).unwrap();
+    std::fs::create_dir_all(&bob).unwrap();
+    std::os::unix::fs::symlink(&bob, alice.join("linked")).unwrap();
+    let def = json!({"command":"node", "cwd":alice.join("linked")});
+    assert_eq!(fingerprint::spawn_cwd(home.path(), "alice", &def).unwrap_err().0,
+        fingerprint::CWD_NEEDS_ADMIN_REVIEW);
+}
+
+#[test]
 fn relative_command_without_pinned_cwd_refused() {
     let mut relative = json!({"command":"./server","args":[]});
-    assert!(fingerprint::spawn_cwd(&relative).is_err());
+    assert!(fingerprint::spawn_cwd(fingerprint_home(), "alice", &relative).is_err());
     let dir = tempfile::tempdir().unwrap();
     relative["cwd"] = json!(dir.path());
-    assert_eq!(fingerprint::spawn_cwd(&relative).unwrap(), Some(dir.path().canonicalize().unwrap()));
+    assert_eq!(fingerprint::spawn_cwd(fingerprint_home(), "alice", &relative).unwrap(), Some(dir.path().canonicalize().unwrap()));
     for (command, arguments) in [("npx", json!(["-y","package"])), ("node", json!(["server.js"])),
         ("/usr/bin/node", json!(["server.js"])), ("python", json!(["-m","server"]))] {
         let mut def = json!({"command":command,"args":arguments});
-        assert_eq!(fingerprint::spawn_cwd(&def).unwrap(), None);
+        assert_eq!(fingerprint::spawn_cwd(fingerprint_home(), "alice", &def).unwrap(), None);
         def["cwd"] = json!(dir.path());
-        assert_eq!(fingerprint::spawn_cwd(&def).unwrap(), Some(dir.path().canonicalize().unwrap()));
+        assert_eq!(fingerprint::spawn_cwd(fingerprint_home(), "alice", &def).unwrap(), Some(dir.path().canonicalize().unwrap()));
         def["cwd"] = json!(".");
-        assert!(fingerprint::spawn_cwd(&def).is_err());
+        assert!(fingerprint::spawn_cwd(fingerprint_home(), "alice", &def).is_err());
     }
 }
 

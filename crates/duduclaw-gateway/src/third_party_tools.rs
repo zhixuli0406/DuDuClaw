@@ -265,7 +265,7 @@ impl ThirdPartyGate {
                 let current = crate::mcp_external::load_external_mcp_servers(
                     &self.home.join("agents").join(&self.agent_id)).into_iter()
                     .find(|ext| ext.name == self.server && ext.source_ordinal == *ordinal)
-                    .and_then(|ext| crate::company_tools_gate::external_fingerprint(&self.home, &ext));
+                    .and_then(|ext| crate::company_tools_gate::external_fingerprint(&self.home, &self.agent_id, &ext));
                 (fingerprint, current)
             }
             CompanyBinding::GoogleClosed(mount) => return if mount.company_gate_exempt() {
@@ -291,7 +291,7 @@ impl ThirdPartyGate {
         } else if let Some(guard) = &ext.google_guard {
             CompanyBinding::GoogleLegacy(guard.clone())
         } else {
-            CompanyBinding::External { fingerprint: crate::company_tools_gate::external_fingerprint(home, ext), ordinal: ext.source_ordinal }
+            CompanyBinding::External { fingerprint: crate::company_tools_gate::external_fingerprint(home, agent, ext), ordinal: ext.source_ordinal }
         };
         gate
     }
@@ -359,8 +359,8 @@ impl ThirdPartyGate {
         }
         let exe = duduclaw_core::resolve_duduclaw_bin();
         let cwd = if duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(command, args, &exe) {
-            duduclaw_core::company_tools::fingerprint::canonical_cwd(&def)
-        } else { duduclaw_core::company_tools::fingerprint::spawn_cwd(&def) }.map_err(|e| e.to_string())?;
+            duduclaw_core::company_tools::fingerprint::authorized_cwd(&self.home, &self.agent_id, &def)
+        } else { duduclaw_core::company_tools::fingerprint::spawn_cwd(&self.home, &self.agent_id, &def) }.map_err(|e| e.to_string())?;
         // Bind the exact canonical path returned to the caller, not a later
         // resolution of a symlink in the registered spelling.
         if let Some(cwd) = &cwd { def["cwd"] = json!(cwd); }
@@ -923,7 +923,7 @@ mod tests {
                         let external = if transport == "tool_loop" {
                             std::fs::write(dir.join("agent.toml"), format!("{rules}\n[[mcp.external]]\nname='crm'\ncommand='fixture-mcp'\n")).unwrap();
                             let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
-                            let fp = crate::company_tools_gate::external_fingerprint(home.path(), &ext).unwrap();
+                            let fp = crate::company_tools_gate::external_fingerprint(home.path(), "a1", &ext).unwrap();
                             crate::company_tools_gate::fixtures::register(home.path(), "a1", "crm", &fp,
                                 company_tools::SourceKind::External, DefaultPolicy::Legacy);
                             Some(ext)

@@ -15,6 +15,8 @@ pub(crate) fn install_to_agent(
     let mut def = def.clone();
     // The host selects the working directory, never the submitted definition.
     def.cwd = Some(agent_dir.canonicalize().map_err(|e| e.to_string())?);
+    company_tools::fingerprint::authorized_cwd(home, agent, &serde_json::to_value(&def)
+        .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let remote = crate::remote_mcp::bridge_def::is_bridge_def(&def);
     let at = chrono::Utc::now().to_rfc3339();
     add_server_to_config_transactional(&agent_dir, server, &def, |installed, write_config| {
@@ -107,10 +109,12 @@ mod tests {
         for (command, args) in [("npx", vec!["-y", "package"]),
             ("python", vec!["-m", "module"]), ("node", vec!["server.js"])] {
             let home = fixture();
+            let other_employee = home.path().join("agents/bob");
+            std::fs::create_dir_all(&other_employee).unwrap();
             let def = McpServerDef {
                 command: command.into(), args: args.iter().map(|s| s.to_string()).collect(),
                 env: [("API_KEY".into(), "literal-fixture-key".into())].into(),
-                cwd: Some(std::path::PathBuf::from("untrusted-request-cwd")),
+                cwd: Some(other_employee),
             };
             install_to_agent(home.path(), "alice", "crm", &def, "admin", Origin::Manual).unwrap();
             let installed = crate::company_tools_gate::current_mcp_definition(home.path(), "alice", "crm").unwrap();

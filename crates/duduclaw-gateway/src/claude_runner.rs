@@ -2312,11 +2312,14 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
         // Transport per entry: `url` ⇒ remote Streamable HTTP (Google
         // Workspace official MCP, DocuSeal self-hosted /mcp, …); otherwise
         // spawn the stdio child as before.
-        if ext.url.is_none() {
+        let spawn_cwd = if ext.url.is_none() {
             let mut definition = serde_json::json!({"command":ext.command,"args":ext.args});
             if let Some(cwd) = &ext.cwd { definition["cwd"] = serde_json::json!(cwd); }
-            if duduclaw_core::company_tools::fingerprint::spawn_cwd(&definition).is_err() { continue; }
-        }
+            match duduclaw_core::company_tools::fingerprint::spawn_cwd(&home_dir, agent_id, &definition) {
+                Ok(cwd) if cwd == ext.cwd => cwd,
+                _ => continue,
+            }
+        } else { None };
         let connected = match &ext.url {
             Some(url) => {
                 duduclaw_llm::McpClient::connect_http(
@@ -2332,7 +2335,7 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
                     &ext.args,
                     &ext.env,
                     duduclaw_llm::DEFAULT_MCP_TIMEOUT,
-                    Box::new(run_identity.issue()?), true, ext.cwd.as_deref(),
+                    Box::new(run_identity.issue()?), true, spawn_cwd.as_deref(),
                 )
                 .await
             }
