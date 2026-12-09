@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(check_caps(&conn, &config), Err(TierRpcError::CapsUnreadable));
     }
 
-    fn caps_home() -> (tempfile::TempDir, duduclaw_auth::UserDb, UserContext, UserContext, UserContext) {
+    fn caps_home() -> (crate::fs_safe::GatewayTestHome, duduclaw_auth::UserDb, UserContext, UserContext, UserContext) {
         let home = crate::fs_safe::gateway_private_test_home();
         std::fs::write(home.path().join("config.toml"), "[general]\nname='test'\n").unwrap();
         let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();

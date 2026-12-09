@@ -268,7 +268,7 @@ mod tests {
     struct Fixture {
         // Close DB connections before removing the directory on Windows.
         db: UserDb,
-        home: tempfile::TempDir,
+        home: crate::fs_safe::GatewayTestHome,
     }
     impl Fixture {
         fn new() -> Self {
