@@ -1218,3 +1218,45 @@ impl ExternalGoogleMountEntry {
         )
     }
 }
+
+#[cfg(test)]
+mod company_gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_generated_google_closed_mount_is_exempt() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/bot");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[integrations]\ngoogle_workspace=true\n").unwrap();
+        std::fs::write(dir.join("agent.toml"), "[google]\nidentity='home'\n[[mcp.external]]\nname='workspace'\npreset='google:gmail'\n").unwrap();
+        let ext = load_external_mcp_servers_resolved(&dir, home.path()).await.remove(0);
+        assert!(ext.google_closed.is_some());
+        let gate = crate::third_party_tools::ThirdPartyGate::for_external(home.path(), "bot", &ext);
+        assert!(gate.registered_for_spawn(), "host provenance works with no company database");
+        let mut listing = serde_json::json!({"tools":[{"name":"lookup"}]});
+        gate.filter_list_result(&mut listing);
+        assert_eq!(listing["tools"].as_array().unwrap().len(), 1);
+        let mut spoof = ext.clone();
+        spoof.google_closed = None;
+        assert!(!crate::third_party_tools::ThirdPartyGate::for_external(home.path(), "bot", &spoof).registered_for_spawn());
+        std::fs::write(dir.join("agent.toml"), "[capabilities]\naction_rules=[{effect='modify',verdict='block'}]\n").unwrap();
+        assert!(matches!(gate.decide("lookup").1, duduclaw_core::ThirdPartyDecision::Block(_)), "host authority is bound to the original entry");
+        std::fs::write(dir.join("agent.toml"), "[google]\nidentity='home'\n[capabilities]\naction_rules=[{effect='modify',verdict='block'}]\n[[mcp.external]]\nname='workspace'\npreset='google:gmail'\n").unwrap();
+        let restricted = load_external_mcp_servers_resolved(&dir, home.path()).await.remove(0);
+        let restricted = crate::third_party_tools::ThirdPartyGate::for_external(home.path(), "bot", &restricted);
+        assert!(restricted.registered_for_spawn());
+        assert_eq!(restricted.decide("lookup").1, duduclaw_core::ThirdPartyDecision::Block(duduclaw_core::ThirdPartyBlock::Rule));
+    }
+
+    #[test]
+    fn named_google_external_mounts_are_not_exempt() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, transport) in [("google:gmail", "preset='google:gmail'"),
+            ("duduclaw", "command='never-start'"), ("google-gmail", "url='https://gmailmcp.googleapis.com/mcp/v1'")] {
+            let sections = duduclaw_core::agent_toml::parse(&format!("[[mcp.external]]\nname='{name}'\n{transport}\n"));
+            let ext = parse_external_servers(&sections).remove(0);
+            assert!(crate::egress_registry::RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
+        }
+    }
+}

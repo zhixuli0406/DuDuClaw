@@ -12,6 +12,20 @@ pub(crate) struct RegistryBoundary {
 }
 
 impl RegistryBoundary {
+    /// Admission precedes HTTP connect / stdio spawn. Keep this same boundary
+    /// for the client's lifetime, so later config changes cannot rebind it.
+    pub(crate) fn for_external(home: &Path, agent: &str, ext: &crate::mcp_external::ExternalMcpServer) -> Option<Self> {
+        let gate = crate::third_party_tools::ThirdPartyGate::for_external(home, agent, ext);
+        if !gate.registered_for_spawn() { return None; }
+        Some(Self {
+            home: home.into(), agent: agent.into(), server: ext.name.clone(),
+            turn: crate::runtime_turn::current().or_else(||
+                duduclaw_memory::feedback::CURRENT_TURN_ID.try_with(Clone::clone).ok().flatten()),
+            gate,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(home: &Path, agent: &str, server: &str) -> Self {
         Self {
             home: home.into(),
@@ -175,6 +189,30 @@ mod tests {
         ]}})).unwrap()
     }
 
+    #[test]
+    fn external_server_requires_registration_before_connect() {
+        for transport in ["command='never-spawn'", "url='https://example.invalid/mcp'"] {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path().join("agents/bot");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("agent.toml"), format!("[[mcp.external]]\nname='crm'\n{transport}\n")).unwrap();
+            let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
+            assert!(RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
+            let fp = crate::company_tools_gate::external_fingerprint(&ext).unwrap();
+            crate::company_tools_gate::fixtures::register(home.path(), "bot", "crm", &fp,
+                duduclaw_core::company_tools::SourceKind::External, duduclaw_core::company_tools::DefaultPolicy::Legacy);
+            let boundary = RegistryBoundary::for_external(home.path(), "bot", &ext).unwrap();
+            let mut tools = external_listing();
+            boundary.filter_tools(&mut tools).unwrap();
+            assert_eq!(tools.len(), 3);
+            duduclaw_core::company_tools::store::write(home.path(), |w| w.unassign("crm", "bot")).unwrap();
+            boundary.filter_tools(&mut tools).unwrap();
+            assert!(tools.is_empty());
+            assert_eq!(boundary.gate.decide("put").1, duduclaw_core::ThirdPartyDecision::Block(duduclaw_core::ThirdPartyBlock::Company));
+            assert!(RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn external_stdio_and_http_annotations_gate_listing_and_calls() {
         for transport in ["command='never-spawn-test'", "url='https://example.invalid/mcp'"] {
@@ -187,7 +225,10 @@ mod tests {
             )).unwrap();
             let servers = crate::mcp_external::load_external_mcp_servers(&dir);
             assert_eq!(servers.len(), 1);
-            let boundary = RegistryBoundary::new(home.path(), "bot", &servers[0].name);
+            let fp = crate::company_tools_gate::external_fingerprint(&servers[0]).unwrap();
+            crate::company_tools_gate::fixtures::register(home.path(), "bot", "crm", &fp,
+                duduclaw_core::company_tools::SourceKind::External, duduclaw_core::company_tools::DefaultPolicy::Legacy);
+            let boundary = RegistryBoundary::for_external(home.path(), "bot", &servers[0]).unwrap();
             let mut tools = external_listing();
             boundary.filter_tools(&mut tools).unwrap();
             assert!(tools.is_empty());
@@ -231,6 +272,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("agent.toml"), "[capabilities]\ntrusted_read_hint_servers=['crm']\n").unwrap();
         std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='block'\nrecipient_guard='off'\n").unwrap();
+        crate::company_tools_gate::fixtures::mcp(home.path(), &agent, "crm");
         crate::egress_guard::register_turn(&agent, &turn);
         let boundary = RegistryBoundary {
             home: home.path().into(), agent: agent.clone(), server: "crm".into(), turn: Some(turn.clone()),
@@ -259,6 +301,7 @@ mod tests {
             "[security]\negress_guard='block'\n",
         )
         .unwrap();
+        crate::company_tools_gate::fixtures::mcp(tmp.path(), agent, "crm");
         crate::egress_guard::register_turn(agent, turn);
         let boundary = RegistryBoundary {
             home: tmp.path().into(),
@@ -293,6 +336,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("agent.toml"), "").unwrap();
         std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='block'\n").unwrap();
+        crate::company_tools_gate::fixtures::mcp(tmp.path(), agent, "crm");
         crate::egress_guard::register_turn(agent, turn);
         let boundary = std::sync::Arc::new(RegistryBoundary {
             home: tmp.path().into(), agent: agent.into(), server: "crm".into(), turn: Some(turn.into()),
@@ -332,6 +376,7 @@ mod tests {
         for terminal in [false, true] {
             let agent = format!("registry-{}", uuid::Uuid::new_v4());
             let turn = uuid::Uuid::new_v4().to_string();
+            crate::company_tools_gate::fixtures::mcp(home.path(), &agent, "crm");
             crate::egress_guard::register_turn(&agent, &turn);
             let boundary = RegistryBoundary {
                 home: home.path().into(), agent: agent.clone(), server: "crm".into(), turn: Some(turn.clone()),
@@ -366,6 +411,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("agent.toml"), "[capabilities]\naction_rules=[{tool='crm.send',verdict='ask'}]\n").unwrap();
         std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='ask'\n").unwrap();
+        crate::company_tools_gate::fixtures::mcp(tmp.path(), agent, "crm");
         crate::egress_guard::register_turn(agent, turn);
         let boundary = RegistryBoundary {
             home: tmp.path().into(), agent: agent.into(), server: "crm".into(), turn: Some(turn.into()),
@@ -409,6 +455,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let agent = format!("untracked-{}", uuid::Uuid::new_v4());
         std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='shadow'\n").unwrap();
+        crate::company_tools_gate::fixtures::mcp(home.path(), &agent, "crm");
         let boundary = RegistryBoundary {
             home: home.path().into(), agent: agent.clone(), server: "crm".into(), turn: None,
             gate: crate::third_party_tools::ThirdPartyGate::new(home.path(), &agent, "crm", "tool_loop"),

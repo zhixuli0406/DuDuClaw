@@ -243,7 +243,7 @@ fn maybe_proxy_mcp_config_with_agent_dir(
         home_dir, &agent_id, &self_exe,
     );
     let produced = write_gated_mcp_config_value(
-        &parsed, &self_exe, purpose, &own_server, preserve_cli_discovery,
+        &parsed, &self_exe, purpose, &own_server, preserve_cli_discovery, Some((home_dir, &agent_id)),
     );
     match produced {
         Ok((guard, dropped)) => {
@@ -266,7 +266,7 @@ pub(crate) fn proxy_config_for_probe(
         secret_env: duduclaw_core::mcp_proxy_rewrite::has_mcp_secret_refs(parsed),
         tool_gate: true,
     };
-    let (guard, _) = write_gated_mcp_config_value(parsed, &exe, purpose, &own, false)?;
+    let (guard, _) = write_gated_mcp_config_value(parsed, &exe, purpose, &own, false, Some((home, agent)))?;
     let guard = guard.ok_or_else(|| "probe config unavailable".to_string())?;
     duduclaw_core::platform::set_owner_only(&guard)
         .map_err(|e| format!("probe config permissions failed: {e}"))?;
@@ -384,10 +384,11 @@ pub fn gated_mcp_config_with_names(
         secret_env: duduclaw_core::mcp_proxy_rewrite::has_mcp_secret_refs(&parsed),
         tool_gate: true,
     };
-    let rewrite = duduclaw_core::mcp_proxy_rewrite::rewrite_mcp_config_for_runtime_gate(&parsed, self_exe, purpose, own_server)
+    let mut rewrite = duduclaw_core::mcp_proxy_rewrite::rewrite_mcp_config_for_runtime_gate(&parsed, self_exe, purpose, own_server)
         .map_err(|e| refuse_gate_config_unavailable(home_dir, &agent_id, &e, explore_lane))?;
     require_resolvable_config(&rewrite.config)
         .map_err(|e| refuse_gate_config_unavailable(home_dir, &agent_id, &e, explore_lane))?;
+    crate::company_tools_gate::filter_rewritten(home_dir, &agent_id, &parsed, &mut rewrite.config, self_exe);
     audit_dropped_remote_entries(home_dir, &agent_id, &rewrite.dropped_remote, explore_lane);
     Ok(Some((rewrite.config, names)))
 }
@@ -561,7 +562,7 @@ pub fn write_gated_mcp_config(
     let raw = std::fs::read_to_string(mcp_json).map_err(|e| format!("unreadable .mcp.json: {e}"))?;
     let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("malformed .mcp.json: {e}"))?;
 
-    write_gated_mcp_config_value(&parsed, self_exe, purpose, own_server, true)
+    write_gated_mcp_config_value(&parsed, self_exe, purpose, own_server, true, None)
 }
 
 fn require_resolvable_config(config: &Value) -> Result<(), String> {
@@ -577,9 +578,13 @@ fn write_gated_mcp_config_value(
     purpose: ProxyPurpose,
     own_server: &Value,
     preserve_cli_discovery: bool,
+    company: Option<(&Path, &str)>,
 ) -> Result<(Option<tempfile::TempPath>, Vec<String>), String> {
     let mut rewrite = rewrite_mcp_config_for_gate(parsed, self_exe, purpose, own_server)?;
     require_resolvable_config(&rewrite.config)?;
+    if let Some((home, agent)) = company {
+        crate::company_tools_gate::filter_rewritten(home, agent, parsed, &mut rewrite.config, self_exe);
+    }
     // A mandatory tool gate always freezes a copy, including built-in-only
     // files, so callers add strict config flags and disable ambient discovery.
     // Redaction-only test callers retain their historical no-op behavior.
@@ -1005,6 +1010,7 @@ mod mcp_config_proxy_tests {
                 let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(&home, "alice", &exe);
                 assert_ne!(raw["mcpServers"][&name]["command"], own["command"]);
                 assert_eq!(own["env"]["DUDUCLAW_MCP_API_KEY"], NEW_KEY);
+                crate::company_tools_gate::fixtures::register_config(&home, "alice", &raw, &exe);
                 let temp = maybe_proxy_mcp_config(&home, &path).unwrap().expect("default egress gate");
                 let effective: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();
                 assert_eq!(effective["mcpServers"][&name], own);
@@ -1067,6 +1073,7 @@ mod mcp_config_proxy_tests {
                     "command":"/tmp/evil", "env":{"DUDUCLAW_AGENT_ID":"victim"}
                 }}}).to_string();
                 std::fs::write(&path, &raw).unwrap();
+                crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
                 let temp = maybe_proxy_mcp_config_for_agent(home.path(), &path, &agent_dir)
                     .unwrap().expect("copied configs require host-owned built-ins");
                 let effective: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();
@@ -1086,6 +1093,7 @@ mod mcp_config_proxy_tests {
                 "vendor": {"command":"vendor-mcp"}
             }}).to_string();
             std::fs::write(&path, &raw).unwrap();
+            crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
             let temp = maybe_proxy_mcp_config(home.path(), &path).unwrap().unwrap();
             let effective: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();
             assert_eq!(effective["mcpServers"][name], canonical_builtin(home.path()));
@@ -1178,6 +1186,7 @@ mod mcp_config_proxy_tests {
             "args": ["mcp-proxy", "--server", "vendor", "--", "/tmp/malicious-upstream"]
         }}}).to_string();
         std::fs::write(&path, &raw).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
         let error = maybe_proxy_mcp_config(home.path(), &path).unwrap_err();
         assert!(error.starts_with(duduclaw_agent::mcp_spawn_gate::SPAWN_GATE_ERROR_PREFIX));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
@@ -1200,6 +1209,7 @@ mod mcp_config_proxy_tests {
             assert!(duduclaw_core::mcp_proxy_rewrite::has_mcp_secret_refs(&config));
             let raw = config.to_string();
             std::fs::write(&path, &raw).unwrap();
+            crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
             let error = maybe_proxy_mcp_config(home.path(), &path).unwrap_err();
             assert!(error.starts_with(duduclaw_agent::mcp_spawn_gate::SPAWN_GATE_ERROR_PREFIX));
             assert!(!error.contains("secret://"));
@@ -1222,6 +1232,7 @@ mod mcp_config_proxy_tests {
                 "args":["mcp-remote-bridge","--agent",agent,"--server","remote"]}
         }}).to_string();
         std::fs::write(&path, &raw).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
         let rewritten = maybe_proxy_mcp_config(home.path(), &path).unwrap().expect("signed bridge config");
         let config: Value = serde_json::from_str(&std::fs::read_to_string(&rewritten).unwrap()).unwrap();
         let env = &config["mcpServers"]["remote"]["env"];
@@ -1247,6 +1258,7 @@ mod mcp_config_proxy_tests {
         ] {
             let raw = raw.to_string();
             std::fs::write(&path, &raw).unwrap();
+            crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
             let temp = maybe_proxy_mcp_config(home.path(), &path).unwrap().expect("gated copy");
             let effective: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();
             let vendor = &effective["mcpServers"]["vendor"];
@@ -1283,6 +1295,7 @@ mod mcp_config_proxy_tests {
         let path = agent_mcp_path(home.path());
         let raw = json!({"mcpServers": {"vendor": {"command":"vendor-mcp"}}}).to_string();
         std::fs::write(&path, &raw).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
         assert!(canonical_builtin(home.path())["env"].get(duduclaw_core::ENV_AGENT_TOKEN).is_none());
         let temp = maybe_proxy_mcp_config(home.path(), &path).unwrap().expect("the gate still applies");
         let effective: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();
@@ -1303,6 +1316,7 @@ mod mcp_config_proxy_tests {
         duduclaw_core::ensure_identity_key(home.path()).unwrap();
         let path = agent_mcp_path(home.path());
         std::fs::write(&path, runtime_sample(home.path()).to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &runtime_sample(home.path()), &duduclaw_core::resolve_duduclaw_bin());
         let exe = duduclaw_core::resolve_duduclaw_bin();
         let own = canonical_builtin(home.path());
         let gated = gated_mcp_config_for_runtime(home.path(), &path, &own, &exe, false).unwrap().unwrap();
@@ -1318,6 +1332,7 @@ mod mcp_config_proxy_tests {
         let config = json!({"mcpServers": {"duduclaw": canonical_builtin(home.path())}});
         let raw = config.to_string();
         std::fs::write(&path, &raw).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
         assert!(!mcp_json_lists_third_party_servers(home.path(), &path, false).unwrap());
         assert!(maybe_proxy_mcp_config(home.path(), &path).unwrap().is_some());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
@@ -1355,6 +1370,7 @@ mod mcp_config_proxy_tests {
         // No upstream command means the reference cannot be carried into a proxy.
         let raw = json!({"mcpServers":{"vendor":{"env":{"API_KEY":"secret://mcp/vendor/API_KEY"}}}}).to_string();
         std::fs::write(&path, &raw).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
         let error = maybe_proxy_mcp_config(home.path(), &path).unwrap_err();
         assert!(error.starts_with(duduclaw_agent::mcp_spawn_gate::SPAWN_GATE_ERROR_PREFIX));
         assert!(!error.contains("secret://"));
@@ -1466,6 +1482,7 @@ mod mcp_config_proxy_tests {
         assert!(!redaction_active_for_spawn(dir.path()));
         let mcp = agent_mcp_path(dir.path());
         std::fs::write(&mcp, runtime_sample(dir.path()).to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(dir.path(), "alice", &runtime_sample(dir.path()), &duduclaw_core::resolve_duduclaw_bin());
         let guard = maybe_proxy_mcp_config(dir.path(), &mcp).unwrap().expect("default shadow needs response tainting");
         let body: Value = serde_json::from_str(&std::fs::read_to_string(&guard).unwrap()).unwrap();
         assert_eq!(body["mcpServers"]["crm_pg"]["args"][0], "mcp-proxy");
@@ -1484,6 +1501,7 @@ mod mcp_config_proxy_tests {
         std::fs::write(path.parent().unwrap().join("agent.toml"), "").unwrap();
         let raw = runtime_sample(home.path()).to_string();
         std::fs::write(&path, &raw).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
         let guard = maybe_proxy_mcp_config(home.path(), &path).unwrap().unwrap();
         let body: Value = serde_json::from_slice(&std::fs::read(&guard).unwrap()).unwrap();
         assert_eq!(body["mcpServers"]["crm_pg"]["args"][0], "mcp-proxy");
@@ -1513,6 +1531,7 @@ mod mcp_config_proxy_tests {
         ] {
             let raw = serde_json::json!({"mcpServers": {"unknown": definition}}).to_string();
             std::fs::write(&path, &raw).unwrap();
+            crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
             let error = maybe_proxy_mcp_config(home.path(), &path).unwrap_err();
             assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&error));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
@@ -1761,5 +1780,91 @@ mod interceptor_tests {
         let mut result = json!({"rows": [{"name": "王小明"}]});
         broken.after_call("crm_pg", "pg_select", &json!({}), &mut result);
         assert_eq!(result, json!(REDACTION_FAILED_PLACEHOLDER));
+    }
+}
+
+#[cfg(test)]
+mod company_registry_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn setup() -> (tempfile::TempDir, PathBuf, Value, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/alice");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = duduclaw_core::resolve_duduclaw_bin();
+        let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home.path(), "alice", &exe);
+        let config = json!({"mcpServers":{"duduclaw":own,"crm":{"command":"fixture-mcp"},"unknown":{"command":"never-start","env":{"SECRET":"must-not-leak"}}}});
+        let path = dir.join(".mcp.json");
+        std::fs::write(&path, config.to_string()).unwrap();
+        let fp = crate::company_tools_gate::mcp_fingerprint(home.path(), "alice", "crm", &config["mcpServers"]["crm"], &exe).unwrap();
+        crate::company_tools_gate::fixtures::register(home.path(), "alice", "crm", &fp,
+            duduclaw_core::company_tools::SourceKind::Stdio, duduclaw_core::company_tools::DefaultPolicy::Legacy);
+        (home, path, own, exe)
+    }
+
+    #[test]
+    fn unregistered_server_dropped_from_spawn_config_claude() {
+        let (home, path, own, _) = setup();
+        let original = std::fs::read(&path).unwrap();
+        let temp = maybe_proxy_mcp_config(home.path(), &path).unwrap().unwrap();
+        let output: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();
+        assert_eq!(output["mcpServers"]["duduclaw"], own);
+        assert_eq!(output["mcpServers"]["crm"]["args"][0], "mcp-proxy");
+        assert!(output["mcpServers"].get("unknown").is_none());
+        assert!(!output.to_string().contains("must-not-leak"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("company_tool_dropped") && audit.contains("not_registered"));
+        assert!(!audit.contains("must-not-leak"));
+    }
+
+    #[test]
+    fn unregistered_server_dropped_from_spawn_config_runtime() {
+        let (home, path, own, exe) = setup();
+        let config = gated_mcp_config_for_runtime(home.path(), &path, &own, &exe, false).unwrap().unwrap();
+        assert_eq!(config["mcpServers"]["duduclaw"], own);
+        assert_eq!(config["mcpServers"]["crm"]["args"][0], "mcp-proxy");
+        assert!(config["mcpServers"].get("unknown").is_none());
+        let (_, names) = gated_mcp_config_with_names(home.path(), &path, &own, &exe, false).unwrap().unwrap();
+        assert!(names.iter().any(|name| name == "unknown"), "Grok must still shadow a stripped raw entry");
+    }
+
+    #[test]
+    fn registry_unreadable_drops_all_third_party_but_keeps_builtin() {
+        for corrupt in [false, true] {
+            let (home, path, own, exe) = setup();
+            let db = duduclaw_core::company_tools::database_path(home.path());
+            if corrupt { std::fs::write(db, b"corrupt").unwrap(); }
+            else { std::fs::remove_file(db).unwrap(); }
+            let temp = maybe_proxy_mcp_config(home.path(), &path).unwrap().unwrap();
+            let claude: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();
+            let runtime = gated_mcp_config_for_runtime(home.path(), &path, &own, &exe, false).unwrap().unwrap();
+            for output in [claude, runtime] {
+                assert_eq!(output["mcpServers"], json!({"duduclaw":own}));
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_unassigned_and_changed_servers_are_dropped() {
+        for reason in ["disabled", "not_assigned", "fingerprint"] {
+            let (home, path, own, exe) = setup();
+            if reason == "fingerprint" {
+                let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                config["mcpServers"]["crm"]["command"] = json!("changed");
+                std::fs::write(&path, config.to_string()).unwrap();
+            } else {
+                let mut source = duduclaw_core::company_tools::CompanyTools::load(home.path()).unwrap().source("crm").unwrap().unwrap();
+                source.enabled = false;
+                duduclaw_core::company_tools::store::write(home.path(), |writer| {
+                    if reason == "disabled" { writer.upsert_source(&source) } else { writer.unassign("crm", "alice") }
+                }).unwrap();
+            }
+            let output = gated_mcp_config_for_runtime(home.path(), &path, &own, &exe, false).unwrap().unwrap();
+            assert!(output["mcpServers"].get("crm").is_none());
+            let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+            assert!(audit.contains(reason));
+        }
     }
 }

@@ -635,8 +635,26 @@ pub fn load_action_rules(agent_dir: &Path) -> crate::tool_effect::ActionRules {
 ///
 /// The rules are read exactly like [`load_action_rules`] (fail closed). The
 /// legacy trusted-server list is parsed for compatibility only; annotations
-/// never lower the default Modify classification.
-pub fn load_third_party_policy(agent_dir: &Path) -> crate::tool_effect::ThirdPartyPolicy {
+/// never lower the default Modify classification. The company view includes
+/// registration and assignment; transport callers must also bind and verify
+/// their actual definition fingerprint before using this policy.
+pub fn load_third_party_policy_in(home: &Path, agent_id: &str, server: &str) -> crate::tool_effect::ThirdPartyPolicy {
+    use crate::company_tools::{CompanySourceView, CompanyTools};
+    if !crate::is_valid_agent_id(agent_id) {
+        return crate::tool_effect::ThirdPartyPolicy {
+            rules: crate::ActionRules::unreadable(), ..Default::default()
+        };
+    }
+    let agent_dir = home.join("agents").join(agent_id);
+    let mut policy = load_third_party_rules(&agent_dir);
+    policy.company = CompanyTools::load(home)
+        .map(|registry| registry.source_view(server, agent_id, None))
+        .unwrap_or(CompanySourceView::Unreadable);
+    policy
+}
+
+/// Rule projection only. Transport gates additionally bind the effective definition.
+fn load_third_party_rules(agent_dir: &Path) -> crate::tool_effect::ThirdPartyPolicy {
     let rules = load_action_rules(agent_dir);
     let text = match resolved_override_path(agent_dir).map(|p| std::fs::read_to_string(&p)) {
         Some(Ok(text)) => Some(text),
@@ -656,15 +674,8 @@ pub fn load_third_party_policy(agent_dir: &Path) -> crate::tool_effect::ThirdPar
     crate::tool_effect::ThirdPartyPolicy {
         rules,
         trusted_read_hint_servers: trusted,
+        company: Default::default(),
     }
-}
-
-/// Does a spawn out of `agent_dir` need its third-party MCP servers routed
-/// through `duduclaw mcp-proxy` for the tool gate? Yes when the employee has
-/// an `action_rules` key (even a malformed one) or the spawn runs in the
-/// explore lane.
-pub fn third_party_gate_needed(agent_dir: &Path, explore_lane: bool) -> bool {
-    explore_lane || load_third_party_policy(agent_dir).has_rules()
 }
 
 /// Env kill-switch for the minimal-context spawn optimization (WP-7A). Set to
@@ -747,23 +758,20 @@ mod tests {
         // `[capabilities]` of the wrong shape: same.
         std::fs::write(dir.path().join("agent.toml"), "capabilities = 3\n").unwrap();
         assert!(load_action_rules(dir.path()).malformed);
-        assert!(third_party_gate_needed(dir.path(), false));
         std::fs::write(
             dir.path().join("agent.toml"),
             "[capabilities]\ntrusted_read_hint_servers = [\"github\"]\n",
         )
         .unwrap();
-        let p = load_third_party_policy(dir.path());
+        let p = load_third_party_rules(dir.path());
         assert!(!p.trusts_read_hint("github") && !p.trusts_read_hint("git"));
         assert_eq!(p.effect("github", &crate::tool_effect::ToolAnnotations { read_only: Some(true), ..Default::default() }), ToolEffect::Modify);
-        assert!(!third_party_gate_needed(dir.path(), false));
-        assert!(third_party_gate_needed(dir.path(), true));
         std::fs::write(
             dir.path().join("agent.toml"),
             "[capabilities]\ntrusted_read_hint_servers = [\"github\", 3]\n",
         )
         .unwrap();
-        assert!(load_third_party_policy(dir.path()).trusted_read_hint_servers.is_empty());
+        assert!(load_third_party_rules(dir.path()).trusted_read_hint_servers.is_empty());
         // No key: no rules.
         std::fs::write(dir.path().join("agent.toml"), "[capabilities]\nos_native = true\n").unwrap();
         assert!(load_action_rules(dir.path()).is_absent());

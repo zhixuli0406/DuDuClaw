@@ -1323,6 +1323,7 @@ mod tests {
             "vendor":{"command":"vendor-mcp", "env":{"API_KEY":"secret://mcp/vendor/API_KEY"}}
         }}).to_string();
         std::fs::write(agent_dir.join(".mcp.json"), &source).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice", &serde_json::from_str(&source).unwrap());
         assert!(duduclaw_gateway::redaction_proxy::maybe_proxy_mcp_config(
             home.path(), &agent_dir.join(".mcp.json"),
         ).unwrap().is_some());
@@ -1375,14 +1376,13 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(agent_dir.join("agent.toml"),
             "[capabilities]\naction_rules = [{ effect = \"send\", verdict = \"block\" }]\n").unwrap();
-        assert!(duduclaw_core::agent_toml::third_party_gate_needed(&agent_dir, false));
-        assert!(!duduclaw_core::agent_toml::third_party_gate_needed(&workspace, false));
         let exe = duduclaw_core::resolve_duduclaw_bin();
         let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home.path(), "alice", &exe);
         let source = serde_json::json!({"mcpServers":{
             "duduclaw":own, "vendor":{"command":"vendor-mcp"}
         }});
         std::fs::write(workspace.join(".mcp.json"), source.to_string()).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice", &source);
         let mut command = tokio::process::Command::new("claude");
         let guard = super::prepare_fork_mcp_proxy(home.path(), &agent_dir, &workspace, &mut command).unwrap().unwrap();
         let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&guard).unwrap()).unwrap();

@@ -91,9 +91,18 @@ pub struct ThirdPartyGate {
     server: String,
     seen_by: &'static str,
     lane: ProcessLane,
+    company_binding: CompanyBinding,
     /// Annotations from the latest listing, by tool name.
     annotations: Mutex<HashMap<String, ToolAnnotations>>,
     pending_reads: Arc<Mutex<HashMap<String, PendingRead>>>,
+}
+
+/// Only host code can supply these typed mounts; a server name is never proof.
+enum CompanyBinding {
+    Mcp(Option<String>),
+    External { fingerprint: Option<String>, ordinal: usize },
+    GoogleClosed(Arc<crate::google_identity::mcp_mount::GoogleClosedMount>),
+    GoogleLegacy(crate::google_identity::mcp_mount::GoogleMountGuard),
 }
 
 const MAX_PENDING_READS: usize = 512;
@@ -232,21 +241,81 @@ impl ThirdPartyGate {
             server: server.to_string(),
             seen_by,
             lane,
+            company_binding: CompanyBinding::Mcp(
+                crate::company_tools_gate::current_mcp_fingerprint(home, agent_id, server)),
             annotations: Mutex::new(HashMap::new()),
             pending_reads: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// The employee's current policy. An agent id that is not a valid id
-    /// reads as a malformed rule list (every side effect asks).
+    /// The employee's current policy. Invalid identities fail the company gate.
     pub fn policy(&self) -> ThirdPartyPolicy {
-        if !duduclaw_core::is_valid_agent_id(&self.agent_id) {
-            return ThirdPartyPolicy {
-                rules: duduclaw_core::ActionRules::unreadable(),
-                trusted_read_hint_servers: Vec::new(),
-            };
-        }
-        duduclaw_core::agent_toml::load_third_party_policy(&self.home.join("agents").join(&self.agent_id))
+        let mut policy = duduclaw_core::agent_toml::load_third_party_policy_in(
+            &self.home, &self.agent_id, &self.server);
+        policy.company = self.company_view();
+        policy
+    }
+
+    fn company_view(&self) -> duduclaw_core::company_tools::CompanySourceView {
+        use duduclaw_core::company_tools::{CompanySourceView, DefaultPolicy};
+        let (bound, current) = match &self.company_binding {
+            CompanyBinding::Mcp(bound) => (bound, crate::company_tools_gate::current_mcp_fingerprint(
+                &self.home, &self.agent_id, &self.server)),
+            CompanyBinding::External { fingerprint, ordinal } => {
+                let current = crate::mcp_external::load_external_mcp_servers(
+                    &self.home.join("agents").join(&self.agent_id)).into_iter()
+                    .find(|ext| ext.name == self.server && ext.source_ordinal == *ordinal)
+                    .and_then(|ext| crate::company_tools_gate::external_fingerprint(&ext));
+                (fingerprint, current)
+            }
+            CompanyBinding::GoogleClosed(mount) => return if mount.company_gate_exempt() {
+                CompanySourceView::Enabled { default_policy: DefaultPolicy::Legacy }
+            } else { CompanySourceView::Unreadable },
+            CompanyBinding::GoogleLegacy(guard) => return if guard.company_gate_exempt() {
+                CompanySourceView::Enabled { default_policy: DefaultPolicy::Legacy }
+            } else { CompanySourceView::Unreadable },
+        };
+        let state = crate::company_tools_gate::view(&self.home, &self.agent_id, &self.server, bound.as_deref());
+        if state.denial_reason().is_some() { return state; }
+        if current.is_none() || &current != bound { return CompanySourceView::FingerprintChanged; }
+        state
+    }
+
+    pub(crate) fn for_external(home: &Path, agent: &str, ext: &crate::mcp_external::ExternalMcpServer) -> Self {
+        let mut gate = Self::with_lane(home, agent, &ext.name, "tool_loop",
+            if crate::explore_lane::in_explore() { ProcessLane::Explore } else { ProcessLane::Normal });
+        // Exhaustive inventory: the built-in duduclaw client is separate;
+        // only these two host-created Google authorities bypass registration.
+        gate.company_binding = if let Some(mount) = &ext.google_closed {
+            CompanyBinding::GoogleClosed(mount.clone())
+        } else if let Some(guard) = &ext.google_guard {
+            CompanyBinding::GoogleLegacy(guard.clone())
+        } else {
+            CompanyBinding::External { fingerprint: crate::company_tools_gate::external_fingerprint(ext), ordinal: ext.source_ordinal }
+        };
+        gate
+    }
+
+    pub(crate) fn registered_for_spawn(&self) -> bool {
+        let state = self.company_view();
+        crate::company_tools_gate::audit_drop(&self.home, &self.agent_id, &self.server, state);
+        state.denial_reason().is_none()
+    }
+
+    /// Bind proxy argv to the approved definition, not merely its server label.
+    /// This is checked before the proxy starts the upstream child.
+    pub fn matches_upstream(&self, command: &str, args: &[String], declared_env: &Value) -> bool {
+        let Some(def) = crate::company_tools_gate::current_mcp_definition(&self.home, &self.agent_id, &self.server) else { return false; };
+        let same_command = def.get("command").and_then(Value::as_str) == Some(command)
+            && def.get("args").cloned().unwrap_or_else(|| json!([])) == json!(args)
+            && self.company_view().denial_reason().is_none();
+        if !same_command { return false; }
+        let exe = duduclaw_core::resolve_duduclaw_bin();
+        // Bridge raw env is deliberately discarded by the host rewrite.
+        if duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(command, args, &exe) { return true; }
+        let actual = json!({"command":command, "args":args, "env":declared_env});
+        let actual = crate::company_tools_gate::mcp_fingerprint(&self.home, &self.agent_id, &self.server, &actual, &exe);
+        matches!(&self.company_binding, CompanyBinding::Mcp(Some(bound)) if actual.as_ref() == Some(bound))
     }
 
     fn annotations_of(&self, tool: &str) -> ToolAnnotations {
@@ -302,8 +371,7 @@ impl ThirdPartyGate {
         let before = tools.len();
         tools.retain(|t| {
             let Some(name) = t.get("name").and_then(|n| n.as_str()) else {
-                // A nameless entry cannot be called; pass it through untouched.
-                return true;
+                return false;
             };
             let ann = ToolAnnotations::from_tool(t);
             !matches!(policy.decide(&self.server, name, &ann, &self.lane), ThirdPartyDecision::Block(_))
@@ -582,6 +650,8 @@ impl ThirdPartyGate {
             ThirdPartyDecision::Allow => Ok(()),
             ThirdPartyDecision::Block(why) => {
                 let msg = match why {
+                    ThirdPartyBlock::Company => format!(
+                        "Tool \"{}.{tool}\" is unavailable under the company tool registry.", self.server),
                     ThirdPartyBlock::Rule => format!(
                         "Tool \"{}.{tool}\" ({effect}) is blocked by this employee's [capabilities] action_rules.",
                         self.server
@@ -725,7 +795,6 @@ pub fn load_snapshots(home: &Path, agent_id: &str) -> Vec<ServerEffectsView> {
     if !duduclaw_core::is_valid_agent_id(agent_id) {
         return Vec::new();
     }
-    let policy = duduclaw_core::agent_toml::load_third_party_policy(&home.join("agents").join(agent_id));
     let dir = home.join(SNAPSHOT_DIR).join(agent_id);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -741,6 +810,12 @@ pub fn load_snapshots(home: &Path, agent_id: &str) -> Vec<ServerEffectsView> {
         if !crate::mcp_scan::is_valid_mcp_server_name(&snap.server) {
             continue;
         }
+        let policy = if snap.seen_by == "tool_loop" {
+            crate::mcp_external::load_external_mcp_servers(&home.join("agents").join(agent_id))
+                .into_iter().find(|ext| ext.name == snap.server)
+                .map(|ext| ThirdPartyGate::for_external(home, agent_id, &ext).policy())
+                .unwrap_or_else(|| ThirdPartyGate::new(home, agent_id, &snap.server, "snapshot").policy())
+        } else { ThirdPartyGate::new(home, agent_id, &snap.server, "snapshot").policy() };
         let tools = snap
             .tools
             .iter()
@@ -778,7 +853,124 @@ mod tests {
         let a = d.path().join("agents").join("a1");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::write(a.join("agent.toml"), toml).unwrap();
+        crate::company_tools_gate::fixtures::mcp(d.path(), "a1", "crm");
         d
+    }
+
+    #[test]
+    fn company_gate_parity() {
+        use duduclaw_core::company_tools::{self, CompanyTools, DefaultPolicy};
+        for state in ["missing", "unregistered", "disabled", "fingerprint", "unassigned", "legacy", "ask_all"] {
+            for verdict in [None, Some("allow"), Some("ask"), Some("block")] {
+                for lane in [ProcessLane::Normal, ProcessLane::Explore, ProcessLane::Invalid] {
+                    for transport in ["proxy", "bridge", "tool_loop"] {
+                        let rules = verdict.map(|v| format!("[capabilities]\naction_rules=[{{tool='mcp__crm__*',verdict='{v}'}}]\n")).unwrap_or_default();
+                        let home = home_with_rules(&rules);
+                        let dir = home.path().join("agents/a1");
+                        let external = if transport == "tool_loop" {
+                            std::fs::write(dir.join("agent.toml"), format!("{rules}\n[[mcp.external]]\nname='crm'\ncommand='fixture-mcp'\n")).unwrap();
+                            let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
+                            let fp = crate::company_tools_gate::external_fingerprint(&ext).unwrap();
+                            crate::company_tools_gate::fixtures::register(home.path(), "a1", "crm", &fp,
+                                company_tools::SourceKind::External, DefaultPolicy::Legacy);
+                            Some(ext)
+                        } else { None };
+                        if state == "missing" {
+                            std::fs::remove_file(company_tools::database_path(home.path())).unwrap();
+                        } else {
+                            company_tools::store::write(home.path(), |writer| {
+                                match state {
+                                    "unregistered" => writer.remove_source("crm")?,
+                                    "unassigned" => writer.unassign("crm", "a1")?,
+                                    "disabled" | "ask_all" => {
+                                        let mut source = CompanyTools::load(home.path())?.source("crm")?.unwrap();
+                                        source.enabled = state != "disabled";
+                                        if state == "ask_all" { source.default_policy = DefaultPolicy::AskAll; }
+                                        writer.upsert_source(&source)?;
+                                    }
+                                    _ => {}
+                                }
+                                Ok(())
+                            }).unwrap();
+                        }
+                        let mut gate = if let Some(ext) = &external {
+                            ThirdPartyGate::for_external(home.path(), "a1", ext)
+                        } else { ThirdPartyGate::with_lane(home.path(), "a1", "crm", transport, lane.clone()) };
+                        gate.lane = lane.clone();
+                        if state == "fingerprint" {
+                            if external.is_some() {
+                                std::fs::write(dir.join("agent.toml"), format!("{rules}\n[[mcp.external]]\nname='crm'\ncommand='changed'\n")).unwrap();
+                            } else {
+                                std::fs::write(dir.join(".mcp.json"), json!({"mcpServers":{"crm":{"command":"changed"}}}).to_string()).unwrap();
+                            }
+                        }
+                        let mut result = listing();
+                        gate.filter_list_result(&mut result);
+                        for tool in ["get", "put", "drop"] {
+                            let decision = gate.decide(tool).1;
+                            assert_eq!(names(&result).contains(&tool), !matches!(decision, ThirdPartyDecision::Block(_)),
+                                "{state}, {verdict:?}, {lane:?}, {transport}, {tool}");
+                            if !matches!(state, "legacy" | "ask_all") {
+                                assert_eq!(decision, ThirdPartyDecision::Block(ThirdPartyBlock::Company));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn company_gate_binds_the_running_upstream_definition() {
+        let home = home_with_rules("");
+        let gate = ThirdPartyGate::new(home.path(), "a1", "crm", "proxy");
+        assert!(gate.matches_upstream("fixture-mcp", &[], &json!({})));
+        assert!(!gate.matches_upstream("different", &[], &json!({})));
+        assert!(!gate.matches_upstream("fixture-mcp", &["extra".into()], &json!({})));
+        assert!(!gate.matches_upstream("fixture-mcp", &[], &json!({"NEW_KEY":"value"})));
+        let config = json!({"mcpServers":{"crm":{"command":"replacement"}}});
+        std::fs::write(home.path().join("agents/a1/.mcp.json"), config.to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "a1", &config, &duduclaw_core::resolve_duduclaw_bin());
+        assert_eq!(gate.decide("put").1, ThirdPartyDecision::Block(ThirdPartyBlock::Company));
+        let next = ThirdPartyGate::new(home.path(), "a1", "crm", "proxy");
+        assert_eq!(next.decide("put").1, ThirdPartyDecision::Allow);
+    }
+
+    #[test]
+    fn remote_bridge_company_gate_binds_the_stored_endpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/a1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = duduclaw_core::resolve_duduclaw_bin();
+        let config = json!({"mcpServers":{"remote":{"command":exe,"args":["mcp-remote-bridge","--agent","a1","--server","remote"]}}});
+        std::fs::write(dir.join(".mcp.json"), config.to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "a1", &config, &exe);
+        let gate = ThirdPartyGate::new(home.path(), "a1", "remote", "bridge");
+        assert_eq!(gate.decide("put").1, ThirdPartyDecision::Allow);
+        let mut record = crate::remote_mcp::store::get(home.path(), "a1", "remote").unwrap().unwrap();
+        let mut secrets = crate::remote_mcp::store::open(home.path(), &record).unwrap();
+        secrets.url = "https://example.test/changed-path".into();
+        record.secret_enc = crate::remote_mcp::store::seal(home.path(), &secrets).unwrap();
+        crate::remote_mcp::store::upsert(home.path(), record).unwrap();
+        let mut result = listing();
+        gate.filter_list_result(&mut result);
+        assert!(names(&result).is_empty());
+        assert_eq!(gate.decide("put").1, ThirdPartyDecision::Block(ThirdPartyBlock::Company));
+    }
+
+    #[tokio::test]
+    async fn company_revocation_hides_tools_and_refuses_next_call() {
+        let home = home_with_rules("");
+        let gate = ThirdPartyGate::new(home.path(), "a1", "crm", "proxy");
+        assert!(gate.check_call("put").await.is_ok());
+        duduclaw_core::company_tools::store::write(home.path(), |writer| writer.unassign("crm", "a1")).unwrap();
+        let mut result = listing();
+        gate.filter_list_result(&mut result);
+        assert!(names(&result).is_empty());
+        assert!(gate.check_call("put").await.unwrap_err().contains("company tool registry"));
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("company_registry"));
+        assert!(load_snapshots(home.path(), "a1")[0].tools.iter().all(|tool| tool.verdict == "block"));
     }
 
     #[tokio::test]
@@ -1033,7 +1225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_rules_change_nothing_and_ask_fails_closed_without_a_decision() {
+    async fn legacy_without_rules_allows_but_invalid_identity_blocks() {
         let home = home_with_rules("[capabilities]\n");
         let g = ThirdPartyGate::with_lane(home.path(), "a1", "crm", "proxy", ProcessLane::Normal);
         let mut r = listing();
@@ -1041,11 +1233,9 @@ mod tests {
         assert_eq!(names(&r).len(), 3);
         assert!(g.check_call("drop").await.is_ok());
         assert_eq!(g.decide("put").1, ThirdPartyDecision::Allow);
-        // An ask whose request expires refuses; run with a broker in a home
-        // where the decision never comes is covered by the bridge
-        // integration test. Here: an invalid agent id reads as malformed.
+        // An invalid identity cannot have a valid company assignment.
         let g = ThirdPartyGate::with_lane(home.path(), "../x", "crm", "proxy", ProcessLane::Normal);
-        assert_eq!(g.decide("put").1, ThirdPartyDecision::Ask);
-        assert_eq!(g.decide("get").1, ThirdPartyDecision::Ask);
+        assert_eq!(g.decide("put").1, ThirdPartyDecision::Block(ThirdPartyBlock::Company));
+        assert_eq!(g.decide("get").1, ThirdPartyDecision::Block(ThirdPartyBlock::Company));
     }
 }

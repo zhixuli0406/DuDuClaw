@@ -822,6 +822,7 @@ pub mod credential_ledger;
 pub mod credential_declaration;
 
 mod egress_registry;
+mod company_tools_gate;
 
 pub(crate) mod live_events;
 

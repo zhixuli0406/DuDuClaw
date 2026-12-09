@@ -3,6 +3,34 @@ use serde_json::{Value, json};
 use std::{io::{BufRead, Write}, path::{Path, PathBuf}, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// Explicit legacy registration for proxy/fork fixtures; production never calls this.
+pub(crate) fn register_config(home: &Path, agent: &str, config: &Value) {
+    use duduclaw_core::company_tools::*;
+    let at = "2026-12-09T00:00:00Z";
+    let exe = duduclaw_core::resolve_duduclaw_bin();
+    let Some(servers) = config.get("mcpServers").and_then(Value::as_object) else { return; };
+    for (server, def) in servers {
+        let Ok(fp) = fingerprint::of_mcp(server, def, &exe, None) else { continue; };
+        store::initialize(home, |writer| {
+            writer.upsert_source(&ToolSource {
+                server: server.clone(), kind: SourceKind::Stdio, display_name: None, enabled: true,
+                auth_mode: AuthMode::Company, default_policy: DefaultPolicy::Legacy, origin: Origin::Migrated,
+                added_at: at.into(), added_by: "fixture".into(), updated_at: at.into(), updated_by: "fixture".into(),
+            })?;
+            writer.approve_fingerprint(server, &fp, at, "fixture")?;
+            writer.assign(server, agent, at, "fixture")
+        }).unwrap();
+    }
+}
+
+pub(crate) fn registered_server(home: &Path, agent: &str, server: &str) {
+    let dir = home.join("agents").join(agent);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = json!({"mcpServers":{server:{"command":"fixture-mcp"}}});
+    std::fs::write(dir.join(".mcp.json"), config.to_string()).unwrap();
+    register_config(home, agent, &config);
+}
+
 // Run only as a child of the regression test. libtest's framing is ignored by
 // the protocol reader; the MCP replies themselves are ordinary JSON-RPC lines.
 #[test]
@@ -110,6 +138,7 @@ async fn claude_spawn_entry_starts_real_proxy_and_missing_token_is_audited() {
     } } }
     let _restore = Restore(std::env::var_os("DUDUCLAW_BIN"));
     unsafe { std::env::set_var("DUDUCLAW_BIN", &binary); }
+    register_config(home.path(), "prod-shaped", &config);
     duduclaw_agent::mcp_template::prepare_mcp_config_for_spawn(&dir).unwrap();
     let temp = duduclaw_gateway::redaction_proxy::maybe_proxy_mcp_config_in_lane(home.path(), &dir.join(".mcp.json"), false).unwrap().unwrap();
     let prepared: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();

@@ -35,6 +35,10 @@ pub(in crate::google_identity) fn requester(agent: &str) -> RequesterIdentity {
 }
 
 impl GoogleMountGuard {
+    pub(crate) fn company_gate_exempt(&self) -> bool {
+        crate::google_workspace::integration_enabled(&self.home)
+            && self.check(&requester(&self.agent)).is_ok()
+    }
     /// Only the canonical employee directory selected by the gateway can
     /// prepare a person mount. An arbitrary path cannot nominate an employee.
     pub(crate) async fn prepare(home: &Path, agent_dir: &Path, endpoint: &str) -> Result<(String, Self), Refusal> {
@@ -191,3 +195,29 @@ impl ToolInterceptor for GoogleMountGuard {
 }
 
 pub(crate) use super::effect_authority::GoogleClosedMount;
+
+#[cfg(test)]
+mod company_gate_tests {
+    use super::*;
+
+    #[test]
+    fn host_generated_google_legacy_mount_is_exempt() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/bot");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "[google]\nidentity='home'\n").unwrap();
+        std::fs::write(home.path().join("config.toml"), "[integrations]\ngoogle_workspace=true\n").unwrap();
+        let guard = GoogleMountGuard { home: home.path().into(), agent: "bot".into(),
+            selected: Effective::Home, endpoint: "https://gmailmcp.googleapis.com/mcp/v1".into(),
+            fallback: false, notice: None };
+        let sections = duduclaw_core::agent_toml::parse("[[mcp.external]]\nname='google-gmail'\nurl='https://gmailmcp.googleapis.com/mcp/v1'\n");
+        let mut ext = crate::mcp_external::parse_external_servers(&sections).remove(0);
+        assert!(crate::egress_registry::RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
+        ext.google_guard = Some(guard);
+        let boundary = crate::egress_registry::RegistryBoundary::for_external(home.path(), "bot", &ext).unwrap();
+        let mut tools = vec![];
+        duduclaw_llm::ClientCallBoundary::filter_tools(&boundary, &mut tools).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[integrations]\ngoogle_workspace=false\n").unwrap();
+        assert!(crate::egress_registry::RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
+    }
+}

@@ -2292,8 +2292,11 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
     let mut external_boundaries = Vec::new();
     let mut credential_observers = Vec::new();
     for ext in externals {
+        let Some(boundary) = crate::egress_registry::RegistryBoundary::for_external(&home_dir, agent_id, &ext) else {
+            continue;
+        };
         if let Some(mount) = ext.google_closed.clone() {
-            external_boundaries.push((clients.len(), ext.name.clone()));
+            external_boundaries.push((clients.len(), boundary));
             clients.push((ext.name.clone(), mount.registry_slot()));
             filters.push(ext.filter);
             continue;
@@ -2324,7 +2327,7 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
         match connected {
             Ok(c) => {
                 info!(server = %ext.name, "external MCP server mounted");
-                external_boundaries.push((clients.len(), ext.name.clone()));
+                external_boundaries.push((clients.len(), boundary));
                 if let Some(guard) = ext.google_guard {
                     google_guards.push((clients.len(), guard));
                 }
@@ -2366,9 +2369,9 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
         }
     }
 
-    let boundaries = external_boundaries.into_iter().map(|(client, server)| {
+    let boundaries = external_boundaries.into_iter().map(|(client, boundary)| {
         let boundary: std::sync::Arc<dyn duduclaw_llm::ClientCallBoundary> = std::sync::Arc::new(
-            crate::egress_registry::RegistryBoundary::new(&home_dir, agent_id, &server),
+            boundary,
         );
         (client, boundary)
     }).collect();

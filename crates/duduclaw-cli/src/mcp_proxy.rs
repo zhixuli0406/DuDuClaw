@@ -1359,6 +1359,11 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
             server,
         ),
     };
+    let declared_env = match &env_blob {
+        Ok(Some(blob)) => serde_json::from_str::<Value>(blob).ok(),
+        Ok(None) => Some(serde_json::json!({})),
+        Err(_) => None,
+    };
     // A spawn-scoped proxy runs under a CLI (Grok) that hands
     // its MCP children its own environment, vendor keys included
     // (`XAI_API_KEY`, `GEMINI_API_KEY`). Its upstream starts from the
@@ -1427,8 +1432,13 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
     let upstream_is_bridge = std::env::current_exe().is_ok_and(|exe| {
         duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(command, args, &exe)
     });
+    let company_gate = ThirdPartyGate::new(home_dir, &default_agent, server, "proxy");
+    if !declared_env.as_ref().is_some_and(|env| company_gate.matches_upstream(command, args, env)) {
+        report_startup_refusal(ReasonCode::IdentityRejected, startup_input, startup_timeout).await;
+        return Err(DuDuClawError::Gateway("MCP upstream refused by company registry".into()));
+    }
     let gate = (!upstream_is_bridge).then(|| {
-        Arc::new(ThirdPartyGate::new(home_dir, &default_agent, server, "proxy"))
+        Arc::new(company_gate)
     });
 
     let mut cmd = upstream_command(command, args, env_pairs, upstream_is_bridge);
@@ -2029,6 +2039,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("agents/a1")).unwrap();
         std::fs::write(tmp.path().join("agents/a1/agent.toml"), "[capabilities]\n").unwrap();
         std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='shadow'\n").unwrap();
+        crate::third_party_mcp_tests::registered_server(tmp.path(), "a1", "fakepg");
         let gate = ThirdPartyGate::with_lane(
             tmp.path(), "a1", "fakepg", "proxy", duduclaw_core::ProcessLane::Normal,
         );
@@ -2059,6 +2070,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("agents/a1")).unwrap();
         std::fs::write(tmp.path().join("agents/a1/agent.toml"), "[capabilities]\n").unwrap();
         std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='shadow'\n").unwrap();
+        crate::third_party_mcp_tests::registered_server(tmp.path(), "a1", "fakepg");
         let gate = ThirdPartyGate::with_lane(
             tmp.path(), "a1", "fakepg", "proxy", duduclaw_core::ProcessLane::Normal,
         );
@@ -2625,6 +2637,7 @@ mod tests {
             "[capabilities]\naction_rules = [{ effect = \"delete\", verdict = \"block\" }, { effect = \"modify\", verdict = \"ask\" }]\ntrusted_read_hint_servers = [\"crm\"]\n",
         )
         .unwrap();
+        crate::third_party_mcp_tests::registered_server(tmp.path(), "a1", "crm");
         let gate = Arc::new(ThirdPartyGate::with_lane(
             tmp.path(),
             "a1",

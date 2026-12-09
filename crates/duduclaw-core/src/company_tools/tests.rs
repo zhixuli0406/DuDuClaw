@@ -269,3 +269,24 @@ fn registry_uses_secure_db_and_refuses_legacy_root() {
     assert!(CompanyTools::load(home.path()).is_err());
     assert!(store::initialize(home.path(), |_| Ok(())).is_err());
 }
+
+#[test]
+fn company_gate_checks_assignment_and_fingerprint_without_caching() {
+    let home = tempfile::tempdir().unwrap();
+    let fingerprint = fp(&stdio("fixture", json!([])));
+    seed(home.path(), &fingerprint);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    assert_eq!(registry.source_view("example", "employee", Some(&fingerprint)),
+        CompanySourceView::Enabled { default_policy: DefaultPolicy::AskAll });
+    assert_eq!(registry.source_view("example", "other", Some(&fingerprint)), CompanySourceView::Unassigned);
+    assert_eq!(registry.source_view("example", "employee", Some("")), CompanySourceView::FingerprintChanged);
+    assert_eq!(registry.source_view("unknown", "employee", Some(&fingerprint)), CompanySourceView::NotRegistered);
+    store::write(home.path(), |w| w.unassign("example", "employee")).unwrap();
+    assert_eq!(registry.source_view("example", "employee", Some(&fingerprint)), CompanySourceView::Unassigned);
+    let mut disabled = source();
+    disabled.enabled = false;
+    store::write(home.path(), |w| w.upsert_source(&disabled)).unwrap();
+    assert_eq!(registry.source_view("example", "employee", Some(&fingerprint)), CompanySourceView::Disabled);
+    std::fs::remove_file(database_path(home.path())).unwrap();
+    assert_eq!(registry.source_view("example", "employee", Some(&fingerprint)), CompanySourceView::Unreadable);
+}

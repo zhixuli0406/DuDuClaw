@@ -64,6 +64,31 @@ pub enum SourceState {
     NotRegistered,
 }
 
+/// Per-employee authority, read afresh for each listing/call. No error grants access.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompanySourceView {
+    #[default]
+    Unreadable,
+    NotRegistered,
+    Disabled,
+    Unassigned,
+    FingerprintChanged,
+    Enabled { default_policy: DefaultPolicy },
+}
+
+impl CompanySourceView {
+    pub fn denial_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Unreadable => Some("registry_unreadable"),
+            Self::NotRegistered => Some("not_registered"),
+            Self::Disabled => Some("disabled"),
+            Self::Unassigned => Some("not_assigned"),
+            Self::FingerprintChanged => Some("fingerprint"),
+            Self::Enabled { .. } => None,
+        }
+    }
+}
+
 /// Same syntax as the MCP scanner, with the built-in slot excluded.
 pub fn is_valid_server_name(server: &str) -> bool {
     is_valid_mcp_server_name(server) && server != "duduclaw"
@@ -169,6 +194,44 @@ fn read_source(conn: &Connection, server: &str) -> Result<Option<ToolSource>, Un
 pub struct CompanyTools { home: PathBuf }
 
 impl CompanyTools {
+    /// State, assignment and optional definition approval in one transaction.
+    /// Spawn/transport callers must supply the actual upstream fingerprint.
+    pub fn source_view(&self, server: &str, agent: &str, fingerprint: Option<&str>) -> CompanySourceView {
+        self.checked_view(server, agent, fingerprint).unwrap_or(CompanySourceView::Unreadable)
+    }
+
+    fn checked_view(&self, server: &str, agent: &str, fingerprint: Option<&str>)
+        -> Result<CompanySourceView, Unreadable>
+    {
+        if !crate::is_valid_agent_id(agent) { return Err(unreadable("invalid employee")); }
+        let mut conn = self.reader()?;
+        let tx = conn.transaction().map_err(unreadable)?;
+        let Some(source) = read_source(&tx, server)? else { return Ok(CompanySourceView::NotRegistered); };
+        if !source.enabled { return Ok(CompanySourceView::Disabled); }
+        let assignment: Option<(String, String)> = tx.query_row(
+            "SELECT assigned_at, assigned_by FROM tool_assignments WHERE server=?1 AND agent_id=?2",
+            [server, agent], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(unreadable)?;
+        match assignment {
+            None => return Ok(CompanySourceView::Unassigned),
+            Some((at, by)) if valid_time(&at) && nonempty(&by) => {},
+            _ => return Err(unreadable("invalid assignment")),
+        }
+        if let Some(fp) = fingerprint {
+            if !fingerprint::is_valid(fp) { return Ok(CompanySourceView::FingerprintChanged); }
+            let approval: Option<(String, String)> = tx.query_row(
+                "SELECT approved_at, approved_by FROM tool_fingerprints WHERE server=?1 AND fingerprint=?2",
+                [server, fp], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(unreadable)?;
+            match approval {
+                None => return Ok(CompanySourceView::FingerprintChanged),
+                Some((at, by)) if valid_time(&at) && nonempty(&by) => {},
+                _ => return Err(unreadable("invalid approval")),
+            }
+        }
+        Ok(CompanySourceView::Enabled { default_policy: source.default_policy })
+    }
+
     pub fn load(home: &Path) -> Result<Self, Unreadable> {
         let registry = Self { home: home.to_path_buf() };
         registry.reader()?;

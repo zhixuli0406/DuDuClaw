@@ -782,6 +782,15 @@ where
         tracing::error!(error = %e, "mcp-remote-bridge: invalid arguments");
         return 2;
     }
+    let company_gate = crate::third_party_tools::ThirdPartyGate::new(home, agent_id, server, "bridge");
+    let bridge_exe = duduclaw_core::resolve_duduclaw_bin();
+    let bridge_args = vec!["mcp-remote-bridge".into(), "--agent".into(), agent_id.into(), "--server".into(), server.into()];
+    if !company_gate.registered_for_spawn()
+        || !company_gate.matches_upstream(&bridge_exe.to_string_lossy(), &bridge_args, &json!({}))
+    {
+        tracing::warn!(agent = agent_id, server, "mcp-remote-bridge: company registry refused startup");
+        return 2;
+    }
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
@@ -806,7 +815,7 @@ where
         legacy_stream: Mutex::new(None),
         last_auth: Mutex::new(None),
         out: tx,
-        gate: crate::third_party_tools::ThirdPartyGate::new(home, agent_id, server, "bridge"),
+        gate: company_gate,
         server_stream: super::store::get(home, agent_id, server)
             .ok()
             .flatten()
