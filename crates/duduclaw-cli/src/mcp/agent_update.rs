@@ -1013,6 +1013,15 @@ mod skill_budget_authority_tests {
     use super::*;
 
     #[test]
+    fn fallbacks_is_admin_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let before = toml::Table::new();
+        let after: toml::Table = "[runtime]\nfallbacks=['codex','grok']".parse().unwrap();
+        assert_eq!(check_ai_authority(tmp.path(), RecordActor::Agent("rep"), "rep",
+            &before, &after, None), Err(AI_AUTHORITY_REFUSED.into()));
+    }
+
+    #[test]
     fn ai_skill_budget_unlimited_enabling_is_refused_and_audited() {
         let tmp = tempfile::tempdir().unwrap();
         let before = toml::Table::new();

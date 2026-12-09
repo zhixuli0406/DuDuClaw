@@ -819,10 +819,10 @@ async fn call_claude_for_agent_impl(
                     crate::runtime_config::ensure_model_provider(model, turn.runtime_settings.provider)
                         .map_err(|_| (crate::entry_gate::EntryRefusal::ModelProviderMismatch {
                             model: model.clone(), provider: turn.runtime_settings.provider,
-                        }, turn.runtime_settings.fallback))?;
+                        }, turn.runtime_settings.first_fallback()))?;
                 }
                 turn.model = crate::entry_gate::check_model(agent_id, model, turn.runtime_settings.provider)
-                    .map_err(|refusal| (refusal, turn.runtime_settings.fallback))?;
+                    .map_err(|refusal| (refusal, turn.runtime_settings.first_fallback()))?;
                 Ok(turn)
             })
     } else {
@@ -912,6 +912,10 @@ async fn call_claude_for_agent_resolved(
     crate::runtime_turn::register_current(&agent_name);
     let agent_id = if agent_id == "default" { agent_name.as_str() } else { agent_id };
     let claude_model = snapshot.model.clone();
+    let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), &claude_model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     // OTel: record the resolved model on the `invoke_agent` span.
     tracing::Span::current().record(crate::otel::attrs::REQUEST_MODEL, claude_model.as_str());
     let fallback_model = snapshot.sections.model.fallback.clone().unwrap_or_default();
@@ -1030,7 +1034,7 @@ async fn call_claude_for_agent_resolved(
     };
     // Effort is normally read from the cwd (which is the agent dir); resolve
     // it explicitly here so an overridden cwd cannot lose it.
-    let dispatch_effort = crate::runtime_dispatch::chat_effort(Some(&agent_dir));
+    let dispatch_effort = crate::runtime_dispatch::chat_effort_for(Some(&agent_dir), duduclaw_core::types::RuntimeType::Claude);
 
     // RFC-25 Phase 2: when the delegated agent's [runtime] provider is not
     // Claude, route the whole task through the provider-agnostic choke-point
@@ -1107,7 +1111,7 @@ async fn call_claude_for_agent_resolved(
     crate::runtime_config::ensure_model_provider(&claude_model, delegation_settings.provider)
         .map_err(|_| crate::entry_gate::background_refusal_with_fallback(&crate::entry_gate::EntryRefusal::ModelProviderMismatch {
             model: claude_model.clone(), provider: delegation_settings.provider,
-        }, delegation_settings.fallback))?;
+        }, delegation_settings.first_fallback()))?;
 
     // HIGH-A (2026-07 review): `moa:<name>` virtual models are API-mode only —
     // they must NEVER reach a CLI spawn (`claude -p --model moa:x` 404s
@@ -1138,7 +1142,9 @@ async fn call_claude_for_agent_resolved(
             &[],
         )
         .await
-        .map_err(|e| format!("MoA 模型 `{claude_model}` 需要 API 模式（無法經由 CLI 執行）：{e}"));
+        .map_err(|e| if is_admission_refusal(&e) { e } else {
+            format!("MoA 模型 `{claude_model}` 需要 API 模式（無法經由 CLI 執行）：{e}")
+        });
     }
 
     if let Some(provider) = delegation_settings.non_claude_provider() {
@@ -1234,7 +1240,7 @@ async fn call_claude_for_agent_resolved(
             Box::pin(crate::runtime_dispatch::run_claude_runtime_fallback(crate::runtime_dispatch::AgentPrompt {
                 agent_dir: Some(dir), home_dir, agent_id, prompt, system_prompt: system, model,
                 max_tokens: 8192, provider_override: None, conversation_history: &[], request_type,
-                runtime_settings: Some(settings), effort: dispatch_effort,
+                runtime_settings: Some(settings), effort: None,
                 allow_cross_family_failover: overrides.allow_cross_family_failover,
                 purpose: crate::runtime_dispatch::SpawnPurpose::EmployeeTurn,
             }, &error)).await.map(|result| result.map(|response| response.content)
@@ -1302,7 +1308,7 @@ async fn call_claude_for_agent_resolved(
                 Err(e) if is_admission_refusal(&e) => Err(e),
                 Err(ref e)
                     if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e)
-                        .is_some() =>
+                        .is_some() && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model) =>
                 {
                     warn!(
                         primary = %claude_model,
@@ -1314,6 +1320,7 @@ async fn call_claude_for_agent_resolved(
                         .await;
                     crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_model_fallback")
                         .await.map_err(|e| e.legacy_message())?;
+                    crate::thinking::answer_stream::attempt_started("model");
                     call_with_rotation(
                         home_dir,
                         agent_id,
@@ -1394,6 +1401,7 @@ async fn call_claude_for_agent_resolved(
                     info!(agent = %agent_name, "Query served by local model (cost saved)");
                     return Ok(response);
                 }
+                Err(e) if is_admission_refusal(&e) => return Err(e),
                 Err(e) if e == "ROUTER_ESCALATE_TO_CLOUD" => {
                     info!(agent = %agent_name, "Router: query too complex → escalating to SDK");
                 }
@@ -1401,6 +1409,7 @@ async fn call_claude_for_agent_resolved(
                     warn!(agent = %agent_name, error = %e, "Local offload failed → escalating to SDK");
                 }
             }
+            crate::thinking::answer_stream::attempt_started("local_offload");
         }
     }
 
@@ -1452,7 +1461,7 @@ async fn call_claude_for_agent_resolved(
                 let is_fallback_trigger = is_llm_fallback_error(&e);
                 let can_model_fallback =
                     FailoverManager::model_fallback_for(&claude_model, &fallback_model, &e)
-                        .is_some();
+                        .is_some() && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model);
 
                 if can_model_fallback {
                     // Model-level fallback takes priority over account-level
@@ -1470,6 +1479,7 @@ async fn call_claude_for_agent_resolved(
                         .await;
                     crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_model_fallback")
                         .await.map_err(|e| e.legacy_message())?;
+                    crate::thinking::answer_stream::attempt_started("model");
                     return call_with_rotation(
                         home_dir,
                         agent_id,
@@ -1495,6 +1505,7 @@ async fn call_claude_for_agent_resolved(
                     // and the two models are the same (or fallback is unset).
                     // Fall through to Direct API (account-level fallback).
                     warn!(agent = %agent_name, "All CLI accounts rate-limited → trying Direct API fallback");
+                    crate::thinking::answer_stream::attempt_started("direct_api");
                 } else {
                     // "cli" mode or non-retriable error → report error
                     return Err(e);
@@ -1560,7 +1571,8 @@ async fn call_claude_for_agent_resolved(
         Ok(text) => Ok(text),
         Err(e) if is_admission_refusal(&e) => Err(e),
         Err(ref e)
-            if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e).is_some() =>
+            if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e).is_some()
+                && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model) =>
         {
             warn!(
                 primary = %claude_model,
@@ -1569,6 +1581,7 @@ async fn call_claude_for_agent_resolved(
                 "LLM Direct API timeout/overloaded — attempting model fallback"
             );
             emit_llm_fallback_audit(home_dir, agent_id, &claude_model, &fallback_model, e).await;
+            crate::thinking::answer_stream::attempt_started("model");
             try_direct_api(
                 home_dir,
                 &agent_dir,
@@ -1590,6 +1603,7 @@ async fn call_claude_for_agent_resolved(
         }
         Err(e) => Err(e),
     }
+    }).await
 }
 
 /// Confidence routing reads employee tiers from the admitted artifact too.
@@ -1784,6 +1798,7 @@ fn build_llm_chat_request(
 /// member call (proposers + aggregator) under the calling agent — previously
 /// MoA usage was completely invisible to CostTelemetry (2026-07 HIGH-B).
 pub(crate) struct RecordingProvider {
+    home_dir: std::path::PathBuf,
     inner: Box<dyn duduclaw_llm::ChatProvider>,
     agent_id: String,
     request_type: crate::cost_telemetry::RequestType,
@@ -1793,11 +1808,13 @@ pub(crate) struct RecordingProvider {
 impl RecordingProvider {
     pub(crate) fn new(
         inner: Box<dyn duduclaw_llm::ChatProvider>,
+        home_dir: &Path,
         agent_id: &str,
         request_type: crate::cost_telemetry::RequestType,
     ) -> Self {
         Self {
             inner,
+            home_dir: home_dir.to_path_buf(),
             agent_id: agent_id.to_string(),
             request_type,
             cost_acc: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1819,7 +1836,10 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
             .map_err(duduclaw_llm::LlmError::InvalidRequest)?;
         // Each provider transport admits immediately before sending, including
         // every tool-loop iteration. Billing must not retain its lease.
-        let resp = self.inner.complete(req).await?;
+        let permit = crate::model_tier::require(&self.home_dir, Some(&self.agent_id), &req.model,
+            crate::model_tier::TierSite::DirectApi).map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.revalidate().map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        let resp = permit.scope(self.inner.complete(req)).await?;
         // Reasoning fold: bill reasoning exactly once at the output rate
         // (mirrors the legacy single-shot mapping).
         let usage = crate::cost_telemetry::TokenUsage {
@@ -1852,7 +1872,10 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
     > {
         crate::isolation_readiness::check_execution()
             .map_err(duduclaw_llm::LlmError::InvalidRequest)?;
-        self.inner.stream(req).await
+        let permit = crate::model_tier::require(&self.home_dir, Some(&self.agent_id), &req.model,
+            crate::model_tier::TierSite::DirectApi).map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.revalidate().map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.scope(self.inner.stream(req)).await
     }
 }
 
@@ -2493,6 +2516,7 @@ async fn resolve_provider_key(
     )
 )]
 async fn run_llm_provider(
+    home_dir: &Path,
     agent_id: &str,
     prompt: &str,
     model: &str,
@@ -2541,6 +2565,7 @@ async fn run_llm_provider(
 
     let cost_acc = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let provider = RecordingProvider {
+        home_dir: home_dir.to_path_buf(),
         inner: base_provider,
         agent_id: agent_id.to_string(),
         request_type,
@@ -2671,6 +2696,11 @@ async fn run_llm_provider(
             Ok(resp.text())
         }
         Err(e) => {
+            if let duduclaw_llm::LlmError::InvalidRequest(message) = &e {
+                if crate::entry_gate::background_refusal_code(message).is_some() {
+                    return Err(ChainError { message: message.clone(), failover: false });
+                }
+            }
             let failover = llm_err_is_chain_failover(&e);
             if let (Some(r), Some(id)) = (rotator, &account_id) {
                 match &e {
@@ -2691,6 +2721,7 @@ async fn run_llm_provider(
 /// stringly-typed for the legacy call sites. Thin wrapper over
 /// [`run_llm_provider`] with rotation + tools.
 async fn try_llm_provider_api(
+    home_dir: &Path,
     agent_id: &str,
     prompt: &str,
     model: &str,
@@ -2702,6 +2733,7 @@ async fn try_llm_provider_api(
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, String> {
     run_llm_provider(
+        home_dir,
         agent_id,
         prompt,
         model,
@@ -2755,8 +2787,12 @@ async fn try_direct_api(
     crate::budget::gate_before_spawn(home_dir, Some(agent_dir), agent_id, "direct_api_attempt")
         .await.map_err(|e| e.legacy_message())?;
     crate::product_policy::require_model(crate::product_policy::load(home_dir)?, model)?;
+    let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), model, crate::model_tier::TierSite::DirectApi)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     if let DirectApiRoute::LlmProvider(provider_id) = direct_api_route(model) {
         return try_llm_provider_api(
+            home_dir,
             agent_id,
             prompt,
             model,
@@ -2827,6 +2863,7 @@ async fn try_direct_api(
     }
 
     Ok(response.text)
+    }).await
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -2928,7 +2965,10 @@ where
     Fut: std::future::Future<Output = Result<String, ChainError>>,
 {
     let mut last = String::new();
-    for model in candidates {
+    for (attempt, model) in candidates.iter().enumerate() {
+        if attempt > 0 {
+            crate::thinking::answer_stream::attempt_started("direct_api_model");
+        }
         match dispatch(model.clone()).await {
             Ok(text) => return Ok(text),
             Err(ce) if ce.failover => {
@@ -2980,6 +3020,8 @@ async fn try_direct_api_chain(
     crate::on_behalf_of::access::check_final_main_spawn(home_dir, Some(agent_dir), None).await?;
     let policy = crate::product_policy::load(home_dir)?;
     crate::product_policy::require_model(policy, preferred_model)?;
+    crate::model_tier::require(home_dir, Some(agent_id), preferred_model, crate::model_tier::TierSite::DirectApi)
+        .and_then(|permit| permit.revalidate()).map_err(crate::model_tier::TierRefusal::into_error)?;
     // Rotator is best-effort: if it can't be built we still resolve keys via env.
     let rotator = get_rotator(home_dir).await.ok();
 
@@ -2998,9 +3040,11 @@ async fn try_direct_api_chain(
         }
     }
 
-    let candidates = order_direct_api_candidates(preferred_model, fallbacks, |p| {
+    let mut candidates = order_direct_api_candidates(preferred_model, fallbacks, |p| {
         providers_with_keys.contains(p)
     });
+    candidates = crate::model_tier::filter_candidates(home_dir, agent_id, candidates)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
     if candidates.is_empty() {
         // Fail-safe: nothing resolvable — fall back to the single-shot legacy
         // attempt on the preferred model so its own "no key" error surfaces.
@@ -3021,6 +3065,10 @@ async fn try_direct_api_chain(
 
     let rotator_ref = rotator.as_deref();
     drive_direct_api_chain(&candidates, |model| async move {
+        let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), &model, crate::model_tier::TierSite::DirectApi)
+            .map_err(|error| ChainError { message: error.into_error(), failover: false })?;
+        tier_permit.scope(async {
+
         if let Err(refusal) = crate::budget::gate_before_spawn(home_dir, Some(agent_dir), agent_id, "direct_api_chain").await {
             return Err(ChainError { message: refusal.legacy_message(), failover: false });
         }
@@ -3057,6 +3105,7 @@ async fn try_direct_api_chain(
             }
         } else {
             run_llm_provider(
+                home_dir,
                 agent_id,
                 prompt,
                 &bare,
@@ -3069,6 +3118,7 @@ async fn try_direct_api_chain(
             )
             .await
         }
+        }).await
     })
     .await
 }
@@ -3402,6 +3452,18 @@ async fn call_local_inference_raw(
         .await
         .ok_or_else(|| "Local inference engine not available".to_string())?;
 
+    // Local router hops all use the actual local engine (the policy's lowest
+    // tier), but must retain the employee's authority through every request.
+    let local_model = match model_id {
+        Some(model) => model.to_owned(),
+        None => engine.compat_endpoint().await.map(|endpoint| endpoint.model)
+            .or_else(|| engine.config().default_model.clone()).unwrap_or_default(),
+    };
+    let permit = crate::model_tier::require(home_dir, agent_id, &format!("local:{local_model}"),
+        crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.scope(async {
+    let result = async {
     // ── WP-D: never fabricate a model ─────────────────────────────
     // On the appliance the local endpoint is configured by default (the
     // image ships llama.cpp's server), so `enabled = true` says nothing
@@ -3500,6 +3562,12 @@ async fn call_local_inference_raw(
     );
 
     Ok(response.text)
+    }.await;
+    // Provider adapters may wrap transport errors; retain a typed refusal so
+    // a revoked local call cannot escape into the cloud fallback path.
+    duduclaw_core::model_handoff::revalidate()?;
+    result
+    }).await
 }
 
 /// Get or create a cached AccountRotator — valid until a credential write
@@ -3703,7 +3771,7 @@ async fn call_with_rotation(
     // P1/WP-3: explicit effort wins, else the dispatched agent's own
     // `agent.toml [model] effort` (`work_dir` is the agent directory).
     let effort = effort.or_else(|| {
-        crate::runtime_dispatch::chat_effort(identity.config_dir.or(work_dir))
+        crate::runtime_dispatch::chat_effort_for(identity.config_dir.or(work_dir), duduclaw_core::types::RuntimeType::Claude)
     });
 
     // Pre-flight: check 200K price cliff
@@ -3791,6 +3859,7 @@ async fn call_with_rotation(
     // One attempt per account: without this, Priority re-picked the same
     // refusing account on every attempt (2026-10-22 incident).
     let mut tried: Vec<String> = Vec::new();
+    let mut attempted = false;
 
     for attempt in 0..max_attempts {
         let budget_dir = identity.config_dir.or(work_dir).map(Path::to_path_buf).unwrap_or_else(||
@@ -3821,6 +3890,11 @@ async fn call_with_rotation(
 
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), method = ?selected.auth_method, attempt, bare_mode, "Trying account");
 
+        // Skipped OAuth accounts did not produce an answer attempt.
+        if attempted {
+            crate::thinking::answer_stream::attempt_started("account");
+        }
+        attempted = true;
         let bare_scope = BARE_MODE.scope(
             bare_mode,
             call_claude_with_env(
@@ -4134,6 +4208,16 @@ async fn call_claude_streaming(
     let final_home = mcp_observer.map(|(home, _)| home.to_path_buf())
         .or_else(|| final_dir.as_deref().and_then(duduclaw_core::preset::agent_home_dir))
         .unwrap_or_else(duduclaw_core::platform::duduclaw_home);
+    let tier_model = protected_input.map(|(_, _, _, model)| model.to_owned()).unwrap_or_else(|| {
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        args.windows(2).find(|pair| pair[0] == "--model")
+            .and_then(|pair| pair[1].to_str()).unwrap_or("").to_owned()
+    });
+    let tier_agent = mcp_observer.map(|(_, agent)| agent)
+        .or_else(|| final_dir.as_deref().and_then(|dir| dir.file_name()).and_then(|id| id.to_str()));
+    let tier_permit = crate::model_tier::require(&final_home, tier_agent, &tier_model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     if protected_input.is_some() {
         crate::on_behalf_of::access::check_final_main_spawn(
             &final_home, final_dir.as_deref(), Some(cmd),
@@ -4465,6 +4549,7 @@ async fn call_claude_streaming(
         text: result_text,
         usage: token_usage,
     })
+    }).await
 }
 
 // ── Delegation context (task-local) ──────────────────────────
@@ -6061,6 +6146,37 @@ mod chain_tests {
     // ── G1: chain driver (failover advances / terminal short-circuits) ──
 
     #[tokio::test]
+    async fn model_chain_advances_stream_epoch_and_resets_once() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        for sent in [false, true] {
+            let home = home();
+            let (sink, events) = rig(home.path());
+            let candidates = vec!["a".into(), "b".into(), "c".into()];
+            let result = crate::thinking::scope_turn(Some(Arc::new(sink)),
+                drive_direct_api_chain(&candidates, |model| async move {
+                    crate::thinking::emit_answer_delta(
+                        if model == "c" { "第三模型。 " } else if sent { "舊模型。 " } else { "<thi" },
+                        0, "fixture",
+                    );
+                    if model == "c" { Ok("正式答案".into()) }
+                    else { Err(ChainError { message: "503 unavailable".into(), failover: true }) }
+                }),
+            ).await.unwrap();
+            assert_eq!(result, "正式答案");
+            let events = events.lock().unwrap();
+            if sent {
+                assert_eq!(events.len(), 2);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0 && d.text == "舊模型。 "));
+                assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+            } else {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 2 && d.text == "第三模型。 "));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn chain_failover_advances_then_succeeds() {
         let candidates = vec!["a".to_string(), "b".to_string()];
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -7027,7 +7143,7 @@ mod background_entry_tests {
                 assert_eq!(error.contains("A fallback runtime is configured, but it was not used because the model setting itself is incorrect."),
                     !fallback.is_empty());
                 assert!(is_admission_refusal(&error));
-                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, Some(&RuntimeType::Codex)));
+                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, &[RuntimeType::Codex]));
             }
         }
         assert_eq!(crate::model_call_probe::calls(), before);
@@ -7064,7 +7180,7 @@ mod background_entry_tests {
                 assert_eq!(crate::model_call_probe::calls(), before);
                 assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
                 assert!(is_admission_refusal(&error));
-                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, Some(&RuntimeType::Codex)));
+                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, &[RuntimeType::Codex]));
                 assert!(FailoverManager::model_fallback_for("claude-sonnet-4-6", "claude-haiku-4-5", &error).is_none());
             }
         }

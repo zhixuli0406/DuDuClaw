@@ -180,7 +180,15 @@ pub(crate) async fn with_autonomous_utility_context<F: std::future::Future>(
 ) -> F::Output {
     use duduclaw_gateway::runtime_dispatch::{UtilityContext, with_utility_context};
     let callers = utility_employee().into_iter().collect::<Vec<_>>();
-    with_utility_context(home, UtilityContext::Autonomous { target, callers: &callers }, future).await
+    let call = with_utility_context(home, UtilityContext::Autonomous { target, callers: &callers }, future);
+    if crate::mcp_isolation::current().is_some() {
+        call.await
+    } else {
+        let caller = callers.first().map(String::as_str).unwrap_or(target);
+        duduclaw_gateway::model_tier::remote::scope(caller.to_owned(),
+            std::env::var(duduclaw_core::ENV_MCP_API_KEY).unwrap_or_default(),
+            std::env::var(duduclaw_core::ENV_AGENT_TOKEN).unwrap_or_default(), call).await
+    }
 }
 
 #[cfg(test)]

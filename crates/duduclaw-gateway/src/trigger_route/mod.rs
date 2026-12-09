@@ -374,9 +374,14 @@ tokio::task_local! {
 /// Record who answers the current turn (no-op outside a reply scope).
 pub fn record_answered_by(who: AnsweredBy) {
     let _ = ANSWERED_BY.try_with(|slot| {
-        if let Ok(mut s) = slot.lock() {
-            *s = Some(who);
-        }
+        let current = who.id.clone();
+        let previous = {
+            let Ok(mut s) = slot.lock() else { return; };
+            s.replace(who).map(|who| who.id)
+        };
+        // Never hold the route lock while taking the stream lock: the delta
+        // gate reads this slot while it owns the stream state.
+        crate::thinking::answer_stream::answerer_selected(previous.as_deref(), &current);
     });
 }
 

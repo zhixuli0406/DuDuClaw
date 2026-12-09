@@ -44,6 +44,44 @@ mod rotation_tests {
         }
     }
 
+    #[tokio::test]
+    async fn account_rotation_advances_stream_epoch_and_resets_once() {
+        use crate::thinking::answer_stream::tests::{home, rig};
+        for sent in [false, true] {
+            let home = home();
+            let (sink, events) = rig(home.path());
+            let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+            for (id, priority) in [("first", 1), ("second", 2), ("third", 3)] {
+                rotator.push_account_for_test(fake_oauth_account(id, priority)).await;
+            }
+            let calls = AtomicUsize::new(0);
+            let result = crate::thinking::scope_turn(Some(Arc::new(sink)),
+                rotate_cli_spawn(&rotator, &[], |_, _| {
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        crate::thinking::emit_answer_delta(
+                            if index == 2 { "第三帳號。 " } else if sent { "舊帳號。 " } else { "<thi" },
+                            0, "fixture",
+                        );
+                        if index < 2 { Err("rate limit exceeded".into()) }
+                        else { Ok("正式答案".into()) }
+                    }
+                }, 1),
+            ).await.unwrap();
+            assert_eq!(result, "正式答案");
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            let events = events.lock().unwrap();
+            if sent {
+                assert_eq!(events.len(), 2);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0 && d.text == "舊帳號。 "));
+                assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+            } else {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 2 && d.text == "第三帳號。 "));
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_resource_failure_never_rotates_or_penalizes_accounts() {

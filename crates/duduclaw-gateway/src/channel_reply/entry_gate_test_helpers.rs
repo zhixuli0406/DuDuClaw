@@ -32,6 +32,7 @@ pub(crate) async fn owned_channel(
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let home = crate::fs_safe::private_test_home().unwrap();
+    let _users = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
     std::fs::write(home.path().join("config.toml"),"[general]\ninference_mode='claude'\n[goal_intent]\nenabled=false\nmode='off'\n[[accounts]]\nid='owned-fake-api'\ntype='api_key'\nprovider='anthropic'\napi_key='owned-not-a-real-key'\n").unwrap();
     for (id, role, display, model, runtime) in [
         ("main", "main", "Wrong Main", "claude-sonnet-4-6", "claude"),

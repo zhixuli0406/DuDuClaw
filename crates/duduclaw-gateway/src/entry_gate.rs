@@ -64,6 +64,7 @@ pub enum EntryRefusal {
     ModelProviderMismatch { model: String, provider: RuntimeType },
     ProductPolicy { diagnostic: String },
     SystemPromptUnreadable,
+    ModelTier(crate::model_tier::TierRefusal),
 }
 
 impl EntryRefusal {
@@ -71,6 +72,7 @@ impl EntryRefusal {
     /// the v1.84 operator code unchanged for all strict-read failures.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::ModelTier(refusal) => refusal.code(),
             Self::AgentNotFound => "agent_not_found",
             Self::Config(_) | Self::SystemPromptUnreadable => "agent_config_unreadable",
             Self::InactiveRuntime { .. } => "runtime_unavailable",
@@ -85,10 +87,13 @@ impl EntryRefusal {
         if crate::channel_reply::assembly::public_session(session) {
             return crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE.into();
         }
+        if let Self::ModelTier(refusal) = self {
+            return format!("{}\n{}", refusal.user_text(language), notice_suffix(language, Some(self.code()), turn));
+        }
         let reason = match self {
             Self::ModelProviderMismatch { .. } => TurnFailureReason::ModelProviderMismatch,
             Self::AgentNotFound | Self::InactiveRuntime { .. } => TurnFailureReason::Unavailable,
-            Self::ProductPolicy { .. } => TurnFailureReason::SafetyGate,
+            Self::ProductPolicy { .. } | Self::ModelTier(_) => TurnFailureReason::SafetyGate,
             Self::Config(_) | Self::SystemPromptUnreadable => TurnFailureReason::AgentConfigUnreadable,
         };
         format!("{}\n{}", reason.text(language), notice_suffix(language, Some(self.code()), turn))
@@ -103,22 +108,24 @@ const REFUSAL_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 struct BackgroundRefusals {
-    issued: HashMap<String, (&'static str, Instant)>,
+    issued: HashMap<String, (&'static str, Instant, EntryRefusal)>,
 }
 
 impl BackgroundRefusals {
     fn mint(&mut self, refusal: &EntryRefusal, now: Instant) -> String {
-        self.issued.retain(|_, (_, issued)| now.duration_since(*issued) < REFUSAL_TTL);
+        self.issued.retain(|_, (_, issued, _)| now.duration_since(*issued) < REFUSAL_TTL);
         if self.issued.len() >= REFUSAL_CAPACITY {
-            if let Some(oldest) = self.issued.iter().min_by_key(|(_, (_, issued))| *issued)
+            if let Some(oldest) = self.issued.iter().min_by_key(|(_, (_, issued, _))| *issued)
                 .map(|(id, _)| id.clone()) {
                 self.issued.remove(&oldest);
             }
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let code = refusal.code();
-        self.issued.insert(id.clone(), (code, now));
-        format!("{ENTRY_REFUSAL_PREFIX}{code}:{id}: employee configuration refused")
+        self.issued.insert(id.clone(), (code, now, refusal.clone()));
+        let message = match refusal { EntryRefusal::ModelTier(tier) => tier.user_text(None),
+            _ => "employee configuration refused".into() };
+        format!("{ENTRY_REFUSAL_PREFIX}{code}:{id}: {message}")
     }
 
     /// One parser for all consumers. Provider text cannot mint an admission refusal.
@@ -126,11 +133,13 @@ impl BackgroundRefusals {
         let (code, rest) = error.strip_prefix(ENTRY_REFUSAL_PREFIX)?.split_once(':')?;
         match code {
             "agent_not_found" | "agent_config_unreadable" | "runtime_unavailable"
-            | "model_provider_mismatch" | "runtime_policy_refused" => {}
+            | "model_provider_mismatch" | "runtime_policy_refused"
+            | "model_tier_exceeded" | "model_tier_caps_unreadable" | "model_tier_config_unreadable"
+            | "model_tier_unknown_level" | "model_tier_authority_recovery_required" => {}
             _ => return None,
         }
         let (id, _) = rest.split_once(':')?;
-        let (registered_code, issued) = self.issued.get(id)?;
+        let (registered_code, issued, _) = self.issued.get(id)?;
         (*registered_code == code && now.duration_since(*issued) < REFUSAL_TTL).then_some(code)
     }
 }
@@ -158,6 +167,14 @@ pub(crate) fn background_refusal_with_fallback(
 pub(crate) fn background_refusal_code(error: &str) -> Option<&str> {
     background_refusals().lock().unwrap_or_else(|e| e.into_inner())
         .code(error, Instant::now())
+}
+
+pub(crate) fn background_entry_refusal(error: &str) -> Option<EntryRefusal> {
+    let refusals = background_refusals().lock().unwrap_or_else(|e| e.into_inner());
+    refusals.code(error, Instant::now())?;
+    let (_, rest) = error.strip_prefix(ENTRY_REFUSAL_PREFIX)?.split_once(':')?;
+    let (id, _) = rest.split_once(':')?;
+    refusals.issued.get(id).map(|(_, _, refusal)| refusal.clone())
 }
 
 /// Owned so a caller can release the registry lock before running commands or
@@ -216,7 +233,7 @@ pub(crate) fn resolve_loaded_for_background(
 ) -> Result<ResolvedTurnConfig, (EntryRefusal, Option<RuntimeType>)> {
     let mut fallback = None;
     resolve_loaded_with_settings(home, agent, agent_id,
-        |path| std::fs::read_to_string(path), |settings| fallback = settings.fallback)
+        |path| std::fs::read_to_string(path), |settings| fallback = settings.first_fallback())
         .map_err(|refusal| (refusal, fallback))
 }
 
@@ -355,7 +372,11 @@ fn check_artifact_with_settings(
         }
     }
     let configured = settings.preferred_or_default().map_err(EntryRefusal::Config)?;
+    crate::model_tier::require(home, Some(agent_id), &configured, crate::model_tier::TierSite::Primary)
+        .and_then(|permit| permit.revalidate()).map_err(EntryRefusal::ModelTier)?;
     let model = check_model(agent_id, &configured, settings.provider)?;
+    crate::model_tier::require(home, Some(agent_id), &model, crate::model_tier::TierSite::Primary)
+        .and_then(|permit| permit.revalidate()).map_err(EntryRefusal::ModelTier)?;
     crate::product_policy::require_runtime(home, settings.provider.as_str())
         .map_err(|diagnostic| EntryRefusal::ProductPolicy { diagnostic })?;
     if model != configured {
@@ -394,7 +415,8 @@ fn strict_settings(
         .transpose().map_err(|_| malformed())?.unwrap_or_default();
     let provider = runtime.provider.as_deref().map(strict_provider).transpose()?
         .unwrap_or(RuntimeType::Claude); // Absent selector retains the schema default, never an error fallback.
-    let fallback = runtime.fallback.as_deref().map(strict_provider).transpose()?;
+    for value in runtime.fallback.iter().chain(&runtime.fallbacks) { strict_provider(value)?; }
+    let fallbacks = runtime_config::runtime_fallback_chain(path.parent().unwrap_or(path), provider, &runtime);
     let model = doc.get("model").map(|value| value.as_table().ok_or_else(malformed))
         .transpose()?;
     let preferred = model.and_then(|model| model.get("preferred"))
@@ -414,7 +436,7 @@ fn strict_settings(
     sections.runtime = runtime;
     sections.team = team;
     let mut settings = RuntimeSettings {
-        provider, fallback, preferred_model: preferred, utility_model: String::new(),
+        provider, fallbacks, preferred_model: preferred, utility_model: String::new(),
     };
     // Retain the strict reader's catalog defaults and Kiro's CLI-selected model.
     let preferred = settings.preferred_or_default().map_err(EntryRefusal::Config)?;

@@ -22,6 +22,7 @@ pub(crate) fn extract_tool_detail(block: &serde_json::Value) -> Option<String> {
 /// dependency. Returns an error when no API key is configured — OAuth-only
 /// setups should delegate via the CLI/PTY path instead.
 pub async fn call_direct_api_delegate(
+    agent_id: &str,
     prompt: &str,
     model: &str,
     system_prompt: &str,
@@ -30,8 +31,10 @@ pub async fn call_direct_api_delegate(
     let api_key = get_api_key(home_dir)
         .await
         .ok_or_else(|| "No API key configured for Direct API delegation".to_string())?;
-    let resp =
-        crate::direct_api::call_direct_api(&api_key, model, system_prompt, prompt, &[]).await?;
+    let permit = crate::model_tier::require(home_dir, Some(agent_id), model, crate::model_tier::TierSite::DirectApi)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    let resp = permit.scope(crate::direct_api::call_direct_api(&api_key, model, system_prompt, prompt, &[])).await?;
     Ok(resp.text)
 }
 

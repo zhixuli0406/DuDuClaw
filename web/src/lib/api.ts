@@ -1315,6 +1315,7 @@ export type PauseReasonToken =
   | 'no_progress'
   | 'budget_exhausted'
   | 'blocked_needs_decision'
+  | 'model_tier_exceeded'
   | 'infra'
   | 'restart'
   | 'operator_paused'
@@ -9210,7 +9211,7 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
-          /** Discovery source: live_api / cli_probe / help_parse / pty_probe / fallback. */
+          /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
           source?: string;
           /** RFC3339 timestamp of the last probe for this provider. */
           fetched_at?: string;

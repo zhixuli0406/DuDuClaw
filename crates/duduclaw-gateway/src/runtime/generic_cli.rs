@@ -790,6 +790,12 @@ impl AgentRuntime for GenericCliRuntime {
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         if crate::runtime_dispatch::in_utility_call() {
             return Err("generic CLI utility calls refused: no verified tool-free mode".into());
         }
@@ -808,6 +814,7 @@ impl AgentRuntime for GenericCliRuntime {
                 .and_then(|_| Err("protected runtime unavailable on this platform".into()));
         }
         self.run(prompt, context).await.map_err(Into::into)
+        }).await
     }
 
     async fn is_available(&self) -> bool {
@@ -848,6 +855,7 @@ mod tests {
 
     fn ctx(dir: &Path) -> RuntimeContext {
         RuntimeContext {
+            native: None,
             agent_dir: Some(dir.to_path_buf()),
             system_prompt: "you are a test".to_string(),
             model: "test-model".to_string(),
@@ -858,7 +866,7 @@ mod tests {
             conversation_history: Vec::new(),
             capabilities: None,
             account_pool: Vec::new(),
-            effort: None,
+            effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
             allow_cross_family_failover: true,
         }
     }

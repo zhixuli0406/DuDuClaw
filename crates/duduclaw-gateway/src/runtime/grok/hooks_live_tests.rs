@@ -48,6 +48,7 @@ async fn inspect_from_spawn(user_home: &Path) -> serde_json::Value {
         grok_path: script.to_string_lossy().to_string(),
     };
     let ctx = RuntimeContext {
+        native: None,
         agent_dir: Some(agent_dir.clone()),
         system_prompt: String::new(),
         model: String::new(),
@@ -58,7 +59,7 @@ async fn inspect_from_spawn(user_home: &Path) -> serde_json::Value {
         conversation_history: Vec::new(),
         capabilities: None,
         account_pool: Vec::new(),
-        effort: None,
+        effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
         allow_cross_family_failover: false,
     };
     // The stand-in prints nothing, so the turn itself errors; only the

@@ -62,9 +62,25 @@ pub(crate) fn audit_details(changes: &[ProtectedChange]) -> Value {
     Value::Array(rows)
 }
 
+/// Validate even when repairing an older, otherwise invalid employee profile.
+pub(crate) fn validate_runtime_chain(table: &toml::Table) -> Result<(), String> {
+    let document = toml::Value::Table(table.clone());
+    crate::runtime_config::check_runtime_field_types(&document, std::path::Path::new("agent.toml"))?;
+    if let Some(runtime) = table.get("runtime") {
+        let runtime: duduclaw_core::types::RuntimeSection = runtime.clone().try_into().map_err(|e| format!("invalid runtime: {e}"))?;
+        runtime.validate_fallbacks()?;
+    }
+    Ok(())
+}
+
 /// Does the table parse with the registry's typed loader? Returns the error
 /// with its line/column when it does not.
 pub(crate) fn agent_config_check(table: &toml::Table) -> Result<(), String> {
+    if let Some(value) = toml_at(table, "model.effort_by_runtime") {
+        let value = serde_json::to_value(value).map_err(|e| e.to_string())?;
+        duduclaw_core::effort::validate_effort_by_runtime(&value)?;
+    }
+    validate_runtime_chain(table)?;
     let text = toml::to_string_pretty(table).map_err(|e| format!("failed to serialise agent.toml: {e}"))?;
     toml::from_str::<duduclaw_core::types::AgentConfig>(&text).map(|_| ()).map_err(|e| {
         let loc = e
@@ -106,6 +122,15 @@ pub(crate) fn apply_agent_v168_keys(table: &mut toml::Table, params: &Value, is_
         }
     }
 
+    if let Some(value) = param_at(params, "model.effort_by_runtime") {
+        duduclaw_core::effort::validate_effort_by_runtime(value)?;
+        let entries = value.as_object().expect("validated effort object");
+        let overrides = entries.iter().map(|(key, value)|
+            (key.clone(), toml::Value::String(value.as_str().unwrap().to_string()))).collect();
+        table_at_mut(table, &["model"])?.insert("effort_by_runtime".into(), toml::Value::Table(overrides));
+        changes.push("model.effort_by_runtime updated".into());
+    }
+
     for (path, section, key) in [
         ("fork.enabled", "fork", "enabled"),
         ("night_engine.enabled", "night_engine", "enabled"),
@@ -113,6 +138,7 @@ pub(crate) fn apply_agent_v168_keys(table: &mut toml::Table, params: &Value, is_
         ("team.enabled", "team", "enabled"),
         ("memory.decision_continuity", "memory", "decision_continuity"),
         ("runtime.minimal_context", "runtime", "minimal_context"),
+        ("runtime.native_resume", "runtime", "native_resume"),
     ] {
         if let Some(v) = bool_param(params, path)? {
             table_at_mut(table, &[section])?.insert(key.into(), toml::Value::Boolean(v));
@@ -349,8 +375,8 @@ pub(crate) fn agent_settings_json(raw: &toml::Table) -> Value {
     json!({
         "heartbeat": pick(raw, "heartbeat", &["enabled", "interval_seconds", "cron", "cron_timezone", "max_concurrent_runs"]),
         "budget": pick(raw, "budget", &["monthly_limit_cents", "warn_threshold_percent", "hard_stop", "daily_cap_cents"]),
-        "model": pick(raw, "model", &["preferred", "fallback", "api_mode", "account_pool", "utility", "effort"]),
-        "runtime": pick(raw, "runtime", &["provider", "fallback", "minimal_context", "timeout_secs"]),
+        "model": pick(raw, "model", &["preferred", "fallback", "api_mode", "account_pool", "utility", "effort", "effort_by_runtime"]),
+        "runtime": pick(raw, "runtime", &["provider", "fallback", "fallbacks", "minimal_context", "native_resume", "timeout_secs"]),
         "fork": pick(raw, "fork", &["enabled"]),
         "team": team,
         "guardrails": pick(raw, "guardrails", &["enabled", "block_secrets", "block_injection_echo", "redact_pii", "deny_phrases"]),
@@ -476,6 +502,43 @@ pub(crate) fn migrate_all_agent_permissions(home_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_rejects_unknown_runtime_key() {
+        for key in ["unknown", "qwen", "kimi", "copilot", "kiro", "cursor", "vibe", "opencode"] {
+            let mut table = toml::Table::new();
+            assert!(apply_agent_v168_keys(&mut table, &json!({"model":{"effort_by_runtime":{key:"high"}}}), true).is_err());
+        }
+    }
+
+    #[test]
+    fn save_rejects_bad_value() {
+        for value in [json!("ultra"), json!(3), json!(null), json!("HIGH"), json!("med")] {
+            let mut table = toml::Table::new();
+            assert!(apply_agent_v168_keys(&mut table, &json!({"model":{"effort_by_runtime":{"codex":value}}}), true).is_err());
+        }
+    }
+
+    #[test]
+    fn effort_final_artifact_rejects_invalid_overrides() {
+        for raw in ["[model.effort_by_runtime]\nunknown='high'",
+            "[model.effort_by_runtime]\ncodex='ultra'", "[model]\neffort_by_runtime=3"] {
+            let mut table = table();
+            let bad: toml::Table = raw.parse().unwrap();
+            table.insert("model".into(), bad["model"].clone());
+            assert!(agent_config_check(&table).is_err());
+        }
+    }
+
+    #[test]
+    fn effort_map_owner_can_save_legacy_values_and_clear() {
+        let mut table = toml::Table::new();
+        apply_agent_v168_keys(&mut table, &json!({"model":{"effort_by_runtime":{"codex":"xhigh", "claude":"max"}}}), false).unwrap();
+        assert_eq!(toml_at(&table, "model.effort_by_runtime.codex").unwrap().as_str(), Some("xhigh"));
+        assert_eq!(toml_at(&table, "model.effort_by_runtime.claude").unwrap().as_str(), Some("max"));
+        apply_agent_v168_keys(&mut table, &json!({"model.effort_by_runtime":{}}), false).unwrap();
+        assert!(toml_at(&table, "model.effort_by_runtime").unwrap().as_table().unwrap().is_empty());
+    }
 
     const AGENT: &str = r#"
 [agent]
@@ -748,5 +811,28 @@ skill_security_scan = true
         migrate_all_agent_permissions(home.path());
         let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
         assert_eq!(audit.matches("permission_flags_reset").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod fallback_save_tests {
+    use super::*;
+    #[test]
+    fn save_rejects_four_hops() {
+        let table = "[runtime]\nfallback='codex'\nfallbacks=['grok','qwen','kimi']".parse().unwrap();
+        assert!(validate_runtime_chain(&table).unwrap_err().contains("3 hops"));
+    }
+    #[test]
+    fn save_rejects_invalid_runtime_chain() {
+        for raw in ["fallbacks=['unknown']", "fallback='codex'\nfallbacks=['codex']",
+            "fallbacks=['claude']", "fallbacks=42", "fallbacks=[42]"] {
+            let table = format!("[runtime]\n{raw}").parse().unwrap();
+            assert!(agent_config_check(&table).is_err(), "{raw}");
+        }
+    }
+    #[test]
+    fn runtime_chain_inspect_preserves_order() {
+        let raw: toml::Table = "[runtime]\nfallback='codex'\nfallbacks=['grok','qwen']".parse().unwrap();
+        assert_eq!(agent_settings_json(&raw)["runtime"]["fallbacks"], serde_json::json!(["grok", "qwen"]));
     }
 }

@@ -148,6 +148,8 @@ fn read_anthropic_display(v: Option<&toml::Value>) -> ThinkingDisplay {
 /// [`super::policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkingPolicy {
+    /// Gated answer deltas, independent of thinking display level.
+    pub answer_stream: bool,
     /// Only authenticated WebChat turns may emit between-tool narration.
     pub narration_allowed: bool,
     pub level: SinkLevel,
@@ -158,6 +160,7 @@ pub struct ThinkingPolicy {
 impl ThinkingPolicy {
     /// No sink in scope: producers change nothing about their request.
     pub const INACTIVE: ThinkingPolicy = ThinkingPolicy {
+        answer_stream: false,
         narration_allowed: false,
         level: SinkLevel::Off,
         max_chars: 0,
@@ -168,6 +171,10 @@ impl ThinkingPolicy {
     /// `--include-partial-messages`)? Only when someone will read the text.
     pub fn wants_live(&self) -> bool {
         self.level == SinkLevel::Summary
+    }
+
+    pub fn wants_answer_stream(&self) -> bool {
+        self.answer_stream
     }
 
     /// Should a producer ask the vendor for thinking text (summaries)?
@@ -231,6 +238,11 @@ pub fn resolve(
     };
     let level = resolve_level(session_id, cfg.display, agent, widget_visitor)?;
     Some(ThinkingPolicy {
+        answer_stream: is_webchat_session(session_id) && !widget_visitor
+            && matches!(crate::webchat::main_credential_origin(),
+                duduclaw_auth::acl::ContextOrigin::DashboardSession
+                | duduclaw_auth::acl::ContextOrigin::MemberKey)
+            && answer_stream_settings(home, agent_dir),
         narration_allowed: is_webchat_session(session_id) && !widget_visitor,
         level,
         max_chars: cfg.max_chars,
@@ -245,6 +257,7 @@ pub fn resolve(
 pub fn channel_policy_for(home: &Path, show: ShowThinking) -> ThinkingPolicy {
     let cfg = ThinkingConfig::from_home(home);
     ThinkingPolicy {
+        answer_stream: false,
         narration_allowed: false,
         level: match show {
             ShowThinking::Summary => SinkLevel::Summary,
@@ -254,6 +267,22 @@ pub fn channel_policy_for(home: &Path, show: ShowThinking) -> ThinkingPolicy {
         max_chars: cfg.max_chars,
         anthropic_display: cfg.anthropic_display,
     }
+}
+
+/// Missing keys inherit ON; missing files, invalid tables/types and missing
+/// employee identity deny. Re-read per turn; an employee can only narrow ON.
+pub(super) fn answer_stream_settings(home: &Path, agent_dir: Option<&Path>) -> bool {
+    fn enabled(path: &Path, section: &str) -> Option<bool> {
+        let table: toml::Table = std::fs::read_to_string(path).ok()?.parse().ok()?;
+        let Some(value) = table.get(section) else { return Some(true); };
+        let section = value.as_table()?;
+        match section.get("stream_reply") {
+            None => Some(true),
+            Some(value) => value.as_bool(),
+        }
+    }
+    enabled(&home.join("config.toml"), "webchat") == Some(true)
+        && agent_dir.is_some_and(|dir| enabled(&dir.join("agent.toml"), "model") == Some(true))
 }
 
 /// The most one employee allows to be shown, failing closed: a missing
@@ -305,6 +334,79 @@ pub fn level_for(show: ShowThinking) -> SinkLevel {
 mod tests {
     use super::*;
     use ShowThinking::*;
+
+    fn streaming_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("agents/a")).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[thinking]\ndisplay = 'off'\n").unwrap();
+        std::fs::write(home.path().join("agents/a/agent.toml"), "[model]\nshow_thinking = 'off'\n").unwrap();
+        home
+    }
+
+    #[tokio::test]
+    async fn stream_reply_defaults_true() {
+        let home = streaming_home();
+        let dir = home.path().join("agents/a");
+        crate::webchat::MAIN_CREDENTIAL_ORIGIN.scope(
+            duduclaw_auth::acl::ContextOrigin::DashboardSession, async {
+                let p = resolve(home.path(), Some(&dir), "webchat:a:1", false).unwrap();
+                assert!(p.wants_answer_stream());
+                assert!(!p.wants_live());
+                for config in ["webchat = 1", "[webchat]\nstream_reply = 'true'", "broken = ["] {
+                    std::fs::write(home.path().join("config.toml"), config).unwrap();
+                    assert!(!resolve(home.path(), Some(&dir), "webchat:a:1", false).unwrap().answer_stream);
+                }
+                std::fs::remove_file(home.path().join("config.toml")).unwrap();
+                assert!(!resolve(home.path(), Some(&dir), "webchat:a:1", false).unwrap().answer_stream);
+            },
+        ).await;
+    }
+
+    #[test]
+    fn agent_can_only_narrow() {
+        let home = streaming_home();
+        let dir = home.path().join("agents/a");
+        for global in [true, false] {
+            std::fs::write(home.path().join("config.toml"), format!("[webchat]\nstream_reply = {global}\n")).unwrap();
+            for (agent, enabled) in [("", true), ("stream_reply = true", true),
+                ("stream_reply = false", false), ("stream_reply = 1", false)] {
+                std::fs::write(dir.join("agent.toml"), format!("[model]\n{agent}\n")).unwrap();
+                assert_eq!(answer_stream_settings(home.path(), Some(&dir)), global && enabled);
+            }
+        }
+        std::fs::remove_file(dir.join("agent.toml")).unwrap();
+        assert!(!answer_stream_settings(home.path(), Some(&dir)));
+        assert!(!answer_stream_settings(home.path(), None));
+    }
+
+    #[tokio::test]
+    async fn widget_and_public_visitor_never_stream() {
+        let home = streaming_home();
+        let dir = home.path().join("agents/a");
+        assert!(!resolve(home.path(), Some(&dir), "webchat:a:1", false).unwrap().answer_stream);
+        crate::webchat::MAIN_CREDENTIAL_ORIGIN.scope(
+            duduclaw_auth::acl::ContextOrigin::DashboardSession, async {
+                for (session, widget) in [("webchat:a:1", true), ("odoolivechat:1", false),
+                    ("ag-ui:a", false), ("telegram:1", false), ("webchatx:a", false)] {
+                    assert!(!resolve(home.path(), Some(&dir), session, widget)
+                        .is_some_and(|p| p.wants_answer_stream()));
+                }
+            },
+        ).await;
+        assert!(!channel_policy_for(home.path(), Summary).answer_stream);
+        assert!(!ThinkingPolicy::INACTIVE.answer_stream);
+    }
+
+    #[tokio::test]
+    async fn member_key_streams() {
+        let home = streaming_home();
+        let dir = home.path().join("agents/a");
+        crate::webchat::MAIN_CREDENTIAL_ORIGIN.scope(
+            duduclaw_auth::acl::ContextOrigin::MemberKey, async {
+                assert!(resolve(home.path(), Some(&dir), "webchat:a:1", false).unwrap().answer_stream);
+            },
+        ).await;
+    }
 
     #[test]
     fn agent_ceiling_fails_closed() {
@@ -443,6 +545,7 @@ mod tests {
     #[test]
     fn producer_flags_follow_the_level() {
         let at = |level| ThinkingPolicy {
+            answer_stream: false,
             narration_allowed: false,
             level,
             max_chars: DEFAULT_MAX_CHARS,

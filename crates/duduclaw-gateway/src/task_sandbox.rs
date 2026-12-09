@@ -512,6 +512,10 @@ pub async fn dispatch(
             message,
         )));
     }
+    if let Err(error) = crate::model_tier::require(home, Some(&spec.agent_id), &spec.model,
+        crate::model_tier::TierSite::TaskSandbox).and_then(|permit| permit.revalidate()) {
+        return SandboxDispatch::Completed(Err(SandboxFailure::failed(error.code(), error.to_string())));
+    }
     let (loaded, when_unavailable) = settings::load(home);
     let result = match loaded {
         Err(why) => Err(SandboxError::Unavailable(Unavailable::InvalidConfig(why))),
@@ -700,6 +704,10 @@ pub async fn run(
                 message,
             ))
         })?;
+    let tier_permit = crate::model_tier::require(home, Some(&spec.agent_id), &spec.model,
+        crate::model_tier::TierSite::TaskSandbox)
+        .map_err(|error| SandboxError::Failed(SandboxFailure::failed(error.code(), error.to_string())))?;
+    tier_permit.scope(async {
     let unavailable = SandboxError::Unavailable;
     let family = preflight(settings, spec).map_err(unavailable)?;
     if !container::docker_reachable().await {
@@ -759,6 +767,7 @@ pub async fn run(
         tracing::warn!(dir = %dir.root().display(), %error, "task sandbox directory could not be removed");
     }
     result
+    }).await
 }
 
 /// The `--disallowedTools` value for Claude: entries that are flag-shaped or

@@ -148,9 +148,60 @@ pub fn read_agent_effort(agent_dir: &Path) -> Option<Effort> {
     }
 }
 
+/// Read overrides from the admitted document. Invalid entries never disable
+/// other valid overrides; unsupported runtimes have no effort knob.
+pub fn read_effort_by_runtime(doc: &toml::Value) -> std::collections::BTreeMap<RuntimeType, Effort> {
+    let mut result = std::collections::BTreeMap::new();
+    let Some(value) = doc.get("model").and_then(|m| m.get("effort_by_runtime")) else { return result; };
+    let Some(entries) = value.as_table() else {
+        tracing::warn!("model.effort_by_runtime must be a table — ignoring");
+        return result;
+    };
+    for (key, value) in entries {
+        let Some(runtime) = RuntimeType::parse(key) else {
+            tracing::warn!(runtime = key, "unknown effort runtime — ignoring");
+            continue;
+        };
+        if !Effort::is_supported_by(runtime) {
+            tracing::debug!(runtime = key, "runtime has no effort knob — ignoring");
+            continue;
+        }
+        match value.as_str().and_then(|v| v.parse::<Effort>().ok()) {
+            Some(effort) => { result.insert(runtime, effort); }
+            None => tracing::warn!(runtime = key, "invalid runtime effort — ignoring"),
+        }
+    }
+    result
+}
+
+/// Strict save-time validation, shared by dashboard and management AI.
+pub fn validate_effort_by_runtime(value: &serde_json::Value) -> Result<(), String> {
+    let entries = value.as_object().ok_or("model.effort_by_runtime must be an object")?;
+    for (key, value) in entries {
+        RuntimeType::parse(key).filter(|rt| Effort::is_supported_by(*rt))
+            .ok_or_else(|| format!("model.effort_by_runtime: unsupported runtime {key}"))?;
+        if !value.as_str().is_some_and(|v| Effort::ALL.iter().any(|e| e.as_str() == v)) {
+            return Err(format!("model.effort_by_runtime.{key} must be low, medium, high, xhigh or max"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_map_reads_known_values_and_ignores_bad_entries() {
+        let doc = "[model.effort_by_runtime]\ncodex='xhigh'\nclaude='max'\ngrok='invalid'\nqwen='high'\nunknown='low'\nopenai_compat=3\n"
+            .parse::<toml::Value>().unwrap();
+        let map = read_effort_by_runtime(&doc);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&RuntimeType::Codex], Effort::XHigh);
+        assert_eq!(map[&RuntimeType::Claude], Effort::Max);
+        assert!(read_effort_by_runtime(&"[model]\neffort_by_runtime=3".parse().unwrap()).is_empty());
+        assert!(read_effort_by_runtime(&"[model]\neffort='high'".parse().unwrap()).is_empty());
+    }
 
     #[test]
     fn parses_every_canonical_spelling() {

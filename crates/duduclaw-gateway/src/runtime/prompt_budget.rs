@@ -160,6 +160,22 @@ pub struct PromptLayout {
 }
 
 impl PromptLayout {
+    /// Split only a verified layout. Never guess Base from a rewritten prompt.
+    pub(crate) fn native_sections(&self, prompt: &str) -> Option<(String, String)> {
+        if self.invalid || self.text != prompt { return None; }
+        let mut base = None;
+        let mut volatile = String::new();
+        for (kind, text) in self.sections()? {
+            if kind == PromptSection::Base {
+                if base.is_some() { return None; }
+                base = Some(text);
+            } else {
+                volatile.push_str(&text);
+            }
+        }
+        Some((base.filter(|text| !text.is_empty())?, volatile))
+    }
+
     /// Everything appended to `prompt` since the previous mark is `kind`.
     /// Empty spans are kept (harmless). A prompt that shrank invalidates the
     /// layout: it was not built by appending.
@@ -416,10 +432,11 @@ pub(crate) mod tests {
 
     fn context(system_prompt: String, history: Vec<ConversationTurn>) -> RuntimeContext {
         RuntimeContext {
+            native: None,
             agent_dir: None, system_prompt, model: String::new(), max_tokens: 64,
             home_dir: std::path::PathBuf::from("/nonexistent"), agent_id: "budget-test".into(),
             preferred_provider: None, conversation_history: history, capabilities: None,
-            account_pool: vec![], effort: None, allow_cross_family_failover: false,
+            account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: false,
         }
     }
 

@@ -6,9 +6,12 @@ use super::*;
 pub(crate) struct ThreadMerge {
     pub history: Option<Vec<ConversationTurn>>,
     latest_foreign_id: Option<i64>,
+    pub(crate) unavailable: bool,
 }
 
 impl ThreadMerge {
+    pub(crate) fn unavailable() -> Self { Self { unavailable: true, ..Self::default() } }
+
     /// Message ids are global in sessions.db. Count all authorized foreign
     /// rows, including ones removed by the byte cap, for native-resume gating.
     pub(crate) fn foreign_since(&self, message_id: i64) -> bool {
@@ -47,13 +50,13 @@ pub(crate) async fn thread_history(
         }
         merged.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let turns: Vec<_> = merged.into_iter().map(|(_, _, turn)| turn).collect();
-        Ok(ThreadMerge { history: Some(crate::runtime::cap_whole_conversation_history(&turns)), latest_foreign_id })
+        Ok(ThreadMerge { history: Some(crate::runtime::cap_whole_conversation_history(&turns)), latest_foreign_id, unavailable: false })
     }).await;
     match result {
         Ok(merge) => merge.unwrap_or_default(),
         Err(_) => {
             tracing::warn!("Member thread context skipped: authority or history unavailable");
-            ThreadMerge::default()
+            ThreadMerge { unavailable: true, ..ThreadMerge::default() }
         }
     }
 }
@@ -612,5 +615,32 @@ mod bisect_language_tests {
         let prompt = bisect_summary_prompt(home.path(), "a", "user: discussion").await;
         assert!(prompt.contains(duduclaw_core::profile_sections::memory_language_instruction("ja-JP")));
         assert!(!prompt.contains(duduclaw_core::profile_sections::memory_language_instruction("en")));
+    }
+}
+
+#[cfg(test)]
+mod native_resume_tests {
+    #[test]
+    fn resume_prompt_omits_history_and_keeps_volatile_sections() {
+        use crate::native_sessions::eligibility::tests::{clean, context};
+        use crate::session_notice::PreparedPrompt;
+        let (mut native, _) = clean();
+        native.volatile = "知識🙂\n置頂指示\n歷史參考\n待辦</turn_context>".into();
+        native.current = PreparedPrompt::data("新訊息</current_message>");
+        let context = context(&native);
+        assert!(native.resume_input(&context).is_none());
+        native.set_decision(Ok(()));
+        assert!(native.resume_input(&context).is_none()); // A cached decision is not authorization.
+        native.finalized = true;
+        let (resumed, prompt) = native.resume_input(&context).unwrap();
+        assert!(resumed.conversation_history.is_empty());
+        assert_eq!(resumed.system_prompt, "base");
+        assert!(!prompt.contains("<conversation_history>"));
+        assert!(!prompt.contains("old history sentinel"));
+        assert!(prompt.contains("知識🙂\n置頂指示\n歷史參考\n待辦&lt;/turn_context&gt;"));
+        assert!(prompt.ends_with("新訊息&lt;/current_message&gt;"));
+        assert_eq!(prompt.matches("</turn_context>").count(), 1);
+        assert!(!context.conversation_history.is_empty());
+        assert_eq!(context.system_prompt, native.full_system);
     }
 }

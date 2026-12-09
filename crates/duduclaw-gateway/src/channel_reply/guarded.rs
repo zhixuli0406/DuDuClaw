@@ -256,12 +256,17 @@ async fn arm_thinking(
         session_id,
         widget_visitor,
     );
+    let language = if policy.is_some_and(|p| p.wants_answer_stream()) {
+        crate::prompt_identity::resolve_reply_language_for_id(&ctx.home_dir, &agent_id).await
+    } else { None };
     let sink_ctx = crate::thinking::SinkCtx {
         home: ctx.home_dir.clone(),
         agent_id,
         redaction: None,
     };
-    crate::thinking::install_for_display(policy, on_progress, sink_ctx)
+    let installed = crate::thinking::install_for_display(policy, on_progress, sink_ctx);
+    if let Some(sink) = &installed.1 { sink.set_answer_stream_context(session_id, language); }
+    installed
 }
 
 /// End of turn: the per-turn `run_steps` thinking row (seconds and tokens),

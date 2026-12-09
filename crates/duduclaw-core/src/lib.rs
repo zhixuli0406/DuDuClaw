@@ -1694,3 +1694,5 @@ pub mod redaction_text;
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_sqlite_security;
+
+pub mod model_handoff;
