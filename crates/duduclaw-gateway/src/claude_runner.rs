@@ -5121,6 +5121,27 @@ mod role_cache_ttl_tests {
             .map(|value| value.to_string_lossy().into_owned())
     }
 
+    #[test]
+    fn claude_run_credential_reaches_bridge_inherited_environment() {
+        use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, RunCredential};
+        let home = tempfile::tempdir().unwrap();
+        let (command, _guards) = prepare_claude_cmd("claude-fixture", "report", "fixture-model", "",
+            None, None, home.path(), None, SpawnIdentity::default()).unwrap();
+        let mut inherited: std::collections::HashMap<String, String> = command.as_std().get_envs()
+            .filter_map(|(k, v)| v.map(|v| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))).collect();
+        let proof = inherited[ENV_RUN_CREDENTIAL].clone();
+        assert!(RunCredential::parse(proof.clone()).is_some());
+        let def = crate::remote_mcp::bridge_def::installed_def(home.path(), "worker", "service").unwrap();
+        let exe = duduclaw_core::resolve_duduclaw_bin();
+        let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home.path(), "worker", &exe);
+        let config = crate::redaction_proxy::rewrite_mcp_config_for_proxy(
+            &serde_json::json!({"mcpServers":{"service":def}}), &exe, &own).unwrap();
+        let env = config["mcpServers"]["service"]["env"].as_object().unwrap();
+        for (key, value) in env { if let Some(value) = value.as_str() { inherited.insert(key.clone(), value.into()); } }
+        assert_eq!(inherited[ENV_RUN_CREDENTIAL], proof);
+        assert!(!config.to_string().contains(&proof));
+    }
+
     #[tokio::test]
     async fn local_backend_equivalence_claude_runner() {
         let home = tempfile::tempdir().unwrap();

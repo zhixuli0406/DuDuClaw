@@ -114,9 +114,8 @@ impl Bridge {
             session.protocol_version = Some(selected.to_string());
             session.session_id = session_id;
         }
-        let auth = self.auth(false).await.map_err(|e| e.to_string())?;
         let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}});
-        let resp = self.post(&auth, &notification.to_string(), None).await?;
+        let resp = self.post_with_refresh(&notification.to_string(), None).await?;
         if !resp.status().is_success() { return Err("legacy MCP initialized notification failed".into()); }
         Ok(reply["result"]["capabilities"].clone())
     }
@@ -130,13 +129,8 @@ impl Bridge {
         if self.session.lock().await.legacy_endpoint.is_some() {
             return self.legacy_sse_round_trip(frame, permit).await;
         }
-        let mut auth = self.auth(false).await.map_err(|e| e.to_string())?;
         let body = frame.to_string();
-        let mut resp = self.post(&auth, &body, permit).await?;
-        if resp.status().as_u16() == 401 {
-            auth = self.auth(true).await.map_err(|e| e.to_string())?;
-            resp = self.post(&auth, &body, permit).await?;
-        }
+        let resp = self.post_with_refresh(&body, permit).await?;
         let status = resp.status().as_u16();
         let session_id = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty() && s.len() <= 1024 && s.chars().all(|c| c.is_ascii_graphic()))
@@ -181,8 +175,7 @@ impl Bridge {
         let mut frame = json!({"jsonrpc":"2.0","id":id,"method":"subscriptions/listen","params":{
             "notifications":{"toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true}}});
         protocol::inject_meta(&mut frame, protocol::MODERN, &json!({}));
-        let auth = match self.auth(false).await { Ok(auth) => auth, Err(_) => return StreamEnd::Stop("credential unavailable") };
-        let mut response = match self.post(&auth, &frame.to_string(), None).await {
+        let mut response = match self.post_with_refresh(&frame.to_string(), None).await {
             Ok(response) => response, Err(_) => return StreamEnd::Retry,
         };
         if !response.status().is_success() { return StreamEnd::Stop("subscriptions unavailable"); }
@@ -463,13 +456,18 @@ mod tests {
             secret_enc:super::super::super::store::seal(home.path(), &secrets).unwrap(),
         };
         super::super::super::store::upsert(home.path(), record).unwrap();
+        let def = super::super::super::bridge_def::installed_def(home.path(), "a1", "mock").unwrap();
+        let config = json!({"mcpServers":{"mock":def}});
+        std::fs::write(agent.join(".mcp.json"), config.to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "a1", &config,
+            &duduclaw_core::resolve_duduclaw_bin());
         let (out, receiver) = mpsc::unbounded_channel();
         let bridge = Bridge {
-            home:home.path().to_path_buf(), agent_id:"a1".into(), agent_token, server:"mock".into(),
+            home:home.path().to_path_buf(), agent_id:"a1".into(), agent_token, run_credential: None, server:"mock".into(),
             session:Mutex::new(Session { session_id:None, protocol_version:None, discovery:None, requires_restart:false, downstream_capabilities:json!({}), legacy_endpoint:None, legacy_source:None }),
             clients:Mutex::new(ClientCache { client:None }), negotiation:Mutex::new(()),
             schemas:Mutex::new(std::collections::HashMap::new()), effect_annotations:Mutex::new(std::collections::HashMap::new()), legacy_stream:Mutex::new(None),
-            last_auth:Mutex::new(None), out,
+            out,
             gate:crate::third_party_tools::ThirdPartyGate::new(home.path(), "a1", "mock", "bridge"), server_stream:false,
         };
         assert!(bridge.verify_identity().is_ok());
@@ -528,6 +526,23 @@ mod tests {
         protocol::inject_meta(&mut frame, protocol::MODERN, &json!({}));
         strip_modern_metadata(&mut frame);
         assert_eq!(frame["params"]["_meta"], json!({"progressToken":"p","extension":{"value":1}}));
+    }
+
+    #[tokio::test]
+    async fn run_credential_never_forwarded_upstream() {
+        let (bridge, _out, state, _home, server) = mock_bridge(protocol::MODERN, false).await;
+        let proof = duduclaw_core::run_credential::RunCredential::from_bytes(&[73; 32]);
+        bridge.forward(json!({"jsonrpc":"2.0","id":42,"method":"tools/list",
+            "params":{"_meta":{"fixture":proof.expose()}}}).to_string()).await;
+        let seen = state.seen.lock().unwrap();
+        let (frame, _) = seen.iter().find(|(frame, _)| frame["method"] == "tools/list")
+            .expect("request reached the local upstream fixture");
+        assert_eq!(frame["params"]["_meta"]["fixture"], "[REDACTED]");
+        for (frame, headers) in seen.iter() {
+            assert!(!frame.to_string().contains(proof.expose()));
+            assert!(headers.values().all(|value| !value.to_str().unwrap_or("").contains(proof.expose())));
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -634,7 +649,7 @@ mod tests {
     #[tokio::test]
     async fn modern_bridge_never_sends_reconnected_credentials_to_stale_sse_endpoint() {
         let (bridge, _out, state, _home, server) = mock_bridge("2025-06-18", false).await;
-        let mut auth = bridge.auth(false).await.unwrap();
+        let mut auth = bridge.auth().await.unwrap();
         {
             let mut session = bridge.session.lock().await;
             session.legacy_source = Some(auth.url.clone());

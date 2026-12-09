@@ -34,12 +34,21 @@ pub(super) fn checked_endpoint(endpoint: &Url, source: &Url, current: &Url) -> R
 
 impl Bridge {
     pub(super) async fn open_legacy_sse(&self) -> Result<(), String> {
-        let auth = self.auth(false).await.map_err(|e| e.to_string())?;
-        let client = self.client_for(&auth.url).await?;
-        let req = super::super::connect::apply_upstream_headers(
-            client.get(auth.url.clone()).header("Accept", "text/event-stream"), &auth,
-        );
-        let mut response = req.send().await.map_err(|_| "cannot open legacy MCP event stream")?;
+        let mut rejected = None;
+        let (auth, mut response) = loop {
+            let _lease = self.gate.transport_lease()?;
+            let auth = match &rejected {
+                Some(auth) => self.refresh_auth(auth).await,
+                None => self.auth().await,
+            }.map_err(|e| e.to_string())?;
+            let client = self.client_for(&auth.url).await?;
+            let req = super::super::connect::apply_upstream_headers(
+                client.get(auth.url.clone()).header("Accept", "text/event-stream"), &auth,
+            );
+            let response = req.send().await.map_err(|_| "cannot open legacy MCP event stream")?;
+            if response.status().as_u16() == 401 && rejected.is_none() { rejected = Some(auth); continue; }
+            break (auth, response);
+        };
         if !response.status().is_success() { return Err("legacy MCP event stream refused".into()); }
         let mut buffer = Vec::new();
         let mut total = 0usize;
@@ -72,8 +81,7 @@ impl Bridge {
         // bypass this reader lock so a legacy server request cannot deadlock it.
         let mut stream = self.legacy_stream.lock().await;
         let stream = stream.as_mut().ok_or("legacy MCP stream is unavailable")?;
-        let auth = self.auth(false).await.map_err(|e| e.to_string())?;
-        let response = self.post(&auth, &frame.to_string(), permit).await?;
+        let response = self.post_with_refresh(&frame.to_string(), permit).await?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             let body = super::super::http::read_capped(response, MAX_MESSAGE_BYTES).await?;
@@ -103,8 +111,7 @@ impl Bridge {
         permit: Option<&crate::third_party_tools::DispatchPermit>,
     ) -> Result<(), String> {
         if !matches!(classify(&frame), Kind::Request(_)) {
-            let auth = self.auth(false).await.map_err(|e| e.to_string())?;
-            let resp = self.post(&auth, &frame.to_string(), permit).await?;
+            let resp = self.post_with_refresh(&frame.to_string(), permit).await?;
             return if resp.status().is_success() { Ok(()) } else { Err("legacy MCP message refused".into()) };
         }
         let (status, reply, _) = self.legacy_sse_round_trip(&frame, permit).await?;

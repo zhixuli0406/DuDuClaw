@@ -16,6 +16,7 @@ use duduclaw_core::run_credential::discovery::DiscoveryDirectory;
 use duduclaw_core::run_credential::IDENTITY_ENDPOINT_FILE;
 use duduclaw_knowledge::requester::RequesterIdentity;
 
+pub const MEMBER_CREDENTIAL_ROUTE: &str = "/api/internal/remote-mcp/member-credential";
 pub const TOOL_REFS_ROUTE: &str = "/api/internal/identity/tool-reference";
 pub const ROUTE: &str = "/api/internal/identity/introspect";
 const MAX_RUNS: usize = 8192;
@@ -53,6 +54,7 @@ pub struct Registry {
     // The only credential material retained here is its SHA-256 digest.
     runs: Mutex<HashMap<[u8; 32], Entry>>,
     invalid_rate: Mutex<(Instant, usize)>,
+    member_rate: Mutex<(Instant, usize)>,
     endpoint: Mutex<Option<String>>,
     #[cfg(test)]
     lookups: std::sync::atomic::AtomicUsize,
@@ -61,7 +63,7 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self { runs: Mutex::new(HashMap::new()), invalid_rate: Mutex::new((Instant::now(), 0)),
-            endpoint: Mutex::new(None),
+            endpoint: Mutex::new(None), member_rate: Mutex::new((Instant::now(), 0)),
             #[cfg(test)]
             lookups: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -243,6 +245,9 @@ fn allow_bucket(rate: &mut (Instant, usize)) -> bool {
 
 fn principal(who: RequesterIdentity, fallback: &str) -> Principal {
     match who {
+        RequesterIdentity::ChannelUser { channel, .. }
+            if duduclaw_knowledge::requester::is_public_visitor_channel(&channel) =>
+                Principal::Background { kind: "public_visitor".into() },
         RequesterIdentity::DashboardUser { user_id }
         | RequesterIdentity::ChannelUser { user_id: Some(user_id), .. }
             if !user_id.is_empty() => Principal::Human { user_id },
@@ -335,6 +340,7 @@ async fn start_listener_with(home: &Path, registry: Arc<Registry>) -> Result<Ide
     *endpoint = Some(descriptor);
     drop(endpoint);
     let state = registry.clone();
+    let home = home.to_path_buf();
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         #[cfg(windows)]
@@ -360,8 +366,9 @@ async fn start_listener_with(home: &Path, registry: Arc<Registry>) -> Result<Ide
                     };
                     let registry = state.clone();
                     let sessions = sessions.clone();
+                    let home = home.clone();
                     connections.spawn(async move {
-                        let _ = tokio::time::timeout(ipc::TIMEOUT, serve_connection(stream, registry, sessions)).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(33), serve_connection(stream, registry, sessions, &home)).await;
                     });
                 }
             }
@@ -387,7 +394,7 @@ type LocalStream = tokio::net::UnixStream;
 #[cfg(windows)]
 type LocalStream = tokio::net::windows::named_pipe::NamedPipeServer;
 
-async fn serve_connection(mut stream: LocalStream, registry: Arc<Registry>, sessions: Arc<crate::session::SessionManager>) {
+async fn serve_connection(mut stream: LocalStream, registry: Arc<Registry>, sessions: Arc<crate::session::SessionManager>, home: &Path) {
     #[cfg(unix)]
     let peer = {
         use std::os::fd::{AsRawFd, BorrowedFd};
@@ -399,20 +406,41 @@ async fn serve_connection(mut stream: LocalStream, registry: Arc<Registry>, sess
         use std::os::windows::io::{AsRawHandle, BorrowedHandle};
         RootProcess::pipe_peer(unsafe { BorrowedHandle::borrow_raw(stream.as_raw_handle()) }).ok()
     };
-    let value = ipc::read_frame(&mut stream, ipc::MAX_REQUEST).await.unwrap_or(serde_json::Value::Null);
-    let response = dispatch(&registry, &sessions, peer.as_ref(), value).await;
+    let value = match tokio::time::timeout(ipc::TIMEOUT, ipc::read_frame(&mut stream, ipc::MAX_REQUEST)).await {
+        Ok(value) => value.unwrap_or(serde_json::Value::Null),
+        Err(_) => return,
+    };
+    // Keep revocation serialized through the actual credential write, not just
+    // the authorization proposal. Admission is nonblocking and fails closed.
+    let member_request = value.get("operation").and_then(serde_json::Value::as_str) == Some(MEMBER_CREDENTIAL_ROUTE);
+    let lease = member_request.then(|| duduclaw_core::company_tools::authority::transport_lease(home));
+    let mut response = if lease.as_ref().is_some_and(Result::is_err) {
+        serde_json::json!({"active": false})
+    } else {
+        dispatch(&registry, &sessions, peer.as_ref(), value, Some(home)).await
+    };
     if ipc::write_frame(&mut stream, &response, ipc::MAX_RESPONSE).await.is_ok() {
         use tokio::io::AsyncReadExt;
         // Not another request: bounded receipt acknowledgement for named-pipe drain.
-        let _ = stream.read_u8().await;
+        let _ = tokio::time::timeout(ipc::TIMEOUT, stream.read_u8()).await;
     }
+    if let Some(serde_json::Value::String(secret)) = response.get_mut("authorization") {
+        zeroize::Zeroize::zeroize(secret);
+    }
+    drop(lease);
     // Exactly one frame. Dropping closes the stream, including after malformed input.
 }
 
 async fn dispatch(registry: &Registry, sessions: &crate::session::SessionManager,
-    peer: Option<&RootProcess>, mut value: serde_json::Value) -> serde_json::Value
+    peer: Option<&RootProcess>, mut value: serde_json::Value, home: Option<&Path>) -> serde_json::Value
 {
     let inactive = || serde_json::json!({"active": false});
+    // Charge the whole credential route before any token lookup or peer walk,
+    // including malformed/unknown proofs, in addition to the per-run bucket.
+    if value.get("operation").and_then(serde_json::Value::as_str) == Some(MEMBER_CREDENTIAL_ROUTE) {
+        let Ok(mut rate) = registry.member_rate.lock() else { return inactive(); };
+        if !allow_bucket(&mut rate) { return inactive(); }
+    }
     let credential = value.get_mut("credential").map(serde_json::Value::take)
         .and_then(|raw| match raw { serde_json::Value::String(raw) => RunCredential::parse(raw), _ => None });
     let Some(run) = registry.query(credential.as_ref(), peer) else { return inactive(); };
@@ -422,6 +450,20 @@ async fn dispatch(registry: &Registry, sessions: &crate::session::SessionManager
             let Ok(mut response) = serde_json::to_value(run) else { return inactive(); };
             response["active"] = serde_json::json!(true);
             response
+        },
+        Some(MEMBER_CREDENTIAL_ROUTE) => {
+            let (Some(home), Some(peer), Some(credential)) = (home, peer, credential.as_ref()) else { return inactive(); };
+            if !crate::remote_mcp::member_credential::trusted_peer(peer) { return inactive(); }
+            let request = value.get_mut("params").map(serde_json::Value::take)
+                .and_then(|v| serde_json::from_value(v).ok());
+            let Some(request) = request else { return inactive(); };
+            let live = || matches!(registry.lookup_hash(digest(credential), true, false, Some(peer)), Ok(Some(_)))
+                && crate::remote_mcp::member_credential::trusted_peer(peer);
+            match crate::remote_mcp::member_credential::deliver(home, &run, request, &live).await {
+                Ok(grant) if live() => serde_json::json!({"active": true,
+                    "authorization": grant.authorization.as_str(), "expires_at": grant.expires_at}),
+                _ => inactive(),
+            }
         },
         Some("tool-reference") => {
             let reference = value.get_mut("reference").map(serde_json::Value::take)
@@ -454,3 +496,17 @@ mod tests;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod ipc_tests;
+
+/// Isolated native-child fixture: no production/global registry mutation.
+#[cfg(test)]
+pub(crate) fn bridge_test_lease(runtime: &str) -> RunGuard {
+    let registry = Arc::new(Registry::default());
+    #[cfg(unix)]
+    let endpoint = "unix:v1:/tmp/duduclaw-fixture-socket";
+    #[cfg(windows)]
+    let endpoint = r"pipe:v1:\\.\pipe\duduclaw-identity-abcdef";
+    *registry.endpoint.lock().unwrap() = Some(endpoint.into());
+    let mut record = tests::record();
+    record.runtime = runtime.into();
+    registry.issue(record, 60).unwrap()
+}

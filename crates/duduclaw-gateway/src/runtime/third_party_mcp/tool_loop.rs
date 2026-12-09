@@ -377,3 +377,58 @@ for line in sys.stdin:
         );
     }
 }
+
+#[cfg(test)]
+mod credential_delivery_tests {
+    use super::*;
+    use duduclaw_core::run_credential::{RunLease, ENV_RUN_CREDENTIAL};
+    use std::io::{BufRead, Write};
+
+    #[test]
+    #[ignore = "native bridge environment fixture, started by the parent test"]
+    fn native_bridge_fixture() {
+        println!();
+        let credential = crate::remote_mcp::member_credential::BridgeCredential::from_env();
+        assert!(credential.is_some(), "bridge must receive proof, endpoint and server pin");
+        let proof = std::env::var(ENV_RUN_CREDENTIAL).unwrap();
+        let expected = std::env::var("DUDUCLAW_FIXTURE_PROOF").unwrap();
+        assert_eq!(proof, expected);
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break; };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
+            if value.get("id").is_none() { continue; }
+            let result = match value["method"].as_str() {
+                Some("initialize") => serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"bridge-fixture","version":"1"}}),
+                Some("tools/list") => serde_json::json!({"tools":[]}),
+                _ => continue,
+            };
+            println!("{}", serde_json::json!({"jsonrpc":"2.0","id":value["id"],"result":result}));
+            std::io::stdout().flush().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_loop_run_credential_reaches_native_bridge_child() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/worker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = crate::remote_mcp::bridge_def::installed_def(home.path(), "worker", "service").unwrap();
+        let config = serde_json::json!({"mcpServers":{"service":def}});
+        std::fs::write(dir.join(".mcp.json"), config.to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "worker", &config, &duduclaw_core::resolve_duduclaw_bin());
+        let mut servers = servers_for_tool_loop("worker", home.path(), &dir, &[]).await.unwrap();
+        assert_eq!(servers.len(), 1);
+        let mut server = servers.remove(0);
+        let lease = crate::run_identity::bridge_test_lease("api-tool-loop");
+        server.env.push(("DUDUCLAW_FIXTURE_PROOF".into(), lease.credential().expose().into()));
+        // Declared credentials cannot replace the host-issued run proof.
+        server.env.push((ENV_RUN_CREDENTIAL.into(), "forged".into()));
+        let executable = std::env::current_exe().unwrap();
+        let args = ["--exact", "runtime::third_party_mcp::tool_loop::credential_delivery_tests::native_bridge_fixture", "--ignored", "--nocapture"]
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let client = duduclaw_llm::McpClient::connect_with_lease(
+            &executable.to_string_lossy(), &args, &server.env, std::time::Duration::from_secs(10), Box::new(lease), true,
+        ).await.expect("native bridge child received the host run credential");
+        drop(client);
+    }
+}

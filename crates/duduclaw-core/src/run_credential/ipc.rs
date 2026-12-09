@@ -58,9 +58,15 @@ pub async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), value: &serde_j
 
 /// The caller opens a fresh connection itself so the kernel identifies it.
 pub async fn request(endpoint: &str, server: &str, value: &serde_json::Value) -> io::Result<serde_json::Value> {
+    request_with_timeout(endpoint, server, value, TIMEOUT).await
+}
+
+/// Credential refresh can require a provider exchange; callers may extend the
+/// bounded exchange timeout, never the peer pin or framing limits.
+pub async fn request_with_timeout(endpoint: &str, server: &str, value: &serde_json::Value, timeout: Duration) -> io::Result<serde_json::Value> {
     let expected = server_identity(server).ok_or(io::ErrorKind::PermissionDenied)?;
     let path = endpoint_path(endpoint).ok_or(io::ErrorKind::InvalidInput)?;
-    tokio::time::timeout(TIMEOUT, async {
+    tokio::time::timeout(timeout.min(Duration::from_secs(30)), async {
         #[cfg(unix)]
         let mut stream = tokio::net::UnixStream::connect(path).await?;
         #[cfg(windows)]

@@ -194,13 +194,21 @@ pub async fn subscribe(
     subscribe_with(home, agent_id, server, event_types, mode, SubscribeOptions::default()).await
 }
 
+/// Events have no human principal. Never select the subscriber/admin's grant.
+pub(super) fn ensure_background_auth(home: &Path, server: &str) -> Result<(), String> {
+    use duduclaw_core::company_tools::{CompanyTools, AuthMode, SourceKind};
+    let source = CompanyTools::load(home).map_err(|_| "company tool registry unavailable")?
+        .source(server).map_err(|_| "company tool registry unavailable")?.ok_or("company tool unavailable")?;
+    if source.auth_mode == AuthMode::Member { return Err("MCP Events 不支援需要同仁個人帳號的工具。".into()); }
+    if !source.enabled || source.kind != SourceKind::Remote { return Err("company tool unavailable".into()); }
+    Ok(())
+}
+
 /// `events/list` of a connected remote server (for the subscribe UI).
 pub async fn discover(home: &Path, agent_id: &str, server: &str) -> Result<Vec<upstream::EventDescriptor>, String> {
     crate::remote_mcp::store::validate_ids(agent_id, server)?;
-    match crate::remote_mcp::store::get(home, agent_id, server)? {
-        Some(r) if r.status == crate::remote_mcp::store::ConnStatus::Connected => {}
-        _ => return Err(format!("remote server '{server}' is not connected")),
-    }
+    ensure_background_auth(home, server)?;
+    // Session::open selects the live auth mode and the appropriate store.
     let mut session = Session::open(home, agent_id, server).await.map_err(|e| e.to_string())?;
     let res = upstream::list_events(&mut session).await;
     session.close().await;
@@ -218,15 +226,8 @@ pub async fn subscribe_with(
     opts: SubscribeOptions,
 ) -> Result<SubscriptionView, String> {
     crate::remote_mcp::store::validate_ids(agent_id, server)?;
-    match crate::remote_mcp::store::get(home, agent_id, server)? {
-        Some(r) if r.status == crate::remote_mcp::store::ConnStatus::Connected => {}
-        Some(_) => return Err(format!("remote server '{server}' is not connected; connect it first")),
-        None => {
-            return Err(format!(
-                "'{server}' is not a remote MCP server of '{agent_id}' (only remote servers can deliver events)"
-            ));
-        }
-    }
+    ensure_background_auth(home, server)?;
+    // A new company connection has no legacy per-employee servers.json row.
     let mut names: Vec<String> = Vec::new();
     for t in event_types {
         let t = t.trim();

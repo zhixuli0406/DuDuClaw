@@ -99,7 +99,14 @@ impl Session {
         Ok(s)
     }
 
-    async fn post(&self, body: &str) -> Result<reqwest::Response, UpstreamError> {
+    async fn post(&mut self, body: &str) -> Result<reqwest::Response, UpstreamError> {
+        let _lease = duduclaw_core::company_tools::authority::transport_lease(&self.home)
+            .map_err(|_| UpstreamError::Other("company tool unavailable".into()))?;
+        super::service::ensure_background_auth(&self.home, &self.server).map_err(UpstreamError::Other)?;
+        let auth = upstream_auth(&self.home, &self.agent_id, &self.server, false, None)
+            .await.map_err(|e| UpstreamError::Other(e.to_string()))?;
+        if auth.url != self.auth.url { return Err(UpstreamError::Other("remote MCP definition changed".into())); }
+        self.auth = auth;
         let mut req = self
             .client
             .post(self.auth.url.clone())
@@ -205,8 +212,11 @@ impl Session {
     /// End the session (best effort).
     pub async fn close(self) {
         let Some(sid) = self.session_id.clone() else { return };
-        let mut req = self.client.delete(self.auth.url.clone()).header("Mcp-Session-Id", sid);
-        req = crate::remote_mcp::connect::apply_upstream_headers(req, &self.auth);
+        let Ok(_lease) = duduclaw_core::company_tools::authority::transport_lease(&self.home) else { return };
+        let Ok(auth) = upstream_auth(&self.home, &self.agent_id, &self.server, false, None).await else { return };
+        if auth.url != self.auth.url { return; }
+        let mut req = self.client.delete(auth.url.clone()).header("Mcp-Session-Id", sid);
+        req = crate::remote_mcp::connect::apply_upstream_headers(req, &auth);
         let _ = tokio::time::timeout(Duration::from_secs(5), req.send()).await;
     }
 }

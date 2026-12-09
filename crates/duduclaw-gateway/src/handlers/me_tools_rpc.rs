@@ -117,6 +117,7 @@ impl MethodHandler {
                             .map_err(|_| Unreadable(UNAVAILABLE.into()))?.map_err(Unreadable)?
                     } else { write() }
                 })).await.map_err(|_| UNAVAILABLE)?.map_err(|_| UNAVAILABLE)?;
+                crate::remote_mcp::member_credential::invalidate(&self.home_dir, Some(&ctx.user_id), server);
                 audit(&self.home_dir, "member_tool_consent_changed", &ctx.user_id, server, json!({"agent":agent,"allowed":allowed}));
                 return Ok(json!({"agent_id":agent,"allowed":allowed}));
             }
