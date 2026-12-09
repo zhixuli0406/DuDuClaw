@@ -579,7 +579,7 @@ mod tests {
         crate::company_tools_install::install_to_agent(
             home, "a1",
             "fs",
-            &duduclaw_agent::mcp_template::McpServerDef { command: "npx".into(), args: vec!["-y".into(), "x".into()], env: Default::default() },
+            &duduclaw_agent::mcp_template::McpServerDef { cwd: None, command: "npx".into(), args: vec!["-y".into(), "x".into()], env: Default::default() },
             "fixture", duduclaw_core::company_tools::Origin::Manual,
         )
         .unwrap();

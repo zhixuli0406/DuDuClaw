@@ -16,8 +16,17 @@ fn stdio(command: &str, args: serde_json::Value) -> serde_json::Value {
     json!({"command":command, "args":args, "env":{"TOKEN":"secret://token", "OTHER":"value"}})
 }
 
+fn fingerprint_home() -> &'static Path {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap();
+        crate::identity_token::ensure_key(home.path()).unwrap();
+        home
+    }).path()
+}
+
 fn fp(def: &serde_json::Value) -> String {
-    fingerprint::of_mcp("example", def, Path::new("/opt/duduclaw"), None).unwrap()
+    fingerprint::of_mcp(fingerprint_home(), "example", def, Path::new("/opt/duduclaw"), None).unwrap()
 }
 
 fn seed(home: &Path, fingerprint: &str) {
@@ -71,16 +80,16 @@ fn fingerprint_changes_on_env_value_and_ignores_agent_arg() {
     assert_ne!(fp(&a), fp(&c));
     let bridge = |agent: &str| json!({"command":"/opt/duduclaw",
         "args":["mcp-remote-bridge", "--agent", agent, "--server", "example"]});
-    let remote = |def: &serde_json::Value| fingerprint::of_mcp("example", def,
+    let remote = |def: &serde_json::Value| fingerprint::of_mcp(fingerprint_home(), "example", def,
         Path::new("/opt/duduclaw"), Some("https://example.com/mcp")).unwrap();
     assert_eq!(remote(&bridge("alice")), remote(&bridge("bob")));
     let mut extra = bridge("alice");
     extra["args"].as_array_mut().unwrap().push(json!("--help"));
-    assert!(fingerprint::of_mcp("example", &extra, Path::new("/opt/duduclaw"), Some("https://example.com/mcp")).is_err());
+    assert!(fingerprint::of_mcp(fingerprint_home(), "example", &extra, Path::new("/opt/duduclaw"), Some("https://example.com/mcp")).is_err());
     let mut impostor = bridge("alice");
     impostor["command"] = json!("/tmp/other");
     assert_ne!(fp(&impostor), remote(&bridge("alice")));
-    assert!(fingerprint::of_mcp("example", &bridge("alice"), Path::new("/opt/duduclaw"), None).is_err());
+    assert!(fingerprint::of_mcp(fingerprint_home(), "example", &bridge("alice"), Path::new("/opt/duduclaw"), None).is_err());
 }
 
 #[test]
@@ -95,7 +104,7 @@ fn fingerprint_changes_on_command_or_args() {
     assert_ne!(fp(&a), fp(&cwd));
     let mut invalid = a.clone();
     invalid["args"] = json!(["-y", 42]);
-    assert!(fingerprint::of_mcp("example", &invalid, Path::new("/opt/duduclaw"), None).is_err());
+    assert!(fingerprint::of_mcp(fingerprint_home(), "example", &invalid, Path::new("/opt/duduclaw"), None).is_err());
 }
 
 #[test]
@@ -135,16 +144,16 @@ fn changed_definition_denied_until_reconfirmed() {
 
 #[test]
 fn external_and_bridge_fingerprints_bind_full_endpoint() {
-    let external = |url: &str| fingerprint::of_external("example", &json!({"url":url})).unwrap();
+    let external = |url: &str| fingerprint::of_external(fingerprint_home(), "example", &json!({"url":url})).unwrap();
     let bridge = json!({"command":"/opt/duduclaw", "args":["mcp-remote-bridge", "--agent", "alice", "--server", "example"]});
-    let remote = |url: &str| fingerprint::of_mcp("example", &bridge, Path::new("/opt/duduclaw"), Some(url)).unwrap();
+    let remote = |url: &str| fingerprint::of_mcp(fingerprint_home(), "example", &bridge, Path::new("/opt/duduclaw"), Some(url)).unwrap();
     for changed in ["http://example.com/mcp", "https://example.com:8443/mcp",
         "https://example.com/other", "https://example.com/mcp?tenant=other"] {
         assert_ne!(external("https://example.com/mcp"), external(changed));
         assert_ne!(remote("https://example.com/mcp"), remote(changed));
     }
-    assert!(fingerprint::of_external("example", &json!({"url":"https://example.com", "command":"npx"})).is_err());
-    assert!(fingerprint::of_mcp("example", &json!({"url":"https://example.com"}), Path::new("/opt/duduclaw"), None).is_err());
+    assert!(fingerprint::of_external(fingerprint_home(), "example", &json!({"url":"https://example.com", "command":"npx"})).is_err());
+    assert!(fingerprint::of_mcp(fingerprint_home(), "example", &json!({"url":"https://example.com"}), Path::new("/opt/duduclaw"), None).is_err());
 }
 
 #[test]
@@ -315,7 +324,7 @@ fn fingerprint_changes_on_env_value() {
 
 #[test]
 fn external_filter_loosening_changes_fingerprint() {
-    let fingerprint = |def: &serde_json::Value| fingerprint::of_external("example", def).unwrap();
+    let fingerprint = |def: &serde_json::Value| fingerprint::of_external(fingerprint_home(), "example", def).unwrap();
     let def = json!({"url":"https://example.test/mcp", "allowed_tools":["read","list"],
         "denied_tools":["delete"], "headers":{"X-Tenant":"one"}, "bearer_token":"env://TOKEN"});
     let before = fingerprint(&def);
@@ -330,18 +339,100 @@ fn external_filter_loosening_changes_fingerprint() {
     assert_eq!(before, fingerprint(&reordered));
     reordered["headers"] = json!({"x-tenant":"two"});
     assert_ne!(before, fingerprint(&reordered));
+    for (field, value) in [
+        ("allowed_tools", json!(["read"])), ("denied_tools", json!([])),
+        ("headers", json!({"X-Tenant":"secret://vault/tenant"})),
+        ("bearer_token", json!("env://OTHER_TOKEN")),
+    ] {
+        let mut changed = def.clone();
+        changed[field] = value;
+        assert_ne!(before, fingerprint(&changed), "{field}");
+    }
     let mut invalid = def;
     invalid["allowed_tools"] = json!("read");
-    assert!(fingerprint::of_external("example", &invalid).is_err());
+    assert!(fingerprint::of_external(fingerprint_home(), "example", &invalid).is_err());
+}
+
+#[test]
+fn literal_fingerprints_are_installation_keyed_and_missing_key_denies() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    crate::identity_token::ensure_key(a.path()).unwrap();
+    crate::identity_token::ensure_key(b.path()).unwrap();
+    let literal = json!({"command":"node", "env":{"TOKEN":"1234"}});
+    let digest = |home: &Path, def: &serde_json::Value|
+        fingerprint::of_mcp(home, "example", def, Path::new("/opt/duduclaw"), None);
+    let first = digest(a.path(), &literal).unwrap();
+    assert_eq!(first, digest(a.path(), &literal).unwrap());
+    assert_ne!(first, digest(b.path(), &literal).unwrap());
+    let reference = json!({"command":"node", "env":{"TOKEN":"secret://vault/token"}});
+    assert_eq!(digest(a.path(), &reference).unwrap(), digest(b.path(), &reference).unwrap());
+    std::fs::remove_file(crate::identity_token::identity_key_path(a.path())).unwrap();
+    assert!(digest(a.path(), &literal).is_err());
+    assert!(!crate::identity_token::identity_key_path(a.path()).exists());
+}
+
+#[test]
+fn waiting_writer_blocks_new_transport_leases_and_revokes_under_traffic() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    use std::time::{Duration, Instant};
+    for disable in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let fingerprint = fp(&stdio("node", json!([])));
+        seed(home.path(), &fingerprint);
+        let old = authority::transport_lease(home.path()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (sent, received) = mpsc::channel();
+            let home = home.path();
+            scope.spawn(move || {
+                let result = store::write(home, |writer| {
+                    if disable {
+                        let mut source = source();
+                        source.enabled = false;
+                        writer.upsert_source(&source)
+                    } else { writer.unassign("example", "employee") }
+                });
+                sent.send(result).unwrap();
+            });
+            let until = Instant::now() + Duration::from_secs(3);
+            // The old resource is shared, so refusal here proves writer intent.
+            loop {
+                if authority::transport_lease(home).is_err() { break; }
+                assert!(Instant::now() < until, "writer never closed admission");
+                std::thread::yield_now();
+            }
+            for _ in 0..4 {
+                let stop = stop.clone();
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                        drop(authority::transport_lease(home));
+                        std::thread::yield_now();
+                    }
+                });
+            }
+            assert!(received.try_recv().is_err(), "writer must wait for the old lease");
+            drop(old);
+            let result = received.recv_timeout(Duration::from_secs(3));
+            stop.store(true, Ordering::Release);
+            result.expect("continuous readers starved revocation").unwrap();
+        });
+        let registry = CompanyTools::load(home.path()).unwrap();
+        assert!(registry.lease_for_source("example", "employee", &fingerprint).is_err());
+    }
 }
 
 #[test]
 fn relative_command_without_pinned_cwd_refused() {
-    for (command, arguments) in [("./server", json!([])), ("node", json!(["server.js"])),
-        ("/usr/bin/node", json!(["server.js"])), ("/usr/bin/python3", json!(["-m","server"]))] {
+    let mut relative = json!({"command":"./server","args":[]});
+    assert!(fingerprint::spawn_cwd(&relative).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    relative["cwd"] = json!(dir.path());
+    assert_eq!(fingerprint::spawn_cwd(&relative).unwrap(), Some(dir.path().canonicalize().unwrap()));
+    for (command, arguments) in [("npx", json!(["-y","package"])), ("node", json!(["server.js"])),
+        ("/usr/bin/node", json!(["server.js"])), ("python", json!(["-m","server"]))] {
         let mut def = json!({"command":command,"args":arguments});
-        assert!(fingerprint::spawn_cwd(&def).is_err());
-        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(fingerprint::spawn_cwd(&def).unwrap(), None);
         def["cwd"] = json!(dir.path());
         assert_eq!(fingerprint::spawn_cwd(&def).unwrap(), Some(dir.path().canonicalize().unwrap()));
         def["cwd"] = json!(".");
@@ -383,7 +474,9 @@ fn transport_lease_excludes_revocation_until_credentials_are_delivered() {
     let home = tempfile::tempdir().unwrap();
     seed(home.path(), &fp(&stdio("node", json!([]))));
     let lease = authority::transport_lease(home.path()).unwrap();
-    assert!(store::write(home.path(), |w| w.unassign("example", "employee")).is_err());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+    assert!(crate::fs_lock::with_lock_deadline(deadline, ||
+        store::write(home.path(), |w| w.unassign("example", "employee"))).is_err());
     drop(lease);
     store::write(home.path(), |w| w.unassign("example", "employee")).unwrap();
 }

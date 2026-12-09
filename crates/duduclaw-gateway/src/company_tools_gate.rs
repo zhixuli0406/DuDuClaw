@@ -22,7 +22,7 @@ pub(crate) fn mcp_fingerprint(
         let record = crate::remote_mcp::store::get(home, agent, server).ok()??;
         Some(crate::remote_mcp::store::open(home, &record).ok()?.url)
     } else { None };
-    fingerprint::of_mcp(server, def, exe, remote.as_deref()).ok()
+    fingerprint::of_mcp(home, server, def, exe, remote.as_deref()).ok()
 }
 
 pub(crate) fn current_mcp_definition(home: &Path, agent: &str, server: &str) -> Option<Value> {
@@ -37,7 +37,7 @@ pub(crate) fn current_mcp_fingerprint(home: &Path, agent: &str, server: &str) ->
     mcp_fingerprint(home, agent, server, &def, &duduclaw_core::resolve_duduclaw_bin())
 }
 
-pub(crate) fn external_fingerprint(ext: &crate::mcp_external::ExternalMcpServer) -> Option<String> {
+pub(crate) fn external_fingerprint(home: &Path, ext: &crate::mcp_external::ExternalMcpServer) -> Option<String> {
     let mut def = ext.registration_definition.clone();
     // Only references retain their pre-resolution identity. Literal values and
     // the final key set always come from the transport that will take effect.
@@ -59,9 +59,15 @@ pub(crate) fn external_fingerprint(ext: &crate::mcp_external::ExternalMcpServer)
     def["allowed_tools"] = json!(ext.filter.allowed);
     def["denied_tools"] = json!(ext.filter.denied);
     if let Some(cwd) = &ext.cwd { def["cwd"] = json!(cwd); }
-    if let Some(url) = &ext.url { def["url"] = json!(url); }
-    else { def["command"] = json!(ext.command); }
-    fingerprint::of_external(&ext.name, &def).ok()
+    else { def.as_object_mut()?.remove("cwd"); }
+    if let Some(url) = &ext.url {
+        def["url"] = json!(url);
+        def.as_object_mut()?.remove("command");
+    } else {
+        def["command"] = json!(ext.command);
+        def.as_object_mut()?.remove("url");
+    }
+    fingerprint::of_external(home, &ext.name, &def).ok()
 }
 
 pub(crate) fn audit_drop(home: &Path, agent: &str, server: &str, state: CompanySourceView) {
@@ -130,6 +136,7 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn register_config(home: &Path, agent: &str, config: &Value, exe: &Path) {
+        duduclaw_core::identity_token::ensure_key(home).unwrap();
         let Some(servers) = config.get("mcpServers").and_then(Value::as_object) else { return; };
         for (server, def) in servers {
             if !is_valid_server_name(server) || duduclaw_core::mcp_proxy_rewrite::is_builtin_slot_name(server) { continue; }

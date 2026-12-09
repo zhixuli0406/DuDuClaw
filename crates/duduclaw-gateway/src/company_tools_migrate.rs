@@ -345,7 +345,62 @@ fn employees(home: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(agents)
 }
 
+/// Pin before approving; a failed publication leaves no fingerprint that could
+/// authorize the old artifact. Existing explicit cwd pins are preserved.
+fn pin_mcp_cwds(home: &Path, agent: &str, dir: &Path) -> Result<(), String> {
+    let path = dir.join(".mcp.json");
+    duduclaw_agent::mcp_template::with_mcp_config_lock(&path, || {
+        let Ok(Some(raw)) = regular_text(&path) else { return Ok(()); };
+        let Ok(mut config) = serde_json::from_str::<Value>(&raw) else { return Ok(()); };
+        if !config.get("mcpServers").is_some_and(Value::is_object) { return Ok(()); }
+        let before = config.clone();
+        duduclaw_agent::mcp_template::protect_mcp_config_env(home, agent, &mut config)?;
+        let Some(servers) = config.get_mut("mcpServers").and_then(Value::as_object_mut) else { return Ok(()); };
+        let cwd = dir.canonicalize().map_err(|_| "無法固定工具工作目錄。")?;
+        let mut changed = false;
+        for (name, def) in servers {
+            if duduclaw_core::mcp_proxy_rewrite::is_builtin_slot_name(name)
+                || !company_tools::is_valid_server_name(name) || def.get("command").and_then(Value::as_str).is_none()
+                || def.get("url").is_some() || def.get("cwd").is_some() { continue; }
+            def["cwd"] = json!(cwd);
+            changed = true;
+        }
+        if changed || config != before {
+            let text = serde_json::to_string_pretty(&config).map_err(|_| "無法儲存工具工作目錄。")?;
+            config_commit::commit_text_locked(&path, &config_commit::content_hash(&raw), &text)?;
+        }
+        // The host path is derived from the enumerated employee, never config.
+        debug_assert_eq!(dir, home.join("agents").join(agent));
+        Ok(())
+    })
+}
+
+fn pin_external_cwds(home: &Path, agent: &str, dir: &Path) -> Result<(), String> {
+    let cwd = dir.canonicalize().map_err(|_| "無法固定工具工作目錄。")?;
+    let cwd = cwd.to_str().ok_or("工具工作目錄不是有效文字。")?;
+    // Persist both the editable source and any materialized preset artifact.
+    for path in [dir.join("agent.toml"), duduclaw_core::preset::agent_resolved_path(home, agent)] {
+        let Ok(Some(raw)) = regular_text(&path) else { continue; };
+        let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else { continue; };
+        let Some(entries) = doc.get_mut("mcp").and_then(|mcp| mcp.get_mut("external"))
+            .and_then(toml_edit::Item::as_array_of_tables_mut) else { continue; };
+        let mut changed = false;
+        for entry in entries.iter_mut() {
+            if entry.get("command").and_then(toml_edit::Item::as_str).is_some()
+                && !entry.contains_key("cwd") && !entry.contains_key("url") && !entry.contains_key("preset") {
+                entry["cwd"] = toml_edit::value(cwd);
+                changed = true;
+            }
+        }
+        if changed {
+            config_commit::commit_text_locked(&path, &config_commit::content_hash(&raw), &doc.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn collect(home: &Path) -> Result<Import, String> {
+    duduclaw_core::identity_token::ensure_key(home).map_err(|_| "無法讀取安裝指紋金鑰。")?;
     let mut import = Import::default();
     let agents = employees(home)?;
     let remote = remote_store::load_all(home).map_err(|_| "無法讀取既有遠端工具紀錄。")?;
@@ -363,6 +418,7 @@ fn collect(home: &Path) -> Result<Import, String> {
     }
     let exe = duduclaw_core::resolve_duduclaw_bin();
     for (agent, dir) in &agents {
+        pin_mcp_cwds(home, agent, dir)?;
         let definitions = match regular_text(&dir.join(".mcp.json")) {
             Ok(None) => Some(serde_json::Map::new()),
             Ok(Some(raw)) => serde_json::from_str::<Value>(&raw).ok()
@@ -395,7 +451,7 @@ fn collect(home: &Path) -> Result<Import, String> {
                         import_remote(home, &exe, record, def, &mut import)?;
                     } else { import.report.skip("bridge_without_record"); }
                 } else {
-                    match fingerprint::of_mcp(server, def, &exe, None) {
+                    match fingerprint::of_mcp(home, server, def, &exe, None) {
                         Ok(fp) => import.add(agent, server, SourceKind::Stdio,
                             if def.get("env").and_then(Value::as_object).is_some_and(|e| !e.is_empty())
                                 { AuthMode::Company } else { AuthMode::None }, fp),
@@ -413,7 +469,7 @@ fn collect(home: &Path) -> Result<Import, String> {
                 import_remote(home, &exe, record, &def, &mut import)?;
             }
         } else { import.report.skip("unreadable_mcp_config"); }
-        collect_external(agent, dir, &mut import);
+        collect_external(home, agent, dir, &mut import)?;
     }
     collect_snapshots(home, &mut import);
     import.finish();
@@ -428,35 +484,33 @@ fn import_remote(home: &Path, exe: &Path, record: &remote_store::RemoteServerRec
     // refreshes a token. The existing encrypted per-agent record stays intact.
     crate::remote_mcp::url_policy::validate_remote_url(&secrets.url)
         .map_err(|_| "既有遠端工具端點格式有誤。")?;
-    match fingerprint::of_mcp(&record.server, def, exe, Some(&secrets.url)) {
+    match fingerprint::of_mcp(home, &record.server, def, exe, Some(&secrets.url)) {
         Ok(fp) => import.add(&record.agent_id, &record.server, SourceKind::Remote, AuthMode::Company, fp),
         Err(_) => import.report.skip("invalid_remote_definition"),
     }
     Ok(())
 }
 
-fn collect_external(agent: &str, dir: &Path, import: &mut Import) {
+fn collect_external(home: &Path, agent: &str, dir: &Path, import: &mut Import) -> Result<(), String> {
+    pin_external_cwds(home, agent, dir)?;
     // Match the runtime's preset-resolved agent artifact, when present.
     let raw = match duduclaw_core::agent_toml::read_effective_text(dir) {
         Ok(raw) if raw.len() <= 4 * 1024 * 1024 && raw.parse::<toml::Table>().is_ok() => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        _ => { import.report.skip("unreadable_agent_config"); return; }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => { import.report.skip("unreadable_agent_config"); return Ok(()); }
     };
     let sections = duduclaw_core::agent_toml::parse(&raw);
     let external = crate::mcp_external::parse_external_servers(&sections);
     for _ in external.len()..sections.mcp.external.len() { import.report.skip("inactive_external_definition"); }
     for server in external {
-        let mut def = json!({"args": server.args,
-            "env": server.env.iter().cloned().collect::<BTreeMap<_, _>>()});
-        if let Some(url) = &server.url { def["url"] = json!(url); }
-        else { def["command"] = json!(server.command); }
-        match fingerprint::of_external(&server.name, &def) {
-            Ok(fp) => import.add(agent, &server.name, SourceKind::External,
+        match crate::company_tools_gate::external_fingerprint(home, &server) {
+            Some(fp) => import.add(agent, &server.name, SourceKind::External,
                 if !server.env.is_empty() || !server.headers.is_empty() || server.bearer_token.is_some()
                     { AuthMode::Company } else { AuthMode::None }, fp),
-            Err(_) => import.report.skip("invalid_external_definition"),
+            None => import.report.skip("invalid_external_definition"),
         }
     }
+    Ok(())
 }
 
 fn collect_snapshots(home: &Path, import: &mut Import) {

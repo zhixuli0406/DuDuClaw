@@ -11,7 +11,36 @@ pub(crate) struct RegistryBoundary {
     gate: crate::third_party_tools::ThirdPartyGate,
 }
 
+/// Owned by the transport through header/bearer delivery and the response.
+/// Keep the registry barrier even when egress is off or the tool is read-only.
+struct RegistryCallLease {
+    _registry: Option<duduclaw_core::company_tools::authority::RegistryLease>,
+    sink: Option<Box<dyn duduclaw_llm::ClientCallLease>>,
+}
+
+impl duduclaw_llm::ClientCallLease for RegistryCallLease {
+    fn dispatched(&self) { if let Some(sink) = &self.sink { sink.dispatched(); } }
+    fn terminal_response(&self) { if let Some(sink) = &self.sink { sink.terminal_response(); } }
+}
+
 impl RegistryBoundary {
+    fn finish_admission(&self, reservation: Option<String>, sink: Option<Box<dyn duduclaw_llm::ClientCallLease>>)
+        -> Result<(Option<String>, Option<Box<dyn duduclaw_llm::ClientCallLease>>), String>
+    {
+        // Re-read the bound definition, enabled state and assignment AFTER all
+        // approval/credential awaits, while the lease excludes revocation.
+        let registry = match self.gate.call_transport_lease() {
+            Ok(lease) => lease,
+            Err(reason) => {
+                if let Some(id) = &reservation {
+                    let _ = crate::egress_guard::finish_turn(&self.agent, self.turn.as_deref(), id, false);
+                }
+                return Err(reason);
+            }
+        };
+        Ok((reservation, Some(Box::new(RegistryCallLease { _registry: registry, sink }))))
+    }
+
     /// Admission precedes HTTP connect / stdio spawn. Keep this same boundary
     /// for the client's lifetime, so later config changes cannot rebind it.
     pub(crate) fn for_external(home: &Path, agent: &str, ext: &crate::mcp_external::ExternalMcpServer) -> Option<Self> {
@@ -47,6 +76,10 @@ impl RegistryBoundary {
 
 #[async_trait::async_trait]
 impl ClientCallBoundary for RegistryBoundary {
+    fn begin_transport_request(&self) -> Result<Option<Box<dyn duduclaw_llm::ClientCallLease>>, String> {
+        self.finish_admission(None, None).map(|(_, lease)| lease)
+    }
+
     fn filter_tools(&self, tools: &mut Vec<duduclaw_llm::McpToolDef>) -> Result<(), String> {
         let mut result = serde_json::json!({"tools": tools.iter().map(|tool| {
             serde_json::json!({
@@ -103,7 +136,7 @@ impl ClientCallBoundary for RegistryBoundary {
         // sink lease. Upstream hints always remain at least Modify in ThirdPartyGate.
         if effect == duduclaw_core::ToolEffect::Read {
             crate::credential_declaration::observe_arguments(&self.home, &self.agent, args).await;
-            return Ok((reserved.then_some(id), None));
+            return self.finish_admission(reserved.then_some(id), None);
         }
         // Recheck sinks after any approval wait.
         let (lease, taint) = match crate::egress_client::SinkLease::direct(
@@ -117,7 +150,7 @@ impl ClientCallBoundary for RegistryBoundary {
                     &self.home, &self.agent, &label, true, crate::egress_guard::Taint::unknown(), approved.as_ref(), &id,
                 )?;
                 crate::credential_declaration::observe_arguments(&self.home, &self.agent, args).await;
-                return Ok((None, None));
+                return self.finish_admission(None, None);
             }
         };
         if let Err(reason) = crate::egress_gate::confirm_dispatch_with_call(
@@ -127,7 +160,7 @@ impl ClientCallBoundary for RegistryBoundary {
             return Err(reason);
         }
         crate::credential_declaration::observe_arguments(&self.home, &self.agent, args).await;
-        Ok((reserved.then_some(id), Some(Box::new(lease))))
+        self.finish_admission(reserved.then_some(id), Some(Box::new(lease)))
     }
 
     async fn finish_call(&self, tool: &str, reservation: Option<&str>, payload: bool) -> Result<(), String> {
@@ -190,6 +223,46 @@ mod tests {
     }
 
     #[test]
+    fn each_external_request_holds_registry_until_delivery_and_rechecks_revocation() {
+        use std::{sync::mpsc, time::{Duration, Instant}};
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/bot");
+        std::fs::create_dir_all(&dir).unwrap();
+        duduclaw_core::identity_token::ensure_key(home.path()).unwrap();
+        std::fs::write(dir.join("agent.toml"),
+            "[[mcp.external]]\nname='crm'\nurl='https://example.test/mcp'\nheaders={X-Key='fixture-header'}\nbearer_token='fixture-bearer'\n").unwrap();
+        let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
+        let fp = crate::company_tools_gate::external_fingerprint(home.path(), &ext).unwrap();
+        crate::company_tools_gate::fixtures::register(home.path(), "bot", "crm", &fp,
+            duduclaw_core::company_tools::SourceKind::External, duduclaw_core::company_tools::DefaultPolicy::Legacy);
+        let boundary = RegistryBoundary::for_external(home.path(), "bot", &ext).unwrap();
+        // This is the last admission shared by read, sink and egress-off paths.
+        let (_, lease) = boundary.finish_admission(None, None).unwrap();
+        let lease = lease.expect("even egress-off requests retain registry authority");
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let home = home.path();
+            scope.spawn(move || {
+                sent.send(duduclaw_core::company_tools::store::write(home, |w| w.unassign("crm", "bot"))).unwrap();
+            });
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                if duduclaw_core::company_tools::authority::transport_lease(home).is_err() { break; }
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+            assert!(received.try_recv().is_err());
+            assert!(boundary.finish_admission(None, None).is_err());
+            lease.dispatched();
+            lease.terminal_response();
+            drop(lease);
+            received.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        });
+        // A persistent client may still exist, but its next request cannot send.
+        assert!(boundary.finish_admission(None, None).is_err());
+    }
+
+    #[test]
     fn external_server_requires_registration_before_connect() {
         for transport in ["command='never-spawn'", "url='https://example.invalid/mcp'"] {
             let home = tempfile::tempdir().unwrap();
@@ -198,7 +271,7 @@ mod tests {
             std::fs::write(dir.join("agent.toml"), format!("[[mcp.external]]\nname='crm'\n{transport}\n")).unwrap();
             let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
             assert!(RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
-            let fp = crate::company_tools_gate::external_fingerprint(&ext).unwrap();
+            let fp = crate::company_tools_gate::external_fingerprint(home.path(), &ext).unwrap();
             crate::company_tools_gate::fixtures::register(home.path(), "bot", "crm", &fp,
                 duduclaw_core::company_tools::SourceKind::External, duduclaw_core::company_tools::DefaultPolicy::Legacy);
             let boundary = RegistryBoundary::for_external(home.path(), "bot", &ext).unwrap();
@@ -225,7 +298,7 @@ mod tests {
             )).unwrap();
             let servers = crate::mcp_external::load_external_mcp_servers(&dir);
             assert_eq!(servers.len(), 1);
-            let fp = crate::company_tools_gate::external_fingerprint(&servers[0]).unwrap();
+            let fp = crate::company_tools_gate::external_fingerprint(home.path(), &servers[0]).unwrap();
             crate::company_tools_gate::fixtures::register(home.path(), "bot", "crm", &fp,
                 duduclaw_core::company_tools::SourceKind::External, duduclaw_core::company_tools::DefaultPolicy::Legacy);
             let boundary = RegistryBoundary::for_external(home.path(), "bot", &servers[0]).unwrap();

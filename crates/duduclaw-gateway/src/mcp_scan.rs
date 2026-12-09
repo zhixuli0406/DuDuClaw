@@ -237,6 +237,7 @@ mod tests {
 
     fn def(command: &str, args: &[&str]) -> McpServerDef {
         McpServerDef {
+            cwd: None,
             command: command.into(),
             args: args.iter().map(|s| s.to_string()).collect(),
             env: HashMap::new(),

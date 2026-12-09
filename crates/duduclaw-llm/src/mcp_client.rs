@@ -508,6 +508,7 @@ enum McpTransport {
 /// read-until-matching-id loop suffices without a background reader task.
 pub struct McpClient {
     run_identity: Option<Box<dyn duduclaw_core::run_credential::RunLease>>,
+    request_boundary: Option<Arc<dyn ClientCallBoundary>>,
     transport: McpTransport,
     next_id: AtomicI64,
     timeout: Duration,
@@ -645,6 +646,7 @@ impl McpClient {
                 stdout: BufReader::new(stdout),
             },
             run_identity: None,
+            request_boundary: None,
             next_id: AtomicI64::new(1),
             timeout,
             label: command.to_string(),
@@ -696,6 +698,7 @@ impl McpClient {
                 legacy: None,
             },
             run_identity: None,
+            request_boundary: None,
             next_id: AtomicI64::new(1),
             timeout,
             label: "remote-http".into(),
@@ -734,6 +737,7 @@ impl McpClient {
                 legacy: None,
             },
             run_identity: None,
+            request_boundary: None,
             next_id: AtomicI64::new(1),
             timeout: recipe.operation_timeout,
             label: "scoped-http".into(),
@@ -1128,6 +1132,11 @@ impl McpClient {
                 .await
                 .map_err(|_| McpError::Io("scoped MCP authority is no longer valid".into()))?;
         }
+        // Every POST, including discovery, notifications and protocol rounds,
+        // keeps registration authority through the credential-bearing send.
+        let _request_lease = self.request_boundary.as_ref().map(|boundary|
+            boundary.begin_transport_request()).transpose()
+            .map_err(|_| McpError::Io("MCP registration no longer permits transport".into()))?;
         let mut req = http
             .post(legacy.as_ref().map(|l| l.endpoint.as_str()).unwrap_or(url.as_str()))
             .timeout(timeout)
@@ -1338,6 +1347,9 @@ pub trait ClientCallLease: Send + Sync {
 /// Admission sees final arguments; completion is based on model-visible payload.
 #[async_trait]
 pub trait ClientCallBoundary: Send + Sync {
+    /// Transport admission only; tool approval remains in begin_scoped_call.
+    /// The caller holds this owned lease across each HTTP send.
+    fn begin_transport_request(&self) -> Result<Option<Box<dyn ClientCallLease>>, String> { Ok(None) }
     /// Runs before collision resolution and model exposure. The same boundary
     /// owns call admission; a failed listing must never produce an ungated slot.
     fn filter_tools(&self, _tools: &mut Vec<McpToolDef>) -> Result<(), String> { Ok(()) }
@@ -1534,6 +1546,9 @@ impl ToolRegistry {
         let mut scoped_operation_timeouts = HashMap::new();
         let mut closed_client_indices = HashSet::new();
         for (index, (name, client)) in clients.iter_mut().enumerate() {
+            if let RegistryClient::Persistent(client) = client {
+                client.request_boundary = client_boundaries.get(&index).cloned();
+            }
             if let RegistryClient::ScopedHttp(slot) = client {
                 if name.trim().is_empty() {
                     return Err(McpError::Spawn(

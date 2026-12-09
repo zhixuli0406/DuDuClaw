@@ -1550,6 +1550,45 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn migrated_common_commands_spawn_with_pinned_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/alice");
+        let bin = home.path().join("fixture-bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(dir.join("agent.toml"), "").unwrap();
+        let definitions = json!({"mcpServers":{
+            "npm":{"command":"npx","args":["-y","package"]},
+            "py":{"command":"python","args":["-m","module"]},
+            "js":{"command":"node","args":["server.js"]}
+        }});
+        std::fs::write(dir.join(".mcp.json"), definitions.to_string()).unwrap();
+        // Local stand-ins report their actual cwd without invoking a package manager.
+        for program in ["npx", "python", "node"] {
+            let path = bin.join(program);
+            std::fs::write(&path, "#!/bin/sh\npwd\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(duduclaw_gateway::company_tools_migrate::initialize_on_boot(home.path()).registry_state,
+            duduclaw_gateway::company_tools_migrate::RegistryState::Ok);
+        for (server, def) in definitions["mcpServers"].as_object().unwrap() {
+            let gate = ThirdPartyGate::new(home.path(), "alice", server, "proxy");
+            let lease = gate.transport_lease().unwrap();
+            let args: Vec<String> = serde_json::from_value(def["args"].clone()).unwrap();
+            let program = def["command"].as_str().unwrap();
+            let cwd = gate.upstream_cwd(program, &args, &json!({})).unwrap().unwrap();
+            let mut command = upstream_command(program, &args,
+                vec![("PATH".into(), bin.to_string_lossy().into_owned())], false, Some(&cwd));
+            let output = command.output().await.unwrap();
+            drop(lease);
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), dir.canonicalize().unwrap().to_str().unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn spawn_uses_registered_cwd() {
         let directory = tempfile::tempdir().unwrap();
         let definition = json!({"command":"/bin/pwd", "cwd":directory.path()});

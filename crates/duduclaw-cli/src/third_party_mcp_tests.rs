@@ -6,11 +6,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// Explicit legacy registration for proxy/fork fixtures; production never calls this.
 pub(crate) fn register_config(home: &Path, agent: &str, config: &Value) {
     use duduclaw_core::company_tools::*;
+    duduclaw_core::identity_token::ensure_key(home).unwrap();
     let at = "2026-12-09T00:00:00Z";
     let exe = duduclaw_core::resolve_duduclaw_bin();
     let Some(servers) = config.get("mcpServers").and_then(Value::as_object) else { return; };
     for (server, def) in servers {
-        let Ok(fp) = fingerprint::of_mcp(server, def, &exe, None) else { continue; };
+        let Ok(fp) = fingerprint::of_mcp(home, server, def, &exe, None) else { continue; };
         store::initialize(home, |writer| {
             writer.upsert_source(&ToolSource {
                 server: server.clone(), kind: SourceKind::Stdio, display_name: None, enabled: true,

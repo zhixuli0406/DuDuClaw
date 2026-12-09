@@ -52,10 +52,12 @@ fn company_tools_v1_init(tx: &Transaction<'_>) -> Result<(), Unreadable> {
 pub fn initialize<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>)
     -> Result<T, Unreadable>
 {
+    crate::identity_token::ensure_key(home).map_err(unreadable)?;
     transaction(home, Access::Create, write)
 }
 
 /// Existing registry only. Missing/corrupt databases are never recreated here.
+/// Async callers must use spawn_blocking: writers wait for active leases.
 pub fn write<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>)
     -> Result<T, Unreadable>
 {

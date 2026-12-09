@@ -38,6 +38,9 @@ fn event_data(event: &str) -> String {
 impl McpClient {
     pub(super) async fn open_legacy_http(&mut self) -> Result<(), McpError> {
         self.validate_scoped_authority().await?;
+        let _request_lease = self.request_boundary.as_ref().map(|boundary|
+            boundary.begin_transport_request()).transpose()
+            .map_err(|_| McpError::Io("MCP registration no longer permits transport".into()))?;
         let McpTransport::Http { http, url, headers, scoped, legacy, .. } = &mut self.transport else {
             return Err(McpError::Parse("not an HTTP connection".into()));
         };

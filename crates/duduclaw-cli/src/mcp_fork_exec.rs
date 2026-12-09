@@ -1285,6 +1285,27 @@ pub fn append_fork_history(home_dir: &Path, entry: &ForkHistoryEntry) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn fork_strips_unregistered_server() {
+        let home = tempfile::tempdir().unwrap();
+        let agent = home.path().join("agents/alice");
+        let workspace = home.path().join("branch");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        let config = serde_json::json!({"mcpServers":{
+            "registered":{"command":"test-upstream"},"unregistered":{"command":"test-upstream"}
+        }});
+        for dir in [&agent, &workspace] { std::fs::write(dir.join(".mcp.json"), config.to_string()).unwrap(); }
+        crate::third_party_mcp_tests::register_config(home.path(), "alice",
+            &serde_json::json!({"mcpServers":{"registered":config["mcpServers"]["registered"]}}));
+        let mut cmd = tokio::process::Command::new("claude");
+        let guard = super::prepare_fork_mcp_proxy(home.path(), &agent, &workspace, &mut cmd).unwrap().unwrap();
+        let effective: serde_json::Value = serde_json::from_slice(&std::fs::read(&guard).unwrap()).unwrap();
+        assert!(effective["mcpServers"].get("unregistered").is_none());
+        assert_eq!(effective["mcpServers"]["registered"]["args"][0], "mcp-proxy");
+    }
+
+    #[test]
     fn pl0_fork_refuses_direct_remote_without_guard_opt_in() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
@@ -1298,6 +1319,8 @@ mod tests {
             "stdio": {"command":"test-upstream"}
         }}).to_string();
         std::fs::write(&path, &raw).unwrap();
+        std::fs::write(agent.join(".mcp.json"), &raw).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap());
         let mut cmd = tokio::process::Command::new("claude");
         let guard = super::prepare_fork_mcp_proxy(home.path(), &agent, &workspace, &mut cmd).unwrap().unwrap();
         let effective: serde_json::Value = serde_json::from_slice(&std::fs::read(&guard).unwrap()).unwrap();

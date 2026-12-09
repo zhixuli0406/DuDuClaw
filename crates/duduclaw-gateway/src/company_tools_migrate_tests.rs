@@ -76,6 +76,50 @@ fn assert_legacy(registry: &CompanyTools, server: &str, kind: SourceKind, auth: 
 }
 
 #[test]
+fn migration_common_commands_and_external_fields_match_runtime_gate() {
+    let home = tempfile::tempdir().unwrap();
+    for (agent, command, args) in [("npm", "npx", json!(["-y","package"])),
+        ("py", "python", json!(["-m","module"])), ("js", "node", json!(["server.js"]))] {
+        employee(home.path(), agent, json!({"local":{"command":command,"args":args}}),
+            &format!("[[mcp.external]]\nname='external'\ncommand='{command}'\nargs={}\n\
+                [[mcp.external]]\nname='http'\nurl='https://example.test/mcp'\n\
+                headers={{X-Tenant='tenant',X-Key='secret://vault/key'}}\n\
+                bearer_token='secret://vault/bearer'\nallowed_tools=['read','list']\ndenied_tools=['delete']\n", args));
+    }
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    for agent in ["npm", "py", "js"] {
+        let dir = home.path().join("agents").join(agent);
+        let def = crate::company_tools_gate::current_mcp_definition(home.path(), agent, "local").unwrap();
+        let args: Vec<String> = serde_json::from_value(def["args"].clone()).unwrap();
+        let gate = crate::third_party_tools::ThirdPartyGate::new(home.path(), agent, "local", "proxy");
+        let lease = gate.transport_lease().unwrap();
+        let cwd = gate.upstream_cwd(def["command"].as_str().unwrap(), &args, &json!({})).unwrap();
+        assert_eq!(cwd, Some(dir.canonicalize().unwrap()));
+        drop(lease);
+        let external = crate::mcp_external::load_external_mcp_servers(&dir);
+        assert_eq!(external.len(), 2);
+        for ext in &external {
+            let gate = crate::third_party_tools::ThirdPartyGate::for_external(home.path(), agent, ext);
+            assert!(gate.registered_for_spawn());
+            let lease = gate.transport_lease().unwrap();
+            if ext.url.is_none() { assert_eq!(ext.cwd, Some(dir.canonicalize().unwrap())); }
+            drop(lease);
+        }
+        let http = external.iter().find(|s| s.name == "http").unwrap();
+        for field in ["headers", "bearer", "allow", "deny"] {
+            let mut changed = http.clone();
+            match field {
+                "headers" => changed.registration_definition["headers"]["X-Key"] = json!("secret://vault/other"),
+                "bearer" => changed.registration_definition["bearer_token"] = json!("secret://vault/other"),
+                "allow" => { changed.filter.allowed.pop(); }
+                _ => changed.filter.denied.clear(),
+            }
+            assert!(!crate::third_party_tools::ThirdPartyGate::for_external(home.path(), agent, &changed).registered_for_spawn());
+        }
+    }
+}
+
+#[test]
 fn migration_registers_existing_stdio_remote_external_as_legacy() {
     let home = v187_home();
     assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
@@ -105,9 +149,8 @@ fn migration_keeps_all_fingerprints_for_same_name() {
     let home = v187_home();
     assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
     let registry = CompanyTools::load(home.path()).unwrap();
-    let exe = duduclaw_core::resolve_duduclaw_bin();
-    for command in ["npx", "node"] {
-        let fp = fingerprint::of_mcp("files", &local_definition(command), &exe, None).unwrap();
+    for agent in ["sales", "support"] {
+        let fp = crate::company_tools_gate::current_mcp_fingerprint(home.path(), agent, "files").unwrap();
         assert!(registry.fingerprint_ok("files", &fp));
     }
     let conn = reader(home.path());

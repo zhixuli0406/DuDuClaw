@@ -265,7 +265,7 @@ impl ThirdPartyGate {
                 let current = crate::mcp_external::load_external_mcp_servers(
                     &self.home.join("agents").join(&self.agent_id)).into_iter()
                     .find(|ext| ext.name == self.server && ext.source_ordinal == *ordinal)
-                    .and_then(|ext| crate::company_tools_gate::external_fingerprint(&ext));
+                    .and_then(|ext| crate::company_tools_gate::external_fingerprint(&self.home, &ext));
                 (fingerprint, current)
             }
             CompanyBinding::GoogleClosed(mount) => return if mount.company_gate_exempt() {
@@ -291,7 +291,7 @@ impl ThirdPartyGate {
         } else if let Some(guard) = &ext.google_guard {
             CompanyBinding::GoogleLegacy(guard.clone())
         } else {
-            CompanyBinding::External { fingerprint: crate::company_tools_gate::external_fingerprint(ext), ordinal: ext.source_ordinal }
+            CompanyBinding::External { fingerprint: crate::company_tools_gate::external_fingerprint(home, ext), ordinal: ext.source_ordinal }
         };
         gate
     }
@@ -311,6 +311,17 @@ impl ThirdPartyGate {
         let lease = registry.lease_for_source(&self.server, &self.agent_id, fingerprint).map_err(|e| e.to_string())?;
         if !self.registered_for_spawn() { return Err("company registry refused transport".into()); }
         Ok(lease)
+    }
+
+    pub(crate) fn call_transport_lease(&self)
+        -> Result<Option<duduclaw_core::company_tools::authority::RegistryLease>, String>
+    {
+        if matches!(&self.company_binding, CompanyBinding::GoogleClosed(_) | CompanyBinding::GoogleLegacy(_)) {
+            // These host-created mounts carry their own credential authority.
+            return if self.registered_for_spawn() { Ok(None) }
+                else { Err("host mount authority unavailable".into()) };
+        }
+        self.transport_lease().map(Some)
     }
 
     /// Bind proxy argv to the approved definition, not merely its server label.
@@ -912,7 +923,7 @@ mod tests {
                         let external = if transport == "tool_loop" {
                             std::fs::write(dir.join("agent.toml"), format!("{rules}\n[[mcp.external]]\nname='crm'\ncommand='fixture-mcp'\n")).unwrap();
                             let ext = crate::mcp_external::load_external_mcp_servers(&dir).remove(0);
-                            let fp = crate::company_tools_gate::external_fingerprint(&ext).unwrap();
+                            let fp = crate::company_tools_gate::external_fingerprint(home.path(), &ext).unwrap();
                             crate::company_tools_gate::fixtures::register(home.path(), "a1", "crm", &fp,
                                 company_tools::SourceKind::External, DefaultPolicy::Legacy);
                             Some(ext)

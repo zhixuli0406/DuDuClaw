@@ -1,6 +1,6 @@
 //! Installation-local authority, deliberately excluded from backup/import.
-//! The transport lease and registry writers share INTENT; RESOURCE serializes
-//! the monotonic initialization tombstone. Neither file is ever replaced.
+//! Readers briefly take INTENT exclusively; writers hold it shared while
+//! draining RESOURCE. EPOCH serializes the initialization tombstone separately.
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -11,15 +11,16 @@ const DIRECTORY: &str = ".company-tools-authority";
 
 pub struct RegistryLease {
     _lock: crate::owner_lock::OwnerLock,
+    _intent: Option<crate::owner_lock::OwnerLock>,
     _namespace: Arc<Namespace>,
 }
 
 fn namespace(home: &Path) -> Result<Arc<Namespace>, Unreadable> {
     let namespace = Arc::new(Namespace::open_named(home, DIRECTORY).map_err(unreadable)?);
     if namespace.epoch_created {
-        let file = namespace.file(RESOURCE).map_err(unreadable)?;
+        let file = namespace.file(EPOCH).map_err(unreadable)?;
         let _lock = crate::fs_lock::lock_handle_within(file, std::time::Duration::from_secs(2)).map_err(unreadable)?;
-        let mut epoch = namespace.file(EPOCH).map_err(unreadable)?;
+        let mut epoch = _lock.file();
         if epoch.metadata().map_err(unreadable)?.len() == 0 {
             epoch.write_all(b"0").map_err(unreadable)?;
             epoch.sync_all().map_err(unreadable)?;
@@ -33,26 +34,50 @@ fn namespace(home: &Path) -> Result<Arc<Namespace>, Unreadable> {
 /// on the async executor while a revocation needs that executor to finish.
 pub fn transport_lease(home: &Path) -> Result<RegistryLease, Unreadable> {
     let namespace = namespace(home)?;
-    let file = namespace.file(INTENT).map_err(unreadable)?;
+    let intent = namespace.file(INTENT).map_err(unreadable)?;
+    fs2::FileExt::try_lock_exclusive(&intent).map_err(unreadable)?;
+    let _intent = crate::owner_lock::OwnerLock::new(intent);
+    let file = namespace.file(RESOURCE).map_err(unreadable)?;
     fs2::FileExt::try_lock_shared(&file).map_err(unreadable)?;
-    Ok(RegistryLease { _lock: crate::owner_lock::OwnerLock::new(file), _namespace: namespace })
+    Ok(RegistryLease { _lock: crate::owner_lock::OwnerLock::new(file), _intent: None, _namespace: namespace })
 }
 
+/// Call from a blocking worker; revocation may wait for active transports.
 pub fn rebuild_lease(home: &Path) -> Result<RegistryLease, Unreadable> { write_lease(home) }
 
 pub(crate) fn write_lease(home: &Path) -> Result<RegistryLease, Unreadable> {
     let namespace = namespace(home)?;
-    let file = namespace.file(INTENT).map_err(unreadable)?;
-    // Fail closed on contention; callers can retry after the bounded startup.
-    fs2::FileExt::try_lock_exclusive(&file).map_err(unreadable)?;
-    Ok(RegistryLease { _lock: crate::owner_lock::OwnerLock::new(file), _namespace: namespace })
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(35);
+    let until = crate::fs_lock::current_lock_deadline().map_or(until, |old| old.min(until));
+    let intent = namespace.file(INTENT).map_err(unreadable)?;
+    wait_until(until, || fs2::FileExt::try_lock_shared(&intent))?;
+    let intent = crate::owner_lock::OwnerLock::new(intent);
+    // Shared writer intent allows every waiting writer to close admission.
+    // Readers cannot join while even one writer is waiting for old leases.
+    let file = namespace.file(RESOURCE).map_err(unreadable)?;
+    wait_until(until, || fs2::FileExt::try_lock_exclusive(&file))?;
+    Ok(RegistryLease { _lock: crate::owner_lock::OwnerLock::new(file), _intent: Some(intent), _namespace: namespace })
+}
+
+fn wait_until(until: std::time::Instant, mut attempt: impl FnMut() -> std::io::Result<()>) -> Result<(), Unreadable> {
+    loop {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                if std::time::Instant::now() >= until { return Err(unreadable("registry writer wait timed out")); }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(unreadable(e)),
+        }
+    }
 }
 
 fn generation(home: &Path, advance: bool) -> Result<u64, Unreadable> {
     let namespace = namespace(home)?;
-    let file = namespace.file(RESOURCE).map_err(unreadable)?;
+    let file = namespace.file(EPOCH).map_err(unreadable)?;
     let _lock = crate::fs_lock::lock_handle_within(file, std::time::Duration::from_secs(2)).map_err(unreadable)?;
-    let mut epoch = namespace.file(EPOCH).map_err(unreadable)?;
+    let mut epoch = _lock.file();
     let mut text = String::new();
     (&mut epoch).take(32).read_to_string(&mut text).map_err(unreadable)?;
     let value = if text.is_empty() && namespace.epoch_created { 0 }

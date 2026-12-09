@@ -12,12 +12,15 @@ pub(crate) fn install_to_agent(
     }
     let agent_dir = home.join("agents").join(agent);
     if !agent_dir.is_dir() { return Err("Employee not found".into()); }
-    let value = serde_json::to_value(def).map_err(|e| e.to_string())?;
-    let fp = crate::company_tools_gate::mcp_fingerprint(home, agent, server, &value,
-        &duduclaw_core::resolve_duduclaw_bin()).ok_or("Invalid installed MCP definition")?;
-    let remote = crate::remote_mcp::bridge_def::is_bridge_def(def);
+    let mut def = def.clone();
+    // The host selects the working directory, never the submitted definition.
+    def.cwd = Some(agent_dir.canonicalize().map_err(|e| e.to_string())?);
+    let remote = crate::remote_mcp::bridge_def::is_bridge_def(&def);
     let at = chrono::Utc::now().to_rfc3339();
-    add_server_to_config_transactional(&agent_dir, server, def, |write_config| {
+    add_server_to_config_transactional(&agent_dir, server, &def, |installed, write_config| {
+        let value = serde_json::to_value(installed).map_err(|e| e.to_string())?;
+        let fp = crate::company_tools_gate::mcp_fingerprint(home, agent, server, &value,
+            &duduclaw_core::resolve_duduclaw_bin()).ok_or("Invalid installed MCP definition")?;
         company_tools::store::write(home, |writer| {
             if let Some(source) = writer.source(server)? {
                 // Installing again must not silently re-enable a disabled source.
@@ -93,10 +96,47 @@ mod tests {
         home
     }
     fn definition() -> McpServerDef {
-        McpServerDef { command: "fixture-mcp".into(), args: vec![], env: Default::default() }
+        McpServerDef { cwd: None, command: "fixture-mcp".into(), args: vec![], env: Default::default() }
     }
     fn install(home: &Path, server: &str) -> Result<(), String> {
         install_to_agent(home, "alice", server, &definition(), "admin", Origin::Manual)
+    }
+
+    #[test]
+    fn install_common_commands_pins_cwd_and_approves_written_secret_refs() {
+        for (command, args) in [("npx", vec!["-y", "package"]),
+            ("python", vec!["-m", "module"]), ("node", vec!["server.js"])] {
+            let home = fixture();
+            let def = McpServerDef {
+                command: command.into(), args: args.iter().map(|s| s.to_string()).collect(),
+                env: [("API_KEY".into(), "literal-fixture-key".into())].into(),
+                cwd: Some(std::path::PathBuf::from("untrusted-request-cwd")),
+            };
+            install_to_agent(home.path(), "alice", "crm", &def, "admin", Origin::Manual).unwrap();
+            let installed = crate::company_tools_gate::current_mcp_definition(home.path(), "alice", "crm").unwrap();
+            let gate = crate::third_party_tools::ThirdPartyGate::new(home.path(), "alice", "crm", "proxy");
+            let lease = gate.transport_lease().unwrap();
+            assert_eq!(installed["command"], command);
+            assert_eq!(installed["args"], json!(args));
+            assert_eq!(installed["env"]["API_KEY"], "secret://mcp/crm/API_KEY");
+            let cwd = gate.upstream_cwd(command, &def.args, &installed["env"]).unwrap().unwrap();
+            assert_eq!(cwd, home.path().join("agents/alice").canonicalize().unwrap());
+            assert_eq!(installed["cwd"], json!(cwd));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let bin = home.path().join("fixture-bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                let executable = bin.join(command);
+                std::fs::write(&executable, "#!/bin/sh\npwd\n").unwrap();
+                std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let output = std::process::Command::new(command).args(&def.args)
+                    .env_clear().env("PATH", &bin).current_dir(&cwd).output().unwrap();
+                assert!(output.status.success());
+                assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), cwd.to_str().unwrap());
+            }
+            drop(lease);
+        }
     }
 
     #[test]

@@ -862,6 +862,10 @@ pub(crate) const AUTHORITY_BACKUP_EXCLUDES: &[&str] = &[
     ".[gG][oO][oO][gG][lL][eE]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
     "*/.[gG][oO][oO][gG][lL][eE]-[aA][uU][tT][hH][oO][rR][iI][tT][yY]",
     "*/.[gG][oO][oO][gG][lL][eE]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
+    ".[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY]",
+    ".[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
+    "*/.[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY]",
+    "*/.[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
 ];
 
 // Ignore Windows aliases too, even when this restore runs on Unix.
@@ -2117,7 +2121,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("source");
         let home = parent.join("home");
-        for name in [".google-authority", ".GOOGLE-AUTHORITY. ", ".google-authority:stream"] {
+        for name in [".google-authority", ".GOOGLE-AUTHORITY. ", ".google-authority:stream",
+            ".company-tools-authority", ".COMPANY-TOOLS-AUTHORITY. ", ".company-tools-authority:stream"] {
             std::fs::create_dir_all(home.join(name)).unwrap();
             std::fs::write(home.join(name).join("epoch"), b"old epoch").unwrap();
         }

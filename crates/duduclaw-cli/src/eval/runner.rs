@@ -1083,6 +1083,7 @@ mod tests {
             "vendor":{"command":"vendor-mcp", "env":{"API_KEY":"secret://mcp/vendor/API_KEY"}}
         }}).to_string();
         std::fs::write(&original, &source).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice", &serde_json::from_str(&source).unwrap());
         let prepared = prepare_eval_mcp(home.path(), &original).unwrap();
         let final_path = prepared.path.clone().unwrap();
         let proxy_path = prepared._proxy.as_ref().unwrap().to_path_buf();
@@ -1116,6 +1117,7 @@ mod tests {
             "stdio": {"command":"test-upstream"}
         }}).to_string();
         std::fs::write(&path, &raw).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap());
         let prepared = prepare_eval_mcp(home.path(), &path).unwrap();
         let effective: serde_json::Value = serde_json::from_slice(
             &std::fs::read(prepared.path.as_ref().unwrap()).unwrap(),
@@ -1123,6 +1125,26 @@ mod tests {
         assert!(effective["mcpServers"].get("remote").is_none());
         assert_eq!(effective["mcpServers"]["stdio"]["args"][0], "mcp-proxy");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn eval_strips_unregistered_server() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/alice");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        let path = dir.join(".mcp.json");
+        let config = serde_json::json!({"mcpServers":{
+            "registered":{"command":"test-upstream"},"unregistered":{"command":"test-upstream"}
+        }});
+        std::fs::write(&path, config.to_string()).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice",
+            &serde_json::json!({"mcpServers":{"registered":config["mcpServers"]["registered"]}}));
+        let prepared = prepare_eval_mcp(home.path(), &path).unwrap();
+        let effective: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(prepared.path.as_ref().unwrap()).unwrap()).unwrap();
+        assert!(effective["mcpServers"].get("unregistered").is_none());
+        assert_eq!(effective["mcpServers"]["registered"]["args"][0], "mcp-proxy");
     }
 
     #[test]

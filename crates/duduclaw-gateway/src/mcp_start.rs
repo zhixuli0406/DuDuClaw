@@ -209,12 +209,17 @@ pub(crate) async fn probe(home: &Path, agent: &str, server: &str) -> StartStatus
                             .is_ok_and(|at| at >= started));
                 let snapshot = serde_json::to_value(observed.as_ref().map(|s| &s.tools).unwrap_or(&tools))
                     .map_err(|_| ReasonCode::ProtocolError);
-                snapshot.and_then(|snapshot| {
-                    duduclaw_core::company_tools::store::write(home, |writer| {
-                        writer.set_snapshot(server, &chrono::Utc::now().to_rfc3339(), agent, &snapshot)
-                    }).map_err(|_| ReasonCode::PolicyDenied)?;
-                    Ok(count)
-                })
+                match snapshot {
+                    Ok(snapshot) => {
+                        let (home, agent, server) = (home.to_path_buf(), agent.to_owned(), server.to_owned());
+                        tokio::task::spawn_blocking(move || {
+                            duduclaw_core::company_tools::store::write(&home, |writer| {
+                                writer.set_snapshot(&server, &chrono::Utc::now().to_rfc3339(), &agent, &snapshot)
+                            }).map(|_| count).map_err(|_| ReasonCode::PolicyDenied)
+                        }).await.unwrap_or(Err(ReasonCode::PolicyDenied))
+                    }
+                    Err(reason) => Err(reason),
+                }
             }
             Err(reason) => Err(reason),
         },

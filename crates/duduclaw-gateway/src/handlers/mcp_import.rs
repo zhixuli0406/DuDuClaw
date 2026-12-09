@@ -133,6 +133,7 @@ impl MethodHandler {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or_default();
                                 let def = duduclaw_agent::mcp_template::McpServerDef {
+                                    cwd: None,
                                     command: "npx".into(),
                                     args: vec!["-y".into(), pkg_name.to_string()],
                                     env: std::collections::HashMap::new(),
