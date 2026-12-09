@@ -1,6 +1,9 @@
 use super::*;
 use std::{ffi::CString, fs::File, os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}, io::{AsRawFd, FromRawFd}, process::CommandExt}, path::Component};
 
+#[path = "cwd_mounts.rs"]
+mod mounts;
+
 #[derive(Debug)]
 pub(super) struct Directory {
     cwd: File,
@@ -73,7 +76,12 @@ fn owned_or_outside(cwd: &File, home: &File, owner: &File) -> io::Result<bool> {
         inside_owner |= id == owner_id;
         inside_home |= id == home_id;
         let parent = child(&directory, std::ffi::OsStr::new(".."))?;
-        if identity(&parent)? == id { return Ok(inside_owner || !inside_home); }
+        if identity(&parent)? == id {
+            if inside_owner { return Ok(true); }
+            if inside_home { return Ok(false); }
+            mounts::approve_outside(cwd)?;
+            return Ok(true);
+        }
         directory = parent;
     }
     Err(denied())
