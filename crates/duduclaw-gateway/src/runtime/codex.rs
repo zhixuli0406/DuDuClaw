@@ -1534,6 +1534,7 @@ pub(crate) use external_config::MCP_CONFIG_TEST_PATHS;
 
 #[path = "codex/owned_home.rs"]
 pub(crate) mod owned_home;
+use owned_home::prepare_owned_codex_home_with_auth;
 
 /// Each launch gets a private config root. Only the auth file is shared;
 /// native user, project and profile MCP configuration is never copied.
@@ -1565,35 +1566,6 @@ fn prepare_owned_codex_home(root: &std::path::Path) -> Result<std::path::PathBuf
     prepare_owned_codex_home_with_auth(root, host.as_deref())
 }
 
-fn prepare_owned_codex_home_with_auth(root: &std::path::Path, host: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
-    let owned = root.join("codex-home");
-    std::fs::create_dir(&owned).map_err(|e| format!("cannot create Codex config home: {e}"))?;
-    #[cfg(unix)] {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot secure Codex config home: {e}"))?;
-    }
-    if let Some(host) = host {
-        match std::fs::read(host.join("auth.json")) {
-            Ok(_) => {
-                // Codex 0.166 FileAuthStorage saves with OpenOptions::truncate,
-                // not rename. Sharing the file preserves OAuth refresh writes.
-                // https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/login/src/auth/storage.rs
-                let auth = std::fs::canonicalize(host.join("auth.json"))
-                    .map_err(|_| "cannot resolve Codex authentication store".to_string())?;
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&auth, owned.join("auth.json"))
-                    .map_err(|_| "cannot share Codex authentication store".to_string())?;
-                #[cfg(not(unix))]
-                std::fs::hard_link(&auth, owned.join("auth.json"))
-                    .map_err(|_| "cannot share Codex authentication store".to_string())?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("cannot read Codex authentication store".into()),
-        }
-    }
-    Ok(owned)
-}
 
 /// Restricted utility profile, verified against codex-cli 0.164.0 help and
 /// upstream 970111f6 config/features/tool registry. This is NOT tool-free:
