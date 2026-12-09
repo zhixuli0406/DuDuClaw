@@ -175,9 +175,9 @@ pub async fn refresh(home: &Path, only: Option<&str>) -> Result<AccountModelsCac
     let active: BTreeSet<_> = targets.iter().map(|t| t.id.clone()).collect();
     if only.is_none() { cache.accounts.retain(|id, _| active.contains(id)); }
     let previous = &cache.accounts;
-    let results: Vec<_> = stream::iter(targets.iter().map(|target| async move {
-        let result = discover(home, target, previous.get(&target.id)).await;
-        (target.id.clone(), result)
+    let results: Vec<_> = stream::iter(targets.into_iter().map(|target| async move {
+        let result = discover(home, &target, previous.get(&target.id)).await;
+        (target.id, result)
     })).buffer_unordered(4).collect().await;
     // An edit that happened in flight invalidates this snapshot, including an
     // opt-out or key replacement. Never publish a result for the old settings.
