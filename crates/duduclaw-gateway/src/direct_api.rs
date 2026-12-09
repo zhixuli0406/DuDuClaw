@@ -624,6 +624,9 @@ async fn provider_credential_with_host_lookup(
                 charge: Some((rotator, account.id)) }));
         }
     }
+    if rotator.budget_refused(provider).await {
+        return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
+    }
     if !rotator.allows_host_credentials() {
         return Err("no_usable_account: host credential fallback is disabled".into());
     }

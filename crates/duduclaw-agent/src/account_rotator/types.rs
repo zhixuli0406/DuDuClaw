@@ -353,6 +353,8 @@ pub enum UnavailableReason {
 /// survive future field additions.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct AccountStatus {
+    pub month_key: String,
+    pub budget_detail: Option<&'static str>,
     pub id: String,
     pub auth_method: String,
     /// LLM provider this account authenticates against ("anthropic", "openai",

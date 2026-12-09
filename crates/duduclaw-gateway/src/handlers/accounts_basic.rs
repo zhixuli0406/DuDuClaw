@@ -34,17 +34,11 @@ impl MethodHandler {
     pub(crate) async fn handle_budget_summary(&self) -> WsFrame {
         let rotator = self.cached_rotator().await;
         let accounts = rotator.status().await;
-        let total_budget: u64 = accounts.iter().map(|a| a.monthly_budget_cents).sum();
+        let total_budget: u64 = accounts.iter()
+            .filter(|a| a.auth_method == "apikey" && a.monthly_budget_cents != u64::MAX)
+            .fold(0u64, |total, a| total.saturating_add(a.monthly_budget_cents));
 
-        // Headline "spent" comes from CostTelemetry (persistent, real) rather
-        // than summing the rotator's in-memory per-account counters, which reset
-        // on restart / rebuild and stay 0 for OAuth-subscription accounts.
-        //
-        // CostTelemetry attributes cost per AGENT, not per ACCOUNT (API key), so
-        // there is no faithful per-account breakdown — `spent_this_month` on each
-        // account card stays the rotator's best-effort value, but the aggregate
-        // bar (the figure users actually read) is now correct.
-        let total_spent = self.telemetry_spent_cents_total().await;
+        let total_spent = accounts.iter().fold(0u64, |total, a| total.saturating_add(a.spent_this_month));
 
         // WP-A: use the same row shape as `accounts.list` (`account_status_to_json`)
         // instead of a second, narrower hand-rolled subset — the dashboard's
@@ -136,6 +130,7 @@ impl MethodHandler {
                 let config_table: toml::Table = config_content.parse().unwrap_or_default();
                 let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
                 let _ = rotator.load_from_config(&self.home_dir).await;
+                crate::cost_telemetry::seed_account_spend(&rotator, &self.home_dir).await;
                 std::sync::Arc::new(rotator)
             }
         }
@@ -143,15 +138,6 @@ impl MethodHandler {
 
     /// Real month-to-date spend in **cents** across all agents, sourced from
     /// `CostTelemetry` (the persistent SQLite ledger).
-    ///
-    /// The `AccountRotator`'s `spent_this_month` counter is in-memory only: it
-    /// resets to 0 on every gateway restart and every rotator rebuild — which
-    /// now happens on the next call after any `[[accounts]]` write
-    /// (invalidate-on-write, WP-8A) or, for a write this process has no
-    /// invalidate hook for, after the 30-minute backstop TTL — and stays 0
-    /// for OAuth-subscription accounts (which have no per-call cost).
-    /// CostTelemetry records every request's real token cost keyed by agent, so
-    /// it is the correct source for "how much was actually used this month".
     pub(crate) async fn telemetry_spent_cents_total(&self) -> u64 {
         let Some(telemetry) = crate::cost_telemetry::get_telemetry() else {
             return 0;

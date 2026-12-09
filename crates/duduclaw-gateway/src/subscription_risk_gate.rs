@@ -165,9 +165,7 @@ pub struct NewOauthAccount {
 }
 
 fn oauth_entries(table: &toml::Table) -> Vec<NewOauthAccount> {
-    table
-        .get("accounts")
-        .and_then(|v| v.as_array())
+    duduclaw_agent::account_rotator::account_entries(table)
         .map(|arr| {
             arr.iter()
                 .filter_map(|a| a.as_table())

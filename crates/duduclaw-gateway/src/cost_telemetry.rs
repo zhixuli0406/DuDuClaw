@@ -528,7 +528,48 @@ pub struct CostTelemetry {
         std::sync::Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
 }
 
+/// Read-only account spend aggregation. Stored costs are already US cents.
+fn month_spend(conn: &Connection, month: &duduclaw_agent::account_rotator::BudgetMonth)
+    -> Result<std::collections::HashMap<String, u64>, String> {
+    let mut statement = conn.prepare("SELECT account_id, SUM(cost_millicents), MIN(cost_millicents)
+        FROM token_usage WHERE billing = 'metered' AND account_id IS NOT NULL
+        AND julianday(created_at) >= julianday(?1) AND julianday(created_at) < julianday(?2)
+        GROUP BY account_id").map_err(|e| format!("read account spend: {e}"))?;
+    let rows = statement.query_map(params![month.start.to_rfc3339(), month.end.to_rfc3339()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+    }).map_err(|e| format!("read account spend: {e}"))?;
+    let mut spend = std::collections::HashMap::new();
+    for row in rows {
+        let (id, cents, minimum) = row.map_err(|e| format!("read account spend: {e}"))?;
+        if minimum < 0 { return Err("invalid negative account spend".into()); }
+        spend.insert(id, u64::try_from(cents).map_err(|_| "invalid account spend".to_string())?);
+    }
+    Ok(spend)
+}
+
+/// Wire every production rotator, including standalone discovery, to its own
+/// home's existing ledger. Never create an empty database to hide a read error.
+pub(crate) async fn seed_account_spend(rotator: &duduclaw_agent::account_rotator::AccountRotator, home: &Path) {
+    let path = home.join("cost_telemetry.db");
+    rotator.set_spend_reader(std::sync::Arc::new(move |month| {
+        let path = path.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                    .map_err(|e| format!("open account spend ledger: {e}"))?;
+                month_spend(&conn, &month)
+            }).await.map_err(|_| "account spend reader failed".to_string())?
+        })
+    })).await;
+}
+
 impl CostTelemetry {
+    pub async fn metered_spend_by_account(&self, month: &duduclaw_agent::account_rotator::BudgetMonth)
+        -> Result<std::collections::HashMap<String, u64>, String> {
+        month_spend(&*self.conn.lock().await, month)
+    }
+
     /// Open (or create) the telemetry database and initialize the schema.
     pub fn new(db_path: &Path) -> Result<Self, String> {
         let conn = Connection::open(db_path).map_err(|e| format!("open telemetry db: {e}"))?;
@@ -1704,15 +1745,17 @@ impl CostTelemetry {
         .map_err(|e| format!("dispatch_vs_direct_totals: {e}"))
     }
 
-    /// Clean up records older than `days` days.
+    /// Clean up old records, retaining at least 32 days of metered spend so
+    /// a 31-day calendar month (including timezone offsets) survives backfill.
     pub async fn cleanup_old_records(&self, days: u64) -> Result<u64, String> {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
         let conn = self.conn.lock().await;
 
         let deleted = conn
             .execute(
-                "DELETE FROM token_usage WHERE created_at < ?1",
-                params![cutoff],
+                "DELETE FROM token_usage WHERE created_at < ?1
+                 AND (billing != 'metered' OR julianday(created_at) < julianday(?2))",
+                params![cutoff, (chrono::Utc::now() - chrono::Duration::days(32)).to_rfc3339()],
             )
             .map_err(|e| format!("cleanup: {e}"))?;
 
@@ -3297,5 +3340,118 @@ mod tests {
                 .len(),
             2
         );
+    }
+}
+
+#[cfg(test)]
+mod month {
+    use super::*;
+    use duduclaw_agent::account_rotator::{account_log_id, AccountRotator, BudgetMonth, RotationStrategy};
+
+    fn december() -> BudgetMonth {
+        BudgetMonth::at("2026-12-10T00:00:00Z".parse().unwrap(), Some(chrono_tz::Asia::Taipei))
+    }
+
+    #[tokio::test]
+    async fn metered_spend_by_account_uses_calendar_bounds_and_cents() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        let id = account_log_id("alice@example.test");
+        {
+            let conn = telemetry.conn.lock().await;
+            for (time, billing, account, cents) in [
+                ("2026-11-30T15:59:59+00:00", "metered", Some(id.as_str()), 900),
+                ("2026-11-30T16:00:00+00:00", "metered", Some(id.as_str()), 120),
+                ("2026-12-20T00:00:00Z", "metered", Some(id.as_str()), 25),
+                ("2026-12-31T15:59:59+00:00", "metered", Some(id.as_str()), 7),
+                ("2026-12-31T16:00:00+00:00", "metered", Some(id.as_str()), 800),
+                ("2026-12-20T00:00:00Z", "subscription", Some(id.as_str()), 999),
+                ("2026-12-20T00:00:00Z", "unknown", Some(id.as_str()), 999),
+                ("2026-12-20T00:00:00Z", "metered", None, 999),
+            ] {
+                conn.execute("INSERT INTO token_usage (agent_id, request_type, created_at, account_id, billing, cost_millicents)
+                    VALUES ('worker', 'chat', ?1, ?2, ?3, ?4)", params![time, account, billing, cents]).unwrap();
+            }
+        }
+        let spend = telemetry.metered_spend_by_account(&december()).await.unwrap();
+        assert_eq!(spend.len(), 1);
+        assert_eq!(spend[&id], 152, "historical column contains cents, never divide by 1000");
+        assert_eq!(spend[&id], month_spend(&*telemetry.conn.lock().await, &december()).unwrap()[&id]);
+    }
+
+    async fn configured_rotator(home: &Path) -> AccountRotator {
+        let r = AccountRotator::new(RotationStrategy::Priority, 120);
+        let config: toml::Table = r#"
+            [account_loading]
+            inherit_host_credentials = false
+            [[accounts]]
+            id = "alice@example.test"
+            provider = "openai"
+            api_key = "test-key"
+            monthly_budget_cents = 100
+        "#.parse().unwrap();
+        r.load_from_config_table(home, &config).await.unwrap();
+        seed_account_spend(&r, home).await;
+        r
+    }
+
+    #[tokio::test]
+    async fn backfill_sets_spent_from_ledger_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        telemetry.conn.lock().await.execute("INSERT INTO token_usage
+            (agent_id, request_type, created_at, account_id, billing, cost_millicents)
+            VALUES ('worker', 'chat', ?1, ?2, 'metered', 123)",
+            params![chrono::Utc::now().to_rfc3339(), account_log_id("alice@example.test")]).unwrap();
+        let first = configured_rotator(dir.path()).await;
+        assert_eq!(first.status().await[0].spent_this_month, 123);
+        assert!(first.select_for_provider("openai").await.is_none());
+        drop(first);
+        let restarted = configured_rotator(dir.path()).await;
+        assert_eq!(restarted.status().await[0].spent_this_month, 123);
+        assert!(restarted.budget_refused("openai").await);
+    }
+
+    #[tokio::test]
+    async fn ledger_unreadable_makes_metered_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = configured_rotator(dir.path()).await;
+        assert!(!r.status().await[0].is_available);
+        assert!(r.status().await[0].budget_detail.is_some());
+        assert!(!dir.path().join("cost_telemetry.db").exists(), "reader must not manufacture an empty ledger");
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        r.refresh_month().await;
+        assert!(r.status().await[0].is_available);
+        telemetry.conn.lock().await.execute_batch("DROP TABLE token_usage;").unwrap();
+        let reloaded = configured_rotator(dir.path()).await;
+        assert!(!reloaded.status().await[0].is_available);
+    }
+
+    #[tokio::test]
+    async fn cleanup_retains_full_calendar_month_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        {
+            let conn = telemetry.conn.lock().await;
+            for (billing, days) in [("metered", 31), ("metered", 33), ("unknown", 31)] {
+                conn.execute("INSERT INTO token_usage (agent_id, request_type, created_at, billing, cost_millicents)
+                    VALUES ('worker', 'chat', ?1, ?2, 10)",
+                    params![(chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339(), billing]).unwrap();
+            }
+        }
+        assert_eq!(telemetry.cleanup_old_records(30).await.unwrap(), 2);
+        let remaining: i64 = telemetry.conn.lock().await.query_row(
+            "SELECT COUNT(*) FROM token_usage WHERE billing = 'metered'", [], |row| row.get(0)).unwrap();
+        assert_eq!(remaining, 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_spend_does_not_become_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        telemetry.conn.lock().await.execute("INSERT INTO token_usage
+            (agent_id, request_type, created_at, account_id, billing, cost_millicents)
+            VALUES ('worker', 'chat', ?1, 'id', 'metered', -1)", params![december().start.to_rfc3339()]).unwrap();
+        assert!(telemetry.metered_spend_by_account(&december()).await.is_err());
     }
 }

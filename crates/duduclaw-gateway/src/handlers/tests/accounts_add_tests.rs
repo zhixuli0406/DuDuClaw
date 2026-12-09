@@ -643,6 +643,8 @@ async fn accounts_add_rejects_unknown_type() {
 #[test]
 fn accounts_list_row_surfaces_provider() {
     let status = duduclaw_agent::account_rotator::AccountStatus {
+        month_key: String::new(),
+        budget_detail: None,
         id: "acct-gemini".to_string(),
         auth_method: "api_key".to_string(),
         provider: "gemini".to_string(),

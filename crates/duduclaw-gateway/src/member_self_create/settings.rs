@@ -49,7 +49,7 @@ impl Settings {
 
 fn valid_pool(table: &toml::Table, pool: &[String]) -> bool {
     if pool.is_empty() { return true; }
-    let Some(accounts) = table.get("accounts").and_then(toml::Value::as_array) else { return false; };
+    let Some(accounts) = duduclaw_agent::account_rotator::account_entries(table) else { return false; };
     let ids: Option<Vec<_>> = accounts.iter()
         .map(|account| account.get("id").and_then(toml::Value::as_str)).collect();
     let Some(ids) = ids else { return false; };

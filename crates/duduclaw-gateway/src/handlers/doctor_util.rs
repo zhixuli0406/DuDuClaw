@@ -66,8 +66,7 @@ pub async fn has_api_key_configured(home_dir: &Path) -> bool {
         return true;
     }
     // 3. Check accounts in config.toml
-    if let Some(accounts) = table.get("accounts")
-        && let Some(arr) = accounts.as_array()
+    if let Some(arr) = duduclaw_agent::account_rotator::account_entries(&table)
     {
         return !arr.is_empty();
     }

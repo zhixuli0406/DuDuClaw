@@ -154,10 +154,7 @@ impl MethodHandler {
         };
 
         // Ensure [[accounts]] array exists
-        let accounts = table
-            .entry("accounts")
-            .or_insert_with(|| toml::Value::Array(Vec::new()));
-        let arr = match accounts.as_array_mut() {
+        let arr = match duduclaw_agent::account_rotator::account_entries_mut(&mut table) {
             Some(a) => a,
             None => {
                 return WsFrame::error_response("", "Invalid 'accounts' section in config.toml");
@@ -324,7 +321,7 @@ impl MethodHandler {
         };
 
         // Find the target account in [[accounts]] array
-        let accounts = match table.get_mut("accounts").and_then(|v| v.as_array_mut()) {
+        let accounts = match duduclaw_agent::account_rotator::account_entries_mut(&mut table) {
             Some(arr) => arr,
             None => return WsFrame::error_response("", "No [[accounts]] section in config.toml"),
         };
@@ -394,7 +391,7 @@ impl MethodHandler {
             Err(e) => return WsFrame::error_response("", &e),
         };
 
-        let accounts = match table.get_mut("accounts").and_then(|v| v.as_array_mut()) {
+        let accounts = match duduclaw_agent::account_rotator::account_entries_mut(&mut table) {
             Some(arr) => arr,
             None => return WsFrame::error_response("", "No [[accounts]] section in config.toml"),
         };
@@ -484,9 +481,7 @@ impl MethodHandler {
             Ok(v) => v,
             Err(e) => return WsFrame::error_response("", &e),
         };
-        let Some(accounts) = table
-            .get_mut("accounts")
-            .and_then(toml::Value::as_array_mut)
+        let Some(accounts) = duduclaw_agent::account_rotator::account_entries_mut(&mut table)
         else {
             return WsFrame::error_response("", "No [[accounts]] section in config.toml");
         };

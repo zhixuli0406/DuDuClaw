@@ -971,7 +971,7 @@ async fn resolve_provider_config(
                 .cloned()
                 .and_then(|v| v.try_into().ok())
                 .unwrap_or_default();
-            if let Some(accounts) = table.get("accounts").and_then(|a| a.as_array()) {
+            if let Some(accounts) = duduclaw_agent::account_rotator::account_entries(&table) {
                 for acc in accounts {
                     let provider = acc.get("provider").and_then(|p| p.as_str()).unwrap_or("");
                     let base_url = acc.get("base_url").and_then(|u| u.as_str());

@@ -33,6 +33,7 @@ pub fn account_log_id(id: &str) -> String {
 
 // ── Types ───────────────────────────────────────────────────
 
+mod month;
 mod health;
 mod load;
 mod probe;
@@ -47,6 +48,7 @@ pub struct AccountRotator {
     inherit_host_credentials: AtomicBool,
     /// Digest of resolved credential material, published only after a successful load.
     loaded_credential_fingerprint: std::sync::RwLock<Option<[u8; 32]>>,
+    month: tokio::sync::Mutex<month::MonthState>,
     strategy: RotationStrategy,
     round_robin_index: Arc<RwLock<usize>>,
     cooldown_seconds: u64,
@@ -57,6 +59,7 @@ pub struct AccountRotator {
 }
 
 pub use load::{create_from_config, known_subscription_providers};
+pub use month::{account_entries, account_entries_mut, configured_timezone, BudgetMonth, SpendReader};
 pub use probe::CredentialReport;
 pub use types::{
     Account, AccountEnv, AccountStatus, AuthFailureKind, AuthMethod, CredentialState,
@@ -105,3 +108,6 @@ mod wp8a_secret_ref_consolidation_tests;
 mod wpa_load_from_config_provider_tests;
 #[cfg(test)]
 mod host_inheritance_tests;
+
+#[cfg(test)]
+mod month_tests;

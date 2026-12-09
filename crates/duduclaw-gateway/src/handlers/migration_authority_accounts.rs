@@ -83,7 +83,7 @@ pub(super) fn merge_account(home:&Path,table:&mut toml::Table,item:&Confirmation
     let encrypted=if encrypt {Some(crate::config_crypto::encrypt_value(secret,home).ok_or(Error::Storage)?)} else {None};
     let entry=super::super::accounts_util::build_account_entry(&input.id,"api_key",&input.provider,input.budget,input.priority as u64,
         secret,encrypted.as_deref());
-    let accounts=table.entry("accounts").or_insert_with(||toml::Value::Array(vec![])).as_array_mut().ok_or(Error::Invalid)?;
+    let accounts=duduclaw_agent::account_rotator::account_entries_mut(table).ok_or(Error::Invalid)?;
     let indexes:Vec<usize>=accounts.iter().enumerate().filter(|(_,a)|a.get("id").and_then(toml::Value::as_str)==Some(input.id.as_str())).map(|(i,_)|i).collect();
     if indexes.len()>1 {return Err(Error::Invalid);}
     if let Some(index)=indexes.first() {accounts[*index]=toml::Value::Table(entry.table);} else {accounts.push(toml::Value::Table(entry.table));}
@@ -98,7 +98,7 @@ pub(super) fn rotate_account_key(home:&Path,table:&mut toml::Table,item:&Confirm
     let encrypted=crate::config_crypto::encrypt_value(secret,home).ok_or(Error::Storage)?;
     let template=super::super::accounts_util::build_account_entry(&input.id,"api_key",&input.provider,
         input.budget,input.priority as u64,secret,Some(&encrypted));
-    let accounts=table.get_mut("accounts").and_then(toml::Value::as_array_mut).ok_or(Error::Invalid)?;
+    let accounts=duduclaw_agent::account_rotator::account_entries_mut(table).ok_or(Error::Invalid)?;
     let indexes:Vec<usize>=accounts.iter().enumerate().filter(|(_,a)|a.get("id").and_then(toml::Value::as_str)==Some(input.id.as_str())).map(|(i,_)|i).collect();
     if indexes.len()!=1 {return Err(Error::Stale);}
     let account=accounts[indexes[0]].as_table_mut().ok_or(Error::Invalid)?;
@@ -108,8 +108,8 @@ pub(super) fn rotate_account_key(home:&Path,table:&mut toml::Table,item:&Confirm
     Ok(())
 }
 pub(super) fn find_account(table:&toml::Table,id:&str)->Result<Option<toml::Table>> {
-    let Some(accounts)=table.get("accounts") else {return Ok(None);};
-    let accounts=accounts.as_array().ok_or(Error::Invalid)?;
+    if !table.contains_key("accounts") {return Ok(None);}
+    let accounts=duduclaw_agent::account_rotator::account_entries(table).ok_or(Error::Invalid)?;
     let matches:Vec<_>=accounts.iter().filter(|a|a.get("id").and_then(toml::Value::as_str)==Some(id)).collect();
     if matches.len()>1 {return Err(Error::Invalid);}
     matches.first().map(|a|a.as_table().cloned().ok_or(Error::Invalid)).transpose()
@@ -124,9 +124,9 @@ pub(super) fn read_account_secret(account:&toml::Table,home:&Path)->Result<Secre
 fn safe_loader_inputs(table:&toml::Table)->Result<()> {
     if config_commit::toml_at(table,"account_loading.inherit_host_credentials").and_then(toml::Value::as_bool)!=Some(false)
         || table.contains_key("api") {return Err(Error::Denied);}
-    if let Some(accounts)=table.get("accounts") {
+    if table.contains_key("accounts") {
         let mut ids=std::collections::HashSet::new();
-        for account in accounts.as_array().ok_or(Error::Invalid)? {
+        for account in duduclaw_agent::account_rotator::account_entries(table).ok_or(Error::Invalid)? {
             let account=account.as_table().ok_or(Error::Invalid)?;
             if string(account,"type")?!="api_key" || !ids.insert(string(account,"id")?) {return Err(Error::Denied);}
             if !duduclaw_core::provider_env::KNOWN_PROVIDER_IDS.contains(&string(account,"provider")?) {return Err(Error::Denied);}

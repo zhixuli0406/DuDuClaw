@@ -2477,6 +2477,11 @@ async fn resolve_provider_key(
             .map(|env| (env.id, env.raw_key)),
         None => None,
     };
+    if let Some(r) = rotator {
+        if r.budget_refused(provider).await {
+            return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
+        }
+    }
     let env_key = duduclaw_llm::resolve_env_key(provider);
     choose_key_source(rotator_pick, env_key).ok_or_else(|| {
         format!(
@@ -2790,6 +2795,11 @@ async fn try_direct_api(
         .await;
     }
 
+    if let Some(r) = rotator {
+        if r.budget_refused("anthropic").await {
+            return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
+        }
+    }
     let mut selected_api_account = None;
     let mut api_key = get_api_key(home_dir).await;
     if api_key.is_empty() {
@@ -3587,6 +3597,13 @@ async fn get_rotator_from_cache(
         .map_err(|_| "invalid account configuration".to_owned())?;
     let config_table: toml::Table = config_content.parse()
         .map_err(|_| "invalid account configuration".to_owned())?;
+    if let Err(error) = duduclaw_agent::account_rotator::configured_timezone(&config_table) {
+        tracing::error!(%error, "Account timezone rejected; keeping previous configuration");
+        if let Some(cached) = cache.read().await.as_ref().filter(|cached| cached.home == home_dir) {
+            return Ok(cached.rotator.clone());
+        }
+        return Err(error);
+    }
     // Ordinary configuration edits still refresh selection strategy/budgets,
     // but only the separate credential digest releases persisted backoff.
     use sha2::Digest;
@@ -3636,6 +3653,7 @@ async fn get_rotator_from_cache(
     // Rebuild
     let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
     rotator.load_from_config_table(home_dir, &config_table).await?;
+    crate::cost_telemetry::seed_account_spend(&rotator, home_dir).await;
     let resolved = rotator.credential_fingerprint().ok_or("credential material unavailable")?;
     // Policy comes from the validated snapshot above, never a second config read.
     // Credential files are still resolved during loading; do not publish under

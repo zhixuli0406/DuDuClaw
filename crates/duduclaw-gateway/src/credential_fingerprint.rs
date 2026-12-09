@@ -94,7 +94,7 @@ fn fingerprint_with_host(home: &Path, host: Option<&Path>, ambient: Option<&Path
     let mut dirs = std::collections::BTreeSet::new();
     if let Some(host) = host { dirs.insert(host.join(".claude")); }
     if let Some(ambient) = ambient { dirs.insert(ambient.to_owned()); }
-    if let Some(accounts) = config.get("accounts").and_then(|v| v.as_array()) {
+    if let Some(accounts) = duduclaw_agent::account_rotator::account_entries(&config) {
         let mut selected = Vec::new();
         for account in accounts {
             let table = account.as_table().ok_or("invalid account configuration")?;
