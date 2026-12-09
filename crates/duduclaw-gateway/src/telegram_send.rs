@@ -109,7 +109,12 @@ fn closing(stack: &[String]) -> String {
         format!("</{name}>")
     }).collect()
 }
+#[cfg(test)]
 fn chunks(text: &str, format: Format, prefix: Option<&str>) -> Vec<Chunk> {
+    chunks_with_style(text, format, prefix, crate::markdown_render::TableStyle::List)
+}
+
+fn chunks_with_style(text: &str, format: Format, prefix: Option<&str>, style: crate::markdown_render::TableStyle) -> Vec<Chunk> {
     match format {
         Format::Plain => plain_chunks(&format!("{}{text}", prefix.unwrap_or(""))),
         Format::LegacyMarkdown => {
@@ -155,7 +160,7 @@ fn chunks(text: &str, format: Format, prefix: Option<&str>) -> Vec<Chunk> {
             result
         }
         Format::MarkdownHtml => {
-            let html = format!("{}{}", crate::markdown_render::escape_html(prefix.unwrap_or("")), crate::markdown_render::to_telegram_html(text));
+            let html = format!("{}{}", crate::markdown_render::escape_html(prefix.unwrap_or("")), crate::markdown_render::to_telegram_html_with(text, style));
             let tokens = html_tokens(&html);
             let plain_tokens = plain_tokens(&tokens);
             let plain: String = plain_tokens.iter().map(|s| s.as_ref()).collect();
@@ -223,6 +228,12 @@ pub(crate) async fn track_delivered<T>(future: impl std::future::Future<Output =
     }).await
 }
 
+pub(crate) fn record_accepted(text: &str, options: &Options<'_>) {
+    if options.kind != "cron_notice" {
+        let _ = DELIVERED.try_with(|accepted| accepted.borrow_mut().push_str(text));
+    }
+}
+
 pub(crate) fn delivery_notice(language: Option<&str>, incomplete: bool) -> &'static str {
     let primary = language.unwrap_or("zh-TW").split(['-', '_']).next().unwrap_or("zh").to_ascii_lowercase();
     match (primary.as_str(), incomplete) {
@@ -258,11 +269,7 @@ async fn post(client: &reqwest::Client, api_base: &str, chat_id: &str, text: &st
         } else { "Telegram request timeout" }))??;
         if (200..300).contains(&status) && data["ok"] == true {
             if let Some(count) = accepted_chunks { *count += 1; }
-            if options.kind != "cron_notice" {
-                if let Some(text) = accepted_text {
-                    let _ = DELIVERED.try_with(|accepted| accepted.borrow_mut().push_str(text));
-                }
-            }
+            if let Some(text) = accepted_text { record_accepted(text, options); }
             let id = data["result"]["message_id"].as_i64().map(|v| v.to_string());
             let text = data["result"]["text"].as_str().unwrap_or(if mode.is_none() { text } else { "[文字回覆]" });
             crate::channel_reply::group_buffer::delivered(text, id.as_deref()).await;
@@ -303,7 +310,17 @@ async fn send_until(client: &reqwest::Client, api_base: &str, chat_id: &str,
     let mut language = None;
     let delivery = async {
         language = crate::prompt_identity::read_default_language(options.home).await;
-        let mut chunks = chunks(bounded, format, bounded_prefix.as_deref());
+        let style = if matches!(format, Format::MarkdownHtml) {
+            crate::telegram_table_format::read(options.home)
+        } else { crate::markdown_render::TableStyle::List };
+        // Rich limits apply to the whole source, before ordinary HTML byte/chunk caps.
+        if matches!(format, Format::MarkdownHtml) && style == crate::markdown_render::TableStyle::Rich
+            && !prefix_truncated
+            && crate::telegram_rich::try_send(client, api_base, chat_id, text, &options, deadline).await {
+            delivered = 1;
+            return Ok(());
+        }
+        let mut chunks = chunks_with_style(bounded, format, bounded_prefix.as_deref(), style);
         if truncated || chunks.len() > crate::channel_format::limits::DELIVERY_CHUNKS {
             chunks.truncate(crate::channel_format::limits::DELIVERY_CHUNKS - 1);
             let notice = delivery_notice(language.as_deref(), false).to_owned();

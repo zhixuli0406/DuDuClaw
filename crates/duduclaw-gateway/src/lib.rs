@@ -587,6 +587,7 @@ pub mod task_spec;
 mod chat_link_intercept;
 pub mod telegram;
 mod telegram_send;
+mod telegram_rich;
 pub mod telegram_table_format;
 pub mod tts;
 pub mod tts_kokoro;

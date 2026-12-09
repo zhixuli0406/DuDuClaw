@@ -3635,11 +3635,6 @@ async fn edit_progress_message(
         .await;
 }
 
-/// Source-markdown chunk budget for HTML-rendered replies. HTML escaping
-/// and tags inflate the text, so chunk well under Telegram's 4096-char
-/// post-parse limit.
-const TG_MARKDOWN_CHUNK: usize = 3400;
-
 /// The inline keyboard to attach to an outgoing reply: the P1 goal-intent
 /// confirmation buttons when `reply` is the specific turn that just
 /// appended the confirmation menu (`goal_intent::reply_has_confirmation_
@@ -3667,14 +3662,9 @@ fn conversation_markup(home_dir: &std::path::Path, session_id: &str, reply: &str
     markup
 }
 
-/// Send an AI reply: markdown → Telegram HTML (tables → <pre>, code fences
-/// → <pre><code>, headings → bold). Each chunk falls back to plain text if
-/// Telegram rejects the HTML entities. `home_dir` is used only to record a
-/// `channel_failures.jsonl` line when BOTH the HTML and plain-text attempts
-/// for a chunk fail — previously that second failure was silently dropped
-/// (the caller had no idea the message never arrived).
+/// Deliver final Markdown replies through the shared table-aware sender.
 #[allow(clippy::too_many_arguments)]
-async fn send_reply_markdown(
+pub(crate) async fn send_reply_markdown(
     client: &reqwest::Client,
     api_base: &str,
     chat_id: i64,
@@ -3685,121 +3675,14 @@ async fn send_reply_markdown(
     home_dir: &Path,
     guarded: Option<&crate::channel_reply::GuardedReply>,
 ) -> bool {
-    let mut delivered = true;
-    let chunks = channel_format::split_text(markdown, TG_MARKDOWN_CHUNK);
-    let last = chunks.len().saturating_sub(1);
-    for (i, chunk) in chunks.iter().enumerate() {
-        if crate::channel_reply::guard_lost(guarded).await {
-            return false;
-        }
-        let html = crate::markdown_render::to_telegram_html(chunk);
-        let reply_params = if i == 0 {
-            reply_to_message_id.map(|mid| json!({ "message_id": mid }))
-        } else {
-            None
-        };
-        let markup = if i == last {
-            reply_markup.clone()
-        } else {
-            None
-        };
-
-        // Oversized after rendering (pathological escaping) → plain chunk.
-        if html.chars().count() > channel_format::limits::TELEGRAM_MESSAGE {
-            let ok = send_message_once(
-                client,
-                api_base,
-                chat_id,
-                chunk,
-                None,
-                message_thread_id,
-                reply_params,
-                markup,
-            )
-            .await;
-            if !ok {
-                delivered = false;
-                record_send_failure(home_dir, chat_id, i, chunks.len(), "oversized_plain_chunk");
-            }
-            continue;
-        }
-
-        let ok = send_message_once(
-            client,
-            api_base,
-            chat_id,
-            &html,
-            Some("HTML"),
-            message_thread_id,
-            reply_params.clone(),
-            markup.clone(),
-        )
-        .await;
-        if !ok {
-            if crate::channel_reply::guard_lost(guarded).await {
-                return false;
-            }
-            // HTML parse rejected — resend the raw chunk as plain text so
-            // the reply is never silently dropped.
-            warn!("Telegram: HTML parse failed — falling back to plain text");
-            let plain_ok = send_message_once(
-                client,
-                api_base,
-                chat_id,
-                chunk,
-                None,
-                message_thread_id,
-                None,
-                markup,
-            )
-            .await;
-            if !plain_ok {
-                delivered = false;
-                // Both attempts failed — this chunk (and everything after
-                // it, since the loop keeps going for the remaining chunks)
-                // never reached the user. Previously this branch discarded
-                // the second `send_message_once` result entirely.
-                warn!(
-                    chat_id,
-                    chunk = i + 1,
-                    total = chunks.len(),
-                    "Telegram send failed (both HTML and plain)"
-                );
-                record_send_failure(
-                    home_dir,
-                    chat_id,
-                    i,
-                    chunks.len(),
-                    "html_and_plain_both_failed",
-                );
-            }
-        }
-    }
-    delivered
-}
-
-/// Record a `channel_failures.jsonl` line for a Telegram send that failed
-/// after exhausting its fallback attempts. Best-effort — a write failure is
-/// only logged, never propagated (this is telemetry, not control flow).
-fn record_send_failure(
-    home_dir: &Path,
-    chat_id: i64,
-    chunk_index: usize,
-    total_chunks: usize,
-    reason: &str,
-) {
-    let rec = serde_json::json!({
-        "event": "telegram_send_failed",
-        "channel": "telegram",
-        "chat_id": chat_id,
-        "chunk": chunk_index + 1,
-        "total_chunks": total_chunks,
-        "reason": reason,
-        "timestamp": chrono::Utc::now().to_rfc3339(),
-    });
-    if let Err(e) = crate::trajectory_guard::append_anomaly(home_dir, &rec) {
-        warn!(error = %e, "telegram: 寫入 channel_failures.jsonl 失敗");
-    }
+    let reference = reply_to_message_id.unwrap_or(chat_id).to_string();
+    let mut options = crate::telegram_send::Options::new(home_dir, "reply", &reference);
+    options.thread = message_thread_id;
+    options.reply_to = reply_to_message_id;
+    options.markup = reply_markup;
+    options.guarded = guarded;
+    crate::telegram_send::send(client, api_base, &chat_id.to_string(), markdown,
+        crate::telegram_send::Format::MarkdownHtml, options).await.is_ok()
 }
 
 /// Max attempts (initial + retries) for a rate-limited / 5xx `sendMessage`.
