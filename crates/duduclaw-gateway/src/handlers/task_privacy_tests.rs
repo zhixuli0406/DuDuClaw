@@ -599,7 +599,7 @@ async fn machine_preset_revokes_old_owner_reads_without_deleting_bindings() {
     assert!(crate::history_privacy::mode(&f.home, &history, "sales").is_ok());
     duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
     duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
-        "system-operator", "test", "test").unwrap();
+        "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
     assert!(denied(&read().await));
     assert!(denied(&f.handler.handle("chat.sessions.list", json!({"agent_id":"sales"}), &connection).await));
     assert!(ok(&f.handler.handle("chat.sessions.list", json!({"agent_id":"ordinary"}), &connection).await));
@@ -692,7 +692,7 @@ async fn rm173_scoped_contexts_cannot_restore_beyond_what_they_can_list() {
     f.db.bind_agent(&f.alice.user_id, "sales", AccessLevel::Owner).unwrap();
     duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
     duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
-        "system-operator", "test", "test").unwrap();
+        "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
     let owner = f.db.live_user_context(&f.alice.user_id).unwrap().unwrap();
     for ctx in [connection.clone(), owner] {
         assert!(!list(ctx.clone()).await);
@@ -717,7 +717,7 @@ async fn machine_preset_removes_manager_monitoring_grants() {
     assert!(super::team_visibility::may_monitor(&manager, "sales"));
     duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
     duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
-        "system-operator", "test", "test").unwrap();
+        "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
     let live = crate::machine_employee::without_restricted_access(&f.home, manager.clone());
     assert!(!super::team_visibility::may_monitor(&live, "sales"));
     assert!(manager.team_access.contains_key("sales"));

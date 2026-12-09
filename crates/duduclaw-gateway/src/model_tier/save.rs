@@ -1,6 +1,7 @@
 //! Save-time policy over the final artifact, shared by dashboard and MCP writers.
 //! The actor is deliberately absent: even an Admin must honor member Owners.
 use std::{collections::BTreeMap, path::Path};
+pub mod bindings;
 use super::{TierPermit, TierRefusal, TierSite};
 use duduclaw_core::types::{Role, RuntimeType};
 
@@ -16,7 +17,8 @@ impl SaveRefusal {
         let mut value = serde_json::json!({"code": self.refusal.code(), "field": self.field,
             "tier_refusal": self.encode(), "message": self.message("zh-TW"), "messages": {
                 "zh-TW": self.message("zh-TW"), "en": self.message("en"), "ja-JP": self.message("ja-JP") }});
-        if let TierRefusal::Exceeded { cap, level } = &self.refusal {
+        if let TierRefusal::Exceeded { cap, level } = &self.refusal
+            && super::disclosure::may_disclose(cap) {
             value["cap"] = serde_json::json!(cap);
             value["level"] = serde_json::json!(level);
         }
@@ -24,6 +26,10 @@ impl SaveRefusal {
         value
     }
     fn message(&self, language: &str) -> String {
+        if matches!(&self.refusal, TierRefusal::ExceededRedacted)
+            || matches!(&self.refusal, TierRefusal::Exceeded { cap, .. } if !super::disclosure::may_disclose(cap)) {
+            return self.refusal.user_text(Some(language));
+        }
         match (&self.refusal, language) {
             (TierRefusal::Exceeded { cap, level }, "en") => format!("Cannot save: this model exceeds the owner's permitted tier (limit: {}; model: {}). Choose an allowed model or ask an administrator to raise the owner's limit first.", cap.label, level.label),
             (TierRefusal::Exceeded { cap, level }, "ja-JP") => format!("保存できません。このモデルは所有者の利用可能な等級を超えています（上限：{}、モデル：{}）。範囲内のモデルを選ぶか、管理者に所有者の上限変更を依頼してください。", cap.label, level.label),
@@ -55,6 +61,13 @@ impl SavePermit {
         }
         Ok(())
     }
+}
+
+/// Typed publication boundary. Callers retain the checked artifact and its
+/// file lock until this callback returns; a stale permit cannot publish it.
+pub(crate) fn publish<T>(permit: &SavePermit, publication: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    permit.revalidate().map_err(|error| error.encode())?;
+    publication()
 }
 
 /// Same gate core as dispatch, retaining the incarnation and generation until commit.
@@ -216,8 +229,13 @@ fn changed_models(home: &Path, before: &str, after: &str) -> Result<Vec<(String,
 }
 
 fn effective_text(home: &Path, agent: &str, text: &str) -> Result<String, SaveRefusal> {
-    let table: toml::Table = text.parse().map_err(|_| malformed("agent.toml"))?;
     let bindings = duduclaw_core::preset::load_bindings_checked(home).map_err(|_| malformed("preset"))?;
+    effective_text_with_bindings(home, agent, text, &bindings)
+}
+
+fn effective_text_with_bindings(home: &Path, agent: &str, text: &str,
+    bindings: &duduclaw_core::preset::PresetBindingStore) -> Result<String, SaveRefusal> {
+    let table: toml::Table = text.parse().map_err(|_| malformed("agent.toml"))?;
     let (table, resolution) = duduclaw_core::preset::resolve_for_agent_with_bindings(home, agent, &table, &bindings);
     if matches!(resolution, duduclaw_core::preset::PresetResolution::Unresolved { .. }) {
         return Err(malformed("preset"));

@@ -135,13 +135,13 @@ fn missing_prospective_owner_refuses_creation() {
 }
 
 #[test]
-fn refusal_has_closed_code_field_cap_and_three_languages() {
+fn refusal_has_closed_code_field_and_three_languages_without_audience() {
     let f = Fixture::new();
     let error = check_save(f.path(), "worker", &[("model.preferred", "expensive")]).err().unwrap();
     let payload = error.payload();
     assert_eq!(payload["code"], "model_tier_exceeded");
     assert_eq!(payload["field"], "model.preferred");
-    assert_eq!(payload["cap"]["id"], "basic");
+    assert!(payload.get("cap").is_none());
     for language in ["zh-TW", "en", "ja-JP"] {
         assert!(!payload["messages"][language].as_str().unwrap().is_empty());
     }
@@ -166,7 +166,7 @@ fn clearing_override_checks_the_model_exposed_by_the_preset() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("preset.toml"), "[preset]\nversion='1'\n[model]\npreferred='expensive'\n").unwrap();
     duduclaw_core::preset::bind(f.path(), "worker", &f.path().join("agents/worker"),
-        "tier-test", "test", "fixture").unwrap();
+        "tier-test", "test", "fixture", |_, _| Ok(|| Ok(()))).unwrap();
     let mut after: toml::Table = before.parse().unwrap();
     after["model"].as_table_mut().unwrap().remove("preferred");
     let error = refusal(write(&f, "admin", "raw_editor", &toml::to_string(&after).unwrap()));
@@ -269,9 +269,152 @@ fn allowed_preset_does_not_check_an_unused_raw_default() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("preset.toml"), "[preset]\nversion='1'\n[model]\npreferred='cheap'\n").unwrap();
     duduclaw_core::preset::bind(f.path(), "worker", &f.path().join("agents/worker"),
-        "tier-test", "test", "fixture").unwrap();
+        "tier-test", "test", "fixture", |_, _| Ok(|| Ok(()))).unwrap();
     let before = current(&f);
     let mut after: toml::Table = before.parse().unwrap();
     after["model"].as_table_mut().unwrap().remove("preferred");
     check_text(f.path(), "worker", &before, &toml::to_string(&after).unwrap()).unwrap().revalidate().unwrap();
+}
+
+fn binding_fixture(f: &Fixture, model: &str) -> std::path::PathBuf {
+    let dir = duduclaw_core::preset::preset_dir(f.path(), "tier-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("preset.toml"), format!("[preset]\nversion='1'\n[model]\npreferred='{model}'\n")).unwrap();
+    let mut table: toml::Table = current(f).parse().unwrap();
+    table["model"].as_table_mut().unwrap().remove("preferred");
+    std::fs::write(f.path().join("agents/worker/agent.toml"), toml::to_string(&table).unwrap()).unwrap();
+    f.path().join("agents/worker")
+}
+
+#[test]
+fn binding_over_ceiling_preset_is_refused_without_publication() {
+    let f = Fixture::new();
+    let dir = binding_fixture(&f, "expensive");
+    let path = duduclaw_core::preset::bindings_path(f.path());
+    let result = duduclaw_core::preset::bind(f.path(), "worker", &dir, "tier-test", "admin", "test",
+        |before, after| bindings::check(f.path(), before, after));
+    assert!(result.unwrap_err().to_string().contains("ExceededRedacted"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn unbind_exposing_over_ceiling_default_is_refused() {
+    let f = Fixture::new();
+    let dir = binding_fixture(&f, "cheap");
+    // Without a preset, the underlying Claude default is above the member's
+    // ceiling. Explicit per-agent values override presets, so the removed
+    // binding must be tested with the actual default that resolution exposes.
+    let default = crate::runtime_config::default_preferred_model(RuntimeType::Claude).unwrap();
+    let path = f.path().join("config.toml");
+    let mut config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    config["model_tiers"]["assign"].as_table_mut().unwrap().insert(default, "advanced".into());
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    duduclaw_core::preset::bind(f.path(), "worker", &dir, "tier-test", "admin", "test",
+        |before, after| bindings::check(f.path(), before, after)).unwrap();
+    let path = duduclaw_core::preset::bindings_path(f.path());
+    let before = std::fs::read_to_string(&path).unwrap();
+    let error = duduclaw_core::preset::unbind(f.path(), "worker", "admin", "test",
+        |before, after| bindings::check(f.path(), before, after)).unwrap_err();
+    assert_eq!(SaveRefusal::decode(&error.to_string()).unwrap().refusal.code(), "model_tier_exceeded");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+}
+
+#[test]
+fn preset_binding_and_unbinding_within_ceiling_succeed() {
+    let f = Fixture::new();
+    let dir = binding_fixture(&f, "cheap");
+    let default = crate::runtime_config::default_preferred_model(RuntimeType::Claude).unwrap();
+    let path = f.path().join("config.toml");
+    let mut config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    config["model_tiers"]["assign"].as_table_mut().unwrap().insert(default, "basic".into());
+    std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    duduclaw_core::preset::bind(f.path(), "worker", &dir, "tier-test", "admin", "test",
+        |before, after| bindings::check(f.path(), before, after)).unwrap();
+    assert!(duduclaw_core::preset::load_bindings_checked(f.path()).unwrap().get("worker").is_some());
+    duduclaw_core::preset::unbind(f.path(), "worker", "admin", "test",
+        |before, after| bindings::check(f.path(), before, after)).unwrap();
+    assert!(duduclaw_core::preset::load_bindings_checked(f.path()).unwrap().get("worker").is_none());
+}
+
+#[test]
+fn corrupt_binding_store_is_not_rebuilt_or_published() {
+    let f = Fixture::new();
+    let dir = binding_fixture(&f, "cheap");
+    let path = duduclaw_core::preset::bindings_path(f.path());
+    std::fs::write(&path, "broken = [").unwrap();
+    assert!(duduclaw_core::preset::bind(f.path(), "worker", &dir, "tier-test", "admin", "test",
+        |before, after| bindings::check(f.path(), before, after)).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "broken = [");
+}
+
+#[test]
+fn generic_config_commit_cannot_publish_preset_bindings() {
+    let f = Fixture::new();
+    let path = duduclaw_core::preset::bindings_path(f.path());
+    assert!(crate::handlers::config_commit::commit_text_locked(&path,
+        &crate::handlers::config_commit::content_hash(""), "schema = 1\n").is_err());
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn refusal_details_are_limited_to_admin_or_the_limiting_member() {
+    use duduclaw_auth::{UserContext, UserDb, UserRole, AccessLevel, model_tier_caps::CapScope};
+    let f = Fixture::new();
+    let db = UserDb::new(&f.path().join("users.db")).unwrap();
+    let other = db.create_user("other-owner@test.invalid", "Other", "password123", UserRole::Employee).unwrap();
+    db.bind_agent(&other.id, "worker", AccessLevel::Owner).unwrap();
+    db.set_model_tier_cap(&UserContext::admin_fallback(), CapScope::User, &other.id, "advanced", || Ok(())).unwrap();
+    let other = db.live_user_context(&other.id).unwrap().unwrap();
+    let own = db.live_user_context("member").unwrap().unwrap();
+    let viewer = db.create_user("tier-viewer@test.invalid", "Viewer", "password123", UserRole::Employee).unwrap();
+    db.bind_agent(&viewer.id, "worker", AccessLevel::Viewer).unwrap();
+    db.set_model_tier_cap(&UserContext::admin_fallback(), CapScope::User, &viewer.id, "basic", || Ok(())).unwrap();
+    let viewer = db.live_user_context(&viewer.id).unwrap().unwrap();
+    let error = check_save(f.path(), "worker", &[("model.preferred", "expensive")]).err().unwrap();
+    for caller in [None, Some(&other), Some(&viewer)] {
+        let check = async {
+            let payload = error.payload();
+            assert!(payload.get("cap").is_none());
+            assert!(payload.get("level").is_none());
+            for value in [serde_json::to_string(&payload).unwrap(), error.encode(), error.refusal.to_string(),
+                serde_json::to_string(&error).unwrap()] {
+                for secret in ["basic", "advanced", "基本", "進階"] { assert!(!value.contains(secret), "{value}"); }
+            }
+        };
+        if let Some(caller) = caller { super::super::disclosure::scope(f.path(), caller, Some("worker"), check).await; }
+        else { check.await; }
+    }
+    for caller in [own, UserContext::admin_fallback()] {
+        super::super::disclosure::scope(f.path(), &caller, Some("worker"), async {
+            let payload = error.payload();
+            assert_eq!(payload["cap"]["id"], "basic");
+            assert_eq!(payload["level"]["id"], "advanced");
+            assert!(error.refusal.user_text(Some("en")).contains("limit:"));
+        }).await;
+    }
+}
+
+#[test]
+fn stale_save_permit_cannot_enter_publication_callback() {
+    let f = Fixture::new();
+    let permit = check_save(f.path(), "worker", &[("model.preferred", "cheap")]).unwrap();
+    let db = duduclaw_auth::UserDb::new(&f.path().join("users.db")).unwrap();
+    db.clear_model_tier_cap(&duduclaw_auth::UserContext::admin_fallback(),
+        duduclaw_auth::model_tier_caps::CapScope::User, "member").unwrap();
+    let mut published = false;
+    assert!(publish(&permit, || { published = true; Ok(()) }).is_err());
+    assert!(!published);
+}
+
+#[tokio::test]
+async fn refusal_audience_survives_blocking_save_worker() {
+    let f = Fixture::new();
+    let home = f.path().to_owned();
+    super::super::disclosure::scope(f.path(), &duduclaw_auth::UserContext::admin_fallback(), Some("worker"), async {
+        let encoded = super::super::disclosure::spawn_blocking(move || {
+            check_save(&home, "worker", &[("model.preferred", "expensive")]).err().unwrap().encode()
+        }).await.unwrap();
+        let payload = SaveRefusal::decode(&encoded).unwrap().payload();
+        assert_eq!(payload["cap"]["id"], "basic");
+    }).await;
 }

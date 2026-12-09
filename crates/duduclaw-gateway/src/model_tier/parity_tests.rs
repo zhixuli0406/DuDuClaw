@@ -304,8 +304,48 @@ pub(super) fn production_tokens(source: &str) -> Vec<String> {
             if test {
                 let mut item = end + 1;
                 while all.get(item) == Some(&"#".to_string()) { item = closing(&all, item + 1, "[", "]") + 1; }
-                while item < all.len() && all[item] != "{" && all[item] != ";" { item += 1; }
-                i = if all.get(item).is_some_and(|t| t == "{") { closing(&all, item, "{", "}") + 1 } else { item + 1 };
+                if all.get(item).is_some_and(|t| t == "mut") { item += 1; }
+                if all.get(item + 1).is_some_and(|t| t == ",") {
+                    i = item + 2;
+                    continue;
+                }
+                // cfg(test) also annotates struct fields/initializers. Do not
+                // consume the surrounding production function looking for a block.
+                if all.get(item + 1).is_some_and(|t| t == ":")
+                    && all.get(item + 2).is_none_or(|t| t != ":") {
+                    let mut angles = 0usize;
+                    while item < all.len() {
+                        match all[item].as_str() {
+                            "(" => item = closing(&all, item, "(", ")"),
+                            "[" => item = closing(&all, item, "[", "]"),
+                            "{" => item = closing(&all, item, "{", "}"),
+                            "<" => angles += 1,
+                            ">" => angles = angles.saturating_sub(1),
+                            "," if angles == 0 => break,
+                            _ => {},
+                        }
+                        item += 1;
+                    }
+                    i = item + 1;
+                    continue;
+                }
+                // A cfg(test) statement can be a tail expression without a
+                // semicolon. Keep its enclosing production delimiter intact.
+                let mut angles = 0usize;
+                while item < all.len() {
+                    match all[item].as_str() {
+                        "(" => item = closing(&all, item, "(", ")") + 1,
+                        "[" => item = closing(&all, item, "[", "]") + 1,
+                        "{" => { item = closing(&all, item, "{", "}") + 1; break; },
+                        "}" | ")" => break,
+                        ";" => { item += 1; break; },
+                        "," if angles == 0 => { item += 1; break; },
+                        "<" => { angles += 1; item += 1; },
+                        ">" => { angles = angles.saturating_sub(1); item += 1; },
+                        _ => item += 1,
+                    }
+                }
+                i = item;
                 continue;
             }
         }
@@ -335,7 +375,7 @@ pub(super) fn sequence(tokens: &[String], wanted: &[&str]) -> bool {
     tokens.windows(wanted.len()).any(|part| part.iter().map(String::as_str).eq(wanted.iter().copied()))
 }
 fn guarded(body: &[String]) -> bool { sequence(body, &["model_tier", ":", ":", "require", "("]) }
-fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
+pub(super) fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() { walk(&path, paths); }

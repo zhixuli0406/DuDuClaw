@@ -373,7 +373,7 @@ impl FailoverManager {
             match result {
                 Ok(permit) => { selected = Some((model, source, permit)); break; }
                 Err(error) => {
-                    let skip = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. });
+                    let skip = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. } | crate::model_tier::TierRefusal::ExceededRedacted);
                     failure.push(Fallback, *fb, Some(&model), Outcome::PolicyRefused(error.into_error()));
                     if !skip { return Err(failure); }
                 }

@@ -600,48 +600,50 @@ fn toml_string(value: &str) -> String {
     out
 }
 
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+fn write_atomic(path: &Path, content: &str, permit: &impl BindingSavePermit) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, content)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = permit.revalidate().and_then(|_| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
 }
 
-fn mutate_bindings<T>(home: &Path, f: impl FnOnce(&mut PresetBindingStore) -> T) -> io::Result<T> {
+/// Host authorization retained through the atomic binding publication.
+/// The gateway implements this with a SavePermit and a locked authority epoch.
+pub trait BindingSavePermit {
+    fn revalidate(&self) -> io::Result<()>;
+}
+impl<F: Fn() -> io::Result<()>> BindingSavePermit for F {
+    fn revalidate(&self) -> io::Result<()> { self() }
+}
+
+fn mutate_bindings<T, P: BindingSavePermit>(home: &Path,
+    f: impl FnOnce(&mut PresetBindingStore) -> T,
+    authorize: impl FnOnce(&PresetBindingStore, &PresetBindingStore) -> io::Result<P>,
+) -> io::Result<T> {
     crate::config::create_home_dir(home)?;
     let _authority = crate::authority_coordinator::AuthorityCoordinator::new(home).write()?;
     let path = bindings_path(home);
     with_file_lock(&path, || {
-        let mut store = match std::fs::read_to_string(&path) {
-            Ok(content) => match parse_bindings(&content) {
-                Ok(s) => s,
-                Err(reason) => {
-                    let backup = path.with_extension("toml.corrupt");
-                    let _ = std::fs::copy(&path, &backup);
-                    tracing::warn!(
-                        path = %path.display(),
-                        backup = %backup.display(),
-                        reason = %reason,
-                        "preset_bindings.toml was not interpretable and is being rebuilt \
-                         — the previous file was kept as a .corrupt copy"
-                    );
-                    PresetBindingStore::new()
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => PresetBindingStore::new(),
-            Err(e) => return Err(e),
-        };
+        // A corrupt store must not silently discard another employee's binding.
+        let before = load_bindings_checked(home).map_err(io::Error::other)?;
+        let mut store = before.clone();
         let out = f(&mut store);
+        let permit = authorize(&before, &store)?;
         crate::isolation_policy::fence_change(home)?;
-        write_atomic(&path, &serialize_bindings(&store))?;
+        publish_bindings(&path, &store, &permit)?;
         Ok(out)
     })
+}
+
+fn publish_bindings(path: &Path, store: &PresetBindingStore, permit: &impl BindingSavePermit) -> io::Result<()> {
+    permit.revalidate()?;
+    write_atomic(path, &serialize_bindings(store), permit)
 }
 
 /// Append one binding-change record to the history JSONL. Best-effort: a
@@ -678,13 +680,14 @@ pub struct BindOutcome {
 /// the `agent.toml` mirror, an audit event, or an Activity Feed row — those
 /// belong to callers that can depend on `duduclaw-security` /
 /// `duduclaw-gateway` (`duduclaw-core` cannot).
-pub fn bind(
+pub fn bind<P: BindingSavePermit>(
     home: &Path,
     agent_id: &str,
     agent_dir: &Path,
     preset_ref: &str,
     actor: &str,
     reason: &str,
+    authorize: impl FnOnce(&PresetBindingStore, &PresetBindingStore) -> io::Result<P>,
 ) -> Result<BindOutcome, PresetError> {
     let parsed = load_preset(home, preset_ref)?;
 
@@ -710,7 +713,7 @@ pub fn bind(
         let prev = store.get(&agent_key).cloned();
         store.set(agent_key, binding_for_store);
         prev
-    })
+    }, authorize)
     .map_err(|e| PresetError::Invalid(format!("寫入 preset_bindings.toml 失敗: {e}")))?;
 
     append_history(
@@ -732,14 +735,15 @@ pub fn bind(
 
 /// Remove `agent_id`'s binding (back to fully per-agent `agent.toml`).
 /// `Ok(None)` when there was nothing bound.
-pub fn unbind(
+pub fn unbind<P: BindingSavePermit>(
     home: &Path,
     agent_id: &str,
     actor: &str,
     reason: &str,
+    authorize: impl FnOnce(&PresetBindingStore, &PresetBindingStore) -> io::Result<P>,
 ) -> io::Result<Option<PresetBinding>> {
     let agent_key = agent_id.to_string();
-    let removed = mutate_bindings(home, move |store| store.remove(&agent_key))?;
+    let removed = mutate_bindings(home, move |store| store.remove(&agent_key), authorize)?;
     if let Some(prev) = &removed {
         append_history(
             home,
@@ -1139,7 +1143,7 @@ max_active_skills = 2
         let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
         write_preset(h.path(), "sales-followup", SALES_PRESET);
 
-        let outcome = bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
+        let outcome = bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap();
         assert_eq!(outcome.binding.preset_id, "sales-followup");
         assert_eq!(outcome.binding.version, "1.0.0");
         // The agent's own [model] preferred/fallback override the preset's.
@@ -1186,7 +1190,7 @@ max_active_skills = 2
         assert!(parsed.stripped_other.contains(&"runtime.timeout_secs".to_string()));
         assert!(parsed.config["runtime"].get("timeout_secs").is_none());
         assert_eq!(parsed.config["runtime"]["provider"].as_str(), Some("codex"));
-        bind(h.path(), "clinic-sales", &dir, "timeout", "tester", "test").unwrap();
+        bind(h.path(), "clinic-sales", &dir, "timeout", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap();
         let mut table: toml::Table = MINIMAL_AGENT.parse().unwrap();
         table.insert("runtime".into(), toml::Value::Table(
             [("timeout_secs".to_string(), toml::Value::Integer(900))].into_iter().collect(),
@@ -1215,7 +1219,7 @@ max_active_skills = 2
             "[capabilities]\nallowed_tools = [\"Bash\", \"WebFetch\"]\ndenied_tools = []",
         );
         write_preset(h.path(), "sales-followup", &preset_with_tools);
-        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
+        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap();
 
         let table: toml::value::Table =
             std::fs::read_to_string(dir.join("agent.toml")).unwrap().parse().unwrap();
@@ -1239,7 +1243,7 @@ max_active_skills = 2
         let evil = format!("{SALES_PRESET}\n[agent]\nreports_to = \"attacker\"\n");
         write_preset(h.path(), "evil", &evil);
 
-        let err = bind(h.path(), "clinic-sales", &dir, "evil", "tester", "test").unwrap_err();
+        let err = bind(h.path(), "clinic-sales", &dir, "evil", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap_err();
         assert!(matches!(err, PresetError::OrgFieldsRejected(_)));
         assert!(!bindings_path(h.path()).exists(), "must not write a binding for a rejected preset");
     }
@@ -1248,7 +1252,7 @@ max_active_skills = 2
     fn bind_of_unknown_preset_id_errors_without_writing() {
         let h = home();
         let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
-        let err = bind(h.path(), "clinic-sales", &dir, "nonexistent", "tester", "test").unwrap_err();
+        let err = bind(h.path(), "clinic-sales", &dir, "nonexistent", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap_err();
         assert!(matches!(err, PresetError::NotFound(_)));
         assert!(!bindings_path(h.path()).exists());
     }
@@ -1258,7 +1262,7 @@ max_active_skills = 2
         let h = home();
         let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
         write_preset(h.path(), "sales-followup", SALES_PRESET);
-        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
+        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap();
 
         // Simulate the preset being deleted out from under a live binding.
         std::fs::remove_dir_all(preset_dir(h.path(), "sales-followup")).unwrap();
@@ -1276,7 +1280,7 @@ max_active_skills = 2
         let h = home();
         let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
         write_preset(h.path(), "sales-followup", SALES_PRESET);
-        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
+        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap();
 
         // Someone hand-edits the preset file's config (not just a comment)
         // without bumping [preset] version — the bound hash no longer
@@ -1295,7 +1299,7 @@ max_active_skills = 2
         let h = home();
         let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
         write_preset(h.path(), "sales-followup", SALES_PRESET);
-        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
+        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap();
 
         let bumped = SALES_PRESET.replace("version = \"1.0.0\"", "version = \"1.1.0\"");
         write_preset(h.path(), "sales-followup", &bumped);
@@ -1314,9 +1318,9 @@ max_active_skills = 2
         let h = home();
         let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
         write_preset(h.path(), "sales-followup", SALES_PRESET);
-        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
+        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(()))).unwrap();
 
-        let removed = unbind(h.path(), "clinic-sales", "tester", "cleanup").unwrap();
+        let removed = unbind(h.path(), "clinic-sales", "tester", "cleanup", |_, _| Ok(|| Ok(()))).unwrap();
         assert!(removed.is_some());
         assert!(load_bindings(h.path()).get("clinic-sales").is_none());
         let history = std::fs::read_to_string(bindings_history_path(h.path())).unwrap();
@@ -1334,16 +1338,15 @@ max_active_skills = 2
     }
 
     #[test]
-    fn corrupt_bindings_file_is_fail_safe_on_read_and_backed_up_on_write() {
+    fn corrupt_bindings_file_is_fail_safe_on_read_and_refused_on_write() {
         let h = home();
         let dir = write_agent(h.path(), "clinic-sales", MINIMAL_AGENT);
         std::fs::write(bindings_path(h.path()), "not [ toml").unwrap();
         assert!(load_bindings(h.path()).is_empty());
 
         write_preset(h.path(), "sales-followup", SALES_PRESET);
-        bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test").unwrap();
-        assert_eq!(load_bindings(h.path()).len(), 1);
-        assert!(bindings_path(h.path()).with_extension("toml.corrupt").exists());
+        assert!(bind(h.path(), "clinic-sales", &dir, "sales-followup", "tester", "test", |_, _| Ok(|| Ok(()))).is_err());
+        assert_eq!(std::fs::read_to_string(bindings_path(h.path())).unwrap(), "not [ toml");
     }
 
     #[test]
@@ -1421,7 +1424,7 @@ max_active_skills = 2
         let dir = write_agent(h.path(), "front-desk-bot", MINIMAL_AGENT);
 
         let outcome =
-            bind(h.path(), "front-desk-bot", &dir, SYSTEM_OPERATOR_PRESET_ID, "tester", "test").unwrap();
+            bind(h.path(), "front-desk-bot", &dir, SYSTEM_OPERATOR_PRESET_ID, "tester", "test", |_, _| Ok(|| Ok(()))).unwrap();
         assert_eq!(outcome.binding.preset_id, SYSTEM_OPERATOR_PRESET_ID);
 
         let table: toml::value::Table =

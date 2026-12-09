@@ -528,7 +528,13 @@ impl MethodHandler {
         // employees (unscoped listings hide them).
         let pre_auth = conn.pre_auth;
         Box::pin(crate::personal_visibility::with_break_glass_scope(async move {
-            let frame = self.dispatch(method, params, ctx, conn).await;
+            let frame = if pre_auth {
+                self.dispatch(method, params, ctx, conn).await
+            } else {
+                let agent = params.get("agent_id").and_then(Value::as_str).map(str::to_owned);
+                crate::model_tier::disclosure::scope(&self.home_dir, ctx, agent.as_deref(),
+                    self.dispatch(method, params, ctx, conn)).await
+            };
             if pre_auth { frame } else { self.personal_hide_rows(method, ctx, frame).await }
         }))
         .await

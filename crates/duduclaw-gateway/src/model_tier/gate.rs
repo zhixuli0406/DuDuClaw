@@ -28,7 +28,7 @@ pub enum TierSite {
 
 /// Closed refusal set shared by dispatch and configuration writers. Details
 /// contain validated tier IDs/labels, never database or filesystem errors.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum TierRefusal {
     CapsUnreadable,
@@ -36,6 +36,22 @@ pub enum TierRefusal {
     ConfigUnreadable,
     UnknownLevel,
     Exceeded { cap: TierLevel, level: TierLevel },
+    ExceededRedacted,
+}
+
+impl serde::Serialize for TierRefusal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value = match self {
+            Self::Exceeded { cap, level } if super::disclosure::may_disclose(cap) =>
+                serde_json::json!({"Exceeded": {"cap": cap, "level": level}}),
+            Self::Exceeded { .. } | Self::ExceededRedacted => serde_json::json!("ExceededRedacted"),
+            Self::CapsUnreadable => serde_json::json!("CapsUnreadable"),
+            Self::AuthorityRecoveryRequired => serde_json::json!("AuthorityRecoveryRequired"),
+            Self::ConfigUnreadable => serde_json::json!("ConfigUnreadable"),
+            Self::UnknownLevel => serde_json::json!("UnknownLevel"),
+        };
+        serde::Serialize::serialize(&value, serializer)
+    }
 }
 
 impl TierRefusal {
@@ -49,13 +65,21 @@ impl TierRefusal {
             Self::AuthorityRecoveryRequired => duduclaw_auth::model_tier_epoch::RECOVERY_CODE,
             Self::ConfigUnreadable => "model_tier_config_unreadable",
             Self::UnknownLevel => "model_tier_unknown_level",
-            Self::Exceeded { .. } => "model_tier_exceeded",
+            Self::Exceeded { .. } | Self::ExceededRedacted => "model_tier_exceeded",
         }
     }
 }
 
 impl TierRefusal {
     pub fn user_text(&self, language: Option<&str>) -> String {
+        if matches!(self, Self::ExceededRedacted)
+            || matches!(self, Self::Exceeded { cap, .. } if !super::disclosure::may_disclose(cap)) {
+            return match language.unwrap_or("zh-TW") {
+                "en" => "This model is not permitted. Choose an allowed model or contact your administrator.",
+                "ja" | "ja-JP" => "このモデルは利用できません。利用可能なモデルを選ぶか、管理者に連絡してください。",
+                _ => "無法使用這個模型，請改選可用模型，或聯絡管理員。",
+            }.into();
+        }
         match (language.unwrap_or("zh-TW"), self) {
             ("en", Self::Exceeded { cap, level }) => format!("This AI's model exceeds your permitted tier (limit: {}; model: {}). Choose an allowed model in AI settings or contact your administrator.", cap.label, level.label),
             ("ja" | "ja-JP", Self::Exceeded { cap, level }) => format!("この AI のモデルは利用可能な等級を超えています（上限：{}、モデル：{}）。AI 設定で範囲内のモデルを選ぶか、管理者に連絡してください。", cap.label, level.label),
@@ -167,7 +191,7 @@ fn read_config(home: &Path, generation: Option<AuthorityEpoch>) -> Result<(Strin
 /// (including seeded models.toml prices) require quiescing dispatch first;
 /// they are read on the next require(), but cannot publish this managed epoch.
 #[must_use = "call revalidate immediately before runtime/CLI delivery"]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierPermit {
     epoch: Option<AuthorityEpoch>,
     home: PathBuf,
@@ -792,6 +816,6 @@ mod tests {
         let refusal = TierRefusal::Exceeded { cap: TierLevel { id: "basic".into(), label: "基本".into() },
             level: TierLevel { id: "advanced".into(), label: "進階".into() } };
         assert_eq!(refusal.code(), "model_tier_exceeded");
-        assert_eq!(refusal.to_string(), "這位 AI 設定的模型超過你可使用的等級（上限：基本，此模型：進階）。請到 AI 設定改選範圍內的模型，或請管理員調整。");
+        assert_eq!(refusal.to_string(), "無法使用這個模型，請改選可用模型，或聯絡管理員。");
     }
 }

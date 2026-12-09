@@ -3,6 +3,7 @@
 //! `require` returns a `TierPermit`, not a delivery grant: 217-P4 hook points
 //! must call `TierPermit::revalidate` immediately before runtime/CLI handoff.
 mod caps;
+pub(crate) mod disclosure;
 pub mod config;
 pub mod gate;
 pub mod remote;
@@ -39,6 +40,8 @@ pub(crate) fn agent<'a>(directory: Option<&std::path::Path>, id: &'a str) -> Opt
 
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod primitive_parity_tests;
 
 /// Candidate denial can skip an exceeded model, but broken authority/config
 /// stops the entire chain even if a later read might happen to recover.
@@ -50,7 +53,7 @@ pub(crate) fn filter_candidates(home: &std::path::Path, agent: &str, candidates:
         match crate::model_tier::require(home, Some(agent), &model, TierSite::DirectApi)
             .and_then(|permit| permit.revalidate()) {
             Ok(()) => allowed.push(model),
-            Err(error @ TierRefusal::Exceeded { .. }) => exceeded = Some(error),
+            Err(error @ (TierRefusal::Exceeded { .. } | TierRefusal::ExceededRedacted)) => exceeded = Some(error),
             Err(error) => return Err(error),
         }
     }

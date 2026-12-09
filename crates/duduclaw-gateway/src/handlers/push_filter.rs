@@ -587,7 +587,7 @@ mod live_event_tests {
         }
         duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
         duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
-            "system-operator", "test", "test").unwrap();
+            "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
         for line in &lines {
             let shared = std::sync::Arc::new(PreparedPush::prepare(f.home.clone(), line.clone()).await.unwrap());
             assert!(admin.filter_prepared(shared.clone()).await.is_some());

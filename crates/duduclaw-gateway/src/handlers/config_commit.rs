@@ -278,7 +278,7 @@ pub(crate) async fn commit_mfa_table_locked_with_guard(
 ) -> Result<(), String> {
     let path = path.to_path_buf();
     let table = table.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::model_tier::disclosure::spawn_blocking(move || {
         commit_mfa_table_inner(&path, &expected_hash, &table, &actor, guard)
     })
     .await
@@ -311,7 +311,7 @@ std::thread_local! {
 pub(crate) async fn commit_table_locked(path: &Path, expected_hash: String, table: &toml::Table) -> Result<(), String> {
     let path = path.to_path_buf();
     let table = table.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::model_tier::disclosure::spawn_blocking(move || {
         commit_rendered_locked(&path, &expected_hash, |current| render_preserving(current, &table))
     })
     .await
@@ -328,7 +328,7 @@ pub(crate) async fn commit_table_locked_with_guard(
 ) -> Result<(), String> {
     let path = path.to_path_buf();
     let table = table.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::model_tier::disclosure::spawn_blocking(move || {
         commit_rendered_locked(&path, &expected_hash, |current| {
             guard()?;
             render_preserving(current, &table)
@@ -459,7 +459,7 @@ pub(super) async fn commit_drive_write_policy(
 ) -> Result<(), String> {
     acl::require_role(&actor, UserRole::Admin)?;
     let home = home.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::model_tier::disclosure::spawn_blocking(move || {
         let section = crate::google_workspace::drive_write_policy::render_section(
             &policy, &crate::google_workspace::drive_write_policy::sign(
                 &policy, &actor.user_id, &actor.email, chrono::Utc::now()));
@@ -532,7 +532,7 @@ pub(super) async fn commit_member_self_create_table(
 ) -> Result<(), String> {
     let home = home.to_path_buf();
     let table = table.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::model_tier::disclosure::spawn_blocking(move || {
         crate::google_identity::home_source::with_source_guard(&home, |source| Ok(
             commit_rendered_inner_authorized(&home.join("config.toml"), &expected_hash, |current| {
                 let mut old = current.parse::<toml::Table>().map_err(|e| e.to_string())?;
@@ -554,7 +554,7 @@ pub(super) async fn commit_org_chart_scope_table(
 ) -> Result<(), String> {
     let home = home.to_path_buf();
     let table = table.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::model_tier::disclosure::spawn_blocking(move || {
         crate::google_identity::home_source::with_source_guard(&home, |source| Ok(
             commit_rendered_inner_authorized(&home.join("config.toml"), &expected_hash, |current| {
                 let mut old = current.parse::<toml::Table>().map_err(|e| e.to_string())?;
@@ -749,6 +749,9 @@ fn commit_rendered_inner(path:&Path,expected_hash:&str,render:impl FnOnce(&str)-
     commit_rendered_inner_authorized(path, expected_hash, render, dashboard_policy, source, mfa_actor, observer, false, false, false, false, false, false, false, false, false, false)
 }
 fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl FnOnce(&str)->Result<String,String>,dashboard_policy:bool,source:Option<&crate::google_identity::home_source::SourceGuard>,mfa_actor:Option<&str>,observer:Option<&mut dyn FnMut(&std::fs::File)->Result<(),String>>,drive_write_consent:bool,skill_trust_write:bool,odoo_write:bool,member_key_policy_write:bool,member_self_create_write:bool,redaction_consistency_write:bool,org_chart_scope_write:bool,confirm_policy_write:bool,standing_send_write:bool,model_tiers_write:bool)->Result<(),String> {
+    if path.file_name().and_then(|n| n.to_str()) == Some(duduclaw_core::preset::PRESET_BINDINGS_FILE) {
+        return Err("Preset bindings must use the preset binding save gate".into());
+    }
     let authority_home = match path.file_name().and_then(|n| n.to_str()) {
         Some("config.toml") => path.parent(),
         Some("agent.toml") => path.parent().and_then(Path::parent).and_then(Path::parent),
@@ -920,7 +923,9 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
             };
             Ok(crate::mfa::commit_policy(home, &new_content, actor, write))
         } else {
-            Ok(write())
+            Ok(if let Some(permit) = &tier_permit {
+                crate::model_tier::save::publish(permit, write)
+            } else { write() })
         }
     });
     match outcome {

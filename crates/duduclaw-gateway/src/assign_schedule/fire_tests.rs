@@ -520,7 +520,7 @@ async fn old_task_and_goal_schedules_pause_after_restricted_preset_and_cannot_re
         req.payload.title = "old task".into();
         let row = create(h, &store, &creator, req, now()).await.unwrap();
         preset::install_system_operator_preset(h, false).unwrap();
-        preset::bind(h, "sales-rep", &h.join("agents/sales-rep"), "system-operator", "test", "test").unwrap();
+        preset::bind(h, "sales-rep", &h.join("agents/sales-rep"), "system-operator", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
         assert!(matches!(fire_one(h, &store, &reg, &row, at(MONDAY)).await, Fired::Paused));
         let saved = store.get_assign_schedule(&row.id).await.unwrap().unwrap();
         assert_eq!(saved.status, "paused");
@@ -531,7 +531,7 @@ async fn old_task_and_goal_schedules_pause_after_restricted_preset_and_cannot_re
             assert_eq!(manage(h, &store, actor, &row.id, ManageAction::Resume, now()).await.unwrap_err(), ManageError::CreatorLostAccess);
         }
         assert!(store.get_task(&task_id_for_slot(&row.id, MONDAY)).await.unwrap().is_none());
-        preset::unbind(h, "sales-rep", "test", "test").unwrap();
+        preset::unbind(h, "sales-rep", "test", "test", |_, _| Ok(|| Ok(()))).unwrap();
         assert!(manage(h, &store, &creator, &row.id, ManageAction::Resume, now()).await.is_ok());
     }
 }

@@ -248,7 +248,7 @@ label="Restricted"
 allowed_tools=["Read"]
 denied_tools=["Bash"]
 "#).unwrap();
-    duduclaw_core::preset::bind(home.path(),"source",&dir,"restrict","test","fixture").unwrap();
+    duduclaw_core::preset::bind(home.path(),"source",&dir,"restrict","test","fixture", |_, _| Ok(|| Ok(()))).unwrap();
     let handler=MethodHandler::new(home.path().into()).await;
     let result=payload(reviewed_call(&handler,"templates.copy",json!({"agent":"source","name":"Bound"}),&UserContext::admin_fallback()).await);
     let key=result["id"].as_str().unwrap().strip_prefix("company:").unwrap();

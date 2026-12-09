@@ -21,6 +21,13 @@ fn model_tier_save_parity() {
         ("agent_files/writer.rs", "commit_within_policy", "commit_locked_inner"),
         ("agent_files/writer.rs", "commit_locked_inner", "check_text"),
         ("agent_files/writer.rs", "commit_locked_inner", "revalidate"),
+        ("agent_files/writer.rs", "commit_locked_inner", "publish"),
+        ("../../duduclaw-core/src/preset.rs", "bind", "mutate_bindings"),
+        ("../../duduclaw-core/src/preset.rs", "unbind", "mutate_bindings"),
+        ("../../duduclaw-core/src/preset.rs", "mutate_bindings", "publish_bindings"),
+        ("../../duduclaw-core/src/preset.rs", "write_atomic", "revalidate"),
+        ("model_tier/save.rs", "publish", "revalidate"),
+        ("model_tier/save/bindings.rs", "check", "check_save"),
         ("handlers/config_raw_rpc.rs", "config_raw_set_inner", "commit_within"),
         ("agent_files/flow.rs", "apply", "commit"),
         ("agent_files/writer.rs", "commit", "commit_within"),
@@ -47,6 +54,9 @@ fn model_tier_save_parity() {
     let mut missing = Vec::new();
     for (root, edges) in [(&gateway, gateway_edges.as_slice()), (&cli, &[
         ("mcp/agent_update.rs", "handle_agent_update", "edit_agent_toml_guarded_within"),
+        ("lib.rs", "cmd_agent_create", "cmd_preset_bind"),
+        ("preset_cmd.rs", "cmd_preset_bind", "check"),
+        ("preset_cmd.rs", "cmd_preset_unbind", "check"),
     ][..])] {
         for (file, function, callee) in edges {
             let source = std::fs::read_to_string(root.join(file)).unwrap();
