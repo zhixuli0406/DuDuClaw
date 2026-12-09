@@ -60,9 +60,11 @@ describe('fallback chain', () => {
     wrap(<Editor initial={['codex']} />);
     await userEvent.click(screen.getByRole('button', { name: 'Add AI service' }));
     await userEvent.click(screen.getByRole('combobox', { name: 'Choose an AI service to add' }));
-    expect(screen.queryByRole('option', { name: 'claude' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('option', { name: 'codex' })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('option', { name: 'grok' }));
+    const options = within(await screen.findByRole('listbox'));
+    const grok = await options.findByRole('option', { name: 'grok' });
+    expect(options.queryByRole('option', { name: 'claude' })).not.toBeInTheDocument();
+    expect(options.queryByRole('option', { name: 'codex' })).not.toBeInTheDocument();
+    await userEvent.click(grok);
     expect(screen.getByRole('listitem', { name: 'Hop 2: grok' })).toBeInTheDocument();
   });
   it('shows a readonly list and automatic models to non-admins', () => {

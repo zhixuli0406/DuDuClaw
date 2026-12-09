@@ -1,3 +1,5 @@
+// Install the transport mock before importing the page and its API consumers.
+import { mockWsClient } from '@/test/mocks';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -8,7 +10,6 @@ import { EditAgentPage } from './agent-form/EditAgentPage';
 import { useAuthStore } from '@/stores/auth-store';
 import { useAgentsStore } from '@/stores/agents-store';
 import { SidebarProvider } from '@/components/mds';
-import { mockWsClient } from '@/test/mocks';
 import { setConfirmedCallableAgents } from '@/test/callable-agents';
 import { setStandardProductPolicyFixture } from '@/test/product-policy';
 
@@ -31,13 +32,13 @@ const detail = {
 function mount() {
   return render(<IntlProvider locale="en" messages={en}><MemoryRouter initialEntries={['/agents/brain-bot/edit?tab=brain']}><SidebarProvider><Routes><Route path="/agents/:id/edit" element={<EditAgentPage />} /></Routes></SidebarProvider></MemoryRouter></IntlProvider>);
 }
-beforeEach(() => {
+beforeEach(async () => {
   vi.clearAllMocks();
-  setStandardProductPolicyFixture();
-  setConfirmedCallableAgents(true);
-  useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never);
+  useAuthStore.setState({ user: { id: 'admin', role: 'admin' }, bindings: [] } as never);
   useAgentsStore.setState({ agents: [detail], loaded: true, fetchAgents: vi.fn(), updateAgent: vi.fn().mockResolvedValue(undefined) } as never);
   mockWsClient.call.mockResolvedValue(detail);
+  await setStandardProductPolicyFixture();
+  setConfirmedCallableAgents(true);
 });
 it('loads settings JSON, preserves saved effort on reorder, and saves the ordered multi-hop chain', async () => {
   mount();
@@ -58,6 +59,7 @@ it('saves a per-service effort override without rewriting the default or other s
 });
 it('shows the chain read-only to an employee owner', async () => {
   useAuthStore.setState({ user: { id: 'owner', role: 'employee' }, bindings: [{ user_id: 'owner', agent_name: 'brain-bot', access_level: 'owner', bound_at: '' }] } as never);
+  setConfirmedCallableAgents(false, [{ name: 'brain-bot', display_name: 'Brain Bot', via: 'binding', call_text: '@brain-bot', level: 'owner', assignable: true, selectable: true }]);
   mount();
   expect(await screen.findByText('Set by an administrator')).toBeInTheDocument();
   expect(screen.getByRole('list', { name: 'AI services to take over in order' }).children).toHaveLength(3);

@@ -333,6 +333,8 @@ export interface AgentDetail extends AgentInfo {
   runtime?: {
     provider?: string;
     fallback?: string;
+    /** Ordered additional services after `fallback`, matching settings JSON. */
+    fallbacks?: string[];
     /** v1.84 (RM-205): the employee's own background-work service. */
     utility_provider?: string;
     timeout_secs?: number | null;
