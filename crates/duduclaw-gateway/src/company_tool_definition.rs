@@ -79,7 +79,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let plain = r#"{"command":"vendor","args":[],"env":{"KEY":"secret"}}"#;
         let old = crate::config_crypto::encrypt_value(plain, home.path()).unwrap();
-        company_tools::store::initialize(home.path(), |w| {
+        company_tools::store::migrate(home.path(), false, |w, _| {
             for server in ["one", "two"] {
                 w.upsert_source(&ToolSource { server:server.into(),kind:SourceKind::Stdio,display_name:None,
                     enabled:true,auth_mode:AuthMode::Company,default_policy:DefaultPolicy::AskAll,origin:Origin::Manual,
@@ -99,7 +99,9 @@ mod tests {
         let (home, old) = legacy_fixture("");
         assert!(migrate(home.path(), false).is_err());
         migrate(home.path(), true).unwrap();
-        company_tools::authority::complete_migration(home.path()).unwrap();
+        // Boot finishes config and the real durable success audit before ready.
+        assert_eq!(crate::company_tools_migrate::initialize_on_boot(home.path()).registry_state,
+            crate::company_tools_migrate::RegistryState::Ok);
         migrate(home.path(), false).unwrap();
         company_tools::authority::complete_migration(home.path()).unwrap();
         let conn = rusqlite::Connection::open(company_tools::database_path(home.path())).unwrap();

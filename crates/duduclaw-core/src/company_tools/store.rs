@@ -48,16 +48,14 @@ fn company_tools_v1_init(tx: &Transaction<'_>) -> Result<(), Unreadable> {
 
 /// Explicit initialization/schema upgrade, only after the gateway has checked
 /// its registry_initialized marker. Schema, initial rows and meta commit together.
+/// This is a migration transaction, not a normal mutation: it leaves admission
+/// closed until the gateway durably writes config and the success audit, then
+/// calls `authority::complete_migration`. Ordinary mutations must use `write`.
 /// On failure an empty version-zero file can remain; it grants no authority.
 pub fn initialize<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>)
     -> Result<T, Unreadable>
 {
-    crate::identity_token::ensure_key(home).map_err(unreadable)?;
-    let fresh = !super::authority::initialized(home)?;
-    if !fresh { super::authority::require_migration_ready(home)?; }
-    let result = transaction(home, Access::Create, write)?;
-    if fresh { super::authority::complete_migration(home)?; }
-    Ok(result)
+    migrate(home, false, |writer, _| write(writer))
 }
 
 /// Existing registry only. Missing/corrupt databases are never recreated here.
@@ -65,16 +63,9 @@ pub fn initialize<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) ->
 pub fn write<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>)
     -> Result<T, Unreadable>
 {
-    let _lease = super::authority::write_lease(home)?;
+    let lease = super::authority::write_lease(home)?;
     super::authority::require_migration_ready(home)?;
-    transaction_locked(home, Access::ReadWrite, write)
-}
-
-fn transaction<T>(home: &Path, access: Access,
-    write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>) -> Result<T, Unreadable>
-{
-    let _lease = super::authority::write_lease(home)?;
-    transaction_locked(home, access, write)
+    transaction_locked(home, &lease, Access::ReadWrite, write)
 }
 
 /// Gateway boot/recovery only; ordinary mutations must use `write`.
@@ -82,13 +73,13 @@ fn transaction<T>(home: &Path, access: Access,
 pub fn migrate<T>(home: &Path, legacy_upgrade: bool,
     write: impl FnOnce(&mut RegistryWriter<'_>, bool) -> Result<T, Unreadable>) -> Result<T, Unreadable>
 {
-    let _lease = super::authority::write_lease(home)?;
+    let lease = super::authority::write_lease(home)?;
     let allow_legacy = super::authority::begin_migration(home, legacy_upgrade)?;
     crate::identity_token::ensure_key(home).map_err(unreadable)?;
-    transaction_locked(home, Access::Create, |writer| write(writer, allow_legacy))
+    transaction_locked(home, &lease, Access::Create, |writer| write(writer, allow_legacy))
 }
 
-fn transaction_locked<T>(home: &Path, access: Access,
+fn transaction_locked<T>(home: &Path, _lease: &super::authority::RegistryLease, access: Access,
     write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>) -> Result<T, Unreadable>
 {
     // Secure open first: on Windows this also creates and pins secure-db with

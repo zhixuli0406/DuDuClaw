@@ -10,18 +10,33 @@ pub(crate) fn register_config(home: &Path, agent: &str, config: &Value) {
     let at = "2026-12-09T00:00:00Z";
     let exe = duduclaw_core::resolve_duduclaw_bin();
     let Some(servers) = config.get("mcpServers").and_then(Value::as_object) else { return; };
-    for (server, def) in servers {
-        let Ok(fp) = fingerprint::of_mcp(home, server, def, &exe, None) else { continue; };
-        store::initialize(home, |writer| {
+    store::migrate(home, false, |writer, _| {
+        for (server, def) in servers {
+            let Ok(fp) = fingerprint::of_mcp(home, server, def, &exe, None) else { continue; };
             writer.upsert_source(&ToolSource {
                 server: server.clone(), kind: SourceKind::Stdio, display_name: None, enabled: true,
                 auth_mode: AuthMode::Company, default_policy: DefaultPolicy::Legacy, origin: Origin::Migrated,
                 added_at: at.into(), added_by: "fixture".into(), updated_at: at.into(), updated_by: "fixture".into(),
             })?;
             writer.approve_fingerprint(server, &fp, at, "fixture")?;
-            writer.assign(server, agent, at, "fixture")
+            writer.assign(server, agent, at, "fixture")?;
+        }
+        writer.set_meta("migrated_at", at)
+    }).unwrap();
+    // Match the core fixtures: durably record success before acknowledging it
+    // and publishing readiness through the real authority APIs.
+    let (generation, recorded) = authority::success_audit_state(home).unwrap();
+    if !recorded {
+        let path = home.join("migration-success.fixture");
+        duduclaw_core::with_file_lock(&path, || {
+            let mut file = std::fs::File::create(&path)?;
+            writeln!(file, "company_tools_migrated:{generation}")?;
+            file.sync_all()
         }).unwrap();
+        authority::record_success_audit(home, generation).unwrap();
     }
+    authority::complete_migration(home).unwrap();
+    authority::require_migration_ready(home).unwrap();
 }
 
 pub(crate) fn registered_server(home: &Path, agent: &str, server: &str) {

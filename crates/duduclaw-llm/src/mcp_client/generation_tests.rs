@@ -61,15 +61,31 @@ async fn persistent_http_transport_rechecks_registry_before_each_send() {
     let fp = fingerprint::of_external(home.path(), "fixture",
         &json!({"url":server.url,"headers":{"X-Key":"fixture-secret"},"bearer_token":"fixture-bearer"})).unwrap();
     let at = "2026-12-09T00:00:00Z";
-    store::initialize(home.path(), |writer| {
+    store::migrate(home.path(), false, |writer, _| {
         writer.upsert_source(&ToolSource {
             server: "fixture".into(), kind: SourceKind::External, display_name: None, enabled: true,
             auth_mode: AuthMode::Company, default_policy: DefaultPolicy::Legacy, origin: Origin::Migrated,
             added_at: at.into(), added_by: "fixture".into(), updated_at: at.into(), updated_by: "fixture".into(),
         })?;
         writer.approve_fingerprint("fixture", &fp, at, "fixture")?;
-        writer.assign("fixture", "alice", at, "fixture")
+        writer.assign("fixture", "alice", at, "fixture")?;
+        writer.set_meta("migrated_at", at)
     }).unwrap();
+    // Match the core fixtures: durably record success before acknowledging it
+    // and publishing readiness through the real authority APIs.
+    let (generation, recorded) = authority::success_audit_state(home.path()).unwrap();
+    if !recorded {
+        use std::io::Write;
+        let path = home.path().join("migration-success.fixture");
+        duduclaw_core::with_file_lock(&path, || {
+            let mut file = std::fs::File::create(&path)?;
+            writeln!(file, "company_tools_migrated:{generation}")?;
+            file.sync_all()
+        }).unwrap();
+        authority::record_success_audit(home.path(), generation).unwrap();
+    }
+    authority::complete_migration(home.path()).unwrap();
+    authority::require_migration_ready(home.path()).unwrap();
     let headers = vec![("X-Key".into(), "fixture-secret".into()),
         ("Authorization".into(), "Bearer fixture-bearer".into())];
     let client = McpClient::connect_http(&server.url, &headers, Duration::from_secs(5)).await.unwrap();

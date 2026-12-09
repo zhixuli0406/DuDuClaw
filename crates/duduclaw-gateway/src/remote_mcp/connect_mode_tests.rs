@@ -8,7 +8,7 @@ fn setup(mode: AuthMode, origin: Origin) -> (tempfile::TempDir, String) {
     let home = tempfile::tempdir().unwrap();
     let key = duduclaw_core::ensure_identity_key(home.path()).unwrap();
     let token = duduclaw_core::mint_identity_token(&key, "worker");
-    company_tools::store::initialize(home.path(), |w| {
+    crate::company_tools_migrate::initialize_fixture(home.path(), |w| {
         w.upsert_source(&ToolSource { server: "service".into(), kind: SourceKind::Remote,
             display_name: None, enabled: true, auth_mode: mode, default_policy: DefaultPolicy::Legacy, origin,
             added_at: AT.into(), added_by: "admin".into(), updated_at: AT.into(), updated_by: "admin".into() })?;

@@ -101,18 +101,26 @@ fn state<T>(home: &Path, change: impl FnOnce(&mut State) -> Result<T, Unreadable
     if value.definitions > 1 || (value.ready && (value.definitions != 1 || value.generation == 0)) {
         return Err(unreadable("invalid definition migration state"));
     }
+    let original = (value.generation, value.definitions, value.ready, value.success_audit_recorded);
     // Readiness is valid only when the durable success audit belongs to this
-    // migration state. Older three-field states have no audit acknowledgement.
+    // migration state. Older states have no audit acknowledgement. Persist the
+    // fail-closed normalization before the caller can return an error.
     if value.ready && !value.success_audit_recorded { value.ready = false; }
-    let before = (value.generation, value.definitions, value.ready, value.success_audit_recorded);
-    let result = change(&mut value)?;
-    if before != (value.generation, value.definitions, value.ready, value.success_audit_recorded) {
+    let normalized = (value.generation, value.definitions, value.ready, value.success_audit_recorded);
+    let persist = |value: &State, epoch: &std::fs::File| -> Result<(), Unreadable> {
         let bytes = format!("{}:{}:{}:{}", value.generation, value.definitions, u8::from(value.ready), u8::from(value.success_audit_recorded));
-        epoch.seek(SeekFrom::Start(0)).map_err(unreadable)?;
-        epoch.write_all(bytes.as_bytes()).map_err(unreadable)?;
-        epoch.set_len(bytes.len() as u64).map_err(unreadable)?;
-        epoch.sync_all().map_err(unreadable)?;
+        let mut file = epoch;
+        file.seek(SeekFrom::Start(0)).map_err(unreadable)?;
+        file.write_all(bytes.as_bytes()).map_err(unreadable)?;
+        file.set_len(bytes.len() as u64).map_err(unreadable)?;
+        file.sync_all().map_err(unreadable)?;
         namespace.sync().map_err(unreadable)?;
+        Ok(())
+    };
+    if original != normalized { persist(&value, epoch)?; }
+    let result = change(&mut value)?;
+    if normalized != (value.generation, value.definitions, value.ready, value.success_audit_recorded) {
+        persist(&value, epoch)?;
     }
     Ok(result)
 }

@@ -1793,7 +1793,7 @@ mod tests {
     fn bridge_test_token(home: &Path) -> String {
         // Credential reads now share the fail-closed company registry boundary.
         let rows = store::load_all(home).unwrap();
-        duduclaw_core::company_tools::store::initialize(home, |writer| {
+        crate::company_tools_migrate::initialize_fixture(home, |writer| {
             use duduclaw_core::company_tools::{ToolSource,SourceKind,AuthMode,DefaultPolicy,Origin};
             for row in &rows {
                 let at = store::now_rfc3339();

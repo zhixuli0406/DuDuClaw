@@ -59,7 +59,7 @@ struct Fixture { home: tempfile::TempDir, handler: MethodHandler, db: Arc<UserDb
 async fn fixture(stub: &Stub) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.toml"), "[general]\ndefault_agent=''\n").unwrap();
-    company_tools::store::initialize(home.path(), |_| Ok(())).unwrap();
+    crate::company_tools_migrate::initialize_fixture(home.path(), |_| Ok(())).unwrap();
     let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
     let alice = db.create_user("alice@test.invalid", "Alice", "fixture-password", UserRole::Employee).unwrap();
     let bob = db.create_user("bob@test.invalid", "Bob", "fixture-password", UserRole::Employee).unwrap();
