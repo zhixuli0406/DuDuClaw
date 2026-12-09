@@ -3,6 +3,47 @@
 use super::*;
 
 #[tokio::test]
+async fn tool_loop_stops_after_ask_owner() {
+    for name in ["ask_owner", "mcp__duduclaw__ask_owner"] {
+        let mut response = tool_call_resp("before", "read", serde_json::json!({}));
+        response.parts.insert(0, ContentPart::Text("I need your choice.".into()));
+        response.parts.push(ContentPart::ToolCall {
+            id: "question".into(), name: name.into(), args: serde_json::json!({}),
+        });
+        response.parts.push(ContentPart::ToolCall {
+            id: "after".into(), name: "write".into(), args: serde_json::json!({}),
+        });
+        let provider = ScriptedProvider::new(vec![response, final_resp("must not run")]);
+        let executor = MapExecutor::new(&[("read", "data"), (name, "paused"), ("write", "must not run")]);
+        let outcome = run_tool_loop_with_provenance(
+            &provider, ChatRequest::new("m"), &executor, 1,
+            ProvenanceConfig::default(), None,
+        ).await.unwrap();
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(executor.called_tools(), vec!["read", name]);
+        assert_eq!(outcome.response.stop, StopReason::EndTurn);
+        assert_eq!(outcome.response.text(), "I need your choice.");
+        assert!(!outcome.response.parts.iter().any(|part| matches!(part, ContentPart::ToolCall { .. })));
+        assert_eq!(outcome.tool_calls.len(), 2);
+        assert!(outcome.tool_calls[1].success);
+    }
+
+    // A rejected question has not paused the turn and can be corrected.
+    let provider = ScriptedProvider::new(vec![tool_use_resp("question", "ask_owner"), final_resp("corrected")]);
+    let mut executor = MapExecutor::new(&[("ask_owner", "invalid question")]);
+    executor.outcomes.get_mut("ask_owner").unwrap().is_error = true;
+    let response = run_tool_loop(&provider, ChatRequest::new("m"), &executor, 1).await.unwrap();
+    assert_eq!(response.text(), "corrected");
+    assert_eq!(provider.calls(), 2);
+
+    // A similarly named tool must not acquire pause semantics.
+    let provider = ScriptedProvider::new(vec![tool_use_resp("other", "ask_owner_extra"), final_resp("done")]);
+    let executor = MapExecutor::new(&[("ask_owner_extra", "ordinary result")]);
+    run_tool_loop(&provider, ChatRequest::new("m"), &executor, 1).await.unwrap();
+    assert_eq!(provider.calls(), 2);
+}
+
+#[tokio::test]
 async fn utility_single_completion_never_dispatches_injected_tool_calls() {
     for stop in [StopReason::ToolUse, StopReason::EndTurn] {
         let mut injected = tool_use_resp("injected", "search");

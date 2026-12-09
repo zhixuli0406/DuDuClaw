@@ -851,6 +851,23 @@ pub(crate) async fn execute_runtime_attempt(
     if retry {
         crate::thinking::answer_stream::attempt_started("runtime");
     }
+    // Claude's adapters also serve legacy callers and prepare their own inventory.
+    if matches!(runtime.name(), "codex" | "gemini" | "antigravity" | "grok") {
+        let mut guided = context.clone();
+        guided.system_prompt = crate::prompt_identity::with_owner_ask_for_cli(
+            &context.system_prompt, &context.home_dir, &context.agent_id,
+            context.capabilities.as_ref(),
+        ).await;
+        let layout = crate::runtime::prompt_budget::current_layout(&context.system_prompt)
+            .and_then(|layout| {
+                let mut layout = (*layout).clone();
+                layout.mark(crate::runtime::prompt_budget::PromptSection::Instruction, &guided.system_prompt);
+                layout.finish(&guided.system_prompt)
+            });
+        return crate::runtime::prompt_budget::with_layout(
+            layout, runtime.execute_prepared(prompt, &guided),
+        ).await;
+    }
     runtime.execute_prepared(prompt, context).await
 }
 

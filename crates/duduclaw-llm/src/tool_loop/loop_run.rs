@@ -112,6 +112,7 @@ pub async fn run_tool_loop_with_provenance_and_ccr(
 
         let mut result_parts = Vec::with_capacity(calls.len());
         let mut closed_outputs = Vec::new();
+        let mut owner_asked = false;
         for (id, name, args) in calls {
             let is_ccr_find = name == CCR_FIND_TOOL;
             let is_ccr_retrieve = name == CCR_RETRIEVE_TOOL;
@@ -844,6 +845,14 @@ pub async fn run_tool_loop_with_provenance_and_ccr(
                 content,
                 is_error,
             });
+            if executed && !is_error
+                && matches!(name.as_str(), "ask_owner" | "mcp__duduclaw__ask_owner")
+            {
+                // The gateway has paused this turn. Do not execute any later
+                // call in the same batch or ask the model for another step.
+                owner_asked = true;
+                break;
+            }
         }
         req.messages.push(ChatMessage {
             role: Role::User,
@@ -993,6 +1002,14 @@ pub async fn run_tool_loop_with_provenance_and_ccr(
         }
         // Model computation after this admission is outside a tool operation's
         // validity budget. Its independent source leases remain unchanged.
+        if owner_asked {
+            last.stop = StopReason::EndTurn;
+            last.parts.retain(|part| !matches!(part, ContentPart::ToolCall { .. }));
+            return Ok(finish_tool_loop(
+                last, flags, tool_calls, ccr_saved_results, ccr_delivery_guards,
+                telemetry, started, ccr.as_ref(),
+            ));
+        }
         last = provider.complete(&req).await?;
         drop(retired_closed_state);
         if !ccr_delivery_guards.still_valid().await {

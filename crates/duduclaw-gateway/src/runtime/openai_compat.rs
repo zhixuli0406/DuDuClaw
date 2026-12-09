@@ -533,6 +533,7 @@ impl OpenAiCompatRuntime {
         let model_id = compose_model_id(provider_name, &context.model);
         let mut req = build_tool_chat_request(context, prompt, model_id);
         req.tools = tools;
+        crate::prompt_identity::add_owner_ask_to_request(&mut req, &context.home_dir).await;
 
         // PolicyKernel static policy (complete mediation, I3). Empty policy ⇒
         // the kernel abstains (passthrough) — byte-identical to no policy.

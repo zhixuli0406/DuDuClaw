@@ -38,6 +38,73 @@ pub(crate) const DELEGATION_GUIDANCE: &str = "交辦範圍由管理員在「設�
 
 use std::path::Path;
 
+/// Judgement guidance; tool visibility is checked separately for each turn.
+pub fn owner_ask_guidance(language: Option<&str>) -> &'static str {
+    match language {
+        Some("zh-TW") => "指令不清楚、找不到必要資料、有兩種以上合理做法、工作量遠超預期，或需要主人個人判斷時，先用 ask_owner 暫停詢問；其餘工作依已知指令繼續。提供 2～4 個選項，指定一個預設選項，說明逾時會採用它（若設定為逾時暫停，就停下等待）。採用逾時預設後，在回覆中註明。寫入、寄信、花錢與對外動作仍須走既有審批；提問、答案與預設選項都不能代替審批。ask_owner 成功後立即結束本輪，不再呼叫工具。",
+        Some("ja" | "ja-JP") => "指示が曖昧、必要な資料が見つからない、妥当な方法が複数ある、作業量が想定を大幅に超える、またはオーナー本人の判断が必要な場合は、ask_owner で作業を止めて質問する。それ以外は既知の指示に沿って進める。選択肢を2～4個と既定の選択肢を1個示し、期限までに返答がなければ既定を採用すると伝える（期限後に停止する設定なら待機する）。期限後に既定を採用した場合は返信に明記する。書き込み、送信、支払い、対外的な操作には引き続き所定の承認が必要。質問、回答、既定の選択肢は承認の代わりにならない。ask_owner が成功したら、このターンを直ちに終了し、ツールを呼び出さない。",
+        _ => "Use ask_owner to pause when instructions are unclear, required information is missing, several reasonable approaches exist, the workload greatly exceeds expectations, or the owner must make a personal judgement. Otherwise, proceed with the known instructions. Give 2–4 options and one default; explain that a timeout uses the default (or waits if configured to pause). State in your reply when a timeout default was used. Writes, messages, spending, and external actions still require the existing approvals; questions, answers, and defaults never replace approval. After ask_owner succeeds, end this turn immediately without further tool calls.",
+    }
+}
+
+/// Only an exact entry in the final visible inventory enables this instruction.
+pub(crate) fn listed_owner_ask_instruction<'a>(
+    language: Option<&str>,
+    tools: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    tools.into_iter().any(|name| matches!(name, "ask_owner" | "mcp__duduclaw__ask_owner"))
+        .then(|| format!("# Instructions\n{}", owner_ask_guidance(language)))
+}
+
+/// API paths use their final (filtered and budgeted) request inventory.
+pub(crate) async fn add_owner_ask_to_request(
+    request: &mut duduclaw_llm::ChatRequest,
+    home: &Path,
+) {
+    let language = read_default_language(home).await;
+    if let Some(instruction) = listed_owner_ask_instruction(
+        language.as_deref(), request.tools.iter().map(|tool| tool.name.as_str()),
+    ) {
+        request.system.push(duduclaw_llm::SystemBlock::uncached(instruction));
+    }
+}
+
+/// CLI runtimes discover the built-in server with the same employee and turn
+/// identity as their tool calls. Failed discovery never advertises guidance.
+pub(crate) async fn with_owner_ask_for_cli(
+    prompt: &str, home: &Path, agent: &str,
+    capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
+) -> String {
+    if crate::runtime_dispatch::in_utility_call() || !duduclaw_core::is_valid_agent_id(agent) {
+        return prompt.to_string();
+    }
+    let _turn = crate::turn_context::register_current_turn(agent);
+    let Some(turn) = duduclaw_memory::feedback::CURRENT_TURN_ID.try_with(Clone::clone).ok().flatten()
+    else { return prompt.to_string(); };
+    if crate::turn_context::owner_ask_turn(agent, &turn).is_none() {
+        return prompt.to_string();
+    }
+    let _requester = crate::knowledge::turn_requesters::register_current_turn(agent);
+    let bin = duduclaw_core::resolve_duduclaw_bin();
+    if !bin.is_absolute() { return prompt.to_string(); }
+    let Ok(identity) = crate::run_identity::issue(home, agent, "owner-ask-inventory",
+        crate::runtime_config::call_timeout_secs(Some(&home.join("agents").join(agent))))
+    else { return prompt.to_string(); };
+    let Ok(mut client) = duduclaw_llm::McpClient::connect_with_lease(
+        &bin.to_string_lossy(), &["mcp-server".to_string()],
+        &crate::claude_runner::mcp_client_envs_in(agent, home),
+        duduclaw_llm::DEFAULT_MCP_TIMEOUT, Box::new(identity), false,
+    ).await else { return prompt.to_string(); };
+    let Ok(tools) = client.list_tools().await else { return prompt.to_string(); };
+    let tools = crate::claude_runner::filter_tool_defs(
+        tools.iter().map(|tool| tool.to_tool_def()).collect(), capabilities);
+    let language = read_default_language(home).await;
+    match listed_owner_ask_instruction(language.as_deref(), tools.iter().map(|tool| tool.name.as_str())) {
+        Some(instruction) => format!("{prompt}\n\n{instruction}"),
+        None => prompt.to_string(),
+    }
+}
+
 pub use duduclaw_core::profile_sections::{identity_preamble, language_instruction, identity_and_language_section};
 
 /// Read `config.toml [general] default_language`.
@@ -181,6 +248,53 @@ pub fn align_memory_script(output: &str, language: Option<&str>, input: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guidance_only_when_tool_listed() {
+        for tools in [vec![], vec!["goal_ask"], vec!["ask_owner_extra"],
+            vec!["mcp__other__ask_owner"], vec!["mcp__duduclaw__*"]] {
+            assert!(listed_owner_ask_instruction(Some("zh-TW"), tools).is_none());
+        }
+        for name in ["ask_owner", "mcp__duduclaw__ask_owner"] {
+            let instruction = listed_owner_ask_instruction(Some("zh-TW"), ["read", name]).unwrap();
+            assert_eq!(instruction, format!("# Instructions\n{}", owner_ask_guidance(Some("zh-TW"))));
+        }
+        let defs = vec![duduclaw_llm::ToolDef {
+            name: "ask_owner".into(), description: String::new(),
+            input_schema: serde_json::json!({"type":"object"}),
+        }];
+        for caps in [
+            duduclaw_core::types::CapabilitiesConfig {
+                allowed_tools: vec!["Read".into()], ..Default::default()
+            },
+            duduclaw_core::types::CapabilitiesConfig {
+                denied_tools: vec!["ask_owner".into()], ..Default::default()
+            },
+        ] {
+            let visible = crate::claude_runner::filter_tool_defs(defs.clone(), Some(&caps));
+            assert!(listed_owner_ask_instruction(None, visible.iter().map(|tool| tool.name.as_str())).is_none());
+        }
+    }
+
+    #[test]
+    fn guidance_language_variants() {
+        let zh = owner_ask_guidance(Some("zh-TW"));
+        let en = owner_ask_guidance(Some("en"));
+        let ja = owner_ask_guidance(Some("ja"));
+        for criterion in ["指令不清楚", "找不到必要資料", "兩種以上合理做法", "工作量遠超預期", "主人個人判斷", "預設選項", "逾時", "不能代替審批"] {
+            assert!(zh.contains(criterion), "{criterion}");
+        }
+        for criterion in ["instructions are unclear", "information is missing", "reasonable approaches", "workload", "personal judgement", "default", "timeout", "never replace approval"] {
+            assert!(en.contains(criterion), "{criterion}");
+        }
+        for criterion in ["指示が曖昧", "資料が見つからない", "方法が複数", "作業量", "本人の判断", "既定", "期限", "承認の代わりにならない"] {
+            assert!(ja.contains(criterion), "{criterion}");
+        }
+        assert_eq!(owner_ask_guidance(Some("ja-JP")), ja);
+        assert_eq!(owner_ask_guidance(None), en);
+        assert_ne!(zh, en);
+        assert_ne!(en, ja);
+    }
 
     #[test]
     fn unresolved_japanese_never_pins_or_converts_chinese_script() {
