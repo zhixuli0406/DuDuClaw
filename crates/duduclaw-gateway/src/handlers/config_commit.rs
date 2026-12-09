@@ -416,7 +416,7 @@ pub(super) fn commit_odoo_table(
             let rendered = render_preserving(current, table)?;
             hash = Some(content_hash(&rendered));
             Ok(rendered)
-        }, true, Some(source), None, None, false, false, true, false, false, false, false, false, false)
+        }, true, Some(source), None, None, false, false, true, false, false, false, false, false, false, false)
     )).map_err(|e| e.to_string())??;
     hash.ok_or_else(|| "無法儲存設定，請稍後再試。".into())
 }
@@ -446,7 +446,7 @@ pub(super) fn commit_member_keys_policy_table(
             crate::member_keys::Config::parse(&rendered).ok_or("本人金鑰設定格式不正確。")?;
             guard()?;
             Ok(rendered)
-        }, true, Some(source), None, None, false, false, false, true, false, false, false, false, false)
+        }, true, Some(source), None, None, false, false, false, true, false, false, false, false, false, false)
     )).map_err(|e| e.to_string())?
 }
 
@@ -483,7 +483,7 @@ pub(super) async fn commit_drive_write_policy(
                 let mut table = current.parse::<toml::Table>().map_err(|_| "無法讀取設定。".to_string())?;
                 table_at_mut(&mut table, &["google"])?.insert("drive_write".into(), section);
                 render_preserving(current, &table)
-            }, true, Some(g), None, None, true, false, false, false, false, false, false, false, false)
+            }, true, Some(g), None, None, true, false, false, false, false, false, false, false, false, false)
         )).map_err(|e| e.to_string())?
     }).await.map_err(|_| "無法儲存設定，請稍後重試。".to_string())?
 }
@@ -520,7 +520,7 @@ pub(super) fn commit_skill_trust_table(
             new.remove("skill_trust");
             if old != new { return Err("只能變更自家技能來源。".into()); }
             render_preserving(current, table)
-        }, true, Some(source), None, None, false, true, false, false, false, false, false, false, false)
+        }, true, Some(source), None, None, false, true, false, false, false, false, false, false, false, false)
     )).map_err(|e| e.to_string())?
 }
 
@@ -542,7 +542,7 @@ pub(super) async fn commit_member_self_create_table(
                 if old != new { return Err("只能變更成員自建 AI 設定。".into()); }
                 guard()?;
                 render_preserving(current, &table)
-            }, true, Some(source), None, None, false, false, false, false, true, false, false, false, false)
+            }, true, Some(source), None, None, false, false, false, false, true, false, false, false, false, false)
         )).map_err(|e| e.to_string())?
     }).await.map_err(|e| format!("config write task failed: {e}"))?
 }
@@ -569,7 +569,7 @@ pub(super) async fn commit_org_chart_scope_table(
                 if old != new { return Err("只能變更組織圖成員可見範圍。".into()); }
                 guard()?;
                 render_preserving(current, &table)
-            }, true, Some(source), None, None, false, false, false, false, false, false, true, false, false)
+            }, true, Some(source), None, None, false, false, false, false, false, false, true, false, false, false)
         )).map_err(|e| e.to_string())?
     }).await.map_err(|e| format!("config write task failed: {e}"))?
 }
@@ -598,7 +598,7 @@ pub(super) fn commit_redaction_consistency_table(
             config.validate().map_err(|e| e.to_string())?;
             guard()?;
             render_preserving(current, table)
-        }, true, Some(source), None, None, false, false, false, false, false, true, false, false, false)
+        }, true, Some(source), None, None, false, false, false, false, false, true, false, false, false, false)
     )).map_err(|e| e.to_string())?
 }
 
@@ -628,7 +628,7 @@ pub(super) fn commit_confirm_policy_table(
             guard(&artifact)?;
             saved_hash = content_hash(&rendered);
             Ok(rendered)
-        }, true, Some(source), None, None, false, false, false, false, false, false, false, true, false)
+        }, true, Some(source), None, None, false, false, false, false, false, false, false, true, false, false)
     )).map_err(|e| e.to_string())??;
     Ok(saved_hash)
 }
@@ -650,14 +650,87 @@ pub(super) fn commit_standing_send_table(
             let actual: toml::Table = rendered.parse().map_err(|_| "invalid rendered config")?;
             if actual != *table { return Err("rendered settings differ".into()); }
             Ok(rendered)
-        }, true, Some(source), None, None, false, false, false, false, false, false, false, false, true)
+        }, true, Some(source), None, None, false, false, false, false, false, false, false, false, true, false)
     )).map_err(|e| e.to_string())?
 }
 
-fn commit_rendered_inner(path:&Path,expected_hash:&str,render:impl FnOnce(&str)->Result<String,String>,dashboard_policy:bool,source:Option<&crate::google_identity::home_source::SourceGuard>,mfa_actor:Option<&str>,observer:Option<&mut dyn FnMut(&std::fs::File)->Result<(),String>>)->Result<(),String> {
-    commit_rendered_inner_authorized(path, expected_hash, render, dashboard_policy, source, mfa_actor, observer, false, false, false, false, false, false, false, false, false)
+fn refuse_model_tiers_change(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    if before.get("model_tiers") != after.get("model_tiers") {
+        return Err("請透過模型等級設定儲存。 / Save through model tier settings. / モデル等級設定から保存してください。".into());
+    }
+    Ok(())
 }
-fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl FnOnce(&str)->Result<String,String>,dashboard_policy:bool,source:Option<&crate::google_identity::home_source::SourceGuard>,mfa_actor:Option<&str>,observer:Option<&mut dyn FnMut(&std::fs::File)->Result<(),String>>,drive_write_consent:bool,skill_trust_write:bool,odoo_write:bool,member_key_policy_write:bool,member_self_create_write:bool,redaction_consistency_write:bool,org_chart_scope_write:bool,confirm_policy_write:bool,standing_send_write:bool)->Result<(),String> {
+
+/// The only tier writer. Check the rendered artifact under the config lock,
+/// then reserve users.db until publication so a cap cannot race level deletion.
+pub(super) fn commit_model_tiers(
+    home: &Path, expected_hash: &str, config: &crate::model_tier::ModelTierConfig,
+    guard: impl FnOnce() -> Result<(), String>,
+) -> Result<String, super::model_tiers_rpc::TierRpcError> {
+    use super::model_tiers_rpc::TierRpcError;
+    let path = home.join("config.toml");
+    let mut saved_hash = String::new();
+    let mut refusal = None;
+    let mut reservation = None;
+    let result = crate::google_identity::home_source::with_source_guard(home, |source| Ok(
+        commit_rendered_inner_authorized(&path, expected_hash, |current| {
+            let prepare = || -> Result<String, TierRpcError> {
+                let raw = read_regular_config(&path).map_err(|_| TierRpcError::Unreadable)?;
+                if raw != current { return Err(TierRpcError::Conflict); }
+                crate::model_tier::ModelTierConfig::from_config_text(home, current)
+                    .map_err(|_| TierRpcError::Unreadable)?;
+                let mut table: toml::Table = current.parse().map_err(|_| TierRpcError::Unreadable)?;
+                table.insert("model_tiers".into(), config.to_section().map_err(|_| TierRpcError::Invalid)?);
+                let rendered = render_preserving(current, &table).map_err(|_| TierRpcError::Store)?;
+                let actual = crate::model_tier::ModelTierConfig::from_config_text(home, &rendered)
+                    .map_err(|_| TierRpcError::Invalid)?;
+                if actual.seeded() || actual.levels() != config.levels() || actual.assignments() != config.assignments() {
+                    return Err(TierRpcError::Invalid);
+                }
+                let conn = reserve_model_tier_caps(home)?;
+                super::model_tiers_rpc::check_caps(&conn, &actual)?;
+                guard().map_err(|_| TierRpcError::Permission)?;
+                reservation = Some(conn);
+                Ok(rendered)
+            };
+            match prepare() {
+                Ok(rendered) => { saved_hash = content_hash(&rendered); Ok(rendered) }
+                Err(error) => { refusal = Some(error); Err("model_tier_save_refused".into()) }
+            }
+        }, true, Some(source), None, None, false, false, false, false, false, false, false, false, false, true)
+    )).map_err(|_| TierRpcError::Store)?;
+    // Dropping the connection rolls back the read-only IMMEDIATE transaction.
+    drop(reservation);
+    match result {
+        Ok(()) => Ok(saved_hash),
+        Err(error) => Err(refusal.unwrap_or_else(|| {
+            if is_hash_conflict(&path, &error) { TierRpcError::Conflict } else { TierRpcError::Store }
+        })),
+    }
+}
+
+fn reserve_model_tier_caps(home: &Path) -> Result<rusqlite::Connection, super::model_tiers_rpc::TierRpcError> {
+    use super::model_tiers_rpc::TierRpcError;
+    let home = std::fs::canonicalize(home).map_err(|_| TierRpcError::CapsUnreadable)?;
+    for name in ["users.db", "users.db-wal", "users.db-shm"] {
+        match std::fs::symlink_metadata(home.join(name)) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+            Err(error) if name != "users.db" && error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(TierRpcError::CapsUnreadable),
+        }
+    }
+    let conn = rusqlite::Connection::open_with_flags(home.join("users.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(|_| TierRpcError::CapsUnreadable)?;
+    conn.busy_timeout(std::time::Duration::from_secs(2)).map_err(|_| TierRpcError::CapsUnreadable)?;
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| TierRpcError::CapsUnreadable)?;
+    Ok(conn)
+}
+
+fn commit_rendered_inner(path:&Path,expected_hash:&str,render:impl FnOnce(&str)->Result<String,String>,dashboard_policy:bool,source:Option<&crate::google_identity::home_source::SourceGuard>,mfa_actor:Option<&str>,observer:Option<&mut dyn FnMut(&std::fs::File)->Result<(),String>>)->Result<(),String> {
+    commit_rendered_inner_authorized(path, expected_hash, render, dashboard_policy, source, mfa_actor, observer, false, false, false, false, false, false, false, false, false, false)
+}
+fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl FnOnce(&str)->Result<String,String>,dashboard_policy:bool,source:Option<&crate::google_identity::home_source::SourceGuard>,mfa_actor:Option<&str>,observer:Option<&mut dyn FnMut(&std::fs::File)->Result<(),String>>,drive_write_consent:bool,skill_trust_write:bool,odoo_write:bool,member_key_policy_write:bool,member_self_create_write:bool,redaction_consistency_write:bool,org_chart_scope_write:bool,confirm_policy_write:bool,standing_send_write:bool,model_tiers_write:bool)->Result<(),String> {
     let authority_home = match path.file_name().and_then(|n| n.to_str()) {
         Some("config.toml") => path.parent(),
         Some("agent.toml") => path.parent().and_then(Path::parent).and_then(Path::parent),
@@ -684,6 +757,9 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
             let unchanged = (|| {
                 let before: toml::Table = current.parse().map_err(|_| "invalid current config.toml".to_string())?;
                 let after: toml::Table = new_content.parse().map_err(|_| "invalid new config.toml".to_string())?;
+                if !model_tiers_write {
+                    refuse_model_tiers_change(&before, &after)?;
+                }
                 if !confirm_policy_write {
                     crate::approval::confirm_policy::refuse_subtable_change(&before, &after)?;
                 }
@@ -871,6 +947,9 @@ pub(crate) fn commit_boot_config<T>(
             };
             let (result, rendered) = render(&current, missing).map_err(std::io::Error::other)?;
             if let Some(rendered) = rendered {
+                let before: toml::Table = current.parse().map_err(std::io::Error::other)?;
+                let after: toml::Table = rendered.parse().map_err(std::io::Error::other)?;
+                refuse_model_tiers_change(&before, &after).map_err(std::io::Error::other)?;
                 super::redaction_consistency_rpc::refuse_text_change(&current, &rendered).map_err(std::io::Error::other)?;
                 refuse_org_chart_scope_text_edit(&current, &rendered).map_err(std::io::Error::other)?;
                 refuse_member_self_create_text_edit(&current, &rendered).map_err(std::io::Error::other)?;

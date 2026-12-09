@@ -524,6 +524,7 @@ pub mod mdns;
 pub mod media;
 pub mod metrics;
 pub mod model_capabilities;
+pub mod model_tier;
 pub mod office_docs;
 pub mod otel;
 pub mod otp_delivery;
