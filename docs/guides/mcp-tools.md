@@ -354,6 +354,14 @@ Kokoro or Piper models. Paid TTS keys are held only by the gateway and are not
 available to this process. Audio is returned as base64, in MP3 or WAV format
 according to the provider.
 
+## Automation rules
+
+`autopilot_list` returns company-wide rule counts (`total`, `enabled`, and
+`disabled`) alongside the rules. By default it lists enabled rules only;
+pass `{"enabled_only": false}` to include disabled rules. The dashboard's
+manager page is scoped to the manager's department, so its visible list can
+differ from this MCP tool's company-wide counts.
+
 ## Per-employee tool list pruning
 
 In an employee's overview, Admins can open **Tool list pruning** to select a mode, inspect unused tools and estimated token savings, or restore the list while pruning is on. The selector uses the existing employee update path. The status and restore RPCs are Admin-only: `agents.tool_pruning_status {agent_id}` and `agents.tool_pruning_restore {agent_id}`. Estimates use each candidate tool's serialized definition length divided by four; they are not tokenizer measurements or measured provider savings.

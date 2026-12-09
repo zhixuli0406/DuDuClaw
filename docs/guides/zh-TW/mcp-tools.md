@@ -23,6 +23,10 @@ DuDuClaw 的 MCP server 透過標準的 `tools/list` 宣告工具。這頁解釋
 
 要新增工具請先看 [custom-mcp-tool.md](../custom-mcp-tool.md)；這頁講的是宣告面，不是實作。不裝 gateway、單獨使用 MCP server，見 [mcp-standalone.md](mcp-standalone.md)。
 
+## 自動化規則
+
+`autopilot_list` 會在規則清單旁回傳全公司規則數量：`total`（總數）、`enabled`（啟用）與 `disabled`（停用）。預設只列出啟用中的規則；傳入 `{"enabled_only": false}` 可一併列出停用規則。儀表板主管頁只顯示主管所屬部門，因此畫面清單可能與此 MCP 工具的全公司計數不同。
+
 
 ## 設定生效範圍與啟動結果
 

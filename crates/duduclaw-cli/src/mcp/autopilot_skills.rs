@@ -13,6 +13,9 @@ pub(crate) async fn handle_autopilot_list(args: &Value, home_dir: &Path) -> Valu
         Ok(r) => r,
         Err(e) => return tool_error(&format!("list rules: {e}")),
     };
+    let total = rules.len();
+    let enabled = rules.iter().filter(|r| r.enabled).count();
+    let disabled = total - enabled;
     let items: Vec<Value> = rules
         .iter()
         .filter(|r| !enabled_only || r.enabled)
@@ -32,7 +35,64 @@ pub(crate) async fn handle_autopilot_list(args: &Value, home_dir: &Path) -> Valu
             })
         })
         .collect();
-    tool_text(&serde_json::json!({ "rules": items }).to_string())
+    tool_text(
+        &serde_json::json!({
+            "rules": items,
+            "total": total,
+            "enabled": enabled,
+            "disabled": disabled,
+            "filter": "enabled_only",
+        })
+        .to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn counts_include_disabled() {
+        let home = std::env::temp_dir().join(format!("autopilot-counts-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&home).await.unwrap();
+        let store = duduclaw_gateway::autopilot_store::AutopilotStore::open(&home).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for (id, enabled) in [("enabled-1", true), ("enabled-2", true), ("disabled", false)] {
+            store
+                .insert_rule(&duduclaw_gateway::autopilot_store::AutopilotRuleRow {
+                    id: id.into(),
+                    name: id.into(),
+                    enabled,
+                    trigger_event: "task_created".into(),
+                    conditions: "{}".into(),
+                    action: "{}".into(),
+                    created_at: now.clone(),
+                    last_triggered_at: None,
+                    trigger_count: 0,
+                    sequence: None,
+                    metadata: None,
+                    active_window: None,
+                    run_policy: None,
+                    owner_department: None,
+                    created_by_user_id: None,
+                    updated_by_user_id: None,
+                    updated_at: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let listed = handle_autopilot_list(&serde_json::json!({}), &home).await;
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        let response: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(response["total"], 3);
+        assert_eq!(response["enabled"], 2);
+        assert_eq!(response["disabled"], 1);
+        assert_eq!(response["filter"], "enabled_only");
+        assert_eq!(response["rules"].as_array().unwrap().len(), 2);
+
+        tokio::fs::remove_dir_all(home).await.unwrap();
+    }
 }
 
 pub(crate) async fn handle_shared_skill_list(args: &Value, home_dir: &Path) -> Value {
