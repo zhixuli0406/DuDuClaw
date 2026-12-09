@@ -37,6 +37,11 @@ pub(crate) enum AvatarCreation<'a> {
         // The capability crosses awaits, unlike auth's synchronous actor.
         policy_check: &'a (dyn Fn() -> Result<(), String> + Sync),
     },
+    MemberTemplate {
+        member: &'a str,
+        opening: &'a duduclaw_auth::self_create::TemplateOpening,
+        policy_check: &'a (dyn Fn() -> Result<(), String> + Sync),
+    },
     MemberSelfCreate {
         member: &'a str,
         opening: &'a duduclaw_auth::self_create::TemplateOpening,
@@ -50,11 +55,13 @@ impl<'a> AvatarCreation<'a> {
         match self {
             Self::None => None,
             Self::Admin { member, .. } | Self::SigninPolicy { member, .. }
-                | Self::MemberSelfCreate { member, .. } => Some(member),
+                | Self::MemberSelfCreate { member, .. } | Self::MemberTemplate { member, .. } => Some(member),
         }
     }
 
-    pub(crate) fn is_signin(self) -> bool { matches!(self, Self::SigninPolicy { .. }) }
+    pub(crate) fn is_policy_avatar(self) -> bool {
+        matches!(self, Self::SigninPolicy { .. } | Self::MemberTemplate { .. })
+    }
     pub(crate) fn is_self_create(self) -> bool { matches!(self, Self::MemberSelfCreate { .. }) }
 
     /// Construct auth's non-Sync actor only in the synchronous publish step.
@@ -62,6 +69,8 @@ impl<'a> AvatarCreation<'a> {
         match self {
             Self::None | Self::MemberSelfCreate { .. } => None,
             Self::Admin { ctx, .. } => Some(AvatarActor::Admin(&ctx.user_id)),
+            Self::MemberTemplate { opening, policy_check, .. } =>
+                Some(AvatarActor::MemberTemplate { opening, policy_check }),
             Self::SigninPolicy { revision, policy_check, .. } =>
                 Some(AvatarActor::SigninPolicy { revision, policy_check }),
         }
@@ -71,7 +80,7 @@ impl<'a> AvatarCreation<'a> {
     /// lets compensation distinguish our tree from a competing directory.
     pub(crate) fn publication(self, stage: &std::path::Path, target: &std::path::Path)
         -> std::io::Result<Option<SigninPublication>> {
-        if !self.is_signin() && !self.is_self_create() { return Ok(None); }
+        if !self.is_policy_avatar() && !self.is_self_create() { return Ok(None); }
         let marker = format!(".signin-publication-{}", uuid::Uuid::new_v4());
         std::fs::OpenOptions::new().write(true).create_new(true).open(stage.join(&marker))?;
         Ok(Some(SigninPublication { target: target.to_path_buf(), marker }))
@@ -106,11 +115,50 @@ const TEMPLATE_INVALID: &str = "signin_avatar_template_invalid";
 
 impl MethodHandler {
     pub(crate) async fn create_signin_avatar(&self, req: SigninAvatarRequest) -> Result<(), SigninAvatarError> {
+        // Runs synchronously INSIDE the users transaction. Only configuration
+        // and template files are read here: never re-enter users.db.
+        let policy_check = || {
+            let current = config::read_strict(self.home_dir());
+            if !current.enabled || current.revision != req.settings_revision
+                || current.avatar_template != req.template {
+                return Err(POLICY_CHANGED.to_owned());
+            }
+            // Also stop a template replacement while staging was in progress.
+            if let config::AvatarTemplate::Company { key, revision } = &req.template {
+                let current = crate::company_templates::get(self.home_dir(), key)
+                    .map_err(|_| TEMPLATE_INVALID.to_owned())?;
+                if current.revision != *revision { return Err(TEMPLATE_CHANGED.to_owned()); }
+                if current.premium || !current.members.is_empty() { return Err(TEMPLATE_INVALID.to_owned()); }
+            }
+            Ok(())
+        };
+        let avatar = AvatarCreation::SigninPolicy {
+            member: &req.member_id, revision: &req.settings_revision, policy_check: &policy_check,
+        };
+        let response = self.create_policy_avatar(&req, avatar).await?;
+        signin_result(response, &req.agent_name)
+    }
+
+    /// Both onboarding and member template selection use the same avatar
+    /// artifact, Personal ownership, grants and transactional publication.
+    pub(crate) async fn create_policy_avatar(&self, req: &SigninAvatarRequest,
+        avatar: AvatarCreation<'_>) -> Result<WsFrame, SigninAvatarError> {
+        if !avatar.is_policy_avatar() || avatar.member() != Some(req.member_id.as_str()) {
+            return Err(SigninAvatarError::NotEligible);
+        }
+        if let AvatarCreation::MemberTemplate { opening, .. } = avatar {
+            if !matches!(&req.template, config::AvatarTemplate::Company { key, revision }
+                if key == &opening.template_key && opening.revision > 0 && *revision == opening.revision as u64) {
+                return Err(SigninAvatarError::TemplateChanged);
+            }
+        }
         if crate::runtime_readiness::isolation_active() {
             return Err(SigninAvatarError::ProtectedMode);
         }
         let mut template = match &req.template {
             config::AvatarTemplate::Invalid => return Err(SigninAvatarError::TemplateInvalid),
+            config::AvatarTemplate::Blank if matches!(avatar, AvatarCreation::MemberTemplate { .. }) =>
+                return Err(SigninAvatarError::TemplateInvalid),
             config::AvatarTemplate::Blank => None,
             config::AvatarTemplate::Company { key, revision } => {
                 let item = crate::company_templates::get(self.home_dir(), key)
@@ -145,26 +193,6 @@ impl MethodHandler {
         let params = json!({"name":req.agent_name,"display_name":display_name,
             "role":"specialist","reports_to":"","department":""});
 
-        // Runs synchronously INSIDE the users transaction. Only configuration
-        // and template files are read here: never re-enter users.db.
-        let policy_check = || {
-            let current = config::read_strict(self.home_dir());
-            if !current.enabled || current.revision != req.settings_revision
-                || current.avatar_template != req.template {
-                return Err(POLICY_CHANGED.to_owned());
-            }
-            // Also stop a template replacement while staging was in progress.
-            if let config::AvatarTemplate::Company { key, revision } = &req.template {
-                let current = crate::company_templates::get(self.home_dir(), key)
-                    .map_err(|_| TEMPLATE_INVALID.to_owned())?;
-                if current.revision != *revision { return Err(TEMPLATE_CHANGED.to_owned()); }
-                if current.premium || !current.members.is_empty() { return Err(TEMPLATE_INVALID.to_owned()); }
-            }
-            Ok(())
-        };
-        let avatar = AvatarCreation::SigninPolicy {
-            member: &req.member_id, revision: &req.settings_revision, policy_check: &policy_check,
-        };
         let response = if let Some(item) = template.as_mut() {
             let mut table: toml::Table = item.agent_toml.parse().map_err(|_| SigninAvatarError::TemplateInvalid)?;
             let agent = table.get_mut("agent").and_then(toml::Value::as_table_mut)
@@ -187,7 +215,7 @@ impl MethodHandler {
         } else {
             self.create_agent_files_inner(&params, None, avatar).await
         };
-        signin_result(response, &req.agent_name)
+        Ok(response)
     }
 }
 

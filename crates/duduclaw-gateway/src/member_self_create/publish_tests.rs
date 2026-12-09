@@ -307,3 +307,149 @@ async fn self_created_update_checks_record_by_agent_and_fails_closed_without_tem
     assert!(matches!(response, crate::protocol::WsFrame::Response { ok: false, error: Some(ref error), .. }
         if error.to_string().contains("無法確認")), "{response:?}");
 }
+
+fn avatar_template_settings(f: &Fixture, template: &company::CompanyTemplate) {
+    // Selecting an avatar template is independent of enabling Google sign-in.
+    std::fs::write(f.home.path().join("config.toml"), format!(
+        "[member_self_create]\nenabled=true\nper_member_limit=1\nhourly_create_limit=20\n\
+         [google_signin]\nenabled=false\navatar_template='company:{}'\navatar_template_revision={}\n",
+        template.id, template.revision)).unwrap();
+}
+
+fn ordinary_template(f: &Fixture) -> company::CompanyTemplate {
+    let template = company::create(f.home.path(), "一般助理", "測試", &f.template.agent_toml,
+        "# Ordinary assistant", "", BTreeMap::new(), false, vec![]).unwrap();
+    f.db.open_template("admin", &template.id, template.revision as i64, &[]).unwrap();
+    template
+}
+
+fn ordinary_request(template: &company::CompanyTemplate) -> Value {
+    json!({"template_id": format!("company:{}", template.id), "revision": template.revision,
+        "display_name": "一般助理", "avatar_for_user": "another-member", "is_avatar": true})
+}
+
+#[tokio::test]
+async fn avatar_template_no_seat() {
+    let f = fixture().await;
+    avatar_template_settings(&f, &f.template);
+    // The company's only seat is already in use.
+    std::fs::create_dir(f.home.path().join("agents/company-worker")).unwrap();
+    std::fs::write(f.home.path().join("agents/company-worker/agent.toml"),
+        "[agent]\nname='company-worker'\nstatus='active'\n").unwrap();
+    f.h.set_agent_cap_fixture(Some(1)).await;
+    let mut params = request(&f);
+    params["avatar_for_user"] = json!("another-member");
+    params["role"] = json!("main");
+    params["reports_to"] = json!("company-worker");
+    let result = f.h.create_member_employee(&params, &f.ctx).await.unwrap();
+    let name = result["agent_name"].as_str().unwrap();
+    assert_eq!(f.db.avatar_agent(&f.ctx.user_id).unwrap().as_deref(), Some(name));
+    assert_eq!(f.db.configured_primary_agent(&f.ctx.user_id).unwrap().as_deref(), Some(name));
+    assert_eq!(f.db.check_agent_access(&f.ctx.user_id, name).unwrap(), Some(duduclaw_auth::AccessLevel::Owner));
+    assert_eq!(duduclaw_auth::db::personal_agent_owner(&conn(&f), name).unwrap().as_deref(), Some(f.ctx.user_id.as_str()));
+    assert!(!f.db.is_self_created(name).unwrap());
+    let seats = duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap();
+    assert_eq!(seats.len(), 1);
+    assert_eq!(seats[0].id, "company-worker");
+    assert!(duduclaw_core::agent_seats::avatar_exemptions_in(&conn(&f)).unwrap().contains(name));
+    let table: toml::Table = std::fs::read_to_string(f.home.path().join("agents").join(name)
+        .join("agent.toml")).unwrap().parse().unwrap();
+    assert_eq!(table["agent"]["role"].as_str(), Some("specialist"));
+    assert_eq!(table["agent"]["reports_to"].as_str(), Some(""));
+    assert_eq!(table["agent"]["department"].as_str(), Some(""));
+    // Avatar permissions retain the selected avatar template's semantics.
+    assert_eq!(table["permissions"]["can_send_cross_agent"].as_bool(), Some(true));
+    let actor: String = conn(&f).query_row("SELECT user_id FROM auth_audit_log WHERE action='user.create_avatar'",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(actor, f.ctx.user_id);
+}
+
+#[tokio::test]
+async fn second_avatar_refused() {
+    let f = fixture().await;
+    avatar_template_settings(&f, &f.template);
+    let first = f.h.create_member_employee(&request(&f), &f.ctx).await.unwrap();
+    assert_eq!(f.h.create_member_employee(&request(&f), &f.ctx).await,
+        Err("self_create_avatar_exists".into()));
+    assert_eq!(f.db.avatar_agent(&f.ctx.user_id).unwrap().as_deref(), first["agent_name"].as_str());
+    assert_eq!(std::fs::read_dir(f.home.path().join("agents")).unwrap().count(), 1);
+    assert_eq!(conn(&f).query_row("SELECT COUNT(*) FROM avatar_seat_grants", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn other_template_counts_seat() {
+    let f = fixture().await;
+    avatar_template_settings(&f, &f.template);
+    let ordinary = ordinary_template(&f);
+    let result = f.h.create_member_employee(&ordinary_request(&ordinary), &f.ctx).await.unwrap();
+    let name = result["agent_name"].as_str().unwrap();
+    assert_eq!(f.db.avatar_agent(&f.ctx.user_id).unwrap(), None);
+    assert!(f.db.is_self_created(name).unwrap());
+    let seats = duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap();
+    assert_eq!(seats.len(), 1);
+    assert_eq!(seats[0].id, name);
+    assert!(duduclaw_core::agent_seats::avatar_exemptions_in(&conn(&f)).unwrap().is_empty());
+    f.h.set_agent_cap_fixture(Some(1)).await;
+    assert_eq!(f.h.create_member_employee(&ordinary_request(&ordinary), &f.ctx).await,
+        Err("self_create_company_full".into()));
+}
+
+#[tokio::test]
+async fn per_member_limit_excludes_avatar() {
+    for avatar_first in [true, false] {
+        let f = fixture().await;
+        avatar_template_settings(&f, &f.template);
+        let ordinary = ordinary_template(&f);
+        let avatar = request(&f);
+        let employee = ordinary_request(&ordinary);
+        let requests = if avatar_first { [&avatar, &employee] } else { [&employee, &avatar] };
+        for params in requests {
+            f.h.create_member_employee(params, &f.ctx).await.unwrap();
+        }
+        assert_eq!(f.db.self_created_for(&f.ctx.user_id).unwrap().len(), 1);
+        assert_eq!(duduclaw_core::agent_seats::seat_holders(f.home.path()).unwrap().len(), 1);
+        assert_eq!(f.h.create_member_employee(&employee, &f.ctx).await,
+            Err("self_create_member_limit".into()));
+    }
+}
+
+#[tokio::test]
+async fn avatar_template_parallel_requests_create_one_avatar() {
+    let f = fixture().await;
+    avatar_template_settings(&f, &f.template);
+    let params = request(&f);
+    let (a, b) = tokio::join!(f.h.create_member_employee(&params, &f.ctx),
+        f.h.create_member_employee(&params, &f.ctx));
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1, "{a:?} {b:?}");
+    assert!(a == Err("self_create_avatar_exists".into()) || b == Err("self_create_avatar_exists".into()));
+    assert_eq!(std::fs::read_dir(f.home.path().join("agents")).unwrap().count(), 1);
+    assert_eq!(conn(&f).query_row("SELECT COUNT(*) FROM avatar_seat_grants", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert!(f.db.self_created_for(&f.ctx.user_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn avatar_template_unreadable_grants_roll_back() {
+    let f = fixture().await;
+    avatar_template_settings(&f, &f.template);
+    conn(&f).execute_batch("ALTER TABLE avatar_seat_grants RENAME COLUMN nonce TO unreadable_nonce;").unwrap();
+    assert_eq!(f.h.create_member_employee(&request(&f), &f.ctx).await, Err("self_create_retry".into()));
+    assert_eq!(f.db.avatar_agent(&f.ctx.user_id).unwrap(), None);
+    assert_eq!(f.db.configured_primary_agent(&f.ctx.user_id).unwrap(), None);
+    assert_eq!(std::fs::read_dir(f.home.path().join("agents")).unwrap().count(), 0);
+    assert_eq!(conn(&f).query_row("SELECT COUNT(*) FROM user_agent_bindings", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(conn(&f).query_row("SELECT COUNT(*) FROM isolation_personal_agents", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(conn(&f).query_row("SELECT COUNT(*) FROM auth_audit_log WHERE action='user.create_avatar'",
+        [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn avatar_template_stale_revision_refused() {
+    let f = fixture().await;
+    let mut stale = f.template.clone();
+    stale.revision += 1;
+    avatar_template_settings(&f, &stale);
+    assert_eq!(f.h.create_member_employee(&request(&f), &f.ctx).await,
+        Err("self_create_template_changed".into()));
+    assert_eq!(f.db.avatar_agent(&f.ctx.user_id).unwrap(), None);
+    assert_eq!(std::fs::read_dir(f.home.path().join("agents")).unwrap().count(), 0);
+}
