@@ -1030,7 +1030,7 @@ async fn call_claude_for_agent_resolved(
     };
     // Effort is normally read from the cwd (which is the agent dir); resolve
     // it explicitly here so an overridden cwd cannot lose it.
-    let dispatch_effort = crate::runtime_dispatch::chat_effort(Some(&agent_dir));
+    let dispatch_effort = crate::runtime_dispatch::chat_effort_for(Some(&agent_dir), duduclaw_core::types::RuntimeType::Claude);
 
     // RFC-25 Phase 2: when the delegated agent's [runtime] provider is not
     // Claude, route the whole task through the provider-agnostic choke-point
@@ -1234,7 +1234,7 @@ async fn call_claude_for_agent_resolved(
             Box::pin(crate::runtime_dispatch::run_claude_runtime_fallback(crate::runtime_dispatch::AgentPrompt {
                 agent_dir: Some(dir), home_dir, agent_id, prompt, system_prompt: system, model,
                 max_tokens: 8192, provider_override: None, conversation_history: &[], request_type,
-                runtime_settings: Some(settings), effort: dispatch_effort,
+                runtime_settings: Some(settings), effort: None,
                 allow_cross_family_failover: overrides.allow_cross_family_failover,
                 purpose: crate::runtime_dispatch::SpawnPurpose::EmployeeTurn,
             }, &error)).await.map(|result| result.map(|response| response.content)
@@ -3703,7 +3703,7 @@ async fn call_with_rotation(
     // P1/WP-3: explicit effort wins, else the dispatched agent's own
     // `agent.toml [model] effort` (`work_dir` is the agent directory).
     let effort = effort.or_else(|| {
-        crate::runtime_dispatch::chat_effort(identity.config_dir.or(work_dir))
+        crate::runtime_dispatch::chat_effort_for(identity.config_dir.or(work_dir), duduclaw_core::types::RuntimeType::Claude)
     });
 
     // Pre-flight: check 200K price cliff

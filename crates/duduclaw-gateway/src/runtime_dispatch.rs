@@ -73,6 +73,41 @@ pub(crate) fn chat_effort(agent_dir: Option<&Path>) -> Option<duduclaw_core::eff
     }
 }
 
+fn chat_effort_map(agent_dir: Option<&Path>) -> std::collections::BTreeMap<RuntimeType, duduclaw_core::effort::Effort> {
+    let doc = match chat_turn_config(agent_dir) {
+        Some(turn) => turn.document.clone(),
+        None => match agent_dir.and_then(|dir| std::fs::read_to_string(dir.join("agent.toml")).ok())
+            .and_then(|raw| raw.parse::<toml::Value>().ok()) {
+                Some(doc) => doc,
+                None => return Default::default(),
+            },
+    };
+    duduclaw_core::effort::read_effort_by_runtime(&doc)
+}
+
+pub(crate) fn chat_effort_for(agent_dir: Option<&Path>, runtime: RuntimeType) -> Option<duduclaw_core::effort::Effort> {
+    resolve_effort(runtime, None, chat_effort(agent_dir), &chat_effort_map(agent_dir))
+}
+
+fn resolve_effort(
+    runtime: RuntimeType, explicit: Option<duduclaw_core::effort::Effort>,
+    default: Option<duduclaw_core::effort::Effort>,
+    overrides: &std::collections::BTreeMap<RuntimeType, duduclaw_core::effort::Effort>,
+) -> Option<duduclaw_core::effort::Effort> {
+    if !duduclaw_core::effort::Effort::is_supported_by(runtime) {
+        if explicit.is_some() || default.is_some() || overrides.contains_key(&runtime) {
+            tracing::debug!(?runtime, "runtime has no effort knob — ignoring");
+        }
+        return None;
+    }
+    explicit.or_else(|| overrides.get(&runtime).copied()).or(default).map(|e| e.clamp_for(runtime))
+}
+
+pub(crate) fn context_effort_for(context: &RuntimeContext, runtime: RuntimeType) -> Option<duduclaw_core::effort::Effort> {
+    resolve_effort(runtime, context.explicit_effort.then_some(context.default_effort.or(context.effort)).flatten(),
+        context.default_effort, &context.effort_by_runtime)
+}
+
 pub(crate) fn chat_fallback_model(agent_dir: &Path) -> Option<String> {
     match chat_turn_config(Some(agent_dir)) {
         Some(turn) => turn.sections.model.fallback.as_deref()
@@ -544,6 +579,8 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
         reg = reprobe_for_missing_runtime(req.home_dir, reg, missing).await;
     }
 
+    let effort_by_runtime = chat_effort_map(req.agent_dir);
+    let default_effort = req.effort.or_else(|| chat_effort(req.agent_dir));
     let ctx = RuntimeContext {
         agent_dir: req.agent_dir.map(PathBuf::from),
         system_prompt: req.system_prompt.to_string(),
@@ -572,7 +609,8 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
         // team role spec) wins; otherwise fall back to the agent's own
         // `agent.toml [model] effort`. Both absent ⇒ `None`, and every runtime
         // builds a byte-identical argv.
-        effort: req.effort.or_else(|| chat_effort(req.agent_dir)),
+        effort: resolve_effort(provider, req.effort, default_effort, &effort_by_runtime),
+        effort_by_runtime, explicit_effort: req.effort.is_some(), default_effort,
         allow_cross_family_failover: req.allow_cross_family_failover && !in_utility_call(),
     };
 
@@ -1129,7 +1167,7 @@ mod reported_model_tests {
                 agent_dir: None, system_prompt: String::new(), model: requested.into(),
                 max_tokens: 16, home_dir: home.path().to_owned(), agent_id: "test".into(),
                 preferred_provider: None, conversation_history: vec![], capabilities: None,
-                account_pool: vec![], effort: None, allow_cross_family_failover: true,
+                account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: true,
             };
             let response = RuntimeResponse {
                 content: "answer".into(), model_used: "<img src=x>\n".into(),
@@ -2793,5 +2831,62 @@ mod background_strict_tests {
             assert_eq!(crate::model_call_probe::calls(), before);
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duduclaw_core::effort::Effort;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn effort_by_runtime_overrides_default() {
+        let map = BTreeMap::from([(RuntimeType::Codex, Effort::XHigh)]);
+        assert_eq!(resolve_effort(RuntimeType::Codex, None, Some(Effort::Low), &map), Some(Effort::XHigh));
+        assert_eq!(resolve_effort(RuntimeType::Claude, None, Some(Effort::Max), &map), Some(Effort::Max));
+        assert_eq!(resolve_effort(RuntimeType::Grok, None, Some(Effort::Max), &map), Some(Effort::High));
+        assert_eq!(resolve_effort(RuntimeType::OpenAiCompat, None, Some(Effort::XHigh), &map), Some(Effort::High));
+    }
+
+    #[test]
+    fn explicit_effort_beats_runtime_map() {
+        let map = BTreeMap::from([(RuntimeType::Codex, Effort::High)]);
+        assert_eq!(resolve_effort(RuntimeType::Codex, Some(Effort::Low), Some(Effort::Medium), &map), Some(Effort::Low));
+    }
+
+    #[test]
+    fn generic_cli_ignores_effort_map() {
+        for runtime in RuntimeType::ALL.iter().copied().filter(|rt| !Effort::is_supported_by(*rt)) {
+            let map = BTreeMap::from([(runtime, Effort::Max)]);
+            assert_eq!(resolve_effort(runtime, Some(Effort::High), Some(Effort::Low), &map), None);
+        }
+    }
+
+    #[test]
+    fn effort_unset_preserves_no_flag_for_every_runtime() {
+        for runtime in RuntimeType::ALL {
+            assert_eq!(resolve_effort(*runtime, None, None, &BTreeMap::new()), None);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn effort_runtime_map_uses_admitted_snapshot() {
+        let (home, ctx, registry_guard, _) = crate::channel_reply::entry_gate_test_helpers::owned_channel(RuntimeType::Codex).await;
+        let dir = home.path().join("agents/worker");
+        let path = dir.join("agent.toml");
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.push_str("\n[model.effort_by_runtime]\ncodex='xhigh'\nclaude='max'\n");
+        std::fs::write(&path, raw).unwrap();
+        let snapshot = {
+            let registry = ctx.registry.read().await;
+            crate::entry_gate::resolve_and_check(home.path(), &registry, "worker").unwrap()
+        };
+        drop(registry_guard);
+        std::fs::write(&path, "[model.effort_by_runtime]\ncodex='low'").unwrap();
+        with_chat_turn_config(std::sync::Arc::new(snapshot), async {
+            assert_eq!(chat_effort_for(Some(&dir), RuntimeType::Codex), Some(Effort::XHigh));
+            assert_eq!(chat_effort_for(Some(&dir), RuntimeType::Claude), Some(Effort::Max));
+        }).await;
     }
 }

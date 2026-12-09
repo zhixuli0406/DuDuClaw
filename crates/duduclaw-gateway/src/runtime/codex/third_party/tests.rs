@@ -646,7 +646,7 @@ async fn live_codex_spawn_refuses_external_native_mcp() {
         conversation_history: Vec::new(),
         capabilities: None,
         account_pool: Vec::new(),
-        effort: None,
+        effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
         allow_cross_family_failover: true,
     };
     let layer_dir = tempfile::tempdir().unwrap();

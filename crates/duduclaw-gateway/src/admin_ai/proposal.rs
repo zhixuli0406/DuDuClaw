@@ -121,7 +121,10 @@ pub(super) fn environment(home: &Path, turn: &AdminTurn) -> Result<(String, Boun
 fn leaf(table: &toml::Value, field: AdminAiField) -> Result<Value> {
     let value = field.toml_path().split('.').try_fold(table, |v, key| v.get(key))
         .map(serde_json::to_value).transpose().map_err(failure)?.unwrap_or(Value::Null);
-    if value.is_array() || value.is_object() { return Err(refused("admin_ai_settings_unavailable")); }
+    if field == AdminAiField::EffortByRuntime && !value.is_null() {
+        duduclaw_core::effort::validate_effort_by_runtime(&value)
+            .map_err(|_| refused("admin_ai_settings_unavailable"))?;
+    } else if value.is_array() || value.is_object() { return Err(refused("admin_ai_settings_unavailable")); }
     Ok(value)
 }
 fn string_leaf(table: &toml::Value, field: AdminAiField) -> Result<String> {

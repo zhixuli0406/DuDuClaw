@@ -419,7 +419,7 @@ pub(crate) mod tests {
             agent_dir: None, system_prompt, model: String::new(), max_tokens: 64,
             home_dir: std::path::PathBuf::from("/nonexistent"), agent_id: "budget-test".into(),
             preferred_provider: None, conversation_history: history, capabilities: None,
-            account_pool: vec![], effort: None, allow_cross_family_failover: false,
+            account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: false,
         }
     }
 

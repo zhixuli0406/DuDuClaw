@@ -102,14 +102,16 @@ pub struct RuntimeContext {
     /// Per-call reasoning effort (`agent.toml [model] effort`, or a team role
     /// spec's `effort`). P1/WP-3.
     ///
-    /// Carried UNCLAMPED — each runtime clamps with
-    /// [`duduclaw_core::effort::Effort::clamp_for`] against its own ceiling
-    /// and translates it into its CLI's flag (`--effort`,
-    /// `-c model_reasoning_effort=`, `--reasoning-effort`). Runtimes with no
-    /// effort knob (gemini, the generic print-mode CLIs) log and ignore it.
-    /// `None` ⇒ every spawn argv is byte-identical to before this field
-    /// existed.
+    /// Resolved for this runtime; the runtime translates it into its existing
+    /// flag or request field. Codex additionally clamps to its model catalogue.
+    /// `None` preserves the existing argv with no effort flag.
     pub effort: Option<duduclaw_core::effort::Effort>,
+    /// Immutable turn overrides, reused for every fallback hop.
+    pub effort_by_runtime: std::collections::BTreeMap<RuntimeType, duduclaw_core::effort::Effort>,
+    /// Whether the caller supplied effort explicitly.
+    pub explicit_effort: bool,
+    /// Original caller effort or agent default, before any runtime clamp.
+    pub default_effort: Option<duduclaw_core::effort::Effort>,
     /// May a failed primary runtime fail over to a runtime serving a
     /// **different model family**? (P0/WP-B follow-up.)
     ///

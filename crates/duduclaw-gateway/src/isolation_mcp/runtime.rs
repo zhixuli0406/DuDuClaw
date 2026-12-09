@@ -327,7 +327,7 @@ mod tests {
         crate::runtime::RuntimeContext { agent_dir: Some("/trusted-home/agents/alice".into()),
             system_prompt: "system".into(), model: "model".into(), max_tokens: 100,
             home_dir: "/trusted-home".into(), agent_id: "alice".into(), preferred_provider: None,
-            conversation_history: vec![], capabilities: None, account_pool: vec![], effort: None,
+            conversation_history: vec![], capabilities: None, account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
             allow_cross_family_failover: true }
     }
     #[tokio::test]

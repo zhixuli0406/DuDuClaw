@@ -517,7 +517,7 @@ pub(crate) async fn call_claude_cli_rotated(
     // choke-point) wins; otherwise fall back to the answering agent's own
     // `agent.toml [model] effort`. `work_dir` is the agent directory. Both
     // absent ⇒ `None` and the argv is byte-identical.
-    let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort(work_dir));
+    let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort_for(work_dir, duduclaw_core::types::RuntimeType::Claude));
     let rotator = chat_rotator_or_default(crate::claude_runner::get_rotator_cached(home_dir).await).await?;
     let Some(rotator) = rotator else {
         // Fresh install — no accounts configured. Use ambient env.
@@ -944,7 +944,7 @@ mod utility_profile_tests {
             agent_dir: None, home_dir: home.path().to_owned(), agent_id: "worker".into(),
             system_prompt: String::new(), model: "claude-sonnet-4-6".into(), max_tokens: 8,
             preferred_provider: None, conversation_history: vec![], capabilities: None,
-            account_pool: vec![], effort: None, allow_cross_family_failover: true,
+            account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: true,
         };
         let response = crate::failover::FailoverManager::new(120).after_claude_failure(
             &RuntimeRegistry::with_runtimes(runtimes), Some(&RuntimeType::Codex),

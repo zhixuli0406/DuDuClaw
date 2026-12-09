@@ -133,7 +133,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     // Preserve legacy callers; only a scoped foreground snapshot supplies
     // effort here when the ambient/no-account path has no explicit override.
     let effort = effort.or_else(|| crate::runtime_dispatch::chat_turn_config(work_dir)
-        .and_then(|_| crate::runtime_dispatch::chat_effort(work_dir)));
+        .and_then(|_| crate::runtime_dispatch::chat_effort_for(work_dir, duduclaw_core::types::RuntimeType::Claude)));
 
     // The CLI runs with full tools and `--dangerously-skip-permissions`, so
     // without an employee directory it would have no instructions, MCP

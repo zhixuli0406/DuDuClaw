@@ -48,7 +48,7 @@ fn ctx(home: &std::path::Path) -> RuntimeContext {
         conversation_history: vec![],
         capabilities: None,
         account_pool: vec![],
-        effort: None,
+        effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
         allow_cross_family_failover: true,
     }
 }

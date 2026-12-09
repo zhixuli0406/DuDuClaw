@@ -65,6 +65,10 @@ pub(crate) fn audit_details(changes: &[ProtectedChange]) -> Value {
 /// Does the table parse with the registry's typed loader? Returns the error
 /// with its line/column when it does not.
 pub(crate) fn agent_config_check(table: &toml::Table) -> Result<(), String> {
+    if let Some(value) = toml_at(table, "model.effort_by_runtime") {
+        let value = serde_json::to_value(value).map_err(|e| e.to_string())?;
+        duduclaw_core::effort::validate_effort_by_runtime(&value)?;
+    }
     let text = toml::to_string_pretty(table).map_err(|e| format!("failed to serialise agent.toml: {e}"))?;
     toml::from_str::<duduclaw_core::types::AgentConfig>(&text).map(|_| ()).map_err(|e| {
         let loc = e
@@ -104,6 +108,15 @@ pub(crate) fn apply_agent_v168_keys(table: &mut toml::Table, params: &Value, is_
             model.insert("effort".into(), toml::Value::String(e.as_str().into()));
             changes.push(format!("model.effort = \"{}\"", e.as_str()));
         }
+    }
+
+    if let Some(value) = param_at(params, "model.effort_by_runtime") {
+        duduclaw_core::effort::validate_effort_by_runtime(value)?;
+        let entries = value.as_object().expect("validated effort object");
+        let overrides = entries.iter().map(|(key, value)|
+            (key.clone(), toml::Value::String(value.as_str().unwrap().to_string()))).collect();
+        table_at_mut(table, &["model"])?.insert("effort_by_runtime".into(), toml::Value::Table(overrides));
+        changes.push("model.effort_by_runtime updated".into());
     }
 
     for (path, section, key) in [
@@ -349,7 +362,7 @@ pub(crate) fn agent_settings_json(raw: &toml::Table) -> Value {
     json!({
         "heartbeat": pick(raw, "heartbeat", &["enabled", "interval_seconds", "cron", "cron_timezone", "max_concurrent_runs"]),
         "budget": pick(raw, "budget", &["monthly_limit_cents", "warn_threshold_percent", "hard_stop", "daily_cap_cents"]),
-        "model": pick(raw, "model", &["preferred", "fallback", "api_mode", "account_pool", "utility", "effort"]),
+        "model": pick(raw, "model", &["preferred", "fallback", "api_mode", "account_pool", "utility", "effort", "effort_by_runtime"]),
         "runtime": pick(raw, "runtime", &["provider", "fallback", "minimal_context", "timeout_secs"]),
         "fork": pick(raw, "fork", &["enabled"]),
         "team": team,
@@ -476,6 +489,43 @@ pub(crate) fn migrate_all_agent_permissions(home_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_rejects_unknown_runtime_key() {
+        for key in ["unknown", "qwen", "kimi", "copilot", "kiro", "cursor", "vibe", "opencode"] {
+            let mut table = toml::Table::new();
+            assert!(apply_agent_v168_keys(&mut table, &json!({"model":{"effort_by_runtime":{key:"high"}}}), true).is_err());
+        }
+    }
+
+    #[test]
+    fn save_rejects_bad_value() {
+        for value in [json!("ultra"), json!(3), json!(null), json!("HIGH"), json!("med")] {
+            let mut table = toml::Table::new();
+            assert!(apply_agent_v168_keys(&mut table, &json!({"model":{"effort_by_runtime":{"codex":value}}}), true).is_err());
+        }
+    }
+
+    #[test]
+    fn effort_final_artifact_rejects_invalid_overrides() {
+        for raw in ["[model.effort_by_runtime]\nunknown='high'",
+            "[model.effort_by_runtime]\ncodex='ultra'", "[model]\neffort_by_runtime=3"] {
+            let mut table = table();
+            let bad: toml::Table = raw.parse().unwrap();
+            table.insert("model".into(), bad["model"].clone());
+            assert!(agent_config_check(&table).is_err());
+        }
+    }
+
+    #[test]
+    fn effort_map_owner_can_save_legacy_values_and_clear() {
+        let mut table = toml::Table::new();
+        apply_agent_v168_keys(&mut table, &json!({"model":{"effort_by_runtime":{"codex":"xhigh", "claude":"max"}}}), false).unwrap();
+        assert_eq!(toml_at(&table, "model.effort_by_runtime.codex").unwrap().as_str(), Some("xhigh"));
+        assert_eq!(toml_at(&table, "model.effort_by_runtime.claude").unwrap().as_str(), Some("max"));
+        apply_agent_v168_keys(&mut table, &json!({"model.effort_by_runtime":{}}), false).unwrap();
+        assert!(toml_at(&table, "model.effort_by_runtime").unwrap().as_table().unwrap().is_empty());
+    }
 
     const AGENT: &str = r#"
 [agent]

@@ -1149,7 +1149,7 @@ macro_rules! runtime_types {
         /// [runtime] provider`. Defaults to [`RuntimeType::Claude`].
         /// Per-runtime facts live in [`crate::runtime_catalog::CATALOG`];
         /// reach them with [`RuntimeType::spec`].
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
         pub enum RuntimeType {
             $(
                 $(#[$meta])*

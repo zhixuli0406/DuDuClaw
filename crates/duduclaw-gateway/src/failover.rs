@@ -369,6 +369,7 @@ impl FailoverManager {
                     RuntimePreflightKind::Budget, e.to_string()))?;
         warn!(agent=%context.agent_id,from_runtime=?primary,to_runtime=?fb,from_model=%context.model,to_model=%fb_model,model_source,"Explicit runtime fallback — substituting a compatible model");
         let mut fb_context=context.clone();fb_context.model=fb_model;
+        fb_context.effort = crate::runtime_dispatch::context_effort_for(context, *fb);
         crate::on_behalf_of::access::check_main_runtime_attempt(*fb, &fb_context).await
             .map_err(|error| RuntimeDispatchFailure::preflight(Some(*fb), &fb_context.model,
                 RuntimePreflightKind::Config, error))?;
@@ -808,7 +809,7 @@ mod tests {
             conversation_history: vec![],
             capabilities: None,
             account_pool: vec![],
-            effort: None,
+            effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
             allow_cross_family_failover: true,
         }
     }
@@ -1200,6 +1201,33 @@ mod tests {
             let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
             assert!(logs.contains(&format!("model_source=\"{source}\"")), "{logs}");
         }
+    }
+
+    #[tokio::test]
+    async fn fallback_hop_uses_target_runtime_effort() {
+        use duduclaw_core::effort::Effort;
+        let home = tempfile::tempdir().unwrap();
+        let calls: crate::runtime_dispatch::testing::RecordedFallback = Default::default();
+        let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
+        map.insert(RuntimeType::Codex, Box::new(crate::runtime_dispatch::testing::RecordingCodex(calls.clone())));
+        let registry = RuntimeRegistry::with_runtimes(map);
+        for (explicit, expected) in [(false, Effort::High), (true, Effort::Low)] {
+            let mut context = stub_context();
+            context.home_dir = home.path().to_owned();
+            context.model = "claude-sonnet-4-6".into();
+            context.effort = Some(Effort::Max);
+            context.default_effort = Some(Effort::Low);
+            context.explicit_effort = explicit;
+            context.effort_by_runtime.insert(RuntimeType::Codex, Effort::High);
+            FailoverManager::new(300).after_claude_failure(&registry, Some(&RuntimeType::Codex),
+                "hi", &context, &strings(&["gpt-5.4"]), "network timeout").await.unwrap();
+            assert_eq!(calls.lock().unwrap().last().unwrap().effort, Some(expected));
+        }
+        // A stronger default survives the primary's weaker runtime ceiling.
+        let mut context = stub_context();
+        context.effort = Some(Effort::High);
+        context.default_effort = Some(Effort::Max);
+        assert_eq!(crate::runtime_dispatch::context_effort_for(&context, RuntimeType::Claude), Some(Effort::Max));
     }
 
     fn codex_context() -> RuntimeContext {

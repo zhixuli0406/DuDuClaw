@@ -28,6 +28,7 @@ fn admin_ai_whitelist_metadata_and_authority_exceptions() {
         ("icon", "agent.icon", "圖示"), ("trigger", "agent.trigger", "呼叫名稱"),
         ("status", "agent.status", "狀態"), ("reply_language", "prompt.reply_language", "回覆語言"),
         ("model", "model.preferred", "主要模型"), ("fallback_model", "model.fallback", "備援模型"),
+        ("effort_by_runtime", "model.effort_by_runtime", "各引擎思考強度"),
         ("effort", "model.effort", "思考強度"),
         ("timeout_secs", "runtime.timeout_secs", "單次執行時間上限"),
         ("max_turns", "runtime.max_turns", "每次最多步數"),
@@ -68,7 +69,10 @@ fn admin_ai_every_field_rejects_wrong_types() {
                 vec![json!("300"), json!(true), json!(300.0), json!(3.5)],
             _ => vec![json!(true), json!(123)],
         };
-        for value in wrong.into_iter().chain([Value::Null, json!([]), json!({})]) {
+        let mut wrong = wrong;
+        wrong.extend([Value::Null, json!([])]);
+        if field != EffortByRuntime { wrong.push(json!({})); }
+        for value in wrong {
             assert_eq!(refuses(field, value).code, "wrong_type");
         }
     }
@@ -342,4 +346,19 @@ fn admin_ai_resolved_schedule_owners_count_towards_limit() {
     assert!(proposal.validate_resolved_agents(&owners).is_ok());
     owners.insert("schedule-0".into(), "cron".into());
     assert_eq!(proposal.validate_resolved_agents(&owners).unwrap_err().code, "invalid_agent_id");
+}
+
+#[test]
+fn admin_ai_effort_by_runtime_validates_and_limits_changed_leaves() {
+    accepts(AdminAiField::EffortByRuntime, json!({"claude":"max", "codex":"xhigh"}));
+    accepts(AdminAiField::EffortByRuntime, json!({}));
+    refuses(AdminAiField::EffortByRuntime, json!({"unknown":"high"}));
+    refuses(AdminAiField::EffortByRuntime, json!({"qwen":"high"}));
+    refuses(AdminAiField::EffortByRuntime, json!({"codex":"ultra"}));
+    let before = toml::Table::new();
+    let after = "[model.effort_by_runtime]\ncodex='xhigh'\nclaude='max'".parse().unwrap();
+    assert!(validate_changed_leaves(&before, &after, &[AdminAiField::EffortByRuntime]).is_ok());
+    assert!(validate_changed_leaves(&before, &after, &[AdminAiField::Effort]).is_err());
+    let bad = "[model.effort_by_runtime]\nunknown='high'".parse().unwrap();
+    assert!(validate_changed_leaves(&before, &bad, &[AdminAiField::EffortByRuntime]).is_err());
 }

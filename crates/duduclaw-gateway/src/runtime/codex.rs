@@ -315,6 +315,24 @@ fn write_new_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result
     file.write_all(bytes).and_then(|()| file.flush())
 }
 
+fn clamp_to_model_levels(effort: duduclaw_core::effort::Effort, levels: &[String]) -> duduclaw_core::effort::Effort {
+    use duduclaw_core::effort::Effort;
+    let requested = effort.clamp_for(duduclaw_core::types::RuntimeType::Codex);
+    let supported: Vec<Effort> = levels.iter().filter_map(|v| v.parse().ok())
+        .filter(|v| *v <= Effort::XHigh).collect();
+    supported.iter().copied().filter(|v| *v <= requested).max()
+        .or_else(|| supported.iter().copied().min()).unwrap_or(requested)
+}
+
+async fn model_effort(context: &RuntimeContext) -> Option<duduclaw_core::effort::Effort> {
+    let effort = context.effort?;
+    let cache = crate::runtime_models::load_cache(&context.home_dir).await;
+    let levels = cache.as_ref().and_then(|cache| cache.providers.get("codex"))
+        .and_then(|provider| provider.models.iter().find(|m| m.id == context.model))
+        .map(|model| model.reasoning_levels.as_slice()).unwrap_or(&[]);
+    Some(clamp_to_model_levels(effort, levels))
+}
+
 /// `-c model_reasoning_effort=<level>` for one invocation (P1/WP-3).
 ///
 /// Codex has no dedicated effort flag; `model_reasoning_effort` is a config key
@@ -322,6 +340,8 @@ fn write_new_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result
 /// values on 0.156.1 are `low|medium|high|xhigh` — no `max`, so
 /// `Effort::clamp_for` folds `Max` down to `XHigh`. `None` ⇒ empty, and the
 /// argv is byte-identical to before effort existed.
+// Codex 0.175 deprecates `-c` in help. Keep the existing wire format here
+// until its replacement is verified; both spawn paths use this one adapter.
 fn effort_args(effort: Option<duduclaw_core::effort::Effort>) -> Vec<String> {
     match effort {
         Some(e) => {
@@ -1743,6 +1763,11 @@ impl AgentRuntime for CodexRuntime {
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
+        // Resolve the model-specific ceiling once for every execution path,
+        // including utility calls and protected native execution.
+        let mut resolved_context = context.clone();
+        resolved_context.effort = model_effort(context).await;
+        let context = &resolved_context;
         // Check unmanaged layers before preparing files or collecting output.
         require_mcp_isolation()?;
         #[cfg(not(target_os = "linux"))]
@@ -2379,7 +2404,7 @@ pub(crate) mod tests {
             model: "gpt-5.4-mini".into(), max_tokens: 64, home_dir: home.to_path_buf(),
             agent_id: "tester".into(), preferred_provider: None, conversation_history: vec![],
             capabilities: Some(CapabilitiesConfig { computer_use: true, ..Default::default() }),
-            account_pool: vec![], effort: None, allow_cross_family_failover: false,
+            account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: false,
         }
     }
 
@@ -3611,6 +3636,34 @@ pub(crate) mod tests {
             sandbox_args(Some(&caps(true, false, &[], &[]))),
             vec!["--dangerously-bypass-approvals-and-sandbox"]
         );
+    }
+
+    #[tokio::test]
+    async fn effort_uses_cached_model_levels_without_rewriting_saved_value() {
+        use duduclaw_core::effort::Effort;
+        let home = tempfile::tempdir().unwrap();
+        let mut context = utility_context(home.path());
+        context.model = "gpt-test".into();
+        context.effort = Some(Effort::Max);
+        std::fs::write(home.path().join("runtime_models.json"), serde_json::json!({
+            "providers": {"codex": {"source":"cli_catalog", "fetched_at":"now", "models":[{
+                "id":"gpt-test", "label":"Test", "provider":"codex", "reasoning_levels":["low", "high"]
+            }]}}, "fetched_at":"now"
+        }).to_string()).unwrap();
+        assert_eq!(model_effort(&context).await, Some(Effort::High));
+        assert_eq!(context.effort, Some(Effort::Max));
+        context.model = "not-in-cache".into();
+        assert_eq!(model_effort(&context).await, Some(Effort::XHigh));
+    }
+
+    #[test]
+    fn codex_clamped_to_model_reasoning_levels() {
+        use duduclaw_core::effort::Effort;
+        let levels = vec!["low".into(), "high".into()];
+        assert_eq!(clamp_to_model_levels(Effort::XHigh, &levels), Effort::High);
+        assert_eq!(clamp_to_model_levels(Effort::Medium, &levels), Effort::Low);
+        assert_eq!(clamp_to_model_levels(Effort::Max, &[]), Effort::XHigh);
+        assert_eq!(clamp_to_model_levels(Effort::Low, &["high".into()]), Effort::High);
     }
 
     #[test]
