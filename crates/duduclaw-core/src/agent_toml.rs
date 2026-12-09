@@ -1673,6 +1673,7 @@ pub mod authority {
         // The runtime decides the sandbox and the tool semantics.
         key("runtime.provider", &["runtime.provider"], Change),
         key("runtime.fallback", &["runtime.fallback"], Change),
+        key("runtime.fallbacks", &["runtime.fallbacks"], Change),
         // RM-205: which outside service receives the employee's conversation
         // text for background work.
         key("runtime.utility_provider", &["runtime.utility_provider"], Change),
@@ -1705,6 +1706,7 @@ pub mod authority {
         let raw = toml_at_json(table, key);
         let or = |v: Value| if raw.is_null() { v } else { raw.clone() };
         match key {
+            "runtime.fallbacks" => or(json!([])),
             "agent.reports_to" | "agent.department" | "agent.name" | "agent.role" | "runtime.fallback"
             | "runtime.utility_provider" => {
                 or(Value::String(String::new()))
@@ -1895,6 +1897,15 @@ pub mod authority {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn fallbacks_is_admin_only() {
+            let before = toml::Table::new();
+            let after: toml::Table = "[runtime]\nfallbacks=['codex','grok']".parse().unwrap();
+            assert_eq!(authority_diff(&before, &after)[0].key, "runtime.fallbacks");
+            assert_eq!(authority_diff(&after, &before)[0].key, "runtime.fallbacks");
+            assert!(admin_only_form_paths().contains(&"runtime.fallbacks"));
+        }
 
         #[test]
         fn skill_budget_unlimited_only_enabling_requires_admin() {

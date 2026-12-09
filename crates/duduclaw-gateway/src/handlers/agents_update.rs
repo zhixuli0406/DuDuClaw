@@ -1348,6 +1348,7 @@ impl MethodHandler {
             // ── v1.68: the file about to be written must load with the
             // registry's typed parser, or the employee would silently drop
             // out of the registry on the next scan. ──
+            super::agents_update_v168::validate_runtime_chain(table)?;
             if parsed_before {
                 super::agents_update_v168::agent_config_check(table)?;
             }

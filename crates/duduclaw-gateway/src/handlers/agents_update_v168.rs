@@ -62,6 +62,17 @@ pub(crate) fn audit_details(changes: &[ProtectedChange]) -> Value {
     Value::Array(rows)
 }
 
+/// Validate even when repairing an older, otherwise invalid employee profile.
+pub(crate) fn validate_runtime_chain(table: &toml::Table) -> Result<(), String> {
+    let document = toml::Value::Table(table.clone());
+    crate::runtime_config::check_runtime_field_types(&document, std::path::Path::new("agent.toml"))?;
+    if let Some(runtime) = table.get("runtime") {
+        let runtime: duduclaw_core::types::RuntimeSection = runtime.clone().try_into().map_err(|e| format!("invalid runtime: {e}"))?;
+        runtime.validate_fallbacks()?;
+    }
+    Ok(())
+}
+
 /// Does the table parse with the registry's typed loader? Returns the error
 /// with its line/column when it does not.
 pub(crate) fn agent_config_check(table: &toml::Table) -> Result<(), String> {
@@ -69,6 +80,7 @@ pub(crate) fn agent_config_check(table: &toml::Table) -> Result<(), String> {
         let value = serde_json::to_value(value).map_err(|e| e.to_string())?;
         duduclaw_core::effort::validate_effort_by_runtime(&value)?;
     }
+    validate_runtime_chain(table)?;
     let text = toml::to_string_pretty(table).map_err(|e| format!("failed to serialise agent.toml: {e}"))?;
     toml::from_str::<duduclaw_core::types::AgentConfig>(&text).map(|_| ()).map_err(|e| {
         let loc = e
@@ -363,7 +375,7 @@ pub(crate) fn agent_settings_json(raw: &toml::Table) -> Value {
         "heartbeat": pick(raw, "heartbeat", &["enabled", "interval_seconds", "cron", "cron_timezone", "max_concurrent_runs"]),
         "budget": pick(raw, "budget", &["monthly_limit_cents", "warn_threshold_percent", "hard_stop", "daily_cap_cents"]),
         "model": pick(raw, "model", &["preferred", "fallback", "api_mode", "account_pool", "utility", "effort", "effort_by_runtime"]),
-        "runtime": pick(raw, "runtime", &["provider", "fallback", "minimal_context", "timeout_secs"]),
+        "runtime": pick(raw, "runtime", &["provider", "fallback", "fallbacks", "minimal_context", "timeout_secs"]),
         "fork": pick(raw, "fork", &["enabled"]),
         "team": team,
         "guardrails": pick(raw, "guardrails", &["enabled", "block_secrets", "block_injection_echo", "redact_pii", "deny_phrases"]),
@@ -798,5 +810,28 @@ skill_security_scan = true
         migrate_all_agent_permissions(home.path());
         let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
         assert_eq!(audit.matches("permission_flags_reset").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod fallback_save_tests {
+    use super::*;
+    #[test]
+    fn save_rejects_four_hops() {
+        let table = "[runtime]\nfallback='codex'\nfallbacks=['grok','qwen','kimi']".parse().unwrap();
+        assert!(validate_runtime_chain(&table).unwrap_err().contains("3 hops"));
+    }
+    #[test]
+    fn save_rejects_invalid_runtime_chain() {
+        for raw in ["fallbacks=['unknown']", "fallback='codex'\nfallbacks=['codex']",
+            "fallbacks=['claude']", "fallbacks=42", "fallbacks=[42]"] {
+            let table = format!("[runtime]\n{raw}").parse().unwrap();
+            assert!(agent_config_check(&table).is_err(), "{raw}");
+        }
+    }
+    #[test]
+    fn runtime_chain_inspect_preserves_order() {
+        let raw: toml::Table = "[runtime]\nfallback='codex'\nfallbacks=['grok','qwen']".parse().unwrap();
+        assert_eq!(agent_settings_json(&raw)["runtime"]["fallbacks"], serde_json::json!(["grok", "qwen"]));
     }
 }

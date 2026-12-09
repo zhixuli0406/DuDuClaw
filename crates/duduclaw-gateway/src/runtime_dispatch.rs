@@ -264,6 +264,20 @@ pub async fn invalidate_all_registries() {
 /// one rebuild per [`REGISTRY_REPROBE_INTERVAL`] per home. Returns the
 /// registry to use for this call (the fresh one, or `current` when the
 /// window has not elapsed).
+fn first_missing_runtime(provider: RuntimeType, fallbacks: &[RuntimeType], mut registered: impl FnMut(&RuntimeType) -> bool) -> Option<RuntimeType> {
+    std::iter::once(provider).chain(fallbacks.iter().copied()).find(|rt| !registered(rt))
+}
+
+#[cfg(test)]
+#[test]
+fn reprobe_checks_every_hop() {
+    let chain = [RuntimeType::Codex, RuntimeType::Grok, RuntimeType::Qwen];
+    for missing in chain {
+        assert_eq!(first_missing_runtime(RuntimeType::Claude, &chain, |rt| *rt != missing), Some(missing));
+    }
+    assert_eq!(first_missing_runtime(RuntimeType::Claude, &chain, |_| true), None);
+}
+
 async fn reprobe_for_missing_runtime(
     home_dir: &Path,
     current: std::sync::Arc<RuntimeRegistry>,
@@ -422,7 +436,7 @@ pub(crate) async fn record_claude_runtime_success(home: &Path) {
 pub(crate) async fn run_claude_runtime_fallback<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
     req: AgentPrompt<'_, P>, error: &str,
 ) -> Option<Result<RuntimeResponse, RuntimeDispatchFailure>> {
-    let fallback = req.runtime_settings.map(|s| s.fallback)
+    let fallback = req.runtime_settings.map(|s| s.first_fallback())
         .unwrap_or_else(|| req.agent_dir.and_then(crate::runtime_config::agent_runtime_fallback));
     if !crate::failover::claude_runtime_fallback_eligible(error, fallback.as_ref()) {
         return None;
@@ -548,7 +562,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
                 crate::entry_gate::background_refusal(&crate::entry_gate::EntryRefusal::ModelProviderMismatch {
                     model: model.to_owned(), provider,
                 })
-            } else { crate::runtime_config::alignment_refusal_with_fallback(error, settings.fallback) }))?;
+            } else { crate::runtime_config::alignment_refusal_with_fallback(error, settings.first_fallback()) }))?;
     crate::product_policy::require_runtime(req.home_dir, provider.as_str()).map_err(|error|RuntimeDispatchFailure::preflight(Some(provider),model,RuntimePreflightKind::Policy,error))?;
     // F5: only a catalog default DuDuClaw substituted is attributed to its
     // runtime's vendor; every other model keeps the v1.83.0 selector rule
@@ -562,7 +576,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
         return Err(RuntimeDispatchFailure::preflight(Some(provider), model,
             RuntimePreflightKind::Config, crate::runtime_config::utility_profile_refusal(provider)));
     }
-    let fallback = if in_utility_call() { None } else { settings.fallback };
+    let fallback = if in_utility_call() { None } else { settings.first_fallback() };
 
     // Budget circuit breaker (cost *enforcement*, not just observation). Blocks
     // a new LLM call when the agent's rolling spend has hit its hard cap. Inert
@@ -574,7 +588,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
     let mut reg = registry(req.home_dir).await;
     // RM-181: a runtime this employee is configured to use (primary or
     // fallback) may have been installed after the registry was built.
-    let missing = std::iter::once(provider).chain(fallback).find(|rt| reg.get(rt).is_none());
+    let missing = first_missing_runtime(provider, if in_utility_call() { &[] } else { &settings.fallbacks }, |rt| reg.get(rt).is_some());
     if let Some(missing) = missing {
         reg = reprobe_for_missing_runtime(req.home_dir, reg, missing).await;
     }

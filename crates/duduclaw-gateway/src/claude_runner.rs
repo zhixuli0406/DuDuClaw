@@ -819,10 +819,10 @@ async fn call_claude_for_agent_impl(
                     crate::runtime_config::ensure_model_provider(model, turn.runtime_settings.provider)
                         .map_err(|_| (crate::entry_gate::EntryRefusal::ModelProviderMismatch {
                             model: model.clone(), provider: turn.runtime_settings.provider,
-                        }, turn.runtime_settings.fallback))?;
+                        }, turn.runtime_settings.first_fallback()))?;
                 }
                 turn.model = crate::entry_gate::check_model(agent_id, model, turn.runtime_settings.provider)
-                    .map_err(|refusal| (refusal, turn.runtime_settings.fallback))?;
+                    .map_err(|refusal| (refusal, turn.runtime_settings.first_fallback()))?;
                 Ok(turn)
             })
     } else {
@@ -1107,7 +1107,7 @@ async fn call_claude_for_agent_resolved(
     crate::runtime_config::ensure_model_provider(&claude_model, delegation_settings.provider)
         .map_err(|_| crate::entry_gate::background_refusal_with_fallback(&crate::entry_gate::EntryRefusal::ModelProviderMismatch {
             model: claude_model.clone(), provider: delegation_settings.provider,
-        }, delegation_settings.fallback))?;
+        }, delegation_settings.first_fallback()))?;
 
     // HIGH-A (2026-07 review): `moa:<name>` virtual models are API-mode only —
     // they must NEVER reach a CLI spawn (`claude -p --model moa:x` 404s

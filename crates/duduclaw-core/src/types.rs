@@ -4291,6 +4291,9 @@ pub struct RuntimeSection {
     #[serde(deserialize_with = "crate::lenient::opt")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// Additional ordered runtime hops after the legacy singular fallback.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
     /// Per-run CLI or per-request OpenAI-compatible API limit in seconds.
     /// Applies to Claude and other runtimes. Missing or wrong-typed values use
     /// the runtime/global default; resolution clamps to the global ceiling.
@@ -4321,6 +4324,21 @@ pub struct RuntimeSection {
 }
 
 impl RuntimeSection {
+    /// Validate the entire ordered chain before publishing a configuration.
+    pub fn validate_fallbacks(&self) -> Result<(), String> {
+        let primary = self.provider.as_deref().map(|v| RuntimeType::parse(v)
+            .ok_or_else(|| format!("unknown runtime.provider: {v}"))).transpose()?.unwrap_or_default();
+        let mut seen = Vec::new();
+        for value in self.fallback.iter().chain(&self.fallbacks) {
+            let runtime = RuntimeType::parse(value).ok_or_else(|| format!("unknown runtime fallback: {value}"))?;
+            if runtime == primary { return Err("runtime fallback repeats primary".into()); }
+            if seen.contains(&runtime) { return Err("duplicate runtime fallback".into()); }
+            seen.push(runtime);
+        }
+        if seen.len() > 3 { return Err("runtime fallback chain allows at most 3 hops".into()); }
+        Ok(())
+    }
+
     /// True when nothing was written — lets `AgentConfig` skip serializing the
     /// whole section so an absent `[runtime]` stays absent on rewrite.
     pub fn is_empty(&self) -> bool {

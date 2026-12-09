@@ -216,7 +216,7 @@ pub(crate) fn resolve_loaded_for_background(
 ) -> Result<ResolvedTurnConfig, (EntryRefusal, Option<RuntimeType>)> {
     let mut fallback = None;
     resolve_loaded_with_settings(home, agent, agent_id,
-        |path| std::fs::read_to_string(path), |settings| fallback = settings.fallback)
+        |path| std::fs::read_to_string(path), |settings| fallback = settings.first_fallback())
         .map_err(|refusal| (refusal, fallback))
 }
 
@@ -394,7 +394,8 @@ fn strict_settings(
         .transpose().map_err(|_| malformed())?.unwrap_or_default();
     let provider = runtime.provider.as_deref().map(strict_provider).transpose()?
         .unwrap_or(RuntimeType::Claude); // Absent selector retains the schema default, never an error fallback.
-    let fallback = runtime.fallback.as_deref().map(strict_provider).transpose()?;
+    for value in runtime.fallback.iter().chain(&runtime.fallbacks) { strict_provider(value)?; }
+    let fallbacks = runtime_config::runtime_fallback_chain(path.parent().unwrap_or(path), provider, &runtime);
     let model = doc.get("model").map(|value| value.as_table().ok_or_else(malformed))
         .transpose()?;
     let preferred = model.and_then(|model| model.get("preferred"))
@@ -414,7 +415,7 @@ fn strict_settings(
     sections.runtime = runtime;
     sections.team = team;
     let mut settings = RuntimeSettings {
-        provider, fallback, preferred_model: preferred, utility_model: String::new(),
+        provider, fallbacks, preferred_model: preferred, utility_model: String::new(),
     };
     // Retain the strict reader's catalog defaults and Kiro's CLI-selected model.
     let preferred = settings.preferred_or_default().map_err(EntryRefusal::Config)?;
