@@ -1453,7 +1453,13 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
         Arc::new(company_gate)
     });
 
-    let mut cmd = upstream_command(command, args, env_pairs, upstream_is_bridge, cwd.as_deref());
+    let mut cmd = match upstream_command(command, args, env_pairs, upstream_is_bridge, cwd.as_ref()) {
+        Ok(cmd) => cmd,
+        Err(error) => {
+            report_startup_refusal(ReasonCode::UpstreamSpawnFailed, startup_input, startup_timeout).await;
+            return Err(DuDuClawError::Gateway(error.to_string()));
+        }
+    };
 
     let spawned = duduclaw_core::execution_gate::with_runtime(
         duduclaw_core::execution_gate::RuntimeKind::Registered(
@@ -1467,6 +1473,7 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
             return Err(DuDuClawError::Gateway(format!("mcp-proxy: failed to spawn upstream '{command}': {e}")));
         }
     };
+    drop(cwd);
     drop(registry_lease);
     let upstream_in = match child.stdin.take() {
         Some(pipe) => pipe,
@@ -1504,12 +1511,12 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
     Ok(if failed { 1 } else { status.code().unwrap_or(1) })
 }
 
-fn upstream_command(command: &str, args: &[String], env_pairs: Vec<(String, String)>, upstream_is_bridge: bool, cwd: Option<&Path>)
-    -> tokio::process::Command
+fn upstream_command(command: &str, args: &[String], env_pairs: Vec<(String, String)>, upstream_is_bridge: bool,
+    cwd: Option<&duduclaw_core::company_tools::cwd::AuthorizedCwd>) -> std::io::Result<tokio::process::Command>
 {
     let mut cmd = duduclaw_core::platform::async_command_for(command);
     cmd.args(args);
-    if let Some(cwd) = cwd { cmd.current_dir(cwd); }
+    if let Some(cwd) = cwd { cwd.apply(cmd.as_std_mut())?; }
     cmd.env_clear();
     cmd.envs(env_pairs);
     if upstream_is_bridge {
@@ -1533,7 +1540,7 @@ fn upstream_command(command: &str, args: &[String], env_pairs: Vec<(String, Stri
     cmd.stderr(std::process::Stdio::inherit());
     cmd.kill_on_drop(true);
 
-    cmd
+    Ok(cmd)
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -1579,7 +1586,7 @@ mod tests {
             let program = def["command"].as_str().unwrap();
             let cwd = gate.upstream_cwd(program, &args, &json!({})).unwrap().unwrap();
             let mut command = upstream_command(program, &args,
-                vec![("PATH".into(), bin.to_string_lossy().into_owned())], false, Some(&cwd));
+                vec![("PATH".into(), bin.to_string_lossy().into_owned())], false, Some(&cwd)).unwrap();
             let output = command.output().await.unwrap();
             drop(lease);
             assert!(output.status.success());
@@ -1593,12 +1600,37 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let definition = json!({"command":"/bin/pwd", "cwd":directory.path()});
         let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
         let cwd = duduclaw_core::company_tools::fingerprint::spawn_cwd(home.path(), "alice", &definition).unwrap().unwrap();
-        let mut command = upstream_command("/bin/pwd", &[], vec![], false, Some(&cwd));
-        assert_eq!(command.as_std().get_current_dir(), Some(cwd.as_path()));
+        let mut command = upstream_command("/bin/pwd", &[], vec![], false, Some(&cwd)).unwrap();
+        assert!(command.as_std().get_current_dir().is_none());
         let output = command.output().await.unwrap();
         assert!(output.status.success());
-        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), cwd.to_str().unwrap());
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), cwd.fingerprint_path().to_str().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_backend_keeps_cwd_handle_after_parent_symlink_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let alice = root.path().join("agents/alice");
+        let bob = root.path().join("agents/bob");
+        let moved = root.path().join("agents/held");
+        std::fs::create_dir_all(alice.join("work")).unwrap();
+        std::fs::create_dir_all(bob.join("work")).unwrap();
+        let script = root.path().join("fake-server.sh");
+        std::fs::write(&script, "#!/bin/sh\npwd -P\n").unwrap();
+        let definition = json!({"command":"/bin/sh", "cwd":alice.join("work")});
+        let cwd = duduclaw_core::company_tools::fingerprint::spawn_cwd(root.path(), "alice", &definition).unwrap().unwrap();
+        let mut command = upstream_command("/bin/sh", &[script.to_str().unwrap().into()], vec![], false, Some(&cwd)).unwrap();
+        assert!(command.as_std().get_current_dir().is_none());
+        std::fs::rename(&alice, &moved).unwrap();
+        std::os::unix::fs::symlink(&bob, &alice).unwrap();
+        let output = duduclaw_core::execution_gate::output(&mut command,
+            duduclaw_core::execution_gate::ExecutionClass::ThirdPartyMcp).await.unwrap();
+        drop(cwd);
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), moved.join("work").canonicalize().unwrap().to_str().unwrap());
     }
 
     #[tokio::test]
@@ -2281,7 +2313,7 @@ mod tests {
         assert_eq!(map.get(ENV_IDENTITY_ENDPOINT).map(String::as_str), Some("http://127.0.0.1:12345/api/internal/identity/introspect"));
         assert_eq!(map.get(ENV_IDENTITY_SERVER).map(String::as_str), Some("v1:123:456"));
         assert_eq!(map.len(), 3);
-        let cmd = upstream_command("never-spawned", &[], pairs, false, None);
+        let cmd = upstream_command("never-spawned", &[], pairs, false, None).unwrap();
         let env: HashMap<_, _> = cmd.as_std().get_envs().collect();
         assert!(env.contains_key(std::ffi::OsStr::new(ENV_RUN_CREDENTIAL)));
         assert!(!env.contains_key(std::ffi::OsStr::new("DUDUCLAW_AGENT_TOKEN")));
@@ -2474,7 +2506,7 @@ mod tests {
         // A declared map cannot smuggle it back in either.
         let declared = r#"{"VENDOR_KEY":"v","DUDUCLAW_AGENT_TOKEN":"x","DUDUCLAW_HOOK_TOKEN":"y"}"#;
         let pairs = upstream_env(inherited, Some(declared));
-        let cmd = upstream_command("vendor-mcp", &[], pairs, false, None);
+        let cmd = upstream_command("vendor-mcp", &[], pairs, false, None).unwrap();
         let envs: HashMap<String, Option<String>> = cmd.as_std().get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
             .collect();
@@ -3006,7 +3038,7 @@ mod execution_backend_equivalence_tests {
     async fn third_party_mcp_backend_command_matches_legacy_argv_env_cwd() {
         let args = vec!["--fixture".into(), "繁體中文 $HOME;\nnext".into(), "".into()];
         let env = vec![("MCP_ENV".into(), "literal value".into())];
-        let command = upstream_command("fixture-mcp", &args, env.clone(), false, None);
+        let command = upstream_command("fixture-mcp", &args, env.clone(), false, None).unwrap();
         let mut legacy = duduclaw_core::platform::async_command_for("fixture-mcp");
         legacy.args(&args).env_clear().envs(env).stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit()).kill_on_drop(true);

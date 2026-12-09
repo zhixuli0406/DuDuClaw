@@ -79,9 +79,8 @@ fn filter(definition: &Value, field: &str) -> Result<Vec<String>, Unreadable> {
     Ok(list)
 }
 
-/// Resolve once at admission, fingerprint this canonical path, and pass the
-/// same path to Command::current_dir. Relative cwd depends on the caller and
-/// is never a valid pin.
+/// Canonical spelling for fingerprinting only, never spawn authority.
+/// Relative cwd depends on the caller and is never a valid pin.
 pub fn canonical_cwd(definition: &Value) -> Result<Option<std::path::PathBuf>, Unreadable> {
     optional_string(definition, "cwd")?.map(|cwd| {
         let path = Path::new(cwd);
@@ -95,27 +94,20 @@ pub fn canonical_cwd(definition: &Value) -> Result<Option<std::path::PathBuf>, U
 /// Closed reason persisted by migration; never include a configured path.
 pub const CWD_NEEDS_ADMIN_REVIEW: &str = "cwd_needs_admin_review";
 
-/// A third-party cwd may access its owner's directory or a directory wholly
-/// outside home. Path::starts_with compares components, after resolving links.
+/// Admit an open directory by filesystem identity. Unix accepts the owner's
+/// subtree or a directory outside home; Windows accepts only the owner itself.
 pub fn authorized_cwd(home: &Path, agent: &str, definition: &Value)
-    -> Result<Option<std::path::PathBuf>, Unreadable>
+    -> Result<Option<super::cwd::AuthorizedCwd>, Unreadable>
 {
     if !crate::is_valid_agent_id(agent) { return Err(unreadable(CWD_NEEDS_ADMIN_REVIEW)); }
-    let cwd = canonical_cwd(definition).map_err(|_| unreadable(CWD_NEEDS_ADMIN_REVIEW))?;
-    let Some(path) = &cwd else { return Ok(None); };
-    let home = home.canonicalize().map_err(|_| unreadable(CWD_NEEDS_ADMIN_REVIEW))?;
-    let owner = home.join("agents").join(agent);
-    // Do not let a symlinked employee directory redefine ownership as Bob.
-    if path.starts_with(&home) && (!path.starts_with(&owner)
-        || owner.canonicalize().map_err(|_| unreadable(CWD_NEEDS_ADMIN_REVIEW))? != owner) {
-        return Err(unreadable(CWD_NEEDS_ADMIN_REVIEW));
-    }
-    Ok(cwd)
+    optional_string(definition, "cwd").map_err(|_| unreadable(CWD_NEEDS_ADMIN_REVIEW))?
+        .map(|path| super::cwd::AuthorizedCwd::open(home, agent, Path::new(path))
+            .map_err(|_| unreadable(CWD_NEEDS_ADMIN_REVIEW))).transpose()
 }
 
 /// Bare executable names use PATH. Only relative executable paths require a
 /// cwd pin; arguments are opaque argv, not necessarily filesystem paths.
-pub fn spawn_cwd(home: &Path, agent: &str, definition: &Value) -> Result<Option<std::path::PathBuf>, Unreadable> {
+pub fn spawn_cwd(home: &Path, agent: &str, definition: &Value) -> Result<Option<super::cwd::AuthorizedCwd>, Unreadable> {
     let cwd = authorized_cwd(home, agent, definition)?;
     if cwd.is_some() { return Ok(cwd); }
     let command = optional_string(definition, "command")?.ok_or_else(|| unreadable("missing command"))?;

@@ -121,12 +121,12 @@ fn migration_cwd_review_is_not_reenabled_by_shared_name_order() {
 
 #[test]
 fn migration_cwd_ownership_matrix_preserves_rejected_configs() {
-    for target in ["agents/bob/work", "agents/alice-evil", "secure-db", "run", "agents/alice/work", "outside"] {
+    for target in ["agents/bob/work", "agents/alice-evil", "secure-db", "run", "agents/alice", "agents/alice/work", "outside"] {
         let home = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let cwd = if target == "outside" { outside.path().to_path_buf() } else { home.path().join(target) };
         std::fs::create_dir_all(&cwd).unwrap();
-        let allowed = matches!(target, "agents/alice/work" | "outside");
+        let allowed = target == "agents/alice" || (cfg!(unix) && matches!(target, "agents/alice/work" | "outside"));
         assert_migrated_cwd(home.path(), &cwd, allowed);
     }
 }
@@ -162,7 +162,7 @@ fn assert_migrated_cwd(home: &Path, cwd: &Path, allowed: bool) {
     if allowed {
         let installed = crate::company_tools_gate::current_mcp_definition(home, "alice", "local").unwrap();
         let lease = gate.transport_lease().unwrap();
-        assert_eq!(gate.upstream_cwd("node", &[], &installed["env"]).unwrap(), Some(cwd.canonicalize().unwrap()));
+        assert_eq!(gate.upstream_cwd("node", &[], &installed["env"]).unwrap().map(|cwd| cwd.fingerprint_path().to_owned()), Some(cwd.canonicalize().unwrap()));
         drop(lease);
         assert!(external_gate.transport_lease().is_ok());
     } else {
@@ -207,7 +207,7 @@ fn migration_common_commands_and_external_fields_match_runtime_gate() {
         let gate = crate::third_party_tools::ThirdPartyGate::new(home.path(), agent, "local", "proxy");
         let lease = gate.transport_lease().unwrap();
         let cwd = gate.upstream_cwd(def["command"].as_str().unwrap(), &args, &json!({})).unwrap();
-        assert_eq!(cwd, Some(dir.canonicalize().unwrap()));
+        assert_eq!(cwd.map(|cwd| cwd.fingerprint_path().to_owned()), Some(dir.canonicalize().unwrap()));
         drop(lease);
         let external = crate::mcp_external::load_external_mcp_servers(&dir);
         assert_eq!(external.len(), 2);
@@ -215,7 +215,7 @@ fn migration_common_commands_and_external_fields_match_runtime_gate() {
             let gate = crate::third_party_tools::ThirdPartyGate::for_external(home.path(), agent, ext);
             assert!(gate.registered_for_spawn());
             let lease = gate.transport_lease().unwrap();
-            if ext.url.is_none() { assert_eq!(ext.cwd, Some(dir.canonicalize().unwrap())); }
+            if ext.url.is_none() { assert_eq!(ext.cwd.as_ref().map(|path| path.canonicalize().unwrap()), Some(dir.canonicalize().unwrap())); }
             drop(lease);
         }
         let http = external.iter().find(|s| s.name == "http").unwrap();

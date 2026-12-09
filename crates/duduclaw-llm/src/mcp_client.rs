@@ -616,10 +616,12 @@ impl McpClient {
         command: &str, args: &[String], envs: &[(String, String)], timeout: Duration,
         stderr: std::process::Stdio, clear_env: bool,
         binding: Option<duduclaw_core::run_credential::SpawnBinding>,
-        cwd: Option<&std::path::Path>,
+        cwd: Option<&duduclaw_core::company_tools::cwd::AuthorizedCwd>,
     ) -> Result<Self, McpError> {
         let mut cmd = stdio_command(command, args, envs, stderr, clear_env)?;
-        if let Some(cwd) = cwd { cmd.current_dir(cwd); }
+        if let Some(cwd) = cwd {
+            cwd.apply(cmd.as_std_mut()).map_err(|e| McpError::Spawn(e.to_string()))?;
+        }
         if binding.is_some() {
             cmd.env_remove(duduclaw_core::run_credential::ENV_IDENTITY_URL);
         }
@@ -3095,6 +3097,31 @@ mod process_tree_cancellation_tests {
 #[cfg(test)]
 mod execution_backend_equivalence_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_loop_stdio_keeps_cwd_handle_after_symlink_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let approved = root.path().join("agents/alice/work");
+        let moved = root.path().join("agents/alice/held");
+        let bob = root.path().join("agents/bob");
+        std::fs::create_dir_all(&approved).unwrap();
+        std::fs::create_dir_all(&bob).unwrap();
+        let definition = serde_json::json!({"command":"/bin/sh", "cwd":approved});
+        let cwd = duduclaw_core::company_tools::fingerprint::spawn_cwd(root.path(), "alice", &definition).unwrap().unwrap();
+        let script = root.path().join("fake-server.sh");
+        let report = root.path().join("cwd.txt");
+        std::fs::write(&script, "#!/bin/sh\npwd -P > \"$1\"\n").unwrap();
+        std::fs::rename(&approved, &moved).unwrap();
+        std::os::unix::fs::symlink(&bob, &approved).unwrap();
+        let result = McpClient::spawn_and_handshake_bound(
+            "/bin/sh", &[script.to_str().unwrap().into(), report.to_str().unwrap().into()],
+            &[], Duration::from_secs(5), std::process::Stdio::null(), true, None, Some(&cwd),
+        ).await;
+        drop(cwd);
+        assert!(result.is_err(), "the fake server reports cwd and exits before handshake");
+        assert_eq!(std::fs::read_to_string(report).unwrap().trim(), moved.canonicalize().unwrap().to_str().unwrap());
+    }
 
     #[test]
     fn every_stdio_frame_redacts_run_credentials_before_dispatch() {

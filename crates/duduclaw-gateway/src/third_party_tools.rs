@@ -343,7 +343,7 @@ impl ThirdPartyGate {
 
     /// Last admission and cwd selection must run while holding a registry lease.
     pub fn upstream_cwd(&self, command: &str, args: &[String], declared_env: &Value)
-        -> Result<Option<std::path::PathBuf>, String>
+        -> Result<Option<duduclaw_core::company_tools::cwd::AuthorizedCwd>, String>
     {
         if !self.matches_upstream(command, args, declared_env) {
             return Err("MCP upstream refused by company registry".into());
@@ -361,9 +361,9 @@ impl ThirdPartyGate {
         let cwd = if duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(command, args, &exe) {
             duduclaw_core::company_tools::fingerprint::authorized_cwd(&self.home, &self.agent_id, &def)
         } else { duduclaw_core::company_tools::fingerprint::spawn_cwd(&self.home, &self.agent_id, &def) }.map_err(|e| e.to_string())?;
-        // Bind the exact canonical path returned to the caller, not a later
-        // resolution of a symlink in the registered spelling.
-        if let Some(cwd) = &cwd { def["cwd"] = json!(cwd); }
+        // Fingerprint the admitted spelling; return the held directory to the
+        // caller so spawn does not resolve that spelling again.
+        if let Some(cwd) = &cwd { def["cwd"] = json!(cwd.fingerprint_path()); }
         let fp = crate::company_tools_gate::mcp_fingerprint(&self.home, &self.agent_id, &self.server,
             &def, &duduclaw_core::resolve_duduclaw_bin());
         if crate::company_tools_gate::view(&self.home, &self.agent_id, &self.server, fp.as_deref())

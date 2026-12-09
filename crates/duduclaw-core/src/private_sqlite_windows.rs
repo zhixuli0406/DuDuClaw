@@ -45,7 +45,7 @@ fn check_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn local_home(home: &Path) -> io::Result<PathBuf> {
+pub(crate) fn local_home(home: &Path) -> io::Result<PathBuf> {
     let mut parts = home.components();
     let drive = match parts.next() {
         // canonicalize() returns VerbatimDisk on Windows. Only that precise
@@ -75,7 +75,7 @@ fn local_home(home: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+pub(crate) fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
@@ -86,7 +86,7 @@ fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
 
 /// Pin every existing component before inspecting the next one. A missing
 /// component is distinguished from a reparse point or any validation failure.
-fn pin_directories(path: &Path) -> io::Result<Option<Vec<File>>> {
+pub(crate) fn pin_directories(path: &Path) -> io::Result<Option<Vec<File>>> {
     let mut current = PathBuf::new();
     let mut directories = Vec::new();
     for component in path.components() {

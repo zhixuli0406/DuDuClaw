@@ -12,7 +12,8 @@ impl McpClient {
 
     pub async fn connect_with_lease_in(
         command: &str, args: &[String], envs: &[(String, String)], timeout: Duration,
-        lease: Box<dyn RunLease>, clear_env: bool, cwd: Option<&std::path::Path>,
+        lease: Box<dyn RunLease>, clear_env: bool,
+        cwd: Option<&duduclaw_core::company_tools::cwd::AuthorizedCwd>,
     ) -> Result<Self, McpError> {
         let mut env: Vec<(String, String)> = if clear_env {
             duduclaw_core::spawn_env::agent_cli_spawn_env_pairs().into_iter()

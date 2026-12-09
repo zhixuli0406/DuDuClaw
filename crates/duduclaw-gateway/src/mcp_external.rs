@@ -127,6 +127,7 @@ pub struct ExternalMcpServer {
     pub headers: Vec<(String, String)>,
     /// Per-server tool visibility filter.
     pub filter: ToolFilter,
+    /// Original absolute spelling; no-follow handle admission happens at spawn.
     pub cwd: Option<std::path::PathBuf>,
     /// Declared credential identities, captured before env/secret/OAuth resolution.
     pub(crate) registration_definition: serde_json::Value,
@@ -572,7 +573,9 @@ pub fn parse_external_servers(sections: &AgentTomlSections) -> Vec<ExternalMcpSe
         if let Some(bearer) = bearer_identity { registration_definition["bearer_token"] = serde_json::json!(bearer); }
         if let Some(cwd) = &entry.cwd { registration_definition["cwd"] = serde_json::json!(cwd); }
         let cwd = match duduclaw_core::company_tools::fingerprint::canonical_cwd(&registration_definition) {
-            Ok(cwd) => cwd,
+            // Preserve the declared spelling for no-follow admission at spawn.
+            // Canonicalizing here must not erase a symlink/reparse component.
+            Ok(_) => registration_definition.get("cwd").and_then(serde_json::Value::as_str).map(std::path::PathBuf::from),
             Err(_) => continue,
         };
         out.push(ExternalMcpServer {

@@ -3,6 +3,7 @@
 //! Only the gateway may call the writer API in [`store`].
 
 pub mod authority;
+pub mod cwd;
 pub mod fingerprint;
 pub mod store;
 

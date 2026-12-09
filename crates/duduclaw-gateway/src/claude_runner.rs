@@ -2316,7 +2316,7 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
             let mut definition = serde_json::json!({"command":ext.command,"args":ext.args});
             if let Some(cwd) = &ext.cwd { definition["cwd"] = serde_json::json!(cwd); }
             match duduclaw_core::company_tools::fingerprint::spawn_cwd(&home_dir, agent_id, &definition) {
-                Ok(cwd) if cwd == ext.cwd => cwd,
+                Ok(cwd) => cwd,
                 _ => continue,
             }
         } else { None };
@@ -2335,11 +2335,12 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
                     &ext.args,
                     &ext.env,
                     duduclaw_llm::DEFAULT_MCP_TIMEOUT,
-                    Box::new(run_identity.issue()?), true, spawn_cwd.as_deref(),
+                    Box::new(run_identity.issue()?), true, spawn_cwd.as_ref(),
                 )
                 .await
             }
         };
+        drop(spawn_cwd);
         drop(registry_lease);
         match connected {
             Ok(c) => {
