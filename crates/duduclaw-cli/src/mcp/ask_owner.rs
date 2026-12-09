@@ -1,6 +1,7 @@
 //! Questions and pause checks use the gateway's authenticated live-turn registry.
-//! No process-local question state: separate MCP clients must observe the same pause.
-use std::path::Path;
+//! The gateway shares pauses across clients. A local attempt latch additionally
+//! keeps an uncertain ask paused if its response or a later status query is lost.
+use std::{collections::HashSet, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
 use serde_json::Value;
 use duduclaw_gateway::owner_ask::route::{AskArguments, Operation, Request, ROUTE,
     MAX_BODY_BYTES, RESPONSE_DOMAIN, RESPONSE_HEADER};
@@ -8,6 +9,23 @@ use super::{RecordActor, tool_error, tool_text};
 
 const REFUSED: &str = "這裡無法暫停詢問，請直接在回覆中提問。";
 const UNAVAILABLE: &str = "無法確認詢問狀態，請立即結束本輪，不得繼續呼叫工具。";
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct TurnKey { home: PathBuf, agent: String, turn: String }
+
+fn attempts() -> &'static Mutex<HashSet<TurnKey>> {
+    static ATTEMPTS: OnceLock<Mutex<HashSet<TurnKey>>> = OnceLock::new();
+    ATTEMPTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn turn_key(home: &Path, agent: &str) -> Option<TurnKey> {
+    Some(TurnKey { home: home.into(), agent: agent.into(), turn: turn(home, agent).ok()?? })
+}
+
+fn attempted(key: &TurnKey) -> bool {
+    // Poison does not turn a per-turn flow-control latch into a global denial.
+    attempts().lock().unwrap_or_else(|error| error.into_inner()).contains(key)
+}
 
 /// Only the conversation identity belongs to turn_context. The execution-only
 /// egress alias must never substitute for it (including schedule/goal turns).
@@ -30,19 +48,23 @@ fn checked_turn(turn: String) -> Result<String, ()> {
 }
 
 pub(crate) async fn allowed(home: &Path, agent: &str) -> bool {
+    let Some(key) = turn_key(home, agent) else { return false; };
+    if attempted(&key) { return false; }
     query(home, agent, Operation::Eligible, None).await
         .is_ok_and(|value| value["ok"] == true && value["eligible"] == true && value["paused"] == false)
 }
 
-/// No turn means an ordinary operator/legacy caller; its existing gates still
-/// apply. A present but invalid, ended or unreachable turn always stops tools.
+/// Flow control applies only to an ask in this exact turn. Missing/unknown turn
+/// state cannot disable unrelated tools; ask admission itself remains closed.
 pub(crate) async fn round_paused(home: &Path, agent: &str) -> bool {
-    match turn(home, agent) {
-        Ok(None) => false,
-        Err(()) => true,
-        Ok(Some(_)) => !query(home, agent, Operation::Paused, None).await
-            .is_ok_and(|value| value["ok"] == true && value["paused"] == false),
+    let Some(key) = turn_key(home, agent) else { return false; };
+    if attempted(&key) { return true; }
+    let paused = query(home, agent, Operation::Paused, None).await
+        .is_ok_and(|value| value["ok"] == true && value["paused"] == true);
+    if paused {
+        attempts().lock().unwrap_or_else(|error| error.into_inner()).insert(key);
     }
+    paused
 }
 
 fn arguments(value: &Value) -> Result<AskArguments, &'static str> {
@@ -62,7 +84,13 @@ pub(crate) async fn handle(value: &Value, home: &Path, actor: RecordActor<'_>) -
     let args = match arguments(value) { Ok(args) => args, Err(reason) => return tool_error(reason) };
     let Some(agent) = actor.agent() else { return tool_error(REFUSED); };
     if !allowed(home, agent).await { return tool_error(REFUSED); }
-    match query(home, agent, Operation::Ask, Some(args)).await {
+    let Some(key) = turn_key(home, agent) else { return tool_error(REFUSED); };
+    // Reserve before the first await that may submit the ask. Cancellation or
+    // a lost response must not let this turn continue or retry the question.
+    if !attempts().lock().unwrap_or_else(|error| error.into_inner()).insert(key.clone()) {
+        return tool_error(UNAVAILABLE);
+    }
+    match query_turn(home, agent, key.turn, Operation::Ask, Some(args)).await {
         Ok(mut response) if response["ok"] == true && response["paused"] == true
             && response["end_round"] == true && response["id"].as_str().is_some_and(|id| !id.is_empty()) => {
             response["message"] = Value::String("問題已記錄，請立即結束本輪，不要等待或繼續執行；回答會在下一輪以資料帶入，不代表任何審批授權。".into());
@@ -76,6 +104,10 @@ pub(crate) async fn handle(value: &Value, home: &Path, actor: RecordActor<'_>) -
 
 async fn query(home: &Path, agent: &str, op: Operation, arguments: Option<AskArguments>) -> Result<Value, ()> {
     let turn_id = turn(home, agent)?.ok_or(())?;
+    query_turn(home, agent, turn_id, op, arguments).await
+}
+
+async fn query_turn(home: &Path, agent: &str, turn_id: String, op: Operation, arguments: Option<AskArguments>) -> Result<Value, ()> {
     let env = |name| crate::mcp_isolation_identity::var(name).map_err(|_| ());
     if env(duduclaw_core::ENV_AGENT_ID)? != agent { return Err(()); }
     let key = env(duduclaw_core::ENV_MCP_API_KEY)?;

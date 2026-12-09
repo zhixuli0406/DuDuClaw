@@ -10,13 +10,17 @@ use crate::mcp_isolation::{ISOLATED_CALL, IsolatedCall};
 #[derive(Default)]
 pub(crate) struct TestBackend {
     pub enabled: AtomicBool,
+    pub fail_ask: AtomicBool,
     pub asks: Mutex<Vec<AskArguments>>,
 }
 impl Backend for TestBackend {
     fn available(&self, _: &ResolvedTurn) -> bool { self.enabled.load(Ordering::SeqCst) }
     fn ask<'a>(&'a self, _: ResolvedTurn, args: AskArguments)
         -> Pin<Box<dyn Future<Output = Result<String, ()>> + Send + 'a>> {
-        Box::pin(async move { self.asks.lock().unwrap().push(args); Ok("ask-1".into()) })
+        Box::pin(async move {
+            self.asks.lock().unwrap().push(args);
+            if self.fail_ask.load(Ordering::SeqCst) { Err(()) } else { Ok("ask-1".into()) }
+        })
     }
 }
 
@@ -118,6 +122,8 @@ async fn ask_owner_listed_iff_route_eligible() {
             if expected {
                 assert!(round_paused(home.path(), &agent).await);
                 assert!(!listed(home.path(), &agent).await);
+            } else {
+                assert!(!round_paused(home.path(), &agent).await);
             }
         }).await;
     }
@@ -134,8 +140,73 @@ async fn ask_owner_hidden_when_route_unreachable() {
     in_turn(home.path(), "ask-offline", "turn", None, async {
         assert!(!listed(home.path(), "ask-offline").await);
         assert!(!allowed(home.path(), "ask-offline").await);
-        assert!(round_paused(home.path(), "ask-offline").await);
+        assert!(!round_paused(home.path(), "ask-offline").await);
         assert_eq!(handle(&valid_args(), home.path(), RecordActor::Agent("ask-offline")).await["isError"], true);
+        assert!(!round_paused(home.path(), "ask-offline").await);
+        let tools = super::super::visible_tools_for_principal(&principal(), home.path(), "ask-offline", true,
+            &duduclaw_core::ProcessLane::Explore, None).await;
+        assert!(tools.iter().any(|tool| tool.name == "plan_get"));
+    }).await;
+}
+
+#[tokio::test]
+async fn pause_gate_does_not_apply_to_unknown_or_unlinked_turns() {
+    let home = tempfile::tempdir().unwrap();
+    let _server = serve(home.path(), "ask-no-turn").await;
+    for turn in ["unknown-turn", "isolated-run-03030303030303030303030303030303"] {
+        in_turn(home.path(), "ask-no-turn", turn, None, async {
+            assert!(!round_paused(home.path(), "ask-no-turn").await);
+            assert!(!allowed(home.path(), "ask-no-turn").await);
+            assert!(!listed(home.path(), "ask-no-turn").await);
+            let tools = super::super::visible_tools_for_principal(&principal(), home.path(), "ask-no-turn", true,
+                &duduclaw_core::ProcessLane::Explore, None).await;
+            assert!(tools.iter().any(|tool| tool.name == "plan_get"));
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn ask_attempt_stays_paused_during_outage_only_for_its_turn() {
+    for fail in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let agent = format!("ask-{}", uuid::Uuid::new_v4().simple());
+        let server = serve(home.path(), &agent).await;
+        server.backend.fail_ask.store(fail, Ordering::SeqCst);
+        let _turn = register_turn(&agent, "asked-turn", true).await;
+        let _other = register_turn(&agent, "other-turn", true).await;
+        in_turn(home.path(), &agent, "asked-turn", None, async {
+            let out = handle(&valid_args(), home.path(), RecordActor::Agent(&agent)).await;
+            assert_eq!(out["isError"] == true, fail, "{out}");
+            assert_eq!(server.backend.asks.lock().unwrap().len(), 1);
+        }).await;
+        server.task.abort();
+        while !server.task.is_finished() { tokio::task::yield_now().await; }
+        // Fresh request scopes retain the exact turn latch despite route failure.
+        in_turn(home.path(), &agent, "asked-turn", None, async {
+            assert!(round_paused(home.path(), &agent).await);
+            assert!(!allowed(home.path(), &agent).await);
+            assert!(!listed(home.path(), &agent).await);
+        }).await;
+        in_turn(home.path(), &agent, "other-turn", None, async {
+            assert!(!round_paused(home.path(), &agent).await);
+            assert!(!allowed(home.path(), &agent).await);
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn pause_gate_observes_asks_from_another_client() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = format!("ask-{}", uuid::Uuid::new_v4().simple());
+    let _server = serve(home.path(), &agent).await;
+    let _turn = register_turn(&agent, "shared-turn", true).await;
+    in_turn(home.path(), &agent, "shared-turn", None, async {
+        // Submit without the local handler/latch, as another MCP process would.
+        let out = query(home.path(), &agent, Operation::Ask, Some(arguments(&valid_args()).unwrap())).await.unwrap();
+        assert_eq!(out["paused"], true);
+        assert!(!attempted(&turn_key(home.path(), &agent).unwrap()));
+        assert!(round_paused(home.path(), &agent).await);
+        assert!(!listed(home.path(), &agent).await);
     }).await;
 }
 
