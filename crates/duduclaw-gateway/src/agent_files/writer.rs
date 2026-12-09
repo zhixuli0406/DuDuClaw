@@ -414,6 +414,7 @@ fn commit_locked_inner(
     };
     match result {
         Ok(Locked::Done(o)) => {
+            crate::native_sessions::sweep::config_committed(&path);
             if !o.unchanged {
                 audit_changed(c, &o);
             }

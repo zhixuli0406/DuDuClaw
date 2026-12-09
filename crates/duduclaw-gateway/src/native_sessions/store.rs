@@ -103,7 +103,7 @@ impl OpenedSession {
 pub(crate) struct NativeSessionStore {
     home: PathBuf,
     root: Directory,
-    db: crate::fs_safe::sqlite::Connection,
+    pub(super) db: crate::fs_safe::sqlite::Connection,
     key: Arc<EpochKey>,
 }
 
@@ -144,7 +144,7 @@ impl NativeSessionStore {
         self.key.session_key(session, generation)
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<(), String> {
         require_gateway(&self.home)?;
         self.root.verify()
     }
@@ -152,29 +152,60 @@ impl NativeSessionStore {
     /// Replaces a successful turn. Even a failed/oversized replacement first
     /// invalidates the old row: a later turn must not silently resume stale state.
     /// session_key and gateway_epoch are always overwritten from trusted memory.
-    pub(crate) fn save(&self, session: &str, generation: &str, mut row: NativeThreadRow,
+    pub(crate) fn save(&self, session: &str, generation: &str, row: NativeThreadRow,
         source: &Path) -> Result<SealOutcome, String> {
+        let revision = super::sweep::revision(&self.home)?;
+        self.save_guarded(session, generation, row, source, revision)
+    }
+
+    pub(crate) fn save_guarded(&self, session: &str, generation: &str, mut row: NativeThreadRow,
+        source: &Path, revision: i64) -> Result<SealOutcome, String> {
+        let _serial = super::sweep::serial()?;
+        let requests = super::sweep::request_db(&self.home)?;
+        let tx = requests.unchecked_transaction().map_err(db_error)?;
+        // A write transaction serializes even an offline CLI forget request
+        // with publication. Never seal a turn admitted before deletion.
+        tx.execute("UPDATE native_cleanup_state SET revision=revision WHERE id=1", []).map_err(db_error)?;
+        super::sweep::check_revision(&tx, revision)?;
         self.check()?;
         validate_identity(&row.runtime, &row.agent_id)?;
         validate_uuid(&row.native_id)?;
         row.session_key = self.key.session_key(session, generation)?;
         row.gateway_epoch = self.key.epoch().to_vec();
-        self.remove_key(&row.runtime, &row.agent_id, &row.session_key)?;
+        self.remove_key_unlocked(&row.runtime, &row.agent_id, &row.session_key)?;
+        self.db.execute("INSERT OR REPLACE INTO native_thread_sessions(runtime,agent_id,session_key,session_tag)
+            VALUES (?1,?2,?3,?4)", params![row.runtime, row.agent_id, row.session_key,
+                super::sweep::session_tag(session)]).map_err(db_error)?;
         let Some(archive) = pack(source, &row.runtime)? else { return Ok(SealOutcome::SkippedSizeCap); };
-        self.save_archive(row, &archive)
+        let result = self.save_archive(row, &archive)?;
+        tx.commit().map_err(db_error)?;
+        Ok(result)
     }
 
     /// The runtime seals before chat delivery assigns an assistant row id.
     /// Bind that id only after the chat layer verifies the exact persisted
     /// user/assistant pair and digest. Re-authenticate all metadata in memory.
     pub(crate) fn bind_assistant(&self, opened: &mut OpenedSession, assistant_id: i64) -> Result<(), String> {
+        let _serial = super::sweep::serial()?;
+        let requests = super::sweep::request_db(&self.home)?;
+        let tx = requests.unchecked_transaction().map_err(db_error)?;
+        tx.execute("UPDATE native_cleanup_state SET revision=revision WHERE id=1", []).map_err(db_error)?;
+        let revision = tx.query_row("SELECT revision FROM native_cleanup_state WHERE id=1", [], |r| r.get(0)).map_err(db_error)?;
+        super::sweep::check_revision(&tx, revision)?;
         self.check()?;
+        let still_present: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM native_threads
+            WHERE runtime=?1 AND agent_id=?2 AND session_key=?3 AND native_id=?4
+            AND last_user_message_id=?5)", params![opened.row.runtime, opened.row.agent_id,
+                opened.row.session_key, opened.row.native_id, opened.row.last_user_message_id],
+            |r| r.get(0)).map_err(db_error)?;
+        if !still_present { return Err("native session was deleted".into()); }
         if opened.row.last_assistant_message_id != 0 || assistant_id <= opened.row.last_user_message_id
             || opened.row.last_assistant_digest.len() != 32 { return Err("invalid native assistant anchor".into()); }
         let mut row = opened.row.clone();
         row.last_assistant_message_id = assistant_id;
         self.save_archive(row.clone(), &opened.archive)?;
         opened.row = row;
+        tx.commit().map_err(db_error)?;
         Ok(())
     }
 
@@ -209,6 +240,8 @@ impl NativeSessionStore {
         generation: &str) -> Result<Option<OpenedSession>, String> {
         self.check()?;
         validate_identity(runtime, agent)?;
+        let requests = super::sweep::request_db(&self.home)?;
+        super::sweep::check_revision(&requests, super::sweep::revision(&self.home)?)?;
         let key = self.key.session_key(session, generation)?;
         let row = self.db.query_row("SELECT runtime,agent_id,session_key,native_id,gateway_epoch,
             base_digest,exec_digest,model,effort,cli_version,last_user_message_id,
@@ -281,6 +314,11 @@ impl NativeSessionStore {
     /// Hashed-key form also serves the later retention sweep without storing
     /// session ids. Only fixed runtime/agent components and lowercase HMACs pass.
     pub(crate) fn remove_key(&self, runtime: &str, agent: &str, key: &str) -> Result<(), String> {
+        let _serial = super::sweep::serial()?;
+        self.remove_key_unlocked(runtime, agent, key)
+    }
+
+    pub(super) fn remove_key_unlocked(&self, runtime: &str, agent: &str, key: &str) -> Result<(), String> {
         self.check()?;
         validate_identity(runtime, agent)?;
         if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
@@ -351,6 +389,10 @@ fn m188_native_threads_v1(db: &rusqlite::Connection) -> Result<(), String> {
         last_user_message_id INTEGER NOT NULL, last_assistant_message_id INTEGER NOT NULL,
         last_assistant_digest BLOB NOT NULL, summarized_through_turn INTEGER NOT NULL,
         created_at TEXT NOT NULL, last_used_at TEXT NOT NULL, PRIMARY KEY(runtime,agent_id,session_key));
+        CREATE TABLE IF NOT EXISTS native_thread_sessions (
+            runtime TEXT NOT NULL, agent_id TEXT NOT NULL, session_key TEXT NOT NULL,
+            session_tag TEXT NOT NULL, PRIMARY KEY(runtime,agent_id,session_key));
+        CREATE INDEX IF NOT EXISTS native_thread_sessions_tag ON native_thread_sessions(session_tag);
         CREATE TABLE IF NOT EXISTS grok_spawned_sessions (
             uuid TEXT NOT NULL, encoded_cwd TEXT NOT NULL, created_at TEXT NOT NULL,
             PRIMARY KEY(uuid,encoded_cwd));

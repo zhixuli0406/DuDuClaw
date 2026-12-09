@@ -1401,6 +1401,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         });
     }
 
+    // Native archives and idle call plaintext: startup, then every hour.
+    crate::native_sessions::sweep::spawn(home_dir.clone());
+
     // Periodic conversation retention (every 6 hours). RM-173: the admin
     // `[sessions] archive_after_days` / `purge_after_days` settings are re-read
     // on every run; an unreadable config archives with the default and never

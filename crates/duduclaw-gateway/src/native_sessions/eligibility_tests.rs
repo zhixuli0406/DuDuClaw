@@ -4,6 +4,7 @@ pub(crate) fn clean() -> (NativeTurnRef, NativeThreadRow) {
     let turn = NativeTurnRef {
         home: "/home/native-test".into(), agent_dir: "/home/native-test/agents/worker".into(),
         agent_id: "worker".into(), session_id: "webchat:test".into(), generation: "generation".into(),
+        cleanup_revision: 0,
         session_key: "a".repeat(64), runtime: RuntimeType::Codex, gateway_epoch: vec![1; 32],
         enabled: true, protected: false, explore: false, team_role: false, sandboxed: true,
         seal_valid: true, load_failure: None, failover: false, history_valid: true,

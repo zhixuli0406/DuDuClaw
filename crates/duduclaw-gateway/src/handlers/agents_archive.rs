@@ -224,6 +224,10 @@ impl MethodHandler {
     }
 
     async fn finish_agent_removal(&self, agent_id: String, mut cleanup_errors: Vec<&'static str>) -> WsFrame {
+        if crate::native_sessions::sweep::remove_agent(&self.home_dir, &agent_id).is_err() {
+            warn!(count = 1, "Native archives pending cleanup after employee deletion");
+            cleanup_errors.push("Employee deleted, but native history cleanup is pending");
+        }
         self.kb_own_offboard(&agent_id).await;
         if let Err(error) = crate::computer_use_sessions::workspace_admin::admin_sessions(&self.home_dir)
             .forget_login(&agent_id, "agent_removed").await {
