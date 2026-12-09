@@ -238,6 +238,7 @@ pub mod github_workspace;
 pub mod google_apps_script;
 pub(crate) mod google_data_consent;
 pub mod google_identity;
+pub mod drive_watch;
 pub mod google_personal;
 mod google_signin;
 pub mod google_service_account;

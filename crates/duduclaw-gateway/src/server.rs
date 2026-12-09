@@ -2299,12 +2299,17 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                     // Telegram appears on RoutinesPage without a reload.
                     // v1.82 (M1): a non-holder tails it for the dashboard
                     // bridge only — never onto the autopilot bus.
-                    bg_handles.push(crate::autopilot_engine::spawn_events_db_poll(
+                    let (drive_ready_tx, drive_ready_rx) = tokio::sync::oneshot::channel();
+                    bg_handles.push(crate::autopilot_engine::spawn_events_db_poll_ready(
                         bus.clone(),
                         trigger_plan.events_db_to_autopilot.then(|| ap_tx.clone()),
                         Some(event_tx.clone()),
+                        Some(drive_ready_tx),
                     ));
                     info!("Event bus (events.db) poll task started");
+                    if trigger_plan.events_db_to_autopilot {
+                        bg_handles.push(crate::drive_watch::poll::spawn_poll_loop(home_dir.clone(), drive_ready_rx));
+                    }
                     Some(bus)
                 }
                 Err(e) => {
