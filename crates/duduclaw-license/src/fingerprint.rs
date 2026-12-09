@@ -212,6 +212,23 @@ pub struct MigrationProof {
     uuid: String,
 }
 
+impl MigrationProof {
+    /// Keep the proof tied to the exact new binding carried by the request.
+    pub fn matches_proposal(&self, proposed: &str) -> bool {
+        derive_stable_uuid_fingerprint(&self.uuid) == proposed
+    }
+
+    /// Synthetic macOS evidence for caller tests; unavailable in production.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(installed: &str, hostname: &str, uuid: &str) -> Option<Self> {
+        migration_proof_for(installed, hostname, &Identity {
+            platform: IdentityPlatform::Macos,
+            candidates: vec![format!("{UUID_IDENTITY_PREFIX}{uuid}"), "AA:BB:CC:DD:EE:FF".into()],
+            hardware_bound: true,
+        })
+    }
+}
+
 impl std::fmt::Debug for MigrationProof {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MigrationProof").field("kind", &self.kind).finish_non_exhaustive()

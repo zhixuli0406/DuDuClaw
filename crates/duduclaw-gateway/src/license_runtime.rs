@@ -1627,8 +1627,8 @@ impl LicenseRuntime {
             crate::installation_identity::ensure_public_key_hex(&key_home)).await.ok().flatten();
         request.proposed_fingerprint = duduclaw_license::fingerprint::refresh_fingerprint(&request.machine_fingerprint)
             .map_err(|e| PhoneHomeError::Rejected(e.to_string()))?;
-        let subscription_id = &request.subscription_id;
-        let machine_fingerprint = &request.machine_fingerprint;
+        request.binding_proof = crate::license_settings::binding_proof(
+            &self.home_dir, &request.machine_fingerprint, &request.proposed_fingerprint);
         let endpoint = format!(
             "{}/v1/license/refresh",
             self.control_url.trim_end_matches('/')
@@ -1636,26 +1636,7 @@ impl LicenseRuntime {
 
         // Every response authenticates this fresh nonce and full request context.
         let nonce = uuid::Uuid::new_v4().to_string();
-        let proposed = &request.proposed_fingerprint;
-        let mut request_body = json!({
-            "subscription_id": subscription_id,
-            "machine_fingerprint": machine_fingerprint,
-            "current_version": env!("CARGO_PKG_VERSION"),
-            "nonce": nonce,
-            "telemetry": {},
-        });
-        // Existing issuers require exact equality with the installed binding.
-        // A proposal is only effective after the account holder approves the
-        // re-bind in the console. An old fingerprint is not authentication.
-        if proposed != machine_fingerprint {
-            request_body["new_fingerprint"] = json!(proposed);
-        }
-        // Capability signal (design §2.3): the issuer only adds the signed
-        // `installation_pubkey` to licenses for requests that carry it. An
-        // unknown key becomes an owner-approval request in the license console.
-        if let Some(pubkey) = request.installation_pubkey.as_deref() {
-            request_body["installation_pubkey"] = json!(pubkey);
-        }
+        let request_body = phone_home_body(&request, &nonce);
 
         let response = crate::license_transport::request(reqwest::Method::POST, &endpoint, PHONE_HOME_TIMEOUT)
             .await.map_err(PhoneHomeError::Http)?
@@ -1766,6 +1747,7 @@ impl LicenseRuntime {
             disk: contents.snapshot(),
             is_self_host: is_self_host_deployment(),
             installation_pubkey: None,
+            binding_proof: None,
         })
     }
 
@@ -2247,6 +2229,32 @@ struct RefreshSnapshot {
     is_self_host: bool,
     /// Local installation public key sent with the request, if available.
     installation_pubkey: Option<String>,
+    /// Ephemeral derivation inputs; never log or persist this request.
+    binding_proof: Option<duduclaw_license::MigrationProof>,
+}
+
+fn phone_home_body(request: &RefreshSnapshot, nonce: &str) -> serde_json::Value {
+    let mut body = json!({
+        "subscription_id": request.subscription_id,
+        "machine_fingerprint": request.machine_fingerprint,
+        "current_version": env!("CARGO_PKG_VERSION"),
+        "nonce": nonce,
+        "telemetry": {},
+    });
+    // Same-hardware derivation may convert automatically; other moves still
+    // require console approval. The response always goes through validation.
+    if request.proposed_fingerprint != request.machine_fingerprint {
+        body["new_fingerprint"] = json!(request.proposed_fingerprint);
+        if let Some(proof) = request.binding_proof.as_ref()
+            .filter(|proof| proof.matches_proposal(&request.proposed_fingerprint)) {
+            body["binding_proof"] = json!(proof);
+        }
+    }
+    // An unknown installation key still requires separate owner approval.
+    if let Some(pubkey) = request.installation_pubkey.as_deref() {
+        body["installation_pubkey"] = json!(pubkey);
+    }
+    body
 }
 
 impl RefreshSnapshot {
@@ -3059,7 +3067,64 @@ pub(crate) mod tests {
             machine_fingerprint: license.machine_fingerprint.clone(),
             proposed_fingerprint: license.machine_fingerprint.clone(), revision: 0,
             disk: storage::LockedLicenseStore::acquire(&tempfile::tempdir().unwrap().path().join("license.json"))
-                .unwrap().snapshot().unwrap(), is_self_host: true, installation_pubkey: None }
+                .unwrap().snapshot().unwrap(), is_self_host: true, installation_pubkey: None, binding_proof: None }
+    }
+
+    #[test]
+    fn phone_home_body_carries_proof_only_for_legacy_uuid_binding() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/fingerprint_migration_v1.json")).unwrap();
+        let vector = &fixture["vectors"][0];
+        let hostname = vector["binding_proof"]["hostname"].as_str().unwrap();
+        let uuid = vector["binding_proof"]["uuid"].as_str().unwrap();
+        let original = vector["original"].as_str().unwrap();
+        let proposed = vector["proposed"].as_str().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[license]").unwrap();
+        for installed in [original, proposed, "", "unrelated", "mac-legacy"] {
+            let mut request = test_refresh_snapshot(&valid_license_for(installed));
+            request.proposed_fingerprint = proposed.into();
+            request.installation_pubkey = Some("local-key".into());
+            request.binding_proof = crate::license_settings::binding_proof_with(
+                home.path(), installed, proposed,
+                |fp| duduclaw_license::MigrationProof::for_test(fp, hostname, uuid));
+            let body = phone_home_body(&request, "fresh-nonce");
+            assert_eq!(body.get("binding_proof").is_some(), installed == original);
+            assert_eq!(body["machine_fingerprint"], installed);
+            assert_eq!(body["nonce"], "fresh-nonce");
+            assert_eq!(body["installation_pubkey"], "local-key");
+            if installed == original {
+                assert_eq!(body["binding_proof"], json!({
+                    "kind": "macos-uuid-legacy-v1", "hostname": hostname, "uuid": uuid,
+                }));
+                assert_eq!(body["new_fingerprint"], proposed);
+            }
+        }
+        // A proof must not follow a mismatching proposal or a hostname change.
+        for (host, proposal) in [(hostname, "macos-uuid-v2:other"), ("renamed.local", proposed)] {
+            assert!(crate::license_settings::binding_proof_with(home.path(), original, proposal,
+                |fp| duduclaw_license::MigrationProof::for_test(fp, host, uuid)).is_none());
+        }
+    }
+
+    #[test]
+    fn phone_home_body_omits_proof_when_setting_off() {
+        let home = tempfile::tempdir().unwrap();
+        let mut request = test_refresh_snapshot(&valid_license_for("legacy-binding"));
+        request.proposed_fingerprint = "macos-uuid-v2:proposed".into();
+        // Include the unreadable (missing) configuration case.
+        for config in [None, Some("[license]\nauto_binding_update = false")] {
+            if let Some(config) = config {
+                std::fs::write(home.path().join("config.toml"), config).unwrap();
+            }
+            request.binding_proof = crate::license_settings::binding_proof_with(home.path(),
+                &request.machine_fingerprint, &request.proposed_fingerprint,
+                |_| panic!("disabled privacy setting must not collect proof"));
+            let body = phone_home_body(&request, "nonce");
+            assert!(body.get("binding_proof").is_none());
+            assert_eq!(body["new_fingerprint"], request.proposed_fingerprint);
+            assert_eq!(body["machine_fingerprint"], request.machine_fingerprint);
+        }
     }
 
     fn signed_response(kp: &ring::signature::Ed25519KeyPair, license: Option<&License>,
