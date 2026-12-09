@@ -1,0 +1,571 @@
+//! Runtime-independent model authorization. No dispatch, mutation, or fallback.
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+use duduclaw_auth::model_tier_caps::MemberModelCaps;
+use duduclaw_core::types::Role;
+use sha2::{Digest, Sha256};
+
+use super::{caps, ModelTierConfig, TierConfigUnreadable, TierLevel};
+
+/// Call-site context never changes authorization. Every runtime must pass its
+/// final model ID (including any provider qualifier or actual `local:` prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierSite {
+    Primary,
+    FallbackHop(u8),
+    ModelLayer,
+    TeamRole(Role),
+    Utility,
+    DirectApi,
+    TaskSandbox,
+    Isolation,
+}
+
+/// Closed refusal set shared by dispatch and configuration writers. Details
+/// contain validated tier IDs/labels, never database or filesystem errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TierRefusal {
+    CapsUnreadable,
+    ConfigUnreadable,
+    UnknownLevel,
+    Exceeded { cap: TierLevel, level: TierLevel },
+}
+
+impl TierRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::CapsUnreadable => "model_tier_caps_unreadable",
+            Self::ConfigUnreadable => "model_tier_config_unreadable",
+            Self::UnknownLevel => "model_tier_unknown_level",
+            Self::Exceeded { .. } => "model_tier_exceeded",
+        }
+    }
+}
+
+impl std::fmt::Display for TierRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exceeded { cap, level } => write!(f,
+                "這位 AI 設定的模型超過你可使用的等級（上限：{}，此模型：{}）。請到 AI 設定改選範圍內的模型，或請管理員調整。",
+                cap.label, level.label),
+            Self::CapsUnreadable | Self::ConfigUnreadable | Self::UnknownLevel =>
+                f.write_str("模型等級設定無法讀取，已暫停這位 AI 的回覆，請通知管理員。"),
+        }
+    }
+}
+impl std::error::Error for TierRefusal {}
+
+fn has_caps(members: &[MemberModelCaps]) -> bool {
+    members.iter().any(|caps| caps.user_cap.is_some() || caps.department_cap.is_some())
+}
+
+fn strictest(members: &[MemberModelCaps], config: &ModelTierConfig) -> Result<Option<usize>, TierRefusal> {
+    let mut best: Option<usize> = None;
+    for member in members {
+        // P2 validates BOTH references, even if a stricter cap already wins.
+        if let Some(id) = member.effective_cap(|id| config.level_index(id)).map_err(|_| TierRefusal::UnknownLevel)? {
+            let rank = config.level_index(&id).ok_or(TierRefusal::UnknownLevel)?;
+            best = Some(best.map_or(rank, |old| old.min(rank)));
+        }
+    }
+    Ok(best)
+}
+
+fn check_level(config: &ModelTierConfig, cap: Option<usize>, model: &str) -> Result<(), TierRefusal> {
+    if let Some(cap) = cap {
+        let level = config.effective_level(model);
+        if level > cap {
+            return Err(TierRefusal::Exceeded {
+                cap: config.levels()[cap].clone(), level: config.levels()[level].clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Pure decision over trusted snapshots; no I/O and no cache. `members` must
+/// contain every active, non-Admin Owner's ceilings, as read by `require`.
+/// Read errors remain explicit inputs. Uncapped agents do not need tier config.
+pub fn evaluate(
+    members: Result<&[MemberModelCaps], TierRefusal>,
+    model: &str,
+    config: Result<&ModelTierConfig, TierConfigUnreadable>,
+) -> Result<(), TierRefusal> {
+    let members = members?;
+    if !has_caps(members) { return Ok(()); }
+    let config = config.map_err(|_| TierRefusal::ConfigUnreadable)?;
+    check_level(config, strictest(members, config)?, model)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheKey {
+    generation: u64,
+    modified: SystemTime,
+    len: u64,
+    hash: [u8; 32],
+}
+
+struct CachedCap {
+    key: CacheKey,
+    members: Vec<MemberModelCaps>,
+    config: ModelTierConfig,
+    cap: Option<usize>,
+}
+
+type CapCache = Mutex<HashMap<(PathBuf, String), CachedCap>>;
+static CACHE: OnceLock<CapCache> = OnceLock::new();
+const MAX_CACHE_ENTRIES: usize = 1024;
+
+fn cache() -> &'static CapCache { CACHE.get_or_init(|| Mutex::new(HashMap::new())) }
+
+fn read_config(home: &Path, generation: Option<u64>) -> Result<(String, Option<CacheKey>), TierRefusal> {
+    let mut file = std::fs::File::open(home.join("config.toml")).map_err(|_| TierRefusal::ConfigUnreadable)?;
+    let before = file.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).map_err(|_| TierRefusal::ConfigUnreadable)?;
+    let after = file.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    // Metadata is an optimization only. If it cannot be read or changes during
+    // the read, evaluate the actual bytes without consulting/storing a cache.
+    let key = generation.zip(before).filter(|(_, before)| Some(*before) == after)
+        .map(|(generation, (modified, len))| CacheKey {
+            generation, modified, len, hash: Sha256::digest(raw.as_bytes()).into(),
+        });
+    Ok((raw, key))
+}
+
+/// Read-only entry point for every dispatch/save hook. `None` is exclusively
+/// for background jobs with no agent; it never opens either policy store.
+///
+/// Each call reads live Owner/cap rows in one DB snapshot even on cache hits:
+/// this detects unreadable storage, changed identities and DB replacement.
+/// Only a validated effective ceiling/config is cached, never a model verdict.
+/// Cache keys include home, exact agent ID, ACL generation and config bytes
+/// (mtime + length + SHA-256). Lock/key failures take the full uncached path.
+/// Seeded configs are not cached because their prices also read models.toml.
+pub fn require(home: &Path, agent_id: Option<&str>, model: &str, _site: TierSite) -> Result<(), TierRefusal> {
+    let Some(agent_id) = agent_id else { return Ok(()); };
+    let owners = caps::read(home, agent_id)?;
+    if !has_caps(&owners.members) { return Ok(()); }
+    let (raw, key) = read_config(home, owners.generation)?;
+    let address = (home.to_path_buf(), agent_id.to_owned());
+    if let Some(key) = &key {
+        if let Ok(cache) = cache().lock() {
+            if let Some(entry) = cache.get(&address) {
+                if entry.key == *key && entry.members == owners.members {
+                    return check_level(&entry.config, entry.cap, model);
+                }
+            }
+        }
+    }
+    let config = ModelTierConfig::from_config_text(home, &raw).map_err(|_| TierRefusal::ConfigUnreadable)?;
+    let cap = strictest(&owners.members, &config)?;
+    let result = check_level(&config, cap, model);
+    if !config.seeded() {
+        if let Some(key) = key {
+            if let Ok(mut cache) = cache().lock() {
+                if cache.len() >= MAX_CACHE_ENTRIES { cache.clear(); }
+                cache.insert(address, CachedCap { key, members: owners.members, config, cap });
+            }
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duduclaw_auth::model_tier_caps::CapScope;
+    use duduclaw_auth::{AccessLevel, UserContext, UserDb};
+    use rusqlite::{params, Connection};
+
+    const CONFIG: &str = "[model_tiers]\nlevels=[{id='basic',label='基本'},{id='standard',label='標準'},{id='advanced',label='進階'}]\n[model_tiers.assign]\ncheap='basic'\nmedium='standard'\nexpensive='advanced'\n'other/cheap'='advanced'\n";
+
+    struct Fixture {
+        // Close DB connections before removing the directory on Windows.
+        db: UserDb,
+        home: tempfile::TempDir,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let home = crate::fs_safe::gateway_private_test_home();
+            let db = UserDb::new(&home.path().join("users.db")).unwrap();
+            std::fs::write(home.path().join("config.toml"), CONFIG).unwrap();
+            Self { db, home }
+        }
+        fn path(&self) -> &Path { self.home.path() }
+        fn conn(&self) -> Connection { Connection::open(self.path().join("users.db")).unwrap() }
+        fn user(&self, id: &str, role: &str) {
+            self.conn().execute("INSERT INTO users(id,email,display_name,password_hash,role,status,created_at,updated_at)
+                VALUES(?1,?2,?1,'unused-test-hash',?3,'active','now','now')",
+                params![id, format!("{id}@test.invalid"), role]).unwrap();
+        }
+        fn bind(&self, id: &str, agent: &str, access: AccessLevel) {
+            self.db.bind_agent(id, agent, access).unwrap();
+        }
+        fn owner(&self, id: &str, role: &str) {
+            self.user(id, role);
+            self.bind(id, "agent", AccessLevel::Owner);
+        }
+        fn cap(&self, scope: CapScope, subject: &str, level: &str) {
+            self.db.set_model_tier_cap(&UserContext::admin_fallback(), scope, subject, level, || Ok(())).unwrap();
+        }
+        fn capped() -> Self {
+            let fixture = Self::new();
+            fixture.owner("member", "employee");
+            fixture.cap(CapScope::User, "member", "basic");
+            fixture
+        }
+        fn check(&self, model: &str) -> Result<(), TierRefusal> {
+            require(self.path(), Some("agent"), model, TierSite::Primary)
+        }
+        fn config(&self, raw: &str) { std::fs::write(self.path().join("config.toml"), raw).unwrap(); }
+        fn cached_key(&self) -> CacheKey {
+            cache().lock().unwrap().get(&(self.path().to_owned(), "agent".into())).unwrap().key.clone()
+        }
+    }
+
+    fn exceeded(result: Result<(), TierRefusal>, cap_id: &str, level_id: &str) {
+        match result {
+            Err(TierRefusal::Exceeded { cap, level }) => {
+                assert_eq!(cap.id, cap_id);
+                assert_eq!(level.id, level_id);
+            }
+            other => panic!("expected tier refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_agent_passes() {
+        let home = tempfile::tempdir().unwrap();
+        let missing = home.path().join("absent");
+        assert_eq!(require(&missing, None, "unknown", TierSite::Utility), Ok(()));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn company_agent_without_member_owner_passes() {
+        let f = Fixture::new();
+        f.config("broken [");
+        assert_eq!(f.check("unknown"), Ok(()));
+        for (id, access) in [("viewer", AccessLevel::Viewer), ("operator", AccessLevel::Operator)] {
+            f.user(id, "employee");
+            f.bind(id, "agent", access);
+            f.cap(CapScope::User, id, "basic");
+        }
+        assert_eq!(f.check("unknown"), Ok(()));
+    }
+
+    #[test]
+    fn admin_owner_ignored() {
+        let f = Fixture::new();
+        f.owner("admin", "admin");
+        f.cap(CapScope::User, "admin", "missing");
+        f.config("broken [");
+        assert_eq!(f.check("unknown"), Ok(()));
+        f.config(CONFIG);
+        f.owner("member", "employee");
+        f.cap(CapScope::User, "member", "standard");
+        // An Admin alongside a member never exempts that member's ceiling.
+        exceeded(f.check("expensive"), "standard", "advanced");
+    }
+
+    #[test]
+    fn inactive_owner_ignored() {
+        let f = Fixture::new();
+        for status in ["suspended", "offboarded"] {
+            f.owner(status, "employee");
+            f.cap(CapScope::User, status, "missing");
+            f.conn().execute("UPDATE users SET status=?1 WHERE id=?1", [status]).unwrap();
+        }
+        f.config("broken [");
+        assert_eq!(f.check("unknown"), Ok(()));
+    }
+
+    #[test]
+    fn multiple_owners_strictest() {
+        let f = Fixture::new();
+        for (id, role, cap) in [("a", "employee", Some("standard")),
+            ("b", "manager", Some("basic")), ("c", "employee", None)] {
+            f.owner(id, role);
+            if let Some(cap) = cap { f.cap(CapScope::User, id, cap); }
+        }
+        assert_eq!(f.check("cheap"), Ok(()));
+        exceeded(f.check("medium"), "basic", "standard");
+    }
+
+    #[test]
+    fn user_and_department_strictest() {
+        let f = Fixture::capped();
+        f.db.set_department("member", Some("sales")).unwrap();
+        for (user, department) in [("standard", "basic"), ("basic", "standard")] {
+            f.cap(CapScope::User, "member", user);
+            f.cap(CapScope::Department, "sales", department);
+            exceeded(f.check("medium"), "basic", "standard");
+            assert_eq!(f.check("cheap"), Ok(()));
+        }
+        f.db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::User, "member").unwrap();
+        exceeded(f.check("expensive"), "standard", "advanced");
+    }
+
+    #[test]
+    fn no_caps_skips_tier_config() {
+        let f = Fixture::new();
+        f.owner("member", "employee");
+        f.owner("manager", "manager");
+        f.config("broken [");
+        assert_eq!(f.check("expensive"), Ok(()));
+        std::fs::remove_file(f.path().join("config.toml")).unwrap();
+        assert_eq!(f.check("unknown"), Ok(()));
+    }
+
+    #[test]
+    fn users_db_unreadable_denies() {
+        let home = tempfile::tempdir().unwrap();
+        let check = || require(home.path(), Some("agent"), "local:test", TierSite::Primary);
+        assert_eq!(check(), Err(TierRefusal::CapsUnreadable));
+        assert!(!home.path().join("users.db").exists(), "gate must not create a database");
+        std::fs::write(home.path().join("users.db"), "not a database").unwrap();
+        assert_eq!(check(), Err(TierRefusal::CapsUnreadable));
+    }
+
+    #[test]
+    fn tier_config_unreadable_denies_when_capped() {
+        let f = Fixture::capped();
+        for raw in ["[", "[model_tiers]\nlevels=[]\nassign={}", "model_tiers=false"] {
+            f.config(raw);
+            assert_eq!(f.check("local:test"), Err(TierRefusal::ConfigUnreadable));
+        }
+        std::fs::remove_file(f.path().join("config.toml")).unwrap();
+        assert_eq!(f.check("cheap"), Err(TierRefusal::ConfigUnreadable));
+    }
+
+    #[test]
+    fn unknown_cap_level_denies() {
+        let f = Fixture::capped();
+        f.db.set_department("member", Some("sales")).unwrap();
+        f.cap(CapScope::Department, "sales", "deleted");
+        // Even the known, stricter personal cap cannot hide a dangling one.
+        assert_eq!(f.check("cheap"), Err(TierRefusal::UnknownLevel));
+        assert_eq!(f.check("local:test"), Err(TierRefusal::UnknownLevel));
+        f.db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::Department, "sales").unwrap();
+        f.owner("z-later-owner", "employee");
+        f.cap(CapScope::User, "z-later-owner", "deleted");
+        assert_eq!(f.check("cheap"), Err(TierRefusal::UnknownLevel));
+    }
+
+    #[test]
+    fn cache_invalidates_on_acl_generation() {
+        let f = Fixture::capped();
+        f.cap(CapScope::User, "member", "advanced");
+        assert_eq!(f.check("expensive"), Ok(()));
+        let before = f.cached_key();
+        f.cap(CapScope::User, "member", "basic");
+        exceeded(f.check("expensive"), "basic", "advanced");
+        assert!(f.cached_key().generation > before.generation);
+        f.cap(CapScope::User, "member", "advanced");
+        assert_eq!(f.check("expensive"), Ok(()));
+        f.owner("second", "manager");
+        f.cap(CapScope::User, "second", "basic");
+        exceeded(f.check("expensive"), "basic", "advanced");
+    }
+
+    #[test]
+    fn cache_invalidates_on_config_change() {
+        let f = Fixture::capped();
+        assert_eq!(f.check("cheap"), Ok(()));
+        let before = f.cached_key();
+        // Same length and mtime: the content hash must invalidate the grant.
+        let changed = CONFIG.replace("cheap='basic'", "cheap='advanced'")
+            .replace("expensive='advanced'", "expensive='basic'");
+        assert_eq!(changed.len(), CONFIG.len());
+        f.config(&changed);
+        let file = std::fs::File::options().write(true).open(f.path().join("config.toml")).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(before.modified)).unwrap();
+        exceeded(f.check("cheap"), "basic", "advanced");
+        let after = f.cached_key();
+        assert_eq!((before.modified, before.len, before.generation), (after.modified, after.len, after.generation));
+        assert_ne!(before.hash, after.hash);
+        // Removing a referenced level also invalidates a populated cache.
+        f.config("[model_tiers]\nlevels=[{id='advanced',label='進階'}]\nassign={}");
+        assert_eq!(f.check("cheap"), Err(TierRefusal::UnknownLevel));
+    }
+
+    #[test]
+    fn cache_key_failure_uses_full_lookup() {
+        let f = Fixture::capped();
+        f.cap(CapScope::User, "member", "advanced");
+        assert_eq!(f.check("expensive"), Ok(()));
+        f.conn().execute_batch("DELETE FROM auth_meta WHERE key='acl_generation';
+            UPDATE model_tier_caps SET level_id='basic';").unwrap();
+        exceeded(f.check("expensive"), "basic", "advanced");
+        assert_eq!(f.check("cheap"), Ok(()));
+        for value in ["-1", "'invalid'"] {
+            f.conn().execute_batch(&format!("INSERT OR REPLACE INTO auth_meta(key,value) VALUES('acl_generation',{value});")).unwrap();
+            exceeded(f.check("expensive"), "basic", "advanced");
+        }
+    }
+
+    #[test]
+    fn cached_grants_do_not_mask_store_failures() {
+        for table in ["users", "user_agent_bindings", "model_tier_caps"] {
+            let f = Fixture::capped();
+            assert_eq!(f.check("cheap"), Ok(()));
+            f.conn().execute_batch(&format!("PRAGMA foreign_keys=OFF; DROP TABLE {table};")).unwrap();
+            assert_eq!(f.check("cheap"), Err(TierRefusal::CapsUnreadable), "{table}");
+        }
+        let f = Fixture::capped();
+        assert_eq!(f.check("cheap"), Ok(()));
+        f.config("broken [");
+        assert_eq!(f.check("cheap"), Err(TierRefusal::ConfigUnreadable));
+    }
+
+    #[test]
+    fn cache_checks_each_model_agent_and_home() {
+        let f = Fixture::capped();
+        assert_eq!(f.check("cheap"), Ok(()));
+        let key = f.cached_key();
+        assert_eq!(f.check("cheap"), Ok(()));
+        assert_eq!(f.cached_key(), key);
+        exceeded(f.check("expensive"), "basic", "advanced");
+        assert_eq!(require(f.path(), Some("other-agent"), "expensive", TierSite::Primary), Ok(()));
+        let other = Fixture::capped();
+        other.cap(CapScope::User, "member", "advanced");
+        assert_eq!(other.check("expensive"), Ok(()));
+        exceeded(f.check("expensive"), "basic", "advanced");
+    }
+
+    #[test]
+    fn cache_revalidates_live_caps_even_without_generation_bump() {
+        let f = Fixture::capped();
+        f.cap(CapScope::User, "member", "advanced");
+        assert_eq!(f.check("expensive"), Ok(()));
+        let generation = f.cached_key().generation;
+        f.conn().execute("UPDATE model_tier_caps SET level_id='basic'", []).unwrap();
+        assert_eq!(f.db.acl_generation().unwrap(), generation);
+        exceeded(f.check("expensive"), "basic", "advanced");
+    }
+
+    #[test]
+    fn seeded_config_tracks_price_override_changes() {
+        let f = Fixture::capped();
+        f.config("");
+        let prices = |price| format!("[[models]]\nid='custom'\nprovider='test'\ncontext_window=1\nmax_output_tokens=1\ninput_mc=0\noutput_mc={price}\n");
+        std::fs::write(f.path().join("models.toml"), prices(1)).unwrap();
+        assert_eq!(f.check("test/custom"), Ok(()));
+        std::fs::write(f.path().join("models.toml"), prices(3_000_000)).unwrap();
+        exceeded(f.check("test/custom"), "basic", "advanced");
+        std::fs::write(f.path().join("models.toml"), "broken [").unwrap();
+        assert_eq!(f.check("test/custom"), Err(TierRefusal::ConfigUnreadable));
+    }
+
+    #[test]
+    fn invalid_owner_identity_denies() {
+        for update in ["UPDATE users SET role='unknown'", "UPDATE users SET status='unknown'",
+            "PRAGMA foreign_keys=OFF; UPDATE user_agent_bindings SET user_id='missing'",
+            "UPDATE user_agent_bindings SET access_level='unknown'"] {
+            let f = Fixture::capped();
+            assert_eq!(f.check("cheap"), Ok(()));
+            f.conn().execute_batch(update).unwrap();
+            assert_eq!(f.check("cheap"), Err(TierRefusal::CapsUnreadable), "{update}");
+        }
+    }
+
+    #[test]
+    fn binding_ids_are_exact_and_invalid_agent_ids_deny() {
+        let f = Fixture::capped();
+        f.bind("member", "員工🐾", AccessLevel::Owner);
+        exceeded(require(f.path(), Some("員工🐾"), "expensive", TierSite::Primary), "basic", "advanced");
+        for id in ["agent-extra", "AGENT", "員工"] {
+            assert_eq!(require(f.path(), Some(id), "expensive", TierSite::Primary), Ok(()));
+        }
+        for id in ["", " ", " agent", "agent\n"] {
+            assert_eq!(require(f.path(), Some(id), "cheap", TierSite::Primary), Err(TierRefusal::CapsUnreadable));
+        }
+    }
+
+    #[test]
+    fn every_site_uses_same_gate() {
+        let f = Fixture::capped();
+        let mut sites = vec![TierSite::Primary, TierSite::FallbackHop(0), TierSite::FallbackHop(u8::MAX),
+            TierSite::ModelLayer, TierSite::Utility, TierSite::DirectApi, TierSite::TaskSandbox, TierSite::Isolation];
+        sites.extend(Role::ALL.iter().copied().map(TierSite::TeamRole));
+        for site in sites {
+            assert_eq!(require(f.path(), Some("agent"), "cheap", site), Ok(()));
+            exceeded(require(f.path(), Some("agent"), "expensive", site), "basic", "advanced");
+        }
+    }
+
+    #[test]
+    fn pure_gate_exhaustive_cap_and_model_matrix() {
+        let home = tempfile::tempdir().unwrap();
+        let config = ModelTierConfig::from_config_text(home.path(), CONFIG).unwrap();
+        let levels = [None, Some("basic"), Some("standard"), Some("advanced")];
+        let mut members = Vec::new();
+        for user in levels {
+            for department in levels {
+                members.push(MemberModelCaps { user_cap: user.map(str::to_owned), department_cap: department.map(str::to_owned) });
+            }
+        }
+        for first in &members {
+            for second in &members {
+                let owners = [first.clone(), second.clone()];
+                let cap = [first.user_cap.as_deref(), first.department_cap.as_deref(),
+                    second.user_cap.as_deref(), second.department_cap.as_deref()]
+                    .into_iter().flatten().map(|id| levels.iter().position(|level| *level == Some(id)).unwrap() - 1).min();
+                for (model, rank) in [("cheap", 0), ("medium", 1), ("expensive", 2), ("unknown", 2),
+                    ("local:any", 0), ("provider/local:any", 2), ("compat:vendor/cheap", 0),
+                    ("compat:other/cheap", 2), ("vendor/cheap", 0)] {
+                    let result = evaluate(Ok(&owners), model, Ok(&config));
+                    if let Some(cap) = cap.filter(|cap| rank > *cap) {
+                        exceeded(result, &config.levels()[cap].id, &config.levels()[rank].id);
+                    } else {
+                        assert_eq!(result, Ok(()), "{owners:?}: {model}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pure_gate_handles_every_supported_tier_count() {
+        for count in 1..=6 {
+            let levels: Vec<_> = (0..count).map(|i| TierLevel { id: format!("tier-{i}"), label: format!("Tier {i}") }).collect();
+            let assign = (0..count).map(|i| (format!("model-{i}"), format!("tier-{i}"))).collect();
+            let config = ModelTierConfig::new(levels, assign).unwrap();
+            for cap in 0..count {
+                let owners = [MemberModelCaps { user_cap: Some(format!("tier-{cap}")), department_cap: None }];
+                for rank in 0..count {
+                    assert_eq!(evaluate(Ok(&owners), &format!("model-{rank}"), Ok(&config)).is_ok(), rank <= cap);
+                }
+                assert_eq!(evaluate(Ok(&owners), "unknown", Ok(&config)).is_ok(), cap == count - 1);
+                assert_eq!(evaluate(Ok(&owners), "local:unknown", Ok(&config)), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn pure_gate_preserves_read_errors_and_uncapped_exemption() {
+        assert_eq!(evaluate(Err(TierRefusal::CapsUnreadable), "cheap", Err(TierConfigUnreadable)), Err(TierRefusal::CapsUnreadable));
+        assert_eq!(evaluate(Ok(&[]), "unknown", Err(TierConfigUnreadable)), Ok(()));
+        let owners = [MemberModelCaps { user_cap: Some("basic".into()), department_cap: None }];
+        assert_eq!(evaluate(Ok(&owners), "local:test", Err(TierConfigUnreadable)), Err(TierRefusal::ConfigUnreadable));
+    }
+
+    #[test]
+    fn refusal_codes_and_messages_are_closed() {
+        for (refusal, code) in [(TierRefusal::CapsUnreadable, "model_tier_caps_unreadable"),
+            (TierRefusal::ConfigUnreadable, "model_tier_config_unreadable"),
+            (TierRefusal::UnknownLevel, "model_tier_unknown_level")] {
+            assert_eq!(refusal.code(), code);
+            assert_eq!(refusal.to_string(), "模型等級設定無法讀取，已暫停這位 AI 的回覆，請通知管理員。");
+        }
+        let refusal = TierRefusal::Exceeded { cap: TierLevel { id: "basic".into(), label: "基本".into() },
+            level: TierLevel { id: "advanced".into(), label: "進階".into() } };
+        assert_eq!(refusal.code(), "model_tier_exceeded");
+        assert_eq!(refusal.to_string(), "這位 AI 設定的模型超過你可使用的等級（上限：基本，此模型：進階）。請到 AI 設定改選範圍內的模型，或請管理員調整。");
+    }
+}
