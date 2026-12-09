@@ -146,33 +146,87 @@ fn read_config(home: &Path, generation: Option<u64>) -> Result<(String, Option<C
 /// Cache keys include home, exact agent ID, ACL generation and config bytes
 /// (mtime + length + SHA-256). Lock/key failures take the full uncached path.
 /// Seeded configs are not cached because their prices also read models.toml.
+/// Before returning, revalidate the DB snapshot and config contents, including
+/// cache hits and uncapped agents. Retry once on change, then fail closed.
 pub fn require(home: &Path, agent_id: Option<&str>, model: &str, _site: TierSite) -> Result<(), TierRefusal> {
+    #[cfg(test)]
+    { require_consistent(home, agent_id, model, || {}) }
+    #[cfg(not(test))]
+    { require_consistent(home, agent_id, model) }
+}
+
+fn require_consistent(
+    home: &Path,
+    agent_id: Option<&str>,
+    model: &str,
+    #[cfg(test)] mut after_decision: impl FnMut(),
+) -> Result<(), TierRefusal> {
     let Some(agent_id) = agent_id else { return Ok(()); };
-    let owners = caps::read(home, agent_id)?;
-    if !has_caps(&owners.members) { return Ok(()); }
-    let (raw, key) = read_config(home, owners.generation)?;
     let address = (home.to_path_buf(), agent_id.to_owned());
-    if let Some(key) = &key {
-        if let Ok(cache) = cache().lock() {
-            if let Some(entry) = cache.get(&address) {
-                if entry.key == *key && entry.members == owners.members {
-                    return check_level(&entry.config, entry.cap, model);
+    for attempt in 0..2 {
+        let owners = caps::read(home, agent_id)?;
+        // Uncapped agents still skip config I/O, but must revalidate their
+        // exemption: an Owner or ceiling can be added during this decision.
+        let snapshot = if has_caps(&owners.members) {
+            let (raw, key) = read_config(home, owners.generation)?;
+            let cached = key.as_ref().and_then(|key| {
+                let cache = cache().lock().ok()?;
+                let entry = cache.get(&address)?;
+                (entry.key == *key && entry.members == owners.members)
+                    .then(|| (entry.config.clone(), entry.cap))
+            });
+            let (config, cap) = match cached {
+                Some(value) => value,
+                None => {
+                    let config = ModelTierConfig::from_config_text(home, &raw)
+                        .map_err(|_| TierRefusal::ConfigUnreadable)?;
+                    let cap = strictest(&owners.members, &config)?;
+                    (config, cap)
+                }
+            };
+            Some((raw, key, config, cap))
+        } else {
+            None
+        };
+        let result = match &snapshot {
+            Some((_, _, config, cap)) => check_level(config, *cap, model),
+            None => Ok(()),
+        };
+
+        #[cfg(test)]
+        after_decision();
+
+        let config_changed = if let Some((raw, _, config, _)) = &snapshot {
+            let (current, _) = read_config(home, None)?;
+            // Compare bytes even when metadata/generation cannot form a cache
+            // key. Seeded tiers also depend on the live price override file.
+            Sha256::digest(raw.as_bytes()) != Sha256::digest(current.as_bytes())
+                || (config.seeded() && ModelTierConfig::from_config_text(home, &current)
+                    .map_err(|_| TierRefusal::ConfigUnreadable)? != *config)
+        } else {
+            false
+        };
+        let current = caps::read(home, agent_id)?;
+        // Comparing the rows preserves the uncached fallback when generation
+        // is unavailable, and detects DB replacement without a generation bump.
+        let caps_changed = current.generation != owners.generation || current.members != owners.members;
+        if caps_changed || config_changed {
+            if attempt == 0 { continue; }
+            return Err(if caps_changed { TierRefusal::CapsUnreadable } else { TierRefusal::ConfigUnreadable });
+        }
+
+        // Only publish a cache entry after validating the complete snapshot.
+        if let Some((_, Some(key), config, cap)) = snapshot {
+            if !config.seeded() {
+                if let Ok(mut cache) = cache().lock() {
+                    if cache.len() >= MAX_CACHE_ENTRIES { cache.clear(); }
+                    cache.insert(address, CachedCap { key, members: owners.members, config, cap });
                 }
             }
         }
+        return result;
     }
-    let config = ModelTierConfig::from_config_text(home, &raw).map_err(|_| TierRefusal::ConfigUnreadable)?;
-    let cap = strictest(&owners.members, &config)?;
-    let result = check_level(&config, cap, model);
-    if !config.seeded() {
-        if let Some(key) = key {
-            if let Ok(mut cache) = cache().lock() {
-                if cache.len() >= MAX_CACHE_ENTRIES { cache.clear(); }
-                cache.insert(address, CachedCap { key, members: owners.members, config, cap });
-            }
-        }
-    }
-    result
+    Err(TierRefusal::CapsUnreadable)
 }
 
 #[cfg(test)]
@@ -395,6 +449,125 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_retries_concurrent_cap_lowering() {
+        for warm_cache in [false, true] {
+            let f = Fixture::capped();
+            f.cap(CapScope::User, "member", "advanced");
+            if warm_cache { assert_eq!(f.check("expensive"), Ok(())); }
+            let mut attempts = 0;
+            let result = require_consistent(f.path(), Some("agent"), "expensive", || {
+                attempts += 1;
+                // A separate writer commits after the decision read its snapshot.
+                if attempts == 1 { f.cap(CapScope::User, "member", "basic"); }
+            });
+            exceeded(result, "basic", "advanced");
+            assert_eq!(attempts, 2);
+            assert_eq!(f.cached_key().generation, f.db.acl_generation().unwrap());
+        }
+    }
+
+    #[test]
+    fn snapshot_retries_concurrent_config_change() {
+        for warm_cache in [false, true] {
+            let f = Fixture::capped();
+            if warm_cache { assert_eq!(f.check("cheap"), Ok(())); }
+            let modified = std::fs::metadata(f.path().join("config.toml")).unwrap().modified().unwrap();
+            let changed = CONFIG.replace("cheap='basic'", "cheap='advanced'")
+                .replace("expensive='advanced'", "expensive='basic'");
+            assert_eq!(changed.len(), CONFIG.len());
+            let mut attempts = 0;
+            let result = require_consistent(f.path(), Some("agent"), "cheap", || {
+                attempts += 1;
+                if attempts == 1 {
+                    f.config(&changed);
+                    let file = std::fs::File::options().write(true).open(f.path().join("config.toml")).unwrap();
+                    file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+                }
+            });
+            exceeded(result, "basic", "advanced");
+            assert_eq!(attempts, 2);
+        }
+    }
+
+    #[test]
+    fn snapshot_revalidates_uncapped_agents() {
+        for existing_owner in [false, true] {
+            let f = Fixture::new();
+            f.user("member", "employee");
+            if existing_owner {
+                f.bind("member", "agent", AccessLevel::Owner);
+            } else {
+                f.cap(CapScope::User, "member", "basic");
+            }
+            let mut attempts = 0;
+            let result = require_consistent(f.path(), Some("agent"), "expensive", || {
+                attempts += 1;
+                if attempts == 1 {
+                    if existing_owner {
+                        f.cap(CapScope::User, "member", "basic");
+                    } else {
+                        f.bind("member", "agent", AccessLevel::Owner);
+                    }
+                }
+            });
+            exceeded(result, "basic", "advanced");
+            assert_eq!(attempts, 2);
+        }
+    }
+
+    #[test]
+    fn snapshot_retries_without_generation() {
+        let f = Fixture::capped();
+        f.cap(CapScope::User, "member", "advanced");
+        f.conn().execute("DELETE FROM auth_meta WHERE key='acl_generation'", []).unwrap();
+        let mut attempts = 0;
+        let result = require_consistent(f.path(), Some("agent"), "expensive", || {
+            attempts += 1;
+            if attempts == 1 {
+                f.conn().execute("UPDATE model_tier_caps SET level_id='basic'", []).unwrap();
+            }
+        });
+        exceeded(result, "basic", "advanced");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn snapshot_denies_repeated_authority_changes() {
+        for change_config in [false, true] {
+            let f = Fixture::capped();
+            let mut attempts = 0;
+            let result = require_consistent(f.path(), Some("agent"), "local:test", || {
+                attempts += 1;
+                if change_config {
+                    f.config(&format!("{CONFIG}\n# revision {attempts}\n"));
+                } else {
+                    f.conn().execute("UPDATE auth_meta SET value=value+1 WHERE key='acl_generation'", []).unwrap();
+                }
+            });
+            assert_eq!(result, Err(if change_config { TierRefusal::ConfigUnreadable } else { TierRefusal::CapsUnreadable }));
+            assert_eq!(attempts, 2, "retry must be bounded");
+            assert!(!cache().lock().unwrap().contains_key(&(f.path().to_owned(), "agent".into())));
+        }
+    }
+
+    #[test]
+    fn snapshot_retries_seeded_price_change() {
+        let f = Fixture::capped();
+        f.config("");
+        let prices = |price| format!("[[models]]\nid='custom'\nprovider='test'\ncontext_window=1\nmax_output_tokens=1\ninput_mc=0\noutput_mc={price}\n");
+        std::fs::write(f.path().join("models.toml"), prices(1)).unwrap();
+        let mut attempts = 0;
+        let result = require_consistent(f.path(), Some("agent"), "test/custom", || {
+            attempts += 1;
+            if attempts == 1 {
+                std::fs::write(f.path().join("models.toml"), prices(3_000_000)).unwrap();
+            }
+        });
+        exceeded(result, "basic", "advanced");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
     fn cache_key_failure_uses_full_lookup() {
         let f = Fixture::capped();
         f.cap(CapScope::User, "member", "advanced");
@@ -478,12 +651,12 @@ mod tests {
     fn binding_ids_are_exact_and_invalid_agent_ids_deny() {
         let f = Fixture::capped();
         f.bind("member", "員工🐾", AccessLevel::Owner);
-        exceeded(require(f.path(), Some("員工🐾"), "expensive", TierSite::Primary), "basic", "advanced");
-        for id in ["agent-extra", "AGENT", "員工"] {
+        for id in ["agent-extra", "AGENT", "agent_01", &"a".repeat(64)] {
             assert_eq!(require(f.path(), Some(id), "expensive", TierSite::Primary), Ok(()));
         }
-        for id in ["", " ", " agent", "agent\n"] {
-            assert_eq!(require(f.path(), Some(id), "cheap", TierSite::Primary), Err(TierRefusal::CapsUnreadable));
+        for id in ["", " ", " agent", "agent\n", "../agent", "agent/child", "agent\\child",
+            "аgent", "ａｇｅｎｔ", "員工", "員工🐾", &"a".repeat(65)] {
+            assert_eq!(require(f.path(), Some(id), "cheap", TierSite::Primary), Err(TierRefusal::CapsUnreadable), "{id:?}");
         }
     }
 

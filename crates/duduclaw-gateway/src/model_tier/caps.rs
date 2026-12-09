@@ -14,7 +14,7 @@ pub(super) struct OwnerCaps {
 pub(super) fn read(home: &Path, agent_id: &str) -> Result<OwnerCaps, TierRefusal> {
     // None is the only background-job exemption; an invalid identity is not
     // evidence that the employee has no Owner. Never normalize routing IDs.
-    if agent_id.is_empty() || agent_id.trim() != agent_id || agent_id.chars().any(char::is_control) {
+    if !duduclaw_core::is_valid_agent_id(agent_id) {
         return Err(TierRefusal::CapsUnreadable);
     }
     let conn = crate::review_evidence::audience::readonly_db(&home.join("users.db"))
