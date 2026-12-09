@@ -3660,6 +3660,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     app = app.merge(crate::conversation_ledger::route::router(
         home_dir.clone(), state.handler.registry().clone(),
     ));
+    app = app.merge(crate::owner_ask::route::router(home_dir.clone()));
     // ── Document knowledge base (internal) ────────────────────────
     // `POST /api/internal/knowledge` behind the read-only `knowledge_*` MCP
     // tools: same loopback + signed-identity authentication as the

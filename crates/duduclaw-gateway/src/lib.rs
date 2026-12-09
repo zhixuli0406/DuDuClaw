@@ -221,6 +221,7 @@ pub mod connector_lifecycle;
 pub mod consolidation_failures;
 pub(crate) mod conversation_queue;
 pub mod conversation_ledger;
+pub mod owner_ask;
 pub mod cost_telemetry;
 pub mod decision_action;
 pub mod decision_capture;

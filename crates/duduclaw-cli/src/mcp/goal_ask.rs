@@ -65,6 +65,15 @@ pub(crate) async fn handle(args: &Value, home: &Path, actor: RecordActor<'_>) ->
             _ => return tool_error("ttl_secs must be a positive integer"),
         },
     };
+    if options.len() >= 2 {
+        // The old schema has no default index. Preserve its option order and
+        // choose the first option; round up seconds so conversion never shortens
+        // the requested wait (the gateway still clamps bounds and deadlines).
+        return super::ask_owner::handle(&serde_json::json!({
+            "question": question, "options": options, "default_option": 0,
+            "wait_mins": (ttl as u64).div_ceil(60),
+        }), home, actor).await;
+    }
     let store = match duduclaw_gateway::task_store::TaskStore::open(home) {
         Ok(store) => store,
         Err(_) => return tool_error("task store unavailable"),

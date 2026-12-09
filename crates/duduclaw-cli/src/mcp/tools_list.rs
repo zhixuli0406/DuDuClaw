@@ -993,9 +993,12 @@ async fn visible_tools_for_principal_and_transport(
     )
     .is_some();
 
-    if super::goal_ask::round_paused(home_dir).await { return Vec::new(); }
+    if super::ask_owner::round_paused(home_dir, effective_agent).await
+        || super::goal_ask::round_paused(home_dir).await { return Vec::new(); }
+    let ask_owner_listed = super::ask_owner::allowed(home_dir, effective_agent).await;
     let goal_ask_listed = super::goal_ask::allowed(home_dir, effective_agent).await;
     tools()
+        .filter(|t| t.name != "ask_owner" || ask_owner_listed)
         .filter(|t| t.name != "goal_ask" || goal_ask_listed)
         .filter(|t| super::main_principal_gate::refusal(main_restricted, t.name).is_none())
         .filter(|t| super::drive_write_refusal(home_dir, effective_agent, t.name, principal, lane).is_none())
