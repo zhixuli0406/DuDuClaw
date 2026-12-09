@@ -687,6 +687,9 @@ where
         tried.push(selected.id.clone());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), attempt, "Channel CLI attempt");
 
+        if attempt > 0 {
+            crate::thinking::answer_stream::attempt_started("account");
+        }
         match spawn(selected.env_vars.clone(), retry_hint.clone()).await {
             Ok(text) => {
                 // Channel calls don't extract token usage from streams, so cost

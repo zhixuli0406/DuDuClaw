@@ -777,6 +777,22 @@ pub(crate) fn allows_partial_reply() -> bool {
     !in_utility_call() && CHANNEL_REPLY_PARTIAL.try_with(|_| ()).is_ok()
 }
 
+/// Common execution boundary for runtime legs, including every hop of a
+/// fallback chain. Call only after preflight accepts the candidate; `retry`
+/// means this leg replaces an earlier answer attempt (including Claude CLI).
+/// Await on the caller's task so THINKING_SINK and the reply identity survive.
+pub(crate) async fn execute_runtime_attempt(
+    runtime: &dyn crate::runtime::AgentRuntime,
+    prompt: &crate::session_notice::PreparedPrompt,
+    context: &RuntimeContext,
+    retry: bool,
+) -> Result<RuntimeResponse, String> {
+    if retry {
+        crate::thinking::answer_stream::attempt_started("runtime");
+    }
+    runtime.execute_prepared(prompt, context).await
+}
+
 /// Persist before returning the error or starting a fallback. Accepted partials
 /// are recorded by the ordinary success path instead, so each leg is charged once.
 pub(crate) async fn record_discarded_runtime_usage(context: &RuntimeContext, response: &RuntimeResponse) {

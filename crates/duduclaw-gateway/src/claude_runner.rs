@@ -1314,6 +1314,7 @@ async fn call_claude_for_agent_resolved(
                         .await;
                     crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_model_fallback")
                         .await.map_err(|e| e.legacy_message())?;
+                    crate::thinking::answer_stream::attempt_started("model");
                     call_with_rotation(
                         home_dir,
                         agent_id,
@@ -1401,6 +1402,7 @@ async fn call_claude_for_agent_resolved(
                     warn!(agent = %agent_name, error = %e, "Local offload failed → escalating to SDK");
                 }
             }
+            crate::thinking::answer_stream::attempt_started("local_offload");
         }
     }
 
@@ -1470,6 +1472,7 @@ async fn call_claude_for_agent_resolved(
                         .await;
                     crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_model_fallback")
                         .await.map_err(|e| e.legacy_message())?;
+                    crate::thinking::answer_stream::attempt_started("model");
                     return call_with_rotation(
                         home_dir,
                         agent_id,
@@ -1495,6 +1498,7 @@ async fn call_claude_for_agent_resolved(
                     // and the two models are the same (or fallback is unset).
                     // Fall through to Direct API (account-level fallback).
                     warn!(agent = %agent_name, "All CLI accounts rate-limited → trying Direct API fallback");
+                    crate::thinking::answer_stream::attempt_started("direct_api");
                 } else {
                     // "cli" mode or non-retriable error → report error
                     return Err(e);
@@ -1569,6 +1573,7 @@ async fn call_claude_for_agent_resolved(
                 "LLM Direct API timeout/overloaded — attempting model fallback"
             );
             emit_llm_fallback_audit(home_dir, agent_id, &claude_model, &fallback_model, e).await;
+            crate::thinking::answer_stream::attempt_started("model");
             try_direct_api(
                 home_dir,
                 &agent_dir,
@@ -2928,7 +2933,10 @@ where
     Fut: std::future::Future<Output = Result<String, ChainError>>,
 {
     let mut last = String::new();
-    for model in candidates {
+    for (attempt, model) in candidates.iter().enumerate() {
+        if attempt > 0 {
+            crate::thinking::answer_stream::attempt_started("direct_api_model");
+        }
         match dispatch(model.clone()).await {
             Ok(text) => return Ok(text),
             Err(ce) if ce.failover => {
@@ -3791,6 +3799,7 @@ async fn call_with_rotation(
     // One attempt per account: without this, Priority re-picked the same
     // refusing account on every attempt (2026-10-22 incident).
     let mut tried: Vec<String> = Vec::new();
+    let mut attempted = false;
 
     for attempt in 0..max_attempts {
         let budget_dir = identity.config_dir.or(work_dir).map(Path::to_path_buf).unwrap_or_else(||
@@ -3821,6 +3830,11 @@ async fn call_with_rotation(
 
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), method = ?selected.auth_method, attempt, bare_mode, "Trying account");
 
+        // Skipped OAuth accounts did not produce an answer attempt.
+        if attempted {
+            crate::thinking::answer_stream::attempt_started("account");
+        }
+        attempted = true;
         let bare_scope = BARE_MODE.scope(
             bare_mode,
             call_claude_with_env(
@@ -6063,6 +6077,37 @@ mod chain_tests {
     }
 
     // ── G1: chain driver (failover advances / terminal short-circuits) ──
+
+    #[tokio::test]
+    async fn model_chain_advances_stream_epoch_and_resets_once() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        for sent in [false, true] {
+            let home = home();
+            let (sink, events) = rig(home.path());
+            let candidates = vec!["a".into(), "b".into(), "c".into()];
+            let result = crate::thinking::scope_turn(Some(Arc::new(sink)),
+                drive_direct_api_chain(&candidates, |model| async move {
+                    crate::thinking::emit_answer_delta(
+                        if model == "c" { "第三模型。 " } else if sent { "舊模型。 " } else { "<thi" },
+                        0, "fixture",
+                    );
+                    if model == "c" { Ok("正式答案".into()) }
+                    else { Err(ChainError { message: "503 unavailable".into(), failover: true }) }
+                }),
+            ).await.unwrap();
+            assert_eq!(result, "正式答案");
+            let events = events.lock().unwrap();
+            if sent {
+                assert_eq!(events.len(), 2);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0 && d.text == "舊模型。 "));
+                assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+            } else {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 2 && d.text == "第三模型。 "));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn chain_failover_advances_then_succeeds() {

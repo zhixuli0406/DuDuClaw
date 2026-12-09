@@ -49,6 +49,16 @@ impl Default for AnswerStreamState {
 /// Alias at the module boundary for failover callers.
 pub fn attempt_started(layer: &'static str) { super::attempt_started(layer); }
 
+/// The route may change without the replacement producer streaming anything.
+/// Clear the previous prefix at selection time, not at its next delta.
+pub(crate) fn answerer_selected(previous: Option<&str>, current: &str) {
+    let _ = super::THINKING_SINK.try_with(|sink| {
+        if previous.unwrap_or(&sink.ctx.agent_id) != current {
+            sink.answer_attempt_started("answerer");
+        }
+    });
+}
+
 fn gate_error() -> Vec<String> { vec!["gate_error".into()] }
 
 /// Extract only complete structural units. An ambiguous suffix stays pending;
@@ -304,13 +314,18 @@ impl ThinkingSink {
         if let Some(forward) = &self.forward { forward(ProgressEvent::AnswerReset { reason: "withheld" }); }
     }
 
-    /// Before a fallback/retry: discard unsent text and advance epoch if no
-    /// chunk escaped. Once any chunk escaped, reset and latch off for the turn.
+    /// Before a fallback/retry: discard unsent text and advance the epoch.
+    /// Once any chunk escaped, reset once and latch off for the whole turn.
     pub fn answer_attempt_started(&self, _layer: &'static str) {
         if !self.policy.answer_stream || !self.process_text_allowed { return; }
         let Ok(mut state) = self.answer_stream.lock() else { return; };
-        if state.reset_sent { return; }
         state.pending.clear();
+        let Some(epoch) = state.epoch.checked_add(1) else {
+            state.stopped = true;
+            return;
+        };
+        state.epoch = epoch;
+        if state.reset_sent { return; }
         if state.sent_any {
             state.stopped = true;
             state.reset_sent = true;
@@ -322,27 +337,26 @@ impl ThinkingSink {
             if let Some(forward) = &self.forward { forward(ProgressEvent::AnswerReset { reason: "fallback" }); }
         } else if state.stopped {
             return;
-        } else if let Some(epoch) = state.epoch.checked_add(1) {
-            state.epoch = epoch;
+        } else {
             state.block = 0;
             state.received_chars = 0;
             state.sent_security.clear();
             state.sent_display.clear();
             state.last_sent = Instant::now();
-        } else { state.stopped = true; }
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::thinking::{SinkCtx, ThinkingPolicy, SinkLevel};
     use std::path::Path;
     use std::sync::Mutex;
 
-    type Captured = Arc<Mutex<Vec<ProgressEvent>>>;
+    pub(crate) type Captured = Arc<Mutex<Vec<ProgressEvent>>>;
 
-    fn home() -> tempfile::TempDir {
+    pub(crate) fn home() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join("agents/a")).unwrap();
         std::fs::write(home.path().join("config.toml"), "[thinking]\ndisplay = 'off'\n").unwrap();
@@ -351,7 +365,7 @@ mod tests {
         home
     }
 
-    fn rig(home: &Path) -> (ThinkingSink, Captured) {
+    pub(crate) fn rig(home: &Path) -> (ThinkingSink, Captured) {
         let got = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&got);
         let cb: crate::channel_reply::ProgressCallback = Box::new(move |event| {
@@ -513,7 +527,7 @@ mod tests {
     fn fallback_discards_pending_and_resets_only_once_after_sending() {
         let home = home();
         let (sink, got) = rig(home.path());
-        sink.accept_answer_delta("unsent", 0, "codex");
+        sink.accept_answer_delta("<thi", 0, "codex");
         sink.answer_attempt_started("runtime");
         sink.accept_answer_delta("備援答案。 ", 0, "codex");
         assert_eq!(text(&got), "備援答案。 ");
@@ -525,7 +539,41 @@ mod tests {
         sink.accept_answer_delta("不再送出。 ", 0, "codex");
         assert_eq!(reset_count(&got, "fallback"), 1);
         assert_eq!(text(&got), "備援答案。 ");
+        assert_eq!(sink.answer_stream.lock().unwrap().epoch, 3);
         assert!(!sink.policy().wants_answer_stream());
+    }
+
+    #[tokio::test]
+    async fn answerer_change_discards_pending_and_resets_without_another_delta() {
+        use crate::trigger_route::{AnsweredBy, ANSWERED_BY, record_answered_by};
+        for sent in [false, true] {
+            let home = home();
+            let (sink, got) = rig(home.path());
+            let sink = Arc::new(sink);
+            let slot = Arc::new(Mutex::new(None));
+            crate::thinking::scope_turn(Some(sink.clone()), ANSWERED_BY.scope(slot, async {
+                let who = |id: &str| AnsweredBy {
+                    id: id.into(), display_name: id.into(), via_trigger: false,
+                    session_id: "webchat:owner".into(),
+                };
+                record_answered_by(who("a"));
+                sink.accept_answer_delta(if sent { "先前答案。 " } else { "<thi" }, 0, "fixture");
+                record_answered_by(who("b"));
+                record_answered_by(who("b"));
+                let state = sink.answer_stream.lock().unwrap();
+                assert_eq!(state.epoch, 1);
+                assert!(state.pending.is_empty());
+                drop(state);
+                assert_eq!(reset_count(&got, "fallback"), usize::from(sent));
+                record_answered_by(who("a"));
+                assert_eq!(sink.answer_stream.lock().unwrap().epoch, 2);
+                if sent {
+                    sink.accept_answer_delta("不可恢復。 ", 0, "fixture");
+                    assert_eq!(text(&got), "先前答案。 ");
+                    assert_eq!(reset_count(&got, "fallback"), 1);
+                }
+            })).await;
+        }
     }
 
     #[tokio::test]
