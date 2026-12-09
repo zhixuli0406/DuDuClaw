@@ -55,12 +55,53 @@ fn advance(conn: &Connection, amount: u64) -> Result<AuthorityEpoch, String> {
     Ok(epoch)
 }
 
+// Missing rows may be recreated by a writer, but every surviving component must
+// be valid first. In particular, losing the incarnation must not clear a fence.
+fn invalid_writer_state_sql() -> String {
+    format!("EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}' AND
+        (typeof(value)!='integer' OR value<0 OR value>9223372036854775805-(value%2)))
+        OR EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1 AND
+        (typeof(incarnation)!='text' OR length(incarnation)!=32 OR length(CAST(incarnation AS BLOB))!=32
+         OR incarnation GLOB '*[^0-9a-f]*'))
+        OR (NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1)
+            AND EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}' AND value%2=1))")
+}
+
+// Used inside both BEFORE triggers and explicit department writer transactions.
+// SQLite's randomblob supplies a fresh ID at execution time, never at migration.
+fn writer_recovery_sql() -> String {
+    format!("INSERT INTO auth_audit_log(user_id,action,target,detail,ip,timestamp)
+        SELECT NULL,'model_tiers.authority.reinitialized','model_tier_authority',
+            'model tier authority re-initialized by writer',NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE NOT EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}')
+           OR NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1);
+        UPDATE auth_meta SET value=0 WHERE key='{KEY}'
+            AND NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1);
+        INSERT INTO model_tier_authority(singleton,incarnation)
+        SELECT 1,lower(hex(randomblob(16)))
+        WHERE NOT EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}')
+           OR NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1)
+        ON CONFLICT(singleton) DO UPDATE SET incarnation=excluded.incarnation;
+        INSERT OR IGNORE INTO auth_meta(key,value) VALUES('{KEY}',0);")
+}
+
 /// Reserve an extra step when publication is pending, so finish cannot overflow.
 pub fn bump(conn: &Connection) -> Result<(), String> {
-    let counter = value(conn)?.counter;
-    let limit = i64::MAX as u64 - 2 - counter % 2;
-    if counter > limit { return Err(RECOVERY_CODE.into()); }
-    advance(conn, 2).map(|_| ())
+    if conn.is_autocommit() { return Err("model tier epoch requires a transaction".into()); }
+    let invalid: bool = conn.query_row(&format!("SELECT {}", invalid_writer_state_sql()), [], |row| row.get(0))
+        .map_err(|_| RECOVERY_CODE)?;
+    if invalid { return Err(RECOVERY_CODE.into()); }
+    // Keep recovery, audit and bump atomic even if the caller catches an error.
+    conn.execute_batch("SAVEPOINT model_tier_writer").map_err(|_| RECOVERY_CODE)?;
+    let result = (|| {
+        conn.execute_batch(&writer_recovery_sql()).map_err(|_| RECOVERY_CODE)?;
+        advance(conn, 2).map(|_| ())
+    })();
+    if result.is_err() {
+        conn.execute_batch("ROLLBACK TO model_tier_writer").map_err(|_| RECOVERY_CODE)?;
+    }
+    conn.execute_batch("RELEASE model_tier_writer").map_err(|_| RECOVERY_CODE)?;
+    result
 }
 
 /// Caller holds the config lock and an IMMEDIATE users.db transaction. Commit
@@ -151,15 +192,12 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
                 "DROP TRIGGER IF EXISTS model_tier_epoch_{table}_{index};
                  CREATE TRIGGER model_tier_epoch_{table}_{index} BEFORE {event} ON {table}
                  BEGIN
-                   SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}'
-                     AND typeof(value)='integer' AND value>=0
-                     AND value<=9223372036854775805-(value%2))
-                     OR NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1
-                     AND typeof(incarnation)='text' AND length(incarnation)=32 AND length(CAST(incarnation AS BLOB))=32
-                     AND incarnation NOT GLOB '*[^0-9a-f]*')
+                   SELECT CASE WHEN {invalid}
                      THEN RAISE(ABORT,'model_tier_authority_recovery_required') END;
+                   {recovery}
                    UPDATE auth_meta SET value=value+2 WHERE key='{KEY}';
-                 END;"
+                 END;",
+                invalid = invalid_writer_state_sql(), recovery = writer_recovery_sql()
             )).map_err(|e| e.to_string())?;
         }
     }
@@ -221,14 +259,78 @@ mod tests {
     }
 
     #[test]
-    fn missing_corrupt_or_exhausted_epoch_refuses_writers() {
-        for value in [None, Some("-1"), Some("'invalid'"), Some("9223372036854775807")] {
+    fn missing_rows_recover_atomically_for_every_writer() {
+        for missing in ["DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'",
+            "DELETE FROM model_tier_authority", "DELETE FROM auth_meta; DELETE FROM model_tier_authority"] {
+            for writer in ["INSERT INTO model_tier_caps VALUES('department','sales','basic','system','now')",
+                "UPDATE users SET department='sales' WHERE id='writer'",
+                "INSERT INTO user_agent_bindings(user_id,agent_name,access_level,bound_at) VALUES('writer','agent','owner','now')",
+                "explicit bump"] {
+                let (db, _home) = crate::test_support::test_db();
+                let conn = db.conn();
+                conn.execute("INSERT INTO users(id,email,display_name,password_hash,role,status,created_at,updated_at)
+                    VALUES('writer','writer@test.invalid','Writer','unused','employee','active','now','now')", []).unwrap();
+                let before = read(&conn).unwrap();
+                conn.execute_batch(missing).unwrap();
+                assert_eq!(read(&conn), Err(RECOVERY_CODE.into()));
+                migrate(&conn).unwrap();
+                assert!(read(&conn).is_err(), "migration must not recover missing rows");
+                for commit in [false, true] {
+                    let tx = conn.unchecked_transaction().unwrap();
+                    if writer == "explicit bump" { bump(&tx).unwrap(); }
+                    else { tx.execute(writer, []).unwrap(); }
+                    let after = read(&tx).unwrap();
+                    assert_ne!(after.incarnation, before.incarnation);
+                    assert_eq!(after.counter, 2);
+                    let audits: i64 = tx.query_row("SELECT count(*) FROM auth_audit_log
+                        WHERE detail='model tier authority re-initialized by writer'", [], |r| r.get(0)).unwrap();
+                    assert_eq!(audits, 1);
+                    if commit { tx.commit().unwrap(); }
+                    else {
+                        tx.rollback().unwrap();
+                        assert_eq!(read(&conn), Err(RECOVERY_CODE.into()));
+                        let audits: i64 = conn.query_row("SELECT count(*) FROM auth_audit_log
+                            WHERE detail='model tier authority re-initialized by writer'", [], |r| r.get(0)).unwrap();
+                        assert_eq!(audits, 0);
+                    }
+                }
+                assert_ne!(read(&conn).unwrap().incarnation, before.incarnation);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_component_never_repairs_surviving_damage() {
+        for damage in [
+            "UPDATE model_tier_authority SET incarnation='bad'",
+            "DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'; UPDATE model_tier_authority SET incarnation='bad'",
+            "DELETE FROM model_tier_authority; UPDATE auth_meta SET value=-1 WHERE key='model_tier_authority_epoch'",
+            "DELETE FROM model_tier_authority; UPDATE auth_meta SET value='invalid' WHERE key='model_tier_authority_epoch'",
+            "DELETE FROM model_tier_authority; UPDATE auth_meta SET value=1.5 WHERE key='model_tier_authority_epoch'",
+            "DELETE FROM model_tier_authority; UPDATE auth_meta SET value=1 WHERE key='model_tier_authority_epoch'",
+            "DELETE FROM model_tier_authority; UPDATE auth_meta SET value=9223372036854775806 WHERE key='model_tier_authority_epoch'",
+        ] {
             let (db, _home) = crate::test_support::test_db();
             let conn = db.conn();
-            match value {
-                Some(value) => conn.execute_batch(&format!("UPDATE auth_meta SET value={value} WHERE key='{KEY}'")).unwrap(),
-                None => { conn.execute("DELETE FROM auth_meta WHERE key=?1", [KEY]).unwrap(); }
-            }
+            conn.execute_batch(damage).unwrap();
+            migrate(&conn).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(tx.execute("INSERT INTO model_tier_caps VALUES('department','sales','basic','system','now')", []).is_err());
+            assert_eq!(bump(&tx), Err(RECOVERY_CODE.into()));
+            tx.commit().unwrap();
+            assert!(read(&conn).is_err());
+            let audits: i64 = conn.query_row("SELECT count(*) FROM auth_audit_log
+                WHERE detail='model tier authority re-initialized by writer'", [], |r| r.get(0)).unwrap();
+            assert_eq!(audits, 0);
+        }
+    }
+
+    #[test]
+    fn corrupt_or_exhausted_epoch_refuses_writers() {
+        for value in ["-1", "'invalid'", "1.5", "9223372036854775807"] {
+            let (db, _home) = crate::test_support::test_db();
+            let conn = db.conn();
+            conn.execute_batch(&format!("UPDATE auth_meta SET value={value} WHERE key='{KEY}'")).unwrap();
             assert!(conn.execute("INSERT INTO model_tier_caps VALUES('department','sales','basic','system','now')", []).is_err());
             let rows: i64 = conn.query_row("SELECT COUNT(*) FROM model_tier_caps", [], |r| r.get(0)).unwrap();
             assert_eq!(rows, 0);
@@ -316,6 +418,20 @@ mod tests {
         assert_eq!(migrated.counter, before.counter);
         migrate(&conn).unwrap();
         assert_eq!(read(&conn).unwrap(), migrated);
+        for damaged in ["bad", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "éaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            conn.execute("UPDATE model_tier_authority SET incarnation=?1", [damaged]).unwrap();
+            migrate(&conn).unwrap();
+            assert!(read(&conn).is_err());
+            let stored: String = conn.query_row("SELECT incarnation FROM model_tier_authority WHERE singleton=1", [], |r| r.get(0)).unwrap();
+            assert_eq!(stored, damaged, "migration must preserve corrupt incarnation");
+        }
+        conn.execute("UPDATE model_tier_authority SET incarnation=?1", [&migrated.incarnation]).unwrap();
+        for damaged in ["-1", "'invalid'", "1.5"] {
+            conn.execute_batch(&format!("UPDATE auth_meta SET value={damaged} WHERE key='{KEY}'")).unwrap();
+            migrate(&conn).unwrap();
+            assert!(read(&conn).is_err(), "migration must preserve corrupt counter");
+            assert!(conn.execute("INSERT INTO model_tier_caps VALUES('department','sales','basic','system','now')", []).is_err());
+        }
         conn.execute_batch("DELETE FROM model_tier_authority").unwrap();
         migrate(&conn).unwrap();
         assert!(read(&conn).is_err());

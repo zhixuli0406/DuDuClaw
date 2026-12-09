@@ -586,6 +586,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_authority_reinitialized_by_writer_invalidates_old_permits() {
+        for missing in ["DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'",
+            "DELETE FROM model_tier_authority", "DELETE FROM auth_meta; DELETE FROM model_tier_authority"] {
+            let f = Fixture::capped();
+            let permit = require(f.path(), Some("agent"), "cheap", TierSite::Primary).unwrap();
+            let before = permit.epoch().unwrap().clone();
+            f.conn().execute_batch(missing).unwrap();
+            assert_eq!(permit.revalidate(), Err(TierRefusal::AuthorityRecoveryRequired));
+            assert_eq!(f.check("cheap"), Err(TierRefusal::AuthorityRecoveryRequired));
+            // A normal Owner writer recovers the authority; reads never do.
+            f.bind("member", "agent", AccessLevel::Owner);
+            let after = duduclaw_auth::model_tier_epoch::read(&f.conn()).unwrap();
+            assert_ne!(after.incarnation, before.incarnation);
+            assert_eq!(permit.revalidate(), Err(TierRefusal::CapsUnreadable));
+            assert_eq!(f.check("cheap"), Ok(()));
+            assert_ne!(f.cached_key().generation.incarnation, before.incarnation);
+        }
+    }
+
+    #[test]
     fn incarnation_mismatch_denies_revalidate_and_invalidates_cache() {
         let f = Fixture::capped();
         let permit = require(f.path(), Some("agent"), "cheap", TierSite::Primary).unwrap();
