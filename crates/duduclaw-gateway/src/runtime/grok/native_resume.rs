@@ -29,6 +29,7 @@ pub(super) fn missing_session(output: &std::process::Output, id: &str) -> bool {
 /// Keep only credential bytes, in a new 0700 home and a 0600 file. Hash the
 /// actual copied credential (including rotations conservatively) for account
 /// continuity. OAuth takes precedence over XAI_API_KEY in Grok 1.0.106.
+#[cfg(unix)]
 pub(super) fn prepare_home(root: &Path, source: &Path, api_key: &str)
     -> Result<(PathBuf, Option<String>), String> {
     let home = root.join("grok-home");
@@ -49,6 +50,14 @@ pub(super) fn prepare_home(root: &Path, source: &Path, api_key: &str)
         Some(hex::encode(digest(auth.as_slice())))
     } else if !api_key.is_empty() { Some(hex::encode(digest(api_key))) } else { None };
     Ok((home, account))
+}
+
+/// Native session resume depends on the Unix-only private-home guarantees.
+/// Refuse the operation on other platforms so callers fail closed.
+#[cfg(not(unix))]
+pub(super) fn prepare_home(_root: &Path, _source: &Path, _api_key: &str)
+    -> Result<(PathBuf, Option<String>), String> {
+    Err("native resume is not supported on this platform".into())
 }
 
 fn transient_env(key: &str) -> bool {

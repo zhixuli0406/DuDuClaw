@@ -509,6 +509,21 @@ fn open_private_parent(home_dir: &Path) -> Result<at::Dir, String> {
     private_child(&run, "codex")
 }
 
+/// Create and verify an owned, owner-only directory without following links.
+/// Grok's per-call credential home uses the same checks as Codex call homes.
+#[cfg(unix)]
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let parent_path = dir.parent().ok_or("private directory has no parent")?;
+    let name = dir.file_name().ok_or("private directory has no name")?;
+    let parent = at::Dir::open(parent_path, true)
+        .map_err(|e| format!("cannot open private directory parent: {e}"))?;
+    // at::Dir::child rejects links and private_child enforces ownership/mode.
+    let name = name.to_str().ok_or("private directory name is not UTF-8")?;
+    private_child(&parent, name)
+        .map(|_| ())
+        .map_err(|e| e.replace("Codex run directory", "private directory"))
+}
+
 #[cfg(unix)]
 pub(crate) fn private_child(dir: &at::Dir, name: &str) -> Result<at::Dir, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
