@@ -33,16 +33,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-mod codex_catalog;
+pub(crate) mod codex_catalog;
 
 /// Background refresh cadence: every 12 hours.
 pub const REFRESH_INTERVAL_SECS: u64 = 12 * 3600;
 
 const CACHE_FILE: &str = "runtime_models.json";
 const HELP_TIMEOUT: Duration = Duration::from_secs(5);
-const API_TIMEOUT: Duration = Duration::from_secs(10);
-const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
-const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// One discoverable model, provider-tagged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +139,7 @@ pub fn claude_fallback() -> Vec<RuntimeModel> {
 /// UI groups under.
 ///
 /// Static catalog models for one runtime.
-fn fallback_for(id: &str) -> Vec<RuntimeModel> {
+pub(crate) fn fallback_for(id: &str) -> Vec<RuntimeModel> {
     duduclaw_core::runtime_catalog::spec_for(id)
         .map(|spec| {
             spec.fallback_models
@@ -263,11 +260,13 @@ pub fn spawn_periodic_refresh(home_dir: std::path::PathBuf) {
     tokio::spawn(async move {
         // Startup refresh — populate/refresh the cache once the gateway is up.
         refresh_and_save(&home_dir).await;
+        crate::account_models::refresh_background(&home_dir).await;
         let mut interval = tokio::time::interval(Duration::from_secs(REFRESH_INTERVAL_SECS));
         interval.tick().await; // discard the immediate first tick
         loop {
             interval.tick().await;
             refresh_and_save(&home_dir).await;
+            crate::account_models::refresh_background(&home_dir).await;
         }
     });
 }
@@ -335,7 +334,7 @@ async fn discover_claude(home_dir: &Path) -> ProviderModels {
 
 /// Generic catalog CLI discovery (excluding Claude):
 /// best-effort CLI probe, else fallback.
-async fn discover_generic(
+pub(crate) async fn discover_generic(
     provider: &str,
     bin: &str,
     fallback: Vec<RuntimeModel>,
@@ -393,36 +392,15 @@ async fn pty_probe_enabled(home_dir: &Path) -> bool {
 }
 
 /// Run a CLI probe safely: stdin closed, hard timeout, killed on drop. Returns
-/// combined stdout+stderr on success, `None` on timeout/spawn error.
+/// bounded stdout on success, `None` on timeout/spawn error. Stderr is drained.
 async fn run_probe(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    use tokio::process::Command;
-    let mut cmd = Command::new(program);
-    duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let child = cmd.spawn().ok()?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => {
-            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-            s.push_str(&String::from_utf8_lossy(&out.stderr));
-            Some(s)
-        }
-        Ok(Err(_)) => None,
-        Err(_) => {
-            // Timed out — the child future is dropped here; kill_on_drop reaps it.
-            warn!("runtime_models: probe `{program}` timed out after {timeout:?}");
-            None
-        }
-    }
+    run_probe_with_env(program, args, &[], timeout, 2 * 1024 * 1024).await
 }
 
 /// Catalogue probes parse stdout only; stderr is drained under the same byte
 /// budget. The bound applies while reading, before an oversized CLI can fill
 /// memory. Dropping the child on any error or timeout kills it.
-async fn run_probe_with_env(
+pub(crate) async fn run_probe_with_env(
     program: &str,
     args: &[&str],
     extra_env: &[(&str, &std::ffi::OsStr)],
@@ -485,26 +463,9 @@ async fn run_probe_with_env(
 }
 
 async fn probe_anthropic_api(api_key: &str) -> Option<Vec<RuntimeModel>> {
-    let client = reqwest::Client::builder()
-        .timeout(API_TIMEOUT)
-        .build()
-        .ok()?;
-    let resp = client
-        .get(ANTHROPIC_MODELS_URL)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        debug!(
-            "runtime_models: anthropic /v1/models returned {}",
-            resp.status()
-        );
-        return None;
-    }
-    let json: serde_json::Value = resp.json().await.ok()?;
-    Some(parse_anthropic_models_response(&json))
+    crate::account_models::http::probe("anthropic", api_key).await.ok().map(|models| {
+        models.into_iter().map(|model| m(&model.id, &model.label, "claude")).collect()
+    })
 }
 
 // ── Parsers (pure — unit tested) ─────────────────────────────────────────
@@ -710,7 +671,7 @@ fn word_present(haystack: &str, needle: &str) -> bool {
         .any(|w| w == nl)
 }
 
-fn looks_like_model_id(t: &str) -> bool {
+pub(crate) fn looks_like_model_id(t: &str) -> bool {
     // Must contain a digit and a separator, be lowercase-ish, and reasonable
     // length — filters prose words while accepting `gpt-5.5`, `gemini-3.1-pro`.
     if t.len() < 3 || t.len() > 60 {

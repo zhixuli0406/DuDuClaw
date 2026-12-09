@@ -293,7 +293,7 @@ pub(super) async fn resolve_oauth_token(home_dir: &Path, table: &toml::Table) ->
 ///    resolved through the configured secret backend — tries
 ///    `anthropic_api_key` then `api_key`.
 /// 3. A plaintext field used as-is (legacy / dev) — same two names.
-pub(super) async fn resolve_api_key(home_dir: &Path, table: &toml::Table) -> String {
+pub async fn resolve_api_key(home_dir: &Path, table: &toml::Table) -> String {
     let sm_cfg = load_secret_manager_config(home_dir).await;
 
     for key_name in &["anthropic_api_key_enc", "api_key_enc"] {
@@ -607,7 +607,7 @@ pub fn create_from_config(config: &toml::Table) -> AccountRotator {
 
 /// Missing settings preserve host inheritance; malformed settings must never
 /// turn an intended opt-out back into automatic credential discovery.
-pub(super) fn host_credentials_policy(config: &toml::Table) -> Result<bool, String> {
+pub fn host_credentials_policy(config: &toml::Table) -> Result<bool, String> {
     let Some(section) = config.get("account_loading") else { return Ok(true); };
     let table = section.as_table()
         .ok_or_else(|| "account_loading must be a table".to_string())?;
@@ -620,7 +620,7 @@ pub(super) fn host_credentials_policy(config: &toml::Table) -> Result<bool, Stri
 
 /// Validate account shapes before resolving secrets or discovering host login.
 /// Diagnostics deliberately exclude TOML source and account identifiers.
-pub(super) fn validate_account_config(config: &toml::Table) -> Result<(), String> {
+pub fn validate_account_config(config: &toml::Table) -> Result<(), String> {
     let invalid = || "Invalid account configuration".to_owned();
     if let Some(section) = config.get("secret_manager") {
         let _: SecretManagerConfig = section.clone().try_into().map_err(|_| invalid())?;

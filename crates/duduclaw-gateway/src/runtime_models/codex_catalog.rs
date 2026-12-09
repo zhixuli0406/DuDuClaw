@@ -61,7 +61,7 @@ async fn live_catalog_enabled(home: &Path) -> bool {
     }
 }
 
-pub(super) async fn discover_codex(home: &Path, bin: &str) -> ProviderModels {
+pub(crate) async fn discover_codex(home: &Path, bin: &str) -> ProviderModels {
     let live = live_catalog_enabled(home).await;
     let host = if live { owned_home::host_codex_home() } else { None };
     let api_key = std::env::var_os("OPENAI_API_KEY");

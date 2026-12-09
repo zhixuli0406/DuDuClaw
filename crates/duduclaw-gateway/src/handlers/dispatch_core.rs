@@ -619,6 +619,10 @@ impl MethodHandler {
                 boxed_frame(|| self.handle_license_sync()).await
             }
 
+            "accounts.refresh_models" => {
+                require_admin!();
+                boxed_frame(|| self.handle_accounts_refresh_models(params)).await
+            }
             "accounts.list" => {
                 require_admin!();
                 boxed_frame(|| self.handle_accounts_list()).await

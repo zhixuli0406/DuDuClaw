@@ -1400,6 +1400,7 @@ mod tests {
         // synthetic stdin spec to prove the stdin branch works end to end.
         static STDIN_SPEC: RuntimeSpec = RuntimeSpec {
             id: "opencode",
+            vendor: "opencode",
             display_name: "stdin fixture",
             binary: "cat",
             aliases: &[],

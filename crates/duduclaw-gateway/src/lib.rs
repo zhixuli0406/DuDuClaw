@@ -554,6 +554,7 @@ pub mod runtime_dispatch;
 mod runtime_turn;
 pub mod runtime_install;
 pub mod runtime_models;
+pub mod account_models;
 pub mod screenshot_audit;
 pub mod search_index;
 /// Credential redaction for operator-visible channel diagnostics (WP12).

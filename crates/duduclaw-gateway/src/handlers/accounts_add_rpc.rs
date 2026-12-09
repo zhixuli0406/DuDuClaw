@@ -141,6 +141,13 @@ impl MethodHandler {
             Some(k) if !k.is_empty() => k,
             _ => return WsFrame::error_response("", "Missing 'key' parameter"),
         };
+        let probe_models = match params.get("probe_models") {
+            None => true,
+            Some(value) => match value.as_bool() {
+                Some(enabled) => enabled,
+                None => return WsFrame::error_response("", "'probe_models' must be a boolean"),
+            },
+        };
         let budget_cents = params
             .get("monthly_budget_cents")
             .and_then(|v| v.as_u64())
@@ -249,7 +256,7 @@ impl MethodHandler {
         // Encrypt the key
         let encrypted = crate::config_crypto::encrypt_value(key, &self.home_dir);
 
-        let entry = build_account_entry(
+        let mut entry = build_account_entry(
             id,
             auth_type,
             provider,
@@ -266,6 +273,9 @@ impl MethodHandler {
                  plaintext in config.toml; run `duduclaw doctor` after fixing the keyfile"
             );
         }
+        if params.get("probe_models").is_some() {
+            entry.table.insert("probe_models".into(), toml::Value::Boolean(probe_models));
+        }
         arr.push(toml::Value::Table(entry.table));
 
         if let Err(e) = commit_account_edit(&config_path, config_hash, &table, guard).await {
@@ -277,6 +287,7 @@ impl MethodHandler {
         // dispatch/channel-reply call instead of up to 5 minutes later.
         crate::claude_runner::invalidate_rotator_cache().await;
 
+        crate::account_models::schedule_refresh(self.home_dir.clone(), id.to_owned());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(id), auth_type, provider, verified, "accounts.add completed");
         WsFrame::ok_response(
             "",
@@ -372,7 +383,7 @@ impl MethodHandler {
 
     /// `accounts.update` — general edit of a `[[accounts]]` entry (G.5).
     /// Params: `{ account_id, priority?, tags?[], profile?, email?,
-    /// subscription?, label?, monthly_budget_cents? }`. Does NOT touch the
+    /// subscription?, label?, monthly_budget_cents?, probe_models? }`. Does NOT touch the
     /// account secret (use `accounts.add` to (re)set keys). Atomic write.
     pub(crate) async fn handle_accounts_update(&self, params: Value) -> WsFrame {
         self.handle_accounts_update_guard(params, None).await
@@ -411,6 +422,13 @@ impl MethodHandler {
         };
 
         let mut changes: Vec<String> = Vec::new();
+        if let Some(value) = params.get("probe_models") {
+            let Some(enabled) = value.as_bool() else {
+                return WsFrame::error_response("", "'probe_models' must be a boolean");
+            };
+            account.insert("probe_models".into(), toml::Value::Boolean(enabled));
+            changes.push(format!("probe_models = {enabled}"));
+        }
         if let Some(v) = params.get("priority").and_then(|v| v.as_u64()) {
             account.insert("priority".into(), toml::Value::Integer(v as i64));
             changes.push(format!("priority = {v}"));
@@ -444,7 +462,7 @@ impl MethodHandler {
         if changes.is_empty() {
             return WsFrame::error_response(
                 "",
-                "No valid fields to update (priority/tags/profile/email/subscription/label/monthly_budget_cents)",
+                "No valid fields to update (priority/tags/profile/email/subscription/label/monthly_budget_cents/probe_models)",
             );
         }
 
@@ -457,6 +475,7 @@ impl MethodHandler {
         // rotation strategy reflects them on the next call.
         crate::claude_runner::invalidate_rotator_cache().await;
 
+        crate::account_models::schedule_refresh(self.home_dir.clone(), account_id.clone());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&account_id), changed_fields = changes.len(), "accounts.update completed");
         WsFrame::ok_response(
             "",

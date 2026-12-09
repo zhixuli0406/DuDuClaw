@@ -59,7 +59,7 @@ pub struct AccountRotator {
     probe_base_url: String,
 }
 
-pub use load::{create_from_config, known_subscription_providers};
+pub use load::{create_from_config, known_subscription_providers, resolve_api_key, host_credentials_policy, validate_account_config};
 pub use month::{configured_timezone, BudgetMonth, SpendReader};
 pub use probe::CredentialReport;
 pub use types::{
