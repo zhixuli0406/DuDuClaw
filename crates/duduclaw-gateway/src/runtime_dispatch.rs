@@ -544,7 +544,8 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
         reg = reprobe_for_missing_runtime(req.home_dir, reg, missing).await;
     }
 
-    let ctx = RuntimeContext {
+    let mut ctx = RuntimeContext {
+        native: None,
         agent_dir: req.agent_dir.map(PathBuf::from),
         system_prompt: req.system_prompt.to_string(),
         model: model.to_string(),
@@ -575,6 +576,8 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
         effort: req.effort.or_else(|| chat_effort(req.agent_dir)),
         allow_cross_family_failover: req.allow_cross_family_failover && !in_utility_call(),
     };
+    ctx.native = crate::native_sessions::chat::take(&ctx, &req.prompt.prompt_fragment(),
+        req.request_type == RequestType::Chat && req.purpose == SpawnPurpose::EmployeeTurn);
 
     // The singular fallback precedes the cross-provider chain. Runtime failover uses
     // it to pick a model the *fallback* runtime actually serves instead of
@@ -607,7 +610,9 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
                 }
             }),
         )
-        .await?;
+        .await;
+    if let Some(native) = &ctx.native { native.record(); }
+    let resp = resp?;
     let usage_estimated = usage_estimated.load(std::sync::atomic::Ordering::Relaxed);
     // OTel: record the provider that actually answered (post-failover) and
     // usage on the `chat` span (see `crate::otel`). `gen_ai.request.model`
@@ -1126,6 +1131,7 @@ mod reported_model_tests {
         // The failover manager validates each response with that leg's context.
         for requested in ["gpt-5.6-sol", "claude-opus-4-6"] {
             let context = RuntimeContext {
+                native: None,
                 agent_dir: None, system_prompt: String::new(), model: requested.into(),
                 max_tokens: 16, home_dir: home.path().to_owned(), agent_id: "test".into(),
                 preferred_provider: None, conversation_history: vec![], capabilities: None,

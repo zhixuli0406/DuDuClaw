@@ -122,6 +122,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let history = vec![turn("user", "第一輪：請記住代號是藍鯨"), turn("assistant", "好的，代號是藍鯨。")];
         let context = RuntimeContext {
+            native: None,
             agent_dir: None,
             system_prompt: String::new(),
             model: "claude-sonnet-4-6".into(),

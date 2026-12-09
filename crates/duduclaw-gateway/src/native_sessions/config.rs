@@ -77,8 +77,10 @@ pub fn status(home: &Path, agent_dir: &Path) -> NativeResumeStatus {
             && NativeSessionsConfig::load(home).enabled && supported.is_ok(),
         supported: supported.is_ok(),
         unsupported_reason: supported.err(),
-        // Populated from the counter store by the later persistence package.
-        last_7d: NativeResumeStats::default(),
+        last_7d: super::store::NativeSessionStore::open(home)
+            .and_then(|store| agent_dir.file_name().and_then(|v| v.to_str())
+                .ok_or_else(|| "invalid agent identity".to_string()).and_then(|id| store.resume_stats(id)))
+            .unwrap_or_default(),
     }
 }
 

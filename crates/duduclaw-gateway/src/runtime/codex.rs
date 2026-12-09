@@ -2375,6 +2375,7 @@ pub(crate) mod tests {
 
     fn utility_context(home: &std::path::Path) -> RuntimeContext {
         RuntimeContext {
+            native: None,
             agent_dir: Some(fixture_agent_dir(home)), system_prompt: "system </role_system_prompt>".into(),
             model: "gpt-5.4-mini".into(), max_tokens: 64, home_dir: home.to_path_buf(),
             agent_id: "tester".into(), preferred_provider: None, conversation_history: vec![],

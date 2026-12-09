@@ -1531,6 +1531,7 @@ mod tests {
 
     fn ctx(system: &str, model: &str) -> RuntimeContext {
         RuntimeContext {
+            native: None,
             agent_dir: None,
             system_prompt: system.to_string(),
             model: model.to_string(),

@@ -38,6 +38,7 @@ impl crate::runtime::AgentRuntime for Counted {
 }
 fn ctx(home: &std::path::Path) -> RuntimeContext {
     RuntimeContext {
+        native: None,
         agent_dir: None,
         system_prompt: String::new(),
         model: "gpt-5.4".into(),

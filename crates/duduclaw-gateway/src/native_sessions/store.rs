@@ -212,6 +212,54 @@ impl NativeSessionStore {
         Ok(Some(OpenedSession { row, archive }))
     }
 
+    /// Preserve the closed epoch/seal failure distinction for resume telemetry.
+    pub(crate) fn load_for_resume(&self, runtime: &str, agent: &str, session: &str,
+        generation: &str) -> Result<Option<OpenedSession>, super::MismatchReason> {
+        use super::MismatchReason as R;
+        self.check().map_err(|_| R::SealInvalid)?;
+        let key = self.session_key(session, generation).map_err(|_| R::SealInvalid)?;
+        let epoch: Option<Vec<u8>> = self.db.query_row(
+            "SELECT gateway_epoch FROM native_threads WHERE runtime=?1 AND agent_id=?2 AND session_key=?3",
+            params![runtime, agent, key], |r| r.get(0)).optional().map_err(|_| R::SealInvalid)?;
+        if epoch.as_ref().is_some_and(|epoch| epoch.as_slice() != self.gateway_epoch()) {
+            return Err(R::EpochChanged);
+        }
+        self.load(runtime, agent, session, generation).map_err(|_| R::SealInvalid)
+    }
+
+    pub(crate) fn record_resume(&self, agent: &str, decision: super::ResumeDecision) -> Result<(), String> {
+        self.check()?;
+        safe_component(agent)?;
+        let resumed = i64::from(decision == super::ResumeDecision::Resumed);
+        self.db.execute("INSERT INTO native_resume_daily(agent_id,day,resumed,restarted,reason,count)
+            VALUES (?1,?2,?3,?4,?5,1) ON CONFLICT(agent_id,day,reason) DO UPDATE SET
+            resumed=resumed+excluded.resumed,restarted=restarted+excluded.restarted,count=count+1",
+            params![agent, chrono::Utc::now().format("%Y-%m-%d").to_string(), resumed, 1-resumed, decision.labels().1])
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn resume_stats(&self, agent: &str) -> Result<super::NativeResumeStats, String> {
+        self.check()?;
+        let since = (chrono::Utc::now().date_naive() - chrono::Duration::days(6)).to_string();
+        let mut stmt = self.db.prepare("SELECT reason,SUM(count),SUM(resumed) FROM native_resume_daily
+            WHERE agent_id=?1 AND day>=?2 GROUP BY reason ORDER BY SUM(count) DESC,reason")
+            .map_err(db_error)?;
+        let mut stats = super::NativeResumeStats::default();
+        let rows = stmt.query_map(params![agent, since], |r| Ok((r.get::<_, String>(0)?,
+            r.get::<_, u64>(1)?, r.get::<_, u64>(2)?))).map_err(db_error)?;
+        for row in rows {
+            let (reason, count, resumed) = row.map_err(db_error)?;
+            stats.turns += count;
+            stats.resumed += resumed;
+            if !reason.is_empty() {
+                let reason = serde_json::from_value(serde_json::Value::String(reason)).map_err(|_| "invalid native counter reason")?;
+                stats.top_reasons.push(super::types::ReasonCount { reason, count });
+            }
+        }
+        Ok(stats)
+    }
+
     /// Hashed-key form also serves the later retention sweep without storing
     /// session ids. Only fixed runtime/agent components and lowercase HMACs pass.
     pub(crate) fn remove_key(&self, runtime: &str, agent: &str, key: &str) -> Result<(), String> {
@@ -288,6 +336,10 @@ fn m188_native_threads_v1(db: &rusqlite::Connection) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS grok_spawned_sessions (
             uuid TEXT NOT NULL, encoded_cwd TEXT NOT NULL, created_at TEXT NOT NULL,
             PRIMARY KEY(uuid,encoded_cwd));
+        CREATE TABLE IF NOT EXISTS native_resume_daily (
+            agent_id TEXT NOT NULL, day TEXT NOT NULL, resumed INTEGER NOT NULL,
+            restarted INTEGER NOT NULL, reason TEXT NOT NULL, count INTEGER NOT NULL,
+            PRIMARY KEY(agent_id,day,reason));
         CREATE TABLE IF NOT EXISTS native_schema_migrations (name TEXT PRIMARY KEY);")
         .map_err(db_error)?;
     tx.execute("INSERT OR IGNORE INTO native_schema_migrations(name) VALUES (?1)", [MIGRATION])

@@ -62,6 +62,9 @@ pub struct ConversationTurn {
 /// Context passed to a runtime execution.
 #[derive(Debug, Clone)]
 pub struct RuntimeContext {
+    /// Chat-only native continuation facts. Missing execution evidence denies
+    /// resume; producers must finalize against their actual spawn artifacts.
+    pub native: Option<crate::native_sessions::NativeTurnRef>,
     /// Agent working directory (contains SOUL.md, CLAUDE.md, etc.)
     pub agent_dir: Option<PathBuf>,
     /// System prompt built from agent's loaded files.
