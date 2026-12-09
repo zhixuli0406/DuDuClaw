@@ -1311,6 +1311,8 @@ async fn build_reply_with_session_inner_impl(
         }
     }
     if let Some(id) = user_message_id {
+        crate::member_thread::record_turn(&ctx.home_dir, session_mgr, session_id, &agent_id,
+            user_id, id, turn_generation.as_deref()).await;
         if let Some(generation) = turn_generation.as_deref() {
             super::bind_failure_session(session_id, generation, &agent_id);
         }

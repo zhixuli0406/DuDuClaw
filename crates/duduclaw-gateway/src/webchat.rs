@@ -1973,7 +1973,7 @@ fn sanitize_conv_nonce(raw: Option<&str>) -> Option<String> {
 /// absent nonce keeps the byte-compatible single-bucket id (backward compatible
 /// with clients that don't send one). The channel prefix (everything before the
 /// first `:`) stays `webchat` so the access gate still classifies it.
-fn compose_session_id(base: &str, agent: Option<&str>, conv_nonce: Option<&str>) -> String {
+pub(crate) fn compose_session_id(base: &str, agent: Option<&str>, conv_nonce: Option<&str>) -> String {
     let mut composed = base.to_string();
     if let Some(a) = agent {
         composed = format!("{composed}#agent:{a}");
