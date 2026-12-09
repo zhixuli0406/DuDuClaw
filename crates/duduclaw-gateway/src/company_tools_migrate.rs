@@ -311,10 +311,11 @@ fn rebuild_inner(home: &Path, ctx: &UserContext, confirmed: bool, discard: bool)
                     }
                     import.finish();
                 }
-                duduclaw_security::audit::append_audit_event(home,
+                duduclaw_security::audit::try_append_audit_event(home,
                     &duduclaw_security::audit::AuditEvent::new("company_tool_registry_discard_confirmed",
                         "system", duduclaw_security::audit::Severity::Warning,
-                        json!({"actor":ctx.user_id,"confirmed":true,"discard_confirmed":true})));
+                        json!({"actor":ctx.user_id,"confirmed":true,"discard_confirmed":true})))
+                    .map_err(|_| "無法記錄公司工具清單放棄確認；未變更舊清單。".to_string())?;
             }
             company_tools::authority::record_rebuild(home).map_err(|e| e.to_string())?;
             preserve_unreadable(home)?;
@@ -348,7 +349,6 @@ fn publish_import(home: &Path, import: Import, actor: &str, rebuilt: bool) -> Re
         remove_failed_import(home)?;
         return Err("無法儲存公司工具初始化標記。".into());
     }
-    company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
     for review in &import.report.needs_admin_review {
         duduclaw_security::audit::append_audit_event(home,
             &duduclaw_security::audit::AuditEvent::new("company_tool_needs_admin_review",
@@ -356,10 +356,12 @@ fn publish_import(home: &Path, import: Import, actor: &str, rebuilt: bool) -> Re
                 json!({"actor":actor,"agent":review.agent,"server":review.server,"reason":review.reason})));
     }
     let details = json!({"actor": actor, "report": import.report});
-    duduclaw_security::audit::append_audit_event(home,
+    duduclaw_security::audit::try_append_audit_event(home,
         &duduclaw_security::audit::AuditEvent::new(
             if rebuilt { "company_tool_rebuilt" } else { "company_tools_migrated" },
-            "system", duduclaw_security::audit::Severity::Info, details));
+            "system", duduclaw_security::audit::Severity::Info, details))
+        .map_err(|_| "無法記錄公司工具清單建立結果；清單尚未就緒。".to_string())?;
+    company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
     Ok(import.report)
 }
 

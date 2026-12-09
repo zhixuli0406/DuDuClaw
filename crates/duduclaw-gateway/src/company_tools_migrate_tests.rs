@@ -557,6 +557,98 @@ fn legacy_decrypt_and_validation_failures_keep_registry_unready() {
 }
 
 #[test]
+fn discard_old_registry_audit_failure_preserves_legacy_eligibility_and_files() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let old = crate::config_crypto::encrypt_value(&local_definition("old-vendor").to_string(), home.path()).unwrap();
+    store::write(home.path(), |w| w.set_meta("definition:files", &old)).unwrap();
+    let epoch = home.path().join(".company-tools-authority/epoch");
+    // An unconsumed legacy grant is not ready; a refused discard must preserve both.
+    std::fs::write(&epoch, "1:0:0").unwrap();
+    let original_epoch = std::fs::read(&epoch).unwrap();
+    let original_files: Vec<_> = database_files(home.path()).into_iter()
+        .map(|path| {
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("cannot read registry fixture: {e}"),
+            };
+            (path, bytes)
+        }).collect();
+    let config = std::fs::read(home.path().join("config.toml")).unwrap();
+    let audit = home.path().join("security_audit.jsonl");
+    std::fs::rename(&audit, home.path().join("security_audit.saved.jsonl")).unwrap();
+    std::fs::create_dir(&audit).unwrap();
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+
+    let error = discard_and_rebuild(home.path(), &UserContext::admin_fallback(), true, true).unwrap_err();
+    assert_eq!(error, "無法記錄公司工具清單放棄確認；未變更舊清單。");
+    assert_eq!(std::fs::read(&epoch).unwrap(), original_epoch);
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert_eq!(std::fs::read(home.path().join("config.toml")).unwrap(), config);
+    for (path, bytes) in original_files {
+        match bytes {
+            Some(bytes) => assert_eq!(std::fs::read(path).unwrap(), bytes),
+            None => assert!(!path.exists()),
+        }
+    }
+    let db = company_tools::database_path(home.path());
+    assert!(!std::fs::read_dir(db.parent().unwrap()).unwrap().flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("company-tools-recovery-")));
+    let conn = reader(home.path());
+    assert_eq!(conn.query_row("SELECT value FROM meta WHERE key='definition:files'", [],
+        |r| r.get::<_, String>(0)).unwrap(), old);
+}
+
+#[test]
+fn rebuild_success_audit_failure_keeps_registry_unready_until_retry() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    let admin = UserContext::admin_fallback();
+    let import = collect(home.path()).unwrap();
+    // Exercise publication directly to fail only the success event, after the
+    // discard confirmation and destructive steps have already succeeded.
+    duduclaw_security::audit::try_append_audit_event(home.path(),
+        &duduclaw_security::audit::AuditEvent::new("company_tool_registry_discard_confirmed",
+            "system", duduclaw_security::audit::Severity::Warning,
+            json!({"actor":admin.user_id,"confirmed":true,"discard_confirmed":true}))).unwrap();
+    {
+        let _lease = company_tools::authority::rebuild_lease(home.path()).unwrap();
+        company_tools::authority::record_rebuild(home.path()).unwrap();
+        preserve_unreadable(home.path()).unwrap();
+    }
+    let epoch = home.path().join(".company-tools-authority/epoch");
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0");
+    let audit = home.path().join("security_audit.jsonl");
+    let saved_audit = home.path().join("security_audit.saved.jsonl");
+    std::fs::rename(&audit, &saved_audit).unwrap();
+    std::fs::create_dir(&audit).unwrap();
+
+    let error = publish_import(home.path(), import, &admin.user_id, true).unwrap_err();
+    assert_eq!(error, "無法記錄公司工具清單建立結果；清單尚未就緒。");
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert!(initialized(home.path()).unwrap());
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0");
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
+    assert!(company_tools::authority::transport_lease(home.path()).is_err());
+    assert!(CompanyTools::load(home.path()).is_err());
+
+    std::fs::remove_dir(&audit).unwrap();
+    std::fs::rename(&saved_audit, &audit).unwrap();
+    discard_and_rebuild(home.path(), &admin, true, true).unwrap();
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "3:1:1");
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_ok());
+    assert!(company_tools::authority::transport_lease(home.path()).is_ok());
+    assert!(CompanyTools::load(home.path()).is_ok());
+    let events = duduclaw_security::audit::read_recent_events(home.path(), 100);
+    assert_eq!(events.iter().filter(|event| event.event_type == "company_tool_rebuilt").count(), 1);
+}
+
+#[test]
 fn consumed_legacy_grant_allows_confirmed_discard_rebuild_without_importing_ciphertext() {
     let home = v187_home();
     assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
