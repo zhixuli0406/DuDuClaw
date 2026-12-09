@@ -94,7 +94,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
         std::fs::write(home.path().join("agents/alice/agent.toml"), "").unwrap();
-        company_tools::store::initialize(home.path(), |_| Ok(())).unwrap();
+        crate::company_tools_migrate::initialize_fixture(home.path(), |_| Ok(())).unwrap();
         home
     }
     fn definition() -> McpServerDef {

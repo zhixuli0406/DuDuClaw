@@ -12,7 +12,7 @@ pub(crate) fn fixture() -> Fixture {
     let home = tempfile::tempdir().unwrap();
     let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
     let user = db.create_user("member@example.test", "Member", "password123", duduclaw_auth::UserRole::Employee).unwrap();
-    company_tools::store::initialize(home.path(), |w| {
+    crate::company_tools_migrate::initialize_fixture(home.path(), |w| {
         w.upsert_source(&ToolSource { server: "service".into(), kind: SourceKind::Remote, display_name: None,
             enabled: true, auth_mode: AuthMode::Member, default_policy: DefaultPolicy::AskAll, origin: Origin::Remote,
             added_at: AT.into(), added_by: "admin".into(), updated_at: AT.into(), updated_by: "admin".into() })?;

@@ -401,6 +401,21 @@ fn ensure_success_audit(home: &Path) -> Result<(), String> {
     company_tools::authority::record_success_audit(home, generation).map_err(|e| e.to_string())
 }
 
+/// Seed test rows through the production migration, config and durable audit
+/// sequence. Repeated fixture calls remain serialized and retain existing rows.
+#[cfg(test)]
+pub(crate) fn initialize_fixture<T>(home: &Path,
+    write: impl FnOnce(&mut store::RegistryWriter<'_>) -> Result<T, Unreadable>) -> Result<T, String>
+{
+    locked(home, || {
+        let result = store::migrate(home, false, |writer, _| write(writer)).map_err(|e| e.to_string())?;
+        config_commit::mark_company_tools_initialized(home)?;
+        ensure_success_audit(home)?;
+        company_tools::authority::complete_migration(home).map_err(|e| e.to_string())?;
+        Ok(result)
+    })
+}
+
 fn database_files(home: &Path) -> Vec<PathBuf> {
     let path = company_tools::database_path(home);
     ["", "-wal", "-shm", "-journal"].into_iter()

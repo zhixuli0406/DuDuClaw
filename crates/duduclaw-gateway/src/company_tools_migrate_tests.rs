@@ -4,6 +4,26 @@ use duduclaw_core::company_tools::SourceState;
 const AT: &str = "2026-10-01T00:00:00Z";
 const REMOTE_URL: &str = "https://mcp.example.com/private-path-fixture?key=fixture-url-secret";
 
+#[test]
+fn fresh_install_first_boot_reaches_ready() {
+    let home = tempfile::tempdir().unwrap();
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    assert!(!database_present(home.path()).unwrap());
+    assert!(!initialized(home.path()).unwrap());
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    company_tools::authority::require_migration_ready(home.path()).unwrap();
+    assert!(CompanyTools::load(home.path()).unwrap().sources().unwrap().is_empty());
+    assert_eq!(company_tools::authority::success_audit_state(home.path()).unwrap(), (1, true));
+    let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert_eq!(config.parse::<toml::Table>().unwrap()["company_tools"]["registry_initialized"].as_bool(), Some(true));
+    store::write(home.path(), |_| Ok(())).unwrap();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let events = duduclaw_security::audit::read_recent_events(home.path(), 100);
+    let successes: Vec<_> = events.iter().filter(|event| event.event_type == "company_tools_migrated").collect();
+    assert_eq!(successes.len(), 1);
+    assert_eq!(successes[0].details["authority_generation"], 1);
+}
+
 fn employee(home: &Path, agent: &str, servers: Value, external: &str) {
     let dir = home.join("agents").join(agent);
     std::fs::create_dir_all(&dir).unwrap();
@@ -416,9 +436,13 @@ fn committed_registry_without_marker_only_repairs_marker() {
     let home = v187_home();
     let mut import = collect(home.path()).unwrap();
     import.sources.get_mut("files").unwrap().enabled = false;
-    store::initialize(home.path(), |w| import.write(w)).unwrap();
+    store::migrate(home.path(), false, |w, _| import.write(w)).unwrap();
     employee(home.path(), "late", json!({"late":local_definition("npx")}), "");
-    assert!(!initialized(home.path()).unwrap());
+    // The durable authority tombstone precedes config, audit and readiness.
+    assert!(company_tools::authority::initialized(home.path()).unwrap());
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
+    let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(config.parse::<toml::Table>().unwrap()["company_tools"].get("registry_initialized").is_none());
     assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
     assert!(initialized(home.path()).unwrap());
     let registry = CompanyTools::load(home.path()).unwrap();

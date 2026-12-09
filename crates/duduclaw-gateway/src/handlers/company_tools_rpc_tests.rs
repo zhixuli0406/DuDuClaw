@@ -5,7 +5,7 @@ fn fixture(kind: SourceKind, auth: AuthMode) -> tempfile::TempDir {
     std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
     std::fs::write(home.path().join("agents/alice/agent.toml"), "").unwrap();
     let now = chrono::Utc::now().to_rfc3339();
-    company_tools::store::initialize(home.path(), |writer| {
+    crate::company_tools_migrate::initialize_fixture(home.path(), |writer| {
         writer.upsert_source(&ToolSource {
             server:"crm".into(),kind,display_name:Some("CRM".into()),enabled:true,auth_mode:auth,
             default_policy:company_tools::DefaultPolicy::AskAll,origin:Origin::Manual,
@@ -97,7 +97,7 @@ fn list_reports_registry_state() {
     let home = tempfile::tempdir().unwrap();
     let ctx = UserContext::admin_fallback();
     assert_eq!(list(home.path(), false, vec![], &ctx).unwrap()["registry_state"], "missing");
-    company_tools::store::initialize(home.path(), |_| Ok(())).unwrap();
+    crate::company_tools_migrate::initialize_fixture(home.path(), |_| Ok(())).unwrap();
     assert_eq!(list(home.path(), false, vec![], &ctx).unwrap()["registry_state"], "ok");
     std::fs::remove_file(company_tools::database_path(home.path())).unwrap();
     std::fs::write(company_tools::database_path(home.path()), b"not a registry").unwrap();

@@ -29,14 +29,76 @@ fn fp(def: &serde_json::Value) -> String {
     fingerprint::of_mcp(fingerprint_home(), "example", def, Path::new("/opt/duduclaw"), None).unwrap()
 }
 
+fn finish_migration(home: &Path) {
+    use std::io::Write;
+    // Core has no gateway audit backend. Model its durable write before using
+    // the same acknowledgement/publication APIs; never edit the authority state.
+    let (generation, recorded) = authority::success_audit_state(home).unwrap();
+    if !recorded {
+        let path = home.join("migration-success.fixture");
+        crate::with_file_lock(&path, || {
+            let mut file = std::fs::File::create(&path)?;
+            writeln!(file, "company_tools_migrated:{generation}")?;
+            file.sync_all()
+        }).unwrap();
+        authority::record_success_audit(home, generation).unwrap();
+    }
+    authority::complete_migration(home).unwrap();
+}
+
 fn seed(home: &Path, fingerprint: &str) {
-    store::initialize(home, |writer| {
+    store::migrate(home, false, |writer, _| {
         writer.upsert_source(&source())?;
         writer.approve_fingerprint("example", fingerprint, AT, "admin")?;
         writer.assign("example", "employee", AT, "admin")?;
         writer.set_snapshot("example", AT, "proxy", &json!([{"name":"read", "description":"Read"}]))?;
         writer.set_meta("migrated_at", AT)
     }).unwrap();
+    finish_migration(home);
+}
+
+#[test]
+fn fresh_install_first_boot_reaches_ready() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(!authority::initialized(home.path()).unwrap());
+    assert!(CompanyTools::load(home.path()).is_err());
+    assert!(store::write(home.path(), |_| Ok(())).is_err());
+    store::initialize(home.path(), |writer| {
+        assert!(authority::transport_lease(home.path()).is_err());
+        writer.upsert_source(&source())?;
+        assert!(writer.source("example")?.is_some());
+        Ok(())
+    }).unwrap();
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert!(authority::initialized(home.path()).unwrap());
+    assert!(CompanyTools::load(home.path()).is_err());
+    assert!(store::write(home.path(), |_| Ok(())).is_err());
+    assert!(authority::complete_migration(home.path()).is_err());
+    finish_migration(home.path());
+    authority::require_migration_ready(home.path()).unwrap();
+    assert!(CompanyTools::load(home.path()).unwrap().source("example").unwrap().is_some());
+    store::write(home.path(), |_| Ok(())).unwrap();
+
+    // Migration bypasses readiness, never the exclusive writer lease.
+    let lease = authority::transport_lease(home.path()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+    assert!(crate::fs_lock::with_lock_deadline(deadline, ||
+        store::initialize::<()>(home.path(), |_| panic!("migration bypassed the transport lease"))).is_err());
+    drop(lease);
+    authority::require_migration_ready(home.path()).unwrap();
+
+    // An initialized, audited registry still closes normal operations while
+    // migration-scoped reads and writes run, including on subsequent boots.
+    store::migrate(home.path(), false, |writer, legacy| {
+        assert!(!legacy);
+        assert!(authority::require_migration_ready(home.path()).is_err());
+        assert!(writer.source("example")?.is_some());
+        writer.set_meta("boot_verified", "1")
+    }).unwrap();
+    assert!(store::write(home.path(), |_| Ok(())).is_err());
+    assert!(CompanyTools::load(home.path()).is_err());
+    finish_migration(home.path());
+    authority::require_migration_ready(home.path()).unwrap();
 }
 
 #[test]
@@ -56,15 +118,18 @@ fn migration_completion_requires_success_audit_and_legacy_state_is_unready() {
     assert!(authority::require_migration_ready(home.path()).is_err());
 
     let epoch_path = home.path().join(".company-tools-authority").join("epoch");
-    std::fs::write(&epoch_path, b"1:1:1").unwrap();
-    assert!(authority::require_migration_ready(home.path()).is_err());
-    assert_eq!(std::fs::read_to_string(&epoch_path).unwrap(), "1:1:0:0");
+    for legacy_state in ["1:1:1", "1:1:1:0"] {
+        std::fs::write(&epoch_path, legacy_state).unwrap();
+        assert!(authority::require_migration_ready(home.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&epoch_path).unwrap(), "1:1:0:0");
+    }
 }
 
 #[test]
 fn unknown_user_version_reads_unreadable() {
     let home = tempfile::tempdir().unwrap();
     store::initialize(home.path(), |_| Ok(())).unwrap();
+    finish_migration(home.path());
     let conn = open(home.path(), Access::ReadWrite).unwrap();
     conn.execute_batch("PRAGMA user_version=99").unwrap();
     assert!(CompanyTools::load(home.path()).is_err());
@@ -213,6 +278,7 @@ fn registry_writes_are_atomic_and_readers_are_read_only() {
     });
     assert!(result.is_err());
     store::initialize(home.path(), |_| Ok(())).unwrap();
+    finish_migration(home.path());
     assert!(CompanyTools::load(home.path()).unwrap().fingerprint_ok("example", &fingerprint));
     let ro = open(home.path(), Access::ReadOnly).unwrap();
     assert!(ro.execute("DELETE FROM tool_sources", []).is_err());

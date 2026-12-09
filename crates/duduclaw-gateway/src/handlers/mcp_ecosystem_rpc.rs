@@ -566,7 +566,7 @@ mod tests {
         let home = dir.path();
         let agent_dir = home.join("agents").join("a1");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        duduclaw_core::company_tools::store::initialize(home, |_| Ok(())).unwrap();
+        crate::company_tools_migrate::initialize_fixture(home, |_| Ok(())).unwrap();
         crate::remote_mcp::bridge_def::prepare_for_install(home, "a1", "zap",
             &bridge_def::candidate_def("https://example.com/mcp")).unwrap();
         install_remote_entry(home, "a1", "zap").unwrap();

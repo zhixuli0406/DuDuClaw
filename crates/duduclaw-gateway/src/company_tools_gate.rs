@@ -118,7 +118,7 @@ pub(crate) mod fixtures {
     const AT: &str = "2026-12-09T00:00:00Z";
 
     pub(crate) fn register(home: &Path, agent: &str, server: &str, fp: &str, kind: SourceKind, policy: DefaultPolicy) {
-        store::initialize(home, |writer| {
+        crate::company_tools_migrate::initialize_fixture(home, |writer| {
             writer.upsert_source(&ToolSource {
                 server: server.into(), kind, display_name: None, enabled: true,
                 auth_mode: AuthMode::Company, default_policy: policy, origin: Origin::Migrated,
