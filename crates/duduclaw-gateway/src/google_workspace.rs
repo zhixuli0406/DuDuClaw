@@ -1229,13 +1229,17 @@ fn escape_drive_query_value(s: &str) -> String {
 /// Export MIME type for a Google-native document, or `None` for blobs.
 /// Mapping per Google's export-formats reference: Docs/Slides → `text/plain`,
 /// Sheets → `text/csv` (first sheet only).
-fn export_mime_for(mime: &str) -> Option<&'static str> {
+pub(crate) fn export_mime_for(mime: &str) -> Option<&'static str> {
     native_legacy::export_mime_for(mime)
 }
 
 /// Whether a blob MIME type is safe to render as text in a tool result.
-fn is_text_like_mime(mime: &str) -> bool {
+pub(crate) fn is_text_like_mime(mime: &str) -> bool {
     native_legacy::is_text_like_mime(mime)
+}
+
+pub(crate) fn contains_credential_representation(value: &str, secret: &str) -> bool {
+    native_legacy::contains_credential_representation(value, secret)
 }
 
 /// Extract a Drive/Docs/Slides file id from a share URL, or pass a bare id

@@ -74,6 +74,7 @@ use Ty::*;
 
 /// `(section path, key, type)` for every typed key a reader consumes.
 pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
+    ("googlechat", "read_attachments_as_sender", Bool),
     ("odoo", "member_credentials", Bool),
     ("odoo_access", "permission_mode", OneOf(&["engine", "follow_odoo_account"])),
     ("odoo_access", "permission_mode_ack", Table),

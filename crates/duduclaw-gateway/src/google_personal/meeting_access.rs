@@ -20,7 +20,7 @@ pub(crate) fn check_metadata(home: &Path, db: &UserDb, user: &str, metadata: &Me
     check_metadata_for(home, db, user, metadata, false)
 }
 
-fn check_metadata_for(home: &Path, db: &UserDb, user: &str, metadata: &Metadata, drive_read: bool) -> Result<(), String> {
+pub(super) fn check_metadata_for(home: &Path, db: &UserDb, user: &str, metadata: &Metadata, drive_read: bool) -> Result<(), String> {
     crate::google_identity::write_scope_guard::check_personal(home, metadata, &metadata.granted_scopes)
         .map_err(|r| format!("{}: {}", r.code, r.message_zh))?;
     flow::active_user(db, user)?;
@@ -59,6 +59,7 @@ fn client_fingerprint(client: &crate::mcp_oauth::McpOAuthClientConfig) -> String
 
 pub(crate) struct MeetingAccess {
     drive_read: bool,
+    attachment: Option<super::attachment_read::Binding>,
     authority: CredentialAuthority,
     token_revision: u64,
     client_fingerprint: String,
@@ -73,6 +74,9 @@ impl MeetingAccess {
         let current = vault::authority_state(home, self.owner_id())?;
         let metadata = current.metadata.as_ref().ok_or(CHANGED)?;
         check_metadata_for(home, db, self.owner_id(), metadata, self.drive_read)?;
+        if let Some(binding) = &self.attachment {
+            binding.validate(home, db, self.owner_id(), metadata)?;
+        }
         let client = crate::mcp_oauth::get_client_config(home, "google").ok_or(CHANGED)?;
         if current.authority().as_ref() != Some(&self.authority)
             || metadata.revision != self.token_revision
@@ -95,10 +99,16 @@ impl MeetingAccess {
             return Err(UNAVAILABLE.into());
         }
         self.validate(home, db)?;
-        if self.drive_read && !crate::google_workspace::native_confirmation::drive_read_path_allowed(&url) {
-            return Err(UNAVAILABLE.into());
+        if let Some(binding) = &self.attachment {
+            if !super::attachment_read::allowed_endpoint(&url, &binding.file_id) {
+                return Err(UNAVAILABLE.into());
+            }
+        } else {
+            if self.drive_read && !crate::google_workspace::native_confirmation::drive_read_path_allowed(&url) {
+                return Err(UNAVAILABLE.into());
+            }
+            if !allowed_endpoint(&url) { return Err(UNAVAILABLE.into()); }
         }
-        if !allowed_endpoint(&url) { return Err(UNAVAILABLE.into()); }
         #[cfg(test)]
         let url = test_endpoint(home, &url)?;
         let client = reqwest::Client::builder()
@@ -117,6 +127,33 @@ impl MeetingAccess {
         // No redirect target or error body may enter a follow-up request.
         if !response.status().is_success() { return Err(UNAVAILABLE.into()); }
         Ok(response)
+    }
+
+    /// Only bounded, credential-screened bodies may leave the personal reader.
+    pub(crate) async fn attachment_bytes(
+        &self, home: &Path, db: &UserDb, url: reqwest::Url, cap: usize,
+    ) -> Result<Vec<u8>, String> {
+        if self.attachment.is_none() { return Err(UNAVAILABLE.into()); }
+        let mut response = self.get(home, db, url).await?;
+        if response.content_length().is_some_and(|size| size > cap as u64) {
+            return Err(UNAVAILABLE.into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
+            self.validate(home, db)?;
+            if chunk.len() > cap.saturating_sub(bytes.len()) { return Err(UNAVAILABLE.into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        self.validate(home, db)?;
+        self.reject_attachment_secret(&String::from_utf8_lossy(&bytes))?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn reject_attachment_secret(&self, text: &str) -> Result<(), String> {
+        if crate::google_workspace::contains_credential_representation(text, self.token.as_str()) {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(())
     }
 }
 
@@ -143,16 +180,22 @@ fn allowed_endpoint(url: &reqwest::Url) -> bool {
 }
 
 pub(crate) async fn resolve(home: &Path, db: &UserDb, user: &str) -> Result<MeetingAccess, String> {
-    resolve_for(home, db, user, false).await
+    resolve_for(home, db, user, false, None).await
 }
 
 /// Dashboard caller's ordinary personal Drive read grant. The bearer stays
 /// inside the existing personal owner and never passes through /google-token.
 pub(crate) async fn resolve_drive_read(home: &Path, db: &UserDb, user: &str) -> Result<MeetingAccess, String> {
-    resolve_for(home, db, user, true).await
+    resolve_for(home, db, user, true, None).await
 }
 
-async fn resolve_for(home: &Path, db: &UserDb, user: &str, drive_read: bool) -> Result<MeetingAccess, String> {
+pub(super) async fn resolve_attachment(
+    home: &Path, db: &UserDb, user: &str, binding: super::attachment_read::Binding,
+) -> Result<MeetingAccess, String> {
+    resolve_for(home, db, user, true, Some(binding)).await
+}
+
+async fn resolve_for(home: &Path, db: &UserDb, user: &str, drive_read: bool, attachment: Option<super::attachment_read::Binding>) -> Result<MeetingAccess, String> {
     // Re-read after the cross-process lease. This also serializes refreshes
     // with the existing personal OAuth owner and provider revocations.
     flow::active_user(db, user)?;
@@ -161,6 +204,7 @@ async fn resolve_for(home: &Path, db: &UserDb, user: &str, drive_read: bool) -> 
     let authority = state.authority().ok_or(CHANGED)?;
     let metadata = state.metadata.as_ref().ok_or(CHANGED)?;
     check_metadata_for(home, db, user, metadata, drive_read)?;
+    if let Some(binding) = &attachment { binding.validate(home, db, user, metadata)?; }
     let client = crate::mcp_oauth::get_client_config(home, "google").ok_or(CHANGED)?;
     if client.client_id != metadata.oauth_client_id { return Err(CHANGED.into()); }
     let fingerprint = client_fingerprint(&client);
@@ -172,6 +216,7 @@ async fn resolve_for(home: &Path, db: &UserDb, user: &str, drive_read: bool) -> 
     let mut secret = vault::unseal(&key, &record)?;
     let mut material = MeetingAccess {
         drive_read,
+        attachment,
         authority,
         token_revision: record.metadata.revision,
         client_fingerprint: fingerprint,

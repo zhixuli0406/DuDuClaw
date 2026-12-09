@@ -10,6 +10,9 @@ mod program {
 struct LegacyIo<'a> {
     token: &'a str,
 }
+pub(super) fn contains_credential_representation(value: &str, secret: &str) -> bool {
+    program::contains_representation(value, secret)
+}
 #[async_trait::async_trait]
 impl program::LocalIo for LegacyIo<'_> {
     async fn json(&mut self, s: program::NativeStep<'_>) -> Result<Value, GoogleApiError> {
