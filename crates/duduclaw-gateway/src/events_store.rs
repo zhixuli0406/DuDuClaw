@@ -184,38 +184,22 @@ impl EventBusStore {
             .await
     }
 
-    /// One Drive page and its replay receipts commit together. Receipts
-    /// survive event retention and only the latest page per watch is needed:
-    /// the poller never reads a later page until the watch cursor is saved.
-    pub(crate) async fn append_drive_page(&self, watch: &str, page_key: &str, payloads: &[String]) -> Result<(), String> {
-        if payloads.is_empty() { return Ok(()); }
-        let mut conn = self.conn.lock().await;
-        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
-        conn.execute_batch("PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS drive_watch_page_events (
-                watch_id TEXT NOT NULL, page_key TEXT NOT NULL, event_key TEXT NOT NULL,
-                PRIMARY KEY(watch_id,page_key,event_key)
-            );").map_err(|_| "cannot initialize Drive event receipts")?;
+    /// Pre-outbox Drive receipts are no longer used. Retire them on maintenance
+    /// so deleted watches from the draft JSON store cannot leave orphan rows.
+    pub(crate) fn retire_legacy_drive_receipts(home: &Path) -> Result<(), String> {
+        let path = home.join("events.db");
+        if !path.exists() { return Ok(()); }
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|_| "Drive receipt access denied")?;
+        let mut conn = Connection::open(path).map_err(|_| "cannot open legacy Drive receipts")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| "cannot open legacy Drive receipts")?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| "cannot begin Drive event page")?;
-        tx.execute("DELETE FROM drive_watch_page_events WHERE watch_id=?1 AND page_key<>?2",
-            params![watch, page_key]).map_err(|_| "cannot retire Drive event receipts")?;
-        let ts = Utc::now().to_rfc3339();
-        for payload in payloads {
-            use sha2::{Digest, Sha256};
-            let event_key = format!("{:x}", Sha256::digest(payload.as_bytes()));
-            // A retry can return additional changes for the same start token.
-            // Deduplicate individual events, never suppress a whole page.
-            let inserted = tx.execute("INSERT OR IGNORE INTO drive_watch_page_events
-                (watch_id,page_key,event_key) VALUES (?1,?2,?3)",
-                params![watch, page_key, event_key]).map_err(|_| "cannot save Drive event receipt")?;
-            if inserted != 0 {
-                tx.execute("INSERT INTO events (event,payload,ts) VALUES ('drive_file',?1,?2)",
-                    params![payload, ts]).map_err(|_| "cannot append Drive event")?;
-            }
+            .map_err(|_| "cannot begin legacy Drive receipt cleanup")?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='drive_watch_page_events')",
+            [], |r| r.get(0)).map_err(|_| "cannot inspect legacy Drive receipts")?;
+        if exists {
+            tx.execute("DELETE FROM drive_watch_page_events", []).map_err(|_| "cannot retire legacy Drive receipts")?;
         }
-        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
-        tx.commit().map_err(|_| "cannot commit Drive event page".to_string())
+        tx.commit().map_err(|_| "cannot commit legacy Drive receipt cleanup".into())
     }
 
     /// Append one event with an explicit RFC3339 timestamp. Lets an

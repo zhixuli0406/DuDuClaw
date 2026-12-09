@@ -286,6 +286,10 @@ pub enum GoogleAuthError {
     ClientConfigMissing,
     /// A refresh attempt was made and failed.
     RefreshFailed(String),
+    /// Retryable transport/storage failure; reconnecting cannot repair it.
+    TemporarilyUnavailable,
+    /// Revoked or unusable persistent credentials.
+    ReconnectRequired,
     /// `[integrations.google_service_account]` is configured but unusable
     /// (missing/malformed key file, bad subject, or Google rejected the
     /// assertion). Carries the already-actionable inner message; never key
@@ -317,8 +321,40 @@ impl std::fmt::Display for GoogleAuthError {
                 f,
                 "Failed to refresh Google authorization ({e}). Reconnect Google from the dashboard Integrations → Google page."
             ),
+            GoogleAuthError::TemporarilyUnavailable => f.write_str("Google credentials temporarily unavailable; retry later."),
+            GoogleAuthError::ReconnectRequired => f.write_str("Reconnect Google from the dashboard Integrations page."),
             GoogleAuthError::ServiceAccount(e) => write!(f, "{e}"),
             GoogleAuthError::AppsScript(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl GoogleAuthError {
+    pub(crate) fn needs_reconnect(&self) -> bool {
+        match self {
+            Self::NotConnected { .. } | Self::NoRefreshToken | Self::ClientConfigMissing
+                | Self::ReconnectRequired | Self::ServiceAccount(_) | Self::AppsScript(_) => true,
+            Self::TemporarilyUnavailable => false,
+            Self::RefreshFailed(code) => matches!(code.as_str(), "config_invalid"
+                | "credential_path_conflict" | "credential_path_invalid"
+                | "write_scope_isolated" | "scope_unverified"),
+        }
+    }
+
+    pub(crate) fn from_home_error(error: crate::mcp_oauth::home_store::Error) -> Self {
+        use crate::mcp_oauth::home_store::Error;
+        match error {
+            Error::Io | Error::Stale => Self::TemporarilyUnavailable,
+            Error::WriteScopeIsolated | Error::ScopeUnverified => Self::RefreshFailed(error.to_string()),
+            _ => Self::ReconnectRequired,
+        }
+    }
+
+    pub(crate) fn from_service_account(error: crate::google_service_account::ServiceAccountError) -> Self {
+        match error {
+            crate::google_service_account::ServiceAccountError::RequestFailed(_)
+                | crate::google_service_account::ServiceAccountError::KeyFileUnreadable(_) => Self::TemporarilyUnavailable,
+            other => Self::ServiceAccount(other.to_string()),
         }
     }
 }

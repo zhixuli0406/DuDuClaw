@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::autopilot_engine::AutopilotEvent;
-use super::{ChangesPage, CompanyDrive, DriveApi, DriveError, clean_name, store};
+use crate::autopilot_engine::{AutopilotEvent, EventOrigin};
+use super::{ChangesPage, CompanyDrive, DriveApi, DriveError, store};
 use store::{ChangeKind, DriveWatch, WatchState};
 
 pub const MAX_PAGES: usize = 5;
@@ -40,21 +40,18 @@ pub enum PollOutcome { Skipped, Polled, Paused }
 
 #[async_trait::async_trait]
 pub(super) trait EventWriter: Send + Sync {
-    async fn write_page(&self, home: &Path, watch: &DriveWatch, events: &[AutopilotEvent]) -> Result<(), String>;
+    async fn write_page(&self, home: &Path, watch: &DriveWatch, next: &DriveWatch, events: &[AutopilotEvent]) -> Result<(), String>;
 }
 
 pub(super) struct DurableEvents;
 
 #[async_trait::async_trait]
 impl EventWriter for DurableEvents {
-    async fn write_page(&self, home: &Path, watch: &DriveWatch, events: &[AutopilotEvent]) -> Result<(), String> {
-        use sha2::{Digest, Sha256};
-        let page_key = format!("{:x}", Sha256::digest(watch.cursor.as_bytes()));
+    async fn write_page(&self, home: &Path, watch: &DriveWatch, next: &DriveWatch, events: &[AutopilotEvent]) -> Result<(), String> {
         let payloads: Vec<String> = events.iter().map(|event| {
             serde_json::Value::Object(event.to_fields()).to_string()
         }).collect();
-        crate::events_store::EventBusStore::open(home)?
-            .append_drive_page(&watch.id, &page_key, &payloads).await
+        store::commit_page(home, watch, next.clone(), &payloads)
     }
 }
 
@@ -71,39 +68,53 @@ fn prepare_page(watch: &DriveWatch, page: &ChangesPage) -> Result<(DriveWatch, V
     let mut next = watch.clone();
     let mut events = Vec::new();
     for change in &page.changes {
-        // Removed/inaccessible files can omit file/parents. Never infer that
-        // such a change belongs to this folder from an account-wide feed.
-        let Some(file) = &change.file else { continue; };
-        if !file.parents.iter().any(|parent| parent == &watch.folder_id) { continue; }
-        if !store::valid_id(&file.id) || change.file_id != file.id
-            || file.mime_type.is_empty() || file.mime_type.len() > 256
-            || !file.mime_type.is_ascii() || file.mime_type.chars().any(char::is_control)
-            || chrono::DateTime::parse_from_rfc3339(&change.time).is_err()
-            || chrono::DateTime::parse_from_rfc3339(&file.modified_time).is_err() {
+        let known = next.members.get(&change.file_id).cloned();
+        let direct = change.file.as_ref().is_some_and(|file| file.parents.iter().any(|p| p == &watch.folder_id));
+        let removed = change.removed || change.file.is_none()
+            || !direct || change.file.as_ref().is_some_and(|file| file.trashed);
+        if known.is_none() && !direct { continue; }
+        if !store::valid_id(&change.file_id)
+            || change.file.as_ref().is_some_and(|file| file.id != change.file_id)
+            || chrono::DateTime::parse_from_rfc3339(&change.time).is_err() {
             return Err(DriveError::InvalidResponse);
         }
-        let created = chrono::DateTime::parse_from_rfc3339(&file.created_time).map_err(|_| DriveError::InvalidResponse)?;
-        let new_file = created >= started && !next.observed_new_files.contains(&file.id);
-        // Persist even when kinds/MIME suppress this event, so a later update
-        // is not incorrectly reported as another creation.
-        if new_file {
-            if next.observed_new_files.len() >= store::MAX_NEW_FILES { return Err(DriveError::Capacity); }
-            next.observed_new_files.insert(file.id.clone());
-        }
-        let kind = if change.removed || file.trashed { ChangeKind::Removed }
-            else if new_file { ChangeKind::Created } else { ChangeKind::Modified };
+        let (metadata, kind) = if removed {
+            let mut metadata = match known {
+                Some(member) => member,
+                None => store::Member::from_file(change.file.as_ref().ok_or(DriveError::InvalidResponse)?)?,
+            };
+            metadata.modified_time = change.time.clone();
+            next.members.remove(&change.file_id);
+            (metadata, ChangeKind::Removed)
+        } else {
+            let file = change.file.as_ref().ok_or(DriveError::InvalidResponse)?;
+            let metadata = store::Member::from_file(file)?;
+            let created = chrono::DateTime::parse_from_rfc3339(&file.created_time).map_err(|_| DriveError::InvalidResponse)?;
+            let new_file = created >= started && !next.observed_new_files.contains(&file.id);
+            if new_file {
+                if next.observed_new_files.len() >= store::MAX_NEW_FILES { return Err(DriveError::Capacity); }
+                next.observed_new_files.insert(file.id.clone());
+            }
+            if !next.members.contains_key(&file.id) && next.members.len() >= store::MAX_NEW_FILES {
+                return Err(DriveError::Capacity);
+            }
+            // Membership survives kind/MIME filters, enabling later removals.
+            next.members.insert(file.id.clone(), metadata.clone());
+            (metadata, if new_file { ChangeKind::Created } else { ChangeKind::Modified })
+        };
         if !watch.kinds.contains(&kind) { continue; }
         // This is the explicitly configured MIME prefix filter, not an
         // identity, origin, authorization, or routing substring decision.
         if !watch.mime_prefixes.is_empty()
-            && !watch.mime_prefixes.iter().any(|prefix| file.mime_type.starts_with(prefix)) { continue; }
+            && !watch.mime_prefixes.iter().any(|prefix| metadata.mime_type.starts_with(prefix)) { continue; }
         // Do not let a provider field inject arbitrary URLs into notifications.
         // The canonical link uses only a validated Drive file id.
         events.push(AutopilotEvent::DriveFileEvent {
-            watch_id: watch.id.clone(), file_id: file.id.clone(), name: clean_name(&file.name),
-            mime_type: file.mime_type.clone(), kind: kind.as_str().into(),
-            modified_time: file.modified_time.clone(),
-            web_link: format!("https://drive.google.com/file/d/{}/view", file.id),
+            watch_id: watch.id.clone(), file_id: change.file_id.clone(), name: metadata.name,
+            mime_type: metadata.mime_type, kind: kind.as_str().into(),
+            modified_time: metadata.modified_time,
+            web_link: format!("https://drive.google.com/file/d/{}/view", change.file_id),
+            origin: EventOrigin::gateway(),
         });
     }
     next.cursor = cursor.clone();
@@ -136,7 +147,7 @@ pub(super) async fn poll_with(home: &Path, watch_id: &str, api: &dyn DriveApi, w
     }
     for _ in 0..MAX_PAGES {
         if !duduclaw_core::gateway_instance::held(home) { return Ok(PollOutcome::Skipped); }
-        let page = match api.changes(home, &watch.connection_id, &watch.cursor).await {
+        let page = match api.changes(home, &watch.connection_id, &watch.cursor, watch.drive_id.as_deref()).await {
             Ok(page) => page,
             Err(error) => return note_failure(home, &watch, interval, Some(error)),
         };
@@ -145,17 +156,19 @@ pub(super) async fn poll_with(home: &Path, watch_id: &str, api: &dyn DriveApi, w
             Err(error) => return note_failure(home, &watch, interval, Some(error)),
         };
         if !duduclaw_core::gateway_instance::held(home) { return Ok(PollOutcome::Skipped); }
-        if writer.write_page(home, &watch, &events).await.is_err() {
-            return note_failure(home, &watch, interval, None);
-        }
-        // A store failure leaves the old cursor. The events.db receipts
-        // then suppress duplicate events when that page is retried.
         next.last_ok = Some(chrono::Utc::now().to_rfc3339());
         next.last_error = None;
         next.failures = 0;
         next.backoff_secs = 0;
         next.next_poll_at = chrono::Utc::now().timestamp().saturating_add(interval as i64);
-        store::replace(home, &watch, next.clone())?;
+        if writer.write_page(home, &watch, &next, &events).await.is_err() {
+            // A commit whose acknowledgement was lost must not be overwritten
+            // by stale failure bookkeeping or cause that page to be replayed.
+            if store::get(home, watch_id)?.as_ref() != Some(&watch) {
+                return Err(EVENT_WRITE_ERROR.into());
+            }
+            return note_failure(home, &watch, interval, None);
+        }
         watch = next;
         if page.next_page_token.is_none() { break; }
     }
@@ -186,11 +199,22 @@ pub async fn run_due(home: &Path) -> Result<usize, String> {
 pub fn spawn_poll_loop(home: PathBuf, ready: tokio::sync::oneshot::Receiver<()>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if ready.await.is_err() { return; }
+        let mut maintenance_at = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if !duduclaw_core::gateway_instance::held(&home) || !store::store_path(&home).exists() { continue; }
+            if !duduclaw_core::gateway_instance::held(&home) { continue; }
+            let has_store = store::store_path(&home).exists() || home.join("drive_watch/watches.json").exists();
+            if tokio::time::Instant::now() >= maintenance_at {
+                let result = if has_store { store::sweep_orphans(&home) }
+                    else { crate::events_store::EventBusStore::retire_legacy_drive_receipts(&home) };
+                if result.is_err() {
+                    tracing::warn!("Drive receipt maintenance unavailable");
+                }
+                maintenance_at = tokio::time::Instant::now() + Duration::from_secs(DEFAULT_POLL_SECS);
+            }
+            if !has_store { continue; }
             if run_due(&home).await.is_err() {
                 tracing::warn!("Drive watch polling unavailable; check configuration and watch store");
                 tokio::time::sleep(Duration::from_secs(DEFAULT_POLL_SECS)).await;

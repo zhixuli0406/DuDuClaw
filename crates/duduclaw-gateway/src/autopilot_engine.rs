@@ -112,6 +112,8 @@ pub enum AutopilotEvent {
         kind: String,
         modified_time: String,
         web_link: String,
+        #[serde(skip)]
+        origin: EventOrigin,
     },
     /// OS-native Phase 1: a debounced, rate-limited filesystem change observed
     /// by the agent's `[os_watch]` watcher (`duduclaw-os`). Emitted in-process
@@ -266,8 +268,9 @@ pub enum AutopilotEvent {
 /// - is never (de)serialized (`#[serde(skip)]` on the variant field, default
 ///   = external), so no JSON — from `events.db` or anywhere else — can carry it;
 /// - is constructed only by in-process producers inside the gateway
-///   (security events and authorized task RPC mutations); `row_to_event` never constructs it
-///   and refuses gateway-only names (pinned by tests).
+///   (security events and authorized task RPC mutations), or after verifying
+///   the gateway MAC on a durable Drive record. `row_to_event` itself never
+///   constructs it and refuses gateway-only names (pinned by tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EventOrigin {
     gateway: bool,
@@ -275,7 +278,7 @@ pub struct EventOrigin {
 
 impl EventOrigin {
     /// Emitted inside the gateway process. Only in-process producers may use
-    /// this — never the events.db bridge.
+    /// this; durable bridges must verify a gateway MAC before promotion.
     pub(crate) const fn gateway() -> Self {
         Self { gateway: true }
     }
@@ -291,15 +294,15 @@ impl EventOrigin {
 }
 
 /// Event names the engine acts on only when emitted inside the gateway
-/// ([`EventOrigin::gateway`]); rows of these names read from `events.db` are
-/// dropped and logged.
+/// ([`EventOrigin::gateway`]); unauthenticated rows of these names read from
+/// `events.db` are dropped and logged. Drive uses a separate MAC-verifying bridge.
 ///
 /// Hook for future gateway-only events (RM-139: `approval_created`,
 /// `approval_resolved`, `budget_threshold`, `delivery_failed`): add the name
 /// here, give the variant an `#[serde(skip)] origin: EventOrigin` field
 /// returned by [`AutopilotEvent::origin`], stamp `EventOrigin::gateway()` at
 /// the single in-process emitter, and do NOT add a `row_to_event` arm.
-pub const GATEWAY_ONLY_EVENTS: &[&str] = &["security_event"];
+pub const GATEWAY_ONLY_EVENTS: &[&str] = &["security_event", "drive_file"];
 
 /// Whether `name` is in [`GATEWAY_ONLY_EVENTS`] (exact match).
 pub fn is_gateway_only_event(name: &str) -> bool {
@@ -311,7 +314,7 @@ impl AutopilotEvent {
     /// [`EventOrigin::external`] (they are not gateway-only).
     pub fn origin(&self) -> EventOrigin {
         match self {
-            Self::SecurityEvent { origin, .. }
+            Self::SecurityEvent { origin, .. } | Self::DriveFileEvent { origin, .. }
             | Self::TaskCreated { origin, .. } | Self::TaskUpdated { origin, .. }
             | Self::TaskStatusChanged { origin, .. } => *origin,
             _ => EventOrigin::external(),
@@ -350,7 +353,7 @@ impl AutopilotEvent {
         let mut map = serde_json::Map::new();
         map.insert("event".into(), Value::String(self.event_name().into()));
         match self {
-            Self::DriveFileEvent { watch_id, file_id, name, mime_type, kind, modified_time, web_link } => {
+            Self::DriveFileEvent { watch_id, file_id, name, mime_type, kind, modified_time, web_link, .. } => {
                 for (key, value) in [("watch_id", watch_id), ("file_id", file_id), ("name", name),
                     ("mime_type", mime_type), ("kind", kind), ("modified_time", modified_time), ("web_link", web_link)] {
                     map.insert(key.into(), Value::String(value.clone()));
@@ -2855,6 +2858,58 @@ const EVENTS_RETENTION_DAYS: i64 = 7;
 /// Max rows returned per poll — bounds per-cycle memory and work.
 const EVENTS_POLL_BATCH: i64 = 1000;
 
+/// Only the authenticated database bridge may promote durable Drive DATA to
+/// an in-process gateway event. The raw external parser always rejects it.
+fn drive_row_to_event(home: &Path, row: &crate::events_store::EventRow) -> Option<AutopilotEvent> {
+    if !crate::drive_watch::auth::verified_event(home, row) {
+        warn!("Drive outbox: dropped unauthenticated record");
+        return None;
+    }
+    let payload: Value = serde_json::from_str(&row.payload).ok()?;
+    let s = |key: &str| payload.get(key).and_then(Value::as_str);
+    let watch_id = s("watch_id")?;
+    let file_id = s("file_id")?;
+    let kind = s("kind")?;
+    let mime_type = s("mime_type")?;
+    let modified_time = s("modified_time")?;
+    if !crate::drive_watch::store::valid_id(watch_id) || !crate::drive_watch::store::valid_id(file_id)
+        || !matches!(kind, "created" | "modified" | "removed")
+        || mime_type.is_empty() || mime_type.len() > 256 || !mime_type.is_ascii()
+        || mime_type.chars().any(char::is_control)
+        || chrono::DateTime::parse_from_rfc3339(modified_time).is_err() { return None; }
+    Some(AutopilotEvent::DriveFileEvent {
+        origin: EventOrigin::gateway(),
+        watch_id: watch_id.into(), file_id: file_id.into(),
+        name: crate::drive_watch::clean_name(s("name")?), mime_type: mime_type.into(), kind: kind.into(),
+        modified_time: modified_time.into(), web_link: format!("https://drive.google.com/file/d/{file_id}/view"),
+    })
+}
+
+/// Acknowledgement is durable. A crash between broadcast and acknowledgement
+/// can redeliver (at-least-once); an unacknowledged page survives restart.
+fn dispatch_drive_outbox(home: &Path, tx: &broadcast::Sender<AutopilotEvent>) -> Result<(), String> {
+    for row in crate::drive_watch::store::pending_events(home, EVENTS_POLL_BATCH)? {
+        // Share removal's lock: once remove returns, no pending event for that
+        // watch may be broadcast. Do not let unauthenticated content pick locks.
+        if !crate::drive_watch::auth::verified_event(home, &row) {
+            warn!("Drive outbox: dropped unauthenticated record");
+            crate::drive_watch::store::acknowledge_event(home, row.id)?;
+            continue;
+        }
+        let Some(event) = drive_row_to_event(home, &row) else {
+            crate::drive_watch::store::acknowledge_event(home, row.id)?;
+            continue;
+        };
+        let AutopilotEvent::DriveFileEvent { ref watch_id, .. } = event else { continue; };
+        let Some(_guard) = crate::drive_watch::store::try_watch_lock(home, watch_id)? else { break; };
+        if crate::drive_watch::store::get(home, watch_id)?.is_some() && tx.send(event).is_err() {
+            break;
+        }
+        crate::drive_watch::store::acknowledge_event(home, row.id)?;
+    }
+    Ok(())
+}
+
 /// Convert a `(event, payload)` row from `events.db` into a typed
 /// `AutopilotEvent`. Returns `None` for events the engine doesn't handle.
 fn row_to_event(event: &str, payload_json: &str) -> Option<AutopilotEvent> {
@@ -2867,24 +2922,6 @@ fn row_to_event(event: &str, payload_json: &str) -> Option<AutopilotEvent> {
     }
     let payload: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
     match event {
-        "drive_file" => {
-            let s = |key: &str| payload.get(key).and_then(Value::as_str);
-            let watch_id = s("watch_id")?;
-            let file_id = s("file_id")?;
-            let kind = s("kind")?;
-            let mime_type = s("mime_type")?;
-            let modified_time = s("modified_time")?;
-            if !crate::drive_watch::store::valid_id(watch_id) || !crate::drive_watch::store::valid_id(file_id)
-                || !matches!(kind, "created" | "modified" | "removed")
-                || mime_type.is_empty() || mime_type.len() > 256 || !mime_type.is_ascii()
-                || mime_type.chars().any(char::is_control)
-                || chrono::DateTime::parse_from_rfc3339(modified_time).is_err() { return None; }
-            Some(AutopilotEvent::DriveFileEvent {
-                watch_id: watch_id.into(), file_id: file_id.into(),
-                name: crate::drive_watch::clean_name(s("name")?), mime_type: mime_type.into(), kind: kind.into(),
-                modified_time: modified_time.into(), web_link: format!("https://drive.google.com/file/d/{file_id}/view"),
-            })
-        }
         "task.created" => Some(AutopilotEvent::TaskCreated { origin: crate::autopilot_engine::EventOrigin::external(), task: payload }),
         // 2026-10-08: MCP Events deliveries (`crate::mcp_events::receiver`).
         "mcp.event" => {
@@ -3105,6 +3142,14 @@ pub(crate) fn spawn_events_db_poll_ready(
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
 
+            if let Some(tx) = &tx {
+                if duduclaw_core::gateway_instance::held(store.home_dir()) {
+                    if dispatch_drive_outbox(store.home_dir(), tx).is_err() {
+                        warn!("Drive event delivery deferred");
+                    }
+                }
+            }
+
             match store.fetch_since(last_seen_id, EVENTS_POLL_BATCH).await {
                 Ok(rows) if !rows.is_empty() => {
                     let batch_size = rows.len();
@@ -3113,7 +3158,7 @@ pub(crate) fn spawn_events_db_poll_ready(
                     }
                     if let Some(tx) = &tx {
                         for row in &rows {
-                            if !should_rebroadcast(row) {
+                            if row.event != "drive_file" && !should_rebroadcast(row) {
                                 continue;
                             }
                             if let Some(ev) = row_to_event(&row.event, &row.payload) {
@@ -3163,12 +3208,27 @@ mod tests {
             "mime_type": "text/plain", "modified_time": "2026-01-01T00:00:00Z",
             "web_link": "https://example.invalid/untrusted"
         });
-        let event = row_to_event("drive_file", &payload.to_string()).unwrap();
+        duduclaw_core::identity_token::ensure_key(home.path()).unwrap();
+        assert!(row_to_event("drive_file", &payload.to_string()).is_none());
+        let mut row = crate::events_store::EventRow { id: 1, event: "drive_file".into(),
+            payload: payload.to_string(), ts: "2026-01-01T00:00:00Z".into(), source: None };
+        assert!(drive_row_to_event(home.path(), &row).is_none());
+        row.source = Some(crate::drive_watch::auth::sign(home.path(), b"event",
+            &[&row.id.to_be_bytes(), row.event.as_bytes(), row.payload.as_bytes(), row.ts.as_bytes()]).unwrap());
+        let event = drive_row_to_event(home.path(), &row).unwrap();
+        assert!(event.admissible());
+        let mut tampered = row.clone();
+        tampered.id += 1;
+        assert!(drive_row_to_event(home.path(), &tampered).is_none());
+        tampered = row.clone();
+        tampered.payload.push(' ');
+        assert!(drive_row_to_event(home.path(), &tampered).is_none());
         assert_eq!(event.event_name(), "drive_file");
         // `kind` is also the enum serde tag; its change_kind field must survive
         // an enum round trip independently of the flat rule payload.
         let encoded = serde_json::to_string(&event).unwrap();
         let decoded: AutopilotEvent = serde_json::from_str(&encoded).unwrap();
+        assert!(!decoded.admissible());
         assert_eq!(decoded.to_fields()["kind"], "created");
         let raw = decoded.to_fields();
         assert_eq!(raw["name"], payload["name"]);
@@ -3182,6 +3242,35 @@ mod tests {
         let mut invalid = payload.clone();
         invalid["kind"] = serde_json::json!("unknown");
         assert!(row_to_event("drive_file", &invalid.to_string()).is_none());
+    }
+
+    #[tokio::test]
+    async fn drive_outbox_delivers_and_acknowledges_only_authenticated_records() {
+        let home = crate::fs_safe::gateway_private_test_home();
+        duduclaw_core::identity_token::ensure_key(home.path()).unwrap();
+        let watch = crate::drive_watch::store::DriveWatch::new("folder".into(), "admin".into(),
+            "company:oauth:fixture".into(), "start".into(), "2026-01-01T00:00:00Z".into());
+        crate::drive_watch::store::insert(home.path(), watch.clone()).unwrap();
+        let conn = rusqlite::Connection::open(crate::drive_watch::store::store_path(home.path())).unwrap();
+        let payload = serde_json::json!({"watch_id":watch.id,"file_id":"file_1","kind":"removed",
+            "name":"report.txt","mime_type":"text/plain","modified_time":"2026-01-02T00:00:00Z"}).to_string();
+        let ts = "2026-01-02T00:00:00Z";
+        let tag = crate::drive_watch::auth::sign(home.path(), b"event", &[&1i64.to_be_bytes(), b"drive_file", payload.as_bytes(), ts.as_bytes()]).unwrap();
+        conn.execute("INSERT INTO drive_watch_outbox(id,event,payload,ts,source) VALUES(1,'drive_file',?1,?2,?3)",
+            rusqlite::params![payload, ts, tag]).unwrap();
+        conn.execute("INSERT INTO drive_watch_outbox(id,event,payload,ts,source) VALUES(2,'drive_file',?1,?2,'internal_broadcast')",
+            rusqlite::params![payload, ts]).unwrap();
+        let (tx, mut rx) = broadcast::channel(16);
+        dispatch_drive_outbox(home.path(), &tx).unwrap();
+        let event = rx.try_recv().unwrap();
+        assert!(event.admissible());
+        assert_eq!(event.to_fields()["kind"], "removed");
+        assert!(rx.try_recv().is_err());
+        assert!(crate::drive_watch::store::pending_events(home.path(), 100).unwrap().is_empty());
+        dispatch_drive_outbox(home.path(), &tx).unwrap();
+        assert!(rx.try_recv().is_err());
+        // Even a copy of an authentic private record is rejected by the public bridge.
+        assert!(row_to_event("drive_file", &payload).is_none());
     }
 
     fn fields_from(json: Value) -> serde_json::Map<String, Value> {
