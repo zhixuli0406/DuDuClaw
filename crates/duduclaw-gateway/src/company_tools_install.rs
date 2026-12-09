@@ -46,7 +46,7 @@ pub(crate) fn install_to_agent(
         }).map_err(|e| e.to_string())
     })?;
     crate::mcp_start::clear(home, agent, Some(server));
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+    if !remote && let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let (home, agent, server) = (home.to_path_buf(), agent.to_owned(), server.to_owned());
         runtime.spawn(async move {
             let status = crate::mcp_start::probe(&home, &agent, &server).await;
@@ -76,7 +76,7 @@ pub(crate) async fn install_probe_result(home: &Path, agent: &str, server: &str)
     })
 }
 
-fn new_server_policy(home: &Path) -> DefaultPolicy {
+pub(crate) fn new_server_policy(home: &Path) -> DefaultPolicy {
     let allow = std::fs::read_to_string(home.join("config.toml")).ok()
         .and_then(|raw| raw.parse::<toml::Value>().ok())
         .is_some_and(|config| config.get("company_tools").and_then(|v| v.get("new_server_default"))

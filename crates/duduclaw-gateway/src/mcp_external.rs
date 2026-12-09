@@ -327,6 +327,7 @@ pub async fn load_external_mcp_servers_resolved(
     } else {
         load_external_mcp_servers(agent_dir)
     };
+    servers.retain_mut(|server| resolve_company_secrets(home_dir, agent, server).is_ok());
     if personal {
         let mut closed_ordinals = std::collections::HashSet::new();
         servers.retain_mut(|server| {
@@ -1300,4 +1301,25 @@ mod company_gate_tests {
             assert!(crate::egress_registry::RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
         }
     }
+}
+
+// The reference is bound to employee + server + field, never inferred from an
+// arbitrary caller-supplied secret path.
+pub(crate) fn company_secret_key(field: &str, key: &str) -> String {
+    format!("EXTERNAL_{}_{}", field.to_ascii_uppercase(), hex::encode(key.as_bytes()))
+}
+fn resolve_company_secrets(home: &Path, agent: &str, server: &mut ExternalMcpServer) -> Result<(), ()> {
+    let resolve = |key: &str, value: &mut String| -> Result<(), ()> {
+        if value.split_once("://").is_some_and(|(s, path)| s == "secret" && path.split('/').next() == Some("mcp")) {
+            let values = [(key.to_owned(), serde_json::json!(value))].into_iter().collect();
+            let opened = duduclaw_security::mcp_secret_store::resolve_mcp_env(home, agent, &server.name, &values).map_err(|_| ())?;
+            *value = opened.get(key).and_then(serde_json::Value::as_str).ok_or(())?.to_owned();
+        }
+        Ok(())
+    };
+    for (field, pairs) in [("env", &mut server.env), ("headers", &mut server.headers)] {
+        for (key, value) in pairs { resolve(&company_secret_key(field, key), value)?; }
+    }
+    if let Some(value) = server.bearer_token.as_mut() { resolve("EXTERNAL_BEARER", value)?; }
+    Ok(())
 }

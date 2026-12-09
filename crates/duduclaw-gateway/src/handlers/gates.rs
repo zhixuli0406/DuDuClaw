@@ -94,7 +94,9 @@ pub(crate) fn is_enterprise_only_method(method: &str) -> bool {
     // Account-rights metadata follows schema scanning in both editions.
     // dispatch_system separately requires Admin for both RPCs.
     if matches!(method, "odoo.schema_scan" | "odoo.permission_options") { return false; }
-    if method.split('.').take(2).eq(["me", "google"]) || method == "agents.primary_owner_set" { return true; }
+    if method.split('.').take(2).eq(["me", "google"])
+        || method.split('.').take(2).eq(["me", "tools"])
+        || method == "agents.primary_owner_set" { return true; }
     if matches!(method, "agents.main_access.get" | "agents.main_access.set") { return true; }
     if matches!(method, "org.chart" | "org.chart_settings.get" | "org.chart_settings.set") { return true; }
     if matches!(method, "templates.self_create.get" | "templates.self_create.set_settings"

@@ -39,6 +39,12 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
         return Some(super::model_tiers_rpc::minimum_role(method).unwrap_or(UserRole::Admin));
     }
     if method == "accounts.refresh_models" { return Some(UserRole::Admin); }
+    if method.split('.').take(2).eq(["me", "tools"]) {
+        return Some(if super::me_tools_rpc::METHODS.contains(&method) { UserRole::Employee } else { UserRole::Admin });
+    }
+    if method.split('.').next() == Some("company_tools") {
+        return Some(UserRole::Admin);
+    }
     if matches!(method, "approvals.confirm_policy.get" | "approvals.confirm_policy.set")
         || method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
         return Some(UserRole::Admin);

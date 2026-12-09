@@ -194,6 +194,8 @@ mod marketplace_rpc;
 mod mcp_manifest;
 mod mcp_import;
 mod mcp_rpc;
+mod company_tools_rpc;
+mod me_tools_rpc;
 mod mcp_oauth;
 mod mcp_ecosystem_rpc;
 pub use mcp_ecosystem_rpc::{finish_remote_sign_in, install_remote_entry_for_callback};
@@ -713,6 +715,12 @@ impl MethodHandler {
                 }
                 return WsFrame::error_response("", &e);
             }
+            return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
+        }
+
+        // Company tool definitions can contain credentials. Reserve the whole
+        // namespace before extension dispatch, including unknown methods.
+        if method.split('.').next() == Some("company_tools") || method.split('.').take(2).eq(["me", "tools"]) {
             return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
         }
 

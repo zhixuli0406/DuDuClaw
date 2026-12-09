@@ -183,11 +183,23 @@ impl RegistryWriter<'_> {
         Ok(())
     }
 
+    pub fn clear_server_consents(&mut self, server: &str) -> Result<(), Unreadable> {
+        self.tx.execute("DELETE FROM member_consents WHERE server=?1", [server]).map_err(unreadable)?;
+        Ok(())
+    }
+
+    pub fn clear_member_consents(&mut self, user: &str, server: &str) -> Result<(), Unreadable> {
+        self.tx.execute("DELETE FROM member_consents WHERE user_id=?1 AND server=?2", params![user, server])
+            .map_err(unreadable)?;
+        Ok(())
+    }
+
     pub fn remove_source(&mut self, server: &str) -> Result<(), Unreadable> {
         if !is_valid_server_name(server) { return Err(unreadable("invalid server name")); }
         for table in ["tool_fingerprints", "tool_assignments", "tool_snapshots", "member_consents", "tool_sources"] {
             self.tx.execute(&format!("DELETE FROM {table} WHERE server=?1"), [server]).map_err(unreadable)?;
         }
+        self.tx.execute("DELETE FROM meta WHERE key=?1", [format!("definition:{server}")]).map_err(unreadable)?;
         Ok(())
     }
 

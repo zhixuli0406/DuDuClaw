@@ -999,7 +999,7 @@ pub fn revocation_target(home: &Path, agent_id: &str, server: &str) -> Option<Re
 }
 
 /// Shared target construction for employee and per-person OAuth grants.
-fn make_revocation_target(
+pub(crate) fn make_revocation_target(
     url: &str, endpoint: &str, client_id: &str, client_secret: Option<&str>,
     token_endpoint_auth: &str, access_token: &str, refresh_token: Option<&str>,
 ) -> Option<RevocationTarget> {
@@ -1028,10 +1028,7 @@ fn make_revocation_target(
 pub fn member_revocation_target(home: &Path, user_id: &str, server: &str) -> Result<Option<RevocationTarget>, String> {
     let Some(record) = super::member_store::get(home, user_id, server)? else { return Ok(None); };
     let tokens = super::member_store::open(home, &record)?;
-    let company = super::company_store::get(home, server)?.ok_or("remote MCP company definition missing")?;
-    if company.auth_mode != duduclaw_core::company_tools::AuthMode::Member {
-        return Err("remote MCP server does not use member authentication".into());
-    }
+    super::company_store::get(home, server)?.ok_or("remote MCP company definition missing")?;
     let definition = super::company_store::load_definition(home, server)?;
     let client = definition.oauth.as_ref().ok_or("remote MCP OAuth client missing")?;
     let Some(endpoint) = client.revocation_endpoint.as_ref() else { return Ok(None); };
@@ -1153,6 +1150,15 @@ fn load_usable(
     agent_id: &str,
     server: &str,
 ) -> Result<(RemoteServerRecord, RemoteSecrets), AuthError> {
+    // Member mode must never reach legacy shared credentials, including event
+    // polling. The run-bound member route is implemented separately.
+    let registry = duduclaw_core::company_tools::CompanyTools::load(home)
+        .map_err(|_| AuthError::NotConnected("company tool registry unavailable".into()))?;
+    let source = registry.source(server).map_err(|_| AuthError::NotConnected("company tool registry unavailable".into()))?
+        .ok_or_else(|| not_connected(agent_id, server, "is not registered"))?;
+    if !source.enabled || source.auth_mode == duduclaw_core::company_tools::AuthMode::Member {
+        return Err(not_connected(agent_id, server, "requires a verified member connection"));
+    }
     let rec = store::get(home, agent_id, server)
         .map_err(AuthError::Transient)?
         .ok_or_else(|| not_connected(agent_id, server, "is not set up"))?;
@@ -1658,6 +1664,18 @@ mod tests {
     }
 
     fn bridge_test_token(home: &Path) -> String {
+        // Credential reads now share the fail-closed company registry boundary.
+        let rows = store::load_all(home).unwrap();
+        duduclaw_core::company_tools::store::initialize(home, |writer| {
+            use duduclaw_core::company_tools::{ToolSource,SourceKind,AuthMode,DefaultPolicy,Origin};
+            for row in &rows {
+                let at = store::now_rfc3339();
+                writer.upsert_source(&ToolSource { server:row.server.clone(),kind:SourceKind::Remote,display_name:None,
+                    enabled:true,auth_mode:AuthMode::Company,default_policy:DefaultPolicy::Legacy,origin:Origin::Migrated,
+                    added_at:at.clone(),updated_at:at,added_by:"fixture".into(),updated_by:"fixture".into() })?;
+            }
+            Ok(())
+        }).unwrap();
         let key = duduclaw_core::ensure_identity_key(home).unwrap();
         duduclaw_core::mint_identity_token(&key, "a1")
     }

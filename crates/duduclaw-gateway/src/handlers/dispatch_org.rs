@@ -325,6 +325,13 @@ impl MethodHandler {
                 boxed_frame(|| self.handle_users_audit_log(params)).await
             }
 
+            method if method.split('.').next() == Some("company_tools") => {
+                require_admin!();
+                boxed_frame(|| self.handle_company_tools_rpc(method, params, ctx)).await
+            }
+            method if method.split('.').take(2).eq(["me", "tools"]) => {
+                boxed_frame(|| self.handle_me_tools_rpc(method, params, ctx)).await
+            }
             "mcp.list" => {
                 require_admin!();
                 boxed_frame(|| self.handle_mcp_list()).await

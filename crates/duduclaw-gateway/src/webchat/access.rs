@@ -362,3 +362,36 @@ pub(super) async fn user_session_info(
     }
     info
 }
+
+/// Personal tool consent uses the same live conversation target policy as
+/// WebChat. It does not turn a Viewer binding into permission to run work.
+pub(crate) async fn tool_consent_allowed(
+    home: &std::path::Path, db: &UserDb,
+    registry: &tokio::sync::RwLock<duduclaw_agent::registry::AgentRegistry>,
+    user: &str, agent: &str,
+) -> bool {
+    let Ok(snapshot) = load_acl_snapshot(home, db, user, None) else { return false; };
+    if crate::runtime_readiness::isolation_active()
+        && crate::personal_visibility::acl_denies(home, true, user, agent) { return false; }
+    let sender = SenderAccess::from_effective(snapshot.access.clone())
+        .with_credential_origin(duduclaw_auth::acl::ContextOrigin::DashboardSession)
+        .for_webchat_converse(home).await;
+    let reg = registry.read().await;
+    let Some(loaded) = reg.get(agent) else { return false; };
+    if snapshot.role() == duduclaw_auth::UserRole::Admin {
+        return loaded.config.agent.status.is_operational();
+    }
+    target_allowed(&sender, loaded, true)
+}
+
+pub(crate) async fn tool_consent_policy(
+    home: &std::path::Path, db: &UserDb,
+    registry: Arc<tokio::sync::RwLock<duduclaw_agent::registry::AgentRegistry>>,
+    user: &str, agent: &str,
+) -> Result<(u64, TargetPolicy), String> {
+    let snapshot = load_acl_snapshot(home, db, user, None)?;
+    let generation = snapshot.generation();
+    if !tool_consent_allowed(home, db, &registry, user, agent).await { return Err("agent unavailable".into()); }
+    let policy = TargetPolicy::for_tool_consent(home, registry, agent, snapshot).await;
+    Ok((generation, policy))
+}

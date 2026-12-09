@@ -20,8 +20,12 @@ pub(crate) fn mcp_fingerprint(
         Some(args) => args.as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<_>>()?,
     };
     let remote = if duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(command, &args, exe) {
-        let record = crate::remote_mcp::store::get(home, agent, server).ok()??;
-        Some(crate::remote_mcp::store::open(home, &record).ok()?.url)
+        if crate::remote_mcp::company_store::get(home, server).ok()?.is_some() {
+            Some(crate::remote_mcp::company_store::load_definition(home, server).ok()?.url.to_string())
+        } else {
+            let record = crate::remote_mcp::store::get(home, agent, server).ok()??;
+            Some(crate::remote_mcp::store::open(home, &record).ok()?.url)
+        }
     } else { None };
     fingerprint::of_mcp(home, server, def, exe, remote.as_deref()).ok()
 }

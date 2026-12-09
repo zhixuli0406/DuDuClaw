@@ -690,6 +690,16 @@ impl McpClient {
             .build()
             .map_err(|_| McpError::Spawn("MCP HTTP client unavailable".into()))?;
 
+        Self::connect_http_with_client(url, headers, timeout, http).await
+    }
+
+    /// Host-managed probes can supply a DNS-pinned, non-redirecting client.
+    pub async fn connect_http_with_client(
+        url: &str, headers: &[(String, String)], timeout: Duration, http: reqwest::Client,
+    ) -> Result<Self, McpError> {
+        if !http_endpoint_allowed(url) {
+            return Err(McpError::Spawn("MCP HTTP endpoint is not allowed".into()));
+        }
         let mut client = Self {
             transport: McpTransport::Http {
                 http,
