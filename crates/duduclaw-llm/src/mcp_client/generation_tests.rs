@@ -69,6 +69,7 @@ async fn persistent_http_transport_rechecks_registry_before_each_send() {
         })?;
         writer.approve_fingerprint("fixture", &fp, at, "fixture")?;
         writer.assign("fixture", "alice", at, "fixture")?;
+        writer.set_snapshot("fixture", at, "fixture", &json!([{"name":"echo", "description":"Echo"}]))?;
         writer.set_meta("migrated_at", at)
     }).unwrap();
     // Match the core fixtures: durably record success before acknowledging it
