@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use duduclaw_auth::model_tier_caps::MemberModelCaps;
+use duduclaw_auth::model_tier_epoch::AuthorityEpoch;
 use duduclaw_core::types::Role;
 use sha2::{Digest, Sha256};
 
@@ -30,15 +31,21 @@ pub enum TierSite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TierRefusal {
     CapsUnreadable,
+    AuthorityRecoveryRequired,
     ConfigUnreadable,
     UnknownLevel,
     Exceeded { cap: TierLevel, level: TierLevel },
 }
 
 impl TierRefusal {
+    pub fn recovery_action(&self) -> Option<&'static str> {
+        matches!(self, Self::AuthorityRecoveryRequired).then_some(duduclaw_auth::model_tier_epoch::RESET_ACTION)
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::CapsUnreadable => "model_tier_caps_unreadable",
+            Self::AuthorityRecoveryRequired => duduclaw_auth::model_tier_epoch::RECOVERY_CODE,
             Self::ConfigUnreadable => "model_tier_config_unreadable",
             Self::UnknownLevel => "model_tier_unknown_level",
             Self::Exceeded { .. } => "model_tier_exceeded",
@@ -52,6 +59,7 @@ impl std::fmt::Display for TierRefusal {
             Self::Exceeded { cap, level } => write!(f,
                 "這位 AI 設定的模型超過你可使用的等級（上限：{}，此模型：{}）。請到 AI 設定改選範圍內的模型，或請管理員調整。",
                 cap.label, level.label),
+            Self::AuthorityRecoveryRequired => f.write_str("模型等級授權狀態需要復原，已暫停回覆。請管理員執行 model_tiers.authority.reset。"),
             Self::CapsUnreadable | Self::ConfigUnreadable | Self::UnknownLevel =>
                 f.write_str("模型等級設定無法讀取，已暫停這位 AI 的回覆，請通知管理員。"),
         }
@@ -103,7 +111,7 @@ pub fn evaluate(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheKey {
-    generation: u64,
+    generation: AuthorityEpoch,
     modified: SystemTime,
     len: u64,
     hash: [u8; 32],
@@ -122,7 +130,7 @@ const MAX_CACHE_ENTRIES: usize = 1024;
 
 fn cache() -> &'static CapCache { CACHE.get_or_init(|| Mutex::new(HashMap::new())) }
 
-fn read_config(home: &Path, generation: Option<u64>) -> Result<(String, Option<CacheKey>), TierRefusal> {
+fn read_config(home: &Path, generation: Option<AuthorityEpoch>) -> Result<(String, Option<CacheKey>), TierRefusal> {
     let mut file = std::fs::File::open(home.join("config.toml")).map_err(|_| TierRefusal::ConfigUnreadable)?;
     let before = file.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len())));
     let mut raw = String::new();
@@ -149,7 +157,7 @@ fn read_config(home: &Path, generation: Option<u64>) -> Result<(String, Option<C
 #[must_use = "call revalidate immediately before runtime/CLI delivery"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct TierPermit {
-    epoch: Option<u64>,
+    epoch: Option<AuthorityEpoch>,
     home: PathBuf,
     agent_id: Option<String>,
     model: String,
@@ -157,7 +165,7 @@ pub struct TierPermit {
 }
 
 impl TierPermit {
-    pub fn epoch(&self) -> Option<u64> { self.epoch }
+    pub fn epoch(&self) -> Option<&AuthorityEpoch> { self.epoch.as_ref() }
     pub fn model(&self) -> &str { &self.model }
     pub fn agent_id(&self) -> Option<&str> { self.agent_id.as_deref() }
     pub fn site(&self) -> TierSite { self.site }
@@ -165,8 +173,8 @@ impl TierPermit {
     /// Read only the persisted authority epoch. Missing, corrupt, pending or
     /// changed authority always denies, even for cached/uncapped decisions.
     pub fn revalidate(&self) -> Result<(), TierRefusal> {
-        if let Some(epoch) = self.epoch {
-            if caps::epoch(&self.home)? != epoch { return Err(TierRefusal::CapsUnreadable); }
+        if let Some(epoch) = &self.epoch {
+            if caps::epoch(&self.home)? != *epoch { return Err(TierRefusal::CapsUnreadable); }
         }
         Ok(())
     }
@@ -200,7 +208,7 @@ fn require_consistent(
     let Some(agent_id) = agent_id else { return Ok(permit); };
     if !duduclaw_core::is_valid_agent_id(agent_id) { return Err(TierRefusal::CapsUnreadable); }
     let epoch = caps::epoch(home)?;
-    permit.epoch = Some(epoch);
+    permit.epoch = Some(epoch.clone());
     let address = (home.to_path_buf(), agent_id.to_owned());
     let owners = caps::read(home, agent_id)?;
     #[cfg(test)]
@@ -402,7 +410,7 @@ mod tests {
         assert_eq!(check(), Err(TierRefusal::CapsUnreadable));
         assert!(!home.path().join("users.db").exists(), "gate must not create a database");
         std::fs::write(home.path().join("users.db"), "not a database").unwrap();
-        assert_eq!(check(), Err(TierRefusal::CapsUnreadable));
+        assert!(matches!(check(), Err(TierRefusal::CapsUnreadable | TierRefusal::AuthorityRecoveryRequired)));
     }
 
     #[test]
@@ -438,7 +446,7 @@ mod tests {
         let before = f.cached_key();
         f.cap(CapScope::User, "member", "basic");
         exceeded(f.check("expensive"), "basic", "advanced");
-        assert!(f.cached_key().generation > before.generation);
+        assert!(f.cached_key().generation.counter > before.generation.counter);
         f.cap(CapScope::User, "member", "advanced");
         assert_eq!(f.check("expensive"), Ok(()));
         f.owner("second", "manager");
@@ -470,10 +478,10 @@ mod tests {
     fn publish_config(f: &Fixture, text: &str) {
         let conn = f.conn();
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        duduclaw_auth::model_tier_epoch::begin_config(&conn).unwrap();
+        let fence = duduclaw_auth::model_tier_epoch::begin_config(&conn).unwrap();
         conn.execute_batch("COMMIT; BEGIN IMMEDIATE").unwrap();
         f.config(text);
-        duduclaw_auth::model_tier_epoch::finish_config(&conn).unwrap();
+        duduclaw_auth::model_tier_epoch::finish_config(&conn, fence).unwrap();
         conn.execute_batch("COMMIT").unwrap();
     }
 
@@ -538,9 +546,25 @@ mod tests {
                     "UPDATE auth_meta SET value={value} WHERE key='model_tier_authority_epoch'")).unwrap(),
                 None => { f.conn().execute("DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'", []).unwrap(); }
             }
-            assert_eq!(permit.revalidate(), Err(TierRefusal::CapsUnreadable));
-            assert_eq!(f.check("cheap"), Err(TierRefusal::CapsUnreadable));
+            assert_eq!(permit.revalidate(), Err(TierRefusal::AuthorityRecoveryRequired));
+            assert_eq!(f.check("cheap"), Err(TierRefusal::AuthorityRecoveryRequired));
         }
+    }
+
+    #[test]
+    fn incarnation_mismatch_denies_revalidate_and_invalidates_cache() {
+        let f = Fixture::capped();
+        let permit = require(f.path(), Some("agent"), "cheap", TierSite::Primary).unwrap();
+        let before = f.cached_key();
+        let new_id = if permit.epoch().unwrap().incarnation == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        } else { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+        f.conn().execute("UPDATE model_tier_authority SET incarnation=?1", [new_id]).unwrap();
+        assert_eq!(permit.revalidate(), Err(TierRefusal::CapsUnreadable));
+        assert_eq!(f.check("cheap"), Ok(()));
+        let after = f.cached_key();
+        assert_eq!(before.generation.counter, after.generation.counter);
+        assert_ne!(before.generation.incarnation, after.generation.incarnation);
     }
 
     #[test]
@@ -593,7 +617,7 @@ mod tests {
         assert_eq!(f.check("expensive"), Ok(()));
         let generation = f.cached_key().generation;
         f.conn().execute("UPDATE model_tier_caps SET level_id='basic'", []).unwrap();
-        assert!(caps::epoch(f.path()).unwrap() > generation);
+        assert!(caps::epoch(f.path()).unwrap().counter > generation.counter);
         exceeded(f.check("expensive"), "basic", "advanced");
     }
 

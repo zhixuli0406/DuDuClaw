@@ -8,7 +8,7 @@ use duduclaw_auth::model_tier_caps::{self as caps, CapError, CapScope};
 pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     match method {
         "model_tiers.get" => Some(UserRole::Manager),
-        "model_tiers.set" | "model_tiers.caps.list" | "model_tiers.caps.set" => Some(UserRole::Admin),
+        "model_tiers.set" | "model_tiers.caps.list" | "model_tiers.caps.set" | "model_tiers.authority.reset" => Some(UserRole::Admin),
         "me.model_cap" => Some(UserRole::Employee),
         _ => None,
     }
@@ -31,12 +31,13 @@ impl Language {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TierRpcError {
-    Unreadable, Invalid, Permission, Conflict, Store, CapsUnreadable, InvalidCap,
+    Unreadable, Invalid, Permission, Conflict, Store, CapsUnreadable, InvalidCap, AuthorityRecoveryRequired,
     LevelInUse { users: u64, departments: u64 },
 }
 impl TierRpcError {
     fn message(&self, lang: Language) -> String {
         match self {
+            Self::AuthorityRecoveryRequired => lang.text("模型等級授權狀態需要復原。請管理員執行 model_tiers.authority.reset。", "Model tier authority needs recovery. Ask an administrator to run model_tiers.authority.reset.", "モデル等級の権限状態を復旧する必要があります。管理者が model_tiers.authority.reset を実行してください。"),
             Self::Unreadable => lang.text("模型等級設定無法讀取，請通知管理員。", "Model tier settings cannot be read. Contact your administrator.", "モデル等級の設定を読み込めません。管理者に連絡してください。"),
             Self::Invalid => lang.text("模型等級設定無效。請使用 1～6 個不同的等級代碼，並將每個模型指定到有效等級。", "Invalid model tiers. Use 1–6 unique level IDs and assign each model to an existing level.", "モデル等級の設定が無効です。重複しない等級 ID を 1～6 個設定し、各モデルを有効な等級に割り当ててください。"),
             Self::InvalidCap => lang.text("模型上限無效，請選擇有效的成員、部門與模型等級。", "Invalid model limit. Select an existing member, department and model tier.", "モデル上限が無効です。有効なメンバー、部門、モデル等級を選択してください。"),
@@ -203,6 +204,45 @@ fn read_caps(home: &Path, ctx: &UserContext, personal: bool, lang: Language) -> 
     Ok(json!({"effective_cap":effective_cap, "levels":value["levels"], "seeded":config.seeded()}))
 }
 
+// Same presence-based markers as CLI ai_session_guard; gateway must not
+// import duduclaw-cli. Dashboard provenance is the server-side boundary even
+// when an employee removes its child-process environment variables.
+const RESET_AI_MARKERS: &[&str] = &[
+    duduclaw_core::ENV_AGENT_ID, duduclaw_core::ENV_AGENT_TOKEN, duduclaw_core::ENV_HOOK_TOKEN,
+    duduclaw_core::ENV_TRUST_TURN_ID, duduclaw_core::ENV_TRUST_SESSION_ID,
+    duduclaw_core::ENV_TURN_USER_MESSAGE_SEQ, duduclaw_core::ENV_TURN_USER_MESSAGE_AT,
+    duduclaw_core::ENV_DISPATCH_SESSION, duduclaw_core::ENV_DISPATCH_RUN_ID,
+    duduclaw_core::ENV_UPSTREAM_UNKNOWN, duduclaw_core::ENV_DELEGATION_SENDER,
+    duduclaw_core::ENV_DELEGATION_ORIGIN, duduclaw_core::ENV_DELEGATION_DEPTH,
+    duduclaw_core::ENV_HOP_DEPTH, duduclaw_core::ENV_REPLY_CHANNEL,
+    duduclaw_core::ENV_REPLY_SENDER, duduclaw_core::ENV_ORIGIN_SESSION,
+    duduclaw_core::ENV_TASK_ID, duduclaw_core::ENV_LANE, duduclaw_core::ENV_ON_BEHALF_OF,
+    crate::on_behalf_of::context::ENV_CONTEXT, "DUDUCLAW_MCP_API_KEY", "DUDUCLAW_DATA_FILE_GUARD",
+];
+
+fn reset_actor(ctx: &UserContext, is_set: impl Fn(&str) -> bool) -> Result<(), TierRpcError> {
+    if ctx.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession || !ctx.is_admin()
+        || ctx.user_id == "system" || ctx.member_key_id.is_some() || ctx.must_change_password
+        || RESET_AI_MARKERS.iter().any(|key| is_set(key)) {
+        return Err(TierRpcError::Permission);
+    }
+    Ok(())
+}
+
+fn reset_authority(home: &Path, ctx: &UserContext) -> Result<Value, TierRpcError> {
+    reset_actor(ctx, |key| std::env::var_os(key).is_some())?;
+    // Same lock order as tier publication. A reset must never clear its odd
+    // fence while the publisher is between the two DB reservations.
+    let _authority = duduclaw_core::authority_coordinator::AuthorityCoordinator::new(home).write()
+        .map_err(|_| TierRpcError::Store)?;
+    duduclaw_core::with_file_lock(&home.join("config.toml"), || Ok((|| {
+        let mut conn = config_commit::reserve_model_tier_caps(home)?;
+        let epoch = duduclaw_auth::model_tier_epoch::reset_in_transaction(&mut conn, ctx).map_err(cap_error)?;
+        conn.execute_batch("COMMIT").map_err(|_| TierRpcError::Store)?;
+        Ok(json!({"success":true, "incarnation":epoch.incarnation, "counter":epoch.counter}))
+    })())).map_err(|_| TierRpcError::Store)?
+}
+
 fn execute(home: &Path, method: &str, params: Value, ctx: &UserContext) -> Result<Value, TierRpcError> {
     let role = minimum_role(method).ok_or(TierRpcError::Permission)?;
     fresh(home, ctx, role)?;
@@ -216,6 +256,7 @@ fn execute(home: &Path, method: &str, params: Value, ctx: &UserContext) -> Resul
             }
             match method {
                 "model_tiers.get" => get(home, lang),
+                "model_tiers.authority.reset" => reset_authority(home, ctx),
                 "model_tiers.caps.list" => read_caps(home, ctx, false, lang),
                 "me.model_cap" => read_caps(home, ctx, true, lang),
                 _ => Err(TierRpcError::Permission),
@@ -233,6 +274,12 @@ impl MethodHandler {
         let result = tokio::task::spawn_blocking(move || execute(&home, &method, params, &ctx)).await;
         match result {
             Ok(Ok(value)) => WsFrame::ok_response("", value),
+            Ok(Err(TierRpcError::AuthorityRecoveryRequired)) => WsFrame::Response {
+                id: "".into(), ok: false, payload: None,
+                error: Some(json!({"code":duduclaw_auth::model_tier_epoch::RECOVERY_CODE,
+                    "message":TierRpcError::AuthorityRecoveryRequired.message(lang),
+                    "recovery_action":duduclaw_auth::model_tier_epoch::RESET_ACTION})),
+            },
             Ok(Err(error)) => WsFrame::error_response("", &error.message(lang)),
             Err(_) => WsFrame::error_response("", &TierRpcError::Store.message(lang)),
         }
@@ -249,7 +296,9 @@ mod tests {
         let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
         conn.execute_batch("CREATE TABLE model_tier_caps(scope TEXT, subject TEXT, level_id TEXT);
             CREATE TABLE auth_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-            INSERT INTO auth_meta VALUES('model_tier_authority_epoch',0);").unwrap();
+            INSERT INTO auth_meta VALUES('model_tier_authority_epoch',0);
+            CREATE TABLE model_tier_authority(singleton INTEGER PRIMARY KEY, incarnation TEXT NOT NULL);
+            INSERT INTO model_tier_authority VALUES(1,'0123456789abcdef0123456789abcdef');").unwrap();
         home
     }
     fn request(home: &Path) -> Value {
@@ -267,7 +316,7 @@ mod tests {
         let epoch = duduclaw_auth::model_tier_epoch::read(&conn).unwrap();
         assert_eq!(get(home.path(), Language::Zh).unwrap()["seeded"], true);
         let saved = set(home.path(), request(home.path()), Language::Zh, || Ok(())).unwrap();
-        assert!(duduclaw_auth::model_tier_epoch::read(&conn).unwrap() > epoch);
+        assert!(duduclaw_auth::model_tier_epoch::read(&conn).unwrap().counter > epoch.counter);
         assert_eq!(saved["seeded"], false);
         std::fs::write(home.path().join("models.toml"), "broken [").unwrap();
         assert_eq!(get(home.path(), Language::Zh).unwrap(), saved);
@@ -368,8 +417,8 @@ mod tests {
     }
 
     #[test]
-    fn failed_tier_publication_stays_fenced_until_authorized_retry() {
-        let home = home();
+    fn failed_tier_publication_stays_fenced_until_admin_reset() {
+        let (home, _db, admin, _manager, _member) = caps_home();
         let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
         let epoch = duduclaw_auth::model_tier_epoch::read(&conn).unwrap();
         let original = std::fs::read(home.path().join("config.toml")).unwrap();
@@ -380,8 +429,12 @@ mod tests {
         }).unwrap_err(), TierRpcError::Permission);
         assert_eq!(std::fs::read(home.path().join("config.toml")).unwrap(), original);
         assert!(duduclaw_auth::model_tier_epoch::read(&conn).is_err());
+        assert_eq!(set(home.path(), request(home.path()), Language::Zh, || Ok(())), Err(TierRpcError::AuthorityRecoveryRequired));
+        execute(home.path(), "model_tiers.authority.reset", json!({}), &admin).unwrap();
+        let restored = duduclaw_auth::model_tier_epoch::read(&conn).unwrap();
+        assert_ne!(restored.incarnation, epoch.incarnation);
+        assert_eq!(restored.counter, 0);
         set(home.path(), request(home.path()), Language::Zh, || Ok(())).unwrap();
-        assert!(duduclaw_auth::model_tier_epoch::read(&conn).unwrap() > epoch);
     }
 
     #[test]
@@ -391,7 +444,7 @@ mod tests {
         let original = std::fs::read(home.path().join("config.toml")).unwrap();
         let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
         conn.execute("DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'", []).unwrap();
-        assert_eq!(set(home.path(), args, Language::Zh, || Ok(())).unwrap_err(), TierRpcError::CapsUnreadable);
+        assert_eq!(set(home.path(), args, Language::Zh, || Ok(())).unwrap_err(), TierRpcError::AuthorityRecoveryRequired);
         assert_eq!(std::fs::read(home.path().join("config.toml")).unwrap(), original);
     }
 
@@ -414,7 +467,9 @@ mod tests {
         let mut contexts = Vec::new();
         for (name, role) in [("admin", UserRole::Admin), ("manager", UserRole::Manager), ("member", UserRole::Employee)] {
             let user = db.create_user(&format!("{name}@test.invalid"), name, "test-password-123", role).unwrap();
-            contexts.push(db.live_user_context(&user.id).unwrap().unwrap());
+            let mut ctx = db.live_user_context(&user.id).unwrap().unwrap();
+            ctx.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+            contexts.push(ctx);
         }
         let member = contexts.pop().unwrap();
         let manager = contexts.pop().unwrap();
@@ -517,6 +572,114 @@ mod tests {
         assert_eq!(execute(home.path(), "model_tiers.set", args, &admin),
             Err(TierRpcError::LevelInUse { users:1, departments:0 }));
         assert_eq!(execute(home.path(), "me.model_cap", json!({}), &member).unwrap()["effective_cap"], "advanced");
+    }
+
+
+    #[test]
+    fn reset_restores_stuck_corrupt_missing_and_exhausted_authority_and_invalidates_permits() {
+        use duduclaw_auth::model_tier_epoch::{read, RECOVERY_CODE, RESET_ACTION};
+        use crate::model_tier::{require, TierRefusal, TierSite};
+        for damage in [
+            "UPDATE auth_meta SET value=1 WHERE key='model_tier_authority_epoch'",
+            "UPDATE auth_meta SET value=9223372036854775807 WHERE key='model_tier_authority_epoch'",
+            "UPDATE auth_meta SET value=9223372036854775806 WHERE key='model_tier_authority_epoch'",
+            "UPDATE auth_meta SET value=-1 WHERE key='model_tier_authority_epoch'",
+            "UPDATE auth_meta SET value='invalid' WHERE key='model_tier_authority_epoch'",
+            "UPDATE auth_meta SET value=1.5 WHERE key='model_tier_authority_epoch'",
+            "DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'",
+            "UPDATE model_tier_authority SET incarnation='invalid'",
+            "UPDATE model_tier_authority SET incarnation=zeroblob(32)",
+            "DELETE FROM model_tier_authority",
+            "DROP TABLE model_tier_authority",
+        ] {
+            let (home, db, admin, _manager, _member) = caps_home();
+            let old = require(home.path(), Some("agent"), "local:test", TierSite::Primary).unwrap();
+            let before = old.epoch().unwrap().clone();
+            let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+            conn.execute_batch(damage).unwrap();
+            assert!(old.revalidate().is_err(), "{damage}");
+            if let Err(reason) = require(home.path(), Some("agent"), "local:test", TierSite::Primary) {
+                assert_eq!(reason.code(), RECOVERY_CODE);
+                assert_eq!(reason.recovery_action(), Some(RESET_ACTION));
+            } else {
+                // The last even value is readable, but cannot begin a save.
+                assert!(damage.contains("9223372036854775806"));
+            }
+            // Recovery remains reachable after a gateway restart. Migration
+            // preserves damage, while account authentication still works.
+            drop(duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap());
+            let result = execute(home.path(), RESET_ACTION, json!({}), &admin).unwrap();
+            assert_eq!(result["counter"], 0);
+            let after = read(&conn).unwrap();
+            assert_ne!(after.incarnation, before.incarnation);
+            assert_eq!(after.counter, 0);
+            assert_eq!(old.revalidate(), Err(TierRefusal::CapsUnreadable));
+            // Even replaying the old numerical counter cannot revive a permit.
+            conn.execute("UPDATE auth_meta SET value=?1 WHERE key='model_tier_authority_epoch'",
+                [before.counter as i64]).unwrap();
+            assert_eq!(old.revalidate(), Err(TierRefusal::CapsUnreadable));
+            require(home.path(), Some("agent"), "local:test", TierSite::Primary).unwrap().revalidate().unwrap();
+            let audit = db.query_audit_log(Some(&admin.user_id), Some(RESET_ACTION), 10).unwrap();
+            assert_eq!(audit.len(), 1);
+            let detail: Value = serde_json::from_str(audit[0].detail.as_deref().unwrap()).unwrap();
+            assert_eq!(detail["incarnation"], after.incarnation);
+            assert_eq!(detail["counter"], 0);
+        }
+    }
+
+    #[test]
+    fn reset_refused_for_non_admin_member_keys_and_non_dashboard_origins() {
+        use duduclaw_auth::{acl::ContextOrigin, model_tier_epoch};
+        let (home, _db, admin, manager, member) = caps_home();
+        assert_eq!(minimum_role(model_tier_epoch::RESET_ACTION), Some(UserRole::Admin));
+        assert_eq!(super::super::dashboard_scope::minimum_role(model_tier_epoch::RESET_ACTION), Some(UserRole::Admin));
+        assert!(super::super::member_contract::member_key_method(model_tier_epoch::RESET_ACTION).is_none());
+        let mut conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        let before = model_tier_epoch::read(&conn).unwrap();
+        let mut callers = vec![manager, member, UserContext::admin_fallback()];
+        let mut key = admin.clone();
+        key.member_key_id = Some("key".into());
+        callers.push(key);
+        for origin in [ContextOrigin::MemberKey, ContextOrigin::Other, ContextOrigin::AdminToken] {
+            let mut actor = admin.clone();
+            actor.origin = origin;
+            callers.push(actor);
+        }
+        for actor in callers {
+            assert_eq!(execute(home.path(), model_tier_epoch::RESET_ACTION, json!({}), &actor), Err(TierRpcError::Permission));
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            assert_eq!(model_tier_epoch::reset_in_transaction(&mut conn, &actor), Err(CapError::Permission));
+            conn.execute_batch("COMMIT").unwrap();
+            assert_eq!(model_tier_epoch::read(&conn).unwrap(), before);
+        }
+        // The connection may still claim Admin after its live role is revoked.
+        conn.execute("UPDATE users SET role='employee' WHERE id=?1", [&admin.user_id]).unwrap();
+        assert_eq!(execute(home.path(), model_tier_epoch::RESET_ACTION, json!({}), &admin), Err(TierRpcError::Permission));
+    }
+
+    #[test]
+    fn reset_refuses_each_ai_session_marker_even_when_empty() {
+        let (_home, _db, admin, _manager, _member) = caps_home();
+        assert_eq!(reset_actor(&admin, |_| false), Ok(()));
+        for marker in RESET_AI_MARKERS {
+            // Presence, not value, is authoritative: an empty marker denies.
+            assert_eq!(reset_actor(&admin, |key| key == *marker), Err(TierRpcError::Permission), "{marker}");
+        }
+    }
+
+    #[test]
+    fn reset_audit_failure_rolls_back_even_if_caller_commits() {
+        use duduclaw_auth::model_tier_epoch;
+        let (home, _db, admin, _manager, _member) = caps_home();
+        let mut conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        let before = model_tier_epoch::read(&conn).unwrap();
+        conn.execute_batch("CREATE TRIGGER refuse_tier_reset_audit BEFORE INSERT ON auth_audit_log
+            WHEN NEW.action='model_tiers.authority.reset'
+            BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;
+            BEGIN IMMEDIATE;").unwrap();
+        assert!(model_tier_epoch::reset_in_transaction(&mut conn, &admin).is_err());
+        conn.execute_batch("COMMIT").unwrap();
+        assert_eq!(model_tier_epoch::read(&conn).unwrap(), before);
     }
 
 }

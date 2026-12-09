@@ -44,8 +44,8 @@ pub(super) fn read(home: &Path, agent_id: &str) -> Result<OwnerCaps, TierRefusal
 }
 
 /// Deliberately no fallback: this is authority, not merely a cache key.
-pub(super) fn epoch(home: &Path) -> Result<u64, TierRefusal> {
+pub(super) fn epoch(home: &Path) -> Result<duduclaw_auth::model_tier_epoch::AuthorityEpoch, TierRefusal> {
     let conn = crate::review_evidence::audience::readonly_db(&home.join("users.db"))
         .map_err(|_| TierRefusal::CapsUnreadable)?;
-    duduclaw_auth::model_tier_epoch::read(&conn).map_err(|_| TierRefusal::CapsUnreadable)
+    duduclaw_auth::model_tier_epoch::read(&conn).map_err(|_| TierRefusal::AuthorityRecoveryRequired)
 }

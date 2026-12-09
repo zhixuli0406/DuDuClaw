@@ -665,7 +665,7 @@ fn refuse_model_tiers_change(before: &toml::Table, after: &toml::Table) -> Resul
 /// then reserve users.db until publication so a cap cannot race level deletion.
 /// Persist an odd authority epoch before publishing; only a successful file
 /// publication and DB commit restore an even epoch. Failure/crash denies tier
-/// permits until an authorized retry completes, including after restart.
+/// permits until an administrator resets the authority, including after restart.
 pub(super) fn commit_model_tiers(
     home: &Path, expected_hash: &str, config: &crate::model_tier::ModelTierConfig,
     mut guard: impl FnMut() -> Result<(), String>,
@@ -675,6 +675,7 @@ pub(super) fn commit_model_tiers(
     let mut saved_hash = String::new();
     let mut refusal = None;
     let mut reservation = None;
+    let mut fence = None;
     let result = crate::google_identity::home_source::with_source_guard(home, |source| Ok(
         commit_rendered_inner_authorized(&path, expected_hash, |current| {
             let mut prepare = || -> Result<String, TierRpcError> {
@@ -693,7 +694,8 @@ pub(super) fn commit_model_tiers(
                 let conn = reserve_model_tier_caps(home)?;
                 super::model_tiers_rpc::check_caps(&conn, &actual)?;
                 guard().map_err(|_| TierRpcError::Permission)?;
-                duduclaw_auth::model_tier_epoch::begin_config(&conn).map_err(|_| TierRpcError::CapsUnreadable)?;
+                fence = Some(duduclaw_auth::model_tier_epoch::begin_config(&conn)
+                    .map_err(|_| TierRpcError::AuthorityRecoveryRequired)?);
                 conn.execute_batch("COMMIT; BEGIN IMMEDIATE").map_err(|_| TierRpcError::CapsUnreadable)?;
                 // A cap/actor writer may have committed between reservations.
                 // The durable odd epoch denies readers throughout this gap.
@@ -710,7 +712,8 @@ pub(super) fn commit_model_tiers(
     )).map_err(|_| TierRpcError::Store)?;
     if result.is_ok() {
         let conn = reservation.as_ref().ok_or(TierRpcError::CapsUnreadable)?;
-        duduclaw_auth::model_tier_epoch::finish_config(conn).map_err(|_| TierRpcError::CapsUnreadable)?;
+        duduclaw_auth::model_tier_epoch::finish_config(conn, fence.take().ok_or(TierRpcError::AuthorityRecoveryRequired)?)
+            .map_err(|_| TierRpcError::AuthorityRecoveryRequired)?;
         conn.execute_batch("COMMIT").map_err(|_| TierRpcError::CapsUnreadable)?;
     }
     // Errors roll back the reservation, leaving the already committed odd
