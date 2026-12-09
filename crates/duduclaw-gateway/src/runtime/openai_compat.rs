@@ -1307,8 +1307,10 @@ mod tests {
         let (sink, got) = crate::thinking::answer_stream::tests::rig(home.path());
         let mut context = tool_ctx("system", "org/model");
         context.home_dir = home.path().to_path_buf();
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            Some(&context.agent_id), &context.model, crate::model_tier::TierSite::Primary).unwrap();
         let result = crate::thinking::scope_turn(Some(Arc::new(sink)), async {
-            OpenAiCompatRuntime::new().execute_plain("hello", &context, "test-key", &base).await
+            OpenAiCompatRuntime::new().execute_plain("hello", &context, "test-key", &base, true, &tier_permit).await
         }).await;
         server.abort();
         let response = result.unwrap();
