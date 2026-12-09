@@ -361,6 +361,7 @@ fn action_allowed_full_table() {
         (GrantGroup::Schedules,  [true, true, true, true, true, false, true, false, false]),
         (GrantGroup::Automation, [true, true, true, true, true, false, false, false, false]),
         (GrantGroup::Skills,     [true, false, false, true, true, true, false, true, false]),
+        (GrantGroup::SkillsInstall, [true, true, false, false, false, false, false, false, true]),
         (GrantGroup::Cost,       [true, false, false, false, false, false, false, false, false]),
         (GrantGroup::EgressReview, [true, false, false, false, false, false, false, false, true]),
     ];
@@ -465,4 +466,18 @@ async fn display_autopilot_creator_access_preserves_unknown_and_legacy() {
     display.db = None;
     assert_eq!(display.display_creator_access_lost(Some("admin"), None), None);
     assert_eq!(display.display_creator_access_lost(None, None), Some(false));
+}
+
+#[tokio::test]
+async fn skills_install_not_implied_by_skills() {
+    let f = fixture().await;
+    f.db.set_dept_grants(&f.admin.user_id, &f.mgr_a.user_id, "sales", &[GrantGroup::Skills], true).unwrap();
+    let view = DeptGrantView::load(&f.h, &f.mgr_a).await;
+    assert!(!department_grant_allows(&view, "a1", GrantGroup::SkillsInstall, GrantAction::Create));
+    f.db.set_dept_grants(&f.admin.user_id, &f.mgr_a.user_id, "sales", &[GrantGroup::SkillsInstall], true).unwrap();
+    let view = DeptGrantView::load(&f.h, &f.mgr_a).await;
+    assert!(department_grant_allows(&view, "a1", GrantGroup::SkillsInstall, GrantAction::Create));
+    for target in ["b1", "main", "global", "department:sales", "missing"] {
+        assert!(!department_grant_allows(&view, target, GrantGroup::SkillsInstall, GrantAction::Create));
+    }
 }

@@ -450,14 +450,16 @@ impl MethodHandler {
         };
         let decider = format!("{}:{}", ctx.role, ctx.user_id);
         let decider_dept = self.user_department(&ctx.user_id).await;
+        let grants = crate::dept_grants::DeptGrantView::load(self, ctx).await;
         let outcome = match store
-            .decide(
+            .decide_with_skill_grant(
                 &id,
                 &decider,
                 &ctx.role.to_string(),
                 decider_dept.as_deref(),
                 approve,
                 &reason,
+                Some(&grants),
             )
             .await
         {
@@ -505,7 +507,8 @@ impl MethodHandler {
                     json!({ "status": "pending", "stage": "awaiting_admin" }),
                 )
             }
-            crate::install_requests::DecideOutcome::ReadyToExecute => {
+            crate::install_requests::DecideOutcome::ReadyToExecute
+            | crate::install_requests::DecideOutcome::ApprovedByManager => {
                 let req = match store.get(&id).await {
                     Ok(Some(r)) => r,
                     _ => {
@@ -515,6 +518,12 @@ impl MethodHandler {
                         );
                     }
                 };
+                if outcome == crate::install_requests::DecideOutcome::ApprovedByManager {
+                    crate::dept_grants::record_grant_use(self, ctx,
+                        req.payload.get("scope").and_then(Value::as_str).unwrap_or(""),
+                        crate::dept_grants::GrantGroup::SkillsInstall,
+                        crate::dept_grants::GrantAction::Decide, "install_requests.decide").await;
+                }
                 let exec = self.execute_approved_install(&req, &ctx.user_id).await;
                 let ok = exec.is_ok();
                 let _ = store
@@ -561,6 +570,7 @@ impl MethodHandler {
         req: &crate::install_requests::InstallRequest,
         decider: &str,
     ) -> Result<Value, String> {
+        req.recheck_manager_install(&self.home_dir, decider)?;
         // SR5 item 1: a Personal employee's install runs only for its owner's
         // request, audited as a config write (protected mode; fail closed).
         if let Some(employee) = super::skills_install_target::request_employee(req) {

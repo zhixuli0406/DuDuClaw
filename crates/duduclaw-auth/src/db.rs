@@ -2517,10 +2517,11 @@ pub fn restore_shared_bindings_in_transaction(
 fn migrate_department_grants(conn: &Connection) -> Result<(), String> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|e| format!("failed to migrate department grants: {e}"))?;
+    dept_grants_skills_install_v188(&tx)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS department_manager_grants (
             user_id TEXT NOT NULL, department TEXT NOT NULL,
-            grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','cost','egress_review')),
+            grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','skills_install','cost','egress_review')),
             granted_by TEXT NOT NULL, granted_at TEXT NOT NULL,
             PRIMARY KEY (user_id, department, grp));
          CREATE TABLE IF NOT EXISTS main_agent_users (
@@ -2554,4 +2555,61 @@ fn migrate_department_grants(conn: &Connection) -> Result<(), String> {
          END;",
     ).map_err(|e| format!("failed to migrate department grants: {e}"))?;
     tx.commit().map_err(|e| format!("failed to migrate department grants: {e}"))
+}
+
+/// Rebuild the legacy CHECK constraint atomically, retaining every grant and
+/// its provenance. Cleanup triggers belong to users and are recreated by the
+/// enclosing migration before commit. No new authority is backfilled.
+fn dept_grants_skills_install_v188(conn: &Connection) -> Result<(), String> {
+    let sql: Option<String> = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='department_manager_grants'",
+        [], |row| row.get(0),
+    ).optional().map_err(|e| format!("dept_grants_skills_install_v188: {e}"))?;
+    if sql.is_none_or(|sql| sql.contains("'skills_install'")) { return Ok(()); }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS department_grants_user_update;
+         DROP TRIGGER IF EXISTS department_grants_user_delete;
+         CREATE TABLE department_manager_grants_v188 (
+            user_id TEXT NOT NULL, department TEXT NOT NULL,
+            grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','skills_install','cost','egress_review')),
+            granted_by TEXT NOT NULL, granted_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, department, grp));
+         INSERT INTO department_manager_grants_v188 SELECT * FROM department_manager_grants;
+         DROP TABLE department_manager_grants;
+         ALTER TABLE department_manager_grants_v188 RENAME TO department_manager_grants;"
+    ).map_err(|e| format!("dept_grants_skills_install_v188: {e}"))
+}
+
+#[cfg(test)]
+mod skills_install_migration_tests {
+    use super::*;
+
+    #[test]
+    fn dept_grants_skills_install_v188_preserves_grants_and_cleanup() {
+        let (db, _path) = crate::test_support::test_db();
+        let manager = db.create_user("manager@example.test", "manager", "password-test", UserRole::Manager).unwrap();
+        let conn = db.conn();
+        conn.execute_batch(
+            "DROP TRIGGER department_grants_user_update;
+             DROP TRIGGER department_grants_user_delete;
+             DROP TABLE department_manager_grants;
+             CREATE TABLE department_manager_grants (
+                user_id TEXT NOT NULL, department TEXT NOT NULL,
+                grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','cost','egress_review')),
+                granted_by TEXT NOT NULL, granted_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, department, grp));"
+        ).unwrap();
+        conn.execute("INSERT INTO department_manager_grants VALUES (?1,'sales','skills','admin','original')", [&manager.id]).unwrap();
+        migrate_department_grants(&conn).unwrap();
+        migrate_department_grants(&conn).unwrap();
+        let row: (String, String, String) = conn.query_row(
+            "SELECT grp, granted_by, granted_at FROM department_manager_grants", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(row, ("skills".into(), "admin".into(), "original".into()));
+        conn.execute("INSERT INTO department_manager_grants VALUES (?1,'sales','skills_install','admin','new')", [&manager.id]).unwrap();
+        assert!(conn.execute("INSERT INTO department_manager_grants VALUES (?1,'sales','unknown','admin','new')", [&manager.id]).is_err());
+        conn.execute("UPDATE users SET role='employee' WHERE id=?1", [&manager.id]).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM department_manager_grants", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
 }

@@ -454,3 +454,16 @@ fn main_access_hash_is_stable_across_row_order_and_reopen() {
     assert_eq!(db.main_agent_users_display_with_hash().unwrap().1, before);
     assert_eq!(UserDb::new(path.path()).unwrap().main_agent_users_display_with_hash().unwrap().1, before);
 }
+
+#[test]
+fn skills_install_not_implied_by_skills() {
+    let (db, _path) = test_db();
+    let manager = user(&db, "installer", UserRole::Manager);
+    assert!(db.dept_grants_for_user(&manager).unwrap().is_empty());
+    db.set_dept_grants("admin", &manager, "sales", &[GrantGroup::Skills], true).unwrap();
+    assert_eq!(db.dept_grants_for_user(&manager).unwrap()[0].1, vec![GrantGroup::Skills]);
+    let groups = [GrantGroup::Skills, GrantGroup::SkillsInstall];
+    assert_eq!(db.set_dept_grants("admin", &manager, "sales", &groups, false).unwrap_err(), ACKNOWLEDGEMENT_REQUIRED);
+    db.set_dept_grants("admin", &manager, "sales", &groups, true).unwrap();
+    assert!(db.dept_grants_for_user(&manager).unwrap()[0].1.contains(&GrantGroup::SkillsInstall));
+}

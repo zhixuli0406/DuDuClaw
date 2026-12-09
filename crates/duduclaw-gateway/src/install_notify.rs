@@ -378,14 +378,16 @@ pub(crate) async fn apply_decision(
     };
     let decider = format!("{}:{}", user.role, user.id);
     let dept = user.department.as_deref();
+    let grants = crate::dept_grants::DeptGrantView::load_verified_approver(home_dir, &user.id);
     let outcome = match store
-        .decide(
+        .decide_with_skill_grant(
             request_id,
             &decider,
             &user.role.to_string(),
             dept,
             approve,
             "",
+            Some(&grants),
         )
         .await
     {
@@ -429,7 +431,7 @@ pub(crate) async fn apply_decision(
             );
             Ok("已同意（主管關卡），現在等管理員同意。".into())
         }
-        DecideOutcome::ReadyToExecute => {
+        DecideOutcome::ReadyToExecute | DecideOutcome::ApprovedByManager => {
             let req = match store.get(request_id).await {
                 Ok(Some(r)) => r,
                 _ => return Err("已同意，但讀取申請失敗，安裝未執行".into()),
@@ -442,6 +444,11 @@ pub(crate) async fn apply_decision(
                 user.display_name.clone(),
                 crate::decision_card::DecisionVerb::Approved,
             );
+            if outcome == DecideOutcome::ApprovedByManager {
+                db.record_dept_grant_use(&user.id,
+                    req.payload.get("scope").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    crate::dept_grants::GrantGroup::SkillsInstall, "decide", "install_requests.decide")?;
+            }
             match apply_install_request(home_dir, &req, Some(&db), &user.id).await {
                 Ok(_) => {
                     let _ = store.mark_executed(request_id, true, None).await;
@@ -608,6 +615,7 @@ pub async fn apply_install_request(
     decider: &str,
 ) -> Result<serde_json::Value, String> {
     use crate::handlers::skills_install_target as target;
+    req.recheck_manager_install(home_dir, decider)?;
     if let Some(employee) = target::request_employee(req) {
         target::authorize_requested_write(
             home_dir,

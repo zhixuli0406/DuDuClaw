@@ -34,18 +34,20 @@ pub enum GrantGroup {
     Schedules,
     Automation,
     Skills,
+    SkillsInstall,
     Cost,
     EgressReview,
 }
 
 impl GrantGroup {
-    pub const ALL: [Self; 5] = [Self::Schedules, Self::Automation, Self::Skills, Self::Cost, Self::EgressReview];
+    pub const ALL: [Self; 6] = [Self::Schedules, Self::Automation, Self::Skills, Self::SkillsInstall, Self::Cost, Self::EgressReview];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Schedules => "schedules",
             Self::Automation => "automation",
             Self::Skills => "skills",
+            Self::SkillsInstall => "skills_install",
             Self::Cost => "cost",
             Self::EgressReview => "egress_review",
         }
@@ -149,6 +151,7 @@ pub fn reach_sentence_zh(lines: &[ReachLine]) -> Option<String> {
             GrantGroup::Schedules => "排程",
             GrantGroup::Automation => "自動化規則",
             GrantGroup::Skills => "技能",
+            GrantGroup::SkillsInstall => "直接安裝技能",
             GrantGroup::Cost => "用量",
             GrantGroup::EgressReview => "對外傳送審核",
         }).collect();

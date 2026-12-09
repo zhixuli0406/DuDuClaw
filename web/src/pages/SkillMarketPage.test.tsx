@@ -306,3 +306,29 @@ it('submits a manager installation request for a department employee and never i
   await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('skills.install_request', { url: 'https://example.com/skill', scope: 'agnes', content: 'safe' }));
   expect(mockWsClient.call.mock.calls.some(c => c[0] === 'skills.install')).toBe(false);
 });
+
+it('installs directly only with an explicit skill installation grant', async () => {
+  vi.restoreAllMocks();
+  const user = userEvent.setup();
+  useAuthStore.setState({ user: { id: 'manager', role: 'manager' } as never, bindings: [],
+    deptGrants: [{ department: 'Sales', groups: ['skills_install'] }] });
+  setConfirmedCallableAgents(false);
+  mockWsClient.call.mockImplementation((method: string) => Promise.resolve(
+    method === 'users.dept_grants.mine' ? { grants: [], agents: [{ id: 'agnes', display_name: 'Agnes', groups: ['skills_install'] }], needs_sync: [] }
+    : method === 'skills.search' ? { skills: [{ name: 'Test skill', url: 'https://example.com/skill', tags: [] }], total_indexed: 1 }
+    : method === 'skills.vet' ? { passed: true, content: 'safe', vet_result: { score: 100, findings: [] } }
+    : method === 'skills.install_request' ? { stage: 'awaiting_admin' } : {}));
+  renderWithProviders(<SkillMarketPage />);
+  await user.click(screen.getByText('security'));
+  await user.click(await screen.findByRole('button', { name: 'Request installation' }));
+  const dialog = await screen.findByRole('dialog');
+  await user.click(within(dialog).getByRole('combobox'));
+  expect(screen.queryByRole('option', { name: 'Company-wide' })).not.toBeInTheDocument();
+  await user.click(await screen.findByRole('option', { name: 'Agent: Agnes' }));
+  await user.click(within(dialog).getByRole('button', { name: 'Run Security Scan' }));
+  const submit = within(dialog).getByRole('button', { name: 'Confirm Install' });
+  await waitFor(() => expect(submit).toBeEnabled());
+  await user.click(submit);
+  await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('skills.install', { url: 'https://example.com/skill', scope: 'agnes', content: 'safe' }));
+  expect(mockWsClient.call.mock.calls.some(c => c[0] === 'skills.install_request')).toBe(false);
+});
