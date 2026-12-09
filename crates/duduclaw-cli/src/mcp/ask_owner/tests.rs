@@ -75,8 +75,23 @@ pub(crate) async fn in_turn<F: Future>(home: &Path, agent: &str, turn: &str, tas
         resources: List::new(resources).unwrap(), policy_revision: 1, gateway_epoch: [4; 16],
         issued_at: 1, not_before: 1, expires_at: u64::MAX, nonce: [5; 32], jti: [6; 16],
     }, Arc::new(LiveAuthority));
+    let roots = Arc::new(ResourceRoots::default());
+    // Task-backed read tools need both a signed resource grant and the host
+    // service adapter; an allowlist and Admin scope alone do not list them.
+    let services = task.map(|_| {
+        let record = context.record();
+        let mut bindings = duduclaw_mcp_boundary::bindings::BindingStore::new(
+            rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        bindings.register_principal(&record.principal).unwrap();
+        bindings.create_employee(employee, &record.employee_binding).unwrap();
+        let resolver = Arc::new(duduclaw_gateway::isolation_resources::GatewayResourceResolver::new(
+            home.into(), employee, agent.into(), Arc::new(Mutex::new(bindings))).unwrap());
+        Arc::new(crate::mcp_isolation_resources::GatewayResourceToolService::new(
+            home.into(), agent.into(), roots.clone(), resolver, None))
+            as Arc<dyn crate::mcp_isolation::ResourceToolService>
+    });
     let call = Arc::new(IsolatedCall { home: home.into(), agent: agent.into(), context: context.clone(),
-        roots: Arc::new(ResourceRoots::default()), parser: None, services: None, worker: None,
+        roots, parser: None, services, worker: None,
         execution: None, forks: None, record_resolver: None });
     duduclaw_gateway::isolation_egress::scope(home, agent, &context, Some(Arc::new(Resolver(turn.into()))),
         ISOLATED_CALL.scope(call, future)).await.unwrap()
@@ -152,7 +167,8 @@ async fn pause_gate_does_not_apply_to_unknown_or_unlinked_turns() {
     let home = tempfile::tempdir().unwrap();
     let _server = serve(home.path(), "ask-no-turn").await;
     for turn in ["unknown-turn", "isolated-run-03030303030303030303030303030303"] {
-        in_turn(home.path(), "ask-no-turn", turn, None, async {
+        in_turn(home.path(), "ask-no-turn", turn, Some("plan:pause-gate"), async {
+            assert!(crate::mcp_isolation::tool_allowed("plan_get", &principal()));
             assert!(!round_paused(home.path(), "ask-no-turn").await);
             assert!(!allowed(home.path(), "ask-no-turn").await);
             assert!(!listed(home.path(), "ask-no-turn").await);
@@ -279,10 +295,14 @@ async fn removed_marker_still_blocks_tools_with_no_process_latch_or_gateway() {
     server.task.abort();
     while !server.task.is_finished() { tokio::task::yield_now().await; }
     in_turn(home.path(), &agent, "asked-turn", None, async {
-        with_dispatch_barrier(home.path(), &agent, "plan_get", async {
-            assert!(round_paused(home.path(), &agent).await);
-            assert!(!allowed(home.path(), &agent).await);
-            assert!(!listed(home.path(), &agent).await);
-        }).await.unwrap();
+        assert!(round_paused(home.path(), &agent).await);
+        assert!(!allowed(home.path(), &agent).await);
+        assert!(!listed(home.path(), &agent).await);
+        // The sticky pause now refuses admission before a reader lease exists.
+        let mut dispatched = false;
+        assert!(with_dispatch_barrier(home.path(), &agent, "plan_get", async {
+            dispatched = true;
+        }).await.is_err());
+        assert!(!dispatched);
     }).await;
 }
