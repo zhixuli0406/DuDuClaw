@@ -101,6 +101,9 @@ fn state<T>(home: &Path, change: impl FnOnce(&mut State) -> Result<T, Unreadable
     if value.definitions > 1 || (value.ready && (value.definitions != 1 || value.generation == 0)) {
         return Err(unreadable("invalid definition migration state"));
     }
+    // Readiness is valid only when the durable success audit belongs to this
+    // migration state. Older three-field states have no audit acknowledgement.
+    if value.ready && !value.success_audit_recorded { value.ready = false; }
     let before = (value.generation, value.definitions, value.ready, value.success_audit_recorded);
     let result = change(&mut value)?;
     if before != (value.generation, value.definitions, value.ready, value.success_audit_recorded) {
@@ -149,7 +152,7 @@ pub fn record_success_audit(home: &Path, generation: u64) -> Result<(), Unreadab
 }
 
 pub fn require_migration_ready(home: &Path) -> Result<(), Unreadable> {
-    state(home, |s| if s.ready { Ok(()) } else { Err(unreadable("company tools migration not ready")) })
+    state(home, |s| if s.ready && s.success_audit_recorded { Ok(()) } else { Err(unreadable("company tools migration not ready")) })
 }
 
 /// Caller holds the registry write lease. Only an explicit upgrade transaction
@@ -175,6 +178,7 @@ pub fn complete_migration(home: &Path) -> Result<(), Unreadable> {
     let _lease = write_lease(home)?;
     state(home, |s| {
         if s.generation == 0 { return Err(unreadable("registry not initialized")); }
+        if !s.success_audit_recorded { return Err(unreadable("success audit not recorded")); }
         s.definitions = 1;
         s.ready = true;
         Ok(())

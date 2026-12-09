@@ -49,6 +49,19 @@ fn registry_missing_reads_unreadable() {
 }
 
 #[test]
+fn migration_completion_requires_success_audit_and_legacy_state_is_unready() {
+    let home = tempfile::tempdir().unwrap();
+    authority::record_initialized(home.path()).unwrap();
+    assert!(authority::complete_migration(home.path()).is_err());
+    assert!(authority::require_migration_ready(home.path()).is_err());
+
+    let epoch_path = home.path().join(".company-tools-authority").join("epoch");
+    std::fs::write(&epoch_path, b"1:1:1").unwrap();
+    assert!(authority::require_migration_ready(home.path()).is_err());
+    assert_eq!(std::fs::read_to_string(&epoch_path).unwrap(), "1:1:0:0");
+}
+
+#[test]
 fn unknown_user_version_reads_unreadable() {
     let home = tempfile::tempdir().unwrap();
     store::initialize(home.path(), |_| Ok(())).unwrap();
