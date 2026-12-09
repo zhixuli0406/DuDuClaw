@@ -4370,7 +4370,7 @@ fn runtime_credentials_available(runtime_id: &str) -> bool {
 /// executor ≠ verifier invariant `check_frozen_spec_invariants` re-checks every
 /// round), and its runtime must be team-allowlisted and actually usable on
 /// this host.
-fn matrix_prior_for_role(home_dir: &Path, role: Role, frozen: &FrozenRole) -> Option<String> {
+pub(crate) fn matrix_prior_for_role(home_dir: &Path, role: Role, frozen: &FrozenRole) -> Option<String> {
     let path = duduclaw_core::role_model_matrix::matrix_path(home_dir);
     if !path.exists() {
         return None;

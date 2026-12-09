@@ -6,6 +6,8 @@ mod caps;
 pub mod config;
 pub mod gate;
 pub mod remote;
+pub mod save;
+pub use save::check_save;
 
 pub use config::{ModelTierConfig, TierConfigUnreadable, TierLevel};
 pub use gate::{evaluate, require, TierPermit, TierRefusal, TierSite};

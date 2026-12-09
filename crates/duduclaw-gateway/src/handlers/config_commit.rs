@@ -863,6 +863,24 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
                 return Ok(Err(e));
             }
         }
+        let tier_permit = if path.file_name().and_then(|n| n.to_str()) == Some("agent.toml") {
+            let Some((home, agent)) = path.parent().and_then(|dir|
+                Some((dir.parent()?.parent()?, dir.file_name()?.to_str()?))) else {
+                return Ok(Err(crate::model_tier::save::SaveRefusal {
+                    field: "agent.toml".into(), refusal: crate::model_tier::TierRefusal::CapsUnreadable,
+                }.encode()));
+            };
+            match crate::model_tier::save::check_text(home, agent, &current, &new_content) {
+                Ok(permit) => Some(permit),
+                Err(error) => return Ok(Err(error.encode())),
+            }
+        } else if path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            let Some(home) = path.parent() else { return Ok(Err("config.toml has no parent".into())); };
+            match crate::model_tier::save::check_global_text(home, &current, &new_content) {
+                Ok(permit) => Some(permit),
+                Err(error) => return Ok(Err(error.encode())),
+            }
+        } else { None };
         let write = || {
             let _standing_lease = crate::approval::standing_send::lifecycle::file_change(path, &current, &new_content)?;
             fence_isolation_policy_path(path).map_err(|e| e.to_string())?;
@@ -872,6 +890,7 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
                     if let Some(hook) = hook.borrow_mut().take() { hook(); }
                 });
             }
+            if let Some(permit) = &tier_permit { permit.revalidate().map_err(|error| error.encode())?; }
             if let Some(g) = source {
                 if let Some(observer)=observer {
                     crate::google_identity::home_source::commit_unrelated_config_observed(g,&current,&new_content,observer).map_err(|e|e.to_string())

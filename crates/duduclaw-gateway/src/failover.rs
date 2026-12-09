@@ -517,7 +517,7 @@ impl FailoverManager {
 ///
 /// [`RuntimeSpec::fallback_models`]: duduclaw_core::runtime_catalog::RuntimeSpec::fallback_models
 /// [`runtime_catalog::runtime_for_model`]: duduclaw_core::runtime_catalog::runtime_for_model
-fn resolve_fallback_model(
+pub(crate) fn resolve_fallback_model(
     to: &RuntimeType,
     current_model: &str,
     model_fallbacks: &[String],

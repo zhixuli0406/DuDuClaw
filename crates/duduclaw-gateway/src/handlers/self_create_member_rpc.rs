@@ -15,6 +15,7 @@ pub(super) fn owns(method: &str) -> bool {
 }
 
 fn refusal(code: &str) -> WsFrame {
+    if crate::model_tier::save::SaveRefusal::decode(code).is_some() { return WsFrame::error_response("", code); }
     let code = match code {
         "self_create_confirm_required" => "self_create_confirm_required",
         "self_create_delete_pending" => "self_create_delete_pending",

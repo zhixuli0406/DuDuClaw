@@ -319,6 +319,14 @@ fn commit_locked_inner(
         {
             return Ok(Locked::Err(CommitError::Refused(e)));
         }
+        // Covers structured updates, advanced KV, raw edits, AI proposals,
+        // history restores and the out-of-process MCP writer under the same lock.
+        let tier_permit = if c.key == FileKey::AgentToml {
+            match crate::model_tier::save::check_text(c.home, c.agent_id, &current, &new) {
+                Ok(permit) => Some(permit),
+                Err(error) => return Ok(Locked::Err(CommitError::Refused(error.encode()))),
+            }
+        } else { None };
         if c.key == FileKey::AgentToml {
             let table = match new.parse::<toml::Table>() {
                 Ok(table) => table,
@@ -371,6 +379,11 @@ fn commit_locked_inner(
             if let Some(recheck) = before_replace {
                 if let Err(e) = recheck() {
                     return Ok(Locked::Err(CommitError::Refused(e)));
+                }
+            }
+            if let Some(permit) = &tier_permit {
+                if let Err(error) = permit.revalidate() {
+                    return Ok(Locked::Err(CommitError::Refused(error.encode())));
                 }
             }
             if let Some(publish) = transactional_publication {

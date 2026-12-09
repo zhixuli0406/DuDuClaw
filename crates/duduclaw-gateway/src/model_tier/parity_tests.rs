@@ -290,7 +290,7 @@ fn closing(tokens: &[String], start: usize, open: &str, close: &str) -> usize {
     }
     panic!("unbalanced source item at {start}")
 }
-fn production_tokens(source: &str) -> Vec<String> {
+pub(super) fn production_tokens(source: &str) -> Vec<String> {
     let all = tokens(source);
     let mut result = Vec::new();
     let mut i = 0;
@@ -313,7 +313,7 @@ fn production_tokens(source: &str) -> Vec<String> {
     }
     result
 }
-fn functions(tokens: &[String]) -> Vec<(String, &[String])> {
+pub(super) fn functions(tokens: &[String]) -> Vec<(String, &[String])> {
     let mut result = Vec::new();
     for i in 0..tokens.len().saturating_sub(1) {
         if tokens[i] != "fn" || tokens[i + 1] == "(" { continue; }
@@ -331,7 +331,7 @@ fn functions(tokens: &[String]) -> Vec<(String, &[String])> {
     }
     result
 }
-fn sequence(tokens: &[String], wanted: &[&str]) -> bool {
+pub(super) fn sequence(tokens: &[String], wanted: &[&str]) -> bool {
     tokens.windows(wanted.len()).any(|part| part.iter().map(String::as_str).eq(wanted.iter().copied()))
 }
 fn guarded(body: &[String]) -> bool { sequence(body, &["model_tier", ":", ":", "require", "("]) }
