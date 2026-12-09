@@ -29,37 +29,6 @@ pub(crate) struct MemberPresence {
     pub last_inbound_at: String,
 }
 
-pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 1 { return Ok(()); }
-    if version != 0 { return Err(rusqlite::Error::InvalidQuery); }
-    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 1 { return Ok(()); }
-    if version != 0 { return Err(rusqlite::Error::InvalidQuery); }
-    let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))?;
-    if tables != 0 { return Err(rusqlite::Error::InvalidQuery); }
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS member_threads (
-        id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, agent_id TEXT NOT NULL,
-        anchor_session TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
-        UNIQUE(user_id, agent_id));
-        CREATE TABLE IF NOT EXISTS member_thread_links (
-        session_id TEXT PRIMARY KEY NOT NULL,
-        thread_id TEXT NOT NULL REFERENCES member_threads(id) ON DELETE CASCADE,
-        channel TEXT NOT NULL, since TEXT NOT NULL, linked_at TEXT NOT NULL,
-        last_verified_at TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS member_thread_links_thread ON member_thread_links(thread_id);
-        CREATE TABLE IF NOT EXISTS member_presence (
-        user_id TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
-        surface TEXT NOT NULL, last_inbound_at TEXT NOT NULL,
-        PRIMARY KEY(user_id, agent_id, session_id));
-        CREATE TABLE IF NOT EXISTS member_thread_migrations (name TEXT PRIMARY KEY NOT NULL);
-        INSERT OR IGNORE INTO member_thread_migrations(name) VALUES ('m188_member_threads_v1');
-        PRAGMA user_version=1;")?;
-    tx.commit()
-}
-
 pub(super) fn thread(conn: &Connection, user: &str, agent: &str) -> rusqlite::Result<Option<MemberThread>> {
     conn.query_row("SELECT id,user_id,agent_id,anchor_session,created_at FROM member_threads
         WHERE user_id=?1 AND agent_id=?2", params![user, agent], |r| Ok(MemberThread {
@@ -99,22 +68,18 @@ pub(super) fn inbound(conn: &Connection, user: &str, agent: &str, session: &str,
     Ok(())
 }
 
-/// This store is separate from the native-resume ledger in run/native/threads.db.
-/// Readers never create or migrate a missing/unknown store.
-pub(super) fn open(home: &std::path::Path, create: bool) -> Result<Option<Connection>, String> {
-    use duduclaw_core::private_sqlite::{self, Access};
-    let Some(conn) = private_sqlite::open(home, "threads.db",
-        if create { Access::Create } else { Access::ReadWrite }).map_err(|e| e.to_string())?
-        else { return Ok(None); };
-    conn.busy_timeout(std::time::Duration::from_secs(3)).map_err(|e| e.to_string())?;
-    conn.execute_batch("PRAGMA foreign_keys=ON;").map_err(|e| e.to_string())?;
-    if create { migrate(&conn).map_err(|e| e.to_string())?; }
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if version != 1 { return Err("unsupported member thread schema".into()); }
-    let migrations: Vec<String> = conn.prepare("SELECT name FROM member_thread_migrations")
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect()).map_err(|e| e.to_string())?;
-    if migrations != ["m188_member_threads_v1"] { return Err("unsupported member thread migration".into()); }
-    Ok(Some(conn))
+/// Use the initialized session pool so metadata shares its WAL, writer gate,
+/// busy timeout and transaction with the sessions it describes.
+/// Schema changes belong exclusively to SessionManager initialization.
+pub(super) async fn open(sessions: &crate::session::SessionManager)
+    -> Result<tokio::sync::MutexGuard<'_, Connection>, String> {
+    let conn = sessions.acquire().await;
+    let migrated: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_migrations WHERE name='m188_member_threads_v1')",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !migrated { return Err("unsupported member thread migration".into()); }
+    Ok(conn)
 }
 
 pub(super) fn presence(conn: &Connection, user: &str, agent: &str) -> rusqlite::Result<Vec<MemberPresence>> {

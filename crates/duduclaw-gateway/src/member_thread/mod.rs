@@ -38,10 +38,10 @@ fn reader(home: &Path, user: &UserContext) -> Result<link::Authority, String> {
     link::Authority::load(home, &user.user_id)
 }
 
-fn ensure_thread(conn: &Connection, sessions: &Connection, user: &str, agent: &str,
+fn ensure_thread(conn: &Connection, user: &str, agent: &str,
     now: &str) -> Result<MemberThread, String> {
     if !duduclaw_core::is_valid_agent_id(agent) { return Err("invalid employee".into()); }
-    crate::isolation_label_stores::check_label_writable_at(sessions, agent)?;
+    crate::isolation_label_stores::check_label_writable_at(conn, agent)?;
     let thread = match store::thread(conn, user, agent).map_err(|e| e.to_string())? {
         Some(thread) => thread,
         None => {
@@ -56,9 +56,9 @@ fn ensure_thread(conn: &Connection, sessions: &Connection, user: &str, agent: &s
     };
     // Never stamp an existing row: a colliding id with unknown/foreign origin
     // must fail rather than be claimed by the thread owner.
-    crate::session_origin::store::insert_or_stamp(sessions, &thread.anchor_session, agent,
+    crate::session_origin::store::insert_or_stamp(conn, &thread.anchor_session, agent,
         &SessionOrigin::webchat_user(user), false, now).map_err(|e| e.to_string())?;
-    if !link::anchor_owned(sessions, &thread)? { return Err("thread anchor unavailable".into()); }
+    if !link::anchor_owned(conn, &thread)? { return Err("thread anchor unavailable".into()); }
     Ok(thread)
 }
 
@@ -67,16 +67,11 @@ fn ensure_thread(conn: &Connection, sessions: &Connection, user: &str, agent: &s
 pub(crate) async fn open(home: &Path, sessions: &SessionManager, user: &UserContext,
     agent: &str) -> Result<MemberThread, String> {
     let authority = reader(home, user)?;
-    let mut sessions = sessions.acquire().await;
-    let mut conn = store::open(home, true)?.ok_or("member thread store unavailable")?;
+    let mut conn = store::open(sessions).await?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-    let session_tx = sessions.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-    let thread = ensure_thread(&tx, &session_tx, &user.user_id, agent, &chrono::Utc::now().to_rfc3339())?;
+    let thread = ensure_thread(&tx, &user.user_id, agent, &chrono::Utc::now().to_rfc3339())?;
     authority.recheck(home)?;
-    // A failed metadata commit may leave an empty owned anchor, never a link
-    // pointing to an uncommitted session. A retry still has one canonical thread.
-    session_tx.commit().map_err(|e| e.to_string())?;
+    // Anchor and member metadata commit atomically in sessions.db.
     tx.commit().map_err(|e| e.to_string())?;
     Ok(thread)
 }
@@ -97,31 +92,28 @@ pub(crate) async fn record_turn(home: &Path, sessions: &SessionManager, session:
 async fn record_inbound(home: &Path, sessions: &SessionManager, session: &str, agent: &str,
     sender: &str, message: i64, generation: &str, web_user: Option<&str>) -> Result<(), String> {
     if !configured(home) { return Ok(()); }
-    let mut sessions = sessions.acquire().await;
-    let Some(at) = link::inbound_at(&sessions, session, agent, message, generation)? else { return Ok(()); };
+    let mut conn = store::open(sessions).await?;
+    let Some(at) = link::inbound_at(&conn, session, agent, message, generation)? else { return Ok(()); };
     chrono::DateTime::parse_from_rfc3339(&at).map_err(|_| "invalid inbound timestamp")?;
-    let origin = link::origin(&sessions, session, agent)?;
+    let origin = link::origin(&conn, session, agent)?;
     let channel = session.split_once(':').map(|(channel, _)| channel).unwrap_or("");
     let authority = if channel == "webchat" {
         let Some(user) = web_user else { return Ok(()); };
-        if !link::web_owned(&sessions, session, agent, user)? { return Ok(()); }
+        if !link::web_owned(&conn, session, agent, user)? { return Ok(()); }
         Some(link::Authority::load(home, user)?)
     } else if link::is_channel(&origin) {
         link::Authority::sender(home, channel, sender)?
     } else { return Ok(()); };
-    let mut conn = store::open(home, true)?.ok_or("member thread store unavailable")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-    let session_tx = sessions.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
     // Fence /new, archive and replacement between the initial observation and
     // taking the session write reservation.
-    if link::inbound_at(&session_tx, session, agent, message, generation)?.as_deref() != Some(at.as_str()) {
+    if link::inbound_at(&tx, session, agent, message, generation)?.as_deref() != Some(at.as_str()) {
         return Err("inbound session changed".into());
     }
-    crate::isolation_label_stores::check_label_writable_at(&session_tx, agent)?;
+    crate::isolation_label_stores::check_label_writable_at(&tx, agent)?;
     if channel == "webchat" {
         let authority = authority.ok_or("webchat authority unavailable")?;
-        if !link::web_owned(&session_tx, session, agent, &authority.user.user_id)? {
+        if !link::web_owned(&tx, session, agent, &authority.user.user_id)? {
             return Err("webchat ownership changed".into());
         }
         // Ordinary #conv sessions get presence only, never a thread link.
@@ -129,11 +121,11 @@ async fn record_inbound(home: &Path, sessions: &SessionManager, session: &str, a
             .map_err(|e| e.to_string())?;
         authority.recheck(home)?;
     } else {
-        let current_origin = link::origin(&session_tx, session, agent)?;
+        let current_origin = link::origin(&tx, session, agent)?;
         let class = authority.as_ref().map(|a| a.classify(session, current_origin.as_ref()));
         if let (Some(authority), Some(Class::OwnChannel { channel, since })) = (authority, class) {
             let now = chrono::Utc::now().to_rfc3339();
-            let thread = ensure_thread(&tx, &session_tx, &authority.user.user_id, agent, &now)?;
+            let thread = ensure_thread(&tx, &authority.user.user_id, agent, &now)?;
             // Reassignment or re-verification starts a fresh link/cutoff and
             // removes presence belonging to the previous binding.
             let previous = store::links(&tx, &thread.id).map_err(|e| e.to_string())?
@@ -151,7 +143,6 @@ async fn record_inbound(home: &Path, sessions: &SessionManager, session: &str, a
             store::unlink(&tx, session).map_err(|e| e.to_string())?;
         }
     }
-    session_tx.commit().map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -168,11 +159,10 @@ pub(crate) struct ThreadSnapshot {
 pub(crate) async fn read(home: &Path, sessions: &SessionManager, user: &UserContext,
     agent: &str) -> Result<Option<ThreadSnapshot>, String> {
     let authority = reader(home, user)?;
-    let sessions = sessions.acquire().await;
-    let Some(mut conn) = store::open(home, false)? else { return Ok(None); };
+    let mut conn = store::open(sessions).await?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let Some(thread) = store::thread(&tx, &user.user_id, agent).map_err(|e| e.to_string())? else { return Ok(None); };
-    if !link::anchor_owned(&sessions, &thread)? {
+    if !link::anchor_owned(&tx, &thread)? {
         for entry in store::links(&tx, &thread.id).map_err(|e| e.to_string())? {
             store::unlink(&tx, &entry.session_id).map_err(|e| e.to_string())?;
         }
@@ -182,7 +172,7 @@ pub(crate) async fn read(home: &Path, sessions: &SessionManager, user: &UserCont
     }
     let mut links = Vec::new();
     for mut entry in store::links(&tx, &thread.id).map_err(|e| e.to_string())? {
-        if link::valid(&sessions, &authority, &thread, &entry)? {
+        if link::valid(&tx, &authority, &thread, &entry)? {
             entry.last_verified_at = chrono::Utc::now().to_rfc3339();
             tx.execute("UPDATE member_thread_links SET last_verified_at=?2 WHERE session_id=?1",
                 params![entry.session_id, entry.last_verified_at]).map_err(|e| e.to_string())?;
@@ -201,8 +191,7 @@ pub(crate) async fn read(home: &Path, sessions: &SessionManager, user: &UserCont
 pub(crate) async fn presence(home: &Path, sessions: &SessionManager, user: &UserContext,
     agent: &str) -> Result<Vec<MemberPresence>, String> {
     let authority = reader(home, user)?;
-    let sessions = sessions.acquire().await;
-    let Some(mut conn) = store::open(home, false)? else { return Ok(Vec::new()); };
+    let mut conn = store::open(sessions).await?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let thread = store::thread(&tx, &user.user_id, agent).map_err(|e| e.to_string())?;
     let links = thread.as_ref().map(|t| store::links(&tx, &t.id)).transpose()
@@ -210,10 +199,10 @@ pub(crate) async fn presence(home: &Path, sessions: &SessionManager, user: &User
     let mut valid = Vec::new();
     for entry in store::presence(&tx, &user.user_id, agent).map_err(|e| e.to_string())? {
         let allowed = if entry.surface == "webchat" {
-            link::web_owned(&sessions, &entry.session_id, agent, &user.user_id)?
+            link::web_owned(&tx, &entry.session_id, agent, &user.user_id)?
         } else if let Some(thread) = &thread {
             match links.iter().find(|l| l.session_id == entry.session_id && l.channel == entry.surface) {
-                Some(l) => link::valid(&sessions, &authority, thread, l)?,
+                Some(l) => link::valid(&tx, &authority, thread, l)?,
                 None => false,
             }
         } else { false };
@@ -233,7 +222,7 @@ pub(crate) async fn presence(home: &Path, sessions: &SessionManager, user: &User
 /// Transient users.db failures abort the pass; reads still fail closed.
 pub(crate) async fn sweep(home: &Path, sessions: &SessionManager) -> Result<(), String> {
     let pairs: Vec<(String, String)> = {
-        let Some(conn) = store::open(home, false)? else { return Ok(()); };
+        let conn = store::open(sessions).await?;
         if !configured(home) {
             conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM member_thread_links;
                 DELETE FROM member_presence; COMMIT;").map_err(|e| e.to_string())?;
@@ -253,7 +242,7 @@ pub(crate) async fn sweep(home: &Path, sessions: &SessionManager) -> Result<(), 
                 failed |= presence(home, sessions, &user, &agent).await.is_err();
             }
             _ => {
-                let Some(mut conn) = store::open(home, false)? else { return Ok(()); };
+                let mut conn = store::open(sessions).await?;
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
                 tx.execute("DELETE FROM member_thread_links WHERE thread_id IN
                     (SELECT id FROM member_threads WHERE user_id=?1 AND agent_id=?2)", params![id, agent])

@@ -45,9 +45,9 @@ impl Fixture {
         read(self.home.path(), &self.sessions, &self.user, "sales").await.unwrap()
     }
 
-    fn link_count(&self) -> i64 {
-        store::open(self.home.path(), false).unwrap().map_or(0, |conn|
-            conn.query_row("SELECT count(*) FROM member_thread_links", [], |r| r.get(0)).unwrap())
+    async fn link_count(&self) -> i64 {
+        let conn = store::open(&self.sessions).await.unwrap();
+        conn.query_row("SELECT count(*) FROM member_thread_links", [], |r| r.get(0)).unwrap()
     }
 }
 
@@ -65,11 +65,11 @@ async fn link_created_only_for_own_channel() {
     assert_eq!(first.thread, f.read().await.unwrap().thread);
     assert!(read(f.home.path(), &f.sessions, &f.other, "sales").await.unwrap().is_none());
     f.inbound("telegram:1234#agent:sales", "123").await;
-    assert_eq!(f.link_count(), 1);
+    assert_eq!(f.link_count().await, 1);
     let forged = "telegram:123#agent:support";
     let (id, generation) = f.message(forged, "support", &SessionOrigin::unknown(), "user").await;
     record_inbound(f.home.path(), &f.sessions, forged, "support", "123", id, &generation, None).await.unwrap();
-    assert_eq!(f.link_count(), 1);
+    assert_eq!(f.link_count().await, 1);
 }
 
 #[tokio::test]
@@ -86,7 +86,7 @@ async fn group_session_never_linked() {
         }
         f.inbound(session, sender).await;
     }
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
     assert!(f.read().await.is_none());
 }
 
@@ -95,10 +95,10 @@ async fn unbound_sender_not_linked() {
     let f = Fixture::new().await;
     // A matching session name is insufficient; the actual sender must be bound.
     f.inbound(SID, "999").await;
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
     f.users.bind_channel_identity(&f.user.user_id, "line", "U123", false).unwrap();
     f.inbound("line:U123#agent:sales", "U123").await;
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
 }
 
 #[tokio::test]
@@ -107,7 +107,7 @@ async fn rebinding_invalidates_link() {
     f.inbound(SID, "123").await;
     f.users.unbind_channel_identity("telegram", "123").unwrap();
     assert!(f.read().await.unwrap().links.is_empty());
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
     assert!(presence(f.home.path(), &f.sessions, &f.user, "sales").await.unwrap().is_empty());
     f.users.bind_channel_identity(&f.other.user_id, "telegram", "123", true).unwrap();
     f.inbound(SID, "123").await;
@@ -119,7 +119,7 @@ async fn rebinding_invalidates_link() {
     f.users.unbind_channel_identity("telegram", "123").unwrap();
     f.users.bind_channel_identity(&f.other.user_id, "telegram", "123", true).unwrap();
     sweep(f.home.path(), &f.sessions).await.unwrap();
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
 }
 
 #[tokio::test]
@@ -129,7 +129,7 @@ async fn users_db_error_skips_link() {
     let conn = Connection::open(f.home.path().join("users.db")).unwrap();
     conn.execute_batch("DROP TABLE verified_googlechat_dms;").unwrap();
     assert!(record_inbound(f.home.path(), &f.sessions, SID, "sales", "123", id, &generation, None).await.is_err());
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
     assert!(read(f.home.path(), &f.sessions, &f.user, "sales").await.is_err());
     assert!(presence(f.home.path(), &f.sessions, &f.user, "sales").await.is_err());
 }
@@ -172,7 +172,7 @@ async fn presence_updates_on_inbound_only() {
         record_turn(f.home.path(), &f.sessions, &web, "sales", &f.user.user_id, id, Some(&generation))).await;
     assert_eq!(presence(f.home.path(), &f.sessions, &f.user, "sales").await.unwrap().len(), 2);
     assert_eq!(f.read().await.unwrap().links.len(), 1);
-    assert_eq!(f.link_count(), 1);
+    assert_eq!(f.link_count().await, 1);
     // Replaying the same accepted message never changes its timestamp.
     let before = presence(f.home.path(), &f.sessions, &f.user, "sales").await.unwrap();
     record_inbound(f.home.path(), &f.sessions, &web, "sales", "ignored", id, &generation, Some(&f.user.user_id)).await.unwrap();
@@ -200,22 +200,81 @@ async fn settings_default_on_and_fail_closed() {
     std::fs::write(&config, "[people]\nmember_threads=false").unwrap();
     assert!(read(f.home.path(), &f.sessions, &f.user, "sales").await.is_err());
     sweep(f.home.path(), &f.sessions).await.unwrap();
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
 }
 
 #[tokio::test]
-async fn schema_is_idempotent_and_unknown_versions_deny() {
+async fn member_threads_migration_idempotent_in_sessions_db() {
     let f = Fixture::new().await;
     f.inbound(SID, "123").await;
-    let thread = f.read().await.unwrap().thread;
-    let conn = store::open(f.home.path(), true).unwrap().unwrap();
-    store::migrate(&conn).unwrap();
-    assert_eq!(thread, f.read().await.unwrap().thread);
-    conn.pragma_update(None, "user_version", 2).unwrap();
-    assert!(store::open(f.home.path(), false).is_err());
-    assert!(store::open(f.home.path(), true).is_err());
-    assert!(f.home.path().join("threads.db").is_file());
-    assert!(!f.home.path().join("run/native/threads.db").exists());
+    let before = f.read().await.unwrap();
+    let before_presence = presence(f.home.path(), &f.sessions, &f.user, "sales").await.unwrap();
+    let conn = f.sessions.acquire().await;
+    // Preserve unrelated schema versions and legacy session/message data.
+    conn.pragma_update(None, "user_version", 42).unwrap();
+    let before_messages: Vec<(i64, String)> = conn.prepare(
+        "SELECT id,content FROM session_messages WHERE session_id=?1 ORDER BY id",
+    ).unwrap().query_map([SID], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        .collect::<rusqlite::Result<_>>().unwrap();
+    let before_tables: Vec<(String, i64, String)> = conn.prepare(
+        "SELECT name,rootpage,sql FROM sqlite_master WHERE type='table' ORDER BY name",
+    ).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        .collect::<rusqlite::Result<_>>().unwrap();
+    drop(conn);
+    for _ in 0..2 {
+        let reopened = SessionManager::new(&f.home.path().join("sessions.db")).unwrap();
+        let conn = store::open(&reopened).await.unwrap();
+        assert_eq!(store::thread(&conn, &f.user.user_id, "sales").unwrap(), Some(before.thread.clone()));
+        assert_eq!(store::presence(&conn, &f.user.user_id, "sales").unwrap(), before_presence);
+        let links = store::links(&conn, &before.thread.id).unwrap();
+        assert_eq!(links, before.links);
+        let messages: Vec<(i64, String)> = conn.prepare(
+            "SELECT id,content FROM session_messages WHERE session_id=?1 ORDER BY id",
+        ).unwrap().query_map([SID], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(messages, before_messages);
+        let tables: Vec<(String, i64, String)> = conn.prepare(
+            "SELECT name,rootpage,sql FROM sqlite_master WHERE type='table' ORDER BY name",
+        ).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(tables, before_tables);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
+        assert_eq!(conn.query_row(
+            "SELECT count(*) FROM session_migrations WHERE name='m188_member_threads_v1'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn missing_member_threads_migration_denies() {
+    let f = Fixture::new().await;
+    f.inbound(SID, "123").await;
+    f.sessions.acquire().await.execute(
+        "DELETE FROM session_migrations WHERE name='m188_member_threads_v1'", [],
+    ).unwrap();
+    assert!(store::open(&f.sessions).await.is_err());
+    assert!(read(f.home.path(), &f.sessions, &f.user, "sales").await.is_err());
+    assert!(open(f.home.path(), &f.sessions, &f.user, "sales").await.is_err());
+}
+
+#[tokio::test]
+async fn member_threads_never_create_threads_db() {
+    let f = Fixture::new().await;
+    assert!(f.read().await.is_none());
+    assert!(presence(f.home.path(), &f.sessions, &f.user, "sales").await.unwrap().is_empty());
+    open(f.home.path(), &f.sessions, &f.user, "sales").await.unwrap();
+    f.inbound(SID, "123").await;
+    assert_eq!(f.read().await.unwrap().links.len(), 1);
+    assert_eq!(presence(f.home.path(), &f.sessions, &f.user, "sales").await.unwrap().len(), 1);
+    sweep(f.home.path(), &f.sessions).await.unwrap();
+    std::fs::write(f.home.path().join("config.toml"), "[people]\nmember_threads=false").unwrap();
+    sweep(f.home.path(), &f.sessions).await.unwrap();
+    assert_eq!(f.link_count().await, 0);
+    assert!(f.home.path().join("sessions.db").is_file());
+    for relative in ["threads.db", "threads.db-wal", "threads.db-shm", "run/native/threads.db"] {
+        assert!(!f.home.path().join(relative).exists(), "unexpected {relative}");
+    }
 }
 
 #[tokio::test]
@@ -230,7 +289,7 @@ async fn member_keys_and_suspended_members_cannot_read() {
     conn.execute("UPDATE users SET status='suspended' WHERE id=?1", [&f.user.user_id]).unwrap();
     assert!(read(f.home.path(), &f.sessions, &f.user, "sales").await.is_err());
     sweep(f.home.path(), &f.sessions).await.unwrap();
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
 }
 
 #[tokio::test]
@@ -239,20 +298,20 @@ async fn googlechat_requires_verified_dm_and_current_sender() {
     let sid = "googlechat:spaces/DM123#agent:sales";
     f.users.bind_channel_identity(&f.user.user_id, "googlechat", "users/123", true).unwrap();
     f.inbound(sid, "users/123").await;
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
     f.users.record_googlechat_dm("bot", "spaces/DM123", "users/123").unwrap();
     f.inbound(sid, "users/123").await;
-    assert_eq!(f.link_count(), 1);
+    assert_eq!(f.link_count().await, 1);
     assert_eq!(f.read().await.unwrap().links[0].channel, "googlechat");
     f.users.unbind_channel_identity("googlechat", "users/123").unwrap();
     sweep(f.home.path(), &f.sessions).await.unwrap();
-    assert_eq!(f.link_count(), 0);
+    assert_eq!(f.link_count().await, 0);
 }
 
-#[test]
-fn presence_preserves_microseconds_and_ignores_older_events() {
-    let conn = Connection::open_in_memory().unwrap();
-    store::migrate(&conn).unwrap();
+#[tokio::test]
+async fn presence_preserves_microseconds_and_ignores_older_events() {
+    let f = Fixture::new().await;
+    let conn = store::open(&f.sessions).await.unwrap();
     let first = "2026-12-01T00:00:00.000001+00:00";
     let second = "2026-12-01T00:00:00.000002+00:00";
     store::inbound(&conn, "member", "sales", SID, "telegram", first).unwrap();
