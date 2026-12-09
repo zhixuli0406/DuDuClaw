@@ -1,6 +1,6 @@
 //! Bounded control traffic and a replaceable latest-progress slot.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::VecDeque;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -11,6 +11,7 @@ const TERMINAL_CAPACITY: usize = 64;
 struct QueuedFrame {
     frame: Outbound,
     owner: Option<Arc<AtomicU64>>,
+    turn: Option<(String, String)>,
     sequence: u64,
     // Keep staged frames charged to their lane until selected for writing.
     _permit: Option<OwnedSemaphorePermit>,
@@ -101,7 +102,8 @@ impl OutboundSender {
             // Assign order after capacity is acquired. Production sends from
             // one turn are awaited sequentially, including its cloned sinks.
             let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-            slot.send(QueuedFrame { frame, owner, sequence, _permit: permit });
+            let turn = owner.as_ref().and_then(|_| frame_turn(&frame));
+            slot.send(QueuedFrame { frame, owner, turn, sequence, _permit: permit });
             Ok(())
         };
         if let Some(deadline) = deadline {
@@ -117,7 +119,8 @@ impl OutboundSender {
         let permit = self.control_slots.clone().try_acquire_owned().map_err(|_| ())?;
         let slot = self.control.try_reserve().map_err(|_| ())?;
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        slot.send(QueuedFrame { frame, owner: Some(owner), sequence, _permit: Some(permit) });
+        let turn = frame_turn(&frame);
+        slot.send(QueuedFrame { frame, owner: Some(owner), turn, sequence, _permit: Some(permit) });
         Ok(())
     }
 
@@ -139,7 +142,16 @@ impl OutboundSender {
     }
 }
 
+fn frame_turn(frame: &Outbound) -> Option<(String, String)> {
+    let Message::Text(text) = &frame.message else { return None; };
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    Some((value["session_id"].as_str()?.into(), value["msg_id"].as_str()?.into()))
+}
+
 fn same_owner(left: &QueuedFrame, right: &QueuedFrame) -> bool {
+    // Terminal fan-out reconstructs TurnSink for each subscription. Pointer
+    // identity alone would let that final answer overtake its streamed prefix.
+    if let (Some(left), Some(right)) = (&left.turn, &right.turn) { return left == right; }
     match (&left.owner, &right.owner) {
         (Some(left), Some(right)) => Arc::ptr_eq(left, right),
         _ => false,
@@ -228,12 +240,47 @@ pub(in crate::webchat) struct TurnSink {
     outcome: Arc<Mutex<super::MergedOutcome>>,
     route: Option<subscriptions::Route>,
     pub(in crate::webchat) progress_dropped: Arc<AtomicU64>,
+    answer_sent: Arc<AtomicBool>,
+    answer_stopped: Arc<AtomicBool>,
+    answer_reset_sent: Arc<AtomicBool>,
 }
 
 impl TurnSink {
     pub(in crate::webchat) fn new(tx: OutboundSender, sid: &str, conv: Option<String>, msg_id: &str) -> Self {
         Self { tx, sid: sid.into(), conv, msg_id: msg_id.into(), wait_ack: false, route: None,
+            answer_sent: Arc::new(AtomicBool::new(false)),
+            answer_stopped: Arc::new(AtomicBool::new(false)),
+            answer_reset_sent: Arc::new(AtomicBool::new(false)),
             progress_dropped: Arc::new(AtomicU64::new(0)), outcome: Arc::new(Mutex::new(super::MergedOutcome::Failed)) }
+    }
+
+    pub(super) fn answer_session(&self) -> bool {
+        crate::thinking::policy::is_webchat_session(&self.sid)
+    }
+
+    /// Clear a prefix before failure or deliberate silence, which have no done
+    /// frame to reconcile it. Clones share the state of the originating turn.
+    pub(super) async fn reset_answer_if_sent(&self) {
+        if self.answer_sent.load(Ordering::Acquire) {
+            let _ = self.send_answer_reset("failed").await;
+        }
+    }
+
+    async fn send_answer_reset(&self, reason: &str) -> Result<(), ()> {
+        self.answer_stopped.store(true, Ordering::Release);
+        if self.answer_reset_sent.load(Ordering::Acquire) { return Ok(()); }
+        let value = serde_json::to_value(ChatMessage::AssistantStreamReset {
+            conv: self.conv.clone(), reason: reason.into(),
+        }).map_err(|_| ())?;
+        // Use reserved capacity: a full timeline must not swallow its reset.
+        // The receiver orders it after this turn's earlier control frames and
+        // before its eventual terminal. Capacity waits are bounded; no ack wait.
+        self.tx.send_owned(Outbound { route: self.route.clone(), identity_notice: None,
+            message: self.envelope(value), ack: None,
+            deadline: Some(tokio::time::Instant::now() + SEND_TIMEOUT),
+        }, Some(self.progress_dropped.clone()), true).await?;
+        self.answer_reset_sent.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(super) fn outcome(&self) -> super::MergedOutcome { *self.outcome.lock().unwrap() }
@@ -276,6 +323,7 @@ impl TurnSink {
     }
 
     pub(in crate::webchat) async fn value(&self, value: serde_json::Value) {
+        if value["type"] == "error" { self.reset_answer_if_sent().await; }
         let terminal = is_terminal(&value);
         // Refusals and cleanup also hold the FIFO ticket. A saturated writer
         // must not keep them waiting indefinitely or discard their only terminal
@@ -313,6 +361,26 @@ impl TurnSink {
     pub(in crate::webchat) async fn send(&mut self, frame: Message) -> Result<(), ()> {
         if let Message::Text(text) = frame {
             let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| ())?;
+            if value["type"] == "assistant_stream_reset" {
+                return self.send_answer_reset(value["reason"].as_str().ok_or(())?).await;
+            }
+            if value["type"] == "assistant_chunk" {
+                if self.answer_stopped.load(Ordering::Acquire) {
+                    self.progress_dropped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                let sent = self.tx.try_timeline(Outbound { route: self.route.clone(), identity_notice: None,
+                    message: self.envelope(value), ack: None,
+                    deadline: Some(tokio::time::Instant::now() + SEND_TIMEOUT),
+                }, self.progress_dropped.clone());
+                if sent.is_ok() {
+                    self.answer_sent.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                self.progress_dropped.fetch_add(1, Ordering::Relaxed);
+                return self.send_answer_reset("overflow").await;
+            }
+            if value["type"] == "error" { self.reset_answer_if_sent().await; }
             if is_redaction(&value) { self.tx.finish_progress(&self.progress_dropped); }
             if is_progress(&value) {
                 return self.tx.progress(self.envelope(value), self.progress_dropped.clone());
@@ -347,6 +415,40 @@ impl TurnSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn socket_answer_overflow_resets_before_recreated_terminal_and_stops() {
+        let (tx, mut rx) = outbound_channel();
+        let mut sink = TurnSink::new(tx.clone(), "webchat:member", Some("c".into()), "m").acknowledged();
+        let started = tokio::time::Instant::now();
+        for seq in 1..=CONTROL_CAPACITY + 1 {
+            sink.send(Message::Text(serde_json::json!({
+                "type":"assistant_chunk", "content":"字", "seq":seq,
+            }).to_string().into())).await.unwrap();
+        }
+        sink.send(Message::Text(r#"{"type":"assistant_chunk","content":"late"}"#.into())).await.unwrap();
+        // Production terminal fan-out constructs a fresh sink, not a clone.
+        let destination = TurnSink::new(tx, "webchat:member", Some("c".into()), "m");
+        destination.value(serde_json::json!({"type":"assistant_done","content":"final"})).await;
+        assert_eq!(tokio::time::Instant::now(), started);
+        for seq in 1..=CONTROL_CAPACITY {
+            let frame = rx.recv().await.unwrap();
+            assert!(frame.ack.is_none());
+            let Message::Text(text) = frame.message else { panic!("text"); };
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["type"], "assistant_chunk");
+            assert_eq!(value["seq"], seq);
+        }
+        let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
+        let reset: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reset["type"], "assistant_stream_reset");
+        assert_eq!(reset["reason"], "overflow");
+        let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
+        let done: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(done["type"], "assistant_done");
+        assert_eq!(done["content"], "final");
+        assert_eq!(sink.progress_dropped.load(Ordering::Relaxed), 2);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn saturated_terminal_lane_cannot_hold_a_refused_turns_fifo_ticket() {

@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAX_VISIBLE_BLOCKS: usize = 64;
 const PROGRESS_CAPACITY: usize = 256;
+// Match the gate's 24,000 character ceiling even for four-byte UTF-8 text.
+const ANSWER_BYTES_CAPACITY: usize = 24_000 * 4;
 
 type SequencedProgress = (Option<u64>, ProgressEvent);
 
@@ -14,6 +16,8 @@ type SequencedProgress = (Option<u64>, ProgressEvent);
 struct PendingProgress {
     events: VecDeque<SequencedProgress>,
     timeline: super::timeline::Timeline,
+    answer_stopped: bool,
+    answer_bytes: usize,
 }
 
 pub(super) struct ProgressInbox {
@@ -25,7 +29,8 @@ pub(super) struct ProgressInbox {
 }
 
 fn protected(event: &ProgressEvent) -> bool {
-    matches!(event, ProgressEvent::Narration(_))
+    matches!(event, ProgressEvent::Narration(_) | ProgressEvent::AnswerDelta(_)
+        | ProgressEvent::AnswerReset { .. })
         || matches!(event, ProgressEvent::Thinking(t) if t.kind == ThinkingKind::Redacted)
 }
 
@@ -64,7 +69,7 @@ impl ProgressInbox {
 
     /// Called synchronously by on_progress. Sequence assignment and insertion
     /// share a lock so concurrent callbacks cannot reverse the wire order.
-    pub(super) fn push(&self, event: ProgressEvent, dropped: &AtomicU64) {
+    pub(super) fn push(&self, mut event: ProgressEvent, dropped: &AtomicU64) {
         if let ProgressEvent::ModelInfo { model } = event {
             *self.model.lock().unwrap() = Some(model);
             return;
@@ -73,7 +78,34 @@ impl ProgressInbox {
             self.redacted.store(true, Ordering::Release);
         }
         let mut pending = self.pending.lock().unwrap();
+        if let ProgressEvent::AnswerDelta(delta) = &event {
+            if pending.answer_stopped {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            pending.answer_bytes = pending.answer_bytes.saturating_add(delta.text.len());
+            if pending.answer_bytes > ANSWER_BYTES_CAPACITY {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                event = ProgressEvent::AnswerReset { reason: "overflow" };
+            }
+        }
+        if matches!(&event, ProgressEvent::AnswerReset { .. }) {
+            if pending.answer_stopped { return; }
+            pending.answer_stopped = true;
+        }
         let seq = if self.record_timeline { pending.timeline.record(&event) } else { None };
+        // Only adjacent answer deltas may concatenate. Crossing a narration,
+        // thinking or tool boundary would change the visible order.
+        if let (Some((old_seq, ProgressEvent::AnswerDelta(old))), ProgressEvent::AnswerDelta(new))
+            = (pending.events.back_mut(), &event)
+        {
+            if old.block == new.block && old.epoch == new.epoch {
+                old.text.push_str(&new.text);
+                old.ts_ms = new.ts_ms;
+                *old_seq = seq;
+                return;
+            }
+        }
         // Updates are snapshots. Move the replacement to its actual arrival
         // position; retaining the old position would reverse seq order.
         if let Some(index) = pending.events.iter().position(|(_, old)| coalesces(old, &event)) {
@@ -81,14 +113,26 @@ impl ProgressInbox {
             dropped.fetch_add(1, Ordering::Relaxed);
         }
         if pending.events.len() == PROGRESS_CAPACITY {
+            if matches!(&event, ProgressEvent::AnswerDelta(_))
+                && pending.events.iter().all(|(_, old)| protected(old))
+            {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                pending.answer_stopped = true;
+                event = ProgressEvent::AnswerReset { reason: "overflow" };
+            }
             let evict = pending.events.iter().position(|(_, old)| update(old))
                 .or_else(|| pending.events.iter().position(|(_, old)|
                     matches!(old, ProgressEvent::Step(s) if s.phase == StepPhase::End)))
                 .or_else(|| pending.events.iter().position(|(_, old)| !protected(old)))
                 .or_else(|| pending.events.iter().position(|(_, old)| matches!(old, ProgressEvent::Narration(_))))
-                // With only redactions left, the atomic barrier still clears
-                // every visible block even if an older marker is evicted.
-                .or_else(|| matches!(&event, ProgressEvent::Thinking(t) if t.kind == ThinkingKind::Redacted).then_some(0));
+                // A reset invalidates queued answer text, so it can replace a
+                // delta. Redaction's atomic barrier survives an evicted marker.
+                .or_else(|| matches!(&event, ProgressEvent::AnswerReset { .. }).then(||
+                    pending.events.iter().position(|(_, old)| matches!(old,
+                        ProgressEvent::AnswerDelta(_) | ProgressEvent::Thinking(_)))).flatten())
+                .or_else(|| matches!(&event, ProgressEvent::Thinking(t) if t.kind == ThinkingKind::Redacted).then(||
+                    pending.events.iter().position(|(_, old)| matches!(old,
+                        ProgressEvent::Thinking(t) if t.kind == ThinkingKind::Redacted))).flatten());
             if let Some(index) = evict {
                 pending.events.remove(index);
                 dropped.fetch_add(1, Ordering::Relaxed);
@@ -173,6 +217,146 @@ mod tests {
         ProgressEvent::Step(crate::channel_reply::StepEvent {
             phase, tool: "Read".into(), summary: None, depth: 0, ts_ms: 2,
         })
+    }
+
+    fn answer(block: usize, epoch: u64, text: &str) -> ProgressEvent {
+        ProgressEvent::AnswerDelta(crate::channel_reply::AnswerDeltaEvent {
+            block, epoch, text: text.into(), ts_ms: 3,
+        })
+    }
+
+    #[test]
+    fn answer_delta_coalesces_by_concat() {
+        let inbox = ProgressInbox::default();
+        let dropped = AtomicU64::new(0);
+        for event in [answer(0, 0, "你"), answer(0, 0, "好📁"), narration(0),
+            answer(0, 0, "後"), answer(1, 0, "段"), answer(1, 1, "重試")]
+        {
+            inbox.push(event, &dropped);
+        }
+        let (seq, event) = inbox.try_recv().unwrap();
+        assert_eq!(seq, Some(2));
+        assert!(matches!(event, ProgressEvent::AnswerDelta(d) if d.text == "你好📁"));
+        assert!(matches!(inbox.try_recv().unwrap().1, ProgressEvent::Narration(_)));
+        for (expected_seq, block, epoch, text) in [(4, 0, 0, "後"), (5, 1, 0, "段"), (6, 1, 1, "重試")] {
+            let (seq, event) = inbox.try_recv().unwrap();
+            assert_eq!(seq, Some(expected_seq));
+            assert!(matches!(event, ProgressEvent::AnswerDelta(d)
+                if d.block == block && d.epoch == epoch && d.text == text));
+        }
+        assert!(inbox.try_recv().is_none());
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        let process = inbox.process(crate::thinking::SinkLevel::Summary, None, false).unwrap();
+        let items = process["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["kind"], "narration");
+    }
+
+    #[test]
+    fn answer_delta_never_evicted_by_steps() {
+        let inbox = ProgressInbox::default();
+        let dropped = AtomicU64::new(0);
+        for block in 0..PROGRESS_CAPACITY { inbox.push(answer(block, 0, "答"), &dropped); }
+        for _ in 0..1000 {
+            inbox.push(step(StepPhase::Start), &dropped);
+            inbox.push(step(StepPhase::End), &dropped);
+        }
+        assert_eq!(inbox.pending.lock().unwrap().events.len(), PROGRESS_CAPACITY);
+        for block in 0..PROGRESS_CAPACITY {
+            assert!(matches!(inbox.try_recv().unwrap().1, ProgressEvent::AnswerDelta(d) if d.block == block));
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 2000);
+    }
+
+    #[tokio::test]
+    async fn overflow_emits_reset_and_stops() {
+        let inbox = ProgressInbox::default();
+        let (tx, mut rx) = outbound_channel();
+        let mut sink = TurnSink::new(tx, "webchat:member", Some("c".into()), "m").acknowledged();
+        let mut visibility = ThinkingVisibility::default();
+        let mut meta = crate::thinking::DoneMetaBuilder::default();
+        for block in 0..=PROGRESS_CAPACITY { inbox.push(answer(block, 0, "答"), &sink.progress_dropped); }
+        inbox.push(answer(PROGRESS_CAPACITY + 1, 0, "discard"), &sink.progress_dropped);
+        assert_eq!(inbox.pending.lock().unwrap().events.len(), PROGRESS_CAPACITY);
+        let mut resets = 0;
+        let mut chunks = 0;
+        while let Some((seq, event)) = inbox.try_recv() {
+            if matches!(event, ProgressEvent::AnswerReset { reason: "overflow" }) { resets += 1; }
+            forward(seq, event, &inbox, &mut visibility, &mut meta, &mut sink, Some("c".into()), false).await;
+            let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "assistant_chunk" { chunks += 1; }
+            else {
+                assert_eq!(value["type"], "assistant_stream_reset");
+                assert_eq!(value["reason"], "overflow");
+            }
+        }
+        assert_eq!(chunks, PROGRESS_CAPACITY - 1);
+        assert_eq!(resets, 1);
+        inbox.push(answer(999, 0, "still stopped"), &sink.progress_dropped);
+        assert!(inbox.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn widget_drops_answer_frames() {
+        for (session, widget) in [("webchat:visitor", true), ("odoolivechat:visitor", false), ("ag-ui:session", false)] {
+            let (tx, mut rx) = outbound_channel();
+            let mut sink = TurnSink::new(tx, session, None, "m");
+            let inbox = ProgressInbox::default();
+            let mut visible = ThinkingVisibility::default();
+            let mut meta = crate::thinking::DoneMetaBuilder::default();
+            for event in [answer(0, 0, "hidden"), ProgressEvent::AnswerReset { reason: "withheld" }] {
+                forward(Some(1), event, &inbox, &mut visible, &mut meta, &mut sink, None, widget).await;
+            }
+            sink.frame(ChatMessage::error_coded("sentinel", "test")).await;
+            let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["type"], "error");
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_frames_share_timeline_order_and_member_correlation() {
+        let (tx, mut rx) = outbound_channel();
+        let mut sink = TurnSink::new(tx, "webchat:member", Some("c".into()), "m").acknowledged();
+        let inbox = ProgressInbox::default();
+        let mut visible = ThinkingVisibility::default();
+        let mut meta = crate::thinking::DoneMetaBuilder::default();
+        for event in [narration(0), answer(0, 0, "first"), step(StepPhase::Start),
+            thinking("t", ThinkingPhase::Start), answer(1, 0, "second")]
+        {
+            inbox.push(event, &sink.progress_dropped);
+        }
+        drain(&inbox, &mut visible, &mut meta, &mut sink, Some("c".into()), false).await;
+        sink.frame(ChatMessage::AssistantDone {
+            content: "authoritative".into(), tokens_used: 1, model: None,
+            conv: Some("c".into()), agent: None, artifact: None, citations: None,
+            thinking: None, task: None, cards: None, process: None, agent_name: None,
+        }).await;
+        for (index, kind) in ["narration", "assistant_chunk", "step", "thinking", "assistant_chunk", "assistant_done"].iter().enumerate() {
+            let frame = rx.recv().await.unwrap();
+            assert!(frame.ack.is_none());
+            let Message::Text(text) = frame.message else { panic!("text"); };
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["type"], *kind);
+            assert_eq!(value["session_id"], "webchat:member");
+            assert_eq!(value["conv"], "c");
+            assert_eq!(value["msg_id"], "m");
+            if index < 5 { assert_eq!(value["seq"], index + 1); }
+            if *kind == "assistant_done" { assert_eq!(value["content"], "authoritative"); }
+        }
+    }
+
+    #[test]
+    fn concatenated_answer_bytes_are_bounded() {
+        let inbox = ProgressInbox::default();
+        let dropped = AtomicU64::new(0);
+        let text = "字".repeat(ANSWER_BYTES_CAPACITY / 3);
+        inbox.push(answer(0, 0, &text), &dropped);
+        inbox.push(answer(0, 0, "overflow"), &dropped);
+        inbox.push(answer(0, 0, "later"), &dropped);
+        assert!(matches!(inbox.try_recv().unwrap().1, ProgressEvent::AnswerDelta(d) if d.text.len() == ANSWER_BYTES_CAPACITY));
+        assert!(matches!(inbox.try_recv().unwrap().1, ProgressEvent::AnswerReset { reason: "overflow" }));
+        assert!(inbox.try_recv().is_none());
     }
 
     #[tokio::test]
@@ -452,8 +636,15 @@ pub(super) async fn forward(
     use crate::channel_reply::ProgressEvent;
     let content = ev.to_display();
     let msg = match ev {
-        // Answer transport/queue support is installed by the protocol package.
-        ProgressEvent::AnswerDelta(_) | ProgressEvent::AnswerReset { .. } => return,
+        ProgressEvent::AnswerDelta(_) | ProgressEvent::AnswerReset { .. }
+            if widget_visitor || !sink.answer_session() => return,
+        ProgressEvent::AnswerDelta(delta) => ChatMessage::AssistantChunk {
+            content: delta.text, conv: conv_nonce.clone(), seq,
+            block: Some(delta.block), epoch: Some(delta.epoch),
+        },
+        ProgressEvent::AnswerReset { reason } => ChatMessage::AssistantStreamReset {
+            conv: conv_nonce.clone(), reason: reason.into(),
+        },
         ProgressEvent::ModelInfo { .. } => return,
         ProgressEvent::ToolUse { tool, detail } => ChatMessage::Progress {
             content, kind: Some("tool".into()), tool: Some(tool), detail,

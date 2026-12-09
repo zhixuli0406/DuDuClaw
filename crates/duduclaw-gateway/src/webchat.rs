@@ -110,9 +110,29 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         msg_id: Option<String>,
     },
-    /// Server → Client: assistant response chunk (streaming).
+    /// Server → Client: temporary answer text. `assistant_done` replaces it
+    /// with the authoritative answer; an error or stream reset discards it.
+    /// Optional metadata keeps content-only clients wire-compatible.
     #[serde(rename = "assistant_chunk")]
-    AssistantChunk { content: String },
+    AssistantChunk {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+    },
+    /// Discard streamed text, including when failure or deliberate silence
+    /// means no `assistant_done` follows. Never a persisted conversation row.
+    #[serde(rename = "assistant_stream_reset")]
+    AssistantStreamReset {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv: Option<String>,
+        reason: String,
+    },
     /// Server → Client: interim progress while a long task runs (tool
     /// activity / TODO task board). Purely informational; superseded by
     /// `assistant_done`.
@@ -2184,6 +2204,28 @@ fn turn_admission_error(code: &str, session_id: &str, conv: Option<&str>, msg_id
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_wire_shape_backward_compatible() {
+        let legacy = serde_json::json!({"type":"assistant_chunk", "content":"你好"});
+        let parsed: ChatMessage = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+        let current = ChatMessage::AssistantChunk {
+            content: "你好".into(), conv: Some("c".into()), seq: Some(12),
+            block: Some(0), epoch: Some(0),
+        };
+        let value = serde_json::to_value(current).unwrap();
+        assert_eq!(value, serde_json::json!({
+            "type":"assistant_chunk", "content":"你好", "conv":"c", "seq":12,
+            "block":0, "epoch":0,
+        }));
+        let parsed: ChatMessage = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+        let reset = ChatMessage::AssistantStreamReset { conv: Some("c".into()), reason: "failed".into() };
+        assert_eq!(serde_json::to_value(reset).unwrap(), serde_json::json!({
+            "type":"assistant_stream_reset", "conv":"c", "reason":"failed",
+        }));
+    }
     use duduclaw_auth::{AccessLevel, JwtConfig, UserDb, UserRole, UserStatus};
 
     #[test]
