@@ -133,7 +133,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     // Preserve legacy callers; only a scoped foreground snapshot supplies
     // effort here when the ambient/no-account path has no explicit override.
     let effort = effort.or_else(|| crate::runtime_dispatch::chat_turn_config(work_dir)
-        .and_then(|_| crate::runtime_dispatch::chat_effort(work_dir)));
+        .and_then(|_| crate::runtime_dispatch::chat_effort_for(work_dir, duduclaw_core::types::RuntimeType::Claude)));
 
     // The CLI runs with full tools and `--dangerously-skip-permissions`, so
     // without an employee directory it would have no instructions, MCP
@@ -148,6 +148,10 @@ pub(super) async fn spawn_claude_cli_with_env(
         return Err(no_employee_spawn_refusal());
     }
 
+    let tier_agent = work_dir.and_then(|dir| dir.file_name()).and_then(|id| id.to_str());
+    let tier_permit = crate::model_tier::require(home_dir, tier_agent, model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     let protected = duduclaw_core::execution_gate::isolation_required();
     if protected {
         if !env_vars.is_empty() || claude_session_id.is_some() || effort.is_some() {
@@ -185,9 +189,14 @@ pub(super) async fn spawn_claude_cli_with_env(
     let budget_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, max_turns);
     let system_prompt = budget_prompt.as_str();
     // Each attempt rebuilds the same gated command and keeps the credentials.
-    // The only retry is an unsupported summary option before any JSON output.
+    // Compatibility retries only remove rejected display options before JSON output.
     let mut thinking_display_retried = false;
+    let mut partial_messages_retried = false;
     loop {
+    // The initial attempt owns epoch zero; P1 advances only on retries.
+    if thinking_display_retried || partial_messages_retried {
+        crate::thinking::attempt_started("claude_cli_compatibility");
+    }
     let mut cmd = duduclaw_core::platform::async_command_for(&claude_path);
     #[cfg(all(test, unix))]
     if let Ok(errno) = TEST_NATIVE_SPAWN_ERROR.try_with(|errno| *errno) {
@@ -266,17 +275,21 @@ pub(super) async fn spawn_claude_cli_with_env(
     if !model.trim().is_empty() {
         cmd.args(["--model", model]);
     }
-    // Request live summaries only for text viewers and compatible CLIs.
-    // No sink, channel signals and status-only viewers keep the same argv.
+    // Request partial messages for either live summaries or streamed answers.
     let thinking_policy = crate::thinking::policy();
     crate::thinking::claude_stream::warm_version_cache(&thinking_policy, &claude_path).await;
     let mut thinking_args = crate::thinking::claude_stream::extra_args(&thinking_policy, &claude_path);
     if thinking_display_retried {
         thinking_args.retain(|arg| !matches!(*arg, "--thinking-display" | "summarized"));
     }
+    if partial_messages_retried {
+        thinking_args.retain(|arg| *arg != crate::thinking::claude_stream::PARTIAL_MESSAGES_FLAG);
+    }
     // Protected mode executes a root-owned plan, not this command's argv.
     let requested_thinking_display = !protected
         && thinking_args.contains(&crate::thinking::claude_stream::THINKING_DISPLAY_FLAG);
+    let requested_partial_messages = !protected
+        && thinking_args.contains(&crate::thinking::claude_stream::PARTIAL_MESSAGES_FLAG);
     cmd.args(thinking_args);
 
     // P1/WP-3: per-call reasoning effort. `--effort <low|medium|high|xhigh|max>`
@@ -787,7 +800,8 @@ pub(super) async fn spawn_claude_cli_with_env(
 
                             // Thinking display: a partial `stream_event` line is
                             // handled there and never reaches foresight, the step
-                            // tracker, the operator collector or the answer text.
+                            // tracker, the operator collector or the final answer.
+                            // Text deltas enter the separate answer-stream gate.
                             if thinking.observe(&event)
                                 == crate::thinking::claude_stream::Flow::Consumed
                             {
@@ -1148,6 +1162,16 @@ pub(super) async fn spawn_claude_cli_with_env(
         // rotator must never see it or cool down an otherwise healthy account.
         continue;
     }
+    if requested_partial_messages && !partial_messages_retried && events_parsed == 0
+        && status.as_ref().is_some_and(|s| !s.success())
+        && stderr_buf.lock().ok().is_some_and(|tail| {
+            crate::thinking::claude_stream::unknown_partial_messages_option(&tail)
+        })
+    {
+        partial_messages_retried = true;
+        // Old CLIs retain full assistant/result messages and final-answer delivery.
+        continue;
+    }
 
     // Snapshot stderr tail for error diagnostics.
     let stderr_tail: String = stderr_buf
@@ -1265,6 +1289,7 @@ pub(super) async fn spawn_claude_cli_with_env(
     }
     return Ok(result_text);
     }
+    }).await
 }
 
 #[cfg(all(test, unix))]

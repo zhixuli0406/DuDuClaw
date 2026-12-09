@@ -314,6 +314,7 @@ pub mod notify_governance;
 // modules (goal / approval / install / autopilot) share. Authorization and
 // card rendering deliberately stay with them.
 pub(crate) mod history_privacy;
+pub(crate) mod member_thread;
 pub(crate) mod notify_push;
 pub mod notify_stats;
 pub mod posture_watch;
@@ -525,6 +526,7 @@ pub mod mdns;
 pub mod media;
 pub mod metrics;
 pub mod model_capabilities;
+pub mod model_tier;
 pub mod office_docs;
 pub mod otel;
 pub mod otp_delivery;
@@ -548,6 +550,7 @@ pub mod scheduled_webchat;
 pub mod risk_detector;
 pub mod run_steps;
 pub(crate) mod autonomous_runtime;
+pub mod native_sessions;
 pub mod runtime;
 pub mod runtime_config;
 pub mod entry_gate;

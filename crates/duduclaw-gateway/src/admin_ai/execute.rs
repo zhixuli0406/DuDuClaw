@@ -246,7 +246,7 @@ fn field_param(field: AdminAiField) -> &'static str {
     match field {
         DisplayName => "display_name", Icon => "icon", Trigger => "trigger", Status => "status",
         ReplyLanguage => "reply_language", Model => "preferred", FallbackModel => "fallback",
-        Effort => "model.effort", TimeoutSecs => "runtime.timeout_secs", MaxTurns => "runtime.max_turns",
+        EffortByRuntime => "model.effort_by_runtime", Effort => "model.effort", TimeoutSecs => "runtime.timeout_secs", MaxTurns => "runtime.max_turns",
         IdleTimeoutSecs => "runtime.idle_timeout_secs", HeartbeatEnabled => "heartbeat_enabled",
         HeartbeatCron => "heartbeat_cron", HeartbeatInterval => "heartbeat_interval",
         HeartbeatCronTimezone => "heartbeat_cron_timezone",

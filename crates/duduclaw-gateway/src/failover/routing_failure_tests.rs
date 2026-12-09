@@ -38,6 +38,7 @@ impl crate::runtime::AgentRuntime for Counted {
 }
 fn ctx(home: &std::path::Path) -> RuntimeContext {
     RuntimeContext {
+        native: None,
         agent_dir: None,
         system_prompt: String::new(),
         model: "gpt-5.4".into(),
@@ -48,7 +49,7 @@ fn ctx(home: &std::path::Path) -> RuntimeContext {
         conversation_history: vec![],
         capabilities: None,
         account_pool: vec![],
-        effort: None,
+        effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
         allow_cross_family_failover: true,
     }
 }
@@ -79,13 +80,12 @@ fn registry(
 }
 #[tokio::test]
 async fn none_fallback_never_calls_registered_claude_and_preserves_primary_failure() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let (reg, a, b) = registry(Err("500 primary failure"), Err("Claude spy must never run"));
     let error = FailoverManager::new(60)
         .execute_with_failover_detailed(
             &reg,
-            &RuntimeType::Codex,
-            None,
+            &RuntimeType::Codex, &[],
             "hi",
             &ctx(home.path()),
             &[],
@@ -99,13 +99,13 @@ async fn none_fallback_never_calls_registered_claude_and_preserves_primary_failu
 }
 #[tokio::test]
 async fn explicit_two_leg_failure_keeps_each_origin_model_and_original_error() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let (reg, a, b) = registry(Err("500 first-source"), Err("401 second-source"));
     let error = FailoverManager::new(60)
         .execute_with_failover_detailed(
             &reg,
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &ctx(home.path()),
             &[],
@@ -129,7 +129,7 @@ async fn explicit_two_leg_failure_keeps_each_origin_model_and_original_error() {
 /// token` keeps the v1.83.0 outcome and stops (F2, see the next test).
 #[tokio::test]
 async fn primary_auth_error_uses_the_explicit_fallback_and_stays_attributed_to_the_primary() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let (reg, a, b) = registry(
         Err("API error (401 Unauthorized): invalid bearer token"),
         Err("500 fallback also down"),
@@ -138,7 +138,7 @@ async fn primary_auth_error_uses_the_explicit_fallback_and_stays_attributed_to_t
         .execute_with_failover_detailed(
             &reg,
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &ctx(home.path()),
             &[],
@@ -157,7 +157,7 @@ async fn primary_auth_error_uses_the_explicit_fallback_and_stays_attributed_to_t
 /// DuDuClaw-formatted gets the v1.83.0 outcome — no fallback leg runs.
 #[tokio::test]
 async fn untyped_auth_text_keeps_the_v183_no_fallback_outcome() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let (reg, a, b) = registry(
         Err("401 invalid bearer token; misleading claude /login"),
         Err("500 fallback also down"),
@@ -166,7 +166,7 @@ async fn untyped_auth_text_keeps_the_v183_no_fallback_outcome() {
         .execute_with_failover_detailed(
             &reg,
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &ctx(home.path()),
             &[],
@@ -179,13 +179,13 @@ async fn untyped_auth_text_keeps_the_v183_no_fallback_outcome() {
 }
 #[tokio::test]
 async fn unavailable_and_refused_fallbacks_keep_primary_and_report_real_skip() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let mgr = FailoverManager::new(60);
     let error = mgr
         .execute_with_failover_detailed(
             &RuntimeRegistry::with_runtimes(HashMap::new()),
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &ctx(home.path()),
             &[],
@@ -208,7 +208,7 @@ async fn unavailable_and_refused_fallbacks_keep_primary_and_report_real_skip() {
         .execute_with_failover_detailed(
             &reg,
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &context,
             &[],
@@ -225,7 +225,7 @@ async fn unavailable_and_refused_fallbacks_keep_primary_and_report_real_skip() {
 #[tokio::test]
 async fn dispatch_absent_and_invalid_fallback_configs_reach_real_manager_without_hidden_claude() {
     for stored in ["", "fallback='typo'"] {
-        let home = tempfile::tempdir().unwrap();
+        let home = test_home();
         let agent = home.path().join("agents/worker");
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::write(
@@ -262,7 +262,7 @@ async fn dispatch_absent_and_invalid_fallback_configs_reach_real_manager_without
 }
 #[tokio::test]
 async fn dispatch_known_mismatch_is_call_zero_and_never_changes_the_profile() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let agent = home.path().join("agents/worker");
     std::fs::create_dir_all(&agent).unwrap();
     let original = "[runtime]\nprovider='claude'\n";
@@ -301,13 +301,13 @@ async fn dispatch_known_mismatch_is_call_zero_and_never_changes_the_profile() {
 
 #[tokio::test]
 async fn explicit_fallback_success_substitutes_model_once_and_string_wrapper_does_not_reexecute() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let (reg, a, b) = registry(Err("500 primary"), Ok("fallback answer"));
     let response = FailoverManager::new(60)
         .execute_with_failover(
             &reg,
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &ctx(home.path()),
             &[],
@@ -320,7 +320,7 @@ async fn explicit_fallback_success_substitutes_model_once_and_string_wrapper_doe
 }
 #[tokio::test]
 async fn cooldown_and_fallback_model_refusal_keep_both_steps_without_extra_calls() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let (reg, a, b) = registry(Err("500 primary"), Ok("fallback"));
     let mgr = FailoverManager::new(60);
     for _ in 0..3 {
@@ -330,7 +330,7 @@ async fn cooldown_and_fallback_model_refusal_keep_both_steps_without_extra_calls
         .execute_with_failover_detailed(
             &reg,
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &ctx(home.path()),
             &[],
@@ -346,7 +346,7 @@ async fn cooldown_and_fallback_model_refusal_keep_both_steps_without_extra_calls
         .execute_with_failover_detailed(
             &reg,
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &ctx(home.path()),
             &[],
@@ -386,7 +386,7 @@ async fn cooldown_and_fallback_model_refusal_keep_both_steps_without_extra_calls
         .execute_with_failover_detailed(
             &RuntimeRegistry::with_runtimes(runtimes),
             &RuntimeType::Codex,
-            Some(&RuntimeType::Kiro),
+            &[RuntimeType::Kiro],
             "hi",
             &no_model_context,
             &[],
@@ -403,7 +403,7 @@ async fn cooldown_and_fallback_model_refusal_keep_both_steps_without_extra_calls
 
 #[tokio::test]
 async fn spawn_gate_error_refuses_even_explicit_runtime_fallback_and_preserves_legacy_marker() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let error = Box::leak(
         duduclaw_agent::mcp_spawn_gate::spawn_gate_error("owned worker MCP configuration refused")
             .into_boxed_str(),
@@ -413,7 +413,7 @@ async fn spawn_gate_error_refuses_even_explicit_runtime_fallback_and_preserves_l
         .execute_with_failover(
             &reg,
             &RuntimeType::Codex,
-            Some(&RuntimeType::Claude),
+            &[RuntimeType::Claude],
             "hi",
             &ctx(home.path()),
             &[],
@@ -428,7 +428,7 @@ async fn spawn_gate_error_refuses_even_explicit_runtime_fallback_and_preserves_l
         Ok("unsafe fallback"),
     );
     let failure = FailoverManager::new(60)
-        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, Some(&RuntimeType::Claude), "hi", &ctx(home.path()), &[])
+        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, &[RuntimeType::Claude], "hi", &ctx(home.path()), &[])
         .await
         .unwrap_err();
     assert_eq!(b.load(Ordering::SeqCst), 0);
@@ -441,7 +441,7 @@ async fn spawn_gate_error_refuses_even_explicit_runtime_fallback_and_preserves_l
 /// configured fallback, whose own `execute` runs its own gates.
 #[tokio::test]
 async fn engine_local_config_refusal_uses_explicit_runtime_fallback_and_keeps_the_gate_marker() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let error = Box::leak(
         duduclaw_agent::mcp_spawn_gate::engine_local_spawn_gate_error("Codex 外部設定 /etc/codex/config.toml：定義了 mcp_servers")
             .into_boxed_str(),
@@ -449,7 +449,7 @@ async fn engine_local_config_refusal_uses_explicit_runtime_fallback_and_keeps_th
     let (reg, a, b) = registry(Err(error), Ok("fallback answer"));
     let mgr = FailoverManager::new(60);
     let result = mgr
-        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, Some(&RuntimeType::Claude), "hi", &ctx(home.path()), &[])
+        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, &[RuntimeType::Claude], "hi", &ctx(home.path()), &[])
         .await;
     if super::fallback_rule::ENGINE_LOCAL_CONFIG_REFUSAL_FALLS_BACK {
         let response = result.expect("the fallback engine answers");
@@ -467,7 +467,7 @@ async fn engine_local_config_refusal_uses_explicit_runtime_fallback_and_keeps_th
     // String caller (rotation, implicit fallbacks stop on it).
     let (reg, _, _) = registry(Err(error), Ok("unused"));
     let legacy = FailoverManager::new(60)
-        .execute_with_failover(&reg, &RuntimeType::Codex, None, "hi", &ctx(home.path()), &[])
+        .execute_with_failover(&reg, &RuntimeType::Codex, &[], "hi", &ctx(home.path()), &[])
         .await
         .unwrap_err();
     assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&legacy));
@@ -478,7 +478,7 @@ async fn engine_local_config_refusal_uses_explicit_runtime_fallback_and_keeps_th
 /// primary fails hands the same capped conversation to its Claude fallback.
 #[tokio::test]
 async fn dispatch_claude_fallback_receives_the_conversation_history() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let agent = home.path().join("agents/worker");
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::write(agent.join("agent.toml"), "[runtime]\nprovider='codex'\nfallback='claude'\n").unwrap();
@@ -544,7 +544,7 @@ async fn dispatch_claude_fallback_receives_the_conversation_history() {
 async fn substituted_catalog_default_is_refused_by_a_restrictive_model_policy() {
     let codex_default = RuntimeType::Codex.spec().fallback_models[0].0;
     for (config, allowed) in [("[product]\nprofile='restricted'\n", false), ("", true)] {
-        let home = tempfile::tempdir().unwrap();
+        let home = test_home();
         std::fs::write(home.path().join("config.toml"), config).unwrap();
         let primary_calls = Arc::new(AtomicUsize::new(0));
         let fallback_calls = Arc::new(AtomicUsize::new(0));
@@ -555,7 +555,7 @@ async fn substituted_catalog_default_is_refused_by_a_restrictive_model_policy() 
         let mut context = ctx(home.path());
         context.model = "opus".into();
         let result = FailoverManager::new(60)
-            .execute_with_failover_detailed(&reg, &RuntimeType::Grok, Some(&RuntimeType::Codex), "hi", &context, &[])
+            .execute_with_failover_detailed(&reg, &RuntimeType::Grok, &[RuntimeType::Codex], "hi", &context, &[])
             .await;
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
         if allowed {
@@ -611,7 +611,7 @@ fn typed_registry(primary: TypedFailure, fallback: RuntimeType) -> (RuntimeRegis
 #[tokio::test]
 async fn the_recorded_failure_kind_decides_and_a_stale_kind_is_ignored() {
     use super::failure_kind::FailureKind;
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     // Text alone would be an eligible process error; the typed kind refuses.
     let primary_calls = Arc::new(AtomicUsize::new(0));
     let (reg, fallback_calls) = typed_registry(TypedFailure {
@@ -619,7 +619,7 @@ async fn the_recorded_failure_kind_decides_and_a_stale_kind_is_ignored() {
         kind: FailureKind::ContentPolicy, record_for_other_text: false, calls: primary_calls.clone(),
     }, RuntimeType::Claude);
     let failure = FailoverManager::new(60)
-        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, Some(&RuntimeType::Claude), "hi", &ctx(home.path()), &[])
+        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, &[RuntimeType::Claude], "hi", &ctx(home.path()), &[])
         .await.unwrap_err();
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
     assert_eq!(failure.fallback_skipped.map(|s| s.reason), Some(FallbackRefusal::ContentPolicy));
@@ -629,7 +629,7 @@ async fn the_recorded_failure_kind_decides_and_a_stale_kind_is_ignored() {
         kind: FailureKind::Server, record_for_other_text: false, calls: primary_calls.clone(),
     }, RuntimeType::Claude);
     let response = FailoverManager::new(60)
-        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, Some(&RuntimeType::Claude), "hi", &ctx(home.path()), &[])
+        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, &[RuntimeType::Claude], "hi", &ctx(home.path()), &[])
         .await.expect("eligible by kind");
     assert_eq!(response.content, "fallback answer");
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
@@ -639,7 +639,7 @@ async fn the_recorded_failure_kind_decides_and_a_stale_kind_is_ignored() {
         kind: FailureKind::Server, record_for_other_text: true, calls: primary_calls,
     }, RuntimeType::Claude);
     let failure = FailoverManager::new(60)
-        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, Some(&RuntimeType::Claude), "hi", &ctx(home.path()), &[])
+        .execute_with_failover_detailed(&reg, &RuntimeType::Codex, &[RuntimeType::Claude], "hi", &ctx(home.path()), &[])
         .await.unwrap_err();
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
     assert_eq!(failure.fallback_skipped.map(|s| s.reason), Some(FallbackRefusal::RequestRejected));
@@ -650,7 +650,7 @@ async fn the_recorded_failure_kind_decides_and_a_stale_kind_is_ignored() {
 /// single-argument engine, and never cools the primary down.
 #[tokio::test]
 async fn prompt_too_large_falls_back_only_to_an_engine_without_the_argument_limit() {
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let error: &'static str = Box::leak(crate::runtime::prompt_budget::prompt_too_large_error("grok").into_boxed_str());
     let grok = |calls: &Arc<AtomicUsize>| Counted { id: RuntimeType::Grok, result: Err(error), calls: calls.clone() };
     let primary_calls = Arc::new(AtomicUsize::new(0));
@@ -664,7 +664,7 @@ async fn prompt_too_large_falls_back_only_to_an_engine_without_the_argument_limi
         let mut context = ctx(home.path());
         context.model = "grok-4".into();
         let result = mgr
-            .execute_with_failover_detailed(&reg, &RuntimeType::Grok, Some(&fallback), "hi", &context, &[])
+            .execute_with_failover_detailed(&reg, &RuntimeType::Grok, &[fallback], "hi", &context, &[])
             .await;
         if eligible {
             assert_eq!(result.expect("Claude has no argument limit").content, "fallback answer");
@@ -698,7 +698,7 @@ async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
         }
         async fn is_available(&self) -> bool { true }
     }
-    let home = tempfile::tempdir().unwrap();
+    let home = test_home();
     let fallback_calls = Arc::new(AtomicUsize::new(0));
     let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
     map.insert(RuntimeType::Codex, Box::new(NativeSpawnFailure));
@@ -707,7 +707,7 @@ async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
     }));
     let manager = FailoverManager::new(60);
     let failure = manager.execute_with_failover_detailed(
-        &RuntimeRegistry::with_runtimes(map), &RuntimeType::Codex, Some(&RuntimeType::Claude),
+        &RuntimeRegistry::with_runtimes(map), &RuntimeType::Codex, &[RuntimeType::Claude],
         "hi", &ctx(home.path()), &[],
     ).await.unwrap_err();
     assert_eq!(failure.spawn_resource.unwrap().code(), libc::EAGAIN);
@@ -719,14 +719,14 @@ async fn spawn_resource_dispatch_preserves_native_failure_and_stops_fallback() {
 async fn account_configuration_refusals_never_run_runtime_or_model_fallback() {
     for error in [crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE,
         "All accounts exhausted. Last error: account_config_unavailable: invalid config"] {
-        assert!(!claude_runtime_fallback_eligible(error, Some(&RuntimeType::Codex)));
+        assert!(!claude_runtime_fallback_eligible(error, &[RuntimeType::Codex]));
         assert!(FailoverManager::model_fallback_for("opus", "sonnet", error).is_none());
-        let home = tempfile::tempdir().unwrap();
+        let home = test_home();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
         map.insert(RuntimeType::Codex, Box::new(Counted { id: RuntimeType::Codex, result: Ok("must not run"), calls: calls.clone() }));
         let registry = RuntimeRegistry::with_runtimes(map);
-        let failure = FailoverManager::new(120).after_claude_failure(&registry, Some(&RuntimeType::Codex),
+        let failure = FailoverManager::new(120).after_claude_failure(&registry, &[RuntimeType::Codex],
             "hello", &ctx(home.path()), &[], error).await.unwrap_err();
         assert!(failure.preflight.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -736,8 +736,8 @@ async fn account_configuration_refusals_never_run_runtime_or_model_fallback() {
 #[tokio::test]
 async fn no_usable_account_allows_the_configured_runtime_fallback() {
     let error = "no_usable_account: host credential fallback is disabled";
-    assert!(claude_runtime_fallback_eligible(error, Some(&RuntimeType::Codex)));
-    let home = tempfile::tempdir().unwrap();
+    assert!(claude_runtime_fallback_eligible(error, &[RuntimeType::Codex]));
+    let home = test_home();
     let primary_calls = Arc::new(AtomicUsize::new(0));
     let fallback_calls = Arc::new(AtomicUsize::new(0));
     let mut map: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
@@ -752,11 +752,11 @@ async fn no_usable_account_allows_the_configured_runtime_fallback() {
     for after_rotation in [false, true] {
         let manager = FailoverManager::new(120);
         let response = if after_rotation {
-            manager.after_claude_failure(&registry, Some(&RuntimeType::Codex),
+            manager.after_claude_failure(&registry, &[RuntimeType::Codex],
                 "hello", &context, &[], error).await
         } else {
             manager.execute_with_failover_detailed(&registry, &RuntimeType::Claude,
-                Some(&RuntimeType::Codex), "hello", &context, &[]).await
+                &[RuntimeType::Codex], "hello", &context, &[]).await
         }.unwrap();
         assert_eq!(response.runtime_name, "codex");
     }

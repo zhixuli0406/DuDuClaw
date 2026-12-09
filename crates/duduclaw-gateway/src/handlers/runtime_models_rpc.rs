@@ -168,7 +168,8 @@ impl MethodHandler {
         cache: &crate::runtime_models::RuntimeModelsCache,
     ) -> WsFrame {
         // Cloud models: deduped across providers, each tagged provider/source/
-        // fetched_at.
+        // fetched_at. Codex sources include cli_catalog and cli_bundled; keep
+        // the source on each row so consumers can label both discovery paths.
         let policy = match crate::product_policy::load(&self.home_dir) {
             Ok(p) => p, Err(e) => return WsFrame::error_response("", &e),
         };
@@ -349,5 +350,23 @@ mod claude_account_ready_tests {
             ..healthy_oauth()
         };
         assert!(any_usable_claude_oauth(&[unhealthy, healthy_oauth()]));
+    }
+}
+
+#[cfg(test)]
+mod model_source_tests {
+    #[test]
+    fn models_list_preserves_codex_catalog_source() {
+        // build_models_response forwards these merged rows without replacing
+        // their per-provider discovery source.
+        for source in ["cli_catalog", "cli_bundled", "fallback"] {
+            let cache: crate::runtime_models::RuntimeModelsCache = serde_json::from_value(serde_json::json!({
+                "providers": {"codex": {"models": [
+                    {"id": "gpt-new", "label": "New GPT", "provider": "codex"}
+                ], "source": source, "fetched_at": "now"}}, "fetched_at": "now"
+            })).unwrap();
+            let models = crate::runtime_models::merged_models(&cache);
+            assert_eq!(models[0]["source"], source);
+        }
     }
 }

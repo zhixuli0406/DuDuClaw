@@ -773,6 +773,14 @@ pub async fn freeze_for_task(
             }
             log_team_runtime_deprecations(&resolved, &cascaded);
             let spec = FrozenTeamSpec::from_resolved(&resolved);
+            if let Err(error) = check_team_tiers(home_dir, agent_id, &spec) {
+                let pause = if error.code() == "model_tier_exceeded" { crate::pause_reason::PauseReason::ModelTierExceeded }
+                    else { crate::pause_reason::PauseReason::BlockedNeedsDecision };
+                if let Err(write_error) = store.mark_needs_human_with_pause(task_id, &error.to_string(), pause).await {
+                    warn!(task = task_id, error = %write_error, "Could not persist model tier refusal");
+                }
+                return FreezeOutcome::DispatchRefused { code: error.code(), detail: error.into_error() };
+            }
             let json = match serde_json::to_string(&spec) {
                 Ok(j) => j,
                 Err(e) => {
@@ -837,6 +845,23 @@ pub async fn freeze_for_task(
             }
         }
     }
+}
+
+/// Freeze and dispatch resolve the same role model, including measured defaults.
+pub(crate) fn check_team_tiers(home: &Path, agent: &str, spec: &FrozenTeamSpec)
+    -> Result<(), crate::model_tier::TierRefusal> {
+    for role in Role::ALL {
+        if let Some(frozen) = spec.role(*role) {
+            let selected = resolve_member_model(home, agent, *role, frozen)
+                .ok_or(crate::model_tier::TierRefusal::ConfigUnreadable)?;
+            let runtime = RuntimeType::parse(&frozen.runtime)
+                .ok_or(crate::model_tier::TierRefusal::ConfigUnreadable)?;
+            let model = crate::runtime_config::runnable_model(agent, &selected, runtime);
+            crate::model_tier::require(home, Some(agent), &model, crate::model_tier::TierSite::TeamRole(*role))?
+                .revalidate()?;
+        }
+    }
+    Ok(())
 }
 
 /// R1 (2026-10): warn once per process when a team role explicitly names a
@@ -3774,6 +3799,12 @@ async fn run_member(
         }
     };
 
+    let runtime = RuntimeType::parse(&frozen.runtime)
+        .ok_or_else(|| crate::model_tier::TierRefusal::ConfigUnreadable.into_error())?;
+    let model = crate::runtime_config::runnable_model(agent_id, &model, runtime).into_owned();
+    crate::model_tier::require(home_dir, Some(agent_id), &model, crate::model_tier::TierSite::TeamRole(role))
+        .and_then(|permit| permit.revalidate()).map_err(crate::model_tier::TierRefusal::into_error)?;
+
     // Circuit breaker on its own `role_team` bucket and budget (design §3.8
     // fix ②) — a composer that loops cannot starve an agent's own ephemeral
     // spawn budget, or vice versa.
@@ -3958,7 +3989,7 @@ async fn run_member(
         Arc::new(std::sync::Mutex::new(RoleTurnUsage::default()));
     let window_start = chrono::Utc::now().to_rfc3339();
     let callers: Vec<String> = crate::autonomous_runtime::task_caller(home_dir, task).into_iter().collect();
-    let dispatched = crate::autonomous_runtime::scope(home_dir, agent_id, &callers, async {
+    let dispatched = crate::model_tier::scope_owner(agent_id, crate::autonomous_runtime::scope(home_dir, agent_id, &callers, async {
         match duduclaw_core::autonomy_gate::check(
         home_dir, agent_id, duduclaw_core::autonomy_gate::AutonomyPath::GoalRound,
     ) {
@@ -3988,7 +4019,7 @@ async fn run_member(
         )
         .await,
         }
-    }).await;
+    })).await;
     let window_end = chrono::Utc::now().to_rfc3339();
     let runtime_outcome = outcome_slot.lock().ok().and_then(|g| g.clone());
     let observed_usage = usage_slot.lock().map(|g| *g).unwrap_or_default();
@@ -4986,7 +5017,12 @@ async fn run_verifier(
         home_dir, &task.assigned_to, duduclaw_core::autonomy_gate::AutonomyPath::GoalRound,
     ).map_err(|pause| pause.to_string())?;
     let callers = crate::autonomous_runtime::task_caller(home_dir, task).into_iter().collect::<Vec<_>>();
-    let raw = crate::autonomous_runtime::scope(home_dir, &task.assigned_to, &callers, crate::runtime_dispatch::run_prepared_utility_prompt_with_hint(
+    let selected = resolve_member_model(home_dir, &task.assigned_to, Role::Verifier, frozen)
+        .ok_or_else(|| crate::model_tier::TierRefusal::ConfigUnreadable.into_error())?;
+    crate::model_tier::require(home_dir, Some(&task.assigned_to), &selected,
+        crate::model_tier::TierSite::TeamRole(Role::Verifier)).and_then(|permit| permit.revalidate())
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    let raw = crate::model_tier::scope_owner(&task.assigned_to, crate::autonomous_runtime::scope(home_dir, &task.assigned_to, &callers, crate::runtime_dispatch::run_prepared_utility_prompt_with_hint(
         home_dir,
         None,
         "team-verifier",
@@ -4994,7 +5030,7 @@ async fn run_verifier(
         &prompt,
         crate::runtime_dispatch::UTILITY_MAX_TOKENS,
         Some(&hint),
-    ))
+    )))
     .await?;
     Ok(parse_team_verifier_reply(&raw))
 }

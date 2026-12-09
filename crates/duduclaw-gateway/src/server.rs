@@ -1385,6 +1385,22 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         })?,
     );
 
+    // Recheck bindings on every read; this pass also removes idle revoked links.
+    {
+        let sm = session_manager.clone();
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if crate::member_thread::sweep(&home, &sm).await.is_err() {
+                    tracing::warn!("Member thread maintenance skipped: authority or store unavailable");
+                }
+            }
+        });
+    }
+
     // Periodic conversation retention (every 6 hours). RM-173: the admin
     // `[sessions] archive_after_days` / `purge_after_days` settings are re-read
     // on every run; an unreadable config archives with the default and never
@@ -3633,6 +3649,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             Some(_license_runtime.clone()),
         ),
     )));
+    app = app.merge(crate::model_tier::remote::router(home_dir.clone()));
     app = app.merge(crate::admin_ai::route::router(Arc::new(crate::admin_ai::route::RouteState::with_executor(home_dir.clone(), state.clone()))));
     // RouteState synchronously restores durable sink fences (or records a
     // fail-closed store error) before the listener below can serve any request.

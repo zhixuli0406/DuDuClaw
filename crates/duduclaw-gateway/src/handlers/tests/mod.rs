@@ -4,6 +4,7 @@
 use super::*;
 
 mod known_mcp_scopes_tests;
+mod native_resume_settings_tests;
 mod employee_health_rpc_tests;
 mod transcription_config_tests;
 mod knowledge_dashboard_rpc_tests;

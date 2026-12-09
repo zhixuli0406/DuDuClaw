@@ -1,6 +1,7 @@
 //! Native process backends. Isolation authority remains in the root daemon.
 pub mod io;
 pub mod command;
+pub mod model_handoff;
 #[cfg(windows)]
 pub mod conpty;
 #[cfg(windows)]

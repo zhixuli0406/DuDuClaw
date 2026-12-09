@@ -63,6 +63,7 @@ impl ThinkingSink {
     /// Preserve the boundary even when identity, inventory or rules are absent.
     /// The callback receives only gated metadata, including at Off/Signal.
     pub fn emit_step(&self, event: StepEvent) {
+        if event.phase == StepPhase::Start { self.flush_answer_block(); }
         let event = self.gate_step(event);
         if let Some(forward) = &self.forward { forward(ProgressEvent::Step(event)); }
     }
@@ -201,7 +202,13 @@ impl ThinkingSink {
     }
 
     pub(super) fn emit_progress(&self, event: ProgressEvent) {
+        if matches!(&event, ProgressEvent::Step(step) if step.phase == StepPhase::Start)
+            || matches!(&event, ProgressEvent::ToolUse { .. }) {
+            self.flush_answer_block();
+        }
         let event = match event {
+            // Only the answer gate may submit these to the underlying callback.
+            ProgressEvent::AnswerDelta(_) | ProgressEvent::AnswerReset { .. } => return,
             ProgressEvent::Narration(_) if !self.process_text_allowed => return,
             ProgressEvent::Thinking(event) if !self.process_text_allowed => {
                 self.accept(event);

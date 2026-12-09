@@ -74,6 +74,9 @@ fn wrong_config_type(path: &Path, field: &str) -> String {
 pub(crate) fn check_runtime_field_types(doc: &toml::Value, path: &Path) -> Result<(), String> {
     if let Some(runtime) = doc.get("runtime") {
         let runtime = runtime.as_table().ok_or_else(|| wrong_config_type(path, "[runtime]"))?;
+        if runtime.get("fallbacks").is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(toml::Value::is_str))) {
+            return Err(wrong_config_type(path, "[runtime] fallbacks"));
+        }
         for field in ["provider", "fallback"] {
             if runtime.get(field).is_some_and(|value| !value.is_str()) {
                 return Err(wrong_config_type(path, &format!("[runtime] {field}")));
@@ -220,7 +223,7 @@ pub struct RuntimeSettings {
     /// Read with the provider so live edits cannot form a stale model/provider pair.
     pub preferred_model: Option<String>,
     pub provider: RuntimeType,
-    pub fallback: Option<RuntimeType>,
+    pub fallbacks: Vec<RuntimeType>,
     /// `[model] utility` — the cheap model for internal tasks.
     pub utility_model: String,
 }
@@ -229,7 +232,7 @@ impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
             provider: RuntimeType::Claude,
-            fallback: None,
+            fallbacks: Vec::new(),
             utility_model: DEFAULT_UTILITY_MODEL.to_string(),
             preferred_model: None,
         }
@@ -237,6 +240,9 @@ impl Default for RuntimeSettings {
 }
 
 impl RuntimeSettings {
+    /// Compatibility accessor until chain execution is enabled.
+    pub fn first_fallback(&self) -> Option<RuntimeType> { self.fallbacks.first().copied() }
+
     /// The "Claude vs non-Claude" routing decision (RFC-25 L8), centralized on the
     /// parsed settings so callers that already loaded them don't re-read the file.
     /// `Some(provider)` ⇒ route through the [`crate::runtime_dispatch`] choke-point;
@@ -768,6 +774,26 @@ pub fn load_runtime_settings_strict(agent_dir: &Path) -> Result<RuntimeSettings,
     Ok(settings)
 }
 
+/// Read normalization only narrows the configured chain. Save validation is strict.
+pub(crate) fn runtime_fallback_chain(
+    agent_dir: &Path, provider: RuntimeType, runtime: &duduclaw_core::types::RuntimeSection,
+) -> Vec<RuntimeType> {
+    let mut chain = Vec::new();
+    for value in runtime.fallback.iter().chain(&runtime.fallbacks) {
+        let Some(rt) = RuntimeType::parse(value) else {
+            tracing::error!(agent_dir = %agent_dir.display(), value = %value, "unknown runtime fallback ignored");
+            continue;
+        };
+        warn_once_if_deprecated_runtime_for(rt, DeprecatedRuntimeSource::AgentFallback, agent_name(agent_dir).as_deref());
+        if rt != provider && !chain.contains(&rt) { chain.push(rt); }
+    }
+    if chain.len() > 3 {
+        tracing::warn!(agent_dir = %agent_dir.display(), "runtime fallback chain truncated to three hops");
+        chain.truncate(3);
+    }
+    chain
+}
+
 fn settings_from_sections(agent_dir: &Path, s: AgentTomlSections) -> RuntimeSettings {
     let provider = s
         .runtime
@@ -782,28 +808,7 @@ fn settings_from_sections(agent_dir: &Path, s: AgentTomlSections) -> RuntimeSett
             )
         })
         .unwrap_or_default();
-    // A malformed FALLBACK is dropped, not defaulted: "no fallback" is a valid
-    // state, so there is nothing to lose by refusing it — unlike `provider`,
-    // where refusing would leave the agent with no brain at all.
-    let fallback = s.runtime.fallback.as_deref().and_then(|v| {
-        let parsed = RuntimeType::parse(v);
-        if parsed.is_none() {
-            tracing::error!(
-                agent_dir = %agent_dir.display(),
-                value = %v,
-                valid = %RuntimeType::valid_values(),
-                "[runtime] fallback names an unknown runtime — ignoring it (no fallback)"
-            );
-        }
-        if let Some(rt) = parsed {
-            warn_once_if_deprecated_runtime_for(
-                rt,
-                DeprecatedRuntimeSource::AgentFallback,
-                agent_name(agent_dir).as_deref(),
-            );
-        }
-        parsed
-    });
+    let fallbacks = runtime_fallback_chain(agent_dir, provider, &s.runtime);
     let utility_model = s
         .model
         .utility
@@ -836,7 +841,7 @@ fn settings_from_sections(agent_dir: &Path, s: AgentTomlSections) -> RuntimeSett
     RuntimeSettings {
         preferred_model: s.model.preferred,
         provider,
-        fallback,
+        fallbacks,
         utility_model,
     }
 }
@@ -859,6 +864,9 @@ pub fn read_runtime_json(agent_dir: &Path) -> serde_json::Value {
     }
     if let Some(s) = rt.fallback {
         obj.insert("fallback".into(), serde_json::Value::String(s));
+    }
+    if !rt.fallbacks.is_empty() {
+        obj.insert("fallbacks".into(), serde_json::json!(rt.fallbacks));
     }
     // RM-205: the employee's own value as written (per-agent authority field).
     if let Some(s) = raw_agent_utility_provider(agent_dir) {
@@ -1054,7 +1062,7 @@ pub(crate) fn alignment_refusal_with_fallback(error: String, fallback: Option<Ru
 /// Resolve the agent's runtime fallback provider (`[runtime] fallback`).
 /// `None` when unset. Single-field convenience over [`load_runtime_settings`].
 pub fn agent_runtime_fallback(agent_dir: &Path) -> Option<RuntimeType> {
-    load_runtime_settings(agent_dir).fallback
+    load_runtime_settings(agent_dir).first_fallback()
 }
 
 /// Whether an agent routes through a non-Claude runtime (RFC-25 L8).
@@ -2097,7 +2105,7 @@ mod tests {
         );
         let s = load_runtime_settings(dir.path());
         assert_eq!(s.provider, RuntimeType::Codex);
-        assert_eq!(s.fallback, Some(RuntimeType::Claude));
+        assert_eq!(s.first_fallback(), Some(RuntimeType::Claude));
         assert_eq!(s.utility_model, "o4-mini");
     }
 
@@ -2107,7 +2115,7 @@ mod tests {
         let s = load_runtime_settings(dir.path());
         assert_eq!(s, RuntimeSettings::default());
         assert_eq!(s.provider, RuntimeType::Claude);
-        assert_eq!(s.fallback, None);
+        assert_eq!(s.first_fallback(), None);
         assert_eq!(s.utility_model, DEFAULT_UTILITY_MODEL);
     }
 
@@ -2300,7 +2308,7 @@ mod tests {
         assert_eq!(RuntimeSettings::default().non_claude_provider(), None);
         let s = RuntimeSettings {
             provider: RuntimeType::Codex,
-            fallback: None,
+            fallbacks: Vec::new(),
             utility_model: DEFAULT_UTILITY_MODEL.to_string(),
             preferred_model: None,
         };
@@ -2835,7 +2843,7 @@ mod tests {
         CONSULTED_NOTICES.with(|n| n.borrow_mut().clear());
         let s = load_runtime_settings(&dir);
         assert_eq!(s.provider, RuntimeType::Grok);
-        assert_eq!(s.fallback, Some(RuntimeType::Grok));
+        assert_eq!(s.first_fallback(), None);
         let consulted = CONSULTED_NOTICES.with(|n| n.borrow().clone());
         assert!(consulted.is_empty());
     }
@@ -3080,5 +3088,42 @@ mod pinned_task_setting_tests {
         assert!(!pinned_task_enabled(home.path(), Some(&agent)));
         std::fs::remove_file(agent.join("agent.toml")).unwrap();
         assert!(!pinned_task_enabled(home.path(), Some(&agent)));
+    }
+}
+
+#[cfg(test)]
+mod fallback_chain_tests {
+    use super::*;
+    fn chain(raw: &str) -> Vec<RuntimeType> {
+        let runtime = toml::from_str(raw).unwrap();
+        runtime_fallback_chain(Path::new("test"), RuntimeType::Claude, &runtime)
+    }
+    #[test]
+    fn fallback_chain_merges_singular_first() {
+        assert_eq!(chain("fallback='codex'\nfallbacks=['grok','qwen']"),
+            vec![RuntimeType::Codex, RuntimeType::Grok, RuntimeType::Qwen]);
+    }
+    #[test]
+    fn chain_dedupes_and_drops_primary() {
+        assert_eq!(chain("fallback='claude'\nfallbacks=['codex','codex','grok']"),
+            vec![RuntimeType::Codex, RuntimeType::Grok]);
+    }
+    #[test]
+    fn chain_truncates_to_three_with_warning() {
+        assert_eq!(chain("fallback='codex'\nfallbacks=['grok','qwen','kimi']"),
+            vec![RuntimeType::Codex, RuntimeType::Grok, RuntimeType::Qwen]);
+    }
+    #[test]
+    fn unknown_entry_dropped_on_read() {
+        assert_eq!(chain("fallback='unknown'\nfallbacks=['codex','unknown','grok']"),
+            vec![RuntimeType::Codex, RuntimeType::Grok]);
+    }
+    #[test]
+    fn malformed_fallbacks_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        for value in ["42", "['codex', 42]"] {
+            let doc = format!("[runtime]\nfallbacks={value}").parse::<toml::Value>().unwrap();
+            assert!(check_runtime_field_types(&doc, dir.path()).is_err());
+        }
     }
 }

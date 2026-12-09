@@ -76,6 +76,20 @@ pub(crate) fn is_human_interactive(home: &Path) -> bool {
     CONTEXT.try_with(|_| ()).is_err() && HUMAN_INTERACTIVE.try_with(|h| h == home).unwrap_or(false)
 }
 
+/// Host-owned employees whose model ceilings follow autonomous child work.
+/// A utility's telemetry label is not an identity and cannot replace these.
+pub(crate) fn model_subjects(home: &Path) -> Result<Vec<String>, ()> {
+    CONTEXT.try_with(|context| {
+        if context.home != home { return Err(()); }
+        let mut subjects = context.callers.clone();
+        if !context.agent.is_empty() { subjects.push(context.agent.clone()); }
+        subjects.retain(|id| !id.is_empty());
+        subjects.sort();
+        subjects.dedup();
+        Ok(subjects)
+    }).unwrap_or_else(|_| Ok(Vec::new()))
+}
+
 /// Utility entry points must declare their origin before configuration lookup,
 /// fallback, or provider work. Unscoped calls are programming errors, not chat.
 pub(crate) async fn require_utility_context(home: &Path) -> Result<(), String> {
