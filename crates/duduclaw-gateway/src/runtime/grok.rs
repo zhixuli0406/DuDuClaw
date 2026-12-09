@@ -358,6 +358,12 @@ impl AgentRuntime for GrokRuntime {
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         #[cfg(not(target_os = "linux"))]
         super::isolation_gate::require_integrated(super::isolation_gate::PendingRuntime::Grok)?;
         #[cfg(target_os = "linux")]
@@ -757,7 +763,7 @@ impl AgentRuntime for GrokRuntime {
                         pty_retry = false,
                         "grok PTY retry still returned empty output"
                     ),
-                    Err(e) if is_grok_hard_timeout(&e) => return Err(e),
+                    Err(e) if is_grok_hard_timeout(&e) || crate::entry_gate::background_refusal_code(&e).is_some() => return Err(e),
                     Err(e) => warn!(
                         runtime = "grok",
                         agent = %context.agent_id,
@@ -798,6 +804,7 @@ impl AgentRuntime for GrokRuntime {
             model_used: context.model.clone(),
             runtime_name: "grok".to_string(),
         })
+        }).await
     }
 
     async fn is_available(&self) -> bool {
@@ -1035,6 +1042,14 @@ impl GrokRuntime {
 }
 
 fn grok_pty_error(error: duduclaw_cli_runtime::PtyError, timeout_secs: u64) -> String {
+    let source = match &error {
+        duduclaw_cli_runtime::PtyError::Io(source)
+        | duduclaw_cli_runtime::PtyError::SpawnChild { source, .. } => Some(source.to_string()),
+        _ => None,
+    };
+    if let Some(source) = source.filter(|message| crate::entry_gate::background_refusal_code(message).is_some()) {
+        return source;
+    }
     match error {
         duduclaw_cli_runtime::PtyError::ReadTimeout(_)
         | duduclaw_cli_runtime::PtyError::WriteTimeout(_) => grok_hard_timeout(timeout_secs),

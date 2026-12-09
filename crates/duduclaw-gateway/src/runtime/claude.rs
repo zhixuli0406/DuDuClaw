@@ -29,6 +29,12 @@ impl AgentRuntime for ClaudeRuntime {
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         if crate::runtime_dispatch::in_utility_call() {
             let content = crate::channel_reply::call_claude_cli_public(
                 prompt, &context.model, &context.system_prompt, &self.home_dir, context.agent_dir.as_deref(),
@@ -89,6 +95,7 @@ impl AgentRuntime for ClaudeRuntime {
             model_used: context.model.clone(),
             runtime_name: "claude".to_string(),
         })
+        }).await
     }
 
     async fn is_available(&self) -> bool {

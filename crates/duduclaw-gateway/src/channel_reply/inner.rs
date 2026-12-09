@@ -2402,7 +2402,10 @@ async fn build_reply_with_session_inner_impl(
                 .unwrap_or(false);
             let operator_tool_reply = if is_operator {
                 reply_assembly.text(ReplyOrigin::AnthropicApi, || async {
-                    try_operator_direct_api_tool_loop(
+                    let permit = crate::model_tier::require(&ctx.home_dir, Some(&agent_id), &model,
+                        crate::model_tier::TierSite::DirectApi).map_err(crate::model_tier::TierRefusal::into_error)?;
+                    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+                    permit.scope(try_operator_direct_api_tool_loop(
                     &agent_id,
                     key,
                     &model,
@@ -2410,7 +2413,7 @@ async fn build_reply_with_session_inner_impl(
                     &effective_message,
                     capabilities.as_ref(),
                 )
-                .await.ok_or_else(|| "Operator tool loop unavailable".to_string())
+                ).await.ok_or_else(|| "Operator tool loop unavailable".to_string())
                 }).await
             } else {
                 Err("Operator tool loop not selected".into())
@@ -2427,14 +2430,18 @@ async fn build_reply_with_session_inner_impl(
                 let (direct_message, direct_history, direct_system) = direct_api_fallback_input(
                     "", false, &effective_message, &conversation_history, &full_system_prompt,
                 );
-                match reply_assembly.text(ReplyOrigin::AnthropicApi, || async { crate::direct_api::call_direct_api(
+                match reply_assembly.text(ReplyOrigin::AnthropicApi, || async {
+                    let permit = crate::model_tier::require(&ctx.home_dir, Some(&agent_id), &model,
+                        crate::model_tier::TierSite::DirectApi).map_err(crate::model_tier::TierRefusal::into_error)?;
+                    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+                    permit.scope(crate::direct_api::call_direct_api(
                     key,
                     &model,
                     &direct_system,
                     &direct_message,
                     &direct_history,
                 )
-                .await.map(|resp| resp.text) }).await
+                ).await.map(|resp| resp.text) }).await
                 {
                     Ok(resp) if resp.trim().is_empty() => {
                         last_cli_error = Some(ReplyFailure::simple(ReplyOrigin::AnthropicApi, "Empty response".into()));
@@ -4349,6 +4356,9 @@ async fn build_reply_with_session_inner_impl(
     let failure = last_cli_error.unwrap_or_else(||ReplyFailure::simple(ReplyOrigin::Unknown,"No error info".into()));
     if failure.to_string() == crate::on_behalf_of::access::MAIN_TURN_REFUSAL {
         return crate::on_behalf_of::access::MAIN_TURN_REFUSAL.into();
+    }
+    if let Some(refusal) = failure.entry_refusal() {
+        return super::failure_notice::entry_refusal_text(ctx, session_id, &agent_id, &turn_id, &refusal).await;
     }
     let reason = failure.reason();
     super::health::mark(&agent_id, Some(if mcp_gate_refused && !crate::work_outcome::is_work_result(&failure) { "gate_refused" } else { super::health::reason(reason) }));

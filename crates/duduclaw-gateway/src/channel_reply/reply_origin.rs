@@ -122,7 +122,20 @@ impl ReplyFailure {
         self.account_refusal_code().and_then(|code|
             crate::credential_fingerprint::account_refusal_message(&format!("{code}:")))
     }
+    pub(super) fn entry_refusal(&self) -> Option<crate::entry_gate::EntryRefusal> {
+        let decode = crate::entry_gate::background_entry_refusal;
+        decode(&self.summary)
+            .or_else(|| self.runtime.as_ref().and_then(|runtime| {
+                runtime.preflight.as_ref().and_then(|p| decode(&p.error))
+                    .or_else(|| runtime.steps.iter().find_map(|step| match &step.outcome {
+                        RuntimeStepOutcome::ExecutionError(error) | RuntimeStepOutcome::PolicyRefused(error) => decode(error),
+                        _ => None,
+                    }))
+            }))
+            .or_else(|| self.secondary.as_ref().and_then(|(_, error)| decode(error)))
+    }
     pub(super) fn stop_fallbacks(&self) -> bool {
+        if self.entry_refusal().is_some() { return true; }
         if self.account_refusal_code() == Some("account_config_unavailable") { return true; }
         if self.spawn_resource.is_some() { return true; }
         if self.summary == crate::on_behalf_of::access::MAIN_TURN_REFUSAL { return true; }
@@ -170,6 +183,7 @@ impl ReplyFailure {
     /// configuration (Codex external configuration layers, Grok global MCP
     /// sources) has its own code instead of `unknown` (v1.84.0).
     pub(super) fn reason_code(&self) -> &'static str {
+        if let Some(refusal) = self.entry_refusal() { return refusal.code(); }
         if let Some(code) = self.account_refusal_code() { return code; }
         let gate_error = match &self.runtime {
             Some(runtime) => runtime.steps.iter().find_map(|step| match &step.outcome {

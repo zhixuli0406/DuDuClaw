@@ -189,3 +189,10 @@ pub async fn emit_llm_fallback_audit(
         warn!("llm_fallback audit spawn_blocking panicked: {e}");
     }
 }
+
+/// Layer 2 never turns a refused primary into an eligible fallback. The caller
+/// keeps its original provider error when the substitute is not authorized.
+pub(crate) fn tier_allows(home: &Path, agent: &str, model: &str) -> bool {
+    crate::model_tier::require(home, Some(agent), model, crate::model_tier::TierSite::ModelLayer)
+        .and_then(|permit| permit.revalidate()).is_ok()
+}

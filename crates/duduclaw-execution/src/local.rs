@@ -290,6 +290,12 @@ impl ExecutionBackend for LocalBackend {
             if entry.outcome.borrow().is_some() || Instant::now() >= deadline {
                 return Err(BackendError::Denied);
             }
+            // Input preparation can await; revalidate only after it completes,
+            // with no await between this host check and the native spawn.
+            if let Err(reason) = crate::model_handoff::revalidate() {
+                entry.spawn_error = Some(std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason));
+                return Err(BackendError::Denied);
+            }
             let completion = entry.completion.take().ok_or(BackendError::Denied)?;
             let result = if let Some(command) = command {
                 start_pipe(entry, command, prompt, completion.clone(), policy.timeouts.runtime_ms, policy.resources.output_total_bytes)

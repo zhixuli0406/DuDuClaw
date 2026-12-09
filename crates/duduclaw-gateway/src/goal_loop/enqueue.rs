@@ -94,6 +94,12 @@ impl GoalLoopDriver {
         if task.team_spec_json.is_some() || task.revision_round != 0 {
             crate::team_composer::check_team_dispatchable(&self.home_dir, &task.assigned_to)
                 .map_err(TeamDispatchError::ConfigRefused)?;
+            if let Some(raw) = &task.team_spec_json {
+                let spec = serde_json::from_str::<crate::team_composer::FrozenTeamSpec>(raw)
+                    .map_err(|_| TeamDispatchError::ConfigRefused(crate::model_tier::TierRefusal::ConfigUnreadable.into_error()))?;
+                crate::team_composer::check_team_tiers(&self.home_dir, &task.assigned_to, &spec)
+                    .map_err(|error| TeamDispatchError::ConfigRefused(error.into_error()))?;
+            }
             return check_frozen_team_runtime(task);
         }
         match crate::team_composer::freeze_for_task(
@@ -286,7 +292,8 @@ impl GoalLoopDriver {
                 }
                 crate::team_composer::TeamRoundOutcome::Failed { error } => {
                     if let Some(code) = crate::entry_gate::background_refusal_code(&error) {
-                        let pause = crate::pause_reason::PauseReason::BlockedNeedsDecision;
+                        let pause = if code == "model_tier_exceeded" { crate::pause_reason::PauseReason::ModelTierExceeded }
+                            else { crate::pause_reason::PauseReason::BlockedNeedsDecision };
                         if let Err(e) = store.mark_needs_human_with_pause(&task.id, &error, pause).await {
                             warn!(task = %task.id, "team entry-refusal pause failed: {e}");
                         } else {

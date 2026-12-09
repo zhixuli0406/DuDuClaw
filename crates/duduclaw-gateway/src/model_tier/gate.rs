@@ -28,7 +28,8 @@ pub enum TierSite {
 
 /// Closed refusal set shared by dispatch and configuration writers. Details
 /// contain validated tier IDs/labels, never database or filesystem errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum TierRefusal {
     CapsUnreadable,
     AuthorityRecoveryRequired,
@@ -53,16 +54,27 @@ impl TierRefusal {
     }
 }
 
+impl TierRefusal {
+    pub fn user_text(&self, language: Option<&str>) -> String {
+        match (language.unwrap_or("zh-TW"), self) {
+            ("en", Self::Exceeded { cap, level }) => format!("This AI's model exceeds your permitted tier (limit: {}; model: {}). Choose an allowed model in AI settings or contact your administrator.", cap.label, level.label),
+            ("ja" | "ja-JP", Self::Exceeded { cap, level }) => format!("この AI のモデルは利用可能な等級を超えています（上限：{}、モデル：{}）。AI 設定で範囲内のモデルを選ぶか、管理者に連絡してください。", cap.label, level.label),
+            (_, Self::Exceeded { cap, level }) => format!("這位 AI 設定的模型超過你可使用的等級（上限：{}，此模型：{}）。請到 AI 設定改選範圍內的模型，或請管理員調整。", cap.label, level.label),
+            ("en", _) => "Model tier settings could not be verified. This AI's reply is paused. Please contact your administrator.".into(),
+            ("ja" | "ja-JP", _) => "モデル等級の設定を確認できないため、この AI の応答を停止しました。管理者に連絡してください。".into(),
+            (_, Self::AuthorityRecoveryRequired) => "模型等級授權狀態需要復原，已暫停回覆。請管理員執行 model_tiers.authority.reset。".into(),
+            _ => "模型等級設定無法讀取，已暫停這位 AI 的回覆，請通知管理員。".into(),
+        }
+    }
+
+    pub(crate) fn into_error(self) -> String {
+        crate::entry_gate::background_refusal(&crate::entry_gate::EntryRefusal::ModelTier(self))
+    }
+}
+
 impl std::fmt::Display for TierRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Exceeded { cap, level } => write!(f,
-                "這位 AI 設定的模型超過你可使用的等級（上限：{}，此模型：{}）。請到 AI 設定改選範圍內的模型，或請管理員調整。",
-                cap.label, level.label),
-            Self::AuthorityRecoveryRequired => f.write_str("模型等級授權狀態需要復原，已暫停回覆。請管理員執行 model_tiers.authority.reset。"),
-            Self::CapsUnreadable | Self::ConfigUnreadable | Self::UnknownLevel =>
-                f.write_str("模型等級設定無法讀取，已暫停這位 AI 的回覆，請通知管理員。"),
-        }
+        f.write_str(&self.user_text(None))
     }
 }
 impl std::error::Error for TierRefusal {}
@@ -162,9 +174,17 @@ pub struct TierPermit {
     agent_id: Option<String>,
     model: String,
     site: TierSite,
+    parents: Vec<TierPermit>,
 }
 
 impl TierPermit {
+    pub(crate) fn scope<F: std::future::Future>(self, future: F) -> impl std::future::Future<Output = F::Output> {
+        duduclaw_core::model_handoff::scope(std::sync::Arc::new(move ||
+            self.revalidate().map_err(TierRefusal::into_error)), future)
+    }
+
+    pub(crate) fn retain(&mut self, permit: TierPermit) { self.parents.push(permit); }
+
     pub fn epoch(&self) -> Option<&AuthorityEpoch> { self.epoch.as_ref() }
     pub fn model(&self) -> &str { &self.model }
     pub fn agent_id(&self) -> Option<&str> { self.agent_id.as_deref() }
@@ -173,6 +193,7 @@ impl TierPermit {
     /// Read only the persisted authority epoch. Missing, corrupt, pending or
     /// changed authority always denies, even for cached/uncapped decisions.
     pub fn revalidate(&self) -> Result<(), TierRefusal> {
+        for parent in &self.parents { parent.revalidate()?; }
         if let Some(epoch) = &self.epoch {
             if caps::epoch(&self.home)? != *epoch { return Err(TierRefusal::CapsUnreadable); }
         }
@@ -186,10 +207,23 @@ impl TierPermit {
 /// No retry or sequential partial reread can turn a stale snapshot into a grant.
 /// Owner rows are still read on cache hits; only ceiling/config is cached.
 pub fn require(home: &Path, agent_id: Option<&str>, model: &str, site: TierSite) -> Result<TierPermit, TierRefusal> {
-    #[cfg(test)]
-    { require_consistent(home, agent_id, model, site, |_| {}) }
-    #[cfg(not(test))]
-    { require_consistent(home, agent_id, model, site) }
+    let check = |id| {
+        #[cfg(test)]
+        { require_consistent(home, id, model, site, |_| {}) }
+        #[cfg(not(test))]
+        { require_consistent(home, id, model, site) }
+    };
+    let mut permit = check(agent_id)?;
+    let mut subjects = super::owner_subjects();
+    subjects.extend(crate::autonomous_runtime::model_subjects(home).map_err(|_| TierRefusal::CapsUnreadable)?);
+    subjects.sort();
+    subjects.dedup();
+    for parent in subjects {
+        if Some(parent.as_str()) != agent_id {
+            permit.parents.push(check(Some(&parent))?);
+        }
+    }
+    Ok(permit)
 }
 
 #[cfg(test)]
@@ -204,7 +238,7 @@ fn require_consistent(
     #[cfg(test)] mut after_read: impl FnMut(ReadPoint),
 ) -> Result<TierPermit, TierRefusal> {
     let mut permit = TierPermit { epoch: None, home: home.to_owned(),
-        agent_id: agent_id.map(str::to_owned), model: model.to_owned(), site };
+        agent_id: agent_id.map(str::to_owned), model: model.to_owned(), site, parents: Vec::new() };
     let Some(agent_id) = agent_id else { return Ok(permit); };
     if !duduclaw_core::is_valid_agent_id(agent_id) { return Err(TierRefusal::CapsUnreadable); }
     let epoch = caps::epoch(home)?;

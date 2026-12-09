@@ -499,6 +499,8 @@ pub enum PauseReason {
     /// the two-stage evaluator's `Blocked` verdict, or an upstream
     /// dependency that terminally failed.
     BlockedNeedsDecision,
+    /// Model authorization requires an administrator/model selection change.
+    ModelTierExceeded,
     /// The platform itself failed, not the work — e.g. the acceptance judge
     /// was unreachable (fail-safe park, never an auto-accept).
     Infra,
@@ -527,6 +529,7 @@ impl PauseReason {
             PauseReason::NoProgress => "no_progress",
             PauseReason::BudgetExhausted => "budget_exhausted",
             PauseReason::BlockedNeedsDecision => "blocked_needs_decision",
+            PauseReason::ModelTierExceeded => "model_tier_exceeded",
             PauseReason::Infra => "infra",
             PauseReason::Restart => "restart",
             PauseReason::OperatorPaused => "operator_paused",
@@ -547,6 +550,7 @@ impl PauseReason {
             "no_progress" => PauseReason::NoProgress,
             "budget_exhausted" => PauseReason::BudgetExhausted,
             "blocked_needs_decision" => PauseReason::BlockedNeedsDecision,
+            "model_tier_exceeded" => PauseReason::ModelTierExceeded,
             "infra" => PauseReason::Infra,
             "restart" => PauseReason::Restart,
             "operator_paused" => PauseReason::OperatorPaused,
@@ -573,6 +577,7 @@ impl PauseReason {
             PauseReason::NoProgress => "卡住沒進展",
             PauseReason::BudgetExhausted => "費用、次數或時限用盡",
             PauseReason::BlockedNeedsDecision => "等你決策",
+            PauseReason::ModelTierExceeded => "模型超過可用等級",
             PauseReason::Infra => "系統問題",
             PauseReason::Restart => "系統重啟後暫停",
             PauseReason::OperatorPaused => "操作人員已暫停",

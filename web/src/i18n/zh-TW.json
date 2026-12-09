@@ -6590,6 +6590,7 @@
   "goals.pauseReason.no_progress": "卡住沒進展",
   "goals.pauseReason.budget_exhausted": "已達次數、時限或費用上限",
   "goals.pauseReason.blocked_needs_decision": "等你決策",
+  "goals.pauseReason.model_tier_exceeded": "模型超過可用等級",
   "goals.pauseReason.infra": "系統問題",
   "goals.pauseReason.restart": "系統重啟後暫停",
   "goals.pauseReason.operator_paused": "操作人員已暫停",

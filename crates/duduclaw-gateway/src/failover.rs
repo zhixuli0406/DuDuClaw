@@ -201,6 +201,11 @@ impl FailoverManager {
             return Err(RuntimeDispatchFailure::preflight(Some(*primary),&context.model,RuntimePreflightKind::Policy,error)
                 .skip_fallback(fallback,FallbackRefusal::Policy));
         }
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id),
+            &context.model, crate::model_tier::TierSite::Primary)
+            .map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
+                RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallback, FallbackRefusal::Policy))?;
         let primary_available={
             let mut health=self.health.write().await;
             health.entry(*primary).or_insert_with(||ProviderHealth::new(*primary)).check_cooldown()
@@ -216,9 +221,11 @@ impl FailoverManager {
             crate::on_behalf_of::access::check_main_runtime_attempt(*primary, context).await
                 .map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                     RuntimePreflightKind::Config, error))?;
-            let ((result, spawn_resource), recorded) = failure_kind::capture(
+            tier_permit.revalidate().map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
+                RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallback, FallbackRefusal::Policy))?;
+            let ((result, spawn_resource), recorded) = tier_permit.scope(failure_kind::capture(
                 crate::process_group::capture_spawn_failure(runtime.execute_prepared(&prompt.prompt_fragment(), context)),
-            ).await;
+            )).await;
             let result=match result {
                 Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,context).await,
                 Err(error) => Err(error),
@@ -300,6 +307,11 @@ impl FailoverManager {
             .and_then(|_| crate::product_policy::require_model(policy, &context.model))
             .map_err(|error| RuntimeDispatchFailure::preflight(Some(primary), &context.model,
                 RuntimePreflightKind::Policy, error).skip_fallback(fallback, FallbackRefusal::Policy))?;
+        crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).and_then(|permit| permit.revalidate())
+            .map_err(|error| RuntimeDispatchFailure::preflight(Some(primary), &context.model,
+                RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallback, FallbackRefusal::Policy))?;
         self.run_fallback_leg(registry, &primary, fallback, prompt, context, model_fallbacks,
             policy, failure, fallback_rule::apply_fallback_engine_limits(decision, fallback)).await
     }
@@ -334,7 +346,40 @@ impl FailoverManager {
         };
         if !fb_available {failure.push(Fallback,*fb,None,Outcome::Cooldown);return Err(failure);}
         let Some(runtime)=registry.get(fb) else {failure.push(Fallback,*fb,None,Outcome::NotRegistered);return Err(failure);};
-        let Some((fb_model,mut model_source))=resolve_fallback_model(fb,&context.model,model_fallbacks) else {
+        let mut candidates = Vec::new();
+        for raw in model_fallbacks {
+            if let Some((model, source)) = resolve_fallback_model(fb, "", std::slice::from_ref(raw)) {
+                if source == "agent_fallbacks" { candidates.push((raw.clone(), model, source)); }
+            }
+        }
+        if let Some((model, source)) = resolve_fallback_model(fb, &context.model, &[]) {
+            candidates.push((model.clone(), model, source));
+        }
+        let mut selected = None;
+        for (raw, model, source) in candidates {
+            // Check both the qualified selector and the actual runtime model;
+            // stripping a provider must not discard a stricter full-key rule.
+            let result = crate::model_tier::require(&context.home_dir,
+                crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &raw,
+                crate::model_tier::TierSite::FallbackHop(1))
+                .and_then(|selector_permit| {
+                    selector_permit.revalidate()?;
+                    let mut permit = crate::model_tier::require(&context.home_dir,
+                        crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &model,
+                        crate::model_tier::TierSite::FallbackHop(1))?;
+                    permit.retain(selector_permit);
+                    Ok(permit)
+                });
+            match result {
+                Ok(permit) => { selected = Some((model, source, permit)); break; }
+                Err(error) => {
+                    let skip = matches!(error, crate::model_tier::TierRefusal::Exceeded { .. });
+                    failure.push(Fallback, *fb, Some(&model), Outcome::PolicyRefused(error.into_error()));
+                    if !skip { return Err(failure); }
+                }
+            }
+        }
+        let Some((fb_model,mut model_source,tier_permit)) = selected else {
             self.record_failure(fb).await;
             failure.push(Fallback,*fb,None,Outcome::NoCompatibleModel);return Err(failure);
         };
@@ -376,9 +421,11 @@ impl FailoverManager {
             .map_err(|error| RuntimeDispatchFailure::preflight(Some(*fb), &fb_context.model,
                 RuntimePreflightKind::Config, error))?;
         #[cfg(test)] crate::model_call_probe::record("failover_execute");
-        let (result, spawn_resource) = crate::process_group::capture_spawn_failure(
+        tier_permit.revalidate().map_err(|error| RuntimeDispatchFailure::preflight(Some(*fb), &fb_context.model,
+            RuntimePreflightKind::Policy, error.into_error()))?;
+        let (result, spawn_resource) = tier_permit.scope(crate::process_group::capture_spawn_failure(
             runtime.execute_prepared(&prompt.prompt_fragment(), &fb_context),
-        ).await;
+        )).await;
         match {
             match result {
                 Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,&fb_context).await,
@@ -775,12 +822,18 @@ mod tests {
     }
 
     fn stub_context() -> RuntimeContext {
+        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let home = HOME.get_or_init(|| {
+            let home = tempfile::tempdir().unwrap();
+            duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+            home
+        });
         RuntimeContext {
             agent_dir: None,
             system_prompt: String::new(),
             model: "grok-4.1-fast".to_string(),
             max_tokens: 1024,
-            home_dir: std::path::PathBuf::from("/tmp"),
+            home_dir: home.path().to_path_buf(),
             agent_id: "test".to_string(),
             preferred_provider: None,
             conversation_history: vec![],

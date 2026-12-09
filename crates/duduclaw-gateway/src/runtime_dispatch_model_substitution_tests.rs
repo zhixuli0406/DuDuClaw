@@ -32,6 +32,7 @@ impl crate::runtime::AgentRuntime for Recorder {
 async fn dispatch(provider: RuntimeType, provider_id: &'static str, agent: &str, model: &str)
     -> (Result<RuntimeResponse, RuntimeDispatchFailure>, Vec<String>) {
     let home = tempfile::tempdir().unwrap();
+    let _users = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
     let dir = home.path().join("agents").join(agent);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("agent.toml"), format!(

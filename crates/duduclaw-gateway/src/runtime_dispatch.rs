@@ -505,6 +505,10 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
     // v1.84.0: a bare Claude alias saved on a prefixed non-Claude engine runs
     // with that engine's catalog default (warned once per agent) instead of
     // being refused; every other mismatch keeps the refusal below.
+    crate::model_tier::require(req.home_dir, crate::model_tier::agent(req.agent_dir, req.agent_id),
+        req.model, crate::model_tier::TierSite::Primary).and_then(|permit| permit.revalidate())
+        .map_err(|error| RuntimeDispatchFailure::preflight(Some(provider), req.model,
+            RuntimePreflightKind::Policy, error.into_error()))?;
     let runnable_model = crate::runtime_config::runnable_model(req.agent_id, req.model, provider);
     let model: &str = &runnable_model;
     crate::runtime_config::ensure_model_provider(model, provider).map_err(|error|
@@ -523,6 +527,10 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
             .and_then(|policy| crate::product_policy::require_substituted_catalog_model(policy, provider, model))
             .map_err(|error|RuntimeDispatchFailure::preflight(Some(provider),model,RuntimePreflightKind::Policy,error))?;
     }
+    crate::model_tier::require(req.home_dir,
+        crate::model_tier::agent(req.agent_dir, req.agent_id), model, crate::model_tier::TierSite::Primary)
+        .and_then(|permit| permit.revalidate()).map_err(|error| RuntimeDispatchFailure::preflight(
+            Some(provider), model, RuntimePreflightKind::Policy, error.into_error()))?;
     if in_utility_call() && !crate::runtime_config::utility_profile_supported(provider) {
         return Err(RuntimeDispatchFailure::preflight(Some(provider), model,
             RuntimePreflightKind::Config, crate::runtime_config::utility_profile_refusal(provider)));
@@ -1296,6 +1304,17 @@ async fn dispatch_utility_prompt(
     } else {
         crate::product_policy::require_model(policy, &spec.model)?;
     }
+    let remote_permit = crate::model_tier::remote::authorize(home_dir, &spec.model).await
+        .map_err(|error| {
+            tracing::warn!(code = error.code(), agent = agent_id, "Gateway refused MCP utility model tier");
+            error.into_error()
+        })?;
+    let mut tier_permit = crate::model_tier::require(home_dir, agent_dir.map(|_| agent_id),
+        &spec.model, crate::model_tier::TierSite::Utility)
+        .map_err(|error| { tracing::warn!(code = error.code(), agent = agent_id, "Utility model tier refused"); error.into_error() })?;
+    if let Some(remote) = remote_permit { tier_permit.retain(remote); }
+    tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     #[cfg(test)]
     if utility_policy_tests::DENY_EXECUTION.try_with(|_| ()).is_ok() {
         return Err("test forbids utility execution".into());
@@ -1369,6 +1388,7 @@ async fn dispatch_utility_prompt(
             None => fut.await,
         }
     }
+    }).await
 }
 
 /// Hints identify operator-selected judge calls. Unsupported hinted providers
