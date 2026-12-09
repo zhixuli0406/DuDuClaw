@@ -100,6 +100,14 @@ describe('AutopilotRuleDialog Drive file trigger', () => {
     await waitFor(() => expect(screen.getByRole('combobox', { name: 'Watched folder' })).toHaveTextContent('Reports'));
   });
 
+  it.each([undefined, {}])('shows a load error for a missing watch list (%j)', async result => {
+    mocks.list.mockResolvedValue(result);
+    renderWithProviders(<AutopilotRuleDialog rule={rule} onClose={vi.fn()} onSaved={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load watches. Please retry.');
+    expect(screen.getByRole('combobox', { name: 'Watched folder' })).toBeDisabled();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
   it('accepts only folder IDs and exact Google Drive folder URLs', () => {
     expect(driveFolderId(' https://drive.google.com/drive/u/0/folders/abc_123?usp=sharing ')).toBe('abc_123');
     expect(driveFolderId('abc-123')).toBe('abc-123');
@@ -108,6 +116,19 @@ describe('AutopilotRuleDialog Drive file trigger', () => {
 });
 
 describe('AutopilotRuleDialog watch management', () => {
+  it.each([undefined, {}])('shows a load error for a missing watch list (%j)', async result => {
+    mocks.list.mockResolvedValue(result);
+    renderWithProviders(<DriveWatchesCard />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load watches. Please retry.');
+    expect(screen.queryByRole('button', { name: 'Add watch' })).not.toBeInTheDocument();
+  });
+
+  it('shows watch list request failures', async () => {
+    mocks.list.mockRejectedValueOnce(new Error('offline'));
+    renderWithProviders(<DriveWatchesCard />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load watches. Please retry.');
+  });
+
   it('shows paused reasons and keeps managers read-only', async () => {
     useAuthStore.setState({ user: user('manager') });
     renderWithProviders(<DriveWatchesCard />);
@@ -138,7 +159,7 @@ describe('AutopilotRuleDialog watch management', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove watch' }));
     const dialog = await screen.findByRole('dialog');
     expect(mocks.remove).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(mocks.remove).toHaveBeenCalledWith(watch.id));
   });
 });

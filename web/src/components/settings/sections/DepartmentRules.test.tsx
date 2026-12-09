@@ -68,6 +68,7 @@ it('offers only three triggers and usable agents of the selected department', as
   await screen.findByRole('listbox');
   expect(screen.getAllByRole('option')).toHaveLength(1);
   expect(screen.getByRole('option')).toHaveTextContent('Sales assistant');
+  expect(mockWsClient.call).not.toHaveBeenCalledWith('drive_watch.list');
 });
 
 it('creates a department notify rule using destination values without rendering chat identifiers', async () => {
@@ -91,6 +92,7 @@ it('creates a department notify rule using destination values without rendering 
     action: { type: 'steps', steps: [{ type: 'notify', channel: 'line', chat_id: 'private-chat-id', text: 'Hello department' }] },
   }));
   expect(document.body.innerHTML).not.toContain('private-chat-id');
+  expect(mockWsClient.call).not.toHaveBeenCalledWith('drive_watch.list');
 });
 
 it('does not offer run cancellation to managers', async () => {
@@ -101,6 +103,7 @@ it('does not offer run cancellation to managers', async () => {
   expect(await screen.findByText('Waiting')).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Cancel this run' })).not.toBeInTheDocument();
   expect(document.body.innerHTML).not.toContain('private-chat-id');
+  expect(mockWsClient.call).not.toHaveBeenCalledWith('drive_watch.list');
 });
 
 it('shows the server refusal plainly and keeps the editor open', async () => {

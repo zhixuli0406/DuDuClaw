@@ -175,7 +175,10 @@ export function AutopilotRuleDialog({
     let active = true;
     setDriveWatches(null);
     setDriveError(null);
-    api.driveWatch.list().then(result => { if (active) setDriveWatches(result.watches); })
+    api.driveWatch.list().then(result => {
+      if (!result || !Array.isArray(result.watches)) throw new Error('Invalid drive watch list');
+      if (active) setDriveWatches(result.watches);
+    })
       .catch(error => { if (active) setDriveError(error); });
     return () => { active = false; };
   }, [form.triggerEvent, departmentMode, driveRetry]);

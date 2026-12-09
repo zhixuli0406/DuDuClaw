@@ -111,7 +111,7 @@ export function AutopilotTab({ departmentMode }: { departmentMode?: DepartmentRu
   return (
     <div className="space-y-6">
       {!departmentMode && <TickSourcesCard />}
-      <DriveWatchesCard />
+      {!departmentMode && <DriveWatchesCard />}
 
       <div className="flex items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
@@ -435,7 +435,13 @@ export function DriveWatchesCard() {
     if (!canRead) return;
     setLoading(true);
     setLoadError(null);
-    try { setData(await api.driveWatch.list()); }
+    try {
+      const result = await api.driveWatch.list();
+      if (!result || !Array.isArray(result.watches) || !Number.isFinite(result.limit) || result.limit <= 0) {
+        throw new Error('Invalid drive watch list');
+      }
+      setData(result);
+    }
     catch (error) { setLoadError(error); }
     finally { setLoading(false); }
   }, [canRead]);
