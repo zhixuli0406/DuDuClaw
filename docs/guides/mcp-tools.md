@@ -1268,3 +1268,13 @@ rechecks task ownership and status in the question-write transaction.
 **Run leak test** is available only to Admins in the existing redaction settings (`/app/system/settings/advanced#redaction`). Fill in employee, read-only tool, KEY=VALUE arguments and optional user text; confirm the inputs and complete password + TOTP step-up. `redaction.leak_test.run` executes in the gateway, rechecks live Admin authority before starting, rejects concurrent runs and returns only counts/boolean checks. The optional Keep control stores a gateway-named `.summary.json`, never raw captures. The `duduclaw redaction leak-test` CLI command and approval-inbox kind have been removed. See [actual model-request verification](../features/55-data-sources.md#verify-actual-model-requests) for limits and prerequisites.
 
 This is a dashboard RPC, not an MCP tool; no agent token or member API key can invoke it.
+
+<a id="drive-document-text"></a>
+
+## Reading PDF and Office files from Drive
+
+`drive_read {file_id}` can extract text from PDF, Word (`.docx`), PowerPoint (`.pptx`) and spreadsheets (`.xlsx`, `.xls`, `.ods`) through a native Google connection. The file must have a verifiable size of at most 20 MiB (20 × 1,024 × 1,024 bytes); the download is also capped at that size. Extracted text is limited to 60,000 characters, with `truncated: true` and a notice when shortened. The isolated document service retains its limits: 30 seconds, 512 MiB memory, at most 1,000 PDF pages, bounded archive expansion and 128 KiB of extracted UTF-8 text. Exceeding a service limit refuses the file rather than returning partial parsing results.
+
+Binary extraction currently requires the Linux isolated document service. macOS, Windows and Linux installations without an available service return an explanation; parsing never falls back to the gateway process. Platform execution has not yet been verified for this change. The legacy token-taking reader and Apps Script Bridge do not support binary extraction. Unsupported formats, unavailable services and parsing timeouts return no document text. Images and scanned documents are not processed with OCR.
+
+Extracted text is untrusted tool-result data. It is screened for injected instructions before truncation, stripped of one-time credentials, and passes through the existing credential masking and configured tool-result redaction paths. Google-native exports and text files retain their existing behavior; Sheets export still covers only the first sheet.

@@ -31,7 +31,7 @@ Thirty-eight agent-facing MCP tools, gated by two scopes (`google:read` /
 | `gtasks_create` | write | Create a real task in the user's Google Tasks. |
 | `gtasks_complete` | write | Mark a task completed. |
 | `drive_search` | read | Search Drive by file **name and full text** (trashed files excluded, newest first). Optional exact MIME filter. |
-| `drive_read` | read | Read a Drive file as text: Docs/Slides export as plain text, Sheets as CSV (**first sheet only**), text-like blobs verbatim. Binary types return metadata + a note, never binary content. |
+| `drive_read` | read | Read Drive files as text: Docs/Slides export as plain text, Sheets as CSV (**first sheet only**), text files verbatim. Native Google connections can extract PDF/Office text through the Linux isolated document service (20 MiB input, 60,000-character output; [limits](mcp-tools.md#drive-document-text)). Unsupported or unavailable extraction returns metadata and an explanation. |
 | `docs_read` | read | Read a Google Doc's text in document order, including table cell text. |
 | `docs_append` | write | Append text to the **end** of a Doc. |
 | `docs_create` | write | Create a Doc in My Drive root; optional initial text. |

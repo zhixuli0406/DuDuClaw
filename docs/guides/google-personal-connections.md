@@ -186,3 +186,7 @@ When confirmation is required, only the member concerned can approve or refuse t
 Removing the write connection deletes only DuDuClaw's local write credential. Your ordinary connection remains locally, and Google's grant is not revoked. To revoke fully, open [Google's third-party access page](https://myaccount.google.com/connections) and remove the application's access. This also affects the application's ordinary Google connection; reconnect afterward with only the services you want. Provider-side revocation and token isolation still need real-account acceptance. Removing a connection does not undo a completed write.
 
 Ordinary consent no longer asks Google to merge previously granted permissions automatically. DuDuClaw explicitly requests the ordinary services already consented to along with the added service, so Google may list all those permissions again. A normal connection containing full Drive access is refused and needs reconnection; the separate write credential is never handed to an employee CLI or the official remote MCP.
+
+## Reading PDF and Office files from Drive
+
+Native `drive_read` supports PDF and Office text extraction where the Linux isolated document service is available. The same Google identity, Drive permissions and employee consent still apply. See [Drive document limits](mcp-tools.md#drive-document-text). This does not add automatic attachment reads using a Google Chat sender’s connection.

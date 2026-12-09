@@ -11,9 +11,9 @@
 //!
 //! Inbound attachments: files uploaded to Chat are downloaded through the
 //! media API (`GET /v1/media/{resourceName}?alt=media`, service-account
-//! token) and saved under the agent's `attachments/`; linked Drive files are
-//! skipped explicitly (the `chat.bot` scope cannot read Drive content) with a
-//! text note. Attachment failures degrade — they never block the message.
+//! token) and saved under the agent's `attachments/`. Verified HTTP DMs may
+//! read attached Drive files through the sender's consented personal connection;
+//! all other cases keep a text note. Attachment failures never block the message.
 //!
 //! UX: Google Chat has no typing indicator API, so the channel posts a
 //! placeholder message ("思考中…") right away and PATCHes it in place with
@@ -1045,6 +1045,27 @@ pub(crate) async fn resolve_conversation(
     crate::googlechat_conversation::GoogleChatConversation::from_event(event, is_dm, always)
 }
 
+/// Minted only from the trusted inbound attachment metadata, never tool args.
+pub(crate) struct SenderAttachment<'a> {
+    sender: &'a str,
+    agent: Option<&'a str>,
+    file_id: &'a str,
+    is_dm: bool,
+    verified_http: bool,
+    index: usize,
+}
+
+impl<'a> SenderAttachment<'a> {
+    pub(crate) fn parts(&self) -> (&str, Option<&str>, &str, bool, bool, usize) {
+        (self.sender, self.agent, self.file_id, self.is_dm, self.verified_http, self.index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(sender: &'a str, agent: &'a str, file_id: &'a str, is_dm: bool, verified_http: bool, index: usize) -> Self {
+        Self { sender, agent: Some(agent), file_id, is_dm, verified_http, index }
+    }
+}
+
 async fn handle_message(
     state: &Arc<GoogleChatState>, event: &serde_json::Value,
     conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
@@ -1181,12 +1202,16 @@ async fn handle_message(
 
     // ── Inbound attachments (WP1.3 parity with the other 8 channels) ──
     // Uploaded-to-Chat files are fetched through the media API with the
-    // service-account token and saved under the agent's `attachments/`; Drive
-    // links need a Drive scope the `chat.bot` token does not carry, so they
-    // degrade to an explicit skip note. Every failure degrades to a text
-    // reference — attachment problems never block the message itself.
+    // service-account token and saved under the agent's `attachments/`.
+    // Drive files have a separate sender-only reader. An unresolved employee
+    // cannot receive personal content through later fallback/trigger routing.
     let mut attachment_lines: Vec<String> = Vec::new();
     if !attachments.is_empty() {
+        let sender_db = if attachments.iter().any(|att| matches!(&att.reference, GchatAttachmentRef::Drive { .. })) {
+            crate::decision_notify::open_user_db(&state.ctx.home_dir).ok().flatten()
+        } else { None };
+        let mut drive_index = 0;
+        let mut prepared_drive = Vec::new();
         let attach_base =
             crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), routed_agent.as_deref())
                 .await;
@@ -1222,8 +1247,36 @@ async fn handle_message(
                     }
                 }
                 GchatAttachmentRef::Drive { file_id } => {
-                    attachment_lines.push(drive_attachment_note(&filename, file_id));
+                    let request = SenderAttachment {
+                        sender: &sender_id, agent: routed_agent.as_deref(), file_id,
+                        is_dm, verified_http, index: drive_index,
+                    };
+                    drive_index += 1;
+                    let result = match sender_db.as_ref() {
+                        Some(db) => crate::google_personal::attachment_read::resolve_attachment_read(
+                            &state.ctx.home_dir, db, &request,
+                        ).await,
+                        None => Err("identity_unavailable"),
+                    };
+                    match result {
+                        Ok(prepared) => {
+                            prepared_drive.push((attachment_lines.len(), filename, file_id, prepared));
+                            attachment_lines.push(String::new());
+                        }
+                        Err(code) => attachment_lines.push(format!("{}\n{}",
+                            drive_attachment_note(&filename, file_id),
+                            crate::google_personal::attachment_read::next_step(code))),
+                    }
                 }
+            }
+        }
+        if let Some(db) = sender_db.as_ref() {
+            for (index, filename, file_id, prepared) in prepared_drive {
+                attachment_lines[index] = match prepared.into_prompt(&state.ctx.home_dir, db) {
+                    Ok(block) => block,
+                    Err(code) => format!("{}\n{}", drive_attachment_note(&filename, file_id),
+                        crate::google_personal::attachment_read::next_step(code)),
+                };
             }
         }
     }

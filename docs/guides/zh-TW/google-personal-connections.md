@@ -186,3 +186,7 @@ AI 員工使用你的 Google 連線時，寫入需要第二次 Google 同意，�
 移除寫入連線只會刪除 DuDuClaw 本機的寫入憑證，一般連線仍保留在本機，也不會撤銷 Google 授權。若要完整撤銷，請到 [Google 帳戶的第三方存取頁面](https://myaccount.google.com/connections)移除這個應用程式的存取權。這也會影響同一應用程式的一般 Google 連線，之後請只勾選需要的服務重新連結。Google 端撤銷與權杖隔離仍待實際帳號驗收。移除連線不會復原已完成的寫入。
 
 一般同意流程不再要求 Google 自動合併先前授予的權限。DuDuClaw 會明列已同意的一般服務，加上這次新增的服務，因此 Google 可能再次列出所有這些權限。一般連線若含完整 Drive 權限，系統會拒絕使用並要求重新連結；獨立寫入憑證不會交給員工 CLI 或官方遠端 MCP。
+
+## 讀取雲端硬碟的 PDF 與 Office 文件
+
+原生 `drive_read` 在 Linux 隔離文件服務可用時支援 PDF 與 Office 文字擷取。沿用原本的 Google 身分、雲端硬碟權限與員工同意設定，詳見[文件格式與限制](mcp-tools.md#drive-document-text)。這項功能不會自動改用 Google Chat 發話者的本人連線讀附件。
