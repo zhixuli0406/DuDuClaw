@@ -52,13 +52,18 @@ pub(crate) fn format_continued_context(channel: &str, from: &str, to: &str, turn
         safe_tag(channel), attribute(from), attribute(to), encode_prompt_text(&body))
 }
 
+pub(crate) fn format_continued_summary(channel: &str, from: &str, to: &str, summary: &str) -> String {
+    format!("<continued_context channel=\"{}\" from=\"{}\" to=\"{}\" kind=\"summary\">\n{}\n</continued_context>",
+        safe_tag(channel), attribute(from), attribute(to), encode_prompt_text(summary))
+}
+
 fn envelope(raw: &str) -> Option<regex::Captures<'_>> {
     static ENVELOPE: OnceLock<regex::Regex> = OnceLock::new();
     // Match a complete known envelope only. Payloads written here contain no
     // raw angle brackets; malformed/unknown wrappers are never reinterpreted.
     ENVELOPE.get_or_init(|| regex::Regex::new(concat!(
         r#"\A(?:<channel_notice kind="(?P<kind>scheduled_result|reminder|proactive|employee_notice|agent_message|continued_from)" source="[A-Za-z0-9_-]*" name="(?P<name>[^"<>&\r\n]*)" from="[A-Za-z0-9_-]*" sent_at="[^"<>&\r\n]*">\n(?P<notice>[^<>]*)\n</channel_notice>"#,
-        r#"|<continued_context channel="[A-Za-z0-9_-]*" from="[^"<>&\r\n]*" to="[^"<>&\r\n]*">\n(?P<continued>[^<>]*)\n</continued_context>)\z"#
+        r#"|<continued_context channel="[A-Za-z0-9_-]*" from="[^"<>&\r\n]*" to="[^"<>&\r\n]*"(?: kind="summary")?>\n(?P<continued>[^<>]*)\n</continued_context>)\z"#
     )).expect("constant notice envelope")).captures(raw)
 }
 

@@ -56,6 +56,23 @@ async fn full_channel_metadata(
     }).await.map_err(|_| "history unavailable".to_string())?
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContinueCarry { Summary, Transcript }
+
+impl ContinueCarry {
+    fn parse(params: &Value) -> Result<Self, String> {
+        match params.get("carry") {
+            None => Ok(Self::Summary),
+            Some(Value::String(value)) => match value.as_str() {
+                "summary" => Ok(Self::Summary),
+                "verbatim" | "transcript" => Ok(Self::Transcript),
+                _ => Err("invalid carry; expected summary or verbatim".into()),
+            },
+            _ => Err("invalid carry; expected summary or verbatim".into()),
+        }
+    }
+}
+
 /// A bounded copy of exactly the reader-visible source rows. Equality is the
 /// final write fence against a clear, hide, edit or source incarnation change.
 #[derive(PartialEq, Eq)]
@@ -508,7 +525,9 @@ impl MethodHandler {
         match self.continue_channel_session(&params, ctx).await {
             Ok(response) => WsFrame::ok_response("", response),
             Err(error) => WsFrame::error_response("", match error.as_str() {
-                "history authority changed; refresh" | "history rate limited" => &error,
+                "history authority changed; refresh" | "history rate limited"
+                | "summary unavailable; retry with carry=verbatim"
+                | "invalid carry; expected summary or verbatim" => &error,
                 _ => "session not found",
             }),
         }
@@ -540,6 +559,7 @@ impl MethodHandler {
             let source = continued_source(&conn, &reader.user_id, &raw, &employee, &channels)?;
             Ok::<_, String>((source, channels))
         }).await.map_err(|_| "session not found")?.map_err(|_| "session not found")?;
+        let carry = ContinueCarry::parse(params)?;
         let target = crate::webchat::continued_session_id(&live.user_id, &agent);
         let handle = handles::issue(&self.home_dir, &live.user_id, &source_id)?;
         let state = crate::redaction_sources::current(&self.home_dir);
@@ -550,7 +570,21 @@ impl MethodHandler {
         // Envelope attributes are time bounds, never raw platform/session ids.
         let from = source.rows.first().map(|row| row.3.as_str()).unwrap_or(&source.since);
         let to = source.rows.last().map(|row| row.3.as_str()).unwrap_or(&source.since);
-        let content = crate::session_notice::format_continued_context(&source.channel, from, to, &turns);
+        let content = match carry {
+            ContinueCarry::Transcript => crate::session_notice::format_continued_context(&source.channel, from, to, &turns),
+            ContinueCarry::Summary => {
+                let agent_dir = rc.registry.read().await.get(&agent)
+                    .map(|loaded| loaded.dir.clone()).ok_or("session not found")?;
+                let summary = crate::session_summarizer::summarize_for_continue(
+                    &self.home_dir, &agent_dir, &agent, &turns,
+                ).await?;
+                // Model output is untrusted too; redact again before persisting.
+                let summary = crate::redaction_sources::redact_outbound_notice(
+                    crate::redaction_sources::current(&self.home_dir), &agent, &target, &agent, &summary,
+                );
+                crate::session_notice::format_continued_summary(&source.channel, from, to, &summary)
+            }
+        };
         let response = json!({"session_id":target,"agent_id":agent,
             "continued_from":{"session_id":handle,"channel":source.channel}});
         let source_digest = crate::team_history::audit::session_digest(&self.home_dir, &source_id)?;
