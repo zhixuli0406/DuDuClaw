@@ -129,6 +129,14 @@ async fn handle(State(state): State<Arc<RouteState>>, ConnectInfo(peer): Connect
     ([("content-type", "application/json"), (RESPONSE_HEADER, signature.as_str())], bytes).into_response()
 }
 
+pub(super) fn conversation_matches(session: &str, channel: &str, chat: &str) -> bool {
+    if channel == "googlechat" {
+        crate::googlechat_conversation::space_from_session(session) == Some(chat)
+    } else {
+        duduclaw_core::session_conversation(session) == format!("{channel}:{chat}")
+    }
+}
+
 pub(super) fn resolve(agent: &str, turn: &str, snapshot: &crate::turn_context::OwnerAskTurn) -> Option<ResolvedTurn> {
     use duduclaw_knowledge::requester::{is_public_visitor_channel, RequesterIdentity};
     let mut context = ResolvedTurn { agent_id: agent.into(), turn_id: turn.into(), kind: Kind::Chat,
@@ -168,7 +176,7 @@ pub(super) fn resolve(agent: &str, turn: &str, snapshot: &crate::turn_context::O
             user_id
         }
         RequesterIdentity::ChannelUser { channel, chat, user_id: Some(user), .. } => {
-            if duduclaw_core::session_conversation(session) != format!("{channel}:{chat}") { return None; }
+            if !conversation_matches(session, channel, chat) { return None; }
             user
         }
         _ => return None,

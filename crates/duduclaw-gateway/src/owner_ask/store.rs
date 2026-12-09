@@ -135,6 +135,10 @@ impl Store {
                 PRAGMA user_version=1;").map_err(sql_error)?;
             tx.execute("INSERT INTO owner_ask_migrations(name) VALUES (?1)", [MIGRATION]).map_err(sql_error)?;
         } else if version != 1 { return Err("unknown owner ask schema".into()); }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS owner_ask_chat (
+            ask_id TEXT PRIMARY KEY, generation TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS owner_ask_chat_delete AFTER DELETE ON owner_asks
+            BEGIN DELETE FROM owner_ask_chat WHERE ask_id=OLD.id; END;").map_err(sql_error)?;
         tx.commit().map_err(sql_error)?;
         let store = Self { home: home.into() };
         store.connection()?;
@@ -160,8 +164,48 @@ impl Store {
 
     pub fn available(&self) -> bool { self.connection().is_ok() }
 
+    /// Normal operations never initialize or replace a missing database.
+    pub fn existing(home: &Path) -> Result<Self> {
+        let store = Self { home: home.into() };
+        store.connection()?;
+        Ok(store)
+    }
+
+    pub fn chat_generation(&self, id: &str) -> Result<Option<String>> {
+        self.connection()?.query_row("SELECT generation FROM owner_ask_chat WHERE ask_id=?1",
+            [id], |r| r.get(0)).optional().map_err(sql_error)
+    }
+
+    pub fn chat_questions(&self, session: &str) -> Result<Vec<Ask>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM owner_asks
+            WHERE kind='chat' AND session_id=?1 AND state IN ('waiting','sending','timeout_paused')
+            ORDER BY asked_at,id")).map_err(sql_error)?;
+        let rows = stmt.query_map([session], row).map_err(sql_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)
+    }
+
+    pub fn pending_chat_sessions(&self) -> Result<Vec<String>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT session_id FROM owner_asks WHERE kind='chat'
+            AND session_id IS NOT NULL AND state IN ('waiting','sending','timeout_paused')").map_err(sql_error)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(sql_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)
+    }
+
+    pub fn create_chat(&self, context: &ResolvedTurn, args: &AskArguments, generation: &str,
+        now: DateTime<Utc>) -> Result<Ask> {
+        if context.kind != Kind::Chat || generation.is_empty() { return Err("invalid chat binding".into()); }
+        self.create_bound(context, args, None, now, Some(generation))
+    }
+
     pub fn create(&self, context: &ResolvedTurn, args: &AskArguments, deadline: Option<DateTime<Utc>>,
         now: DateTime<Utc>) -> Result<Ask> {
+        self.create_bound(context, args, deadline, now, None)
+    }
+
+    fn create_bound(&self, context: &ResolvedTurn, args: &AskArguments, deadline: Option<DateTime<Utc>>,
+        now: DateTime<Utc>, generation: Option<&str>) -> Result<Ask> {
         validate_arguments(args)?;
         if !duduclaw_core::is_valid_agent_id(&context.agent_id)
             || !crate::turn_context::valid_turn_id(&context.turn_id) || context.ref_id.is_empty()
@@ -170,6 +214,12 @@ impl Store {
         }
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
+        if generation.is_some() {
+            let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM owner_asks
+                WHERE kind='chat' AND session_id=?1 AND state IN ('waiting','sending','timeout_paused'))",
+                [&context.session_id], |r| r.get(0)).map_err(sql_error)?;
+            if pending { return Err("chat already awaits an owner answer".into()); }
+        }
         let config = Config::load(&self.home, &context.agent_id);
         if !config.enabled { return Err("owner asks disabled".into()); }
         let expires_at = config.expires_at(args.wait_mins, now, deadline)?;
@@ -195,6 +245,10 @@ impl Store {
         tx.execute("INSERT INTO owner_ask_daily(agent_id,day,asked) VALUES (?1,?2,1)
             ON CONFLICT(agent_id,day) DO UPDATE SET asked=asked+1",
             params![ask.agent_id, cohort(&ask)?]).map_err(sql_error)?;
+        if let Some(generation) = generation {
+            tx.execute("INSERT INTO owner_ask_chat(ask_id,generation) VALUES (?1,?2)",
+                params![ask.id, generation]).map_err(sql_error)?;
+        }
         audit(&tx, &ask, "owner_ask_asked", now)?;
         tx.commit().map_err(sql_error)?;
         self.publish_audit(&ask, "owner_ask_asked");

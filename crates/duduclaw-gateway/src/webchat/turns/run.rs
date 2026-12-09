@@ -630,6 +630,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         sid, &ticket.id, &ticket.delivery_cancel).await;
     cards.extend(turn_cards.tasks(&state.ctx.home_dir, sid, Some(&ticket.id), None,
         &ticket.delivery_cancel).await);
+    cards.extend(turn_cards.owner_questions(&state, sid, &ticket.id).await);
     let process_agent = answering_agent.map(|id| state.ctx.home_dir.join("agents").join(id));
     let process_level = crate::thinking::policy::resolve(
         &state.ctx.home_dir, process_agent.as_deref(), sid, is_widget_visitor(&auth_user),

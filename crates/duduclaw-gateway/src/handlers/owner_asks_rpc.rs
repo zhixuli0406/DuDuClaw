@@ -1,0 +1,59 @@
+use super::*;
+use crate::owner_ask::chat::{self, AnswerRequest};
+
+impl MethodHandler {
+    pub(crate) async fn handle_owner_asks(&self, method: &str, params: Value, ctx: &UserContext) -> WsFrame {
+        let result = self.owner_asks_inner(method, params, ctx).await;
+        match result {
+            Ok(value) => WsFrame::ok_response("", value),
+            Err(_) => WsFrame::error_response("", chat::REFUSED),
+        }
+    }
+
+    async fn owner_asks_inner(&self, method: &str, params: Value, ctx: &UserContext) -> Result<Value, String> {
+        if ctx.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession || ctx.member_key_id.is_some()
+            || !matches!(method, "owner_asks.get" | "owner_asks.answer") { return Err(chat::REFUSED.into()); }
+        let rc = self.reply_ctx.read().await.clone().ok_or(chat::REFUSED)?;
+        let db = self.user_db.read().await.clone().ok_or(chat::REFUSED)?;
+        let id = params.get("id").and_then(Value::as_str).ok_or(chat::REFUSED)?;
+        let ask = chat::webchat_question(&self.home_dir, &rc.session_manager, id, &ctx.user_id).await?;
+        let generation = db.acl_generation().map_err(|_| chat::REFUSED)?;
+        let policy = crate::webchat::access::authorize_resume_target(&rc, db.clone(), &ctx.user_id, &ask.agent_id)
+            .await.map_err(|_| chat::REFUSED)?;
+        if method == "owner_asks.get" {
+            return Ok(json!({"id":ask.id,"session_id":ask.session_id,"agent_id":ask.agent_id,
+                "question":ask.question,"options":ask.options,"default_index":ask.default_index,
+                "expires_at":ask.expires_at,"state":ask.state,"picked_index":ask.picked_index,"free_text":ask.free_text}));
+        }
+        let request: AnswerRequest = serde_json::from_value(params).map_err(|_| chat::REFUSED)?;
+        request.answer()?;
+        let session = ask.session_id.as_deref().ok_or(chat::REFUSED)?;
+        let user = &ctx.user_id;
+        // The answer goes through the ordinary employee/entry/failsafe gates.
+        // No ApprovalBroker operation or ActionGrant is part of this path.
+        let (result, cleanup) = crate::channel_reply::with_delivery_cleanup(
+            crate::webchat::MAIN_CREDENTIAL_ORIGIN.scope(ctx.origin,
+            crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.scope(user.clone(),
+            chat::ANSWER_REQUEST.scope(request, async {
+                let reply = crate::channel_reply::build_guarded_reply_for_agent(chat::RESUME,
+                    &rc, &ask.agent_id, session, user, None).await;
+                // A gate can return before consuming the answer; never report
+                // that as a successful continuation.
+                let stored = crate::owner_ask::store::Store::existing(&self.home_dir)?
+                    .get(&ask.id)?.ok_or(chat::REFUSED)?;
+                if !matches!(stored.state, crate::owner_ask::state::State::AnsweredOption
+                    | crate::owner_ask::state::State::AnsweredText) { return Err(chat::REFUSED.into()); }
+                if !reply.still_valid().await { return Err(chat::REFUSED.into()); }
+                reply.persist_webchat(&rc.session_manager, session, &reply.text).await.map_err(|_| chat::REFUSED)?;
+                let cancel = tokio_util::sync::CancellationToken::new();
+                reply.publish_webchat(&rc.session_manager, session, &db, generation, &policy, &cancel)
+                    .await.map_err(|_| chat::REFUSED)?;
+                // Return references only. History reads apply current privacy
+                // and credential checks; no model bytes escape via an RPC reply.
+                Ok(json!({"id":ask.id,"session_id":session,"resumed":true,
+                    "message_id":reply.assistant_row().map(|(_, id)| id)}))
+            })))).await;
+        cleanup?;
+        result
+    }
+}

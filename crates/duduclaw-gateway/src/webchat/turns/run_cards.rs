@@ -26,6 +26,23 @@ impl TurnCards {
 
     pub(super) fn enabled(&self) -> bool { self.reader.is_some() }
 
+    pub(super) async fn owner_questions(&self, state: &WebChatState, sid: &str, turn: &str) -> Vec<CardRef> {
+        let Some(reader) = &self.reader else { return Vec::new(); };
+        let Ok(store) = crate::owner_ask::store::Store::existing(&state.ctx.home_dir) else { return Vec::new(); };
+        let Ok(asks) = store.chat_questions(sid) else { return Vec::new(); };
+        let mut cards = Vec::new();
+        for ask in asks {
+            if ask.turn_id != turn || ask.delivered_surface.is_none() { continue; }
+            let Some((fresh, _)) = fresh_reader(&state.ctx.home_dir, reader) else { continue; };
+            if crate::owner_ask::chat::webchat_question(&state.ctx.home_dir, &state.ctx.session_manager,
+                &ask.id, &fresh.user_id).await.is_err() { continue; }
+            if let Some(at) = chrono::DateTime::from_timestamp_millis(ask.asked_at) {
+                cards.push(CardRef { kind: CardKind::OwnerAsk, id: ask.id, at });
+            }
+        }
+        cards
+    }
+
     /// Tasks are read at turn completion, separately from the live approval poll.
     /// A command may return an existing assignment, whose original turn differs.
     pub(super) async fn tasks(
