@@ -12,6 +12,7 @@ pub(crate) mod program_docs;
 pub(crate) mod program;
 pub(crate) mod scope;
 pub(crate) mod transport;
+pub(crate) mod channel_upload;
 
 #[cfg(test)]
 mod program_tests;

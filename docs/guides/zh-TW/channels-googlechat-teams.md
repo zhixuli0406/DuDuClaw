@@ -151,9 +151,26 @@ Cloud Shell 執行 `bash scripts/googlechat/bootstrap.sh --connection pubsub`，
 
 ### 限制
 
-- Google Chat 目前仍無法直接傳送 AI 產生的檔案或圖片附件。系統會明確說明限制，不再顯示主機路徑，也不會要求可能沒有帳號的成員到 Dashboard 下載。請向管理員索取檔案，或改用可傳檔的通道；排程回覆也會先處理檔案交付標記再送出文字。
+- Google Chat 依設定以雲端硬碟連結或明確的文字通知交付檔案，不傳送原生附件；排程回覆也會先處理檔案交付標記再送出文字。
 - Drive 附件不會自動下載。系統會將驗證過的檔案 ID 交給 AI，讓它嘗試使用 Drive 讀取工具；仍受員工連結的 Google 身分權限與支援檔案類型限制。直接上傳的附件下載失敗時會留下失敗註記，不再把 HTTP 錯誤回應存成附件。貼上的 Drive 連結處理方式不變。
 - 主動發送的目標必須是 `spaces/<id>`。收到 403／404 時會說明應用程式可能不在該對話，請對方先私訊應用程式一次，或請管理員安裝；限流與伺服器錯誤則提示稍後重試。本功能不會將人員解析成私訊聊天室，也不會以使用者身分發送。
+
+### 以雲端硬碟連結傳送 AI 產出的檔案
+
+管理員可在 `config.toml` 啟用：
+
+```toml
+[channels]
+googlechat_file_delivery = "drive_link" # 預設為 "notice"
+googlechat_file_folder_id = "your_drive_folder_id"
+googlechat_file_share_with_requester = false
+```
+
+這三項設定每次送檔都會重讀，不需重新啟動。未指定資料夾時仍只送通知；設定無法讀取、值不合法、格式不支援或檔案超過 25 MiB 時會停止上傳並說明原因。支援 PDF、PNG、JPEG、WebP、GIF、DOCX、XLSX、PPTX、CSV、TXT、Markdown。圖片適用相同規則，保留原有說明文字，連結會送到原本的對話討論串。
+
+上傳使用已同意雲端硬碟寫入的**公司 Google 連線**，不使用 Chat 應用程式憑證或同仁的個人權杖。此路徑不支援 Apps Script 與 Linux 受保護模式。請選一個只有該送的人看得到的資料夾，例如共用雲端硬碟中的團隊資料夾。預設不新增任何權限，誰能開啟檔案由資料夾的共用設定決定。開啟 `googlechat_file_share_with_requester` 後，只有啟用中、已驗證綁定的同仁，且私訊證明符合目前 Chat 應用程式、空間與發話者時，才會對他已連結的 Google email 加上檢視權限。群組或無法驗證的對象不會獲得額外權限，也不會新增「知道連結的任何人」、網域或群組權限。
+
+上傳、分享或連結傳送失敗時會送通知，不會再次上傳；失敗前可能已建立檔案，請管理員檢查資料夾。送檔稽核記錄員工、空間雜湊、Drive 檔案 ID、大小、MIME 與是否新增檢視權限，不含檔案內容或收件人 email。通道能力會將此方式標為 `degraded_link`，表示以連結交付，並非 Chat 原生附件。
 
 ## Microsoft Teams
 

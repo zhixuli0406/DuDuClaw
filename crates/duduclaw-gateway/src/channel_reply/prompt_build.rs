@@ -468,7 +468,11 @@ pub(super) fn build_system_prompt(
 
 
 /// Per-turn tail; capability differences must not enter the cached system prompt.
-pub(super) fn with_file_delivery_reminder(message: crate::session_notice::PreparedPrompt, channel: &str) -> crate::session_notice::PreparedPrompt {
+pub(super) fn with_file_delivery_reminder(message: crate::session_notice::PreparedPrompt, channel: &str, home: &std::path::Path) -> crate::session_notice::PreparedPrompt {
+    if crate::channel_capabilities::capabilities(channel).is_some_and(|c|
+        c.delivery_status(home, crate::channel_capabilities::Capability::FileUpload) == "degraded_link") {
+        return duduclaw_core::prepared_prompt!("{message}\n\n[本通道以雲端硬碟連結交付檔案與圖片（degraded_link），不是直接附件。請使用既有送檔標記；上限 25 MB，支援 PDF、PNG、JPEG、WebP、GIF、DOCX、XLSX、PPTX、CSV、TXT、MD。存取權限由管理員設定決定，不得承諾使用者一定能開啟或附件已送達。]", message = message);
+    }
     if crate::channel_capabilities::capabilities(channel).is_some_and(|c| !c.file_upload) {
         let images = if crate::channel_capabilities::supports(channel, crate::channel_capabilities::Capability::PhotoUpload) {
             ""
@@ -485,8 +489,9 @@ pub(super) fn with_file_delivery_reminder(message: crate::session_notice::Prepar
 mod file_delivery_tests {
     #[test]
     fn reminder_follows_capability_table() {
+        let home = tempfile::tempdir().unwrap();
         for caps in crate::channel_capabilities::all_channels() {
-            let out = super::with_file_delivery_reminder(crate::session_notice::PreparedPrompt::data("question"), caps.channel);
+            let out = super::with_file_delivery_reminder(crate::session_notice::PreparedPrompt::data("question"), caps.channel, home.path());
             assert_eq!(out.contains("無法直接傳送檔案"), !caps.file_upload);
         }
     }

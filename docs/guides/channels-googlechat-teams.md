@@ -153,9 +153,26 @@ Pairing (`require_pairing`): generate a code with the `pairing_manage` tool (`ac
 
 ### Limitations
 
-- Google Chat still cannot send generated files or images as attachments. DuDuClaw now says so plainly, without exposing host paths or directing members to a Dashboard account they may not have. Ask an administrator for the file, or use a channel that supports file delivery. Scheduled replies also process file-delivery markers before sending text.
+- Google Chat delivers generated files as configured Drive links or explicit text notices; it does not send native attachments. Scheduled replies also process file-delivery markers before sending text.
 - Drive attachments are not downloaded automatically. A validated file ID is passed to the employee so it can try the Drive read tool using its connected Google identity; access and supported file types still apply. Failed direct-attachment downloads are reported instead of saving an HTTP error response as a file. Pasted Drive links are unchanged.
 - Proactive sends require a `spaces/<id>` target. A 403/404 response explains that the app may not be in the conversation: ask the recipient to message the app once or ask an administrator to install it. Rate limits and server failures are reported as temporary failures. This does not resolve people to DM spaces or send as a user.
+
+### Generated files as Drive links
+
+Administrators can enable Drive links in `config.toml`:
+
+```toml
+[channels]
+googlechat_file_delivery = "drive_link" # default: "notice"
+googlechat_file_folder_id = "your_drive_folder_id"
+googlechat_file_share_with_requester = false
+```
+
+These three settings are read on every file send, without a restart. A missing folder keeps notice-only delivery. An unreadable configuration, invalid value, unsupported MIME type or file larger than 25 MiB stops the upload and sends an explanation. Supported formats are PDF, PNG, JPEG, WebP, GIF, DOCX, XLSX, PPTX, CSV, TXT and Markdown. Images use the same policy, preserving their caption. The link is posted in the originating conversation thread.
+
+Uploads use the **company Google connection**, with Drive write consent, rather than the Chat app credentials or a member's personal token. Apps Script and protected Linux execution are not supported by this upload path. Choose a folder visible only to the intended recipients, such as the team's folder on a shared drive. By default, DuDuClaw adds no permissions; access is inherited from the folder. Enabling `googlechat_file_share_with_requester` adds only reader access to the connected Google email of an active, verified member whose authenticated one-to-one DM proof matches the sending Chat app, space and requester. Group messages and unverifiable recipients receive no additional permission. The gateway never creates an anyone, domain or group permission.
+
+Upload, sharing or link failures produce a notice without a second upload. A file may already exist after a failure; an administrator should check the folder. The delivery audit records the employee, hashed space, Drive file ID, size, MIME and whether a reader permission was added, without file contents or recipient email. Channel capability reporting describes this mode as `degraded_link`; it is not native Chat attachment upload.
 
 ## Microsoft Teams
 

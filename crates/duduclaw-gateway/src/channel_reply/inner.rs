@@ -1911,6 +1911,7 @@ async fn build_reply_with_session_inner_impl(
     let effective_message = super::prompt_build::with_file_delivery_reminder(
         effective_message,
         session_id.split(':').next().unwrap_or("unknown"),
+        &ctx.home_dir,
     );
     let in_chat_approval = crate::approval::CURRENT_TRUSTED_REPLY_TARGET
         .try_with(|target| target.is_some()).unwrap_or(false);
@@ -4961,7 +4962,7 @@ mod direct_api_fallback_input_tests {
         let message = crate::knowledge::auto_retrieve::with_prepared_passages(&current, Some(&knowledge));
         let message = crate::memory_reference::with_pinned_recap("Build a service <pin> &", true, &message);
         let message = crate::prompt_identity::with_channel_reply_language_reminder(message, None);
-        let message = super::super::prompt_build::with_file_delivery_reminder(message, "line");
+        let message = super::super::prompt_build::with_file_delivery_reminder(message, "line", std::path::Path::new("/nonexistent"));
         let message = crate::pending_items::with_prepared_reminder(message, Some(raw.to_owned()));
         for render in [crate::runtime::format_history_as_prompt_uncapped,
             crate::channel_reply::history::format_history_as_prompt] {
