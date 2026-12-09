@@ -913,6 +913,8 @@ pub fn effect_from_annotations(ann: &ToolAnnotations, _trust_read_hint: bool) ->
 /// Why a third-party tool is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThirdPartyBlock {
+    /// Company registration, assignment or definition approval is unavailable.
+    Company,
     /// An `action_rules` entry says `block`.
     Rule,
     /// The process runs in the explore lane and the tool is not `read`.
@@ -923,6 +925,7 @@ impl ThirdPartyBlock {
     /// Audit token.
     pub fn as_str(&self) -> &'static str {
         match self {
+            ThirdPartyBlock::Company => "company_registry",
             ThirdPartyBlock::Rule => "action_rule",
             ThirdPartyBlock::Lane => "explore_lane",
         }
@@ -941,9 +944,10 @@ pub enum ThirdPartyDecision {
 }
 
 /// One employee's policy for tools of servers other than DuDuClaw's own:
-/// its `action_rules` plus an inert legacy trust list.
+/// company authority, `action_rules`, and an inert legacy trust list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThirdPartyPolicy {
+    pub company: crate::company_tools::CompanySourceView,
     pub rules: ActionRules,
     /// Retained for config compatibility; never authorizes an annotation downgrade.
     pub trusted_read_hint_servers: Vec<String>,
@@ -960,9 +964,7 @@ impl ThirdPartyPolicy {
         effect_from_annotations(ann, self.trusts_read_hint(server))
     }
 
-    /// Is there anything to enforce outside the explore lane? `false` means
-    /// the proxy would only pass frames through, which is the pre-2026-10-08
-    /// behaviour (no rules ⇒ no friction).
+    /// Whether employee action rules are present. Company and lane gates apply independently.
     pub fn has_rules(&self) -> bool {
         !self.rules.is_absent() || self.rules.malformed
     }
@@ -971,7 +973,7 @@ impl ThirdPartyPolicy {
     ///
     /// The explore lane admits only `read`, and a lane value other than
     /// `explore` refuses everything (as for DuDuClaw's own tools). Outside
-    /// the lane the action rules decide; no rule ⇒ allow.
+    /// the lane the action rules decide; no rule uses the registered default.
     pub fn decide(
         &self,
         server: &str,
@@ -979,6 +981,10 @@ impl ThirdPartyPolicy {
         ann: &ToolAnnotations,
         lane: &ProcessLane,
     ) -> ThirdPartyDecision {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        let CompanySourceView::Enabled { default_policy } = self.company else {
+            return ThirdPartyDecision::Block(ThirdPartyBlock::Company);
+        };
         let effect = self.effect(server, ann);
         let lane_ok = match lane {
             ProcessLane::Normal => true,
@@ -990,7 +996,9 @@ impl ThirdPartyPolicy {
             Some(ActionVerdict::Block) => ThirdPartyDecision::Block(ThirdPartyBlock::Rule),
             _ if !lane_ok => ThirdPartyDecision::Block(ThirdPartyBlock::Lane),
             Some(ActionVerdict::Ask) => ThirdPartyDecision::Ask,
-            _ => ThirdPartyDecision::Allow,
+            Some(ActionVerdict::Allow) => ThirdPartyDecision::Allow,
+            None if default_policy == DefaultPolicy::AskAll => ThirdPartyDecision::Ask,
+            None => ThirdPartyDecision::Allow,
         }
     }
 }
@@ -1354,6 +1362,7 @@ mod tests {
                 { "tool": "mcp__notion__*", "verdict": "allow" },
             ])),
             trusted_read_hint_servers: vec!["github".into()],
+            company: crate::company_tools::CompanySourceView::Enabled { default_policy: crate::company_tools::DefaultPolicy::Legacy },
         };
         assert!(p.has_rules());
         let n = ProcessLane::Normal;
@@ -1369,10 +1378,65 @@ mod tests {
         assert_eq!(p.decide("notion", "write_page", &none, &e), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
         assert_eq!(p.decide("github", "get_issue", &ro, &ProcessLane::Invalid), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
         // No rules at all: nothing changes outside the lane.
-        let empty = ThirdPartyPolicy::default();
+        let empty = ThirdPartyPolicy { company: p.company, ..Default::default() };
         assert!(!empty.has_rules());
         assert_eq!(empty.decide("x", "y", &none, &n), ThirdPartyDecision::Allow);
         assert!(ThirdPartyPolicy { rules: ActionRules::unreadable(), ..Default::default() }.has_rules());
+    }
+
+    #[test]
+    fn company_gate_parity() {
+        use crate::company_tools::{CompanySourceView as C, DefaultPolicy as D};
+        for company in [C::Unreadable, C::NotRegistered, C::Disabled, C::Unassigned,
+            C::FingerprintChanged, C::Enabled { default_policy: D::Legacy },
+            C::Enabled { default_policy: D::Allow }, C::Enabled { default_policy: D::AskAll }]
+        {
+            for verdict in [None, Some("allow"), Some("ask"), Some("block")] {
+                for lane in [ProcessLane::Normal, ProcessLane::Explore, ProcessLane::Invalid] {
+                    let rules = verdict.map(|v| rules(serde_json::json!([{ "tool":"mcp__crm__put", "verdict":v }])))
+                        .unwrap_or_default();
+                    let policy = ThirdPartyPolicy { company, rules, ..Default::default() };
+                    let decision = policy.decide("crm", "put", &ToolAnnotations::default(), &lane);
+                    let expected = if company.denial_reason().is_some() { ThirdPartyDecision::Block(ThirdPartyBlock::Company) }
+                        else if verdict == Some("block") { ThirdPartyDecision::Block(ThirdPartyBlock::Rule) }
+                        else if lane != ProcessLane::Normal { ThirdPartyDecision::Block(ThirdPartyBlock::Lane) }
+                        else if verdict == Some("ask") || (verdict.is_none() && matches!(company, C::Enabled { default_policy: D::AskAll })) { ThirdPartyDecision::Ask }
+                        else { ThirdPartyDecision::Allow };
+                    assert_eq!(decision, expected, "{company:?}, {verdict:?}, {lane:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ask_all_applies_only_without_rules() {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        let company = CompanySourceView::Enabled { default_policy: DefaultPolicy::AskAll };
+        for target in [serde_json::json!({"tool":"mcp__crm__put"}), serde_json::json!({"effect":"modify"})] {
+            for (verdict, expected) in [("allow", ThirdPartyDecision::Allow), ("ask", ThirdPartyDecision::Ask),
+                ("block", ThirdPartyDecision::Block(ThirdPartyBlock::Rule))] {
+                let mut entry = target.clone();
+                entry["verdict"] = serde_json::json!(verdict);
+                let policy = ThirdPartyPolicy { company, rules: rules(serde_json::json!([entry])), ..Default::default() };
+                assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), expected);
+            }
+        }
+        let policy = ThirdPartyPolicy { company, ..Default::default() };
+        assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+        let malformed = ThirdPartyPolicy { rules: ActionRules::unreadable(), ..policy };
+        assert_eq!(malformed.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+    }
+
+    #[test]
+    fn legacy_server_behaviour_unchanged() {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        for default_policy in [DefaultPolicy::Legacy, DefaultPolicy::Allow] {
+            let policy = ThirdPartyPolicy { company: CompanySourceView::Enabled { default_policy }, ..Default::default() };
+            assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Allow);
+            assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Explore), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
+            let malformed = ThirdPartyPolicy { rules: ActionRules::unreadable(), ..policy };
+            assert_eq!(malformed.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+        }
     }
 
     #[test]

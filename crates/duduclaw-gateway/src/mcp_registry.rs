@@ -558,13 +558,13 @@ mod tests {
 
     #[test]
     fn package_versions_are_pinned() {
-        let mut def = duduclaw_agent::mcp_template::McpServerDef { command: "npx".into(), args: vec!["-y".into(), "@x/y".into()], env: Default::default() };
+        let mut def = duduclaw_agent::mcp_template::McpServerDef { cwd: None, command: "npx".into(), args: vec!["-y".into(), "@x/y".into()], env: Default::default() };
         pin_package_version(&mut def, &json!({"registryType": "npm", "identifier": "@x/y", "version": "1.2.3"}));
         assert_eq!(def.args[1], "@x/y@1.2.3");
-        let mut def = duduclaw_agent::mcp_template::McpServerDef { command: "uvx".into(), args: vec!["pkg".into()], env: Default::default() };
+        let mut def = duduclaw_agent::mcp_template::McpServerDef { cwd: None, command: "uvx".into(), args: vec!["pkg".into()], env: Default::default() };
         pin_package_version(&mut def, &json!({"registryType": "pypi", "identifier": "pkg", "version": "0.4"}));
         assert_eq!(def.args[0], "pkg==0.4");
-        let mut def = duduclaw_agent::mcp_template::McpServerDef { command: "npx".into(), args: vec!["-y".into(), "p".into()], env: Default::default() };
+        let mut def = duduclaw_agent::mcp_template::McpServerDef { cwd: None, command: "npx".into(), args: vec!["-y".into(), "p".into()], env: Default::default() };
         pin_package_version(&mut def, &json!({"registryType": "npm", "identifier": "p", "version": "1.0;rm"}));
         assert_eq!(def.args[1], "p");
     }

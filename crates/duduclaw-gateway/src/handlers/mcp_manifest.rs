@@ -51,6 +51,7 @@ impl MethodHandler {
         if transport.eq_ignore_ascii_case("sse") {
             (
                 duduclaw_agent::mcp_template::McpServerDef {
+                    cwd: None,
                     command: "npx".to_string(),
                     args: vec!["-y".to_string(), "mcp-remote".to_string(), url.to_string()],
                     env: std::collections::HashMap::new(),
@@ -159,16 +160,19 @@ impl MethodHandler {
                 }
                 let def = match registry {
                     "npm" => McpServerDef {
+                        cwd: None,
                         command: "npx".into(),
                         args: vec!["-y".into(), identifier.to_string()],
                         env: std::collections::HashMap::new(),
                     },
                     "pypi" => McpServerDef {
+                        cwd: None,
                         command: "uvx".into(),
                         args: vec![identifier.to_string()],
                         env: std::collections::HashMap::new(),
                     },
                     "oci" => McpServerDef {
+                        cwd: None,
                         command: "docker".into(),
                         args: vec![
                             "run".into(),

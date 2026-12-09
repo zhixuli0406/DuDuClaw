@@ -258,6 +258,8 @@ fn publish_import_config(home: &Path, config: &str) -> Result<(bool, bool)> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(io_err("import config", error)),
     };
+    duduclaw_core::company_tools::authority::guard_config_write(home, &current, config)
+        .map_err(|e| DuDuClawError::Config(e.to_string()))?;
     refuse_drive_write_text_edit(&current, config).map_err(DuDuClawError::Config)?;
     let (config, removed_odoo) = strip_odoo_widening_preserving(&current, config).map_err(DuDuClawError::Config)?;
     refuse_odoo_widening_text_edit(&current, &config).map_err(DuDuClawError::Config)?;
@@ -328,6 +330,8 @@ fn apply_import_snapshot_with_limits(
     mut after_unpack: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     validate_import_tar_headers(snapshot, limits)?;
+    let _registry_lease = duduclaw_core::company_tools::authority::rebuild_lease(home)
+        .map_err(|e| DuDuClawError::Config(e.to_string()))?;
     let existing_agents = home.join("agents");
     let has_agents = existing_agents.exists();
     if has_agents && !force {
@@ -1065,6 +1069,7 @@ mod tests {
             "config.toml.lock",
             "locks",
             ".google-authority",
+            ".company-tools-authority",
             duduclaw_core::autonomy_gate::ADMISSION_LOCK_FILE,
         ]
             .into_iter()
@@ -2278,5 +2283,19 @@ mod protected_import_tests {
         assert!(!target.join("agents/new").exists());
         assert!(!target.join("agents.pre-import").exists());
         assert!(!target.join("isolation-connectors.db").exists());
+    }
+}
+
+
+#[cfg(test)]
+mod company_registry_import_tests {
+    use super::*;
+    #[test]
+    fn import_cannot_downgrade_registry_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let before = "[company_tools]\nregistry_initialized=true\n";
+        fs::write(home.path().join("config.toml"), before).unwrap();
+        assert!(publish_import_config(home.path(), "").is_err());
+        assert_eq!(fs::read_to_string(home.path().join("config.toml")).unwrap(), before);
     }
 }

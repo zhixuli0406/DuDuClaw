@@ -141,6 +141,8 @@ mod tests {
             google_guard: None,
             google_closed: None,
             source_ordinal: 0,
+            cwd: None,
+            registration_definition: serde_json::json!({}),
         }
     }
 
@@ -189,6 +191,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let config = serde_json::from_slice(&std::fs::read(dir.join(".mcp.json")).unwrap()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &config, &duduclaw_core::resolve_duduclaw_bin());
         (home, dir)
     }
 

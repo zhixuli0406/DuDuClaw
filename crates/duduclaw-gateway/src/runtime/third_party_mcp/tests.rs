@@ -15,6 +15,9 @@ fn employee(mcp_json: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = home.path().join("agents").join("trader");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(".mcp.json"), mcp_json).unwrap();
+    if let Ok(config) = serde_json::from_str(mcp_json) {
+        crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &config, Path::new(EXE));
+    }
     (home, dir)
 }
 

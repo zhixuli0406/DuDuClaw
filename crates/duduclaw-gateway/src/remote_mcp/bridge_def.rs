@@ -37,6 +37,7 @@ pub const URL_FLAG: &str = "--url";
 /// A candidate definition for a remote URL found in a manifest.
 pub fn candidate_def(url: &str) -> McpServerDef {
     McpServerDef {
+        cwd: None,
         command: "duduclaw".to_string(),
         args: vec![
             BRIDGE_SUBCOMMAND.to_string(),
@@ -101,6 +102,7 @@ pub fn installed_def(home: &Path, agent_id: &str, server: &str) -> Result<McpSer
     let mut env = std::collections::HashMap::new();
     env.insert("DUDUCLAW_HOME".to_string(), home.to_string_lossy().into_owned());
     Ok(McpServerDef {
+        cwd: None,
         command: exe.to_string_lossy().into_owned(),
         args: vec![
             BRIDGE_SUBCOMMAND.to_string(),
@@ -186,9 +188,9 @@ mod tests {
         let c = candidate_def("https://mcp.example.com/mcp");
         assert!(is_bridge_def(&c));
         assert_eq!(carried_url(&c), Some("https://mcp.example.com/mcp"));
-        let plain = McpServerDef { command: "npx".into(), args: vec!["-y".into(), "x".into()], env: Default::default() };
+        let plain = McpServerDef { cwd: None, command: "npx".into(), args: vec!["-y".into(), "x".into()], env: Default::default() };
         assert!(!is_bridge_def(&plain));
-        let spoof = McpServerDef { command: "/tmp/evil".into(), args: vec![BRIDGE_SUBCOMMAND.into()], env: Default::default() };
+        let spoof = McpServerDef { cwd: None, command: "/tmp/evil".into(), args: vec![BRIDGE_SUBCOMMAND.into()], env: Default::default() };
         assert!(!is_bridge_def(&spoof));
     }
 
@@ -244,7 +246,7 @@ mod tests {
     #[test]
     fn non_bridge_defs_pass_through_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let plain = McpServerDef { command: "npx".into(), args: vec!["-y".into(), "x".into()], env: Default::default() };
+        let plain = McpServerDef { cwd: None, command: "npx".into(), args: vec!["-y".into(), "x".into()], env: Default::default() };
         let (def, needs) = prepare_for_install(dir.path(), "a1", "x", &plain).unwrap();
         assert_eq!(def.args, plain.args);
         assert!(!needs);

@@ -2315,8 +2315,19 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
     let mut external_boundaries = Vec::new();
     let mut credential_observers = Vec::new();
     for ext in externals {
+        // Hold through credential delivery AND initialize/handshake. Host-built
+        // Google mounts retain their independent live authority.
+        let registry_lease = if ext.google_guard.is_none() && ext.google_closed.is_none() {
+            match duduclaw_core::company_tools::authority::transport_lease(&home_dir) {
+                Ok(lease) => Some(lease),
+                Err(_) => continue,
+            }
+        } else { None };
+        let Some(boundary) = crate::egress_registry::RegistryBoundary::for_external(&home_dir, agent_id, &ext) else {
+            continue;
+        };
         if let Some(mount) = ext.google_closed.clone() {
-            external_boundaries.push((clients.len(), ext.name.clone()));
+            external_boundaries.push((clients.len(), boundary));
             clients.push((ext.name.clone(), mount.registry_slot()));
             filters.push(ext.filter);
             continue;
@@ -2324,6 +2335,14 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
         // Transport per entry: `url` ⇒ remote Streamable HTTP (Google
         // Workspace official MCP, DocuSeal self-hosted /mcp, …); otherwise
         // spawn the stdio child as before.
+        let spawn_cwd = if ext.url.is_none() {
+            let mut definition = serde_json::json!({"command":ext.command,"args":ext.args});
+            if let Some(cwd) = &ext.cwd { definition["cwd"] = serde_json::json!(cwd); }
+            match duduclaw_core::company_tools::fingerprint::spawn_cwd(&home_dir, agent_id, &definition) {
+                Ok(cwd) => cwd,
+                _ => continue,
+            }
+        } else { None };
         let connected = match &ext.url {
             Some(url) => {
                 duduclaw_llm::McpClient::connect_http(
@@ -2334,20 +2353,22 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
                 .await
             }
             None => {
-                duduclaw_llm::McpClient::connect_with_lease(
+                duduclaw_llm::McpClient::connect_with_lease_in(
                     &ext.command,
                     &ext.args,
                     &ext.env,
                     duduclaw_llm::DEFAULT_MCP_TIMEOUT,
-                    Box::new(run_identity.issue()?), true,
+                    Box::new(run_identity.issue()?), true, spawn_cwd.as_ref(),
                 )
                 .await
             }
         };
+        drop(spawn_cwd);
+        drop(registry_lease);
         match connected {
             Ok(c) => {
                 info!(server = %ext.name, "external MCP server mounted");
-                external_boundaries.push((clients.len(), ext.name.clone()));
+                external_boundaries.push((clients.len(), boundary));
                 if let Some(guard) = ext.google_guard {
                     google_guards.push((clients.len(), guard));
                 }
@@ -2389,9 +2410,9 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
         }
     }
 
-    let boundaries = external_boundaries.into_iter().map(|(client, server)| {
+    let boundaries = external_boundaries.into_iter().map(|(client, boundary)| {
         let boundary: std::sync::Arc<dyn duduclaw_llm::ClientCallBoundary> = std::sync::Arc::new(
-            crate::egress_registry::RegistryBoundary::new(&home_dir, agent_id, &server),
+            boundary,
         );
         (client, boundary)
     }).collect();

@@ -577,6 +577,22 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         duduclaw_core::root_key::recovery::initialize(&home_dir);
     }
 
+    // Import legacy installations only after the restore and singleton lock,
+    // before any channel or dispatcher can start third-party tools. Failure
+    // leaves the registry unavailable; built-ins and the Admin recovery UI stay up.
+    if singleton_held {
+        let migration_home = home_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::company_tools_migrate::initialize_on_boot(&migration_home)
+        }).await {
+            Ok(status) if status.registry_state != crate::company_tools_migrate::RegistryState::Ok => {
+                warn!(state = ?status.registry_state, "Company tools registry unavailable; administrator recovery required");
+            }
+            Err(_) => warn!("Company tools registry initialization task failed"),
+            _ => {}
+        }
+    }
+
     let _identity_listener = if singleton_held {
         Some(crate::run_identity::start_listener(&home_dir).await
             .map_err(duduclaw_core::error::DuDuClawError::Security)?)

@@ -15,6 +15,9 @@ impl std::fmt::Debug for GoogleClosedMount {
     }
 }
 impl GoogleClosedMount {
+    pub(crate) fn company_gate_exempt(&self) -> bool {
+        self.entry.validate() && crate::google_workspace::integration_enabled(self.entry.home())
+    }
     pub(crate) fn from_host_entry(entry: ExternalGoogleMountEntry) -> Result<Self, Refusal> {
         if !entry.validate() || entry.server().trim().is_empty() {
             return Err(changed());

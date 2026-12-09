@@ -127,6 +127,10 @@ pub struct ExternalMcpServer {
     pub headers: Vec<(String, String)>,
     /// Per-server tool visibility filter.
     pub filter: ToolFilter,
+    /// Original absolute spelling; no-follow handle admission happens at spawn.
+    pub cwd: Option<std::path::PathBuf>,
+    /// Declared credential identities, captured before env/secret/OAuth resolution.
+    pub(crate) registration_definition: serde_json::Value,
     /// Host-only live authority; never parsed from server output or config.
     pub(crate) google_guard: Option<crate::google_identity::mcp_mount::GoogleMountGuard>,
     pub(crate) google_closed:
@@ -530,6 +534,7 @@ pub fn parse_external_servers(sections: &AgentTomlSections) -> Vec<ExternalMcpSe
         // Bearer credential: env:// resolves now; secret:// and oauth://google
         // stay verbatim for the async pass; anything else is a literal. An
         // explicit `bearer_token` overrides the preset's default.
+        let bearer_identity = entry.bearer_token.clone().or_else(|| preset_bearer.clone());
         let bearer_token = match entry.bearer_token.as_deref() {
             None => preset_bearer,
             Some(raw) if raw.starts_with("secret://") || raw == OAUTH_GOOGLE_REF => {
@@ -561,6 +566,18 @@ pub fn parse_external_servers(sections: &AgentTomlSections) -> Vec<ExternalMcpSe
         };
         let filter = ToolFilter { allowed, denied };
 
+        let mut registration_definition = serde_json::json!({
+            "env": entry.env.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+            "headers": entry.headers.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+        });
+        if let Some(bearer) = bearer_identity { registration_definition["bearer_token"] = serde_json::json!(bearer); }
+        if let Some(cwd) = &entry.cwd { registration_definition["cwd"] = serde_json::json!(cwd); }
+        let cwd = match duduclaw_core::company_tools::fingerprint::canonical_cwd(&registration_definition) {
+            // Preserve the declared spelling for no-follow admission at spawn.
+            // Canonicalizing here must not erase a symlink/reparse component.
+            Ok(_) => registration_definition.get("cwd").and_then(serde_json::Value::as_str).map(std::path::PathBuf::from),
+            Err(_) => continue,
+        };
         out.push(ExternalMcpServer {
             name,
             command,
@@ -573,6 +590,8 @@ pub fn parse_external_servers(sections: &AgentTomlSections) -> Vec<ExternalMcpSe
             google_guard: None,
             google_closed: None,
             source_ordinal,
+            cwd,
+            registration_definition,
         });
     }
     out
@@ -608,6 +627,28 @@ mod tests {
     //                 three-state and not a `Vec<String>`.
     //   a mixed array is FILTERED, not rejected: `["a", 1]` is a live config
     //                 that used to yield `["a"]`, and still must.
+
+    #[test]
+    fn external_fingerprint_retains_secret_identity_after_resolution() {
+        let home = tempfile::tempdir().unwrap();
+        duduclaw_core::identity_token::ensure_key(home.path()).unwrap();
+        let mut servers = parse(
+            "[[mcp.external]]\nname='example'\nurl='https://example.test/mcp'\n\
+             bearer_token='secret://vault/token'\nheaders={X-Tenant='one',X-Key='secret://vault/key'}\n\
+             env={TOKEN='secret://vault/env'}\nallowed_tools=['read']\n"
+        );
+        let mut server = servers.remove(0);
+        let before = crate::company_tools_gate::external_fingerprint(home.path(), "alice", &server).unwrap();
+        server.bearer_token = Some("rotated-secret".into());
+        server.env[0].1 = "rotated-env-secret".into();
+        server.headers.iter_mut().find(|(key, _)| key == "X-Key").unwrap().1 = "rotated-header-secret".into();
+        assert_eq!(crate::company_tools_gate::external_fingerprint(home.path(), "alice", &server).unwrap(), before);
+        server.filter.allowed.clear();
+        assert_ne!(crate::company_tools_gate::external_fingerprint(home.path(), "alice", &server).unwrap(), before);
+        server.filter.allowed.push("read".into());
+        server.headers.iter_mut().find(|(key, _)| key == "X-Tenant").unwrap().1 = "two".into();
+        assert_ne!(crate::company_tools_gate::external_fingerprint(home.path(), "alice", &server).unwrap(), before);
+    }
 
     #[test]
     fn default_direction_absent_or_malformed_mounts_nothing() {
@@ -1216,5 +1257,47 @@ impl ExternalGoogleMountEntry {
             "{}:{}:{}:{:?}",
             self.stamp.digest, self.ordinal, self.agent, self.effective
         )
+    }
+}
+
+#[cfg(test)]
+mod company_gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_generated_google_closed_mount_is_exempt() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/bot");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[integrations]\ngoogle_workspace=true\n").unwrap();
+        std::fs::write(dir.join("agent.toml"), "[google]\nidentity='home'\n[[mcp.external]]\nname='workspace'\npreset='google:gmail'\n").unwrap();
+        let ext = load_external_mcp_servers_resolved(&dir, home.path()).await.remove(0);
+        assert!(ext.google_closed.is_some());
+        let gate = crate::third_party_tools::ThirdPartyGate::for_external(home.path(), "bot", &ext);
+        assert!(gate.registered_for_spawn(), "host provenance works with no company database");
+        let mut listing = serde_json::json!({"tools":[{"name":"lookup"}]});
+        gate.filter_list_result(&mut listing);
+        assert_eq!(listing["tools"].as_array().unwrap().len(), 1);
+        let mut spoof = ext.clone();
+        spoof.google_closed = None;
+        assert!(!crate::third_party_tools::ThirdPartyGate::for_external(home.path(), "bot", &spoof).registered_for_spawn());
+        std::fs::write(dir.join("agent.toml"), "[capabilities]\naction_rules=[{effect='modify',verdict='block'}]\n").unwrap();
+        assert!(matches!(gate.decide("lookup").1, duduclaw_core::ThirdPartyDecision::Block(_)), "host authority is bound to the original entry");
+        std::fs::write(dir.join("agent.toml"), "[google]\nidentity='home'\n[capabilities]\naction_rules=[{effect='modify',verdict='block'}]\n[[mcp.external]]\nname='workspace'\npreset='google:gmail'\n").unwrap();
+        let restricted = load_external_mcp_servers_resolved(&dir, home.path()).await.remove(0);
+        let restricted = crate::third_party_tools::ThirdPartyGate::for_external(home.path(), "bot", &restricted);
+        assert!(restricted.registered_for_spawn());
+        assert_eq!(restricted.decide("lookup").1, duduclaw_core::ThirdPartyDecision::Block(duduclaw_core::ThirdPartyBlock::Rule));
+    }
+
+    #[test]
+    fn named_google_external_mounts_are_not_exempt() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, transport) in [("google:gmail", "preset='google:gmail'"),
+            ("duduclaw", "command='never-start'"), ("google-gmail", "url='https://gmailmcp.googleapis.com/mcp/v1'")] {
+            let sections = duduclaw_core::agent_toml::parse(&format!("[[mcp.external]]\nname='{name}'\n{transport}\n"));
+            let ext = parse_external_servers(&sections).remove(0);
+            assert!(crate::egress_registry::RegistryBoundary::for_external(home.path(), "bot", &ext).is_none());
+        }
     }
 }

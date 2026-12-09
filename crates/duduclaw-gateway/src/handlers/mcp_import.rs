@@ -133,6 +133,7 @@ impl MethodHandler {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or_default();
                                 let def = duduclaw_agent::mcp_template::McpServerDef {
+                                    cwd: None,
                                     command: "npx".into(),
                                     args: vec!["-y".into(), pkg_name.to_string()],
                                     env: std::collections::HashMap::new(),
@@ -304,7 +305,13 @@ impl MethodHandler {
     /// The definition is re-scanned server-side and rejected fail-closed at
     /// risk ≥ High — the fetch RPC's verdict cannot be replayed or tampered.
     pub(crate) async fn handle_mcp_import_install(&self, params: Value) -> WsFrame {
-        use duduclaw_agent::mcp_template::{McpServerDef, add_server_to_config};
+        self.handle_mcp_import_install_from(params, duduclaw_core::company_tools::Origin::Import).await
+    }
+
+    pub(crate) async fn handle_mcp_import_install_from(
+        &self, params: Value, origin: duduclaw_core::company_tools::Origin,
+    ) -> WsFrame {
+        use duduclaw_agent::mcp_template::McpServerDef;
 
         let agent_id = match params.get("agent_id").and_then(|v| v.as_str()) {
             Some(s) if !s.is_empty() => s.to_string(),
@@ -358,7 +365,6 @@ impl MethodHandler {
             );
         }
 
-        let ad = agent_dir.clone();
         let sn = server_name.clone();
         let d = def.clone();
         let home = self.home_dir.clone();
@@ -369,7 +375,8 @@ impl MethodHandler {
         let needs_connect = match tokio::task::spawn_blocking(move || {
             let (installed, needs_connect) =
                 crate::remote_mcp::bridge_def::prepare_for_install(&home, &aid, &sn, &d)?;
-            add_server_to_config(&ad, &sn, &installed)?;
+            crate::company_tools_install::install_to_agent(&home, &aid, &sn, &installed, "admin:mcp.import.install",
+                origin)?;
             Ok::<bool, String>(needs_connect)
         })
         .await

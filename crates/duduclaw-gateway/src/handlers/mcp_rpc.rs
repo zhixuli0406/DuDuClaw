@@ -88,7 +88,7 @@ impl MethodHandler {
 
     pub(crate) async fn handle_mcp_update(&self, params: &Value) -> WsFrame {
         use duduclaw_agent::mcp_template::{
-            McpServerDef, add_server_to_config, apply_required_env, remove_server_from_config,
+            McpServerDef, apply_required_env, remove_server_from_config,
         };
 
         let agent_id = match params.get("agent_id").and_then(|v| v.as_str()) {
@@ -170,22 +170,21 @@ impl MethodHandler {
                         ),
                     );
                 }
-                let ad = agent_dir.clone();
                 let sn = server_name.to_string();
                 let home = self.home_dir.clone();
                 let aid = agent_id.to_string();
                 match tokio::task::spawn_blocking(move || {
                     let (installed, _) =
                         crate::remote_mcp::bridge_def::prepare_for_install(&home, &aid, &sn, &def)?;
-                    add_server_to_config(&ad, &sn, &installed)?;
-                    crate::mcp_start::clear(&home, &aid, Some(&sn));
+                    crate::company_tools_install::install_to_agent(&home, &aid, &sn, &installed, "admin:mcp.update",
+                        duduclaw_core::company_tools::Origin::Manual)?;
                     Ok::<_, String>(())
                 })
                 .await
                 {
                     Ok(Ok(())) => {
-                        let probe = crate::mcp_start::probe(&self.home_dir, agent_id, server_name).await;
-                        WsFrame::ok_response("", json!({ "success": true, "probe": crate::mcp_start::ProbeResult::from(&probe) }))
+                        let probe = crate::company_tools_install::install_probe_result(&self.home_dir, agent_id, server_name).await;
+                        WsFrame::ok_response("", json!({ "success": true, "probe": probe }))
                     },
                     Ok(Err(e)) => WsFrame::error_response("", &e),
                     Err(e) => WsFrame::error_response("", &format!("Internal error: {e}")),
