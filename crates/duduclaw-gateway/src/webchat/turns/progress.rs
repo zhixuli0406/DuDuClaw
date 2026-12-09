@@ -452,6 +452,8 @@ pub(super) async fn forward(
     use crate::channel_reply::ProgressEvent;
     let content = ev.to_display();
     let msg = match ev {
+        // Answer transport/queue support is installed by the protocol package.
+        ProgressEvent::AnswerDelta(_) | ProgressEvent::AnswerReset { .. } => return,
         ProgressEvent::ModelInfo { .. } => return,
         ProgressEvent::ToolUse { tool, detail } => ChatMessage::Progress {
             content, kind: Some("tool".into()), tool: Some(tool), detail,

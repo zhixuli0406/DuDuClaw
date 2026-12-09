@@ -10,7 +10,7 @@ use super::*;
 /// `os_operator::strip_system_operator_pending_tag` is fail-open (returns the
 /// input unchanged when no tag is present), so this is a no-op on the
 /// overwhelming majority of replies that never went through O-4 at all.
-pub(super) fn strip_operator_pending_marker(raw: &str) -> (String, Option<serde_json::Value>) {
+pub(crate) fn strip_operator_pending_marker(raw: &str) -> (String, Option<serde_json::Value>) {
     let (stripped, marker) = crate::os_operator::strip_system_operator_pending_tag(raw);
     let artifact = marker
         .as_ref()
