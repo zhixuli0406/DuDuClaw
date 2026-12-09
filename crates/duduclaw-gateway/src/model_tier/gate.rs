@@ -587,8 +587,8 @@ mod tests {
 
     #[test]
     fn missing_authority_reinitialized_by_writer_invalidates_old_permits() {
-        for missing in ["DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'",
-            "DELETE FROM model_tier_authority", "DELETE FROM auth_meta; DELETE FROM model_tier_authority"] {
+        for missing in ["DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'; DELETE FROM model_tier_authority",
+            "DELETE FROM auth_meta; DELETE FROM model_tier_authority"] {
             let f = Fixture::capped();
             let permit = require(f.path(), Some("agent"), "cheap", TierSite::Primary).unwrap();
             let before = permit.epoch().unwrap().clone();

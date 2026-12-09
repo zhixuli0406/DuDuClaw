@@ -55,34 +55,41 @@ fn advance(conn: &Connection, amount: u64) -> Result<AuthorityEpoch, String> {
     Ok(epoch)
 }
 
-// Missing rows may be recreated by a writer, but every surviving component must
-// be valid first. In particular, losing the incarnation must not clear a fence.
+// A wholly missing pair or an entirely erased auth_meta may be recreated.
+// Otherwise a surviving component is evidence of corruption. Even after a full
+// metadata erase, a corrupt surviving incarnation must still refuse recovery.
 fn invalid_writer_state_sql() -> String {
     format!("EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}' AND
         (typeof(value)!='integer' OR value<0 OR value>9223372036854775805-(value%2)))
         OR EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1 AND
         (typeof(incarnation)!='text' OR length(incarnation)!=32 OR length(CAST(incarnation AS BLOB))!=32
          OR incarnation GLOB '*[^0-9a-f]*'))
-        OR (NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1)
-            AND EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}' AND value%2=1))")
+        OR ((EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1)
+            != EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}'))
+            AND EXISTS(SELECT 1 FROM auth_meta))")
 }
 
 // Used inside both BEFORE triggers and explicit department writer transactions.
 // SQLite's randomblob supplies a fresh ID at execution time, never at migration.
+// The transaction's write lock keeps the pair atomic. Guards avoid conflicting
+// inserts even under an outer statement's conflict policy (including UPSERT).
 fn writer_recovery_sql() -> String {
     format!("INSERT INTO auth_audit_log(user_id,action,target,detail,ip,timestamp)
         SELECT NULL,'model_tiers.authority.reinitialized','model_tier_authority',
             'model tier authority re-initialized by writer',NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now')
-        WHERE NOT EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}')
-           OR NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1);
-        UPDATE auth_meta SET value=0 WHERE key='{KEY}'
-            AND NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1);
+        WHERE NOT EXISTS(SELECT 1 FROM auth_meta)
+            OR (NOT EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}')
+                AND NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1));
+        UPDATE model_tier_authority SET incarnation=lower(hex(randomblob(16)))
+        WHERE singleton=1 AND NOT EXISTS(SELECT 1 FROM auth_meta);
         INSERT INTO model_tier_authority(singleton,incarnation)
         SELECT 1,lower(hex(randomblob(16)))
         WHERE NOT EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}')
-           OR NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1)
-        ON CONFLICT(singleton) DO UPDATE SET incarnation=excluded.incarnation;
-        INSERT OR IGNORE INTO auth_meta(key,value) VALUES('{KEY}',0);")
+            AND NOT EXISTS(SELECT 1 FROM model_tier_authority WHERE singleton=1)
+        ON CONFLICT(singleton) DO NOTHING;
+        INSERT INTO auth_meta(key,value) SELECT '{KEY}',0
+        WHERE NOT EXISTS(SELECT 1 FROM auth_meta WHERE key='{KEY}')
+        ON CONFLICT(key) DO NOTHING;")
 }
 
 /// Reserve an extra step when publication is pending, so finish cannot overflow.
@@ -260,8 +267,8 @@ mod tests {
 
     #[test]
     fn missing_rows_recover_atomically_for_every_writer() {
-        for missing in ["DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'",
-            "DELETE FROM model_tier_authority", "DELETE FROM auth_meta; DELETE FROM model_tier_authority"] {
+        for missing in ["DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'; DELETE FROM model_tier_authority",
+            "DELETE FROM auth_meta; DELETE FROM model_tier_authority"] {
             for writer in ["INSERT INTO model_tier_caps VALUES('department','sales','basic','system','now')",
                 "UPDATE users SET department='sales' WHERE id='writer'",
                 "INSERT INTO user_agent_bindings(user_id,agent_name,access_level,bound_at) VALUES('writer','agent','owner','now')",
@@ -300,8 +307,111 @@ mod tests {
     }
 
     #[test]
+    fn bind_agent_reinitializes_after_all_auth_meta_rows_are_deleted() {
+        let (db, _home) = crate::test_support::test_db();
+        let user = db.create_user("writer@test.invalid", "Writer", "test-password-123", UserRole::Employee).unwrap();
+        let before = read(&db.conn()).unwrap();
+        {
+            let conn = db.conn();
+            conn.execute_batch("DELETE FROM auth_meta;
+                CREATE TRIGGER refuse_binding_after_recovery AFTER INSERT ON user_agent_bindings
+                BEGIN SELECT RAISE(ABORT,'binding refused'); END;").unwrap();
+        }
+        assert_eq!(read(&db.conn()), Err(RECOVERY_CODE.into()));
+        assert!(db.acl_generation().is_err());
+        assert!(db.bind_agent(&user.id, "agent", AccessLevel::Viewer).is_err());
+        {
+            let conn = db.conn();
+            let incarnation: String = conn.query_row("SELECT incarnation FROM model_tier_authority
+                WHERE singleton=1", [], |r| r.get(0)).unwrap();
+            assert_eq!(incarnation, before.incarnation);
+            let rows: i64 = conn.query_row("SELECT count(*) FROM auth_meta", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 0);
+            let audits: i64 = conn.query_row("SELECT count(*) FROM auth_audit_log
+                WHERE action='model_tiers.authority.reinitialized'", [], |r| r.get(0)).unwrap();
+            assert_eq!(audits, 0);
+            conn.execute_batch("DROP TRIGGER refuse_binding_after_recovery").unwrap();
+        }
+        db.bind_agent(&user.id, "agent", AccessLevel::Viewer).unwrap();
+        let recovered = read(&db.conn()).unwrap();
+        assert_ne!(recovered.incarnation, before.incarnation);
+        assert_eq!(recovered.counter, 2);
+        assert_eq!(db.acl_generation().unwrap(), 2);
+        db.bind_agent(&user.id, "agent", AccessLevel::Owner).unwrap();
+        let after = read(&db.conn()).unwrap();
+        assert_eq!(after.incarnation, recovered.incarnation);
+        assert!(after.counter > recovered.counter);
+        let audits: i64 = db.conn().query_row("SELECT count(*) FROM auth_audit_log
+            WHERE action='model_tiers.authority.reinitialized'", [], |r| r.get(0)).unwrap();
+        assert_eq!(audits, 1);
+    }
+
+    #[test]
+    fn repeated_trigger_rows_and_upserts_recover_only_once() {
+        for missing in [false, true] {
+            let (db, _home) = crate::test_support::test_db();
+            let conn = db.conn();
+            let before = read(&conn).unwrap();
+            if missing {
+                conn.execute_batch("DELETE FROM auth_meta WHERE key='model_tier_authority_epoch';
+                    DELETE FROM model_tier_authority").unwrap();
+            }
+            let tx = conn.unchecked_transaction().unwrap();
+            // An outer UPSERT used to override the trigger's INSERT OR IGNORE,
+            // producing a duplicate auth_meta key on an otherwise valid write.
+            let insert = "INSERT INTO model_tier_caps VALUES
+                ('department','sales','basic','system','now'),
+                ('department','support','basic','system','now')
+                ON CONFLICT(scope,subject) DO UPDATE SET level_id=excluded.level_id";
+            tx.execute(insert, []).unwrap();
+            let recovered = read(&tx).unwrap();
+            assert_eq!(recovered.incarnation == before.incarnation, !missing);
+            tx.execute(insert, []).unwrap();
+            tx.execute("UPDATE model_tier_caps SET level_id='basic'", []).unwrap();
+            bump(&tx).unwrap();
+            bump(&tx).unwrap();
+            let after = read(&tx).unwrap();
+            assert_eq!(after.incarnation, recovered.incarnation);
+            assert!(after.counter > recovered.counter);
+            let audits: i64 = tx.query_row("SELECT count(*) FROM auth_audit_log
+                WHERE action='model_tiers.authority.reinitialized'", [], |r| r.get(0)).unwrap();
+            assert_eq!(audits, i64::from(missing));
+            tx.commit().unwrap();
+            assert_eq!(read(&conn).unwrap(), after);
+        }
+    }
+
+    #[test]
+    fn competing_writer_preserves_the_recovered_authority() {
+        let (db, home) = crate::test_support::test_db();
+        let conn = db.conn();
+        let other = Connection::open(home.path()).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        conn.execute_batch("DELETE FROM auth_meta WHERE key='model_tier_authority_epoch';
+            DELETE FROM model_tier_authority").unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        bump(&tx).unwrap();
+        let recovered = read(&tx).unwrap();
+        let insert = "INSERT INTO model_tier_caps VALUES('department','sales','basic','system','now')";
+        let err = other.execute(insert, []).unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+        tx.commit().unwrap();
+        other.execute(insert, []).unwrap();
+        let after = read(&other).unwrap();
+        assert_eq!(after.incarnation, recovered.incarnation);
+        assert_eq!(after.counter, recovered.counter + 2);
+        let audits: i64 = other.query_row("SELECT count(*) FROM auth_audit_log
+            WHERE action='model_tiers.authority.reinitialized'", [], |r| r.get(0)).unwrap();
+        assert_eq!(audits, 1);
+    }
+
+    #[test]
     fn missing_component_never_repairs_surviving_damage() {
         for damage in [
+            "DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'",
+            "DELETE FROM model_tier_authority",
+            "DELETE FROM auth_meta WHERE key IN ('model_tier_authority_epoch','model_tier_authority_version')",
+            "DELETE FROM auth_meta; UPDATE model_tier_authority SET incarnation='bad'",
             "UPDATE model_tier_authority SET incarnation='bad'",
             "DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'; UPDATE model_tier_authority SET incarnation='bad'",
             "DELETE FROM model_tier_authority; UPDATE auth_meta SET value=-1 WHERE key='model_tier_authority_epoch'",
