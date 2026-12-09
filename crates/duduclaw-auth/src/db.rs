@@ -2533,6 +2533,7 @@ pub(crate) fn migrate_model_tier_caps(conn: &Connection) -> Result<(), String> {
             DELETE FROM model_tier_caps WHERE scope='user' AND subject=OLD.id;
          END;",
     ).map_err(|e| format!("failed to migrate model tier caps: {e}"))?;
+    crate::model_tier_epoch::migrate(&tx)?;
     tx.commit().map_err(|e| format!("failed to migrate model tier caps: {e}"))
 }
 

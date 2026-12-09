@@ -247,7 +247,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("config.toml"), "# keep\n[general]\nname='test'\n").unwrap();
         let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
-        conn.execute_batch("CREATE TABLE model_tier_caps(scope TEXT, subject TEXT, level_id TEXT);").unwrap();
+        conn.execute_batch("CREATE TABLE model_tier_caps(scope TEXT, subject TEXT, level_id TEXT);
+            CREATE TABLE auth_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            INSERT INTO auth_meta VALUES('model_tier_authority_epoch',0);").unwrap();
         home
     }
     fn request(home: &Path) -> Value {
@@ -261,8 +263,11 @@ mod tests {
     #[test]
     fn seeded_flag_until_first_save() {
         let home = home();
+        let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        let epoch = duduclaw_auth::model_tier_epoch::read(&conn).unwrap();
         assert_eq!(get(home.path(), Language::Zh).unwrap()["seeded"], true);
         let saved = set(home.path(), request(home.path()), Language::Zh, || Ok(())).unwrap();
+        assert!(duduclaw_auth::model_tier_epoch::read(&conn).unwrap() > epoch);
         assert_eq!(saved["seeded"], false);
         std::fs::write(home.path().join("models.toml"), "broken [").unwrap();
         assert_eq!(get(home.path(), Language::Zh).unwrap(), saved);
@@ -348,6 +353,46 @@ mod tests {
             Ok(())
         }).unwrap();
         conn.execute("INSERT INTO model_tier_caps VALUES ('user','after','advanced')", []).unwrap();
+    }
+
+    #[test]
+    fn tier_publication_invalidates_permit_and_generic_edit_is_refused() {
+        let (home, _db, _admin, _manager, _member) = caps_home();
+        let permit = crate::model_tier::require(home.path(), Some("agent"), "local:test",
+            crate::model_tier::TierSite::Primary).unwrap();
+        set(home.path(), request(home.path()), Language::Zh, || Ok(())).unwrap();
+        assert_eq!(permit.revalidate(), Err(crate::model_tier::TierRefusal::CapsUnreadable));
+        let raw = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        assert!(config_commit::commit_text_locked(&home.path().join("config.toml"),
+            &config_commit::content_hash(&raw), "").is_err());
+    }
+
+    #[test]
+    fn failed_tier_publication_stays_fenced_until_authorized_retry() {
+        let home = home();
+        let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        let epoch = duduclaw_auth::model_tier_epoch::read(&conn).unwrap();
+        let original = std::fs::read(home.path().join("config.toml")).unwrap();
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(set(home.path(), request(home.path()), Language::Zh, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 { Err(TierRpcError::Permission) } else { Ok(()) }
+        }).unwrap_err(), TierRpcError::Permission);
+        assert_eq!(std::fs::read(home.path().join("config.toml")).unwrap(), original);
+        assert!(duduclaw_auth::model_tier_epoch::read(&conn).is_err());
+        set(home.path(), request(home.path()), Language::Zh, || Ok(())).unwrap();
+        assert!(duduclaw_auth::model_tier_epoch::read(&conn).unwrap() > epoch);
+    }
+
+    #[test]
+    fn unreadable_epoch_refuses_tier_publication() {
+        let home = home();
+        let args = request(home.path());
+        let original = std::fs::read(home.path().join("config.toml")).unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        conn.execute("DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'", []).unwrap();
+        assert_eq!(set(home.path(), args, Language::Zh, || Ok(())).unwrap_err(), TierRpcError::CapsUnreadable);
+        assert_eq!(std::fs::read(home.path().join("config.toml")).unwrap(), original);
     }
 
     #[test]

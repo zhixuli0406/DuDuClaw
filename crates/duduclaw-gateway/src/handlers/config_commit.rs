@@ -663,9 +663,12 @@ fn refuse_model_tiers_change(before: &toml::Table, after: &toml::Table) -> Resul
 
 /// The only tier writer. Check the rendered artifact under the config lock,
 /// then reserve users.db until publication so a cap cannot race level deletion.
+/// Persist an odd authority epoch before publishing; only a successful file
+/// publication and DB commit restore an even epoch. Failure/crash denies tier
+/// permits until an authorized retry completes, including after restart.
 pub(super) fn commit_model_tiers(
     home: &Path, expected_hash: &str, config: &crate::model_tier::ModelTierConfig,
-    guard: impl FnOnce() -> Result<(), String>,
+    mut guard: impl FnMut() -> Result<(), String>,
 ) -> Result<String, super::model_tiers_rpc::TierRpcError> {
     use super::model_tiers_rpc::TierRpcError;
     let path = home.join("config.toml");
@@ -674,7 +677,7 @@ pub(super) fn commit_model_tiers(
     let mut reservation = None;
     let result = crate::google_identity::home_source::with_source_guard(home, |source| Ok(
         commit_rendered_inner_authorized(&path, expected_hash, |current| {
-            let prepare = || -> Result<String, TierRpcError> {
+            let mut prepare = || -> Result<String, TierRpcError> {
                 let raw = read_regular_config(&path).map_err(|_| TierRpcError::Unreadable)?;
                 if raw != current { return Err(TierRpcError::Conflict); }
                 crate::model_tier::ModelTierConfig::from_config_text(home, current)
@@ -690,6 +693,12 @@ pub(super) fn commit_model_tiers(
                 let conn = reserve_model_tier_caps(home)?;
                 super::model_tiers_rpc::check_caps(&conn, &actual)?;
                 guard().map_err(|_| TierRpcError::Permission)?;
+                duduclaw_auth::model_tier_epoch::begin_config(&conn).map_err(|_| TierRpcError::CapsUnreadable)?;
+                conn.execute_batch("COMMIT; BEGIN IMMEDIATE").map_err(|_| TierRpcError::CapsUnreadable)?;
+                // A cap/actor writer may have committed between reservations.
+                // The durable odd epoch denies readers throughout this gap.
+                super::model_tiers_rpc::check_caps(&conn, &actual)?;
+                guard().map_err(|_| TierRpcError::Permission)?;
                 reservation = Some(conn);
                 Ok(rendered)
             };
@@ -699,7 +708,13 @@ pub(super) fn commit_model_tiers(
             }
         }, true, Some(source), None, None, false, false, false, false, false, false, false, false, false, true)
     )).map_err(|_| TierRpcError::Store)?;
-    // Dropping the connection rolls back the read-only IMMEDIATE transaction.
+    if result.is_ok() {
+        let conn = reservation.as_ref().ok_or(TierRpcError::CapsUnreadable)?;
+        duduclaw_auth::model_tier_epoch::finish_config(conn).map_err(|_| TierRpcError::CapsUnreadable)?;
+        conn.execute_batch("COMMIT").map_err(|_| TierRpcError::CapsUnreadable)?;
+    }
+    // Errors roll back the reservation, leaving the already committed odd
+    // epoch in place. Never resurrect permits after a possibly landed write.
     drop(reservation);
     match result {
         Ok(()) => Ok(saved_hash),

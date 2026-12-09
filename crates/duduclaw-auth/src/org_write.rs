@@ -169,6 +169,7 @@ impl UserDb {
             params![to, from]).map_err(|e| e.to_string())?;
         audit(&tx, Some(&actor.user_id), "department_renamed", from,
             &serde_json::json!({"from":from, "to":to}).to_string()).map_err(|e| e.to_string())?;
+        crate::model_tier_epoch::bump(&tx)?;
         bump_acl_generation(&tx).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
@@ -185,6 +186,7 @@ impl UserDb {
             "SELECT EXISTS(SELECT 1 FROM model_tier_caps WHERE scope='department' AND subject=?1)",
             [name], |row| row.get(0)).map_err(|e| e.to_string())?;
         if capped { return Err("這個部門設有模型上限，請先改成『不限制』再刪除。".into()); }
+        crate::model_tier_epoch::bump(&tx)?;
         let result = remove()?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(result)

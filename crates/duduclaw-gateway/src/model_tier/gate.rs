@@ -137,96 +137,115 @@ fn read_config(home: &Path, generation: Option<u64>) -> Result<(String, Option<C
     Ok((raw, key))
 }
 
-/// Read-only entry point for every dispatch/save hook. `None` is exclusively
-/// for background jobs with no agent; it never opens either policy store.
+/// A decision for one exact agent/model/site. 217-P4 dispatch hooks MUST keep
+/// this permit and call `revalidate()` immediately before handing that model to
+/// the runtime/CLI (after any await, queue, fallback or model substitution).
+/// A substituted model requires a new permit. This is a point-in-time check,
+/// not a lease covering later asynchronous work or the lifetime of a request.
 ///
-/// Each call reads live Owner/cap rows in one DB snapshot even on cache hits:
-/// this detects unreadable storage, changed identities and DB replacement.
-/// Only a validated effective ceiling/config is cached, never a model verdict.
-/// Cache keys include home, exact agent ID, ACL generation and config bytes
-/// (mtime + length + SHA-256). Lock/key failures take the full uncached path.
-/// Seeded configs are not cached because their prices also read models.toml.
-/// Before returning, revalidate the DB snapshot and config contents, including
-/// cache hits and uncapped agents. Retry once on change, then fail closed.
-pub fn require(home: &Path, agent_id: Option<&str>, model: &str, _site: TierSite) -> Result<(), TierRefusal> {
-    #[cfg(test)]
-    { require_consistent(home, agent_id, model, || {}) }
-    #[cfg(not(test))]
-    { require_consistent(home, agent_id, model) }
+/// Config writes must use config_commit's tier writer. Out-of-band file edits
+/// (including seeded models.toml prices) require quiescing dispatch first;
+/// they are read on the next require(), but cannot publish this managed epoch.
+#[must_use = "call revalidate immediately before runtime/CLI delivery"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct TierPermit {
+    epoch: Option<u64>,
+    home: PathBuf,
+    agent_id: Option<String>,
+    model: String,
+    site: TierSite,
 }
+
+impl TierPermit {
+    pub fn epoch(&self) -> Option<u64> { self.epoch }
+    pub fn model(&self) -> &str { &self.model }
+    pub fn agent_id(&self) -> Option<&str> { self.agent_id.as_deref() }
+    pub fn site(&self) -> TierSite { self.site }
+
+    /// Read only the persisted authority epoch. Missing, corrupt, pending or
+    /// changed authority always denies, even for cached/uncapped decisions.
+    pub fn revalidate(&self) -> Result<(), TierRefusal> {
+        if let Some(epoch) = self.epoch {
+            if caps::epoch(&self.home)? != epoch { return Err(TierRefusal::CapsUnreadable); }
+        }
+        Ok(())
+    }
+}
+
+/// Read-only entry point. `None` is exclusively for jobs with no agent and
+/// never opens either policy store. All other decisions are bracketed by the
+/// SAME monotonic epoch, covering tier config, caps and Owner bindings.
+/// No retry or sequential partial reread can turn a stale snapshot into a grant.
+/// Owner rows are still read on cache hits; only ceiling/config is cached.
+pub fn require(home: &Path, agent_id: Option<&str>, model: &str, site: TierSite) -> Result<TierPermit, TierRefusal> {
+    #[cfg(test)]
+    { require_consistent(home, agent_id, model, site, |_| {}) }
+    #[cfg(not(test))]
+    { require_consistent(home, agent_id, model, site) }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadPoint { Owners, Config, Decision, Verified }
 
 fn require_consistent(
     home: &Path,
     agent_id: Option<&str>,
     model: &str,
-    #[cfg(test)] mut after_decision: impl FnMut(),
-) -> Result<(), TierRefusal> {
-    let Some(agent_id) = agent_id else { return Ok(()); };
+    site: TierSite,
+    #[cfg(test)] mut after_read: impl FnMut(ReadPoint),
+) -> Result<TierPermit, TierRefusal> {
+    let mut permit = TierPermit { epoch: None, home: home.to_owned(),
+        agent_id: agent_id.map(str::to_owned), model: model.to_owned(), site };
+    let Some(agent_id) = agent_id else { return Ok(permit); };
+    if !duduclaw_core::is_valid_agent_id(agent_id) { return Err(TierRefusal::CapsUnreadable); }
+    let epoch = caps::epoch(home)?;
+    permit.epoch = Some(epoch);
     let address = (home.to_path_buf(), agent_id.to_owned());
-    for attempt in 0..2 {
-        let owners = caps::read(home, agent_id)?;
-        // Uncapped agents still skip config I/O, but must revalidate their
-        // exemption: an Owner or ceiling can be added during this decision.
-        let snapshot = if has_caps(&owners.members) {
-            let (raw, key) = read_config(home, owners.generation)?;
-            let cached = key.as_ref().and_then(|key| {
-                let cache = cache().lock().ok()?;
-                let entry = cache.get(&address)?;
-                (entry.key == *key && entry.members == owners.members)
-                    .then(|| (entry.config.clone(), entry.cap))
-            });
-            let (config, cap) = match cached {
-                Some(value) => value,
-                None => {
-                    let config = ModelTierConfig::from_config_text(home, &raw)
-                        .map_err(|_| TierRefusal::ConfigUnreadable)?;
-                    let cap = strictest(&owners.members, &config)?;
-                    (config, cap)
-                }
-            };
-            Some((raw, key, config, cap))
-        } else {
-            None
+    let owners = caps::read(home, agent_id)?;
+    #[cfg(test)]
+    after_read(ReadPoint::Owners);
+    let snapshot = if has_caps(&owners.members) {
+        let (raw, key) = read_config(home, Some(epoch))?;
+        let cached = key.as_ref().and_then(|key| {
+            let cache = cache().lock().ok()?;
+            let entry = cache.get(&address)?;
+            (entry.key == *key && entry.members == owners.members)
+                .then(|| (entry.config.clone(), entry.cap))
+        });
+        let (config, cap) = match cached {
+            Some(value) => value,
+            None => {
+                let config = ModelTierConfig::from_config_text(home, &raw)
+                    .map_err(|_| TierRefusal::ConfigUnreadable)?;
+                let cap = strictest(&owners.members, &config)?;
+                (config, cap)
+            }
         };
-        let result = match &snapshot {
-            Some((_, _, config, cap)) => check_level(config, *cap, model),
-            None => Ok(()),
-        };
-
         #[cfg(test)]
-        after_decision();
-
-        let config_changed = if let Some((raw, _, config, _)) = &snapshot {
-            let (current, _) = read_config(home, None)?;
-            // Compare bytes even when metadata/generation cannot form a cache
-            // key. Seeded tiers also depend on the live price override file.
-            Sha256::digest(raw.as_bytes()) != Sha256::digest(current.as_bytes())
-                || (config.seeded() && ModelTierConfig::from_config_text(home, &current)
-                    .map_err(|_| TierRefusal::ConfigUnreadable)? != *config)
-        } else {
-            false
-        };
-        let current = caps::read(home, agent_id)?;
-        // Comparing the rows preserves the uncached fallback when generation
-        // is unavailable, and detects DB replacement without a generation bump.
-        let caps_changed = current.generation != owners.generation || current.members != owners.members;
-        if caps_changed || config_changed {
-            if attempt == 0 { continue; }
-            return Err(if caps_changed { TierRefusal::CapsUnreadable } else { TierRefusal::ConfigUnreadable });
-        }
-
-        // Only publish a cache entry after validating the complete snapshot.
-        if let Some((_, Some(key), config, cap)) = snapshot {
-            if !config.seeded() {
-                if let Ok(mut cache) = cache().lock() {
-                    if cache.len() >= MAX_CACHE_ENTRIES { cache.clear(); }
-                    cache.insert(address, CachedCap { key, members: owners.members, config, cap });
-                }
+        after_read(ReadPoint::Config);
+        Some((key, config, cap))
+    } else {
+        None
+    };
+    let result = match &snapshot {
+        Some((_, config, cap)) => check_level(config, *cap, model),
+        None => Ok(()),
+    };
+    #[cfg(test)]
+    after_read(ReadPoint::Decision);
+    permit.revalidate()?;
+    #[cfg(test)]
+    after_read(ReadPoint::Verified);
+    if let Some((Some(key), config, cap)) = snapshot {
+        if !config.seeded() {
+            if let Ok(mut cache) = cache().lock() {
+                if cache.len() >= MAX_CACHE_ENTRIES { cache.clear(); }
+                cache.insert(address, CachedCap { key, members: owners.members, config, cap });
             }
         }
-        return result;
     }
-    Err(TierRefusal::CapsUnreadable)
+    result.map(|()| permit)
 }
 
 #[cfg(test)]
@@ -274,7 +293,7 @@ mod tests {
             fixture
         }
         fn check(&self, model: &str) -> Result<(), TierRefusal> {
-            require(self.path(), Some("agent"), model, TierSite::Primary)
+            require(self.path(), Some("agent"), model, TierSite::Primary).and_then(|p| p.revalidate())
         }
         fn config(&self, raw: &str) { std::fs::write(self.path().join("config.toml"), raw).unwrap(); }
         fn cached_key(&self) -> CacheKey {
@@ -296,7 +315,7 @@ mod tests {
     fn no_agent_passes() {
         let home = tempfile::tempdir().unwrap();
         let missing = home.path().join("absent");
-        assert_eq!(require(&missing, None, "unknown", TierSite::Utility), Ok(()));
+        assert_eq!(require(&missing, None, "unknown", TierSite::Utility).and_then(|p| p.revalidate()), Ok(()));
         assert!(!missing.exists());
     }
 
@@ -379,7 +398,7 @@ mod tests {
     #[test]
     fn users_db_unreadable_denies() {
         let home = tempfile::tempdir().unwrap();
-        let check = || require(home.path(), Some("agent"), "local:test", TierSite::Primary);
+        let check = || require(home.path(), Some("agent"), "local:test", TierSite::Primary).and_then(|p| p.revalidate());
         assert_eq!(check(), Err(TierRefusal::CapsUnreadable));
         assert!(!home.path().join("users.db").exists(), "gate must not create a database");
         std::fs::write(home.path().join("users.db"), "not a database").unwrap();
@@ -412,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_invalidates_on_acl_generation() {
+    fn cache_invalidates_on_authority_epoch() {
         let f = Fixture::capped();
         f.cap(CapScope::User, "member", "advanced");
         assert_eq!(f.check("expensive"), Ok(()));
@@ -448,49 +467,51 @@ mod tests {
         assert_eq!(f.check("cheap"), Err(TierRefusal::UnknownLevel));
     }
 
-    #[test]
-    fn snapshot_retries_concurrent_cap_lowering() {
-        for warm_cache in [false, true] {
-            let f = Fixture::capped();
-            f.cap(CapScope::User, "member", "advanced");
-            if warm_cache { assert_eq!(f.check("expensive"), Ok(())); }
-            let mut attempts = 0;
-            let result = require_consistent(f.path(), Some("agent"), "expensive", || {
-                attempts += 1;
-                // A separate writer commits after the decision read its snapshot.
-                if attempts == 1 { f.cap(CapScope::User, "member", "basic"); }
-            });
-            exceeded(result, "basic", "advanced");
-            assert_eq!(attempts, 2);
-            assert_eq!(f.cached_key().generation, f.db.acl_generation().unwrap());
-        }
+    fn publish_config(f: &Fixture, text: &str) {
+        let conn = f.conn();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        duduclaw_auth::model_tier_epoch::begin_config(&conn).unwrap();
+        conn.execute_batch("COMMIT; BEGIN IMMEDIATE").unwrap();
+        f.config(text);
+        duduclaw_auth::model_tier_epoch::finish_config(&conn).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
     }
 
     #[test]
-    fn snapshot_retries_concurrent_config_change() {
-        for warm_cache in [false, true] {
-            let f = Fixture::capped();
-            if warm_cache { assert_eq!(f.check("cheap"), Ok(())); }
-            let modified = std::fs::metadata(f.path().join("config.toml")).unwrap().modified().unwrap();
-            let changed = CONFIG.replace("cheap='basic'", "cheap='advanced'")
-                .replace("expensive='advanced'", "expensive='basic'");
-            assert_eq!(changed.len(), CONFIG.len());
-            let mut attempts = 0;
-            let result = require_consistent(f.path(), Some("agent"), "cheap", || {
-                attempts += 1;
-                if attempts == 1 {
-                    f.config(&changed);
-                    let file = std::fs::File::options().write(true).open(f.path().join("config.toml")).unwrap();
-                    file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+    fn authority_changes_after_each_read_deny_at_delivery() {
+        // Includes both old tail windows: after config was checked, and after
+        // the last authority check but before the caller hands off the model.
+        for point in [ReadPoint::Owners, ReadPoint::Config, ReadPoint::Decision, ReadPoint::Verified] {
+            for config_change in [false, true] {
+                for warm_cache in [false, true] {
+                    let f = Fixture::capped();
+                    if !config_change { f.cap(CapScope::User, "member", "standard"); }
+                    if warm_cache { assert_eq!(f.check("cheap"), Ok(())); }
+                    let mut injections = 0;
+                    let result = require_consistent(f.path(), Some("agent"), "cheap", TierSite::Primary, |at| {
+                        if at == point {
+                            injections += 1;
+                            if config_change {
+                                publish_config(&f, &CONFIG.replace("cheap='basic'", "cheap='advanced'"));
+                            } else {
+                                f.cap(CapScope::User, "member", "basic");
+                            }
+                        }
+                    });
+                    if point == ReadPoint::Verified {
+                        let permit = result.unwrap();
+                        assert_eq!(permit.revalidate(), Err(TierRefusal::CapsUnreadable));
+                    } else {
+                        assert_eq!(result, Err(TierRefusal::CapsUnreadable));
+                    }
+                    assert_eq!(injections, 1, "no retries with a stale snapshot");
                 }
-            });
-            exceeded(result, "basic", "advanced");
-            assert_eq!(attempts, 2);
+            }
         }
     }
 
     #[test]
-    fn snapshot_revalidates_uncapped_agents() {
+    fn permit_revalidates_uncapped_and_owner_exemptions() {
         for existing_owner in [false, true] {
             let f = Fixture::new();
             f.user("member", "employee");
@@ -499,87 +520,41 @@ mod tests {
             } else {
                 f.cap(CapScope::User, "member", "basic");
             }
-            let mut attempts = 0;
-            let result = require_consistent(f.path(), Some("agent"), "expensive", || {
-                attempts += 1;
-                if attempts == 1 {
-                    if existing_owner {
-                        f.cap(CapScope::User, "member", "basic");
-                    } else {
-                        f.bind("member", "agent", AccessLevel::Owner);
-                    }
-                }
-            });
-            exceeded(result, "basic", "advanced");
-            assert_eq!(attempts, 2);
+            let permit = require(f.path(), Some("agent"), "expensive", TierSite::Primary).unwrap();
+            assert_eq!(permit.revalidate(), Ok(()));
+            if existing_owner { f.cap(CapScope::User, "member", "basic"); }
+            else { f.bind("member", "agent", AccessLevel::Owner); }
+            assert_eq!(permit.revalidate(), Err(TierRefusal::CapsUnreadable));
         }
     }
 
     #[test]
-    fn snapshot_retries_without_generation() {
-        let f = Fixture::capped();
-        f.cap(CapScope::User, "member", "advanced");
-        f.conn().execute("DELETE FROM auth_meta WHERE key='acl_generation'", []).unwrap();
-        let mut attempts = 0;
-        let result = require_consistent(f.path(), Some("agent"), "expensive", || {
-            attempts += 1;
-            if attempts == 1 {
-                f.conn().execute("UPDATE model_tier_caps SET level_id='basic'", []).unwrap();
-            }
-        });
-        exceeded(result, "basic", "advanced");
-        assert_eq!(attempts, 2);
-    }
-
-    #[test]
-    fn snapshot_denies_repeated_authority_changes() {
-        for change_config in [false, true] {
+    fn epoch_read_failure_denies_require_and_permit() {
+        for value in [None, Some("-1"), Some("'invalid'"), Some("1.5"), Some("1")] {
             let f = Fixture::capped();
-            let mut attempts = 0;
-            let result = require_consistent(f.path(), Some("agent"), "local:test", || {
-                attempts += 1;
-                if change_config {
-                    f.config(&format!("{CONFIG}\n# revision {attempts}\n"));
-                } else {
-                    f.conn().execute("UPDATE auth_meta SET value=value+1 WHERE key='acl_generation'", []).unwrap();
-                }
-            });
-            assert_eq!(result, Err(if change_config { TierRefusal::ConfigUnreadable } else { TierRefusal::CapsUnreadable }));
-            assert_eq!(attempts, 2, "retry must be bounded");
-            assert!(!cache().lock().unwrap().contains_key(&(f.path().to_owned(), "agent".into())));
+            let permit = require(f.path(), Some("agent"), "cheap", TierSite::Primary).unwrap();
+            match value {
+                Some(value) => f.conn().execute_batch(&format!(
+                    "UPDATE auth_meta SET value={value} WHERE key='model_tier_authority_epoch'")).unwrap(),
+                None => { f.conn().execute("DELETE FROM auth_meta WHERE key='model_tier_authority_epoch'", []).unwrap(); }
+            }
+            assert_eq!(permit.revalidate(), Err(TierRefusal::CapsUnreadable));
+            assert_eq!(f.check("cheap"), Err(TierRefusal::CapsUnreadable));
         }
     }
 
     #[test]
-    fn snapshot_retries_seeded_price_change() {
+    fn seeded_and_no_agent_permits_follow_epoch_contract() {
         let f = Fixture::capped();
         f.config("");
-        let prices = |price| format!("[[models]]\nid='custom'\nprovider='test'\ncontext_window=1\nmax_output_tokens=1\ninput_mc=0\noutput_mc={price}\n");
-        std::fs::write(f.path().join("models.toml"), prices(1)).unwrap();
-        let mut attempts = 0;
-        let result = require_consistent(f.path(), Some("agent"), "test/custom", || {
-            attempts += 1;
-            if attempts == 1 {
-                std::fs::write(f.path().join("models.toml"), prices(3_000_000)).unwrap();
-            }
-        });
-        exceeded(result, "basic", "advanced");
-        assert_eq!(attempts, 2);
-    }
-
-    #[test]
-    fn cache_key_failure_uses_full_lookup() {
-        let f = Fixture::capped();
-        f.cap(CapScope::User, "member", "advanced");
-        assert_eq!(f.check("expensive"), Ok(()));
-        f.conn().execute_batch("DELETE FROM auth_meta WHERE key='acl_generation';
-            UPDATE model_tier_caps SET level_id='basic';").unwrap();
-        exceeded(f.check("expensive"), "basic", "advanced");
-        assert_eq!(f.check("cheap"), Ok(()));
-        for value in ["-1", "'invalid'"] {
-            f.conn().execute_batch(&format!("INSERT OR REPLACE INTO auth_meta(key,value) VALUES('acl_generation',{value});")).unwrap();
-            exceeded(f.check("expensive"), "basic", "advanced");
-        }
+        let permit = require(f.path(), Some("agent"), "local:test", TierSite::Utility).unwrap();
+        publish_config(&f, CONFIG);
+        assert_eq!(permit.revalidate(), Err(TierRefusal::CapsUnreadable));
+        let absent = f.path().join("absent");
+        let permit = require(&absent, None, "unknown", TierSite::Utility).unwrap();
+        assert_eq!(permit.epoch(), None);
+        assert_eq!(permit.revalidate(), Ok(()));
+        assert!(!absent.exists());
     }
 
     #[test]
@@ -604,7 +579,7 @@ mod tests {
         assert_eq!(f.check("cheap"), Ok(()));
         assert_eq!(f.cached_key(), key);
         exceeded(f.check("expensive"), "basic", "advanced");
-        assert_eq!(require(f.path(), Some("other-agent"), "expensive", TierSite::Primary), Ok(()));
+        assert_eq!(require(f.path(), Some("other-agent"), "expensive", TierSite::Primary).and_then(|p| p.revalidate()), Ok(()));
         let other = Fixture::capped();
         other.cap(CapScope::User, "member", "advanced");
         assert_eq!(other.check("expensive"), Ok(()));
@@ -612,13 +587,13 @@ mod tests {
     }
 
     #[test]
-    fn cache_revalidates_live_caps_even_without_generation_bump() {
+    fn raw_cap_writes_also_bump_authority_epoch() {
         let f = Fixture::capped();
         f.cap(CapScope::User, "member", "advanced");
         assert_eq!(f.check("expensive"), Ok(()));
         let generation = f.cached_key().generation;
         f.conn().execute("UPDATE model_tier_caps SET level_id='basic'", []).unwrap();
-        assert_eq!(f.db.acl_generation().unwrap(), generation);
+        assert!(caps::epoch(f.path()).unwrap() > generation);
         exceeded(f.check("expensive"), "basic", "advanced");
     }
 
@@ -652,11 +627,11 @@ mod tests {
         let f = Fixture::capped();
         f.bind("member", "員工🐾", AccessLevel::Owner);
         for id in ["agent-extra", "AGENT", "agent_01", &"a".repeat(64)] {
-            assert_eq!(require(f.path(), Some(id), "expensive", TierSite::Primary), Ok(()));
+            assert_eq!(require(f.path(), Some(id), "expensive", TierSite::Primary).and_then(|p| p.revalidate()), Ok(()));
         }
         for id in ["", " ", " agent", "agent\n", "../agent", "agent/child", "agent\\child",
             "аgent", "ａｇｅｎｔ", "員工", "員工🐾", &"a".repeat(65)] {
-            assert_eq!(require(f.path(), Some(id), "cheap", TierSite::Primary), Err(TierRefusal::CapsUnreadable), "{id:?}");
+            assert_eq!(require(f.path(), Some(id), "cheap", TierSite::Primary).and_then(|p| p.revalidate()), Err(TierRefusal::CapsUnreadable), "{id:?}");
         }
     }
 
@@ -667,8 +642,8 @@ mod tests {
             TierSite::ModelLayer, TierSite::Utility, TierSite::DirectApi, TierSite::TaskSandbox, TierSite::Isolation];
         sites.extend(Role::ALL.iter().copied().map(TierSite::TeamRole));
         for site in sites {
-            assert_eq!(require(f.path(), Some("agent"), "cheap", site), Ok(()));
-            exceeded(require(f.path(), Some("agent"), "expensive", site), "basic", "advanced");
+            assert_eq!(require(f.path(), Some("agent"), "cheap", site).and_then(|p| p.revalidate()), Ok(()));
+            exceeded(require(f.path(), Some("agent"), "expensive", site).and_then(|p| p.revalidate()), "basic", "advanced");
         }
     }
 

@@ -16,9 +16,11 @@ fn migration_idempotent() {
     let id = member(&db, "member", UserRole::Employee);
     put(&db, CapScope::User, &id, "basic");
     let generation = db.acl_generation().unwrap();
+    let epoch = crate::model_tier_epoch::read(&db.conn()).unwrap();
     for _ in 0..2 { crate::db::migrate_model_tier_caps(&db.conn()).unwrap(); }
     assert_eq!(db.list_model_tier_caps().unwrap()[0].level_id, "basic");
     assert_eq!(db.acl_generation().unwrap(), generation);
+    assert_eq!(crate::model_tier_epoch::read(&db.conn()).unwrap(), epoch);
     let conn = db.conn();
     let triggers: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name='model_tier_caps_user_delete'",
         [], |row| row.get(0)).unwrap();
