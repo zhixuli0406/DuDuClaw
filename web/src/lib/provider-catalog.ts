@@ -29,7 +29,7 @@ export interface ProviderCatalogEntry {
   readonly keyPlaceholder: string | null;
   /** Vendor's own API-key management page, opened in a new tab from the
    *  "get a key" link next to the key field. */
-  readonly keyUrl: string;
+  readonly keyUrl: string | null;
 }
 
 export const PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = [
@@ -99,7 +99,12 @@ export const PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = [
     keyPlaceholder: null,
     keyUrl: 'https://dashscope-intl.console.aliyun.com/apiKey',
   },
+  { id: 'compat', label: 'OpenAI-compatible (self-hosted)', keyPlaceholder: null, keyUrl: null },
 ];
+
+export function supportsBaseUrl(id: string | undefined): boolean {
+  return ['compat', 'openai', 'xai', 'deepseek', 'minimax', 'groq', 'together', 'mistral', 'openrouter', 'qwen'].includes(id ?? '');
+}
 
 /** The default provider `AddAccountDialog` pre-selects — matches the
  *  gateway's own `accounts.add` default so an unmodified form round-trips

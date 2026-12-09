@@ -186,6 +186,8 @@ impl AccountRotator {
             id: a.id.clone(),
             auth_method: format!("{:?}", a.auth_method).to_lowercase(),
             provider: a.provider.clone(),
+            base_url: a.base_url.clone(),
+            allow_private_network: a.allow_private_network,
             priority: a.priority,
             is_healthy: a.is_healthy,
             spent_this_month: a.spent_this_month,

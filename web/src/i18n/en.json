@@ -13561,5 +13561,10 @@
   "redaction.leakTest.yes": "Yes",
   "redaction.leakTest.no": "No",
   "models.source.cliCatalog": "Live account catalog",
-  "models.source.cliBundled": "CLI bundled catalog"
+  "models.source.cliBundled": "CLI bundled catalog",
+  "accounts.endpoint.url": "Service URL",
+  "accounts.endpoint.hint": "Enter the API base (such as /v1). Public services require HTTPS. Re-enter the key after changing this URL.",
+  "accounts.endpoint.privateAck": "I trust this self-hosted service and allow connections to loopback or private networks. HTTP sends the key and content without encryption.",
+  "accounts.endpoint.required": "Self-hosted accounts require a label, service URL and API key, using API-key authentication.",
+  "accounts.endpoint.newKey": "API key for this service URL (re-enter)"
 }

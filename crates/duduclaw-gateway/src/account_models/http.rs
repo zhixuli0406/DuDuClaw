@@ -1,4 +1,4 @@
-//! Credential-bearing requests. Production URLs come ONLY from this table.
+//! Credential-bearing requests use the shared endpoint guard.
 
 use super::store::AccountModel;
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -38,10 +38,24 @@ fn endpoint(vendor: &str) -> Option<&'static str> {
 
 pub(crate) async fn probe(vendor: &str, key: &str) -> Result<Vec<AccountModel>, ProbeError> {
     let url = endpoint(vendor).ok_or_else(|| ProbeError::new("unsupported"))?;
-    let client = client(TIMEOUT, true)?;
-    request(&client, url, vendor, key, TIMEOUT).await
+    let base = url.strip_suffix("/models").ok_or_else(|| ProbeError::new("endpoint"))?;
+    probe_guarded(base, false, vendor, key).await
 }
 
+pub(crate) async fn probe_custom(base: &str, allow_private: bool, key: &str) -> Result<Vec<AccountModel>, ProbeError> {
+    probe_guarded(base, allow_private, "compat", key).await
+}
+
+async fn probe_guarded(base: &str, allow_private: bool, vendor: &str, key: &str) -> Result<Vec<AccountModel>, ProbeError> {
+    tokio::time::timeout(TIMEOUT, async {
+        let req = duduclaw_core::base_url_policy::guarded_request(base, allow_private,
+            duduclaw_core::base_url_policy::Resource::Models, TIMEOUT).await
+            .map_err(|_| ProbeError::new("endpoint"))?;
+        request_builder(req, vendor, key, TIMEOUT).await
+    }).await.map_err(|_| ProbeError::new("timeout"))?
+}
+
+#[cfg(test)]
 fn client(timeout: Duration, https_only: bool) -> Result<reqwest::Client, ProbeError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -54,9 +68,14 @@ fn client(timeout: Duration, https_only: bool) -> Result<reqwest::Client, ProbeE
 }
 
 // Private: only production `probe` and local fixture tests can supply a URL.
+#[cfg(test)]
 async fn request(
     client: &reqwest::Client, url: &str, vendor: &str, key: &str, timeout: Duration,
 ) -> Result<Vec<AccountModel>, ProbeError> {
+    request_builder(client.get(url), vendor, key, timeout).await
+}
+
+async fn request_builder(mut req: reqwest::RequestBuilder, vendor: &str, key: &str, timeout: Duration) -> Result<Vec<AccountModel>, ProbeError> {
     if key.is_empty() { return Err(ProbeError::new("credential")); }
     let value = if matches!(vendor, "anthropic" | "gemini") {
         key.to_owned()
@@ -65,7 +84,7 @@ async fn request(
     };
     let mut secret = HeaderValue::from_str(&value).map_err(|_| ProbeError::new("credential"))?;
     secret.set_sensitive(true);
-    let mut req = client.get(url).header("accept", "application/json");
+    req = req.header("accept", "application/json");
     req = match vendor {
         "anthropic" => req.header("x-api-key", secret).header("anthropic-version", "2023-06-01"),
         "gemini" => req.header("x-goog-api-key", secret),
@@ -206,6 +225,20 @@ mod tests {
             let header = match vendor { "anthropic" => "x-api-key: fixture-secret", "gemini" => "x-goog-api-key: fixture-secret", _ => "authorization: Bearer fixture-secret" };
             assert!(received.contains(header));
         }
+    }
+
+    #[tokio::test]
+    async fn custom_probe_requires_consent_and_uses_guarded_client() {
+        let body = r#"{"data":[{"id":"local-model"}]}"#;
+        let (url, server) = fixture(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()), Duration::ZERO).await;
+        let base = url.strip_suffix("/models").unwrap();
+        assert_eq!(probe_custom(base, false, "fixture-secret").await.unwrap_err().kind, "endpoint");
+        assert_eq!(probe_custom(base, true, "fixture-secret").await.unwrap()[0].id, "local-model");
+        let sent = server.await.unwrap();
+        assert!(sent.contains("authorization: Bearer fixture-secret"));
+        let (url, server) = fixture(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", MAX_BYTES + 1), Duration::ZERO).await;
+        assert_eq!(probe_custom(url.strip_suffix("/models").unwrap(), true, "fixture").await.unwrap_err().kind, "size");
+        server.await.unwrap();
     }
 
     #[test]

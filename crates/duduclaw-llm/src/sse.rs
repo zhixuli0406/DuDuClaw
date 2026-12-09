@@ -66,6 +66,16 @@ pub(crate) fn drive_sse<P: SseParser>(
     response: reqwest::Response,
     parser: P,
 ) -> BoxStream<'static, Result<StreamEvent, LlmError>> {
+    drive_sse_inner(response, parser, false)
+}
+
+pub(crate) fn drive_sse_bounded<P: SseParser>(response: reqwest::Response, parser: P)
+    -> BoxStream<'static, Result<StreamEvent, LlmError>> {
+    drive_sse_inner(response, parser, true)
+}
+
+fn drive_sse_inner<P: SseParser>(response: reqwest::Response, parser: P, bounded: bool)
+    -> BoxStream<'static, Result<StreamEvent, LlmError>> {
     struct Ctx<P> {
         bytes: BoxStream<'static, Result<Vec<u8>, reqwest::Error>>,
         lines: SseLineBuffer,
@@ -73,6 +83,8 @@ pub(crate) fn drive_sse<P: SseParser>(
         pending: VecDeque<StreamEvent>,
         eof: bool,
         terminated: bool,
+        bounded: bool,
+        received: usize,
     }
 
     let ctx = Ctx {
@@ -82,6 +94,8 @@ pub(crate) fn drive_sse<P: SseParser>(
         pending: VecDeque::new(),
         eof: false,
         terminated: false,
+        bounded,
+        received: 0,
     };
 
     Box::pin(futures_util::stream::unfold(ctx, |mut ctx| async move {
@@ -99,6 +113,11 @@ pub(crate) fn drive_sse<P: SseParser>(
             }
             match ctx.bytes.next().await {
                 Some(Ok(chunk)) => {
+                    if ctx.bounded && chunk.len() > duduclaw_core::base_url_policy::MAX_RESPONSE_BYTES.saturating_sub(ctx.received) {
+                        ctx.terminated = true;
+                        return Some((Err(LlmError::Parse("response too large".into())), ctx));
+                    }
+                    ctx.received = ctx.received.saturating_add(chunk.len());
                     let mut out = Vec::new();
                     for line in ctx.lines.push(&chunk) {
                         ctx.parser.on_line(&line, &mut out);
@@ -110,7 +129,10 @@ pub(crate) fn drive_sse<P: SseParser>(
                 }
                 Some(Err(e)) => {
                     ctx.terminated = true;
-                    return Some((Err(classify_transport(&e)), ctx));
+                    let error = if ctx.bounded {
+                        if e.is_timeout() { LlmError::Timeout } else { LlmError::Network("stream read failed".into()) }
+                    } else { classify_transport(&e) };
+                    return Some((Err(error), ctx));
                 }
                 None => {
                     let mut out = Vec::new();

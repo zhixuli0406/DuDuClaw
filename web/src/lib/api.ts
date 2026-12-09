@@ -476,6 +476,8 @@ export interface AccountInfo {
   /** LLM provider this account authenticates against ("anthropic", "openai",
    * "gemini", "deepseek", ...). Absent on accounts added before WP-A. */
   provider?: string;
+  base_url?: string | null;
+  allow_private_network?: boolean;
   priority: number;
   is_healthy: boolean;
   is_available: boolean;
@@ -8427,6 +8429,9 @@ export const api = {
       /** One of `KNOWN_PROVIDER_IDS` (WP-A); server defaults to "anthropic" when omitted. */
       provider?: string;
       key: string;
+      label?: string;
+      base_url?: string;
+      allow_private_network?: boolean;
       monthly_budget_cents: number;
       priority: number;
       /** Required `true` when `type` is `'oauth'` (subscription token): the
@@ -8441,9 +8446,12 @@ export const api = {
          * not probed. */
         verified?: boolean | null;
       }>,
-    /** G.5 — general per-account edit (no secret). Send only changed fields. */
+    /** General account edit. Changing base_url requires a replacement key. */
     update: (params: {
       account_id: string;
+      base_url?: string;
+      allow_private_network?: boolean;
+      key?: string;
       priority?: number;
       tags?: string[];
       profile?: string;

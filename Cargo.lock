@@ -1951,6 +1951,7 @@ dependencies = [
  "minisign-verify",
  "percent-encoding",
  "portable-pty",
+ "reqwest",
  "rusqlite",
  "semver",
  "serde",

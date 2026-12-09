@@ -47,10 +47,55 @@ async fn commit_account_edit(
     guard: Option<CredentialWriteGuard>,
 ) -> Result<(), String> {
     if let Some(guard) = guard {
-        super::config_commit::commit_table_locked_with_guard(path, hash, table, move || guard.verify_admin()).await
+        let before = super::config_commit::read_text_or_empty(path)?;
+        let old = before.parse::<toml::Table>().unwrap_or_default();
+        let verify = guard.clone();
+        super::config_commit::commit_table_locked_with_guard(path, hash, table, move || verify.verify_admin()).await?;
+        let rows = |table: &toml::Table| -> Vec<toml::Table> {
+            table.get("accounts").and_then(|v| v.as_array()).into_iter().flatten()
+                .filter_map(|v| v.as_table().cloned()).collect()
+        };
+        let old_rows = rows(&old);
+        for row in rows(table) {
+            let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let previous = old_rows.iter().find(|r| r.get("id") == row.get("id"));
+            if previous.and_then(|r| r.get("base_url")) == row.get("base_url")
+                && previous.and_then(|r| r.get("allow_private_network")) == row.get("allow_private_network") { continue; }
+            let host = |value: Option<&toml::Value>| value.and_then(|v| v.as_str())
+                .and_then(|s| reqwest::Url::parse(s).ok()).and_then(|u| u.host_str().map(str::to_owned));
+            let details = json!({"account_id": id,
+                "old_host": host(previous.and_then(|r| r.get("base_url"))), "new_host": host(row.get("base_url")),
+                "allow_private_network": row.get("allow_private_network").and_then(|v| v.as_bool()).unwrap_or(false)});
+            duduclaw_auth::UserDb::new(&guard.home.join("users.db"))
+                .and_then(|db| db.log_action(Some(&guard.user_id), "account_base_url_changed", Some(id), Some(&details.to_string()), None))
+                .map_err(|_| "帳號已儲存，但端點變更稽核寫入失敗".to_string())?;
+        }
+        Ok(())
     } else {
         super::config_commit::commit_table_locked(path, hash, table).await
     }
+}
+
+async fn validate_endpoint_for_save(account: &toml::Table) -> Result<(), String> {
+    duduclaw_core::base_url_policy::validate_account_endpoint(account).map_err(str::to_owned)?;
+    if let Some(base) = account.get("base_url").and_then(|v| v.as_str()) {
+        let allow = account.get("allow_private_network").and_then(|v| v.as_bool()).unwrap_or(false);
+        duduclaw_core::base_url_policy::validate_resolved_base_url(base, allow).await.map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+fn apply_endpoint_fields(account: &mut toml::Table, params: &Value) -> Result<(), String> {
+    if let Some(value) = params.get("base_url") {
+        let raw = value.as_str().ok_or("base_url must be a string")?.trim();
+        if raw.is_empty() { account.remove("base_url"); }
+        else { account.insert("base_url".into(), toml::Value::String(raw.into())); }
+    }
+    if let Some(value) = params.get("allow_private_network") {
+        account.insert("allow_private_network".into(), toml::Value::Boolean(
+            value.as_bool().ok_or("allow_private_network must be a boolean")?));
+    }
+    Ok(())
 }
 
 impl MethodHandler {
@@ -107,6 +152,9 @@ impl MethodHandler {
         probe_base: &str,
         guard: Option<CredentialWriteGuard>,
     ) -> WsFrame {
+        if let Some(guard) = &guard {
+            if let Err(e) = guard.verify_admin() { return WsFrame::error_response("", &e); }
+        }
         let id = match params.get("id").and_then(|v| v.as_str()) {
             Some(id) if !id.is_empty() => id,
             _ => return WsFrame::error_response("", "Missing 'id' parameter"),
@@ -136,6 +184,19 @@ impl MethodHandler {
                     duduclaw_core::provider_env::KNOWN_PROVIDER_IDS.join(", ")
                 ),
             );
+        }
+        let mut endpoint = toml::Table::new();
+        endpoint.insert("provider".into(), toml::Value::String(provider.into()));
+        endpoint.insert("type".into(), toml::Value::String(auth_type.into()));
+        if let Some(label) = params.get("label") {
+            let Some(label) = label.as_str() else { return WsFrame::error_response("", "label must be a string"); };
+            endpoint.insert("label".into(), toml::Value::String(label.trim().into()));
+        }
+        if let Err(e) = apply_endpoint_fields(&mut endpoint, &params) {
+            return WsFrame::error_response("", &e);
+        }
+        if let Err(e) = validate_endpoint_for_save(&endpoint).await {
+            return WsFrame::error_response("", &e);
         }
         let key = match params.get("key").and_then(|v| v.as_str()) {
             Some(k) if !k.is_empty() => k,
@@ -276,6 +337,7 @@ impl MethodHandler {
         if params.get("probe_models").is_some() {
             entry.table.insert("probe_models".into(), toml::Value::Boolean(probe_models));
         }
+        entry.table.extend(endpoint);
         arr.push(toml::Value::Table(entry.table));
 
         if let Err(e) = commit_account_edit(&config_path, config_hash, &table, guard).await {
@@ -383,8 +445,9 @@ impl MethodHandler {
 
     /// `accounts.update` — general edit of a `[[accounts]]` entry (G.5).
     /// Params: `{ account_id, priority?, tags?[], profile?, email?,
-    /// subscription?, label?, monthly_budget_cents?, probe_models? }`. Does NOT touch the
-    /// account secret (use `accounts.add` to (re)set keys). Atomic write.
+    /// subscription?, label?, monthly_budget_cents?, probe_models?, base_url?,
+    /// allow_private_network?, key? }`. A destination change requires a new key.
+    /// Atomic write; endpoint validation precedes commit.
     pub(crate) async fn handle_accounts_update(&self, params: Value) -> WsFrame {
         self.handle_accounts_update_guard(params, None).await
     }
@@ -394,6 +457,9 @@ impl MethodHandler {
     }
 
     async fn handle_accounts_update_guard(&self, params: Value, guard: Option<CredentialWriteGuard>) -> WsFrame {
+        if let Some(guard) = &guard {
+            if let Err(e) = guard.verify_admin() { return WsFrame::error_response("", &e); }
+        }
         let account_id = match params.get("account_id").and_then(|v| v.as_str()) {
             Some(id) if !id.is_empty() => id.to_string(),
             _ => return WsFrame::error_response("", "Missing 'account_id' parameter"),
@@ -421,7 +487,28 @@ impl MethodHandler {
             }
         };
 
+        let old_base = account.get("base_url").cloned();
+        if let Err(e) = apply_endpoint_fields(account, &params) { return WsFrame::error_response("", &e); }
         let mut changes: Vec<String> = Vec::new();
+        if old_base.as_ref() != account.get("base_url") {
+            if params.get("allow_private_network").is_none() {
+                account.remove("allow_private_network");
+            }
+            // A destination edit never silently forwards the previous credential.
+            let Some(key) = params.get("key").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+                return WsFrame::error_response("", "服務網址已變更，請重新輸入此端點的 API 金鑰");
+            };
+            let Some(encrypted) = crate::config_crypto::encrypt_value(key, &self.home_dir) else {
+                return WsFrame::error_response("", "無法安全儲存金鑰");
+            };
+            account.remove("api_key");
+            account.remove("anthropic_api_key");
+            account.remove("anthropic_api_key_enc");
+            account.insert("api_key_enc".into(), toml::Value::String(encrypted));
+            changes.push("base_url".into());
+        }
+        if params.get("allow_private_network").is_some() { changes.push("allow_private_network".into()); }
+
         if let Some(value) = params.get("probe_models") {
             let Some(enabled) = value.as_bool() else {
                 return WsFrame::error_response("", "'probe_models' must be a boolean");
@@ -459,6 +546,7 @@ impl MethodHandler {
             changes.push(format!("tags = [{} entries]", tags.len()));
         }
 
+        if let Err(e) = validate_endpoint_for_save(account).await { return WsFrame::error_response("", &e); }
         if changes.is_empty() {
             return WsFrame::error_response(
                 "",

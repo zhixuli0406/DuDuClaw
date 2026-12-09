@@ -111,6 +111,8 @@ pub(super) fn detect_default_oauth_session() -> Option<Account> {
         id: "oauth-default".to_string(),
         auth_method: AuthMethod::OAuth,
         provider: "anthropic".to_string(),
+        base_url: None,
+        allow_private_network: false,
         priority: 1, // OAuth preferred over API key
         monthly_budget_cents: 0,
         tags: Vec::new(),
@@ -554,6 +556,8 @@ pub(super) fn build_account_env(a: &Account) -> AccountEnv {
         id: a.id.clone(),
         auth_method: a.auth_method.clone(),
         provider: a.provider.clone(),
+        base_url: a.base_url.clone(),
+        allow_private_network: a.allow_private_network,
         raw_key,
         seat_token,
         env_vars,
@@ -585,6 +589,8 @@ pub(super) fn env_fallback_account_env(provider: &str) -> Option<AccountEnv> {
         id: format!("{provider}-env"),
         auth_method: AuthMethod::ApiKey,
         provider: provider.to_string(),
+        base_url: None,
+        allow_private_network: false,
         raw_key: Some(key),
         seat_token: None,
         env_vars,
@@ -635,6 +641,7 @@ pub fn validate_account_config(config: &toml::Table) -> Result<(), String> {
     let Some(section) = config.get("accounts") else { return Ok(()); };
     for account in section.as_array().ok_or_else(invalid)? {
         let table = account.as_table().ok_or_else(invalid)?;
+        duduclaw_core::base_url_policy::validate_account_endpoint(table).map_err(str::to_owned)?;
         for key in ["id", "type", "provider", "profile", "email", "subscription", "label", "expires_at",
             "anthropic_api_key", "anthropic_api_key_enc", "api_key", "api_key_enc", "oauth_token", "oauth_token_enc"] {
             if table.get(key).is_some_and(|value| !value.is_str()) { return Err(invalid()); }
@@ -675,10 +682,12 @@ pub(super) fn resolved_credential_fingerprint(
     }
     for account in accounts {
         for field in [account.id.as_str(), account.provider.as_str(), account.profile.as_str(), account.label.as_str(),
-            account.api_key.as_str(), account.oauth_token.as_deref().unwrap_or("")] {
+            account.api_key.as_str(), account.oauth_token.as_deref().unwrap_or(""),
+            account.base_url.as_deref().unwrap_or("")] {
             feed(&mut hash, field.as_bytes());
         }
         feed(&mut hash, match account.auth_method { AuthMethod::ApiKey => b"api_key", AuthMethod::OAuth => b"oauth" });
+        feed(&mut hash, &[u8::from(account.allow_private_network)]);
         feed(&mut hash, &account.priority.to_le_bytes());
         feed(&mut hash, &account.monthly_budget_cents.to_le_bytes());
         feed(&mut hash, account.expires_at.as_deref().unwrap_or("").as_bytes());

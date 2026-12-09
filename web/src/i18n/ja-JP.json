@@ -13561,5 +13561,10 @@
   "redaction.leakTest.yes": "はい",
   "redaction.leakTest.no": "いいえ",
   "models.source.cliCatalog": "アカウントの最新一覧",
-  "models.source.cliBundled": "CLI 内蔵一覧"
+  "models.source.cliBundled": "CLI 内蔵一覧",
+  "accounts.endpoint.url": "サービス URL",
+  "accounts.endpoint.hint": "API のベース URL（例：/v1）を入力してください。公開サービスは HTTPS が必須です。URL 変更後はキーを再入力してください。",
+  "accounts.endpoint.privateAck": "信頼できる自前のサービスとして、ローカルホスト・プライベートネットワークへの接続を許可します。HTTP ではキーと内容が暗号化されずに送信されます。",
+  "accounts.endpoint.required": "自前のアカウントには表示名、サービス URL、API キーが必要です。API キー認証を使用してください。",
+  "accounts.endpoint.newKey": "このサービス URL の API キー（再入力）"
 }

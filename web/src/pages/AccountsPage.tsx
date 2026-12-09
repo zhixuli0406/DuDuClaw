@@ -10,7 +10,7 @@ import { toast, formatError } from '@/lib/toast';
 import { ChipEditor } from '@/components/shared/ChipEditor';
 import { ConfirmDialog } from '@/components/settings/controls/ConfirmDialog';
 import { SecretSourceField } from '@/components/shared/SecretSourceField';
-import { PROVIDER_CATALOG, DEFAULT_PROVIDER_ID, findProviderEntry, providerDisplayName } from '@/lib/provider-catalog';
+import { PROVIDER_CATALOG, DEFAULT_PROVIDER_ID, findProviderEntry, providerDisplayName, supportsBaseUrl } from '@/lib/provider-catalog';
 import {
   Button,
   Badge,
@@ -489,6 +489,23 @@ export function AccountsPage() {
   );
 }
 
+function EndpointFields({ value, onChange, allowPrivate, onAllowPrivate }: {
+  value: string; onChange: (value: string) => void;
+  allowPrivate: boolean; onAllowPrivate: (value: boolean) => void;
+}) {
+  const intl = useIntl();
+  return <>
+    <Field label={intl.formatMessage({ id: 'accounts.endpoint.url' })} hint={intl.formatMessage({ id: 'accounts.endpoint.hint' })}>
+      <Input aria-label={intl.formatMessage({ id: 'accounts.endpoint.url' })} value={value}
+        placeholder="https://server.example/v1" onChange={(e) => onChange(e.target.value)} />
+    </Field>
+    {value.trim() !== '' && <label className="flex items-start gap-2 text-sm">
+      <input type="checkbox" checked={allowPrivate} onChange={(e) => onAllowPrivate(e.target.checked)} />
+      {intl.formatMessage({ id: 'accounts.endpoint.privateAck' })}
+    </label>}
+  </>;
+}
+
 function AddAccountDialog({
   open,
   onClose,
@@ -504,6 +521,9 @@ function AddAccountDialog({
   const [accountType, setAccountType] = useState('api_key');
   const [provider, setProvider] = useState(DEFAULT_PROVIDER_ID);
   const [apiKey, setApiKey] = useState('');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [label, setLabel] = useState('');
+  const [allowPrivate, setAllowPrivate] = useState(false);
   const [budget, setBudget] = useState('50');
   const [priority, setPriority] = useState('1');
   const [submitting, setSubmitting] = useState(false);
@@ -515,6 +535,8 @@ function AddAccountDialog({
   const isOauth = accountType === 'oauth';
 
   const providerEntry = findProviderEntry(provider);
+  const customEndpoint = !isOauth && supportsBaseUrl(provider);
+  useEffect(() => { setBaseUrl(''); setAllowPrivate(false); setApiKey(''); }, [provider, accountType]);
 
   // Every open starts unacknowledged; so does every switch to OAuth.
   useEffect(() => {
@@ -531,6 +553,10 @@ function AddAccountDialog({
       setError(intl.formatMessage({ id: 'subscriptionRisk.error.notAccepted' }));
       return;
     }
+    if (provider === 'compat' && (!label.trim() || !baseUrl.trim() || isOauth)) {
+      setError(intl.formatMessage({ id: 'accounts.endpoint.required' }));
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -539,6 +565,9 @@ function AddAccountDialog({
         type: accountType,
         provider,
         key: apiKey.trim(),
+        ...(customEndpoint ? { label: label.trim(), ...(baseUrl.trim() ? {
+          base_url: baseUrl.trim(), allow_private_network: allowPrivate,
+        } : {}) } : {}),
         monthly_budget_cents: Math.round(Number(budget) * 100),
         priority: Number(priority),
         ...(isOauth ? { accept_subscription_risk: riskAck } : {}),
@@ -546,6 +575,7 @@ function AddAccountDialog({
       onCreated();
       onClose();
       setName('');
+      setBaseUrl(''); setLabel(''); setAllowPrivate(false);
       setProvider(DEFAULT_PROVIDER_ID);
       setApiKey('');
       setBudget('50');
@@ -624,10 +654,17 @@ function AddAccountDialog({
             </Select>
           </Field>
 
+          {customEndpoint && <>
+            {provider === 'compat' && <Field label={intl.formatMessage({ id: 'accounts.field.label' })}>
+              <Input aria-label={intl.formatMessage({ id: 'accounts.field.label' })} value={label} onChange={(e) => setLabel(e.target.value)} />
+            </Field>}
+            <EndpointFields value={baseUrl} onChange={(value) => { setBaseUrl(value); setAllowPrivate(false); setApiKey(''); }}
+              allowPrivate={allowPrivate} onAllowPrivate={setAllowPrivate} />
+          </>}
           <Field label={keyLabel}>
             <div className="space-y-1.5">
               <SecretSourceField value={apiKey} onChange={setApiKey} placeholder={keyPlaceholder} />
-              {accountType === 'api_key' && providerEntry && (
+              {accountType === 'api_key' && providerEntry?.keyUrl && (
                 <a
                   href={providerEntry.keyUrl}
                   target="_blank"
@@ -747,7 +784,7 @@ function AccountCard({
                 {(account.auth_method ?? account.account_type ?? 'unknown').replace('_', ' ')}
               </span>
               {' · '}
-              {providerDisplayName(account.provider)}
+              {account.provider === 'compat' ? account.label : providerDisplayName(account.provider)}
             </p>
           </div>
         </div>
@@ -912,6 +949,11 @@ function EditAccountDialog({
   const [email, setEmail] = useState(account.email ?? '');
   const [subscription, setSubscription] = useState(account.subscription ?? '');
   const [profile, setProfile] = useState('');
+  const [baseUrl, setBaseUrl] = useState(account.base_url ?? '');
+  const [allowPrivate, setAllowPrivate] = useState(account.allow_private_network ?? false);
+  const [endpointKey, setEndpointKey] = useState('');
+  const customEndpoint = account.auth_method !== 'oauth' && supportsBaseUrl(account.provider);
+  const endpointChanged = baseUrl.trim() !== (account.base_url ?? '');
   // v1.68: prefilled from `accounts.list` (older gateways send none).
   const [tags, setTags] = useState<string[]>(account.tags ?? []);
   const [budget, setBudget] = useState(String((account.monthly_budget_cents ?? 0) / 100));
@@ -926,6 +968,9 @@ function EditAccountDialog({
       setEmail(account.email ?? '');
       setSubscription(account.subscription ?? '');
       setProfile('');
+      setBaseUrl(account.base_url ?? '');
+      setAllowPrivate(account.allow_private_network ?? false);
+      setEndpointKey('');
       setTags(account.tags ?? []);
       setBudget(String((account.monthly_budget_cents ?? 0) / 100));
       setError(null);
@@ -938,6 +983,9 @@ function EditAccountDialog({
     try {
       await api.accounts.update({
         account_id: account.id,
+        ...(customEndpoint ? { base_url: baseUrl.trim(), allow_private_network: !!baseUrl.trim() && allowPrivate,
+          ...(endpointChanged ? { key: endpointKey.trim() } : {}),
+        } : {}),
         priority: Number(priority),
         label,
         email,
@@ -973,6 +1021,13 @@ function EditAccountDialog({
               <Input type="number" min={0} value={budget} onChange={(e) => setBudget(e.target.value)} />
             </Field>
           </div>
+          {customEndpoint && <>
+            <EndpointFields value={baseUrl} onChange={(value) => { setBaseUrl(value); setAllowPrivate(false); setEndpointKey(''); }}
+              allowPrivate={allowPrivate} onAllowPrivate={setAllowPrivate} />
+            {endpointChanged && <Field label={intl.formatMessage({ id: 'accounts.endpoint.newKey' })}>
+              <SecretSourceField value={endpointKey} onChange={setEndpointKey} />
+            </Field>}
+          </>}
           <Field label={intl.formatMessage({ id: 'accounts.field.label' })}>
             <Input type="text" value={label} onChange={(e) => setLabel(e.target.value)} />
           </Field>

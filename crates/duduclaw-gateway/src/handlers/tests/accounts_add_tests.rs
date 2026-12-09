@@ -1006,3 +1006,43 @@ async fn account_models_opt_out_round_trips_without_reformatting_accounts() {
 fn account_models_refresh_requires_admin() {
     assert_eq!(super::super::dashboard_scope::minimum_role("accounts.refresh_models"), Some(UserRole::Admin));
 }
+
+#[tokio::test]
+async fn compat_requires_label() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let response = handler.handle_accounts_add(json!({"id":"local", "provider":"compat",
+        "key":"fixture", "base_url":"http://127.0.0.1:8080/v1", "allow_private_network":true})).await;
+    assert!(matches!(response, WsFrame::Response { ok: false, .. }));
+    assert!(!home.path().join("config.toml").exists());
+}
+
+#[tokio::test]
+async fn account_endpoint_save_and_update_share_policy() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let params = json!({"id":"local", "provider":"compat", "label":"Local AI", "key":"fixture",
+        "base_url":"http://127.0.0.1:8080/v1", "allow_private_network":true});
+    for (field, value) in [("allow_private_network", json!(false)), ("base_url", json!("https://169.254.169.254/v1")),
+        ("base_url", json!("https://user:secret@localhost/v1")), ("base_url", json!("http://8.8.8.8/v1")),
+        ("provider", json!("anthropic")), ("type", json!("oauth"))] {
+        let mut bad = params.clone(); bad[field] = value;
+        assert!(matches!(handler.handle_accounts_add(bad).await, WsFrame::Response { ok: false, .. }));
+    }
+    assert!(matches!(handler.handle_accounts_add(params).await, WsFrame::Response { ok: true, .. }));
+    let path = home.path().join("config.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    for update in [json!({"account_id":"local", "base_url":"http://127.0.0.1:8081/v1"}),
+        json!({"account_id":"local", "allow_private_network":false}),
+        json!({"account_id":"local", "label":""}),
+        json!({"account_id":"local", "base_url":"https://169.254.169.254/v1", "key":"replacement"})] {
+        assert!(matches!(handler.handle_accounts_update(update).await, WsFrame::Response { ok: false, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+    assert!(matches!(handler.handle_accounts_update(json!({"account_id":"local",
+        "base_url":"http://127.0.0.1:8081/v1", "key":"replacement", "allow_private_network":true})).await, WsFrame::Response { ok: true, .. }));
+    let saved: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    let row = saved["accounts"][0].as_table().unwrap();
+    assert_eq!(row["base_url"].as_str(), Some("http://127.0.0.1:8081/v1"));
+    assert_eq!(duduclaw_agent::account_rotator::resolve_api_key(home.path(), row).await, "replacement");
+}

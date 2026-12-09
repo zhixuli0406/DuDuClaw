@@ -29,7 +29,8 @@ struct Target {
     probe_models: bool,
     key: String,
     runtime: Option<String>,
-    has_custom_endpoint: bool,
+    base_url: Option<String>,
+    allow_private_network: bool,
 }
 
 /// Absent means enabled; malformed values fail closed, never silently re-enable.
@@ -67,15 +68,14 @@ async fn targets(home: &Path, table: &toml::Table, only: Option<&str>) -> Result
             if policy.require_provider(provider).is_err() || policy.require_provider(vendor).is_err() { continue; }
             let oauth = row.get("type").and_then(|v| v.as_str()) == Some("oauth");
             let enabled = probe_enabled(row)?;
-            // Custom destinations belong to P4. Do not send their credentials to
-            // an official vendor merely because the account also names a preset.
-            let custom = row.contains_key("base_url");
-            let key = if enabled && !oauth && !custom {
+            let base_url = row.get("base_url").and_then(|v| v.as_str()).map(str::to_owned);
+            let allow_private_network = row.get("allow_private_network").and_then(|v| v.as_bool()).unwrap_or(false);
+            let key = if enabled && !oauth {
                 duduclaw_agent::account_rotator::resolve_api_key(home, row).await
             } else { String::new() };
             let runtime = if oauth { runtime_for_account(provider) } else { None };
             targets.push(Target { id: id.into(), vendor: vendor.into(), probe_models: enabled,
-                key, runtime, has_custom_endpoint: custom });
+                key, runtime, base_url, allow_private_network });
         }
     }
     if inherit && only.is_none_or(|id| !seen.contains(id)) {
@@ -89,7 +89,7 @@ async fn targets(home: &Path, table: &toml::Table, only: Option<&str>) -> Result
             if policy.require_runtime(runtime).is_err() || policy.require_provider(vendor).is_err() { continue; }
             if seen.insert(id.clone()) {
                 targets.push(Target { id, vendor: vendor.into(), probe_models: true, key: String::new(),
-                    runtime: Some(runtime.into()), has_custom_endpoint: false });
+                    runtime: Some(runtime.into()), base_url: None, allow_private_network: false });
             }
         }
         // Claude's keychain login is represented by the rotator's oauth-default.
@@ -99,7 +99,7 @@ async fn targets(home: &Path, table: &toml::Table, only: Option<&str>) -> Result
             if let Ok(rotator) = crate::claude_runner::get_rotator_cached(home).await {
                 if rotator.status().await.iter().any(|a| a.id == "oauth-default" && a.auth_method == "oauth") {
                     targets.push(Target { id: "oauth-default".into(), vendor: "anthropic".into(), probe_models: true,
-                        key: String::new(), runtime: Some("claude".into()), has_custom_endpoint: false });
+                        key: String::new(), runtime: Some("claude".into()), base_url: None, allow_private_network: false });
                 }
             }
         }
@@ -111,7 +111,7 @@ async fn targets(home: &Path, table: &toml::Table, only: Option<&str>) -> Result
             if only.is_some_and(|wanted| wanted != id) || seen.contains(&id) { continue; }
             if let Some(key) = duduclaw_core::provider_env::resolve_env_key(provider) {
                 targets.push(Target { id, vendor: vendor.into(), probe_models: true, key,
-                    runtime: None, has_custom_endpoint: false });
+                    runtime: None, base_url: None, allow_private_network: false });
             }
         }
     }
@@ -146,8 +146,8 @@ async fn discover(home: &Path, target: &Target, previous: Option<&AccountModels>
             failed(&target.vendor, previous, http::ProbeError::new("cli"))
         } else { result };
     }
-    let result = if target.has_custom_endpoint {
-        Err(http::ProbeError::new("unsupported_endpoint"))
+    let result = if let Some(base) = &target.base_url {
+        http::probe_custom(base, target.allow_private_network, &target.key).await
     } else { http::probe(&target.vendor, &target.key).await };
     match result {
         Ok(models) => AccountModels { vendor: target.vendor.clone(), source: Source::AccountApi,
@@ -314,13 +314,7 @@ provider = "openai"
 api_key = "must-not-be-sent"
 base_url = "http://169.254.169.254/?secret=private"
 "#.parse().unwrap();
-        let targets = targets(home.path(), &table, None).await.unwrap();
-        assert!(targets[0].key.is_empty());
-        let result = discover(home.path(), &targets[0], None).await;
-        assert_eq!(result.error.as_deref(), Some("unsupported_endpoint"));
-        let serialized = serde_json::to_string(&result).unwrap();
-        assert!(!serialized.contains("must-not-be-sent"));
-        assert!(!serialized.contains("169.254"));
+        assert!(targets(home.path(), &table, None).await.is_err());
     }
 
     #[tokio::test]

@@ -88,7 +88,12 @@ impl AccountRotator {
         pool: &[String],
         exclude: &[String],
     ) -> Option<AccountEnv> {
-        self.select_pool_candidates(provider, pool, exclude, false).await
+        self.select_pool_candidates(provider, pool, exclude, false, false).await
+    }
+
+    /// Only callers that enforce the endpoint policy may receive custom keys.
+    pub async fn select_for_compat(&self, provider: &str) -> Option<AccountEnv> {
+        self.select_pool_candidates(provider, &[], &[], false, true).await
     }
 
     /// Explicit host-credential opt-out also applies to utility fallback.
@@ -101,18 +106,20 @@ impl AccountRotator {
     pub async fn select_with_strict_pool_excluding(
         &self, pool: &[String], exclude: &[String],
     ) -> Option<AccountEnv> {
-        self.select_pool_candidates("anthropic", pool, exclude, true).await
+        self.select_pool_candidates("anthropic", pool, exclude, true, false).await
     }
 
     async fn select_pool_candidates(
-        &self, provider: &str, pool: &[String], exclude: &[String], strict: bool,
+        &self, provider: &str, pool: &[String], exclude: &[String], strict: bool, custom_endpoints: bool,
     ) -> Option<AccountEnv> {
         let month = self.checked_month(Utc::now()).await;
         let accounts = self.accounts.read().await;
         let has_any_for_provider = accounts.iter().any(|a| a.provider == provider);
         let mut available: Vec<&Account> = accounts
             .iter()
-            .filter(|a| a.provider == provider && a.is_available() && month.allows(a))
+            .filter(|a| a.provider == provider && a.is_available() && month.allows(a)
+                && (custom_endpoints || a.base_url.is_none())
+                && (!custom_endpoints || a.auth_method == AuthMethod::ApiKey))
             .collect();
 
         // Candidate-set narrowing by the agent's account pool (fail-open).

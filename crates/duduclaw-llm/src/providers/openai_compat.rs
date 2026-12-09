@@ -119,6 +119,7 @@ pub struct OpenAiCompatProvider {
     client: Option<reqwest::Client>,
     /// Per-request override that preserves the client's connection policy.
     request_timeout: Option<std::time::Duration>,
+    guarded_endpoint: Option<bool>,
 }
 
 impl OpenAiCompatProvider {
@@ -144,6 +145,7 @@ impl OpenAiCompatProvider {
             verbatim_model_id: false,
             client: None,
             request_timeout: None,
+            guarded_endpoint: None,
         }
     }
 
@@ -197,6 +199,12 @@ impl OpenAiCompatProvider {
     /// without replacing the shared client's connection timeout or pool.
     pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Enforce the account endpoint policy before every round and stream.
+    pub fn with_endpoint_policy(mut self, allow_private_network: bool) -> Self {
+        self.guarded_endpoint = Some(allow_private_network);
         self
     }
 
@@ -630,6 +638,7 @@ impl CompatSse {
             .unwrap_or(&Vec::new())
         {
             let index = self.tool_call_index(tc);
+            if index >= 128 { continue; }
             while self.tool_calls.len() <= index {
                 self.tool_calls
                     .push((String::new(), String::new(), String::new()));
@@ -746,8 +755,13 @@ impl SseParser for CompatSse {
 impl OpenAiCompatProvider {
     async fn send(&self, req: &ChatRequest, stream: bool) -> Result<reqwest::Response, LlmError> {
         let body = build_request_body_with(req, stream, self.verbatim_model_id);
-        let mut http = self.http_request()
-            .header("content-type", "application/json");
+        let mut http = if let Some(allow) = self.guarded_endpoint {
+            duduclaw_core::base_url_policy::guarded_request(&self.base_url, allow,
+                duduclaw_core::base_url_policy::Resource::ChatCompletions,
+                self.request_timeout.unwrap_or(std::time::Duration::from_secs(120))).await
+                .map_err(|e| LlmError::InvalidRequest(e.into()))?
+        } else { self.http_request() };
+        http = http.header("content-type", "application/json");
         if !self.auth.api_key.is_empty() {
             http = http.bearer_auth(&self.auth.api_key);
         }
@@ -761,12 +775,18 @@ impl OpenAiCompatProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| classify_transport(&e))?;
+            .map_err(|e| if self.guarded_endpoint.is_some() {
+                if e.is_timeout() { LlmError::Timeout } else { LlmError::Network("endpoint transport failed".into()) }
+            } else { classify_transport(&e) })?;
         admission.handed_off();
 
         let status = response.status();
         if !status.is_success() {
             let retry_after = retry_after_of(response.headers());
+            if self.guarded_endpoint.is_some() {
+                // Do not expose server-controlled error bodies (they can echo secrets).
+                return Err(classify_http(status.as_u16(), "", retry_after));
+            }
             let text = response.text().await.unwrap_or_default();
             return Err(classify_http(status.as_u16(), &text, retry_after));
         }
@@ -791,11 +811,24 @@ impl OpenAiCompatProvider {
         req: &ChatRequest,
     ) -> Result<(ChatResponse, Option<ChoiceLogprobs>), LlmError> {
         let response = self.send(req, false).await?;
-        let text = response.text().await.map_err(|e| classify_transport(&e))?;
+        let text = if self.guarded_endpoint.is_some() {
+            let bytes = duduclaw_core::base_url_policy::bounded_body(response).await
+                .map_err(|e| match e {
+                    duduclaw_core::base_url_policy::BodyError::TooLarge => LlmError::Parse("response too large".into()),
+                    duduclaw_core::base_url_policy::BodyError::Read(e) if e.is_timeout() => LlmError::Timeout,
+                    duduclaw_core::base_url_policy::BodyError::Read(_) => LlmError::Network("response read failed".into()),
+                })?;
+            String::from_utf8(bytes).map_err(|_| LlmError::Parse("invalid response encoding".into()))?
+        } else { response.text().await.map_err(|e| classify_transport(&e))? };
         let body: Value =
-            serde_json::from_str(&text).map_err(|e| LlmError::Parse(snippet(&e.to_string())))?;
+            serde_json::from_str(&text).map_err(|e| LlmError::Parse(if self.guarded_endpoint.is_some() {
+                "invalid completion response".into()
+            } else { snippet(&e.to_string()) }))?;
         let logprobs = parse_logprobs(&body);
-        Ok((parse_response(&body, &self.id)?, logprobs))
+        let parsed = parse_response(&body, &self.id).map_err(|e| if self.guarded_endpoint.is_some() {
+            LlmError::Parse("invalid completion response".into())
+        } else { e })?;
+        Ok((parsed, logprobs))
     }
 }
 
@@ -815,7 +848,9 @@ impl ChatProvider for OpenAiCompatProvider {
         req: &ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
         let response = self.send(req, true).await?;
-        Ok(drive_sse(response, CompatSse::new(&self.id)))
+        if self.guarded_endpoint.is_some() {
+            Ok(crate::sse::drive_sse_bounded(response, CompatSse::new(&self.id)))
+        } else { Ok(drive_sse(response, CompatSse::new(&self.id))) }
     }
 }
 

@@ -99,7 +99,7 @@ fn fingerprint_with_host(home: &Path, host: Option<&Path>, ambient: Option<&Path
         for account in accounts {
             let table = account.as_table().ok_or("invalid account configuration")?;
             let mut fields = toml::Table::new();
-            for key in ["id", "label", "tags", "type", "provider", "profile", "expires_at",
+            for key in ["id", "label", "tags", "type", "provider", "profile", "expires_at", "base_url", "allow_private_network",
                 "anthropic_api_key", "anthropic_api_key_enc", "api_key", "api_key_enc", "oauth_token", "oauth_token_enc"] {
                 if let Some(value) = table.get(key) { fields.insert(key.into(), value.clone()); }
             }
