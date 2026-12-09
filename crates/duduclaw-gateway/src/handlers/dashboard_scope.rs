@@ -3,6 +3,9 @@
 use duduclaw_auth::models::UserRole;
 
 const EMPLOYEE_METHODS: &[&str] = &[
+    "chat.threads.list",
+    "chat.threads.open",
+    "chat.threads.history",
     "autopilot.affecting_me",
     "agents.org_chart",
     "org.chart",
@@ -60,6 +63,9 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     }
     if EMPLOYEE_METHODS.contains(&method) {
         return Some(UserRole::Employee);
+    }
+    if method.split('.').take(2).eq(["chat", "threads"]) {
+        return Some(UserRole::Admin);
     }
     if MANAGER_METHODS.contains(&method) {
         return Some(UserRole::Manager);

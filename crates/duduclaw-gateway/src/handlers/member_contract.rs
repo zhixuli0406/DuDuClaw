@@ -484,6 +484,7 @@ pub(crate) fn member_key_method(method: &str) -> Option<MemberContractKind> {
         || method.split('.').take(2).eq(["me", "status_tokens"])
         || method.split('.').take(2).eq(["me", "member_keys"])
         || method.split('.').take(2).eq(["me", "chat_link"])
+        || method.split('.').take(2).eq(["chat", "threads"])
         || method.split('.').take(2).eq(["me", "approvals"])
         || method.split('.').take(2).eq(["me", "standing_sends"])
         || method.split('.').take(2).eq(["approvals", "standing_send"])

@@ -234,6 +234,7 @@ mod activity_timeline_rpc;
 mod runs_rpc;
 mod runs_live;
 mod chat_sessions_rpc;
+mod chat_threads_rpc;
 mod bound_history_rpc;
 mod bound_runs_rpc;
 mod bound_search_rpc;
@@ -863,6 +864,12 @@ impl MethodHandler {
             if let Err(e) = acl::require_role(ctx, role) {
                 return WsFrame::error_response("", &e);
             }
+        }
+
+        // Thread ownership and binding checks are gateway-owned; extensions
+        // cannot intercept either registered methods or future namespace members.
+        if method.split('.').take(2).eq(["chat", "threads"]) {
+            return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
         }
 
         // Diagnostic inputs stay in core dispatch, never in extension hooks.
