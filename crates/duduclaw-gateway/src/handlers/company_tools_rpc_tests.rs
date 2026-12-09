@@ -53,6 +53,7 @@ async fn every_company_tools_method_requires_admin() {
 #[test]
 fn set_auth_mode_to_company_requires_acknowledgement() {
     let home = fixture(SourceKind::Remote, AuthMode::Member);
+    save_company_definition(home.path(), AuthMode::Member);
     for ack in [Value::Null, json!(false), json!("true"), json!(1)] {
         assert!(call(home.path(), "company_tools.set_auth_mode",
             json!({"server":"crm","auth_mode":"company","acknowledge_shared_risk":ack})).is_err());
@@ -177,12 +178,12 @@ fn enable_disable_assign_unassign_and_confirmed_remove() {
 }
 
 #[test]
-fn member_token_removal_fails_closed_until_p7_is_available() {
+fn corrupt_member_store_prevents_claiming_successful_removal() {
     let home = fixture(SourceKind::Remote, AuthMode::Member);
     let dir = home.path().join("remote_mcp"); std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("member_servers.json");
     std::fs::write(&path, "encrypted-member-token-fixture").unwrap();
-    assert_eq!(call(home.path(), "company_tools.remove", json!({"server":"crm","confirmed":true})).unwrap_err(), REMOTE_PENDING);
+    assert_eq!(call(home.path(), "company_tools.remove", json!({"server":"crm","confirmed":true})).unwrap_err(), REGISTRY_ERROR);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "encrypted-member-token-fixture");
     assert!(registry(home.path()).unwrap().source("crm").unwrap().is_some());
 }
@@ -205,10 +206,13 @@ fn remove_deletes_legacy_remote_tokens_and_reports_provider_limit() {
 }
 
 #[test]
-fn member_auth_is_not_enabled_without_member_credential_routing() {
+fn member_auth_switch_strips_shared_credentials() {
     let home = fixture(SourceKind::Remote, AuthMode::Company);
-    assert_eq!(call(home.path(), "company_tools.set_auth_mode", json!({"server":"crm","auth_mode":"member"})).unwrap_err(), REMOTE_PENDING);
-    assert_eq!(source(home.path(), "crm").unwrap().auth_mode, AuthMode::Company);
+    save_company_definition(home.path(), AuthMode::Company);
+    call(home.path(), "company_tools.set_auth_mode", json!({"server":"crm","auth_mode":"member"})).unwrap();
+    assert_eq!(source(home.path(), "crm").unwrap().auth_mode, AuthMode::Member);
+    assert!(crate::remote_mcp::company_store::load_company_credentials(home.path(), "crm", AuthMode::Member).is_err());
+    assert_eq!(crate::remote_mcp::company_store::get(home.path(), "crm").unwrap().unwrap().auth_mode, AuthMode::Member);
 }
 
 #[test]
@@ -233,4 +237,69 @@ async fn rebuild_requires_confirmation() {
     assert!(matches!(handler.handle("company_tools.rebuild", json!({}), &UserContext::admin_fallback()).await,
         WsFrame::Response { ok:false, .. }));
     assert!(!company_tools::database_path(home.path()).exists());
+}
+
+fn save_company_definition(home: &Path, mode: AuthMode) {
+    use crate::remote_mcp::{company_store::*, store::{AuthKind,ConnStatus}, member_store::MemberSecrets};
+    use zeroize::Zeroizing;
+    let mut record = CompanyServerRecord::new("crm",mode,AuthKind::Oauth);
+    let tokens = if mode == AuthMode::Company {
+        record.status = ConnStatus::Connected;
+        Some(MemberSecrets { access_token:Zeroizing::new("shared-fixture".into()), ..Default::default() })
+    } else { None };
+    upsert(home,record,&CompanySecrets { definition:CompanyDefinition {
+        url:Zeroizing::new("https://example.com/mcp".into()),headers:vec![],oauth:Some(OAuthClientDefinition {
+            issuer:Zeroizing::new("https://example.com".into()),token_endpoint:Zeroizing::new("https://example.com/token".into()),
+            client_id:Zeroizing::new("client-fixture".into()),client_secret:None,token_endpoint_auth:"none".into(),
+            resource:Zeroizing::new("https://example.com/mcp".into()),scope:None,revocation_endpoint:None,
+            redirect_uri:Some("http://localhost:18889/oauth/company-tool/callback".into()),
+        }) },bearer:None,oauth_tokens:tokens }).unwrap();
+}
+
+#[test]
+fn remove_revokes_member_tokens() {
+    use crate::remote_mcp::{company_store, member_store};
+    use zeroize::Zeroizing;
+    let home = fixture(SourceKind::Remote, AuthMode::Member);
+    save_company_definition(home.path(), AuthMode::Member);
+    for (user,server) in [("alice","crm"),("bob","crm"),("alice","keep")] {
+        member_store::upsert(home.path(),member_store::MemberServerRecord::new(user,server,None),&member_store::MemberSecrets {
+            access_token:Zeroizing::new(format!("{user}-{server}-access")),..Default::default()
+        }).unwrap();
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    company_tools::store::write(home.path(),|w| w.set_consent("alice","crm","alice",Some(&now))).unwrap();
+    call(home.path(),"company_tools.remove",json!({"server":"crm","confirmed":true})).unwrap();
+    assert!(company_store::get(home.path(),"crm").unwrap().is_none());
+    for user in ["alice","bob"] { assert!(member_store::get(home.path(),user,"crm").unwrap().is_none()); }
+    assert!(member_store::get(home.path(),"alice","keep").unwrap().is_some());
+    assert!(registry(home.path()).unwrap().consented_agents("alice","crm").unwrap().is_empty());
+}
+
+#[test]
+fn list_reports_platform_and_authenticated_member_count() {
+    use crate::remote_mcp::member_store;
+    let home = fixture(SourceKind::Remote,AuthMode::Member);
+    member_store::upsert(home.path(),member_store::MemberServerRecord::new("alice","crm",None),&member_store::MemberSecrets {
+        access_token:zeroize::Zeroizing::new("fixture-private-token".into()),..Default::default()
+    }).unwrap();
+    let value = list(home.path(),false,vec![],&UserContext::admin_fallback()).unwrap();
+    assert_eq!(value["sources"][0]["member_connected_count"],1);
+    assert!(value["sources"][0]["platform_supported"].is_boolean());
+    assert!(!value.to_string().contains("fixture-private-token"));
+}
+
+#[tokio::test]
+async fn external_add_assign_protects_secrets_and_approves_effective_artifact() {
+    let home = fixture(SourceKind::Stdio,AuthMode::Company);
+    call(home.path(),"company_tools.enable",json!({"server":"external","kind":"external",
+        "definition":{"command":"fixture-mcp","args":[],"env":{"API_KEY":"external-secret-marker"}}})).unwrap();
+    call(home.path(),"company_tools.assign",json!({"server":"external","agent_id":"alice"})).unwrap();
+    let raw = std::fs::read_to_string(home.path().join("agents/alice/agent.toml")).unwrap();
+    assert!(!raw.contains("external-secret-marker"));
+    assert!(raw.contains("secret://mcp/external/"));
+    let ext = crate::mcp_external::load_external_mcp_servers_resolved(&home.path().join("agents/alice"),home.path()).await.remove(0);
+    assert_eq!(ext.env.iter().find(|(k,_)| k == "API_KEY").unwrap().1,"external-secret-marker");
+    let fp = crate::company_tools_gate::external_fingerprint(home.path(),"alice",&ext).unwrap();
+    assert!(registry(home.path()).unwrap().source_view("external","alice",Some(&fp)).denial_reason().is_none());
 }

@@ -12,8 +12,11 @@ pub(super) const METHODS: &[&str] = &[
 ];
 
 const REGISTRY_ERROR: &str = "無法更新公司工具清單，請檢查清單與員工設定後重試。";
-const REMOTE_PENDING: &str = "遠端公司與同仁憑證儲存尚未就緒，無法執行此操作。";
-const EXTERNAL_PENDING: &str = "外部工具請先在員工設定加入，目前可在此啟用、停用、確認設定或取消指派。";
+const REMOTE_PENDING: &str = "請先設定遠端公司工具的 OAuth 定義。";
+#[path = "company_tools_remote.rs"]
+mod remote;
+#[path = "company_tools_external.rs"]
+mod external;
 const CWD_REVIEW: &str = "工作目錄仍不符合員工目錄所有權規則，請先修正目錄或設定，再確認目前的設定。";
 
 fn registry_error(_: impl std::fmt::Display) -> String { REGISTRY_ERROR.into() }
@@ -72,6 +75,18 @@ impl MethodHandler {
         if method == "company_tools.refresh_tools" {
             return self.refresh_company_tools(&params, ctx).await;
         }
+        if method == "company_tools.enable" && (params["kind"] == "remote"
+            || params.get("state").is_some() || params.get("url").is_some()
+            || (params.get("definition").is_some() && params["server"].as_str()
+                .is_some_and(|s| source(&self.home_dir, s).is_ok_and(|s| s.kind == SourceKind::Remote)))) {
+            return remote::enable(self, &params, ctx, personal).await;
+        }
+        if method == "company_tools.set_auth_mode" && params["auth_mode"] == "member" {
+            return remote::set_member_mode(self, &params, ctx, personal).await;
+        }
+        let probe_target = if method == "company_tools.assign" {
+            Some((params["agent_id"].as_str().unwrap_or("").to_owned(), params["server"].as_str().unwrap_or("").to_owned()))
+        } else { None };
         let catalog = if method == "company_tools.list" {
             self.full_marketplace_catalog().await.into_iter().map(|item| {
                 // Never serialize default_def or remote hints: even user catalog
@@ -81,11 +96,13 @@ impl MethodHandler {
                     "required_env":item.required_env,"remote":item.remote.is_some()})
             }).collect()
         } else { Vec::<Value>::new() };
+        let caller = ctx.clone();
         let home = self.home_dir.clone();
         let ctx = ctx.clone();
         let method = method.to_owned();
-        match tokio::task::spawn_blocking(move || -> Result<Value, String> {
-            match method.as_str() {
+        let result = tokio::task::spawn_blocking(move || -> Result<(Value, Vec<crate::remote_mcp::connect::RevocationTarget>), String> {
+            let mut revocations = Vec::new();
+            let value = match method.as_str() {
                 "company_tools.list" => list(&home, personal, catalog, &ctx),
                 "company_tools.rebuild" => {
                     if params.get("confirmed").and_then(Value::as_bool) != Some(true) {
@@ -95,10 +112,23 @@ impl MethodHandler {
                         true).map_err(registry_error)?;
                     Ok(json!({"success":true,"report":report}))
                 }
-                _ => mutate(&home, &method, &params, &ctx, personal),
-            }
-        }).await {
-            Ok(Ok(value)) => WsFrame::ok_response("", value),
+                _ => mutate_with_revocations(&home, &method, &params, &ctx, personal, &mut revocations),
+            }?;
+            Ok((value, revocations))
+        }).await;
+        match result {
+            Ok(Ok((mut value, revocations))) => {
+                let mut outcomes = Vec::new();
+                for target in revocations { outcomes.push(crate::remote_mcp::company_connect::revoke(Some(target)).await); }
+                if !outcomes.is_empty() { value["member_provider_revocations"] = json!(outcomes); }
+                if let Some((agent, server)) = probe_target {
+                    if source(&self.home_dir, &server).is_ok_and(|s| s.kind != SourceKind::Stdio) {
+                        let probe = remote::probe(self, &agent, &server, &caller).await;
+                        value["probe"] = probe.unwrap_or_else(|_| json!({"ok":false,"reason":"請確認連線及員工設定後重試。"}));
+                    }
+                }
+                WsFrame::ok_response("", value)
+            },
             Ok(Err(error)) => WsFrame::error_response("", &error),
             Err(_) => WsFrame::error_response("", REGISTRY_ERROR),
         }
@@ -109,19 +139,19 @@ impl MethodHandler {
             let server = server_param(params)?;
             let agent = agent_param(&self.home_dir, params, ctx)?;
             let source = source(&self.home_dir, server)?;
-            if source.auth_mode == AuthMode::Member { return Err(REMOTE_PENDING.into()); }
             let fp = current_fingerprint(&self.home_dir, agent, server, source.kind)?;
             if registry(&self.home_dir)?.source_view(server, agent, Some(&fp)).denial_reason().is_some() {
                 return Err("工具尚未啟用、指派或確認目前的設定。".into());
             }
-            if source.kind == SourceKind::External { return Err("此外部工具尚不支援工具清單探測。".into()); }
             Ok::<_, String>((agent.to_owned(), server.to_owned()))
         })();
         match target {
             Err(error) => WsFrame::error_response("", &error),
             Ok((agent, server)) => {
-                let status = crate::mcp_start::probe(&self.home_dir, &agent, &server).await;
-                WsFrame::ok_response("", json!(crate::mcp_start::ProbeResult::from(&status)))
+                match remote::probe(self, &agent, &server, ctx).await {
+                    Ok(value) => WsFrame::ok_response("", value),
+                    Err(error) => WsFrame::error_response("", &error),
+                }
             }
         }
     }
@@ -190,12 +220,9 @@ fn list(home: &Path, personal: bool, catalog: Vec<Value>, ctx: &UserContext) -> 
                 "assigned_agents":visible,"fingerprint_mismatch_agents":mismatch,
                 "cwd_needs_admin_review":review,"current_fingerprints":fingerprints,
                 "tools_seen_at":snapshot.as_ref().map(|s| &s.0),"tool_count":snapshot.as_ref().map(|s| s.1),
-                // The current catalog carries no platform requirements. Do
-                // not claim arbitrary third-party executables were verified.
-                "platform_supported":null,
+                "platform_supported":remote::platform_supported(home, &source, &visible),
                 "definition":{"url":"reference","headers":"reference","bearer_token":"reference"}});
-            // No fabricated connection count while P7's store is unavailable.
-            if !personal { row["member_connected_count"] = Value::Null; }
+            if !personal { row["member_connected_count"] = json!(remote::connected_count(home, &source.server)?); }
             sources.push(row);
         }
     }
@@ -219,6 +246,11 @@ fn list(home: &Path, personal: bool, catalog: Vec<Value>, ctx: &UserContext) -> 
 }
 
 fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal: bool) -> Result<Value, String> {
+    mutate_with_revocations(home, method, params, ctx, personal, &mut Vec::new())
+}
+
+fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal: bool,
+    revocations: &mut Vec<crate::remote_mcp::connect::RevocationTarget>) -> Result<Value, String> {
     let server = server_param(params)?;
     let actor = &ctx.user_id;
     let now = chrono::Utc::now().to_rfc3339();
@@ -230,8 +262,10 @@ fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal
                     None => {
                         let kind: SourceKind = serde_json::from_value(params["kind"].clone())
                             .map_err(|_| Unreadable("請指定工具類型。".into()))?;
-                        if kind == SourceKind::External { return Err(Unreadable(EXTERNAL_PENDING.into())); }
                         if kind == SourceKind::Remote { return Err(Unreadable(REMOTE_PENDING.into())); }
+                        if kind == SourceKind::External {
+                            return external::register(home, writer, server, params, actor, &now);
+                        }
                         let def: McpServerDef = serde_json::from_value(params["definition"].clone())
                             .map_err(|_| Unreadable("工具定義無效。".into()))?;
                         if crate::remote_mcp::bridge_def::is_bridge_def(&def) { return Err(Unreadable(REMOTE_PENDING.into())); }
@@ -270,9 +304,6 @@ fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal
                     if params.get("auth_mode").is_none() { return Err(Unreadable("請指定授權方式。".into())); }
                     if source.kind != SourceKind::Remote { return Err(Unreadable("只有遠端工具可以切換授權方式。".into())); }
                     shared_risk(Some(source.auth_mode), after, params).map_err(Unreadable)?;
-                    if after == AuthMode::Member || (after == AuthMode::None && source.auth_mode != AuthMode::None) {
-                        return Err(Unreadable(REMOTE_PENDING.into()));
-                    }
                     let before = source.auth_mode;
                     if before != AuthMode::Company && after == AuthMode::Company {
                         // Durably record the acknowledgement before publishing
@@ -284,6 +315,11 @@ fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal
                                 json!({"actor":actor,"server":server,"kind":source.kind,
                                     "before":before,"after":after,"acknowledge_shared_risk":true})))
                             .map_err(|_| Unreadable(REGISTRY_ERROR.into()))?;
+                    }
+                    if before != after {
+                        remote::switch_mode(home, server, after).map_err(Unreadable)?;
+                        writer.clear_server_consents(server)?;
+                        crate::remote_mcp::company_connect::cancel(home, None, server);
                     }
                     source.auth_mode = after;
                     source.updated_at = now.clone(); source.updated_by = actor.clone();
@@ -304,8 +340,18 @@ fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal
             let agent = agent_param(home, params, ctx)?;
             let source = source(home, server)?;
             if !source.enabled { return Err("請先啟用此工具。".into()); }
-            if source.kind == SourceKind::External { return Err(EXTERNAL_PENDING.into()); }
-            if source.kind == SourceKind::Remote { return Err(REMOTE_PENDING.into()); }
+            if source.kind == SourceKind::External {
+                external::assign(home, agent, server, params, actor)?;
+                audit(home, "company_tool_assigned", actor, server, Some(agent), json!({"kind":source.kind}));
+                return Ok(json!({"success":true}));
+            }
+            if source.kind == SourceKind::Remote {
+                crate::remote_mcp::company_store::load_definition(home, server).map_err(registry_error)?;
+                let def = crate::remote_mcp::bridge_def::installed_def(home, agent, server).map_err(registry_error)?;
+                crate::company_tools_install::install_to_agent(home, agent, server, &def, actor, Origin::Remote).map_err(registry_error)?;
+                audit(home, "company_tool_assigned", actor, server, Some(agent), json!({"kind":source.kind}));
+                return Ok(json!({"success":true}));
+            }
             let raw = registry(home)?.meta(&format!("definition:{server}")).map_err(registry_error)?
                 .map(|s| crate::config_crypto::decrypt_value(&s, home).ok_or(REGISTRY_ERROR))
                 .transpose()?;
@@ -350,9 +396,6 @@ fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal
             if remove && agents.iter().any(|agent| ctx.hides_agent(agent)) {
                 return Err("請先取得所有受影響員工的管理權限。".into());
             }
-            // P7 is not present in this tree. Never claim member revocation by
-            // deleting an unknown JSON format or silently retaining its tokens.
-            if remove { require_no_pending_credential_stores(home)?; }
             with_employee_locks(home, &agents, || {
                 company_tools::store::write(home, |writer| {
                     writer.source(server)?.ok_or_else(|| Unreadable(REGISTRY_ERROR.into()))?;
@@ -364,6 +407,10 @@ fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal
                         }
                     }
                     if remove {
+                        revocations.extend(remote::revocation_targets(home, params).map_err(Unreadable)?);
+                        crate::remote_mcp::company_connect::cancel(home, None, server);
+                        crate::remote_mcp::connect::disconnect_members_for_server(home, server).map_err(Unreadable)?;
+                        crate::remote_mcp::company_store::remove(home, server).map_err(Unreadable)?;
                         // Include saved records that no longer have an employee directory.
                         let records = crate::remote_mcp::store::load_all(home).map_err(|_| Unreadable(REGISTRY_ERROR.into()))?;
                         for record in records.into_iter().filter(|r| r.server == server) {
@@ -389,23 +436,13 @@ fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal
 fn safe_mutation_error(error: &Unreadable) -> String {
     // Only host-authored UI messages cross the boundary, never SQLite/parser,
     // endpoint or definition errors (which can contain credentials).
-    for message in [REMOTE_PENDING, EXTERNAL_PENDING, CWD_REVIEW, "請指定工具類型。", "工具定義無效。", "本機工具不支援每人授權。",
+    for message in [REMOTE_PENDING, CWD_REVIEW, "請指定工具類型。", "工具定義無效。", "本機工具不支援每人授權。",
         "顯示名稱無效。", "授權方式無效。", "個人版的遠端工具使用公司共用授權。", "請指定授權方式。",
         "只有遠端工具可以切換授權方式。", "請先指派此工具給員工。", "工具定義已變更，請重新載入並確認目前的指紋。",
         "請先確認：所有同仁透過 AI 員工使用此工具時，都會使用同一個帳號的權限。"] {
         if error.0 == message { return message.into(); }
     }
     REGISTRY_ERROR.into()
-}
-
-fn require_no_pending_credential_stores(home: &Path) -> Result<(), String> {
-    for name in ["member_servers.json", "company_servers.json"] {
-        match std::fs::symlink_metadata(home.join("remote_mcp").join(name)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            _ => return Err(REMOTE_PENDING.into()),
-        }
-    }
-    Ok(())
 }
 
 fn employee_ids(home: &Path) -> Result<Vec<String>, String> {

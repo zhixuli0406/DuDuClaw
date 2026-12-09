@@ -12,6 +12,7 @@ fn definition() -> CompanyDefinition {
             token_endpoint_auth: "client_secret_post".into(),
             resource: z("https://mcp.example.com/secret-path/mcp"), scope: Some(z("read")),
             revocation_endpoint: Some(z("https://auth.example.com/revoke")),
+            redirect_uri: None,
         }),
         headers: Vec::new(),
     }

@@ -46,7 +46,7 @@ pub(crate) fn install_to_agent(
         }).map_err(|e| e.to_string())
     })?;
     crate::mcp_start::clear(home, agent, Some(server));
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+    if !remote && let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let (home, agent, server) = (home.to_path_buf(), agent.to_owned(), server.to_owned());
         runtime.spawn(async move {
             let status = crate::mcp_start::probe(&home, &agent, &server).await;

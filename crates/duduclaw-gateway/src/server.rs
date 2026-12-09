@@ -3495,6 +3495,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             crate::remote_mcp::connect::CALLBACK_PATH,
             get(handle_remote_mcp_oauth_callback),
         )
+        .route(crate::remote_mcp::company_connect::CALLBACK_PATH, get(handle_company_tool_oauth_callback))
         .route(
             "/api/reliability/summary",
             get(handle_reliability_summary_http),
@@ -18328,6 +18329,36 @@ mod personal_google_callback_tests {
             .unwrap();
         assert!(!String::from_utf8_lossy(&body).contains("<script>"));
     }
+}
+
+async fn handle_company_tool_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(pairs): axum::extract::Query<Vec<(String, String)>>,
+) -> axum::response::Response {
+    use crate::remote_mcp::company_connect;
+    let mut values = std::collections::HashMap::new();
+    for (key, value) in pairs {
+        if values.insert(key, value).is_some() {
+            return remote_mcp_result_page(false, company_connect::REFUSED, None);
+        }
+    }
+    if values.contains_key("error") { return remote_mcp_result_page(false, company_connect::REFUSED, None); }
+    let nonce = values.get("state").map(String::as_str).unwrap_or("");
+    let result = company_connect::receive(state.handler.home_dir(), nonce,
+        values.get("code").map(String::as_str).unwrap_or(""), values.get("iss").map(String::as_str));
+    let Ok((base, paste, mode, server)) = result else { return remote_mcp_result_page(false, company_connect::REFUSED, None); };
+    if paste {
+        return remote_mcp_result_page(true, "授權回應已收到，請回原控制台完成連線。", None);
+    }
+    let page = if mode == duduclaw_core::company_tools::AuthMode::Member { "me/connections" } else { "manage/tools" };
+    let Ok(mut destination) = url::Url::parse(&format!("{base}/{page}")) else {
+        return remote_mcp_result_page(false, company_connect::REFUSED, None);
+    };
+    destination.query_pairs_mut().append_pair("tool_state", nonce).append_pair("tool_server", &server);
+    let mut response = axum::response::Redirect::to(destination.as_str()).into_response();
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("referrer-policy", axum::http::HeaderValue::from_static("no-referrer"));
+    response
 }
 
 fn html_escape(s: &str) -> String {

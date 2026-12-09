@@ -23,6 +23,7 @@
 pub mod bridge;
 pub mod bridge_def;
 pub mod company_store;
+pub(crate) mod company_connect;
 pub mod connect;
 pub mod http;
 pub mod member_store;

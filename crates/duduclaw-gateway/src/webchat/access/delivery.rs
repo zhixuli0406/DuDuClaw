@@ -103,3 +103,14 @@ impl TargetPolicy {
         }
     }
 }
+
+impl TargetPolicy {
+    pub(super) async fn for_tool_consent(
+        home: &std::path::Path, registry: Arc<tokio::sync::RwLock<AgentRegistry>>, agent: &str, snapshot: AclSnapshot,
+    ) -> Self {
+        Self { home:home.into(),registry,
+            sender:Some(SenderAccess::from_effective(snapshot.access)
+                .with_credential_origin(duduclaw_auth::acl::ContextOrigin::DashboardSession).for_webchat_converse(home).await),
+            edition:Some(snapshot.edition),agent:Some(agent.into()),public:true }
+    }
+}

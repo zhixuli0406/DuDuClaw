@@ -23,6 +23,9 @@ pub struct OAuthClientDefinition {
     pub resource: Zeroizing<String>,
     pub scope: Option<Zeroizing<String>>,
     pub revocation_endpoint: Option<Zeroizing<String>>,
+    /// Frozen at company registration; a member cannot redirect a shared DCR client.
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -222,6 +225,14 @@ pub fn load_definition(home: &Path, server: &str) -> Result<CompanyDefinition, S
     let mut definition = open(home, &record)?.definition;
     definition.headers.clear();
     Ok(definition)
+}
+
+/// Company sign-in preserves administrator-configured headers even before the
+/// first token exists. Never use this accessor for a member authorization.
+pub(crate) fn load_company_definition(home: &Path, server: &str) -> Result<CompanyDefinition, String> {
+    let record = get(home, server)?.ok_or("remote MCP company definition missing")?;
+    if record.auth_mode != AuthMode::Company { return Err("company authentication required".into()); }
+    Ok(open(home, &record)?.definition)
 }
 
 /// Only the company-auth lane may retrieve a shared credential. Pass the live

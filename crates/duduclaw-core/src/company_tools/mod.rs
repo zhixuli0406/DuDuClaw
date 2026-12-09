@@ -295,6 +295,22 @@ impl CompanyTools {
             .optional().map_err(unreadable)
     }
 
+    pub fn consented_agents(&self, user: &str, server: &str) -> Result<Vec<String>, Unreadable> {
+        let conn = self.reader()?;
+        let mut statement = conn.prepare("SELECT agent_id, granted_at FROM member_consents WHERE user_id=?1 AND server=?2 ORDER BY agent_id")
+            .map_err(unreadable)?;
+        let mut rows = statement.query(rusqlite::params![user, server]).map_err(unreadable)?;
+        let mut agents = Vec::new();
+        while let Some(row) = rows.next().map_err(unreadable)? {
+            let agent = text(row, 0)?;
+            if !crate::is_valid_agent_id(&agent) || !valid_time(&text(row, 1)?) {
+                return Err(unreadable("invalid consent"));
+            }
+            agents.push(agent);
+        }
+        Ok(agents)
+    }
+
     pub fn snapshot_summary(&self, server: &str) -> Result<Option<(String, usize)>, Unreadable> {
         let conn = self.reader()?;
         let row: Option<(String, String)> = conn.query_row(
