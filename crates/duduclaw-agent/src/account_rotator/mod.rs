@@ -72,8 +72,7 @@ pub(crate) use types::{auth_dead_backoff, probe_backoff};
 
 use load::{
     OAUTH_TOKEN_ENC_FIELDS, build_account_env, detect_default_oauth_session,
-    doubled_cooldown, env_fallback_account_env, has_nonempty_field, resolve_api_key,
-    host_credentials_policy,
+    doubled_cooldown, env_fallback_account_env, has_nonempty_field,
     resolve_oauth_credentials, resolve_oauth_token, should_autodetect_anthropic_oauth,
 };
 use types::{AUTH_DEAD_BASE_MINUTES, AUTH_DEAD_CAP_MINUTES};
