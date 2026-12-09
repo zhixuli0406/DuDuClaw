@@ -203,7 +203,7 @@ mod tests {
                         .send(&text).await.unwrap();
                 } else {
                     let sender = GoogleChatSender { home_dir: home.path().into(), space: "spaces/A".into(), thread: None, file_creds: None,
-                        user_id: "users/123".into(), agent: Some(agent.clone()) };
+                        user_id: "users/123".into(), agent: Some(agent.clone()), delivery_agent: Some(agent.clone()) };
                     sender.send_text(&text).await.unwrap();
                 }
                 Ok::<_, ()>(text.clone())

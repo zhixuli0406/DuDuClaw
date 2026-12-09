@@ -128,6 +128,9 @@ impl ChannelFileMime {
         ALLOWED.iter().copied().find(|value| *value == mime).map(Self)
     }
     pub(crate) fn as_str(self) -> &'static str { self.0 }
+    pub(crate) fn matches_content(self, name: &str, data: &[u8]) -> bool {
+        super::channel_file_content::matches(name, data, self)
+    }
 }
 pub(crate) const CHANNEL_FILE_LIMIT: usize = 25 * 1024 * 1024;
 
@@ -314,6 +317,8 @@ impl WriteCall {
     fn body(&self) -> Result<Option<(String, Vec<u8>)>, NotSentReason> {
         match self {
             Self::ChannelFileUpload { folder, name, content, mime } => {
+                if content.len() > CHANNEL_FILE_LIMIT { return Err(NotSentReason::ContentTooLarge); }
+                if !mime.matches_content(name, content) { return Err(NotSentReason::InvalidJson); }
                 let metadata = JsonBody::new(serde_json::json!({"name":name,"parents":[folder.as_str()]}))?;
                 multipart_bounded(&metadata, content, mime.as_str(), CHANNEL_FILE_LIMIT).map(Some)
             }

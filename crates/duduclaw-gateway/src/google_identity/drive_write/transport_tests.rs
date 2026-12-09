@@ -558,7 +558,7 @@ async fn channel_upload_uses_bounded_multipart_and_validates_result() {
     let body = serde_json::to_vec(&json!({"id":ID,"parents":[PARENT],"webViewLink":link})).unwrap();
     let (mut transport, recorded) = fake(FakeReply::Ok(200, body));
     let uploaded = super::super::channel_upload::upload_with_transport(
-        &mut transport, &folder, "報告.pdf", b"pdf", mime).await.unwrap();
+        &mut transport, &folder, "報告.pdf", b"%PDF-1.7\n", mime).await.unwrap();
     assert_eq!(uploaded.link, link);
     let req = recorded.lock().unwrap().pop().unwrap().into_test_request();
     assert_eq!(req.url().path(), "/upload/drive/v3/files");
@@ -573,11 +573,17 @@ async fn channel_upload_uses_bounded_multipart_and_validates_result() {
         json!({"id":ID,"parents":[PARENT]}),
     ] {
         let (mut transport, recorded) = fake(FakeReply::Ok(200, serde_json::to_vec(&bad).unwrap()));
-        assert!(super::super::channel_upload::upload_with_transport(&mut transport, &folder, "r.pdf", b"pdf", mime).await.is_err());
+        let failure = super::super::channel_upload::upload_with_transport(&mut transport, &folder, "r.pdf", b"%PDF-1.7\n", mime).await.unwrap_err();
+        assert_eq!(failure.file_id.as_deref(), Some(ID));
+        assert_eq!(failure.share_result, "not_attempted");
         assert_eq!(recorded.lock().unwrap().len(), 1);
     }
     let call = |size| WriteCall::ChannelFileUpload {
-        folder: folder.clone(), name: "r.pdf".into(), content: Bytes::from(vec![0; size]), mime,
+        folder: folder.clone(), name: "r.pdf".into(), content: Bytes::from({
+            let mut data = vec![0; size];
+            data[..5].copy_from_slice(b"%PDF-");
+            data
+        }), mime,
     };
     assert!(call(CHANNEL_FILE_LIMIT).body().is_ok());
     assert!(matches!(call(CHANNEL_FILE_LIMIT + 1).body(), Err(NotSentReason::ContentTooLarge)));
@@ -602,4 +608,23 @@ async fn channel_sharing_is_only_a_single_user_reader() {
     let (method, mut url) = call.method_and_url();
     url.query_pairs_mut().append_pair("transferOwnership", "true");
     assert!(call.validate_target(&method, &url).is_err());
+}
+
+#[tokio::test]
+async fn channel_upload_content_mismatch_never_reaches_transport() {
+    let folder = GoogleId::new(PARENT).unwrap();
+    for (name, data, mime) in [
+        ("r.pdf", &b"MZ\0binary"[..], "application/pdf"),
+        ("r.gif", &b"%PDF-1.7"[..], "image/gif"),
+        ("r.webp", &b"RIFF\0\0\0\0WAVEfmt "[..], "image/webp"),
+        ("r.txt", &b"bad\0text"[..], "text/plain"),
+        ("r.pdf", &b"%PDF-1.7"[..], "image/png"),
+    ] {
+        let mime = ChannelFileMime::parse(mime).unwrap();
+        let (mut transport, recorded) = fake(FakeReply::Ok(200, b"{}".to_vec()));
+        let call = WriteCall::ChannelFileUpload { folder: folder.clone(), name: name.into(), content: Bytes::copy_from_slice(data), mime };
+        assert!(call.body().is_err());
+        assert!(super::super::channel_upload::upload_with_transport(&mut transport, &folder, name, data, mime).await.is_err());
+        assert!(recorded.lock().unwrap().is_empty());
+    }
 }

@@ -86,13 +86,40 @@ pub async fn deliver_documents_for_reply_guarded(
         return CCR_DELIVERY_REFUSED_TEXT.to_string();
     }
     let check = guarded.map(|_| &still_valid as &crate::office_docs::DeliveryCheck<'_>);
+    // Shared Chat app identity cannot establish which employee produced a file.
+    // Resolve once from the trusted answerer; never sweep default/main on an
+    // unknown or unloaded answerer, even if the artifact gate is disabled.
+    let has_documents = reply.contains(crate::office_docs::DELIVER_MARKER)
+        || crate::office_docs::reply_mentions_document(&reply);
+    if !has_documents {
+        return if guard_lost(guarded).await { CCR_DELIVERY_REFUSED_TEXT.to_string() } else { reply };
+    }
+    let agent_dir = if sender.channel_type() == "googlechat" {
+        let delivery_agent = guarded.and_then(|reply| reply.answered_by.as_ref())
+            .map(|who| who.id.as_str()).or(explicit_agent);
+        match delivery_agent.filter(|id| !id.is_empty()) {
+            Some(id) if ctx.registry.read().await.get(id).is_some()
+                && Path::new(id).components().count() == 1
+                && matches!(Path::new(id).components().next(), Some(std::path::Component::Normal(_))) =>
+                Some(ctx.home_dir.join("agents").join(id)),
+            _ => None,
+        }
+    } else {
+        resolve_agent_dir_for_delivery(ctx, explicit_agent).await
+    };
+    if sender.channel_type() == "googlechat" && agent_dir.is_none() {
+        if guard_lost(guarded).await { return CCR_DELIVERY_REFUSED_TEXT.to_string(); }
+        let (cleaned, _) = crate::office_docs::parse_deliverables(&reply);
+        return format!("{cleaned}\n\n📎 無法確認產生檔案的 AI 員工，已停止送檔。請重新指定員工後再試一次。");
+    }
+
     if !reply.contains(crate::office_docs::DELIVER_MARKER) {
         // Marker-less reply that TALKS about a produced document (live
         // 2026-07-28 incident: real .docx written, marker forgotten, user got
         // prose only) — run the deterministic sweep so recently-produced
         // office files in the agent workdir still reach the user + archive.
         if crate::office_docs::reply_mentions_document(&reply) {
-            if let Some(agent_dir) = resolve_agent_dir_for_delivery(ctx, explicit_agent).await {
+            if let Some(agent_dir) = agent_dir {
                 if guard_lost(guarded).await {
                     return CCR_DELIVERY_REFUSED_TEXT.to_string();
                 }
@@ -111,7 +138,7 @@ pub async fn deliver_documents_for_reply_guarded(
             reply
         };
     }
-    match resolve_agent_dir_for_delivery(ctx, explicit_agent).await {
+    match agent_dir {
         Some(agent_dir) => {
             if guard_lost(guarded).await {
                 return CCR_DELIVERY_REFUSED_TEXT.to_string();

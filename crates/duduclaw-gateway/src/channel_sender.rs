@@ -1829,6 +1829,8 @@ pub struct GoogleChatSender {
     /// The AI employee whose own Chat app sends (falls back to the shared
     /// app when that employee has none). `None` = shared app.
     pub(crate) agent: Option<String>,
+    /// Actual answering employee for file delivery/audit, independent of app identity.
+    pub(crate) delivery_agent: Option<String>,
 }
 
 /// Create a Google Chat sender (dedicated constructor — needs `home_dir`
@@ -1854,6 +1856,7 @@ pub fn create_googlechat_sender_for(
         thread: None,
         file_creds: None,
         user_id,
+        delivery_agent: agent.clone(),
         agent,
     })
 }

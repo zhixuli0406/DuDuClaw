@@ -1469,13 +1469,16 @@ async fn handle_message(
     // Deliver generated files as configured Drive links or explicit notices,
     // preserving the authenticated conversation thread.
     let reply = {
+        let delivery_agent = guarded.answered_by.as_ref().map(|who| who.id.as_str())
+            .or(routed_agent.as_deref());
         let doc_sender = crate::channel_sender::GoogleChatSender {
             home_dir: state.ctx.home_dir.clone(), space: space.clone(),
             thread: thread.clone(), file_creds: Some(state.creds.clone()), user_id: sender_id.clone(), agent: state.agent.clone(),
+            delivery_agent: delivery_agent.map(str::to_owned),
         };
         crate::channel_reply::deliver_documents_for_reply_guarded(
             state.ctx.as_ref(),
-            state.agent.as_deref(),
+            delivery_agent,
             guarded.text.clone(),
             &doc_sender,
             Some(&guarded),

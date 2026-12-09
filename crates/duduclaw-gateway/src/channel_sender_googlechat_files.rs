@@ -3,7 +3,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use super::{ChannelSendError, GoogleChatSender, delivery_filename};
 use crate::google_identity::drive_write::{channel_upload, transport::{ChannelFileMime, GoogleId, CHANNEL_FILE_LIMIT}};
-pub(super) use channel_upload::Uploaded;
+pub(super) use channel_upload::{Uploaded, UploadFailure};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileSettings {
@@ -39,7 +39,7 @@ impl FileSettings {
 pub(super) trait FileIo: Send + Sync {
     fn recipient(&self) -> Result<Option<String>, ()>;
     async fn upload(&self, folder: &GoogleId, name: &str, data: &[u8], mime: ChannelFileMime,
-        recipient: Option<&str>, settings: &FileSettings) -> Result<Uploaded, ()>;
+        recipient: Option<&str>, settings: &FileSettings) -> Result<Uploaded, UploadFailure>;
     async fn post(&self, text: &str) -> Result<(), ChannelSendError>;
 }
 
@@ -79,8 +79,8 @@ impl FileIo for LiveFileIo<'_> {
         Ok(Some(metadata.account_email))
     }
     async fn upload(&self, folder: &GoogleId, name: &str, data: &[u8], mime: ChannelFileMime,
-        recipient: Option<&str>, settings: &FileSettings) -> Result<Uploaded, ()> {
-        if !self.target.file_app_unchanged().await { return Err(()); }
+        recipient: Option<&str>, settings: &FileSettings) -> Result<Uploaded, UploadFailure> {
+        if !self.target.file_app_unchanged().await { return Err(().into()); }
         channel_upload::upload(&self.sender.home_dir, folder, name, data, mime, recipient, || {
             if FileSettings::read(&self.sender.home_dir)? != *settings { return Err(()); }
             if settings.share && self.recipient()?.as_deref() != recipient { return Err(()); }
@@ -99,7 +99,7 @@ pub(super) async fn send(sender: &GoogleChatSender, data: &[u8], name: &str, mim
         None => crate::googlechat::PreparedNoticeText::prepare_file(&sender.home_dir, sender.agent.as_deref(), &sender.space).await,
     }.map_err(|e| ChannelSendError(e.user_message(&sender.home_dir)))?;
     let io = LiveFileIo { sender, target };
-    deliver(&sender.home_dir, sender.agent.as_deref(), &sender.space, &io, data, name, mime, caption).await
+    deliver(&sender.home_dir, sender.delivery_agent.as_deref(), &sender.space, &io, data, name, mime, caption).await
 }
 
 pub(super) async fn deliver(
@@ -113,20 +113,47 @@ pub(super) async fn deliver(
         if !settings.drive_link() { return Err("尚未啟用雲端硬碟連結，或未指定資料夾。請向管理員索取檔案，或改用可傳檔的通道。"); }
         let mime = ChannelFileMime::parse(mime).ok_or("不支援此檔案類型，檔案未上傳。請改用支援的格式。")?;
         if data.len() > CHANNEL_FILE_LIMIT { return Err("檔案超過 25 MB，未上傳。請縮小檔案或改用其他傳檔方式。"); }
+        if !mime.matches_content(&name, data) { return Err("檔案內容與副檔名或格式不符，已停止上傳。請重新產生檔案。"); }
+        let agent = agent.filter(|id| !id.is_empty()).ok_or("無法確認產生檔案的 AI 員工，已停止上傳。請重新指定員工後再試一次。")?;
         let recipient = if settings.share { io.recipient().map_err(|_| "無法確認私訊對象身分，已停止上傳，請管理員檢查綁定。")? } else { None };
         let folder = GoogleId::new(settings.folder.clone()).map_err(|_| "送檔設定無法讀取或格式錯誤，已停止上傳。")?;
-        let uploaded = io.upload(&folder, &name, data, mime, recipient.as_deref(), &settings).await
-            .map_err(|_| "雲端硬碟上傳或分享未能完成；檔案可能已建立，請管理員檢查資料夾。本次不會重新上傳。")?;
+        use sha2::{Digest, Sha256};
+        let extras = vec![
+            ("delivery_id", serde_json::json!(uuid::Uuid::new_v4().to_string())),
+            ("space_sha256", serde_json::json!(format!("{:x}", Sha256::digest(space.as_bytes())))),
+            ("bytes", serde_json::json!(data.len())), ("mime", serde_json::json!(mime.as_str())),
+            ("share_requested", serde_json::json!(recipient.is_some())),
+        ];
+        const AUDIT_FAILURE: &str = "送檔紀錄無法儲存，已停止後續傳送。請管理員檢查紀錄與雲端硬碟資料夾，本次不會重新上傳。";
+        let audit = |tool: &str, file_id: Option<&str>, share_result: &str, link_post_result: &str, success: bool| {
+            let mut fields = extras.clone();
+            fields.extend([
+                ("file_id", serde_json::json!(file_id)),
+                ("share_result", serde_json::json!(share_result)),
+                ("permission_added", serde_json::json!(share_result == "added")),
+                ("link_post_result", serde_json::json!(link_post_result)),
+            ]);
+            duduclaw_security::audit::try_append_tool_call_with_extras(
+                home, agent, tool, "Google Chat Drive file delivery", success, &fields,
+            ).map_err(|_| AUDIT_FAILURE)
+        };
+        // The durable intent is mandatory and precedes every external upload.
+        audit("googlechat_file_delivery_intent", None, "not_attempted", "not_attempted", true)?;
+        let uploaded = match io.upload(&folder, &name, data, mime, recipient.as_deref(), &settings).await {
+            Ok(uploaded) => uploaded,
+            Err(failure) => {
+                audit("googlechat_file_upload_outcome", failure.file_id.as_deref(), failure.share_result, "not_attempted", false)?;
+                return Err("雲端硬碟上傳或分享未能完成；檔案可能已建立，請管理員檢查資料夾。本次不會重新上傳。");
+            }
+        };
+        // Persist the known file id/share result before attempting the link.
+        audit("googlechat_file_upload_outcome", Some(&uploaded.id), uploaded.share_result, "not_attempted", true)?;
         let text = format!("AI 產出的檔案：{name}\n{}", uploaded.link);
         let text = if caption.is_empty() { text } else { format!("{caption}\n{text}") };
-        io.post(&text).await.map_err(|_| "檔案已上傳，但連結傳送未能完成，請管理員檢查資料夾。本次不會重新上傳。")?;
-        use sha2::{Digest, Sha256};
-        duduclaw_security::audit::append_tool_call_with_extras(home, agent.unwrap_or("shared"),
-            "googlechat_file_delivered", "Google Chat Drive link delivered", true, &[
-                ("space_sha256", serde_json::json!(format!("{:x}", Sha256::digest(space.as_bytes())))),
-                ("file_id", serde_json::json!(uploaded.id)), ("bytes", serde_json::json!(data.len())),
-                ("mime", serde_json::json!(mime.as_str())), ("permission_added", serde_json::json!(recipient.is_some())),
-            ]);
+        let posted = io.post(&text).await;
+        audit("googlechat_file_delivered", Some(&uploaded.id), uploaded.share_result,
+            if posted.is_ok() { "posted" } else { "failed_or_unknown" }, posted.is_ok())?;
+        posted.map_err(|_| "檔案已上傳，但連結傳送未能完成，請管理員檢查資料夾。本次不會重新上傳。")?;
         Ok::<_, &str>(())
     }.await;
     match result {
