@@ -1385,6 +1385,22 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         })?,
     );
 
+    // Recheck bindings on every read; this pass also removes idle revoked links.
+    {
+        let sm = session_manager.clone();
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if crate::member_thread::sweep(&home, &sm).await.is_err() {
+                    tracing::warn!("Member thread maintenance skipped: authority or store unavailable");
+                }
+            }
+        });
+    }
+
     // Periodic conversation retention (every 6 hours). RM-173: the admin
     // `[sessions] archive_after_days` / `purge_after_days` settings are re-read
     // on every run; an unreadable config archives with the default and never
@@ -17161,6 +17177,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
         prepared_tx
     }).await;
     let mut prepared_rx = prepared_tx.subscribe();
+    let (_thread_bus, mut thread_rx) = crate::member_thread::live::subscribe(&state.home_dir, &user_ctx.user_id);
 
     // Per-connection gate for broadcast events (task gate, employee binding,
     // admin-only kinds, lock screen); see `handlers/push_filter.rs`.
@@ -17538,6 +17555,17 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                     output_lost = true;
                     socket_output_gate!(false, false);
                 }
+            }
+
+            // Owner-addressed thread invalidations never enter the dashboard broadcast.
+            update = thread_rx.recv() => {
+                let Ok(update) = update else { continue; };
+                socket_output_gate!(false, false);
+                if !state.handler.thread_update_visible(&user_ctx, &update).await { continue; }
+                socket_output_gate!(false, true);
+                let frame = WsFrame::event("thread.updated", serde_json::json!({"thread_id":update.thread_id}));
+                let Some(text) = sequence.encode(frame) else { break; };
+                if sink.send(Message::Text(text.into())).await.is_err() { break; }
             }
 
             // Dedicated per-connection step queue: no dashboard broadcast.

@@ -549,7 +549,7 @@ pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
         if people.get("manager_team_history").is_some_and(|v|!v.is_bool()) {return Err("people.manager_team_history must be a boolean".into());}
         if people.get("bound_history_privacy").is_some_and(|v|!v.is_bool()) {return Err("people.bound_history_privacy must be a boolean".into());}
     }
-    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"), ("people", "member_threads"),
         ("dashboard", "task_webchat_writeback")] {
         if let Some(value) = table.get(section) {
             let values = value.as_table().ok_or_else(|| format!("[{section}] must be a table"))?;
@@ -713,6 +713,7 @@ const RAW_CONFIG_SENSITIVE_KEYS: &[&str] = &[
     "people.manager_team_history",
     "people.bound_history_privacy",
     "people.own_channel_history",
+    "people.member_threads",
     "thinking.persist",
     "dashboard.task_webchat_writeback",
     // RM-173: conversation retention (purge deletes content irreversibly).
@@ -1646,7 +1647,7 @@ mod tests {
     #[test]
     fn dashboard_relaxations_raw_editor_validates_and_audits() {
         let empty = toml::Table::new();
-        for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+        for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"), ("people", "member_threads"),
             ("dashboard", "task_webchat_writeback")] {
             for value in ["true", "false"] {
                 let table = format!("[{section}]\n{key}={value}\n").parse::<toml::Table>().unwrap();

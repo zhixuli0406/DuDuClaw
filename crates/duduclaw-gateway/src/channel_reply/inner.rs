@@ -150,6 +150,20 @@ pub(super) async fn build_reply_with_session_inner(
             text, ctx, agent_override, session_id, user_id, on_progress,
         ))).await;
     crate::google_authorization_requests::turn::flush(&notice).await;
+    // WebChat assistant rows are provisional until publication. Reconcile
+    // only after the delivery verdict, so a refresh sees the committed reply.
+    if let Some(verdict) = ccr_delivery_verdict() {
+        let home = ctx.home_dir.clone();
+        let sessions = ctx.session_manager.clone();
+        let session = session_id.to_owned();
+        tokio::spawn(async move {
+            if matches!(verdict.await, Ok(true)) {
+                crate::member_thread::live::changed(&home, &sessions, &session).await;
+            }
+        });
+    } else {
+        crate::member_thread::live::changed(&ctx.home_dir, &ctx.session_manager, session_id).await;
+    }
     let hint = notice.lock().ok().and_then(|mut value| value.text.take());
     match hint {
         Some(hint) if crate::google_authorization_requests::render::ticket_url(&hint).is_some() => {
@@ -1311,6 +1325,9 @@ async fn build_reply_with_session_inner_impl(
         }
     }
     if let Some(id) = user_message_id {
+        crate::member_thread::record_turn(&ctx.home_dir, session_mgr, session_id, &agent_id,
+            user_id, id, turn_generation.as_deref()).await;
+        crate::member_thread::live::changed(&ctx.home_dir, session_mgr, session_id).await;
         if let Some(generation) = turn_generation.as_deref() {
             super::bind_failure_session(session_id, generation, &agent_id);
         }
@@ -1346,6 +1363,9 @@ async fn build_reply_with_session_inner_impl(
         Ok(snapshot) => {
             let (summary, history) = crate::session_summarizer::session_history(
                 session_id, &snapshot.messages, &snapshot.rolling_summary, snapshot.summarized_through_turn);
+            let thread = super::history::thread_history(&ctx.home_dir, session_mgr,
+                session_id, &agent_id, user_id, &snapshot, &history).await;
+            let history = thread.history.unwrap_or(history);
             (snapshot.compression_summary, summary, history)
         }
         Err(e) => {

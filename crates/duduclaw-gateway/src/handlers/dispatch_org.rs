@@ -791,6 +791,9 @@ impl MethodHandler {
             // fails closed ("session not found") before any turns are exposed.
             "chat.sessions.history" => boxed_frame(|| self.handle_chat_sessions_history(params, ctx)).await,
             "chat.sessions.continue" => boxed_frame(|| self.handle_chat_sessions_continue(params, ctx)).await,
+            // Ownership is resolved from the authenticated member, even for Admin.
+            "chat.threads.list" | "chat.threads.open" | "chat.threads.history" =>
+                boxed_frame(|| self.handle_chat_threads(method, params, ctx)).await,
             // RM-173: restore one of the caller's own archived conversations.
             // Same session-resolved gate as `chat.sessions.history`, plus
             // write-scope (own conversation only in the filtered mode).

@@ -913,6 +913,19 @@ pub fn round_task_env() -> Option<(String, String)> {
 pub(crate) const CONVERSATION_HISTORY_MAX_BYTES: usize =
     crate::session_summarizer::SUMMARY_INPUT_MAX_BYTES;
 
+/// Thread context keeps whole rows, including the host envelope. An oversized
+/// newest row ends the suffix; it must not become an unframed partial payload.
+pub(crate) fn cap_whole_conversation_history(history: &[ConversationTurn]) -> Vec<ConversationTurn> {
+    let mut bytes = 0;
+    let mut start = history.len();
+    for (index, turn) in history.iter().enumerate().rev() {
+        if turn.content.len() > CONVERSATION_HISTORY_MAX_BYTES - bytes { break; }
+        bytes += turn.content.len();
+        start = index;
+    }
+    history[start..].to_vec()
+}
+
 /// Keep a contiguous suffix of whole turns. Only an oversized newest turn is
 /// shortened, keeping its tail (latest context), on a UTF-8 boundary. This is
 /// an outbound copy; stored session rows and the current message are untouched.
@@ -982,6 +995,9 @@ pub(crate) fn format_history_prepared(history: &[ConversationTurn], current_mess
     if history.iter().any(|turn| turn.trusted_notice) {
         buf.push_str(crate::session_notice::HISTORY_FRAME);
         buf.push('\n');
+    }
+    if history.iter().any(crate::session_notice::is_thread_turn) {
+        buf.push_str(crate::session_notice::THREAD_HISTORY_FRAME);
     }
     buf.push_str(&current_message);
     buf
