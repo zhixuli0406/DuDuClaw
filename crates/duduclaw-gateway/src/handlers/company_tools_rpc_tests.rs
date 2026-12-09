@@ -239,6 +239,24 @@ async fn rebuild_requires_confirmation() {
     assert!(!company_tools::database_path(home.path()).exists());
 }
 
+#[tokio::test]
+async fn discard_rebuild_requires_separate_explicit_confirmation() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().into()).await;
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    for params in [
+        json!({"confirmed":true,"discard_old_registry":true}),
+        json!({"confirmed":true,"discard_old_registry":true,"discard_confirmed":false}),
+        json!({"confirmed":true,"discard_old_registry":true,"discard_confirmed":"true"}),
+        json!({"confirmed":false,"discard_old_registry":true,"discard_confirmed":true}),
+        json!({"confirmed":true,"discard_old_registry":"true","discard_confirmed":true}),
+    ] {
+        assert!(matches!(handler.handle("company_tools.rebuild", params, &UserContext::admin_fallback()).await,
+            WsFrame::Response { ok:false, .. }));
+        assert!(!company_tools::database_path(home.path()).exists());
+    }
+}
+
 fn save_company_definition(home: &Path, mode: AuthMode) {
     use crate::remote_mcp::{company_store::*, store::{AuthKind,ConnStatus}, member_store::MemberSecrets};
     use zeroize::Zeroizing;

@@ -556,6 +556,84 @@ fn legacy_decrypt_and_validation_failures_keep_registry_unready() {
     }
 }
 
+#[test]
+fn consumed_legacy_grant_allows_confirmed_discard_rebuild_without_importing_ciphertext() {
+    let home = v187_home();
+    assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+    let old = crate::config_crypto::encrypt_value(&local_definition("old-vendor").to_string(), home.path()).unwrap();
+    let mut missing = CompanyTools::load(home.path()).unwrap().source("files").unwrap().unwrap();
+    missing.server = "missing_definition".into();
+    store::write(home.path(), |w| {
+        w.upsert_source(&missing)?;
+        w.set_meta("definition:files", &old)?;
+        w.set_meta("definition:missing_definition", "corrupt")
+    }).unwrap();
+    let epoch = home.path().join(".company-tools-authority/epoch");
+    std::fs::write(&epoch, "1").unwrap();
+    let admin = UserContext::admin_fallback();
+    let mut member = admin.clone();
+    member.role = UserRole::Employee;
+    assert!(discard_and_rebuild(home.path(), &admin, true, true).is_err()); // No gateway lock.
+    duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
+    assert!(rebuild(home.path(), &admin, true).is_err());
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "1:1:0");
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::MigrationFailed);
+    // Repairing the corrupt row does not restore import eligibility.
+    let conn = reader(home.path());
+    assert_eq!(conn.query_row("SELECT value FROM meta WHERE key='definition:files'", [],
+        |r| r.get::<_, String>(0)).unwrap(), old);
+    drop(conn);
+    let conn = rusqlite::Connection::open(company_tools::database_path(home.path())).unwrap();
+    conn.execute("UPDATE meta SET value=?1 WHERE key='definition:missing_definition'", [&old]).unwrap();
+    drop(conn);
+    assert!(rebuild(home.path(), &admin, true).is_err());
+    assert!(discard_and_rebuild(home.path(), &member, true, true).is_err());
+    assert!(discard_and_rebuild(home.path(), &admin, false, true).is_err());
+    assert!(discard_and_rebuild(home.path(), &admin, true, false).is_err());
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "1:1:0");
+
+    let config_path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, "invalid = [").unwrap();
+    assert!(discard_and_rebuild(home.path(), &admin, true, true).is_err());
+    assert!(CompanyTools::check_storage(home.path()).is_ok());
+    assert!(company_tools::authority::require_migration_ready(home.path()).is_err());
+    std::fs::write(&config_path, config).unwrap();
+
+    let report = discard_and_rebuild(home.path(), &admin, true, true).unwrap();
+    assert!(report.needs_admin_review.iter().any(|r| r.server == "missing_definition"
+        && r.reason == "definition_needs_admin_review"));
+    assert_eq!(registry_status(home.path()).registry_state, RegistryState::Ok);
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:1");
+    assert!(std::fs::read_to_string(home.path().join("config.toml")).unwrap().contains("registry_initialized = true"));
+    let registry = CompanyTools::load(home.path()).unwrap();
+    assert_eq!(registry.state_of("missing_definition"), SourceState::Disabled);
+    assert!(registry.assigned_agents("missing_definition").unwrap().is_empty());
+    assert!(registry.source("files").unwrap().unwrap().enabled);
+    assert!(registry.meta("definition:files").unwrap().is_none());
+    assert!(registry.meta("definition:missing_definition").unwrap().is_none());
+    let db = company_tools::database_path(home.path());
+    let backups: Vec<_> = std::fs::read_dir(db.parent().unwrap()).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("company-tools-recovery-")).collect();
+    assert_eq!(backups.len(), 1);
+    let evidence = rusqlite::Connection::open_with_flags(backups[0].path().join(company_tools::DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(evidence.query_row("SELECT value FROM meta WHERE key='definition:files'", [],
+        |r| r.get::<_, String>(0)).unwrap(), old);
+    let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+    assert!(audit.contains("company_tool_registry_discard_confirmed"));
+    assert!(audit.contains("company_tool_rebuilt"));
+    assert!(company_tools::authority::transport_lease(home.path()).is_ok());
+    // A healthy registry cannot be reset, even with both confirmations.
+    assert!(discard_and_rebuild(home.path(), &admin, true, true).is_err());
+    // Restoring legacy bytes after recovery must never reopen the import window.
+    store::write(home.path(), |w| w.set_meta("definition:files", &old)).unwrap();
+    assert!(crate::company_tool_definition::migrate(home.path(), true).is_err());
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "2:1:0");
+    assert!(CompanyTools::load(home.path()).is_err());
+}
+
 
 #[test]
 fn recorded_migration_failure_closes_an_otherwise_readable_registry() {

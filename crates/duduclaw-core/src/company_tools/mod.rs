@@ -252,6 +252,25 @@ impl CompanyTools {
         check_schema(&conn)
     }
 
+    /// Recovery inventory only, never runtime authority. Reads no definitions,
+    /// credentials, approvals or assignments; every returned source is disabled.
+    /// The gateway must hold its rebuild lease while reading and replacing it.
+    pub fn recovery_placeholders(home: &Path) -> Result<Vec<ToolSource>, Unreadable> {
+        let conn = open(home, Access::ReadOnly)?;
+        check_schema(&conn)?;
+        let mut statement = conn.prepare(&format!("SELECT {SOURCE_COLUMNS} FROM tool_sources ORDER BY server"))
+            .map_err(unreadable)?;
+        let mut rows = statement.query([]).map_err(unreadable)?;
+        let mut sources = Vec::new();
+        while let Some(row) = rows.next().map_err(unreadable)? {
+            let mut source = ToolSource::from_row(row)?;
+            source.enabled = false;
+            source.default_policy = DefaultPolicy::AskAll;
+            sources.push(source);
+        }
+        Ok(sources)
+    }
+
     pub fn load(home: &Path) -> Result<Self, Unreadable> {
         let registry = Self { home: home.to_path_buf() };
         registry.reader()?;

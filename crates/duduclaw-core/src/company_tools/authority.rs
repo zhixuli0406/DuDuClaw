@@ -123,6 +123,9 @@ pub fn record_initialized(home: &Path) -> Result<(), Unreadable> {
 pub fn record_rebuild(home: &Path) -> Result<(), Unreadable> {
     state(home, |s| {
         s.generation = s.generation.checked_add(1).ok_or_else(|| unreadable("generation exhausted"))?;
+        // Discarding a registry permanently forfeits any remaining legacy grant,
+        // even if rebuilding or the later config commit fails.
+        s.definitions = 1;
         s.ready = false;
         Ok(())
     })

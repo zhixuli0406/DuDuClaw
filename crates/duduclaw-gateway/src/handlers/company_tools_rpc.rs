@@ -108,8 +108,14 @@ impl MethodHandler {
                     if params.get("confirmed").and_then(Value::as_bool) != Some(true) {
                         return Err("重新建立可能重新啟用既有工具，請再次確認。".into());
                     }
-                    let report = crate::company_tools_migrate::rebuild(&home, &ctx,
-                        true).map_err(registry_error)?;
+                    // Discard is an additional explicit confirmation, never an
+                    // automatic fallback when the normal upgrade retry fails.
+                    let report = match params.get("discard_old_registry") {
+                        None | Some(Value::Bool(false)) => crate::company_tools_migrate::rebuild(&home, &ctx, true),
+                        Some(Value::Bool(true)) => crate::company_tools_migrate::discard_and_rebuild(&home, &ctx, true,
+                            params.get("discard_confirmed").and_then(Value::as_bool) == Some(true)),
+                        _ => return Err("放棄舊清單的選項無效。".into()),
+                    }.map_err(registry_error)?;
                     Ok(json!({"success":true,"report":report}))
                 }
                 _ => mutate_with_revocations(&home, &method, &params, &ctx, personal, &mut revocations),

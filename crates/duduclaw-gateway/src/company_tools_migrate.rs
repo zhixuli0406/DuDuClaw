@@ -150,6 +150,9 @@ impl Import {
     }
 
     fn finish(&mut self) {
+        self.report.stdio = 0;
+        self.report.remote = 0;
+        self.report.external = 0;
         for source in self.sources.values() {
             match source.kind {
                 SourceKind::Stdio => self.report.stdio += 1,
@@ -248,6 +251,22 @@ pub fn initialize_on_boot(home: &Path) -> RegistryStatus {
 /// sources or turn newly installed ask_all/member sources into legacy/company.
 /// Existing unreadable files are preserved in a private recovery directory.
 pub fn rebuild(home: &Path, ctx: &UserContext, confirmed: bool) -> Result<MigrationReport, String> {
+    rebuild_inner(home, ctx, confirmed, false)
+}
+
+/// Explicit destructive recovery, separate from retrying a legacy upgrade.
+/// Both confirmations are mandatory; old ciphertext is preserved, never opened.
+pub fn discard_and_rebuild(home: &Path, ctx: &UserContext, confirmed: bool,
+    discard_confirmed: bool) -> Result<MigrationReport, String>
+{
+    acl::require_role(ctx, UserRole::Admin)?;
+    if !discard_confirmed {
+        return Err("請再次確認放棄舊公司工具清單；無法恢復定義的工具將停用，需管理員重新確認。".into());
+    }
+    rebuild_inner(home, ctx, confirmed, true)
+}
+
+fn rebuild_inner(home: &Path, ctx: &UserContext, confirmed: bool, discard: bool) -> Result<MigrationReport, String> {
     acl::require_role(ctx, UserRole::Admin)?;
     if !confirmed { return Err("重新建立可能重新啟用既有工具，請再次確認。".into()); }
     if !duduclaw_core::gateway_instance::held(home) {
@@ -259,7 +278,7 @@ pub fn rebuild(home: &Path, ctx: &UserContext, confirmed: bool) -> Result<Migrat
             return Err("公司工具清單可正常讀取，無需重新建立。".into());
         }
         attempted = true;
-        if CompanyTools::check_storage(home).is_ok() {
+        if !discard && CompanyTools::check_storage(home).is_ok() {
             // Confirmed Admin recovery of a readable old registry is the only
             // legacy upgrade entry point. Preserve rows, policy and assignments.
             crate::company_tool_definition::migrate(home, true)?;
@@ -272,10 +291,31 @@ pub fn rebuild(home: &Path, ctx: &UserContext, confirmed: bool) -> Result<Migrat
         }
         // Validate all input before moving the old registry out of the way.
         initialized(home)?;
-        let import = collect(home)?;
+        let mut import = collect(home)?;
         // Serialize recovery/removal with any transport admission.
         {
             let _lease = company_tools::authority::rebuild_lease(home).map_err(|e| e.to_string())?;
+            if discard {
+                // A readable failed migration still has a trustworthy name/kind
+                // inventory. Do not read definition:* or any old approvals.
+                if CompanyTools::check_storage(home).is_ok() {
+                    for mut source in CompanyTools::recovery_placeholders(home).map_err(|e| e.to_string())? {
+                        if import.sources.contains_key(&source.server) { continue; }
+                        source.updated_at = chrono::Utc::now().to_rfc3339();
+                        source.updated_by = ctx.user_id.clone();
+                        import.report.needs_admin_review.push(MigrationReview {
+                            agent: "system".into(), server: source.server.clone(),
+                            reason: "definition_needs_admin_review",
+                        });
+                        import.sources.insert(source.server.clone(), source);
+                    }
+                    import.finish();
+                }
+                duduclaw_security::audit::append_audit_event(home,
+                    &duduclaw_security::audit::AuditEvent::new("company_tool_registry_discard_confirmed",
+                        "system", duduclaw_security::audit::Severity::Warning,
+                        json!({"actor":ctx.user_id,"confirmed":true,"discard_confirmed":true})));
+            }
             company_tools::authority::record_rebuild(home).map_err(|e| e.to_string())?;
             preserve_unreadable(home)?;
         }
