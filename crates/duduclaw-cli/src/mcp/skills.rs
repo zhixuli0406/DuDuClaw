@@ -425,7 +425,11 @@ pub(crate) async fn handle_skill_hub_install(
 
 /// Strict preflight prevents the legacy delegation snapshot's mirror fallback
 /// from treating an unreadable organization/config as install authority.
-async fn check_hub_install_delegation(home: &Path, caller: &str, scope: &str) -> Result<(), String> {
+async fn check_hub_install_delegation(
+    home: &Path,
+    caller: &str,
+    scope: &str,
+) -> std::result::Result<(), String> {
     if scope == "global" || scope.strip_prefix("department:").is_some() || scope == caller {
         return Ok(());
     }
