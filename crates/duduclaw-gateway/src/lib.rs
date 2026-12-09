@@ -547,6 +547,7 @@ pub mod scheduled_webchat;
 pub mod risk_detector;
 pub mod run_steps;
 pub(crate) mod autonomous_runtime;
+pub mod native_sessions;
 pub mod runtime;
 pub mod runtime_config;
 pub mod entry_gate;

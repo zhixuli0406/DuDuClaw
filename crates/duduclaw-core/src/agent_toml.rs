@@ -1674,6 +1674,7 @@ pub mod authority {
         key("runtime.provider", &["runtime.provider"], Change),
         key("runtime.fallback", &["runtime.fallback"], Change),
         key("runtime.fallbacks", &["runtime.fallbacks"], Change),
+        key("runtime.native_resume", &["runtime.native_resume"], Change),
         // RM-205: which outside service receives the employee's conversation
         // text for background work.
         key("runtime.utility_provider", &["runtime.utility_provider"], Change),
@@ -1715,7 +1716,8 @@ pub mod authority {
             "runtime.max_turns" => json!(raw.as_i64().filter(|n| *n > 0).unwrap_or(50)),
             "runtime.timeout_secs" => json!(raw.as_i64().map(|v| v.clamp(30, 14_400)).unwrap_or(300)),
             "runtime.provider" => or(Value::String(crate::types::RuntimeType::default().as_str().into())),
-            "container.sandbox_enabled"
+            "runtime.native_resume"
+            | "container.sandbox_enabled"
             | "container.network_access"
             | "permissions.can_modify_own_soul"
             | "evolution.skill_budget_unlimited"
