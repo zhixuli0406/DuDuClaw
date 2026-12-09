@@ -426,6 +426,8 @@ pub struct ExternalMcpEntryView {
     pub command: Option<String>,
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub url: Option<String>,
+    /// Wrong-typed cwd must fail closed at transport admission.
+    pub cwd: Option<toml::Value>,
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub bearer_token: Option<String>,
     #[serde(deserialize_with = "crate::lenient::string_vec")]

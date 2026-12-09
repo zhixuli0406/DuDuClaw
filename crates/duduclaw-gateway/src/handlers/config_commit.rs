@@ -886,6 +886,8 @@ pub(crate) fn commit_boot_config<T>(
             };
             let (result, rendered) = render(&current, missing).map_err(std::io::Error::other)?;
             if let Some(rendered) = rendered {
+                duduclaw_core::company_tools::authority::guard_config_write(home, &current, &rendered)
+                    .map_err(std::io::Error::other)?;
                 super::redaction_consistency_rpc::refuse_text_change(&current, &rendered).map_err(std::io::Error::other)?;
                 refuse_org_chart_scope_text_edit(&current, &rendered).map_err(std::io::Error::other)?;
                 refuse_member_self_create_text_edit(&current, &rendered).map_err(std::io::Error::other)?;
@@ -977,6 +979,12 @@ impl FencedReplacement {
     }
 
     fn replace_under_standing_lease(&self, content: &str) -> std::io::Result<()> {
+        if self.path.file_name().and_then(|s| s.to_str()) == Some("config.toml") {
+            let before = read_text_or_empty(&self.path).map_err(std::io::Error::other)?;
+            let home = self.path.parent().ok_or_else(|| std::io::Error::other("missing config home"))?;
+            duduclaw_core::company_tools::authority::guard_config_write(home, &before, content)
+                .map_err(std::io::Error::other)?;
+        }
         let tmp = tmp_path_for(&self.path);
         write_owner_only(&tmp, content)?;
         if let Err(e) = verify_live_io().and_then(|_| std::fs::rename(&tmp, &self.path)) {
@@ -2352,5 +2360,26 @@ mod mfa_guard_tests {
         assert!(commit_table_locked_with_guard(&path,content_hash(original),&replacement.parse().unwrap(),
             move ||crate::mfa::require_admin(&db2,&id)).await.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(),original);
+    }
+}
+
+
+#[cfg(test)]
+mod company_registry_guard_tests {
+    use super::*;
+
+    #[test]
+    fn marker_cannot_be_downgraded_by_any_writer() {
+        for replacement in ["", "[company_tools]\nregistry_initialized=false\n",
+            "[company_tools]\nregistry_initialized=1\n"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("config.toml");
+            let before = "[company_tools]\nregistry_initialized=true\n";
+            std::fs::write(&path, before).unwrap();
+            assert!(commit_text_locked(&path, &content_hash(before), replacement).is_err());
+            assert!(replace_owner_only(&path, replacement).is_err());
+            assert!(commit_boot_config(home.path(), |_, _| Ok(((), Some(replacement.into()))), |_| Ok(())).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
     }
 }

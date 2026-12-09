@@ -1,6 +1,6 @@
 //! Definition fingerprints cover the resolved upstream definition that will
 //! execute, before proxy/host credential injection. Never fingerprint a proxy.
-//! Environment values are deliberately excluded to permit credential rotation.
+//! Hash declared values/references, never host-injected runtime credentials.
 
 use std::path::Path;
 use serde_json::{json, Value};
@@ -31,18 +31,61 @@ fn args(definition: &Value) -> Result<Vec<String>, Unreadable> {
     }
 }
 
-fn env_keys(definition: &Value) -> Result<Vec<String>, Unreadable> {
-    let mut keys = Vec::new();
-    if let Some(env) = definition.get("env") {
-        for (key, value) in env.as_object().ok_or_else(|| unreadable("invalid definition environment"))? {
-            if !nonempty(key) || key.contains('=') || !value.as_str().is_some_and(|v| !v.contains('\0')) {
-                return Err(unreadable("invalid definition environment"));
+fn values(definition: &Value, field: &str) -> Result<std::collections::BTreeMap<String, String>, Unreadable> {
+    let mut values = std::collections::BTreeMap::new();
+    if let Some(map) = definition.get(field) {
+        for (key, value) in map.as_object().ok_or_else(|| unreadable("invalid definition map"))? {
+            let value = value.as_str().filter(|v| !v.contains('\0'))
+                .ok_or_else(|| unreadable("invalid definition value"))?;
+            if !nonempty(key) || key.contains('=') { return Err(unreadable("invalid definition key")); }
+            let key = if field == "headers" { key.to_ascii_lowercase() } else { key.clone() };
+            if values.insert(key, value.to_owned()).is_some() {
+                return Err(unreadable("duplicate definition header"));
             }
-            keys.push(key.clone());
         }
     }
-    keys.sort();
-    Ok(keys)
+    Ok(values)
+}
+
+fn filter(definition: &Value, field: &str) -> Result<Vec<String>, Unreadable> {
+    let mut list: Vec<String> = match definition.get(field) {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items.iter().map(|v| v.as_str().filter(|s| nonempty(s))
+            .map(str::to_owned).ok_or_else(|| unreadable("invalid tool filter"))).collect::<Result<_, _>>()?,
+        Some(_) => return Err(unreadable("invalid tool filter")),
+    };
+    list.sort();
+    list.dedup();
+    Ok(list)
+}
+
+/// Resolve once at admission, fingerprint this canonical path, and pass the
+/// same path to Command::current_dir. Relative cwd depends on the caller and
+/// is never a valid pin.
+pub fn canonical_cwd(definition: &Value) -> Result<Option<std::path::PathBuf>, Unreadable> {
+    optional_string(definition, "cwd")?.map(|cwd| {
+        let path = Path::new(cwd);
+        if !path.is_absolute() { return Err(unreadable("cwd must be absolute")); }
+        let path = path.canonicalize().map_err(unreadable)?;
+        if !path.is_dir() { return Err(unreadable("cwd must be a directory")); }
+        Ok(path)
+    }).transpose()
+}
+
+/// Without a pin, accept only an absolute executable and absolute argument
+/// paths. Flags, module names and inline programs have runtime-specific path
+/// semantics, so they conservatively require cwd rather than guessing a vendor.
+pub fn spawn_cwd(definition: &Value) -> Result<Option<std::path::PathBuf>, Unreadable> {
+    let cwd = canonical_cwd(definition)?;
+    if cwd.is_some() { return Ok(cwd); }
+    let command = optional_string(definition, "command")?.ok_or_else(|| unreadable("missing command"))?;
+    if !Path::new(command).is_absolute() {
+        return Err(unreadable("relative command requires registered cwd"));
+    }
+    if args(definition)?.iter().any(|arg| !Path::new(arg).is_absolute()) {
+        return Err(unreadable("program arguments require registered cwd"));
+    }
+    Ok(None)
 }
 
 /// `self_exe` is trusted host context, never a value copied from the definition.
@@ -57,8 +100,8 @@ pub fn of_mcp(server: &str, definition: &Value, self_exe: &Path, remote_url: Opt
     { return Err(unreadable("invalid MCP definition")); }
     let command = optional_string(definition, "command")?.ok_or_else(|| unreadable("missing command"))?;
     let args = args(definition)?;
-    let env_keys = env_keys(definition)?;
-    let cwd = optional_string(definition, "cwd")?;
+    let env = values(definition, "env")?;
+    let cwd = canonical_cwd(definition)?;
     if crate::mcp_proxy_rewrite::is_remote_bridge_invocation(command, &args, self_exe) {
         // Match the host-generated argv exactly. Only --agent differs between
         // employees; extra flags or a different --server must not disappear.
@@ -67,12 +110,12 @@ pub fn of_mcp(server: &str, definition: &Value, self_exe: &Path, remote_url: Opt
         { return Err(unreadable("invalid remote bridge arguments")); }
         let url = remote_url.filter(|s| nonempty(s)).ok_or_else(|| unreadable("missing bridge endpoint"))?;
         return hash(json!({"kind":"remote", "command":format!("remote-bridge:{server}"),
-            "args":[], "env_keys":env_keys, "cwd":cwd, "url":url}));
+            "args":[], "env":env, "cwd":cwd, "url":url}));
     }
     if remote_url.is_some() || args.first().is_some_and(|a| a == "mcp-proxy") {
         return Err(unreadable("expected upstream definition"));
     }
-    hash(json!({"kind":"stdio", "command":command, "args":args, "env_keys":env_keys, "cwd":cwd}))
+    hash(json!({"kind":"stdio", "command":command, "args":args, "env":env, "cwd":cwd}))
 }
 
 /// Accept the resolved external entry (presets must already have been expanded).
@@ -90,6 +133,6 @@ pub fn of_external(server: &str, definition: &Value) -> Result<String, Unreadabl
         _ => return Err(unreadable("ambiguous external transport")),
     };
     hash(json!({"kind":"external", "transport":transport, "command":command,
-        "url":url, "args":args(definition)?, "env_keys":env_keys(definition)?,
+        "url":url, "args":args(definition)?, "env":env(definition)?,
         "cwd":optional_string(definition, "cwd")?}))
 }

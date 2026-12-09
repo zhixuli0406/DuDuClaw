@@ -151,12 +151,12 @@ fn migration_failure_leaves_no_db_and_no_marker() {
     assert!(!database_present(home.path()).unwrap());
     assert!(!initialized(home.path()).unwrap());
 
-    // The DB commits, but the config writer cannot navigate a scalar section.
+    // An invalid initialization section fails closed before importing.
     let home = v187_home();
     std::fs::write(home.path().join("config.toml"), "company_tools = 'invalid table'\n").unwrap();
     assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::MigrationFailed);
     assert!(!database_present(home.path()).unwrap());
-    assert!(!initialized(home.path()).unwrap());
+    assert!(initialized(home.path()).is_err());
 }
 
 #[test]
@@ -293,4 +293,21 @@ fn rebuild_requires_admin_confirmation_and_preserves_corrupt_database() {
     assert!(audit.contains("company_tool_rebuilt"));
     // A second confirmed request must not reset a healthy registry.
     assert!(rebuild(home.path(), &admin, true).is_err());
+}
+
+
+#[test]
+fn missing_db_with_removed_false_or_wrong_marker_never_reimports() {
+    for replacement in ["", "[company_tools]\nregistry_initialized=false\n",
+        "[company_tools]\nregistry_initialized='true'\n"] {
+        let home = v187_home();
+        assert_eq!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+        remove_failed_import(home.path()).unwrap();
+        std::fs::write(home.path().join("config.toml"), replacement).unwrap();
+        for _ in 0..2 {
+            assert_ne!(initialize_on_boot(home.path()).registry_state, RegistryState::Ok);
+            assert!(!database_present(home.path()).unwrap());
+            assert!(company_tools::authority::initialized(home.path()).unwrap());
+        }
+    }
 }

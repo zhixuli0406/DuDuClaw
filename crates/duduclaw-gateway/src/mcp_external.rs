@@ -127,6 +127,9 @@ pub struct ExternalMcpServer {
     pub headers: Vec<(String, String)>,
     /// Per-server tool visibility filter.
     pub filter: ToolFilter,
+    pub cwd: Option<std::path::PathBuf>,
+    /// Declared credential identities, captured before env/secret/OAuth resolution.
+    pub(crate) registration_definition: serde_json::Value,
     /// Host-only live authority; never parsed from server output or config.
     pub(crate) google_guard: Option<crate::google_identity::mcp_mount::GoogleMountGuard>,
     pub(crate) google_closed:
@@ -530,6 +533,7 @@ pub fn parse_external_servers(sections: &AgentTomlSections) -> Vec<ExternalMcpSe
         // Bearer credential: env:// resolves now; secret:// and oauth://google
         // stay verbatim for the async pass; anything else is a literal. An
         // explicit `bearer_token` overrides the preset's default.
+        let bearer_identity = entry.bearer_token.clone().or_else(|| preset_bearer.clone());
         let bearer_token = match entry.bearer_token.as_deref() {
             None => preset_bearer,
             Some(raw) if raw.starts_with("secret://") || raw == OAUTH_GOOGLE_REF => {
@@ -561,6 +565,16 @@ pub fn parse_external_servers(sections: &AgentTomlSections) -> Vec<ExternalMcpSe
         };
         let filter = ToolFilter { allowed, denied };
 
+        let mut registration_definition = serde_json::json!({
+            "env": entry.env.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+            "headers": entry.headers.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+        });
+        if let Some(bearer) = bearer_identity { registration_definition["bearer_token"] = serde_json::json!(bearer); }
+        if let Some(cwd) = &entry.cwd { registration_definition["cwd"] = serde_json::json!(cwd); }
+        let cwd = match duduclaw_core::company_tools::fingerprint::canonical_cwd(&registration_definition) {
+            Ok(cwd) => cwd,
+            Err(_) => continue,
+        };
         out.push(ExternalMcpServer {
             name,
             command,
@@ -573,6 +587,8 @@ pub fn parse_external_servers(sections: &AgentTomlSections) -> Vec<ExternalMcpSe
             google_guard: None,
             google_closed: None,
             source_ordinal,
+            cwd,
+            registration_definition,
         });
     }
     out
@@ -608,6 +624,26 @@ mod tests {
     //                 three-state and not a `Vec<String>`.
     //   a mixed array is FILTERED, not rejected: `["a", 1]` is a live config
     //                 that used to yield `["a"]`, and still must.
+
+    #[test]
+    fn external_fingerprint_retains_secret_identity_after_resolution() {
+        let mut servers = parse(
+            "[[mcp.external]]\nname='example'\nurl='https://example.test/mcp'\n\
+             bearer_token='secret://vault/token'\nheaders={X-Tenant='one',X-Key='secret://vault/key'}\n\
+             env={TOKEN='secret://vault/env'}\nallowed_tools=['read']\n"
+        );
+        let mut server = servers.remove(0);
+        let before = crate::company_tools_gate::external_fingerprint(&server).unwrap();
+        server.bearer_token = Some("rotated-secret".into());
+        server.env[0].1 = "rotated-env-secret".into();
+        server.headers.iter_mut().find(|(key, _)| key == "X-Key").unwrap().1 = "rotated-header-secret".into();
+        assert_eq!(crate::company_tools_gate::external_fingerprint(&server).unwrap(), before);
+        server.filter.allowed.clear();
+        assert_ne!(crate::company_tools_gate::external_fingerprint(&server).unwrap(), before);
+        server.filter.allowed.push("read".into());
+        server.headers.iter_mut().find(|(key, _)| key == "X-Tenant").unwrap().1 = "two".into();
+        assert_ne!(crate::company_tools_gate::external_fingerprint(&server).unwrap(), before);
+    }
 
     #[test]
     fn default_direction_absent_or_malformed_mounts_nothing() {

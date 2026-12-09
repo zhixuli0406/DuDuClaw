@@ -296,10 +296,21 @@ impl ThirdPartyGate {
         gate
     }
 
-    pub(crate) fn registered_for_spawn(&self) -> bool {
+    pub fn registered_for_spawn(&self) -> bool {
         let state = self.company_view();
         crate::company_tools_gate::audit_drop(&self.home, &self.agent_id, &self.server, state);
         state.denial_reason().is_none()
+    }
+
+    pub fn transport_lease(&self) -> Result<duduclaw_core::company_tools::authority::RegistryLease, String> {
+        let registry = duduclaw_core::company_tools::CompanyTools::load(&self.home).map_err(|e| e.to_string())?;
+        let fingerprint = match &self.company_binding {
+            CompanyBinding::Mcp(Some(fp)) | CompanyBinding::External { fingerprint: Some(fp), .. } => fp,
+            _ => return Err("company fingerprint unavailable".into()),
+        };
+        let lease = registry.lease_for_source(&self.server, &self.agent_id, fingerprint).map_err(|e| e.to_string())?;
+        if !self.registered_for_spawn() { return Err("company registry refused transport".into()); }
+        Ok(lease)
     }
 
     /// Bind proxy argv to the approved definition, not merely its server label.
@@ -313,9 +324,40 @@ impl ThirdPartyGate {
         let exe = duduclaw_core::resolve_duduclaw_bin();
         // Bridge raw env is deliberately discarded by the host rewrite.
         if duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(command, args, &exe) { return true; }
-        let actual = json!({"command":command, "args":args, "env":declared_env});
+        let mut actual = json!({"command":command, "args":args, "env":declared_env});
+        if let Some(cwd) = def.get("cwd") { actual["cwd"] = cwd.clone(); }
         let actual = crate::company_tools_gate::mcp_fingerprint(&self.home, &self.agent_id, &self.server, &actual, &exe);
         matches!(&self.company_binding, CompanyBinding::Mcp(Some(bound)) if actual.as_ref() == Some(bound))
+    }
+
+    /// Last admission and cwd selection must run while holding a registry lease.
+    pub fn upstream_cwd(&self, command: &str, args: &[String], declared_env: &Value)
+        -> Result<Option<std::path::PathBuf>, String>
+    {
+        if !self.matches_upstream(command, args, declared_env) {
+            return Err("MCP upstream refused by company registry".into());
+        }
+        let mut def = crate::company_tools_gate::current_mcp_definition(&self.home, &self.agent_id, &self.server)
+            .ok_or_else(|| "MCP definition unavailable".to_string())?;
+        if def.get("command").and_then(Value::as_str) != Some(command)
+            || def.get("args").cloned().unwrap_or_else(|| json!([])) != json!(args)
+            || (!duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(
+                command, args, &duduclaw_core::resolve_duduclaw_bin())
+                && def.get("env").cloned().unwrap_or_else(|| json!({})) != *declared_env) {
+            return Err("MCP definition changed before spawn".into());
+        }
+        let exe = duduclaw_core::resolve_duduclaw_bin();
+        let cwd = if duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(command, args, &exe) {
+            duduclaw_core::company_tools::fingerprint::canonical_cwd(&def)
+        } else { duduclaw_core::company_tools::fingerprint::spawn_cwd(&def) }.map_err(|e| e.to_string())?;
+        // Bind the exact canonical path returned to the caller, not a later
+        // resolution of a symlink in the registered spelling.
+        if let Some(cwd) = &cwd { def["cwd"] = json!(cwd); }
+        let fp = crate::company_tools_gate::mcp_fingerprint(&self.home, &self.agent_id, &self.server,
+            &def, &duduclaw_core::resolve_duduclaw_bin());
+        if crate::company_tools_gate::view(&self.home, &self.agent_id, &self.server, fp.as_deref())
+            .denial_reason().is_some() { return Err("MCP definition changed before spawn".into()); }
+        Ok(cwd)
     }
 
     fn annotations_of(&self, tool: &str) -> ToolAnnotations {

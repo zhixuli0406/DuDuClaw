@@ -159,6 +159,7 @@ impl Bridge {
     }
 
     async fn post(&self, auth: &UpstreamAuth, body: &str, permit: Option<&crate::third_party_tools::DispatchPermit>) -> Result<reqwest::Response, String> {
+        let _registry_lease = self.gate.transport_lease()?;
         let target = {
             let session = self.session.lock().await;
             match (&session.legacy_endpoint, &session.legacy_source) {
@@ -339,6 +340,7 @@ impl Bridge {
         list_id: Option<&Value>,
         permit: Option<&crate::third_party_tools::DispatchPermit>,
     ) -> Result<(), String> {
+        let registry_lease = self.gate.transport_lease()?;
         let mut auth = self.auth(false).await.map_err(|e| e.to_string())?;
         let mut resp = self.post(&auth, body, permit).await?;
         if resp.status().as_u16() == 401 {
@@ -352,6 +354,7 @@ impl Bridge {
                 ));
             }
         }
+        drop(registry_lease);
         let status = resp.status();
         if status.as_u16() == 404 {
             let had_session = self.session.lock().await.session_id.take().is_some();
@@ -550,6 +553,8 @@ impl Bridge {
     async fn open_get_stream(&self, last_event_id: Option<&str>) -> Result<reqwest::Response, GetStreamError> {
         let mut forced = false;
         let resp = loop {
+            let _registry_lease = self.gate.transport_lease()
+                .map_err(|_| GetStreamError::Fatal("company registry refused transport"))?;
             let auth = self
                 .auth(forced)
                 .await
@@ -601,6 +606,7 @@ impl Bridge {
     }
 
     async fn close_session(&self) {
+        let Ok(_registry_lease) = self.gate.transport_lease() else { return };
         let sid = self.session.lock().await.session_id.clone();
         let Some(sid) = sid else { return };
         let Ok(auth) = self.auth(false).await else { return };

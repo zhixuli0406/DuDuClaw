@@ -2,6 +2,7 @@
 //! Load for each gate decision; errors and malformed rows confer no authority.
 //! Only the gateway may call the writer API in [`store`].
 
+pub mod authority;
 pub mod fingerprint;
 pub mod store;
 
@@ -194,6 +195,18 @@ fn read_source(conn: &Connection, server: &str) -> Result<Option<ToolSource>, Un
 pub struct CompanyTools { home: PathBuf }
 
 impl CompanyTools {
+    /// Final admission. Keep the returned lease until transport creation and
+    /// initial credential/initialize delivery finish; writers use its exclusive side.
+    pub fn lease_for_source(&self, server: &str, agent: &str, fingerprint: &str)
+        -> Result<authority::RegistryLease, Unreadable>
+    {
+        let lease = authority::transport_lease(&self.home)?;
+        if let Some(reason) = self.source_view(server, agent, Some(fingerprint)).denial_reason() {
+            return Err(unreadable(reason));
+        }
+        Ok(lease)
+    }
+
     /// State, assignment and optional definition approval in one transaction.
     /// Spawn/transport callers must supply the actual upstream fingerprint.
     pub fn source_view(&self, server: &str, agent: &str, fingerprint: Option<&str>) -> CompanySourceView {

@@ -65,6 +65,7 @@ pub fn write<T>(home: &Path, write: impl FnOnce(&mut RegistryWriter<'_>) -> Resu
 fn transaction<T>(home: &Path, access: Access,
     write: impl FnOnce(&mut RegistryWriter<'_>) -> Result<T, Unreadable>) -> Result<T, Unreadable>
 {
+    let _lease = super::authority::write_lease(home)?;
     // Secure open first: on Windows this also creates and pins secure-db with
     // the same protected, inheritable DACL used by the approval ledger.
     let mut conn = open(home, access)?;
@@ -79,6 +80,7 @@ fn transaction<T>(home: &Path, access: Access,
             if access == Access::Create { company_tools_v1_init(&tx)?; }
             else { check_schema(&tx)?; }
             let result = write(&mut RegistryWriter { tx: &tx })?;
+            super::authority::record_initialized(home)?;
             tx.commit().map_err(unreadable)?;
             Ok(result)
         })();

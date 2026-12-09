@@ -175,12 +175,7 @@ fn database_present(home: &Path) -> Result<bool, String> {
 fn initialized(home: &Path) -> Result<bool, String> {
     let raw = config_commit::read_text_or_empty(&home.join("config.toml"))
         .map_err(|_| "無法讀取公司工具初始化設定。".to_string())?;
-    let table: toml::Table = raw.parse()
-        .map_err(|_| "公司工具初始化設定格式有誤。".to_string())?;
-    // Wrong-typed marker is not true, but a malformed/unreadable file is never
-    // treated as an old installation. The eventual commit validates the table.
-    Ok(config_commit::toml_at(&table, "company_tools.registry_initialized")
-        .and_then(toml::Value::as_bool) == Some(true))
+    company_tools::authority::config_initialized(home, &raw).map_err(|e| e.to_string())
 }
 
 fn locked<T>(home: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -201,10 +196,8 @@ pub fn initialize_on_boot(home: &Path) -> RegistryStatus {
             if CompanyTools::load(home).is_err() { return Ok(()); }
             // P1 owns schema validation/upgrades. No data is seeded here.
             store::initialize(home, |_| Ok(())).map_err(|_| "公司工具清單版本無法讀取。".to_string())?;
-            if !initialized(home)? {
-                config_commit::mark_company_tools_initialized(home)
-                    .map_err(|_| "無法儲存公司工具初始化標記。".to_string())?;
-            }
+            config_commit::mark_company_tools_initialized(home)
+                .map_err(|_| "無法儲存公司工具初始化標記。".to_string())?;
             return Ok(());
         }
         if initialized(home)? { return Ok(()); }
@@ -234,7 +227,12 @@ pub fn rebuild(home: &Path, ctx: &UserContext, confirmed: bool) -> Result<Migrat
         // Validate all input before moving the old registry out of the way.
         initialized(home)?;
         let import = collect(home)?;
-        preserve_unreadable(home)?;
+        // Serialize recovery/removal with any transport admission.
+        {
+            let _lease = company_tools::authority::rebuild_lease(home).map_err(|e| e.to_string())?;
+            company_tools::authority::record_rebuild(home).map_err(|e| e.to_string())?;
+            preserve_unreadable(home)?;
+        }
         publish_import(home, import, &ctx.user_id, true)
     });
     match &result {
@@ -278,6 +276,7 @@ fn database_files(home: &Path) -> Vec<PathBuf> {
 }
 
 fn remove_failed_import(home: &Path) -> Result<(), String> {
+    let _lease = company_tools::authority::rebuild_lease(home).map_err(|e| e.to_string())?;
     // All P1 connections/transactions have been dropped before this runs.
     for path in database_files(home) {
         match std::fs::remove_file(path) {

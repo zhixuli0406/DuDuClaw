@@ -608,15 +608,17 @@ impl McpClient {
         stderr: std::process::Stdio,
         clear_env: bool,
     ) -> Result<Self, McpError> {
-        Self::spawn_and_handshake_bound(command, args, envs, timeout, stderr, clear_env, None).await
+        Self::spawn_and_handshake_bound(command, args, envs, timeout, stderr, clear_env, None, None).await
     }
 
     async fn spawn_and_handshake_bound(
         command: &str, args: &[String], envs: &[(String, String)], timeout: Duration,
         stderr: std::process::Stdio, clear_env: bool,
         binding: Option<duduclaw_core::run_credential::SpawnBinding>,
+        cwd: Option<&std::path::Path>,
     ) -> Result<Self, McpError> {
         let mut cmd = stdio_command(command, args, envs, stderr, clear_env)?;
+        if let Some(cwd) = cwd { cmd.current_dir(cwd); }
         if binding.is_some() {
             cmd.env_remove(duduclaw_core::run_credential::ENV_IDENTITY_URL);
         }

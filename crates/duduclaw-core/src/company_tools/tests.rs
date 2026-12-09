@@ -61,11 +61,11 @@ fn corrupt_db_reads_unreadable() {
 }
 
 #[test]
-fn fingerprint_ignores_env_values_and_agent_arg() {
+fn fingerprint_changes_on_env_value_and_ignores_agent_arg() {
     let a = stdio("npx", json!(["-y", "package"]));
     let mut b = a.clone();
     b["env"] = json!({"OTHER":"rotated", "TOKEN":"different"});
-    assert_eq!(fp(&a), fp(&b));
+    assert_ne!(fp(&a), fp(&b));
     let mut c = a.clone();
     c["env"] = json!({"OTHER":"rotated", "TOKEN":"different", "NEW":"value"});
     assert_ne!(fp(&a), fp(&c));
@@ -90,7 +90,8 @@ fn fingerprint_changes_on_command_or_args() {
     assert_ne!(fp(&a), fp(&stdio("npx", json!(["-y", "changed"]))));
     assert_ne!(fp(&a), fp(&stdio("npx", json!(["package", "-y"]))));
     let mut cwd = a.clone();
-    cwd["cwd"] = json!("/other/directory");
+    let directory = tempfile::tempdir().unwrap();
+    cwd["cwd"] = json!(directory.path());
     assert_ne!(fp(&a), fp(&cwd));
     let mut invalid = a.clone();
     invalid["args"] = json!(["-y", 42]);
@@ -289,4 +290,100 @@ fn company_gate_checks_assignment_and_fingerprint_without_caching() {
     assert_eq!(registry.source_view("example", "employee", Some(&fingerprint)), CompanySourceView::Disabled);
     std::fs::remove_file(database_path(home.path())).unwrap();
     assert_eq!(registry.source_view("example", "employee", Some(&fingerprint)), CompanySourceView::Unreadable);
+}
+
+
+#[test]
+fn fingerprint_changes_on_env_value() {
+    for key in ["BASE_URL", "PATH", "NODE_OPTIONS", "LD_PRELOAD", "API_TOKEN"] {
+        let mut def = stdio("node", json!(["server.js"]));
+        def["env"] = json!({key:"first"});
+        let before = fp(&def);
+        def["env"][key] = json!("second");
+        assert_ne!(before, fp(&def), "{key}");
+    }
+    let mut def = stdio("node", json!([]));
+    def["env"] = json!({"TOKEN":"secret://vault/one","KEY":"env://API_KEY"});
+    let before = fp(&def);
+    // Fingerprints consume references, with no environment/backend lookup.
+    assert_eq!(before, fp(&def));
+    def["env"]["TOKEN"] = json!("secret://vault/two");
+    assert_ne!(before, fp(&def));
+    def["env"]["KEY"] = json!("env://OTHER_KEY");
+    assert_ne!(before, fp(&def));
+}
+
+#[test]
+fn external_filter_loosening_changes_fingerprint() {
+    let fingerprint = |def: &serde_json::Value| fingerprint::of_external("example", def).unwrap();
+    let def = json!({"url":"https://example.test/mcp", "allowed_tools":["read","list"],
+        "denied_tools":["delete"], "headers":{"X-Tenant":"one"}, "bearer_token":"env://TOKEN"});
+    let before = fingerprint(&def);
+    for key in ["allowed_tools", "denied_tools", "headers", "bearer_token"] {
+        let mut changed = def.clone();
+        changed.as_object_mut().unwrap().remove(key);
+        assert_ne!(before, fingerprint(&changed), "{key}");
+    }
+    let mut reordered = def.clone();
+    reordered["allowed_tools"] = json!(["list","read","list"]);
+    reordered["headers"] = json!({"x-tenant":"one"});
+    assert_eq!(before, fingerprint(&reordered));
+    reordered["headers"] = json!({"x-tenant":"two"});
+    assert_ne!(before, fingerprint(&reordered));
+    let mut invalid = def;
+    invalid["allowed_tools"] = json!("read");
+    assert!(fingerprint::of_external("example", &invalid).is_err());
+}
+
+#[test]
+fn relative_command_without_pinned_cwd_refused() {
+    for (command, arguments) in [("./server", json!([])), ("node", json!(["server.js"])),
+        ("/usr/bin/node", json!(["server.js"])), ("/usr/bin/python3", json!(["-m","server"]))] {
+        let mut def = json!({"command":command,"args":arguments});
+        assert!(fingerprint::spawn_cwd(&def).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        def["cwd"] = json!(dir.path());
+        assert_eq!(fingerprint::spawn_cwd(&def).unwrap(), Some(dir.path().canonicalize().unwrap()));
+        def["cwd"] = json!(".");
+        assert!(fingerprint::spawn_cwd(&def).is_err());
+    }
+}
+
+#[test]
+fn marker_cannot_be_downgraded_by_any_writer() {
+    let home = tempfile::tempdir().unwrap();
+    let before = "[company_tools]\nregistry_initialized = true\n";
+    authority::guard_config_write(home.path(), "", before).unwrap();
+    for after in ["", "[company_tools]\nregistry_initialized=false\n",
+        "[company_tools]\nregistry_initialized='true'\n", "company_tools = 1\n"] {
+        assert!(authority::guard_config_write(home.path(), before, after).is_err());
+        // The protected tombstone still denies even after config.toml is lost.
+        assert!(authority::guard_config_write(home.path(), "", after).is_err());
+    }
+    assert!(authority::config_initialized(home.path(), "").unwrap());
+    assert!(authority::guard_config_write(home.path(), before, before).is_ok());
+    assert!(crate::authority_coordinator::is_authority_namespace(".company-tools-authority"));
+    assert!(crate::authority_coordinator::is_authority_namespace(".COMPANY-TOOLS-AUTHORITY. "));
+}
+
+#[test]
+fn revocation_between_check_and_spawn_aborts() {
+    let home = tempfile::tempdir().unwrap();
+    let fingerprint = fp(&stdio("node", json!([])));
+    seed(home.path(), &fingerprint);
+    let registry = CompanyTools::load(home.path()).unwrap();
+    assert!(registry.source_view("example", "employee", Some(&fingerprint)).denial_reason().is_none());
+    store::write(home.path(), |w| w.unassign("example", "employee")).unwrap();
+    assert!(registry.lease_for_source("example", "employee", &fingerprint).is_err());
+
+}
+
+#[test]
+fn transport_lease_excludes_revocation_until_credentials_are_delivered() {
+    let home = tempfile::tempdir().unwrap();
+    seed(home.path(), &fp(&stdio("node", json!([]))));
+    let lease = authority::transport_lease(home.path()).unwrap();
+    assert!(store::write(home.path(), |w| w.unassign("example", "employee")).is_err());
+    drop(lease);
+    store::write(home.path(), |w| w.unassign("example", "employee")).unwrap();
 }

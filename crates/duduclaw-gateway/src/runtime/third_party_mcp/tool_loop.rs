@@ -141,6 +141,8 @@ mod tests {
             google_guard: None,
             google_closed: None,
             source_ordinal: 0,
+            cwd: None,
+            registration_definition: serde_json::json!({}),
         }
     }
 

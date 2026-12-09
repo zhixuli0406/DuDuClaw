@@ -38,7 +38,27 @@ pub(crate) fn current_mcp_fingerprint(home: &Path, agent: &str, server: &str) ->
 }
 
 pub(crate) fn external_fingerprint(ext: &crate::mcp_external::ExternalMcpServer) -> Option<String> {
-    let mut def = json!({"args":ext.args, "env":ext.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<String, Value>>()});
+    let mut def = ext.registration_definition.clone();
+    // Only references retain their pre-resolution identity. Literal values and
+    // the final key set always come from the transport that will take effect.
+    let identity = |declared: Option<&Value>, actual: &str| -> String {
+        declared.and_then(Value::as_str).filter(|value|
+            value.split_once("://").is_some_and(|(scheme, _)| matches!(scheme, "secret" | "env" | "oauth")))
+            .unwrap_or(actual).to_owned()
+    };
+    for (field, actual) in [("env", &ext.env), ("headers", &ext.headers)] {
+        let values: serde_json::Map<String, Value> = actual.iter().map(|(key, value)| {
+            (key.clone(), json!(identity(def.get(field).and_then(|map| map.get(key)), value)))
+        }).collect();
+        def[field] = json!(values);
+    }
+    if let Some(bearer) = &ext.bearer_token {
+        def["bearer_token"] = json!(identity(def.get("bearer_token"), bearer));
+    } else { def.as_object_mut()?.remove("bearer_token"); }
+    def["args"] = json!(ext.args);
+    def["allowed_tools"] = json!(ext.filter.allowed);
+    def["denied_tools"] = json!(ext.filter.denied);
+    if let Some(cwd) = &ext.cwd { def["cwd"] = json!(cwd); }
     if let Some(url) = &ext.url { def["url"] = json!(url); }
     else { def["command"] = json!(ext.command); }
     fingerprint::of_external(&ext.name, &def).ok()

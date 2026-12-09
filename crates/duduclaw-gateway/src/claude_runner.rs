@@ -2292,6 +2292,14 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
     let mut external_boundaries = Vec::new();
     let mut credential_observers = Vec::new();
     for ext in externals {
+        // Hold through credential delivery AND initialize/handshake. Host-built
+        // Google mounts retain their independent live authority.
+        let registry_lease = if ext.google_guard.is_none() && ext.google_closed.is_none() {
+            match duduclaw_core::company_tools::authority::transport_lease(&home_dir) {
+                Ok(lease) => Some(lease),
+                Err(_) => continue,
+            }
+        } else { None };
         let Some(boundary) = crate::egress_registry::RegistryBoundary::for_external(&home_dir, agent_id, &ext) else {
             continue;
         };
@@ -2304,6 +2312,11 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
         // Transport per entry: `url` ⇒ remote Streamable HTTP (Google
         // Workspace official MCP, DocuSeal self-hosted /mcp, …); otherwise
         // spawn the stdio child as before.
+        if ext.url.is_none() {
+            let mut definition = serde_json::json!({"command":ext.command,"args":ext.args});
+            if let Some(cwd) = &ext.cwd { definition["cwd"] = serde_json::json!(cwd); }
+            if duduclaw_core::company_tools::fingerprint::spawn_cwd(&definition).is_err() { continue; }
+        }
         let connected = match &ext.url {
             Some(url) => {
                 duduclaw_llm::McpClient::connect_http(
@@ -2314,16 +2327,17 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
                 .await
             }
             None => {
-                duduclaw_llm::McpClient::connect_with_lease(
+                duduclaw_llm::McpClient::connect_with_lease_in(
                     &ext.command,
                     &ext.args,
                     &ext.env,
                     duduclaw_llm::DEFAULT_MCP_TIMEOUT,
-                    Box::new(run_identity.issue()?), true,
+                    Box::new(run_identity.issue()?), true, ext.cwd.as_deref(),
                 )
                 .await
             }
         };
+        drop(registry_lease);
         match connected {
             Ok(c) => {
                 info!(server = %ext.name, "external MCP server mounted");
