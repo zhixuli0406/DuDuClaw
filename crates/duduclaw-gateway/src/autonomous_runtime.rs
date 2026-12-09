@@ -586,7 +586,7 @@ mod tests {
         let model_home = home.path().to_path_buf();
         let model = tokio::spawn(async move {
             scope(&model_home, "alice", &[], async {
-                let admission = duduclaw_core::autonomy_handoff::admit().await.unwrap();
+                let admission = duduclaw_core::autonomy_handoff::admit_autonomy().await.unwrap();
                 admission.handed_off();
                 sent_tx.send(()).unwrap();
                 // Simulate a slow response while the request is already sent.
@@ -622,7 +622,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         employee(home.path(), "alice");
         scope(home.path(), "alice", &[], async {
-            let admission = duduclaw_core::autonomy_handoff::admit().await.unwrap();
+            let admission = duduclaw_core::autonomy_handoff::admit_autonomy().await.unwrap();
             let pause_home = home.path().to_path_buf();
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let mut pause = tokio::task::spawn_blocking(move || {
@@ -643,7 +643,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+            assert!(duduclaw_core::autonomy_handoff::admit_autonomy().await.is_err());
             assert!(was_handed_off() && was_denied());
         })
         .await;
@@ -656,12 +656,12 @@ mod tests {
         employee(home.path(), "bob");
         scope(home.path(), "alice", &[], async {
             scope(home.path(), "bob", &[], async {
-                duduclaw_core::autonomy_handoff::admit()
+                duduclaw_core::autonomy_handoff::admit_autonomy()
                     .await
                     .unwrap()
                     .handed_off();
                 autonomy_gate::set_pause(home.path(), Some("alice"), "pause", "operator").unwrap();
-                assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+                assert!(duduclaw_core::autonomy_handoff::admit_autonomy().await.is_err());
             })
             .await;
             assert!(was_handed_off() && was_denied());
@@ -682,13 +682,13 @@ mod tests {
                 async move {
                     // No gateway task-local is inherited by the detached task.
                     assert!(CONTEXT.try_with(|_| ()).is_err());
-                    duduclaw_core::autonomy_handoff::admit()
+                    duduclaw_core::autonomy_handoff::admit_autonomy()
                         .await
                         .unwrap()
                         .handed_off();
                     autonomy_gate::set_pause(&pause_home, Some("alice"), "pause", "operator")
                         .unwrap();
-                    assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+                    assert!(duduclaw_core::autonomy_handoff::admit_autonomy().await.is_err());
                 },
             ))
             .await
@@ -703,12 +703,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         employee(home.path(), "alice");
         scope(home.path(), "alice", &[], async {
-            let mut admission = duduclaw_core::autonomy_handoff::admit().await.unwrap();
+            let mut admission = duduclaw_core::autonomy_handoff::admit_autonomy().await.unwrap();
             admission.request_started();
             // Cancelling while waiting for headers cannot prove non-delivery.
             drop(admission);
             autonomy_gate::set_pause(home.path(), None, "pause", "operator").unwrap();
-            assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+            assert!(duduclaw_core::autonomy_handoff::admit_autonomy().await.is_err());
             assert!(was_handed_off() && was_denied());
         })
         .await;
@@ -724,7 +724,7 @@ mod tests {
             let worker_home = home.path().to_path_buf();
             tokio::spawn(duduclaw_core::autonomy_handoff::restore(hooks, async move {
                 autonomy_gate::set_pause(&worker_home, Some("alice"), "original pause", "operator").unwrap();
-                assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+                assert!(duduclaw_core::autonomy_handoff::admit_autonomy().await.is_err());
                 autonomy_gate::resume(&worker_home, Some("alice")).unwrap();
             })).await.unwrap();
         })).await;

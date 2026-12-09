@@ -203,8 +203,23 @@ pub struct TierPermit {
 
 impl TierPermit {
     pub(crate) fn scope<F: std::future::Future>(self, future: F) -> impl std::future::Future<Output = F::Output> {
-        duduclaw_core::model_handoff::scope(std::sync::Arc::new(move ||
-            self.revalidate().map_err(TierRefusal::into_error)), future)
+        // Only a successful require() with no employee ancestry is host work.
+        // A utility label alone never grants a HostCallPermit.
+        let host = self.agent_id.is_none() && self.parents.is_empty();
+        let check: std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
+            std::sync::Arc::new(move || self.revalidate().map_err(TierRefusal::into_error));
+        let future = Box::pin(future);
+        async move {
+            if host {
+                // SAFETY: require() resolved the identity and all initiating owners.
+                let permit = unsafe { duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(check) };
+                permit.scope(future).await
+            } else {
+                // SAFETY: this closure owns the exact selected TierPermit.
+                let permit = unsafe { duduclaw_core::model_handoff::Check::from_tier_permit(check) };
+                duduclaw_core::model_handoff::scope(permit, future).await
+            }
+        }
     }
 
     pub(crate) fn retain(&mut self, permit: TierPermit) { self.parents.push(permit); }

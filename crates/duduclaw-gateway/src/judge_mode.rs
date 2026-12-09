@@ -1113,7 +1113,7 @@ impl ExternalAcceptanceJudge {
         let _run_identity = crate::run_identity::issue(&home, "system", "external-judge", self.config.timeout_secs)?;
         _run_identity.apply(&mut cmd);
 
-        let admission = duduclaw_core::autonomy_handoff::admit().await?;
+        let admission = duduclaw_core::autonomy_handoff::admit_autonomy().await?;
         let mut child = duduclaw_core::execution_gate::spawn_bound(&mut cmd,
             duduclaw_core::execution_gate::ExecutionClass::Judge, Some(_run_identity.spawn_binding())).await
             .map_err(|e| format!("spawn external judge `{}` failed: {e}", self.program()))?;

@@ -440,7 +440,8 @@ fn model_tier_gate_parity() {
         let code = production_tokens(&std::fs::read_to_string(root.join(file)).unwrap());
         let items = functions(&code);
         let (_, body) = items.iter().find(|(name, _)| name == function).expect("transport boundary exists");
-        assert!(sequence(body, &["model_handoff", ":", ":", "revalidate", "("]),
+        let check = if file.contains("duduclaw-execution") { "revalidate_inherited_model" } else { "revalidate" };
+        assert!(sequence(body, &["model_handoff", ":", ":", check, "("]),
             "missing final transport revalidation: {file}::{function}");
     }
 }
@@ -465,4 +466,38 @@ async fn provider_guard_retains_tier_permit_after_scope_exits() {
     assert!(guard.revalidate_model().is_ok());
     f.db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::User, "member").unwrap();
     assert!(guard.revalidate_model().is_err());
+}
+
+#[tokio::test]
+async fn detached_transport_without_capture_restore_is_refused() {
+    let f = Fixture::new();
+    let permit = require(f.path(), Some("worker"), "cheap", TierSite::Primary).unwrap();
+    permit.scope(async {
+        assert!(duduclaw_core::autonomy_handoff::admit().await.is_ok());
+        tokio::spawn(async {
+            assert_eq!(duduclaw_core::model_handoff::revalidate().unwrap_err(), "model_call_scope_missing");
+            assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+        }).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn explicit_host_permit_allows_utility_but_does_not_replace_employee_authority() {
+    let f = Fixture::new();
+    assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+    let host = require(f.path(), None, "cheap", TierSite::Utility).unwrap();
+    host.clone().scope(async {
+        assert!(duduclaw_core::autonomy_handoff::admit().await.is_ok());
+        let captured = duduclaw_core::autonomy_handoff::capture();
+        assert!(tokio::spawn(duduclaw_core::autonomy_handoff::restore(captured, async {
+            duduclaw_core::autonomy_handoff::admit().await.is_ok()
+        })).await.unwrap());
+    }).await;
+    let employee = require(f.path(), Some("worker"), "cheap", TierSite::Primary).unwrap();
+    employee.scope(async {
+        f.db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::User, "member").unwrap();
+        host.scope(async {
+            assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+        }).await;
+    }).await;
 }

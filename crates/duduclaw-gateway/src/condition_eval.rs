@@ -314,7 +314,7 @@ async fn run_sandboxed(
     }
 
     duduclaw_core::ns_guard::guard_command(&mut cmd);
-    let admission = duduclaw_core::autonomy_handoff::admit().await?;
+    let admission = duduclaw_core::autonomy_handoff::admit_autonomy().await?;
     let child = duduclaw_core::execution_gate::spawn(&mut cmd, duduclaw_core::execution_gate::ExecutionClass::Scheduled).await.map_err(|e| format!("spawn {program}: {e}"))?;
     admission.handed_off();
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
