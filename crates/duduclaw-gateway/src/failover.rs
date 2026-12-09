@@ -334,7 +334,8 @@ impl FailoverManager {
         };
         if !fb_available {failure.push(Fallback,*fb,None,Outcome::Cooldown);return Err(failure);}
         let Some(runtime)=registry.get(fb) else {failure.push(Fallback,*fb,None,Outcome::NotRegistered);return Err(failure);};
-        let Some((fb_model,mut model_source))=resolve_fallback_model(fb,&context.model,model_fallbacks) else {
+        let discovered = crate::runtime_models::load_cache(&context.home_dir).await;
+        let Some((fb_model,mut model_source))=resolve_fallback_model(fb,&context.model,model_fallbacks, discovered.as_ref()) else {
             self.record_failure(fb).await;
             failure.push(Fallback,*fb,None,Outcome::NoCompatibleModel);return Err(failure);
         };
@@ -345,20 +346,16 @@ impl FailoverManager {
                 let single = crate::runtime_dispatch::chat_fallback_model(dir);
                 if let Some(single) = single {
                     let candidate = vec![single];
-                    if resolve_fallback_model(fb, "", &candidate)
+                    if resolve_fallback_model(fb, "", &candidate, None)
                         .is_some_and(|(model, source)| source == "agent_fallbacks" && model == fb_model) {
                         model_source = "agent_fallback_model";
                     }
                 }
             }
         }
-        // F5: a `catalog_default` model is one DuDuClaw substituted, attributed
+        // F5: catalog and discovered defaults are DuDuClaw substitutions, attributed
         // to the fallback runtime's vendor; any other source keeps the v1.83.0 rule.
-        let fb_model_policy=if model_source=="catalog_default" {
-            crate::product_policy::require_substituted_catalog_model(policy,*fb,&fb_model)
-        } else {
-            crate::product_policy::require_model(policy,&fb_model)
-        };
+        let fb_model_policy = require_fallback_model(policy, *fb, &fb_model, model_source);
         if let Err(error)=fb_model_policy {
             failure.push(Fallback,*fb,Some(&fb_model),Outcome::PolicyRefused(error));return Err(failure);
         }
@@ -439,6 +436,19 @@ impl FailoverManager {
     }
 }
 
+fn require_fallback_model(
+    policy: crate::product_policy::ProductProfile,
+    runtime: RuntimeType,
+    model: &str,
+    source: &str,
+) -> Result<(), String> {
+    if matches!(source, "catalog_default" | "discovered_default") {
+        crate::product_policy::require_substituted_catalog_model(policy, runtime, model)
+    } else {
+        crate::product_policy::require_model(policy, model)
+    }
+}
+
 /// Pick the model to hand a **fallback** runtime, in four ordered branches.
 ///
 /// Returns `(model_id, source_tag)`, or `None` when no model can honestly be
@@ -463,9 +473,9 @@ impl FailoverManager {
 ///    A target with no declared family (`openai_compat`, multi-vendor
 ///    shells) keeps the lenient `model_matches_provider` rule, because it
 ///    legitimately proxies arbitrary model ids.
-/// 3. **Catalog default** — the first entry of the runtime's
-///    [`RuntimeSpec::fallback_models`], i.e. the same static list the dashboard
-///    offers when live model discovery fails.
+/// 3. **Discovered default** — the cached runtime model with the lowest
+///    priority (cache order breaks ties; missing priorities sort last).
+///    Without a discovered candidate, use the first static catalog entry.
 /// 4. Otherwise `None`.
 ///
 /// [`RuntimeSpec::fallback_models`]: duduclaw_core::runtime_catalog::RuntimeSpec::fallback_models
@@ -474,6 +484,7 @@ fn resolve_fallback_model(
     to: &RuntimeType,
     current_model: &str,
     model_fallbacks: &[String],
+    discovered: Option<&crate::runtime_models::RuntimeModelsCache>,
 ) -> Option<(String, &'static str)> {
     // (1) the agent's own cross-provider chain
     for raw in model_fallbacks {
@@ -497,7 +508,18 @@ fn resolve_fallback_model(
         return Some((current.to_string(), "context_model"));
     }
 
-    // (3) the catalog's own default for this runtime
+    // (3) prefer discovery priority, then the catalog's own default.
+    if let Some(models) = discovered.and_then(|cache| cache.providers.get(to.as_str())) {
+        if models.source != crate::runtime_models::DiscoverySource::Fallback {
+            if let Some(model) = models.models.iter()
+                .filter(|model| model.provider == to.as_str()
+                    && !model.id.trim().is_empty()
+                    && fallback_keeps_current_model(&model.id, *to))
+                .min_by_key(|model| model.priority.map(u64::from).unwrap_or(u64::MAX)) {
+                return Some((model.id.clone(), "discovered_default"));
+            }
+        }
+    }
     if let Some((id, _label)) = to.spec().fallback_models.first() {
         return Some(((*id).to_string(), "catalog_default"));
     }
@@ -939,6 +961,51 @@ mod tests {
     // `model_used = "gpt-5.4"` for a Claude call. These pin all four branches
     // of `resolve_fallback_model` plus the end-to-end substitution.
 
+    mod resolve {
+        use super::*;
+
+        fn discovered_codex_cache(source: crate::runtime_models::DiscoverySource) -> crate::runtime_models::RuntimeModelsCache {
+            serde_json::from_value(serde_json::json!({
+                "providers": { "codex": {
+                    "source": source, "fetched_at": "now", "models": [
+                        {"id": "gpt-later", "label": "Later", "provider": "codex", "priority": 9},
+                        {"id": "gpt-first", "label": "First", "provider": "codex", "priority": 1},
+                        {"id": "gpt-unranked", "label": "Unranked", "provider": "codex"}
+                    ]
+                }}, "fetched_at": "now"
+            })).unwrap()
+        }
+
+        #[test]
+        fn fallback_step3_prefers_discovered_priority() {
+            use crate::runtime_models::DiscoverySource;
+            for source in [DiscoverySource::CliCatalog, DiscoverySource::CliBundled] {
+                let cache = discovered_codex_cache(source);
+                assert_eq!(resolve_fallback_model(&RuntimeType::Codex, "opus", &[], Some(&cache)),
+                    Some(("gpt-first".into(), "discovered_default")));
+                assert_eq!(resolve_fallback_model(&RuntimeType::Codex, "gpt-current", &[], Some(&cache)),
+                    Some(("gpt-current".into(), "context_model")));
+                assert_eq!(resolve_fallback_model(&RuntimeType::Codex, "opus", &strings(&["gpt-explicit"]), Some(&cache)),
+                    Some(("gpt-explicit".into(), "agent_fallbacks")));
+            }
+            let cache = discovered_codex_cache(DiscoverySource::Fallback);
+            assert_eq!(resolve_fallback_model(&RuntimeType::Codex, "opus", &[], Some(&cache)),
+                Some((RuntimeType::Codex.spec().fallback_models[0].0.into(), "catalog_default")));
+            assert!(RuntimeType::Codex.spec().fallback_models.iter().any(|(id, _)| *id == "gpt-5.4"));
+        }
+
+        #[test]
+        fn discovered_default_passes_substituted_policy() {
+            use crate::product_policy::ProductProfile;
+            let model = RuntimeType::Codex.spec().fallback_models[0].0;
+            assert!(require_fallback_model(ProductProfile::Standard, RuntimeType::Codex, model, "discovered_default").is_ok());
+            assert!(require_fallback_model(ProductProfile::Restricted, RuntimeType::Codex, model, "discovered_default").is_err());
+            assert!(require_fallback_model(ProductProfile::Restricted, RuntimeType::Grok,
+                RuntimeType::Grok.spec().fallback_models[0].0, "discovered_default").is_ok());
+        }
+
+    }
+
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -953,7 +1020,7 @@ mod tests {
             "claude-haiku-4-5",
         ]);
         let (model, source) =
-            resolve_fallback_model(&RuntimeType::Claude, "gpt-5.4", &chain).expect("claude entry");
+            resolve_fallback_model(&RuntimeType::Claude, "gpt-5.4", &chain, None).expect("claude entry");
         // Qualified entries are unqualified with the Direct-API dialect.
         assert_eq!(model, "claude-sonnet-4-6");
         assert_eq!(source, "agent_fallbacks");
@@ -963,7 +1030,7 @@ mod tests {
     fn fallback_model_branch1_skips_entries_of_a_foreign_family() {
         // Only the Gemini model belongs to the Grok runtime.
         let chain = strings(&["claude-opus-4-6", "gpt-5.4", "grok-4.3"]);
-        let (model, source) = resolve_fallback_model(&RuntimeType::Grok, "gpt-5.4", &chain)
+        let (model, source) = resolve_fallback_model(&RuntimeType::Grok, "gpt-5.4", &chain, None)
             .expect("gemini entry");
         assert_eq!(model, "grok-4.3");
         assert_eq!(source, "agent_fallbacks");
@@ -975,7 +1042,7 @@ mod tests {
         // (e.g. a Claude agent whose PTY/CLI attempt failed over to the
         // openai-compat backend and back) — keep it verbatim.
         let (model, source) =
-            resolve_fallback_model(&RuntimeType::Claude, "claude-haiku-4-5", &[]).expect("kept");
+            resolve_fallback_model(&RuntimeType::Claude, "claude-haiku-4-5", &[], None).expect("kept");
         assert_eq!(model, "claude-haiku-4-5");
         assert_eq!(source, "context_model");
     }
@@ -986,7 +1053,7 @@ mod tests {
         // runtime. With no chain configured, the catalog's first Claude model
         // is substituted instead.
         let (model, source) =
-            resolve_fallback_model(&RuntimeType::Claude, "gpt-5.4", &[]).expect("catalog default");
+            resolve_fallback_model(&RuntimeType::Claude, "gpt-5.4", &[], None).expect("catalog default");
         assert_ne!(
             model, "gpt-5.4",
             "foreign model id leaked to the fallback runtime"
@@ -1005,8 +1072,8 @@ mod tests {
         // chain and no requested model there is nothing honest to send.
         // (This is the fail-closed guard — with a non-empty `current_model`,
         // Kiro's empty `model_prefixes` makes branch 2 accept it.)
-        assert!(resolve_fallback_model(&RuntimeType::Kiro, "", &[]).is_none());
-        assert!(resolve_fallback_model(&RuntimeType::Kiro, "   ", &[]).is_none());
+        assert!(resolve_fallback_model(&RuntimeType::Kiro, "", &[], None).is_none());
+        assert!(resolve_fallback_model(&RuntimeType::Kiro, "   ", &[], None).is_none());
     }
 
     #[test]
@@ -1014,7 +1081,7 @@ mod tests {
         // Counterpart to the above: openai_compat proxies arbitrary ids, so a
         // foreign-looking model is legitimately kept (branch 2), never refused.
         let (model, source) =
-            resolve_fallback_model(&RuntimeType::OpenAiCompat, "gpt-5.4", &[]).expect("kept");
+            resolve_fallback_model(&RuntimeType::OpenAiCompat, "gpt-5.4", &[], None).expect("kept");
         assert_eq!(model, "gpt-5.4");
         assert_eq!(source, "context_model");
     }
@@ -1025,22 +1092,22 @@ mod tests {
     fn fallback_model_claude_alias_is_never_handed_to_another_engine() {
         let grok_default = RuntimeType::Grok.spec().fallback_models[0].0;
         for alias in ["opus", "sonnet", "haiku", "fable", "Opus"] {
-            let (model, source) = resolve_fallback_model(&RuntimeType::Grok, alias, &[]).expect("grok default");
+            let (model, source) = resolve_fallback_model(&RuntimeType::Grok, alias, &[], None).expect("grok default");
             assert_eq!((model.as_str(), source), (grok_default, "catalog_default"), "{alias}");
-            let (model, source) = resolve_fallback_model(&RuntimeType::Codex, alias, &[]).expect("codex default");
+            let (model, source) = resolve_fallback_model(&RuntimeType::Codex, alias, &[], None).expect("codex default");
             assert_eq!((model.as_str(), source), (RuntimeType::Codex.spec().fallback_models[0].0, "catalog_default"));
             // Claude itself serves its CLI aliases.
-            let (model, source) = resolve_fallback_model(&RuntimeType::Claude, alias, &[]).expect("kept");
+            let (model, source) = resolve_fallback_model(&RuntimeType::Claude, alias, &[], None).expect("kept");
             assert_eq!((model.as_str(), source), (alias, "context_model"));
         }
         // An unknown-family name is not kept by a target that declares a family…
-        let (model, source) = resolve_fallback_model(&RuntimeType::Grok, "house-model-v1", &[]).unwrap();
+        let (model, source) = resolve_fallback_model(&RuntimeType::Grok, "house-model-v1", &[], None).unwrap();
         assert_eq!((model.as_str(), source), (grok_default, "catalog_default"));
         // …but a familyless target still proxies anything (branch 4 tests).
-        let (model, source) = resolve_fallback_model(&RuntimeType::OpenAiCompat, "house-model-v1", &[]).unwrap();
+        let (model, source) = resolve_fallback_model(&RuntimeType::OpenAiCompat, "house-model-v1", &[], None).unwrap();
         assert_eq!((model.as_str(), source), ("house-model-v1", "context_model"));
         // Unchanged: a Codex model on a Codex→Claude fallback.
-        let (model, source) = resolve_fallback_model(&RuntimeType::Claude, "gpt-5.4", &[]).unwrap();
+        let (model, source) = resolve_fallback_model(&RuntimeType::Claude, "gpt-5.4", &[], None).unwrap();
         assert_eq!((model.as_str(), source), (RuntimeType::Claude.spec().fallback_models[0].0, "catalog_default"));
     }
 

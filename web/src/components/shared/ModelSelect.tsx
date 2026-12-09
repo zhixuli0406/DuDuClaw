@@ -176,7 +176,10 @@ export function ModelSelect({
           const group = byProvider.get(provider)!;
           const isFallback = group.every((m) => m.source === 'fallback');
           const providerLabel = provider === 'cloud' ? cloudLabel : `${cloudLabel} · ${provider}`;
-          const label = isFallback ? `${providerLabel} ${fallbackNote}` : providerLabel;
+          const source = group.every((m) => m.source === 'cli_catalog') ? 'cliCatalog'
+            : group.every((m) => m.source === 'cli_bundled') ? 'cliBundled' : null;
+          const label = isFallback ? `${providerLabel} ${fallbackNote}`
+            : source ? `${providerLabel} · ${intl.formatMessage({ id: `models.source.${source}` })}` : providerLabel;
           return (
             <optgroup key={provider} label={label}>
               {group.map((m) => (

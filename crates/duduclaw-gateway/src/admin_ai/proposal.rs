@@ -149,9 +149,15 @@ fn schedule_values(row: &crate::cron_store::CronTaskRow) -> Value {
         "task": row.task, "enabled": row.enabled})
 }
 fn check_model(agent: &str, model: &str, provider: duduclaw_core::types::RuntimeType, models: &[Value]) -> Result<()> {
+    // A static Codex list cannot know newly released GPT models. Keep the
+    // runtime-family checks even when discovery fell back to that list.
+    let codex_fallback = provider == duduclaw_core::types::RuntimeType::Codex
+        && models.iter().any(|row| row["provider"] == "codex" && row["source"] == "fallback")
+        && model.strip_prefix("gpt-").is_some()
+        && duduclaw_core::runtime_catalog::runtime_for_model(model).is_some_and(|spec| spec.id == "codex");
     if !crate::runtime_config::model_matches_provider(model, provider)
         || crate::runtime_config::runnable_model(agent, model, provider).as_ref() != model
-        || !models.iter().any(|row| row["id"].as_str() == Some(model)) {
+        || !(codex_fallback || models.iter().any(|row| row["id"].as_str() == Some(model))) {
         return Err(refused("admin_ai_model_refused"));
     }
     Ok(())
@@ -385,4 +391,32 @@ pub(super) async fn propose(home: &Path, turn: &AdminTurn, context: &str, propos
     }
     if prepared.items.is_empty() { return Ok(json!({"message": "沒有需要變更的內容", "item_count": 0})); }
     super::card::create(home, &fresh, prepared, executor).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duduclaw_core::types::RuntimeType;
+
+    #[test]
+    fn admin_ai_accepts_live_codex_model() {
+        for source in ["cli_catalog", "cli_bundled"] {
+            let models = vec![json!({"id": "gpt-live-new", "provider": "codex", "source": source})];
+            assert!(check_model("worker", "gpt-live-new", RuntimeType::Codex, &models).is_ok());
+            assert!(check_model("worker", "gpt-not-listed", RuntimeType::Codex, &models).is_err());
+            assert!(check_model("worker", "gpt-live-new", RuntimeType::Grok, &models).is_err());
+        }
+    }
+
+    #[test]
+    fn admin_ai_accepts_gpt_model_when_codex_list_is_fallback() {
+        let models = vec![json!({"id": "gpt-6.2-sol", "provider": "codex", "source": "fallback"})];
+        for model in ["gpt-future", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"] {
+            assert!(check_model("worker", model, RuntimeType::Codex, &models).is_ok());
+        }
+        for model in ["claude-sonnet-4-6", "o3-future", "house-model"] {
+            assert!(check_model("worker", model, RuntimeType::Codex, &models).is_err());
+        }
+        assert!(check_model("worker", "gpt-future", RuntimeType::Codex, &[]).is_err());
+    }
 }

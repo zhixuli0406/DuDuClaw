@@ -13549,5 +13549,7 @@
   "redaction.leakTest.residuals_absent": "ルールに一致する残存値なし",
   "redaction.leakTest.reply_restored": "返信を復元済み",
   "redaction.leakTest.yes": "はい",
-  "redaction.leakTest.no": "いいえ"
+  "redaction.leakTest.no": "いいえ",
+  "models.source.cliCatalog": "アカウントの最新一覧",
+  "models.source.cliBundled": "CLI 内蔵一覧"
 }
