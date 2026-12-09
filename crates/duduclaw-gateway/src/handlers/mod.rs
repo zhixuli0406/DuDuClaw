@@ -677,7 +677,7 @@ impl MethodHandler {
         }
 
         // Tier policy is gateway-owned; unregistered methods never reach extensions.
-        if method.split('.').next() == Some("model_tiers") {
+        if method.split('.').next() == Some("model_tiers") || method == "me.model_cap" {
             return boxed_frame(|| self.handle_model_tiers_rpc(method, params, ctx)).await;
         }
 

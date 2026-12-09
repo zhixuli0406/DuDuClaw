@@ -709,7 +709,7 @@ pub(super) fn commit_model_tiers(
     }
 }
 
-fn reserve_model_tier_caps(home: &Path) -> Result<rusqlite::Connection, super::model_tiers_rpc::TierRpcError> {
+pub(super) fn reserve_model_tier_caps(home: &Path) -> Result<rusqlite::Connection, super::model_tiers_rpc::TierRpcError> {
     use super::model_tiers_rpc::TierRpcError;
     let home = std::fs::canonicalize(home).map_err(|_| TierRpcError::CapsUnreadable)?;
     for name in ["users.db", "users.db-wal", "users.db-shm"] {

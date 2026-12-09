@@ -18,6 +18,7 @@ pub mod google_signin;
 pub mod signin_members;
 pub mod signin_onboarding;
 pub mod models;
+pub mod model_tier_caps;
 pub mod org;
 pub mod org_chart;
 pub mod org_write;

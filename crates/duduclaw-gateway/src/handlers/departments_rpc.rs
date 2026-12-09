@@ -60,12 +60,21 @@ impl MethodHandler {
         let Some(info) = existing.iter().find(|d| d.name == name) else {
             return WsFrame::error_response("", &format!("部門「{name}」不存在"));
         };
-        match crate::departments::remove_department(&self.home_dir, name, info, force) {
-            Ok(()) => {
-                info!(department = %name, force, "department removed");
+        let Some(db) = self.user_db().await else {
+            return WsFrame::error_response("", "無法確認部門的模型上限，這次沒有刪除部門。");
+        };
+        let home = self.home_dir.clone();
+        let name = name.to_owned();
+        let info = info.clone();
+        let result = tokio::task::spawn_blocking(move || db.with_department_removal(&name,
+            || crate::departments::remove_department(&home, &name, &info, force))).await;
+        match result {
+            Ok(Ok(())) => {
+                info!(force, "department removed");
                 WsFrame::ok_response("", json!({ "success": true }))
             }
-            Err(e) => WsFrame::error_response("", &e),
+            Ok(Err(e)) => WsFrame::error_response("", &e),
+            Err(_) => WsFrame::error_response("", "無法確認部門的模型上限，這次沒有刪除部門。"),
         }
     }
 }

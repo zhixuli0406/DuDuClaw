@@ -142,6 +142,54 @@ fn audit(conn: &Connection, actor: Option<&str>, action: &str, target: &str, det
 }
 
 impl UserDb {
+    /// Rename users.db department references atomically, including authority.
+    /// The department registry is derived from external files; its rename
+    /// coordinator must also move those files. There is currently no rename RPC.
+    pub fn rename_department(&self, actor: &crate::UserContext, from: &str, to: &str) -> Result<(), String> {
+        if !duduclaw_core::is_valid_department(from) || !duduclaw_core::is_valid_department(to) || from == to {
+            return Err("invalid department rename".into());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        crate::model_tier_caps::require_cap_admin(&tx, actor).map_err(|e| e.to_string())?;
+        crate::model_tier_caps::require_caps_table(&tx).map_err(|e| e.to_string())?;
+        // Never merge departments: doing so could replace the stricter cap or
+        // give the renamed department a different set of management grants.
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE department=?1)
+                OR EXISTS(SELECT 1 FROM department_manager_grants WHERE department=?1)
+                OR EXISTS(SELECT 1 FROM model_tier_caps WHERE scope='department' AND subject=?1)",
+            [to], |row| row.get(0)).map_err(|e| e.to_string())?;
+        if occupied { return Err("destination department already exists".into()); }
+        tx.execute("UPDATE model_tier_caps SET subject=?1 WHERE scope='department' AND subject=?2",
+            params![to, from]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE users SET department=?1, updated_at=?2 WHERE department=?3",
+            params![to, Utc::now().to_rfc3339(), from]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE department_manager_grants SET department=?1 WHERE department=?2",
+            params![to, from]).map_err(|e| e.to_string())?;
+        audit(&tx, Some(&actor.user_id), "department_renamed", from,
+            &serde_json::json!({"from":from, "to":to}).to_string()).map_err(|e| e.to_string())?;
+        bump_acl_generation(&tx).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Hold the cap writer reservation until removal finishes, so checking a
+    /// cap and deleting a derived department cannot race a new cap write.
+    /// The callback must not re-enter users.db or acquire a config write lock.
+    pub fn with_department_removal<T>(&self, name: &str, remove: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if !duduclaw_core::is_valid_department(name) { return Err("部門名稱不合法".into()); }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        crate::model_tier_caps::require_caps_table(&tx).map_err(|e| e.to_string())?;
+        let capped: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM model_tier_caps WHERE scope='department' AND subject=?1)",
+            [name], |row| row.get(0)).map_err(|e| e.to_string())?;
+        if capped { return Err("這個部門設有模型上限，請先改成『不限制』再刪除。".into()); }
+        let result = remove()?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(result)
+    }
+
     /// Set (`Some`) or clear (`None`) a user's direct manager.
     ///
     /// Refuses, without writing: the user themself ([`OrgError::SelfManager`]),
@@ -318,4 +366,75 @@ fn move_bindings(conn: &Connection, from: &str, to: &str) -> Result<Vec<String>,
         moved.push(agent);
     }
     Ok(moved)
+}
+
+#[cfg(test)]
+mod model_tier_caps_tests {
+    use super::*;
+    use crate::model_tier_caps::CapScope;
+    use crate::UserContext;
+
+    fn fixture() -> (UserDb, crate::test_support::TestDbPath, String) {
+        let (db, home) = crate::test_support::test_db();
+        let user = db.create_user("member@test.invalid", "member", "test-password-123", UserRole::Employee).unwrap();
+        db.set_department(&user.id, Some("sales")).unwrap();
+        db.set_model_tier_cap(&UserContext::admin_fallback(), CapScope::Department, "sales", "basic", || Ok(())).unwrap();
+        (db, home, user.id)
+    }
+
+    #[test]
+    fn department_rename_moves_cap() {
+        let (db, _home, user) = fixture();
+        let before = db.list_model_tier_caps().unwrap().remove(0);
+        let generation = db.acl_generation().unwrap();
+        db.rename_department(&UserContext::admin_fallback(), "sales", "support").unwrap();
+        let after = db.list_model_tier_caps().unwrap().remove(0);
+        assert_eq!(after.subject, "support");
+        assert_eq!((after.level_id, after.set_by, after.set_at), (before.level_id, before.set_by, before.set_at));
+        assert_eq!(db.member_model_caps(&user).unwrap().department_cap.as_deref(), Some("basic"));
+        assert_eq!(db.acl_generation().unwrap(), generation + 1);
+        assert_eq!(db.query_audit_log(Some("system"), Some("department_renamed"), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn department_delete_with_cap_refused() {
+        let (db, _home, _) = fixture();
+        let generation = db.acl_generation().unwrap();
+        let mut called = false;
+        assert!(db.with_department_removal("sales", || { called = true; Ok(()) }).is_err());
+        assert!(!called);
+        assert_eq!(db.acl_generation().unwrap(), generation);
+        db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::Department, "sales").unwrap();
+        db.with_department_removal("sales", || { called = true; Ok(()) }).unwrap();
+        assert!(called);
+    }
+
+    #[test]
+    fn department_rename_conflict_or_audit_failure_preserves_cap_and_members() {
+        let (db, _home, user) = fixture();
+        db.set_model_tier_cap(&UserContext::admin_fallback(), CapScope::Department, "support", "advanced", || Ok(())).unwrap();
+        let generation = db.acl_generation().unwrap();
+        assert!(db.rename_department(&UserContext::admin_fallback(), "sales", "support").is_err());
+        assert_eq!(db.acl_generation().unwrap(), generation);
+        db.conn().execute_batch("CREATE TRIGGER refuse_rename_audit BEFORE INSERT ON auth_audit_log
+            WHEN NEW.action='department_renamed' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
+        assert!(db.rename_department(&UserContext::admin_fallback(), "sales", "new").is_err());
+        assert_eq!(db.member_model_caps(&user).unwrap().department_cap.as_deref(), Some("basic"));
+        assert_eq!(db.list_model_tier_caps().unwrap()[0].subject, "sales");
+        assert_eq!(db.acl_generation().unwrap(), generation);
+    }
+
+    #[test]
+    fn department_removal_blocks_cap_writers_and_unreadable_caps() {
+        let (db, home, _) = fixture();
+        db.clear_model_tier_cap(&UserContext::admin_fallback(), CapScope::Department, "sales").unwrap();
+        let conn = Connection::open(home.path()).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        db.with_department_removal("sales", || {
+            assert!(conn.execute("INSERT INTO model_tier_caps VALUES('department','sales','basic','system','now')", []).is_err());
+            Ok(())
+        }).unwrap();
+        db.conn().execute_batch("DROP TABLE model_tier_caps").unwrap();
+        assert!(db.with_department_removal::<()>("sales", || panic!("must not remove without cap evidence")).is_err());
+    }
 }

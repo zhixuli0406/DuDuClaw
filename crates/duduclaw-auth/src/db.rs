@@ -461,6 +461,8 @@ impl UserDb {
         crate::mfa::bootstrap::migrate(&conn)?;
         // M87-U1 / 216-P1: additive member self-create tables (after department grants).
         crate::self_create::migrate(&conn)?;
+        // M88-U1: member/department model tier ceilings are authorization data.
+        migrate_model_tier_caps(&conn)?;
         // L1-B4 chat-proof revocation: a fresh, non-reusable id per handshake.
         // Legacy proofs stay NULL; they cannot match an RM-028 receipt.
         if !has_column(&conn, "channel_identities", "proof_id")? {
@@ -2514,6 +2516,26 @@ pub fn restore_shared_bindings_in_transaction(
 /// Grant cleanup runs in the user's UPDATE/DELETE transaction, including raw
 /// SQL writers. Existing user writers own the ACL generation bump. Triggers
 /// cannot identify the authenticated actor, so audit attribution is system.
+pub(crate) fn migrate_model_tier_caps(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS model_tier_caps (
+            scope TEXT NOT NULL CHECK (scope IN ('user','department')),
+            subject TEXT NOT NULL,
+            level_id TEXT NOT NULL,
+            set_by TEXT NOT NULL,
+            set_at TEXT NOT NULL,
+            PRIMARY KEY (scope, subject));
+         CREATE TRIGGER IF NOT EXISTS model_tier_caps_user_delete AFTER DELETE ON users
+         BEGIN
+            UPDATE auth_meta SET value=value+1 WHERE key='acl_generation'
+                AND EXISTS(SELECT 1 FROM model_tier_caps WHERE scope='user' AND subject=OLD.id);
+            DELETE FROM model_tier_caps WHERE scope='user' AND subject=OLD.id;
+         END;",
+    ).map_err(|e| format!("failed to migrate model tier caps: {e}"))?;
+    tx.commit().map_err(|e| format!("failed to migrate model tier caps: {e}"))
+}
+
 fn migrate_department_grants(conn: &Connection) -> Result<(), String> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|e| format!("failed to migrate department grants: {e}"))?;
