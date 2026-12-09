@@ -13549,5 +13549,7 @@
   "redaction.leakTest.residuals_absent": "No remaining rule matches",
   "redaction.leakTest.reply_restored": "Reply restored",
   "redaction.leakTest.yes": "Yes",
-  "redaction.leakTest.no": "No"
+  "redaction.leakTest.no": "No",
+  "models.source.cliCatalog": "Live account catalog",
+  "models.source.cliBundled": "CLI bundled catalog"
 }

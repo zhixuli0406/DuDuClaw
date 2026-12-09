@@ -13549,5 +13549,7 @@
   "redaction.leakTest.residuals_absent": "沒有殘留的規則命中",
   "redaction.leakTest.reply_restored": "回覆已還原",
   "redaction.leakTest.yes": "是",
-  "redaction.leakTest.no": "否"
+  "redaction.leakTest.no": "否",
+  "models.source.cliCatalog": "帳號即時清單",
+  "models.source.cliBundled": "CLI 內建清單"
 }

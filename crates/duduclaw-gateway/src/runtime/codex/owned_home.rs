@@ -43,6 +43,8 @@ use std::time::{Duration, Instant};
 pub(crate) const CALL_PREFIX: &str = "call-";
 /// Name prefix of a utility call's directory (its working directory; holds `codex-home/`).
 pub(crate) const UTILITY_PREFIX: &str = "utility-";
+/// One-shot model catalogue probe directory.
+pub(crate) const PROBE_PREFIX: &str = "probe-";
 /// Hex characters after the prefix (16 random bytes).
 const NAME_HEX_LEN: usize = 32;
 /// An unlocked entry this old belongs to no running call.
@@ -76,6 +78,38 @@ pub(crate) fn host_codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME").map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
 }
+
+/// Prepare an isolated config home sharing only the selected host auth file.
+pub(crate) fn prepare_owned_codex_home_with_auth(root: &std::path::Path, host: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
+    let owned = root.join("codex-home");
+    std::fs::create_dir(&owned).map_err(|e| format!("cannot create Codex config home: {e}"))?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot secure Codex config home: {e}"))?;
+    }
+    if let Some(host) = host {
+        match std::fs::read(host.join("auth.json")) {
+            Ok(_) => {
+                // Codex 0.166 FileAuthStorage saves with OpenOptions::truncate,
+                // not rename. Sharing the file preserves OAuth refresh writes.
+                // https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/login/src/auth/storage.rs
+                let auth = std::fs::canonicalize(host.join("auth.json"))
+                    .map_err(|_| "cannot resolve Codex authentication store".to_string())?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&auth, owned.join("auth.json"))
+                    .map_err(|_| "cannot share Codex authentication store".to_string())?;
+                #[cfg(not(unix))]
+                std::fs::hard_link(&auth, owned.join("auth.json"))
+                    .map_err(|_| "cannot share Codex authentication store".to_string())?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("cannot read Codex authentication store".into()),
+        }
+    }
+    Ok(owned)
+}
+
 
 /// Directories the employee permission profile must keep away from tools:
 /// `<home>/run` itself (F4: renaming it, or `codex` inside it, would let a
@@ -527,7 +561,7 @@ fn random_name(prefix: &str) -> String {
 
 /// Does `name` follow this module's naming scheme exactly?
 pub(crate) fn matches_scheme(name: &str) -> bool {
-    [CALL_PREFIX, UTILITY_PREFIX].iter().any(|prefix| {
+    [CALL_PREFIX, UTILITY_PREFIX, PROBE_PREFIX].iter().any(|prefix| {
         name.strip_prefix(prefix).is_some_and(|rest| rest.len() == NAME_HEX_LEN
             && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     })
