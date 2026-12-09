@@ -20,14 +20,17 @@ fn audit(home: &Path, method: &str, ctx: &UserContext, status: &str, id: Option<
 }
 
 /// Audit the final list response, including denials by gates before dispatch.
-pub(super) fn audit_list_response(home: &Path, ctx: &UserContext, frame: &WsFrame) {
+pub(super) fn audit_list_response(home: &Path, ctx: &UserContext, frame: &WsFrame) -> Result<(), String> {
     let (status, count) = match frame {
         WsFrame::Response { ok: true, payload: Some(payload), .. } => (
             "ok", payload.get("watches").and_then(Value::as_array).map_or(0, Vec::len),
         ),
         _ => ("refused", 0),
     };
-    audit(home, "drive_watch.list", ctx, status, None, count);
+    crate::security_autopilot::try_audit_and_emit(home, &AuditEvent::new(
+        "drive_watch", "dashboard", Severity::Info,
+        json!({"actor_user_id":ctx.user_id,"method":"drive_watch.list","status":status,"watch_id":null,"count":count}),
+    ))
 }
 
 fn error_code(error: DriveError) -> &'static str {
@@ -255,6 +258,21 @@ mod tests {
             WsFrame::Response {ok:false, ..}));
         assert_eq!(list_audits(&f.home), vec![json!({"actor_user_id":"missing-user","method":"drive_watch.list",
             "status":"refused","watch_id":null,"count":0})]);
+    }
+
+    #[tokio::test]
+    async fn list_payload_is_refused_when_audit_cannot_be_written() {
+        let f = fixture().await;
+        let root = admin(&f);
+        let watch = DriveWatch::new("folder".into(), root.user_id.clone(), "private-connection".into(),
+            "private-cursor".into(), chrono::Utc::now().to_rfc3339());
+        store::insert(&f.home, watch).unwrap();
+        let audit_path = f.home.join("security_audit.jsonl");
+        std::fs::create_dir(&audit_path).unwrap();
+
+        let frame = f.handler.handle("drive_watch.list", json!({}), &root).await;
+        assert!(matches!(frame, WsFrame::Response {ok:false, payload:None, error:Some(ref e), ..}
+            if e == "audit unavailable"), "{frame:?}");
     }
 
     #[test]
