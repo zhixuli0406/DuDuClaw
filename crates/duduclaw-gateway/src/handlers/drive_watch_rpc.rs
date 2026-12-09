@@ -3,8 +3,8 @@ use super::*;
 use crate::drive_watch::{CompanyDrive, DriveError, store::{self, DriveWatch}};
 use duduclaw_security::audit::{AuditEvent, Severity};
 
-pub(super) fn minimum_role(method: &str) -> UserRole {
-    if method == "drive_watch.list" { UserRole::Manager } else { UserRole::Admin }
+pub(super) fn minimum_role(_method: &str) -> UserRole {
+    UserRole::Admin
 }
 
 fn authorize(method: &str, ctx: &UserContext) -> Result<(), String> {
@@ -12,11 +12,22 @@ fn authorize(method: &str, ctx: &UserContext) -> Result<(), String> {
     acl::require_role(ctx, minimum_role(method))
 }
 
-fn audit(home: &Path, method: &str, ctx: &UserContext, status: &str, id: Option<&str>) {
+fn audit(home: &Path, method: &str, ctx: &UserContext, status: &str, id: Option<&str>, count: usize) {
     crate::security_autopilot::audit_and_emit(home, &AuditEvent::new(
         "drive_watch", "dashboard", Severity::Info,
-        json!({"actor_user_id":ctx.user_id,"method":method,"status":status,"watch_id":id}),
+        json!({"actor_user_id":ctx.user_id,"method":method,"status":status,"watch_id":id,"count":count}),
     ));
+}
+
+/// Audit the final list response, including denials by gates before dispatch.
+pub(super) fn audit_list_response(home: &Path, ctx: &UserContext, frame: &WsFrame) {
+    let (status, count) = match frame {
+        WsFrame::Response { ok: true, payload: Some(payload), .. } => (
+            "ok", payload.get("watches").and_then(Value::as_array).map_or(0, Vec::len),
+        ),
+        _ => ("refused", 0),
+    };
+    audit(home, "drive_watch.list", ctx, status, None, count);
 }
 
 fn error_code(error: DriveError) -> &'static str {
@@ -51,13 +62,16 @@ struct IdParams { id: String }
 impl MethodHandler {
     pub(crate) async fn handle_drive_watch_rpc(&self, method: &str, params: Value, ctx: &UserContext) -> WsFrame {
         if let Err(error) = authorize(method, ctx) {
-            audit(&self.home_dir, method, ctx, "refused", None);
+            if method != "drive_watch.list" {
+                audit(&self.home_dir, method, ctx, "refused", None, 0);
+            }
             return WsFrame::error_response("", &error);
         }
         let result = self.drive_watch_operation(method, params, ctx).await;
+        // List audit lives at the outer RPC boundary so early denials count too.
         if method != "drive_watch.list" {
             let id = result.as_ref().ok().and_then(|value| value.get("id")).and_then(Value::as_str);
-            audit(&self.home_dir, method, ctx, if result.is_ok() { "ok" } else { "failed" }, id);
+            audit(&self.home_dir, method, ctx, if result.is_ok() { "ok" } else { "failed" }, id, 0);
         }
         match result {
             Ok(value) => WsFrame::ok_response("", value),
@@ -70,6 +84,8 @@ impl MethodHandler {
             "drive_watch.list" => {
                 let watches = store::load_all(&self.home_dir)?;
                 let connection_error = CompanyDrive::check_connection(&self.home_dir).await.err().map(error_code);
+                let live = self.live_context(ctx).await.map_err(|_| "permission denied")?;
+                authorize(method, &live)?;
                 Ok(json!({"watches":watches.iter().map(public_watch).collect::<Vec<_>>(),
                     "limit":store::MAX_WATCHES,"connection_error":connection_error}))
             }
@@ -181,27 +197,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manager_read_only() {
+    async fn manager_cannot_list_or_modify() {
         let f = fixture().await;
         let watch = DriveWatch::new("folder".into(), "admin".into(), "private-connection".into(),
             "private-cursor".into(), chrono::Utc::now().to_rfc3339());
         store::insert(&f.home, watch.clone()).unwrap();
-        let frame = f.handler.handle("drive_watch.list", json!({}), &f.bob).await;
-        let WsFrame::Response {ok:true, payload:Some(payload), ..} = frame else { panic!("{frame:?}") };
-        assert_eq!(payload["watches"][0]["id"], watch.id);
-        for field in ["cursor", "start_page_token", "members", "connection_id", "observed_new_files"] {
-            assert!(payload["watches"][0].get(field).is_none());
-        }
-        for method in ["drive_watch.add", "drive_watch.remove", "drive_watch.resume", "drive_watch.future"] {
+        for method in ["drive_watch.list", "drive_watch.add", "drive_watch.remove", "drive_watch.resume", "drive_watch.future"] {
             assert_eq!(super::super::dashboard_scope::minimum_role(method), Some(UserRole::Admin));
+            assert!(authorize(method, &f.bob).is_err());
             let frame = f.handler.handle(method, json!({"id":watch.id}), &f.bob).await;
             assert!(matches!(frame, WsFrame::Response {ok:false, error:Some(ref e), ..}
                 if e.as_str().is_some_and(|s| s.contains("permission denied"))), "{frame:?}");
         }
         assert_eq!(store::get(&f.home, &watch.id).unwrap(), Some(watch));
-        assert_eq!(super::super::dashboard_scope::minimum_role("drive_watch.list"), Some(UserRole::Manager));
+        let denied = list_audits(&f.home);
+        assert_eq!(denied, vec![json!({"actor_user_id":f.bob.user_id,"method":"drive_watch.list",
+            "status":"refused","watch_id":null,"count":0})]);
         f.db.update_user(&f.bob.user_id, None, Some(UserRole::Employee), None).unwrap();
         assert!(matches!(f.handler.handle("drive_watch.list", json!({}), &f.bob).await, WsFrame::Response {ok:false, ..}));
+    }
+
+    fn list_audits(home: &Path) -> Vec<Value> {
+        std::fs::read_to_string(home.join("security_audit.jsonl")).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["event_type"] == "drive_watch"
+                && event["details"]["method"] == "drive_watch.list")
+            .map(|event| event["details"].clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn admin_list_is_audited_without_private_state() {
+        let f = fixture().await;
+        let root = admin(&f);
+        let watch = DriveWatch::new("folder".into(), root.user_id.clone(), "private-connection".into(),
+            "private-cursor".into(), chrono::Utc::now().to_rfc3339());
+        store::insert(&f.home, watch.clone()).unwrap();
+        let frame = f.handler.handle("drive_watch.list", json!({}), &root).await;
+        let WsFrame::Response {ok:true, payload:Some(payload), ..} = frame else { panic!("{frame:?}") };
+        assert_eq!(payload["watches"][0]["id"], watch.id);
+        for field in ["cursor", "start_page_token", "members", "connection_id", "observed_new_files"] {
+            assert!(payload["watches"][0].get(field).is_none());
+        }
+        assert_eq!(list_audits(&f.home), vec![json!({"actor_user_id":root.user_id,"method":"drive_watch.list",
+            "status":"ok","watch_id":null,"count":1})]);
+        f.db.update_user(&root.user_id, None, Some(UserRole::Manager), None).unwrap();
+        assert!(matches!(f.handler.handle("drive_watch.list", json!({}), &root).await, WsFrame::Response {ok:false, ..}));
+        assert_eq!(list_audits(&f.home)[1]["status"], "refused");
+        assert_eq!(list_audits(&f.home)[1]["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn list_denial_before_dispatch_is_audited() {
+        let f = fixture().await;
+        let mut unknown = f.bob.clone();
+        unknown.user_id = "missing-user".into();
+        assert!(matches!(f.handler.handle("drive_watch.list", json!({}), &unknown).await,
+            WsFrame::Response {ok:false, ..}));
+        assert_eq!(list_audits(&f.home), vec![json!({"actor_user_id":"missing-user","method":"drive_watch.list",
+            "status":"refused","watch_id":null,"count":0})]);
     }
 
     #[test]

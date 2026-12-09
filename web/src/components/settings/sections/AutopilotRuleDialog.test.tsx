@@ -129,15 +129,23 @@ describe('AutopilotRuleDialog watch management', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load watches. Please retry.');
   });
 
-  it('shows paused reasons and keeps managers read-only', async () => {
+  it('does not request or expose company watches to managers', async () => {
     useAuthStore.setState({ user: user('manager') });
     renderWithProviders(<DriveWatchesCard />);
-    await screen.findByText('Reports');
-    expect(screen.getByText('Paused')).toBeInTheDocument();
-    expect(screen.getByText('Reconnect Google and allow Drive read access.')).toBeInTheDocument();
+    expect(await screen.findByText('Drive watches are managed by administrators.')).toBeInTheDocument();
+    expect(screen.queryByText('Reports')).not.toBeInTheDocument();
+    expect(mocks.list).not.toHaveBeenCalled();
     for (const name of ['Add watch', 'Remove watch', 'Resume watch']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
     expect(mocks.add).not.toHaveBeenCalled();
     expect(mocks.resume).not.toHaveBeenCalled();
+  });
+
+  it('does not request company watches from a manager rule editor', async () => {
+    useAuthStore.setState({ user: user('manager') });
+    renderWithProviders(<AutopilotRuleDialog rule={rule} onClose={vi.fn()} onSaved={vi.fn()} />);
+    expect(await screen.findByText('Drive watches are managed by administrators.')).toBeInTheDocument();
+    expect(mocks.list).not.toHaveBeenCalled();
+    expect(screen.queryByRole('combobox', { name: 'Watched folder' })).not.toBeInTheDocument();
   });
 
   it('lets admins add by folder link and resume a paused watch', async () => {

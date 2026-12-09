@@ -2617,7 +2617,7 @@
   "autopilot.drive.invalidFolder": "請貼上 Google 雲端硬碟資料夾連結或有效的資料夾 ID。",
   "autopilot.drive.limit": "已達 {limit} 筆監看上限。",
   "autopilot.drive.empty": "尚未監看任何資料夾。",
-  "autopilot.drive.readOnly": "主管可查看監看狀態；請由管理員新增、移除或恢復監看。",
+  "autopilot.drive.readOnly": "雲端硬碟監看由管理員管理。",
   "autopilot.drive.refresh": "重新整理",
   "autopilot.drive.loadFailed": "無法載入監看清單，請重試。",
   "autopilot.drive.actionFailed": "無法變更監看，請重新整理後再試。",

@@ -5,6 +5,7 @@ import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
 import { Plus, Trash2, AlertTriangle } from 'lucide-react';
 import { useAgentsStore } from '@/stores/agents-store';
+import { useAuthStore } from '@/stores/auth-store';
 import { api, type AutopilotNotifyDestination } from '@/lib/api';
 import { settingsRefusal } from '@/lib/settings-refusal';
 import { formatError, formatErrorDetail } from '@/lib/toast';
@@ -149,6 +150,7 @@ export function AutopilotRuleDialog({
   onSaved: () => void;
 }) {
   const policy = useProductPolicy();
+  const canReadDriveWatches = useAuthStore(state => state.user?.role === 'admin');
   const errorText = useErrorMessage();
   const intl = useIntl();
   const t = useCallback(
@@ -171,7 +173,7 @@ export function AutopilotRuleDialog({
   const [driveError, setDriveError] = useState<unknown>(null);
   const [driveRetry, setDriveRetry] = useState(0);
   useEffect(() => {
-    if (form.triggerEvent !== 'drive_file' || departmentMode) return;
+    if (form.triggerEvent !== 'drive_file' || departmentMode || !canReadDriveWatches) return;
     let active = true;
     setDriveWatches(null);
     setDriveError(null);
@@ -181,7 +183,7 @@ export function AutopilotRuleDialog({
     })
       .catch(error => { if (active) setDriveError(error); });
     return () => { active = false; };
-  }, [form.triggerEvent, departmentMode, driveRetry]);
+  }, [form.triggerEvent, departmentMode, driveRetry, canReadDriveWatches]);
   const drive = driveSelection(form);
   const datalistId = useId();
   const company = useCompanyTimeZone();
@@ -404,7 +406,8 @@ export function AutopilotRuleDialog({
 
           {departmentMode && <p className="text-sm text-muted-foreground">{t('routines.departmentRules.approvalNote')}</p>}
 
-          {form.triggerEvent === 'drive_file' && !form.sequenceRule && drive && <fieldset className="space-y-3 rounded-lg border border-surface-border p-3">
+          {form.triggerEvent === 'drive_file' && !canReadDriveWatches && <p className="text-sm text-muted-foreground">{t('autopilot.drive.readOnly')}</p>}
+          {form.triggerEvent === 'drive_file' && canReadDriveWatches && !form.sequenceRule && drive && <fieldset className="space-y-3 rounded-lg border border-surface-border p-3">
             <legend className="text-sm font-medium">{t('autopilot.trigger.drive_file')}</legend>
             {driveError != null && <p role="alert" className="text-sm text-destructive">{t('autopilot.drive.loadFailed')} <Button variant="ghost" size="sm" onClick={() => setDriveRetry(n => n + 1)}>{t('autopilot.drive.retry')}</Button></p>}
             {driveWatches === null && driveError == null && <p role="status">{t('common.loading')}</p>}

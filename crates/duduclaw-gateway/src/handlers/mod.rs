@@ -529,7 +529,11 @@ impl MethodHandler {
         let pre_auth = conn.pre_auth;
         Box::pin(crate::personal_visibility::with_break_glass_scope(async move {
             let frame = self.dispatch(method, params, ctx, conn).await;
-            if pre_auth { frame } else { self.personal_hide_rows(method, ctx, frame).await }
+            let frame = if pre_auth { frame } else { self.personal_hide_rows(method, ctx, frame).await };
+            if method == "drive_watch.list" {
+                drive_watch_rpc::audit_list_response(&self.home_dir, ctx, &frame);
+            }
+            frame
         }))
         .await
     }

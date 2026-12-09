@@ -1433,6 +1433,10 @@ impl AutopilotEngine {
             if !rule.enabled {
                 return Ok(());
             }
+            // Drive rules only accept authenticated outbox delivery, never CEP.
+            if rule.trigger_event == "drive_file" {
+                return Ok(());
+            }
             // CEP has no trustworthy single employee subject. Even a forged
             // synthetic trigger naming a non-sequence department rule denies.
             if rule.owner_department.is_some()
@@ -1465,6 +1469,9 @@ impl AutopilotEngine {
                 // this event's name (it's an unused placeholder for such rules).
                 && r.sequence.is_none()
         }) {
+            if crate::handlers::validate_drive_file_rule(&self.home_dir, rule).is_err() {
+                continue;
+            }
             if !self.admit_department_rule(event.origin(), rule, &fields, chrono::Utc::now()).await {
                 continue;
             }

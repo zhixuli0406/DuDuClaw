@@ -2617,7 +2617,7 @@
   "autopilot.drive.invalidFolder": "Google ドライブのフォルダリンクまたは有効なフォルダ ID を入力してください。",
   "autopilot.drive.limit": "監視の上限（{limit} 件）に達しました。",
   "autopilot.drive.empty": "監視中のフォルダはありません。",
-  "autopilot.drive.readOnly": "マネージャーは状態を閲覧できます。監視の追加・削除・再開は管理者が行ってください。",
+  "autopilot.drive.readOnly": "ドライブの監視は管理者が管理します。",
   "autopilot.drive.refresh": "監視一覧を更新",
   "autopilot.drive.loadFailed": "監視一覧を読み込めませんでした。再試行してください。",
   "autopilot.drive.actionFailed": "監視を変更できませんでした。一覧を更新して再試行してください。",

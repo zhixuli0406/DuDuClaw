@@ -417,10 +417,10 @@ function RuleRuns({ rule }: { rule: AutopilotRule }) {
 }
 
 
-/** Admin mutations and Manager read-only visibility use the same public DTO. */
+/** Company watch details are visible only to administrators. */
 export function DriveWatchesCard() {
   const role = useAuthStore(state => state.user?.role);
-  const canRead = role === 'admin' || role === 'manager';
+  const canRead = role === 'admin';
   const canWrite = role === 'admin';
   const intl = useIntl();
   const t = (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values);
@@ -461,14 +461,16 @@ export function DriveWatchesCard() {
       setActionError(code ? reason(code) : t('autopilot.drive.actionFailed'));
     } finally { setBusy(false); }
   };
-  if (!canRead) return null;
+  if (!canRead) return role === 'manager' ? <Card className="space-y-2 p-4">
+    <h3 className="font-medium">{t('autopilot.drive.title')}</h3>
+    <p className="text-sm text-muted-foreground">{t('autopilot.drive.readOnly')}</p>
+  </Card> : null;
   return <Card className="space-y-4 p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-medium">{t('autopilot.drive.title')}</h3>
       <Button size="sm" variant="ghost" disabled={loading || busy} onClick={() => void load()}>{t('autopilot.drive.refresh')}</Button>
     </div>
     <p className="text-sm text-muted-foreground">{t('autopilot.drive.companyHint')}</p>
-    {!canWrite && <p className="text-sm text-muted-foreground">{t('autopilot.drive.readOnly')}</p>}
     {loading && <p role="status" className="text-sm">{t('common.loading')}</p>}
     {loadError != null && <p role="alert" className="text-sm text-destructive">{t('autopilot.drive.loadFailed')}</p>}
     {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
