@@ -4,6 +4,7 @@ mod link;
 mod store;
 pub(crate) mod context;
 pub(crate) mod rpc;
+pub(crate) mod live;
 
 pub(crate) use store::{MemberPresence, MemberThread, ThreadLink};
 use std::path::Path;

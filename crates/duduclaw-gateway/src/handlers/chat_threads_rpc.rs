@@ -131,6 +131,15 @@ fn history(conn: &Connection, home: &Path, user: &UserContext, snapshot: &Thread
 }
 
 impl MethodHandler {
+    pub(crate) async fn thread_update_visible(&self, user: &UserContext, update: &member_thread::live::Update) -> bool {
+        if user.member_key_id.is_some() || user.origin == duduclaw_auth::acl::ContextOrigin::MemberKey { return false; }
+        let Some(db) = self.user_db.read().await.clone() else { return false; };
+        let Ok(Some(live)) = db.live_user_context(&user.user_id) else { return false; };
+        let Some(rc) = self.reply_ctx.read().await.clone() else { return false; };
+        member_thread::live::visible(&self.home_dir, &rc.session_manager, &live, update).await
+            && crate::webchat::access::authorize_resume_target(&rc, db, &live.user_id, &update.agent_id).await.is_ok()
+    }
+
     pub(crate) async fn handle_chat_threads(&self, method: &str, params: Value, ctx: &UserContext) -> WsFrame {
         match self.chat_threads(method, &params, ctx).await {
             Ok(value) => WsFrame::ok_response("", value),
