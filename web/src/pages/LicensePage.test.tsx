@@ -145,6 +145,8 @@ describe('LicensePage refresh and seats', () => {
     ['offline', "Can't reach the vendor right now. It will retry automatically."],
     ['revoked', 'The license has been revoked'],
     ['pending_rebind', 'Waiting for the vendor to approve the machine change'],
+    ['binding_invalid', 'The machine binding or offline grace period could not be validated. Commercial features remain unavailable. Check automatic binding updates and your network, or contact your distributor.'],
+    ['rebind_requested', 'The binding change status could not be confirmed. It will retry automatically. Contact your distributor if the license does not recover.'],
     ['failed', 'This sync did not finish. It will retry automatically.'],
     ['unreadable_license_file', 'A license file exists on this host, but its contents cannot be read. Re-import the license or ask an administrator to check the file.'],
   ] as const)('admin sync outcome %s is shown in plain words', async (outcome, text) => {
@@ -155,6 +157,25 @@ describe('LicensePage refresh and seats', () => {
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(await screen.findByText(text)).toBeInTheDocument();
     expect(screen.queryByText('gateway text')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['pending', 'A binding change was requested and is awaiting the account holder’s approval. The license will recover automatically after approval.'],
+    ['pending_manufacturer', 'The NFR test license binding change was requested and is awaiting manufacturer approval.'],
+    ['closed', 'The binding change request was closed, rejected, or expired. Contact your distributor.'],
+    ['rate_limited', 'The binding change request limit was reached. It will retry automatically later.'],
+    ['nfr_reissue_required', 'The NFR test license needs to be reissued by the manufacturer. Contact the manufacturer.'],
+  ] as const)('localizes recovery status %s', async (state, text) => {
+    const user = userEvent.setup();
+    mockGateway(licensed, {
+      ...syncReply('rebind_requested'),
+      sync: { outcome: 'rebind_requested', message: 'gateway text', state },
+    });
+    renderWithProviders(<LicensePage />);
+    await screen.findByText('AI employee limit');
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    expect(screen.queryByText(/contents cannot be read/)).not.toBeInTheDocument();
   });
 
   it('says how long to wait when a sync just ran', async () => {

@@ -169,6 +169,7 @@ impl MethodHandler {
                 mode: "opensource",
                 installed: false,
                 validation_warning: None,
+                rebind_state: None, binding_migration: None,
                 customer_id: None,
                 subscription_id: None,
                 expires_at: None,
