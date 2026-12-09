@@ -24,7 +24,11 @@ impl Backend for DurableBackend {
             tokio::task::spawn_blocking(move || {
                 let now = Utc::now();
                 let deadline = admitted(&home, &context, now).map_err(|_| ())?;
-                store.create(&context, &arguments, deadline, now).map(|ask| ask.id).map_err(|_| ())
+                let ask = if context.kind == Kind::Chat {
+                    let generation = super::chat::source_generation(&home, &context).map_err(|_| ())?;
+                    store.create_chat(&context, &arguments, &generation, now)
+                } else { store.create(&context, &arguments, deadline, now) };
+                ask.map(|ask| ask.id).map_err(|_| ())
             }).await.map_err(|_| ())?
         })
     }
@@ -44,7 +48,14 @@ fn admitted(home: &Path, context: &ResolvedTurn, now: DateTime<Utc>) -> Result<O
         return Err("owner asks disabled".into());
     }
     match context.kind {
-        Kind::Chat => Ok(None),
+        Kind::Chat => {
+            super::chat::source_generation(home, context)?;
+            let session = context.session_id.as_deref().ok_or("chat session missing")?;
+            if !Store::existing(home)?.chat_questions(session)?.is_empty() {
+                return Err("chat already awaits an owner answer".into());
+            }
+            Ok(None)
+        }
         Kind::Goal => {
             let conn = sqlite::open_existing(home, "tasks.db", Access::ReadOnly)?;
             let task = conn.query_row(&format!("SELECT {} FROM tasks WHERE id=?1", crate::task_store::TASK_COLUMNS),

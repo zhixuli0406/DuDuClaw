@@ -40,6 +40,7 @@ static WEBCHAT_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
 pub enum CardKind {
     Approval,
     Task,
+    OwnerAsk,
 }
 
 /// Reference metadata only. Readers must fetch content through an authorized RPC.

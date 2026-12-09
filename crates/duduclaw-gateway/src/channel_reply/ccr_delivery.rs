@@ -88,7 +88,7 @@ pub(super) async fn append_turn_assistant(
         history
     } else { None };
     let text = history.as_deref().unwrap_or(text);
-    let pending = WEBCHAT_TURN_DELIVERY.try_with(|_| ()).is_ok();
+    let pending = WEBCHAT_TURN_DELIVERY.try_with(|_| ()).is_ok() || crate::owner_ask::chat::rpc_turn();
     let result = sessions
         .append_delivery_message_in(sid, "assistant", text, tokens, None, pending, generation)
         .await;

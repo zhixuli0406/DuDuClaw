@@ -215,6 +215,17 @@ async fn build_reply_with_session_inner_impl(
         return early_reply;
     }
 
+    let owner_answer = match crate::owner_ask::chat::incoming(ctx, session_id, user_id, text).await {
+        Ok(answer) => answer,
+        Err(_) => return live_only_notice(crate::owner_ask::chat::REFUSED.into()),
+    };
+    // An answer is data, even if its bytes spell an approval command.
+    let text = if owner_answer.is_some() { crate::owner_ask::chat::RESUME } else { text };
+    let answer_route = owner_answer.as_ref().map(|answer| (answer.session().to_owned(), answer.agent().to_owned()));
+    let ingress_session = session_id;
+    let session_id = answer_route.as_ref().map_or(session_id, |(session, _)| session.as_str());
+    let agent_override = answer_route.as_ref().map(|(_, agent)| agent.as_str()).or(agent_override);
+
     // Bound decisions are consumed before takeover/budget/model work. Only
     // verified adapters can supply this task-local context.
     if let Ok(Some(target)) = crate::approval::CURRENT_TRUSTED_REPLY_TARGET.try_with(Clone::clone) {
@@ -476,10 +487,11 @@ async fn build_reply_with_session_inner_impl(
     // A called employee answers in its own session bucket of this
     // conversation (history, redaction vault, pending goal state); the
     // access gate and takeover above ran on the conversation itself.
-    let source_conversation = session_id;
+    let source_conversation = ingress_session;
     let called_sid;
     let own_bot = crate::trigger_route::in_own_bot_turn();
     let session_id: &str = match agent {
+        Some(_) if answer_route.is_some() => session_id,
         Some(a) if via_trigger || own_bot => {
             called_sid = crate::trigger_route::called_session(session_id, &a.config.agent.name);
             &called_sid
@@ -1265,7 +1277,9 @@ async fn build_reply_with_session_inner_impl(
 
     // Append user message to session using improved CJK-aware token estimate
     let client_msg_id = super::WEBCHAT_TURN_DELIVERY.try_with(|turn| turn.client_msg_id.clone()).ok();
-    let originals = super::WEBCHAT_ORIGINAL_MESSAGES.try_with(Clone::clone).unwrap_or_default();
+    let originals = if owner_answer.is_some() { Vec::new() } else {
+        super::WEBCHAT_ORIGINAL_MESSAGES.try_with(Clone::clone).unwrap_or_default()
+    };
     let merged_dispatch = !originals.is_empty();
     let mut history_rows = Vec::new();
     for (msg_id, original) in originals {
@@ -1290,7 +1304,15 @@ async fn build_reply_with_session_inner_impl(
         history_rows.push((Some(msg_id), original));
     }
     if history_rows.is_empty() { history_rows.push((client_msg_id, sanitized_text.clone())); }
+    let mut owner_answer_prompt = None;
     let mut user_message_id = None;
+    if let Some(answer) = owner_answer {
+        let client_id = history_rows.first().and_then(|(id, _)| id.as_deref());
+        match answer.record(ctx, session_id, &agent_id, turn_generation.as_deref(), client_id).await {
+            Ok((id, prompt)) => { user_message_id = Some(id); owner_answer_prompt = Some(prompt); history_rows.clear(); }
+            Err(_) => return live_only_notice(crate::owner_ask::chat::REFUSED.into()),
+        }
+    }
     for (msg_id, row) in history_rows {
         match session_mgr.append_delivery_message_in(
             session_id, "user", &row, estimate_tokens(&row), msg_id.as_deref(), false,
@@ -1899,9 +1921,13 @@ async fn build_reply_with_session_inner_impl(
     let group_context = super::group_buffer::prompt(ctx).await;
     let mut quote_context = crate::conversation_ledger::quote::current_context_in_session(&ctx.home_dir, session_id).await;
     quote_context.push_prompt(&crate::conversation_ledger::quote::thread_context(&ctx.home_dir, session_id).await);
-    let group_user_part = crate::session_notice::compose_current_message(
+    let mut group_user_part = crate::session_notice::compose_current_message(
         &sanitized_text, &quote_context, &group_context,
     );
+    if let Some(answer) = &owner_answer_prompt {
+        group_user_part.push_literal("\n\n");
+        group_user_part.push_prompt(answer);
+    }
     let user_part = crate::knowledge::auto_retrieve::with_prepared_passages(
         &group_user_part,
         turn_knowledge.block.as_ref(),
@@ -2509,6 +2535,17 @@ async fn build_reply_with_session_inner_impl(
         .filter(|text| !text.trim().is_empty());
     // Persist even when the final model reply failed: the tool may have created a draft.
     crate::pending_items::finish_turn(&ctx.home_dir, session_id, user_id, &agent_id, &turn_id);
+
+    match crate::owner_ask::chat::finish_turn(ctx, session_id, &agent_id, &turn_id,
+        turn_generation.as_deref(), super::WEBCHAT_TURN_DELIVERY.try_with(|_| ()).is_ok()
+            || crate::owner_ask::chat::rpc_turn()).await {
+        Ok(Some((id, question))) => {
+            super::record_turn_assistant_message(session_id, id);
+            return question;
+        }
+        Ok(None) => {}
+        Err(_) => return live_only_notice(crate::owner_ask::chat::REFUSED.into()),
+    }
 
     // KILLSWITCH [triggers] max_consecutive_errors / error_rate_threshold.
     crate::killswitch_triggers::record_reply_outcome(ctx, session_id, &agent_id, reply.is_some())

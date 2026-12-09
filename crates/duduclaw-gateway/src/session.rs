@@ -1681,6 +1681,10 @@ impl SessionManager {
         let Some(new_id) = new_id else {
             return Ok(None);
         };
+        if let Some(home) = self.db_path.parent() {
+            crate::owner_ask::chat::cancel_session(home, session_id)
+                .map_err(DuDuClawError::Gateway)?;
+        }
         // RM-173 (e): schedules / reminders created in this WebChat
         // conversation report into its id, which now has no row — every run
         // would be refused. Pause (never delete) the schedules aimed at it.
@@ -1797,6 +1801,10 @@ impl SessionManager {
     /// Hard delete — irreversibly removes the session and its messages. This is
     /// the pre-WP5 `delete_session` behaviour, now behind an explicit name.
     pub async fn purge_session(&self, session_id: &str) -> Result<()> {
+        if let Some(home) = self.db_path.parent() {
+            crate::owner_ask::chat::cancel_session(home, session_id)
+                .map_err(DuDuClawError::Gateway)?;
+        }
         {
             let conn = self.acquire().await;
             let tx = conn

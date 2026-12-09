@@ -3,6 +3,7 @@ pub mod route;
 pub(crate) mod config;
 pub(crate) mod state;
 pub(crate) mod store;
+pub(crate) mod chat;
 mod backend;
 
 /// Explicit goal-run provenance, installed only by the gateway's goal driver.

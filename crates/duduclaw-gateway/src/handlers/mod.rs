@@ -235,6 +235,7 @@ mod activity_timeline_rpc;
 mod runs_rpc;
 mod runs_live;
 mod chat_sessions_rpc;
+mod owner_asks_rpc;
 mod bound_history_rpc;
 mod bound_runs_rpc;
 mod bound_search_rpc;
@@ -648,6 +649,10 @@ impl MethodHandler {
         // the method is on the explicit metadata / management allowlist.
         if let Err(frame) = self.personal_default_deny(method, &params, ctx).await {
             return frame;
+        }
+
+        if method.split('.').next() == Some("owner_asks") {
+            return boxed_frame(|| self.handle_owner_asks(method, params, ctx)).await;
         }
 
         // Migration review is gateway-owned; plugins cannot replace its gates.

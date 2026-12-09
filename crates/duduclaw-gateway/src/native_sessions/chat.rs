@@ -98,7 +98,7 @@ pub(super) async fn history(turn: &mut NativeTurnRef, sessions: &crate::session:
     turn.summarized_through_turn = summarized;
     let previous: Option<(i64, String)> = tx.query_row(
         "SELECT id,content FROM session_messages WHERE session_id=?1 AND role='assistant'
-         AND hidden=0 AND undone_at IS NULL AND notice_kind IS NULL ORDER BY id DESC LIMIT 1",
+         AND hidden=0 AND undone_at IS NULL AND (notice_kind IS NULL OR notice_kind='owner_question') ORDER BY id DESC LIMIT 1",
         [&turn.session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     turn.previous_assistant_id = 0;
     turn.previous_assistant_digest.clear();
@@ -114,11 +114,14 @@ pub(super) async fn history(turn: &mut NativeTurnRef, sessions: &crate::session:
         r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?,
     )))?.collect::<Result<Vec<_>, _>>()?;
     turn.retry_after_failure = rows.iter().any(|r| r.4.as_deref() == Some("turn_failure"));
-    turn.notice_inserted = rows.iter().any(|r| r.4.is_some() && r.4.as_deref() != Some("turn_failure"));
+    let known_row = |r: &(i64, String, bool, Option<String>, Option<String>)| r.4.is_none()
+        || (r.0 == anchor && r.1 == "assistant" && r.4.as_deref() == Some("owner_question"))
+        || (r.0 == turn.user_message_id && r.1 == "user" && r.4.as_deref() == Some("owner_answer"));
+    turn.notice_inserted = rows.iter().any(|r| r.4.as_deref() != Some("turn_failure") && !known_row(r));
     turn.history_valid = !turn.generation.is_empty() && generation == turn.generation
         && rows.len() == 2 && rows[0].0 == anchor && rows[0].1 == "assistant"
         && rows[1].0 == turn.user_message_id && rows[1].1 == "user"
-        && rows.iter().all(|r| !r.2 && r.3.is_none() && r.4.is_none());
+        && rows.iter().all(|r| !r.2 && r.3.is_none() && known_row(r));
     drop(stmt);
     tx.commit()
 }
