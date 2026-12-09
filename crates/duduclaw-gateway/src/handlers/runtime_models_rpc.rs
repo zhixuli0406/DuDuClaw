@@ -215,12 +215,29 @@ impl MethodHandler {
             None
         };
 
+        // Dashboard capabilities come from the same effort implementation used at spawn.
+        let runtime_capabilities: Vec<Value> = duduclaw_core::runtime_catalog::all_ids()
+            .filter(|id| policy.require_runtime(id).is_ok())
+            .filter_map(|id| {
+                let runtime = duduclaw_core::types::RuntimeType::parse(id)?;
+                let levels: Vec<&str> = duduclaw_core::effort::Effort::ALL.iter()
+                    .filter(|level| duduclaw_core::effort::Effort::ceiling_for(runtime)
+                        .is_some_and(|ceiling| **level <= ceiling))
+                    .map(|level| level.as_str()).collect();
+                Some(json!({ "id": id, "effort_levels": levels }))
+            }).collect();
+
         WsFrame::ok_response(
             "",
             json!({
                 "models": models,
                 "default_local": default_model,
                 "discovered_at": cache.fetched_at,
+                "brain_catalog": {
+                    "runtimes": runtime_capabilities,
+                    // Same limit enforced by RuntimeSection::validate_fallbacks.
+                    "max_fallback_hops": 3,
+                },
             }),
         )
     }

@@ -333,6 +333,8 @@ export interface AgentDetail extends AgentInfo {
   runtime?: {
     provider?: string;
     fallback?: string;
+    /** Ordered additional services after `fallback`, matching settings JSON. */
+    fallbacks?: string[];
     /** v1.84 (RM-205): the employee's own background-work service. */
     utility_provider?: string;
     timeout_secs?: number | null;
@@ -3935,6 +3937,7 @@ export interface AgentRuntime {
   max_turns?: number | null;
   /** A provider name, or '' to clear. Must be a valid provider when non-empty. */
   fallback?: string;
+  fallbacks?: string[];
   /** v1.68 W1 — `[runtime] minimal_context` (精簡啟動內容). Default true. */
   minimal_context?: boolean;
   /** v1.84 (RM-205) — service for background work when the engine has no
@@ -3953,6 +3956,11 @@ export interface AgentUtilityRoute {
 // (`agents.update` only writes the fields it receives; `agents.inspect`
 // returns every section). Every field below is optional so an older gateway
 // that does not return it simply leaves the control empty.
+
+export interface BrainCatalog {
+  runtimes: Array<{ id: string; effort_levels: AgentEffort[] }>;
+  max_fallback_hops: number;
+}
 
 /** `[model] effort`. '' = not set (the runtime's own default). */
 export type AgentEffort = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -4002,7 +4010,7 @@ export interface AgentKvEntry {
 /** v1.68 `agents.update` additions (all optional, partial writes). */
 export interface AgentUpdateParamsV168 {
   budget?: { daily_cap_cents?: number };
-  model?: { effort?: AgentEffort };
+  model?: { effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> };
   fork?: { enabled?: boolean };
   team?: AgentTeamSection;
   guardrails?: AgentGuardrailsSection;
@@ -4027,7 +4035,8 @@ export interface AgentDetailV168 {
     max_concurrent_runs?: number;
   };
   budget?: { daily_cap_cents?: number };
-  model?: { effort?: string; utility?: string | null };
+  model?: { effort?: string; effort_by_runtime?: Record<string, AgentEffort>; utility?: string | null };
+  settings?: { model?: { effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> }; runtime?: AgentRuntime };
   permissions?: { permissions_enforced_since?: string | number | null };
   /** v1.82 (RM-137): the four gated `[permissions]` flags as the MCP gate
    *  applies them (an unwritten `can_create_agents` resolved by role; all
@@ -9229,6 +9238,8 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
+          runtime?: string;
+          reasoning_levels?: string[];
           /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
           source?: string;
           /** RFC3339 timestamp of the last probe for this provider. */
@@ -9236,6 +9247,7 @@ export const api = {
           file?: string;
           size_bytes?: number;
         }>;
+        brain_catalog?: BrainCatalog;
         default_local: string | null;
         /** RFC3339 timestamp of the whole discovery run. */
         discovered_at?: string;
@@ -9248,11 +9260,14 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
+          runtime?: string;
+          reasoning_levels?: string[];
           source?: string;
           fetched_at?: string;
           file?: string;
           size_bytes?: number;
         }>;
+        brain_catalog?: BrainCatalog;
         default_local: string | null;
         discovered_at?: string;
       }>,
