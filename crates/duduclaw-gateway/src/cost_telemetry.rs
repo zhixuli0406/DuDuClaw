@@ -555,6 +555,13 @@ pub(crate) async fn seed_account_spend(rotator: &duduclaw_agent::account_rotator
         let path = path.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
+                // A fresh home has no spend yet. Inspect the entry itself so a
+                // dangling symlink or metadata error still fails closed.
+                match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(std::collections::HashMap::new()),
+                    Err(e) => return Err(format!("inspect account spend ledger: {e}")),
+                    Ok(_) => {}
+                }
                 let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
                     .map_err(|e| format!("open account spend ledger: {e}"))?;
@@ -3413,12 +3420,24 @@ mod month {
     }
 
     #[tokio::test]
+    async fn missing_ledger_is_zero_spend_without_creating_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = configured_rotator(dir.path()).await;
+        assert_eq!(r.status().await[0].spent_this_month, 0);
+        assert!(r.status().await[0].is_available);
+        assert!(r.status().await[0].budget_detail.is_none());
+        assert!(r.select_for_provider("openai").await.is_some());
+        assert!(!dir.path().join("cost_telemetry.db").exists(), "reader must not manufacture an empty ledger");
+    }
+
+    #[tokio::test]
     async fn ledger_unreadable_makes_metered_unavailable() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cost_telemetry.db"), b"corrupt ledger").unwrap();
         let r = configured_rotator(dir.path()).await;
         assert!(!r.status().await[0].is_available);
         assert!(r.status().await[0].budget_detail.is_some());
-        assert!(!dir.path().join("cost_telemetry.db").exists(), "reader must not manufacture an empty ledger");
+        std::fs::remove_file(dir.path().join("cost_telemetry.db")).unwrap();
         let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
         r.refresh_month().await;
         assert!(r.status().await[0].is_available);

@@ -197,12 +197,12 @@ async fn unset_budget_never_blocks_and_explicit_budget_still_does() {
         api_key = "test-unlimited"
         [[accounts]]
         id = "limited"
-        provider = "openai"
+        provider = "anthropic"
         api_key = "test-limited"
         monthly_budget_cents = 25
         [[accounts]]
         id = "zero"
-        provider = "openai"
+        provider = "xai"
         api_key = "test-zero"
         monthly_budget_cents = 0
     "#.parse().unwrap();
@@ -214,8 +214,9 @@ async fn unset_budget_never_blocks_and_explicit_budget_still_does() {
     rotator.on_success("unlimited", u64::MAX).await;
     assert!(rotator.select_for_provider_with_pool("openai", &["unlimited".into()]).await.is_some());
     rotator.on_success("limited", 24).await;
-    assert!(rotator.select_for_provider_with_pool("openai", &["limited".into()]).await.is_some());
+    // Separate providers prevent an exhausted pool from falling back to unlimited.
+    assert!(rotator.select_for_provider_with_pool("anthropic", &["limited".into()]).await.is_some());
     rotator.on_success("limited", 1).await;
-    assert!(rotator.select_for_provider_with_pool("openai", &["limited".into()]).await.is_none());
-    assert!(rotator.select_for_provider_with_pool("openai", &["zero".into()]).await.is_none());
+    assert!(rotator.select_for_provider_with_pool("anthropic", &["limited".into()]).await.is_none());
+    assert!(rotator.select_for_provider_with_pool("xai", &["zero".into()]).await.is_none());
 }
