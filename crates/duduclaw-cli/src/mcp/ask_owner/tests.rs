@@ -181,7 +181,11 @@ async fn ask_attempt_stays_paused_during_outage_only_for_its_turn() {
         }).await;
         server.task.abort();
         while !server.task.is_finished() { tokio::task::yield_now().await; }
-        // Fresh request scopes retain the exact turn latch despite route failure.
+        // Discard process memory as a fresh MCP process would. The durable
+        // attempt still closes this turn when the signed route is unavailable.
+        attempts().lock().unwrap().remove(&TurnKey {
+            home: home.path().into(), agent: agent.clone(), turn: "asked-turn".into(),
+        });
         in_turn(home.path(), &agent, "asked-turn", None, async {
             assert!(round_paused(home.path(), &agent).await);
             assert!(!allowed(home.path(), &agent).await);

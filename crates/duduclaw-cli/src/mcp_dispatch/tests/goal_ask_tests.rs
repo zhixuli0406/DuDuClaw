@@ -192,6 +192,87 @@ async fn tools_blocked_after_ask_in_same_turn() {
 }
 
 #[tokio::test]
+async fn concurrent_tool_waits_for_ask_claim_across_clients() {
+    use crate::mcp::ask_owner::{with_dispatch_barrier, tests::{serve, register_turn, in_turn, principal}};
+    // Independent dispatchers share only the home and authenticated turn.
+    let home = tempfile::tempdir().unwrap();
+    let asker = make_dispatcher(&home).await;
+    let reader = make_dispatcher(&home).await;
+    let server = serve(home.path(), "dudu").await;
+    let turn = format!("parallel-{}", uuid::Uuid::new_v4().simple());
+    let _turn = register_turn("dudu", &turn, true).await;
+    let entered = tokio::sync::Notify::new();
+    let proceed = tokio::sync::Notify::new();
+    let ask = in_turn(home.path(), "dudu", &turn, None, async {
+        // Stop before the gateway claim, precisely in the original race window.
+        with_dispatch_barrier(home.path(), "dudu", "ask_owner", async {
+            entered.notify_one();
+            proceed.notified().await;
+            asker.dispatch_tool_call(&principal(), &make_ns_ctx(false), &make_params("ask_owner",
+                json!({"question":"格式？","options":["文字","表格"],"default_option":0})), &json!(1)).await
+        }).await.unwrap()
+    });
+    let tool = async {
+        entered.notified().await;
+        let call = in_turn(home.path(), "dudu", &turn, None, async {
+            reader.dispatch_tool_call(&principal(), &make_ns_ctx(false),
+                &make_params("plan_get", json!({})), &json!(2)).await
+        });
+        tokio::pin!(call);
+        tokio::select! {
+            out = &mut call => panic!("tool crossed the pre-claim barrier: {out}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
+        }
+        assert!(server.backend.asks.lock().unwrap().is_empty());
+        proceed.notify_one();
+        let out = call.await;
+        assert_eq!(out["error"]["code"], -32003, "{out}");
+        assert!(out["error"]["message"].as_str().unwrap().contains("請結束本輪"));
+    };
+    let (out, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(ask, tool)
+    }).await.unwrap();
+    assert!(out.get("error").is_none(), "{out}");
+    assert_ne!(out["result"]["isError"], true, "{out}");
+    assert_eq!(server.backend.asks.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn ask_claim_waits_for_already_admitted_tool() {
+    use crate::mcp::ask_owner::{with_dispatch_barrier, tests::{serve, register_turn, in_turn}};
+    let home = tempfile::tempdir().unwrap();
+    let server = serve(home.path(), "dudu").await;
+    let turn = format!("drain-{}", uuid::Uuid::new_v4().simple());
+    let _turn = register_turn("dudu", &turn, true).await;
+    let entered = tokio::sync::Notify::new();
+    let finish = tokio::sync::Notify::new();
+    let tool = in_turn(home.path(), "dudu", &turn, None, async {
+        with_dispatch_barrier(home.path(), "dudu", "plan_get", async {
+            assert!(!crate::mcp::ask_owner::round_paused(home.path(), "dudu").await);
+            entered.notify_one();
+            finish.notified().await;
+        }).await.unwrap();
+    });
+    let ask = async {
+        entered.notified().await;
+        let call = in_turn(home.path(), "dudu", &turn, None, async {
+            crate::mcp::ask_owner::handle(&json!({"question":"格式？","options":["文字","表格"],"default_option":0}),
+                home.path(), crate::mcp::RecordActor::Agent("dudu")).await
+        });
+        tokio::pin!(call);
+        tokio::select! {
+            out = &mut call => panic!("ask claimed while another tool was executing: {out}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
+        }
+        assert!(server.backend.asks.lock().unwrap().is_empty());
+        finish.notify_one();
+        assert_ne!(call.await["isError"], true);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(tool, ask); }).await.unwrap();
+    assert_eq!(server.backend.asks.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn goal_ask_alias_forwards_without_legacy_goal_capability() {
     use crate::mcp::ask_owner::tests::{serve, register_turn, in_turn};
     let (home, _) = fixture("dudu", true, "in_progress").await;

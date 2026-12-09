@@ -42,6 +42,12 @@ pub(crate) async fn allowed(home: &Path, agent: &str) -> bool {
 
 pub(crate) async fn handle(args: &Value, home: &Path, actor: RecordActor<'_>) -> Value {
     let Some(agent) = actor.agent() else { return tool_error("goal_ask requires an employee goal round"); };
+    super::ask_owner::with_dispatch_barrier(home, agent, "goal_ask", handle_locked(args, home, actor)).await
+        .unwrap_or_else(|()| tool_error("無法確認詢問狀態，請立即結束本輪，不得繼續呼叫工具。"))
+}
+
+async fn handle_locked(args: &Value, home: &Path, actor: RecordActor<'_>) -> Value {
+    let Some(agent) = actor.agent() else { return tool_error("goal_ask requires an employee goal round"); };
     let Some(fields) = args.as_object() else { return tool_error("invalid goal_ask arguments"); };
     if fields.keys().any(|key| !matches!(key.as_str(), "question" | "options" | "ttl_secs")) {
         return tool_error("unknown goal_ask argument");

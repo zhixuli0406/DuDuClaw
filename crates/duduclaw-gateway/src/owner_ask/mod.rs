@@ -1,5 +1,6 @@
 //! Host-owned owner-question admission. Persistence and delivery are separate.
 pub mod route;
+pub mod dispatch_barrier;
 pub(crate) mod config;
 pub(crate) mod state;
 pub(crate) mod store;

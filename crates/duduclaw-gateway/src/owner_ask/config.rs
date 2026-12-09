@@ -42,9 +42,17 @@ impl Config {
         };
         if duduclaw_core::is_valid_agent_id(agent) {
             let local = read(&home.join("agents").join(agent).join("agent.toml"));
-            if local.as_ref().and_then(|v| v.get("owner_ask"))
-                .and_then(|v| v.get("timeout_action")).and_then(toml::Value::as_str) == Some("pause")
-            { action = TimeoutAction::Pause; }
+            // Inheritance requires a readable, valid config. Losing a local
+            // restriction must never restore the global automatic default.
+            let local_section = local.as_ref().and_then(|v| v.get("owner_ask"));
+            let local_action = local_section.and_then(|v| v.get("timeout_action"));
+            match (local.as_ref(), local_section, local_action) {
+                (None, _, _) => action = TimeoutAction::Pause,
+                (_, Some(s), _) if !s.is_table() => action = TimeoutAction::Pause,
+                (_, _, None) => {},
+                (_, _, Some(v)) if v.as_str() == Some("default") => {},
+                _ => action = TimeoutAction::Pause,
+            }
         } else { action = TimeoutAction::Pause; }
         Self {
             enabled: field("enabled").and_then(toml::Value::as_bool).unwrap_or(true),

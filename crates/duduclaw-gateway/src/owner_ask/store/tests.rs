@@ -137,14 +137,48 @@ fn agent_override_can_only_tighten() {
     let (home, _store) = fixture();
     for (global, local, expected) in [("default", "default", TimeoutAction::Default),
         ("default", "pause", TimeoutAction::Pause), ("pause", "default", TimeoutAction::Pause),
-        ("pause", "pause", TimeoutAction::Pause), ("pause", "invalid", TimeoutAction::Pause)] {
+        ("pause", "pause", TimeoutAction::Pause), ("pause", "invalid", TimeoutAction::Pause),
+        ("default", "invalid", TimeoutAction::Pause)] {
         std::fs::write(home.path().join("config.toml"), format!("[owner_ask]\ntimeout_action='{global}'\n")).unwrap();
         std::fs::write(home.path().join("agents/employee/agent.toml"), format!("[owner_ask]\ntimeout_action='{local}'\n")).unwrap();
         assert_eq!(Config::load(home.path(), "employee").timeout_action, expected);
     }
     std::fs::write(home.path().join("config.toml"), "").unwrap();
     std::fs::write(home.path().join("agents/employee/agent.toml"), "[invalid").unwrap();
-    assert_eq!(Config::load(home.path(), "employee").timeout_action, TimeoutAction::Default);
+    assert_eq!(Config::load(home.path(), "employee").timeout_action, TimeoutAction::Pause);
+}
+
+#[test]
+fn agent_config_requires_valid_inheritance() {
+    let (home, _store) = fixture();
+    let path = home.path().join("agents/employee/agent.toml");
+    for (raw, expected) in [("", TimeoutAction::Default), ("[owner_ask]\n", TimeoutAction::Default),
+        ("owner_ask=42", TimeoutAction::Pause), ("[owner_ask]\ntimeout_action=42", TimeoutAction::Pause),
+        ("[invalid", TimeoutAction::Pause)] {
+        std::fs::write(&path, raw).unwrap();
+        assert_eq!(Config::load(home.path(), "employee").timeout_action, expected, "{raw}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(Config::load(home.path(), "employee").timeout_action, TimeoutAction::Pause);
+    // A directory makes read_to_string fail on all platforms, including root.
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(Config::load(home.path(), "employee").timeout_action, TimeoutAction::Pause);
+}
+
+#[test]
+fn local_pause_then_corrupt_config_pauses_existing_default() {
+    let (home, store) = fixture();
+    let ask = store.create(&context("local-corrupt"), &args(), None, now()).unwrap();
+    assert_eq!(ask.timeout_action, TimeoutAction::Default);
+    let path = home.path().join("agents/employee/agent.toml");
+    std::fs::write(&path, "[owner_ask]\ntimeout_action='pause'\n").unwrap();
+    assert_eq!(Config::load(home.path(), "employee").timeout_action, TimeoutAction::Pause);
+    std::fs::write(path, "[owner_ask\n").unwrap();
+    let resolved = store.timeout(&ask.id, now() + chrono::Duration::minutes(5)).unwrap().unwrap();
+    assert_eq!(resolved.state, State::TimeoutPaused);
+    assert_eq!(resolved.picked_index, None);
+    assert_eq!(totals(&store).timeout_default, 0);
+    assert_eq!(totals(&store).timeout_paused, 1);
 }
 
 #[test]

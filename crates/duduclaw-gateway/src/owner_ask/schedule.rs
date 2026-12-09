@@ -193,6 +193,9 @@ pub(crate) async fn validate_answer(home: &Path, ask: &Ask) -> Result<(), String
 pub(crate) fn resume_prompt(home: &Path, run: &Run) -> Result<String, String> {
     let ask = Store::existing(home)?.get(run.ask_id.as_deref().ok_or("schedule ask missing")?)?
         .ok_or("schedule ask missing")?;
+    if ask.state == State::TimeoutDefault && !super::timeout::continuation_ready(home, &ask.id)? {
+        return Err("timeout continuation no longer allowed".into());
+    }
     if !matches!(ask.state, State::AnsweredOption | State::AnsweredText | State::AnsweredElsewhere | State::TimeoutDefault) {
         return Err("schedule has no answer".into());
     }

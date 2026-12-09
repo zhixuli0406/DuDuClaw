@@ -260,6 +260,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn corrupt_agent_config_after_resolution_withholds_continuation() {
+        let f = Fixture::new(Kind::Chat).await;
+        let resolved = f.store.timeout(&f.ask.id, Utc::now()).unwrap().unwrap();
+        assert_eq!(resolved.state, State::TimeoutDefault);
+        mark_notice_sent(f.home.path(), &f.ask.id).unwrap();
+        super::super::resume::enqueue(f.home.path(), &resolved).unwrap();
+        let path = f.home.path().join("agents/worker/agent.toml");
+        std::fs::write(&path, "[owner_ask]\ntimeout_action='pause'\n").unwrap();
+        std::fs::write(path, "[owner_ask\n").unwrap();
+        // Revalidate even when the continuation was queued before the change.
+        assert!(!continuation_ready(f.home.path(), &f.ask.id).unwrap());
+        assert!(super::super::resume::enqueue(f.home.path(), &resolved).is_err());
+        assert_eq!(f.store.get(&f.ask.id).unwrap().unwrap().state, State::TimeoutPaused);
+        assert!(!notice_sent(f.home.path(), &f.ask.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn corrupt_agent_config_blocks_schedule_resume_prompt() {
+        let f = Fixture::new(Kind::Schedule).await;
+        let resolved = f.store.timeout(&f.ask.id, Utc::now()).unwrap().unwrap();
+        assert_eq!(resolved.state, State::TimeoutDefault);
+        mark_notice_sent(f.home.path(), &f.ask.id).unwrap();
+        assert!(continuation_ready(f.home.path(), &f.ask.id).unwrap());
+        let run = super::super::schedule::Run {
+            id: "claimed-run".into(), schedule_id: f.ask.ref_id.clone(), agent_id: f.ask.agent_id.clone(),
+            source: f.ask.execution_source.clone().unwrap(), prompt: "Continue the report".into(),
+            prior_attempt: String::new(), ask_id: Some(f.ask.id.clone()),
+        };
+        std::fs::write(f.home.path().join("agents/worker/agent.toml"), "[owner_ask\n").unwrap();
+        assert!(super::super::schedule::resume_prompt(f.home.path(), &run).is_err());
+        assert_eq!(f.store.get(&f.ask.id).unwrap().unwrap().state, State::TimeoutPaused);
+    }
+
+    #[tokio::test]
     async fn timeout_pause_never_queues_chat_continuation() {
         let f = Fixture::new(Kind::Chat).await;
         std::fs::write(f.home.path().join("config.toml"), "[owner_ask]\ntimeout_action='pause'\n").unwrap();

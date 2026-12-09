@@ -1,5 +1,5 @@
 //! Questions and pause checks use the gateway's authenticated live-turn registry.
-//! The gateway shares pauses across clients. A local attempt latch additionally
+//! The gateway shares pauses across clients. A durable attempt latch additionally
 //! keeps an uncertain ask paused if its response or a later status query is lost.
 use std::{collections::HashSet, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
 use serde_json::Value;
@@ -13,6 +13,28 @@ const UNAVAILABLE: &str = "無法確認詢問狀態，請立即結束本輪，�
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct TurnKey { home: PathBuf, agent: String, turn: String }
 
+tokio::task_local! { static DISPATCH_LEASE: (TurnKey, bool); }
+
+/// The dispatcher and direct ask handlers share one lease, including the
+/// deprecated alias. Never upgrade a shared lease while already executing.
+pub(crate) async fn with_dispatch_barrier<F: std::future::Future>(
+    home: &Path, agent: &str, tool: &str, future: F,
+) -> Result<F::Output, ()> {
+    let Some(turn) = turn(home, agent)? else { return Ok(future.await); };
+    let key = TurnKey { home: home.into(), agent: agent.into(), turn };
+    let exclusive = matches!(tool, "ask_owner" | "goal_ask");
+    if let Ok((held, writer)) = DISPATCH_LEASE.try_with(Clone::clone) {
+        if held != key || (exclusive && !writer) { return Err(()); }
+        return Ok(future.await);
+    }
+    let lock_key = key.clone();
+    let _lease = tokio::task::spawn_blocking(move || {
+        duduclaw_gateway::owner_ask::dispatch_barrier::acquire(
+            &lock_key.home, &lock_key.agent, &lock_key.turn, exclusive)
+    }).await.map_err(|_| ())?.map_err(|_| ())?;
+    DISPATCH_LEASE.scope((key, exclusive), async { Ok(future.await) }).await
+}
+
 fn attempts() -> &'static Mutex<HashSet<TurnKey>> {
     static ATTEMPTS: OnceLock<Mutex<HashSet<TurnKey>>> = OnceLock::new();
     ATTEMPTS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -25,6 +47,8 @@ fn turn_key(home: &Path, agent: &str) -> Option<TurnKey> {
 fn attempted(key: &TurnKey) -> bool {
     // Poison does not turn a per-turn flow-control latch into a global denial.
     attempts().lock().unwrap_or_else(|error| error.into_inner()).contains(key)
+        || duduclaw_gateway::owner_ask::dispatch_barrier::attempted(&key.home, &key.agent, &key.turn)
+            .unwrap_or(true)
 }
 
 /// Only the conversation identity belongs to turn_context. The execution-only
@@ -81,6 +105,12 @@ fn arguments(value: &Value) -> Result<AskArguments, &'static str> {
 }
 
 pub(crate) async fn handle(value: &Value, home: &Path, actor: RecordActor<'_>) -> Value {
+    let Some(agent) = actor.agent() else { return tool_error(REFUSED); };
+    with_dispatch_barrier(home, agent, "ask_owner", handle_locked(value, home, actor)).await
+        .unwrap_or_else(|()| tool_error(UNAVAILABLE))
+}
+
+async fn handle_locked(value: &Value, home: &Path, actor: RecordActor<'_>) -> Value {
     let args = match arguments(value) { Ok(args) => args, Err(reason) => return tool_error(reason) };
     let Some(agent) = actor.agent() else { return tool_error(REFUSED); };
     if !allowed(home, agent).await { return tool_error(REFUSED); }
@@ -90,6 +120,8 @@ pub(crate) async fn handle(value: &Value, home: &Path, actor: RecordActor<'_>) -
     if !attempts().lock().unwrap_or_else(|error| error.into_inner()).insert(key.clone()) {
         return tool_error(UNAVAILABLE);
     }
+    if !duduclaw_gateway::owner_ask::dispatch_barrier::mark_attempt(home, agent, &key.turn)
+        .unwrap_or(false) { return tool_error(UNAVAILABLE); }
     match query_turn(home, agent, key.turn, Operation::Ask, Some(args)).await {
         Ok(mut response) if response["ok"] == true && response["paused"] == true
             && response["end_round"] == true && response["id"].as_str().is_some_and(|id| !id.is_empty()) => {
