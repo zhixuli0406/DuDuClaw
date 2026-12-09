@@ -39,7 +39,7 @@ impl Fixture {
             "[agent]\nname='worker'\nstatus='active'\n[runtime]\nprovider='{runtime}'\n[model]\npreferred='{model}'\n{extra}\n")).unwrap();
     }
     fn context(&self, model: &str) -> RuntimeContext {
-        RuntimeContext { agent_dir: Some(self.path().join("agents/worker")), home_dir: self.path().into(),
+        RuntimeContext { native: None, agent_dir: Some(self.path().join("agents/worker")), home_dir: self.path().into(),
             agent_id: "worker".into(), model: model.into(), system_prompt: String::new(), max_tokens: 16,
             preferred_provider: None, conversation_history: Vec::new(), capabilities: None,
             account_pool: Vec::new(), effort: None, effort_by_runtime: Default::default(),

@@ -409,6 +409,7 @@ impl MetricsRegistry {
         let mut out = String::with_capacity(2048);
 
         // Counters
+        out.push_str(&crate::native_sessions::stats::render());
         out.push_str("# HELP duduclaw_failover_total Total failover events.\n");
         out.push_str("# TYPE duduclaw_failover_total counter\n");
         out.push_str(&format!(

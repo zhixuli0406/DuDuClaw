@@ -37,6 +37,7 @@ fn registry(entries: &[(RuntimeType, Result<&'static str, String>)], calls: &Cal
 
 fn context(home: &std::path::Path) -> RuntimeContext {
     RuntimeContext {
+        native: None,
         agent_dir: None, home_dir: home.into(), agent_id: "worker".into(),
         system_prompt: String::new(), model: "claude-haiku-4-5".into(), max_tokens: 16,
         preferred_provider: None, conversation_history: vec![], capabilities: None,

@@ -20,6 +20,7 @@
 //! at most one `run_steps` row with the seconds and token count only.
 
 pub mod channel_format;
+pub mod answer_stream;
 pub mod channel_policy;
 pub mod channel_presenter;
 pub mod channel_status;
@@ -75,6 +76,21 @@ pub fn emit(ev: ThinkingEvent) {
 /// Report between-tool text through the outbound gate. No scope ⇒ no-op.
 pub fn emit_narration(text: &str, source: &'static str) {
     let _ = THINKING_SINK.try_with(|sink| sink.accept_narration(text, source));
+}
+
+/// Runtime answer fragments must enter here, never construct progress deltas.
+pub fn emit_answer_delta(text: &str, block: usize, source: &'static str) {
+    let _ = THINKING_SINK.try_with(|sink| sink.accept_answer_delta(text, block, source));
+}
+
+/// Flush a completed text block or the text preceding a tool invocation.
+pub fn flush_answer_block() {
+    let _ = THINKING_SINK.try_with(|sink| sink.flush_answer_block());
+}
+
+/// Call before entering a fallback/retry attempt, not for the initial attempt.
+pub fn attempt_started(layer: &'static str) {
+    let _ = THINKING_SINK.try_with(|sink| sink.answer_attempt_started(layer));
 }
 
 /// Report a tool boundary through the current turn's callback. No scope ⇒ no-op.
@@ -195,6 +211,7 @@ pub struct ThinkingSink {
     ctx: SinkCtx,
     state: Mutex<SinkState>,
     narration: Mutex<narration::NarrationState>,
+    answer_stream: Mutex<answer_stream::AnswerStreamState>,
     steps: Mutex<step::StepState>,
     /// Per-turn cache of outbound rules by employee id.
     rules: Mutex<HashMap<String, Arc<crate::channel_reply::OutboundRules>>>,
@@ -239,6 +256,7 @@ impl ThinkingSink {
                 stats: TurnStats::default(),
             }),
             narration: Mutex::new(narration::NarrationState::default()),
+            answer_stream: Mutex::new(answer_stream::AnswerStreamState::default()),
             steps: Mutex::new(step::StepState::default()),
             policy,
             process_text_allowed: true,
@@ -256,6 +274,7 @@ impl ThinkingSink {
     pub fn policy(&self) -> ThinkingPolicy {
         let agent = answering_agent().unwrap_or_else(|| self.ctx.agent_id.clone());
         ThinkingPolicy {
+            answer_stream: self.answer_stream_available(),
             level: self.policy.level.min(self.cap_for(&agent)),
             ..self.policy
         }
@@ -421,6 +440,7 @@ pub fn install_for_display(
         if !text_allowed {
             policy.level = policy.level.min(SinkLevel::Status);
             policy.narration_allowed = false;
+            policy.answer_stream = false;
         }
         policy
     });

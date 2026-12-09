@@ -855,6 +855,7 @@ mod tests {
 
     fn ctx(dir: &Path) -> RuntimeContext {
         RuntimeContext {
+            native: None,
             agent_dir: Some(dir.to_path_buf()),
             system_prompt: "you are a test".to_string(),
             model: "test-model".to_string(),

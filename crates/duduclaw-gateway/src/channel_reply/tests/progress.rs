@@ -367,6 +367,8 @@ mod channel_allowlist_tests {
                 id: "n0".into(), text: Some("masked explanation".into()),
                 withheld: false, truncated: false, source: "claude_cli", ts_ms: 1,
             }),
+            ProgressEvent::AnswerDelta(AnswerDeltaEvent { block: 0, epoch: 0, text: "safe".into(), ts_ms: 1 }),
+            ProgressEvent::AnswerReset { reason: "withheld" },
             ProgressEvent::ModelInfo { model: "m".into() },
             ProgressEvent::Interim {
                 text: "⏳ 已收到".into(),
@@ -393,6 +395,8 @@ mod channel_allowlist_tests {
             ProgressEvent::Interim { .. } => "interim",
             ProgressEvent::Thinking(_) => "thinking",
             ProgressEvent::Narration(_) => "narration",
+            ProgressEvent::AnswerDelta(_) => "answer_delta",
+            ProgressEvent::AnswerReset { .. } => "answer_reset",
         }
     }
 
@@ -410,6 +414,8 @@ mod channel_allowlist_tests {
                 ("todo", true),
                 ("step", false),
                 ("narration", false),
+                ("answer_delta", false),
+                ("answer_reset", false),
                 ("model_info", false),
                 ("interim", true),
                 ("thinking", false),

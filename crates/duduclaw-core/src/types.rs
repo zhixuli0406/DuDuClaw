@@ -4321,6 +4321,11 @@ pub struct RuntimeSection {
     #[serde(deserialize_with = "crate::lenient::opt")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimal_context: Option<bool>,
+    /// Admin-only opt-in to native conversation resume. Effective only for
+    /// Codex/Grok with a sandbox; a malformed value always disables it.
+    #[serde(deserialize_with = "crate::lenient::or_default")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_resume: bool,
 }
 
 impl RuntimeSection {
@@ -6846,6 +6851,30 @@ mod runtime_timeout_tests {
             let parsed: RuntimeSection = toml::from_str(&format!("provider = \"codex\"\ntimeout_secs = {value}\n")).unwrap();
             assert_eq!(parsed.timeout_secs, None);
             assert_eq!(parsed.provider.as_deref(), Some("codex"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_native_resume_tests {
+    use super::RuntimeSection;
+
+    #[test]
+    fn native_resume_defaults_off() {
+        let cfg: RuntimeSection = toml::from_str("").unwrap();
+        assert!(!cfg.native_resume);
+        assert!(!toml::to_string(&cfg).unwrap().contains("native_resume"));
+        let on: RuntimeSection = toml::from_str("native_resume = true").unwrap();
+        assert!(on.native_resume);
+        let back: RuntimeSection = toml::from_str(&toml::to_string(&on).unwrap()).unwrap();
+        assert!(back.native_resume);
+    }
+
+    #[test]
+    fn native_resume_wrong_type_is_off() {
+        for value in ["42", "1.5", "[]", "{}", "\"true\""] {
+            let cfg: RuntimeSection = toml::from_str(&format!("native_resume = {value}")).unwrap();
+            assert!(!cfg.native_resume, "{value}");
         }
     }
 }

@@ -226,7 +226,9 @@ impl FailoverManager {
             tier_permit.revalidate().map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                 RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallbacks, FallbackRefusal::Policy))?;
             let ((result, spawn_resource), recorded) = tier_permit.scope(failure_kind::capture(
-                crate::process_group::capture_spawn_failure(runtime.execute_prepared(&prompt.prompt_fragment(), context)),
+                crate::process_group::capture_spawn_failure(crate::runtime_dispatch::execute_runtime_attempt(
+                    runtime, &prompt.prompt_fragment(), context, false,
+                )),
             )).await;
             let result=match result {
                 Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,context).await,
@@ -440,6 +442,9 @@ impl FailoverManager {
             let mut fb_context = context.clone();
             fb_context.model = fb_model;
             fb_context.effort = crate::runtime_dispatch::context_effort_for(context, *fb);
+            if let Some(native) = &mut fb_context.native {
+                native.force_restart(crate::native_sessions::MismatchReason::Failover);
+            }
             if let Err(error) = crate::on_behalf_of::access::check_main_runtime_attempt(*fb, &fb_context).await {
                 failure.preflight = Some(RuntimePreflightFailure { kind: RuntimePreflightKind::Config, error });
                 failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::Skipped(FallbackRefusal::Policy));
@@ -453,7 +458,7 @@ impl FailoverManager {
             }
             #[cfg(test)] crate::model_call_probe::record("failover_execute");
             let (result, spawn_resource) = tier_permit.scope(crate::process_group::capture_spawn_failure(
-                runtime.execute_prepared(&prompt.prompt_fragment(), &fb_context),
+                crate::runtime_dispatch::execute_runtime_attempt(runtime, &prompt.prompt_fragment(), &fb_context, true),
             )).await;
             let result = match result {
                 Ok(response) => crate::runtime_dispatch::validate_runtime_response(response, &fb_context).await,
@@ -650,6 +655,121 @@ fn test_home() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct StreamingRuntime {
+        delta: &'static str,
+        result: Result<&'static str, &'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::runtime::AgentRuntime for StreamingRuntime {
+        fn name(&self) -> &str { "stream-fixture" }
+        async fn execute_prepared(
+            &self, prompt: &crate::session_notice::PreparedPrompt, context: &RuntimeContext,
+        ) -> Result<RuntimeResponse, String> {
+            crate::thinking::emit_answer_delta(self.delta, 0, "fixture");
+            // An interrupted producer has no block-end event. Incomplete
+            // markers must stay pending until the next attempt discards them.
+            match self.result {
+                Ok(content) => <StubRuntime as crate::runtime::AgentRuntime>::execute_prepared(
+                    &StubRuntime { content }, prompt, context,
+                ).await,
+                Err(error) => Err(error.into()),
+            }
+        }
+        async fn is_available(&self) -> bool { true }
+    }
+
+    async fn streaming_fallback(
+        delta: &'static str, primary: Result<&'static str, &'static str>, retry_again: bool,
+    ) -> (RuntimeResponse, Vec<crate::channel_reply::ProgressEvent>) {
+        use crate::thinking::answer_stream::tests::{home, rig};
+        let home = home();
+        duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let (sink, events) = rig(home.path());
+        let sink = std::sync::Arc::new(sink);
+        let mut context = stub_context();
+        context.home_dir = home.path().to_path_buf();
+        context.agent_id = "a".into();
+        let mut runtimes: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
+        runtimes.insert(RuntimeType::Grok, Box::new(StreamingRuntime { delta, result: primary }));
+        runtimes.insert(RuntimeType::Claude, Box::new(StreamingRuntime {
+            delta: "備援文字。 ", result: Ok("正式答案"),
+        }));
+        let registry = RuntimeRegistry::with_runtimes(runtimes);
+        let manager = FailoverManager::new(300);
+        let response = crate::thinking::scope_turn(Some(sink), async {
+            let response = manager.execute_with_failover(&registry, &RuntimeType::Grok,
+                &[RuntimeType::Claude], "hello", &context, &[]).await.unwrap();
+            // Further failover layers must not send a second reset or reopen
+            // streaming after any prior attempt emitted a chunk.
+            if retry_again {
+                crate::thinking::attempt_started("next_model");
+                crate::thinking::attempt_started("next_account");
+                crate::thinking::emit_answer_delta("不再送出。 ", 0, "fixture");
+            }
+            response
+        }).await;
+        let captured = events.lock().unwrap().clone();
+        (response, captured)
+    }
+
+    #[tokio::test]
+    async fn fallback_after_stream_resets_and_stops() {
+        use crate::channel_reply::ProgressEvent;
+        let (response, events) = streaming_fallback("舊答案。 ", Err("503 service unavailable"), true).await;
+        assert_eq!(response.content, "正式答案");
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0 && d.text == "舊答案。 "));
+        assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+    }
+
+    #[tokio::test]
+    async fn fallback_before_stream_bumps_epoch() {
+        use crate::channel_reply::ProgressEvent;
+        // An incomplete marker remains pending even if the test is descheduled
+        // beyond the flush interval. It must not swallow the next attempt.
+        let (response, events) = streaming_fallback("<thi", Err("503 service unavailable"), false).await;
+        assert_eq!(response.content, "正式答案");
+        assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 1 && d.text == "備援文字。 "));
+        assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_primary_counts_as_fallback() {
+        use crate::channel_reply::ProgressEvent;
+        // A successful transport with no final answer is invalid even when
+        // its producer already emitted text. Validation must precede fallback.
+        let (response, events) = streaming_fallback("被捨棄的答案。 ", Ok("  "), true).await;
+        assert_eq!(response.content, "正式答案");
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0));
+        assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+    }
+
+    #[tokio::test]
+    async fn runtime_attempt_boundary_covers_multiple_hops() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        let home = home();
+        let (sink, events) = rig(home.path());
+        let mut context = stub_context();
+        context.home_dir = home.path().to_path_buf();
+        let prompt = crate::session_notice::PreparedPrompt::data("hello");
+        crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
+            for (index, delta) in ["<thi", "<reason", "新答案。 ", "不可混入。 ", "仍不可混入。 "].into_iter().enumerate() {
+                let runtime = StreamingRuntime { delta, result: Ok("正式答案") };
+                let response = crate::runtime_dispatch::execute_runtime_attempt(
+                    &runtime, &prompt, &context, index > 0,
+                ).await.unwrap();
+                assert_eq!(response.content, "正式答案");
+            }
+        }).await;
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 2 && d.text == "新答案。 "));
+        assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+    }
 
     #[test]
     fn test_provider_health_success() {
@@ -899,6 +1019,7 @@ mod tests {
             test_home()
         });
         RuntimeContext {
+            native: None,
             agent_dir: None,
             system_prompt: String::new(),
             model: "grok-4.1-fast".to_string(),
@@ -1353,6 +1474,7 @@ mod tests {
         // claude-opus-4-6, and the verdict silently comes back from the
         // worker's own family. With the opt-out set, the hop is refused.
         let ctx = RuntimeContext {
+            native: None,
             allow_cross_family_failover: false,
             ..codex_context()
         };
@@ -1384,6 +1506,7 @@ mod tests {
         map.insert(RuntimeType::Claude, Box::new(EchoModelRuntime));
         let reg = RuntimeRegistry::with_runtimes(map);
         let ctx = RuntimeContext {
+            native: None,
             model: "claude-opus-4-6".to_string(),
             allow_cross_family_failover: false,
             ..stub_context()

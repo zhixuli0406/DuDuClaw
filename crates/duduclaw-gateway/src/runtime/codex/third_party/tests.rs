@@ -636,6 +636,7 @@ async fn live_codex_spawn_refuses_external_native_mcp() {
     let home = std::path::PathBuf::from(home);
     let runtime = CodexRuntime { codex_path: shim };
     let ctx = crate::runtime::RuntimeContext {
+        native: None,
         agent_dir: Some(home.join("agents").join(&agent)),
         system_prompt: String::new(),
         model: String::new(),

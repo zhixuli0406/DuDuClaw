@@ -26,11 +26,12 @@ pub(super) struct Assembly<'a> {
     agent_dir: Option<&'a Path>,
     agent: &'a str,
     retried: AtomicBool,
+    attempted: AtomicBool,
 }
 
 impl<'a> Assembly<'a> {
     pub(super) fn new(session: &'a str, home: &'a Path, agent_dir: Option<&'a Path>, agent: &'a str) -> Self {
-        Self { session, home, agent_dir, agent, retried: AtomicBool::new(false) }
+        Self { session, home, agent_dir, agent, retried: AtomicBool::new(false), attempted: AtomicBool::new(false) }
     }
 
     pub(super) async fn run<F, Fut>(&self, mut call: F) -> Result<ReplyAttempt, ReplyFailure>
@@ -45,6 +46,11 @@ impl<'a> Assembly<'a> {
             return Err(ReplyFailure::simple(ReplyOrigin::Unknown, super::no_employee_spawn_refusal()));
         }
         loop {
+            // Shared across answerers as well as the empty-answer retry: local,
+            // CLI and Direct API must never append to a previous attempt.
+            if self.attempted.swap(true, Ordering::SeqCst) {
+                crate::thinking::answer_stream::attempt_started("reply_answerer");
+            }
             let result = call().await.map(|mut reply| {
                 reply.text = duduclaw_core::think_tags::strip_reasoning_prefix(&reply.text);
                 reply
@@ -94,6 +100,35 @@ impl<'a> Assembly<'a> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn empty_retry_and_answerer_fallback_share_stream_epoch() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        let home = home();
+        let (sink, events) = rig(home.path());
+        let dir = home.path().join("agents/a");
+        let assembly = Assembly::new("webchat:owner", home.path(), Some(&dir), "a");
+        let calls = AtomicUsize::new(0);
+        crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
+            let reply = assembly.run(|| async {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                crate::thinking::emit_answer_delta(if first { "<thi" } else { "重試答案。 " }, 0, "fixture");
+                Ok(ReplyAttempt::new(if first { "" } else { "重試答案" }.into(), ReplyOrigin::Local))
+            }).await.unwrap();
+            assert_eq!(reply.text, "重試答案");
+            let reply = assembly.run(|| async {
+                crate::thinking::emit_answer_delta("不同回答者。 ", 0, "fixture");
+                Ok(ReplyAttempt::new("最終答案".into(), ReplyOrigin::AnthropicApi))
+            }).await.unwrap();
+            assert_eq!(reply.text, "最終答案");
+        }).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 1 && d.text == "重試答案。 "));
+        assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+    }
 
     #[tokio::test]
     async fn empty_thinking_retries_once_only_for_web_and_public() {

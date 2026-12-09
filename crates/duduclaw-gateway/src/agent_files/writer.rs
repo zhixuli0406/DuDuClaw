@@ -258,6 +258,11 @@ fn commit_locked_inner(
             Err(e) => return Ok(Locked::Err(CommitError::Refused(e))),
         };
         if c.key == FileKey::AgentToml {
+            let validation = new.parse::<toml::Table>().map_err(|e| e.to_string())
+                .and_then(|table| crate::native_sessions::config::validate_agent(&table));
+            if let Err(error) = validation {
+                return Ok(Locked::Err(CommitError::Refused(error)));
+            }
             // Only the dedicated adapter supplies this callback. Never infer
             // consent from caller-controlled metadata such as `source`.
             let checked = if odoo_access_guard.is_some() {

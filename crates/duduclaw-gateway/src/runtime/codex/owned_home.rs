@@ -128,6 +128,9 @@ pub(crate) fn protected_roots(home_dir: &Path) -> Vec<PathBuf> {
     let parent = run_parent(home_dir);
     if let Ok(canonical) = std::fs::canonicalize(&parent) { push(canonical); }
     push(parent);
+    let native = home_dir.join("run").join("native");
+    if let Ok(canonical) = std::fs::canonicalize(&native) { push(canonical); }
+    push(native);
     if let Some(host) = host_codex_home() {
         if let Ok(auth) = std::fs::canonicalize(host.join("auth.json")) {
             if let Some(dir) = auth.parent() { push(dir.to_path_buf()); }
@@ -322,7 +325,7 @@ fn check_work_root_with_identity(
 /// Descriptor-relative directory access that never follows a symbolic link
 /// in the final component (`openat`/`mkdirat`/`fstatat`/`unlinkat`).
 #[cfg(unix)]
-mod at {
+pub(crate) mod at {
     use std::ffi::{CStr, CString, OsStr, OsString};
     use std::fs::File;
     use std::io;
@@ -332,7 +335,7 @@ mod at {
     use std::path::Path;
 
     #[derive(Debug)]
-    pub(super) struct Dir(File);
+    pub(crate) struct Dir(File);
 
     fn component(name: &OsStr) -> io::Result<CString> {
         let bytes = name.as_bytes();
@@ -356,13 +359,13 @@ mod at {
     impl Dir {
         /// Open `path` as a directory; `follow_last = false` refuses a
         /// symbolic link as its final component (`O_NOFOLLOW`).
-        pub(super) fn open(path: &Path, follow_last: bool) -> io::Result<Self> {
+        pub(crate) fn open(path: &Path, follow_last: bool) -> io::Result<Self> {
             let mut flags = libc::O_DIRECTORY | libc::O_CLOEXEC;
             if !follow_last { flags |= libc::O_NOFOLLOW; }
             Ok(Self(std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?))
         }
 
-        pub(super) fn file(&self) -> &File {
+        pub(crate) fn file(&self) -> &File {
             &self.0
         }
 
@@ -376,7 +379,7 @@ mod at {
         }
 
         /// The child directory `name`; a link there fails (`ELOOP`/`ENOTDIR`).
-        pub(super) fn child(&self, name: &OsStr) -> io::Result<Self> {
+        pub(crate) fn child(&self, name: &OsStr) -> io::Result<Self> {
             Ok(Self(self.open_at(name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?))
         }
 
@@ -387,18 +390,18 @@ mod at {
         }
 
         /// Create `name` exclusively (never an existing entry or a link).
-        pub(super) fn create_file(&self, name: &OsStr, mode: u32) -> io::Result<File> {
+        pub(crate) fn create_file(&self, name: &OsStr, mode: u32) -> io::Result<File> {
             self.open_at(name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, mode)
         }
 
         /// Open an existing non-link entry for reading (non-blocking: a FIFO
         /// planted there cannot stall the caller).
-        pub(super) fn open_file(&self, name: &OsStr) -> io::Result<File> {
+        pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<File> {
             self.open_at(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
         }
 
         /// `lstat` of the entry `name` (a link is described, not followed).
-        pub(super) fn lstat(&self, name: &OsStr) -> io::Result<libc::stat> {
+        pub(crate) fn lstat(&self, name: &OsStr) -> io::Result<libc::stat> {
             let name = component(name)?;
             let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
             // SAFETY: as in `open_at`; `stat` is written by a successful call.
@@ -407,15 +410,24 @@ mod at {
             Ok(unsafe { stat.assume_init() })
         }
 
-        fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
+        pub(crate) fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
             let name = component(name)?;
             let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
             // SAFETY: as in `open_at`.
             check(unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
         }
 
+        /// Atomically publish a file within this pinned directory.
+        pub(crate) fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+            let from = component(from)?;
+            let to = component(to)?;
+            // SAFETY: live directory descriptor and checked single components.
+            check(unsafe { libc::renameat(self.0.as_raw_fd(), from.as_ptr(),
+                self.0.as_raw_fd(), to.as_ptr()) }).map(drop)
+        }
+
         /// Entry names of this directory (without `.` and `..`).
-        pub(super) fn list(&self) -> io::Result<Vec<OsString>> {
+        pub(crate) fn list(&self) -> io::Result<Vec<OsString>> {
             let dot = CString::new(".").expect("no NUL");
             // A separate open file description keeps the listing offset private.
             // SAFETY: a valid directory descriptor and a NUL-terminated name.
@@ -496,7 +508,7 @@ fn open_private_parent(home_dir: &Path) -> Result<at::Dir, String> {
 }
 
 #[cfg(unix)]
-fn private_child(dir: &at::Dir, name: &str) -> Result<at::Dir, String> {
+pub(crate) fn private_child(dir: &at::Dir, name: &str) -> Result<at::Dir, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     match dir.mkdir(std::ffi::OsStr::new(name), 0o700) {
         Ok(()) => {}
@@ -524,7 +536,7 @@ fn private_child(dir: &at::Dir, name: &str) -> Result<at::Dir, String> {
 /// Non-Unix platforms have no `openat`-style calls in this module: the
 /// parent is created and checked by pathname (the previous behaviour).
 #[cfg(not(unix))]
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     match std::fs::DirBuilder::new().create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -534,6 +546,13 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot inspect Codex run directory: {e}"))?;
     if !meta.file_type().is_dir() {
         return Err("Codex run directory is not a plain directory — refusing to use it".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("Codex run directory is a reparse point — refusing to use it".into());
+        }
     }
     Ok(())
 }

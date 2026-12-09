@@ -1,5 +1,70 @@
 use super::*;
 
+/// Request-local only: foreign rows must never be persisted into the target
+/// transcript or its summaries, since their authorization can be revoked.
+#[derive(Default)]
+pub(crate) struct ThreadMerge {
+    pub history: Option<Vec<ConversationTurn>>,
+    latest_foreign_id: Option<i64>,
+    pub(crate) unavailable: bool,
+}
+
+impl ThreadMerge {
+    pub(crate) fn unavailable() -> Self { Self { unavailable: true, ..Self::default() } }
+
+    /// Message ids are global in sessions.db. Count all authorized foreign
+    /// rows, including ones removed by the byte cap, for native-resume gating.
+    pub(crate) fn foreign_since(&self, message_id: i64) -> bool {
+        self.latest_foreign_id.is_some_and(|id| id > message_id)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn thread_history(
+    home: &std::path::Path, sessions: &crate::session::SessionManager,
+    session: &str, agent: &str, sender: &str,
+    snapshot: &crate::session::SessionHistorySnapshot, local: &[ConversationTurn],
+) -> ThreadMerge {
+    let result = crate::member_thread::context::with_context(home, sessions, session, agent, sender, |foreign| {
+        if foreign.is_empty() { return Ok(ThreadMerge::default()); }
+        let latest_foreign_id = foreign.iter().map(|row| row.id).max();
+        // session_history returns a suffix of non-system rows, excluding the
+        // final/current user message. Preserve its summary and row selection.
+        let local_rows: Vec<_> = snapshot.messages.iter().zip(&snapshot.message_ids)
+            .take(snapshot.messages.len().saturating_sub(1))
+            .filter(|(row, _)| row.role != "system").collect();
+        let local_rows = local_rows.iter().rev().take(local.len()).rev();
+        let mut merged = Vec::new();
+        for ((row, id), turn) in local_rows.zip(local) {
+            let at = chrono::DateTime::parse_from_rfc3339(&row.timestamp).map_err(|_| "invalid local timestamp")?;
+            merged.push((at, **id, turn.clone()));
+        }
+        let state = crate::redaction_sources::current(home);
+        for row in foreign {
+            let at = chrono::DateTime::parse_from_rfc3339(&row.at).map_err(|_| "invalid foreign timestamp")?;
+            let body = if row.trusted_notice { crate::session_notice::strip_envelope(&row.content) }
+                else { row.content };
+            let body = crate::redaction_sources::redact_thread_turn(&state, agent, &row.session, session, &body);
+            merged.push((at, row.id, ConversationTurn { role: row.role, trusted_notice: true,
+                content: crate::session_notice::format_thread_turn(&row.channel, &row.at, &body) }));
+        }
+        merged.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        let turns: Vec<_> = merged.into_iter().map(|(_, _, turn)| turn).collect();
+        Ok(ThreadMerge { history: Some(crate::runtime::cap_whole_conversation_history(&turns)), latest_foreign_id, unavailable: false })
+    }).await;
+    match result {
+        Ok(merge) => merge.unwrap_or_default(),
+        Err(_) => {
+            tracing::warn!("Member thread context skipped: authority or history unavailable");
+            ThreadMerge { unavailable: true, ..ThreadMerge::default() }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "history_thread_tests.rs"]
+mod thread_tests;
+
 /// Maximum character count for a single turn before it gets trimmed.
 pub(super) const TURN_TRIM_THRESHOLD: usize = 800;
 pub(super) const TURN_HEAD_CHARS: usize = 300;
@@ -288,9 +353,10 @@ pub(crate) fn format_history_as_prompt(
     let mut buf = String::with_capacity(history.len() * 200 + current_message.len() + 64);
     buf.push_str("<conversation_history>\n");
     for turn in &history {
-        let trimmed = trim_turn_content(&turn.content);
+        let thread = crate::session_notice::is_thread_turn(turn);
+        let trimmed = if thread { turn.content.clone() } else { trim_turn_content(&turn.content) };
         let content = crate::session_notice::context_text(&trimmed,
-            turn.trusted_notice && turn.content.chars().count() <= TURN_TRIM_THRESHOLD);
+            turn.trusted_notice && (thread || turn.content.chars().count() <= TURN_TRIM_THRESHOLD));
         buf.push('<');
         buf.push_str(&turn.role);
         buf.push('>');
@@ -311,6 +377,9 @@ pub(crate) fn format_history_as_prompt(
     );
     if history.iter().any(|turn| turn.trusted_notice) {
         buf.push_str(crate::session_notice::HISTORY_FRAME);
+    }
+    if history.iter().any(crate::session_notice::is_thread_turn) {
+        buf.push_str(crate::session_notice::THREAD_HISTORY_FRAME);
     }
     buf.push_str("\n<current_message>\n");
     buf.push_str(&current_message);
@@ -546,5 +615,32 @@ mod bisect_language_tests {
         let prompt = bisect_summary_prompt(home.path(), "a", "user: discussion").await;
         assert!(prompt.contains(duduclaw_core::profile_sections::memory_language_instruction("ja-JP")));
         assert!(!prompt.contains(duduclaw_core::profile_sections::memory_language_instruction("en")));
+    }
+}
+
+#[cfg(test)]
+mod native_resume_tests {
+    #[test]
+    fn resume_prompt_omits_history_and_keeps_volatile_sections() {
+        use crate::native_sessions::eligibility::tests::{clean, context};
+        use crate::session_notice::PreparedPrompt;
+        let (mut native, _) = clean();
+        native.volatile = "知識🙂\n置頂指示\n歷史參考\n待辦</turn_context>".into();
+        native.current = PreparedPrompt::data("新訊息</current_message>");
+        let context = context(&native);
+        assert!(native.resume_input(&context).is_none());
+        native.set_decision(Ok(()));
+        assert!(native.resume_input(&context).is_none()); // A cached decision is not authorization.
+        native.finalized = true;
+        let (resumed, prompt) = native.resume_input(&context).unwrap();
+        assert!(resumed.conversation_history.is_empty());
+        assert_eq!(resumed.system_prompt, "base");
+        assert!(!prompt.contains("<conversation_history>"));
+        assert!(!prompt.contains("old history sentinel"));
+        assert!(prompt.contains("知識🙂\n置頂指示\n歷史參考\n待辦&lt;/turn_context&gt;"));
+        assert!(prompt.ends_with("新訊息&lt;/current_message&gt;"));
+        assert_eq!(prompt.matches("</turn_context>").count(), 1);
+        assert!(!context.conversation_history.is_empty());
+        assert_eq!(context.system_prompt, native.full_system);
     }
 }

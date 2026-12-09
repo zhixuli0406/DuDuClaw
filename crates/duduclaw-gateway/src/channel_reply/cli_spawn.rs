@@ -687,6 +687,9 @@ where
         tried.push(selected.id.clone());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), attempt, "Channel CLI attempt");
 
+        if attempt > 0 {
+            crate::thinking::answer_stream::attempt_started("account");
+        }
         match spawn(selected.env_vars.clone(), retry_hint.clone()).await {
             Ok(text) => {
                 // Channel calls don't extract token usage from streams, so cost
@@ -942,6 +945,7 @@ mod utility_profile_tests {
         let mut runtimes: std::collections::HashMap<RuntimeType, Box<dyn AgentRuntime>> = std::collections::HashMap::new();
         runtimes.insert(RuntimeType::Codex, Box::new(VendorRuntime { rotator, calls: calls.clone() }));
         let context = RuntimeContext {
+            native: None,
             agent_dir: None, home_dir: home.path().to_owned(), agent_id: "worker".into(),
             system_prompt: String::new(), model: "claude-sonnet-4-6".into(), max_tokens: 8,
             preferred_provider: None, conversation_history: vec![], capabilities: None,

@@ -569,3 +569,13 @@ fn memory_language_is_frozen_but_siblings_stay_editable() {
     assert_eq!(as_agent(&with("[memory]\nlanguage = 'en'\ndecision_ttl_days = 7\ndecision_continuity = false"),
         &with("[memory]\nlanguage = 'en'\ndecision_ttl_days = 14\ndecision_continuity = true")), GuardDecision::AllowedAgentWrite);
 }
+
+#[test]
+fn native_resume_agent_writes_are_refused() {
+    let off = with("[runtime]\nprovider = \"codex\"\nnative_resume = false");
+    let on = with("[runtime]\nprovider = \"codex\"\nnative_resume = true");
+    for (before, after) in [(&off, &on), (&on, &off)] {
+        assert!(matches!(as_agent(before, after), GuardDecision::BlockedAgentSecuritySection { .. }));
+    }
+    assert!(matches!(as_agent(BASE, &on), GuardDecision::BlockedAgentSecuritySection { .. }));
+}

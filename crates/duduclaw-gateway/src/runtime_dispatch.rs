@@ -604,7 +604,8 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
 
     let effort_by_runtime = chat_effort_map(req.agent_dir);
     let default_effort = req.effort.or_else(|| chat_effort(req.agent_dir));
-    let ctx = RuntimeContext {
+    let mut ctx = RuntimeContext {
+        native: None,
         agent_dir: req.agent_dir.map(PathBuf::from),
         system_prompt: req.system_prompt.to_string(),
         model: model.to_string(),
@@ -636,6 +637,8 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
         effort_by_runtime, explicit_effort: req.effort.is_some(), default_effort,
         allow_cross_family_failover: req.allow_cross_family_failover && !in_utility_call(),
     };
+    ctx.native = crate::native_sessions::chat::take(&ctx, &req.prompt.prompt_fragment(),
+        req.request_type == RequestType::Chat && req.purpose == SpawnPurpose::EmployeeTurn);
 
     // The singular fallback precedes the cross-provider chain. Runtime failover uses
     // it to pick a model the *fallback* runtime actually serves instead of
@@ -668,7 +671,9 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
                 }
             }),
         )
-        .await?;
+        .await;
+    if let Some(native) = &ctx.native { native.record(); }
+    let resp = resp?;
     let usage_estimated = usage_estimated.load(std::sync::atomic::Ordering::Relaxed);
     // OTel: record the provider that actually answered (post-failover) and
     // usage on the `chat` span (see `crate::otel`). `gen_ai.request.model`
@@ -831,6 +836,22 @@ pub(crate) async fn with_work_request_type<F: std::future::Future>(kind: Request
 
 pub(crate) fn allows_partial_reply() -> bool {
     !in_utility_call() && CHANNEL_REPLY_PARTIAL.try_with(|_| ()).is_ok()
+}
+
+/// Common execution boundary for runtime legs, including every hop of a
+/// fallback chain. Call only after preflight accepts the candidate; `retry`
+/// means this leg replaces an earlier answer attempt (including Claude CLI).
+/// Await on the caller's task so THINKING_SINK and the reply identity survive.
+pub(crate) async fn execute_runtime_attempt(
+    runtime: &dyn crate::runtime::AgentRuntime,
+    prompt: &crate::session_notice::PreparedPrompt,
+    context: &RuntimeContext,
+    retry: bool,
+) -> Result<RuntimeResponse, String> {
+    if retry {
+        crate::thinking::answer_stream::attempt_started("runtime");
+    }
+    runtime.execute_prepared(prompt, context).await
 }
 
 /// Persist before returning the error or starting a fallback. Accepted partials
@@ -1187,6 +1208,7 @@ mod reported_model_tests {
         // The failover manager validates each response with that leg's context.
         for requested in ["gpt-5.6-sol", "claude-opus-4-6"] {
             let context = RuntimeContext {
+                native: None,
                 agent_dir: None, system_prompt: String::new(), model: requested.into(),
                 max_tokens: 16, home_dir: home.path().to_owned(), agent_id: "test".into(),
                 preferred_provider: None, conversation_history: vec![], capabilities: None,
