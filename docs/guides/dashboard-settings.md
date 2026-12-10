@@ -1,19 +1,27 @@
-# Dashboard settings map (v1.87.0)
+# Dashboard settings map (v1.88.0)
 
 ## Native conversation resume (v1.88.0)
 
-The administrator-only employee setting `[runtime] native_resume = true` opts a
-sandboxed Codex employee into native conversation resume. It defaults to `false`.
-The global `[native_sessions] enabled` switch must also be enabled. Full-access
-employees, protected execution, utility calls, explore and team roles do not
-resume. The Codex integration currently enables resume on Unix; Windows permission
-profiles remain unverified and restart with full context.
+Employee edit page → **Brain & engine** → **Resume native conversations** writes the
+administrator-only employee setting `[runtime] native_resume` (default `false`). It
+opts a sandboxed **Codex or Grok** employee into native conversation resume. Only
+administrators can change it; saving `true` is refused when the employee would run
+without a sandbox or uses another engine. The company-wide `[native_sessions]
+enabled` switch must also be on. Full-access employees, native Linux protected mode,
+utility calls, explore runs, goal tasks, schedules, delegated work and team roles do
+not resume. On Windows every turn sends the full context.
+
+| Key | File | Default | When unreadable or invalid |
+|---|---|---|---|
+| `[runtime] native_resume` | employee `agent.toml` | `false` | off |
+| `[native_sessions] enabled` | `config.toml` | `true` | `false`: every employee sends the full context |
+| `[native_sessions] idle_days` | `config.toml` | `14` (1–90) | `14`; values outside the range are clamped |
 
 **Risk notice for the native resume switch:** Native records are encrypted while
 idle, with a key held only in gateway memory. During a call they are decrypted into
 that call's private directory. Other employees or processes running as the same
 operating-system user may be able to read that plaintext while the call runs;
-directory permissions and the Codex profile do not guarantee read isolation.
+directory permissions and the CLI profile do not guarantee read isolation.
 Enable this setting only for sandboxed employees when that exposure is acceptable.
 Success, errors, timeout and cancellation seal the updated state and remove the
 call directory. Interrupted or unconfirmed replies are never resumed. A process
@@ -22,9 +30,82 @@ crash can leave plaintext until stale-call cleanup runs.
 Resume requires unchanged instructions, model, CLI version, account, working
 directory, permissions and a matching delivered conversation. A mismatch starts a
 new native conversation with full context. A missing native session is retried
-once with full context only if Codex has produced no output. After output starts,
+once with full context only if the CLI has produced no output. After output starts,
 errors follow the normal failure path. Archives above the 64 MiB limit are skipped.
 Codex usage includes cached input tokens whether or not native resume is enabled.
+Grok employees no longer use Grok's own cross-conversation memory, and each Grok
+call's session is removed when the call ends. **Settings → Advanced → Health
+Diagnostics → Old Grok data** scans and clears sessions left by earlier versions.
+See [Native conversation resume](../features/83-native-session-resume.md).
+
+## Reply streaming (v1.88.0)
+
+| Control | Key | Default | Who can change it | Takes effect |
+|---|---|---|---|---|
+| **Settings → General → Stream replies in web conversations** | `config.toml [webchat] stream_reply` | `true` (also when missing) | Admin | Next reply, no restart needed |
+| Employee edit page → **Brain & engine → Stream replies** (**Follow company setting** / **Off**) | `agent.toml [model] stream_reply` | not set = follow the company setting | Employee Owner or Admin | Next reply, no restart needed |
+
+Both keys accept only booleans when saving (`system.update_config` and `agents.update`,
+nested or dotted keys). The employee value can only narrow: `false` turns streaming off
+for that employee, `true` or not set follows the company setting. An unreadable
+`config.toml` or `agent.toml`, malformed TOML or a non-boolean value means no
+streaming. Streaming applies only to signed-in web conversations (dashboard sessions
+and member API keys) and the Console; messaging apps, website widget visitors and Odoo
+live chat visitors are excluded. It is independent of `[thinking] display`. Engines,
+fallback behaviour and the `assistant_chunk` / `assistant_stream_reset` frames are
+described in [AI replies that appear as they are written](../features/85-answer-streaming.md).
+
+## Brain & engine: thinking effort and fallback services (v1.88.0)
+
+| Control | Key | Values | Who can change it |
+|---|---|---|---|
+| **Thinking effort (default)** | `[model] effort` | `low`, `medium`, `high`, `xhigh`, `max`; blank = the service default | Employee Owner or Admin |
+| **Set separately by AI service** → *{service}* thinking effort | `[model.effort_by_runtime]`, keys are engine ids (`claude`, `codex`, `grok`, `openai_compat`) | same five values; **Follow default** removes the key | Employee Owner or Admin |
+| **AI services to take over in order** | `[runtime] fallback` (first hop, unchanged) plus `[runtime] fallbacks = ["…"]` | up to 3 services in total | Admin only (**Set by an administrator**) |
+
+- The dashboard offers only low, medium and high. Saved `xhigh` or `max` values keep working and are shown as **(current setting)**. Each engine clamps the value to what it accepts: Claude up to `max`, Codex up to `xhigh` (and to the levels the chosen Codex model reports), Grok and OpenAI-compatible APIs up to `high`. Qwen, Kimi, Copilot, Kiro, Cursor, Mistral Vibe and OpenCode have no effort control; their rows are hidden and saved values are ignored.
+- Effort order for a reply: an explicit value from a team role or background job, then `[model.effort_by_runtime]` for the engine that actually answers (recomputed for every fallback hop), then `[model] effort`.
+- Saving refuses unknown engine keys, engines without an effort control and values outside the five levels. A hand-edited file with a bad entry ignores that entry and logs a warning.
+- The fallback chain is `fallback` followed by `fallbacks`, without duplicates or the primary engine, at most 3 hops. Saving more than 3, or an unknown engine, is refused; a hand-edited file is cut to 3 with a warning and unknown names are skipped. Each hop picks a compatible model automatically. A hop is skipped when policy, cooldown, missing engine, no compatible model, model tier cap, cross-family rules or the vendor budget refuses it. The employee's own budget, a background refusal or exhausted machine resources stop the whole chain.
+- An older version reads only `fallback`, so downgrading shortens the chain to its first hop.
+
+## Telegram table display (v1.88.0)
+
+Administrators choose the format in **Manage → Channels → Telegram → Behavior & Access → Behavior → Table display**. The value is read on every send; changes apply immediately, no restart needed. One company-wide value applies to the shared bot and every employee's own Telegram bot.
+
+| Key | Default | Values |
+|---|---|---|
+| `[channels] telegram_table_format` | `"list"` | `"list"` vertical list, one item per block, cells not truncated; `"rich"` Telegram native tables; `"pre"` the previous monospace block (cells cut at 28 columns) |
+
+Choosing **Telegram native tables** requires ticking **I understand the impact and have checked everyone's Telegram version.** People on an older Telegram may see "Unsupported message", and the bot cannot detect it. Native tables are used only for replies that contain a table and fit Telegram's limits (at most 20 columns, about 500 blocks, 32,768 characters); otherwise, or when Telegram rejects the message, the same reply is sent as a vertical list. A missing, unreadable or unknown value uses `"list"` and logs one warning per process.
+
+## AI accounts, budgets and CLI use (v1.88.0)
+
+**Manage → Accounts & sign-in** (Admin) groups accounts by vendor and shows each account's models, this month's spend or tokens and its budget. See [AI accounts, model lists and model tiers](../features/81-ai-accounts-and-model-tiers.md).
+
+| Control | Key | Default | Notes |
+|---|---|---|---|
+| Edit account → **Monthly Budget (USD)** | `[[accounts]] monthly_budget_cents` | not set = unlimited | API-key accounts only. Clearing the field (`null`) removes the limit |
+| Edit account → **Use for Codex engine** | `[[accounts]] cli_use` | `false` | OpenAI API keys on the official endpoint only; needs the metered-billing acknowledgement. No fallback to the host login when exhausted. xAI keys cannot be enabled from the page; an enabled xAI key in a Grok employee's pool makes that employee refuse to start |
+| Edit account → **Do not fetch models automatically** | `[[accounts]] probe_models` | `true` | `false` uses the vendor's price table |
+| Vendor group → **Vendor budget** | `[vendor_budgets.<vendor>] monthly_cents` | not set = unlimited | See [Vendor monthly budgets](#vendor-monthly-budgets) |
+| Raw config editor | `[account_budget] timezone` | host time zone | See [Account budget timezone](#account-budget-timezone) |
+
+Account and vendor-budget changes go through the locked config commit path, which re-checks the administrator's role. Changing an account's service URL also writes `account_base_url_changed` with the old and new hostnames.
+
+## Model tiers and member caps (Enterprise, v1.88.0)
+
+| Control | Stored in | Who can change it | Takes effect |
+|---|---|---|---|
+| **Manage → Advanced → Model tiers** | `config.toml [model_tiers] levels` and `[model_tiers.assign]` | Admin | Immediately after saving |
+| **Manage → Advanced → Members** / **Departments** → **Model cap** | account database (`users.db`), not `config.toml` | Admin | Immediately after saving |
+
+- 1 to 6 tiers, lowest first; `id` uses `a-z`, `0-9`, `_`, `-` (up to 32 characters); tier names up to 12 characters in the dashboard. Without `[model_tiers]`, the page suggests Basic (output price up to US$5 per million tokens), Standard (up to US$20) and Advanced (the rest) until the first save. Unassigned models count as the highest tier; `local:*` models are always the lowest.
+- The effective cap is the stricter of the member's personal and department caps. It applies to AI employees whose Owners include active non-admin members; the strictest Owner cap wins. Administrators are never capped.
+- Deleting a tier still used by a cap, or a department that has a cap, is refused. A concurrent edit is rejected with **Settings were just changed by someone else. Refresh this page.**
+- Saving a model above the cap is refused for every operator, including administrators, in the employee page, `agent_update`, member self-create and avatars. At run time an above-cap primary model is refused, an above-cap fallback hop is skipped.
+- If `config.toml`, `[model_tiers]` or the account database cannot be read, AI employees with a capped Owner are refused and the page shows **Model tier settings cannot be read** with a link to the raw config editor. Employees whose Owners have no cap are unaffected.
+- Details: [AI accounts, model lists and model tiers](../features/81-ai-accounts-and-model-tiers.md#model-tiers-and-member-caps-enterprise).
 
 
 ## Org chart visibility (Enterprise)
@@ -459,7 +540,7 @@ The raw editor checks the type and IANA name before saving and applies valid cha
 
 ### Vendor monthly budgets
 
-Administrators can set a shared cap for each vendor in cents:
+Administrators can set a shared cap for each vendor in cents. In the dashboard, open **Manage → Accounts & sign-in** and choose **Vendor budget** in the vendor's group (blank or **Clear (unlimited)** removes the cap). In the raw config editor:
 
 ```toml
 [account_budget]
@@ -695,8 +776,10 @@ The page writes the employee's `agent.toml` through `agents.update` and sends on
 | Tools & permissions → Parallel branches | `[fork] enabled` |
 | Tools & permissions → Outgoing reply protection | `[guardrails] enabled`, `block_secrets`, `block_injection_echo`, `redact_pii`, `deny_phrases` |
 | Tools & permissions → Permissions | the four `[permissions]` flags (below) |
-| Brain & engine → Reasoning effort | `[model] effort` |
-| Brain & engine → Provider / Fallback | `[runtime] provider` / `fallback`, now including qwen, kimi, copilot, kiro, cursor, vibe, opencode |
+| Brain & engine → Thinking effort (default) / Set separately by AI service (v1.88.0) | `[model] effort` / `[model.effort_by_runtime]`; see [thinking effort and fallback services](#brain--engine-thinking-effort-and-fallback-services-v1880) |
+| Brain & engine → Primary AI service / AI services to take over in order | `[runtime] provider` / `fallback` and (v1.88.0) `fallbacks`, up to 3 fallback services, including qwen, kimi, copilot, kiro, cursor, vibe, opencode |
+| Brain & engine → Stream replies (v1.88.0) | `[model] stream_reply`; see [Reply streaming](#reply-streaming-v1880) |
+| Brain & engine → Resume native conversations (v1.88.0) | `[runtime] native_resume` (admin-only); see [Native conversation resume](#native-conversation-resume-v1880) |
 | Brain & engine → Slim startup context | `[runtime] minimal_context` |
 | Brain & engine → Per-run time limit | `[runtime] timeout_secs`: 30 seconds to the global ceiling; Claude and all other runtimes. Defaults and validation: see the v1.82.0 limits above. |
 | Brain & engine → Utility model | `[model] utility`: blank follows the main model on Codex and OpenAI-compatible APIs; Claude defaults to `claude-haiku-4-5`; Grok and generic CLIs use global background settings |
@@ -718,7 +801,7 @@ Claude utility calls use the employee’s `account_pool` and skip unavailable ac
 
 Utility calls, including classifiers and judges, use a dedicated execution profile. Claude uses the tool-free, single-turn lightweight lane; OpenAI-compatible APIs send one completion without tools and never enter the tool loop. Codex uses a restricted profile: a read-only sandbox, no DuDuClaw MCP overrides, a fresh owner-only empty temporary working directory, ignored user config, and no persisted session. The temporary directory is removed after the call, including errors and timeouts; the system prompt travels in the prompt without writing `AGENTS.md`. This also applies to explicit Codex judge and team-verifier hints. Grok and generic CLIs remain unsupported for utility execution, so employee background work resolves to the global utility provider/model (default Claude / `claude-haiku-4-5`), with one warning per employee/runtime. The global provider must be Claude, Codex or OpenAI-compatible; an unsupported global provider or explicit hint is refused. An explicit Codex judge refusal fails acceptance without retrying the default judge; other providers retain existing degradation rules. Codex may retain built-in reading tools; see [Security defense](../features/05-security-defense.md) for the residual risk.
 
-**Admin-only fields.** `[agent] reports_to`, `department`, `name`, all of `[capabilities]`, `[container] sandbox_enabled`, `network_access`, `readonly_project`, the five `[permissions]` flags (`can_modify_own_soul`, `can_create_agents`, `can_send_cross_agent`, `can_schedule_tasks`, `can_modify_own_skills`) and (v1.76.0) `[permissions] allowed_channels`, `[guardrails] enabled` and `block_secrets`, (v1.76) `[channels] public_trigger`, and (v1.76.0) the per-employee bot tokens `[channels.discord]`, `[channels.telegram]`, `[channels.slack]`, `[channels.googlechat]`, the whole `[odoo]` table, `[runtime] provider` and `fallback`, `[prompt] cli_bare_mode`, the whole `[os_watch]` table, `[model] account_pool`, `role = "main"` (becoming or leaving it), and loosening the budget: raising `monthly_limit_cents` or `daily_cap_cents`, removing a cap (0 = no cap), turning `hard_stop` off, turning on unlimited skill content (`[evolution] skill_budget_unlimited`), or changing `when_unavailable` from `deny` to `allow`. An employee's Owner may still add or lower a cap, turn `hard_stop` on, and turn unlimited skill content off. A change from a non-admin is refused, and a successful change by an admin writes the audit event `agent_authority_changed`, and a refused attempt writes `agent_authority_refused`. When a model change would switch the runtime automatically, a non-admin gets a message saying so. `org.toml` is updated only when `reports_to` or `department` really changed. `agents.inspect` returns the matching form fields as `admin_only_fields`; the edit page disables them for non-admins.
+**Admin-only fields.** `[agent] reports_to`, `department`, `name`, all of `[capabilities]`, `[container] sandbox_enabled`, `network_access`, `readonly_project`, the five `[permissions]` flags (`can_modify_own_soul`, `can_create_agents`, `can_send_cross_agent`, `can_schedule_tasks`, `can_modify_own_skills`) and (v1.76.0) `[permissions] allowed_channels`, `[guardrails] enabled` and `block_secrets`, (v1.76) `[channels] public_trigger`, and (v1.76.0) the per-employee bot tokens `[channels.discord]`, `[channels.telegram]`, `[channels.slack]`, `[channels.googlechat]`, the whole `[odoo]` table, `[runtime] provider`, `fallback`, (v1.88.0) `fallbacks` and `native_resume`, `[prompt] cli_bare_mode`, the whole `[os_watch]` table, `[model] account_pool`, `role = "main"` (becoming or leaving it), and loosening the budget: raising `monthly_limit_cents` or `daily_cap_cents`, removing a cap (0 = no cap), turning `hard_stop` off, turning on unlimited skill content (`[evolution] skill_budget_unlimited`), or changing `when_unavailable` from `deny` to `allow`. An employee's Owner may still add or lower a cap, turn `hard_stop` on, and turn unlimited skill content off. A change from a non-admin is refused, and a successful change by an admin writes the audit event `agent_authority_changed`, and a refused attempt writes `agent_authority_refused`. When a model change would switch the runtime automatically, a non-admin gets a message saying so. `org.toml` is updated only when `reports_to` or `department` really changed. `agents.inspect` returns the matching form fields as `admin_only_fields`; the edit page disables them for non-admins.
 
 **Who may save (v1.76.0, behaviour change).** `agents.update` re-reads the caller's role and employee binding from the account database on every save, and again right before writing. Removing someone's binding, suspending them or requiring a password change takes effect on their next save without waiting for their session to expire. Every save of `agent.toml` from any path (this page, `/model` in a chat, the Advanced config editor, automatic edits) now keeps comments and key order, keeps a version (see [Profile files](#profile-files-v1760)) and writes `agent_file_changed`. When the registry cannot be reloaded after a save, the message reads 「已儲存，但暫時無法立即套用；請稍後重新整理，仍未生效請重新啟動服務」 (there is no periodic reload).
 
@@ -1546,6 +1629,7 @@ Admins in both editions can open **Settings → Advanced → AI questions**. The
 | `min_wait_mins` | `5` | Shortest waiting time |
 | `max_wait_mins` | `1440` | Longest waiting time |
 | `timeout_action` | `"default"` | `"default"` continues with the suggested option; `"pause"` waits for a human decision |
+| `presence_window_mins` | `30` | Raw config editor only. For questions raised outside a chat turn, the card is also sent to the owner's web or messaging conversations with that employee that received a message within this many minutes |
 
 Use positive whole minutes with minimum ≤ default ≤ maximum. Invalid timeout actions resolve to pause. Switching from pause to default requires acknowledging that unanswered work will continue with the suggested option. This never replaces an approval: actions requiring approval still wait for approval. An employee may tighten the global timeout action to pause; it cannot loosen a global pause.
 

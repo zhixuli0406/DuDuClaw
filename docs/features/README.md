@@ -82,9 +82,11 @@ This directory contains detailed introductions to DuDuClaw's standout features. 
 | 78 | [Action claim check](78-action-claim-check.md) | Chat replies that say an email was sent, an event or task was created, or a sheet or doc was written are checked against the same conversation's tool records; staff-only notice by default, `[action_claims] mode = "shadow"` to only record |
 
 | 79 | [Administrator AI Settings](79-admin-ai-settings.md) | Bulk everyday settings with confirmation by the proposing administrator in the dashboard |
+| 81 | [AI accounts, model lists and model tiers](81-ai-accounts-and-model-tiers.md) | Accounts grouped by vendor with per-account models, monthly usage and budgets; vendor budgets; Codex on company API keys; account-aware model pickers; Enterprise model tiers and member/department caps (v1.88.0) |
 | 82 | [Company tools](82-company-tools.md) | One list of built-in integrations and third-party tools: enable for the company, assign to AI employees, company or per-member accounts, Tool accounts in My connections, third-party rows in the permission table; replaces Integrations and the marketplace (v1.88.0) |
 | 83 | [Native conversation resume](83-native-session-resume.md) | Codex and Grok employees continue their own CLI session and send only the new turn; admin-only, sandboxed employees only, encrypted records, resend reasons, deletion, old Grok data cleanup (v1.88.0) |
 | 84 | [AI asks you when it is unsure](84-owner-ask.md) | `ask_owner` question cards with 2–4 options and a default, timeout handling, admin settings, home page statistics, `goal_ask` deprecation (v1.88.0) |
+| 85 | [AI replies that appear as they are written](85-answer-streaming.md) | Replies stream in web chat and the Console, earlier text moves into the work process area; supported engines, company and per-employee switches, fallback and safety resets, limits (v1.88.0) |
 ---
 
 ## Companion Articles
