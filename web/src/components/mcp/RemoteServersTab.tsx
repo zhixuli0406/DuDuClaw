@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
-import { api, type McpRegistryHeader, type McpRemoteAuth, type McpRemoteServerStatus } from '@/lib/api';
+import { api, type CompanyToolSource, type McpRegistryHeader, type McpRemoteAuth, type McpRemoteServerStatus } from '@/lib/api';
 import { openExternal } from '@/lib/external-link';
 import { dashboardBaseUrl } from '@/lib/dashboard-base';
 import { toast } from '@/lib/toast';
@@ -24,7 +24,6 @@ import {
 import { AlertTriangle, Cloud, Loader2, RefreshCw, Unplug, Trash2, ExternalLink } from 'lucide-react';
 import { AgentSelect, type AgentLite } from './AgentSelect';
 import { ConfirmDialog } from '@/components/settings/controls';
-import { ToolEffectsPanel } from './ToolEffectsPanel';
 import { McpEventsPanel } from './McpEventsPanel';
 
 /**
@@ -124,7 +123,9 @@ export function RemoteConnectDialog({
   agents,
   initial,
   onConnected,
+  company,
 }: {
+  company?: { personal: boolean; authMode?: 'company' | 'member'; acknowledgeSharedRisk?: boolean };
   open: boolean;
   onClose: () => void;
   agents: ReadonlyArray<AgentLite>;
@@ -132,6 +133,9 @@ export function RemoteConnectDialog({
   onConnected?: (agentId: string, server: string) => void;
 }) {
   const intl = useIntl();
+  const [companyMode, setCompanyMode] = useState<'member' | 'company'>(company?.authMode ?? (company?.personal ? 'company' : 'member'));
+  const [acknowledged, setAcknowledged] = useState(company?.acknowledgeSharedRisk ?? false);
+  const [companyState, setCompanyState] = useState<string | null>(null);
   const [agentId, setAgentId] = useState(initial.agentId ?? '');
   const [name, setName] = useState(initial.name ?? '');
   const [url, setUrl] = useState(initial.url ?? '');
@@ -161,6 +165,9 @@ export function RemoteConnectDialog({
 
   useEffect(() => {
     if (!open) return;
+    setCompanyMode(company?.authMode ?? (company?.personal ? 'company' : 'member'));
+    setAcknowledged(company?.acknowledgeSharedRisk ?? false);
+    setCompanyState(null);
     setAgentId(initial.agentId ?? '');
     setName(initial.name ?? '');
     setUrl(initial.url ?? '');
@@ -191,10 +198,10 @@ export function RemoteConnectDialog({
   const urlNeeded = !initial.locked;
   const canSubmit =
     !busy &&
-    agentId !== '' &&
+    (company ? (company.personal || initial.locked || (companyMode !== 'company' && auth !== 'bearer') || auth === 'none' || acknowledged) : agentId !== '') &&
     nameOk &&
     (!urlNeeded || url.trim() !== '') &&
-    (auth !== 'bearer' || bearer.trim() !== '') &&
+    ((company && initial.locked) || auth !== 'bearer' || bearer.trim() !== '') &&
     missingDeclaredHeaders(declared, declaredValues).length === 0;
 
   const waitForCallback = (expiresInSec: number, startedAt: number) => {
@@ -235,6 +242,26 @@ export function RemoteConnectDialog({
       return;
     }
     try {
+      if (company) {
+        const mode = company.personal || auth === 'bearer' ? 'company' : companyMode;
+        const res = await api.companyTools.enable({
+          server: name, kind: 'remote', auth_mode: auth === 'none' ? 'none' : mode,
+          acknowledge_shared_risk: acknowledged, redirect_origin: dashboardOrigin(),
+          ...(!initial.locked ? { definition: {
+            url: url.trim(), auth, server_stream: serverStream,
+            ...(headers ? { headers } : {}),
+            ...(auth === 'bearer' ? { bearer_token: bearer.trim() } : {}),
+            ...(clientId.trim() ? { client_id: clientId.trim() } : {}),
+            ...(clientSecret.trim() ? { client_secret: clientSecret.trim() } : {}),
+          } } : {}),
+        });
+        setBearer(''); setClientSecret(''); setHeaderText(''); setDeclaredValues({});
+        if (res.authorize_url && res.state) {
+          setCompanyState(res.state); setAuthorizeUrl(res.authorize_url);
+          setPasteRedirect(''); openExternal(res.authorize_url);
+        } else { onConnected?.('', name); close(); }
+        return;
+      }
       const res = await api.mcp.remoteConnect({
         ...(headers ? { headers } : {}),
         server_stream: serverStream,
@@ -272,10 +299,14 @@ export function RemoteConnectDialog({
 
   const submitPasted = async () => {
     const value = pasted.trim();
-    if (!value || busy) return;
+    if ((!value && !companyState) || busy) return;
     setBusy(true);
     setError(null);
     try {
+      if (company && companyState) {
+        await api.companyTools.enable({ server: name, ...(value ? { url: value } : { state: companyState }) });
+        onConnected?.('', name); close(); return;
+      }
       const res = await api.mcp.remoteComplete(value);
       stopPolling();
       toast.success(intl.formatMessage({ id: 'mcp.remote.connected' }, { server: res.server }));
@@ -299,7 +330,7 @@ export function RemoteConnectDialog({
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{intl.formatMessage({ id: 'mcp.remote.connectTitle' })}</DialogTitle>
-          <DialogDescription>{intl.formatMessage({ id: 'mcp.remote.connectDesc' })}</DialogDescription>
+          <DialogDescription>{intl.formatMessage({ id: company ? 'companyTools.companyRemoteHint' : 'mcp.remote.connectDesc' })}</DialogDescription>
         </DialogHeader>
 
         {initial.thirdParty && (
@@ -355,7 +386,7 @@ export function RemoteConnectDialog({
           </div>
         ) : (
           <div className="space-y-3">
-            <div className="space-y-1.5">
+            {!company && <div className="space-y-1.5">
               <label className="text-xs font-medium text-muted-foreground">
                 {intl.formatMessage({ id: 'mcp.targetAgent' })}
               </label>
@@ -369,7 +400,7 @@ export function RemoteConnectDialog({
                   placeholder={intl.formatMessage({ id: 'mcp.targetAgent' })}
                 />
               )}
-            </div>
+            </div>}
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-muted-foreground" htmlFor="remote-name">
                 {intl.formatMessage({ id: 'mcp.serverName' })}
@@ -385,6 +416,7 @@ export function RemoteConnectDialog({
                 <p className="text-xs text-destructive">{intl.formatMessage({ id: 'mcp.remote.nameRule' })}</p>
               )}
             </div>
+            {(!company || !initial.locked) && <>
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-muted-foreground" htmlFor="remote-url">
                 {intl.formatMessage({ id: 'mcp.remote.url' })}
@@ -422,6 +454,17 @@ export function RemoteConnectDialog({
                 {intl.formatMessage({ id: `mcp.remote.authHelp.${auth}` })}
               </p>
             </div>
+            {company && !company.personal && !initial.locked && auth !== 'none' && <fieldset className="space-y-2">
+              <legend className="text-sm font-medium">{intl.formatMessage({ id: 'companyTools.auth' })}</legend>
+              {(auth === 'bearer' ? ['company'] as const : ['member', 'company'] as const).map(mode => <label key={mode} className="flex min-h-11 items-center gap-2">
+                <input type="radio" name="company-remote-auth" checked={(auth === 'bearer' ? 'company' : companyMode) === mode} onChange={() => { setCompanyMode(mode); setAcknowledged(false); }} />
+                {intl.formatMessage({ id: `companyTools.auth.${mode}` })}
+              </label>)}
+            </fieldset>}
+            {company && !company.personal && (companyMode === 'company' || auth === 'bearer') && auth !== 'none' && <div className="space-y-2 rounded-lg border border-warning/30 p-3">
+              <p className="text-sm">{intl.formatMessage({ id: 'companyTools.sharedRisk' })}</p>
+              <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} />{intl.formatMessage({ id: 'companyTools.sharedAck' })}</label>
+            </div>}
             {auth === 'bearer' && (
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-muted-foreground" htmlFor="remote-bearer">
@@ -513,6 +556,7 @@ export function RemoteConnectDialog({
                 <p className="text-muted-foreground">{intl.formatMessage({ id: 'mcp.remote.serverStreamHelp' })}</p>
               </div>
             </details>
+            </>}
           </div>
         )}
 
@@ -525,9 +569,9 @@ export function RemoteConnectDialog({
         <DialogFooter>
           <DialogClose render={<Button variant="outline">{intl.formatMessage({ id: 'mcp.cancel' })}</Button>} />
           {authorizeUrl && pasteRedirect !== null && (
-            <Button variant="brand" onClick={submitPasted} disabled={busy || pasted.trim() === ''}>
+            <Button variant="brand" onClick={submitPasted} disabled={busy || (!companyState && pasted.trim() === '')}>
               {busy ? <Loader2 className="animate-spin" /> : null}
-              {intl.formatMessage({ id: 'mcp.remote.pasteSubmit' })}
+              {intl.formatMessage({ id: companyState ? 'companyTools.finishSignIn' : 'mcp.remote.pasteSubmit' })}
             </Button>
           )}
           {!authorizeUrl && (
@@ -554,7 +598,30 @@ function statusBadge(row: McpRemoteServerStatus, intl: ReturnType<typeof useIntl
 }
 
 /** Remote MCP servers connected through the native bridge (Admin). */
-export function RemoteServersTab({ agents }: { agents: ReadonlyArray<AgentLite> }) {
+export function RemoteServersTab({ agents, company }: { agents: ReadonlyArray<AgentLite>; company?: CompanyRemoteProps }) {
+  return company ? <CompanyRemoteServers {...company} /> : <AgentRemoteServers agents={agents} />;
+}
+
+interface CompanyRemoteProps {
+  sources: CompanyToolSource[];
+  personal: boolean;
+  onChanged: () => Promise<void>;
+}
+function CompanyRemoteServers({ sources, personal, onChanged }: CompanyRemoteProps) {
+  const intl = useIntl();
+  const [dialog, setDialog] = useState<RemoteConnectInitial | null>(null);
+  return <section className="space-y-3" aria-label={intl.formatMessage({ id: 'companyTools.remoteConnections' })}>
+    <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="font-semibold">{intl.formatMessage({ id: 'companyTools.remoteConnections' })}</h2>
+      <Button variant="outline" onClick={() => setDialog({})}>{intl.formatMessage({ id: 'mcp.remote.add' })}</Button></div>
+    <p className="text-sm text-muted-foreground">{intl.formatMessage({ id: 'companyTools.companyRemoteHint' })}</p>
+    {sources.filter(s => s.kind === 'remote' && s.auth_mode === 'company' && s.enabled).map(source => <div key={source.server} className="flex items-center justify-between gap-3 border-b border-surface-border py-3">
+      <span>{source.display_name || source.server}</span><Button variant="outline" onClick={() => setDialog({ name: source.server, locked: true })}>{intl.formatMessage({ id: 'mcp.remote.connect' })}</Button>
+    </div>)}
+    {dialog && <RemoteConnectDialog open agents={[]} initial={dialog} company={{ personal, ...(dialog.locked ? { authMode: 'company' } : {}) }} onClose={() => setDialog(null)} onConnected={() => void onChanged()} />}
+  </section>;
+}
+
+function AgentRemoteServers({ agents }: { agents: ReadonlyArray<AgentLite> }) {
   const intl = useIntl();
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const [rows, setRows] = useState<McpRemoteServerStatus[]>([]);
@@ -676,7 +743,6 @@ export function RemoteServersTab({ agents }: { agents: ReadonlyArray<AgentLite> 
 
       <McpEventsPanel servers={rows} />
 
-      <ToolEffectsPanel agents={agents} />
 
       <RemoteConnectDialog
         open={dialog !== null}

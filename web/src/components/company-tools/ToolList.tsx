@@ -21,12 +21,13 @@ const priority: Record<string, number> = { changed: 0, unsupported: 1, enabled: 
 const builtinNames = { google: 'Google Workspace', github: 'GitHub', odoo: 'Odoo' };
 const builtinLinks = { google: '/manage/integrations?tab=google', github: '/manage/integrations?tab=mcp', odoo: '/manage/integrations?tab=odoo' };
 
-export function ToolList({ data, personal, onSelect, onAdd, children }: {
+export function ToolList({ data, personal, onSelect, onAdd, onBuiltin, children }: {
   data: CompanyToolsList;
   personal: boolean;
   onSelect: (source: CompanyToolSource) => void;
   onAdd: (item: CompanyToolCatalogItem) => void;
   children?: React.ReactNode;
+  onBuiltin?: (tab: 'google' | 'odoo') => void;
 }) {
   const intl = useIntl();
   const t = (key: string) => intl.formatMessage({ id: `companyTools.${key}` });
@@ -45,7 +46,7 @@ export function ToolList({ data, personal, onSelect, onAdd, children }: {
           <span className="grid size-9 place-items-center rounded-lg bg-surface-hover"><Package className="size-4" /></span>
           <span className="min-w-0 flex-1 font-medium">{builtinNames[item.name]}</span>
           <Badge variant="secondary">{t(item.enabled ? 'enabled' : 'disabled')}</Badge>
-          <Link className="inline-flex min-h-11 items-center gap-1 rounded-md border border-surface-border px-3 text-sm" to={builtinLinks[item.name]}>{t('settings')}<ChevronRight className="size-4" /></Link>
+          {onBuiltin && item.name !== 'github' ? <Button variant="outline" onClick={() => onBuiltin(item.name as 'google' | 'odoo')}>{t('settings')}<ChevronRight /></Button> : <Link className="inline-flex min-h-11 items-center gap-1 rounded-md border border-surface-border px-3 text-sm" to={builtinLinks[item.name]}>{t('settings')}<ChevronRight className="size-4" /></Link>}
         </div>)}
       </div>
     </section>

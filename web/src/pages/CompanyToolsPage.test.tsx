@@ -2,16 +2,21 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { IntlProvider } from 'react-intl';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, useSearchParams } from 'react-router';
 import en from '@/i18n/en.json';
 import { mockWsClient } from '@/test/mocks';
 import { useAuthStore } from '@/stores/auth-store';
 import { useSystemStore } from '@/stores/system-store';
 import type { CompanyToolsList, CompanyToolSource } from '@/lib/api';
-import { CompanyToolsPage } from './CompanyToolsPage';
+import { CompanyToolsPage, companyToolsTab } from './CompanyToolsPage';
 
 vi.mock('@/components/mcp/McpRegistryTab', () => ({ McpRegistryTab: () => <div>Registry search</div> }));
 vi.mock('./McpPage', () => ({ ImportFromUrlDialog: () => <div role="dialog">Import URL</div> }));
+
+vi.mock('./GoogleIntegrationPage', () => ({ GoogleIntegrationPage: () => <div>Google settings content</div> }));
+vi.mock('./OdooPage', () => ({ OdooPage: () => <div>Odoo settings content</div> }));
+vi.mock('./McpKeysPage', () => ({ McpKeysPage: () => <div>Keys settings content</div> }));
+vi.mock('./IdentityPage', () => ({ IdentityPage: () => <div>Identity settings content</div> }));
 
 const baseSource: CompanyToolSource = {
   server: 'notes', display_name: 'Notes', kind: 'stdio', enabled: true, auth_mode: 'company',
@@ -19,8 +24,12 @@ const baseSource: CompanyToolSource = {
   tools_seen_at: null, tool_count: null, platform_supported: true,
 };
 let data: CompanyToolsList;
-function mount() {
-  return render(<IntlProvider locale="en" messages={en}><MemoryRouter><CompanyToolsPage /></MemoryRouter></IntlProvider>);
+function LocationProbe() {
+  const [params] = useSearchParams();
+  return <output data-testid="query">{params.toString()}</output>;
+}
+function mount(entry = '/manage/tools') {
+  return render(<IntlProvider locale="en" messages={en}><MemoryRouter initialEntries={[entry]}><CompanyToolsPage /><LocationProbe /></MemoryRouter></IntlProvider>);
 }
 const called = (method: string) => mockWsClient.call.mock.calls.filter(([m]) => m === method);
 
@@ -32,6 +41,8 @@ beforeEach(() => {
   mockWsClient.call.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
     if (method === 'company_tools.list') return structuredClone(data);
     if (method === 'agents.list') return { agents: [{ name: 'sam', display_name: 'Sam' }, { name: 'lee', display_name: 'Lee' }] };
+    if (method === 'company_tools.set_auth_mode') { data.sources[0].auth_mode = params?.auth_mode as CompanyToolSource['auth_mode']; return { success: true }; }
+    if (method === 'company_tools.reconfirm') { data.sources[0].fingerprint_mismatch_agents = []; return { success: true }; }
     if (method === 'company_tools.disable') { data.sources[0].enabled = false; return { success: true }; }
     if (method === 'company_tools.enable') { data.sources[0].enabled = true; return { success: true }; }
     if (method === 'company_tools.assign') { data.sources[0].assigned_agents.push(String(params?.agent_id)); return { success: true }; }
@@ -205,6 +216,110 @@ describe('CompanyToolsPage', () => {
     await user.paste(JSON.stringify(definition));
     await user.click(screen.getByRole('button', { name: 'Assign AI employees 1' }));
     await waitFor(() => expect(called('company_tools.assign')[0][1]).toEqual({ server: 'notes', agent_id: 'sam', definition }));
+  });
+
+  it('requires shared-risk acknowledgement before switching to company auth', async () => {
+    data.sources[0] = { ...baseSource, kind: 'remote', auth_mode: 'member' };
+    const user = userEvent.setup(); mount();
+    await user.click((await screen.findAllByRole('button', { name: 'Notes' }))[0]);
+    await user.click(screen.getByRole('radio', { name: 'Company account' }));
+    const save = screen.getByRole('button', { name: 'Save and sign in' });
+    expect(save).toBeDisabled();
+    expect(called('company_tools.set_auth_mode')).toHaveLength(0);
+    await user.click(screen.getByRole('checkbox', { name: /I understand that everyone/ }));
+    await user.click(save);
+    await waitFor(() => expect(called('company_tools.set_auth_mode')[0][1]).toEqual({ server: 'notes', auth_mode: 'company', acknowledge_shared_risk: true }));
+    expect(await screen.findByRole('heading', { name: 'Connect remote MCP server' })).toBeInTheDocument();
+  });
+
+  it('switches back to member auth without shared-risk acknowledgement', async () => {
+    data.sources[0].kind = 'remote';
+    const user = userEvent.setup(); mount();
+    await user.click((await screen.findAllByRole('button', { name: 'Notes' }))[0]);
+    await user.click(screen.getByRole('radio', { name: 'Each member' }));
+    await user.click(screen.getByRole('button', { name: 'Save account access' }));
+    await waitFor(() => expect(called('company_tools.set_auth_mode')[0][1]).toEqual({ server: 'notes', auth_mode: 'member', acknowledge_shared_risk: false }));
+    expect((await screen.findAllByRole('link', { name: 'My connections' }))[0]).toBeInTheDocument();
+  });
+
+  it('hides member options and identity in personal edition, including remote setup', async () => {
+    useSystemStore.setState({ status: { edition_profile: 'personal' } as NonNullable<ReturnType<typeof useSystemStore.getState>['status']> });
+    data.sources[0].kind = 'remote';
+    const user = userEvent.setup(); mount();
+    await user.click((await screen.findAllByRole('button', { name: 'Notes' }))[0]);
+    expect(screen.queryByRole('radio', { name: 'Each member' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Identity' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    await user.click(screen.getByRole('button', { name: 'Connect a server' }));
+    expect(screen.queryByRole('radio', { name: 'Each member' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Target employee')).not.toBeInTheDocument();
+  });
+
+  it('connects a remote tool at company level without choosing an employee', async () => {
+    const user = userEvent.setup(); mount();
+    await user.click(await screen.findByRole('button', { name: 'Connect a server' }));
+    const dialog = screen.getByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Server Name'), 'remote-notes');
+    await user.type(within(dialog).getByLabelText('Server URL'), 'https://example.test/mcp');
+    await user.click(within(dialog).getByRole('button', { name: 'Sign in' }));
+    await waitFor(() => expect(called('company_tools.enable')[0][1]).toMatchObject({ server: 'remote-notes', kind: 'remote', auth_mode: 'member', definition: { url: 'https://example.test/mcp', auth: 'oauth' } }));
+    expect(called('company_tools.enable')[0][1]).not.toHaveProperty('agent_id');
+    expect(called('mcp.remote_connect')).toHaveLength(0);
+  });
+
+  it('reconfirms the reviewed fingerprint for the affected employee only', async () => {
+    data.sources[0] = { ...baseSource, assigned_agents: ['sam', 'lee'], fingerprint_mismatch_agents: ['sam'], current_fingerprints: { sam: 'reviewed-fingerprint' } };
+    const user = userEvent.setup(); mount();
+    await user.click((await screen.findAllByRole('button', { name: 'Notes' }))[0]);
+    await user.click(screen.getByRole('button', { name: 'Review current settings' }));
+    expect(screen.getByRole('button', { name: 'Confirm current settings' })).toBeDisabled();
+    await user.click(screen.getByRole('checkbox', { name: 'I have reviewed and approve the current tool settings' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm current settings' }));
+    await waitFor(() => expect(called('company_tools.reconfirm')[0][1]).toEqual({ server: 'notes', agent_id: 'sam', fingerprint: 'reviewed-fingerprint' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Review current settings' })).not.toBeInTheDocument());
+  });
+
+  it('keeps fingerprint mismatch blocked when reconfirmation fails', async () => {
+    data.sources[0] = { ...baseSource, assigned_agents: ['sam'], fingerprint_mismatch_agents: ['sam'], current_fingerprints: { sam: 'old-fingerprint' } };
+    const original = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'company_tools.reconfirm') throw new Error('Definition changed again');
+      return original(method, params);
+    });
+    const user = userEvent.setup(); mount();
+    await user.click((await screen.findAllByRole('button', { name: 'Notes' }))[0]);
+    await user.click(screen.getByRole('button', { name: 'Review current settings' }));
+    await user.click(screen.getByRole('checkbox', { name: 'I have reviewed and approve the current tool settings' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm current settings' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Definition changed again');
+    expect(screen.getByRole('button', { name: 'Fetch tool list' })).toBeDisabled();
+  });
+
+  it('does not offer reconfirmation without a readable current fingerprint', async () => {
+    data.sources[0].fingerprint_mismatch_agents = ['sam']; mount();
+    await userEvent.click((await screen.findAllByRole('button', { name: 'Notes' }))[0]);
+    expect(screen.getByRole('button', { name: 'Review current settings' })).toBeDisabled();
+  });
+
+  it.each([['google', 'Google settings content'], ['odoo', 'Odoo settings content'], ['keys', 'Keys settings content'], ['identity', 'Identity settings content']])('maps ?tab=%s to its existing content', async (tab, content) => {
+    mount(`/manage/tools?tab=${tab}`);
+    expect(await screen.findByText(content)).toBeInTheDocument();
+    expect(screen.queryByText('Registry search')).not.toBeInTheDocument();
+  });
+
+  it.each(['tools', 'mcp', 'github', 'notion', 'unknown'])('maps %s to the tools tab', async tab => {
+    mount(`/manage/tools?tab=${tab}`);
+    expect(await screen.findByText('Registry search')).toBeInTheDocument();
+    expect(companyToolsTab(tab, false)).toBe('tools');
+  });
+
+  it('falls back to tools for personal identity links and preserves URL state when changing tabs', async () => {
+    useSystemStore.setState({ status: { edition_profile: 'personal' } as NonNullable<ReturnType<typeof useSystemStore.getState>['status']> });
+    const user = userEvent.setup(); mount('/manage/tools?tab=identity&view=catalog');
+    await screen.findByText('Registry search');
+    await user.click(screen.getByRole('tab', { name: 'Google' }));
+    expect(await screen.findByText('Google settings content')).toBeInTheDocument();
+    expect(screen.getByTestId('query')).toHaveTextContent('tab=google&view=catalog');
   });
 
   it('does not fetch admin data for other roles', () => {

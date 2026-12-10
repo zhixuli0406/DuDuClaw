@@ -3464,6 +3464,7 @@ export interface CompanyToolSource {
   assigned_agents: string[];
   fingerprint_mismatch_agents: string[];
   cwd_needs_admin_review?: string[];
+  current_fingerprints?: Record<string, string>;
   tools_seen_at: string | null;
   tool_count: number | null;
   member_connected_count?: number;
@@ -3488,7 +3489,7 @@ export interface CompanyToolsList {
 export interface CompanyToolEnableParams {
   server: string;
   kind?: CompanyToolSource['kind'];
-  definition?: McpServerDef | { url: string; auth: McpRemoteAuth; bearer_token?: string };
+  definition?: McpServerDef | { url: string; auth: McpRemoteAuth; bearer_token?: string; headers?: Record<string, string>; client_id?: string; client_secret?: string; server_stream?: boolean };
   display_name?: string;
   auth_mode?: CompanyToolAuthMode;
   acknowledge_shared_risk?: boolean;
@@ -3497,6 +3498,8 @@ export interface CompanyToolEnableParams {
   url?: string;
 }
 export interface CompanyToolMutationResult {
+  ok?: boolean;
+  reason?: string;
   success?: boolean;
   probe?: { ok: boolean; reason?: string };
   status?: 'connected' | 'authorize';
@@ -9472,6 +9475,13 @@ export const api = {
       client.call('company_tools.assign', { server, agent_id: agentId, ...(definition ? { definition } : {}) }) as Promise<CompanyToolMutationResult>,
     unassign: (server: string, agentId: string) =>
       client.call('company_tools.unassign', { server, agent_id: agentId }) as Promise<CompanyToolMutationResult>,
+    setAuthMode: (server: string, authMode: 'company' | 'member', acknowledgeSharedRisk = false) =>
+      client.call('company_tools.set_auth_mode', { server, auth_mode: authMode, acknowledge_shared_risk: acknowledgeSharedRisk }) as Promise<CompanyToolMutationResult>,
+    reconfirm: (server: string, agentId: string, fingerprint: string) =>
+      client.call('company_tools.reconfirm', { server, agent_id: agentId, fingerprint }) as Promise<CompanyToolMutationResult>,
+    refreshTools: (server: string, agentId: string) =>
+      client.call('company_tools.refresh_tools', { server, agent_id: agentId }) as Promise<CompanyToolMutationResult>,
+    remove: (server: string) => client.call('company_tools.remove', { server, confirmed: true }) as Promise<CompanyToolMutationResult>,
     rebuild: () => client.call('company_tools.rebuild', { confirmed: true }) as Promise<CompanyToolMutationResult>,
   },
   marketplace: {

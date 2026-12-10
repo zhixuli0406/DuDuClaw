@@ -14,14 +14,28 @@ import { ImportFromUrlDialog } from './McpPage';
 import { RequiredEnvFields, missingRequiredEnv, requiredEnvPayload, unmaskedEnv } from '@/components/shared/RequiredEnvFields';
 import { ToolList } from '@/components/company-tools/ToolList';
 import { ToolDetailDrawer } from '@/components/company-tools/ToolDetailDrawer';
+import { Tabs, TabsList, TabsTab, TabsPanel } from '@/components/mds';
+import { RemoteServersTab, RemoteConnectDialog } from '@/components/mcp/RemoteServersTab';
+import { GoogleIntegrationPage } from './GoogleIntegrationPage';
+import { OdooPage } from './OdooPage';
+import { McpKeysPage } from './McpKeysPage';
+import { IdentityPage } from './IdentityPage';
 import { AssignDialog } from '@/components/company-tools/AssignDialog';
+
+const TABS = ['tools', 'google', 'odoo', 'keys', 'identity'] as const;
+export function companyToolsTab(raw: string | null, personal: boolean): typeof TABS[number] {
+  if (raw === 'identity' && personal) return 'tools';
+  return TABS.find(tab => tab === raw) ?? 'tools';
+}
 
 export function CompanyToolsPage() {
   const intl = useIntl();
   const t = (key: string) => intl.formatMessage({ id: `companyTools.${key}` });
   const personal = useSystemStore(s => s.status?.edition_profile) === 'personal';
   const admin = useAuthStore(s => s.user?.role) === 'admin';
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
+  const tab = companyToolsTab(params.get('tab'), personal);
+  const setTab = (value: string) => setParams(previous => { const next = new URLSearchParams(previous); next.set('tab', value); return next; });
   const [data, setData] = useState<CompanyToolsList | null>(null);
   const [agents, setAgents] = useState<AgentLite[]>([]);
   const [agentsError, setAgentsError] = useState<string | null>(null);
@@ -53,8 +67,8 @@ export function CompanyToolsPage() {
     return () => { request.current++; };
   }, [admin, load, loadAgents]);
   useEffect(() => {
-    if (data && params.get('view') === 'catalog') document.getElementById('catalog')?.scrollIntoView?.({ block: 'start' });
-  }, [data, params]);
+    if (data && tab === 'tools' && params.get('view') === 'catalog') document.getElementById('catalog')?.scrollIntoView?.({ block: 'start' });
+  }, [data, params, tab]);
   const ready = data?.registry_state === 'ok';
   const source = data?.sources.find(s => s.server === selected);
   const assignSource = data?.sources.find(s => s.server === assigning);
@@ -67,19 +81,31 @@ export function CompanyToolsPage() {
   };
   if (!admin) return <p role="alert">{t('adminOnly')}</p>;
   return <div className="mx-auto w-full max-w-7xl space-y-6 pb-8">
-    <header className="flex flex-wrap items-start justify-between gap-4"><div><h1 className="text-2xl font-semibold">{t(personal ? 'personalTitle' : 'title')}</h1><p className="mt-2 text-sm text-muted-foreground">{t(personal ? 'personalSubtitle' : 'subtitle')}</p></div><Button disabled={!ready || loading} onClick={() => document.getElementById('catalog')?.scrollIntoView?.({ behavior: 'smooth' })}><Plus />{t('addTool')}</Button></header>
+    <header className="flex flex-wrap items-start justify-between gap-4"><div><h1 className="text-2xl font-semibold">{t(personal ? 'personalTitle' : 'title')}</h1><p className="mt-2 text-sm text-muted-foreground">{t(personal ? 'personalSubtitle' : 'subtitle')}</p></div><Button disabled={!ready || loading} onClick={() => { setParams(previous => { const next = new URLSearchParams(previous); next.set('tab', 'tools'); next.set('view', 'catalog'); return next; }); }}><Plus />{t('addTool')}</Button></header>
+    <Tabs value={tab} onValueChange={value => setTab(String(value))} variant="line">
+      <TabsList className="mb-4 max-w-full overflow-x-auto" aria-label={t('tabsLabel')}>
+        {TABS.filter(id => id !== 'identity' || !personal).map(id => <TabsTab key={id} value={id} className="min-h-11 shrink-0">{t(`tab.${id}`)}</TabsTab>)}
+      </TabsList>
+      <TabsPanel value="tools" className="space-y-6">
     {error && <div role="alert" className="space-y-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4"><p>{error}</p><Button variant="outline" onClick={() => void load()} disabled={loading}>{t('retry')}</Button></div>}
     {loading && !data && <div role="status" className="flex items-center gap-3 rounded-xl border border-surface-border p-8"><Loader2 className="size-5 animate-spin motion-reduce:animate-none" />{t('loading')}</div>}
     {agentsError && <div role="alert" className="space-y-2"><p>{t('agentsError')} {agentsError}</p><Button variant="outline" onClick={() => void loadAgents()}>{t('retry')}</Button></div>}
     {data && <>
       {!ready && <div role="alert" className="flex items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4"><AlertTriangle className="mt-0.5 size-5 shrink-0 text-destructive" /><div className="space-y-2"><p className="font-medium">{t(`registry.${data.registry_state}`)}</p><p className="text-sm text-muted-foreground">{t('registryHint')}</p><Button variant="outline" disabled={busy} onClick={() => { setConfirmed(false); setRebuilding(true); }}>{t(data.registry_state === 'migration_failed' ? 'retry' : 'rebuild')}</Button></div></div>}
-      <ToolList data={data} personal={personal} onSelect={s => setSelected(s.server)} onAdd={setAdding}>
+      <ToolList data={data} personal={personal} onSelect={s => setSelected(s.server)} onAdd={setAdding} onBuiltin={setTab}>
         <div className="space-y-4 rounded-xl border border-surface-border p-4">
           <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-medium">{t('publicRegistry')}</h3><Button variant="outline" disabled={!ready} onClick={() => setImporting(true)}>{t('importUrl')}</Button></div>
           {ready && <McpRegistryTab agents={agents} onInstalled={() => void load()} />}
         </div>
       </ToolList>
+      {ready && <RemoteServersTab agents={agents} company={{ sources: data.sources, personal, onChanged: load }} /> }
     </>}
+      </TabsPanel>
+      <TabsPanel value="google">{tab === 'google' && <GoogleIntegrationPage />}</TabsPanel>
+      <TabsPanel value="odoo">{tab === 'odoo' && <OdooPage />}</TabsPanel>
+      <TabsPanel value="keys">{tab === 'keys' && <McpKeysPage />}</TabsPanel>
+      {!personal && <TabsPanel value="identity">{tab === 'identity' && <IdentityPage />}</TabsPanel>}
+    </Tabs>
     {source && !assigning && <ToolDetailDrawer key={source.server} source={source} agents={agents} personal={personal} ready={ready} onClose={() => setSelected(null)} onAssign={() => setAssigning(source.server)} onChanged={load} />}
     {assignSource && ready && <AssignDialog key={assignSource.server} source={assignSource} agents={agents} onClose={() => setAssigning(null)} onChanged={load} />}
     {adding && ready && <AddCatalogDialog item={adding} personal={personal} onClose={() => setAdding(null)} onEnabled={async server => { setAdding(null); await load(); setSelected(server); setAssigning(server); }} />}
@@ -103,6 +129,7 @@ function AddCatalogDialog({ item, personal, onClose, onEnabled }: {
   const [error, setError] = useState<string | null>(null);
   const [oauth, setOauth] = useState<{ url: string; state: string } | null>(null);
   const [pasted, setPasted] = useState('');
+  const [remote, setRemote] = useState<import('@/components/mcp/RemoteServersTab').RemoteConnectInitial | null>(null);
   const enable = async () => {
     setBusy(true); setError(null);
     try {
@@ -113,19 +140,9 @@ function AddCatalogDialog({ item, personal, onClose, onEnabled }: {
         const { catalog } = await api.mcp.list();
         const template = catalog.find(c => c.id === item.id);
         if (!template) throw new Error(t('catalogUnavailable'));
-        params = { server: item.id, display_name: item.name, kind: template.remote ? 'remote' : 'stdio', redirect_origin: window.location.origin };
-        if (template.remote) {
-          // Remote company sign-in and member mode are enforced by the gateway.
-          params.definition = { url: template.remote.url_hint, auth: template.remote.auth };
-          if (template.remote.auth === 'bearer') params.definition.bearer_token = env.BEARER_TOKEN;
-          params.auth_mode = template.remote.auth === 'none' ? 'none' : personal || template.remote.auth === 'bearer' ? 'company' : 'member';
-          if (params.auth_mode === 'company' && !personal) {
-            // Shared-account mode is deliberately configured in part 2, never silently selected here.
-            throw new Error(t('sharedSetupRequired'));
-          }
-        } else {
-          params.definition = { ...template.default_def, env: { ...unmaskedEnv(template.default_def.env ?? {}), ...requiredEnvPayload(item.required_env, env) } };
-        }
+        if (template.remote) { setRemote({ name: item.id, url: template.remote.url_hint, auth: template.remote.auth }); return; }
+        params = { server: item.id, display_name: item.name, kind: 'stdio', redirect_origin: window.location.origin };
+        params.definition = { ...template.default_def, env: { ...unmaskedEnv(template.default_def.env ?? {}), ...requiredEnvPayload(item.required_env, env) } };
       }
       const result = await api.companyTools.enable(params);
       setEnv({});
@@ -136,11 +153,12 @@ function AddCatalogDialog({ item, personal, onClose, onEnabled }: {
     } catch (e) { setError(formatError(e)); }
     finally { setBusy(false); }
   };
+  if (remote) return <RemoteConnectDialog open agents={[]} initial={remote} company={{ personal }} onClose={onClose} onConnected={(_, server) => void onEnabled(server)} />;
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}><DialogContent className="sm:max-w-lg" showClose={false}>
     <DialogHeader><DialogTitle>{t('add')} · {item.name}</DialogTitle><DialogDescription>{t('enableHint')}</DialogDescription></DialogHeader>
     {error && <p role="alert" className="text-destructive">{error}</p>}
-    {!oauth && <RequiredEnvFields required={item.required_env} values={env} onChange={setEnv} />}
+    {!oauth && !item.remote && <RequiredEnvFields required={item.required_env} values={env} onChange={setEnv} />}
     {oauth && <div className="space-y-3"><p>{t('oauthHint')}</p><Button variant="outline" onClick={() => openExternal(oauth.url)}>{t('openSignIn')}</Button><Input aria-label={t('pasteCallback')} placeholder={t('pasteCallback')} value={pasted} onChange={e => setPasted(e.target.value)} /></div>}
-    <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>{t('close')}</Button><Button disabled={busy || (!oauth && missingRequiredEnv(item.required_env, env).length > 0)} onClick={() => void enable()}>{t(busy ? 'saving' : oauth ? 'finishSignIn' : 'enable')}</Button></DialogFooter>
+    <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>{t('close')}</Button><Button disabled={busy || (!oauth && !item.remote && missingRequiredEnv(item.required_env, env).length > 0)} onClick={() => void enable()}>{t(busy ? 'saving' : oauth ? 'finishSignIn' : 'enable')}</Button></DialogFooter>
   </DialogContent></Dialog>;
 }
