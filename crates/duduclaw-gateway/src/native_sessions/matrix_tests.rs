@@ -275,6 +275,7 @@ fn assert_prompt(prompt: Prompt, input: &str, args: &str, resume_flag: &str) {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cli { Codex, Grok }
 
 #[cfg(unix)]
