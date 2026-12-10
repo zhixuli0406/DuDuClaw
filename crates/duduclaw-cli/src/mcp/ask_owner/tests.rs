@@ -166,9 +166,17 @@ async fn ask_owner_hidden_when_route_unreachable() {
 async fn pause_gate_does_not_apply_to_unknown_or_unlinked_turns() {
     let home = tempfile::tempdir().unwrap();
     let _server = serve(home.path(), "ask-no-turn").await;
+    // A signed task grant does not create the task. The independent goal-ask
+    // pause gate fails closed on a missing task, in both listing and dispatch.
+    let store = duduclaw_gateway::task_store::TaskStore::open(home.path()).unwrap();
+    let mut task = duduclaw_gateway::task_store::TaskRow::new("plan:pause-gate".into(), "pause gate".into(),
+        "work".into(), "medium".into(), "ask-no-turn".into(), "owner".into());
+    task.status = "in_progress".into();
+    store.insert_task(&task).await.unwrap();
     for turn in ["unknown-turn", "isolated-run-03030303030303030303030303030303"] {
         in_turn(home.path(), "ask-no-turn", turn, Some("plan:pause-gate"), async {
             assert!(crate::mcp_isolation::tool_allowed("plan_get", &principal()));
+            assert!(!super::super::goal_ask::round_paused(home.path()).await);
             assert!(!round_paused(home.path(), "ask-no-turn").await);
             assert!(!allowed(home.path(), "ask-no-turn").await);
             assert!(!listed(home.path(), "ask-no-turn").await);
