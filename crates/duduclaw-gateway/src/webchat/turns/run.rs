@@ -86,6 +86,15 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         sink.frame(frame).await;
         return;
     }
+    // Thread ownership is a non-exempt gate, including for repair commands
+    // with attachments. Repeat it after the FIFO wait before any accepted work.
+    if let Err(error) = crate::member_thread::live::authorize_anchor(
+        &state.ctx.home_dir, &state.ctx.session_manager, &auth_user, effective_agent_id, sid,
+        matches!(credential.as_ref(), Some(crate::webchat::ChatCredential::Member(_))),
+    ).await {
+        sink.frame(ChatMessage::error(error)).await;
+        return;
+    }
     // Recheck after the FIFO wait, before attachments or accepted work.
     if let Err(text) = crate::webchat::entry::check(
         &state, &auth_user, effective_agent_id, sid, &user_id,
