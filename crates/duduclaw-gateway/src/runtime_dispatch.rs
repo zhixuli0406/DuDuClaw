@@ -463,20 +463,24 @@ async fn run_agent_prompt_scoped<P: duduclaw_core::prepared_prompt::PromptInput 
     // Box the dispatch body before the task-local layers. An unoptimised poll
     // copies each wrapped future; the tier/failover state no longer sits in
     // those frames (the isolated judge test runs on a 2 MiB thread).
+    // `req` moves into the boxed body; copy the fields the outer layers need first.
+    let request_type = req.request_type;
+    let home_dir = req.home_dir;
+    let agent_id = req.agent_id;
     let inner = Box::pin(run_agent_prompt_inner(req, primary_error));
-    let run = Box::pin(crate::process_group::with_class(crate::process_group::request_class(req.request_type),
+    let run = Box::pin(crate::process_group::with_class(crate::process_group::request_class(request_type),
     crate::autonomous_runtime::request_scope(
-        req.home_dir,
+        home_dir,
         &owner,
-        req.request_type != RequestType::Chat
+        request_type != RequestType::Chat
             && !(in_utility_call()
-                && crate::autonomous_runtime::is_human_interactive(req.home_dir)),
+                && crate::autonomous_runtime::is_human_interactive(home_dir)),
         crate::computer_use_sessions::attended_call::runtime_scope(
-            req.request_type == RequestType::Chat,
+            request_type == RequestType::Chat,
             crate::on_behalf_of::context::scope(
-                req.home_dir,
-                req.agent_id,
-                crate::runtime_turn::scope(req.agent_id, inner),
+                home_dir,
+                agent_id,
+                crate::runtime_turn::scope(agent_id, inner),
             ),
         ),
     )));
