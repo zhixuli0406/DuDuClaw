@@ -27,6 +27,7 @@ fn rows_fall_back_to_company_snapshot() {
     assert_eq!(rows["rows"][0]["effect"], "modify");
     assert_eq!(rows["rows"][0]["upstream_read_only_claim"], true);
     assert_eq!(rows["rows"][0]["verdict"], "allow");
+    assert_eq!(rows["rows"][0]["default_policy"], "legacy");
     let dir = home.path().join("mcp_tool_effects/alice");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("crm.json"), json!({"server":"crm","seen_by":"proxy",
@@ -108,6 +109,7 @@ fn rows_recompute_company_gates_and_default_policy() {
     let rows = rows_payload(home.path(), "alice").unwrap();
     assert_eq!(rows["rows"][0]["verdict"], "ask");
     assert_eq!(rows["rows"][0]["reason"], "default_ask");
+    assert_eq!(rows["rows"][0]["default_policy"], "ask_all");
     assert_eq!(rows["rows"][0]["editable_ask"], true);
     std::fs::write(home.path().join("agents/alice/.mcp.json"),
         json!({"mcpServers":{"crm":{"command":"changed-command"}}}).to_string()).unwrap();

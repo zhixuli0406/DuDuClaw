@@ -13549,5 +13549,21 @@
   "redaction.leakTest.residuals_absent": "No remaining rule matches",
   "redaction.leakTest.reply_restored": "Reply restored",
   "redaction.leakTest.yes": "Yes",
-  "redaction.leakTest.no": "No"
+  "redaction.leakTest.no": "No",
+  "agents.perm.third.group": "Third-party tools · {server}",
+  "agents.perm.third.company_disabled": "Not enabled by company",
+  "agents.perm.third.company_unreadable": "Company tool registry unavailable",
+  "agents.perm.third.fingerprint": "Tool configuration changed; administrator confirmation required",
+  "agents.perm.third.companyTools": "Go to company tools",
+  "agents.perm.third.placeholder": "Tool list not fetched yet",
+  "agents.perm.third.fetch": "Fetch tool list",
+  "agents.perm.third.refreshing": "Fetching tool list…",
+  "agents.perm.third.blockServer": "Block entire server",
+  "agents.perm.third.adminOnly": "Only administrators can view third-party tools",
+  "agents.perm.third.error": "Could not load tool permissions or fetch the list. Check the connection in company tools and retry.",
+  "agents.perm.third.rule_effect": "Locked by an action rule; edit in advanced settings",
+  "agents.perm.third.rule_tool_wildcard": "Locked by a wildcard rule; edit in advanced settings",
+  "agents.perm.third.malformed": "Invalid rules; check advanced settings",
+  "agents.perm.third.locked": "Current rules prevent this change; check advanced settings",
+  "agents.perm.third.managed": "Managed by permission table"
 }

@@ -172,3 +172,19 @@ describe('summarize', () => {
     expect(s.items).toHaveLength(4);
   });
 });
+
+
+describe('built-in company state', () => {
+  it('locks Google and GitHub without changing capability lists', () => {
+    const companyTools = [mcp('gmail_search', 'google'), mcp('github_issue', 'github')];
+    const baseline = lists({ companyState: { google_workspace: false, github: false } });
+    for (const tool of companyTools) {
+      expect(rowState(tool, baseline)).toMatchObject({ allowed: false, allowLocked: true });
+    }
+    const desired = new Map(companyTools.map((tool) => [tool.qualified, { allowed: true, approval: true }]));
+    expect(computeNextLists(companyTools, baseline, desired)).toEqual({
+      allowed_tools: [], denied_tools: [], approval_required_tools: [],
+    });
+    expect(rowState(READ, baseline).allowed).toBe(true);
+  });
+});

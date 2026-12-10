@@ -13549,5 +13549,21 @@
   "redaction.leakTest.residuals_absent": "ルールに一致する残存値なし",
   "redaction.leakTest.reply_restored": "返信を復元済み",
   "redaction.leakTest.yes": "はい",
-  "redaction.leakTest.no": "いいえ"
+  "redaction.leakTest.no": "いいえ",
+  "agents.perm.third.group": "外部ツール · {server}",
+  "agents.perm.third.company_disabled": "会社で未有効化",
+  "agents.perm.third.company_unreadable": "会社のツール登録を読み込めません",
+  "agents.perm.third.fingerprint": "ツール設定が変更されました。管理者の確認が必要です",
+  "agents.perm.third.companyTools": "会社のツールへ",
+  "agents.perm.third.placeholder": "ツール一覧をまだ取得していません",
+  "agents.perm.third.fetch": "ツール一覧を取得",
+  "agents.perm.third.refreshing": "ツール一覧を取得中…",
+  "agents.perm.third.blockServer": "サーバー全体をブロック",
+  "agents.perm.third.adminOnly": "外部ツールを表示できるのは管理者のみです",
+  "agents.perm.third.error": "ツール権限または一覧を取得できません。会社のツールで接続を確認して再試行してください。",
+  "agents.perm.third.rule_effect": "動作ルールでロック中。詳細設定で変更してください",
+  "agents.perm.third.rule_tool_wildcard": "ワイルドカードルールでロック中。詳細設定で変更してください",
+  "agents.perm.third.malformed": "ルールの形式が無効です。詳細設定を確認してください",
+  "agents.perm.third.locked": "現在のルールでは変更できません。詳細設定を確認してください",
+  "agents.perm.third.managed": "権限表で管理"
 }

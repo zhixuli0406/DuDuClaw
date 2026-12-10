@@ -13549,5 +13549,21 @@
   "redaction.leakTest.residuals_absent": "沒有殘留的規則命中",
   "redaction.leakTest.reply_restored": "回覆已還原",
   "redaction.leakTest.yes": "是",
-  "redaction.leakTest.no": "否"
+  "redaction.leakTest.no": "否",
+  "agents.perm.third.group": "第三方工具 · {server}",
+  "agents.perm.third.company_disabled": "公司未啟用",
+  "agents.perm.third.company_unreadable": "無法讀取公司工具登記",
+  "agents.perm.third.fingerprint": "工具設定已變更，需管理員確認",
+  "agents.perm.third.companyTools": "到公司工具",
+  "agents.perm.third.placeholder": "尚未取得工具清單",
+  "agents.perm.third.fetch": "取得工具清單",
+  "agents.perm.third.refreshing": "正在取得工具清單…",
+  "agents.perm.third.blockServer": "封鎖整個伺服器",
+  "agents.perm.third.adminOnly": "只有管理員能看第三方工具",
+  "agents.perm.third.error": "無法讀取工具權限或取得清單，請到公司工具檢查連線後重試。",
+  "agents.perm.third.rule_effect": "已鎖定（動作規則），請到進階設定調整",
+  "agents.perm.third.rule_tool_wildcard": "已鎖定（萬用字元規則），請到進階設定調整",
+  "agents.perm.third.malformed": "規則格式有誤，請到進階設定檢查",
+  "agents.perm.third.locked": "目前規則不允許此項變更，請到進階設定檢查",
+  "agents.perm.third.managed": "權限表管理"
 }

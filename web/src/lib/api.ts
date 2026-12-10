@@ -5850,6 +5850,32 @@ export interface BuiltinToolEntry {
   effect?: ToolEffect;
 }
 
+export interface BuiltinCompanyState {
+  google_workspace: boolean;
+  github: boolean;
+}
+
+export interface ThirdPartyPermissionRow {
+  server: string;
+  tool: string | null;
+  description: string;
+  upstream_read_only_claim: boolean;
+  effect: ToolEffect | null;
+  verdict: ActionVerdict;
+  reason: 'company_disabled' | 'company_unreadable' | 'fingerprint' | 'rule_tool_exact' | 'rule_tool_wildcard' | 'rule_effect' | 'default_ask' | 'none';
+  editable_use: boolean;
+  editable_ask: boolean;
+  default_policy: 'legacy' | 'allow' | 'ask_all';
+  seen_at: string | null;
+  seen_by: 'agent' | 'company';
+  placeholder: boolean;
+}
+
+export interface ThirdPartyPermissionRows {
+  rows: ThirdPartyPermissionRow[];
+  builtin_company_state: BuiltinCompanyState;
+}
+
 // ── SKS: global [skill_synthesis] auto-run (W19-P1) ─────────────
 
 /** Skill-synthesis auto-run scheduler config from `skill_synthesis.get`. */
@@ -9184,6 +9210,10 @@ export const api = {
       client.call('audit.evolution_query', { ...filter }) as Promise<EvolutionQueryResult>,
   },
   tools: {
+    thirdPartyRows: (agentId: string) =>
+      client.call('tools.third_party_rows', { agent_id: agentId }) as Promise<ThirdPartyPermissionRows>,
+    refreshThirdPartyTools: (agentId: string, server: string) =>
+      client.call('company_tools.refresh_tools', { agent_id: agentId, server }) as Promise<unknown>,
     catalog: () =>
       client.call('tools.catalog') as Promise<{ tools: ToolCatalogEntry[] }>,
     /** Built-in tool catalog for the capability editor picker. Readable by any

@@ -1,3 +1,4 @@
+import { isTableManagedRule } from './thirdPartyPermissionModel';
 import { useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Plus, Trash2 } from 'lucide-react';
@@ -77,6 +78,9 @@ export function ActionRulesEditor({
           {overrides.map((r) => (
             <div key={r.tool} className="flex items-center gap-2">
               <code className="min-w-0 flex-1 truncate rounded-md bg-muted/50 px-2 py-1 text-xs">{r.tool}</code>
+              {isTableManagedRule(r) && (
+                <span className="text-xs text-muted-foreground">{t('agents.perm.third.managed')}</span>
+              )}
               <select
                 className={cn(selectClass, 'w-32 shrink-0')}
                 value={r.verdict}

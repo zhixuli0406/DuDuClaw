@@ -138,3 +138,16 @@ export function rowState(row: ThirdPartyTool, rules: readonly unknown[]): ThirdP
     editableAsk: decision !== 'block' && !setPermission(row, rules, 'ask', decision !== 'ask').locked,
   };
 }
+
+/** A server with no snapshot can only be narrowed as a whole. Never remove or
+ * expand existing rules, including rules for tools not yet discovered. */
+export function blockServer(server: string, rules: readonly ActionRule[]): ActionRule[] {
+  if (!/^[A-Za-z0-9_-]+$/.test(server)) return [...rules];
+  const tool = `mcp__${server}__*`;
+  if (rules.some((r) => r.tool === tool && r.verdict === 'block')) return [...rules];
+  return [...rules, { tool, verdict: 'block' }];
+}
+
+export function isTableManagedRule(rule: ActionRule): boolean {
+  return !!rule.tool && /^mcp__(?!duduclaw__)[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$/.test(rule.tool);
+}

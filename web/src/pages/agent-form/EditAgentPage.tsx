@@ -1485,6 +1485,7 @@ function EditAgentPageContent() {
               </TabsList>
               <TabsPanel value="matrix" className="pt-3">
                 <ToolPermissionMatrix
+                  agentId={agent.name}
                   agentName={agent.display_name || agent.name}
                   allowedTools={caps.allowed_tools}
                   deniedTools={caps.denied_tools}
@@ -1492,6 +1493,7 @@ function EditAgentPageContent() {
                   actionRules={caps.action_rules}
                   isAdmin={isAdmin}
                   onApply={(next) => {
+                    if (next.action_rules) updateCap('action_rules', next.action_rules);
                     if (next.allowed_tools) updateCap('allowed_tools', next.allowed_tools);
                     if (next.denied_tools) updateCap('denied_tools', next.denied_tools);
                     if (next.approval_required_tools) updateCap('approval_required_tools', next.approval_required_tools);
