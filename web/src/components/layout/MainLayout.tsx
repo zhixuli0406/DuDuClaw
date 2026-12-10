@@ -214,10 +214,10 @@ export function MainLayout() {
 
   // Keep the document title in sync with the current page and fixed product name.
   useEffect(() => {
-    const trail = crumbsFor(location.pathname);
+    const trail = crumbsFor(location.pathname, status?.edition_profile === 'personal');
     const page = trail[trail.length - 1];
     document.title = page ? `${intl.formatMessage({ id: page.labelId })} · ${brandName}` : brandName;
-  }, [location.pathname, intl, brandName]);
+  }, [location.pathname, intl, brandName, status?.edition_profile]);
 
   // Restore the once-per-user tour state once the user id is known.
   useEffect(() => {

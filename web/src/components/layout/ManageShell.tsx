@@ -8,7 +8,7 @@ import { hasMinRole } from '@/lib/roles';
 import { filterVisible } from '@/lib/nav-visibility';
 import { cn } from '@/lib/utils';
 import { PageHeader } from '@/components/mds';
-import { manageNav, manageAdvancedNav, type NavItem } from './nav-model';
+import { manageNav, manageAdvancedNav, navItemLabel, type NavItem } from './nav-model';
 
 /** Row styling shared by the five primary entries and the 進階設定 sub-list. */
 const railLink = (isActive: boolean, indent: boolean) =>
@@ -24,10 +24,12 @@ const railLink = (isActive: boolean, indent: boolean) =>
 /** One rail entry. `forceActive` lets 進階設定 stay lit inside its subtree. */
 function RailRow({
   item,
+  isPersonal,
   indent = false,
   forceActive = false,
 }: {
   item: NavItem;
+  isPersonal: boolean;
   indent?: boolean;
   forceActive?: boolean;
 }) {
@@ -39,7 +41,7 @@ function RailRow({
       className={({ isActive }) => railLink(isActive || forceActive, indent)}
     >
       <item.icon className="size-4 shrink-0" />
-      <span className="truncate">{intl.formatMessage({ id: item.label })}</span>
+      <span className="truncate">{intl.formatMessage({ id: navItemLabel(item, isPersonal) })}</span>
     </NavLink>
   );
 }
@@ -119,12 +121,13 @@ export function ManageShell() {
               <RailRow
                 key={item.to}
                 item={item}
+                isPersonal={isPersonal}
                 // 進階設定 stays highlighted while you are anywhere inside it.
                 forceActive={item.to === '/manage/advanced' && inAdvanced}
               />
             ))}
             {inAdvanced &&
-              advanced.map((item) => <RailRow key={item.to} item={item} indent />)}
+              advanced.map((item) => <RailRow key={item.to} item={item} isPersonal={isPersonal} indent />)}
           </div>
         </nav>
 

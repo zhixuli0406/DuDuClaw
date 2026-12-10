@@ -76,7 +76,7 @@ describe('ManageShell management rail', () => {
   it.each(['enterprise', 'personal'] as const)('opens company tools in the management rail on %s', edition => {
     useSystemStore.setState({ status: { edition_profile: edition } as never });
     renderManage('/manage/tools');
-    const link = screen.getByRole('link', { name: en['manage.tools'] });
+    const link = screen.getByRole('link', { name: edition === 'personal' ? en['companyTools.personalTitle'] : en['manage.tools'] });
     expect(link).toHaveAttribute('href', '/manage/tools');
     expect(link).toHaveAttribute('aria-current', 'page');
     expect(screen.getByText('/manage/tools page')).toBeInTheDocument();

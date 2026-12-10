@@ -66,6 +66,11 @@ export type NavItem = Gated & {
   /** i18n message id for the item label. */
   label: string;
   /**
+   * Label used on the personal edition when the enterprise wording does not
+   * fit (company tools → tools). Absent means both editions share `label`.
+   */
+  personalLabel?: string;
+  /**
    * i18n message id for a one-line description shown under the label in the
    * sidebar (and as a subtitle in the command palette). By convention this is
    * `${label}.desc`. Keeps the nav self-explanatory — no guessing from icons.
@@ -630,6 +635,11 @@ export function primaryItemsForEdition(isPersonal: boolean): NavItem[] {
   return isPersonal ? [...dailyItems, ...personalPrimaryItems] : dailyItems;
 }
 
+/** Visible i18n id for a nav row. Personal edition may use a shorter label. */
+export function navItemLabel(item: Pick<NavItem, 'label' | 'personalLabel'>, isPersonal: boolean): string {
+  return isPersonal && item.personalLabel ? item.personalLabel : item.label;
+}
+
 /**
  * Zone D subnav tree, rendered by ManageShell (§6.1). Collapses the former
  * 17-item navigation wall into one shell with a left subnav. Each entry keeps
@@ -637,7 +647,7 @@ export function primaryItemsForEdition(isPersonal: boolean): NavItem[] {
  */
 export const manageNav: NavItem[] = [
   { to: '/manage/channels', icon: Radio, label: 'manage.channels', desc: 'manage.channels.desc', minRole: 'admin' },
-  { to: '/manage/tools', icon: Plug, label: 'manage.tools', desc: 'manage.tools.desc', minRole: 'admin', newIn: '1.88.0' },
+  { to: '/manage/tools', icon: Plug, label: 'manage.tools', personalLabel: 'companyTools.personalTitle', desc: 'manage.tools.desc', minRole: 'admin', newIn: '1.88.0' },
   // 帳戶與登入 — lifted out of the billing page's second tab (2026-08-04, D16 /
   // D18). One-click CLI sign-in was the single most-asked-for thing nobody
   // could find; it now has its own top-level management entry. N-3 (2026-08,
@@ -788,7 +798,7 @@ export const allManageNav: NavItem[] = [...manageNav, ...manageAdvancedNav];
  * page gets its single nav label. Daily / staff / manage items are folded back
  * in here since they live outside `navGroups`.
  */
-export function crumbsFor(pathname: string): Array<{ labelId: string; to?: string }> {
+export function crumbsFor(pathname: string, isPersonal = false): Array<{ labelId: string; to?: string }> {
   if (pathname === '/setup') return [{ labelId: manageEntry.label, to: '/manage' }, { labelId: 'setup.title' }];
   if (pathname.startsWith('/manage')) {
     const item = allManageNav.find((i) => pathname.startsWith(i.to));
@@ -797,7 +807,7 @@ export function crumbsFor(pathname: string): Array<{ labelId: string; to?: strin
       { labelId: manageEntry.label, to: '/manage' },
       // Folded surfaces read as 管理 / 進階設定 / X so the trail matches the rail.
       ...(advanced ? [{ labelId: 'manage.advanced', to: '/manage/advanced' }] : []),
-      ...(item ? [{ labelId: item.label }] : []),
+      ...(item ? [{ labelId: navItemLabel(item, isPersonal) }] : []),
     ];
   }
   // N-3 (§5 WP N-3): the six 系統設定 pages left `/manage/*` for `/app/system/
@@ -811,7 +821,7 @@ export function crumbsFor(pathname: string): Array<{ labelId: string; to?: strin
       .sort((a, b) => b.to.length - a.to.length)[0];
     return [
       { labelId: 'app.system.name', to: '/app/system' },
-      ...(item ? [{ labelId: item.crumb ?? item.label }] : []),
+      ...(item ? [{ labelId: isPersonal && item.personalLabel ? item.personalLabel : item.crumb ?? item.label }] : []),
     ];
   }
   // Legacy top-level aliases that still render a 管理 page in place (`/users`,
@@ -819,19 +829,19 @@ export function crumbsFor(pathname: string): Array<{ labelId: string; to?: strin
   // title is not just the product name.
   const managed = `/manage${pathname}`;
   if (allManageNav.some((i) => i.to === managed)) {
-    return crumbsFor(managed);
+    return crumbsFor(managed, isPersonal);
   }
   const flat: NavItem[] = [...dailyItems, inboxEntry, conversationsEntry, staffEntry];
   for (const item of flat) {
     if (item.to === pathname || (item.to !== '/' && pathname.startsWith(item.to))) {
-      return [{ labelId: item.crumb ?? item.label }];
+      return [{ labelId: isPersonal && item.personalLabel ? item.personalLabel : item.crumb ?? item.label }];
     }
   }
   for (const group of navGroups) {
     const item = group.items
       .filter((i) => i.to === pathname || (i.to !== '/' && pathname.startsWith(`${i.to}/`)))
       .sort((a, b) => b.to.length - a.to.length)[0];
-    if (item) return [{ labelId: item.crumb ?? item.label }];
+    if (item) return [{ labelId: isPersonal && item.personalLabel ? item.personalLabel : item.crumb ?? item.label }];
   }
   return [];
 }

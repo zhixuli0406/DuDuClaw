@@ -13,6 +13,7 @@ import {
   manageEntry,
   personalAdvancedGroup,
   navGroupsForEdition,
+  navItemLabel,
   primaryItemsForEdition,
 } from './nav-model';
 import { filterVisible, isVisible } from '@/lib/nav-visibility';
@@ -831,9 +832,12 @@ describe('model tier management navigation', () => {
 describe('company tools management navigation', () => {
   it('points to the real canonical route with the 1.88.0 badge in both editions', () => {
     const entry = manageNav.find(item => item.to === '/manage/tools');
-    expect(entry).toMatchObject({ label: 'manage.tools', desc: 'manage.tools.desc', minRole: 'admin', newIn: '1.88.0' });
+    expect(entry).toMatchObject({ label: 'manage.tools', personalLabel: 'companyTools.personalTitle', desc: 'manage.tools.desc', minRole: 'admin', newIn: '1.88.0' });
+    expect(navItemLabel(entry!, false)).toBe('manage.tools');
+    expect(navItemLabel(entry!, true)).toBe('companyTools.personalTitle');
     expect(appSource).toMatch(/<Route path="tools" element=\{<CompanyToolsPage \/>\} \/>/);
     expect(crumbsFor('/manage/tools').at(-1)?.labelId).toBe('manage.tools');
+    expect(crumbsFor('/manage/tools', true).at(-1)?.labelId).toBe('companyTools.personalTitle');
     for (const personal of [false, true]) {
       expect(isVisible(entry!, 'admin', personal)).toBe(true);
       expect(isVisible(entry!, 'manager', personal)).toBe(false);

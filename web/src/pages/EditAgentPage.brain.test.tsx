@@ -92,13 +92,20 @@ it('requires acknowledgement before saving native resume for Grok', async () => 
   await userEvent.click(screen.getByRole('button', { name: 'Enable and save' }));
   await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { runtime: { native_resume: true } }), { timeout: 3000 });
 });
-it('blocks native resume for full-access employees even with the legacy sandbox flag enabled', async () => {
-  mockWsClient.call.mockResolvedValue({ ...detail, sandbox_enabled: true, capabilities: { computer_use: true },
+it('blocks native resume when inspect reports a full-access employee', async () => {
+  mockWsClient.call.mockResolvedValue({ ...detail, capabilities: { computer_use: true },
     native_resume: { enabled: false, supported: false, unsupported_reason: 'unguarded' },
   });
   mount();
   expect(await screen.findByRole('switch', { name: 'Resume native conversations' })).toBeDisabled();
   expect(screen.getByText(/This employee has full access/)).toBeInTheDocument();
+});
+it('enables native resume for a sandboxed employee even if the form still has computer use', async () => {
+  mockWsClient.call.mockResolvedValue({ ...detail, capabilities: { computer_use: true },
+    native_resume: { enabled: false, supported: true },
+  });
+  mount();
+  expect(await screen.findByRole('switch', { name: 'Resume native conversations' })).toBeEnabled();
 });
 
 it('loads streaming opt-out and saves only the model streaming setting when following company policy', async () => {
