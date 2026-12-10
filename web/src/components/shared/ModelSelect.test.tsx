@@ -1,5 +1,7 @@
+import { mockWsClient } from '@/test/mocks';
+import { useAuthStore } from '@/stores/auth-store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { IntlProvider } from 'react-intl';
 import { renderWithProviders } from '@/test/render';
 import { ModelSelect } from './ModelSelect';
@@ -11,7 +13,7 @@ vi.mock('@/lib/product-policy', () => ({
   useProductPolicy: () => ({ allows: () => true }),
 }));
 
-beforeEach(() => localStorage.clear());
+beforeEach(() => { localStorage.clear(); useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never); });
 
 describe('ModelSelect source labels', () => {
   for (const [locale, messages] of [['zh-TW', zhTW], ['en', en], ['ja-JP', jaJP]] as const) {
@@ -43,7 +45,7 @@ describe('ModelSelect source labels', () => {
 
 
 describe('ModelSelect account filter', () => {
-  it('never reveals over-cap models, including a saved value, when showing all', () => {
+  it('keeps over-cap models disabled, including the saved value, when showing all', () => {
     const onChange = vi.fn();
     renderWithProviders(<ModelSelect value="over-cap" onChange={onChange} models={[
       { id: 'allowed', label: 'Allowed', type: 'cloud', has_account: true, within_cap: true },
@@ -52,9 +54,11 @@ describe('ModelSelect account filter', () => {
       { id: 'over-cap-missing', label: 'Over cap missing', type: 'cloud', has_account: false, within_cap: false },
     ]} />);
     const optionValues = () => screen.getAllByRole('option').map(option => option.getAttribute('value'));
-    expect(optionValues()).toEqual(['allowed', '__custom__']);
+    expect(optionValues()).toEqual(['allowed', 'over-cap', '__custom__']);
+    expect(screen.getByRole('option', { name: /Over cap/ })).toBeDisabled();
     fireEvent.click(screen.getByRole('checkbox', { name: 'Show all' }));
-    expect(optionValues()).toEqual(['allowed', 'missing', '__custom__']);
+    expect(optionValues()).toEqual(['allowed', 'missing', 'over-cap', 'over-cap-missing', '__custom__']);
+    expect(screen.getByRole('option', { name: /Over cap missing/ })).toBeDisabled();
     expect(onChange).not.toHaveBeenCalled();
   });
   const models = [
@@ -89,5 +93,44 @@ describe('ModelSelect account filter', () => {
     renderWithProviders(<ModelSelect value="gpt-no-account" onChange={vi.fn()} models={[models[1]]} />);
     expect(screen.getByText(en['model.select.noAccountsMember'])).toBeInTheDocument();
     expect(screen.getByRole('combobox')).toHaveValue('gpt-no-account');
+  });
+});
+
+
+describe('ModelSelect member caps', () => {
+  const models = [
+    { id: 'basic', label: 'Basic model', type: 'cloud' as const, has_account: true, tier: { id: 'basic', label: 'Basic' } },
+    { id: 'advanced', label: 'Advanced model', type: 'cloud' as const, has_account: false, tier: { id: 'advanced', label: 'Advanced' } },
+    { id: 'unknown', label: 'Unclassified', type: 'local' as const },
+  ];
+  const levels = [{ id: 'basic', label: 'Basic' }, { id: 'advanced', label: 'Advanced' }];
+  it('disables above-cap models with tier badges and an explanation even after show all', async () => {
+    useAuthStore.setState({ user: { id: 'member', role: 'employee' } } as never);
+    mockWsClient.call.mockResolvedValue({ levels, effective_cap: 'basic' });
+    renderWithProviders(<ModelSelect value="basic" onChange={vi.fn()} models={models} />);
+    await waitFor(() => expect(screen.getByRole('combobox')).toBeEnabled());
+    expect(screen.getByRole('option', { name: 'Basic model · Basic' })).toBeEnabled();
+    expect(screen.queryByRole('option', { name: /Advanced model/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show all' }));
+    expect(screen.getByRole('option', { name: /Advanced model · Advanced.*cap: Basic/ })).toBeDisabled();
+    expect(screen.getByRole('option', { name: /Custom/ })).toBeDisabled();
+  });
+  it('fails closed on me.model_cap failure, including the manual-input fallback', async () => {
+    useAuthStore.setState({ user: { id: 'member', role: 'employee' } } as never);
+    mockWsClient.call.mockRejectedValue(new Error('unreadable'));
+    renderWithProviders(<ModelSelect value="saved" onChange={vi.fn()} models={[]} error="catalogue unavailable" />);
+    expect(screen.getByRole('textbox')).toBeDisabled();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Model selection is disabled');
+    expect(screen.getByRole('textbox')).toBeDisabled();
+  });
+  it('ignores a stale successful cap response after switching members', async () => {
+    let resolve!: (value: unknown) => void;
+    useAuthStore.setState({ user: { id: 'first', role: 'employee' } } as never);
+    mockWsClient.call.mockImplementationOnce(() => new Promise(r => { resolve = r; })).mockRejectedValue(new Error('unreadable'));
+    renderWithProviders(<ModelSelect value="basic" onChange={vi.fn()} models={models} />);
+    useAuthStore.setState({ user: { id: 'second', role: 'employee' } } as never);
+    await screen.findByRole('alert');
+    resolve({ levels, effective_cap: null });
+    await waitFor(() => expect(screen.getByRole('combobox')).toBeDisabled());
   });
 });

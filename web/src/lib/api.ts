@@ -9356,10 +9356,13 @@ export const api = {
     save: (snapshot: Pick<ModelTiersSnapshot, 'levels' | 'assign'>, expectedHash: string, locale: string) =>
       client.call('model_tiers.set', { ...snapshot, expected_hash: expectedHash, locale }) as Promise<ModelTiersSnapshot>,
     caps: () => client.call('model_tiers.caps.list') as Promise<{ caps: ModelTierCap[] }>,
+    setCap: (scope: ModelTierCap['scope'], subject: string, levelId: string | null) =>
+      client.call('model_tiers.caps.set', { scope, subject, level_id: levelId }) as Promise<{ success: boolean }>,
+    me: (locale: string) => client.call('me.model_cap', { locale }) as Promise<{ effective_cap: string | null; levels: ModelTierLevel[] }>,
   },
   models: {
-    list: () =>
-      client.call('models.list') as Promise<{
+    list: (agentId?: string) =>
+      (agentId ? client.call('models.list', { agent_id: agentId }) : client.call('models.list')) as Promise<{
         models: Array<{
           id: string;
           label: string;

@@ -13917,5 +13917,21 @@
   "modelTiers.loadFailed": "無法載入模型等級",
   "modelTiers.connectionHelp": "連不上系統，請確認這台電腦的服務還在執行，再試一次。",
   "modelTiers.saveFailed": "模型等級設定無法儲存，請稍後再試。",
-  "modelTiers.saved": "模型等級已儲存，之後價目表更新不會自動改分級。"
+  "modelTiers.saved": "模型等級已儲存，之後價目表更新不會自動改分級。",
+  "model.cap.title": "模型上限",
+  "model.cap.unlimited": "不限制",
+  "model.cap.edit": "調整 {name} 的模型上限",
+  "model.cap.department": "部門上限：{cap}",
+  "model.cap.effective": "實際生效：{cap}",
+  "model.cap.stricter": "個人與部門上限取較嚴者。",
+  "model.cap.unreadable": "模型等級設定無法讀取，暫時無法選擇模型，請通知管理員。",
+  "model.cap.loading": "正在讀取模型上限…",
+  "model.cap.configure": "模型等級",
+  "model.cap.saveError": "上限儲存失敗，請重試。",
+  "model.cap.exceeded": "超過你可使用的等級（上限：{cap}）",
+  "model.cap.clearBeforeDelete": "這個部門設有模型上限，請先改成「不限制」再刪除。",
+  "model.cap.departmentHelp": "部門成員的個人上限若更嚴，仍會採用個人上限。",
+  "model.cap.companyReadOnly": "公司員工的模型由管理員設定。",
+  "model.cap.selfCreateHelp": "成員自建的 AI 與分身會套用個人及部門模型上限；成員可在範圍內到 AI 設定選擇模型。",
+  "model.cap.personal": "個人上限：{cap}"
 }

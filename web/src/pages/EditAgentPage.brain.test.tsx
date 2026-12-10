@@ -13,8 +13,9 @@ import { SidebarProvider } from '@/components/mds';
 import { setConfirmedCallableAgents } from '@/test/callable-agents';
 import { setStandardProductPolicyFixture } from '@/test/product-policy';
 
+const modelFixture = vi.hoisted(() => ({ models: [] as import('@/hooks/useAvailableModels').AvailableModel[] }));
 vi.mock('@/hooks/useAvailableModels', () => ({ useAvailableModels: () => ({
-  models: [], loading: false, error: null, discoveredAt: null, refreshing: false, refresh: vi.fn(),
+  models: modelFixture.models, loading: false, error: null, discoveredAt: null, refreshing: false, refresh: vi.fn(),
   brainCatalog: { max_fallback_hops: 3, runtimes: [
     { id: 'claude', effort_levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
     { id: 'codex', effort_levels: ['low', 'medium', 'high', 'xhigh'] },
@@ -34,6 +35,7 @@ function mount() {
 }
 beforeEach(async () => {
   vi.clearAllMocks();
+  modelFixture.models = [];
   useAuthStore.setState({ user: { id: 'admin', role: 'admin' }, bindings: [] } as never);
   useAgentsStore.setState({ agents: [detail], loaded: true, fetchAgents: vi.fn(), updateAgent: vi.fn().mockResolvedValue(undefined) } as never);
   mockWsClient.call.mockResolvedValue(detail);
@@ -124,4 +126,35 @@ it('lets an employee owner turn streaming off without sending administrator sett
   await userEvent.click(control);
   await userEvent.click(screen.getByRole('option', { name: 'Off' }));
   await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { stream_reply: false } }), { timeout: 3000 });
+});
+
+
+for (const kind of ['avatar', 'self-created']) {
+  it(`lets a member change their own ${kind} model within the cap`, async () => {
+    modelFixture.models = [
+      { id: 'gpt-test', label: 'Current', type: 'cloud', has_account: true, tier: { id: 'basic', label: 'Basic' } },
+      { id: 'gpt-next', label: 'Next', type: 'cloud', has_account: true, tier: { id: 'basic', label: 'Basic' } },
+    ];
+    useAuthStore.setState({ user: { id: 'owner', role: 'employee', avatar_agent_id: kind === 'avatar' ? 'brain-bot' : null },
+      bindings: [{ user_id: 'owner', agent_name: 'brain-bot', access_level: 'owner', bound_at: '' }] } as never);
+    setConfirmedCallableAgents(false, [{ name: 'brain-bot', display_name: 'Brain Bot', via: 'binding', call_text: '@brain-bot', level: 'owner', assignable: true, selectable: true }]);
+    mockWsClient.call.mockImplementation(async (method: string) => method === 'me.model_cap'
+      ? { levels: [{ id: 'basic', label: 'Basic' }], effective_cap: 'basic' } : detail);
+    mount();
+    const picker = await screen.findByRole('combobox', { name: en['agents.edit.preferredModel'] });
+    await waitFor(() => expect(picker).toBeEnabled());
+    await userEvent.selectOptions(picker, 'gpt-next');
+    await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { preferred: 'gpt-next' } }), { timeout: 3000 });
+  });
+}
+it('keeps company employee models read-only for a member operator', async () => {
+  useAuthStore.setState({ user: { id: 'member', role: 'employee' },
+    bindings: [{ user_id: 'member', agent_name: 'brain-bot', access_level: 'operator', bound_at: '' }] } as never);
+  setConfirmedCallableAgents(false, [{ name: 'brain-bot', display_name: 'Brain Bot', via: 'binding', call_text: '@brain-bot', level: 'operator', assignable: true, selectable: true }]);
+  mockWsClient.call.mockImplementation(async (method: string) => method === 'me.model_cap'
+    ? { levels: [{ id: 'basic', label: 'Basic' }], effective_cap: null } : detail);
+  mount();
+  expect(await screen.findByText('An administrator sets models for company employees.')).toBeInTheDocument();
+  expect(screen.getByRole('textbox', { name: en['agents.edit.preferredModel'] })).toBeDisabled();
+  expect(screen.getByRole('textbox', { name: en['agents.edit.fallbackModel'] })).toBeDisabled();
 });

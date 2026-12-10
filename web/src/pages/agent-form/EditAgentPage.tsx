@@ -399,7 +399,7 @@ function EditAgentPageContent() {
     refreshing: modelsRefreshing,
     refresh: modelsRefresh,
     brainCatalog,
-  } = useAvailableModels();
+  } = useAvailableModels(id);
 
   // Local form state — initialized from agent once the detail loads. Every
   // section below is prefilled from the one `agents.inspect` payload; a field
@@ -490,6 +490,9 @@ function EditAgentPageContent() {
   // can_modify_own_soul): the gateway refuses and audits them for anyone
   // else, so the page disables them and never sends them for a non-admin.
   const isAdmin = useAuthStore((st) => st.user?.role === 'admin');
+  const ownsModel = useAuthStore(st => (st.bindings ?? []).some(b => b.agent_name === id && b.access_level === 'owner'));
+  const canEditModel = isAdmin || ownsModel;
+
   const [odooAccessBusy, setOdooAccessBusy] = useState(false);
   const [odooAccessError, setOdooAccessError] = useState<string | null>(null);
   const [odooAccessPending, setOdooAccessPending] = useState<Partial<Pick<import('@/lib/api').OdooAgentAccessSet, 'permission_override' | 'act_as_requester'>> | null>(null);
@@ -2071,9 +2074,11 @@ function EditAgentPageContent() {
         <SettingsTab value="brain" title={t('agentForm.brain.nav')} description={t('agentForm.brain.desc')}>
           <ModelSettingsSection preferred={form.preferred ?? ''} fallback={form.fallback ?? ''}
             apiMode={form.api_mode ?? 'cli'} apiModeOptions={apiModeOptions}
-            onPreferredChange={v => updateField('preferred', v)} onFallbackChange={v => updateField('fallback', v)}
+            onPreferredChange={v => { if (canEditModel) updateField('preferred', v); }} onFallbackChange={v => { if (canEditModel) updateField('fallback', v); }}
             onApiModeChange={v => updateField('api_mode', v as 'cli' | 'direct' | 'auto')}
-            modelPicker={{ models: availableModels, loading: modelsLoading, error: modelsError, discoveredAt: modelsDiscoveredAt, refreshing: modelsRefreshing, onRefresh: modelsRefresh }}
+            readOnly={!canEditModel}
+            error={saveError && ['form.preferred', 'form.fallback'].some(path => dirtyRef.current.has(path)) ? settingsRefusal(saveError, errorText(saveError)) : undefined}
+            modelPicker={{ disabled: !canEditModel, models: availableModels, loading: modelsLoading, error: modelsError, discoveredAt: modelsDiscoveredAt, refreshing: modelsRefreshing, onRefresh: modelsRefresh }}
             effort={{ value: v168.effort, overrides: v168.effort_by_runtime, primary: runtime.provider, chain: fallbackChain, catalog: brainCatalog,
               models: availableModels, preferred: form.preferred ?? '', onChange: v => updateV('effort', v), onOverridesChange: v => updateV('effort_by_runtime', v), error: brainError }} />
 
@@ -2161,7 +2166,7 @@ function EditAgentPageContent() {
 
           <SettingsSection title={t('agentForm.brain.section.utility')} description={t('agentForm.brain.section.utility.desc')}>
             <FieldBlock label={t('agents.adv.utility')} description={t('agents.adv.utility.hint')}>
-              <ModelSelect value={adv.utility} onChange={(v) => updateAdv('utility', v)} models={availableModels} loading={modelsLoading} error={modelsError} discoveredAt={modelsDiscoveredAt} refreshing={modelsRefreshing} onRefresh={modelsRefresh} ariaLabel={t('agents.adv.utility')} />
+              <ModelSelect disabled={!canEditModel} value={adv.utility} onChange={(v) => updateAdv('utility', v)} models={availableModels} loading={modelsLoading} error={modelsError} discoveredAt={modelsDiscoveredAt} refreshing={modelsRefreshing} onRefresh={modelsRefresh} ariaLabel={t('agents.adv.utility')} />
             </FieldBlock>
             {utilityModelMismatchesRuntime(runtime.provider, adv.utility) && (
               <p role="alert" className="rounded-md bg-warning/10 px-3 py-2 text-xs text-warning">{t('agents.adv.utility.mismatch')}</p>

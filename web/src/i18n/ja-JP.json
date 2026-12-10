@@ -13917,5 +13917,21 @@
   "modelTiers.loadFailed": "モデル等級を読み込めませんでした",
   "modelTiers.connectionHelp": "システムに接続できません。このコンピューターのサービスが実行中か確認して、再試行してください。",
   "modelTiers.saveFailed": "モデル等級を保存できませんでした。後でもう一度お試しください。",
-  "modelTiers.saved": "モデル等級を保存しました。今後の価格表の更新では割り当ては変更されません。"
+  "modelTiers.saved": "モデル等級を保存しました。今後の価格表の更新では割り当ては変更されません。",
+  "model.cap.title": "モデル上限",
+  "model.cap.unlimited": "制限なし",
+  "model.cap.edit": "{name} のモデル上限を変更",
+  "model.cap.department": "部署の上限：{cap}",
+  "model.cap.effective": "有効な上限：{cap}",
+  "model.cap.stricter": "個人と部署のうち、より厳しい上限が適用されます。",
+  "model.cap.unreadable": "モデルの上限を読み込めないため、モデルを選択できません。管理者に連絡してください。",
+  "model.cap.loading": "モデル上限を読み込み中…",
+  "model.cap.configure": "モデル等級",
+  "model.cap.saveError": "上限を保存できませんでした。再試行してください。",
+  "model.cap.exceeded": "利用可能な等級を超えています（上限：{cap}）",
+  "model.cap.clearBeforeDelete": "この部署にはモデル上限があります。削除する前に「制限なし」に変更してください。",
+  "model.cap.departmentHelp": "個人の上限がより厳しい場合は、そちらが適用されます。",
+  "model.cap.companyReadOnly": "会社の従業員のモデルは管理者が設定します。",
+  "model.cap.selfCreateHelp": "メンバーが作成した AI 従業員と分身には、個人と部署のモデル上限が適用されます。メンバーは AI 設定で上限内のモデルを選択できます。",
+  "model.cap.personal": "個人の上限：{cap}"
 }
