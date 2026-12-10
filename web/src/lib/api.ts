@@ -3509,6 +3509,61 @@ export interface McpAgentConfig {
   servers: McpServerEntry[];
 }
 
+export type CompanyToolAuthMode = 'member' | 'company' | 'none';
+export interface CompanyToolSource {
+  server: string;
+  display_name: string | null;
+  kind: 'stdio' | 'remote' | 'external';
+  enabled: boolean;
+  auth_mode: CompanyToolAuthMode;
+  default_policy: 'ask_all' | 'legacy' | 'allow';
+  origin: string;
+  assigned_agents: string[];
+  fingerprint_mismatch_agents: string[];
+  cwd_needs_admin_review?: string[];
+  current_fingerprints?: Record<string, string>;
+  tools_seen_at: string | null;
+  tool_count: number | null;
+  member_connected_count?: number;
+  platform_supported: boolean;
+}
+export interface CompanyToolCatalogItem {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  requires_oauth: boolean;
+  required_env: string[];
+  remote: boolean;
+}
+export interface CompanyToolsList {
+  builtin: { name: 'google' | 'github' | 'odoo'; enabled: boolean }[];
+  sources: CompanyToolSource[];
+  catalog: CompanyToolCatalogItem[];
+  registry_state: 'ok' | 'missing' | 'unreadable' | 'migration_failed';
+  admin_error?: string | null;
+}
+export interface CompanyToolEnableParams {
+  server: string;
+  kind?: CompanyToolSource['kind'];
+  definition?: McpServerDef | { url: string; auth: McpRemoteAuth; bearer_token?: string; headers?: Record<string, string>; client_id?: string; client_secret?: string; server_stream?: boolean };
+  display_name?: string;
+  auth_mode?: CompanyToolAuthMode;
+  acknowledge_shared_risk?: boolean;
+  redirect_origin?: string;
+  state?: string;
+  url?: string;
+}
+export interface CompanyToolMutationResult {
+  ok?: boolean;
+  reason?: string;
+  success?: boolean;
+  probe?: { ok: boolean; reason?: string };
+  status?: 'connected' | 'authorize';
+  authorize_url?: string;
+  state?: string;
+}
+
 export interface McpCatalogItem {
   id: string;
   name: string;
@@ -9650,6 +9705,24 @@ export const api = {
       }
       return result;
     },
+  },
+  companyTools: {
+    list: () => client.call('company_tools.list', {}) as Promise<CompanyToolsList>,
+    enable: (params: CompanyToolEnableParams) =>
+      client.call('company_tools.enable', { ...params }) as Promise<CompanyToolMutationResult>,
+    disable: (server: string) => client.call('company_tools.disable', { server }) as Promise<CompanyToolMutationResult>,
+    assign: (server: string, agentId: string, definition?: McpServerDef) =>
+      client.call('company_tools.assign', { server, agent_id: agentId, ...(definition ? { definition } : {}) }) as Promise<CompanyToolMutationResult>,
+    unassign: (server: string, agentId: string) =>
+      client.call('company_tools.unassign', { server, agent_id: agentId }) as Promise<CompanyToolMutationResult>,
+    setAuthMode: (server: string, authMode: 'company' | 'member', acknowledgeSharedRisk = false) =>
+      client.call('company_tools.set_auth_mode', { server, auth_mode: authMode, acknowledge_shared_risk: acknowledgeSharedRisk }) as Promise<CompanyToolMutationResult>,
+    reconfirm: (server: string, agentId: string, fingerprint: string) =>
+      client.call('company_tools.reconfirm', { server, agent_id: agentId, fingerprint }) as Promise<CompanyToolMutationResult>,
+    refreshTools: (server: string, agentId: string) =>
+      client.call('company_tools.refresh_tools', { server, agent_id: agentId }) as Promise<CompanyToolMutationResult>,
+    remove: (server: string) => client.call('company_tools.remove', { server, confirmed: true }) as Promise<CompanyToolMutationResult>,
+    rebuild: () => client.call('company_tools.rebuild', { confirmed: true }) as Promise<CompanyToolMutationResult>,
   },
   marketplace: {
     list: () =>

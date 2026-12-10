@@ -710,7 +710,7 @@ const IMPORT_SEVERITY_COLORS: Record<string, string> = {
   info: 'text-muted-foreground',
 };
 
-function ImportFromUrlDialog({
+export function ImportFromUrlDialog({
   agents,
   onClose,
   onInstalled,
