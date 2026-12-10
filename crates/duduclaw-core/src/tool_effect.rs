@@ -1069,6 +1069,50 @@ pub const EXPLORE_LANE_BUILTIN_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFe
 #[cfg(test)]
 mod tests {
     #[test]
+    fn resolve_matches_shared_fixture() {
+        use super::*;
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/action_rules_resolve_cases.json"
+        )).unwrap();
+        for case in cases.as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let tool = case["tool"].as_str().unwrap();
+            let effect: ToolEffect = case["effect"].as_str().unwrap().parse().unwrap();
+            let rules = ActionRules::from_value(case["rules"].clone());
+            let decision = rules.resolve(tool, effect);
+            assert_eq!(serde_json::to_value(decision.map(|v| v.as_str())).unwrap(), case["decision"], "{name}");
+
+            // UI provenance: only winning rules at the selected specificity
+            // count. Exact and wildcard tool rules share one precedence level.
+            let by_tool = rules.tool_rule_verdict(tool);
+            let floor = rules.malformed && effect.is_side_effecting()
+                && by_tool.or_else(|| rules.rules.iter().filter_map(|r| match r.target {
+                    ActionTarget::Effect(e) if e == effect => Some(r.verdict),
+                    _ => None,
+                }).max()).is_none_or(|v| v < ActionVerdict::Ask);
+            let (reason, locked) = if floor {
+                ("malformed", true)
+            } else if let Some(verdict) = by_tool {
+                let protected = rules.rules.iter().any(|r| match &r.target {
+                    ActionTarget::Tool(entry) if r.verdict == verdict
+                        && crate::tool_catalog::tool_entry_matches(entry, tool) => {
+                        entry.contains('(') || entry.contains('*')
+                            || entry.strip_prefix("mcp__").is_some_and(|rest| !rest.contains("__"))
+                    }
+                    _ => false,
+                });
+                if protected { ("rule_tool_wildcard", true) } else { ("rule_tool_exact", false) }
+            } else if decision.is_some() {
+                ("rule_effect", true)
+            } else {
+                ("none", false)
+            };
+            assert_eq!(case["reason"], reason, "{name}");
+            assert_eq!(case["locked"], locked, "{name}");
+        }
+    }
+
+    #[test]
     fn goal_ask_is_a_private_free_draft_with_closed_scope() {
         use super::*;
         assert_eq!(effect_of_builtin("goal_ask"), Some(ToolEffect::Draft));
