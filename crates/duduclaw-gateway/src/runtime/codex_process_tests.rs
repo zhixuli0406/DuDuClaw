@@ -17,6 +17,22 @@ fn answer_event(output: &mut CodexOutput, event_type: &str, id: &str, text: &str
     output.stdout_bytes(format!("{event}\n").as_bytes());
 }
 
+/// Same JSONL feeder as `completed_answer_message_streams_as_block`. Construct
+/// it inside the turn scope so the answer producer binds that attempt.
+pub(crate) struct CodexLineFixture {
+    inner: CodexOutput,
+}
+
+impl CodexLineFixture {
+    pub(crate) fn new() -> Self {
+        Self { inner: CodexOutput::default() }
+    }
+
+    pub(crate) fn agent_message(&mut self, event_type: &str, id: &str, text: &str) {
+        answer_event(&mut self.inner, event_type, id, text);
+    }
+}
+
 #[tokio::test]
 async fn completed_answer_message_streams_as_block() {
     let home = thinking::answer_stream::tests::home();

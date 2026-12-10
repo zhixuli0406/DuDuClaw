@@ -2445,7 +2445,7 @@ mod timeout_usage_tests;
 
 #[cfg(test)]
 #[path = "codex_process_tests.rs"]
-mod process_tests;
+pub(crate) mod process_tests;
 
 #[cfg(all(test, unix))]
 #[path = "codex/native_resume_tests.rs"]
