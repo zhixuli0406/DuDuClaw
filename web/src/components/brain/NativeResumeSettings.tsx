@@ -8,7 +8,7 @@ export interface NativeResumeSettingsProps {
   primary: string;
   enabled: boolean;
   readOnly: boolean;
-  fullAccess: boolean;
+  /** `agents.inspect` native_resume. Missing means the gateway did not confirm support. */
   status?: NativeResumeStatus;
   onChange: (value: boolean) => void;
 }
@@ -24,13 +24,16 @@ const REASON_COPY: Record<string, string> = {
   model_changed: 'modelChanged', cli_changed: 'settingsChanged',
 };
 
-export function NativeResumeSettings({ primary, enabled, readOnly, fullAccess, status, onChange }: NativeResumeSettingsProps) {
+export function NativeResumeSettings({ primary, enabled, readOnly, status, onChange }: NativeResumeSettingsProps) {
   const intl = useIntl();
   const t = (key: string) => intl.formatMessage({ id: `brain.resume.${key}` });
   const [confirming, setConfirming] = useState(false);
   const supportedRuntime = primary === 'codex' || primary === 'grok';
-  const blocked = !supportedRuntime ? 'unsupported' : fullAccess ? 'noSandbox'
-    : !status ? 'unavailable' : status.supported !== true ? REASON_COPY[status.unsupported_reason ?? ''] ?? 'unavailable' : undefined;
+  // Prefer agents.inspect. FullAccess is `unsupported_reason: unguarded`
+  // (`CapabilitiesConfig::sandbox_level()` is FullAccess only when computer_use
+  // is set). A missing status cannot prove a sandbox, so the switch stays off.
+  const blocked = !supportedRuntime ? 'unsupported'
+    : !status || status.supported !== true ? REASON_COPY[status?.unsupported_reason ?? ''] ?? 'unavailable' : undefined;
   const stats = status?.last_7d;
   const reason = (value: string) => t(REASON_COPY[value] ?? 'settingsChanged');
 

@@ -2090,7 +2090,7 @@ function EditAgentPageContent() {
               if (fallbackChain.includes(v)) updateFallbackChain(fallbackChain.filter(p => p !== v));
             }}
             nativeResume={{ primary: runtime.provider, enabled: runtime.native_resume, readOnly: !isAdmin,
-              fullAccess: caps.computer_use, status: agent.native_resume, onChange: value => updateRuntime('native_resume', value) }}
+              status: agent.native_resume, onChange: value => updateRuntime('native_resume', value) }}
             fallback={{ primary: runtime.provider, chain: fallbackChain, providers: providerOptions, catalog: brainCatalog,
               readOnly: !isAdmin, onChange: updateFallbackChain, error: brainError }}
             footer={usesCoarseTools && <p className="rounded-md bg-warning/10 px-3 py-2 text-xs text-warning">{t('agents.v168.genericCli.note')}</p>}>

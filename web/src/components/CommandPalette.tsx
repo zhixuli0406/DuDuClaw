@@ -38,6 +38,7 @@ import {
   manageEntry,
   navGroups,
   navGroupsForEdition,
+  navItemLabel,
   personalAdvancedGroup,
   primaryItemsForEdition,
   staffEntry,
@@ -388,11 +389,11 @@ export function CommandPalette() {
         id: `nav:${item.to}`,
         groupLabel: t(groupLabel),
         groupRoute: groupLandingRoute(groupLabel, taskEntries),
-        label: t(item.label),
+        label: t(navItemLabel(item, isPersonal)),
         subtitle: t(item.desc),
         // Latin alias from the i18n id (e.g. "nav.settings" → "settings") + route
         // + the localized description so users can search by what a page does.
-        keywords: `${item.label.replace(/^nav\./, '')} ${item.to} ${t(item.desc)}`,
+        keywords: `${navItemLabel(item, isPersonal).replace(/^nav\./, '')} ${item.to} ${t(item.desc)}`,
         icon: item.icon,
         route: item.to,
         // Action rows (新對話) clear the chat view first, so ⌘K behaves exactly
@@ -411,9 +412,9 @@ export function CommandPalette() {
         id: `nav:${item.to}`,
         groupLabel: t(manageEntry.label),
         groupRoute: manageEntry.to,
-        label: t(item.label),
+        label: t(navItemLabel(item, isPersonal)),
         subtitle: t(item.desc),
-        keywords: `${item.label.replace(/^manage\./, '')} ${item.to} ${t(item.desc)} manage 管理`,
+        keywords: `${navItemLabel(item, isPersonal).replace(/^manage\./, '')} ${item.to} ${t(item.desc)} manage 管理`,
         icon: item.icon,
         route: item.to,
         perform: () => navigate(item.to),
