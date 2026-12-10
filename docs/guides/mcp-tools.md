@@ -577,6 +577,8 @@ build the model's tool list from name, description and input schema only.
 
 For a cron `schedule`, `cron_timezone` defaults to the company time zone. If it is unset or invalid, the schedule uses UTC and the confirmation says so. Member-created routines use UTC with a notice when the company time zone observes daylight saving. One-shot `schedule` times must include a UTC offset, for example `2026-11-28T09:00:00+08:00`.
 
+An AI employee can schedule work for itself or for an employee in its delegated `reports_to` subtree, subject to its `can_schedule_tasks` setting and record authorization. It cannot schedule work for unrelated employees. A human Manager can create a cron schedule for an AI employee in a department only when an administrator grants that Manager the department's **Schedules** permission; without the grant, creation is refused. Dashboard grants apply to the selected department and do not extend to chat or personal API-key calls.
+
 
 
 ### `tasks_create` / `tasks_update` — goal cost cap

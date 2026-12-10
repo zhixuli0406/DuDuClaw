@@ -288,6 +288,8 @@ Claude CLI 的 `minimal_context` 透過 `--tools` 控制內建 CLI 工具，不�
 
 cron `schedule` 省略 `cron_timezone` 時使用公司時區；公司時區未設定或無效時改用 UTC，並在確認訊息說明。公司時區有夏令時間時，成員建立的例行工作以 UTC 儲存並提示。一次性 `schedule` 時間必須包含 UTC 偏移，例如 `2026-11-28T09:00:00+08:00`。
 
+AI 員工可替自己或 `reports_to` 部屬樹狀範圍內的員工建立排程，仍須通過 `can_schedule_tasks` 設定與紀錄授權；不能替無關員工排程。人類主管只有在管理員授予該部門的「排程」權限後，才能替該部門的 AI 員工建立 cron 排程；沒有授權時會拒絕。儀表板部門授權只適用於所選部門，不延伸到聊天或個人 API 金鑰呼叫。
+
 
 
 ### `tasks_create`／`tasks_update`，目標費用上限
