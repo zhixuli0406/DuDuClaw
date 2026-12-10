@@ -128,8 +128,8 @@ fn request(kind: &str, payload: serde_json::Value, requester: &str) -> crate::in
     crate::install_requests::InstallRequest {
         id: "r1".into(), kind: kind.into(), title: "t".into(), description: "d".into(), requester_id: requester.into(),
         requester_email: "x@example.test".into(), requester_role: "employee".into(), requester_department: None,
-        risk_level: "Clean".into(), scan: json!([]), payload, status: crate::install_requests::RequestStatus::Pending,
-        manager_by: None, manager_at: None, admin_by: None, admin_at: None, decided_reason: None, executed: false,
+        risk_level: "Clean".into(), scan: json!([]), payload, status: crate::install_requests::RequestStatus::Approved,
+        manager_by: None, manager_at: None, admin_by: Some("admin".into()), admin_at: None, decided_reason: None, executed: false,
         execute_error: None, created_at: String::new(), ttl_seconds: 3600,
     }
 }

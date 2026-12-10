@@ -513,12 +513,31 @@ fn remove_external(path: &PathBuf, server: &str) -> Result<(), String> {
     let Some(entries) = doc.get_mut("mcp").and_then(|m| m.get_mut("external"))
         .and_then(toml_edit::Item::as_array_of_tables_mut) else { return Ok(()); };
     let before = entries.len();
+    let mut comments = String::new();
+    for entry in entries.iter_mut() {
+        let name = entry.get("name").and_then(toml_edit::Item::as_str);
+        let preset_name = entry.get("preset").and_then(toml_edit::Item::as_str).map(str::trim);
+        if name.or(preset_name) == Some(server) {
+            if let Some(prefix) = entry.decor().prefix().and_then(|raw| raw.as_str()) {
+                comments.push_str(prefix);
+            }
+        } else if !comments.is_empty() {
+            let prefix = entry.decor().prefix().and_then(|raw| raw.as_str()).unwrap_or("");
+            let prefix = format!("{comments}{prefix}");
+            entry.decor_mut().set_prefix(prefix);
+            comments.clear();
+        }
+    }
     entries.retain(|entry| {
         let name = entry.get("name").and_then(toml_edit::Item::as_str);
         let preset_name = entry.get("preset").and_then(toml_edit::Item::as_str).map(str::trim);
         name.or(preset_name) != Some(server)
     });
-    if entries.len() != before {
+    let changed = entries.len() != before;
+    if !comments.is_empty() {
+        doc.set_trailing(format!("{comments}{}", doc.trailing().as_str().unwrap_or("")));
+    }
+    if changed {
         super::config_commit::commit_text_locked(path, &super::config_commit::content_hash(&raw), &doc.to_string()).map_err(registry_error)?;
     }
     Ok(())

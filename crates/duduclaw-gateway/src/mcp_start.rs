@@ -520,6 +520,7 @@ mod tests {
                 let raw = json!({"mcpServers":{"fixture":{"command":"fixture", "args":[],
                     "env":{"MCP_FIXTURE_MODE":mode}}}}).to_string().into_bytes();
                 std::fs::write(&path, &raw).unwrap();
+                crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_slice(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
                 let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
                 let (entry, temp) = prepare(home.path(), "alice", "fixture").unwrap();
                 let temp_path = temp.to_path_buf();

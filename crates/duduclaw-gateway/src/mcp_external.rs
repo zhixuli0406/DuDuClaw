@@ -608,6 +608,19 @@ pub fn load_external_mcp_servers(agent_dir: &Path) -> Vec<ExternalMcpServer> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn company_secret_keys_round_trip_through_the_secret_store() {
+        let home = tempfile::tempdir().unwrap();
+        for (field, key) in [("env", "API_KEY"), ("headers", "X-Api-Key")] {
+            let name = company_secret_key(field, key);
+            let values = [(name.clone(), serde_json::json!("external-secret-marker"))].into_iter().collect();
+            let refs = duduclaw_security::mcp_secret_store::store_mcp_env(home.path(), "alice", "crm", &values).unwrap();
+            assert_ne!(refs, values);
+            assert_eq!(duduclaw_security::mcp_secret_store::resolve_mcp_env(home.path(), "alice", "crm", &refs).unwrap(), values);
+        }
+        assert_ne!(company_secret_key("env", "API_KEY"), company_secret_key("headers", "API_KEY"));
+    }
+
     fn parse(s: &str) -> Vec<ExternalMcpServer> {
         parse_external_servers(&duduclaw_core::agent_toml::parse(s))
     }
@@ -1306,7 +1319,8 @@ mod company_gate_tests {
 // The reference is bound to employee + server + field, never inferred from an
 // arbitrary caller-supplied secret path.
 pub(crate) fn company_secret_key(field: &str, key: &str) -> String {
-    format!("EXTERNAL_{}_{}", field.to_ascii_uppercase(), hex::encode(key.as_bytes()))
+    // The secret store accepts only uppercase environment-name characters.
+    format!("EXTERNAL_{}_{}", field.to_ascii_uppercase(), hex::encode_upper(key.as_bytes()))
 }
 fn resolve_company_secrets(home: &Path, agent: &str, server: &mut ExternalMcpServer) -> Result<(), ()> {
     let resolve = |key: &str, value: &mut String| -> Result<(), ()> {

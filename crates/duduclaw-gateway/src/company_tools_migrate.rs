@@ -298,6 +298,12 @@ fn rebuild_inner(home: &Path, ctx: &UserContext, confirmed: bool, discard: bool)
         {
             let _lease = company_tools::authority::rebuild_lease(home).map_err(|e| e.to_string())?;
             if discard {
+                // SQLite readers may create WAL sidecars; audit before opening the old registry.
+                duduclaw_security::audit::try_append_audit_event(home,
+                    &duduclaw_security::audit::AuditEvent::new("company_tool_registry_discard_confirmed",
+                        "system", duduclaw_security::audit::Severity::Warning,
+                        json!({"actor":ctx.user_id,"confirmed":true,"discard_confirmed":true})))
+                    .map_err(|_| "無法記錄公司工具清單放棄確認；未變更舊清單。".to_string())?;
                 // A readable failed migration still has a trustworthy name/kind
                 // inventory. Do not read definition:* or any old approvals.
                 if CompanyTools::check_storage(home).is_ok() {
@@ -313,11 +319,6 @@ fn rebuild_inner(home: &Path, ctx: &UserContext, confirmed: bool, discard: bool)
                     }
                     import.finish();
                 }
-                duduclaw_security::audit::try_append_audit_event(home,
-                    &duduclaw_security::audit::AuditEvent::new("company_tool_registry_discard_confirmed",
-                        "system", duduclaw_security::audit::Severity::Warning,
-                        json!({"actor":ctx.user_id,"confirmed":true,"discard_confirmed":true})))
-                    .map_err(|_| "無法記錄公司工具清單放棄確認；未變更舊清單。".to_string())?;
             }
             company_tools::authority::record_rebuild(home).map_err(|e| e.to_string())?;
             preserve_unreadable(home)?;

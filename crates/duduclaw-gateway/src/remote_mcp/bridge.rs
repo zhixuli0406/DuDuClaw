@@ -954,10 +954,24 @@ mod tests {
         assert!(!super::super::store::store_path(dir.path()).exists());
     }
 
+    fn registered_disconnected(home: &Path) {
+        let agent = home.join("agents/a1");
+        std::fs::create_dir_all(&agent).unwrap();
+        let def = crate::remote_mcp::bridge_def::installed_def(home, "a1", "remote").unwrap();
+        let config = json!({"mcpServers":{"remote":def}});
+        std::fs::write(agent.join(".mcp.json"), config.to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home, "a1", &config, &duduclaw_core::resolve_duduclaw_bin());
+        crate::remote_mcp::store::update(home, "a1", "remote", |record| {
+            record.status = crate::remote_mcp::store::ConnStatus::NotConnected;
+            Ok(true)
+        }).unwrap();
+    }
+
     #[tokio::test]
     async fn oversized_stdio_without_newline_returns_error_and_stops() {
         use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().unwrap();
+        registered_disconnected(dir.path());
         // Infinite source: neither a delimiter nor EOF can end the read.
         let input = tokio::io::BufReader::new(tokio::io::repeat(b'x'));
         let (mut reader, writer) = tokio::io::duplex(1024);
@@ -999,6 +1013,7 @@ mod tests {
     #[tokio::test]
     async fn third_party_bridge_reserved_request_ids_receive_explicit_errors() {
         let dir = tempfile::tempdir().unwrap();
+        registered_disconnected(dir.path());
         let mut input = String::new();
         for method in ["initialize", "tools/list", "ping", "tools/call"] {
             input.push_str(&json!({"jsonrpc":"2.0","id":format!("duduclaw-egress:{method}"),"method":method,"params":{}}).to_string());
@@ -1023,6 +1038,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_is_not_connected_answers_every_request_with_an_error() {
         let dir = tempfile::tempdir().unwrap();
+        registered_disconnected(dir.path());
         let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
         let (client, server) = tokio::io::duplex(64 * 1024);
         let code = run_bridge(dir.path(), "a1", "remote", &signed_token(dir.path()), &input[..], server).await;

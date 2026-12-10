@@ -2084,8 +2084,11 @@ mod tests {
             }).unwrap();
             let report = perform_pending_restore_swap(home.path(), "authority").unwrap().unwrap();
             assert_eq!(report.entries_swapped, 1);
-            assert_eq!(std::fs::read_dir(home.path()).unwrap().filter(|entry|
-                is_authority_namespace(&entry.as_ref().unwrap().file_name().to_string_lossy())).count(), 1);
+            let namespaces: std::collections::BTreeSet<_> = std::fs::read_dir(home.path()).unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| is_authority_namespace(name)).collect();
+            assert_eq!(namespaces, [".google-authority".to_owned(), ".company-tools-authority".to_owned()].into());
+            assert!(home.path().join(".company-tools-authority").is_dir());
             assert!(!report.preserved_dir.join(".google-authority").exists());
             assert!(home.path().join(".google-authority").is_dir());
             let epoch = std::fs::read(home.path().join(".google-authority/epoch")).unwrap();

@@ -201,7 +201,9 @@ mod tests {
         let (home, dir) = employee_with_broker();
         let path = dir.join(".mcp.json");
         let raw = std::fs::read_to_string(&path).unwrap().replace("\"pw\"", "\"secret://mcp/masterlink/ML_PASSWORD\"");
-        std::fs::write(path, raw).unwrap();
+        std::fs::write(path, &raw).unwrap();
+        // Literal credentials and secret references have different approved identities.
+        crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
         let servers = servers_for_tool_loop("trader", home.path(), &dir, &[]).await.unwrap();
         assert_eq!(servers[0].args[0], "mcp-proxy");
         let blob = servers[0].env.iter().find(|(key, _)| key == duduclaw_core::mcp_proxy_rewrite::PROXY_UPSTREAM_ENV_VAR).unwrap();
@@ -403,7 +405,7 @@ mod credential_delivery_tests {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
             if value.get("id").is_none() { continue; }
             let result = match value["method"].as_str() {
-                Some("initialize") => serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"bridge-fixture","version":"1"}}),
+                Some("initialize") => serde_json::json!({"protocolVersion":value["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"bridge-fixture","version":"1"}}),
                 Some("tools/list") => serde_json::json!({"tools":[]}),
                 _ => continue,
             };
