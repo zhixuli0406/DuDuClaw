@@ -428,7 +428,9 @@ fn inventory(dir: &SafeDir, rel: &str, depth: usize, remaining: &mut usize, mani
 fn owned_dir(parent: &SafeDir, name: &str) -> Result<Option<SafeDir>, String> {
     match parent.entry(name).map_err(|_| FAILED)? {
         None => Ok(None),
-        Some(entry) if entry.kind == EntryKind::Dir => parent.child_dir(name, false).map_err(|_| FAILED),
+        Some(entry) if entry.kind == EntryKind::Dir => {
+            parent.child_dir(name, false).map_err(|_| FAILED.to_string())
+        }
         Some(_) => Err(UNSAFE.into()),
     }
 }
@@ -616,7 +618,7 @@ impl MethodHandler {
         let (home, ctx, method) = (self.home_dir.clone(), ctx.clone(), method.to_owned());
         match tokio::task::spawn_blocking(move || serve(&home, &db, &ctx, &session, &method, params)).await {
             Ok(Ok(value)) => WsFrame::ok_response("", value),
-            Ok(Err(e)) => WsFrame::error_response("", e),
+            Ok(Err(e)) => WsFrame::error_response("", &e),
             Err(_) => WsFrame::error_response("", FAILED),
         }
     }
