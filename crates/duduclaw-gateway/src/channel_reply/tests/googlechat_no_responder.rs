@@ -60,8 +60,10 @@ async fn shared_google_chat_delivers_only_answering_sales_files() {
         let home = tempfile::tempdir().unwrap();
         let ctx = delivery_context(home.path()).await;
         let sender = FileSender::default();
-        let text = if declared { "已產生檔案。\n📎DELIVER: report.pdf" } else { "已產生 report.pdf 檔案。" };
-        let mut guarded = GuardedReply::new(text.into(), None, vec![], None).await;
+        let text = if declared {
+            format!("已產生檔案。\n📎DELIVER: {}", home.path().join("agents/sales/report.pdf").display())
+        } else { "已產生 report.pdf 檔案。".into() };
+        let mut guarded = GuardedReply::new(text.clone(), None, vec![], None).await;
         guarded.answered_by = answerer.map(|id| crate::trigger_route::AnsweredBy {
             id: id.into(), display_name: id.into(), via_trigger: false, session_id: "googlechat:spaces/A".into(),
         });

@@ -135,12 +135,17 @@ async fn threads_history_respects_since() {
 
 #[tokio::test]
 async fn threads_history_rechecks_binding() {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
     let thread = f.open().await;
     f.link().await;
     assert_eq!(f.history(&thread).await["messages"].as_array().unwrap().len(), 1);
     f.db.unbind_channel_identity("telegram", "123").unwrap();
     f.db.bind_channel_identity(&f.other.user_id, "telegram", "123", true).unwrap();
+    // Unbinding revokes the old credential; history is checked after a fresh login.
+    assert_eq!(error(f.call("chat.threads.history", json!({"thread_id":thread["thread_id"]})).await),
+        "登入憑證已失效，請重新登入。");
+    f.user = f.db.live_user_context(&f.user.user_id).unwrap().unwrap();
+    f.user.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
     let history = f.history(&thread).await;
     assert_eq!(history["messages"], json!([]));
     assert_eq!(history["surfaces"].as_array().unwrap().len(), 1);
@@ -210,6 +215,7 @@ async fn threads_rejects_other_user() {
 #[tokio::test]
 async fn audit_failure_denies_read() {
     let f = Fixture::new().await;
+    std::fs::remove_file(f.home.path().join("security_audit.jsonl")).unwrap();
     std::fs::create_dir(f.home.path().join("security_audit.jsonl")).unwrap();
     assert_eq!(error(f.call("chat.threads.open", json!({"agent_id":"sales"})).await), "audit_unavailable");
     assert_eq!(f.sessions.acquire().await.query_row("SELECT COUNT(*) FROM member_threads", [], |r| r.get::<_, i64>(0)).unwrap(), 0);

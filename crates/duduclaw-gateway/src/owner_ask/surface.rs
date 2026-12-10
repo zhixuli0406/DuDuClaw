@@ -156,7 +156,20 @@ pub(crate) fn validate(home: &Path, ask: &Ask, target: &Target) -> Result<(), St
     if !live.has_agent_access(&ask.agent_id, duduclaw_auth::AccessLevel::Operator) { return Err(REFUSED.into()); }
     if ask.kind != "chat" { super::background::authorize(home, ask, owner)?; }
     if target.channel == "webchat" {
-        if ask.kind == "chat" && target.session != ask.session_id { return Err(REFUSED.into()); }
+        if ask.kind == "chat" {
+            if target.session != ask.session_id { return Err(REFUSED.into()); }
+            // Scheduled delivery can restore retention archives. A live chat
+            // question must still belong to the original, uncleared session.
+            let conn = crate::fs_safe::sqlite::open_existing(home, "sessions.db", crate::fs_safe::sqlite::Access::ReadOnly)?;
+            let generation: String = conn.query_row("SELECT created_at FROM sessions WHERE id=?1 AND agent_id=?2
+                AND origin_kind='webchat_user' AND owner_user_id=?3 AND archived_at IS NULL
+                AND user_cleared_at IS NULL AND archive_reason IS NOT 'user'",
+                params![ask.session_id, ask.agent_id, owner], |r| r.get(0)).map_err(|_| REFUSED)?;
+            if target.generation.as_deref() != Some(generation.as_str())
+                || Store::existing(home)?.chat_generation(&ask.id)?.as_deref() != Some(generation.as_str()) {
+                return Err(REFUSED.into());
+            }
+        }
         if crate::scheduled_webchat::verify_delivery(home, &ask.agent_id, &target.chat)? != owner {
             return Err(REFUSED.into());
         }
@@ -362,5 +375,19 @@ mod tests {
         assert_eq!(targets[0].session.as_deref(), Some(f.session.as_str()));
         f.sessions.acquire().await.execute("UPDATE sessions SET archived_at='cleared' WHERE id=?1", [&f.session]).unwrap();
         assert!(candidates(f.home.path(), &f.ask, Utc::now()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn chat_rejects_cleared_or_replaced_webchat_incarnation() {
+        for mutation in ["user_cleared_at='cleared'", "archive_reason='user'", "created_at='replacement'"] {
+            let f = Fixture::new(Kind::Chat).await;
+            f.control("123");
+            f.presence(0).await;
+            let target = candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap().remove(0);
+            f.sessions.acquire().await.execute(&format!("UPDATE sessions SET {mutation} WHERE id=?1"),
+                [&f.session]).unwrap();
+            assert!(validate(f.home.path(), &f.ask, &target).is_err(), "{mutation}");
+            assert!(candidates(f.home.path(), &f.ask, Utc::now()).await.is_err(), "{mutation}");
+        }
     }
 }

@@ -412,6 +412,7 @@ mod tests {
     #[tokio::test]
     async fn manager_with_schedules_grant() {
         let f = crate::dept_grants::tests::fixture().await;
+        f.h.set_cron_store(Arc::new(CronStore::open(&f.home).unwrap())).await;
         f.db.set_dept_grants(
             &f.admin.user_id, &f.mgr_a.user_id, "sales",
             &[GrantGroup::Schedules], true,

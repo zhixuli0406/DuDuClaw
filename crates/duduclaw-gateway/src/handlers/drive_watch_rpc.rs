@@ -268,6 +268,7 @@ mod tests {
             "private-cursor".into(), chrono::Utc::now().to_rfc3339());
         store::insert(&f.home, watch).unwrap();
         let audit_path = f.home.join("security_audit.jsonl");
+        std::fs::remove_file(&audit_path).unwrap();
         std::fs::create_dir(&audit_path).unwrap();
 
         let frame = f.handler.handle("drive_watch.list", json!({}), &root).await;

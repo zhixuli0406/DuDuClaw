@@ -299,9 +299,10 @@ async fn summary_runtime(f: &Fixture, output: Result<String, String>) -> (
     let path = f.home.path().join("agents/sales/agent.toml");
     let mut config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
     config.insert("runtime".into(), toml::toml! { provider = "openai_compat" }.into());
-    config["model"]["preferred"] = "gpt-5.4".into();
-    config["model"]["utility"] = "gpt-5.4".into();
-    config["model"]["account_pool"] = toml::Value::Array(vec![]);
+    let model = config.get_mut("model").unwrap().as_table_mut().unwrap();
+    model.insert("preferred".into(), "gpt-5.4".into());
+    model.insert("utility".into(), "gpt-5.4".into());
+    model.insert("account_pool".into(), toml::Value::Array(vec![]));
     std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut runtimes: HashMap<crate::runtime::RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
