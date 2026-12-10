@@ -1381,3 +1381,17 @@ WebChat 回覆串流結束後，確認卡仍會保留修改說明。本人每次
 
 
 診斷只允許共用員工或呼叫者自己的 Personal 員工，全程重新檢查歸屬，不接受 break-glass。它不建立暫存 home，原文、對照、金鑰與請求都留在記憶體。來源 handle 驗證支援 Linux／macOS，其他平台拒絕；SQLite 必須沒有並行寫入、採 rollback journal 模式、無側錄檔且不超過 64 MiB。檔案允許根目錄若涵蓋部署 home 或位於其中，也會拒絕。
+
+## Google Chat 送檔與附件讀取
+
+管理員到「管理 → 通道 → Google Chat → 行為與存取 → 行為 → AI 產出的檔案怎麼送」，選「上傳到雲端硬碟並傳連結」，貼上雲端硬碟資料夾 ID 或 HTTPS 網址；可選擇「一對一私訊時，把檔案分享給提出要求的同仁」（預設關閉）。閱讀資料夾存取說明，勾選「我了解檔案存取與分享的影響」後儲存，立即生效。欄位檢查 ID／網址格式，只儲存 ID；資料夾是否存在及寫入權限在送檔時確認。也可在 `config.toml` 設定：
+
+```toml
+[channels]
+googlechat_file_delivery = "notice" # notice | drive_link
+googlechat_file_folder_id = "" # Drive folder ID
+googlechat_file_share_with_requester = false
+```
+
+
+同一個 Google Chat 行為區塊的「私訊附件用同仁本人的 Google 連線讀取」對應 `[googlechat] read_attachments_as_sender`，預設 `true`，每次處理時讀取，不需重啟。只在一對一私訊、已驗證綁定的同仁，且本人已在「我的連線」開啟雲端硬碟讀取並同意這位 AI 員工時才會讀取；群組不使用發話者的連線。「我的連線」的雲端硬碟讀取卡片也會說明此用途。條件不符時保留附件通知，貼上的 Drive 連結維持既有處理。

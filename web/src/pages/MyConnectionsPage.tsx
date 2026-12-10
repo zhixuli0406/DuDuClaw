@@ -115,6 +115,7 @@ export function MyConnectionsPage() {
       {status.connection && <section className="space-y-3 rounded-lg border border-border p-4" aria-labelledby="drive-tools-google-consent">
         <h2 id="drive-tools-google-consent" className="font-medium">{t('myConnections.driveTools.title')}</h2>
         <p className="text-sm leading-6">{t('myConnections.driveTools.description')}</p>
+        <p className="text-sm leading-6">{t('myConnections.driveTools.chatAttachments')}</p>
         <p className="break-all text-xs text-muted-foreground">https://www.googleapis.com/auth/drive.readonly</p>
         <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={driveToolsConfirmed} onChange={e=>setDriveToolsConfirmed(e.target.checked)}/>{t('myConnections.driveTools.confirm')}</label>
         <Button variant="outline" disabled={busy||!status.client_configured||status.requires_login||!googleDataConfirmed||!driveToolsConfirmed} onClick={()=>void connect('drive_tools')}>{t('myConnections.driveTools.authorize')}</Button>

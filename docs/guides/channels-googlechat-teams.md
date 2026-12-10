@@ -154,12 +154,12 @@ Pairing (`require_pairing`): generate a code with the `pairing_manage` tool (`ac
 ### Limitations
 
 - Google Chat delivers generated files as configured Drive links or explicit text notices; it does not send native attachments. Scheduled replies also process file-delivery markers before sending text.
-- Drive attachments are not downloaded automatically. A validated file ID is passed to the employee so it can try the Drive read tool using its connected Google identity; access and supported file types still apply. Failed direct-attachment downloads are reported instead of saving an HTTP error response as a file. Pasted Drive links are unchanged.
+- In the same Google Chat behavior section, **Read DM attachments using the sender’s Google connection** controls `[googlechat] read_attachments_as_sender` (default `true`, read for each request, no restart). Reading requires a verified linked member in a one-to-one DM, their own Google connection with Drive reading enabled in **My Connections**, and consent to the AI employee. Group conversations do not use the sender’s connection. The Drive reading card in My Connections also explains this attachment use. If the conditions are not met, the attachment remains a notice; pasted Drive links keep their existing behavior.
 - Proactive sends require a `spaces/<id>` target. A 403/404 response explains that the app may not be in the conversation: ask the recipient to message the app once or ask an administrator to install it. Rate limits and server failures are reported as temporary failures. This does not resolve people to DM spaces or send as a user.
 
 ### Generated files as Drive links
 
-Administrators can enable Drive links in `config.toml`:
+Administrators can open **Manage → Channels → Google Chat → Behavior & Access → Behavior → How to send AI-generated files**, choose **Upload to Drive and send a link**, paste a Drive folder ID or HTTPS folder URL, and optionally enable **Share with the requester in one-to-one DMs** (off by default). Read the folder access notice and check **I understand the file access and sharing implications** before saving. The form checks the ID/URL format and stores only the ID; folder availability and write access are checked when sending. Changes apply immediately. The same settings can also be edited in `config.toml`:
 
 ```toml
 [channels]
@@ -252,4 +252,4 @@ Google Docs/Sheets smart-chip links are included as untrusted message text, with
 
 ## Reading PDF and Office files from Drive
 
-An employee with an authorized native Google connection can use `drive_read` to extract PDF/Office text from Drive on Linux with the isolated document service available. See [formats and limits](mcp-tools.md#drive-document-text). Chat bot credentials alone do not authorize Drive reads, and this feature does not automatically use the sender’s Google connection for attachments.
+An employee with an authorized native Google connection can use `drive_read` to extract PDF/Office text from Drive on Linux with the isolated document service available. See [formats and limits](mcp-tools.md#drive-document-text). Chat bot credentials alone do not authorize Drive reads, sender-connection attachment reading requires the DM setting and member consent described above.

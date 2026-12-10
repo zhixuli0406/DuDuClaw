@@ -13676,5 +13676,21 @@
   "teamCreation.reason.cleanup_failed": "系統未能自動移除這位 AI 員工。請到 AI 員工清單刪除。",
   "teamCreation.reason.unknown": "未能完成這個步驟。請確認設定，仍有問題時請聯絡管理員。",
   "teamCreation.cleanupHelp": "有 {count} 位 AI 員工沒能自動移除，請到 AI 員工清單刪除。",
-  "teamCreation.openAgents": "開啟 AI 員工清單"
+  "teamCreation.openAgents": "開啟 AI 員工清單",
+  "channels.googleChatFiles.title": "AI 產出的檔案怎麼送",
+  "channels.googleChatFiles.help": "儲存後立即生效。雲端硬碟連結需要公司 Google 連線及雲端硬碟寫入同意。",
+  "channels.googleChatFiles.notice": "文字通知（預設）",
+  "channels.googleChatFiles.driveLink": "上傳到雲端硬碟並傳連結",
+  "channels.googleChatFiles.folder": "雲端硬碟資料夾 ID 或網址",
+  "channels.googleChatFiles.folderHelp": "貼上資料夾 ID 或 https://drive.google.com/drive/folders/… 網址。此處檢查格式，送檔時才確認資料夾與寫入權限。",
+  "channels.googleChatFiles.invalidFolder": "請輸入有效的雲端硬碟資料夾 ID 或 HTTPS 資料夾網址。",
+  "channels.googleChatFiles.share": "一對一私訊時，把檔案分享給提出要求的同仁",
+  "channels.googleChatFiles.shareHelp": "只適用於已驗證綁定、帳號有效且有 Google 連線電子郵件的同仁。",
+  "channels.googleChatFiles.risk": "DuDuClaw 不會改資料夾的共用設定，誰看得到檔案由資料夾本身決定。請選一個只有該看的人看得到的資料夾，例如共用雲端硬碟裡的團隊資料夾。",
+  "channels.googleChatFiles.shareRisk": "會替該同仁的 Google 帳號加上檢視權限。",
+  "channels.googleChatFiles.acknowledge": "我了解檔案存取與分享的影響。",
+  "channels.googleChatFiles.read": "私訊附件用同仁本人的 Google 連線讀取",
+  "channels.googleChatFiles.readHelp": "只在一對一私訊、已綁定的同仁，且他已在「我的連線」開啟雲端硬碟讀取並同意這位 AI 員工時才會讀取。",
+  "channels.googleChatFiles.unavailable": "設定無法安全讀取，目前無法編輯。",
+  "myConnections.driveTools.chatAttachments": "也用於讀你在 Google Chat 私訊附上的檔案"
 }

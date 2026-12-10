@@ -1507,7 +1507,7 @@ The Admin-only **Keys** card lists AI employees, plus **Company-wide** when orga
 
 ## Google Chat generated-file delivery
 
-These admin-only `[channels]` keys are read on **every file send**, without caching or a restart. Edit them in the administrator's raw configuration editor.
+These admin-only `[channels]` keys are read on **every file send**, without caching or a restart. Administrators can open **Manage → Channels → Google Chat → Behavior & Access → Behavior → How to send AI-generated files**, choose **Upload to Drive and send a link**, paste a Drive folder ID or HTTPS folder URL, and optionally enable **Share with the requester in one-to-one DMs** (off by default). Read the folder access notice and check **I understand the file access and sharing implications** before saving. The form checks the ID/URL format and stores only the ID; folder availability and write access are checked when sending. Changes apply immediately. The raw configuration editor remains available.
 
 | Key | Default | Behavior |
 |---|---|---|
@@ -1516,3 +1516,5 @@ These admin-only `[channels]` keys are read on **every file send**, without cach
 | `googlechat_file_share_with_requester` | `false` | In a verified one-to-one DM, add reader access only to the active requester's connected Google email. Otherwise add no permissions. Never adds anyone, domain or group access. |
 
 Unreadable or malformed settings, unknown mode, wrong value types or invalid folder IDs stop uploads and send a notice. The gateway allows PDF, PNG, JPEG, WebP, GIF, DOCX, XLSX, PPTX, CSV, TXT and Markdown, up to 25 MiB. Unsupported files and upload/sharing/link failures produce a notice; no second upload is attempted. The folder's existing sharing rules still apply, including when sharing with the requester is off. Company Drive write consent is required; Apps Script and protected Linux execution are unsupported by this path. See [Google Chat file delivery](channels-googlechat-teams.md#generated-files-as-drive-links).
+
+In the same Google Chat behavior section, **Read DM attachments using the sender’s Google connection** controls `[googlechat] read_attachments_as_sender` (default `true`, read for each request, no restart). Reading requires a verified linked member in a one-to-one DM, their own Google connection with Drive reading enabled in **My Connections**, and consent to the AI employee. Group conversations do not use the sender’s connection. The Drive reading card in My Connections also explains this attachment use. If the conditions are not met, the attachment remains a notice; pasted Drive links keep their existing behavior.
