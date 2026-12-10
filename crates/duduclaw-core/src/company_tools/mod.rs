@@ -195,6 +195,13 @@ fn read_source(conn: &Connection, server: &str) -> Result<Option<ToolSource>, Un
 #[derive(Debug, Clone)]
 pub struct CompanyTools { home: PathBuf }
 
+/// Historical discovery data only; never grants runtime authority.
+#[derive(Debug, Clone)]
+pub struct CompanyToolSnapshot {
+    pub observed_at: String,
+    pub tools: serde_json::Value,
+}
+
 impl CompanyTools {
     /// Final admission. Keep the returned lease until transport creation and
     /// initial credential/initialize delivery finish; writers use its exclusive side.
@@ -347,6 +354,29 @@ impl CompanyTools {
             let tools = tools.as_array().ok_or_else(|| unreadable("invalid snapshot"))?;
             if !valid_time(&at) || tools.len() > 500 { return Err(unreadable("invalid snapshot")); }
             Ok((at, tools.len()))
+        }).transpose()
+    }
+
+    /// Read tool metadata for an employee who has not discovered this server.
+    /// Use the same private, readiness-checked reader as every registry projection.
+    pub fn snapshot(&self, server: &str) -> Result<Option<CompanyToolSnapshot>, Unreadable> {
+        let row: Option<(String, String)> = self.reader()?.query_row(
+            "SELECT observed_at, tools_json FROM tool_snapshots WHERE server=?1", [server],
+            |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(unreadable)?;
+        row.map(|(observed_at, raw)| {
+            let tools: serde_json::Value = serde_json::from_str(&raw).map_err(unreadable)?;
+            let items = tools.as_array().ok_or_else(|| unreadable("invalid snapshot"))?;
+            if !valid_time(&observed_at) || items.len() > 500 { return Err(unreadable("invalid snapshot")); }
+            for tool in items {
+                if !tool.get("name").and_then(serde_json::Value::as_str).is_some_and(nonempty)
+                    || tool.get("description").is_some_and(|v| !v.is_string()) {
+                    return Err(unreadable("invalid snapshot tool"));
+                }
+                if let Some(annotations) = tool.get("annotations") {
+                    serde_json::from_value::<crate::ToolAnnotations>(annotations.clone()).map_err(unreadable)?;
+                }
+            }
+            Ok(CompanyToolSnapshot { observed_at, tools })
         }).transpose()
     }
 
