@@ -836,6 +836,8 @@ mod egress_registry;
 mod company_tools_gate;
 mod company_tools_install;
 mod company_tool_definition;
+#[cfg(test)]
+mod company_tools_parity_tests;
 
 pub(crate) mod live_events;
 
