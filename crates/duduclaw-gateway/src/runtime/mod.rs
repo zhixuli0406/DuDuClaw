@@ -5,6 +5,7 @@
 
 pub mod claude;
 pub mod codex;
+mod cli_accounts;
 pub mod codex_sandbox;
 pub mod generic_cli;
 pub mod grok;
@@ -95,10 +96,10 @@ pub struct RuntimeContext {
     /// Agent account pool (`agent.toml [model] account_pool`).
     ///
     /// Narrows the [`AccountRotator`] candidate set for runtimes that rotate
-    /// DuDuClaw-managed accounts (today: the Claude CLI runtime). Empty for
+    /// DuDuClaw-managed accounts (Claude, or Codex/Grok `cli_use`). Empty for
     /// agent-less utility calls and for agents that declare no pool — rotation
     /// is then unchanged. Runtimes whose credentials do not come from the
-    /// rotator (codex / grok host logins) ignore it.
+    /// rotator (Codex/Grok without opted-in accounts in the pool) use host login.
     ///
     /// [`AccountRotator`]: duduclaw_agent::account_rotator::AccountRotator
     pub account_pool: Vec<String>,

@@ -143,6 +143,9 @@ pub struct Account {
     pub base_url: Option<String>,
     #[serde(default)]
     pub allow_private_network: bool,
+    /// Explicit opt-in to metered authentication for Codex/Grok.
+    #[serde(default)]
+    pub cli_use: bool,
     pub priority: u32,
     /// `u64::MAX` represents an omitted (unlimited) budget. Zero is an explicit cap.
     pub monthly_budget_cents: u64,
@@ -372,6 +375,9 @@ pub struct AccountStatus {
     pub provider: String,
     pub base_url: Option<String>,
     pub allow_private_network: bool,
+    /// Explicit opt-in to metered authentication for Codex/Grok.
+    #[serde(default)]
+    pub cli_use: bool,
     pub priority: u32,
     pub is_healthy: bool,
     pub spent_this_month: u64,

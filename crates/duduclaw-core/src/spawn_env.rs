@@ -910,3 +910,21 @@ mod claude_account_env_tests {
         assert!(cmd.as_std().get_envs().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v.is_some()));
     }
 }
+
+#[cfg(test)]
+mod managed_cli_key_tests {
+    #[test]
+    fn managed_cli_keys_are_explicit_only_after_the_allowlist() {
+        for selected in ["OPENAI_API_KEY", "XAI_API_KEY"] {
+            let mut cmd = tokio::process::Command::new("never-spawned");
+            cmd.env("OPENAI_API_KEY", "fixture-host-openai");
+            cmd.env("XAI_API_KEY", "fixture-host-xai");
+            super::apply_agent_cli_env_allowlist(&mut cmd);
+            assert!(!cmd.as_std().get_envs().any(|(name, _)| name == "OPENAI_API_KEY" || name == "XAI_API_KEY"));
+            cmd.env(selected, "fixture-managed");
+            let credentials: Vec<_> = cmd.as_std().get_envs().filter(|(name, _)|
+                *name == "OPENAI_API_KEY" || *name == "XAI_API_KEY").collect();
+            assert_eq!(credentials, vec![(std::ffi::OsStr::new(selected), Some(std::ffi::OsStr::new("fixture-managed")))]);
+        }
+    }
+}

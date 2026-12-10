@@ -650,10 +650,10 @@ fn accounts_list_row_surfaces_provider() {
         provider: "gemini".to_string(),
         base_url: None,
         allow_private_network: false,
+        cli_use: false,
         priority: 1,
         is_healthy: true,
         spent_this_month: 0,
-        vendor_budget_blocked: false,
         monthly_budget_cents: 5000,
         total_requests: 0,
         is_available: true,
@@ -671,6 +671,7 @@ fn accounts_list_row_surfaces_provider() {
     };
     let row = account_status_to_json(&status);
     assert_eq!(row["provider"], json!("gemini"));
+    assert_eq!(row["cli_use"], json!(false));
     assert_eq!(row["tags"], json!([]), "v1.68.0: tags are part of the row");
     assert_eq!(row["id"], json!("acct-gemini"));
 

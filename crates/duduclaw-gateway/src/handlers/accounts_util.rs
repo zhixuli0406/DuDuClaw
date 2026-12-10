@@ -17,6 +17,7 @@ pub(crate) fn account_status_to_json(a: &duduclaw_agent::account_rotator::Accoun
         "provider": a.provider,
         "base_url": a.base_url,
         "allow_private_network": a.allow_private_network,
+        "cli_use": a.cli_use,
         "priority": a.priority,
         "is_healthy": a.is_healthy,
         "spent_this_month": a.spent_this_month,

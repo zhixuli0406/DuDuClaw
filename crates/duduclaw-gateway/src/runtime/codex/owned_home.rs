@@ -1346,3 +1346,17 @@ mod tests {
         }
     }
 }
+
+/// API-key calls get a fresh, empty auth store. In particular, do not inspect
+/// or link the host store; a broken host login cannot affect a managed call.
+pub(crate) fn prepare_managed_codex_home(root: &Path) -> Result<PathBuf, String> {
+    prepare_owned_codex_home_with_auth(root, None)
+}
+
+/// Verify the final home again after restoring a native session archive.
+pub(crate) fn require_no_auth_store(home: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(home.join("auth.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("managed Codex home contains an unexpected or unreadable auth store".into()),
+    }
+}

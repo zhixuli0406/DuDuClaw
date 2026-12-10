@@ -113,6 +113,7 @@ pub(super) fn detect_default_oauth_session() -> Option<Account> {
         provider: "anthropic".to_string(),
         base_url: None,
         allow_private_network: false,
+        cli_use: false,
         priority: 1, // OAuth preferred over API key
         monthly_budget_cents: 0,
         tags: Vec::new(),
@@ -642,6 +643,7 @@ pub fn validate_account_config(config: &toml::Table) -> Result<(), String> {
     let Some(section) = config.get("accounts") else { return Ok(()); };
     for account in section.as_array().ok_or_else(invalid)? {
         let table = account.as_table().ok_or_else(invalid)?;
+        validate_cli_use_config(table)?;
         duduclaw_core::base_url_policy::validate_account_endpoint(table).map_err(str::to_owned)?;
         for key in ["id", "type", "provider", "profile", "email", "subscription", "label", "expires_at",
             "anthropic_api_key", "anthropic_api_key_enc", "api_key", "api_key_enc", "oauth_token", "oauth_token_enc"] {
@@ -688,7 +690,7 @@ pub(super) fn resolved_credential_fingerprint(
             feed(&mut hash, field.as_bytes());
         }
         feed(&mut hash, match account.auth_method { AuthMethod::ApiKey => b"api_key", AuthMethod::OAuth => b"oauth" });
-        feed(&mut hash, &[u8::from(account.allow_private_network)]);
+        feed(&mut hash, &[u8::from(account.allow_private_network), u8::from(account.cli_use)]);
         feed(&mut hash, &account.priority.to_le_bytes());
         feed(&mut hash, &account.monthly_budget_cents.to_le_bytes());
         feed(&mut hash, account.expires_at.as_deref().unwrap_or("").as_bytes());
@@ -697,4 +699,18 @@ pub(super) fn resolved_credential_fingerprint(
             .map(|path| path.as_encoded_bytes()).unwrap_or_default());
     }
     hash.finish().as_ref().try_into().ok()
+}
+
+/// Validate the opt-in before credentials are resolved or persisted.
+pub fn validate_cli_use_config(table: &toml::Table) -> Result<(), String> {
+    let enabled = match table.get("cli_use") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("cli_use must be a boolean")?,
+    };
+    if enabled && (!matches!(table.get("provider").and_then(|v| v.as_str()), Some("openai" | "xai"))
+        || table.get("type").and_then(|v| v.as_str()).unwrap_or("api_key") != "api_key"
+        || table.contains_key("base_url")) {
+        return Err("cli_use requires an openai/xai API key with the official endpoint".into());
+    }
+    Ok(())
 }

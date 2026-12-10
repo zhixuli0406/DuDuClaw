@@ -92,7 +92,7 @@ pub fn answering_account(runtime: &str) -> AccountAttribution {
         "copilot" | "cursor" | "kiro" | "opencode" => runtime,
         _ => return AccountAttribution { runtime: Some(runtime.into()), ..Default::default() },
     };
-    // Managed Codex/Grok credentials are wired in the subsequent account package.
+    // No matching runtime attribution was recorded; use the legacy host identity.
     let metered = matches!(runtime, "codex" | "grok")
         && duduclaw_core::provider_env::resolve_env_key(vendor).is_some();
     AccountAttribution::host(runtime, vendor, metered)

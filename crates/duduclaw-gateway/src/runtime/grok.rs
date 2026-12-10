@@ -349,16 +349,12 @@ fn checked_payload(context: &RuntimeContext, user_prompt: &(impl duduclaw_core::
 
 // ── AgentRuntime impl ───────────────────────────────────────────
 
-#[async_trait]
-impl AgentRuntime for GrokRuntime {
-    fn name(&self) -> &str {
-        "grok"
-    }
-
-    async fn execute_prepared(
+impl GrokRuntime {
+    async fn execute_with_account(
         &self,
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
+        account: Option<duduclaw_agent::account_rotator::AccountEnv>,
     ) -> Result<RuntimeResponse, String> {
         let tier_permit = crate::model_tier::require(&context.home_dir,
             crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
@@ -584,7 +580,11 @@ impl AgentRuntime for GrokRuntime {
 
         // Auth: forward `XAI_API_KEY` when set (verified var — NOT GROK_API_KEY).
         // Interactive `grok login` sessions are honoured by the CLI itself.
-        let api_key = std::env::var("XAI_API_KEY").unwrap_or_default();
+        let api_key = match &account {
+            Some(account) => account.raw_key.clone().filter(|key| !key.is_empty())
+                .ok_or("no_usable_account: managed Grok key unavailable")?,
+            None => std::env::var("XAI_API_KEY").unwrap_or_default(),
+        };
 
         // Working directory (also the root Grok walks for AGENTS.md / project config).
         //
@@ -642,7 +642,7 @@ impl AgentRuntime for GrokRuntime {
         for attempt in 0..2 {
         let call_dir = super::codex::owned_home::OwnedCallDir::create(
             &context.home_dir, super::codex::owned_home::GROK_PREFIX)?;
-        let (grok_home, account) = native_resume::prepare_home(call_dir.path(), &host_grok_home, &api_key)?;
+        let (grok_home, account) = native_resume::prepare_home_for_account(call_dir.path(), &host_grok_home, &api_key, account.is_some())?;
         // The user-level profile has priority over project profiles. Pin our
         // exact generated definitions in this private home, never import host ones.
         let profile = Self::sandbox_profiles(&context.home_dir)?;
@@ -728,9 +728,11 @@ impl AgentRuntime for GrokRuntime {
         if !output.status.success() {
             let code = output.status.code().unwrap_or(-1);
             let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.stdout.is_empty() { super::cli_accounts::observe_rejection(&stderr); }
             // Auth-aware: a non-zero exit whose stderr matches a known
             // not-logged-in / expired fingerprint → AuthFailed + zh-TW action.
             if looks_like_grok_auth_failure(&stderr) {
+                if output.stdout.is_empty() { super::cli_accounts::note_rejection(super::cli_accounts::Rejection::Auth); }
                 warn!(
                     runtime = "grok",
                     agent = %context.agent_id,
@@ -759,9 +761,14 @@ impl AgentRuntime for GrokRuntime {
         // OAuth path does.
         if content.is_empty() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            super::cli_accounts::observe_rejection(&stderr);
+            if super::cli_accounts::has_rejection() {
+                return Err("Grok CLI rejected the selected credentials".into());
+            }
             let stderr_tail = duduclaw_core::truncate_bytes(stderr.trim(), 300);
             let is_auth = looks_like_grok_auth_failure(&stderr);
             if is_auth {
+                super::cli_accounts::note_rejection(super::cli_accounts::Rejection::Auth);
                 warn!(
                     runtime = "grok",
                     agent = %context.agent_id,
@@ -869,6 +876,26 @@ impl AgentRuntime for GrokRuntime {
         }
         Err("Grok native session could not be restored".into())
         }).await
+    }
+
+}
+
+#[async_trait]
+impl AgentRuntime for GrokRuntime {
+    fn name(&self) -> &str {
+        "grok"
+    }
+
+    async fn execute_prepared(
+        &self,
+        prompt: &crate::session_notice::PreparedPrompt,
+        context: &RuntimeContext,
+    ) -> Result<RuntimeResponse, String> {
+        if crate::runtime_dispatch::in_utility_call() {
+            return Err("Grok utility calls refused: no verified tool-free mode".into());
+        }
+        super::cli_accounts::run(context, "grok", "xai", |account|
+            self.execute_with_account(prompt, context, account)).await
     }
 
     async fn is_available(&self) -> bool {
@@ -1039,7 +1066,7 @@ impl GrokRuntime {
         }
         let _run_identity = crate::run_identity::issue(&context.home_dir, &context.agent_id, "grok",
             deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs())?;
-        let clear_env = crate::runtime_dispatch::in_claude_runtime_fallback();
+        let clear_env = true;
         let mut env: std::collections::HashMap<String, String> = if clear_env {
             let granted = duduclaw_core::spawn_env::git_credentials_granted_names(context.capabilities.as_ref());
             if !granted.is_empty() {
@@ -1096,8 +1123,8 @@ impl GrokRuntime {
             env,
             work_root.map(std::path::Path::to_path_buf),
             remaining,
-            // Claude continuation uses the common allowlist; existing Grok
-            // primaries retain their previous ambient-environment behavior.
+            // The retry receives only the same allowlist and selected key
+            // as the primary spawn, never ambient vendor credentials.
             clear_env,
             Some(_run_identity.spawn_binding()),
         ))
@@ -2030,3 +2057,7 @@ mod tests {
         assert_eq!(out, "just an answer");
     }
 }
+
+#[cfg(test)]
+#[path = "grok/cli_account_tests.rs"]
+mod cli_account_tests;

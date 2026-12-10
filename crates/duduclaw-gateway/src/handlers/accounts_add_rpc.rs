@@ -77,6 +77,7 @@ async fn commit_account_edit(
 }
 
 async fn validate_endpoint_for_save(account: &toml::Table) -> Result<(), String> {
+    duduclaw_agent::account_rotator::validate_cli_use_config(account)?;
     duduclaw_core::base_url_policy::validate_account_endpoint(account).map_err(str::to_owned)?;
     if let Some(base) = account.get("base_url").and_then(|v| v.as_str()) {
         let allow = account.get("allow_private_network").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -86,6 +87,10 @@ async fn validate_endpoint_for_save(account: &toml::Table) -> Result<(), String>
 }
 
 fn apply_endpoint_fields(account: &mut toml::Table, params: &Value) -> Result<(), String> {
+    if let Some(value) = params.get("cli_use") {
+        account.insert("cli_use".into(), toml::Value::Boolean(
+            value.as_bool().ok_or("cli_use must be a boolean")?));
+    }
     if let Some(value) = params.get("base_url") {
         let raw = value.as_str().ok_or("base_url must be a string")?.trim();
         if raw.is_empty() { account.remove("base_url"); }
@@ -446,7 +451,7 @@ impl MethodHandler {
     /// `accounts.update` — general edit of a `[[accounts]]` entry (G.5).
     /// Params: `{ account_id, priority?, tags?[], profile?, email?,
     /// subscription?, label?, monthly_budget_cents?, probe_models?, base_url?,
-    /// allow_private_network?, key? }`. A destination change requires a new key.
+    /// allow_private_network?, cli_use?, key? }`. A destination change requires a new key.
     /// Atomic write; endpoint validation precedes commit.
     pub(crate) async fn handle_accounts_update(&self, params: Value) -> WsFrame {
         self.handle_accounts_update_guard(params, None).await
@@ -490,6 +495,7 @@ impl MethodHandler {
         let old_base = account.get("base_url").cloned();
         if let Err(e) = apply_endpoint_fields(account, &params) { return WsFrame::error_response("", &e); }
         let mut changes: Vec<String> = Vec::new();
+        if params.get("cli_use").is_some() { changes.push("cli_use".into()); }
         if old_base.as_ref() != account.get("base_url") {
             if params.get("allow_private_network").is_none() {
                 account.remove("allow_private_network");
@@ -550,7 +556,7 @@ impl MethodHandler {
         if changes.is_empty() {
             return WsFrame::error_response(
                 "",
-                "No valid fields to update (priority/tags/profile/email/subscription/label/monthly_budget_cents/probe_models)",
+                "No valid fields to update (priority/tags/profile/email/subscription/label/monthly_budget_cents/probe_models/cli_use)",
             );
         }
 

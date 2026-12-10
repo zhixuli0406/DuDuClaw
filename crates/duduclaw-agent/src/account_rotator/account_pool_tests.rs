@@ -13,6 +13,7 @@ fn oauth(id: &str, priority: u32) -> Account {
         provider: "anthropic".to_string(),
         base_url: None,
         allow_private_network: false,
+        cli_use: false,
         priority,
         monthly_budget_cents: 0,
         tags: vec![],

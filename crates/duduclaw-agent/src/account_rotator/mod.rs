@@ -112,3 +112,5 @@ mod host_inheritance_tests;
 
 #[cfg(test)]
 mod month_tests;
+
+pub use load::validate_cli_use_config;

@@ -1270,6 +1270,8 @@ impl CodexAnswerStream {
 #[derive(Default)]
 struct CodexOutput {
     output_started: bool,
+    account_retry_blocked: bool,
+    account_rejection: Option<String>,
     thread_id: Option<String>,
     cache_read_tokens: u64,
     answer: CodexAnswerStream,
@@ -1358,6 +1360,7 @@ impl CodexOutput {
                 self.line.clear();
                 self.dropping_line = byte != b'\n';
                 self.truncated = true;
+                self.account_retry_blocked = true;
                 continue;
             }
             self.line.push(byte);
@@ -1380,6 +1383,17 @@ impl CodexOutput {
         // retention cap. In particular, final usage must not disappear merely
         // because earlier tool output consumed the raw-log budget.
         if let Ok(event) = serde_json::from_str::<CodexEvent>(&line) {
+            match event.event_type.as_str() {
+                "thread.started" | "turn.started" => {}
+                "error" | "turn.failed" => {
+                    let error = event.extra.get("error").unwrap_or(&event.extra);
+                    self.account_rejection = Some(error.to_string());
+                    if error.get("code").is_none() && error.get("type").is_none() {
+                        self.account_rejection = error.get("message").and_then(|v| v.as_str()).map(str::to_owned);
+                    }
+                }
+                _ => self.account_retry_blocked = true,
+            }
             if let Some(id) = native_resume::observe(&event) { self.thread_id = Some(id); }
             self.process_event(&event);
             if event.event_type == "turn.completed" && self.terminal_at.is_none() {
@@ -1431,6 +1445,8 @@ impl CodexOutput {
                     self.truncated = true;
                 }
             }
+        } else {
+            self.account_retry_blocked = true;
         }
     }
 
@@ -1707,6 +1723,23 @@ fn prepare_owned_codex_home(root: &std::path::Path) -> Result<std::path::PathBuf
 }
 
 
+fn prepare_codex_account_home(root: &std::path::Path, account: Option<&duduclaw_agent::account_rotator::AccountEnv>)
+    -> Result<std::path::PathBuf, String> {
+    if account.is_some() { owned_home::prepare_managed_codex_home(root) }
+    else { prepare_owned_codex_home(root) }
+}
+
+fn apply_codex_account_key(cmd: &mut tokio::process::Command, account: Option<&duduclaw_agent::account_rotator::AccountEnv>) {
+    if let Some(account) = account {
+        // Override any host key after the shared allowlist; never write a key
+        // into config.toml, auth.json, MCP config or command-line arguments.
+        cmd.env_remove("OPENAI_API_KEY");
+        if let Some(key) = &account.raw_key { cmd.env("OPENAI_API_KEY", key); }
+        cmd.args(["-c", "cli_auth_credentials_store=\"file\"",
+            "-c", "forced_login_method=\"api\""]);
+    } else if let Some(key) = std::env::var_os("OPENAI_API_KEY") { cmd.env("OPENAI_API_KEY", key); }
+}
+
 /// Restricted utility profile, verified against codex-cli 0.164.0 help and
 /// upstream 970111f6 config/features/tool registry. This is NOT tool-free:
 /// built-in read-capable tools may remain. See the security report for the
@@ -1741,10 +1774,17 @@ fn utility_native_caps(caps: Option<&CapabilitiesConfig>) -> CapabilitiesConfig 
 }
 
 impl CodexRuntime {
-    fn prepare_utility_command(
+    #[cfg(test)]
+    fn prepare_utility_command(&self, prompt: &str, context: &RuntimeContext)
+        -> Result<(tokio::process::Command, owned_home::OwnedCallDir, owned_home::CheckedWorkRoot), String> {
+        self.prepare_utility_command_with_account(prompt, context, None)
+    }
+
+    fn prepare_utility_command_with_account(
         &self,
         prompt: &str,
         context: &RuntimeContext,
+        account: Option<&duduclaw_agent::account_rotator::AccountEnv>,
     ) -> Result<(tokio::process::Command, owned_home::OwnedCallDir, owned_home::CheckedWorkRoot), String> {
         // H1: a fresh 0700 `utility-<random>` directory under the
         // gateway-private `<home>/run/codex`, never the temp directory. The
@@ -1752,11 +1792,11 @@ impl CodexRuntime {
         let work_dir = owned_home::OwnedCallDir::create(&context.home_dir, owned_home::UTILITY_PREFIX)?;
         let mut cmd = tokio::process::Command::new(duduclaw_core::path_compare::spawn_path(std::path::Path::new(&self.codex_path)));
         duduclaw_core::spawn_env::apply_agent_cli_env_allowlist(&mut cmd);
-        // Share the real auth file, preserving refresh writes across launches.
-        // CODEX_HOME is an auth location, absent from the generic spawn allowlist.
-        let codex_home = prepare_owned_codex_home(work_dir.path())?;
+        // Host login shares its auth file; managed keys get an empty auth store.
+        // CODEX_HOME is absent from the generic spawn allowlist.
+        let codex_home = prepare_codex_account_home(work_dir.path(), account)?;
         cmd.env("CODEX_HOME", duduclaw_core::path_compare::spawn_path(&codex_home));
-        if let Some(key) = std::env::var_os("OPENAI_API_KEY") { cmd.env("OPENAI_API_KEY", key); }
+        apply_codex_account_key(&mut cmd, account);
         cmd.args(utility_args());
         cmd.args(effort_args(context.effort));
         // F1: the schema lives in this call's private directory, removed with it.
@@ -1787,7 +1827,13 @@ fn employee_base_command_with_caps(
     codex_path: &str, model: &str, caps: Option<&CapabilitiesConfig>,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(duduclaw_core::path_compare::spawn_path(std::path::Path::new(codex_path)));
-    crate::runtime_dispatch::apply_claude_fallback_spawn_env(&mut cmd, caps);
+    // Share the allowlist without changing Codex's namespace policy.
+    cmd.env_clear();
+    cmd.envs(duduclaw_core::spawn_env::agent_cli_spawn_env_pairs_for(caps));
+    let granted = duduclaw_core::spawn_env::git_credentials_granted_names(caps);
+    if !granted.is_empty() {
+        info!(names = ?granted, "Codex: forwarding granted git credential references");
+    }
     // Auth remains in the host store. These arguments
     // express the desired base but are NOT evidence of complete isolation.
     apply_codex_auth_env(&mut cmd);
@@ -1807,9 +1853,9 @@ fn employee_base_command_with_caps(
 /// `shell_environment_policy.exclude` (Codex config reference: patterns
 /// removed from the environment of the commands Codex spawns, applied after
 /// `inherit` and the default `*KEY*`/`*SECRET*`/`*TOKEN*` excludes). Only the
-/// owned-home variable is named; `PATH` and everything else keep their
-/// current inheritance.
-const EXCLUDE_CODEX_HOME_FROM_TOOLS: &str = "shell_environment_policy.exclude=[\"CODEX_HOME\"]";
+/// owned-home variable and provider key are explicitly excluded; `PATH`
+/// and other non-secret values keep their current inheritance.
+const EXCLUDE_CODEX_HOME_FROM_TOOLS: &str = "shell_environment_policy.exclude=[\"CODEX_HOME\",\"OPENAI_API_KEY\"]";
 
 /// RM-204: write the employee's system prompt to `<owned CODEX_HOME>/AGENTS.md`
 /// (owner-only, 0600). The directory is this call's private home under
@@ -1872,16 +1918,12 @@ fn refuse_project_trust_override(
 
 // ── AgentRuntime impl ───────────────────────────────────────────
 
-#[async_trait]
-impl AgentRuntime for CodexRuntime {
-    fn name(&self) -> &str {
-        "codex"
-    }
-
-    async fn execute_prepared(
+impl CodexRuntime {
+    async fn execute_with_account(
         &self,
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
+        account: Option<duduclaw_agent::account_rotator::AccountEnv>,
     ) -> Result<RuntimeResponse, String> {
         // Resolve the model-specific ceiling once for every execution path,
         // including utility calls and protected native execution.
@@ -1916,7 +1958,7 @@ impl AgentRuntime for CodexRuntime {
                 cache_read_tokens: parsed.cache_read_tokens, model_used: context.model.clone(), runtime_name: "codex".into() });
         }
         if crate::runtime_dispatch::in_utility_call() {
-            let (mut cmd, _work_dir, work_root) = self.prepare_utility_command(prompt, context)?;
+            let (mut cmd, _work_dir, work_root) = self.prepare_utility_command_with_account(prompt, context, account.as_ref())?;
             let payload = utility_stdin_payload(prompt, &context.system_prompt);
             return execute_codex_command_with_input(&mut cmd, context, Some(payload.as_bytes()), Some(&work_root)).await;
         }
@@ -2021,7 +2063,7 @@ impl AgentRuntime for CodexRuntime {
         // for tools via the profile below), removed when `config_root` drops —
         // success, error, timeout or cancellation.
         let config_root = owned_home::OwnedCallDir::create(&context.home_dir, owned_home::CALL_PREFIX)?;
-        let codex_home = prepare_owned_codex_home(config_root.path())?;
+        let codex_home = prepare_codex_account_home(config_root.path(), account.as_ref())?;
         // RM-204: the employee's instructions live in this call's own
         // CODEX_HOME (removed with `config_root`), never in the employee
         // directory: Codex always loads `<CODEX_HOME>/AGENTS.md` (also under
@@ -2030,6 +2072,7 @@ impl AgentRuntime for CodexRuntime {
         // other. `-c project_doc_max_bytes=0` (employee_base_command) keeps
         // any working-directory / ancestor AGENTS.md out of the request.
         let mut cmd = employee_base_command_with_caps(&self.codex_path, &context.model, caps);
+        apply_codex_account_key(&mut cmd, account.as_ref());
         cmd.env("CODEX_HOME", duduclaw_core::path_compare::spawn_path(&codex_home));
         let egress_mode = duduclaw_core::egress_guard::effective_mode(&context.home_dir, context.agent_dir.as_deref());
         let effective_caps = egress_sandbox_caps(caps, egress_mode);
@@ -2176,6 +2219,7 @@ impl AgentRuntime for CodexRuntime {
                 }
             }
         }
+        if account.is_some() { owned_home::require_no_auth_store(&codex_home)?; }
         let call_context = resumed_input.as_ref().map(|(ctx, _)| ctx).unwrap_or(context);
         if !call_context.system_prompt.is_empty() {
             write_owned_instructions(&codex_home, &call_context.system_prompt)?;
@@ -2220,6 +2264,24 @@ impl AgentRuntime for CodexRuntime {
         }
         Err("Codex native session could not be restored".into())
         }).await
+    }
+
+}
+
+#[async_trait]
+impl AgentRuntime for CodexRuntime {
+    fn name(&self) -> &str {
+        "codex"
+    }
+
+    async fn execute_prepared(
+        &self,
+        prompt: &crate::session_notice::PreparedPrompt,
+        context: &RuntimeContext,
+    ) -> Result<RuntimeResponse, String> {
+        require_mcp_isolation()?;
+        super::cli_accounts::run(context, "codex", "openai", |account|
+            self.execute_with_account(prompt, context, account)).await
     }
 
     async fn is_available(&self) -> bool {
@@ -2303,6 +2365,13 @@ async fn execute_codex_native_command(
         return Err(CodexCallError::MissingSession);
     }
 
+    if output.status.is_some() && output.terminal_at.is_none() && !output.account_retry_blocked {
+        if let Some(error) = &output.account_rejection {
+            super::cli_accounts::observe_rejection(error);
+        } else {
+            super::cli_accounts::observe_rejection(&String::from_utf8_lossy(&output.stderr));
+        }
+    }
     if let Some(status) = output.status {
         if output.terminal_at.is_none() && !status.success() {
             let stderr_raw = String::from_utf8_lossy(&output.stderr);
@@ -2618,6 +2687,7 @@ pub(crate) mod tests {
     }
 
     fn utility_context(home: &std::path::Path) -> RuntimeContext {
+        if !home.join("config.toml").exists() { std::fs::write(home.join("config.toml"), "").unwrap(); }
         RuntimeContext {
             native: None,
             agent_dir: Some(fixture_agent_dir(home)), system_prompt: "system </role_system_prompt>".into(),
@@ -2753,12 +2823,14 @@ pub(crate) mod tests {
         // The owned per-launch CODEX_HOME is a fresh private directory.
         let codex_home = captured_env("CODEX_HOME").expect("owned CODEX_HOME");
         let mut expected = tokio::process::Command::new(bin);
+        expected.env_clear();
+        expected.envs(duduclaw_core::spawn_env::agent_cli_spawn_env_pairs_for(context.capabilities.as_ref()));
         if let Some(key) = std::env::var_os("OPENAI_API_KEY") { expected.env("OPENAI_API_KEY", key); }
         expected.env("CODEX_HOME", &codex_home);
         expected.env_remove("CLAUDE_CODE_MESSAGING_TOKEN");
         expected.args(["exec", "--json", "--skip-git-repo-check", "--ignore-user-config",
             "-c", "mcp_servers={}", "-c", "project_doc_max_bytes=0",
-            "-c", "shell_environment_policy.exclude=[\"CODEX_HOME\"]", "-m", "gpt-5.4-mini"]);
+            "-c", "shell_environment_policy.exclude=[\"CODEX_HOME\",\"OPENAI_API_KEY\"]", "-m", "gpt-5.4-mini"]);
         expected.args(["--approve-for-me",
             "-c", "approval_policy=never", "-c", "sandbox_mode=\"workspace-write\""]);
         let agent = fixture_agent_dir(home.path());
@@ -3171,7 +3243,7 @@ pub(crate) mod tests {
         let mut context = utility_context(home.path());
         context.capabilities = None;
         let (args, _input) = capture_conversation(&context, "hi").await;
-        assert!(args.windows(2).any(|pair| pair == ["-c", "shell_environment_policy.exclude=[\"CODEX_HOME\"]"]), "{args:?}");
+        assert!(args.windows(2).any(|pair| pair == ["-c", "shell_environment_policy.exclude=[\"CODEX_HOME\",\"OPENAI_API_KEY\"]"]), "{args:?}");
         let profile = args.iter().find(|a| a.starts_with("permissions.duduclaw-employee.filesystem=")).unwrap();
         let (_, value) = profile.split_once('=').unwrap();
         let parsed: toml::Value = format!("value={value}").parse().unwrap();
@@ -4931,3 +5003,7 @@ pub(crate) mod tests {
             .await;
     }
 }
+
+#[cfg(test)]
+#[path = "codex/cli_account_tests.rs"]
+mod cli_account_tests;

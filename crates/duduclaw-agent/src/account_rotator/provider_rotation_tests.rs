@@ -8,6 +8,7 @@ fn api_account(id: &str, provider: &str, key: &str) -> Account {
         provider: provider.to_string(),
         base_url: None,
         allow_private_network: false,
+        cli_use: false,
         priority: 10,
         monthly_budget_cents: 5000,
         tags: vec![],
