@@ -246,10 +246,9 @@ impl AutopilotEngine {
         frozen: gate::FrozenAction, fields: &serde_json::Map<String, Value>,
         lease_owner: &str, now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), String> {
-        let action: Value = serde_json::from_str(&rule.action)
+        let actions = super::runs::steps_action(rule)
             .map_err(|_| DEPARTMENT_CONTAINMENT_SKIP.to_string())?;
-        let step = usize::try_from(run.step_index).ok().and_then(|index|
-            action.get("steps").and_then(Value::as_array).and_then(|steps| steps.get(index)))
+        let step = usize::try_from(run.step_index).ok().and_then(|index| actions.get(index))
             .ok_or(DEPARTMENT_CONTAINMENT_SKIP)?;
         if let crate::autopilot_scope::ScopeDecision::Deny { .. } =
             crate::autopilot_scope::check(&self.home_dir, rule, Some(step), fields, run.event_origin())
@@ -511,11 +510,10 @@ impl AutopilotEngine {
                     "流程已取消或已變更，已核准的步驟沒有執行", true).await;
             };
             let fields = serde_json::from_str::<serde_json::Map<String, Value>>(&run.fields_json);
-            let action = serde_json::from_str::<Value>(&rule.action);
-            match (fields, action) {
-                (Ok(fields), Ok(action)) => {
-                    let step = usize::try_from(run.step_index).ok()
-                        .and_then(|index| action.get("steps").and_then(Value::as_array).and_then(|steps| steps.get(index)));
+            let actions = super::runs::steps_action(rule);
+            match (fields, actions) {
+                (Ok(fields), Ok(actions)) => {
+                    let step = usize::try_from(run.step_index).ok().and_then(|index| actions.get(index));
                     match step {
                         Some(step) => crate::autopilot_scope::check(&self.home_dir, rule, Some(step), &fields, run.event_origin()),
                         None => crate::autopilot_scope::ScopeDecision::Deny { reason: "step missing".into() },

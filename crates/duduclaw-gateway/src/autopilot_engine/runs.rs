@@ -21,10 +21,14 @@ pub(super) fn queue_id(run_id: &str, index: i64) -> String {
     format!("ap-{}", duduclaw_core::truncate_chars(&step_idempotency_key(run_id, index), 32))
 }
 
-fn steps_action(rule: &AutopilotRuleRow) -> Result<Vec<Value>, String> {
+pub(super) fn steps_action(rule: &AutopilotRuleRow) -> Result<Vec<Value>, String> {
     let action: Value = serde_json::from_str(&rule.action).map_err(|e| format!("invalid action: {e}"))?;
+    // Drive single actions use the same durable executor as step envelopes.
+    // Keep the original rule/hash; approval and recovery validate that rule.
     if action.get("type").and_then(Value::as_str) != Some("steps") {
-        return Err("steps envelope required".into());
+        if rule.trigger_event != "drive_file" { return Err("steps envelope required".into()); }
+        crate::handlers::validate_autopilot_action(&action)?;
+        return Ok(vec![action]);
     }
     // Reuse write validation: corrupt/legacy rows do not gain runtime authority.
     crate::handlers::validate_autopilot_action(&action)?;
@@ -35,6 +39,20 @@ impl AutopilotEngine {
     pub(super) async fn start_run(
         &self, origin: EventOrigin, rule: &AutopilotRuleRow, event_name: &str,
         fields: &serde_json::Map<String, Value>, now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        self.start_run_delivery(origin, rule, event_name, fields, now, None).await
+    }
+
+    pub(super) async fn accept_drive_run(
+        &self, origin: EventOrigin, rule: &AutopilotRuleRow, event_name: &str,
+        fields: &serde_json::Map<String, Value>, now: DateTime<Utc>, row_id: i64,
+    ) -> Result<(), String> {
+        self.start_run_delivery(origin, rule, event_name, fields, now, Some(row_id)).await
+    }
+
+    async fn start_run_delivery(
+        &self, origin: EventOrigin, rule: &AutopilotRuleRow, event_name: &str,
+        fields: &serde_json::Map<String, Value>, now: DateTime<Utc>, drive_row: Option<i64>,
     ) -> Result<(), String> {
         if !self.admit_department_rule(origin, rule, fields, now).await { return Ok(()); }
         let actions = match steps_action(rule) {
@@ -47,10 +65,13 @@ impl AutopilotEngine {
                 }).await;
             }
         };
-        let run_id = uuid::Uuid::new_v4().to_string();
+        let run_id = drive_row.map_or_else(|| uuid::Uuid::new_v4().to_string(),
+            |id| format!("drive-outbox:{id}:{}", rule.id));
         let rule_hash = rule_revision_hash(rule);
         let run = AutopilotRunRow {
-            dedupe_key: run_dedupe_key(&rule.id, &rule_hash, event_name, fields),
+            dedupe_key: drive_row.map_or_else(
+                || run_dedupe_key(&rule.id, &rule_hash, event_name, fields),
+                |id| format!("drive-outbox:{id}:{}", rule.id)),
             event_ref: event_ref(event_name, fields), run_id: run_id.clone(),
             rule_id: rule.id.clone(), rule_name: rule.name.clone(), rule_hash,
             event_name: event_name.into(), fields_json: serde_json::to_string(fields).map_err(|e| e.to_string())?,
@@ -74,7 +95,7 @@ impl AutopilotEngine {
                     triggered_at: run_ts(now), result: "run_started".into(),
                     details: Some(format!("run {run_id}: {} steps ({event_name})", steps.len())),
                 }).await?;
-                if duduclaw_core::gateway_instance::held(&self.home_dir)
+                if drive_row.is_none() && duduclaw_core::gateway_instance::held(&self.home_dir)
                     && self.store.claim_run(&run_id, lease_owner(), now).await?
                 {
                     self.advance_run(&run_id, now).await?;
@@ -82,6 +103,11 @@ impl AutopilotEngine {
             }
             RunInsertOutcome::Duplicate => debug!(%run_id, "autopilot: duplicate event run ignored"),
             outcome => {
+                // Backpressure keeps the outbox row; the next attempt reuses
+                // each accepted rule's key even after a partial batch/crash.
+                if drive_row.is_some() {
+                    return Err(format!("Drive run admission deferred: {outcome:?}"));
+                }
                 let result = match outcome {
                     RunInsertOutcome::RuleLimit | RunInsertOutcome::GlobalLimit => "run_limit",
                     RunInsertOutcome::FieldsTooLarge => "fields_too_large",

@@ -297,6 +297,7 @@ pub(super) async fn refresh_once_budget(
             }
             validate_capture(home, receipt, capture)?;
             crate::mcp_oauth::record_google_invalid_grant(home, &setup_stamp).map_err(|_| Error::Io)?;
+            return Err(Error::NotReady);
         }
         return Err(Error::Io);
     }

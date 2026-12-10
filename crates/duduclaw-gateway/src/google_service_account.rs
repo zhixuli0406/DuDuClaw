@@ -376,7 +376,10 @@ pub async fn mint_for_subject(
         .map_err(|e| ServiceAccountError::RequestFailed(e.to_string()))?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        return Err(ServiceAccountError::RequestFailed("token endpoint temporarily unavailable".into()));
+    }
+    let body = resp.text().await.map_err(|_| ServiceAccountError::RequestFailed("token response unavailable".into()))?;
     if !status.is_success() {
         let client_id = key
             .client_id

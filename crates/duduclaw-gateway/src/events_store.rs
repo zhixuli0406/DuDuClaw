@@ -184,6 +184,24 @@ impl EventBusStore {
             .await
     }
 
+    /// Pre-outbox Drive receipts are no longer used. Retire them on maintenance
+    /// so deleted watches from the draft JSON store cannot leave orphan rows.
+    pub(crate) fn retire_legacy_drive_receipts(home: &Path) -> Result<(), String> {
+        let path = home.join("events.db");
+        if !path.exists() { return Ok(()); }
+        duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|_| "Drive receipt access denied")?;
+        let mut conn = Connection::open(path).map_err(|_| "cannot open legacy Drive receipts")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| "cannot open legacy Drive receipts")?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "cannot begin legacy Drive receipt cleanup")?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='drive_watch_page_events')",
+            [], |r| r.get(0)).map_err(|_| "cannot inspect legacy Drive receipts")?;
+        if exists {
+            tx.execute("DELETE FROM drive_watch_page_events", []).map_err(|_| "cannot retire legacy Drive receipts")?;
+        }
+        tx.commit().map_err(|_| "cannot commit legacy Drive receipt cleanup".into())
+    }
+
     /// Append one event with an explicit RFC3339 timestamp. Lets an
     /// out-of-process producer preserve the *original* event time rather than
     /// the write time (used by ts-sensitive consumers such as `rule_induction`

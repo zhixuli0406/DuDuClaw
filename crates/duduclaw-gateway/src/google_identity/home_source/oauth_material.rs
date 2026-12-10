@@ -450,9 +450,9 @@ async fn get_valid_google_token_with_scopes(home_dir: &Path, scopes: &[&str]) ->
             crate::google_identity::write_scope_guard::check_requested(scopes)
                 .map_err(|r| GoogleAuthError::RefreshFailed(r.code.into()))?;
             let key = google_service_account::load_key(&cfg.key_file)
-                .map_err(|e| GoogleAuthError::ServiceAccount(e.to_string()))?;
+                .map_err(GoogleAuthError::from_service_account)?;
             let token = google_service_account::mint_for_subject(&key, &cfg.subject, scopes, google_service_account::CacheMode::Use)
-                .await.map_err(|e| GoogleAuthError::ServiceAccount(e.to_string()))?;
+                .await.map_err(GoogleAuthError::from_service_account)?;
             if let Some(actual) = &token.granted_scopes {
                 crate::google_identity::write_scope_guard::check_actual(actual)
                     .map_err(|r| GoogleAuthError::RefreshFailed(r.code.into()))?;
@@ -460,9 +460,9 @@ async fn get_valid_google_token_with_scopes(home_dir: &Path, scopes: &[&str]) ->
             return Ok(token.access_token);
         }
         Ok(None) => {}
-        Err(e) => return Err(GoogleAuthError::ServiceAccount(e.to_string())),
+        Err(e) => return Err(GoogleAuthError::from_service_account(e)),
     }
-    let failed = |error: Error| GoogleAuthError::RefreshFailed(error.to_string());
+    let failed = GoogleAuthError::from_home_error;
     barrier(home_dir).map_err(failed)?;
     // Presence/expiry only: no material or revision captured before mutex.
     let (present, expired, refresh, client) = with_metadata(home_dir, |g, source| {
@@ -484,7 +484,12 @@ async fn get_valid_google_token_with_scopes(home_dir: &Path, scopes: &[&str]) ->
     let receipt = prepare_home_selection(home_dir, &[]).map_err(failed)?;
     let mut resolved = resolve_home_oauth_pinned(home_dir, &receipt, &[])
         .await
-        .map_err(failed)?;
+        .map_err(|error| match error {
+            // Metadata/configuration was already validated above. An invalid
+            // refresh response must not permanently pause background callers.
+            Error::Invalid => GoogleAuthError::TemporarilyUnavailable,
+            other => failed(other),
+        })?;
     Ok(std::mem::take(&mut *resolved.access))
 }
 
