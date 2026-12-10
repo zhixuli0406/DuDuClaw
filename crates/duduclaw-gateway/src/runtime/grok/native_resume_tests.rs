@@ -153,6 +153,7 @@ impl Fixture {
 #[tokio::test]
 async fn grok_streaming_preserves_native_resume_session() {
     use crate::thinking::answer_stream::tests::{home, rig};
+    let _streaming = super::lock_grok_streaming_tests().await;
     let mut fixture = Fixture::new().await;
     fixture.output_script(r#"
 import json
