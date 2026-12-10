@@ -46,6 +46,24 @@ import type {
   AutopilotUpdateFields,
 } from './autopilot-rules';
 
+export interface MemberToolAccount {
+  server: string;
+  display_name: string | null;
+  enabled: boolean;
+  auth_mode: 'member' | 'company' | 'none';
+  status: 'not_connected' | 'connected' | 'needs_reauth';
+  connected: boolean;
+  /** Already restricted to assigned employees the signed-in member can chat with. */
+  agents: Array<{ agent_id: string; allowed: boolean }>;
+}
+
+export interface MemberToolConnectStart {
+  authorize_url: string;
+  state: string;
+  redirect_uri: string;
+  completion: 'redirect' | 'paste';
+}
+
 export type OrgChartScope = 'own' | 'department' | 'company';
 export interface OrgChartSettings {
   member_scope: OrgChartScope;
@@ -9317,6 +9335,21 @@ export const api = {
   // WP14-T14.7 — HITL approval center. `list` is manager-gated; `decide` errors
   // on already-terminal requests or board-kind requests without admin scope.
   me: {
+    tools: {
+      list: () => client.call('me.tools.list', {}) as Promise<{ connections: MemberToolAccount[] }>,
+      start: (server: string) => client.call('me.tools.connect_start', {
+        server, redirect_origin: dashboardBaseUrl(),
+      }) as Promise<MemberToolConnectStart>,
+      finish: (server: string, state: string) => client.call('me.tools.connect_finish', { server, state }),
+      paste: (server: string, url: string) => client.call('me.tools.connect_paste', { server, url }),
+      disconnect: (server: string) => client.call('me.tools.disconnect', { server }) as Promise<{
+        disconnected: true; provider_revocation: string;
+      }>,
+      consent: (server: string, agentId: string, allowed: boolean, confirmed: boolean) =>
+        client.call('me.tools.consents.set', {
+          server, agent_id: agentId, allowed, confirm_shared_access: confirmed,
+        }),
+    },
     approvals: {
       list: () => client.call('me.approvals.list', {}) as Promise<{ approvals: OwnerApprovalCard[] }>,
       get: (id: string) => client.call('me.approvals.get', { id }) as Promise<OwnerApprovalCard>,
