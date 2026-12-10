@@ -300,6 +300,7 @@ fn upgrade_fixture_consumes_legacy_window_once() {
     assert!(company_tools::CompanyTools::load(home.path()).is_err());
     // Reading creates the namespace epoch ("0"); the legacy window stays uninitialized.
     assert!(!company_tools::authority::initialized(home.path()).unwrap());
+    assert_eq!(std::fs::read_to_string(home.path().join(".company-tools-authority/epoch")).unwrap(), "0");
 
     let first = crate::company_tools_migrate::initialize_on_boot(home.path());
     assert_eq!(first.registry_state, crate::company_tools_migrate::RegistryState::Ok);

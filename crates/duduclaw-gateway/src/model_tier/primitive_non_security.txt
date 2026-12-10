@@ -1222,7 +1222,7 @@ duduclaw-gateway/google_personal/history.rs::recent#1|non-security|State/file pu
 duduclaw-gateway/google_personal/lifecycle.rs::notify_affected#1|non-security|Rust task/thread scheduling; no model or OS process terminal|1f57bbe2687d155f|transport:spawn=1
 duduclaw-gateway/google_personal/oauth.rs::response_json#1|non-security|HTTP response status inspection; no process launch|c497e47d06a8ab6b|transport:status=1
 duduclaw-gateway/google_workspace/drive_document.rs::drop#1|non-security|Private extraction file publication; no model or process terminal|c0a528483f0b482e|publication:remove_file=1
-duduclaw-gateway/google_workspace/drive_document.rs::extract_confined#1|non-security|Private extraction file publication; no model or process terminal|c7ad2361038a4e47|publication:create=1
+duduclaw-gateway/google_workspace/drive_document.rs::extract_confined#1|non-security|Drive scratch file; parsing delegated to inventoried extract_spawn::run (process, sandboxed, no model)|c7ad2361038a4e47|publication:create=1
 duduclaw-gateway/google_workspace/drive_document.rs::write_private_file#1|non-security|Private extraction file publication; no model or process terminal|0efbc5703edbd3fb|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-gateway/google_workspace/native_confirmation.rs::ensure_json_budget#1|non-security|State/file publication; no model or process terminal|ac5aa7b9e7fbc124|publication:write=1
 duduclaw-gateway/googlechat.rs::cleanup_placeholder#1|non-security|HTTP response status inspection; no process launch|421ced749df6d882|transport:status=2
@@ -1535,7 +1535,7 @@ duduclaw-gateway/license_runtime.rs::install_and_reload#1|non-security|State/fil
 duduclaw-gateway/license_runtime.rs::reconcile_with_disk#1|non-security|State/file publication; no model or process terminal|bc8f2b7bfa5adaed|publication:write=1
 duduclaw-gateway/license_runtime.rs::record_rebind_hint#1|non-security|State/file publication; no model or process terminal|1e48805248b6d82c|publication:write=1
 duduclaw-gateway/license_runtime.rs::refresh_snapshot#1|non-security|State/file publication; no model or process terminal|9fa8660da3bf0893|publication:write=1
-duduclaw-gateway/license_runtime.rs::schedule_notice#1|non-security|tokio task spawn for notice delivery; no model or process terminal|56dfc54e309777ae|transport:spawn=1
+duduclaw-gateway/license_runtime.rs::schedule_notice#1|non-security|tokio task spawn; notice delivery via notify_push channel senders (inventoried at sender sites), no model or process terminal|56dfc54e309777ae|transport:spawn=1
 duduclaw-gateway/license_runtime.rs::set_effective_fingerprint#1|non-security|State/file publication; no model or process terminal|d79103a497f5d307|publication:write=1
 duduclaw-gateway/license_runtime.rs::spawn_background_tasks#1|non-security|Rust task/thread scheduling; no model or OS process terminal|25b7a1e41894341b|transport:spawn=5
 duduclaw-gateway/license_runtime.rs::write_last_seen_crl#1|non-security|State/file publication; no model or process terminal|b09c789643f4d940|publication:write=1
