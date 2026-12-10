@@ -839,6 +839,8 @@ mod company_tools_install;
 mod company_tool_definition;
 #[cfg(test)]
 mod company_tools_parity_tests;
+#[cfg(test)]
+mod models_accounts_matrix_tests;
 
 pub(crate) mod live_events;
 
