@@ -46,6 +46,22 @@ import type {
   AutopilotUpdateFields,
 } from './autopilot-rules';
 
+export interface ModelTierLevel { id: string; label: string }
+export interface ModelTiersSnapshot {
+  levels: ModelTierLevel[];
+  assign: Record<string, string>;
+  seeded: boolean;
+  hash: string;
+}
+export interface ModelTierCap {
+  scope: 'user' | 'department';
+  subject: string;
+  level_id: string;
+  set_by: string;
+  set_at: string;
+  affected_agent_count: number;
+}
+
 export type OrgChartScope = 'own' | 'department' | 'company';
 export interface OrgChartSettings {
   member_scope: OrgChartScope;
@@ -9202,6 +9218,13 @@ export const api = {
         source?: string;
         total_indexed?: number;
       }>,
+  },
+  modelTiers: {
+    get: (locale: string) =>
+      client.call('model_tiers.get', { locale }) as Promise<ModelTiersSnapshot>,
+    save: (snapshot: Pick<ModelTiersSnapshot, 'levels' | 'assign'>, expectedHash: string, locale: string) =>
+      client.call('model_tiers.set', { ...snapshot, expected_hash: expectedHash, locale }) as Promise<ModelTiersSnapshot>,
+    caps: () => client.call('model_tiers.caps.list') as Promise<{ caps: ModelTierCap[] }>,
   },
   models: {
     list: () =>

@@ -96,6 +96,7 @@ const MyMemoryPage = lazyPage(() => import('./pages/MyMemoryPage'), 'MyMemoryPag
 const MyHistoryViewsPage = lazyPage(() => import('./pages/MyHistoryViewsPage'), 'MyHistoryViewsPage');
 const TeamHistoryPage = lazyPage(() => import('./pages/TeamHistoryPage'), 'TeamHistoryPage');
 const DepartmentsPage = lazyPage(() => import('./pages/DepartmentsPage'), 'DepartmentsPage');
+const ModelTiersPage = lazyPage(() => import('./pages/manage/ModelTiersPage'), 'ModelTiersPage');
 const MigratePage = lazyPage(() => import('./pages/MigratePage'), 'MigratePage');
 const WelcomePage = lazyPage(() => import('./pages/WelcomePage'), 'WelcomePage');
 // N-1 (`DESIGN-agent-os-native-apps-2026-08.md` §5 WP N-1) — the app-registry
@@ -488,6 +489,7 @@ export function App() {
                     <Route path="governance" element={<Navigate to="/manage/wiki-trust" replace />} />
                     <Route path="users" element={<UsersPage />} />
                     <Route path="departments" element={<DepartmentsPage />} />
+                    <Route path="model-tiers" element={<ModelTiersPage />} />
                     <Route path="distributors" element={<DistributorsPage />} />
                   </Route>
                 </Route>

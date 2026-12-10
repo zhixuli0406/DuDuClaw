@@ -752,6 +752,7 @@ export const manageAdvancedNav: NavItem[] = [
   // department dropdowns that draw from it — agent-create dialog, skill-install
   // scope) are hidden in the Personal edition.
   { to: '/manage/departments', icon: Network, label: 'manage.departments', desc: 'manage.departments.desc', minRole: 'admin', enterprise: true },
+  { to: '/manage/model-tiers', icon: Cpu, label: 'manage.modelTiers', desc: 'manage.modelTiers.desc', minRole: 'admin', enterprise: true, newIn: '1.88.0' },
   // ── 3. 維運（低頻・低重要：日誌 → 可靠性 → 模型用量 → 資料搬家）
   // D9: no longer `personalHidden` — a single operator needs to see what
   // happened too; it stays folded under 進階設定 same as every other row here.
