@@ -90,7 +90,7 @@ function OwnerAskContent({ id }: { id: string }) {
           className="h-auto min-h-11 justify-start whitespace-normal text-left" aria-describedby={index === question.default_index ? `${fieldId}-default` : undefined}
           onClick={() => void submit({ id, picked_index: index })}>
           <span className="[overflow-wrap:anywhere]">{option}</span>
-          {index === question.default_index && <Badge id={`${fieldId}-default`} variant="secondary">{t('default')}</Badge>}
+          {index === question.default_index && <Badge id={`${fieldId}-default`} variant="secondary" aria-hidden="true">{t('default')}</Badge>}
         </Button>)}
       </div>
       <form className="flex flex-col gap-2 sm:flex-row" onSubmit={event => {
