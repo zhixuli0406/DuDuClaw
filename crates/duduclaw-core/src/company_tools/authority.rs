@@ -30,12 +30,20 @@ fn namespace(home: &Path) -> Result<Arc<Namespace>, Unreadable> {
     Ok(namespace)
 }
 
-/// Nonblocking admission: contention or unreadable state denies, never waits
-/// on the async executor while a revocation needs that executor to finish.
+/// Readers hold INTENT exclusively only for the instant between taking it and
+/// taking RESOURCE shared, so two concurrent readers (pipelined requests on one
+/// bridge or proxy) can collide; a writer holds INTENT shared for its whole
+/// drain. Retrying for this bounded window lets reader/reader collisions clear
+/// while a waiting writer still denies admission.
+const READER_INTENT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Near-nonblocking admission: writer contention or unreadable state denies
+/// after at most `READER_INTENT_RETRY`, never waiting on the async executor
+/// for as long as a revocation that needs that executor could take.
 pub fn transport_lease(home: &Path) -> Result<RegistryLease, Unreadable> {
     let namespace = namespace(home)?;
     let intent = namespace.file(INTENT).map_err(unreadable)?;
-    fs2::FileExt::try_lock_exclusive(&intent).map_err(unreadable)?;
+    wait_until(std::time::Instant::now() + READER_INTENT_RETRY, || fs2::FileExt::try_lock_exclusive(&intent))?;
     let _intent = crate::owner_lock::OwnerLock::new(intent);
     let file = namespace.file(RESOURCE).map_err(unreadable)?;
     fs2::FileExt::try_lock_shared(&file).map_err(unreadable)?;
