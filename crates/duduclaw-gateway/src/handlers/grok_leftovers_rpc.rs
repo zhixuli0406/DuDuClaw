@@ -1082,7 +1082,7 @@ mod tests {
         let scan = payload(call(&fix, &fix.admin, "grok_leftovers.scan", json!({})).await);
         let scan_id = scan["scan_id"].as_str().unwrap().to_owned();
         denied(call(&fix, &fix.admin, "system.grok_leftovers.purge", json!({"scan_id": scan_id})).await);
-        denied(call(&fix, &fix.admin, "system.grok_leftovers.purge", json!({"scan_id": scan_id, "step_up_csrf": [8u8; 32].to_vec()})).await);
+        denied(call(&fix, &fix.admin, "system.grok_leftovers.purge", json!({"scan_id": scan_id, "step_up_csrf": ([8u8; 32].to_vec())})).await);
         let mut employee = fix.admin.clone();
         employee.role = UserRole::Employee;
         denied(call(&fix, &employee, "system.grok_leftovers.purge", purge_body(&scan_id)).await);
