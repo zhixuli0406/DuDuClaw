@@ -27,7 +27,7 @@ afterEach(() => vi.useRealTimers());
 describe('OwnerAskCard', () => {
   it('marks the default accessibly and sends an option once', async () => {
     renderWithProviders(<OwnerAskCard id="q1" />);
-    const option = await screen.findByRole('button', { name: 'New Default' });
+    const option = await screen.findByRole('button', { name: 'New', description: 'Default' });
     expect(option).toHaveAccessibleDescription('Default');
     expect(screen.getByRole('group', { name: 'Question from alice' })).toBeInTheDocument();
     expect(screen.getByRole('timer')).toHaveAttribute('aria-live', 'polite');
@@ -61,7 +61,7 @@ describe('OwnerAskCard', () => {
     question.state = state;
     renderWithProviders(<OwnerAskCard id="q1" />);
     expect(await screen.findByText(text)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'New Default' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New', description: 'Default' })).not.toBeInTheDocument();
   });
 
   it('waits for the authoritative outcome when the countdown expires', async () => {
@@ -73,7 +73,7 @@ describe('OwnerAskCard', () => {
     expect(screen.getByRole('timer')).toHaveTextContent('Work will pause in 1 min');
     await act(async () => { vi.advanceTimersByTime(1000); });
     expect(screen.getByRole('timer')).toHaveTextContent('Checking the outcome');
-    expect(screen.getByRole('button', { name: 'New Default' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'New', description: 'Default' })).toBeDisabled();
     expect(screen.queryByText('Timed out. The AI has paused this work.')).not.toBeInTheDocument();
     question.state = 'timeout_paused';
     await act(async () => { vi.advanceTimersByTime(5000); });
@@ -82,7 +82,7 @@ describe('OwnerAskCard', () => {
 
   it('refreshes after a race and preserves the authoritative answer', async () => {
     renderWithProviders(<OwnerAskCard id="q1" />);
-    const button = await screen.findByRole('button', { name: 'New Default' });
+    const button = await screen.findByRole('button', { name: 'New', description: 'Default' });
     mockWsClient.call.mockImplementation(async (method: string) => {
       if (method === 'owner_asks.answer') throw new Error('Already answered');
       return { ...question, state: 'answered_elsewhere' };
