@@ -4631,7 +4631,7 @@
       "effects": ["process_spawn"],
       "identity": "gateway",
       "migration": "gateway_exception",
-      "rationale": "Fixed account/model discovery probe; not employee execution. Renamed from run_probe (now a wrapper); callers pass fixed --help or debug models argv, extra env is refused unless CODEX_HOME or OPENAI_API_KEY, and stdout/stderr are read under a byte budget with kill on timeout."
+      "rationale": "Fixed account/model discovery probe; not employee execution. Renamed from run_probe (now a wrapper); callers pass fixed --help or debug models argv, extra env is refused unless CODEX_HOME or OPENAI_API_KEY, and stdout/stderr are read under a byte budget with kill on timeout; generic CLI discovery also runs the fixed `models list` / `models` argv (runtime_models.rs discover_generic)."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/runtime_models.rs::tests::help_probe_does_not_inherit_messaging_token",
