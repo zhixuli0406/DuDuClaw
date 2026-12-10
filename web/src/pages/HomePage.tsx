@@ -32,6 +32,7 @@ import { UsageSummary } from '@/components/home/UsageSummary';
 import { CustomWidgetFrame } from '@/components/home/CustomWidgetFrame';
 import { HealthOverview } from '@/components/home/HealthOverview';
 import { SinceLastVisit } from '@/components/home/SinceLastVisit';
+import { OwnerAskOverviewCard } from '@/components/home/OwnerAskOverviewCard';
 import { EmployeeDigestCard } from '@/components/home/EmployeeDigestCard';
 import {
   LayoutGrid,
@@ -436,6 +437,10 @@ export function HomePage() {
           <SinceLastVisit enabled={authed} />
           <EmployeeDigestCard enabled={authed} />
         </>
+      )}
+
+      {authed && isManagerUp && !viewing && (
+        <OwnerAskOverviewCard key={`${user?.id}:${user?.role}`} agents={agents} personal={isPersonal} admin={user?.role === 'admin'} />
       )}
 
       {/* Fixed 用量摘要 KPI strip (§5.5) — details-on-demand, below the fold. */}

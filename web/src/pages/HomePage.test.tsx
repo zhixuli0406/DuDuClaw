@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { IntlProvider } from 'react-intl';
 import en from '@/i18n/en.json';
 import userEvent from '@testing-library/user-event';
 import { mockWsClient } from '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
+import type { OwnerAskStats, OwnerAskStatsResponse } from '@/lib/api';
 import { HomePage, greetingName } from './HomePage';
 import { useAuthStore } from '@/stores/auth-store';
 import { useConnectionStore } from '@/stores/connection-store';
@@ -194,4 +195,122 @@ it.each([true, false, undefined])('shows the saved task widget only when task_en
   await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('dashboard.layout.get'));
   if (taskEntries) expect(await screen.findByText('Recent tasks')).toBeInTheDocument();
   else expect(screen.queryByText('Recent tasks')).not.toBeInTheDocument();
+});
+
+
+describe('HomePage AI questions overview', () => {
+  const stat = (agent_id: string, asked: number, overrides: Partial<OwnerAskStats> = {}): OwnerAskStats => ({
+    agent_id, asked, answered: 2, option_answers: 1, picked_default: 1, timeout_default: 1, timeout_paused: 1,
+    answer_rate: 0.5, default_pick_rate: 1, timeout_default_rate: 0.25,
+    median_answer_ms: 1000, median_answer_samples: 2, ...overrides,
+  });
+  function statsRpc(respond: (range: string) => Promise<OwnerAskStatsResponse>) {
+    const fallback = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation((method, params) => method === 'owner_asks.stats'
+      ? respond(params.range)
+      : fallback(method, params));
+  }
+  const admin = () => useAuthStore.setState({ user: { id: 'u1', display_name: 'Alice', role: 'admin' } as never });
+  const card = () => screen.getByRole('region', { name: 'AI questions' });
+
+  it('sorts the top five, expands all, and computes weighted totals from all rows', async () => {
+    admin();
+    statsRpc(async () => ({ enabled: true, agents: [stat('low', 2, { answered: 0, answer_rate: 0 }),
+      ...Array.from({ length: 5 }, (_, i) => stat(`worker-${i}`, 10 + i))] }));
+    const user = userEvent.setup();
+    renderWithProviders(<HomePage />);
+    const table = await screen.findByRole('table');
+    expect(within(table).queryByText('low')).not.toBeInTheDocument();
+    expect(within(table).getAllByRole('row')[1]).toHaveTextContent('worker-4');
+    // 62 asks in all six rows, even while only five rows are shown.
+    expect(within(card()).getByText('62')).toBeInTheDocument();
+    // 10 human answers / (10 human + 6 default + 6 paused), not a mean of row rates.
+    expect(within(card()).getByText('45%')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Show all 6' }));
+    expect(within(table).getByText('low')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Show top 5' }));
+    expect(within(table).queryByText('low')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'How these numbers work' }));
+    expect(within(card()).getByRole('note')).toHaveTextContent('Excludes free-text answers');
+  });
+
+  it('switches ranges with the keyboard and ignores a late response from the old range', async () => {
+    admin();
+    let finishSeven!: (result: OwnerAskStatsResponse) => void;
+    const seven = new Promise<OwnerAskStatsResponse>((resolve) => { finishSeven = resolve; });
+    statsRpc((range) => range === '7d' ? seven : Promise.resolve({ enabled: true, agents: [stat('thirty-day-worker', 30)] }));
+    const user = userEvent.setup();
+    renderWithProviders(<HomePage />);
+    expect(within(card()).getByRole('status')).toHaveTextContent('Loading AI question statistics');
+    screen.getByRole('radio', { name: '7 days' }).focus();
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('radio', { name: '30 days' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: '30 days' })).toHaveFocus();
+    await screen.findByRole('table');
+    finishSeven({ enabled: true, agents: [stat('old-range-worker', 99)] });
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('thirty-day-worker')).toBeInTheDocument());
+    expect(screen.queryByText('old-range-worker')).not.toBeInTheDocument();
+    expect(mockWsClient.call).toHaveBeenCalledWith('owner_asks.stats', { range: '30d' });
+  });
+
+  it('explains an empty period, offers 30 days and renders unknown rates as a dash', async () => {
+    admin();
+    statsRpc(async (range) => ({ enabled: true, agents: range === '7d' ? [] : [stat('waiting', 1, {
+      answered: 0, option_answers: 0, picked_default: 0, timeout_default: 0, timeout_paused: 0,
+      answer_rate: null, default_pick_rate: null,
+    })] }));
+    const user = userEvent.setup();
+    renderWithProviders(<HomePage />);
+    expect(await screen.findByText('No AI employees asked questions during this period.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'See past 30 days' }));
+    const table = await screen.findByRole('table');
+    expect(within(table).getAllByText('—')).toHaveLength(2);
+  });
+
+  it('retries an isolated statistics failure without removing the other home sections', async () => {
+    admin();
+    let attempts = 0;
+    statsRpc(async () => {
+      if (++attempts === 1) throw new Error('unavailable');
+      return { enabled: true, agents: [] };
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<HomePage />);
+    expect(await screen.findByText('AI question statistics are temporarily unavailable.')).toBeInTheDocument();
+    expect(screen.getByText('Cost (24h)')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('No AI employees asked questions during this period.')).toBeInTheDocument();
+  });
+
+  it('hides the whole card when owner questions are disabled', async () => {
+    admin();
+    statsRpc(async () => ({ enabled: false, agents: [] }));
+    renderWithProviders(<HomePage />);
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('owner_asks.stats', { range: '7d' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'AI questions' })).not.toBeInTheDocument());
+  });
+
+  it('does not fetch statistics for employees or while viewing another dashboard', async () => {
+    const rendered = renderWithProviders(<HomePage />);
+    await screen.findByRole('heading', { level: 1 });
+    expect(mockWsClient.call.mock.calls.map(([method]) => method)).not.toContain('owner_asks.stats');
+    rendered.unmount();
+    admin();
+    const fallback = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation((method, params) => method === 'dashboard.layout.view'
+      ? new Promise(() => {})
+      : fallback(method, params));
+    render(<IntlProvider messages={en} locale="en"><MemoryRouter initialEntries={['/?view_as=bob']}><HomePage /></MemoryRouter></IntlProvider>);
+    await screen.findByRole('button', { name: 'Exit view' });
+    expect(mockWsClient.call.mock.calls.map(([method]) => method)).not.toContain('owner_asks.stats');
+  });
+
+  it('shows manager scope without the admin settings shortcut', async () => {
+    useAuthStore.setState({ user: { id: 'u1', display_name: 'Alice', role: 'manager' } as never });
+    statsRpc(async () => ({ enabled: true, agents: [stat('managed-worker', 3)] }));
+    renderWithProviders(<HomePage />);
+    await screen.findByRole('table');
+    expect(screen.getByText('AI employees in your scope, past 7 days')).toBeInTheDocument();
+    expect(screen.queryByText('Adjust wait time and timeout behavior')).not.toBeInTheDocument();
+  });
 });
