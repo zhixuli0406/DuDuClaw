@@ -1029,7 +1029,9 @@ mod tests {
         });
         let worker_provider = provider.clone();
         crate::autonomous_runtime::scope(home.path(), "worker", &["caller".into()], async {
-            let result = run_moa_blocking(move || async move {
+            let permit = crate::model_tier::require(home.path(), Some("worker"), "moa:pause",
+                crate::model_tier::TierSite::DirectApi).unwrap();
+            let result = permit.scope(run_moa_blocking(move || async move {
                 let spec = duduclaw_llm::MoaSpec {
                     name: "pause".into(), proposers: vec!["fake/first".into(), "fake/second".into()],
                     aggregator: "fake/final".into(), max_parallel: 1, proposer_max_tokens: 16,
@@ -1037,7 +1039,7 @@ mod tests {
                 let req = ChatRequest::new("moa:pause");
                 let lookup = move |_: &str| Some(worker_provider.clone() as Arc<dyn ChatProvider>);
                 duduclaw_llm::complete_moa(&spec, &req, &lookup).await
-            }).await.unwrap();
+            })).await.unwrap();
             assert!(result.unwrap_err().to_string().contains("AUTONOMY_PAUSED"));
             assert!(crate::autonomous_runtime::was_handed_off());
             assert!(crate::autonomous_runtime::was_denied());

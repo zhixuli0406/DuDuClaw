@@ -493,9 +493,7 @@ impl GenericCliRuntime {
             &context.home_dir,
             std::env::var("HOME").ok().as_deref(),
         );
-        for (k, v) in super::grok::build_home_env(&user_home, None) {
-            cmd.env(k, v);
-        }
+        cmd.env("HOME", &user_home).env("USERPROFILE", &user_home);
 
         for (k, v) in self.spec.headless.extra_env {
             cmd.env(k, v);
@@ -1356,7 +1354,10 @@ mod tests {
             "echo 'Error: not logged in. Run `kimi login`.' >&2\nexit 1",
         );
         let rt = GenericCliRuntime::with_program(spec_for("kimi").unwrap(), bin.to_string_lossy());
-        let err = rt.run("hi", &ctx(dir.path())).await.unwrap_err();
+        let context = ctx(dir.path());
+        let permit = crate::model_tier::require(dir.path(), Some(&context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).unwrap();
+        let err = permit.scope(rt.run("hi", &context)).await.unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1379,7 +1380,10 @@ mod tests {
         let bin = fake_bin(dir.path(), "copilot", "echo 'boom: disk full' >&2\nexit 3");
         let rt =
             GenericCliRuntime::with_program(spec_for("copilot").unwrap(), bin.to_string_lossy());
-        let err = rt.run("hi", &ctx(dir.path())).await.unwrap_err();
+        let context = ctx(dir.path());
+        let permit = crate::model_tier::require(dir.path(), Some(&context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).unwrap();
+        let err = permit.scope(rt.run("hi", &context)).await.unwrap_err();
         assert!(
             matches!(err, GenericCliError::NonZeroExit { code: 3, .. }),
             "{err:?}"
@@ -1393,7 +1397,10 @@ mod tests {
         let bin = fake_bin(dir.path(), "copilot", "exit 0");
         let rt =
             GenericCliRuntime::with_program(spec_for("copilot").unwrap(), bin.to_string_lossy());
-        let err = rt.run("hi", &ctx(dir.path())).await.unwrap_err();
+        let context = ctx(dir.path());
+        let permit = crate::model_tier::require(dir.path(), Some(&context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).unwrap();
+        let err = permit.scope(rt.run("hi", &context)).await.unwrap_err();
         assert!(
             matches!(err, GenericCliError::EmptyOutput { .. }),
             "{err:?}"

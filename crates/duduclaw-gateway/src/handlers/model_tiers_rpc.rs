@@ -297,6 +297,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE model_tier_caps(scope TEXT, subject TEXT, level_id TEXT);
             CREATE TABLE auth_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
             INSERT INTO auth_meta VALUES('model_tier_authority_epoch',0);
+            INSERT INTO auth_meta VALUES('isolation_policy_epoch',1);
             CREATE TABLE model_tier_authority(singleton INTEGER PRIMARY KEY, incarnation TEXT NOT NULL);
             INSERT INTO model_tier_authority VALUES(1,'0123456789abcdef0123456789abcdef');").unwrap();
         home
@@ -318,6 +319,9 @@ mod tests {
         let saved = set(home.path(), request(home.path()), Language::Zh, || Ok(())).unwrap();
         assert!(duduclaw_auth::model_tier_epoch::read(&conn).unwrap().counter > epoch.counter);
         assert_eq!(saved["seeded"], false);
+        let isolation_epoch: i64 = conn.query_row(
+            "SELECT value FROM auth_meta WHERE key='isolation_policy_epoch'", [], |r| r.get(0)).unwrap();
+        assert!(isolation_epoch > 1, "publication must durably invalidate isolation authority");
         std::fs::write(home.path().join("models.toml"), "broken [").unwrap();
         assert_eq!(get(home.path(), Language::Zh).unwrap(), saved);
         assert!(std::fs::read_to_string(home.path().join("config.toml")).unwrap().contains("# keep"));

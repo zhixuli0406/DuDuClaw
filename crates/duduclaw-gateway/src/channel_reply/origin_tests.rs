@@ -67,7 +67,11 @@ async fn actual_shared_channel_pipeline_uses_effective_agent_and_never_implicit_
             assert!(reply.contains("Actual Worker"), "{reply}");
             assert!(!reply.contains("Wrong Main"));
             assert!(!reply.contains("/login"));
-            assert!(!crate::auth_outage::state_path(home.path()).exists());
+            let outage: crate::auth_outage::AuthOutageState = serde_json::from_slice(
+                &std::fs::read(crate::auth_outage::state_path(home.path())).unwrap()).unwrap();
+            assert!(outage.active);
+            assert_eq!(outage.vendor.as_deref(), crate::auth_outage::public_vendor(provider.as_str()));
+            assert_ne!(outage.vendor.as_deref(), Some("claude"));
             let raw = std::fs::read_to_string(home.path().join("channel_failures.jsonl")).unwrap();
             let row: serde_json::Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
             assert_eq!(row["agent"], "worker");

@@ -110,7 +110,7 @@ impl DispatchEngine {
                 episode_id: task.id.clone(),
                 round: cost_round,
             };
-            let review = crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(attribution, async {
+            let review = crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(attribution, Box::pin(async {
             // Read the streak ledger before consuming remove-once native
             // evidence or updating review state. A task-local read failure
             // leaves both the task and its evidence available for retry.
@@ -1198,7 +1198,7 @@ impl DispatchEngine {
                 }
             }
             Ok::<(), String>(())
-            });
+            }));
             if let Some(home) = &self.home_dir {
                 let callers = crate::autonomous_runtime::task_caller(home, &task).into_iter().collect::<Vec<_>>();
                 crate::autonomous_runtime::scope(home, &task.assigned_to, &callers, review).await?;

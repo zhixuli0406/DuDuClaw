@@ -201,8 +201,15 @@ mod tests {
         let (home, dir) = employee_with_broker();
         let path = dir.join(".mcp.json");
         let raw = std::fs::read_to_string(&path).unwrap().replace("\"pw\"", "\"secret://mcp/masterlink/ML_PASSWORD\"");
-        std::fs::write(path, raw).unwrap();
+        std::fs::write(path, &raw).unwrap();
+        assert!(servers_for_tool_loop("trader", home.path(), &dir, &[]).await.unwrap().is_empty(),
+            "an unapproved source edit must not inherit the old catalog entry");
+        // The company catalog pins the approved source, including env refs.
+        let config = serde_json::from_str(&raw).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &config,
+            &duduclaw_core::resolve_duduclaw_bin());
         let servers = servers_for_tool_loop("trader", home.path(), &dir, &[]).await.unwrap();
+        assert_eq!(servers.len(), 1, "approved secret-reference server must remain mounted");
         assert_eq!(servers[0].args[0], "mcp-proxy");
         let blob = servers[0].env.iter().find(|(key, _)| key == duduclaw_core::mcp_proxy_rewrite::PROXY_UPSTREAM_ENV_VAR).unwrap();
         let env: serde_json::Value = serde_json::from_str(&blob.1).unwrap();
@@ -403,9 +410,15 @@ mod credential_delivery_tests {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
             if value.get("id").is_none() { continue; }
             let result = match value["method"].as_str() {
-                Some("initialize") => serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"bridge-fixture","version":"1"}}),
+                Some("initialize") => serde_json::json!({"protocolVersion":value["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"bridge-fixture","version":"1"}}),
                 Some("tools/list") => serde_json::json!({"tools":[]}),
-                _ => continue,
+                _ => {
+                    // Explicit legacy negotiation, rather than a discovery timeout.
+                    println!("{}", serde_json::json!({"jsonrpc":"2.0","id":value["id"],
+                        "error":{"code":-32601,"message":"method not found"}}));
+                    std::io::stdout().flush().unwrap();
+                    continue;
+                },
             };
             println!("{}", serde_json::json!({"jsonrpc":"2.0","id":value["id"],"result":result}));
             std::io::stdout().flush().unwrap();

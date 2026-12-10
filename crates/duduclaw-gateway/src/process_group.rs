@@ -625,6 +625,10 @@ pub(crate) async fn test_spawn_resource_error(errno: i32) -> Result<(), String> 
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn process_group_spawn_resource_capture_is_scoped_and_clears_success() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = crate::model_tier::require(home.path(), Some("fixture"), "local:test",
+        crate::model_tier::TierSite::Primary).unwrap();
+    permit.scope(async {
     let (result, resource) = capture_spawn_failure(async {
         let _ = test_spawn_resource_error(libc::EAGAIN).await;
         Ok::<_, String>(())
@@ -643,4 +647,5 @@ async fn process_group_spawn_resource_capture_is_scoped_and_clears_success() {
     }).await;
     assert!(resource.is_none());
     assert!(current_spawn_failure().is_none());
+    }).await;
 }
