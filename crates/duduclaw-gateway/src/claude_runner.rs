@@ -2131,7 +2131,7 @@ mod delegation_context_tests {
     }
 }
 
-fn mcp_client_envs_in(agent_id: &str, home: &Path) -> Vec<(String, String)> {
+pub(crate) fn mcp_client_envs_in(agent_id: &str, home: &Path) -> Vec<(String, String)> {
     // Identity pair: id + (when `<home>/identity.key` exists) the WP21 debt ⑧
     // `DUDUCLAW_AGENT_TOKEN`. Without the token this path is the one MCP
     // spawn point that `[delegation] require_identity_token = true` would
@@ -2664,6 +2664,7 @@ async fn run_llm_provider(
         Some(reg) => {
             // Fail-closed capability filter — never advertise a denied tool.
             req.tools = filter_tool_defs(reg.tool_defs(), capabilities);
+            crate::prompt_identity::add_owner_ask_to_request(&mut req, home_dir).await;
             // P1-4: enforce the agent's static PolicyKernel policy on the
             // direct-API tool loop too (complete mediation, I3). Empty policy →
             // kernel abstains (passthrough).
@@ -5522,6 +5523,11 @@ async fn call_claude_with_env(
         .unwrap_or_else(duduclaw_core::platform::duduclaw_home);
     let observer_agent = identity.config_dir.or(work_dir).and_then(|dir| dir.file_name()).and_then(|s| s.to_str()).unwrap_or("system").to_string();
     let hard_max_timeout_secs = crate::runtime_config::claude_timeout_secs(&home, identity.config_dir.or(work_dir));
+    let _owner_ask_turn = crate::turn_context::register_current_turn(&observer_agent);
+    let owner_ask_prompt = crate::prompt_identity::with_owner_ask_for_cli(
+        system_prompt, &home, &observer_agent, capabilities,
+    ).await;
+    let system_prompt = owner_ask_prompt.as_str();
     if duduclaw_core::execution_gate::isolation_required() {
         if !env_vars.is_empty() || effort.is_some() || identity.mcp_config.is_some() {
             return Err(protected_claude_options_refusal());

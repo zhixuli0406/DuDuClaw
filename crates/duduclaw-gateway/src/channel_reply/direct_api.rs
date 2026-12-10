@@ -136,6 +136,7 @@ pub(super) async fn try_operator_direct_api_tool_loop(
     );
 
     let mut req = build_operator_tool_chat_request(model, system_prompt, user_prompt, tools);
+    crate::prompt_identity::add_owner_ask_to_request(&mut req, home_dir).await;
     // Ask for a thinking summary only when this turn's viewer reads thinking
     // text; the provider attaches it only to a model that thinks anyway.
     // `None` ⇒ the request body is unchanged.

@@ -149,6 +149,11 @@ pub(super) async fn spawn_claude_cli_with_env(
     }
 
     let tier_agent = work_dir.and_then(|dir| dir.file_name()).and_then(|id| id.to_str());
+    let _owner_ask_turn = tier_agent.and_then(crate::turn_context::register_current_turn);
+    let owner_ask_prompt = crate::prompt_identity::with_owner_ask_for_cli(
+        system_prompt, home_dir, tier_agent.unwrap_or(""), capabilities,
+    ).await;
+    let system_prompt = owner_ask_prompt.as_str();
     let tier_permit = crate::model_tier::require(home_dir, tier_agent, model, crate::model_tier::TierSite::Primary)
         .map_err(crate::model_tier::TierRefusal::into_error)?;
     tier_permit.scope(async {
