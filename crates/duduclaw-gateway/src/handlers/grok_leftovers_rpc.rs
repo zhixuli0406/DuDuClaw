@@ -332,6 +332,7 @@ fn bounded_entries(dir: &SafeDir, remaining: &mut usize) -> Result<Vec<crate::fs
     Ok(entries)
 }
 
+#[derive(Debug)]
 enum Noted { Dir, File }
 
 /// Classify one listing entry. `Other` (including a nameless listing failure)
