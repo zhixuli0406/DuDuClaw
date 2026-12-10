@@ -100,10 +100,16 @@ fn method_is_scan(method: &str) -> bool {
 
 const PURGE_REFUSED: &str = "grok_leftovers.purge_refused";
 const REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// Cap on open (actor, reason) windows, not distinct actors.
 const MAX_REFUSAL_ACTORS: usize = 256;
+
+type RefusalKey = (String, &'static str);
 
 struct RefusalWindow {
     actor: String,
+    /// `home.join("users.db")` captured when the window opened. Summaries are
+    /// written here even if the actor row is gone or another home evicts it.
+    db_path: PathBuf,
     started: Instant,
     seq: u64,
     /// Refusals after the one already appended for this window.
@@ -113,7 +119,13 @@ struct RefusalWindow {
 
 struct RefusalState {
     next_seq: u64,
-    windows: HashMap<String, RefusalWindow>,
+    windows: HashMap<RefusalKey, RefusalWindow>,
+}
+
+struct PendingRefusal {
+    db_path: PathBuf,
+    actor: String,
+    detail: String,
 }
 
 fn refusal_state() -> &'static Mutex<RefusalState> {
@@ -121,8 +133,8 @@ fn refusal_state() -> &'static Mutex<RefusalState> {
     STATE.get_or_init(|| Mutex::new(RefusalState { next_seq: 0, windows: HashMap::new() }))
 }
 
-fn refusal_key(actor: &str) -> String {
-    format!("{PURGE_REFUSED}\0{actor}")
+fn users_db_path(home: &Path) -> PathBuf {
+    home.join("users.db")
 }
 
 fn refusal_event_detail(reason: &str) -> String {
@@ -137,12 +149,35 @@ fn refusal_summary_detail(window: &RefusalWindow) -> String {
     }).to_string()
 }
 
-fn append_refusal_summary(db: &UserDb, window: &RefusalWindow) {
-    if window.suppressed == 0 {
-        return;
+fn pending_summaries(windows: Vec<RefusalWindow>) -> Vec<PendingRefusal> {
+    let mut rows = Vec::new();
+    for window in windows {
+        if window.suppressed == 0 {
+            continue;
+        }
+        rows.push(PendingRefusal {
+            db_path: window.db_path.clone(),
+            actor: window.actor.clone(),
+            detail: refusal_summary_detail(&window),
+        });
     }
-    let detail = refusal_summary_detail(window);
-    let _ = db.log_action(Some(&window.actor), PURGE_REFUSED, None, Some(&detail), None);
+    rows
+}
+
+/// SQLite runs only after `refusal_state` is released. A summary is written to
+/// the users.db stored on the window, including when that actor no longer exists.
+fn write_refusal_details(preferred: Option<(&UserDb, &Path)>, rows: Vec<PendingRefusal>) {
+    for row in rows {
+        if let Some((db, path)) = preferred {
+            if path == row.db_path.as_path() {
+                let _ = db.log_action(Some(&row.actor), PURGE_REFUSED, None, Some(&row.detail), None);
+                continue;
+            }
+        }
+        if let Ok(opened) = UserDb::new(&row.db_path) {
+            let _ = opened.log_action(Some(&row.actor), PURGE_REFUSED, None, Some(&row.detail), None);
+        }
+    }
 }
 
 fn take_seq(state: &mut RefusalState) -> u64 {
@@ -151,82 +186,96 @@ fn take_seq(state: &mut RefusalState) -> u64 {
     seq
 }
 
-/// Drop the oldest actor after appending its suppressed summary, if any.
-fn evict_oldest_refusal(state: &mut RefusalState, db: &UserDb) {
+/// Remove oldest windows until one slot is free. The caller writes summaries
+/// after releasing the registry lock. Counts are not dropped when the actor
+/// is missing from the caller's users.db.
+fn drain_oldest_refusals(state: &mut RefusalState) -> Vec<RefusalWindow> {
+    let mut evicted = Vec::new();
     while state.windows.len() >= MAX_REFUSAL_ACTORS {
         let oldest = state.windows.iter()
             .min_by_key(|(_, window)| (window.started, window.seq))
             .map(|(key, _)| key.clone());
         let Some(key) = oldest else { break };
-        if let Some(window) = state.windows.remove(&key) {
-            if matches!(db.get_user(&window.actor), Ok(Some(_))) {
-                append_refusal_summary(db, &window);
+        match state.windows.remove(&key) {
+            Some(window) => evicted.push(window),
+            None => break,
+        }
+    }
+    evicted
+}
+
+/// Append one summary for each closed window recorded against `home`'s users.db.
+/// Open windows stay. Another home's window stays until that home flushes or
+/// this map evicts it (the summary still goes to the recorded users.db).
+fn flush_expired_refusal_windows(db: &UserDb, home: &Path, now: Instant) {
+    let db_path = users_db_path(home);
+    let pending = {
+        let Ok(mut state) = refusal_state().lock() else { return };
+        let expired: Vec<RefusalKey> = state.windows.iter()
+            .filter(|(_, window)| window.db_path == db_path
+                && now.saturating_duration_since(window.started) >= REFUSAL_WINDOW)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut closed = Vec::new();
+        for key in expired {
+            if let Some(window) = state.windows.remove(&key) {
+                closed.push(window);
             }
         }
-    }
-}
-
-/// Append one summary for each closed window that belongs to `db`.
-/// Open windows stay. A closed window for another home stays until that home scans.
-fn flush_expired_refusal_windows(db: &UserDb, now: Instant) {
-    let Ok(mut state) = refusal_state().lock() else { return };
-    let expired: Vec<String> = state.windows.iter()
-        .filter(|(_, window)| now.saturating_duration_since(window.started) >= REFUSAL_WINDOW)
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in expired {
-        let belongs = state.windows.get(&key)
-            .is_some_and(|window| matches!(db.get_user(&window.actor), Ok(Some(_))));
-        if !belongs {
-            continue;
-        }
-        if let Some(window) = state.windows.remove(&key) {
-            append_refusal_summary(db, &window);
-        }
-    }
-}
-
-fn note_scan_purge_or_doctor(method: &str, db: &UserDb) {
-    if method_is_scan(method) || is_purge(method) {
-        flush_expired_refusal_windows(db, Instant::now());
-    }
-}
-
-/// First refusal in a 60s window is appended. Later ones in that window only
-/// increment memory. The next refusal after the window, or a scan/purge/doctor
-/// flush, appends one new summary row and starts a fresh window.
-fn audit_purge_refusal_at(db: &UserDb, user: &str, reason: &'static str, now: Instant) {
-    let Ok(mut state) = refusal_state().lock() else {
-        let detail = refusal_event_detail(reason);
-        let _ = db.log_action(Some(user), PURGE_REFUSED, None, Some(&detail), None);
-        return;
+        pending_summaries(closed)
     };
-    let key = refusal_key(user);
-    if state.windows.get(&key).is_some_and(|window| now.saturating_duration_since(window.started) < REFUSAL_WINDOW) {
-        let window = state.windows.get_mut(&key).expect("window present");
-        window.suppressed = window.suppressed.saturating_add(1);
-        let count = window.reasons.entry(reason).or_insert(0);
-        *count = count.saturating_add(1);
-        return;
+    write_refusal_details(Some((db, db_path.as_path())), pending);
+}
+
+fn note_scan_purge_or_doctor(method: &str, db: &UserDb, home: &Path) {
+    if method_is_scan(method) || is_purge(method) {
+        flush_expired_refusal_windows(db, home, Instant::now());
     }
-    if let Some(window) = state.windows.remove(&key) {
-        append_refusal_summary(db, &window);
-    }
-    evict_oldest_refusal(&mut state, db);
-    let seq = take_seq(&mut state);
-    state.windows.insert(key, RefusalWindow {
-        actor: user.to_owned(),
-        started: now,
-        seq,
-        suppressed: 0,
-        reasons: BTreeMap::new(),
-    });
+}
+
+/// The first refusal of each (actor, reason) in a 60s window is appended
+/// immediately. Later refusals of that pair only increment memory. The next
+/// refusal after the window, or a scan/purge/doctor flush, appends one summary
+/// and starts a fresh window. The registry lock does not cover the SQLite write.
+fn audit_purge_refusal_at(db: &UserDb, home: &Path, user: &str, reason: &'static str, now: Instant) {
+    let db_path = users_db_path(home);
+    let pending = {
+        let Ok(mut state) = refusal_state().lock() else {
+            let detail = refusal_event_detail(reason);
+            let _ = db.log_action(Some(user), PURGE_REFUSED, None, Some(&detail), None);
+            return;
+        };
+        let key: RefusalKey = (user.to_owned(), reason);
+        if state.windows.get(&key).is_some_and(|window| now.saturating_duration_since(window.started) < REFUSAL_WINDOW) {
+            let window = state.windows.get_mut(&key).expect("window present");
+            window.suppressed = window.suppressed.saturating_add(1);
+            let count = window.reasons.entry(reason).or_insert(0);
+            *count = count.saturating_add(1);
+            return;
+        }
+        let mut closed = Vec::new();
+        if let Some(window) = state.windows.remove(&key) {
+            closed.push(window);
+        }
+        closed.extend(drain_oldest_refusals(&mut state));
+        let seq = take_seq(&mut state);
+        state.windows.insert(key, RefusalWindow {
+            actor: user.to_owned(),
+            db_path: db_path.clone(),
+            started: now,
+            seq,
+            suppressed: 0,
+            reasons: BTreeMap::new(),
+        });
+        pending_summaries(closed)
+    };
+    write_refusal_details(Some((db, db_path.as_path())), pending);
     let detail = refusal_event_detail(reason);
     let _ = db.log_action(Some(user), PURGE_REFUSED, None, Some(&detail), None);
 }
 
-fn audit_purge_refusal(db: &UserDb, user: &str, reason: &'static str) {
-    audit_purge_refusal_at(db, user, reason, Instant::now());
+fn audit_purge_refusal(db: &UserDb, home: &Path, user: &str, reason: &'static str) {
+    audit_purge_refusal_at(db, home, user, reason, Instant::now());
 }
 
 fn audit_session_failure(db: &UserDb, user: &str) {
@@ -338,6 +387,11 @@ fn inventory(dir: &SafeDir, rel: &str, depth: usize, remaining: &mut usize, mani
     }
     let mut result = Counts { directories: 1, ..Counts::default() };
     for entry in bounded_entries(dir, remaining)? {
+        // First-level names are session UUIDs. An active one stays out of the
+        // manifest so the purge precheck matches `remove_target`.
+        if depth == 0 && entry.kind == EntryKind::Dir && active_grok_session(&entry.name) {
+            continue;
+        }
         match note_entry(dir, &entry, manifest)? {
             Noted::Dir => {
                 let child = dir.child_dir(&entry.name, false).map_err(|_| FAILED)?.ok_or(FAILED)?;
@@ -467,6 +521,10 @@ fn identity_map(identities: &[DirIdentity]) -> HashMap<String, (u64, u64)> {
     identities.iter().map(|item| (item.path.clone(), (item.dev, item.ino))).collect()
 }
 
+fn active_grok_session(name: &str) -> bool {
+    crate::runtime::grok::session_files::is_active(name)
+}
+
 fn remove_target(parent: &SafeDir, name: &str, rel: &str, identities: &HashMap<String, (u64, u64)>, depth: usize,
     deleted: &mut Counts, remaining: &mut usize, removed_dirs: &mut Vec<String>) -> Result<(), String> {
     if depth > 64 { return Err(FAILED.into()); }
@@ -475,13 +533,18 @@ fn remove_target(parent: &SafeDir, name: &str, rel: &str, identities: &HashMap<S
     let (dev, ino) = dir.identity().map_err(|_| FAILED)?;
     let (expected_dev, expected_ino) = identities.get(rel).ok_or(FAILED)?;
     accept_dir(*expected_dev, *expected_ino, dev, ino, Some(parent_dev))?;
+    let mut kept_active = false;
     for entry in bounded_entries(&dir, remaining)? {
+        if depth == 0 && entry.kind == EntryKind::Dir && active_grok_session(&entry.name) {
+            kept_active = true;
+            continue;
+        }
         match entry.kind {
             EntryKind::Dir => {
                 let child_rel = child_rel(rel, &entry.name)?;
                 remove_target(&dir, &entry.name, &child_rel, identities, depth + 1, deleted, remaining, removed_dirs)?;
                 // First-level names are the session UUIDs under this encoded cwd.
-                // Nested directories are not ledger keys.
+                // Nested directories are not ledger keys. Active UUIDs are not removed.
                 if depth == 0 {
                     removed_dirs.push(entry.name.clone());
                 }
@@ -502,6 +565,10 @@ fn remove_target(parent: &SafeDir, name: &str, rel: &str, identities: &HashMap<S
         }
     }
     drop(dir);
+    // An active session still occupies this directory. Leave it in place.
+    if kept_active {
+        return Ok(());
+    }
     parent.remove_empty_dir(name).map_err(|_| FAILED)?;
     deleted.directories += 1;
     Ok(())
@@ -516,14 +583,14 @@ impl MethodHandler {
         if dashboard_actor(ctx).is_err() {
             if is_purge(method) {
                 if let Some(db) = self.user_db.read().await.clone() {
-                    note_scan_purge_or_doctor(method, &db);
-                    audit_purge_refusal(&db, &ctx.user_id, "role");
+                    note_scan_purge_or_doctor(method, &db, &self.home_dir);
+                    audit_purge_refusal(&db, &self.home_dir, &ctx.user_id, "role");
                 }
             }
             return WsFrame::error_response("", REFUSED);
         }
         let Some(db) = self.user_db.read().await.clone() else { return WsFrame::error_response("", REFUSED); };
-        note_scan_purge_or_doctor(method, &db);
+        note_scan_purge_or_doctor(method, &db, &self.home_dir);
         let session = match crate::google_personal::session_for(&ctx.user_id) {
             Ok(session) => session,
             Err(_) => {
@@ -564,13 +631,13 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
     // before `serve` when the actor check fails, so that path is not audited twice.
     if let Err(error) = dashboard_actor(ctx) {
         if is_purge(method) {
-            audit_purge_refusal(db, &ctx.user_id, "role");
+            audit_purge_refusal(db, home, &ctx.user_id, "role");
         }
         return Err(error.into());
     }
     if let Err(error) = super::system_update_config::require_live_admin_at_commit(home, ctx) {
         if is_purge(method) {
-            audit_purge_refusal(db, &ctx.user_id, "role");
+            audit_purge_refusal(db, home, &ctx.user_id, "role");
         }
         return Err(error);
     }
@@ -597,19 +664,19 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
             let input: PurgeRequest = serde_json::from_value(params).map_err(|_| FAILED)?;
             let authorize = || -> Result<(), String> {
                 if let Err(error) = super::system_update_config::require_live_admin_at_commit(home, ctx) {
-                    audit_purge_refusal(db, &ctx.user_id, "role");
+                    audit_purge_refusal(db, home, &ctx.user_id, "role");
                     return Err(error);
                 }
                 let now = Utc::now().timestamp();
                 let proof = match db.migration_confirmation_session(&ctx.user_id, session, ctx.credential_epoch, now) {
                     Ok(proof) => proof,
                     Err(_) => {
-                        audit_purge_refusal(db, &ctx.user_id, "step_up");
+                        audit_purge_refusal(db, home, &ctx.user_id, "step_up");
                         return Err(REFUSED.into());
                     }
                 };
                 if let Err(error) = authorize_purge(ctx, proof.as_ref(), &input.step_up_csrf, now) {
-                    audit_purge_refusal(db, &ctx.user_id, "step_up");
+                    audit_purge_refusal(db, home, &ctx.user_id, "step_up");
                     return Err(error.into());
                 }
                 Ok(())
@@ -618,7 +685,7 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
             let ticket = match take_ticket(home, &ctx.user_id, session, ctx.credential_epoch, &input.scan_id) {
                 Ok(ticket) => ticket,
                 Err(TakeError::Refusal(reason)) => {
-                    audit_purge_refusal(db, &ctx.user_id, reason);
+                    audit_purge_refusal(db, home, &ctx.user_id, reason);
                     return Err(FAILED.into());
                 }
                 Err(TakeError::Unavailable) => return Err(FAILED.into()),
@@ -627,7 +694,7 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
             // another scan and confirmation; the ticket is single-use.
             for target in &ticket.scan.targets {
                 if let Err(error) = check_target(target) {
-                    audit_purge_refusal(db, &ctx.user_id, "tree_changed");
+                    audit_purge_refusal(db, home, &ctx.user_id, "tree_changed");
                     return Err(error);
                 }
             }
@@ -712,7 +779,7 @@ pub(super) async fn doctor_check(home: &Path) -> Value {
         let db_path = path.join("users.db");
         if db_path.is_file() {
             if let Ok(db) = UserDb::new(&db_path) {
-                flush_expired_refusal_windows(&db, Instant::now());
+                flush_expired_refusal_windows(&db, &path, Instant::now());
             }
         }
         current_scan(&path)
@@ -1251,27 +1318,31 @@ mod tests {
         let db = UserDb::new(&home.join("users.db")).unwrap();
         let user = db.create_user("audit@test.invalid", "Audit", "test-password-123", UserRole::Employee).unwrap();
         let start = Instant::now();
-        audit_purge_refusal_at(&db, &user.id, "role", start);
-        audit_purge_refusal_at(&db, &user.id, "role", start + std::time::Duration::from_secs(1));
-        audit_purge_refusal_at(&db, &user.id, "step_up", start + std::time::Duration::from_secs(2));
+        audit_purge_refusal_at(&db, &home, &user.id, "role", start);
+        audit_purge_refusal_at(&db, &home, &user.id, "role", start + std::time::Duration::from_secs(1));
+        audit_purge_refusal_at(&db, &home, &user.id, "step_up", start + std::time::Duration::from_secs(2));
         let rows = db.query_audit_log(Some(&user.id), Some("grok_leftovers.purge_refused"), 10).unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        let detail = rows[0].detail.as_deref().unwrap();
-        assert!(detail.contains("\"count\":1") && detail.contains("role"), "{detail}");
-        assert!(!detail.contains("step_up"), "{detail}");
-        flush_expired_refusal_windows(&db, start + std::time::Duration::from_secs(30));
-        assert_eq!(db.query_audit_log(Some(&user.id), Some("grok_leftovers.purge_refused"), 10).unwrap().len(), 1);
-        audit_purge_refusal_at(&db, &user.id, "role", start + std::time::Duration::from_secs(61));
-        let rows = db.query_audit_log(Some(&user.id), Some("grok_leftovers.purge_refused"), 10).unwrap();
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        let summary = rows.iter().find_map(|row| row.detail.as_deref()).find(|detail| detail.contains("suppressed")).unwrap();
-        assert!(summary.contains("\"count\":2") && summary.contains("role") && summary.contains("step_up"), "{summary}");
-        audit_purge_refusal_at(&db, &user.id, "step_up", start + std::time::Duration::from_secs(62));
-        assert_eq!(db.query_audit_log(Some(&user.id), Some("grok_leftovers.purge_refused"), 10).unwrap().len(), 3);
-        flush_expired_refusal_windows(&db, start + std::time::Duration::from_secs(122));
+        // The first refusal of each reason is written immediately.
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|row| {
+            let detail = row.detail.as_deref().unwrap_or("");
+            detail.contains("role") && !detail.contains("suppressed")
+        }), "{rows:?}");
+        assert!(rows.iter().any(|row| row.detail.as_deref().unwrap_or("").contains("step_up")), "{rows:?}");
+        flush_expired_refusal_windows(&db, &home, start + std::time::Duration::from_secs(30));
+        assert_eq!(db.query_audit_log(Some(&user.id), Some("grok_leftovers.purge_refused"), 10).unwrap().len(), 2);
+        audit_purge_refusal_at(&db, &home, &user.id, "role", start + std::time::Duration::from_secs(61));
         let rows = db.query_audit_log(Some(&user.id), Some("grok_leftovers.purge_refused"), 10).unwrap();
         assert_eq!(rows.len(), 4, "{rows:?}");
-        assert_eq!(rows.iter().filter(|row| row.detail.as_deref().unwrap_or("").contains("suppressed")).count(), 2);
+        let summary = rows.iter().filter_map(|row| row.detail.as_deref()).find(|d| d.contains("suppressed")).unwrap();
+        assert!(summary.contains("\"count\":1") && summary.contains("role"), "{summary}");
+        assert!(!summary.contains("step_up"), "{summary}");
+        audit_purge_refusal_at(&db, &home, &user.id, "step_up", start + std::time::Duration::from_secs(62));
+        assert_eq!(db.query_audit_log(Some(&user.id), Some("grok_leftovers.purge_refused"), 10).unwrap().len(), 5);
+        flush_expired_refusal_windows(&db, &home, start + std::time::Duration::from_secs(122));
+        let rows = db.query_audit_log(Some(&user.id), Some("grok_leftovers.purge_refused"), 10).unwrap();
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows.iter().filter(|row| row.detail.as_deref().unwrap_or("").contains("suppressed")).count(), 1);
     }
 
     #[tokio::test]
@@ -1337,6 +1408,51 @@ mod tests {
         assert!(rows.iter().any(|row| row.uuid == kept_id && row.encoded_cwd == encoded), "{rows:?}");
         assert_eq!(std::fs::read_to_string(&outside_note).unwrap(), "keep");
         assert!(!session.join(&removed_id).exists());
+        assert_eq!(std::fs::read_to_string(session.join(&active_id).join("live.txt")).unwrap(), "live");
+    }
+
+    #[tokio::test]
+    async fn purge_skips_an_active_session_directory() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let encoded = crate::runtime::grok::session_files::encoded_cwd(&writer).unwrap();
+        let session = session_dir(&fix.user_home, &writer);
+        let removed_id = uuid::Uuid::new_v4().to_string();
+        let active_id = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(session.join(&removed_id)).unwrap();
+        std::fs::write(session.join(&removed_id).join("note.txt"), "gone").unwrap();
+        std::fs::create_dir_all(session.join(&active_id)).unwrap();
+        std::fs::write(session.join(&active_id).join("live.txt"), "live").unwrap();
+        crate::runtime::grok::session_files::test_mark_active(&active_id);
+        struct ReleaseActive(String);
+        impl Drop for ReleaseActive {
+            fn drop(&mut self) {
+                crate::runtime::grok::session_files::test_unmark_active(&self.0);
+            }
+        }
+        let _release = ReleaseActive(active_id.clone());
+        {
+            let store = crate::native_sessions::store::NativeSessionStore::open(&fix.home).unwrap();
+            store.record_grok_spawn(&removed_id, &encoded).unwrap();
+            store.record_grok_spawn(&active_id, &encoded).unwrap();
+        }
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let scan_id = scan["scan_id"].as_str().unwrap();
+        {
+            let cache = tickets().lock().unwrap();
+            let ticket = cache.get(scan_id).expect("scan ticket");
+            let target = ticket.scan.targets.iter().find(|target| target.name == encoded).expect("writer target");
+            assert!(target.manifest.iter().all(|line| !line.contains(active_id.as_str())), "{:?}", target.manifest);
+            assert!(target.manifest.iter().any(|line| line.contains(removed_id.as_str())), "{:?}", target.manifest);
+        }
+        let purged = payload(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(scan_id)).await);
+        assert_eq!(purged["complete"], true);
+        assert!(!session.join(&removed_id).exists());
+        assert_eq!(std::fs::read_to_string(session.join(&active_id).join("live.txt")).unwrap(), "live");
+        let rows = crate::native_sessions::store::NativeSessionStore::open(&fix.home).unwrap()
+            .grok_spawned_sessions().unwrap();
+        assert!(rows.iter().all(|row| row.uuid != removed_id), "{rows:?}");
+        assert!(rows.iter().any(|row| row.uuid == active_id && row.encoded_cwd == encoded), "{rows:?}");
     }
 
     fn link_other_root(link: &std::path::Path, target: &std::path::Path) {

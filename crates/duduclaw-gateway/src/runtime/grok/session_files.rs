@@ -13,6 +13,15 @@ fn active() -> &'static Mutex<HashSet<String>> {
     ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// A poisoned registry counts as active so purge will not delete a session
+/// that might still be running.
+pub(crate) fn is_active(id: &str) -> bool {
+    match active().lock() {
+        Ok(running) => running.contains(id),
+        Err(_) => true,
+    }
+}
+
 /// Grok 1.0.106's RFC 3986 URL-encoded cwd component. Long paths use an
 /// undocumented slug/hash scheme; refuse before spawning rather than guess a
 /// deletion target. P0/P10 must verify that scheme before enabling those paths.
