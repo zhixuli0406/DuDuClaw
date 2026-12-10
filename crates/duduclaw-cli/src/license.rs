@@ -26,7 +26,7 @@ use clap::Subcommand;
 
 use duduclaw_core::error::{DuDuClawError, Result};
 use duduclaw_license::{
-    EMBEDDED_FEATURES_TOML, FeatureGate, FingerprintCandidate, FingerprintStrength, License, LicenseError, LicenseTier,
+    CandidateSource, EMBEDDED_FEATURES_TOML, FeatureGate, FingerprintCandidate, FingerprintStrength, License, LicenseError, LicenseTier,
     fingerprint_candidates, fingerprint_is_hostname_only, generate_fingerprint, load_default,
     save_default, storage,
 };
@@ -388,7 +388,59 @@ fn classify_binding(license_fp: &str, candidates: &[FingerprintCandidate]) -> Bi
 }
 
 const REBIND_PENDING_MESSAGE: &str = "需要帳號持有人到控制台核准換綁；原授權未變更。";
-const BINDING_UPDATED_MESSAGE: &str = "✓ 授權已轉為新式機器識別，之後變更電腦名稱不影響綁定。";
+const NFR_PENDING_MESSAGE: &str = "NFR 測試授權的換綁需原廠核准，申請已送出";
+const MIGRATED_MESSAGE: &str = "已改用新式機器識別";
+const ACTIVE_REBIND_PENDING_MESSAGE: &str =
+    "已向原廠申請改用新式識別，等待帳號持有人在授權平台核准；授權目前正常。";
+const REBIND_CLOSED_MESSAGE: &str = "換綁申請已被拒絕或過期，請聯絡經銷商。授權目前正常。";
+const REBIND_RATE_LIMITED_MESSAGE: &str = "換綁申請暫時達到次數上限，授權目前正常，稍後會再試。";
+const NFR_REISSUE_MESSAGE: &str = "NFR 測試授權需要原廠重新發放，請聯絡原廠。授權目前正常。";
+const REBIND_UNRESOLVED_MESSAGE: &str = "換綁狀態不一致，請聯絡經銷商。授權目前正常。";
+
+/// Pending rebind copy. NFR stays on the manufacturer path; other licenses
+/// still wait for the account holder. Unsigned warnings never choose this.
+fn pending_binding_message(nfr: bool) -> &'static str {
+    if nfr { NFR_PENDING_MESSAGE } else { REBIND_PENDING_MESSAGE }
+}
+
+/// Map unsigned `warnings` to fixed sentences. Unknown or conflicting codes
+/// never echo the response text.
+fn binding_warning_message(nfr: bool, warnings: Option<&serde_json::Value>) -> Option<&'static str> {
+    let warnings = warnings?.as_array()?;
+    let mut selected = None;
+    for warning in warnings {
+        let Some(code) = warning.as_str() else { continue };
+        let message = match code {
+            "rebind_pending" if nfr => NFR_PENDING_MESSAGE,
+            "rebind_pending" => ACTIVE_REBIND_PENDING_MESSAGE,
+            "rebind_rejected" | "rebind_expired" | "rebind_closed" => REBIND_CLOSED_MESSAGE,
+            "rebind_rate_limited" => REBIND_RATE_LIMITED_MESSAGE,
+            "nfr_reissue_required" => NFR_REISSUE_MESSAGE,
+            _ => continue,
+        };
+        if selected.is_some_and(|previous| previous != message) {
+            return Some(REBIND_UNRESOLVED_MESSAGE);
+        }
+        selected = Some(message);
+    }
+    selected
+}
+
+/// Successful same-hardware migration, or the warning sentence when an active
+/// response kept the previous binding. A proof-less adoption is a normal rebind.
+fn print_active_binding_notice(nfr: bool, installed_fp: &str, proposed: &str, updated_fp: &str,
+    proof_sent: bool, warnings: Option<&serde_json::Value>) {
+    if installed_fp == proposed { return; }
+    if updated_fp == proposed && proof_sent {
+        println!("{MIGRATED_MESSAGE}");
+        return;
+    }
+    if updated_fp != proposed {
+        if let Some(message) = binding_warning_message(nfr, warnings) {
+            println!("{message}");
+        }
+    }
+}
 
 fn binding_proof_for(license_path: &std::path::Path, installed: &str, proposed: &str)
     -> Option<duduclaw_license::MigrationProof> {
@@ -585,7 +637,7 @@ async fn cmd_rebind() -> Result<()> {
     let envelope = control_json(resp, "rebind").await?;
     if response_pending(status, &envelope) {
         validate_status_response(&envelope, "pending", &installed, &new_fp, &nonce)?;
-        println!("{REBIND_PENDING_MESSAGE}");
+        println!("{}", pending_binding_message(installed.nfr));
         return Ok(());
     }
     if envelope.get("status").and_then(|v| v.as_str()) == Some("revoked") {
@@ -596,7 +648,7 @@ async fn cmd_rebind() -> Result<()> {
     let license = install_license_from_envelope(&envelope, &installed, &new_fp, &nonce, &path, &snapshot)?;
 
     if binding_proof.is_some() && license.machine_fingerprint == new_fp {
-        println!("{BINDING_UPDATED_MESSAGE}");
+        println!("{MIGRATED_MESSAGE}");
     } else {
         println!("✓ License rebound to this machine");
     }
@@ -890,6 +942,7 @@ fn print_status(license: &License, warning: Option<&str>) -> Result<()> {
         );
         println!("Fingerprint binding: {}", binding_label(&binding));
     }
+    println!("{}", binding_format_line(&license.machine_fingerprint, &candidates));
 
     warn_if_hostname_only(Some(&license.machine_fingerprint));
 
@@ -1016,7 +1069,7 @@ async fn cmd_refresh() -> Result<()> {
 
     if response_pending(status, &envelope) {
         validate_status_response(&envelope, "pending", &license, &proposed_fingerprint, &nonce)?;
-        println!("{REBIND_PENDING_MESSAGE}");
+        println!("{}", pending_binding_message(license.nfr));
         return Ok(());
     }
     match envelope.get("status").and_then(|v| v.as_str()) {
@@ -1035,9 +1088,9 @@ async fn cmd_refresh() -> Result<()> {
             save_response_if_current(&path, &snapshot, &new_license)?;
 
             println!("✓ License refreshed");
-            if binding_proof.is_some() && new_license.machine_fingerprint == proposed_fingerprint {
-                println!("{BINDING_UPDATED_MESSAGE}");
-            }
+            print_active_binding_notice(new_license.nfr, &license.machine_fingerprint,
+                &proposed_fingerprint, &new_license.machine_fingerprint, binding_proof.is_some(),
+                envelope.get("warnings"));
             println!("  Tier:           {}", new_license.tier);
             println!("  Days remaining: {}", new_license.days_until_expiry());
             println!("  Saved to:       {}", path.display());
@@ -1047,18 +1100,6 @@ async fn cmd_refresh() -> Result<()> {
                 println!("  Relay key:      {sas} ({})", relay_key_line(&new_license, local_pubkey.as_deref()));
             }
             println!("{LIVE_APPLY_NOTE}");
-
-            if let Some(warnings) = envelope.get("warnings").and_then(|v| v.as_array()) {
-                if !warnings.is_empty() {
-                    println!();
-                    println!("Warnings from control-plane:");
-                    for w in warnings {
-                        if let Some(s) = w.as_str() {
-                            println!("  - {s}");
-                        }
-                    }
-                }
-            }
             Ok(())
         }
         Some("revoked") => {
@@ -1186,16 +1227,91 @@ async fn cmd_fingerprint(all: bool) -> Result<()> {
     // Line 1 is ALWAYS the preferred Hardware or Instance fingerprint — this is the value a customer
     // reports and a new license is issued against. `--all` appends the
     // historical values for diagnosis. Weak candidates never activate a paid tier.
-    let mut candidates = fingerprint_candidates();
-    if !all { candidates.truncate(1); }
-    for fp in &candidates {
-        println!("{}", fp.fingerprint());
+    let candidates = fingerprint_candidates();
+    let installed = if all { load_default().ok().map(|license| license.machine_fingerprint) } else { None };
+    for line in fingerprint_stdout_lines(&candidates, all) {
+        println!("{line}");
+    }
+    for line in fingerprint_stderr_lines(&candidates, all, installed.as_deref()) {
+        eprintln!("{line}");
     }
     if all && candidates.len() == 1 {
         eprintln!("(no legacy fingerprints — this machine accepts only the value above)");
     }
     warn_if_hostname_only(None);
     Ok(())
+}
+
+/// Stdout of `license fingerprint`. Line 1 is always the preferred value.
+fn fingerprint_stdout_lines(candidates: &[FingerprintCandidate], all: bool) -> Vec<String> {
+    let shown = if all { candidates.len() } else { candidates.len().min(1) };
+    candidates.iter().take(shown).map(|candidate| candidate.fingerprint().to_string()).collect()
+}
+
+/// Stderr annotations for `--all`. The fingerprint itself stays on stdout.
+fn fingerprint_stderr_lines(candidates: &[FingerprintCandidate], all: bool, installed: Option<&str>) -> Vec<String> {
+    if !all { return Vec::new(); }
+    candidates.iter().enumerate()
+        .map(|(index, candidate)| fingerprint_annotation(index + 1, candidate, installed))
+        .collect()
+}
+
+fn fingerprint_annotation(index: usize, candidate: &FingerprintCandidate, installed: Option<&str>) -> String {
+    let format = match candidate.source() {
+        CandidateSource::StableUuid => "新式 macos-uuid-v2",
+        CandidateSource::LegacyUuid | CandidateSource::LegacyMac | CandidateSource::LegacyAbsent => "舊式 32 碼",
+    };
+    let strength = match candidate.strength() {
+        FingerprintStrength::Hardware => "硬體",
+        FingerprintStrength::Instance => "實例",
+        FingerprintStrength::Weak => "Weak",
+    };
+    let source = match candidate.source() {
+        CandidateSource::StableUuid => "IOPlatformUUID",
+        CandidateSource::LegacyUuid => "主機名稱＋UUID",
+        CandidateSource::LegacyMac => "主機名稱＋網卡",
+        CandidateSource::LegacyAbsent => "主機名稱＋占位 MAC",
+    };
+    let marker = if installed.is_some_and(|fp| fp == candidate.fingerprint()) {
+        " ← 目前授權綁定"
+    } else {
+        ""
+    };
+    format!("[{index}] {format}｜{strength}｜{source}{marker}")
+}
+
+fn is_legacy_fingerprint_hash(value: &str) -> bool {
+    let mut count = 0usize;
+    for byte in value.bytes() {
+        if !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte) {
+            return false;
+        }
+        count += 1;
+        if count > 32 { return false; }
+    }
+    count == 32
+}
+
+fn is_stable_uuid_fingerprint(value: &str) -> bool {
+    value.strip_prefix("macos-uuid-v2:").is_some_and(is_legacy_fingerprint_hash)
+}
+
+fn binding_format_label(fingerprint: &str, matched: Option<(CandidateSource, FingerprintStrength)>) -> &'static str {
+    if is_stable_uuid_fingerprint(fingerprint) || matched.is_some_and(|(source, _)| source == CandidateSource::StableUuid) {
+        return "新式";
+    }
+    if fingerprint.is_empty() { return "未綁定"; }
+    if !is_legacy_fingerprint_hash(fingerprint) { return "其他"; }
+    match matched {
+        Some((CandidateSource::LegacyUuid, FingerprintStrength::Hardware)) => "舊式（下次同步自動轉換）",
+        _ => "舊式（需核准）",
+    }
+}
+
+fn binding_format_line(fingerprint: &str, candidates: &[FingerprintCandidate]) -> String {
+    let matched = candidates.iter().find(|candidate| candidate.fingerprint() == fingerprint)
+        .map(|candidate| (candidate.source(), candidate.strength()));
+    format!("識別格式：{}", binding_format_label(fingerprint, matched))
 }
 
 // ── installation-key ──────────────────────────────────────────
@@ -1482,6 +1598,86 @@ mod tests {
         let all = fingerprint_candidates();
         assert!(!all.is_empty());
         assert_eq!(all[0].fingerprint(), generate_fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_all_stdout_unchanged_and_stderr_annotated() {
+        let stable = "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9";
+        let legacy_uuid = "1d2798d12f7ef3e34e2fd7d73d31aac9";
+        let legacy_mac = "96e559c236ada6a56e9f5f1aeae374ec";
+        let absent = "8f3e00d5f71d4294ccf4863eb26778dc";
+        let candidates = vec![
+            FingerprintCandidate::for_test_observed(stable, FingerprintStrength::Hardware, CandidateSource::StableUuid),
+            FingerprintCandidate::for_test_observed(legacy_uuid, FingerprintStrength::Hardware, CandidateSource::LegacyUuid),
+            FingerprintCandidate::for_test_observed(legacy_mac, FingerprintStrength::Instance, CandidateSource::LegacyMac),
+            FingerprintCandidate::for_test_observed(absent, FingerprintStrength::Weak, CandidateSource::LegacyAbsent),
+        ];
+        let stdout = fingerprint_stdout_lines(&candidates, true);
+        assert_eq!(stdout, vec![stable.to_string(), legacy_uuid.to_string(), legacy_mac.to_string(), absent.to_string()]);
+        assert_eq!(fingerprint_stdout_lines(&candidates, false), vec![stable.to_string()]);
+        assert!(fingerprint_stderr_lines(&candidates, false, Some(legacy_uuid)).is_empty());
+        let stderr = fingerprint_stderr_lines(&candidates, true, Some(legacy_uuid));
+        assert_eq!(stderr, vec![
+            "[1] 新式 macos-uuid-v2｜硬體｜IOPlatformUUID".to_string(),
+            "[2] 舊式 32 碼｜硬體｜主機名稱＋UUID ← 目前授權綁定".to_string(),
+            "[3] 舊式 32 碼｜實例｜主機名稱＋網卡".to_string(),
+            "[4] 舊式 32 碼｜Weak｜主機名稱＋占位 MAC".to_string(),
+        ]);
+        for (line, candidate) in stdout.iter().zip(&candidates) {
+            assert_eq!(line, candidate.fingerprint());
+            assert!(!line.contains('｜'));
+            assert!(!line.contains("←"));
+        }
+        let hostname = "會議室-Mac.local";
+        let uuid = "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C";
+        for line in &stderr {
+            assert!(!line.contains(hostname));
+            assert!(!line.contains(uuid));
+            assert!(!line.contains(stable));
+            assert!(!line.contains(legacy_uuid));
+        }
+    }
+
+    #[test]
+    fn status_reports_binding_format() {
+        let current = "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9";
+        let legacy = "1d2798d12f7ef3e34e2fd7d73d31aac9";
+        let mac = "96e559c236ada6a56e9f5f1aeae374ec";
+        let candidates = vec![
+            FingerprintCandidate::for_test_observed(current, FingerprintStrength::Hardware, CandidateSource::StableUuid),
+            FingerprintCandidate::for_test_observed(legacy, FingerprintStrength::Hardware, CandidateSource::LegacyUuid),
+            FingerprintCandidate::for_test_observed(mac, FingerprintStrength::Hardware, CandidateSource::LegacyMac),
+            FingerprintCandidate::for_test_observed("8f3e00d5f71d4294ccf4863eb26778dc", FingerprintStrength::Weak, CandidateSource::LegacyAbsent),
+        ];
+        assert_eq!(binding_format_line(current, &candidates), "識別格式：新式");
+        assert_eq!(binding_format_line(legacy, &candidates), "識別格式：舊式（下次同步自動轉換）");
+        assert_eq!(binding_format_line(mac, &candidates), "識別格式：舊式（需核准）");
+        assert_eq!(binding_format_line("8f3e00d5f71d4294ccf4863eb26778dc", &candidates), "識別格式：舊式（需核准）");
+        assert_eq!(binding_format_line("1d2798d12f7ef3e34e2fd7d73d31aac9", &[]), "識別格式：舊式（需核准）");
+        assert_eq!(binding_format_line(current, &[]), "識別格式：新式");
+        assert_eq!(binding_format_line("", &candidates), "識別格式：未綁定");
+        assert_eq!(binding_format_line("not-a-fingerprint", &candidates), "識別格式：其他");
+        assert_eq!(binding_format_line("1D2798D12F7EF3E34E2FD7D73D31AAC9", &candidates), "識別格式：其他");
+    }
+
+    #[test]
+    fn nfr_pending_message() {
+        assert_eq!(pending_binding_message(true), "NFR 測試授權的換綁需原廠核准，申請已送出");
+        assert_eq!(pending_binding_message(false), REBIND_PENDING_MESSAGE);
+        let pending = serde_json::json!(["rebind_pending"]);
+        assert_eq!(binding_warning_message(true, Some(&pending)).unwrap(),
+            "NFR 測試授權的換綁需原廠核准，申請已送出");
+        assert_eq!(binding_warning_message(false, Some(&pending)).unwrap(), ACTIVE_REBIND_PENDING_MESSAGE);
+        assert_eq!(binding_warning_message(true, Some(&serde_json::json!(["nfr_reissue_required"]))).unwrap(),
+            NFR_REISSUE_MESSAGE);
+        assert_eq!(binding_warning_message(false, Some(&serde_json::json!(["rebind_rejected", "rebind_expired"]))).unwrap(),
+            REBIND_CLOSED_MESSAGE);
+        assert_eq!(binding_warning_message(false, Some(&serde_json::json!(["rebind_pending", "rebind_closed"]))).unwrap(),
+            REBIND_UNRESOLVED_MESSAGE);
+        let secret = "installed-fingerprint-secret";
+        assert_eq!(binding_warning_message(true, Some(&serde_json::json!([secret]))), None);
+        assert!(!NFR_PENDING_MESSAGE.contains(secret));
+        assert_eq!(MIGRATED_MESSAGE, "已改用新式機器識別");
     }
 
     #[test]
