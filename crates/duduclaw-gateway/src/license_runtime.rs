@@ -1106,7 +1106,21 @@ impl LicenseRuntime {
 
     /// Snapshot of the current license, if any. Returned by reference
     /// for read-only inspection (dashboard `license.status` RPC, etc.).
+    ///
+    /// Does not read `config.toml` or the migration proof. Admin surfaces
+    /// that show `binding_migration` use [`Self::snapshot_for_admin`].
     pub async fn snapshot(&self) -> LicenseSnapshot {
+        self.snapshot_inner(false).await
+    }
+
+    /// [`Self::snapshot`] plus the admin-only binding-migration label.
+    /// That label parses `config.toml` and, for a legacy hash, the
+    /// migration proof, so non-admin callers never pay for it.
+    pub(crate) async fn snapshot_for_admin(&self) -> LicenseSnapshot {
+        self.snapshot_inner(true).await
+    }
+
+    async fn snapshot_inner(&self, include_binding_migration: bool) -> LicenseSnapshot {
         let (mut snapshot, migrated, view) = {
             let inner = self.state.read().await;
             let tier = self.live_tier(inner.license.as_ref());
@@ -1128,7 +1142,9 @@ impl LicenseRuntime {
         if let Some(view) = view {
             let since = (Utc::now() - view.last_phone_home).num_days();
             snapshot.binding_format = Some(binding_format_of(&view.fingerprint));
-            snapshot.binding_migration = binding_migration_label(migrated, &view.fingerprint, &self.home_dir);
+            if include_binding_migration {
+                snapshot.binding_migration = binding_migration_label(migrated, &view.fingerprint, &self.home_dir);
+            }
             snapshot.phone_home_overdue = Some(phone_home_overdue(
                 self.gate.phone_home_interval_days(view.tier), since,
             ));
@@ -1236,7 +1252,7 @@ impl LicenseRuntime {
         }
         crate::distributor_notice::runtime::spawn_fetch_now(self.clone());
         crate::distributor_brand::runtime::spawn_fetch_now(self.clone());
-        Ok(self.snapshot().await)
+        Ok(self.snapshot_for_admin().await)
     }
 
     fn schedule_notice(&self) {
@@ -2492,6 +2508,8 @@ impl LicenseRuntime {
         if contents.snapshot() != request.disk { return Err(PhoneHomeError::StaleResponse); }
         inner.rebind_state = state;
         if request.recovery && request.proposed_fingerprint != request.machine_fingerprint {
+            // First 8 characters. For `macos-uuid-v2:` that is the format tag
+            // `macos-uu`, so the notice dedupe key is once per subscription.
             let prefix = duduclaw_core::plain_line(&request.proposed_fingerprint, 8);
             inner.notice_proposal_prefix = if prefix.is_empty() { None } else { Some(prefix) };
         } else {
@@ -3482,7 +3500,10 @@ pub(crate) mod tests {
             sync: Arc::default(),
             store_ops: STORE_OPS.clone(),
         };
-        let snap = runtime.snapshot().await;
+        let plain = runtime.snapshot().await;
+        assert_eq!(plain.binding_format, Some("legacy_hash"));
+        assert_eq!(plain.binding_migration, None, "migration proof is admin-only work");
+        let snap = runtime.snapshot_for_admin().await;
         assert_eq!(snap.binding_format, Some("legacy_hash"));
         assert_eq!(snap.binding_migration, Some("needs_approval"));
         assert_eq!(snap.rebind_state, Some(RebindState::Pending));
@@ -4499,8 +4520,9 @@ pub(crate) mod tests {
             sign_license(&mut license, &kp);
             let body = active_response(&kp, &license, &request, json!(["rebind_pending"]));
             runtime.handle_phone_home_response(&request, "nonce", &body).await.unwrap();
-            let snapshot = runtime.snapshot().await;
+            let snapshot = runtime.snapshot_for_admin().await;
             assert_eq!(snapshot.binding_migration, Some("migrated"));
+            assert_eq!(runtime.snapshot().await.binding_migration, None);
             assert_eq!(snapshot.rebind_state, None);
             assert_eq!(snapshot.for_admin(false).binding_migration, None);
         }).await;

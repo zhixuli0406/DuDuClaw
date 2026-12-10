@@ -2,10 +2,18 @@
 //!
 //! Bodies never include a fingerprint, subscription id, UUID or hostname.
 //! Dedupe state is `<home>/license_notice_state.json`: only the process that
-//! holds `gateway.lock` writes it, under `with_file_lock`, via a unique temp
+//! holds `gateway.lock` writes it, on a blocking thread under
+//! `with_file_lock_timeout` (about 2 seconds). A timeout skips this reminder
+//! and does not record the dedupe key. The write itself uses a unique temp
 //! file, fsync and rename. Subscription ids are stored as the first 16 hex
-//! characters of SHA-256. An unreadable or malformed file is treated as empty
-//! so a notice is repeated rather than dropped.
+//! characters of SHA-256. An unreadable, non-regular or oversized file is
+//! treated as empty so a notice is repeated rather than dropped.
+//!
+//! The sidecar `<path>.lock` is opened by `with_file_lock_timeout`. That
+//! helper follows symlinks (`OpenOptions::open` has no no-follow flag), so a
+//! symlink planted at the lock path is followed. The state file is not:
+//! `read_state` uses `symlink_metadata` and refuses anything that is not a
+//! regular file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -14,11 +22,13 @@ use crate::license_runtime::{RebindState, recoverable_warning};
 
 const STATE_FILE: &str = "license_notice_state.json";
 const MAX_STATE_BYTES: u64 = 64 * 1024;
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const NO_BUTTON_HINT: &str = "這則通知不需要按鈕操作；請打開儀表板的授權頁查看。";
 
 /// What the license runtime observed. `proposed_fingerprint` is set only for
 /// a recovery rebind request; the notice stores at most its first 8 characters
 /// and never puts them in the body.
+#[derive(Clone, Copy)]
 pub(crate) struct NoticeInput<'a> {
     pub subscription_id: &'a str,
     pub warning: Option<&'static str>,
@@ -46,33 +56,67 @@ struct SubNotice {
 /// Record new notices and push them to linked admins.
 ///
 /// Returns the bodies handed to `notify_push` this call (empty when the
-/// gateway lock is not held, the subscription id is empty, or every event
-/// was already recorded). Quiet hours are applied by `notify_push` from
+/// gateway lock is not held, the subscription id is empty, no admin has a
+/// verified channel, the state lock times out, or every event was already
+/// recorded). Quiet hours are applied by `notify_push` from
 /// `DecisionSource::LicenseNotice`'s confirm level.
 pub(crate) async fn observe(home: &Path, input: NoticeInput<'_>) -> Vec<String> {
     if !duduclaw_core::gateway_instance::held(home) || input.subscription_id.is_empty() {
         return Vec::new();
     }
+    // Recording before a verified admin channel exists would burn the dedupe
+    // key and the reminder would never be sent. Dashboard-only until then.
+    let targets = crate::macos_folder_access::admin_links(home);
+    if targets.is_empty() {
+        tracing::info!("license notice: no admin with a verified channel; reminder not recorded");
+        return Vec::new();
+    }
     let hash = subscription_hash(input.subscription_id);
     let downgrade = input.warning.is_some_and(recoverable_warning);
+    let grace_days_remaining = input.grace_days_remaining;
     let events = classify(&input);
     let path = home.join(STATE_FILE);
-    let bodies = match duduclaw_core::with_file_lock(&path, || {
-        record(&path, &hash, &events, downgrade)
-    }) {
-        Ok(bodies) => bodies,
-        Err(err) => {
-            tracing::warn!(
-                kind = %err.kind(),
-                "license notice state could not be updated"
-            );
+    let bodies = match tokio::task::spawn_blocking(move || {
+        record_under_lock(&path, &hash, &events, downgrade, grace_days_remaining)
+    })
+    .await
+    {
+        Ok(Ok(bodies)) => bodies,
+        Ok(Err(err)) => {
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                tracing::warn!(
+                    kind = %err.kind(),
+                    "license notice lock timed out; skipping this reminder"
+                );
+            } else {
+                tracing::warn!(
+                    kind = %err.kind(),
+                    "license notice state could not be updated"
+                );
+            }
+            return Vec::new();
+        }
+        Err(_) => {
+            tracing::warn!("license notice state update task failed; skipping this reminder");
             return Vec::new();
         }
     };
     if !bodies.is_empty() {
-        push_admins(home, &bodies).await;
+        push_admins(home, &bodies, &targets).await;
     }
     bodies
+}
+
+fn record_under_lock(
+    path: &Path,
+    hash: &str,
+    events: &[(String, String)],
+    downgrade: bool,
+    grace_days_remaining: Option<i64>,
+) -> std::io::Result<Vec<String>> {
+    duduclaw_core::with_file_lock_timeout(path, LOCK_WAIT, || {
+        record(path, hash, events, downgrade, grace_days_remaining)
+    })
 }
 
 fn classify(input: &NoticeInput<'_>) -> Vec<(String, String)> {
@@ -81,6 +125,11 @@ fn classify(input: &NoticeInput<'_>) -> Vec<(String, String)> {
         events.push((input.warning.unwrap_or("").to_string(), compose(detail)));
     }
     if let Some(proposed) = input.proposed_fingerprint {
+        // The prefix is the first 8 characters of the proposed fingerprint.
+        // Current strong fingerprints all start with the format tag
+        // `macos-uuid-v2:`, so those 8 characters are `macos-uu`. The dedupe
+        // key is then effectively once per subscription, not once per
+        // proposed machine. A legacy hash still varies in those 8 hex digits.
         let prefix = duduclaw_core::plain_line(proposed, 8);
         if !prefix.is_empty() {
             events.push((
@@ -97,9 +146,12 @@ fn classify(input: &NoticeInput<'_>) -> Vec<(String, String)> {
         };
         events.push((key.to_string(), compose(detail)));
     }
-    // A downgrade already says the commercial license is gone. The grace
-    // countdown is only for a license that is still entitled.
-    if input.warning.is_none_or(|reason| !recoverable_warning(reason)) {
+    // A downgrade already says the commercial license is gone. Calendar
+    // expiry (`expired`) is not the offline-grace countdown, so it must not
+    // carry the grace text either. The countdown is only for a license that
+    // is still entitled. Day 0 is still entitled; the downgrade is a later
+    // observation. `grace:1` covers that day and the day before it.
+    if grace_notice_allowed(input.warning) {
         if let Some(days) = input.grace_days_remaining {
             if (2..=7).contains(&days) {
                 events.push((
@@ -108,15 +160,25 @@ fn classify(input: &NoticeInput<'_>) -> Vec<(String, String)> {
                         "授權離線寬限剩 {days} 天，之後會降為免費版。請檢查網路或聯絡經銷商。"
                     )),
                 ));
-            } else if days == 1 {
+            } else if (0..=1).contains(&days) {
                 events.push((
                     "grace:1".to_string(),
-                    compose("授權離線寬限剩 1 天，之後會降為免費版。請檢查網路或聯絡經銷商。"),
+                    compose(&format!(
+                        "授權離線寬限剩 {days} 天，之後會降為免費版。請檢查網路或聯絡經銷商。"
+                    )),
                 ));
             }
         }
     }
     events
+}
+
+fn grace_notice_allowed(warning: Option<&'static str>) -> bool {
+    match warning {
+        Some("expired") => false,
+        Some(reason) if recoverable_warning(reason) => false,
+        _ => true,
+    }
 }
 
 fn downgrade_detail(reason: &str) -> Option<&'static str> {
@@ -158,9 +220,10 @@ fn record(
     hash: &str,
     events: &[(String, String)],
     downgrade: bool,
+    grace_days_remaining: Option<i64>,
 ) -> std::io::Result<Vec<String>> {
     let mut state = read_state(path);
-    let bodies = plan(&mut state, hash, events, downgrade);
+    let bodies = plan(&mut state, hash, events, downgrade, grace_days_remaining);
     let bytes = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
     write_atomic(path, &bytes)?;
     Ok(bodies)
@@ -171,6 +234,7 @@ fn plan(
     hash: &str,
     events: &[(String, String)],
     downgrade: bool,
+    grace_days_remaining: Option<i64>,
 ) -> Vec<String> {
     let empty = {
         let entry = state.subs.entry(hash.to_string()).or_default();
@@ -182,6 +246,13 @@ fn plan(
         }
         if downgrade {
             entry.down = true;
+        }
+        // Resyncing into a full grace window (or losing the grace plan)
+        // must forget grace:* . Otherwise a later outage never notifies,
+        // because those keys were only cleared after a downgrade recovery.
+        if grace_days_remaining.is_none_or(|days| days > 7) {
+            entry.keys.remove("grace:7");
+            entry.keys.remove("grace:1");
         }
         let mut bodies = Vec::new();
         for (key, body) in events {
@@ -202,14 +273,8 @@ fn plan(
 }
 
 fn read_state(path: &Path) -> NoticeFile {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > MAX_STATE_BYTES {
-            tracing::warn!("license notice state file is too large; treating it as empty");
-            return NoticeFile::default();
-        }
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return NoticeFile::default(),
         Err(err) => {
             tracing::warn!(
@@ -219,6 +284,34 @@ fn read_state(path: &Path) -> NoticeFile {
             return NoticeFile::default();
         }
     };
+    // `symlink_metadata` does not follow. A symlink, fifo or device is empty
+    // so a later read cannot block or grow without a bound.
+    if !meta.file_type().is_file() || meta.len() > MAX_STATE_BYTES {
+        tracing::warn!(
+            "license notice state file is not a regular file or is too large; treating it as empty"
+        );
+        return NoticeFile::default();
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return NoticeFile::default(),
+        Err(err) => {
+            tracing::warn!(
+                kind = %err.kind(),
+                "license notice state file is unreadable; treating it as empty"
+            );
+            return NoticeFile::default();
+        }
+    };
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if let Err(err) = file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes) {
+        tracing::warn!(
+            kind = %err.kind(),
+            "license notice state file is unreadable; treating it as empty"
+        );
+        return NoticeFile::default();
+    }
     if bytes.len() as u64 > MAX_STATE_BYTES {
         tracing::warn!("license notice state file is too large; treating it as empty");
         return NoticeFile::default();
@@ -286,15 +379,14 @@ fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn push_admins(home: &Path, bodies: &[String]) {
-    let targets = crate::macos_folder_access::admin_links(home);
+async fn push_admins(home: &Path, bodies: &[String], targets: &[(String, String)]) {
     let mut attempted = 0usize;
     let mut delivered = 0usize;
     for body in bodies {
         let id = uuid::Uuid::new_v4().to_string();
         let link = crate::deep_link::public_deep_link(
             home,
-            crate::deep_link::DeepLinkKind::System,
+            crate::deep_link::DeepLinkKind::License,
             "",
         );
         let card = crate::notify_push::NotifyCard {
@@ -308,7 +400,7 @@ async fn push_admins(home: &Path, bodies: &[String]) {
             home,
             &card,
             &crate::notify_push::NotifyDest::LinkedUsers {
-                targets: targets.clone(),
+                targets: targets.to_vec(),
             },
         )
         .await;
@@ -328,6 +420,26 @@ mod tests {
     fn locked_home() -> tempfile::TempDir {
         let home = tempfile::tempdir().expect("temp home");
         duduclaw_core::gateway_instance::acquire(home.path()).expect("gateway lock");
+        home
+    }
+
+    fn seed_verified_admin(home: &Path) {
+        let db = duduclaw_auth::UserDb::new(&home.join("users.db")).expect("users db");
+        let admin = db
+            .create_user(
+                "admin@example.test",
+                "Admin",
+                "password123",
+                duduclaw_auth::UserRole::Admin,
+            )
+            .expect("admin");
+        db.bind_channel_identity(&admin.id, "line", "U-admin", true)
+            .expect("verified channel");
+    }
+
+    fn locked_home_with_admin() -> tempfile::TempDir {
+        let home = locked_home_with_admin();
+        seed_verified_admin(home.path());
         home
     }
 
@@ -375,7 +487,7 @@ mod tests {
         assert!(missed.is_empty());
         assert!(!unlocked.path().join(STATE_FILE).exists());
 
-        let home = locked_home();
+        let home = locked_home_with_admin();
         let sub = "sub-events";
         let mismatch = once(
             home.path(),
@@ -456,6 +568,16 @@ mod tests {
                 .await
                 .is_empty()
         );
+        for days in [Some(0_i64), Some(1), Some(7)] {
+            let bodies = observe(
+                home.path(),
+                input(quiet, Some("expired"), None, None, days),
+            )
+            .await;
+            assert!(bodies.is_empty(), "expired must not push grace text for {days:?}");
+            assert!(!bodies.join("\n").contains("寬限"));
+            assert!(!bodies.join("\n").contains("降為免費版"));
+        }
         assert!(
             observe(home.path(), input(quiet, Some("invalid_signature"), None, None, None))
                 .await
@@ -475,9 +597,9 @@ mod tests {
 
     #[tokio::test]
     async fn grace_thresholds_7_and_1() {
-        let home = locked_home();
+        let home = locked_home_with_admin();
         let sub = "sub-grace";
-        for days in [8_i64, 9, 30, 0, -1] {
+        for days in [8_i64, 9, 30, -1] {
             assert!(
                 observe(home.path(), input(sub, None, None, None, Some(days)))
                     .await
@@ -505,8 +627,31 @@ mod tests {
             observe(home.path(), input(sub, None, None, None, Some(0)))
                 .await
                 .is_empty(),
-            "zero remaining is the downgrade event, not grace:1"
+            "day 0 shares the grace:1 key with day 1"
         );
+        let zero = once(home.path(), input("sub-grace-zero", None, None, None, Some(0))).await;
+        assert_eq!(zero.len(), 1);
+        assert!(zero[0].contains("剩 0 天"));
+        assert!(
+            observe(home.path(), input("sub-grace-zero", None, None, None, Some(1)))
+                .await
+                .is_empty(),
+            "day 1 stays inside the grace:1 key after day 0"
+        );
+        assert!(
+            observe(home.path(), input(sub, None, None, None, Some(30)))
+                .await
+                .is_empty()
+        );
+        let seven_again = observe(home.path(), input(sub, None, None, None, Some(7))).await;
+        assert_eq!(seven_again.len(), 1, "grace above 7 days clears grace:* so the next outage notifies");
+        assert!(
+            observe(home.path(), input("sub-grace-zero", None, None, None, None))
+                .await
+                .is_empty()
+        );
+        let zero_again = observe(home.path(), input("sub-grace-zero", None, None, None, Some(0))).await;
+        assert_eq!(zero_again.len(), 1, "grace_days_remaining None clears grace:1");
         let downgraded = once(
             home.path(),
             input(sub, Some("grace_period_expired"), None, None, Some(0)),
@@ -519,7 +664,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_state_file_treated_as_empty() {
-        let home = locked_home();
+        let home = locked_home_with_admin();
         let path = home.path().join(STATE_FILE);
         std::fs::write(&path, b"not-json").unwrap();
         let first = observe(
@@ -549,7 +694,7 @@ mod tests {
 
     #[tokio::test]
     async fn notice_text_has_no_fingerprint_or_subscription() {
-        let home = locked_home();
+        let home = locked_home_with_admin();
         let subscription = "sub-SECRET-9f3c1a7e-do-not-leak";
         let fingerprint = "deadbeefcafebabe0123456789abcdefEXTRA";
         let bodies = observe(
@@ -596,7 +741,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovered_license_clears_keys() {
-        let home = locked_home();
+        let home = locked_home_with_admin();
         let sub = "sub-recover";
         let first = observe(
             home.path(),
@@ -614,5 +759,72 @@ mod tests {
         )
         .await;
         assert_eq!(again.len(), 1, "the same downgrade notifies again after recovery");
+    }
+
+    #[tokio::test]
+    async fn missing_admin_channel_does_not_record_the_dedupe_key() {
+        let home = locked_home();
+        let missed = observe(
+            home.path(),
+            input("sub-no-admin", Some("machine_mismatch"), None, None, None),
+        )
+        .await;
+        assert!(missed.is_empty());
+        assert!(!home.path().join(STATE_FILE).exists());
+        seed_verified_admin(home.path());
+        let bodies = observe(
+            home.path(),
+            input("sub-no-admin", Some("machine_mismatch"), None, None, None),
+        )
+        .await;
+        assert_eq!(bodies.len(), 1, "the reminder is still available once an admin channel exists");
+    }
+
+    #[tokio::test]
+    async fn oversized_state_file_is_treated_as_empty() {
+        let home = locked_home_with_admin();
+        let path = home.path().join(STATE_FILE);
+        std::fs::write(&path, vec![b'x'; (MAX_STATE_BYTES + 1) as usize]).unwrap();
+        let bodies = observe(
+            home.path(),
+            input("sub-huge", Some("weak_binding"), None, None, None),
+        )
+        .await;
+        assert_eq!(bodies.len(), 1);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.len() as u64 <= MAX_STATE_BYTES);
+        serde_json::from_slice::<serde_json::Value>(&raw).expect("rewritten state is json");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_regular_state_file_is_treated_as_empty() {
+        let home = locked_home_with_admin();
+        let path = home.path().join(STATE_FILE);
+        let outside = home.path().join("outside.json");
+        std::fs::write(&outside, b"{\"subs\":{}}").unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        let bodies = observe(
+            home.path(),
+            input("sub-link", Some("machine_mismatch"), None, None, None),
+        )
+        .await;
+        assert_eq!(bodies.len(), 1, "a symlink must not suppress the notice");
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"{\"subs\":{}}");
+
+        let home = locked_home_with_admin();
+        let path = home.path().join(STATE_FILE);
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo");
+        let bodies = observe(
+            home.path(),
+            input("sub-fifo", Some("weak_binding"), None, None, None),
+        )
+        .await;
+        assert_eq!(bodies.len(), 1, "a fifo must not suppress or block the notice");
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file());
     }
 }
