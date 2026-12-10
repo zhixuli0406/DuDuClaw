@@ -7649,7 +7649,40 @@ export interface SelfCreatePreview {
   revision: number;
 }
 
+export type OwnerAskRange = '7d' | '30d';
+export interface OwnerAskStats {
+  agent_id: string;
+  asked: number;
+  answered: number;
+  option_answers: number;
+  picked_default: number;
+  timeout_default: number;
+  timeout_paused: number;
+  answer_rate: number | null;
+  default_pick_rate: number | null;
+  timeout_default_rate: number | null;
+  median_answer_ms: number | null;
+  median_answer_samples: number;
+}
+export interface OwnerAskStatsResponse {
+  enabled: boolean;
+  agents: OwnerAskStats[];
+}
+export type OwnerAskAnswer = { id: string } & (
+  | { picked_index: number; free_text?: never }
+  | { free_text: string; picked_index?: never }
+);
+
 export const api = {
+  ownerAsks: {
+    stats: (range: OwnerAskRange) =>
+      client.call('owner_asks.stats', { range }) as Promise<OwnerAskStatsResponse>,
+    answer: (params: OwnerAskAnswer) =>
+      client.call('owner_asks.answer', params) as Promise<{
+        id: string; session_id?: string; resumed?: boolean; accepted?: boolean;
+        resume_pending?: boolean; message_id?: string | null;
+      }>,
+  },
   confirmPolicy: {
     get: () => client.call('approvals.confirm_policy.get', {}) as Promise<ConfirmPolicySnapshot>,
     set: (params: { expected_hash: string; policy: ConfirmPolicy; acknowledge_risk?: boolean }) =>

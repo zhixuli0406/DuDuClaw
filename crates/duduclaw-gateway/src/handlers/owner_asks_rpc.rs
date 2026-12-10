@@ -12,7 +12,8 @@ impl MethodHandler {
 
     async fn owner_asks_inner(&self, method: &str, params: Value, ctx: &UserContext) -> Result<Value, String> {
         if ctx.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession || ctx.member_key_id.is_some()
-            || !matches!(method, "owner_asks.get" | "owner_asks.answer") { return Err(chat::REFUSED.into()); }
+            || !matches!(method, "owner_asks.get" | "owner_asks.answer" | "owner_asks.stats") { return Err(chat::REFUSED.into()); }
+        if method == "owner_asks.stats" { return self.owner_asks_stats(params, ctx).await; }
         let rc = self.reply_ctx.read().await.clone().ok_or(chat::REFUSED)?;
         let db = self.user_db.read().await.clone().ok_or(chat::REFUSED)?;
         let id = params.get("id").and_then(Value::as_str).ok_or(chat::REFUSED)?;
@@ -70,4 +71,29 @@ impl MethodHandler {
         cleanup?;
         result
     }
+
+    async fn owner_asks_stats(&self, params: Value, ctx: &UserContext) -> Result<Value, String> {
+        let days = match params.get("range").and_then(Value::as_str) {
+            Some("7d") => 7, Some("30d") => 30, _ => return Err(chat::REFUSED.into()),
+        };
+        let live = super::task_privacy::live_reader_context(&self.home_dir, ctx).map_err(|_| chat::REFUSED)?;
+        acl::require_role(&live, UserRole::Manager)?;
+        let hidden = self.personal_hidden_agents(&live).await.map_err(|_| chat::REFUSED)?;
+        let agents: Vec<String> = self.registry.read().await.list().iter()
+            .filter(|a| a.config.agent.status.is_listable(false))
+            .map(|a| &a.config.agent.name)
+            .filter(|id| !hidden.contains(*id) && live.has_agent_access(id, AccessLevel::Viewer))
+            .cloned().collect();
+        let home = self.home_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let enabled = crate::owner_ask::config::Config::load(&home, "").enabled;
+            if !enabled { return Ok(json!({"enabled":false,"agents":[]})); }
+            let stats = crate::owner_ask::store::Store::existing(&home)?.stats(&agents, days, Utc::now())?;
+            Ok(json!({"enabled":true,"agents":stats}))
+        }).await.map_err(|_| chat::REFUSED.to_string())?
+    }
 }
+
+#[cfg(test)]
+#[path = "owner_asks_rpc_tests.rs"]
+mod tests;

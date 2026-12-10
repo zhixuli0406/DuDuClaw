@@ -4,6 +4,7 @@ pub mod dispatch_barrier;
 pub(crate) mod config;
 pub(crate) mod state;
 pub(crate) mod store;
+pub(crate) mod stats;
 pub(crate) mod chat;
 mod backend;
 pub(crate) mod schedule;
