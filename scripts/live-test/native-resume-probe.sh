@@ -20,7 +20,8 @@
 #   session-id: found|missing a session id could be read back for resume
 #   turn2: ok|fail            second turn resumed that session
 #   cache: up|flat|unknown    cached input tokens on turn 2 vs turn 1
-#   missing-session: exact|different|fail
+#   missing-session: exact|different|fail            (codex)
+#   missing-session-plain / -streaming: same values  (grok, both output modes)
 #                             whether resuming a random id produces the exact
 #                             diagnostic the gateway accepts (same rules as
 #                             runtime/codex/native_resume.rs missing_session and
@@ -38,8 +39,16 @@ case "$mode" in
   run) [[ $# == 3 && ( "$cli" == codex || "$cli" == grok ) ]] || usage ;;
   *) usage ;;
 esac
+# Compare physical, case-folded paths (symlinks, "..", case-insensitive APFS).
+probe_base=$(basename -- "$probe_root")
+[[ "$probe_base" != . && "$probe_base" != .. ]] || usage
+probe_parent=$(cd -- "$(dirname -- "$probe_root")" 2>/dev/null && pwd -P) || { echo 'the probe directory parent must exist' >&2; exit 2; }
+probe_real=$(printf '%s/%s/' "$probe_parent" "$probe_base" | tr 'A-Z' 'a-z')
 for real in "$HOME/.duduclaw" "$HOME/.codex" "$HOME/.grok"; do
-  case "$probe_root/" in "$real"/*) echo "probe directory must not be under $real" >&2; exit 2 ;; esac
+  resolved=$real
+  if [[ -d "$real" ]]; then resolved=$(cd -- "$real" && pwd -P); fi
+  resolved=$(printf '%s/' "$resolved" | tr 'A-Z' 'a-z')
+  case "$probe_real" in "$resolved"*) echo "probe directory must not be under $real" >&2; exit 2 ;; esac
 done
 command -v uuidgen > /dev/null || { echo 'uuidgen is required' >&2; exit 2; }
 
@@ -65,12 +74,17 @@ fi
 [[ -f "$probe_root/.probe-root" ]] || { echo 'not a probe directory (run init first)' >&2; exit 2; }
 cd "$probe_root/work"
 run_isolated() {
+  # The GROK_* switches mirror the gateway (runtime/grok.rs COMPAT_CONTEXT_SOURCES_OFF, GROK_MEMORY).
   env -i PATH="$PATH" HOME="$probe_root/os-home" CODEX_HOME="$probe_root/os-home/.codex" \
-    GROK_HOME="$probe_root/os-home/.grok" DUDUCLAW_HOME="$probe_root/os-home/.duduclaw" "$@"
+    GROK_HOME="$probe_root/os-home/.grok" DUDUCLAW_HOME="$probe_root/os-home/.duduclaw" \
+    GROK_MEMORY=0 GROK_CLAUDE_RULES_ENABLED=false GROK_CLAUDE_SKILLS_ENABLED=false \
+    GROK_CLAUDE_AGENTS_ENABLED=false GROK_CURSOR_RULES_ENABLED=false \
+    GROK_CURSOR_SKILLS_ENABLED=false GROK_CURSOR_AGENTS_ENABLED=false "$@"
 }
 cached_tokens() { grep -Eo '"(cached_input_tokens|cache_read_input_tokens)" *: *[0-9]+' "$1" | grep -Eo '[0-9]+$' | tail -1; }
 out1="$probe_root/turn1.jsonl"; out2="$probe_root/turn2.jsonl"
 miss_out="$probe_root/missing.stdout"; miss_err="$probe_root/missing.stderr"
+results=()
 p1='Remember the word heron. Reply with only: ok'
 p2='Which word did I ask you to remember? Reply with one word.'
 bogus=$(uuidgen | tr 'A-Z' 'a-z')
@@ -100,6 +114,13 @@ grok_missing() {
   [[ "$text" == "Session $bogus not found" || "$text" == "No session found with ID $bogus" \
      || "$text" == "Session not found: $bogus" ]]
 }
+# exact: the gateway would recognise it; different: some other output;
+# fail: the CLI produced no diagnostic at all.
+verdict() {
+  if "$1" "$2"; then echo exact
+  elif [[ ! -s "$miss_err" && ! -s "$miss_out" ]]; then echo fail
+  else echo different; fi
+}
 
 if [[ "$cli" == codex ]]; then
   [[ -n "$codex_bin" ]] || { echo 'codex binary not found' >&2; exit 2; }
@@ -110,7 +131,7 @@ if [[ "$cli" == codex ]]; then
   if printf '%s' "$p2" | run_isolated "${codex_exec[@]}" resume "$sid" - > "$out2" 2>/dev/null; then echo 'turn2: ok'; else echo 'turn2: fail'; fi
   code=0
   printf '%s' "$p2" | run_isolated "${codex_exec[@]}" resume "$bogus" - > "$miss_out" 2> "$miss_err" || code=$?
-  if codex_missing "$code"; then result=exact; else result=different; fi
+  results+=("missing-session: $(verdict codex_missing "$code")")
 else
   [[ -n "$grok_bin" ]] || { echo 'grok binary not found' >&2; exit 2; }
   sid=$(uuidgen | tr 'A-Z' 'a-z')
@@ -118,10 +139,14 @@ else
   if run_isolated "$grok_bin" -s "$sid" "${grok_args[@]}" -p "$p1" > "$out1" 2>/dev/null; then echo 'turn1: ok'; else echo 'turn1: fail'; exit 1; fi
   echo 'session-id: found'
   if run_isolated "$grok_bin" -r "$sid" "${grok_args[@]}" -p "$p2" > "$out2" 2>/dev/null; then echo 'turn2: ok'; else echo 'turn2: fail'; fi
+  # The gateway checks whichever output mode it ran: plain, or streaming-json
+  # when answer streaming is on. Probe both, stdout and stderr captured.
   code=0
-  # The gateway's plain (non-streaming) invocation, stdout captured.
   run_isolated "$grok_bin" -r "$bogus" --no-memory --no-subagents -p "$p2" > "$miss_out" 2> "$miss_err" || code=$?
-  if grok_missing "$code"; then result=exact; else result=different; fi
+  results+=("missing-session-plain: $(verdict grok_missing "$code")")
+  code=0
+  run_isolated "$grok_bin" -r "$bogus" "${grok_args[@]}" -p "$p2" > "$miss_out" 2> "$miss_err" || code=$?
+  results+=("missing-session-streaming: $(verdict grok_missing "$code")")
 fi
 
 c1=$(cached_tokens "$out1" || true); c2=$(cached_tokens "$out2" || true)
@@ -130,6 +155,5 @@ if [[ -n "$c1" && -n "$c2" ]]; then
 else
   echo 'cache: unknown'
 fi
-if [[ "$result" == different && ! -s "$miss_err" && ! -s "$miss_out" ]]; then result=fail; fi
-echo "missing-session: $result"
+printf '%s\n' "${results[@]}"
 # Raw outputs stay private under the probe directory for manual inspection.
