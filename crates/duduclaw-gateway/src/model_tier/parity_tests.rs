@@ -444,7 +444,7 @@ fn model_tier_gate_parity() {
     // Pin sites without product-policy calls too. Removing/renaming a guarded
     // boundary requires updating this reviewed inventory rather than hiding it.
     for site in [
-        "entry_gate.rs::check_artifact_with_settings", "runtime_dispatch.rs::run_agent_prompt_inner",
+        "entry_gate.rs::check_artifact_with_settings", "runtime_dispatch.rs::run_agent_prompt_inner_accounted",
         "runtime_dispatch.rs::dispatch_utility_prompt", "failover.rs::execute_with_failover_detailed",
         "failover.rs::after_claude_failure", "failover.rs::run_fallback_chain", "failover/model.rs::tier_allows",
         "team_composer.rs::check_team_tiers", "team_composer.rs::run_member", "team_composer.rs::run_verifier",

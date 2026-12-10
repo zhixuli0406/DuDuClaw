@@ -202,7 +202,11 @@ mod tests {
                     assert_eq!(remote.counter, permit.epoch().map(|e| e.counter));
                     accept_answer(f.path(), "worker", model, remote).unwrap();
                 }
-                Err(error) => assert_eq!(remote.refusal, Some(error)),
+                Err(error) => {
+                    // The signed employee response uses the disclosure-safe wire form.
+                    let wire: TierRefusal = serde_json::from_value(serde_json::to_value(&error).unwrap()).unwrap();
+                    assert_eq!(remote.refusal, Some(wire));
+                }
             }
             assert_eq!(handle(State(state.clone()), peer, headers, body.into()).await.status(), StatusCode::UNAUTHORIZED);
         }

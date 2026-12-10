@@ -152,7 +152,7 @@ fn request_timeout(context: &RuntimeContext) -> std::time::Duration {
 async fn completion_request(base_url: &str, allow_private: bool, context: &RuntimeContext) -> Result<reqwest::RequestBuilder, String> {
     duduclaw_core::base_url_policy::guarded_request(base_url, allow_private,
         duduclaw_core::base_url_policy::Resource::ChatCompletions, request_timeout(context))
-        .await.map_err(str::to_owned)
+        .await.map(|request| request.timeout(request_timeout(context))).map_err(str::to_owned)
 }
 
 fn transport_error(phase: &str, error: reqwest::Error) -> String {
@@ -1326,9 +1326,9 @@ mod tests {
         context.home_dir = home.path().to_path_buf();
         let tier_permit = crate::model_tier::require(&context.home_dir,
             Some(&context.agent_id), &context.model, crate::model_tier::TierSite::Primary).unwrap();
-        let result = crate::thinking::scope_turn(Some(Arc::new(sink)), async {
+        let result = tier_permit.clone().scope(crate::thinking::scope_turn(Some(Arc::new(sink)), async {
             OpenAiCompatRuntime::new().execute_plain("hello", &context, "test-key", &base, true, &tier_permit).await
-        }).await;
+        })).await;
         server.abort();
         let response = result.unwrap();
         assert_eq!(response.content, "串流答案🐾");
@@ -2095,7 +2095,7 @@ mod tests {
         managed_fixture(home.path(), "compat", None);
         crate::cost_telemetry::with_usage_account(Default::default(), async {
             let selected = resolve_account_config(home.path(), Some("compat")).await.unwrap();
-            assert_eq!(crate::cost_telemetry::usage_account().account_id.as_deref(), Some("managed"));
+            assert_eq!(crate::cost_telemetry::usage_account().account_id.as_deref(), Some(duduclaw_agent::account_rotator::account_log_id("managed").as_str()));
             let response = RuntimeResponse { partial_timeout_secs: None, content: "fixture".into(),
                 input_tokens: 1_000_000, output_tokens: 20, cache_read_tokens: 0,
                 model_used: "gpt-5.4".into(), runtime_name: "openai_compat".into() };

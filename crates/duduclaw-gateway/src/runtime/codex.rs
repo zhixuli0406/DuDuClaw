@@ -2710,6 +2710,10 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn utility_collector_delivers_large_prompt_on_stdin_and_closes_it() {
+        let home = tempfile::tempdir().unwrap();
+        let permit = crate::model_tier::require(home.path(), Some("tester"), "gpt-5.4-mini",
+            crate::model_tier::TierSite::Primary).unwrap();
+        permit.scope(async {
         let mut cmd = tokio::process::Command::new("/bin/cat");
         cmd.env_clear();
         let prompt = "中文🙂\n".repeat(20_000);
@@ -2717,6 +2721,7 @@ pub(crate) mod tests {
             std::time::Duration::from_secs(5), Some(prompt.as_bytes()), None).await.unwrap();
         assert!(output.status.unwrap().success());
         assert_eq!(output.stdout, prompt.as_bytes());
+        }).await;
     }
 
     #[tokio::test]
@@ -2760,6 +2765,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn terminal_result_survives_hung_codex_cleanup() {
         let home = tempfile::tempdir().unwrap();
+        let permit = crate::model_tier::require(home.path(), Some("tester"), "gpt-5.4-mini",
+            crate::model_tier::TierSite::Primary).unwrap();
+        permit.scope(async {
         let context = utility_context(home.path());
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", r#"printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"完成"}}' '{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}'; exec /bin/sleep 300"#]);
@@ -2778,6 +2786,7 @@ pub(crate) mod tests {
         let response = COLLECT_PROBE.scope(probe, execute_codex_command(&mut cmd, &context)).await.unwrap();
         assert_eq!(response.content, "完成");
         assert_eq!(response.partial_timeout_secs, None);
+        }).await;
     }
 
     #[tokio::test]
@@ -2849,8 +2858,8 @@ pub(crate) mod tests {
         expected.args(turn_source_override_args_with_namespace_guard(&[],
             duduclaw_core::ns_guard::is_active()));
         // RM-204: the prompt is read from stdin (`-`), never argv.
-        expected.args(["-", "--cd"]).arg(&canonical_agent).current_dir(&canonical_agent);
-        expected.args(["-c", "shell_environment_policy.inherit=\"all\""]);
+        expected.arg("--cd").arg(&canonical_agent).current_dir(&canonical_agent);
+        expected.args(["-c", "shell_environment_policy.inherit=\"all\"", "-"]);
         let _proof = crate::run_identity::assert_command_identity(&command, false);
         for name in [duduclaw_core::run_credential::ENV_RUN_CREDENTIAL,
             duduclaw_core::run_credential::ENV_IDENTITY_URL,
@@ -3356,6 +3365,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn timeout_collector_kills_long_sleeping_grandchild() {
         let home = tempfile::tempdir().unwrap();
+        let permit = crate::model_tier::require(home.path(), Some("tester"), "gpt-5.4-mini",
+            crate::model_tier::TierSite::Primary).unwrap();
+        permit.scope(async {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.env_clear().env("HOME", home.path()).current_dir(home.path())
             .args(["-c", "/bin/sleep 30 & echo $! > pid; wait"]);
@@ -3367,12 +3379,16 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("Codex grandchild {pid} survived timeout");
+        }).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_collects_stdout_while_draining_stderr() {
         let home = tempfile::tempdir().unwrap();
+        let permit = crate::model_tier::require(home.path(), Some("tester"), "gpt-5.4-mini",
+            crate::model_tier::TierSite::Primary).unwrap();
+        permit.scope(async {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.env_clear().env("HOME", home.path()).current_dir(home.path());
         cmd.args(["-c", r#"printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"完成"}}'; /bin/dd if=/dev/zero bs=65536 count=4 >&2 2>/dev/null; exec /bin/sleep 5"#]);
@@ -3380,27 +3396,38 @@ pub(crate) mod tests {
         assert!(output.status.is_none());
         assert_eq!(output.stderr.len(), MAX_STDERR_BYTES);
         assert!(output.timeout_content(1).unwrap().starts_with("完成"));
+        }).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn collected_normal_output_preserves_every_byte() {
+        let home = tempfile::tempdir().unwrap();
+        let permit = crate::model_tier::require(home.path(), Some("tester"), "gpt-5.4-mini",
+            crate::model_tier::TierSite::Primary).unwrap();
+        permit.scope(async {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.env_clear().args(["-c", "printf 'first\\r\\nsecond'; printf 'diagnostic' >&2"]);
         let output = collect_codex_output(&mut cmd, std::time::Duration::from_secs(2)).await.unwrap();
         assert!(output.status.unwrap().success());
         assert_eq!(output.stdout, b"first\r\nsecond");
         assert_eq!(output.stderr, b"diagnostic");
+        }).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_with_no_completed_output_never_returns_raw_json() {
+        let home = tempfile::tempdir().unwrap();
+        let permit = crate::model_tier::require(home.path(), Some("tester"), "gpt-5.4-mini",
+            crate::model_tier::TierSite::Primary).unwrap();
+        permit.scope(async {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.env_clear().args(["-c", r#"printf '%s\n' '{"type":"turn.started"}'; exec /bin/sleep 5"#]);
         let output = collect_codex_output(&mut cmd, std::time::Duration::from_millis(100)).await.unwrap();
         assert!(output.status.is_none());
         assert!(output.timeout_content(1).is_err());
+        }).await;
     }
 
     // ── T10: parse_codex_stdout → RuntimeChunk → NativeToolEvent ────────

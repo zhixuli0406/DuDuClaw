@@ -155,6 +155,23 @@ pub(crate) fn commit_google_config_under_guard(
     current: &str,
     next: &str,
 ) -> Result<()> {
+    commit_google_config(g, current, next, None)
+}
+
+/// Reuse the path-bound durable fence when the caller already holds users.db.
+/// No caller can mint this proof without first invalidating isolation authority.
+pub(crate) fn commit_google_config_under_fence(
+    g: &SourceGuard, current: &str, next: &str,
+    fence: &crate::handlers::config_commit::FencedReplacement,
+) -> Result<()> {
+    fence.verify_path(&g.home.join("config.toml")).map_err(|_| Error::Invalid)?;
+    commit_google_config(g, current, next, Some(fence))
+}
+
+fn commit_google_config(
+    g: &SourceGuard, current: &str, next: &str,
+    fence: Option<&crate::handlers::config_commit::FencedReplacement>,
+) -> Result<()> {
     home_store::ensure_publication_unblocked(g)?;
     if current == next {
         return Ok(());
@@ -171,7 +188,11 @@ pub(crate) fn commit_google_config_under_guard(
         before.as_ref().map(|b| b.as_slice()),
         next.as_bytes().to_vec(),
     )?;
-    duduclaw_core::isolation_policy::fence_change(&g.home).map_err(|_| Error::Io)?;
+    if let Some(fence) = fence {
+        fence.verify_path(&g.home.join("config.toml")).map_err(|_| Error::Invalid)?;
+    } else {
+        duduclaw_core::isolation_policy::fence_change(&g.home).map_err(|_| Error::Io)?;
+    }
     if config_projection(current)? == config_projection(next)? {
         return home_store::publish_unrelated_source(g, write);
     }

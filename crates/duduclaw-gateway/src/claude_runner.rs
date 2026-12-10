@@ -7126,7 +7126,11 @@ mod process_tree_cancellation_tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.current_dir(dir.path())
             .args(["-c", "/bin/sleep 300 & echo $! > grandchild.pid; wait"]);
-        let task = tokio::spawn(async move { super::call_claude_streaming(&mut cmd, None, None, 1800, 900, 50, None, None).await });
+        let home = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            super::call_claude_streaming(&mut cmd, None, None, 1800, 900, 50,
+                Some((&home, "fixture")), None).await
+        });
         let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(pid) = std::fs::read_to_string(dir.path().join("grandchild.pid"))

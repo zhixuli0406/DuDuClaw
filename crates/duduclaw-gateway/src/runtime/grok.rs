@@ -1484,6 +1484,9 @@ mod tests {
         let _proof = crate::run_identity::assert_command_identity(&command, true);
         let before = duduclaw_core::execution_gate::command_snapshot(&command);
         let mut expected = tokio::process::Command::new("grok-fixture");
+        expected.env_clear();
+        expected.envs(duduclaw_core::spawn_env::agent_cli_spawn_env_pairs_for(context.capabilities.as_ref()));
+        crate::runtime_dispatch::apply_claude_fallback_spawn_env(&mut expected, context.capabilities.as_ref());
         expected.args(["--permission-mode", "bypassPermissions", "-p", "繁體中文 $HOME;\nnext"])
             .current_dir(home.path().join("employee"))
             .env_remove("CLAUDE_CODE_MESSAGING_TOKEN")

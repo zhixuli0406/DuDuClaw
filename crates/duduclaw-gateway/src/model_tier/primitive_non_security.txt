@@ -273,11 +273,10 @@ duduclaw-cli/expert/agent_config/writer.rs::plan_agent#1|non-security|State/file
 duduclaw-cli/expert/detect.rs::list_contents#1|non-security|State/file publication; no model or process terminal|0c1670579570681b|publication:truncate=1
 duduclaw-cli/expert/install.rs::cmd_export#1|non-security|State/file publication; no model or process terminal|35991bebafa041f9|publication:write=3
 duduclaw-cli/expert/install.rs::cmd_install_with#1|non-security|State/file publication; no model or process terminal|e17186bd1ebc0d49|publication:write_all=1
-duduclaw-cli/expert/install.rs::install_inner#1|non-security|State/file publication; no model or process terminal|1d12ebcb3873e3be|publication:write=1
-duduclaw-cli/expert/install.rs::install_native#1|non-security|State/file publication; no model or process terminal|8690b1dcb54aaf65|publication:truncate=1
+duduclaw-cli/expert/install.rs::install_inner#1|non-security|State/file publication; no model or process terminal|027c4777dc1631e3|publication:write=1
+duduclaw-cli/expert/install.rs::install_native#1|non-security|State/file publication; no model or process terminal|64a78b85e08a4033|publication:truncate=1
 duduclaw-cli/expert/install.rs::listen_for_stop#1|non-security|Rust task/thread scheduling; no model or OS process terminal|9f2ead30c9c949c9|transport:spawn=1
 duduclaw-cli/expert/install.rs::plan_native_agent#1|non-security|State/file publication; no model or process terminal|877ca9fb0bc1f994|publication:truncate=1
-duduclaw-cli/expert/install.rs::quarantine_failed_seat_import#1|non-security|State/file publication; no model or process terminal|0c87400f049bed54|publication:rename=1
 duduclaw-cli/expert/install.rs::write_planned_file#1|non-security|State/file publication; no model or process terminal|da0adfeddc239da4|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-cli/expert/mod.rs::cmd_publish#1|non-security|State/file publication; no model or process terminal|4c01f6b322d0b535|publication:write=1
 duduclaw-cli/expert/mod.rs::write_failure_report#1|non-security|State/file publication; no model or process terminal|42eb587294f4d53b|publication:write_all=1
@@ -469,18 +468,18 @@ duduclaw-core/binary_replace.rs::platform_replace#1|non-security|State/file publ
 duduclaw-core/binary_replace.rs::remove_previous#1|non-security|State/file publication; no model or process terminal|5f281673a7505992|publication:remove_file=1
 duduclaw-core/binary_replace.rs::replace_with_ops#1|non-security|State/file publication; no model or process terminal|1568ae62f3ae634a|publication:remove_file=5,publication:write=1
 duduclaw-core/binary_replace.rs::windows_replace_with#1|non-security|State/file publication; no model or process terminal|88d17f34218d6794|publication:remove_file=2
-duduclaw-core/company_tools/authority.rs::generation#1|non-security|State/file publication; no model or process terminal|99717a9148f5f572|publication:write_all=1
-duduclaw-core/company_tools/authority.rs::namespace#1|non-security|State/file publication; no model or process terminal|63ddc4bd0beb8335|publication:write_all=1
 duduclaw-core/company_tools/cwd_windows.rs::final_path#1|non-security|State/file publication; no model or process terminal|9396774e28cd4d90|publication:truncate=1
 duduclaw-core/company_tools/store.rs::approve_fingerprint#1|non-security|SQLite execute; database mutation only|4f9e656a71bd44c1|transport:execute=1
 duduclaw-core/company_tools/store.rs::assign#1|non-security|SQLite execute; database mutation only|943b94401306ef10|transport:execute=1
 duduclaw-core/company_tools/store.rs::clear_member_consents#1|non-security|SQLite execute; database mutation only|2da755c0aabdf369|transport:execute=1
 duduclaw-core/company_tools/store.rs::clear_server_consents#1|non-security|SQLite execute; database mutation only|ebf822b273eca2c3|transport:execute=1
+duduclaw-core/company_tools/store.rs::initialize#1|non-security|Scanner callback name collision: write invokes the registry transaction callback, not a file write; real authority publication sinks company_tools/authority.rs::state and ::namespace are in primitive_allowlist.txt|ab6d53d0b09fa622|publication:write=1
+duduclaw-core/company_tools/store.rs::migrate#1|non-security|Scanner callback name collision: write invokes the registry transaction callback, not a file write; real authority publication sinks company_tools/authority.rs::state and ::namespace are in primitive_allowlist.txt|7e097660a0091bc1|publication:write=1
 duduclaw-core/company_tools/store.rs::remove_source#1|non-security|SQLite execute; database mutation only|dfb70aef98c274f7|transport:execute=2
 duduclaw-core/company_tools/store.rs::set_consent#1|non-security|SQLite execute; database mutation only|ab88841055fa6421|transport:execute=2
 duduclaw-core/company_tools/store.rs::set_meta#1|non-security|SQLite execute; database mutation only|c41cb49d6e7b7544|transport:execute=1
 duduclaw-core/company_tools/store.rs::set_snapshot#1|non-security|SQLite execute; database mutation only|64459cee4e1fc998|transport:execute=1
-duduclaw-core/company_tools/store.rs::transaction#1|non-security|State/file publication; no model or process terminal|228da8f2bec3c5d9|publication:write=1
+duduclaw-core/company_tools/store.rs::transaction_locked#1|non-security|Scanner callback name collision: write invokes the registry transaction callback, not a file write; real authority publication sinks company_tools/authority.rs::state and ::namespace are in primitive_allowlist.txt|036c0734ec4aa69c|publication:write=1
 duduclaw-core/company_tools/store.rs::unassign#1|non-security|SQLite execute; database mutation only|6dac434f9c25ae0a|transport:execute=2
 duduclaw-core/company_tools/store.rs::upsert_source#1|non-security|SQLite execute; database mutation only|a8134656beeae818|transport:execute=1
 duduclaw-core/concurrency_gate.rs::checked_state_lock#1|non-security|State/file publication; no model or process terminal|fb3790faeacb6b02|publication:create=1,publication:truncate=1,publication:write=1
@@ -615,6 +614,7 @@ duduclaw-gateway/access_control.rs::reload#1|non-security|State/file publication
 duduclaw-gateway/access_control.rs::revoke_user#1|non-security|State/file publication; no model or process terminal|3f2dd0689620733d|publication:write=1
 duduclaw-gateway/access_control.rs::save#1|non-security|State/file publication; no model or process terminal|2379a64f01823bc6|publication:remove_file=1,publication:rename=1,publication:write=1
 duduclaw-gateway/access_control.rs::verify_pairing_code#1|non-security|State/file publication; no model or process terminal|476fe17bad8d3207|publication:write=1
+duduclaw-gateway/account_models/catalog.rs::merged_models#1|non-security|Account status inspection; status is not a process launch|0e972e7fa4d2884e|transport:status=1
 duduclaw-gateway/account_models/mod.rs::schedule_refresh#1|non-security|Rust task/thread scheduling; no model or OS process terminal|ba584d6ff0d24331|transport:spawn=1
 duduclaw-gateway/account_models/mod.rs::targets#1|non-security|Account rotator status inspection; no process launch|6f3bf8ffdf58f6e4|transport:status=1
 duduclaw-gateway/account_models/store.rs::save_cache#1|non-security|State/file publication; no model or process terminal|5f8938f9fb37146a|publication:create_new=1,publication:remove_file=1,publication:rename=1,publication:write=1,publication:write_all=1
@@ -731,12 +731,13 @@ duduclaw-gateway/assign_schedule/audit.rs::fired#1|non-security|State/file publi
 duduclaw-gateway/assign_schedule/audit.rs::managed#1|non-security|State/file publication; no model or process terminal|3c9b18a6f028d0c5|publication:write=1
 duduclaw-gateway/assign_schedule/audit.rs::skipped#1|non-security|State/file publication; no model or process terminal|94c1df6d3ed7b623|publication:write=1
 duduclaw-gateway/auth_outage.rs::persist#1|non-security|State/file publication; no model or process terminal|4316e6eeca83bc9e|publication:rename=1,publication:write=1
-duduclaw-gateway/auth_outage.rs::record_outage_for#1|non-security|State/file publication; no model or process terminal|a47722886b9c437d|publication:persist=2
+duduclaw-gateway/auth_outage.rs::record_outage_for_with_metadata#1|non-security|State/fixture/private-directory publication; no model or process terminal|1cd031875040f41b|publication:persist=3
 duduclaw-gateway/auth_outage.rs::record_recovery_for#1|non-security|State/file publication; no model or process terminal|8bd61d2e66c967d6|publication:remove_file=1
 duduclaw-gateway/auto_wiki_page.rs::list_auto_pages#1|non-security|State/file publication; no model or process terminal|7c0e32f931e791bb|publication:truncate=1
 duduclaw-gateway/auto_wiki_page.rs::try_consume_quota_detail#1|non-security|State/file publication; no model or process terminal|3a380028c8f978f0|publication:write=2
-duduclaw-gateway/autopilot_engine.rs::run#1|non-security|Rust task/thread scheduling; no model or OS process terminal|05bdd7e9a45b7239|transport:spawn=1
-duduclaw-gateway/autopilot_engine.rs::spawn_events_db_poll#1|non-security|State/SQL/channel/task operations; no model or process terminal|852ec7984ce6f929|transport:send=1,transport:spawn=1
+duduclaw-gateway/autopilot_engine.rs::fire_matched_rule_delivery#1|non-security|Autopilot task scheduling through existing runtime dispatch gates; start_run is not an OS process primitive|bb02326640822368|transport:spawn=1,transport:start_run=1
+duduclaw-gateway/autopilot_engine.rs::run#1|non-security|Rust task/thread scheduling; no model or OS process terminal|43c45e67821acc56|transport:spawn=1
+duduclaw-gateway/autopilot_engine.rs::spawn_events_db_poll_ready#1|non-security|Rust task scheduling and in-process notifications; no model or OS process terminal|9d79665410e0c0d7|transport:send=2,transport:spawn=1
 duduclaw-gateway/autopilot_engine/approval_gate.rs::approval_notice#1|non-security|Rust task/thread scheduling; no model or OS process terminal|0c97bc54c615190e|transport:spawn=1
 duduclaw-gateway/autopilot_engine/approval_gate.rs::drive_notice_push#1|non-security|Rust task/thread scheduling; no model or OS process terminal|263a7ffd11e43228|transport:spawn=1
 duduclaw-gateway/autopilot_engine/runs.rs::announce_run_notice#1|non-security|Rust task/thread scheduling; no model or OS process terminal|d124630639e40201|transport:spawn=1
@@ -825,7 +826,7 @@ duduclaw-gateway/channel_reply/context.rs::set_channel_connected#1|non-security|
 duduclaw-gateway/channel_reply/entry_gate_test_helpers.rs::misaligned_worker#1|non-security|State/file publication; no model or process terminal|127a807a54b2f3c4|publication:write=2
 duduclaw-gateway/channel_reply/entry_gate_test_helpers.rs::owned_channel#1|non-security|State/file publication; no model or process terminal|8fa3585fe4b21132|publication:write=3
 duduclaw-gateway/channel_reply/inner.rs::build_reply_with_session_inner#1|non-security|Rust task/thread scheduling; no model or OS process terminal|df24960202e0e74a|transport:spawn=1
-duduclaw-gateway/channel_reply/inner.rs::build_reply_with_session_inner_impl#1|non-security|State/SQL/channel/task operations; no model or process terminal|444510a3067a5415|publication:create=4,publication:write_all=3,transport:send=1,transport:spawn=13
+duduclaw-gateway/channel_reply/inner.rs::build_reply_with_session_inner_impl#1|non-security|State/SQL/channel/task operations; no model or process terminal|316e3e94a7e79a85|publication:create=4,publication:write_all=3,transport:send=1,transport:spawn=13
 duduclaw-gateway/channel_sender.rs::drop#1|non-security|Rust task/thread scheduling; no model or OS process terminal|e1d71d0298e12fac|transport:spawn=1
 duduclaw-gateway/channel_sender.rs::require_api_success#1|non-security|HTTP response status inspection; no process launch|ed4ec7ae9ed20c29|transport:status=1
 duduclaw-gateway/channel_sender.rs::resolve_confirmation#1|non-security|In-process channel delivery; no provider HTTP terminal|4933d109dbfa5892|transport:send=1
@@ -867,7 +868,7 @@ duduclaw-gateway/company_tools_install.rs::install_to_agent#1|non-security|Rust 
 duduclaw-gateway/company_tools_migrate.rs::pin_external_cwds#1|non-security|State/file publication; no model or process terminal|c8774e7db5b6c14f|publication:commit_text_locked=1
 duduclaw-gateway/company_tools_migrate.rs::pin_mcp_cwds#1|non-security|State/file publication; no model or process terminal|bf066c7f7952e127|publication:commit_text_locked=1
 duduclaw-gateway/company_tools_migrate.rs::preserve_unreadable#1|non-security|State/file publication; no model or process terminal|1d8a311a3ebc4638|publication:rename=1
-duduclaw-gateway/company_tools_migrate.rs::publish_import#1|non-security|State/file publication; no model or process terminal|58dc29f34f06f36c|publication:write=1
+duduclaw-gateway/company_tools_migrate.rs::publish_import#1|non-security|State/file publication; no model or process terminal|9bf53bcc5639046d|publication:write=1
 duduclaw-gateway/company_tools_migrate.rs::remove_failed_import#1|non-security|State/file publication; no model or process terminal|ac4cda9e0c732de9|publication:remove_file=1
 duduclaw-gateway/computer_profiles/mod.rs::clear#1|non-security|State/file publication; no model or process terminal|3e440239cda131cc|publication:remove_file=1
 duduclaw-gateway/computer_profiles/mod.rs::lock_profile#1|non-security|State/file publication; no model or process terminal|017298de82bde4e1|publication:create=1,publication:truncate=1,publication:write=1
@@ -915,7 +916,7 @@ duduclaw-gateway/credential_ledger/mod.rs::record_with_deadline#1|non-security|S
 duduclaw-gateway/credential_ledger/mod.rs::write_source_link#1|non-security|SQLite execute; database mutation only|fdf8ba5e7b542aa2|transport:execute=1
 duduclaw-gateway/credential_ledger/query.rs::mutate#1|non-security|SQLite execute; database mutation only|0905b3dc67ca53fb|transport:execute=3
 duduclaw-gateway/cron_scheduler.rs::reload#1|non-security|State/file publication; no model or process terminal|8d66ab2c3d5caf23|publication:write=1
-duduclaw-gateway/cron_scheduler.rs::run#1|non-security|Rust task/thread scheduling; no model or OS process terminal|b60ac8bdbb160175|publication:write=1,transport:spawn=3
+duduclaw-gateway/cron_scheduler.rs::run#1|non-security|Rust task/thread scheduling; no model or OS process terminal|b866fc8416291cdb|publication:write=1,transport:spawn=4
 duduclaw-gateway/cron_scheduler.rs::run_now_legacy#1|non-security|Rust task/thread scheduling; no model or OS process terminal|7848ec4721f28cce|transport:spawn=1
 duduclaw-gateway/cron_scheduler.rs::run_now_scoped_mode#1|non-security|Rust task/thread scheduling; no model or OS process terminal|3efeb37244d0e216|transport:spawn=1
 duduclaw-gateway/cron_scheduler.rs::scoped_schedule_admitted#1|non-security|Rust task/thread scheduling; no model or OS process terminal|2ea2d2e356bb55c7|transport:spawn=1
@@ -931,6 +932,7 @@ duduclaw-gateway/cron_store.rs::insert_cron_row#1|non-security|SQLite execute; d
 duduclaw-gateway/cron_store.rs::migrate_from_jsonl#1|non-security|State/file publication; no model or process terminal|70be616123530bad|publication:rename=1
 duduclaw-gateway/cron_store.rs::persist_edit#1|non-security|SQLite execute; database mutation only|9738db106085047b|transport:execute=1
 duduclaw-gateway/cron_store.rs::record_autonomy_skip#1|non-security|SQLite execute; database mutation only|bc14f2f00bd98932|transport:execute=1
+duduclaw-gateway/cron_store.rs::record_awaiting_reply#1|non-security|SQLite execute; database mutation only|67c4e02f5c42f131|transport:execute=1
 duduclaw-gateway/cron_store.rs::record_routine_skip#1|non-security|SQLite execute; database mutation only|a2855d72d4b54221|transport:execute=3
 duduclaw-gateway/cron_store.rs::record_run_with_delivery#1|non-security|SQLite execute; database mutation only|51352d30b288ca94|transport:execute=1
 duduclaw-gateway/cron_store.rs::record_scoped_schedule_skip#1|non-security|SQLite execute; database mutation only|f80b82bb89e95185|transport:execute=1
@@ -1096,6 +1098,12 @@ duduclaw-gateway/distributor_store.rs::revoke_license#1|non-security|SQLite exec
 duduclaw-gateway/distributor_store.rs::touch_refresh#1|non-security|SQLite execute; database mutation only|477daa9d035b1f1c|transport:execute=1
 duduclaw-gateway/distributor_store.rs::update_distributor#1|non-security|SQLite execute; database mutation only|f144a033e075db31|transport:execute=1
 duduclaw-gateway/distributor_store.rs::update_license_blob#1|non-security|SQLite execute; database mutation only|4e71687c823157b0|transport:execute=1
+duduclaw-gateway/drive_watch/poll.rs::spawn_poll_loop#1|non-security|Rust task scheduling and in-process notifications; no model or OS process terminal|429f5dd6d49e13d9|transport:spawn=1
+duduclaw-gateway/drive_watch/store.rs::acknowledge_event#1|non-security|SQLite execute; database mutation only|4da49dafaf33096e|transport:execute=1
+duduclaw-gateway/drive_watch/store.rs::commit_page#1|non-security|SQLite execute; database mutation only|2f0ec0c32be214ac|transport:execute=4
+duduclaw-gateway/drive_watch/store.rs::remove#1|non-security|SQLite execute; database mutation only|44761707b6682053|transport:execute=2
+duduclaw-gateway/drive_watch/store.rs::save#1|non-security|SQLite execute; database mutation only|0c6dae2e53294ff4|transport:execute=1
+duduclaw-gateway/drive_watch/store.rs::sweep_orphans#1|non-security|SQLite execute; database mutation only|593fafc322a9e91c|transport:execute=1
 duduclaw-gateway/egress_client.rs::drop#1|non-security|Rust task/thread scheduling; no model or OS process terminal|d8ab60f682b775e3|transport:spawn=1
 duduclaw-gateway/egress_guard/lease_store.rs::delete#1|non-security|SQLite execute; database mutation only|6945f3e2e6f21812|transport:execute=1
 duduclaw-gateway/egress_guard/lease_store.rs::delete_batch#1|non-security|SQLite execute; database mutation only|6e1826e1454ffa7e|transport:execute=1
@@ -1124,6 +1132,7 @@ duduclaw-gateway/events_store.rs::delete_by_quarantined_ids#1|non-security|SQLit
 duduclaw-gateway/events_store.rs::migrate_add_source_column#1|non-security|SQLite execute; database mutation only|73a424d729b6cd2e|transport:execute=1
 duduclaw-gateway/events_store.rs::person_notice#1|non-security|SQLite execute; database mutation only|5a887c514b9b8b06|transport:execute=1
 duduclaw-gateway/events_store.rs::prune_before#1|non-security|SQLite execute; database mutation only|ceadbf3b48e9ac7e|transport:execute=1
+duduclaw-gateway/events_store.rs::retire_legacy_drive_receipts#1|non-security|SQLite execute; database mutation only|9bd706c2db1925bd|transport:execute=1
 duduclaw-gateway/evolution_events/emitter.rs::spawn#1|non-security|Rust task/thread scheduling; no model or OS process terminal|3c67ef4e34997ef0|transport:spawn=1
 duduclaw-gateway/evolution_events/logger.rs::log#1|non-security|State/file publication; no model or process terminal|276fda919450a770|publication:write_all=2
 duduclaw-gateway/evolution_events/logger.rs::open_file#1|non-security|State/file publication; no model or process terminal|b2fefb3d152892ba|publication:create=1
@@ -1144,7 +1153,7 @@ duduclaw-gateway/expert_generate_staged/runner.rs::rollback#1|non-security|State
 duduclaw-gateway/expert_replace_journal.rs::append_written#1|non-security|State/file publication; no model or process terminal|f4f12b6e9aa336b0|publication:create=1,publication:write_all=1
 duduclaw-gateway/expert_replace_journal.rs::move_into#1|non-security|State/file publication; no model or process terminal|7245ac3f7d65394e|publication:rename=1
 duduclaw-gateway/expert_replace_journal.rs::remove#1|non-security|State/file publication; no model or process terminal|38f9fb480988774d|publication:remove_file=2
-duduclaw-gateway/expert_replace_journal.rs::save#1|non-security|State/file publication; no model or process terminal|043e66006cb70e8c|publication:rename=1,publication:write=1
+duduclaw-gateway/expert_replace_journal.rs::save#1|non-security|State/file publication; no model or process terminal|e29ce3bdbb508a71|publication:create=1,publication:rename=1,publication:write_all=1
 duduclaw-gateway/expert_replace_journal.rs::undo_locked#1|non-security|State/file publication; no model or process terminal|cdee5b2e08d9b151|publication:rename=1
 duduclaw-gateway/expert_skills.rs::promote_all#1|non-security|State/file publication; no model or process terminal|31b6c97436ef75a5|publication:rename=1
 duduclaw-gateway/expert_skills.rs::write_skills_state#1|non-security|State/file publication; no model or process terminal|d9328d55e74bda2b|publication:remove_file=1,publication:rename=1,publication:write=1
@@ -1216,7 +1225,7 @@ duduclaw-gateway/google_personal/oauth.rs::response_json#1|non-security|HTTP res
 duduclaw-gateway/google_workspace/native_confirmation.rs::ensure_json_budget#1|non-security|State/file publication; no model or process terminal|ac5aa7b9e7fbc124|publication:write=1
 duduclaw-gateway/googlechat.rs::cleanup_placeholder#1|non-security|HTTP response status inspection; no process launch|421ced749df6d882|transport:status=2
 duduclaw-gateway/googlechat.rs::delete_placeholder#1|non-security|HTTP response status inspection; no process launch|e1170ee0e80ce126|transport:status=3
-duduclaw-gateway/googlechat.rs::handle_message#1|non-security|Rust task/thread scheduling; no model or OS process terminal|d38201b9851b2b7a|transport:spawn=1
+duduclaw-gateway/googlechat.rs::handle_message#1|non-security|Rust task/thread scheduling; no model or OS process terminal|915d1036945cb516|transport:spawn=1
 duduclaw-gateway/googlechat.rs::notify_queue_full#1|non-security|Rust task/thread scheduling; no model or OS process terminal|9e2f1d6bcb86cd52|transport:spawn=1
 duduclaw-gateway/googlechat.rs::remind_approval_card_as#1|non-security|HTTP response status inspection; no process launch|b73b9327b63f3099|transport:status=1
 duduclaw-gateway/googlechat.rs::replace_approval_card_as#1|non-security|HTTP response status inspection; no process launch|9e727a8617eb3fbf|transport:status=1
@@ -1263,7 +1272,7 @@ duduclaw-gateway/gvu/telemetry.rs::append_record#1|non-security|State/file publi
 duduclaw-gateway/gvu/version_store.rs::record_experiment#1|non-security|SQLite execute; database mutation only|4a98ded719b6fe9c|transport:execute=1
 duduclaw-gateway/handlers/agent_channels_gchat_rpc.rs::handle_agent_googlechat_remove#1|non-security|State/file publication; no model or process terminal|ab29dd093c84d500|publication:write=1
 duduclaw-gateway/handlers/agents_archive.rs::handoff_wiki#1|non-security|State/file publication; no model or process terminal|8a560f89f563e78e|publication:copy=1,publication:remove_file=1,publication:rename=1
-duduclaw-gateway/handlers/agents_inspect.rs::handle_agents_inspect#1|non-security|Configuration status inspection; no process launch|49b48438fc9084b5|transport:status=1
+duduclaw-gateway/handlers/agents_inspect.rs::handle_agents_inspect#1|non-security|Configuration status inspection; no process launch|8e020a8affdd62bf|transport:status=1
 duduclaw-gateway/handlers/agents_list_rpc.rs::handle_agents_list_filtered#1|non-security|State/file publication; no model or process terminal|7701a8408833e1da|publication:write=1
 duduclaw-gateway/handlers/agents_list_rpc.rs::handle_agents_org_chart#1|non-security|State/file publication; no model or process terminal|d41d671b490c4fab|publication:write=1
 duduclaw-gateway/handlers/approvals_decide.rs::handle_skills_leaderboard#1|non-security|State/file publication; no model or process terminal|ebe60f7f3d2853e3|publication:truncate=1
@@ -1281,28 +1290,27 @@ duduclaw-gateway/handlers/chat_sessions_rpc.rs::handle_chat_sessions_restore#1|n
 duduclaw-gateway/handlers/chat_threads_rpc.rs::history#1|non-security|State/file publication; no model or process terminal|39ce09a9073c54fc|publication:truncate=1
 duduclaw-gateway/handlers/chat_threads_rpc.rs::record#1|non-security|State/file publication; no model or process terminal|4a70ea22fcce2eb4|publication:write=1
 duduclaw-gateway/handlers/cli_login_rpc.rs::handle_cli_login_cancel#1|non-security|State/file publication; no model or process terminal|ebf1ffc4621a1c99|publication:write=1
-duduclaw-gateway/handlers/company_tools_external.rs::assign#1|non-security|State/file publication; no model or process terminal|ad04c1955f32e59b|publication:commit_text_locked=1,publication:write=1
+duduclaw-gateway/handlers/company_tools_external.rs::assign#1|non-security|State/file publication; no model or process terminal|25da779c895e2302|publication:commit_text_locked=1,publication:write=1
 duduclaw-gateway/handlers/company_tools_remote.rs::enable#1|non-security|State/file publication; no model or process terminal|68c61f8d666e1cf2|publication:write=1
-duduclaw-gateway/handlers/company_tools_remote.rs::probe#1|non-security|State/file publication; no model or process terminal|16b478ef47d32881|publication:write=1
+duduclaw-gateway/handlers/company_tools_remote.rs::probe#1|non-security|State/file publication; no model or process terminal|5750286a51bcb6b3|publication:write=1
 duduclaw-gateway/handlers/company_tools_remote.rs::set_member_mode#1|non-security|State/file publication; no model or process terminal|b9504c791431966b|publication:write=1
-duduclaw-gateway/handlers/company_tools_rpc.rs::mutate_with_revocations#1|non-security|State/file publication; no model or process terminal|2f93945cc4a566ad|publication:write=4
+duduclaw-gateway/handlers/company_tools_rpc.rs::mutate_with_revocations#1|non-security|State/file publication; no model or process terminal|ce469d60e5241f88|publication:write=4
 duduclaw-gateway/handlers/company_tools_rpc.rs::remove_definition#1|non-security|State/file publication; no model or process terminal|d04fc515c07c7ec7|publication:commit_text_locked=1
 duduclaw-gateway/handlers/company_tools_rpc.rs::remove_external#1|non-security|State/file publication; no model or process terminal|251f18e53f96d14b|publication:commit_text_locked=1
 duduclaw-gateway/handlers/computer_team_rpc.rs::handle_computer_snapshot#1|non-security|State/file publication; no model or process terminal|b9877b62042f1f8e|publication:write=1
 duduclaw-gateway/handlers/computer_team_rpc.rs::record#1|non-security|State/file publication; no model or process terminal|d4b92c78fe72315b|publication:write=1
 duduclaw-gateway/handlers/computer_watch_links_rpc.rs::handle_computer_open_link#1|non-security|State/file publication; no model or process terminal|a7af4780e47d70e9|publication:write=1
 duduclaw-gateway/handlers/config_io.rs::write_config_table#1|non-security|State/file publication; no model or process terminal|69c0e44d819d76d3|publication:write=1
-duduclaw-gateway/handlers/config_raw_rpc.rs::apply_raw_reloads#1|non-security|State/file publication; no model or process terminal|81f9d2a17eb3b1e1|publication:write=1
+duduclaw-gateway/handlers/config_raw_rpc.rs::apply_raw_reloads#1|non-security|State/file publication; no model or process terminal|8c1d0095e4e5ad25|publication:write=1
 duduclaw-gateway/handlers/contract_rpc.rs::atomic_write_toml#1|non-security|State/file publication; no model or process terminal|fb87f79465f7303f|publication:remove_file=1,publication:rename=1
 duduclaw-gateway/handlers/dashboard_layout.rs::handle_dashboard_layout_set#1|non-security|State/file publication; no model or process terminal|80ade3bbb6eb933d|publication:remove_file=1,publication:rename=1,publication:write=1
 duduclaw-gateway/handlers/data_exports_rpc.rs::handle_data_exports_create#1|non-security|State/file publication; no model or process terminal|bac976323db4d58d|publication:create=1
 duduclaw-gateway/handlers/device_backup.rs::create_device_backup_archive#1|non-security|State/file publication; no model or process terminal|998b5a8ea93f8f0f|publication:copy=1,publication:remove_file=5,publication:rename=1
 duduclaw-gateway/handlers/device_rpc.rs::handle_device_backup_delete#1|non-security|State/file publication; no model or process terminal|296a3e7f88607853|publication:remove_file=1
 duduclaw-gateway/handlers/device_rpc.rs::handle_device_backup_restore#1|non-security|State/file publication; no model or process terminal|0c7c6ca12708c04b|publication:remove_file=1
-duduclaw-gateway/handlers/dispatch_knowledge.rs::dispatch_knowledge#1|non-security|State/file publication; no model or process terminal|b009e91f1d6ff27c|publication:create=1
+duduclaw-gateway/handlers/dispatch_knowledge.rs::dispatch_knowledge#1|non-security|State/file publication; no model or process terminal|6e9a161e1f225b9a|publication:create=1
 duduclaw-gateway/handlers/experts_generate_rpc.rs::start_generation_job#1|non-security|State/SQL/channel/task operations; no model or process terminal|fdb04205a6ff382b|transport:send=1,transport:spawn=1
 duduclaw-gateway/handlers/experts_import_rpc.rs::experts_install_with#1|non-security|State/file publication; no model or process terminal|716fa8d1585ea6ef|publication:remove_file=1
-duduclaw-gateway/handlers/experts_rpc.rs::spawn_confirmed_pack_cli_with_bin#1|non-security|State/file publication; no model or process terminal|3a521d6acd5f39d8|publication:remove_file=1
 duduclaw-gateway/handlers/google_drive_write_rpc.rs::folder_response_value#1|non-security|HTTP response status inspection; no process launch|67f904c91839cad8|transport:status=1
 duduclaw-gateway/handlers/isolation_employee_dirs.rs::record_marker#1|non-security|SQLite execute; database mutation only|7b7eff8f87281ed5|transport:execute=1
 duduclaw-gateway/handlers/isolation_employee_restore.rs::isolation_restore#1|non-security|State/file publication; no model or process terminal|2dee22bf2a4d91ba|publication:write=1
@@ -1337,7 +1345,7 @@ duduclaw-gateway/handlers/mcp_keys_rpc.rs::handle_mcp_keys_create#1|non-security
 duduclaw-gateway/handlers/mcp_keys_rpc.rs::handle_mcp_keys_rename#1|non-security|State/file publication; no model or process terminal|a5785e36517d3663|publication:rename=1
 duduclaw-gateway/handlers/mcp_oauth.rs::handle_mcp_oauth_start#1|non-security|State/file publication; no model or process terminal|d1b64bfa2120caee|publication:write=1
 duduclaw-gateway/handlers/mcp_rpc.rs::handle_mcp_update#1|non-security|Rust task/thread scheduling; no model or OS process terminal|77757ff011c4f9c3|transport:spawn=1
-duduclaw-gateway/handlers/me_tools_rpc.rs::handle_me_tools_rpc#1|non-security|State/file publication; no model or process terminal|11abfe13e7dd4ae0|publication:write=3
+duduclaw-gateway/handlers/me_tools_rpc.rs::handle_me_tools_rpc#1|non-security|State/file publication; no model or process terminal|61e4bc98c22a0b76|publication:write=3
 duduclaw-gateway/handlers/migration_authority.rs::create_private_dir#1|non-security|State/file publication; no model or process terminal|76256ab2fe6c0170|publication:create=1
 duduclaw-gateway/handlers/migration_authority.rs::create_private_file#1|non-security|State/file publication; no model or process terminal|6cec3137df450212|publication:create_new=1,publication:write=1
 duduclaw-gateway/handlers/migration_authority.rs::key_file#1|non-security|State/file publication; no model or process terminal|07080903f2ee88c0|publication:create_new=1,publication:write=1,publication:write_all=1
@@ -1364,6 +1372,7 @@ duduclaw-gateway/handlers/model_tiers_rpc.rs::reset_authority#1|non-security|Sta
 duduclaw-gateway/handlers/my_memory_conversations.rs::conversation_memory_page#1|non-security|State/file publication; no model or process terminal|d17eb6cd428fc07e|publication:truncate=1,publication:write=1
 duduclaw-gateway/handlers/my_memory_rpc.rs::my_memory_list#1|non-security|State/file publication; no model or process terminal|1191cb5daf2c34d9|publication:truncate=1
 duduclaw-gateway/handlers/org_chart_rpc.rs::org_chart_projection_bounded#1|non-security|State/file publication; no model or process terminal|2a8af866ea2090bd|publication:write=1
+duduclaw-gateway/handlers/outage_status_rpc.rs::handle_outage_status#1|non-security|Account status inspection; status is not a process launch|8aa374fd982bf5bc|transport:status=1
 duduclaw-gateway/handlers/responsibilities_rpc.rs::handle_responsibilities_rpc#1|non-security|State/file publication; no model or process terminal|c84528beedd7a467|publication:create=1
 duduclaw-gateway/handlers/runs_rpc.rs::handle_runs_list#1|non-security|State/file publication; no model or process terminal|cba2e8105413f05f|publication:truncate=2
 duduclaw-gateway/handlers/security_rpc.rs::handle_security_credential_cleanup#1|non-security|State/file publication; no model or process terminal|05325c93e7b5e4e5|publication:write=1
@@ -1393,8 +1402,10 @@ duduclaw-gateway/handlers/team_history_rpc.rs::handle_team_history_list#1|non-se
 duduclaw-gateway/handlers/team_history_rpc.rs::handle_team_history_restore#1|non-security|State/file publication; no model or process terminal|599b011ae4a3e46a|publication:write=1
 duduclaw-gateway/handlers/team_history_rpc.rs::history_denied#1|non-security|State/file publication; no model or process terminal|15f7f66cc458ca99|publication:write=1
 duduclaw-gateway/handlers/team_visibility.rs::team_runs_metadata#1|non-security|State/file publication; no model or process terminal|ec584e30c8667acf|publication:truncate=1
+duduclaw-gateway/handlers/templates_library.rs::rollback_team_creation#1|non-security|Registry RwLock write and staged team rollback; no model or process terminal|cb9b5620ab8bfd33|publication:write=1
 duduclaw-gateway/handlers/templates_rpc.rs::handle_templates_stage#1|non-security|State/file publication; no model or process terminal|a8c6cda2c987a945|publication:remove_file=1,publication:rename=1,publication:write=1
 duduclaw-gateway/handlers/timeline_util.rs::derive_timeline_rows#1|non-security|State/file publication; no model or process terminal|23edead20362d46a|publication:truncate=1
+duduclaw-gateway/handlers/tools_third_party_rows.rs::rows_payload#1|non-security|Admin read-only permission projection; truncate bounds an in-memory tool list|c657e633af1a3f6f|publication:truncate=1
 duduclaw-gateway/handlers/util_agent.rs::copy_template_extras#1|non-security|State/file publication; no model or process terminal|9ed19017a243c69d|publication:copy=1,publication:write=1
 duduclaw-gateway/handlers/widgets_custom.rs::handle_widgets_custom_create#1|non-security|State/file publication; no model or process terminal|5fffa6a64b6cde12|publication:create=1
 duduclaw-gateway/identity_transition.rs::record_first_start_at#1|non-security|State/file publication; no model or process terminal|8b958ee664b442e9|publication:replace_owner_only=1
@@ -1648,16 +1659,26 @@ duduclaw-gateway/msteams.rs::handle_message#1|non-security|Rust task/thread sche
 duduclaw-gateway/msteams.rs::webhook_handler#1|non-security|Rust task/thread scheduling; no model or OS process terminal|09ce264124502099|transport:spawn=1
 duduclaw-gateway/msteams.rs::write_store_owner_only#1|non-security|State/file publication; no model or process terminal|a54fce36dd8d808c|publication:create=1,publication:truncate=1,publication:write=2,publication:write_all=1
 duduclaw-gateway/native_sessions/seal.rs::open#1|non-security|State/file publication; no model or process terminal|24f3bd8198306583|publication:truncate=1
+duduclaw-gateway/native_sessions/store.rs::bind_assistant#1|non-security|SQLite execute; database mutation only|c16c120cf447cd92|transport:execute=1
 duduclaw-gateway/native_sessions/store.rs::create_file#1|non-security|State/file publication; no model or process terminal|e0eea18c654efca8|publication:create_new=1,publication:write=1
 duduclaw-gateway/native_sessions/store.rs::forget_grok_spawn#1|non-security|SQLite execute; database mutation only|60e844450184338b|transport:execute=1
 duduclaw-gateway/native_sessions/store.rs::m188_native_threads_v1#1|non-security|SQLite execute; database mutation only|8b9d564b47161852|transport:execute=1
 duduclaw-gateway/native_sessions/store.rs::publish#1|non-security|State/file publication; no model or process terminal|6a16fd4d7d4dfb97|publication:rename=2,publication:write_all=1
 duduclaw-gateway/native_sessions/store.rs::record_grok_spawn#1|non-security|SQLite execute; database mutation only|4f9b9252d17cace1|transport:execute=1
 duduclaw-gateway/native_sessions/store.rs::record_resume#1|non-security|SQLite execute; database mutation only|f719c87addc5c831|transport:execute=1
-duduclaw-gateway/native_sessions/store.rs::remove_key#1|non-security|SQLite execute; database mutation only|25004b0de1edfab0|transport:execute=1
+duduclaw-gateway/native_sessions/store.rs::remove_key_unlocked#1|non-security|SQLite execute; database mutation only|25004b0de1edfab0|transport:execute=1
 duduclaw-gateway/native_sessions/store.rs::restore#1|non-security|State/file publication; no model or process terminal|3df568db48ce4530|publication:write_all=1
 duduclaw-gateway/native_sessions/store.rs::save_archive#1|non-security|SQLite execute; database mutation only|64488c8302015c47|publication:write_all=1,transport:execute=1
+duduclaw-gateway/native_sessions/store.rs::save_guarded#1|non-security|SQLite execute; database mutation only|2cf6710fcb5d037b|transport:execute=2
 duduclaw-gateway/native_sessions/store.rs::unlink#1|non-security|State/file publication; no model or process terminal|60c54a2b407aaa6b|publication:remove_file=1
+duduclaw-gateway/native_sessions/sweep.rs::delete_scope#1|non-security|SQLite execute; database mutation only|9333d183e05dee58|transport:execute=5
+duduclaw-gateway/native_sessions/sweep.rs::drain#1|non-security|SQLite execute; database mutation only|f293cda8c35d944c|transport:execute=2
+duduclaw-gateway/native_sessions/sweep.rs::enqueue#1|non-security|SQLite execute; database mutation only|e9bc13bf5de0c649|transport:execute=2
+duduclaw-gateway/native_sessions/sweep.rs::remove_agent#1|non-security|Local cleanup queue request; no HTTP or model request|603e6f3f8e8eb377|transport:request=1
+duduclaw-gateway/native_sessions/sweep.rs::remove_session#1|non-security|Local cleanup queue request; no HTTP or model request|e6592d75c2938e55|transport:request=1
+duduclaw-gateway/native_sessions/sweep.rs::run_locked#1|non-security|Local session retention deletes and SQLite mutations; no model or process terminal|b3496b2a530b21ea|publication:remove_file=1,transport:execute=2
+duduclaw-gateway/native_sessions/sweep.rs::spawn#1|non-security|Rust task scheduling and in-process notifications; no model or OS process terminal|2b2ce42413411971|transport:spawn=1
+duduclaw-gateway/native_sessions/sweep.rs::wipe_all#1|non-security|Local cleanup queue request; no HTTP or model request|582577f1a9b3454e|transport:request=1
 duduclaw-gateway/network/wired.rs::delete_wired_config#1|non-security|State/file publication; no model or process terminal|bbe0a08749f0bbc5|publication:remove_file=1
 duduclaw-gateway/network/wired.rs::save_wired_config#1|non-security|State/file publication; no model or process terminal|d05b511dccabb42c|publication:rename=1,publication:write=1
 duduclaw-gateway/night_engine.rs::append_night_cache#1|non-security|State/file publication; no model or process terminal|5fb6d2d738dfbb77|publication:create=1,publication:write_all=1
@@ -1689,18 +1710,37 @@ duduclaw-gateway/os_update.rs::clear_stale_payloads#1|non-security|State/file pu
 duduclaw-gateway/os_update.rs::fetch_payload#1|non-security|State/file publication; no model or process terminal|1d7f7fd9a5357fb3|publication:remove_file=1
 duduclaw-gateway/os_update.rs::stage_update_layout#1|non-security|State/file publication; no model or process terminal|8e34458375c55ceb|publication:remove_file=12,publication:rename=5,publication:write=2
 duduclaw-gateway/os_update.rs::write_sparse_chunk#1|non-security|State/file publication; no model or process terminal|730def419a0546dd|publication:write_all=1
-duduclaw-gateway/owner_ask/backend.rs::ask#1|non-security|State/file publication; no model or process terminal|825f770e08c886ce|publication:create=1
-duduclaw-gateway/owner_ask/chat.rs::finish_turn#1|non-security|SQLite execute; database mutation only|2f20d9f288286032|transport:execute=1
-duduclaw-gateway/owner_ask/chat.rs::record#1|non-security|SQLite execute; database mutation only|89f1ff77f08ba210|transport:execute=1
+duduclaw-gateway/owner_ask/backend.rs::ask#1|non-security|State/file publication; no model or process terminal|059d6b3f3855ecbc|publication:bind=1,publication:create=1
+duduclaw-gateway/owner_ask/chat.rs::finish_turn#1|non-security|SQLite execute; database mutation only|84d1a9c56a81b216|transport:execute=1,transport:send=1
+duduclaw-gateway/owner_ask/chat.rs::record#1|non-security|SQLite execute; database mutation only|9a0620697a506507|transport:execute=1
+duduclaw-gateway/owner_ask/dispatch_barrier.rs::cleanup_candidate#1|non-security|State/fixture/private-directory publication; no model or process terminal|9d3c65e75471ac20|publication:remove_file=1
+duduclaw-gateway/owner_ask/resume.rs::enqueue#1|non-security|SQLite execute; database mutation only|91452a4235fd9009|transport:execute=1
+duduclaw-gateway/owner_ask/resume.rs::record#1|non-security|SQLite execute; database mutation only|ced884346cd9a137|transport:execute=1
+duduclaw-gateway/owner_ask/resume.rs::spawn#1|non-security|Rust task scheduling and in-process notifications; no model or OS process terminal|ff450c394ff25a36|transport:spawn=1
+duduclaw-gateway/owner_ask/resume.rs::tick#1|non-security|SQLite execute; database mutation only|57a3afa9733607bc|transport:execute=2
 duduclaw-gateway/owner_ask/route.rs::router_with_backend#1|non-security|Axum inbound route registration; no outbound model transport|69fdb769851aef73|transport:post=1
+duduclaw-gateway/owner_ask/schedule.rs::bind#1|non-security|SQLite execute; database mutation only|d8369bf835321c66|transport:execute=1
+duduclaw-gateway/owner_ask/schedule.rs::cancel#1|non-security|SQLite execute; database mutation only|ec6d45a04f48d292|transport:execute=1
+duduclaw-gateway/owner_ask/schedule.rs::claim#1|non-security|SQLite execute; database mutation only|14326fe99fd0d3f1|transport:execute=1
+duduclaw-gateway/owner_ask/schedule.rs::finish#1|non-security|SQLite execute; database mutation only|a9d25a24a15e39f3|transport:execute=2
+duduclaw-gateway/owner_ask/schedule.rs::start#1|non-security|SQLite execute; database mutation only|f2eb2aa1ffb6de68|transport:execute=2
+duduclaw-gateway/owner_ask/schedule.rs::timeout_notice_delivered#1|non-security|SQLite execute; database mutation only|7cdb1ed091423993|transport:execute=1
 duduclaw-gateway/owner_ask/store.rs::audit#1|non-security|SQLite execute; database mutation only|909aceba26d07a60|transport:execute=1
 duduclaw-gateway/owner_ask/store.rs::begin_sending#1|non-security|SQLite execute via connection helper; database mutation only|7ab7888064528753|transport:execute=1
 duduclaw-gateway/owner_ask/store.rs::create_bound#1|non-security|SQLite execute; database mutation only|8911255c32a811de|transport:execute=3
 duduclaw-gateway/owner_ask/store.rs::finish_sending#1|non-security|SQLite execute via connection helper; database mutation only|2eb8c0d451d91d26|transport:execute=1
-duduclaw-gateway/owner_ask/store.rs::open#1|non-security|SQLite execute; database mutation only|c48eab4479a33d6f|transport:execute=1
+duduclaw-gateway/owner_ask/store.rs::open#1|non-security|SQLite execute; database mutation only|2087aeec125951eb|transport:execute=1
 duduclaw-gateway/owner_ask/store.rs::purge_expired_content#1|non-security|SQLite execute via connection helper; database mutation only|a2cf2f0cb0221544|transport:execute=1
 duduclaw-gateway/owner_ask/store.rs::purge_session#1|non-security|SQLite execute via connection helper; database mutation only|310553779693aca4|transport:execute=1
-duduclaw-gateway/owner_ask/store.rs::resolve#1|non-security|SQLite execute; database mutation only|ff06471c75d5fe5e|transport:execute=2
+duduclaw-gateway/owner_ask/store.rs::resolve#1|non-security|SQLite execute; database mutation only|ac4587fe6f3d8917|transport:execute=4
+duduclaw-gateway/owner_ask/store.rs::restrict_timeout#1|non-security|SQLite execute; database mutation only|3d86efa8645a6584|transport:execute=3
+duduclaw-gateway/owner_ask/surface.rs::bind_chat#1|non-security|SQLite execute; database mutation only|825c82c80b0f357a|transport:execute=1
+duduclaw-gateway/owner_ask/surface.rs::record#1|non-security|SQLite execute; database mutation only|b1b270d4dc6092ba|transport:execute=1
+duduclaw-gateway/owner_ask/test_support.rs::control#1|non-security|State/fixture/private-directory publication; no model or process terminal|c190dc3c50ef4191|publication:write=1
+duduclaw-gateway/owner_ask/test_support.rs::new#1|non-security|State/fixture/private-directory publication; no model or process terminal|01314b411b76eb78|publication:create=1,publication:write=1
+duduclaw-gateway/owner_ask/test_support.rs::presence#1|non-security|SQLite execute; database mutation only|df926e5d9ff643e7|transport:execute=1
+duduclaw-gateway/owner_ask/timeout.rs::done#1|non-security|SQLite execute; database mutation only|3f9e94508b21c945|transport:execute=1
+duduclaw-gateway/owner_ask/timeout.rs::mark_notice_sent#1|non-security|SQLite execute; database mutation only|b63d21c5ff25c55f|transport:execute=1
 duduclaw-gateway/pending_account.rs::remove_pending_file#1|non-security|State/file publication; no model or process terminal|085354c10a9c64c9|publication:remove_file=1
 duduclaw-gateway/pending_agent_notice.rs::save_state#1|non-security|State/file publication; no model or process terminal|c7b369b6eb40edbb|publication:write=1
 duduclaw-gateway/pending_items/gc.rs::temp#1|non-security|State/file publication; no model or process terminal|9eaa404d2852ae30|publication:remove_file=1
@@ -1768,9 +1808,11 @@ duduclaw-gateway/reminder_scheduler.rs::fire_due_reminders#1|non-security|Rust t
 duduclaw-gateway/reminder_scheduler.rs::reload#1|non-security|State/file publication; no model or process terminal|15bc7a72d4a7f096|publication:write=1
 duduclaw-gateway/reminder_scheduler.rs::run#1|non-security|Rust task/thread scheduling; no model or OS process terminal|429eb7ab2760b377|transport:spawn=1
 duduclaw-gateway/reminder_scheduler.rs::start_reminder_scheduler#1|non-security|Rust task/thread scheduling; no model or OS process terminal|881627000bfafd84|transport:spawn=1
-duduclaw-gateway/remote_mcp/bridge.rs::run_bridge#1|non-security|Rust task/thread scheduling; no model or OS process terminal|e2ed10be6e3b483e|publication:write_all=2,transport:spawn=3
+duduclaw-gateway/remote_mcp/bridge.rs::run_bridge#1|non-security|Rust task/thread scheduling; no model or OS process terminal|33aadd54e3aa7c91|publication:write_all=2,transport:spawn=3
+duduclaw-gateway/remote_mcp/bridge_relay.rs::relay_inner#1|non-security|Duplex byte copy on an already authorized MCP relay; no new model or process terminal|34d0302ae7a540e0|publication:copy=2
 duduclaw-gateway/remote_mcp/company_connect.rs::finish#1|non-security|State/file publication; no model or process terminal|87035b01ac46a9cb|publication:write=1
 duduclaw-gateway/remote_mcp/connect.rs::refresh_lock#1|non-security|State/file publication; no model or process terminal|f8589fea1b052331|publication:create=1,publication:truncate=1,publication:write=1
+duduclaw-gateway/remote_mcp/scoped_auth.rs::refresh_lock#1|non-security|Advisory lock file open options; no model or process terminal|87efd0cb6f520c14|publication:create=1,publication:truncate=1,publication:write=1
 duduclaw-gateway/remote_mcp/scoped_store.rs::modify#1|non-security|State/file publication; no model or process terminal|87108b75667e9476|publication:create=1
 duduclaw-gateway/responsibility/notify.rs::gate_and_send#1|non-security|In-process channel delivery; no provider HTTP terminal|c23f3ec1e440e560|transport:send=1
 duduclaw-gateway/responsibility/stop.rs::tree_members#1|non-security|State/file publication; no model or process terminal|1ba898a530e6d669|publication:truncate=1
@@ -1790,8 +1832,7 @@ duduclaw-gateway/runtime/codex.rs::execute_prepared#1|non-security|State/file pu
 duduclaw-gateway/runtime/codex.rs::prepare_utility_command#1|non-security|State/file publication; no model or process terminal|f6b1e1439a95cc5a|publication:create=1
 duduclaw-gateway/runtime/codex.rs::write_new_owner_only#1|non-security|State/file publication; no model or process terminal|5838802001bcb026|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-gateway/runtime/codex/owned_home.rs::create#1|non-security|State/file publication; no model or process terminal|84eb4a9c6bc4ac0f|publication:create=1,publication:create_new=1,publication:write=1
-duduclaw-gateway/runtime/codex/owned_home.rs::ensure_private_dir#1|non-security|State/file publication; no model or process terminal|d84e1ef978115569|publication:create=1
-duduclaw-gateway/runtime/grok.rs::ensure_sandbox_profiles#1|non-security|State/file publication; no model or process terminal|b115d0d0f325d1b5|publication:write=1
+duduclaw-gateway/runtime/codex/owned_home.rs::ensure_private_dir#2|non-security|State/fixture/private-directory publication; no model or process terminal|d84e1ef978115569|publication:create=1
 duduclaw-gateway/runtime/grok.rs::write_mcp_config#1|non-security|State/file publication; no model or process terminal|5ca50ddcc41b89f2|publication:write=1
 duduclaw-gateway/runtime/grok/session_files.rs::remove_tree#1|non-security|State/file publication; no model or process terminal|d0200c90d0ef1b10|publication:remove_file=1
 duduclaw-gateway/runtime/third_party_mcp/env_files.rs::env_file_dir#1|non-security|State/file publication; no model or process terminal|c3015092698d6499|publication:create=1
@@ -1799,12 +1840,12 @@ duduclaw-gateway/runtime/third_party_mcp/env_files.rs::sweep_env_files_older_tha
 duduclaw-gateway/runtime/third_party_mcp/env_files.rs::write_env_file#1|non-security|State/file publication; no model or process terminal|78bc6355bd2411e8|publication:write_all=1
 duduclaw-gateway/runtime/third_party_mcp/env_files.rs::write_new_owner_only#1|non-security|State/file publication; no model or process terminal|bba0516a16948ea5|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-gateway/runtime_config.rs::runtime_fallback_chain#1|non-security|State/file publication; no model or process terminal|deaf2068c12575e5|publication:truncate=1
-duduclaw-gateway/runtime_dispatch.rs::run_agent_prompt_inner_accounted#1|non-security|Rust task/thread scheduling; no model or OS process terminal|e3f39d5aec2a304b|transport:spawn=1
+duduclaw-gateway/runtime_dispatch.rs::run_agent_prompt_inner_accounted#1|non-security|Rust task/thread scheduling; no model or OS process terminal|17a130f61bd0664a|transport:spawn=1
 duduclaw-gateway/runtime_install.rs::emit#1|non-security|In-process channel delivery; no provider HTTP terminal|c0ce16ffcef60b9d|transport:send=1
 duduclaw-gateway/runtime_models.rs::save_cache#1|non-security|State/file publication; no model or process terminal|64b350aa93968d66|publication:rename=1,publication:write=1
 duduclaw-gateway/runtime_models.rs::spawn_periodic_refresh#1|non-security|Rust task/thread scheduling; no model or OS process terminal|52874c87654fe532|transport:spawn=1
 duduclaw-gateway/runtime_models/codex_catalog.rs::discover_with_auth#1|non-security|State/file publication; no model or process terminal|734c0033d5ae872d|publication:create=1
-duduclaw-gateway/scheduled_webchat.rs::deliver_record#1|non-security|SQLite execute; database mutation only|38184cfa8d9f7f37|transport:execute=2
+duduclaw-gateway/scheduled_webchat.rs::deliver_record_with_card#1|non-security|SQLite execute; database mutation only|966305b6aaddcb2b|transport:execute=2
 duduclaw-gateway/screenshot_audit.rs::cleanup_expired#1|non-security|State/file publication; no model or process terminal|a336528de597e650|publication:remove_file=1
 duduclaw-gateway/screenshot_audit.rs::last_nonblank_line#1|non-security|State/file publication; no model or process terminal|aca73b3a46238031|publication:truncate=1
 duduclaw-gateway/screenshot_audit.rs::log_action#1|non-security|State/file publication; no model or process terminal|de409438de7ba80e|publication:create=1,publication:rename=1
@@ -1826,10 +1867,10 @@ duduclaw-gateway/server_migration_bootstrap.rs::serve#1|non-security|State/file 
 duduclaw-gateway/server_migration_bootstrap.rs::start#1|non-security|Rust task/thread scheduling; no model or OS process terminal|0c194127ae376d4a|publication:bind=1,publication:remove_file=1,transport:spawn=1
 duduclaw-gateway/session.rs::append_ccr_saved_results#1|non-security|SQLite execute; database mutation only|3d0a83cbd53f5f85|transport:execute=2
 duduclaw-gateway/session.rs::append_delivery_message_with_card_ref#1|non-security|SQLite execute; database mutation only|6199a1f1413b7a5a|transport:execute=3
-duduclaw-gateway/session.rs::cleanup_with_policy#1|non-security|SQLite execute; database mutation only|e573385842f3715e|transport:execute=4
+duduclaw-gateway/session.rs::cleanup_with_policy#1|non-security|SQLite execute; database mutation only|8b02dff0f4650877|transport:execute=4
 duduclaw-gateway/session.rs::compress_checked#1|non-security|SQLite execute; database mutation only|1a4bca77363de419|transport:execute=4
 duduclaw-gateway/session.rs::create_continued_session#1|non-security|SQLite execute; database mutation only|fcac8c70197b5949|transport:execute=2
-duduclaw-gateway/session.rs::erase_sessions_for_contact#1|non-security|SQLite execute; database mutation only|571ed747f5eb8e08|transport:execute=4
+duduclaw-gateway/session.rs::erase_sessions_for_contact#1|non-security|SQLite execute; database mutation only|1e27ff147d22f7e0|transport:execute=4
 duduclaw-gateway/session.rs::get_ccr_saved_results#1|non-security|SQLite execute; database mutation only|b4205d91f90f006c|transport:execute=1
 duduclaw-gateway/session.rs::hide_message#1|non-security|SQLite execute; database mutation only|8e5ba8aa310ed591|transport:execute=1
 duduclaw-gateway/session.rs::label_unlabelled_archives#1|non-security|SQLite execute; database mutation only|443f2889644e4696|transport:execute=3
@@ -1838,7 +1879,7 @@ duduclaw-gateway/session.rs::m188_member_threads_v1#1|non-security|SQLite execut
 duduclaw-gateway/session.rs::migrate_legacy_user_clears#1|non-security|SQLite execute; database mutation only|4bcf860c2d0178b8|transport:execute=1
 duduclaw-gateway/session.rs::move_to_cleared#1|non-security|SQLite execute; database mutation only|5b3a6e9633aa047d|transport:execute=4
 duduclaw-gateway/session.rs::publish_webchat_message#1|non-security|SQLite execute; database mutation only|92c3f93e30252645|transport:execute=1
-duduclaw-gateway/session.rs::purge_session#1|non-security|SQLite execute; database mutation only|e07e96a243b110d3|transport:execute=5
+duduclaw-gateway/session.rs::purge_session#1|non-security|SQLite execute; database mutation only|53ece85e674d48e4|transport:execute=5
 duduclaw-gateway/session.rs::record_message_session#1|non-security|SQLite execute; database mutation only|684726afef72fedf|transport:execute=1
 duduclaw-gateway/session.rs::record_turn_failure#1|non-security|SQLite execute; database mutation only|0630ae653cbb0201|transport:execute=1
 duduclaw-gateway/session.rs::record_webchat_cancel#1|non-security|SQLite execute; database mutation only|880d271db7fc33c0|transport:execute=2
@@ -1915,8 +1956,10 @@ duduclaw-gateway/task_store/discovery.rs::interrupt_discovery#1|non-security|SQL
 duduclaw-gateway/task_store/discovery.rs::renew_discovery#1|non-security|SQLite execute; database mutation only|113850d49c2ec6f3|transport:execute=1
 duduclaw-gateway/task_store/discovery.rs::save_discovery_decision_receipt#1|non-security|SQLite execute; database mutation only|ae879740c4d4c9d3|transport:execute=1
 duduclaw-gateway/task_store/goal_creator_backfill.rs::backfill_goal_creators#1|non-security|SQLite execute; database mutation only|b8695d2c022f7afa|transport:execute=2
-duduclaw-gateway/task_store/goal_questions.rs::ask_goal_question#1|non-security|SQLite execute; database mutation only|0d2e657742f571fd|transport:execute=1
-duduclaw-gateway/task_store/goal_questions.rs::expire_goal_questions#1|non-security|SQLite execute; database mutation only|370fd99d70d1eec8|transport:execute=1
+duduclaw-gateway/task_store/goal_questions.rs::apply_owner_ask_resolution#1|non-security|SQLite execute; database mutation only|b171218bf3cfd9f6|transport:execute=2
+duduclaw-gateway/task_store/goal_questions.rs::ask_goal_question#1|non-security|SQLite execute; database mutation only|74057774c200c424|transport:execute=1
+duduclaw-gateway/task_store/goal_questions.rs::bind_owner_ask#1|non-security|SQLite execute; database mutation only|9ec17d5c75830915|transport:execute=1
+duduclaw-gateway/task_store/goal_questions.rs::expire_goal_questions#1|non-security|SQLite execute; database mutation only|33542a240e0d2052|transport:execute=1
 duduclaw-gateway/task_store/goals.rs::insert_goal#1|non-security|SQLite execute; database mutation only|6e80b32ce2771af8|transport:execute=1
 duduclaw-gateway/task_store/goals.rs::update_goal#1|non-security|SQLite execute; database mutation only|653b290940b90af6|transport:execute=1
 duduclaw-gateway/task_store/iterations.rs::iter_dispatch_conn#1|non-security|SQLite execute; database mutation only|04ad2881bb8aa4dd|transport:execute=2
@@ -1967,7 +2010,7 @@ duduclaw-gateway/task_store/review.rs::continue_from_terminal_inner#1|non-securi
 duduclaw-gateway/task_store/review.rs::mark_needs_human_sealing_round#1|non-security|SQLite execute; database mutation only|d3a8a7742c8e2f2c|transport:execute=1
 duduclaw-gateway/task_store/review.rs::mark_needs_human_with_pause#1|non-security|SQLite execute; database mutation only|e21c77ed9d3a1282|transport:execute=1
 duduclaw-gateway/task_store/review.rs::reject_review_with_ledger#1|non-security|SQLite execute; database mutation only|1a4284aec25e0936|transport:execute=3
-duduclaw-gateway/task_store/review.rs::resolve_needs_human_inner#1|non-security|SQLite execute; database mutation only|2aa9d32cdf848ae8|transport:execute=4
+duduclaw-gateway/task_store/review.rs::resolve_needs_human_inner#1|non-security|SQLite execute; database mutation only|e724b6920649f832|transport:execute=4
 duduclaw-gateway/task_store/review.rs::survival_decision_receipt_conn#1|non-security|SQLite execute; database mutation only|7b3713a8e8f25edb|transport:execute=2
 duduclaw-gateway/task_store/schema.rs::add_dispatch_columns#1|non-security|SQLite execute; database mutation only|cea6ac8d1cf1dff3|transport:execute=8
 duduclaw-gateway/task_store/schema.rs::init_iteration_schema#1|non-security|SQLite execute; database mutation only|a4e74ee4fc833040|transport:execute=1
@@ -2498,7 +2541,7 @@ duduclaw-sandbox/macos.rs::write_profile#1|non-security|State/file publication; 
 duduclaw-security/audit.rs::maybe_rotate_tool_calls#1|non-security|State/file publication; no model or process terminal|44e7be574c24fd4a|publication:rename=1
 duduclaw-security/audit_chain.rs::append_chained_line_locked#1|non-security|State/file publication; no model or process terminal|2674bad578665ebc|publication:create=1
 duduclaw-security/audit_chain.rs::append_chained_line_within#1|non-security|State/file publication; no model or process terminal|93fdd8a7a73734a4|publication:create=2
-duduclaw-security/audit_chain.rs::strict_append#1|non-security|State/file publication; no model or process terminal|8e688c91169f32ba|publication:create=1
+duduclaw-security/audit_chain.rs::strict_append#1|non-security|State/file publication; no model or process terminal|63505f416714ad86|publication:create=1
 duduclaw-security/circuit_breaker.rs::check_inbound_as#2|non-security|State/file publication; no model or process terminal|7d3b40e40e5423dc|publication:write=1
 duduclaw-security/circuit_breaker.rs::evict_stale#1|non-security|State/file publication; no model or process terminal|de8ba4ef82c601d4|publication:write=1
 duduclaw-security/circuit_breaker.rs::record_outbound#2|non-security|State/file publication; no model or process terminal|333560ce628ed43b|publication:write=1

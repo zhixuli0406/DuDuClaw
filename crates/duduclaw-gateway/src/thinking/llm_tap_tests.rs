@@ -502,7 +502,9 @@ mod l2 {
         };
         let (_inner, sink) = install(Some(policy), Some(cb), ctx);
         let tap = ReasoningTap::new(provider(&base), "openai_compat", ThinkingKind::Raw, true);
-        let out = scope_turn(sink, tap.complete(&ChatRequest::new("qwen3")))
+        let permit = crate::model_tier::require(home.path(), Some("agnes"), "qwen3",
+            crate::model_tier::TierSite::Primary).unwrap();
+        let out = permit.scope(scope_turn(sink, tap.complete(&ChatRequest::new("qwen3"))))
             .await
             .unwrap();
         let reply = duduclaw_core::think_tags::strip_leading_think_block(&out.text());
@@ -533,8 +535,11 @@ mod l2 {
         let plain = provider(&base);
         let mut req = ChatRequest::new("qwen3");
         req.messages.push(duduclaw_llm::ChatMessage::user("hi".to_string()));
-        let a = tap.complete(&req).await.unwrap();
-        let b = plain.complete(&req).await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let permit = crate::model_tier::require(home.path(), Some("agnes"), &req.model,
+            crate::model_tier::TierSite::Primary).unwrap();
+        let a = permit.clone().scope(tap.complete(&req)).await.unwrap();
+        let b = permit.scope(plain.complete(&req)).await.unwrap();
         assert_eq!(a, b);
         let seen = seen.0.lock().unwrap();
         assert_eq!(seen.len(), 2);

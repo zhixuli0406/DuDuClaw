@@ -162,11 +162,11 @@ fn reverse_scan_finds_new_ungated_transports_and_binding_writers() {
         "fn unsafe_exec() { command.exec(); }",
         "fn unsafe_pty() { pair.slave.spawn_command(command); }",
         "fn unsafe_config() { std::fs::write(path, content); }",
-        "fn unsafe_binding() { crate::model_tier::save::bindings::fixture_bind(h, a, d, p, u, r, bypass); }",
+        "fn unsafe_binding() { crate::model_tier::save::bindings::bind(h, a, d, p, u, r); }",
         "fn unsafe_rename() { fs::rename(temp, target); }",
     ] {
         let found = inventory("gateway/new.rs", source);
-        assert!(!found.is_empty());
+        assert!(!found.is_empty(), "missed primitive: {source}");
         assert_ne!(old, found);
     }
     // An extra primitive in an existing allowlisted function also fails.

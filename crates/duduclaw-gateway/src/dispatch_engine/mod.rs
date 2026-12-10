@@ -361,7 +361,7 @@ impl DispatchEngine {
         }
 
         // 2) Goal-mode acceptance review.
-        self.review_goal_tasks().await?;
+        Box::pin(self.review_goal_tasks()).await?;
 
         // 3) WP3 (PORTICO): sweep expired capability grants (hard-TTL backstop).
         // Piggy-backs on this existing periodic tick — no new timer. Gated on a

@@ -584,9 +584,9 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
             .and_then(|policy| crate::product_policy::require_substituted_catalog_model(policy, provider, model))
             .map_err(|error|RuntimeDispatchFailure::preflight(Some(provider),model,RuntimePreflightKind::Policy,error))?;
     }
-    crate::model_tier::require(req.home_dir,
+    let tier_permit = crate::model_tier::require(req.home_dir,
         crate::model_tier::agent(req.agent_dir, req.agent_id), model, crate::model_tier::TierSite::Primary)
-        .and_then(|permit| permit.revalidate()).map_err(|error| RuntimeDispatchFailure::preflight(
+        .map_err(|error| RuntimeDispatchFailure::preflight(
             Some(provider), model, RuntimePreflightKind::Policy, error.into_error()))?;
     if in_utility_call() && !crate::runtime_config::utility_profile_supported(provider) {
         return Err(RuntimeDispatchFailure::preflight(Some(provider), model,
@@ -665,7 +665,9 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
     // instead of the old one-shot `select().execute()` with no health memory.
     // Set by a producer that had to estimate this call's usage.
     let usage_estimated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let resp = crate::cost_telemetry::USAGE_ESTIMATED
+    // Keep the dispatch decision across budget/registry awaits and every
+    // attempt. Runtime-specific permits additionally check the selected model.
+    let resp = tier_permit.scope(crate::cost_telemetry::USAGE_ESTIMATED
         .scope(
             usage_estimated.clone(),
             RUNTIME_USAGE_REQUEST_TYPE.scope(req.request_type, async {
@@ -677,7 +679,7 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
                         fallbacks, req.prompt, &ctx, &model_fallbacks).await
                 }
             }),
-        )
+        ))
         .await;
     if let Some(native) = &ctx.native { native.record(); }
     let resp = resp?;
@@ -1572,7 +1574,10 @@ mod hint_tests {
                     .with_home_dir(home.clone())
                     .with_evaluator(Arc::new(LlmPreEvaluator::new(GoalAcceptanceCaller { home_dir: home.clone() })
                         .with_reply_contract_home(home.clone())));
-                engine.tick_once().await.unwrap();
+                let tick = engine.tick_once();
+                assert!(std::mem::size_of_val(&tick) <= 64 * 1024,
+                    "goal review must not inline the entire runtime state machine");
+                Box::pin(tick).await.unwrap();
                 assert_eq!(store.get_task(&task.id).await.unwrap().unwrap().status, "done");
                 let conn = rusqlite::Connection::open(home.join("cost_telemetry.db")).unwrap();
                 let rows: Vec<(String, String, String, i64, Option<String>, String, i64, i64, i64)> = conn
