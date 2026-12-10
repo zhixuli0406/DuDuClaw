@@ -452,6 +452,22 @@ fn literal_fingerprints_are_installation_keyed_and_missing_key_denies() {
 }
 
 #[test]
+fn concurrent_readers_without_a_writer_are_all_admitted() {
+    // Pipelined requests on one bridge or proxy take leases concurrently; with
+    // no writer waiting, reader/reader INTENT collisions must never deny.
+    let home = tempfile::tempdir().unwrap();
+    seed(home.path(), &fp(&stdio("node", json!([]))));
+    let home = home.path();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8).map(|_| scope.spawn(move || {
+            (0..200).filter(|_| authority::transport_lease(home).is_err()).count()
+        })).collect();
+        let refused: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+        assert_eq!(refused, 0, "readers refused each other without a writer");
+    });
+}
+
+#[test]
 fn waiting_writer_blocks_new_transport_leases_and_revokes_under_traffic() {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
     use std::time::{Duration, Instant};
