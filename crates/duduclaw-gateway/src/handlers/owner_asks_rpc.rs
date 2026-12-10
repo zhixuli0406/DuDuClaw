@@ -18,13 +18,20 @@ impl MethodHandler {
         let db = self.user_db.read().await.clone().ok_or(chat::REFUSED)?;
         let id = params.get("id").and_then(Value::as_str).ok_or(chat::REFUSED)?;
         let stored = crate::owner_ask::store::Store::existing(&self.home_dir)?.get(id)?.ok_or(chat::REFUSED)?;
+        let config = crate::owner_ask::config::Config::load(&self.home_dir, &stored.agent_id);
+        let timeout_action = if config.enabled
+            && config.timeout_action == crate::owner_ask::config::TimeoutAction::Default
+            && stored.timeout_action == crate::owner_ask::config::TimeoutAction::Default {
+            crate::owner_ask::config::TimeoutAction::Default
+        } else { crate::owner_ask::config::TimeoutAction::Pause };
         if stored.kind != "chat" {
             crate::owner_ask::background::authorize(&self.home_dir, &stored, &ctx.user_id)?;
             if method == "owner_asks.get" {
                 return Ok(json!({"id":stored.id,"agent_id":stored.agent_id,"kind":stored.kind,
                     "ref_id":stored.ref_id,"question":stored.question,"options":stored.options,
                     "default_index":stored.default_index,"expires_at":stored.expires_at,
-                    "state":stored.state,"picked_index":stored.picked_index,"free_text":stored.free_text}));
+                    "state":stored.state,"picked_index":stored.picked_index,"free_text":stored.free_text,
+                    "timeout_action":timeout_action,"answered_surface":stored.answered_surface,"resolved_at":stored.resolved_at}));
             }
             let request: AnswerRequest = serde_json::from_value(params).map_err(|_| chat::REFUSED)?;
             crate::owner_ask::background::answer(&self.home_dir, &stored.id, &ctx.user_id,
@@ -38,7 +45,9 @@ impl MethodHandler {
         if method == "owner_asks.get" {
             return Ok(json!({"id":ask.id,"session_id":ask.session_id,"agent_id":ask.agent_id,
                 "question":ask.question,"options":ask.options,"default_index":ask.default_index,
-                "expires_at":ask.expires_at,"state":ask.state,"picked_index":ask.picked_index,"free_text":ask.free_text}));
+                "expires_at":ask.expires_at,"state":ask.state,"picked_index":ask.picked_index,"free_text":ask.free_text,
+                "kind":ask.kind,"ref_id":ask.ref_id,"timeout_action":timeout_action,
+                "answered_surface":ask.answered_surface,"resolved_at":ask.resolved_at}));
         }
         let request: AnswerRequest = serde_json::from_value(params).map_err(|_| chat::REFUSED)?;
         request.answer()?;

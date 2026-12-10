@@ -1,3 +1,4 @@
+import { OwnerAskSettings } from './sections/OwnerAskSettings';
 import { OrgChartSettingsPanel } from './OrgChartSettingsPanel';
 import { useSystemStore } from '@/stores/system-store';
 import { SelfCreateSettingsPanel } from '@/components/self-create/SelfCreateSettingsPanel';
@@ -29,6 +30,7 @@ function SettingPanel({ id }: { id: string }) {
   switch (id) {
     case 'orgChart': return <OrgChartSettingsPanel />;
     case 'memberSelfCreate': return <SelfCreateSettingsPanel />;
+    case 'ownerAsk': return <OwnerAskSettings />;
     case 'system': return <SystemTab section="system" />;
     case 'security': return <SystemTab section="security" />;
     case 'utility': return <SystemTab section="models" />;

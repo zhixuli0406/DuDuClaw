@@ -64,3 +64,84 @@ it('hides invitation settings from a manager', () => {
   renderWithProviders(<SettingsPage />);
   expect(screen.queryByRole('tab', { name: /Invitation email/i })).not.toBeInTheDocument();
 });
+
+import { OwnerAskSettings } from '@/components/settings/sections/OwnerAskSettings';
+import { readOwnerAskSettings, writeOwnerAskSettings } from '@/components/settings/sections/owner-ask-config';
+
+const ownerAskRaw = '[general]\nname = "keep"\n\n[owner_ask]\nenabled = true\ndefault_wait_mins = 30\nmin_wait_mins = 5\nmax_wait_mins = 1440\ntimeout_action = "pause"\npresence_window_mins = 60\n\n[other]\nenabled = false\n';
+describe('SettingsPage owner ask section', () => {
+  beforeEach(() => {
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never });
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'config.raw.get') return { content: ownerAskRaw, hash: 'config-hash' };
+      if (method === 'config.raw.set') return { success: true, restart_required: [] };
+      return {};
+    });
+  });
+  it('opens AI questions from the advanced settings catalog', async () => {
+    renderWithProviders(<SettingsPage />);
+    fireEvent.click(screen.getByRole('tab', { name: /Advanced/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'AI questions' }));
+    expect(await screen.findByLabelText('Default wait (minutes)')).toHaveValue(30);
+  });
+  it('requires acknowledgement before widening timeout handling and commits with its hash', async () => {
+    renderWithProviders(<OwnerAskSettings />);
+    const action = await screen.findByLabelText('When time runs out');
+    fireEvent.change(action, { target: { value: 'default' } });
+    const save = screen.getByRole('button', { name: 'Save' });
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByLabelText('I understand'));
+    expect(save).not.toBeDisabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('config.raw.set', {
+      file: 'config', base_hash: 'config-hash',
+      content: writeOwnerAskSettings(ownerAskRaw, { ...readOwnerAskSettings(ownerAskRaw), timeout_action: 'default' }),
+    }));
+    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+  });
+  it('validates wait ordering and positive whole minutes', async () => {
+    renderWithProviders(<OwnerAskSettings />);
+    const min = await screen.findByLabelText('Minimum wait (minutes)');
+    fireEvent.change(min, { target: { value: '31' } });
+    expect(screen.getByRole('alert')).toHaveTextContent('minimum ≤ default ≤ maximum');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    fireEvent.change(min, { target: { value: '0' } });
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+  });
+  it('refuses writes without a loaded hash and offers retry', async () => {
+    mockWsClient.call.mockResolvedValue({ content: ownerAskRaw });
+    renderWithProviders(<OwnerAskSettings />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Settings could not be read');
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+  });
+  it('reports a concurrent edit and keeps unsaved input for review', async () => {
+    renderWithProviders(<OwnerAskSettings />);
+    const input = await screen.findByLabelText('Default wait (minutes)');
+    fireEvent.change(input, { target: { value: '40' } });
+    mockWsClient.call.mockRejectedValue(new Error('changed since opened'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Someone may have changed');
+    expect(input).toHaveValue(40);
+  });
+  it('does not load or render admin settings for other roles', () => {
+    useAuthStore.setState({ user: { id: 'manager', role: 'manager' } as never });
+    const count = mockWsClient.call.mock.calls.length;
+    renderWithProviders(<OwnerAskSettings />);
+    expect(screen.queryByLabelText('Default wait (minutes)')).not.toBeInTheDocument();
+    expect(mockWsClient.call.mock.calls).toHaveLength(count);
+  });
+  it('preserves unrelated settings and unknown owner ask keys', () => {
+    const updated = writeOwnerAskSettings(ownerAskRaw, { ...readOwnerAskSettings(ownerAskRaw), default_wait_mins: 40 });
+    expect(updated).toContain('[general]\nname = "keep"');
+    expect(updated).toContain('presence_window_mins = 60');
+    expect(updated).toContain('[other]\nenabled = false');
+    expect(updated).toContain('default_wait_mins = 40');
+    expect(() => writeOwnerAskSettings('owner_ask = { enabled = true }', readOwnerAskSettings(''))).toThrow();
+  });
+});
+
+it('uses safe timeout defaults for malformed owner ask policy values', () => {
+  expect(readOwnerAskSettings('').timeout_action).toBe('default');
+  expect(readOwnerAskSettings('[owner_ask]\ntimeout_action = {}').timeout_action).toBe('pause');
+  expect(readOwnerAskSettings('[owner_ask]\ntimeout_action = "invalid"').timeout_action).toBe('pause');
+});

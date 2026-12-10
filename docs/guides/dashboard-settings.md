@@ -1518,3 +1518,18 @@ These admin-only `[channels]` keys are read on **every file send**, without cach
 Unreadable or malformed settings, unknown mode, wrong value types or invalid folder IDs stop uploads and send a notice. The gateway allows PDF, PNG, JPEG, WebP, GIF, DOCX, XLSX, PPTX, CSV, TXT and Markdown, up to 25 MiB. Unsupported files and upload/sharing/link failures produce a notice; no second upload is attempted. The folder's existing sharing rules still apply, including when sharing with the requester is off. Company Drive write consent is required; Apps Script and protected Linux execution are unsupported by this path. See [Google Chat file delivery](channels-googlechat-teams.md#generated-files-as-drive-links).
 
 In the same Google Chat behavior section, **Read DM attachments using the sender’s Google connection** controls `[googlechat] read_attachments_as_sender` (default `true`, read for each request, no restart). Reading requires a verified linked member in a one-to-one DM, their own Google connection with Drive reading enabled in **My Connections**, and consent to the AI employee. Group conversations do not use the sender’s connection. The Drive reading card in My Connections also explains this attachment use. If the conditions are not met, the attachment remains a notice; pasted Drive links keep their existing behavior.
+## AI owner questions
+
+Admins in both editions can open **Settings → Advanced → AI questions**. The form edits `[owner_ask]` using the shared configuration commit path (`config.raw.get` / `config.raw.set`) and the loaded `base_hash`. A concurrent edit is rejected; reload before retrying. Existing secrets, other sections and unedited owner-question keys are preserved. An unreadable config or missing hash disables saving. Unusual TOML layouts unsupported by this narrow form remain editable in the raw configuration editor.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Let AI employees ask questions |
+| `default_wait_mins` | `30` | Default waiting time in minutes |
+| `min_wait_mins` | `5` | Shortest waiting time |
+| `max_wait_mins` | `1440` | Longest waiting time |
+| `timeout_action` | `"default"` | `"default"` continues with the suggested option; `"pause"` waits for a human decision |
+
+Use positive whole minutes with minimum ≤ default ≤ maximum. Invalid timeout actions resolve to pause. Switching from pause to default requires acknowledging that unanswered work will continue with the suggested option. This never replaces an approval: actions requiring approval still wait for approval. An employee may tighten the global timeout action to pause; it cannot loosen a global pause.
+
+Question cards in web chat and the operator console show options, the default marker, a polite countdown and a free-text answer field. Only an authenticated authorized read enables answering, and each answer is checked again by the gateway. The browser waits for the gateway's actual timeout outcome before showing that the default was taken or the work paused.

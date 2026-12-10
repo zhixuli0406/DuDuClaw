@@ -1,3 +1,4 @@
+import { ownerAskNotice } from './chat-owner-ask';
 import { applyAnswerChunk, answerNarration, applyAnswerNarration, clearAnswerTimeline, type AnswerStream } from './chat-answer-stream';
 import { applyTimeline, startTurnTimeline, parseProcess, reconcileTimeline, type ChatProcess, type TurnTimeline } from './chat-timeline';
 import { canSelectAgent, refreshCallableGrants } from './callable-agents-store';
@@ -564,7 +565,7 @@ export function historyToMessages(raw: readonly HistoryMessageWire[]): ChatMessa
     return {
       id: nextId(),
       role,
-      content: m.content ?? '',
+      ...ownerAskNotice(m.content ?? '', role, m.notice_kind),
       ...(typeof m.notice_kind === 'string' ? { noticeKind: m.notice_kind } : {}),
       timestamp: Number.isFinite(ts) ? ts : Date.now(),
       ...(typeof m.tokens === 'number' ? { tokens: m.tokens } : {}),
@@ -1072,6 +1073,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
               const last = msgs[slot];
               const mergedCards = mergeCardRefs(last?.role === 'assistant' ? last.cards : undefined, cards);
               const cardsField = mergedCards.length ? { cards: mergedCards } : {};
+              const ownerNotice = ownerAskNotice(typeof data.content === 'string' ? data.content : '', 'assistant',
+                mergedCards.some(card => card.kind === 'owner_ask') ? 'owner_question' : undefined);
               // The turn's thinking moves onto its reply; the wall time ends now.
               const process = reconcileTimeline(state.timeline, data.process);
               const thinking = state.thinking
@@ -1081,7 +1084,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                 // Update with full content + tokens
                 msgs[slot] = {
                   ...last,
-                  content: data.content,
+                  ...ownerNotice,
                   answerStream: undefined,
                   tokens: data.tokens_used,
                   ...(artifact ? { artifact } : {}),
@@ -1097,7 +1100,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                   id: nextId(),
                   turnId: targetTurnId ?? undefined,
                   role: 'assistant',
-                  content: data.content,
+                  ...ownerNotice,
                   timestamp: Date.now(),
                   tokens: data.tokens_used,
                   ...(artifact ? { artifact } : {}),

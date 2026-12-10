@@ -1,3 +1,4 @@
+import { OwnerAskCard } from './OwnerAskCard';
 import { useIntl } from 'react-intl';
 import type { CardRef } from '@/stores/chat-frames';
 import { ChatApprovalCard } from './ChatApprovalCard';
@@ -6,6 +7,7 @@ import { chatCardClass } from './chat-card-state';
 
 /** Host-issued references only. No text/Markdown artifact inference. */
 export function ChatCard({ card }: { card: { readonly kind: string; readonly id: string } }) {
+  if (card.kind === 'owner_ask') return <OwnerAskCard key={card.id} id={card.id} />;
   if (card.kind === 'approval') return <ChatApprovalCard key={card.id} id={card.id} />;
   if (card.kind === 'task') return <ChatTaskCard key={card.id} id={card.id} />;
   return <UnknownCard />;
