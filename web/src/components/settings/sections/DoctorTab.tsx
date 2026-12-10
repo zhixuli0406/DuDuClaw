@@ -6,6 +6,7 @@ import { api } from '@/lib/api';
 import { toast, formatError } from '@/lib/toast';
 import { Button, Empty, ErrorState } from '@/components/mds';
 import { ConfirmDialog } from '@/components/settings/controls';
+import { GrokLeftoversSection } from './GrokLeftoversSection';
 import { Play, Wrench, CheckCircle, AlertTriangle, XCircle, Stethoscope } from 'lucide-react';
 
 export function DoctorTab() {
@@ -121,6 +122,8 @@ export function DoctorTab() {
           ))}
         </div>
       )}
+
+      <GrokLeftoversSection />
 
       <ConfirmDialog
         open={confirmRepair}

@@ -581,6 +581,29 @@ export interface DoctorCheck {
   agent_id?: string;
 }
 
+/** Counts only. The gateway does not return file names or contents. */
+export interface GrokLeftoverCounts {
+  directories: number;
+  files: number;
+  bytes: number;
+}
+
+export interface GrokLeftoverScan {
+  scan_id: string;
+  rows: Array<{ agent_id: string; kind: string; counts: GrokLeftoverCounts }>;
+  total: GrokLeftoverCounts;
+  memory_unverified: boolean;
+  links_refused: boolean;
+  expires_in_seconds: number;
+}
+
+export interface GrokLeftoverPurge {
+  deleted: GrokLeftoverCounts;
+  complete: boolean;
+  memory_unverified: boolean;
+  links_refused: boolean;
+}
+
 /** Product form-factor, orthogonal to the license `edition` string. */
 export type EditionProfile = 'personal' | 'enterprise';
 
@@ -9201,6 +9224,15 @@ export const api = {
       }>,
     doctorRepair: () =>
       client.call('system.doctor_repair'),
+    /** Counts of Grok files left under DuDuClaw employee directories. No contents. */
+    grokLeftoversScan: () =>
+      client.call('system.grok_leftovers.scan', {}) as Promise<GrokLeftoverScan>,
+    /** Deletes the scan's folders after a fresh admin step-up. */
+    grokLeftoversPurge: (scanId: string, stepUpCsrf: number[]) =>
+      client.call('system.grok_leftovers.purge', {
+        scan_id: scanId,
+        step_up_csrf: stepUpCsrf,
+      }) as Promise<GrokLeftoverPurge>,
     version: () =>
       client.call('system.version') as Promise<{
         version: string;
