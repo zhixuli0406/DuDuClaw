@@ -338,6 +338,12 @@ fn apply_mail(table: &mut toml::Table, params: &Value, out: &mut V168Outcome) ->
 /// usual sense, but it is never echoed back either: the dashboard gets only
 /// whether one is set.
 fn apply_webchat(table: &mut toml::Table, params: &Value, out: &mut V168Outcome) -> Result<(), String> {
+    if let Some(value) = params.get("webchat").and_then(|v| v.get("stream_reply"))
+        .or_else(|| params.get("webchat.stream_reply")) {
+        let enabled = value.as_bool().ok_or("webchat.stream_reply must be a boolean")?;
+        set_bool(table, &["webchat"], "stream_reply", enabled, out)?;
+        out.applied_immediate = true;
+    }
     if let Some(v) = str_param(params, "webchat.widget_key")? {
         let v = v.trim();
         if is_secret_placeholder(v) {
@@ -762,6 +768,51 @@ mod tests {
         let mut t = toml::Table::new();
         let o = apply_v168_keys(&mut t, &params)?;
         Ok((t, o))
+    }
+
+    #[test]
+    fn webchat_stream_reply_accepts_only_booleans_and_applies_immediately() {
+        for enabled in [false, true] {
+            for params in [json!({"webchat": {"stream_reply": enabled}}), json!({"webchat.stream_reply": enabled})] {
+                let (table, out) = apply(params).unwrap();
+                assert_eq!(toml_at(&table, "webchat.stream_reply").and_then(toml::Value::as_bool), Some(enabled));
+                assert!(out.applied_immediate && out.restart_required.is_empty());
+                assert!(out.changes.iter().any(|line| line == &format!("webchat.stream_reply = {enabled}")));
+            }
+        }
+        for bad in [json!(null), json!("true"), json!(1), json!([]), json!({})] {
+            for params in [json!({"webchat": {"stream_reply": bad}}), json!({"webchat.stream_reply": bad})] {
+                assert!(apply(params).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn update_config_webchat_stream_reply_admin_only_commits_and_preserves_config() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[general]\nname = 'Keep me'\n[webchat]\npublic_widget = false\n").unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        for role in [UserRole::Employee, UserRole::Manager] {
+            let before = std::fs::read_to_string(&path).unwrap();
+            let mut ctx = UserContext::admin_fallback();
+            ctx.role = role;
+            let frame = handler.handle("system.update_config", json!({"webchat.stream_reply": false}), &ctx).await;
+            assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        for enabled in [false, true] {
+            let frame = handler.handle("system.update_config", json!({"webchat": {"stream_reply": enabled}}), &UserContext::admin_fallback()).await;
+            assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+            let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            assert_eq!(toml_at(&table, "webchat.stream_reply").and_then(toml::Value::as_bool), Some(enabled));
+            assert_eq!(toml_at(&table, "general.name").and_then(toml::Value::as_str), Some("Keep me"));
+            assert_eq!(toml_at(&table, "webchat.public_widget").and_then(toml::Value::as_bool), Some(false));
+            assert_eq!(crate::thinking::policy::company_answer_stream_enabled(home.path()), enabled);
+        }
+        let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+        assert!(audit.contains("webchat.stream_reply = false"));
+        assert!(audit.contains("webchat.stream_reply = true"));
     }
 
     #[test]

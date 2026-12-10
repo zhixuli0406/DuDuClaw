@@ -1,7 +1,7 @@
 // Install the transport mock before importing the page and its API consumers.
 import { mockWsClient } from '@/test/mocks';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -97,4 +97,31 @@ it('blocks native resume for full-access employees even with the legacy sandbox 
   mount();
   expect(await screen.findByRole('switch', { name: 'Resume native conversations' })).toBeDisabled();
   expect(screen.getByText(/This employee has full access/)).toBeInTheDocument();
+});
+
+it('loads streaming opt-out and saves only the model streaming setting when following company policy', async () => {
+  mockWsClient.call.mockResolvedValue({ ...detail, webchat_stream_reply: false,
+    model: { ...detail.model, stream_reply: false },
+    settings: { ...detail.settings, model: { ...detail.settings.model, stream_reply: false } },
+  });
+  mount();
+  const control = await screen.findByRole('combobox', { name: 'Stream replies' });
+  await waitFor(() => expect(control).toHaveTextContent('Off'));
+  expect(screen.getByText('Reply streaming is currently turned off for the company.')).toBeInTheDocument();
+  await userEvent.click(control);
+  const options = within(await screen.findByRole('listbox'));
+  expect(options.getAllByRole('option')).toHaveLength(2);
+  await userEvent.click(options.getByRole('option', { name: 'Follow company setting' }));
+  await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { stream_reply: true } }), { timeout: 3000 });
+});
+it('lets an employee owner turn streaming off without sending administrator settings', async () => {
+  useAuthStore.setState({ user: { id: 'owner', role: 'employee' }, bindings: [{ user_id: 'owner', agent_name: 'brain-bot', access_level: 'owner', bound_at: '' }] } as never);
+  setConfirmedCallableAgents(false, [{ name: 'brain-bot', display_name: 'Brain Bot', via: 'binding', call_text: '@brain-bot', level: 'owner', assignable: true, selectable: true }]);
+  mockWsClient.call.mockResolvedValue({ ...detail, webchat_stream_reply: true });
+  mount();
+  const control = await screen.findByRole('combobox', { name: 'Stream replies' });
+  expect(control).toHaveTextContent('Follow company setting');
+  await userEvent.click(control);
+  await userEvent.click(screen.getByRole('option', { name: 'Off' }));
+  await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { stream_reply: false } }), { timeout: 3000 });
 });

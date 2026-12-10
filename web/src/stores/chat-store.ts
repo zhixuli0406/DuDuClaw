@@ -1,3 +1,4 @@
+import { applyAnswerChunk, answerNarration, applyAnswerNarration, clearAnswerTimeline, type AnswerStream } from './chat-answer-stream';
 import { applyTimeline, startTurnTimeline, parseProcess, reconcileTimeline, type ChatProcess, type TurnTimeline } from './chat-timeline';
 import { canSelectAgent, refreshCallableGrants } from './callable-agents-store';
 import { create } from 'zustand';
@@ -111,6 +112,7 @@ export interface ChatMessage {
    *  never part of the stored history. */
   readonly thinking?: TurnThinking;
   readonly process?: ChatProcess;
+  readonly answerStream?: AnswerStream;
 }
 
 /** A task created from the chat, as `assistant_done.task` carries it. */
@@ -489,6 +491,13 @@ function replySlot(messages: readonly ChatMessage[], turnId: string | null): num
 function finishMessage(messages: readonly ChatMessage[], turnId: string | null, delivery: 'done' | 'failed' | 'cancelled') {
   return messages.map(m => m.role === 'user' && (m.turnId === turnId || m.mergedInto === turnId) ? { ...m, delivery, liveActivity: undefined,
     ...(m.interrupted ? { interrupted: undefined, deliveryError: undefined } : {}) } : m);
+}
+
+/** Clear only the targeted unfinished reply, retaining its host-issued cards. */
+function clearPartialAnswer(messages: readonly ChatMessage[], turnId: string | null, stopped = true): ChatMessage[] {
+  const slot = replySlot(messages, turnId);
+  return messages.map((message, index) => index === slot && message.role === 'assistant' && !('tokens' in message)
+    ? { ...message, content: '', answerStream: { ...message.answerStream, stopped } } : message);
 }
 
 /** Closed wire reasons map to public, localized copy only. */
@@ -891,6 +900,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
           }
 
           case 'assistant_chunk':
+            // Legacy frames have no msg_id. Once an error ends their turn,
+            // a delayed chunk must not create a new reply after the notice.
+            if (!targetTurnId && !get().isStreaming) break;
             // Streaming chunk — append beside the matching user message.
             // Sample the mouth shape off the chunk cadence (T7.1) and arm the
             // idle timer so a stream pause relaxes the mouth back to REST.
@@ -898,23 +910,31 @@ export const useChatStore = create<ChatStore>((set, get) => {
               const msgs = [...state.messages];
               const slot = replySlot(msgs, targetTurnId);
               const last = msgs[slot];
-              if (last && last.role === 'assistant' && !('tokens' in last)) {
+              if (last?.role === 'assistant' && 'tokens' in last) return {};
+              const chunk = applyAnswerChunk(last?.role === 'assistant' ? last.content : '', last?.answerStream, data);
+              if (!chunk) return {};
+              let timeline = chunk.changedEpoch ? clearAnswerTimeline(state.timeline) : state.timeline;
+              timeline = answerNarration(timeline, chunk.prior, last?.answerStream, Date.now());
+              if (last && last.role === 'assistant') {
                 msgs[slot] = {
                   ...last,
-                  content: last.content + data.content,
+                  content: chunk.content,
+                  answerStream: chunk.cursor,
                 };
               } else {
                 msgs.splice(slot, 0, {
                   id: nextId(),
                   turnId: targetTurnId ?? undefined,
                   role: 'assistant',
-                  content: data.content,
+                  content: chunk.content,
+                  answerStream: chunk.cursor,
                   timestamp: Date.now(),
                 });
               }
               return {
                 messages: msgs,
-                phase: 'speaking' as ChatPhase,
+                timeline,
+                phase: chunk.content ? 'speaking' as ChatPhase : 'thinking' as ChatPhase,
                 viseme: sampleViseme(state.viseme, String(data.content ?? '')),
               };
             });
@@ -925,8 +945,26 @@ export const useChatStore = create<ChatStore>((set, get) => {
             }, VISEME_IDLE_MS);
             break;
 
+          case 'assistant_stream_reset':
+            if (!get().isStreaming) break;
+            set(state => ({
+              messages: (() => {
+                const messages = clearPartialAnswer(state.messages, targetTurnId);
+                const slot = replySlot(messages, targetTurnId);
+                if (messages[slot]?.role !== 'assistant') messages.splice(slot, 0, {
+                  id: nextId(), turnId: targetTurnId ?? undefined, role: 'assistant', content: '',
+                  timestamp: Date.now(), answerStream: { stopped: true },
+                });
+                return messages;
+              })(),
+              timeline: clearAnswerTimeline(state.timeline),
+              phase: 'thinking' as ChatPhase, viseme: REST_VISEME,
+            }));
+            clearVisemeIdle();
+            break;
+
           case 'narration':
-            if (get().thinking) set(state => ({ timeline: applyTimeline(state.timeline, data, Date.now()) }));
+            if (get().thinking) set(state => ({ timeline: applyAnswerNarration(state.timeline, data, Date.now()) }));
             break;
 
           case 'step':
@@ -1044,6 +1082,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                 msgs[slot] = {
                   ...last,
                   content: data.content,
+                  answerStream: undefined,
                   tokens: data.tokens_used,
                   ...(artifact ? { artifact } : {}),
                   ...(citations ? { citations } : {}),
@@ -1097,7 +1136,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
                   : data.code === 'cancelled' ? lookupMessage(data.cancel_outcome === 'waiting' ? 'webchat.cancelledWaiting' : 'webchat.stoppedRunning')
                   : data.code === 'attachment_upload_refused' ? lookupMessage('webchat.attachmentUploadRefused')
                   : accessKey ? lookupMessage(accessKey) : mentionErrorText(data) ?? data.message;
-                const messages = finishMessage(state.messages, targetTurnId, data.code === 'cancelled' ? 'cancelled' : 'failed')
+                const messages = finishMessage(clearPartialAnswer(state.messages, targetTurnId), targetTurnId, data.code === 'cancelled' ? 'cancelled' : 'failed')
                   .map(m => m.role === 'user' && m.turnId === targetTurnId ? { ...m, ...(['turn_limit', 'cancelled'].includes(data.code) ? { deliveryError: error } : {}) } : m);
                 // Admission errors are shown on the retained user bubble. Other
                 // terminal notices follow this turn's reply, before queued users.
@@ -1142,7 +1181,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
             }
             set((state) => ({
               messages: [
-                ...finishMessage(state.messages, targetTurnId, data.code === 'cancelled' ? 'cancelled' : 'failed'),
+                ...finishMessage(clearPartialAnswer(state.messages, targetTurnId), targetTurnId, data.code === 'cancelled' ? 'cancelled' : 'failed'),
                 {
                   id: nextId(),
                   role: 'system',

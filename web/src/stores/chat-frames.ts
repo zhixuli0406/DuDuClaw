@@ -62,6 +62,7 @@ export function frameBelongsToConversation(frameConv: unknown, currentConvId: st
  *  confirms the user message is persisted (sessions-list refresh). */
 export const IN_TURN_FRAME_TYPES: ReadonlySet<string> = new Set([
   'assistant_chunk',
+  'assistant_stream_reset',
   'step',
   'progress',
   'thinking',

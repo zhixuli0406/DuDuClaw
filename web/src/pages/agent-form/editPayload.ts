@@ -443,6 +443,7 @@ export function buildUpdatePayload(
   // ── v1.68 sections ──
   if (has(dirty, 'v.daily_cap_cents')) put('budget', { daily_cap_cents: Math.max(0, Math.round(s.v.daily_cap_cents)) });
   if (has(dirty, 'v.effort')) put('model', { effort: s.v.effort as AgentEffort });
+  if (has(dirty, 'v.stream_reply')) put('model', { ...out.model, stream_reply: s.v.stream_reply });
   if (has(dirty, 'v.effort_by_runtime')) put('model', { ...out.model, effort_by_runtime: s.v.effort_by_runtime });
   if (has(dirty, 'v.fork_enabled')) put('fork', { enabled: s.v.fork_enabled });
   if (has(dirty, 'v.night_engine_enabled')) put('night_engine', { enabled: s.v.night_engine_enabled });

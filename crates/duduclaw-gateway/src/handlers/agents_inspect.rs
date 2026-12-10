@@ -110,6 +110,7 @@ impl MethodHandler {
                 }
                 let mut payload = json!({
                         "name": cfg.agent.name,
+                        "webchat_stream_reply": crate::thinking::policy::company_answer_stream_enabled(&self.home_dir),
                         "display_name": cfg.agent.display_name,
                         "role": format!("{:?}", cfg.agent.role).to_lowercase(),
                         "status": format!("{:?}", cfg.agent.status).to_lowercase(),
@@ -149,6 +150,7 @@ impl MethodHandler {
                             "utility": settings["model"].get("utility").cloned().unwrap_or(Value::Null),
                             // Raw: absent ⇒ null (the runtime default).
                             "effort": settings["model"].get("effort").cloned().unwrap_or(Value::Null),
+                            "stream_reply": settings["model"].get("stream_reply").cloned().unwrap_or(Value::Null),
                             // v1.68: backend / context_length / gpu_layers had no reader.
                             "local": cfg.model.local.as_ref().map(|l| json!({
                                 "model": l.model,

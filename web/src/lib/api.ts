@@ -190,6 +190,7 @@ export interface AgentBudget {
 }
 
 export interface AgentModel {
+  stream_reply?: boolean;
   preferred: string;
   fallback: string;
   account_pool: string[];
@@ -4026,7 +4027,7 @@ export interface AgentKvEntry {
 /** v1.68 `agents.update` additions (all optional, partial writes). */
 export interface AgentUpdateParamsV168 {
   budget?: { daily_cap_cents?: number };
-  model?: { effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> };
+  model?: { stream_reply?: boolean; effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> };
   fork?: { enabled?: boolean };
   team?: AgentTeamSection;
   guardrails?: AgentGuardrailsSection;
@@ -4046,14 +4047,15 @@ export interface AgentDetailV168 {
    *  `ADMIN_ONLY_FORM_PATHS_FALLBACK`. */
   admin_only_fields?: string[];
   native_resume?: NativeResumeStatus;
+  webchat_stream_reply?: boolean;
   heartbeat?: {
     cron?: string;
     cron_timezone?: string;
     max_concurrent_runs?: number;
   };
   budget?: { daily_cap_cents?: number };
-  model?: { effort?: string; effort_by_runtime?: Record<string, AgentEffort>; utility?: string | null };
-  settings?: { model?: { effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> }; runtime?: AgentRuntime };
+  model?: { stream_reply?: boolean; effort?: string; effort_by_runtime?: Record<string, AgentEffort>; utility?: string | null };
+  settings?: { model?: { stream_reply?: boolean; effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> }; runtime?: AgentRuntime };
   permissions?: { permissions_enforced_since?: string | number | null };
   /** v1.82 (RM-137): the four gated `[permissions]` flags as the MCP gate
    *  applies them (an unwritten `can_create_agents` resolved by role; all
