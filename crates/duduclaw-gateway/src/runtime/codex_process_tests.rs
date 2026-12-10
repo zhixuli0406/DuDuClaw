@@ -3,7 +3,138 @@ use crate::channel_reply::{ProgressEvent, StepPhase};
 use crate::thinking::{self, SinkCtx, SinkLevel, ThinkingPhase, ThinkingPolicy};
 use std::sync::{Arc, Mutex};
 
+fn answer_text(events: &[ProgressEvent]) -> String {
+    events.iter().filter_map(|event| match event {
+        ProgressEvent::AnswerDelta(delta) => Some(delta.text.as_str()),
+        _ => None,
+    }).collect()
+}
+
+fn answer_event(output: &mut CodexOutput, event_type: &str, id: &str, text: &str) {
+    let event = serde_json::json!({"type": event_type, "item": {
+        "type": "agent_message", "id": id, "text": text,
+    }});
+    output.stdout_bytes(format!("{event}\n").as_bytes());
+}
+
+#[tokio::test]
+async fn completed_answer_message_streams_as_block() {
+    let home = thinking::answer_stream::tests::home();
+    let (sink, got) = thinking::answer_stream::tests::rig(home.path());
+    thinking::scope_turn(Some(Arc::new(sink)), async {
+        let mut output = CodexOutput::default();
+        answer_event(&mut output, "item.completed", "a", "第一段🐾");
+        answer_event(&mut output, "item.completed", "a", "第一段🐾");
+        answer_event(&mut output, "item.completed", "b", "第二段");
+        assert_eq!(output.content, "第二段", "final answer collector is unchanged");
+    }).await;
+    let events = got.lock().unwrap();
+    assert_eq!(answer_text(&events), "第一段🐾第二段");
+    let blocks: Vec<_> = events.iter().filter_map(|event| match event {
+        ProgressEvent::AnswerDelta(delta) => Some(delta.block), _ => None,
+    }).collect();
+    assert_eq!(blocks, [0, 1]);
+}
+
+#[tokio::test]
+async fn commentary_still_narration() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = sink_with_answer(home.path(), true);
+    thinking::scope_turn(Some(sink), async {
+        CodexOutput::default().stdout_bytes(concat!(
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",",
+            "\"phase\":\"commentary\",\"text\":\"先查看檔案。\"}}\n"
+        ).as_bytes());
+    }).await;
+    let events = got.lock().unwrap();
+    assert!(matches!(&events[0], ProgressEvent::Narration(n) if n.text.as_deref() == Some("先查看檔案。")));
+    assert!(answer_text(&events).is_empty());
+}
+
+#[tokio::test]
+async fn item_updated_cumulative_diff() {
+    let home = thinking::answer_stream::tests::home();
+    let (sink, got) = thinking::answer_stream::tests::rig(home.path());
+    thinking::scope_turn(Some(Arc::new(sink)), async {
+        let mut output = CodexOutput::default();
+        for (event, text) in [
+            ("item.updated", "嘟"), ("item.updated", "嘟嘟🐾"),
+            ("item.updated", "嘟嘟🐾"), ("item.completed", "嘟嘟🐾答案"),
+        ] { answer_event(&mut output, event, "a", text); }
+    }).await;
+    assert_eq!(answer_text(&got.lock().unwrap()), "嘟嘟🐾答案");
+}
+
+#[tokio::test]
+async fn codex_answer_ignores_non_answer_and_child_events() {
+    let home = thinking::answer_stream::tests::home();
+    let (sink, got) = thinking::answer_stream::tests::rig(home.path());
+    thinking::scope_turn(Some(Arc::new(sink)), async {
+        let mut output = CodexOutput::default();
+        for mut event in [
+            serde_json::json!({"item":{"type":"agent_message","phase":"analysis"}}),
+            serde_json::json!({"item":{"type":"agent_message","phase":"commentary"}}),
+            serde_json::json!({"item":{"type":"agent_message","channel":"analysis"}}),
+            serde_json::json!({"item":{"type":"todo_list"}}),
+            serde_json::json!({"parent_tool_use_id":"child","item":{"type":"agent_message"}}),
+        ] {
+            event["type"] = "item.completed".into();
+            event["item"]["text"] = "PRIVATE-TEXT".into();
+            output.stdout_bytes(format!("{event}\n").as_bytes());
+        }
+    }).await;
+    assert!(answer_text(&got.lock().unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn codex_answer_rewrite_withholds_and_epoch_change_discards_late_output() {
+    for rewrite in [false, true] {
+        let home = thinking::answer_stream::tests::home();
+        let (sink, got) = thinking::answer_stream::tests::rig(home.path());
+        thinking::scope_turn(Some(Arc::new(sink)), async {
+            let mut old = CodexOutput::default();
+            answer_event(&mut old, "item.updated", "a", "未送前綴");
+            if rewrite {
+                answer_event(&mut old, "item.completed", "a", "改寫的答案");
+            } else {
+                thinking::attempt_started("fixture");
+                let mut new = CodexOutput::default();
+                answer_event(&mut new, "item.updated", "b", "新的");
+                answer_event(&mut old, "item.completed", "a", "未送前綴舊答案");
+                assert!(answer_text(&got.lock().unwrap()).is_empty(), "old flush must not flush new pending text");
+                answer_event(&mut new, "item.completed", "b", "新的答案");
+            }
+        }).await;
+        let events = got.lock().unwrap();
+        if rewrite {
+            assert!(answer_text(&events).is_empty());
+            assert!(events.iter().any(|event| matches!(event, ProgressEvent::AnswerReset { reason: "withheld" })));
+        } else {
+            assert_eq!(answer_text(&events), "新的答案");
+            assert!(events.iter().all(|event| matches!(event, ProgressEvent::AnswerDelta(d) if d.epoch == 1)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_answer_cross_update_contract_is_checked() {
+    let home = thinking::answer_stream::tests::home();
+    let (sink, got) = thinking::answer_stream::tests::rig(home.path());
+    thinking::scope_turn(Some(Arc::new(sink)), async {
+        let mut output = CodexOutput::default();
+        answer_event(&mut output, "item.updated", "a", "private ");
+        answer_event(&mut output, "item.completed", "a", "private report");
+    }).await;
+    let events = got.lock().unwrap();
+    assert!(answer_text(&events).is_empty());
+    assert!(events.iter().any(|event| matches!(event, ProgressEvent::AnswerReset { reason: "withheld" })));
+}
+
 fn sink(home: &std::path::Path) -> (Arc<thinking::ThinkingSink>, Arc<Mutex<Vec<ProgressEvent>>>) {
+    sink_with_answer(home, false)
+}
+
+fn sink_with_answer(home: &std::path::Path, answer_stream: bool) -> (Arc<thinking::ThinkingSink>, Arc<Mutex<Vec<ProgressEvent>>>) {
     std::fs::write(home.join("config.toml"), "[thinking]\ndisplay = 'summary'\n").unwrap();
     let dir = home.join("agents/tester");
     std::fs::create_dir_all(&dir).unwrap();
@@ -13,6 +144,7 @@ fn sink(home: &std::path::Path) -> (Arc<thinking::ThinkingSink>, Arc<Mutex<Vec<P
     let capture = Arc::clone(&got);
     let (_, sink) = thinking::install(
         Some(ThinkingPolicy {
+            answer_stream,
             level: SinkLevel::Summary,
             narration_allowed: true,
             max_chars: thinking::policy::DEFAULT_MAX_CHARS,

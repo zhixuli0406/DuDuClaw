@@ -660,6 +660,8 @@ pub fn merged_models(cache: &RuntimeModelsCache) -> Vec<serde_json::Value> {
                 "label": model.label,
                 "type": "cloud",
                 "provider": model.provider,
+                "runtime": runtime,
+                "reasoning_levels": model.reasoning_levels,
                 "source": pm.source.as_str(),
                 "fetched_at": pm.fetched_at,
             }));

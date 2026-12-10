@@ -193,7 +193,9 @@ export const ADMIN_ONLY_FORM_PATHS_FALLBACK: ReadonlyArray<string> = [
   'v.public_trigger',
   'odoo.',
   'runtime.provider',
+  'runtime.native_resume',
   'runtime.fallback',
+  'runtime.fallbacks',
   'runtime.utility_provider',
   'form.reply_language',
   'form.memory_language',
@@ -212,7 +214,7 @@ function matchesAdminPath(path: string, entry: string): boolean {
  *  empty the built-in fallback applies. */
 export function isAdminOnlyPath(path: string, serverList?: ReadonlyArray<string> | null): boolean {
   const list = serverList && serverList.length > 0 ? serverList : ADMIN_ONLY_FORM_PATHS_FALLBACK;
-  return list.some((entry) => matchesAdminPath(path, entry));
+  return path === 'runtime.native_resume' || list.some((entry) => matchesAdminPath(path, entry));
 }
 
 /** The gated `[permissions]` switches the edit page shows. */
@@ -366,8 +368,10 @@ export function buildUpdatePayload(
 
   // [runtime] — provider/fallback, execution timeout and minimal_context.
   const rt: Record<string, unknown> = {};
+  if (has(dirty, 'runtime.native_resume')) rt.native_resume = s.runtime.native_resume;
   if (has(dirty, 'runtime.provider')) rt.provider = s.runtime.provider;
   if (has(dirty, 'runtime.fallback')) rt.fallback = s.runtime.fallback;
+  if (has(dirty, 'runtime.fallbacks')) rt.fallbacks = s.runtime.fallbacks;
   // RM-205: '' clears it ("不使用其他服務").
   if (has(dirty, 'runtime.utility_provider')) rt.utility_provider = s.runtime.utility_provider;
   if (has(dirty, 'runtime.idle_timeout_secs')) rt.idle_timeout_secs = s.runtime.idle_timeout_secs;
@@ -439,6 +443,8 @@ export function buildUpdatePayload(
   // ── v1.68 sections ──
   if (has(dirty, 'v.daily_cap_cents')) put('budget', { daily_cap_cents: Math.max(0, Math.round(s.v.daily_cap_cents)) });
   if (has(dirty, 'v.effort')) put('model', { effort: s.v.effort as AgentEffort });
+  if (has(dirty, 'v.stream_reply')) put('model', { ...out.model, stream_reply: s.v.stream_reply });
+  if (has(dirty, 'v.effort_by_runtime')) put('model', { ...out.model, effort_by_runtime: s.v.effort_by_runtime });
   if (has(dirty, 'v.fork_enabled')) put('fork', { enabled: s.v.fork_enabled });
   if (has(dirty, 'v.night_engine_enabled')) put('night_engine', { enabled: s.v.night_engine_enabled });
   if (has(dirty, 'v.goal_intent_enabled')) put('goal_intent', { enabled: s.v.goal_intent_enabled });

@@ -49,6 +49,64 @@ impl Default for AnswerStreamState {
 /// Alias at the module boundary for failover callers.
 pub fn attempt_started(layer: &'static str) { super::attempt_started(layer); }
 
+/// Bind a producer to its originating sink and attempt. Check the epoch under
+/// the same lock as the gate mutation, so a late delta/flush cannot affect a
+/// replacement attempt, even when the previous attempt never sent a chunk.
+pub(crate) struct AnswerProducer {
+    binding: Option<(Arc<ThinkingSink>, u64)>,
+}
+
+impl Default for AnswerProducer {
+    fn default() -> Self {
+        let binding = super::THINKING_SINK.try_with(|sink| {
+            if !super::policy().wants_answer_stream() { return None; }
+            let state = sink.answer_stream.lock().ok()?;
+            Some((Arc::clone(sink), state.epoch))
+        }).ok().flatten();
+        Self { binding }
+    }
+}
+
+impl AnswerProducer {
+    pub(crate) fn is_stale(&self) -> bool {
+        if self.binding.is_none() { return false; }
+        self.binding().is_none_or(|(sink, epoch)| {
+            sink.answer_stream.lock().map(|state| state.epoch != epoch).unwrap_or(true)
+        })
+    }
+
+    fn binding(&self) -> Option<(&ThinkingSink, u64)> {
+        let (sink, epoch) = self.binding.as_ref()?;
+        super::THINKING_SINK.try_with(|current| Arc::ptr_eq(current, sink))
+            .unwrap_or(false).then_some((sink.as_ref(), *epoch))
+    }
+
+    pub(crate) fn emit(&self, text: &str, block: usize, source: &'static str) {
+        if text.is_empty() { return; }
+        if let Some((sink, epoch)) = self.binding() {
+            sink.accept_answer_delta_at_epoch(text, block, source, Some(epoch));
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        if let Some((sink, epoch)) = self.binding() {
+            sink.flush_answer_block_at_epoch(Some(epoch));
+        }
+    }
+
+    /// A producer cannot retract or reinterpret a prefix already offered to
+    /// the gate. Malformed cumulative updates therefore stop this stream.
+    pub(crate) fn withhold(&self, rule: &'static str) {
+        if let Some((sink, epoch)) = self.binding() {
+            if let Ok(mut state) = sink.answer_stream.lock() {
+                if state.epoch == epoch {
+                    sink.withhold_answer(&mut state, vec![rule.into()]);
+                }
+            }
+        }
+    }
+}
+
 /// The route may change without the replacement producer streaming anything.
 /// Clear the previous prefix at selection time, not at its next delta.
 pub(crate) fn answerer_selected(previous: Option<&str>, current: &str) {
@@ -188,9 +246,13 @@ impl ThinkingSink {
     /// Source is producer metadata, never an authorization claim. Identity and
     /// audience come exclusively from the installed host policy and task-locals.
     pub fn accept_answer_delta(&self, text: &str, block: usize, _source: &'static str) {
+        self.accept_answer_delta_at_epoch(text, block, _source, None);
+    }
+
+    fn accept_answer_delta_at_epoch(&self, text: &str, block: usize, _source: &'static str, epoch: Option<u64>) {
         if !self.policy.answer_stream || !self.process_text_allowed { return; }
         let Ok(mut state) = self.answer_stream.lock() else { return; };
-        if state.stopped { return; }
+        if state.stopped || epoch.is_some_and(|epoch| epoch != state.epoch) { return; }
         if !self.answer_identity_matches() {
             self.withhold_answer(&mut state, vec!["answered_by_other".into()]);
             return;
@@ -220,9 +282,13 @@ impl ThinkingSink {
     /// Call at block end and before tool start. An unfinished structural suffix
     /// is withheld, never force-flushed into the answer.
     pub fn flush_answer_block(&self) {
+        self.flush_answer_block_at_epoch(None);
+    }
+
+    fn flush_answer_block_at_epoch(&self, epoch: Option<u64>) {
         if !self.policy.answer_stream || !self.process_text_allowed { return; }
         let Ok(mut state) = self.answer_stream.lock() else { return; };
-        if state.stopped { return; }
+        if state.stopped || epoch.is_some_and(|epoch| epoch != state.epoch) { return; }
         if !self.answer_identity_matches() {
             self.withhold_answer(&mut state, vec!["answered_by_other".into()]);
             return;

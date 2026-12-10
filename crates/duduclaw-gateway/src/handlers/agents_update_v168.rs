@@ -102,6 +102,15 @@ pub(crate) fn agent_config_check(table: &toml::Table) -> Result<(), String> {
 pub(crate) fn apply_agent_v168_keys(table: &mut toml::Table, params: &Value, is_admin: bool) -> Result<Vec<String>, String> {
     let mut changes = Vec::new();
 
+    // True follows company policy; false opts out. Neither bypasses the
+    // company gate, so the employee's owner may change this setting.
+    if let Some(value) = params.get("model").and_then(|v| v.get("stream_reply"))
+        .or_else(|| params.get("model.stream_reply")) {
+        let enabled = value.as_bool().ok_or("model.stream_reply must be a boolean (true follows company policy, false opts out)")?;
+        table_at_mut(table, &["model"])?.insert("stream_reply".into(), toml::Value::Boolean(enabled));
+        changes.push(format!("model.stream_reply = {enabled}"));
+    }
+
     if let Some(v) = u64_param(params, "budget.daily_cap_cents", 0, 1_000_000_000)? {
         table_at_mut(table, &["budget"])?.insert("daily_cap_cents".into(), toml::Value::Integer(v as i64));
         changes.push(format!("budget.daily_cap_cents = {v}"));
@@ -375,7 +384,7 @@ pub(crate) fn agent_settings_json(raw: &toml::Table) -> Value {
     json!({
         "heartbeat": pick(raw, "heartbeat", &["enabled", "interval_seconds", "cron", "cron_timezone", "max_concurrent_runs"]),
         "budget": pick(raw, "budget", &["monthly_limit_cents", "warn_threshold_percent", "hard_stop", "daily_cap_cents"]),
-        "model": pick(raw, "model", &["preferred", "fallback", "api_mode", "account_pool", "utility", "effort", "effort_by_runtime"]),
+        "model": pick(raw, "model", &["preferred", "fallback", "api_mode", "account_pool", "utility", "effort", "effort_by_runtime", "stream_reply"]),
         "runtime": pick(raw, "runtime", &["provider", "fallback", "fallbacks", "minimal_context", "native_resume", "timeout_secs"]),
         "fork": pick(raw, "fork", &["enabled"]),
         "team": team,
@@ -698,6 +707,35 @@ skill_security_scan = true
         assert!(authority_diff(&before, &g).iter().any(|c| c.key == "guardrails.block_secrets"));
         let details = audit_details(&diff);
         assert_eq!(details[1]["key"], "capabilities.git_credentials");
+    }
+
+    #[test]
+    fn stream_reply_round_trips_for_owner_without_authority_change() {
+        let mut t = table();
+        assert!(agent_settings_json(&t)["model"].get("stream_reply").is_none());
+        for enabled in [false, true] {
+            for params in [json!({"model": {"stream_reply": enabled}}), json!({"model.stream_reply": enabled})] {
+                let before = t.clone();
+                let changes = apply_agent_v168_keys(&mut t, &params, false).unwrap();
+                assert_eq!(toml_at(&t, "model.stream_reply").and_then(toml::Value::as_bool), Some(enabled));
+                assert_eq!(agent_settings_json(&t)["model"]["stream_reply"], json!(enabled));
+                assert_eq!(changes, vec![format!("model.stream_reply = {enabled}")]);
+                assert!(authority_diff(&before, &t).is_empty());
+                agent_config_check(&t).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn stream_reply_rejects_non_boolean_values_without_mutation() {
+        for bad in [json!(null), json!("off"), json!("follow"), json!("false"), json!(1), json!([]), json!({})] {
+            for params in [json!({"model": {"stream_reply": bad}}), json!({"model.stream_reply": bad})] {
+                let mut t = table();
+                let before = t.clone();
+                assert!(apply_agent_v168_keys(&mut t, &params, false).is_err());
+                assert_eq!(t, before);
+            }
+        }
     }
 
     #[test]

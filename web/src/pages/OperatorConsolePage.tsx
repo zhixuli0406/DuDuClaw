@@ -71,6 +71,7 @@ export function OperatorConsolePage() {
 
   const [input, setInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const followReplyRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   // Connect on mount, same as WebChatPage — the appliance may boot straight
@@ -81,6 +82,7 @@ export function OperatorConsolePage() {
   }, []);
 
   useEffect(() => {
+    if (!followReplyRef.current) return;
     messagesEndRef.current?.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   }, [messages, isStreaming, timeline.items]);
 
@@ -161,7 +163,10 @@ export function OperatorConsolePage() {
       </div>
 
       {/* Conversation — full-bleed, hero-led when empty (對話先行). */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6" onScroll={event => {
+        const node = event.currentTarget;
+        followReplyRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+      }}>
         <div className="mx-auto max-w-3xl space-y-3">
           {empty ? (
             <div className="flex flex-col items-center justify-center gap-4 py-16 text-center">
