@@ -1,8 +1,7 @@
 import { useState } from 'react';
 import { useIntl } from 'react-intl';
-import { SettingsRow } from '@/components/mds';
+import { SettingsRow, Switch } from '@/components/mds';
 import { RiskConfirmDialog } from '@/components/settings/controls/RiskConfirmDialog';
-import { RowSwitch } from '@/pages/agent-form/form-rows';
 import type { NativeResumeStatus } from '@/lib/api';
 
 export interface NativeResumeSettingsProps {
@@ -31,15 +30,18 @@ export function NativeResumeSettings({ primary, enabled, readOnly, fullAccess, s
   const [confirming, setConfirming] = useState(false);
   const supportedRuntime = primary === 'codex' || primary === 'grok';
   const blocked = !supportedRuntime ? 'unsupported' : fullAccess ? 'noSandbox'
-    : !status ? 'unavailable' : !status.supported ? REASON_COPY[status.unsupported_reason ?? ''] ?? 'unavailable' : undefined;
+    : !status ? 'unavailable' : status.supported !== true ? REASON_COPY[status.unsupported_reason ?? ''] ?? 'unavailable' : undefined;
   const stats = status?.last_7d;
   const reason = (value: string) => t(REASON_COPY[value] ?? 'settingsChanged');
 
   return <>
     {!supportedRuntime || readOnly ? <SettingsRow label={t('title')} description={t(blocked ?? 'help')}>
       {readOnly && <span className="text-sm text-muted-foreground">{t(enabled ? 'on' : 'off')}</span>}
-    </SettingsRow> : <RowSwitch label={t('title')} description={t(blocked ?? 'help')} checked={enabled} disabled={!!blocked}
-      onChange={value => { if (blocked || readOnly) return; if (value) setConfirming(true); else onChange(false); }} />}
+    </SettingsRow> : <SettingsRow label={t('title')} description={t(blocked ?? 'help')}>
+      <Switch nativeButton render={<button type="button" />} aria-label={t('title')}
+        checked={enabled} disabled={!!blocked}
+        onCheckedChange={value => { if (blocked || readOnly) return; if (value) setConfirming(true); else onChange(false); }} />
+    </SettingsRow>}
     {readOnly && <p className="px-3 pb-2 text-xs text-muted-foreground">{t('adminOnly')}</p>}
     {supportedRuntime && <div className="space-y-2 px-3 pb-3 text-xs text-muted-foreground">
       <p>{t('risk')}</p>

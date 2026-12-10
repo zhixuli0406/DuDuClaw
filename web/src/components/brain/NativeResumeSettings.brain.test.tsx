@@ -49,9 +49,19 @@ it.each([
   { fullAccess: true },
   { status: undefined },
   { status: { enabled: false, supported: false, unsupported_reason: 'protected_mode' } },
-])('disables unavailable or unsandboxed employees: %j', overrides => {
-  mount(overrides);
-  expect(screen.getByRole('switch')).toBeDisabled();
+])('disables unavailable or unsandboxed employees: %j', async overrides => {
+  const onChange = mount(overrides);
+  const toggle = screen.getByRole('switch');
+  expect(toggle).toBeDisabled();
+  const reason = overrides.fullAccess ? en['brain.resume.noSandbox']
+    : overrides.status?.unsupported_reason === 'protected_mode' ? en['brain.resume.protected']
+      : en['brain.resume.unavailable'];
+  expect(screen.getByText(reason)).toBeInTheDocument();
+  await userEvent.click(toggle);
+  toggle.focus();
+  await userEvent.keyboard(' {Enter}');
+  expect(onChange).not.toHaveBeenCalled();
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 });
 
 it('shows the plaintext risk, seven-day rate and at most three readable reasons', () => {
