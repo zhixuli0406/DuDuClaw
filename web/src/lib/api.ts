@@ -2848,6 +2848,18 @@ export interface LicenseSnapshot {
   rebind_state?: LicenseRebindState | null;
   binding_migration?: 'migrated' | 'pending_auto' | 'needs_approval' | null;
   /**
+   * Admin-only class of the installed binding. Never the fingerprint itself.
+   * Non-admins receive null from `license.status`.
+   */
+  binding_format?: 'macos_uuid_v2' | 'legacy_hash' | 'unbound' | 'other' | null;
+  /** Admin-only. True when the last phone-home is past the plan interval. */
+  phone_home_overdue?: boolean | null;
+  /**
+   * Admin-only days of offline grace left. Null when the plan has no grace
+   * period. May be zero or negative once the window has passed.
+   */
+  grace_days_remaining?: number | null;
+  /**
    * NFR (Not-For-Resale) internal-test license. Renders a badge that
    * must remain visible as the anti-resale watermark.
    */
