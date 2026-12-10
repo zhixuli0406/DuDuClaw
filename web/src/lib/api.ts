@@ -507,7 +507,31 @@ export interface CliCredentialInfo {
   modified_at: number | null;
 }
 
+export interface AccountModel {
+  id: string;
+  label: string;
+  priority?: number;
+  reasoning_levels?: string[];
+}
+export interface VendorBudgetSummary {
+  vendor: string;
+  spent_cents: number;
+  budget_cents?: number | null;
+  metered_accounts: number;
+  subscription_tokens: number;
+}
 export interface AccountInfo {
+  vendor?: string;
+  billing?: 'metered' | 'subscription' | 'unknown';
+  read_only?: boolean;
+  cli_use?: boolean;
+  probe_models?: boolean;
+  models?: AccountModel[];
+  probe?: { source: string; fetched_at?: string | null; attempted_at?: string | null; error?: string | null; http_status?: number | null };
+  month_key?: string;
+  budget_detail?: string | null;
+  spent_this_month_cents?: number;
+  tokens_this_month?: number;
   id: string;
   /** v1.68: `[[accounts]] tags` (matched by an employee's account pool). */
   tags?: string[];
@@ -539,6 +563,7 @@ export interface AccountInfo {
 }
 
 export interface BudgetSummary {
+  vendors?: VendorBudgetSummary[];
   total_budget_cents: number;
   total_spent_cents: number;
   accounts: AccountInfo[];
@@ -8600,6 +8625,10 @@ export const api = {
   accounts: {
     list: () =>
       client.call('accounts.list') as Promise<{ accounts: AccountInfo[] }>,
+    refreshModels: (accountId?: string) =>
+      client.call('accounts.refresh_models', accountId ? { account_id: accountId } : {}) as Promise<{ accounts: Record<string, unknown> }>,
+    setVendorBudget: (vendor: string, monthlyCents: number | null) =>
+      client.call('accounts.vendor_budget.set', { vendor, monthly_cents: monthlyCents }) as Promise<{ vendor: string; monthly_cents: number | null }>,
     budgetSummary: () =>
       client.call('accounts.budget_summary') as Promise<BudgetSummary>,
     // WP-D: "訂閱帳號" device-code-style setup wizard — a guided, single-
@@ -8660,8 +8689,10 @@ export const api = {
       label?: string;
       base_url?: string;
       allow_private_network?: boolean;
-      monthly_budget_cents: number;
+      monthly_budget_cents?: number;
       priority: number;
+      cli_use?: boolean;
+      probe_models?: boolean;
       /** Required `true` when `type` is `'oauth'` (subscription token): the
        *  gateway refuses with `subscription_risk_not_accepted` otherwise. */
       accept_subscription_risk?: boolean;
@@ -8680,6 +8711,8 @@ export const api = {
       base_url?: string;
       allow_private_network?: boolean;
       key?: string;
+      cli_use?: boolean;
+      probe_models?: boolean;
       priority?: number;
       tags?: string[];
       profile?: string;
