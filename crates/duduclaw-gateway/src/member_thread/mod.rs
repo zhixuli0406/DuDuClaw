@@ -27,6 +27,8 @@ pub(crate) fn configured(home: &Path) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod matrix_tests;
 
 use duduclaw_auth::UserContext;
 use rusqlite::{Connection, params};
