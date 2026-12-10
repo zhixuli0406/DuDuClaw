@@ -43,6 +43,7 @@ const KnowledgeBasePage = lazyPage(() => import('./pages/KnowledgeBasePage'), 'K
 const CollectionDetailPage = lazyPage(() => import('./pages/knowledge/CollectionDetailPage'), 'CollectionDetailPage');
 const WidgetsPage = lazyPage(() => import('./pages/WidgetsPage'), 'WidgetsPage');
 const WidgetComposerPage = lazyPage(() => import('./pages/WidgetComposerPage'), 'WidgetComposerPage');
+const CompanyToolsPage = lazyPage(() => import('./pages/CompanyToolsPage'), 'CompanyToolsPage');
 const IntegrationsPage = lazyPage(() => import('./pages/IntegrationsPage'), 'IntegrationsPage');
 const BillingShell = lazyPage(() => import('./pages/BillingShell'), 'BillingShell');
 const WikiTrustPage = lazyPage(() => import('./pages/WikiTrustPage'), 'WikiTrustPage');
@@ -460,6 +461,7 @@ export function App() {
                   <Route path="accounts" element={<LegacyRouteRedirect to="/app/system/accounts" />} />
                   <Route path="updates" element={<LegacyRouteRedirect to="/app/system/updates" />} />
                   <Route path="integrations" element={<IntegrationsPage />} />
+                  <Route path="tools" element={<CompanyToolsPage />} />
                   <Route path="inference" element={<InferencePage />} />
                   <Route path="local-models" element={<LocalModelsPage />} />
                   {/* 微調與後訓練 (WP-E) — curate here, train elsewhere,
