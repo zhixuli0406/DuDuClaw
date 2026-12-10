@@ -460,6 +460,10 @@ async fn run_agent_prompt_scoped<P: duduclaw_core::prepared_prompt::PromptInput 
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
+    // Box the dispatch body before the task-local layers. An unoptimised poll
+    // copies each wrapped future; the tier/failover state no longer sits in
+    // those frames (the isolated judge test runs on a 2 MiB thread).
+    let inner = Box::pin(run_agent_prompt_inner(req, primary_error));
     let run = Box::pin(crate::process_group::with_class(crate::process_group::request_class(req.request_type),
     crate::autonomous_runtime::request_scope(
         req.home_dir,
@@ -472,7 +476,7 @@ async fn run_agent_prompt_scoped<P: duduclaw_core::prepared_prompt::PromptInput 
             crate::on_behalf_of::context::scope(
                 req.home_dir,
                 req.agent_id,
-                crate::runtime_turn::scope(req.agent_id, run_agent_prompt_inner(req, primary_error)),
+                crate::runtime_turn::scope(req.agent_id, inner),
             ),
         ),
     )));
@@ -497,7 +501,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
     req: AgentPrompt<'_, P>, primary_error: Option<&str>,
 ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
     crate::cost_telemetry::with_usage_account(Default::default(),
-        run_agent_prompt_inner_accounted(req, primary_error)).await
+        Box::pin(run_agent_prompt_inner_accounted(req, primary_error))).await
 }
 
 async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
@@ -598,15 +602,15 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
     // a new LLM call when the agent's rolling spend has hit its hard cap. Inert
     // when no `[budget]` cap is set or `hard_stop = false`; unavailable data
     // follows the employee policy. Calls without an employee are exempt.
-    crate::budget::gate_before_spawn(req.home_dir, req.agent_dir, req.agent_id, "runtime_dispatch")
+    Box::pin(crate::budget::gate_before_spawn(req.home_dir, req.agent_dir, req.agent_id, "runtime_dispatch"))
         .await.map_err(|e| RuntimeDispatchFailure::preflight(Some(provider), model, RuntimePreflightKind::Budget, e.to_string()))?;
 
-    let mut reg = registry(req.home_dir).await;
+    let mut reg = Box::pin(registry(req.home_dir)).await;
     // RM-181: a runtime this employee is configured to use (primary or
     // fallback) may have been installed after the registry was built.
     let missing = first_missing_runtime(provider, if in_utility_call() { &[] } else { &settings.fallbacks }, |rt| reg.get(rt).is_some());
     if let Some(missing) = missing {
-        reg = reprobe_for_missing_runtime(req.home_dir, reg, missing).await;
+        reg = Box::pin(reprobe_for_missing_runtime(req.home_dir, reg, missing)).await;
     }
 
     let effort_by_runtime = chat_effort_map(req.agent_dir);
@@ -667,18 +671,21 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
     let usage_estimated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Keep the dispatch decision across budget/registry awaits and every
     // attempt. Runtime-specific permits additionally check the selected model.
+    // The failover state machine (tier permit, per-hop attempt, native resume)
+    // stays on the heap. The task-local wrappers only hold this box.
+    let failover_attempt = Box::pin(async {
+        if let Some(error) = primary_error {
+            Box::pin(failover(req.home_dir).after_claude_failure(&reg, fallbacks, req.prompt,
+                &ctx, &model_fallbacks, error)).await
+        } else {
+            Box::pin(failover(req.home_dir).execute_with_failover_detailed(&reg, &provider,
+                fallbacks, req.prompt, &ctx, &model_fallbacks)).await
+        }
+    });
     let resp = tier_permit.scope(crate::cost_telemetry::USAGE_ESTIMATED
         .scope(
             usage_estimated.clone(),
-            RUNTIME_USAGE_REQUEST_TYPE.scope(req.request_type, async {
-                if let Some(error) = primary_error {
-                    failover(req.home_dir).after_claude_failure(&reg, fallbacks, req.prompt,
-                        &ctx, &model_fallbacks, error).await
-                } else {
-                    failover(req.home_dir).execute_with_failover_detailed(&reg, &provider,
-                        fallbacks, req.prompt, &ctx, &model_fallbacks).await
-                }
-            }),
+            RUNTIME_USAGE_REQUEST_TYPE.scope(req.request_type, failover_attempt),
         ))
         .await;
     if let Some(native) = &ctx.native { native.record(); }
@@ -724,7 +731,7 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
             // A team round can finish and tear down its isolated home as soon
             // as this call returns. Persist role usage before that happens so
             // P2b and the per-role ledger cannot lose the measured cost.
-            record_usage(
+            Box::pin(record_usage(
                 home,
                 agent_id,
                 request_type,
@@ -732,7 +739,7 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
                 usage,
                 role_attribution,
                 usage_estimated,
-            )
+            ))
             .await;
         } else {
             // A1-3 ledger: task-locals do not cross `tokio::spawn`, so carry
@@ -740,8 +747,8 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
             let goal_round = crate::runtime::GOAL_ROUND_ATTRIBUTION
                 .try_with(Clone::clone)
                 .ok();
-            tokio::spawn(crate::cost_telemetry::with_usage_account(account, async move {
-                let write = record_usage(
+            tokio::spawn(crate::cost_telemetry::with_usage_account(account, Box::pin(async move {
+                let write = Box::pin(record_usage(
                     home,
                     agent_id,
                     request_type,
@@ -749,12 +756,12 @@ async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::Pro
                     usage,
                     None,
                     usage_estimated,
-                );
+                ));
                 match goal_round {
                     Some(g) => crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(g, write).await,
                     None => write.await,
                 }
-            }));
+            })));
         }
     }
     Ok(resp)
@@ -859,8 +866,8 @@ pub(crate) async fn execute_runtime_attempt(
     context: &RuntimeContext,
     retry: bool,
 ) -> Result<RuntimeResponse, String> {
-    if let Some(runtime) = RuntimeType::parse(runtime.name()) {
-        crate::vendor_budget::gate_runtime(runtime, context).await?;
+    if let Some(kind) = RuntimeType::parse(runtime.name()) {
+        Box::pin(crate::vendor_budget::gate_runtime(kind, context)).await?;
     }
     if retry {
         crate::thinking::answer_stream::attempt_started("runtime");
@@ -868,21 +875,21 @@ pub(crate) async fn execute_runtime_attempt(
     // Claude's adapters also serve legacy callers and prepare their own inventory.
     if matches!(runtime.name(), "codex" | "gemini" | "antigravity" | "grok") {
         let mut guided = context.clone();
-        guided.system_prompt = crate::prompt_identity::with_owner_ask_for_cli(
+        guided.system_prompt = Box::pin(crate::prompt_identity::with_owner_ask_for_cli(
             &context.system_prompt, &context.home_dir, &context.agent_id,
             context.capabilities.as_ref(),
-        ).await;
+        )).await;
         let layout = crate::runtime::prompt_budget::current_layout(&context.system_prompt)
             .and_then(|layout| {
                 let mut layout = (*layout).clone();
                 layout.mark(crate::runtime::prompt_budget::PromptSection::Instruction, &guided.system_prompt);
                 layout.finish(&guided.system_prompt)
             });
-        return crate::runtime::prompt_budget::with_layout(
+        return Box::pin(crate::runtime::prompt_budget::with_layout(
             layout, runtime.execute_prepared(prompt, &guided),
-        ).await;
+        )).await;
     }
-    runtime.execute_prepared(prompt, context).await
+    Box::pin(runtime.execute_prepared(prompt, context)).await
 }
 
 /// Persist before returning the error or starting a fallback. Accepted partials
@@ -1370,9 +1377,9 @@ pub async fn run_utility_prompt_with_hint(
     hint: Option<&UtilityModelHint>,
 ) -> Result<String, String> {
     let prepared = crate::session_notice::PreparedPrompt::data(prompt);
-    run_prepared_utility_prompt_with_hint(
+    Box::pin(run_prepared_utility_prompt_with_hint(
         home_dir, agent_dir, agent_id, system_prompt, &prepared, max_tokens, hint,
-    ).await
+    )).await
 }
 
 // Only the typed entry above may reach provider routing. Raw text has already
@@ -1390,9 +1397,11 @@ fn box_claude_utility<'a>(
     agent_dir: Option<&'a Path>,
     agent_id: String,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
-    let call = crate::channel_reply::call_claude_cli_public(
+    // Box before the two task-local layers. The judge child constructs this
+    // future on a default test thread; the CLI body must not be copied there.
+    let call = Box::pin(crate::channel_reply::call_claude_cli_public(
         prompt, model, system_prompt, home_dir, agent_dir,
-    );
+    ));
     Box::pin(UTILITY_CALL.scope((), CLAUDE_UTILITY_AGENT_ID.scope(agent_id, call)))
 }
 
@@ -1404,7 +1413,7 @@ fn box_non_claude_utility<'a, P>(
 where
     P: duduclaw_core::prepared_prompt::PromptInput + ?Sized,
 {
-    let fut = run_agent_prompt_text(req);
+    let fut = Box::pin(run_agent_prompt_text(req));
     let fut = UTILITY_CALL.scope((), fut);
     Box::pin(async move {
         match schema {
@@ -1423,7 +1432,7 @@ async fn dispatch_utility_prompt(
     max_tokens: u32,
     hint: Option<&UtilityModelHint>,
 ) -> Result<String, String> {
-    crate::autonomous_runtime::require_utility_context(home_dir).await?;
+    Box::pin(crate::autonomous_runtime::require_utility_context(home_dir)).await?;
     #[cfg(test)]
     crate::model_call_probe::record("run_utility_prompt");
     let employee_id = utility_employee_id(agent_dir, agent_id);
@@ -1449,7 +1458,7 @@ async fn dispatch_utility_prompt(
     } else {
         crate::product_policy::require_model(policy, &spec.model)?;
     }
-    let remote_permit = crate::model_tier::remote::authorize(home_dir, &spec.model).await
+    let remote_permit = Box::pin(crate::model_tier::remote::authorize(home_dir, &spec.model)).await
         .map_err(|error| {
             tracing::warn!(code = error.code(), agent = agent_id, "Gateway refused MCP utility model tier");
             error.into_error()
@@ -1486,15 +1495,15 @@ async fn dispatch_utility_prompt(
             crate::runtime_config::ensure_model_provider(&spec.model, spec.provider)?;
         }
         let budget_kind = if spec.provider == RuntimeType::Claude { "claude_utility" } else { "runtime_dispatch" };
-        crate::budget::gate_before_spawn(home_dir, agent_dir, agent_id, budget_kind)
+        Box::pin(crate::budget::gate_before_spawn(home_dir, agent_dir, agent_id, budget_kind))
             .await.map_err(|e| e.legacy_message())?;
-        return crate::isolation_egress::run_utility(crate::isolation_egress::UtilityRequest {
+        return Box::pin(crate::isolation_egress::run_utility(crate::isolation_egress::UtilityRequest {
             home: home_dir, agent_dir, agent: agent_id, system_prompt, prompt, max_tokens, hint,
             provider: spec.provider, model: &spec.model,
-        }).await.unwrap_or_else(|| Err("isolated utility context unavailable".into()));
+        })).await.unwrap_or_else(|| Err("isolated utility context unavailable".into()));
     }
     if spec.provider == RuntimeType::Claude {
-        crate::budget::gate_before_spawn(home_dir, agent_dir, agent_id, "claude_utility")
+        Box::pin(crate::budget::gate_before_spawn(home_dir, agent_dir, agent_id, "claude_utility"))
             .await.map_err(|e| e.legacy_message())?;
         // Mechanical metadata calls deliberately retain the lightweight
         // lane's fixed medium effort; hints cannot widen it.

@@ -856,7 +856,7 @@ duduclaw-gateway/runtime/codex.rs::prepare_utility_command_with_account#1|model-
 duduclaw-gateway/runtime/codex.rs::probe_codex_version_output#1|process|Process launch/wait candidate; retained for sink review|8b707f5e84945317|transport:output=1
 duduclaw-gateway/runtime/codex_sandbox.rs::run_probe#1|process|Process launch/wait candidate; retained for sink review|4a57728656e09212|transport:output=1
 duduclaw-gateway/runtime/grok.rs::execute_streaming#1|model-transport|Model/HTTP transport candidate; retained for sink review|ae689fdd5a705363|transport:execute_prepared=1
-duduclaw-gateway/runtime/grok.rs::execute_with_account#1|model-transport|Exact model TierPermit scope covers native resume attempts and account-selected CLI execution|f4617ef970321868|publication:create=1,transport:complete=1
+duduclaw-gateway/runtime/grok.rs::execute_with_account#1|model-transport|Grok CLI model call inside the tier permit scope, per-call private home creation|87f2187b849ee9aa|publication:create=1,transport:complete=1
 duduclaw-gateway/runtime/grok.rs::is_available#1|process|Process launch/wait candidate; retained for sink review|b25f3ffb5b435410|transport:output=1
 duduclaw-gateway/runtime/grok/native_resume.rs::execution#1|process|Bounded process_group version probe; no model request|f9d4ca5b4a71feb7|transport:output=1
 duduclaw-gateway/runtime/mod.rs::execute#1|model-transport|Model/HTTP transport candidate; retained for sink review|dc800f1397823756|transport:execute_prepared=1

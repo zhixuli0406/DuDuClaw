@@ -217,7 +217,7 @@ pub async fn output(
     input: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, OutputError> {
-    collect_output(cmd, input, timeout, false, None, None).await
+    Box::pin(collect_output(cmd, input, timeout, false, None, None)).await
 }
 
 /// Model spawn. One admission lease is held across `spawn` and released before
@@ -228,14 +228,14 @@ pub async fn output_for_model(
     input: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, OutputError> {
-    output_for_model_bound(cmd, input, timeout, None).await
+    Box::pin(output_for_model_bound(cmd, input, timeout, None)).await
 }
 
 pub async fn output_for_model_bound(
     cmd: &mut tokio::process::Command, input: Option<&[u8]>, timeout: std::time::Duration,
     binding: Option<duduclaw_core::run_credential::SpawnBinding>,
 ) -> Result<std::process::Output, OutputError> {
-    output_for_model_bound_lines(cmd, input, timeout, binding, None).await
+    Box::pin(output_for_model_bound_lines(cmd, input, timeout, binding, None)).await
 }
 
 /// Observe complete, bounded JSONL lines while preserving model spawn ownership,
@@ -245,7 +245,7 @@ pub(crate) async fn output_for_model_bound_lines(
     binding: Option<duduclaw_core::run_credential::SpawnBinding>,
     observer: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<std::process::Output, OutputError> {
-    let mut output = collect_output(cmd, input, timeout, true, binding, observer).await?;
+    let mut output = Box::pin(collect_output(cmd, input, timeout, true, binding, observer)).await?;
     output.stdout = duduclaw_core::run_credential::redact(&String::from_utf8_lossy(&output.stdout)).into_owned().into_bytes();
     output.stderr = duduclaw_core::run_credential::redact(&String::from_utf8_lossy(&output.stderr)).into_owned().into_bytes();
     Ok(output)
@@ -265,7 +265,7 @@ async fn collect_output(
         .stdout(Stdio::piped()).stderr(Stdio::piped());
     let admission = if admit {
         Some(
-            crate::autonomous_runtime::admit_current()
+            Box::pin(crate::autonomous_runtime::admit_current())
                 .await
                 .map_err(|error| OutputError::Io(std::io::Error::other(error)))?,
         )
@@ -288,7 +288,9 @@ async fn collect_output(
     let mut stderr = managed.child().stderr.take().expect("piped stderr");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let result = tokio::time::timeout(timeout, async {
+    // Box the joined pipes so this frame holds a pointer. Unoptimised poll
+    // copies the future; the drains are constructed one level down.
+    let result = tokio::time::timeout(timeout, Box::pin(async {
         tokio::try_join!(
             async {
                 if let (Some(sink), Some(bytes)) = (stdin.as_mut(), input) {
@@ -313,7 +315,7 @@ async fn collect_output(
                 Ok::<_, std::io::Error>(status)
             },
         )
-    }).await;
+    })).await;
     match result {
         Ok(Ok((_, stdout_truncated, _, status))) => {
             if status.success() && !stdout_truncated { managed.disarm(); }

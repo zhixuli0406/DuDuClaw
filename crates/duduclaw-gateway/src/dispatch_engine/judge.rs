@@ -315,11 +315,11 @@ impl duduclaw_fork::judge::LlmCaller for GoalAcceptanceCaller {
             .map_err(duduclaw_fork::ForkError::Executor)?;
         let codex_required = explicit_codex_judge(&self.home_dir, hint.as_ref());
         let effective = if hint.is_some() {
-            let (_, degraded) = crate::runtime_dispatch::resolve_hinted_utility(
+            let (_, degraded) = Box::pin(crate::runtime_dispatch::resolve_hinted_utility(
                 &self.home_dir,
                 None,
                 hint.as_ref(),
-            )
+            ))
             .await;
             match degraded {
                 None => hint,
@@ -351,7 +351,7 @@ impl duduclaw_fork::judge::LlmCaller for GoalAcceptanceCaller {
             // as `is_empty()` and returns the resolved spec untouched, so
             // routing is unchanged and only the reply shape is constrained.
             let schema_hint = schema_only_hint();
-            return run_judge_utility(&self.home_dir, prompt, schema_hint.as_ref())
+            return Box::pin(run_judge_utility(&self.home_dir, prompt, schema_hint.as_ref()))
                 .await
                 .map_err(duduclaw_fork::ForkError::Executor);
         };
@@ -362,17 +362,17 @@ impl duduclaw_fork::judge::LlmCaller for GoalAcceptanceCaller {
 
         // Codex failures remain acceptance errors; only other providers may
         // retry through the existing default utility degradation path.
-        match run_judge_utility(&self.home_dir, prompt, Some(&hint)).await {
+        match Box::pin(run_judge_utility(&self.home_dir, prompt, Some(&hint))).await {
             Ok(text) => Ok(text),
             Err(e) => {
                 if codex_required {
                     return Err(codex_judge_refusal(&self.home_dir, &e));
                 }
-                let (spec, _) = crate::runtime_dispatch::resolve_hinted_utility(
+                let (spec, _) = Box::pin(crate::runtime_dispatch::resolve_hinted_utility(
                     &self.home_dir,
                     None,
                     Some(&hint),
-                )
+                ))
                 .await;
                 let fallback = crate::runtime_config::resolve_utility(&self.home_dir, None);
                 warn!(
@@ -394,7 +394,7 @@ impl duduclaw_fork::judge::LlmCaller for GoalAcceptanceCaller {
                 // needs the schema, and a schema-only hint is inert for
                 // routing (see the `else` arm above).
                 let schema_hint = schema_only_hint();
-                run_judge_utility(&self.home_dir, prompt, schema_hint.as_ref())
+                Box::pin(run_judge_utility(&self.home_dir, prompt, schema_hint.as_ref()))
                     .await
                     .map_err(duduclaw_fork::ForkError::Executor)
             }
@@ -430,7 +430,7 @@ async fn run_judge_utility(
     prompt: &crate::session_notice::PreparedPrompt,
     hint: Option<&crate::runtime_dispatch::UtilityModelHint>,
 ) -> Result<String, String> {
-    crate::runtime_dispatch::run_prepared_utility_prompt_with_hint(
+    Box::pin(crate::runtime_dispatch::run_prepared_utility_prompt_with_hint(
         home_dir,
         None,            // agent-less: resolve the global utility runtime
         JUDGE_CALLER_ID, // attribution id for telemetry
@@ -438,7 +438,7 @@ async fn run_judge_utility(
         prompt,
         crate::runtime_dispatch::UTILITY_MAX_TOKENS,
         hint,
-    )
+    ))
     .await
 }
 

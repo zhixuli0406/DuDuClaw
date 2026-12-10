@@ -213,7 +213,7 @@ impl FailoverManager {
             health.entry(*primary).or_insert_with(||ProviderHealth::new(*primary)).check_cooldown()
         };
         // RM-181: every primary outcome goes through the one fallback rule.
-        let decision=if crate::vendor_budget::gate_runtime(*primary, context).await.is_err() {
+        let decision=if Box::pin(crate::vendor_budget::gate_runtime(*primary, context)).await.is_err() {
             failure.push(Primary, *primary, Some(&context.model), Outcome::VendorBudgetRefused);
             FallbackDecision::Eligible(FallbackTrigger::Unclassified)
         } else if !primary_available {
@@ -223,18 +223,22 @@ impl FailoverManager {
             // L2: what the runtime recorded about its failure, bound to the
             // exact error string it returned (see `failure_kind`).
             #[cfg(test)] crate::model_call_probe::record("failover_execute");
-            crate::on_behalf_of::access::check_main_runtime_attempt(*primary, context).await
+            Box::pin(crate::on_behalf_of::access::check_main_runtime_attempt(*primary, context)).await
                 .map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                     RuntimePreflightKind::Config, error))?;
             tier_permit.revalidate().map_err(|error| RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                 RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallbacks, FallbackRefusal::Policy))?;
-            let ((result, spawn_resource), recorded) = tier_permit.scope(failure_kind::capture(
-                crate::process_group::capture_spawn_failure(crate::runtime_dispatch::execute_runtime_attempt(
+            // One attempt, including native resume and owner-ask guidance, stays
+            // on the heap. The tier scope and failure-kind task-local only hold
+            // this box (unoptimised poll copies the wrapped future).
+            let attempt = Box::pin(crate::process_group::capture_spawn_failure(
+                crate::runtime_dispatch::execute_runtime_attempt(
                     runtime, &prompt.prompt_fragment(), context, false,
-                )),
-            )).await;
+                ),
+            ));
+            let ((result, spawn_resource), recorded) = tier_permit.scope(failure_kind::capture(attempt)).await;
             let result=match result {
-                Ok(response) => crate::runtime_dispatch::validate_runtime_response(response,context).await,
+                Ok(response) => Box::pin(crate::runtime_dispatch::validate_runtime_response(response,context)).await,
                 Err(error) => Err(error),
             };
             match result {
@@ -260,8 +264,8 @@ impl FailoverManager {
                     }
                     if crate::vendor_budget::is_refusal(&error) {
                         failure.push(Primary, *primary, Some(&context.model), Outcome::VendorBudgetRefused);
-                        return self.run_fallback_chain(registry, primary, fallbacks, prompt, context, model_fallbacks,
-                            policy, failure, FallbackDecision::Eligible(FallbackTrigger::Unclassified)).await;
+                        return Box::pin(self.run_fallback_chain(registry, primary, fallbacks, prompt, context, model_fallbacks,
+                            policy, failure, FallbackDecision::Eligible(FallbackTrigger::Unclassified))).await;
                     }
                     let decision=classify_primary_failure(PrimaryFailure::Error{
                         error:&error, autonomy_denied:crate::autonomous_runtime::was_denied(),
@@ -287,8 +291,8 @@ impl FailoverManager {
             failure.push(Primary,*primary,Some(&context.model),Outcome::NotRegistered);
             classify_primary_failure(PrimaryFailure::NotRegistered)
         };
-        self.run_fallback_chain(registry, primary, fallbacks, prompt, context, model_fallbacks,
-            policy, failure, decision).await
+        Box::pin(self.run_fallback_chain(registry, primary, fallbacks, prompt, context, model_fallbacks,
+            policy, failure, decision)).await
     }
 
     /// Continue after the caller exhausted Claude's account rotation. Never run
@@ -329,8 +333,8 @@ impl FailoverManager {
             crate::model_tier::TierSite::Primary).and_then(|permit| permit.revalidate())
             .map_err(|error| RuntimeDispatchFailure::preflight(Some(primary), &context.model,
                 RuntimePreflightKind::Policy, error.into_error()).skip_fallback(fallbacks, FallbackRefusal::Policy))?;
-        self.run_fallback_chain(registry, &primary, fallbacks, prompt, context, model_fallbacks,
-            policy, failure, decision).await
+        Box::pin(self.run_fallback_chain(registry, &primary, fallbacks, prompt, context, model_fallbacks,
+            policy, failure, decision)).await
     }
 
     /// Shared ordered runtime chain; every target uses its own model and gates.
@@ -439,8 +443,8 @@ impl FailoverManager {
                 failure.push(Fallback, *fb, Some(&fb_model), Outcome::CrossFamilyRefused);
                 continue;
             }
-            if let Err(error) = crate::budget::gate_before_spawn(&context.home_dir, context.agent_dir.as_deref(),
-                &context.agent_id, "runtime_fallback").await {
+            if let Err(error) = Box::pin(crate::budget::gate_before_spawn(&context.home_dir, context.agent_dir.as_deref(),
+                &context.agent_id, "runtime_fallback")).await {
                 failure.preflight = Some(RuntimePreflightFailure {
                     kind: RuntimePreflightKind::Budget, error: error.to_string(),
                 });
@@ -449,7 +453,7 @@ impl FailoverManager {
             }
             let mut vendor_context = context.clone();
             vendor_context.model = fb_model.clone();
-            if crate::vendor_budget::gate_runtime(*fb, &vendor_context).await.is_err() {
+            if Box::pin(crate::vendor_budget::gate_runtime(*fb, &vendor_context)).await.is_err() {
                 failure.push(Fallback, *fb, Some(&fb_model), Outcome::VendorBudgetRefused);
                 continue;
             }
@@ -462,7 +466,7 @@ impl FailoverManager {
             if let Some(native) = &mut fb_context.native {
                 native.force_restart(crate::native_sessions::MismatchReason::Failover);
             }
-            if let Err(error) = crate::on_behalf_of::access::check_main_runtime_attempt(*fb, &fb_context).await {
+            if let Err(error) = Box::pin(crate::on_behalf_of::access::check_main_runtime_attempt(*fb, &fb_context)).await {
                 failure.preflight = Some(RuntimePreflightFailure { kind: RuntimePreflightKind::Config, error });
                 failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::Skipped(FallbackRefusal::Policy));
                 return Err(failure.skip_fallback(&fallbacks[index + 1..], FallbackRefusal::Policy));
@@ -474,11 +478,12 @@ impl FailoverManager {
                 continue;
             }
             #[cfg(test)] crate::model_call_probe::record("failover_execute");
-            let (result, spawn_resource) = tier_permit.scope(crate::process_group::capture_spawn_failure(
+            let attempt = Box::pin(crate::process_group::capture_spawn_failure(
                 crate::runtime_dispatch::execute_runtime_attempt(runtime, &prompt.prompt_fragment(), &fb_context, true),
-            )).await;
+            ));
+            let (result, spawn_resource) = tier_permit.scope(attempt).await;
             let result = match result {
-                Ok(response) => crate::runtime_dispatch::validate_runtime_response(response, &fb_context).await,
+                Ok(response) => Box::pin(crate::runtime_dispatch::validate_runtime_response(response, &fb_context)).await,
                 Err(error) => Err(error),
             };
             match result {
