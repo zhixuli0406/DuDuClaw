@@ -310,10 +310,16 @@ fn extract_text(v: &Value) -> Option<String> {
 /// Is this event an assistant message (as opposed to a tool result, a
 /// progress/meta frame, or a user echo)?
 ///
-/// Permissive by design: an event with NO role/type discriminator at all is
-/// treated as a candidate, because a vendor that ships a bare
-/// `{"content": "…"}` line would otherwise be silently unreadable. An event
-/// that explicitly says it is something else is always rejected.
+/// Permissive by design, and only for a runtime whose transcript schema is
+/// not pinned. An event with NO role/type discriminator at all is treated as
+/// a candidate, because a vendor that ships a bare `{"content": "…"}` line
+/// would otherwise be silently unreadable. An event that explicitly says it
+/// is something else is always rejected.
+///
+/// Kimi and OpenCode do not use this gate. Their final answer is the positive
+/// schema in [`streamable_message_text`] plus a terminal `type: result` line
+/// ([`parse_jsonl_with_runtime`]). A frame with no discriminator, a root
+/// scalar or array, or a bare `{"content":…}` wrapper is never that answer.
 fn is_assistant_event(v: &Value) -> bool {
     let Some(map) = v.as_object() else {
         return true;
@@ -358,9 +364,29 @@ fn terminal_result(v: &Value) -> Option<String> {
 }
 
 /// Fold a JSONL / stream-json transcript into the final assistant text.
+///
+/// Unknown runtimes keep the permissive [`is_assistant_event`] fold. Kimi and
+/// OpenCode must go through [`parse_jsonl_with_runtime`].
 pub fn parse_jsonl(stdout: &str) -> Option<String> {
+    parse_jsonl_with_runtime(stdout, "")
+}
+
+fn known_message_runtime(runtime_id: &str) -> bool {
+    matches!(runtime_id, "kimi" | "opencode")
+}
+
+/// Fold a transcript for one runtime.
+///
+/// When `runtime_id` is `kimi` or `opencode`, a line becomes the assistant
+/// answer only if [`streamable_message_text`] accepts it. The documented
+/// terminal `{"type":"result","result":…}` line still wins. Anything else —
+/// no discriminator, a root scalar or array, a bare `{"content":…}` wrapper —
+/// is ignored. Any other runtime id, including empty, keeps the permissive
+/// fold.
+pub(crate) fn parse_jsonl_with_runtime(stdout: &str, runtime_id: &str) -> Option<String> {
     let mut terminal = None;
     let mut last_assistant = None;
+    let known = known_message_runtime(runtime_id);
     for line in stdout.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -375,7 +401,11 @@ pub fn parse_jsonl(stdout: &str) -> Option<String> {
             terminal = Some(t);
             continue;
         }
-        if is_assistant_event(&v)
+        if known {
+            if let Some(t) = streamable_message_text(runtime_id, &v) {
+                last_assistant = Some(t);
+            }
+        } else if is_assistant_event(&v)
             && let Some(t) = extract_text(&v)
         {
             last_assistant = Some(t);
@@ -421,7 +451,9 @@ impl JsonlAnswerStream {
 /// `{"role":"assistant","content":…}` streams; OpenCode `--format json` is
 /// NDJSON, so only `{"type":"text","part":{"text":…}}` streams. A missing or
 /// unknown discriminator, a root scalar or array, or a bare `{"content":…}`
-/// wrapper is never a live block. `parse_jsonl` still folds the final answer.
+/// wrapper is never a live block. For these two runtimes the same function is
+/// the final-answer schema ([`parse_jsonl_with_runtime`]); a terminal
+/// `{"type":"result","result":…}` line is accepted there and still wins.
 fn streamable_message_text(runtime_id: &str, value: &Value) -> Option<String> {
     match runtime_id {
         "kimi" => kimi_stream_text(value),
@@ -477,6 +509,21 @@ fn opencode_stream_text(value: &Value) -> Option<String> {
     if part.get("type").is_some_and(|kind| kind.as_str() != Some("text")) {
         return None;
     }
+    // A synthetic part is the CLI echoing context, not the assistant answer.
+    if part.get("synthetic") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    // `time` present means the part is a timed span. It is complete only when
+    // `time.end` is set; a missing or null end is still in progress.
+    if let Some(time) = part.get("time") {
+        let end_set = time
+            .as_object()
+            .and_then(|span| span.get("end"))
+            .is_some_and(|end| !end.is_null());
+        if !end_set {
+            return None;
+        }
+    }
     non_empty_trimmed(part.get("text").and_then(Value::as_str)?)
 }
 
@@ -487,6 +534,10 @@ fn streams_messages(spec: &RuntimeSpec) -> bool {
 
 /// Extract the answer from a headless run's stdout per the spec's format.
 pub fn parse_output(stdout: &str, format: OutputFormat) -> Option<String> {
+    parse_output_with_runtime(stdout, format, "")
+}
+
+pub(crate) fn parse_output_with_runtime(stdout: &str, format: OutputFormat, runtime_id: &str) -> Option<String> {
     match format {
         OutputFormat::Text => {
             let t = stdout.trim();
@@ -499,8 +550,8 @@ pub fn parse_output(stdout: &str, format: OutputFormat) -> Option<String> {
             // A CLI that advertises `json` but emitted a stream anyway (or a
             // single object per line) still yields its answer rather than a
             // spurious "unparseable".
-            .or_else(|| parse_jsonl(stdout)),
-        OutputFormat::Jsonl => parse_jsonl(stdout),
+            .or_else(|| parse_jsonl_with_runtime(stdout, runtime_id)),
+        OutputFormat::Jsonl => parse_jsonl_with_runtime(stdout, runtime_id),
     }
 }
 
@@ -849,7 +900,7 @@ impl GenericCliRuntime {
             });
         }
 
-        let Some(content) = parse_output(&stdout, self.spec.headless.output) else {
+        let Some(content) = parse_output_with_runtime(&stdout, self.spec.headless.output, id) else {
             if looks_like_auth_failure(&stdout) || looks_like_auth_failure(&stderr) {
                 return Err(GenericCliError::AuthRequired {
                     runtime: id,
@@ -1245,6 +1296,8 @@ mod tests {
         let opencode_yes = [
             r#"{"type":"text","part":{"text":"opencode 文字"}}"#,
             r#"{"type":"text","part":{"type":"text","text":"有 part.type"}}"#,
+            r#"{"type":"text","part":{"text":"已結束","time":{"start":1,"end":2}}}"#,
+            r#"{"type":"text","part":{"text":"非合成","synthetic":false}}"#,
         ];
         let opencode_no = [
             r#"{"content":"回顯的系統提示"}"#,
@@ -1256,6 +1309,10 @@ mod tests {
             r#"{"type":"text","text":"沒有 part"}"#,
             r#"{"type":"text","part":"不是物件"}"#,
             r#"{"type":"result","result":"正式答案"}"#,
+            r#"{"type":"text","part":{"text":"合成","synthetic":true}}"#,
+            r#"{"type":"text","part":{"text":"未結束","time":{"start":1}}}"#,
+            r#"{"type":"text","part":{"text":"end 是 null","time":{"end":null}}}"#,
+            r#"{"type":"text","part":{"text":"time 不是物件","time":"now"}}"#,
         ];
         for line in kimi_yes {
             assert!(streamable_message_text("kimi", &serde_json::from_str(line).unwrap()).is_some(), "{line}");
@@ -1280,6 +1337,62 @@ mod tests {
         assert!(streamable_message_text("qwen", &serde_json::json!({"role": "assistant", "content": "不該串流"})).is_none());
     }
 
+    /// Kimi with no terminal result line: a trailing `{"content":…}` echo is
+    /// not the answer. Unknown runtimes still accept that wrapper.
+    #[test]
+    fn parse_jsonl_kimi_final_answer_ignores_content_echo() {
+        let out = concat!(
+            r#"{"role":"assistant","content":"第一段"}"#,
+            "\n",
+            r#""bare string""#,
+            "\n",
+            r#"["not","a","message"]"#,
+            "\n",
+            r#"{"role":"assistant","content":"最後一段真正的助理訊息"}"#,
+            "\n",
+            r#"{"content":"<echo>"}"#,
+            "\n",
+        );
+        assert_eq!(
+            parse_jsonl_with_runtime(out, "kimi").as_deref(),
+            Some("最後一段真正的助理訊息"),
+        );
+        assert_eq!(parse_jsonl(out).as_deref(), Some("<echo>"));
+        assert!(parse_jsonl_with_runtime(r#"{"content":"<echo>"}"#, "kimi").is_none());
+        let with_result = concat!(
+            r#"{"role":"assistant","content":"最後一段真正的助理訊息"}"#,
+            "\n",
+            r#"{"type":"result","result":"正式答案"}"#,
+            "\n",
+            r#"{"content":"<echo>"}"#,
+            "\n",
+        );
+        assert_eq!(parse_jsonl_with_runtime(with_result, "kimi").as_deref(), Some("正式答案"));
+    }
+
+    /// OpenCode parts marked synthetic, or timed without `time.end`, are not
+    /// streamed and are not the final answer.
+    #[test]
+    fn opencode_synthetic_and_open_time_are_not_the_answer() {
+        let synthetic = r#"{"type":"text","part":{"text":"合成","synthetic":true}}"#;
+        let unfinished = r#"{"type":"text","part":{"text":"未結束","time":{"start":1}}}"#;
+        let finished = r#"{"type":"text","part":{"text":"真正的答案","time":{"start":1,"end":2}}}"#;
+        for line in [synthetic, unfinished] {
+            let value: Value = serde_json::from_str(line).unwrap();
+            assert!(streamable_message_text("opencode", &value).is_none(), "{line}");
+        }
+        let finished_value: Value = serde_json::from_str(finished).unwrap();
+        assert_eq!(
+            streamable_message_text("opencode", &finished_value).as_deref(),
+            Some("真正的答案"),
+        );
+        let out = format!("{finished}\n{synthetic}\n{unfinished}\n{{\"content\":\"<echo>\"}}\n");
+        assert_eq!(
+            parse_jsonl_with_runtime(&out, "opencode").as_deref(),
+            Some("真正的答案"),
+        );
+    }
+
     #[tokio::test]
     async fn prompt_echo_without_discriminator_is_not_streamed() {
         use crate::channel_reply::ProgressEvent;
@@ -1293,6 +1406,11 @@ mod tests {
         );
         assert_eq!(parse_jsonl(transcript).as_deref(), Some("正式答案"));
         for id in ["kimi", "opencode"] {
+            let positive = match id {
+                "kimi" => r#"{"role":"assistant","content":"正向對照"}"#,
+                "opencode" => r#"{"type":"text","part":{"text":"正向對照"}}"#,
+                _ => unreachable!("only kimi and opencode stream"),
+            };
             let dir = home();
             let (sink, got) = rig(dir.path());
             crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
@@ -1300,11 +1418,13 @@ mod tests {
                 for line in transcript.lines() {
                     stream.observe(line);
                 }
+                stream.observe(positive);
             }).await;
-            assert!(
-                got.lock().unwrap().iter().all(|event| !matches!(event, ProgressEvent::AnswerDelta(_))),
-                "{id} streamed a frame with no positive discriminator",
-            );
+            let deltas: Vec<String> = got.lock().unwrap().iter().filter_map(|event| match event {
+                ProgressEvent::AnswerDelta(delta) => Some(delta.text.clone()),
+                _ => None,
+            }).collect();
+            assert_eq!(deltas, vec!["正向對照".to_string()], "{id}");
         }
     }
 
