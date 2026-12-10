@@ -35,6 +35,7 @@ const EMPLOYEE_METHODS: &[&str] = &[
 const MANAGER_METHODS: &[&str] = &["org.propose_change", "org.pending_changes", "org.placement"];
 
 pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
+    if super::grok_leftovers_rpc::owns(method) { return Some(UserRole::Admin); }
     if method.split('.').next() == Some("model_tiers") || method == "me.model_cap" {
         return Some(super::model_tiers_rpc::minimum_role(method).unwrap_or(UserRole::Admin));
     }

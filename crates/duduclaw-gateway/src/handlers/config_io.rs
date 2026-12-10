@@ -108,6 +108,7 @@ impl MethodHandler {
         // two projections (`can_repair` is dashboard-only).
         let mut checks = crate::os_ops::doctor_base_checks(config_exists, has_agents, has_key, true);
         checks.extend(crate::runtime_readiness::configured_checks(&self.home_dir));
+        checks.push(super::grok_leftovers_rpc::doctor_check(&self.home_dir).await);
         checks.push(container_memory_check(
             duduclaw_core::ns_guard::cgroup_memory_limit(std::path::Path::new("/sys/fs/cgroup")),
             active_agents,

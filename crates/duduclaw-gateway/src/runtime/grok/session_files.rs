@@ -55,7 +55,7 @@ pub(super) fn privacy_args(id: &str) -> Result<Vec<String>, String> {
 }
 
 /// Resolve relative GROK_HOME against the exact cwd used for both spawns.
-pub(super) fn grok_home(user_home: &Path, override_home: Option<&str>, cwd: &Path) -> PathBuf {
+pub(crate) fn grok_home(user_home: &Path, override_home: Option<&str>, cwd: &Path) -> PathBuf {
     let root = override_home.map(str::trim).filter(|s| !s.is_empty())
         .map(PathBuf::from).unwrap_or_else(|| user_home.join(".grok"));
     if root.is_absolute() { root } else { cwd.join(root) }

@@ -43,6 +43,7 @@ mod capabilities_apply;
 mod os_watch_apply;
 mod gates;
 mod doctor_util;
+mod grok_leftovers_rpc;
 mod autopilot_util;
 mod runtime_apply;
 mod wiki_scope_util;
@@ -910,6 +911,11 @@ impl MethodHandler {
         // cannot intercept either registered methods or future namespace members.
         if method.split('.').take(2).eq(["chat", "threads"]) {
             return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
+        }
+
+        // Cleanup is gateway-owned, including unknown namespace members.
+        if grok_leftovers_rpc::owns(method) {
+            return boxed_frame(|| self.handle_grok_leftovers(method, params, ctx)).await;
         }
 
         // Diagnostic inputs stay in core dispatch, never in extension hooks.
