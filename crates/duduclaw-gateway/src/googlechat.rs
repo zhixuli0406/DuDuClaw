@@ -1529,21 +1529,21 @@ async fn handle_message(
         return;
     }
 
-    // WP1.3: 📎DELIVER: — Google Chat attachment upload is not wired, so the
-    // sender's default `send_document` degrades to a text notice (→ dashboard
-    // Files panel); the marker is stripped from the reply.
+    // Deliver generated files as configured Drive links or explicit notices,
+    // preserving the authenticated conversation thread.
     let reply = {
-        let doc_sender = crate::channel_sender::create_googlechat_sender_for(
-            state.ctx.home_dir.clone(),
-            space.clone(),
-            sender_id.clone(),
-            state.agent.clone(),
-        );
+        let delivery_agent = guarded.answered_by.as_ref().map(|who| who.id.as_str())
+            .or(routed_agent.as_deref());
+        let doc_sender = crate::channel_sender::GoogleChatSender {
+            home_dir: state.ctx.home_dir.clone(), space: space.clone(),
+            thread: thread.clone(), file_creds: Some(state.creds.clone()), user_id: sender_id.clone(), agent: state.agent.clone(),
+            delivery_agent: delivery_agent.map(str::to_owned),
+        };
         crate::channel_reply::deliver_documents_for_reply_guarded(
             state.ctx.as_ref(),
-            state.agent.as_deref(),
+            delivery_agent,
             guarded.text.clone(),
-            doc_sender.as_ref(),
+            &doc_sender,
             Some(&guarded),
         )
         .await
@@ -1955,6 +1955,38 @@ impl PreparedNoticeText {
         Ok(prepared)
     }
 
+    /// Files use the same dedicated/shared app selection as ordinary sends.
+    /// Pin it once so DM proof checks and the posted link use the same app.
+    pub(crate) async fn prepare_file(home: &Path, agent: Option<&str>, space: &str) -> Result<Self, GoogleChatSendError> {
+        crate::product_policy::require_channel(home, "googlechat").map_err(GoogleChatSendError::Configuration)?;
+        if !crate::google_workspace::chat_read::valid_space(space) { return Err(GoogleChatSendError::InvalidTarget); }
+        let (creds, member) = sending_creds(home, agent, space).await.map_err(GoogleChatSendError::Configuration)?;
+        if matches!(&creds.source, CredSource::Candidate) { return Err(GoogleChatSendError::InvalidTarget); }
+        Ok(Self { home: home.to_owned(), space: space.to_owned(), creds, member })
+    }
+
+    /// An already authenticated turn retains its outbound credential for error
+    /// notices. File policy is still read fail-closed before any Drive upload.
+    pub(crate) fn from_file_turn(home: &Path, space: &str, creds: Arc<GoogleChatCreds>) -> Result<Self, GoogleChatSendError> {
+        if !crate::google_workspace::chat_read::valid_space(space) || matches!(&creds.source, CredSource::Candidate) {
+            return Err(GoogleChatSendError::InvalidTarget);
+        }
+        Ok(Self { home: home.to_owned(), space: space.to_owned(), creds, member: None })
+    }
+
+    pub(crate) async fn file_app_unchanged(&self) -> bool {
+        self.creds.current_service_account_json().await
+            .and_then(|raw| GoogleChatCreds::parse_service_account_json(&raw))
+            .is_some_and(|(email, _, _)| email == self.creds.client_email())
+    }
+
+    pub(crate) fn account_email(&self) -> &str { self.creds.client_email() }
+
+    pub(crate) async fn send_file_text(&self, thread: Option<&str>, text: &str) -> Result<(), GoogleChatSendError> {
+        send_text_with_creds_in_thread(&self.home, &self.creds, self.member.as_deref(), &self.space, thread, text)
+            .await.map(|_| ())
+    }
+
     pub(crate) fn sender_agent(&self) -> Option<&str> {
         match &self.creds.source {
             CredSource::Agent(agent) => Some(agent),
@@ -1971,10 +2003,17 @@ impl PreparedNoticeText {
 async fn send_text_with_creds(
     home_dir: &Path, creds: &GoogleChatCreds, member: Option<&str>, space: &str, markdown: &str,
 ) -> Result<Vec<String>, GoogleChatSendError> {
+    send_text_with_creds_in_thread(home_dir, creds, member, space, None, markdown).await
+}
+
+async fn send_text_with_creds_in_thread(
+    home_dir: &Path, creds: &GoogleChatCreds, member: Option<&str>, space: &str,
+    thread: Option<&str>, markdown: &str,
+) -> Result<Vec<String>, GoogleChatSendError> {
     let formatted = crate::markdown_render::to_googlechat_text(markdown);
     let mut ids = Vec::new();
     for chunk in crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK) {
-        let status = match post_message(creds, space, None, &chunk).await {
+        let status = match post_message(creds, space, thread, &chunk).await {
             Ok(name) => {
                 if let Some(name) = name.filter(|name| quote::same_space(name, space)) {
                     let id = quote::receipt_id(creds, &name);

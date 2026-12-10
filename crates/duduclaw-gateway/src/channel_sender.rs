@@ -340,7 +340,7 @@ pub trait ChannelSender: Send + Sync {
         let kb = data.len() / 1024;
         let filename = delivery_filename(filename);
         self.send_text(&format!(
-            "📎 已生成檔案「{filename}」（約 {kb} KB）。此通道不支援直接傳送檔案，請至 Dashboard 檔案面板下載。"
+            "📎 已生成檔案「{filename}」（約 {kb} KB）。此通道不支援直接傳送檔案，請向管理員索取檔案，或改用可傳檔的通道。"
         ))
         .await
     }
@@ -1856,6 +1856,9 @@ impl ChannelSender for FeishuSender {
 // 7. Google Chat
 // ===========================================================================
 
+#[path = "channel_sender_googlechat_files.rs"]
+pub(crate) mod googlechat_files;
+
 /// Google Chat sender — REST `spaces.messages.create` with service-account
 /// auth (credentials read from global config; the space must already
 /// contain the Chat app).
@@ -1863,11 +1866,16 @@ pub struct GoogleChatSender {
     pub(crate) home_dir: std::path::PathBuf,
     /// Space resource name (`spaces/AAAA…`).
     pub(crate) space: String,
+    pub(crate) thread: Option<String>,
+    /// Existing turn credentials let a settings-read failure still send a notice.
+    pub(crate) file_creds: Option<std::sync::Arc<crate::googlechat::GoogleChatCreds>>,
     /// Requesting user's Chat id (`users/…`) for confirmation scoping.
     pub(crate) user_id: String,
     /// The AI employee whose own Chat app sends (falls back to the shared
     /// app when that employee has none). `None` = shared app.
     pub(crate) agent: Option<String>,
+    /// Actual answering employee for file delivery/audit, independent of app identity.
+    pub(crate) delivery_agent: Option<String>,
 }
 
 /// Create a Google Chat sender (dedicated constructor — needs `home_dir`
@@ -1890,7 +1898,10 @@ pub fn create_googlechat_sender_for(
     Box::new(GoogleChatSender {
         home_dir,
         space,
+        thread: None,
+        file_creds: None,
         user_id,
+        delivery_agent: agent.clone(),
         agent,
     })
 }
@@ -1898,11 +1909,6 @@ pub fn create_googlechat_sender_for(
 /// Keep user-visible filenames independent of the host's path syntax.
 pub(crate) fn delivery_filename(filename: &str) -> &str {
     filename.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("document")
-}
-
-fn googlechat_file_notice(filename: &str) -> String {
-    let filename = delivery_filename(filename);
-    format!("📎 已產生檔案「{filename}」，但 Google Chat 目前無法直接傳送附件。請向管理員索取，或改用可傳檔的通道。")
 }
 
 #[async_trait]
@@ -1918,24 +1924,12 @@ impl ChannelSender for GoogleChatSender {
             .await.map_err(|e| ChannelSendError(e.user_message(&self.home_dir)))
     }
 
-    async fn send_photo(&self, _png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
-        // Preserve confirmation text while making the missing image explicit.
-        crate::channel_capabilities::log_unsupported(
-            self.channel_type(),
-            crate::channel_capabilities::Capability::PhotoUpload,
-            "send_photo: no native image-upload API, degrading to text notice",
-        );
-        let notice = googlechat_file_notice("image.png");
-        self.send_text(&format!("{caption}\n{notice}")).await
+    async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
+        googlechat_files::send(self, png_data, "image.png", "image/png", caption).await
     }
 
-    async fn send_document(
-        &self,
-        _data: &[u8],
-        filename: &str,
-        _mime: &str,
-    ) -> Result<(), ChannelSendError> {
-        self.send_text(&googlechat_file_notice(filename)).await
+    async fn send_document(&self, data: &[u8], filename: &str, mime: &str) -> Result<(), ChannelSendError> {
+        googlechat_files::send(self, data, filename, mime, "").await
     }
 
     async fn request_confirmation(
@@ -2303,6 +2297,7 @@ impl ChannelSender for NullSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("channel_sender_googlechat_tests.rs");
 
     #[tokio::test]
     async fn null_sender_deny_by_default() {
@@ -2362,11 +2357,15 @@ mod tests {
         let sender = TextOnlySender { seen: seen.clone() };
         for filename in ["/private/operator/報告.pdf", r"C:\Users\operator\報告.pdf"] {
             sender.send_document(b"data", filename, "application/pdf").await.unwrap();
-            let note = googlechat_file_notice(filename);
+            let home = tempfile::tempdir().unwrap();
+            let io = FakeFileIo::default();
+            googlechat_files::deliver(home.path(), None, "spaces/A", &io, b"data", filename, "application/pdf", "").await.unwrap();
+            let notes = io.messages.lock().unwrap();
+            let note = &notes[0];
             assert!(note.contains("「報告.pdf」"));
             assert!(!note.contains("operator"));
             assert!(!note.contains("Dashboard"));
-            assert!(note.contains("目前無法直接傳送附件"));
+            assert!(note.contains("已停止上傳"));
         }
         for note in seen.lock().unwrap().iter() {
             assert!(note.contains("報告.pdf"));

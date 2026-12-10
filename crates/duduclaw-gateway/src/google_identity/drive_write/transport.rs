@@ -4,6 +4,8 @@
 //! Do not call it here: it intentionally rejects our legitimate POST/PATCH
 //! calls (and multipart uploads). This module's closed table is the authority.
 //! No URL, query, MIME header, or trash body comes from model-supplied strings.
+//! Channel-file calls have their own closed MIME/size policy and may add only
+//! a single user reader; AI tool programs cannot select these call variants.
 
 use std::{fmt, future::Future, pin::Pin, time::Duration};
 
@@ -111,9 +113,47 @@ impl ClosedMime {
     }
 }
 
+/// Separate from the AI tool's MIME and 5 MiB policy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChannelFileMime(&'static str);
+impl ChannelFileMime {
+    pub(crate) fn parse(mime: &str) -> Option<Self> {
+        const ALLOWED: &[&str] = &[
+            "application/pdf", "image/png", "image/jpeg", "image/webp", "image/gif",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "text/csv", "text/plain", "text/markdown",
+        ];
+        ALLOWED.iter().copied().find(|value| *value == mime).map(Self)
+    }
+    pub(crate) fn as_str(self) -> &'static str { self.0 }
+    pub(crate) fn matches_content(self, name: &str, data: &[u8]) -> bool {
+        super::channel_file_content::matches(name, data, self)
+    }
+}
+pub(crate) const CHANNEL_FILE_LIMIT: usize = 25 * 1024 * 1024;
+
+/// A single reader, never a domain/group/anyone permission.
+#[derive(Clone)]
+pub(crate) struct ReaderEmail(String);
+impl ReaderEmail {
+    pub(crate) fn new(email: &str) -> Result<Self, NotSentReason> {
+        let Some((local, domain)) = email.split_once('@') else { return Err(NotSentReason::InvalidJson); };
+        if email.len() > 254 || local.is_empty() || domain.is_empty()
+            || !local.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+            || !domain.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) {
+            return Err(NotSentReason::InvalidJson);
+        }
+        Ok(Self(email.into()))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum WriteCall {
     DriveProbe,
+    ChannelFileUpload { folder: GoogleId, name: String, content: Bytes, mime: ChannelFileMime },
+    ChannelFileReader { file_id: GoogleId, email: ReaderEmail },
     DriveGetMetadata { file_id: GoogleId, fields: MetadataFields },
     DriveCreateFolder { metadata_json: JsonBody },
     DriveCreateMultipart { metadata_json: JsonBody, content: Bytes, content_type: ClosedMime },
@@ -163,7 +203,7 @@ impl WriteCall {
                 (Method::GET, "www.googleapis.com", vec!["drive".into(), "v3".into(), "files".into(), file_id.0.clone()]),
             Self::DriveCreateFolder { .. } =>
                 (Method::POST, "www.googleapis.com", vec!["drive".into(), "v3".into(), "files".into()]),
-            Self::DriveCreateMultipart { .. } =>
+            Self::DriveCreateMultipart { .. } | Self::ChannelFileUpload { .. } =>
                 (Method::POST, "www.googleapis.com", vec!["upload".into(), "drive".into(), "v3".into(), "files".into()]),
             Self::DriveCopy { file_id, .. } =>
                 (Method::POST, "www.googleapis.com", vec!["drive".into(), "v3".into(), "files".into(), file_id.0.clone(), "copy".into()]),
@@ -171,6 +211,8 @@ impl WriteCall {
                 (Method::PATCH, "www.googleapis.com", vec!["drive".into(), "v3".into(), "files".into(), file_id.0.clone()]),
             Self::DriveUpdateContent { file_id, .. } =>
                 (Method::PATCH, "www.googleapis.com", vec!["upload".into(), "drive".into(), "v3".into(), "files".into(), file_id.0.clone()]),
+            Self::ChannelFileReader { file_id, .. } =>
+                (Method::POST, "www.googleapis.com", vec!["drive".into(), "v3".into(), "files".into(), file_id.0.clone(), "permissions".into()]),
             Self::DocsGet { document_id, .. } =>
                 (Method::GET, "docs.googleapis.com", vec!["v1".into(), "documents".into(), document_id.0.clone()]),
             Self::DocsBatchUpdate { document_id, .. } =>
@@ -181,6 +223,13 @@ impl WriteCall {
                 (Method::POST, "sheets.googleapis.com", vec!["v4".into(), "spreadsheets".into(), format!("{}:batchUpdate", spreadsheet_id.as_str())]),
         };
         let query = match self {
+            Self::ChannelFileUpload { .. } => vec![
+                ("uploadType", "multipart".into()), ("supportsAllDrives", "true".into()),
+                ("fields", "id,parents,webViewLink".into()),
+            ],
+            Self::ChannelFileReader { .. } => vec![
+                ("supportsAllDrives", "true".into()), ("sendNotificationEmail", "false".into()), ("fields", "id".into()),
+            ],
             Self::DriveProbe => vec![
                 ("pageSize", "1".into()), ("fields", "files(id)".into()),
                 ("supportsAllDrives", "true".into()), ("includeItemsFromAllDrives", "true".into()),
@@ -210,6 +259,8 @@ impl WriteCall {
 
     pub(crate) fn allowed_query_keys(&self) -> &'static [&'static str] {
         match self {
+            Self::ChannelFileUpload { .. } => &["uploadType", "supportsAllDrives", "fields"],
+            Self::ChannelFileReader { .. } => &["supportsAllDrives", "sendNotificationEmail", "fields"],
             Self::DriveProbe => &["pageSize", "fields", "supportsAllDrives", "includeItemsFromAllDrives"],
             Self::DriveGetMetadata { .. } => &["fields", "supportsAllDrives"],
             Self::DriveCreateFolder { .. } | Self::DriveCopy { .. }
@@ -265,6 +316,16 @@ impl WriteCall {
 
     fn body(&self) -> Result<Option<(String, Vec<u8>)>, NotSentReason> {
         match self {
+            Self::ChannelFileUpload { folder, name, content, mime } => {
+                if content.len() > CHANNEL_FILE_LIMIT { return Err(NotSentReason::ContentTooLarge); }
+                if !mime.matches_content(name, content) { return Err(NotSentReason::InvalidJson); }
+                let metadata = JsonBody::new(serde_json::json!({"name":name,"parents":[folder.as_str()]}))?;
+                multipart_bounded(&metadata, content, mime.as_str(), CHANNEL_FILE_LIMIT).map(Some)
+            }
+            Self::ChannelFileReader { email, .. } => {
+                let body = JsonBody::new(serde_json::json!({"type":"user","role":"reader","emailAddress":email.0}))?;
+                Ok(Some(("application/json".into(), body.0)))
+            }
             Self::DriveProbe | Self::DriveGetMetadata { .. } | Self::DocsGet { .. } | Self::SheetsGetProperties { .. } => Ok(None),
             Self::DriveTrash { .. } => Ok(Some(("application/json".into(), br#"{"trashed":true}"#.to_vec()))),
             Self::DriveMove { .. } => Ok(Some(("application/json".into(), b"{}".to_vec()))),
@@ -289,15 +350,19 @@ fn check_json(body: &JsonBody) -> Result<(), NotSentReason> {
 }
 
 fn multipart(metadata: &JsonBody, content: &Bytes, mime: ClosedMime) -> Result<(String, Vec<u8>), NotSentReason> {
+    multipart_bounded(metadata, content, mime.as_str(), CONTENT_LIMIT)
+}
+
+fn multipart_bounded(metadata: &JsonBody, content: &Bytes, mime: &str, limit: usize) -> Result<(String, Vec<u8>), NotSentReason> {
     check_json(metadata)?;
-    if content.len() > CONTENT_LIMIT { return Err(NotSentReason::ContentTooLarge); }
+    if content.len() > limit { return Err(NotSentReason::ContentTooLarge); }
     // Bounded collision loop; scan both parts, not merely delimiter-shaped lines.
     for _ in 0..8 {
         let boundary = format!("duduclaw_{}", uuid::Uuid::new_v4().simple());
         if boundary_occurs(&boundary, content) || boundary_occurs(&boundary, &metadata.0) { continue; }
         let mut body = format!("--{boundary}\r\nContent-Type: application/json\r\n\r\n").into_bytes();
         body.extend_from_slice(&metadata.0);
-        body.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: {}\r\n\r\n", mime.as_str()).as_bytes());
+        body.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: {}\r\n\r\n", mime).as_bytes());
         body.extend_from_slice(content);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         return Ok((format!("multipart/related; boundary={boundary}"), body));

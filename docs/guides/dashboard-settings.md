@@ -1504,3 +1504,15 @@ On database and Odoo rows, **Use values provided by the user for queries** is of
 Step 3 of the data-source wizard checks schema column names after a successful connection test. If it finds names covered by `field_names_tw`, an unchecked opt-in appears. Saving with it checked adds that profile to the current profile selection; protection applies to all sources, including numeric fields, after the active settings reload. Returning to connection details clears the old test and selection. Neither detection nor a successful connection test enables protection by itself. The profile and connection are saved separately; if a later connection save fails, check redaction settings before retrying.
 
 The Admin-only **Keys** card lists AI employees, plus **Company-wide** when organization scope is selected. **Rotate** explains the change, then uses the existing password-and-authenticator confirmation. `redaction.keys.rotate` receives the canonical `agent:<name>` or `organization` subject and session-bound `step_up_csrf`. Without an enrolled authenticator the action is disabled and links to account settings. A refused or uncertain rotation is not reported as success. The current backend has no key-inventory/date RPC: the UI explicitly marks creation and last-rotation dates as unavailable instead of inventing dates. Existing conversations remain restorable after rotation.
+
+## Google Chat generated-file delivery
+
+These admin-only `[channels]` keys are read on **every file send**, without caching or a restart. Edit them in the administrator's raw configuration editor.
+
+| Key | Default | Behavior |
+|---|---|---|
+| `googlechat_file_delivery` | `"notice"` | `"notice"` sends an explanation; `"drive_link"` uploads through the company Google connection and posts a Drive link. |
+| `googlechat_file_folder_id` | unset | Destination Drive folder ID; unset keeps notice-only delivery. Choose a folder visible only to intended recipients. |
+| `googlechat_file_share_with_requester` | `false` | In a verified one-to-one DM, add reader access only to the active requester's connected Google email. Otherwise add no permissions. Never adds anyone, domain or group access. |
+
+Unreadable or malformed settings, unknown mode, wrong value types or invalid folder IDs stop uploads and send a notice. The gateway allows PDF, PNG, JPEG, WebP, GIF, DOCX, XLSX, PPTX, CSV, TXT and Markdown, up to 25 MiB. Unsupported files and upload/sharing/link failures produce a notice; no second upload is attempted. The folder's existing sharing rules still apply, including when sharing with the requester is off. Company Drive write consent is required; Apps Script and protected Linux execution are unsupported by this path. See [Google Chat file delivery](channels-googlechat-teams.md#generated-files-as-drive-links).

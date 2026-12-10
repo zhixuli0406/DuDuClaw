@@ -125,9 +125,9 @@ fn fake(reply: FakeReply) -> (WriteTransport, Arc<Mutex<Vec<BuiltRequest>>>) {
 }
 
 #[test]
-fn every_variant_has_exact_method_host_path_and_query() {
+fn every_tool_variant_has_exact_method_host_path_and_query() {
     let cases = cases();
-    assert_eq!(cases.len(), 14); // Thirteen variants plus both DocsGet shapes.
+    assert_eq!(cases.len(), 14); // Thirteen AI tool variants plus both DocsGet shapes; channel calls tested separately.
     for case in cases {
         let (method, url) = case.call.method_and_url();
         assert_eq!(method, case.method);
@@ -142,7 +142,7 @@ fn every_variant_has_exact_method_host_path_and_query() {
 }
 
 #[test]
-fn all_variants_exclude_delete_and_forbidden_routes() {
+fn tool_variants_exclude_delete_and_forbidden_routes() {
     for case in cases() {
         let (method, url) = case.call.method_and_url();
         assert_ne!(method, Method::DELETE);
@@ -548,4 +548,83 @@ fn drive_probe_is_exact_get_without_body() {
     assert!(call.validate_target(&method, &changed).is_err());
     let mut transport = WriteTransport::new(Zeroizing::new(TOKEN.into())).unwrap();
     assert!(transport.prepare(&call).unwrap().0.body().is_none());
+}
+
+#[tokio::test]
+async fn channel_upload_uses_bounded_multipart_and_validates_result() {
+    let folder = GoogleId::new(PARENT).unwrap();
+    let mime = ChannelFileMime::parse("application/pdf").unwrap();
+    let link = format!("https://drive.google.com/file/d/{ID}/view");
+    let body = serde_json::to_vec(&json!({"id":ID,"parents":[PARENT],"webViewLink":link})).unwrap();
+    let (mut transport, recorded) = fake(FakeReply::Ok(200, body));
+    let uploaded = super::super::channel_upload::upload_with_transport(
+        &mut transport, &folder, "報告.pdf", b"%PDF-1.7\n", mime).await.unwrap();
+    assert_eq!(uploaded.link, link);
+    let req = recorded.lock().unwrap().pop().unwrap().into_test_request();
+    assert_eq!(req.url().path(), "/upload/drive/v3/files");
+    assert!(req.url().query_pairs().any(|(key, value)| key == "fields" && value == "id,parents,webViewLink"));
+    let body = String::from_utf8(req.body().unwrap().as_bytes().unwrap().to_vec()).unwrap();
+    assert!(body.contains("Content-Type: application/pdf"));
+    assert!(body.contains(PARENT));
+    assert!(body.contains("報告.pdf"));
+    for bad in [
+        json!({"id":ID,"parents":[OLD_PARENT],"webViewLink":link}),
+        json!({"id":ID,"parents":[PARENT],"webViewLink":"https://drive.google.com.evil.test/file/d/x/view"}),
+        json!({"id":ID,"parents":[PARENT]}),
+    ] {
+        let (mut transport, recorded) = fake(FakeReply::Ok(200, serde_json::to_vec(&bad).unwrap()));
+        let failure = super::super::channel_upload::upload_with_transport(&mut transport, &folder, "r.pdf", b"%PDF-1.7\n", mime).await.unwrap_err();
+        assert_eq!(failure.file_id.as_deref(), Some(ID));
+        assert_eq!(failure.share_result, "not_attempted");
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+    }
+    let call = |size| WriteCall::ChannelFileUpload {
+        folder: folder.clone(), name: "r.pdf".into(), content: Bytes::from({
+            let mut data = vec![0; size];
+            data[..5].copy_from_slice(b"%PDF-");
+            data
+        }), mime,
+    };
+    assert!(call(CHANNEL_FILE_LIMIT).body().is_ok());
+    assert!(matches!(call(CHANNEL_FILE_LIMIT + 1).body(), Err(NotSentReason::ContentTooLarge)));
+    // The pre-existing AI transport limit is not widened.
+    assert!(matches!(multipart(&metadata(), &Bytes::from(vec![0; CONTENT_LIMIT + 1]), ClosedMime::PlainText), Err(NotSentReason::ContentTooLarge)));
+}
+
+#[tokio::test]
+async fn channel_sharing_is_only_a_single_user_reader() {
+    let call = WriteCall::ChannelFileReader { file_id: id(), email: ReaderEmail::new("member@example.com").unwrap() };
+    let (mut transport, recorded) = fake(FakeReply::Ok(200, br#"{"id":"permission"}"#.to_vec()));
+    assert!(matches!(transport.send(&call).await, WriteResult::Ok(_)));
+    let req = recorded.lock().unwrap().pop().unwrap().into_test_request();
+    assert_eq!(req.method(), Method::POST);
+    assert_eq!(req.url().host_str(), Some("www.googleapis.com"));
+    assert_eq!(req.url().path(), format!("/drive/v3/files/{ID}/permissions"));
+    let body: Value = serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+    assert_eq!(body, json!({"type":"user","role":"reader","emailAddress":"member@example.com"}));
+    for bad in ["anyone", "@example.com", "a@b@c", "a@example.com\r\nx:y", "a@example.com,b@example.com"] {
+        assert!(ReaderEmail::new(bad).is_err());
+    }
+    let (method, mut url) = call.method_and_url();
+    url.query_pairs_mut().append_pair("transferOwnership", "true");
+    assert!(call.validate_target(&method, &url).is_err());
+}
+
+#[tokio::test]
+async fn channel_upload_content_mismatch_never_reaches_transport() {
+    let folder = GoogleId::new(PARENT).unwrap();
+    for (name, data, mime) in [
+        ("r.pdf", &b"MZ\0binary"[..], "application/pdf"),
+        ("r.gif", &b"%PDF-1.7"[..], "image/gif"),
+        ("r.webp", &b"RIFF\0\0\0\0WAVEfmt "[..], "image/webp"),
+        ("r.txt", &b"bad\0text"[..], "text/plain"),
+        ("r.pdf", &b"%PDF-1.7"[..], "image/png"),
+    ] {
+        let mime = ChannelFileMime::parse(mime).unwrap();
+        let (mut transport, recorded) = fake(FakeReply::Ok(200, b"{}".to_vec()));
+        let call = WriteCall::ChannelFileUpload { folder: folder.clone(), name: name.into(), content: Bytes::copy_from_slice(data), mime };
+        assert!(call.body().is_err());
+        assert!(super::super::channel_upload::upload_with_transport(&mut transport, &folder, name, data, mime).await.is_err());
+        assert!(recorded.lock().unwrap().is_empty());
+    }
 }
