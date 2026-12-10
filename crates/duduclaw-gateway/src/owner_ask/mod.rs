@@ -53,3 +53,5 @@ pub(crate) mod timeout;
 pub(crate) mod resume;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod matrix_tests;
