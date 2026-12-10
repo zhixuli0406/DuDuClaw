@@ -13609,5 +13609,15 @@
   "brain.resume.instructionsChanged": "指示の更新",
   "brain.resume.permissionsChanged": "権限の変更",
   "brain.resume.settingsChanged": "サービス設定の変更",
-  "brain.resume.modelChanged": "モデルの変更"
+  "brain.resume.modelChanged": "モデルの変更",
+  "chat.answer.writing": "入力中…",
+  "settings.general.streamReply": "ウェブ会話で返信を逐次表示",
+  "settings.general.streamReply.help": "返信の書き終えた部分から表示します。個人情報コードはマスクされたまま表示され、完了後に正式な返信に置き換わります。安全ルールでブロックされた内容は表示を停止します。",
+  "settings.general.streamReply.unavailable": "設定を読み込めません。現在、返信は逐次表示されません。",
+  "brain.streamReply.label": "返信を逐次表示",
+  "brain.streamReply.help": "ウェブ会話で返信を生成しながら表示します。ここでは無効にすることのみ可能で、会社の設定を超えて有効にはできません。",
+  "brain.streamReply.companyOff": "会社の設定で返信の逐次表示が無効になっています。",
+  "brain.streamReply.companyUnknown": "会社の設定を確認できません。「会社の設定に従う」では実際の会社設定が適用されます。",
+  "brain.streamReply.follow": "会社の設定に従う",
+  "brain.streamReply.off": "無効"
 }

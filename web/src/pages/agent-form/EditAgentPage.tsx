@@ -35,6 +35,7 @@ import { OdooPermissionSummary } from '@/components/odoo/OdooPermissionSummary';
 import { ChipEditor } from '@/components/shared/ChipEditor';
 import { AccountPoolSelect } from '@/components/shared/AccountPoolSelect';
 import { ModelSettingsSection } from '@/components/brain/ModelSettingsSection';
+import { AnswerStreamSettings } from '@/components/brain/AnswerStreamSettings';
 import { EngineSettingsSection } from '@/components/brain/EngineSettingsSection';
 import { ToolCatalogPicker } from '@/components/shared/ToolCatalogPicker';
 import { CapabilityToggles } from '@/components/shared/CapabilityToggles';
@@ -776,6 +777,7 @@ function EditAgentPageContent() {
     const effort = agent.settings?.model?.effort ?? agent.model?.effort ?? '';
     setV168({
       daily_cap_cents: agent.budget?.daily_cap_cents ?? DEFAULT_V168.daily_cap_cents,
+      stream_reply: (agent.settings?.model?.stream_reply ?? agent.model?.stream_reply) !== false,
       effort_by_runtime: agent.settings?.model?.effort_by_runtime ?? agent.model?.effort_by_runtime ?? {},
       effort: ((EFFORT_LEVELS as readonly string[]).includes(effort) ? effort : '') as AgentEffort,
       minimal_context: agent.runtime?.minimal_context ?? DEFAULT_V168.minimal_context,
@@ -2111,6 +2113,10 @@ function EditAgentPageContent() {
               {runtimeTimeoutError && <p role="alert" className="px-3 py-2 text-xs text-destructive">{intl.formatMessage({ id: 'agents.runtime.timeout.overCeiling' }, { ceiling: Math.min(savedRuntimeTimeout, runtimeMaxTimeout) })}</p>}
               <RowSwitch label={t('agents.v168.minimalContext')} description={t('agents.v168.minimalContext.help')} checked={v168.minimal_context} onChange={(v) => updateV('minimal_context', v)} />
           </EngineSettingsSection>
+
+          <AnswerStreamSettings value={v168.stream_reply} companyEnabled={agent.webchat_stream_reply}
+            onChange={value => updateV('stream_reply', value)}
+            error={saveError && dirtyRef.current.has('v.stream_reply') ? errorText(saveError) : undefined} />
 
           {/* v1.68 W1 — 一員工四角色 ([team] enabled + [team.roles.*]). */}
           <SettingsSection title={t('agents.v168.team.title')} description={t('agents.v168.team.desc')}>

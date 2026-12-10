@@ -13609,5 +13609,15 @@
   "brain.resume.instructionsChanged": "Instructions updated",
   "brain.resume.permissionsChanged": "Permissions changed",
   "brain.resume.settingsChanged": "Service settings changed",
-  "brain.resume.modelChanged": "Model changed"
+  "brain.resume.modelChanged": "Model changed",
+  "chat.answer.writing": "Writing…",
+  "settings.general.streamReply": "Stream replies in web conversations",
+  "settings.general.streamReply.help": "Show parts of a reply as they are written. Personal data codes stay masked until the final reply replaces the preview. Content blocked by safety rules stops streaming.",
+  "settings.general.streamReply.unavailable": "Settings could not be loaded. Replies will not stream for now.",
+  "brain.streamReply.label": "Stream replies",
+  "brain.streamReply.help": "Show replies as they are written in web conversations. This employee can turn streaming off, but cannot override the company setting to enable it.",
+  "brain.streamReply.companyOff": "Reply streaming is currently turned off for the company.",
+  "brain.streamReply.companyUnknown": "The company setting is unavailable. Following it uses the actual company setting.",
+  "brain.streamReply.follow": "Follow company setting",
+  "brain.streamReply.off": "Off"
 }

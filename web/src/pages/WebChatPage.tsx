@@ -131,6 +131,7 @@ function InteractiveWebChatPage() {
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [pttCapturing, setPttCapturing] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const followReplyRef = useRef(true);
   const focusedTaskLocation = useRef<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -223,6 +224,7 @@ function InteractiveWebChatPage() {
         return;
       }
     }
+    if (!followReplyRef.current) return;
     messagesEndRef.current?.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   }, [messages, isStreaming, timeline.items, location.state, location.key]);
 
@@ -656,7 +658,10 @@ function InteractiveWebChatPage() {
       {assignmentBlocked && !empty && <p role="alert" className="px-4 py-3 text-sm text-muted-foreground">{assignmentMessage}</p>}
 
       {/* Conversation */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4" onScroll={event => {
+        const node = event.currentTarget;
+        followReplyRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+      }}>
         <div className="mx-auto max-w-3xl space-y-3">
           {empty ? (
             <div className="flex flex-col items-center justify-center gap-4 py-12 text-center">

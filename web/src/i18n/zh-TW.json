@@ -13609,5 +13609,15 @@
   "brain.resume.instructionsChanged": "指示有更新",
   "brain.resume.permissionsChanged": "權限有變動",
   "brain.resume.settingsChanged": "服務設定有變動",
-  "brain.resume.modelChanged": "模型已切換"
+  "brain.resume.modelChanged": "模型已切換",
+  "chat.answer.writing": "寫作中",
+  "settings.general.streamReply": "網頁對話邊寫邊顯示",
+  "settings.general.streamReply.help": "回覆會先顯示寫好的部分。顯示中的內容會先遮蔽個資代碼，完成後才換成正式內容；被安全規則擋下的內容會停止顯示。",
+  "settings.general.streamReply.unavailable": "設定無法讀取，目前不會邊寫邊顯示",
+  "brain.streamReply.label": "邊寫邊顯示",
+  "brain.streamReply.help": "回覆一邊產生一邊顯示在網頁對話。這裡只能關閉，不能比公司設定更開放。",
+  "brain.streamReply.companyOff": "公司目前已關閉邊寫邊顯示",
+  "brain.streamReply.companyUnknown": "目前無法確認公司設定。跟隨公司設定時，以公司實際設定為準。",
+  "brain.streamReply.follow": "跟隨公司設定",
+  "brain.streamReply.off": "關閉"
 }

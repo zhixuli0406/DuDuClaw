@@ -253,6 +253,7 @@ export const DEFAULT_V168: {
   daily_cap_cents: number;
   effort: AgentEffort;
   effort_by_runtime: Record<string, AgentEffort>;
+  stream_reply: boolean;
   minimal_context: boolean;
   fork_enabled: boolean;
   team_enabled: boolean;
@@ -271,6 +272,7 @@ export const DEFAULT_V168: {
   daily_cap_cents: 0,
   effort: '',
   effort_by_runtime: {},
+  stream_reply: true,
   minimal_context: true,
   fork_enabled: false,
   team_enabled: true,

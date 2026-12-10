@@ -108,3 +108,9 @@ describe('card wire frames in the chat store', () => {
     expect(reply()?.cards).toBeUndefined();
   });
 });
+
+it('attributes answer stream resets to their conversation, including legacy untagged frames', () => {
+  expect(shouldRenderFrame('assistant_stream_reset', 'other', 'current')).toBe(false);
+  expect(shouldRenderFrame('assistant_stream_reset', 'current', 'current')).toBe(true);
+  expect(shouldRenderFrame('assistant_stream_reset', undefined, 'current')).toBe(true);
+});

@@ -98,3 +98,28 @@ it('blocks native resume for full-access employees even with the legacy sandbox 
   expect(await screen.findByRole('switch', { name: 'Resume native conversations' })).toBeDisabled();
   expect(screen.getByText(/This employee has full access/)).toBeInTheDocument();
 });
+
+it('loads streaming opt-out and saves only the model streaming setting when following company policy', async () => {
+  mockWsClient.call.mockResolvedValue({ ...detail, webchat_stream_reply: false,
+    settings: { ...detail.settings, model: { ...detail.settings.model, stream_reply: false } },
+  });
+  mount();
+  const control = await screen.findByRole('combobox', { name: 'Stream replies' });
+  expect(control).toHaveTextContent('Off');
+  expect(screen.getByText('Reply streaming is currently turned off for the company.')).toBeInTheDocument();
+  await userEvent.click(control);
+  expect(screen.getAllByRole('option')).toHaveLength(2);
+  await userEvent.click(screen.getByRole('option', { name: 'Follow company setting' }));
+  await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { stream_reply: true } }), { timeout: 3000 });
+});
+it('lets an employee owner turn streaming off without sending administrator settings', async () => {
+  useAuthStore.setState({ user: { id: 'owner', role: 'employee' }, bindings: [{ user_id: 'owner', agent_name: 'brain-bot', access_level: 'owner', bound_at: '' }] } as never);
+  setConfirmedCallableAgents(false, [{ name: 'brain-bot', display_name: 'Brain Bot', via: 'binding', call_text: '@brain-bot', level: 'owner', assignable: true, selectable: true }]);
+  mockWsClient.call.mockResolvedValue({ ...detail, webchat_stream_reply: true });
+  mount();
+  const control = await screen.findByRole('combobox', { name: 'Stream replies' });
+  expect(control).toHaveTextContent('Follow company setting');
+  await userEvent.click(control);
+  await userEvent.click(screen.getByRole('option', { name: 'Off' }));
+  await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { stream_reply: false } }), { timeout: 3000 });
+});
