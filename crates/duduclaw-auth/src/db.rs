@@ -179,11 +179,29 @@ impl UserDb {
     /// Seed a newly created MFA policy table atomically with the verified
     /// installation default. Existing policy values are never overwritten.
     pub fn new_with_mfa_default(db_path: &Path, enforced: bool) -> Result<Self, String> {
+        Self::new_admitted(db_path, enforced, None)
+    }
+
+    /// Initialize under the caller's existing seat reservation. The reservation
+    /// must cover this database's home; migrations and recounts still run.
+    pub fn new_under_admission(db_path: &Path,
+        admission: &duduclaw_core::agent_seats::SeatAdmission) -> Result<Self, String> {
+        Self::new_admitted(db_path, false, Some(admission))
+    }
+
+    fn new_admitted(db_path: &Path, enforced: bool,
+        borrowed: Option<&duduclaw_core::agent_seats::SeatAdmission>) -> Result<Self, String> {
         let home = if db_path == Path::new(":memory:") { None }
             else { Some(db_path.parent().ok_or("user database has no home")?.to_path_buf()) };
+        if borrowed.is_some_and(|admission| home.as_deref() != Some(admission.home())) {
+            return Err("user database seat admission home mismatch".into());
+        }
         // RM-212 migration participates in the same lock as creates and imports.
-        let admission = home.as_deref().map(duduclaw_core::agent_seats::SeatAdmission::acquire)
-            .transpose().map_err(|e| e.to_string())?;
+        let owned = if borrowed.is_none() {
+            home.as_deref().map(duduclaw_core::agent_seats::SeatAdmission::acquire)
+                .transpose().map_err(|e| e.to_string())?
+        } else { None };
+        let admission = borrowed.or(owned.as_ref());
         // Create private databases before SQLite opens them so WAL/SHM inherit
         // owner-only permissions. Never reopen an existing inode just to chmod:
         // closing that descriptor would drop this process's SQLite locks.
@@ -2634,5 +2652,25 @@ mod skills_install_migration_tests {
         assert!(conn.execute("INSERT INTO department_manager_grants VALUES (?1,'sales','unknown','admin','new')", [&manager.id]).is_err());
         conn.execute("UPDATE users SET role='employee' WHERE id=?1", [&manager.id]).unwrap();
         assert_eq!(conn.query_row("SELECT count(*) FROM department_manager_grants", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod admitted_open_tests {
+    use super::*;
+
+    #[test]
+    fn admitted_open_keeps_migrations_and_rejects_foreign_home() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let admission = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+        let db = UserDb::new_under_admission(&home.path().join("users.db"), &admission).unwrap();
+        assert!(db.list_users().unwrap().is_empty());
+        assert!(db.acl_generation().is_ok());
+        assert!(db.conn().query_row("SELECT COUNT(*) FROM avatar_seat_grants", [],
+            |row| row.get::<_, i64>(0)).is_ok());
+        assert!(UserDb::new_under_admission(&other.path().join("users.db"), &admission).is_err());
+        assert!(!other.path().join("users.db").exists());
+        assert!(UserDb::new_under_admission(Path::new(":memory:"), &admission).is_err());
     }
 }

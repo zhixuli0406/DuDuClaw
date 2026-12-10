@@ -47,7 +47,8 @@ async fn org_change_reach_digest_refuses_stale() {
     let f = fixture().await;
     let p = propose(&f).await;
     assert_eq!(p["reach"][0]["user_id"], "mgrA");
-    assert_eq!(p["reach"][0]["groups"].as_array().unwrap().len(), 5);
+    assert_eq!(p["reach"][0]["groups"],
+        json!(["schedules", "automation", "skills", "skills_install", "cost", "egress_review"]));
     assert_eq!(p["reach"][0]["change"], "gains");
     let rec = record(&f, &p).await;
     let sentence = p["sentence"].as_str().unwrap();

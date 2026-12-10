@@ -90,6 +90,20 @@ async fn channel_turn(agent: &str, turn: &str, chat: &str, sender: &str) -> crat
     })).await
 }
 
+async fn durable_channel_turn(f: &Fixture, turn: &str) -> crate::turn_context::TurnGuard {
+    let sessions = crate::session::SessionManager::new(&f.state.home.join("sessions.db")).unwrap();
+    sessions.get_or_create_with_origin(&format!("telegram:42#agent:{}", f.agent), &f.agent,
+        &crate::session_origin::SessionOrigin::of_kind(crate::session_origin::OriginKind::Channel))
+        .await.unwrap();
+    let decision = crate::approval::DecisionContext {
+        channel: "telegram".into(), account_id: "fixture-bot".into(),
+        conversation_id: "42".into(), principal_id: "42".into(),
+    };
+    decision.validate().unwrap();
+    crate::approval::CURRENT_DECISION_CONTEXT.scope(Some(decision),
+        channel_turn(&f.agent, turn, "42", "42")).await
+}
+
 fn execution(kind: &str) -> crate::execution_source::ExecutionSource {
     crate::execution_source::ExecutionSource {
         kind: kind.into(), id: "source-1".into(), revision_hash: "a".repeat(64),
@@ -102,7 +116,7 @@ fn execution(kind: &str) -> crate::execution_source::ExecutionSource {
 async fn production_route_persists_ask_before_success() {
     use tower::ServiceExt;
     let f = Fixture::new();
-    let _turn = channel_turn(&f.agent, "durable-turn", "42", "42").await;
+    let _turn = durable_channel_turn(&f, "durable-turn").await;
     let app = router(f.state.home.clone());
     let (headers, body, nonce) = f.signed(&f.agent, &request(Operation::Ask, "durable-turn"));
     let mut http_request = axum::http::Request::builder().method("POST").uri(ROUTE)
@@ -117,7 +131,7 @@ async fn production_route_persists_ask_before_success() {
     assert!(duduclaw_core::verify_internal_request_signature(f.key.as_bytes(), &f.agent, &token,
         RESPONSE_DOMAIN, &nonce, &bytes, &signature));
     let value: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["ok"], true);
+    assert_eq!(value["ok"], true, "{value}");
     assert_eq!(value["paused"], true);
     let store = crate::owner_ask::store::Store::open(&f.state.home).unwrap();
     let ask = store.get(value["id"].as_str().unwrap()).unwrap().unwrap();
@@ -132,7 +146,7 @@ async fn production_route_persists_ask_before_success() {
 #[tokio::test]
 async fn durable_backend_rechecks_config_and_missing_database() {
     let f = Fixture::new();
-    let _turn = channel_turn(&f.agent, "durable-gates", "42", "42").await;
+    let _turn = durable_channel_turn(&f, "durable-gates").await;
     let store = crate::owner_ask::store::Store::open(&f.state.home).unwrap();
     let backend = crate::owner_ask::backend::DurableBackend::new(f.state.home.clone(), store);
     let snapshot = crate::turn_context::owner_ask_turn(&f.agent, "durable-gates").unwrap();
@@ -142,6 +156,7 @@ async fn durable_backend_rechecks_config_and_missing_database() {
     assert!(!backend.available(&context));
     assert!(backend.ask(context.clone(), request(Operation::Ask, "durable-gates").arguments.unwrap()).await.is_err());
     std::fs::write(f.state.home.join("config.toml"), "").unwrap();
+    assert!(backend.available(&context));
     let path = crate::fs_safe::sqlite::database_path(&f.state.home, crate::owner_ask::store::DATABASE);
     std::fs::rename(&path, path.with_extension("saved")).unwrap();
     assert!(!backend.available(&context));

@@ -404,6 +404,8 @@ async fn googlechat_pubsub_subscription_only_change_reverifies_topic_before_save
 #[tokio::test]
 async fn fallbacks_is_admin_only() {
     let (home, handler) = setup().await;
+    // A readable default policy is required before the fallback field gate.
+    std::fs::write(home.path().join("config.toml"), "[general]\ndefault_agent='a2'\n").unwrap();
     let before = agent_toml(home.path(), "a1");
     let frame = handler.handle_agents_update_as(
         serde_json::json!({"agent_id":"a1", "runtime":{"fallbacks":["codex", "grok"]}}),

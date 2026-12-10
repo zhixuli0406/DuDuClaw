@@ -615,10 +615,16 @@ mod windows_tests {
 
 #[cfg(all(test, unix))]
 pub(crate) async fn test_spawn_resource_error(errno: i32) -> Result<(), String> {
+    let home = tempfile::tempdir().unwrap();
+    let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    crate::trigger_route::tests::write_agent(&home.path().join("agents"),
+        "spawn-fixture", "Spawn", "", "specialist", "");
+    let permit = crate::model_tier::require(home.path(), Some("spawn-fixture"),
+        "claude-haiku-4-5", crate::model_tier::TierSite::Primary).unwrap();
     let mut cmd = tokio::process::Command::new("/bin/sh");
     // SAFETY: the child hook only constructs an errno; it does not allocate or lock.
     unsafe { cmd.pre_exec(move || Err(std::io::Error::from_raw_os_error(errno))); }
-    spawn_model_bound(&mut cmd, ExecutionClass::ModelProbe, None).await
+    permit.scope(spawn_model_bound(&mut cmd, ExecutionClass::ModelProbe, None)).await
         .map(|_| ()).map_err(|error| backend_error(error, "test spawn"))
 }
 

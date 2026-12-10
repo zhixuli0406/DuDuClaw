@@ -907,7 +907,8 @@ async fn session_info_uses_the_engine_default_for_a_live_edited_claude_alias() {
     let state = Arc::new(f.state);
     let frame = build_session_info_frame(&state, "webchat:model", Some("finance")).await;
     let json = serde_json::to_value(frame).unwrap();
-    assert_eq!(json["model"], "gpt-5.6-sol");
+    assert_eq!(json["model"], crate::runtime_config::default_preferred_model(
+        crate::runtime::RuntimeType::Codex).unwrap());
 }
 
 #[tokio::test]

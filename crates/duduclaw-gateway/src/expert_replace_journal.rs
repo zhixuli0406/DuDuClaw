@@ -426,7 +426,7 @@ pub fn undo_creation(home: &Path, j: &ReplaceJournal,
     }
     // Reverse the binding writes before retiring their employee directories.
     if !j.user_bindings.is_empty() {
-        match duduclaw_auth::UserDb::new(&home.join("users.db")) {
+        match duduclaw_auth::UserDb::new_under_admission(&home.join("users.db"), admission) {
             Ok(db) => for (user, agent) in j.user_bindings.iter().rev() {
                 if let Err(e) = db.unbind_agent_under(user, agent, Some((admission, 0))) {
                     out.failures.push(format!("{agent}: {e}"));

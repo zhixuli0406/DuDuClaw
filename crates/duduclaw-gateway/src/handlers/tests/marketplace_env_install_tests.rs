@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 
 async fn handler_with_agent(home: &std::path::Path) -> MethodHandler {
     std::fs::create_dir_all(home.join("agents").join("alice")).unwrap();
+    std::fs::write(home.join("agents/alice/agent.toml"), "").unwrap();
+    duduclaw_core::ensure_identity_key(home).unwrap();
+    crate::company_tools_migrate::initialize_fixture(home, |_| Ok(())).unwrap();
     MethodHandler::new(home.to_path_buf()).await
 }
 
