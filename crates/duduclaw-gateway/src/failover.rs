@@ -231,9 +231,10 @@ impl FailoverManager {
             // One attempt, including native resume and owner-ask guidance, stays
             // on the heap. The tier scope and failure-kind task-local only hold
             // this box (unoptimised poll copies the wrapped future).
+            let fragment = prompt.prompt_fragment();
             let attempt = Box::pin(crate::process_group::capture_spawn_failure(
                 crate::runtime_dispatch::execute_runtime_attempt(
-                    runtime, &prompt.prompt_fragment(), context, false,
+                    runtime, &fragment, context, false,
                 ),
             ));
             let ((result, spawn_resource), recorded) = tier_permit.scope(failure_kind::capture(attempt)).await;
@@ -478,8 +479,9 @@ impl FailoverManager {
                 continue;
             }
             #[cfg(test)] crate::model_call_probe::record("failover_execute");
+            let fragment = prompt.prompt_fragment();
             let attempt = Box::pin(crate::process_group::capture_spawn_failure(
-                crate::runtime_dispatch::execute_runtime_attempt(runtime, &prompt.prompt_fragment(), &fb_context, true),
+                crate::runtime_dispatch::execute_runtime_attempt(runtime, &fragment, &fb_context, true),
             ));
             let (result, spawn_resource) = tier_permit.scope(attempt).await;
             let result = match result {
