@@ -112,6 +112,14 @@ mod macos_confined {
     use crate::knowledge::extract_spawn::{ExtractorCmd, SpawnLimits};
 
     const TIMEOUT: Duration = Duration::from_secs(30);
+    /// macOS has no `RLIMIT_AS`. At most two confined extractions run at once.
+    const EXTRACTION_PERMITS: usize = 2;
+    const PERMIT_WAIT: Duration = Duration::from_secs(10);
+    /// Child `--max-chars`. Twice [`MAX_CHARS`] so a longer document is returned
+    /// and the gateway `truncate_text(MAX_CHARS)` sets `truncated`, instead of
+    /// the child refusing it. `extract_spawn` caps stdout at
+    /// `max_chars * 4 + 64 KiB`, which rises with this budget and stays bounded.
+    const CHILD_MAX_CHARS: usize = MAX_CHARS * 2;
     const MEMORY_MB: u64 = 512;
     const MAX_CD_BYTES: usize = 1024 * 1024;
     const MAX_ENTRIES: usize = 4096;
@@ -144,9 +152,25 @@ mod macos_confined {
         TEST_PROGRAM.with(|slot| *slot.borrow_mut() = program);
     }
 
+    fn extraction_permits() -> &'static tokio::sync::Semaphore {
+        static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+        PERMITS.get_or_init(|| tokio::sync::Semaphore::new(EXTRACTION_PERMITS))
+    }
+
+    async fn acquire_extraction_permit() -> Result<tokio::sync::SemaphorePermit<'static>, ParseError> {
+        match tokio::time::timeout(PERMIT_WAIT, extraction_permits().acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) | Err(_) => Err(ParseError::Unavailable),
+        }
+    }
+
     pub(super) async fn extract_confined(bytes: Vec<u8>, format: ContentFormat) -> Result<String, ParseError> {
         let knowledge = knowledge_format(format, &bytes)?;
-        let scratch = PrivateScratch::create(&bytes)?;
+        // Permit before the temp file so a saturated process does not create one.
+        // The permit moves into the scratch and is released only after the file
+        // is deleted, including when this future is cancelled.
+        let permit = acquire_extraction_permit().await?;
+        let scratch = PrivateScratch::create(bytes, permit).await?;
         let cmd = extractor_cmd()?;
         let spawned = crate::knowledge::extract_spawn::run(
             &cmd,
@@ -155,7 +179,7 @@ mod macos_confined {
             SpawnLimits {
                 timeout: TIMEOUT,
                 memory_mb: MEMORY_MB,
-                max_chars: MAX_CHARS,
+                max_chars: CHILD_MAX_CHARS,
                 allow_unsandboxed: false,
             },
         )
@@ -404,6 +428,9 @@ mod macos_confined {
     struct PrivateScratch {
         path: PathBuf,
         dir: Option<tempfile::TempDir>,
+        // Last field: dropped after the file and directory, including when a
+        // cancelled `create` future detaches the blocking task.
+        _permit: tokio::sync::SemaphorePermit<'static>,
     }
 
     impl Drop for PrivateScratch {
@@ -416,7 +443,29 @@ mod macos_confined {
     }
 
     impl PrivateScratch {
-        fn create(bytes: &[u8]) -> Result<Self, ParseError> {
+        /// Temp file is built on a blocking thread. The guard (directory plus
+        /// permit) is returned to the caller. On cancellation the detached
+        /// blocking task drops that result when it finishes, so the file is
+        /// removed and the permit is released on that path too.
+        async fn create(
+            bytes: Vec<u8>,
+            permit: tokio::sync::SemaphorePermit<'static>,
+        ) -> Result<Self, ParseError> {
+            let scratch = tokio::task::spawn_blocking(move || Self::create_blocking(bytes, permit))
+                .await
+                .map_err(|_| ParseError::Unavailable)?;
+            let scratch = scratch?;
+            #[cfg(test)]
+            if let Some(dir) = scratch.dir.as_ref() {
+                note_temp_dir(dir.path());
+            }
+            Ok(scratch)
+        }
+
+        fn create_blocking(
+            bytes: Vec<u8>,
+            permit: tokio::sync::SemaphorePermit<'static>,
+        ) -> Result<Self, ParseError> {
             use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::Builder::new()
                 .prefix("duduclaw-drive-extract-")
@@ -426,11 +475,9 @@ mod macos_confined {
             if crate::discovery::workspace::create_private_directory(dir.path()).is_err() {
                 return Err(ParseError::Unavailable);
             }
-            #[cfg(test)]
-            note_temp_dir(dir.path());
             let path = leaf_path(dir.path())?;
-            write_private_file(&path, bytes)?;
-            Ok(Self { path, dir: Some(dir) })
+            write_private_file(&path, &bytes)?;
+            Ok(Self { path, dir: Some(dir), _permit: permit })
         }
     }
 
@@ -456,7 +503,7 @@ mod macos_confined {
             .open(path)
             .map_err(|_| ParseError::Unavailable)?;
         file.write_all(bytes).map_err(|_| ParseError::Unavailable)?;
-        file.sync_all().map_err(|_| ParseError::Unavailable)?;
+        // Scratch is reread immediately by the child; durability is not required.
         drop(file);
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|_| ParseError::Unavailable)?;
@@ -484,6 +531,7 @@ mod macos_confined {
     mod tests {
         use super::*;
         use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
 
         fn zip_of(parts: &[(&str, &[u8])], store_first: bool) -> Vec<u8> {
             let mut buf = std::io::Cursor::new(Vec::new());
@@ -634,6 +682,59 @@ mod macos_confined {
             fn drop(&mut self) {
                 crate::knowledge::extract_spawn::force_sandbox_unavailable_for_test(false);
             }
+        }
+
+        #[test]
+        fn child_budget_is_twice_the_gateway_limit() {
+            assert_eq!(CHILD_MAX_CHARS, 60_000 * 2);
+            assert_eq!(CHILD_MAX_CHARS, MAX_CHARS * 2);
+            assert_eq!(EXTRACTION_PERMITS, 2);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn scratch_create_is_private_and_removed_on_drop() {
+            let body = tiny_pdf("Annual leave");
+            let len = body.len();
+            let permit = extraction_permits().acquire().await.expect("permit");
+            let scratch = PrivateScratch::create(body, permit).await.expect("scratch");
+            let dir = scratch.dir.as_ref().expect("dir").path().to_path_buf();
+            let path = scratch.path.clone();
+            assert!(dir.file_name().and_then(|n| n.to_str()).unwrap_or("").starts_with("duduclaw-drive-extract-"));
+            let meta = std::fs::symlink_metadata(&path).expect("meta");
+            assert!(meta.is_file());
+            assert_eq!(meta.len(), len as u64);
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            drop(scratch);
+            assert!(!dir.exists());
+            assert!(!path.exists());
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn permit_unavailable_returns_unavailable_without_temp() {
+            if std::env::var_os("DUDUCLAW_ISOLATION_REQUIRED").is_some() {
+                eprintln!("skip permit cap: DUDUCLAW_ISOLATION_REQUIRED is set");
+                return;
+            }
+            let sem = extraction_permits();
+            let Ok(first) = sem.try_acquire() else {
+                eprintln!("skip permit cap: extraction permits already held");
+                return;
+            };
+            let Ok(second) = sem.try_acquire() else {
+                drop(first);
+                eprintln!("skip permit cap: extraction permits already held");
+                return;
+            };
+            let started = std::time::Instant::now();
+            let err = super::super::extract(tiny_pdf("Annual leave"), ContentFormat::Pdf)
+                .await
+                .unwrap_err();
+            assert_eq!(err, ParseError::Unavailable);
+            assert!(started.elapsed() >= PERMIT_WAIT);
+            assert!(started.elapsed() < Duration::from_secs(25));
+            assert!(take_recorded_temp_dir().is_none());
+            drop(first);
+            drop(second);
         }
 
         #[test]
