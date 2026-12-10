@@ -1,3 +1,6 @@
+import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router';
+import { ContinueConversationDialog } from './ContinueConversationDialog';
 import { conversationCutoff } from '@/lib/conversation-title';
 import { useIntl } from 'react-intl';
 import { AlertTriangle, Eye, Loader2, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
@@ -13,7 +16,15 @@ import { HistoryPart } from './HistoryPart';
  * voice, citation, action-card and resumable-session state. */
 export function ReadOnlyHistoryView() {
   const intl = useIntl();
-  const { viewLoading: loading, viewError: error, readOnlyView: data, refreshView, startNew, continuing, continueError, continueOnWeb, viewIssue } = useConversationsStore();
+  const navigate = useNavigate();
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [openError, setOpenError] = useState(false);
+  const threadsAvailable = useConversationsStore(s => s.threadsAvailable);
+  const fetchThreads = useConversationsStore(s => s.fetchThreads);
+  const openThread = useConversationsStore(s => s.openThread);
+  useEffect(() => { void fetchThreads(); }, [fetchThreads]);
+  const { viewLoading: loading, viewError: error, readOnlyView: data, refreshView, startNew, continuing, continueError, viewIssue } = useConversationsStore();
   const staff = useAgentsStore(s=>s.agents.find(a=>a.name===data?.agent_id));
   const masked = data?.privacy_mode !== 'own_channel' && data?.privacy_mode !== 'full_channel';
   const msg = (key: string) => intl.formatMessage({ id: `boundHistory.${key}` });
@@ -21,10 +32,16 @@ export function ReadOnlyHistoryView() {
     <header className="flex flex-wrap items-center justify-between gap-3">
       <h1 className="flex items-center gap-2 text-base font-semibold"><Eye className="size-4" />{data ? (masked ? msg('title') : intl.formatMessage({ id: 'ownHistory.channelTitle' }, { channel: channelLabel(data.channel ?? '') })) : intl.formatMessage({ id: 'webchat.history.title' })}</h1>
       <div className="flex flex-wrap gap-2">
-        {data?.continue_available === true && !masked && <Button size="sm" disabled={continuing || loading} aria-busy={continuing} onClick={() => void continueOnWeb()}>{intl.formatMessage({ id: continuing ? 'ownHistory.continuing' : 'ownHistory.continue' })}</Button>}
+        {data?.own_channel === true && threadsAvailable && !masked && <Button size="sm" disabled={opening || continuing || loading} aria-busy={opening} onClick={async () => {
+          setOpening(true); setOpenError(false);
+          if (await openThread(data.agent_id)) navigate(`/chat?thread=${encodeURIComponent(useConversationsStore.getState().activeThreadId!)}`);
+          else { setOpenError(true); setOpening(false); }
+        }}>{intl.formatMessage({ id: opening ? 'memberThread.opening' : 'memberThread.open' })}</Button>}
+        {data?.continue_available === true && !masked && <Button variant="outline" size="sm" disabled={continuing || loading || opening} aria-busy={continuing} onClick={() => setDialogOpen(true)}>{intl.formatMessage({ id: continuing ? 'ownHistory.continuing' : 'continueDialog.title' })}</Button>}
         <Button variant="outline" size="sm" onClick={() => void refreshView()} disabled={loading || continuing}><RefreshCw className="size-3.5" />{msg('refresh')}</Button><Button size="sm" onClick={startNew}><Plus className="size-3.5" />{msg('new')}</Button></div>
     </header>
-    {continueError && <p role="alert" className="text-sm text-destructive">{intl.formatMessage({ id: 'ownHistory.continueError' })}</p>}
+    {(continueError || openError) && <p role="alert" className="text-sm text-destructive">{intl.formatMessage({ id: 'ownHistory.continueError' })}</p>}
+    {dialogOpen && <ContinueConversationDialog open={dialogOpen} onOpenChange={setDialogOpen} />}
     {loading ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{msg('loading')}</p>
       : error ? <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm">{viewIssue ? intl.formatMessage({ id: viewIssue === 'missing' ? 'ownHistory.missing' : 'ownHistory.changed' }) : msg('error')}</p>
       : data && <>

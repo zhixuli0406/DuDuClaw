@@ -164,7 +164,7 @@ it('creates and resumes a new web conversation with its source link', async () =
   });
   await useConversationsStore.getState().resume(row);
   expect(await useConversationsStore.getState().continueOnWeb()).toBe(true);
-  expect(mockWsClient.call).toHaveBeenCalledWith('chat.sessions.continue', { session_id: handle });
+  expect(mockWsClient.call).toHaveBeenCalledWith('chat.sessions.continue', { session_id: handle, carry: 'transcript' });
   expect(useChatStore.getState().sessionId).toBe('webchat:new');
   expect(useConversationsStore.getState().viewOnly).toBe(false);
   expect(useConversationsStore.getState().continuedFrom).toEqual(source);

@@ -7095,6 +7095,8 @@ export type GoogleCredentialsInput = (
 export interface ChatSessionSummary {
   /** Explicit source label for opaque, privacy-filtered session ids. */
   channel?: string;
+  thread_id?: string;
+  surfaces?: ThreadSurface[];
   read_only?: boolean;
   title_masked?: boolean;
   own_channel?: boolean;
@@ -7133,6 +7135,23 @@ export interface ChatSessionMessage {
   tokens: number;
   /** Stored message row id (newer gateways). */
   id?: number;
+}
+
+export type ConversationCarry = 'transcript' | 'summary';
+export interface ThreadSurface { channel: string; history_from: string }
+export interface MemberThread {
+  thread_id: string;
+  agent_id: string;
+  surfaces: ThreadSurface[];
+  last_active: string;
+}
+export interface ThreadHistory {
+  thread_id: string;
+  agent_id: string;
+  session_id: string;
+  surfaces: ThreadSurface[];
+  messages: (ChatSessionMessage & { id: number; surface: string; read_only: boolean; history_from: string })[];
+  next_before: string | null;
 }
 
 export interface ContinuedConversation {
@@ -7742,9 +7761,16 @@ export const api = {
   /** WebChat past-conversation browsing + resume (WP3). Goes through the
    *  dashboard RPC (authz enforced server-side — a non-admin caller must pass a
    *  visible `agent_id`; other agents' sessions are never returned). */
+  chatThreads: {
+    list: () => client.call('chat.threads.list', {}) as Promise<MemberThread[]>,
+    open: (agentId: string) => client.call('chat.threads.open', { agent_id: agentId }) as Promise<Omit<ThreadHistory, 'messages' | 'next_before'>>,
+    history: (threadId: string, before?: string) => client.call('chat.threads.history', {
+      thread_id: threadId, limit: 50, ...(before ? { before } : {}),
+    }) as Promise<ThreadHistory>,
+  },
   chatSessions: {
-    continue: (sessionId: string) =>
-      client.call('chat.sessions.continue', { session_id: sessionId }) as Promise<{ session_id: string; agent_id: string; continued_from: ContinuedConversation }>,
+    continue: (sessionId: string, carry: ConversationCarry = 'transcript') =>
+      client.call('chat.sessions.continue', { session_id: sessionId, carry }) as Promise<{ session_id: string; agent_id: string; continued_from: ContinuedConversation }>,
     /** `archived: true` (RM-173) lists only the caller's archived conversations. */
     list: (params: { agent_id?: string; limit?: number; archived?: boolean }) =>
       client.call('chat.sessions.list', params) as Promise<{ sessions: ChatSessionSummary[] }>,

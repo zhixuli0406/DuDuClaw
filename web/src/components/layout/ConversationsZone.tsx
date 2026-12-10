@@ -11,7 +11,7 @@ import { timeAgo } from '@/lib/format';
 import { useAgentsStore } from '@/stores/agents-store';
 import { useChatStore, requiresAssignedChatAgent } from '@/stores/chat-store';
 import { useConnectionStore } from '@/stores/connection-store';
-import { useConversationsStore } from '@/stores/conversations-store';
+import { threadConversationRows, useConversationsStore } from '@/stores/conversations-store';
 import {
   SidebarGroup,
   SidebarMenu,
@@ -52,6 +52,10 @@ export function ConversationsZone({
   const intl = useIntl();
   const navigate = useNavigate();
 
+  const threads = useConversationsStore(s => s.threads);
+  const activeThreadId = useConversationsStore(s => s.activeThreadId);
+  const openThread = useConversationsStore(s => s.openThread);
+  const agents = useAgentsStore(s => s.agents);
   const sessions = useConversationsStore((s) => s.sessions);
   const listStatus = useConversationsStore((s) => s.status);
   const fetchSessions = useConversationsStore((s) => s.fetch);
@@ -79,7 +83,9 @@ export function ConversationsZone({
     void fetchSessions();
   }, [connectionState, selectedAgentId, resolvedAgentId, mainAgentId, sessionsRevision, fetchSessions]);
 
-  const shown = sessions.slice(0, RAIL_LIMIT);
+  const shown = [...sessions, ...threadConversationRows(threads).map(thread => ({ ...thread,
+    title: agents.find(agent => agent.name === thread.agent_id)?.display_name || thread.agent_id }))]
+    .sort((a, b) => Date.parse(b.last_active) - Date.parse(a.last_active)).slice(0, RAIL_LIMIT);
 
   if (collapsed) return null;
 
@@ -87,11 +93,11 @@ export function ConversationsZone({
     // Never navigate on a failed load: landing on /chat with the previous
     // conversation still on screen would read as "this row opened the wrong
     // thread". Say what happened and stay put.
-    if (!(await resume(session))) {
+    if (!(await (session.thread_id ? openThread(session.agent_id) : resume(session)))) {
       toast.error(intl.formatMessage({ id: 'webchat.history.loadFailed', defaultMessage: '無法載入這個對話' }));
       return;
     }
-    navigate('/chat');
+    navigate(session.thread_id ? `/chat?thread=${encodeURIComponent(session.thread_id)}` : '/chat');
   };
 
   return (
@@ -137,7 +143,7 @@ export function ConversationsZone({
                     className={cn(
                       sidebarMenuButtonVariants({ size: 'default' }),
                       'px-2 text-left',
-                      s.session_id === activeSessionId &&
+                      (s.thread_id ? s.thread_id === activeThreadId : s.session_id === activeSessionId) &&
                         'bg-sidebar-accent font-medium text-sidebar-accent-foreground',
                     )}
                   >
@@ -145,9 +151,9 @@ export function ConversationsZone({
                     {/* Cross-channel sessions (LINE / Telegram / …) are only
                         visible to admins; the badge says where the thread
                         lives so a Web reply isn't sent into the wrong place. */}
-                    {channel && channel.key !== 'webchat' && (
+                    {(s.thread_id || (channel && channel.key !== 'webchat')) && (
                       <span className="shrink-0 rounded bg-muted px-1 py-px text-[10px] leading-4 text-muted-foreground">
-                        {channel.label}
+                        {s.thread_id ? intl.formatMessage({ id: 'memberThread.crossChannel' }) : channel?.label}
                       </span>
                     )}
                   </button>
