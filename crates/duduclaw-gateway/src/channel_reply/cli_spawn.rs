@@ -804,6 +804,7 @@ mod utility_profile_tests {
             is_healthy: true,
             consecutive_errors: 0,
             spent_this_month: 0,
+            vendor_budget_blocked: false,
             cooldown_until: None,
             last_used: None,
             total_requests: 0,

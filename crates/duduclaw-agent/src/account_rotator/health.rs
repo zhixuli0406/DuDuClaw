@@ -6,7 +6,7 @@ use super::*;
 
 impl AccountRotator {
     pub async fn on_success(&self, account_id: &str, cost_cents: u64) {
-        let _month = self.checked_month(Utc::now()).await;
+        let mut month = self.checked_month(Utc::now()).await;
         let mut accounts = self.accounts.write().await;
         if let Some(acc) = accounts.iter_mut().find(|a| a.id == account_id) {
             acc.consecutive_errors = 0;
@@ -34,9 +34,14 @@ impl AccountRotator {
             acc.next_probe_at = None;
             if acc.auth_method == AuthMethod::ApiKey {
                 acc.spent_this_month = acc.spent_this_month.saturating_add(cost_cents);
+                let spend = month.vendor.spend.entry(vendor::vendor_id(&acc.provider).into()).or_default();
+                spend.spent_cents = spend.spent_cents.saturating_add(cost_cents);
             }
             acc.total_requests += 1;
             acc.last_used = Some(Utc::now());
+        }
+        for account in accounts.iter_mut() {
+            account.vendor_budget_blocked = account.auth_method == AuthMethod::ApiKey && !month.vendor.allows(&account.provider);
         }
     }
 
@@ -210,7 +215,8 @@ impl AccountRotator {
             total_requests: a.total_requests,
             is_available: a.is_available() && month.allows(a),
             month_key: month.window.month_key.clone(),
-            budget_detail: (!month.allows(a)).then_some("帳本無法讀取，無法確認本月花費，此預算帳號暫停使用"),
+            budget_detail: if a.vendor_budget_blocked { Some("廠商預算已用完，或無法確認廠商預算與花費，此帳號暫停使用") }
+                else { (!month.allows(a)).then_some("帳本無法讀取，無法確認本月花費，此預算帳號暫停使用") },
             email: mask_email(&a.email),
             subscription: a.subscription.clone(),
             label: a.label.clone(),

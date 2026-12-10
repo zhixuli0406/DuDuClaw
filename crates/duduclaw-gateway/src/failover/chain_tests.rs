@@ -279,3 +279,37 @@ fn runtime_chain_never_repeats_primary_or_exceeds_three_hops() {
         CHAIN[1], CHAIN[2], RuntimeType::Qwen]), CHAIN);
 }
 
+
+mod vendor_budget {
+    use super::*;
+
+    #[tokio::test]
+    async fn hop_vendor_refused_continues_chain() {
+        let home = test_home();
+        std::fs::write(home.path().join("config.toml"),
+            "[account_loading]\ninherit_host_credentials = false\n[vendor_budgets.openai]\nmonthly_cents = 0").unwrap();
+        let calls = Calls::default();
+        let chain = [RuntimeType::OpenAiCompat, RuntimeType::Grok];
+        let reg = registry(&[(RuntimeType::Claude, failed()), (chain[0], Ok("must not run")),
+            (chain[1], Ok("next vendor"))], &calls, None);
+        let mut ctx = context(home.path());
+        ctx.preferred_provider = Some("openai".into());
+        let manager = FailoverManager::new(60);
+        let response = manager.execute_with_failover_detailed(&reg, &RuntimeType::Claude,
+            &chain, "hi", &ctx, &[]).await.unwrap();
+        assert_eq!(response.runtime_name, "grok");
+        assert_eq!(ran(&calls), [RuntimeType::Claude, RuntimeType::Grok]);
+        let failing = registry(&[(RuntimeType::Claude, failed()), (chain[0], Ok("must not run")),
+            (chain[1], failed())], &Calls::default(), None);
+        let failure = FailoverManager::new(60).execute_with_failover_detailed(&failing, &RuntimeType::Claude,
+            &chain, "hi", &ctx, &[]).await.unwrap_err();
+        assert_eq!(failure.steps[1].outcome, RuntimeStepOutcome::VendorBudgetRefused);
+        assert_eq!(failure.steps[2].runtime, RuntimeType::Grok);
+        // A refused primary vendor also hands over without invoking that runtime.
+        ctx.model = "gpt-4o".into();
+        let primary = registry(&[(chain[0], Ok("must not run")), (chain[1], Ok("next"))], &Calls::default(), None);
+        let response = FailoverManager::new(60).execute_with_failover_detailed(&primary, &chain[0],
+            &chain[1..], "hi", &ctx, &[]).await.unwrap();
+        assert_eq!(response.runtime_name, "grok");
+    }
+}

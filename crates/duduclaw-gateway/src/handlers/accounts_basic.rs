@@ -6,6 +6,52 @@ use super::*;
 impl MethodHandler {
     // ── Accounts ─────────────────────────────────────────────
 
+    pub(crate) async fn handle_vendor_budget_set(
+        &self, params: Value, ctx: &UserContext, conn: crate::power_local::RpcConnInfo,
+    ) -> WsFrame {
+        let guard = super::accounts_add_rpc::CredentialWriteGuard::new(&self.home_dir, ctx, conn);
+        if guard.verify_admin().is_err() { return WsFrame::error_response("", "permission denied"); }
+        let Some(vendor) = params.get("vendor").and_then(Value::as_str)
+            .filter(|id| duduclaw_agent::account_rotator::vendor::valid_vendor(id)) else {
+            return WsFrame::error_response("", "Invalid vendor");
+        };
+        let cents = match params.get("monthly_cents") {
+            Some(Value::Null) => None,
+            Some(value) => match value.as_u64().filter(|n| *n <= i64::MAX as u64) {
+                Some(n) => Some(n),
+                None => return WsFrame::error_response("", "Invalid monthly_cents"),
+            },
+            None => return WsFrame::error_response("", "monthly_cents is required (null clears the cap)"),
+        };
+        let path = self.home_dir.join("config.toml");
+        let result = async {
+            let raw = config_commit::read_text_or_empty(&path).map_err(|_| "Vendor settings unreadable")?;
+            let mut table: toml::Table = raw.parse().map_err(|_| "Vendor settings unreadable")?;
+            duduclaw_agent::account_rotator::vendor::configured_caps(&table).map_err(|_| "Vendor settings unreadable")?;
+            let hash = config_commit::content_hash(&raw);
+            if params.get("expected_hash").is_some_and(|v| v.as_str() != Some(hash.as_str())) {
+                return Err("Settings changed; reload and retry".to_owned());
+            }
+            let vendors = config_commit::table_at_mut(&mut table, &["vendor_budgets"])?;
+            match cents {
+                Some(cents) => {
+                    vendors.insert(vendor.into(), toml::Value::Table(toml::Table::from_iter([
+                        ("monthly_cents".into(), toml::Value::Integer(cents as i64))
+                    ])));
+                }
+                None => { vendors.remove(vendor); }
+            }
+            config_commit::commit_table_locked_with_guard(&path, hash, &table, move || guard.verify_admin()).await
+        }.await;
+        match result {
+            Ok(()) => {
+                crate::claude_runner::invalidate_rotator_cache().await;
+                WsFrame::ok_response("", json!({"vendor": vendor, "monthly_cents": cents}))
+            }
+            Err(_) => WsFrame::error_response("", "無法儲存廠商預算，請確認權限與設定後重試。"),
+        }
+    }
+
     pub(crate) async fn handle_accounts_list(&self) -> WsFrame {
         let rotator = self.cached_rotator().await;
         let accounts = rotator.status().await;
@@ -73,6 +119,10 @@ impl MethodHandler {
     pub(crate) async fn handle_budget_summary(&self) -> WsFrame {
         let rotator = self.cached_rotator().await;
         let accounts = rotator.status().await;
+        let vendors = match crate::vendor_budget::summary(&self.home_dir, &accounts).await {
+            Ok(vendors) => vendors,
+            Err(_) => return WsFrame::error_response("", "廠商預算或帳本無法讀取，請通知管理員。"),
+        };
         let total_budget: u64 = accounts.iter()
             .filter(|a| a.auth_method == "apikey" && a.monthly_budget_cents != u64::MAX)
             .fold(0u64, |total, a| total.saturating_add(a.monthly_budget_cents));
@@ -93,6 +143,7 @@ impl MethodHandler {
         WsFrame::ok_response(
             "",
             json!({
+                "vendors": vendors,
                 "total_budget_cents": total_budget,
                 "total_spent_cents": total_spent,
                 "accounts": accounts_json,
@@ -206,5 +257,46 @@ impl MethodHandler {
             Ok(agent) => agent.summary.total_cost_millicents,
             Err(_) => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod vendor_budget_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn vendor_budget_set_is_admin_only_and_preserves_accounts() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "# keep comment\n[[accounts]]\nid = 'existing'\napi_key = 'fixture'\n").unwrap();
+        let db = UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = db.create_user("budget-admin@test.invalid", "Admin", "isolated-test-password", UserRole::Admin).unwrap();
+        let admin = UserContext {
+            origin: duduclaw_auth::acl::ContextOrigin::Other, member_key_id: None, credential_epoch: 0,
+            user_id: user.id.clone(), email: user.email, role: UserRole::Admin,
+            agent_access: Default::default(), must_change_password: false, team_access: Default::default(), acl_generation: 0,
+        };
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let before = std::fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap()["accounts"].clone();
+        let method = "accounts.vendor_budget.set";
+        assert_eq!(super::super::dashboard_scope::minimum_role(method), Some(UserRole::Admin));
+        assert!(matches!(handler.handle(method, json!({"vendor":"openai", "monthly_cents":100}), &admin).await,
+            WsFrame::Response { ok: true, .. }));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = raw.parse().unwrap();
+        assert!(raw.contains("# keep comment"));
+        assert_eq!(table["accounts"], before);
+        assert_eq!(table["vendor_budgets"]["openai"]["monthly_cents"].as_integer(), Some(100));
+        assert!(matches!(handler.handle(method, json!({"vendor":"openai", "monthly_cents":-1}), &admin).await,
+            WsFrame::Response { ok: false, .. }));
+        assert!(matches!(handler.handle(method, json!({"vendor":"openai", "monthly_cents":null}), &admin).await,
+            WsFrame::Response { ok: true, .. }));
+        let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(duduclaw_agent::account_rotator::vendor::configured_caps(&table).unwrap().is_empty());
+        db.update_user(&admin.user_id, None, Some(UserRole::Manager), None).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        assert!(matches!(handler.handle(method, json!({"vendor":"openai", "monthly_cents":1}), &admin).await,
+            WsFrame::Response { ok: false, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 }

@@ -44,10 +44,11 @@ pub(super) struct MonthState {
     pub window: BudgetMonth,
     pub reader: Option<SpendReader>,
     pub readable: bool,
+    pub vendor: vendor::VendorState,
 }
 impl Default for MonthState {
     fn default() -> Self {
-        Self { timezone: None, window: BudgetMonth::at(Utc::now(), None), reader: None, readable: true }
+        Self { timezone: None, window: BudgetMonth::at(Utc::now(), None), reader: None, readable: true, vendor: vendor::VendorState::default() }
     }
 }
 impl MonthState {
@@ -89,10 +90,11 @@ impl AccountRotator {
     /// a completed request is between its ledger write and on_success charge.
     pub async fn refresh_month(&self) {
         let mut month = self.checked_month(Utc::now()).await;
-        if !month.readable { self.read_month_locked(&mut month, true).await; }
+        if !month.readable || !month.vendor.readable { self.read_month_locked(&mut month, true).await; }
     }
 
     pub(super) async fn read_month_locked(&self, month: &mut MonthState, preserve: bool) {
+        self.read_vendor_locked(month, preserve).await;
         let Some(reader) = month.reader.clone() else { return; };
         let result = reader(month.window.clone()).await;
         if result.is_err() { warn!("Account spend ledger unavailable; capped API accounts suspended"); }
@@ -102,6 +104,7 @@ impl AccountRotator {
     /// Map irreversible ledger account log ids back to configured account ids.
     pub async fn backfill_month(&self, spend: Result<HashMap<String, u64>, String>) {
         let mut month = self.checked_month(Utc::now()).await;
+        self.read_vendor_locked(&mut month, false).await;
         self.apply_backfill_locked(&mut month, spend, false).await;
     }
 
@@ -109,11 +112,22 @@ impl AccountRotator {
         spend: Result<HashMap<String, u64>, String>, preserve: bool) {
         month.readable = spend.is_ok();
         let Ok(spend) = spend else { return; };
-        for account in self.accounts.write().await.iter_mut() {
+        let mut accounts = self.accounts.write().await;
+        for account in accounts.iter_mut() {
             let cents = if account.auth_method == AuthMethod::ApiKey {
                 spend.get(&account_log_id(&account.id)).copied().unwrap_or(0)
             } else { 0 };
             account.spent_this_month = if preserve { account.spent_this_month.max(cents) } else { cents };
+        }
+        if month.vendor.reader.is_none() {
+            month.vendor.spend.clear();
+            for account in accounts.iter().filter(|a| a.auth_method == AuthMethod::ApiKey) {
+                let spend = month.vendor.spend.entry(vendor::vendor_id(&account.provider).into()).or_default();
+                spend.spent_cents = spend.spent_cents.saturating_add(account.spent_this_month);
+            }
+            for account in accounts.iter_mut() {
+                account.vendor_budget_blocked = account.auth_method == AuthMethod::ApiKey && !month.vendor.allows(&account.provider);
+            }
         }
     }
 
@@ -123,6 +137,9 @@ impl AccountRotator {
         if month.window != window {
             for account in self.accounts.write().await.iter_mut() { account.spent_this_month = 0; }
             month.window = window;
+            month.vendor.spend.clear();
+            self.read_month_locked(&mut month, false).await;
+            self.apply_vendor_locked(&month).await;
             // A calendar change is not evidence that an unreadable ledger healed.
         }
         month

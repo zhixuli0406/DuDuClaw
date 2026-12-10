@@ -92,6 +92,12 @@ impl AccountRotator {
             })?,
             Err(_) => None,
         };
+        {
+            let mut month = self.month.lock().await;
+            month.vendor.caps = config.as_ref().map_err(|_| "vendor config unavailable".to_owned())
+                .and_then(|table| vendor::configured_caps(table));
+            self.apply_vendor_locked(&month).await;
+        }
         self.rejected_timezone.store(false, Ordering::Relaxed);
         *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = None;
         let config = config.and_then(|table| {
@@ -160,6 +166,7 @@ impl AccountRotator {
                             is_healthy: !broken,
                             consecutive_errors: 0,
                             spent_this_month: 0,
+                            vendor_budget_blocked: false,
                             cooldown_until: None,
                             last_used: None,
                             total_requests: 0,
@@ -238,6 +245,7 @@ impl AccountRotator {
                             is_healthy: has_auth && !broken,
                             consecutive_errors: 0,
                             spent_this_month: 0,
+                            vendor_budget_blocked: false,
                             cooldown_until: None,
                             last_used: None,
                             total_requests: 0,
@@ -304,6 +312,7 @@ impl AccountRotator {
                         is_healthy: true,
                         consecutive_errors: 0,
                         spent_this_month: 0,
+                        vendor_budget_blocked: false,
                         cooldown_until: None,
                         last_used: None,
                         total_requests: 0,
@@ -338,6 +347,7 @@ impl AccountRotator {
                         is_healthy: true,
                         consecutive_errors: 0,
                         spent_this_month: 0,
+                        vendor_budget_blocked: false,
                         cooldown_until: None,
                         last_used: None,
                         total_requests: 0,
@@ -388,6 +398,7 @@ impl AccountRotator {
         *self.loaded_credential_fingerprint.write().unwrap_or_else(|e| e.into_inner()) = fingerprint;
         self.inherit_host_credentials.store(inherit_host_credentials, Ordering::Relaxed);
         drop(accounts);
+        self.apply_vendor_locked(&month).await;
         self.read_month_locked(&mut month, false).await;
         Ok(count)
     }

@@ -857,6 +857,9 @@ pub(crate) async fn execute_runtime_attempt(
     context: &RuntimeContext,
     retry: bool,
 ) -> Result<RuntimeResponse, String> {
+    if let Some(runtime) = RuntimeType::parse(runtime.name()) {
+        crate::vendor_budget::gate_runtime(runtime, context).await?;
+    }
     if retry {
         crate::thinking::answer_stream::attempt_started("runtime");
     }

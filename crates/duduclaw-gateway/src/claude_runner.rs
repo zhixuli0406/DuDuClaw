@@ -2531,6 +2531,7 @@ async fn resolve_provider_key(
         None => None,
     };
     if let Some(r) = rotator {
+        if r.vendor_budget_refused(provider).await { return Err(crate::vendor_budget::REFUSAL.into()); }
         if r.budget_refused(provider).await {
             return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
         }
@@ -2576,6 +2577,8 @@ async fn run_llm_provider(
     rotator: Option<&duduclaw_agent::account_rotator::AccountRotator>,
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, ChainError> {
+    crate::vendor_budget::gate(home_dir, provider_id, true).await
+        .map_err(|message| ChainError { message, failover: true })?;
     // G3: resolve the key (rotator → env). A missing key is terminal for this
     // candidate — nothing to retry with on the same provider.
     let key_source = match resolve_provider_key(provider_id, rotator).await {
@@ -2862,6 +2865,7 @@ async fn try_direct_api(
         .await;
     }
 
+    crate::vendor_budget::gate(home_dir, "anthropic", true).await?;
     if let Some(r) = rotator {
         if r.budget_refused("anthropic").await {
             return Err("no_usable_account: account budget reached or spend ledger unavailable".into());

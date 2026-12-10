@@ -965,12 +965,19 @@ async fn selected_config(
 /// Managed preferred-provider accounts precede ambient credentials. A configured
 /// but unavailable pool cannot fall through to an unbudgeted legacy key.
 async fn resolve_account_config(home_dir: &std::path::Path, preferred_provider: Option<&str>) -> Result<ResolvedProvider, String> {
+    let config = resolve_account_config_unchecked(home_dir, preferred_provider).await?;
+    crate::vendor_budget::gate(home_dir, &config.provider, true).await?;
+    Ok(config)
+}
+
+async fn resolve_account_config_unchecked(home_dir: &std::path::Path, preferred_provider: Option<&str>) -> Result<ResolvedProvider, String> {
     let policy = crate::product_policy::load(home_dir)?;
     let rotator = crate::claude_runner::get_rotator_cached(home_dir).await
         .map_err(|_| "account configuration unavailable".to_owned())?;
     if let Some(provider) = preferred_provider {
         policy.require_provider(provider)?;
         if !duduclaw_core::base_url_policy::supports_base_url(provider) { return Err("unsupported compatible provider".into()); }
+        crate::vendor_budget::gate(home_dir, provider, true).await?;
         if let Some(config) = selected_config(&rotator, provider).await? { return Ok(config); }
         if rotator.status().await.iter().any(|a| a.provider == provider) {
             return Err("no_usable_account: configured accounts unavailable or budget exhausted".into());
@@ -988,12 +995,21 @@ async fn resolve_account_config(home_dir: &std::path::Path, preferred_provider: 
     // Legacy [[accounts]] remain supported, using the same decrypted snapshot,
     // health and budget gates as preferred-provider selection.
     let accounts = rotator.status().await;
+    let mut vendor_refused = false;
     for account in accounts {
         if preferred_provider.is_some_and(|p| p != account.provider)
             || !duduclaw_core::base_url_policy::supports_base_url(&account.provider)
             || policy.require_provider(&account.provider).is_err() { continue; }
+        if rotator.vendor_budget_refused(&account.provider).await { vendor_refused = true; }
         if let Some(config) = selected_config(&rotator, &account.provider).await? { return Ok(config); }
     }
+    // An ambient-only vendor has no status row, but its cap still applies.
+    for provider in PROVIDERS {
+        if policy.require_provider(provider.name).is_ok()
+            && duduclaw_core::provider_env::resolve_env_key(provider.name).is_some()
+            && rotator.vendor_budget_refused(provider.name).await { vendor_refused = true; }
+    }
+    if vendor_refused { return Err(crate::vendor_budget::REFUSAL.into()); }
     Err("No available OpenAI-compatible account".into())
 }
 

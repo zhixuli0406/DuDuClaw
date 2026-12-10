@@ -213,7 +213,10 @@ impl FailoverManager {
             health.entry(*primary).or_insert_with(||ProviderHealth::new(*primary)).check_cooldown()
         };
         // RM-181: every primary outcome goes through the one fallback rule.
-        let decision=if !primary_available {
+        let decision=if crate::vendor_budget::gate_runtime(*primary, context).await.is_err() {
+            failure.push(Primary, *primary, Some(&context.model), Outcome::VendorBudgetRefused);
+            FallbackDecision::Eligible(FallbackTrigger::Unclassified)
+        } else if !primary_available {
             failure.push(Primary,*primary,Some(&context.model),Outcome::Cooldown);
             classify_primary_failure(PrimaryFailure::Cooldown)
         } else if let Some(runtime)=registry.get(primary) {
@@ -254,6 +257,11 @@ impl FailoverManager {
                     if let Some(message) = crate::budget::budget_refusal_message(&error) {
                         return Err(RuntimeDispatchFailure::preflight(Some(*primary), &context.model,
                             RuntimePreflightKind::Budget, message.to_owned()).skip_fallback(fallbacks,FallbackRefusal::Budget));
+                    }
+                    if crate::vendor_budget::is_refusal(&error) {
+                        failure.push(Primary, *primary, Some(&context.model), Outcome::VendorBudgetRefused);
+                        return self.run_fallback_chain(registry, primary, fallbacks, prompt, context, model_fallbacks,
+                            policy, failure, FallbackDecision::Eligible(FallbackTrigger::Unclassified)).await;
                     }
                     let decision=classify_primary_failure(PrimaryFailure::Error{
                         error:&error, autonomy_denied:crate::autonomous_runtime::was_denied(),
@@ -298,12 +306,15 @@ impl FailoverManager {
                 RuntimePreflightKind::Config, error.to_owned()).skip_fallback(fallbacks, FallbackRefusal::Policy));
         }
         let mut failure = RuntimeDispatchFailure::new(primary, &context.model);
-        let decision = classify_primary_failure(PrimaryFailure::Error {
-            error, autonomy_denied: crate::autonomous_runtime::was_denied(), kind: None,
-        });
+        let vendor_refused = crate::vendor_budget::is_refusal(error);
+        let decision = if vendor_refused { FallbackDecision::Eligible(FallbackTrigger::Unclassified) } else {
+            classify_primary_failure(PrimaryFailure::Error {
+                error, autonomy_denied: crate::autonomous_runtime::was_denied(), kind: None,
+            })
+        };
         failure.push(RuntimeStepRole::Primary, primary, Some(&context.model),
-            RuntimeStepOutcome::ExecutionError(error.to_owned()));
-        if matches!(decision, FallbackDecision::Eligible(trigger)
+            if vendor_refused { RuntimeStepOutcome::VendorBudgetRefused } else { RuntimeStepOutcome::ExecutionError(error.to_owned()) });
+        if !vendor_refused && matches!(decision, FallbackDecision::Eligible(trigger)
             if trigger != FallbackTrigger::EngineLocalConfig && trigger != FallbackTrigger::PromptTooLarge) {
             self.record_failure(&primary).await;
         }
@@ -436,6 +447,12 @@ impl FailoverManager {
                 failure.push(Fallback, *fb, Some(&fb_model), Outcome::Skipped(FallbackRefusal::Budget));
                 return Err(failure.skip_fallback(&fallbacks[index + 1..], FallbackRefusal::Budget));
             }
+            let mut vendor_context = context.clone();
+            vendor_context.model = fb_model.clone();
+            if crate::vendor_budget::gate_runtime(*fb, &vendor_context).await.is_err() {
+                failure.push(Fallback, *fb, Some(&fb_model), Outcome::VendorBudgetRefused);
+                continue;
+            }
             warn!(agent=%context.agent_id, from_runtime=?primary, to_runtime=?fb, hop,
                 from_model=%context.model, to_model=%fb_model, model_source,
                 "Explicit runtime fallback — substituting a compatible model");
@@ -475,6 +492,10 @@ impl FailoverManager {
                     failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::Empty);
                 }
                 Err(error) => {
+                    if crate::vendor_budget::is_refusal(&error) {
+                        failure.push(Fallback, *fb, Some(&fb_context.model), Outcome::VendorBudgetRefused);
+                        continue;
+                    }
                     // Ordinary provider errors advance the chain. Global employee
                     // refusals and native resource failures stop all further work.
                     let stop = crate::entry_gate::background_refusal_code(&error).is_some()

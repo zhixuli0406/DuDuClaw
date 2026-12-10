@@ -591,6 +591,7 @@ pub fn moa_member_providers(spec: &duduclaw_llm::MoaSpec) -> Vec<String> {
 pub(crate) async fn resolve_provider_api_key(
     home: &std::path::Path, provider: &str, pool: &[String],
 ) -> Result<Option<String>, String> {
+    crate::vendor_budget::gate(home, provider, true).await?;
     provider_api_key_with_host_lookup(
         crate::claude_runner::get_rotator_cached(home).await,
         provider, pool, || duduclaw_core::provider_env::resolve_env_key(provider),
@@ -625,6 +626,7 @@ async fn provider_credential_with_host_lookup(
                 charge: Some((rotator, account.id)) }));
         }
     }
+    if rotator.vendor_budget_refused(provider).await { return Err(crate::vendor_budget::REFUSAL.into()); }
     if rotator.budget_refused(provider).await {
         return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
     }
@@ -695,6 +697,7 @@ pub async fn call_moa_model(
     let mut providers: std::collections::HashMap<String, Arc<dyn duduclaw_llm::ChatProvider>> =
         std::collections::HashMap::new();
     for provider_id in moa_member_providers(spec) {
+        crate::vendor_budget::gate(home_dir, &provider_id, true).await?;
         let credential = provider_credential_with_host_lookup(
             crate::claude_runner::get_rotator_cached(home_dir).await, &provider_id, &[],
             || duduclaw_core::provider_env::resolve_env_key(&provider_id)).await?;

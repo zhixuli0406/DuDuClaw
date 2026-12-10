@@ -53,3 +53,11 @@ A saved model within the tier cap but without an available account stays at the 
 Tier caps are authorization limits. Both the default view and **Show all** exclude models with `within_cap: false`, including saved models; the toggle only lifts the account filter. Entries may carry `tier` (`{id, label}` or `null`) and `within_cap` alongside the account fields.
 
 The catalogue merges engine discovery with current accounts' model results. Each cloud row carries `vendor`, `has_account`, `account_count`, `source` and `fetched_at`; account identifiers are never included. Codex and Grok count host CLI logins, inherited environment credentials and managed API accounts enabled for CLI use. An API account without CLI use does not make a Codex or Grok model available. The latest model discovery supplies the source label.
+
+## Monthly vendor budgets
+
+Administrators can set a monthly cap for each vendor, shared by all its metered accounts, including environment API keys. For example, `[vendor_budgets.openai] monthly_cents = 20000` caps OpenAI metered spending at US$200. The cap uses the same calendar month as `[account_budget] timezone` (the host timezone when omitted). Unset vendor caps and unset individual API-key budgets mean unlimited spending; an explicit zero cap blocks metered requests.
+
+`accounts.vendor_budget.set` accepts `{ "vendor": "openai", "monthly_cents": 20000 }`; use `null` to clear that vendor's cap. The administrator's role is checked again during the locked config commit. `accounts.budget_summary` includes `vendors`, with `vendor`, `spent_cents`, optional `budget_cents`, `metered_accounts` and `subscription_tokens` for each vendor.
+
+Only ledger rows billed as `metered` count toward the cap. Subscription token usage is reported separately and never consumes the money budget. At the cap, the vendor's metered accounts become unavailable and runtime failover tries the next configured hop. Employee-wide budget refusals still stop the entire chain. Missing ledgers mean zero spend; an unreadable existing ledger blocks capped metered requests. An unreadable vendor-budget configuration blocks metered accounts. Subscription accounts remain usable.

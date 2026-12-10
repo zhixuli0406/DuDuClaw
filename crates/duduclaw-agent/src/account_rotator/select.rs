@@ -155,7 +155,7 @@ impl AccountRotator {
         }
 
         if available.is_empty() {
-            if !strict && !has_any_for_provider && self.inherit_host_credentials.load(Ordering::Relaxed) {
+            if !strict && !has_any_for_provider && month.vendor.allows(provider) && self.inherit_host_credentials.load(Ordering::Relaxed) {
                 // Hold the accounts read lock through synchronous env lookup
                 // so a reload cannot publish a different inheritance policy
                 // between checking it and synthesizing an ambient account.

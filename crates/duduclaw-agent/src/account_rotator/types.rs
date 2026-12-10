@@ -180,6 +180,8 @@ pub struct Account {
     #[serde(skip)]
     pub spent_this_month: u64,
     #[serde(skip)]
+    pub vendor_budget_blocked: bool,
+    #[serde(skip)]
     pub cooldown_until: Option<DateTime<Utc>>,
     #[serde(skip)]
     pub last_used: Option<DateTime<Utc>>,
@@ -248,6 +250,7 @@ impl Account {
                 return false;
             }
         }
+        if self.auth_method == AuthMethod::ApiKey && self.vendor_budget_blocked { return false; }
         // API key accounts have budget enforcement
         if self.auth_method == AuthMethod::ApiKey
             && self.monthly_budget_cents != u64::MAX

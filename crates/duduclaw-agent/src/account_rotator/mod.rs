@@ -34,6 +34,7 @@ pub fn account_log_id(id: &str) -> String {
 // ── Types ───────────────────────────────────────────────────
 
 mod month;
+pub mod vendor;
 mod health;
 mod load;
 mod probe;

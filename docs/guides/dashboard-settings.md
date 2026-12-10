@@ -457,6 +457,23 @@ provider = "openai"
 The raw editor checks the type and IANA name before saving and applies valid changes on the next account load. An invalid timezone loaded from an external edit keeps the previous valid account configuration and logs one error until a valid timezone is loaded. Metered account spend accumulates across restarts and resets at the start of each calendar month in this timezone. If the ledger cannot be read, accounts with a spending cap remain unavailable; subscription accounts and accounts without a cap remain usable.
 
 
+### Vendor monthly budgets
+
+Administrators can set a shared cap for each vendor in cents:
+
+```toml
+[account_budget]
+timezone = "Asia/Taipei"
+
+[vendor_budgets.openai]
+monthly_cents = 20000
+```
+
+Only metered ledger spend counts toward the US$200 cap. Subscription tokens are shown separately. Missing vendor sections mean no cap; zero explicitly blocks metered calls. The calendar month follows `[account_budget] timezone`, or the host timezone if unset. Unset individual API-key budgets remain unlimited.
+
+Use the Admin RPC `accounts.vendor_budget.set {vendor, monthly_cents}` to save a cap through the locked config commit path. Send `monthly_cents: null` to remove it. `accounts.budget_summary` lists `vendors: [{vendor, spent_cents, budget_cents?, metered_accounts, subscription_tokens}]`. At the cap, managed and environment-key paths are refused for that vendor and failover advances to the next configured hop. Subscriptions remain usable. A missing ledger means zero spend; unreadable existing ledgers block capped metered calls, and unreadable vendor settings block all metered accounts.
+
+
 ## Settings → Advanced → Security and records → Memory: personal topics
 
 | Control | Key | Takes effect |

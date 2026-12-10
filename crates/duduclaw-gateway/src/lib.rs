@@ -348,6 +348,7 @@ pub mod approval;
 pub mod approval_notify;
 pub mod audit_export;
 pub mod budget;
+pub mod vendor_budget;
 pub mod canvas;
 pub mod canvas_css;
 pub mod canvas_doc;

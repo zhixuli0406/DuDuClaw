@@ -53,3 +53,11 @@ api_key = "secret://env/OFFICE_AI_KEY"
 等級上限屬於授權限制。預設選單與「顯示全部」都不會顯示 `within_cap: false` 的模型，已儲存的模型也一樣；切換只解除帳號篩選。每筆模型除了帳號欄位，也可能帶有 `tier`（`{id, label}` 或 `null`）與 `within_cap`。
 
 模型清單合併引擎探測與目前帳號的探測結果，包含廠商、有無可用帳號、帳號數、最新探測來源與時間，不會公開帳號 ID。Codex 與 Grok 只計入主機 CLI 登入、允許繼承的環境憑證及啟用 CLI 使用的受管 API 帳號；僅供 API 使用的帳號不會讓這兩個引擎的模型變成可用。
+
+## 每家廠商的每月預算
+
+管理員可以替每家廠商設定每月總預算，合併計算該廠商所有按量帳號與環境變數 API 金鑰的花費。例如 `[vendor_budgets.openai] monthly_cents = 20000` 表示 OpenAI 每月最多花費 200 美元。月份沿用 `[account_budget] timezone`，未設定時使用主機時區。廠商或個別 API 金鑰帳號未設預算時都不限花費；明確設為零會停用按量請求。
+
+管理員透過 `accounts.vendor_budget.set` 傳入 `{ "vendor": "openai", "monthly_cents": 20000 }`，將金額改為 `null` 可移除上限。儲存設定時會在檔案鎖內再次確認管理員身分。`accounts.budget_summary` 的 `vendors` 列出廠商、本月花費（`spent_cents`）、已設定的上限（`budget_cents`）、按量帳號數（`metered_accounts`）與訂閱 token 用量（`subscription_tokens`）。
+
+廠商預算只計算帳本中 `billing = "metered"` 的花費。訂閱用量另外顯示，不扣金額預算。達到上限後，該廠商的按量帳號暫停使用，備援鏈繼續嘗試下一段；員工整體預算用完時仍會停止整條鏈。尚無帳本代表花費為零；既有帳本無法讀取時，設有上限的按量請求暫停。廠商預算設定無法讀取時，所有按量帳號暫停，訂閱帳號照常使用。

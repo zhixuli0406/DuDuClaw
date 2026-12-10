@@ -631,6 +631,10 @@ impl MethodHandler {
                 require_admin!();
                 boxed_frame(|| self.handle_accounts_list()).await
             }
+            "accounts.vendor_budget.set" => {
+                require_admin!();
+                boxed_frame(|| self.handle_vendor_budget_set(params, ctx, conn)).await
+            }
             "accounts.budget_summary" => {
                 require_manager!();
                 boxed_frame(|| self.handle_budget_summary()).await

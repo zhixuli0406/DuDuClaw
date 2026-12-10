@@ -550,6 +550,11 @@ fn month_spend(conn: &Connection, month: &duduclaw_agent::account_rotator::Budge
 /// Wire every production rotator, including standalone discovery, to its own
 /// home's existing ledger. Never create an empty database to hide a read error.
 pub(crate) async fn seed_account_spend(rotator: &duduclaw_agent::account_rotator::AccountRotator, home: &Path) {
+    let vendor_home = home.to_path_buf();
+    rotator.set_vendor_spend_reader(std::sync::Arc::new(move |month| {
+        let home = vendor_home.clone();
+        Box::pin(async move { crate::vendor_budget::read_spend(&home, month).await })
+    })).await;
     let path = home.join("cost_telemetry.db");
     rotator.set_spend_reader(std::sync::Arc::new(move |month| {
         let path = path.clone();
