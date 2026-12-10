@@ -1377,6 +1377,43 @@ pub async fn run_utility_prompt_with_hint(
 
 // Only the typed entry above may reach provider routing. Raw text has already
 // crossed the shared encoder, including Claude and Codex's utility stdin lane.
+
+// Build each provider future in its own frame. An if/else in
+// `dispatch_utility_prompt` would reserve the non-Claude failover state
+// machine on the Claude judge's stack and overflow the worker.
+#[inline(never)]
+fn box_claude_utility<'a>(
+    prompt: &'a crate::session_notice::PreparedPrompt,
+    model: &'a str,
+    system_prompt: &'a str,
+    home_dir: &'a Path,
+    agent_dir: Option<&'a Path>,
+    agent_id: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+    let call = crate::channel_reply::call_claude_cli_public(
+        prompt, model, system_prompt, home_dir, agent_dir,
+    );
+    Box::pin(UTILITY_CALL.scope((), CLAUDE_UTILITY_AGENT_ID.scope(agent_id, call)))
+}
+
+#[inline(never)]
+fn box_non_claude_utility<'a, P>(
+    req: AgentPrompt<'a, P>,
+    schema: Option<serde_json::Value>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+where
+    P: duduclaw_core::prepared_prompt::PromptInput + ?Sized,
+{
+    let fut = run_agent_prompt_text(req);
+    let fut = UTILITY_CALL.scope((), fut);
+    Box::pin(async move {
+        match schema {
+            Some(schema) => OUTPUT_SCHEMA.scope(std::sync::Arc::new(schema), fut).await,
+            None => fut.await,
+        }
+    })
+}
+
 async fn dispatch_utility_prompt(
     home_dir: &Path,
     agent_dir: Option<&Path>,
@@ -1470,11 +1507,9 @@ async fn dispatch_utility_prompt(
                  uses the fixed medium effort required by the lightweight lane"
             );
         }
-        UTILITY_CALL.scope((), CLAUDE_UTILITY_AGENT_ID.scope(agent_id.to_owned(),
-            crate::channel_reply::call_claude_cli_public(prompt, &spec.model, system_prompt, home_dir, agent_dir)))
-            .await
+        box_claude_utility(prompt, &spec.model, system_prompt, home_dir, agent_dir, agent_id.to_owned()).await
     } else {
-        let fut = run_agent_prompt_text(AgentPrompt {
+        box_non_claude_utility(AgentPrompt {
             agent_dir,
             home_dir,
             agent_id,
@@ -1489,12 +1524,7 @@ async fn dispatch_utility_prompt(
             effort: hint.and_then(|h| h.effort),
             allow_cross_family_failover,
             purpose: SpawnPurpose::Utility,
-        });
-        let fut = UTILITY_CALL.scope((), fut);
-        match schema {
-            Some(schema) => OUTPUT_SCHEMA.scope(std::sync::Arc::new(schema), fut).await,
-            None => fut.await,
-        }
+        }, schema).await
     }
     }).await
 }

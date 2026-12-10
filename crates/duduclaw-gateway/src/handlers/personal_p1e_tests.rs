@@ -354,7 +354,7 @@ const EMPLOYEE_KEYS: &[&str] = &["agent_id", "agent", "agent_name", "from_agent"
 /// an employee, method by method, each with its reason. Required for every
 /// such arm in a namespace that also has a gated method.
 const EMPLOYEE_ARMS: &[(&str, &str)] = &[
-    ("tools.third_party_rows", "Admin-only read; dispatch and handler require Admin, reject member keys and check the employee Owner access"),
+    ("tools.catalog", "static dashboard RPC name list; parameters are ignored and no employee is named or read"),
     ("autopilot.affecting_me", "live direct Viewer binding; explicit owner-only Personal rule filter before projection; P1g default deny on agent_id and hidden rows"),
     // The shared broadcast_event helper reads assigned_to only for task events;
     // these system-status events neither select nor expose employee content.

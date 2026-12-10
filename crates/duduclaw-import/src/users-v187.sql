@@ -76,7 +76,7 @@ CREATE TABLE credential_changes (
 
 CREATE TABLE department_manager_grants (
             user_id TEXT NOT NULL, department TEXT NOT NULL,
-            grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','cost','egress_review')),
+            grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','skills_install','cost','egress_review')),
             granted_by TEXT NOT NULL, granted_at TEXT NOT NULL,
             PRIMARY KEY (user_id, department, grp));
 

@@ -1462,6 +1462,8 @@ printf '%s' '{"type":"text","part":{"text":"無換行的完整訊息"}}'
             let bin = fake_bin(dir.path(), id, script);
             let runtime = GenericCliRuntime::with_program(spec_for(id).unwrap(), bin.to_string_lossy());
             let context = ctx(dir.path());
+            let permit = crate::model_tier::require(dir.path(), Some(&context.agent_id), &context.model,
+                crate::model_tier::TierSite::Primary).unwrap();
             let work = crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
                 let monitor = async {
                     loop {
@@ -1472,7 +1474,7 @@ printf '%s' '{"type":"text","part":{"text":"無換行的完整訊息"}}'
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 };
-                let (response, _) = tokio::join!(runtime.run("hi", &context), monitor);
+                let (response, _) = tokio::join!(permit.scope(runtime.run("hi", &context)), monitor);
                 response.unwrap()
             });
             let response = tokio::time::timeout(Duration::from_secs(5), work).await.unwrap();
@@ -1517,7 +1519,10 @@ printf '%s' '{"type":"text","part":{"text":"無換行的完整訊息"}}'
             let dir = tempfile::tempdir().unwrap();
             let bin = fake_bin(dir.path(), "kimi", &format!("{body}\nprintf drained > finished"));
             let runtime = GenericCliRuntime::with_program(spec_for("kimi").unwrap(), bin.to_string_lossy());
-            let error = runtime.run("hi", &ctx(dir.path())).await.unwrap_err();
+            let context = ctx(dir.path());
+            let permit = crate::model_tier::require(dir.path(), Some(&context.agent_id), &context.model,
+                crate::model_tier::TierSite::Primary).unwrap();
+            let error = permit.scope(runtime.run("hi", &context)).await.unwrap_err();
             assert!(matches!(error, GenericCliError::Spawn { ref error, .. }
                 if error.contains("retention limit")), "{error:?}");
             assert_eq!(std::fs::read(dir.path().join("finished")).unwrap(), b"drained");
@@ -1538,8 +1543,11 @@ printf '%s' '{"type":"text","part":{"text":"無換行的完整訊息"}}'
             assert!(!streams_messages(&spec));
             let bin = fake_bin(dir.path(), id, r#"printf '%s\n' '{"content":"完整回覆"}'"#);
             let runtime = GenericCliRuntime::with_program(spec_for(id).unwrap(), bin.to_string_lossy());
+            let context = ctx(dir.path());
+            let permit = crate::model_tier::require(dir.path(), Some(&context.agent_id), &context.model,
+                crate::model_tier::TierSite::Primary).unwrap();
             let response = crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)),
-                runtime.run("hi", &ctx(dir.path()))).await.unwrap();
+                permit.scope(runtime.run("hi", &context))).await.unwrap();
             assert!(response.content.contains("完整回覆"));
             assert!(!got.lock().unwrap().iter().any(|e|
                 matches!(e, ProgressEvent::AnswerDelta(_) | ProgressEvent::AnswerReset { .. })));

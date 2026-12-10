@@ -5,12 +5,8 @@ duduclaw-agent/account_rotator/health.rs::on_auth_failed#1|non-security|State/fi
 duduclaw-agent/account_rotator/health.rs::on_billing_exhausted#1|non-security|State/file publication; no model or process terminal|8b0e8c59b92426ad|publication:write=1
 duduclaw-agent/account_rotator/health.rs::on_error#1|non-security|State/file publication; no model or process terminal|cf5c4a6b3d7bc853|publication:write=1
 duduclaw-agent/account_rotator/health.rs::on_rate_limited#1|non-security|State/file publication; no model or process terminal|14f5690f77471965|publication:write=1
-duduclaw-agent/account_rotator/health.rs::on_success#1|non-security|State/file publication; no model or process terminal|5f60bfe1c04a3531|publication:write=1
 duduclaw-agent/account_rotator/health.rs::push_account_for_test#1|non-security|State/file publication; no model or process terminal|c554bf445a946668|publication:write=1
-duduclaw-agent/account_rotator/month.rs::apply_backfill_locked#1|non-security|State/file publication; no model or process terminal|d771f06759e48461|publication:write=1
-duduclaw-agent/account_rotator/month.rs::checked_month#1|non-security|State/file publication; no model or process terminal|a315e80db456c47a|publication:write=1
-duduclaw-agent/account_rotator/rotator.rs::load_accounts_using#1|non-security|State/file publication; no model or process terminal|4c31bae0248b2744|publication:write=5
-duduclaw-agent/account_rotator/select.rs::select_pool_candidates#1|non-security|State/file publication; no model or process terminal|27ec6af7f9c3f4e7|publication:write=1
+duduclaw-agent/account_rotator/select.rs::select_available#1|non-security|Round-robin cursor lock only; selection does not write credentials, budgets, or authority|9d41308838dc5c51|publication:write=1
 duduclaw-agent/account_rotator/select.rs::update_seat_token#1|non-security|State/file publication; no model or process terminal|fe133bc05f63b38f|publication:write=1
 duduclaw-agent/budget.rs::record_usage#1|non-security|State/file publication; no model or process terminal|52b37ea61563a5cd|publication:write=1
 duduclaw-agent/budget.rs::register#1|non-security|State/file publication; no model or process terminal|bc31bad80fab089b|publication:write=1
@@ -80,7 +76,6 @@ duduclaw-auth/db.rs::ensure_default_admin#1|non-security|SQLite execute; databas
 duduclaw-auth/db.rs::init_tables#1|non-security|SQLite execute; database mutation only|f98d6d21b8edc44e|transport:execute=8
 duduclaw-auth/db.rs::insert_personal_agent_in_transaction#1|non-security|SQLite execute; database mutation only|a8f5f299659ef9d3|transport:execute=2
 duduclaw-auth/db.rs::log_action#1|non-security|SQLite execute; database mutation only|2d946800b85956f3|transport:execute=1
-duduclaw-auth/db.rs::new_with_mfa_default#1|non-security|State/file publication; no model or process terminal|242cda7e3e5ba491|publication:create_new=1,publication:write=1
 duduclaw-auth/db.rs::remove_personal_agent_in_transaction#1|non-security|SQLite execute; database mutation only|901621500ec9f71d|transport:execute=5
 duduclaw-auth/db.rs::remove_shared_bindings_in_transaction#1|non-security|SQLite execute; database mutation only|a302b60402fa7c0d|transport:execute=2
 duduclaw-auth/db.rs::repair_primary_agents#1|non-security|SQLite execute; database mutation only|29aed16f76e8217e|transport:execute=2
@@ -1296,7 +1291,6 @@ duduclaw-gateway/handlers/company_tools_remote.rs::probe#1|non-security|State/fi
 duduclaw-gateway/handlers/company_tools_remote.rs::set_member_mode#1|non-security|State/file publication; no model or process terminal|b9504c791431966b|publication:write=1
 duduclaw-gateway/handlers/company_tools_rpc.rs::mutate_with_revocations#1|non-security|State/file publication; no model or process terminal|ce469d60e5241f88|publication:write=4
 duduclaw-gateway/handlers/company_tools_rpc.rs::remove_definition#1|non-security|State/file publication; no model or process terminal|d04fc515c07c7ec7|publication:commit_text_locked=1
-duduclaw-gateway/handlers/company_tools_rpc.rs::remove_external#1|non-security|State/file publication; no model or process terminal|251f18e53f96d14b|publication:commit_text_locked=1
 duduclaw-gateway/handlers/computer_team_rpc.rs::handle_computer_snapshot#1|non-security|State/file publication; no model or process terminal|b9877b62042f1f8e|publication:write=1
 duduclaw-gateway/handlers/computer_team_rpc.rs::record#1|non-security|State/file publication; no model or process terminal|d4b92c78fe72315b|publication:write=1
 duduclaw-gateway/handlers/computer_watch_links_rpc.rs::handle_computer_open_link#1|non-security|State/file publication; no model or process terminal|a7af4780e47d70e9|publication:write=1
@@ -1828,8 +1822,6 @@ duduclaw-gateway/run_steps.rs::attach_computer_watches#1|non-security|SQLite exe
 duduclaw-gateway/run_steps.rs::init_schema#1|non-security|SQLite execute; database mutation only|d4c9695e4a3432e0|transport:execute=2
 duduclaw-gateway/run_steps.rs::prune#1|non-security|SQLite execute; database mutation only|4c0fe10718a65fca|transport:execute=4
 duduclaw-gateway/run_steps.rs::record_dispatch_run#1|non-security|SQLite execute; database mutation only|3645942d965ed10e|transport:execute=1
-duduclaw-gateway/runtime/codex.rs::execute_prepared#1|non-security|State/file publication; no model or process terminal|41235b27b281ddcc|publication:create=1
-duduclaw-gateway/runtime/codex.rs::prepare_utility_command#1|non-security|State/file publication; no model or process terminal|f6b1e1439a95cc5a|publication:create=1
 duduclaw-gateway/runtime/codex.rs::write_new_owner_only#1|non-security|State/file publication; no model or process terminal|5838802001bcb026|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-gateway/runtime/codex/owned_home.rs::create#1|non-security|State/file publication; no model or process terminal|84eb4a9c6bc4ac0f|publication:create=1,publication:create_new=1,publication:write=1
 duduclaw-gateway/runtime/codex/owned_home.rs::ensure_private_dir#2|non-security|State/fixture/private-directory publication; no model or process terminal|d84e1ef978115569|publication:create=1

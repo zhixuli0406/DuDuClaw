@@ -1062,8 +1062,14 @@ impl AgentRuntime for GrokRuntime {
         if crate::runtime_dispatch::in_utility_call() {
             return Err("Grok utility calls refused: no verified tool-free mode".into());
         }
-        super::cli_accounts::run(context, "grok", "xai", |account|
-            self.execute_with_account(prompt, context, account)).await
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+            super::cli_accounts::run(context, "grok", "xai", |account|
+                self.execute_with_account(prompt, context, account)).await
+        }).await
     }
 
     async fn is_available(&self) -> bool {

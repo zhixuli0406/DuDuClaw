@@ -299,7 +299,9 @@ mod tests {
             INSERT INTO auth_meta VALUES('model_tier_authority_epoch',0);
             INSERT INTO auth_meta VALUES('isolation_policy_epoch',1);
             CREATE TABLE model_tier_authority(singleton INTEGER PRIMARY KEY, incarnation TEXT NOT NULL);
-            INSERT INTO model_tier_authority VALUES(1,'0123456789abcdef0123456789abcdef');").unwrap();
+            INSERT INTO model_tier_authority VALUES(1,'0123456789abcdef0123456789abcdef');
+            CREATE TABLE mfa_policy_state (id INTEGER PRIMARY KEY CHECK(id=1), enforced INTEGER NOT NULL, enforced_at INTEGER);
+            INSERT INTO mfa_policy_state(id, enforced, enforced_at) VALUES (1, 0, NULL);").unwrap();
         home
     }
     fn request(home: &Path) -> Value {
