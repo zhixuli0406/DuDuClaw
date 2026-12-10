@@ -48,6 +48,22 @@ import type {
   AutopilotUpdateFields,
 } from './autopilot-rules';
 
+export interface ModelTierLevel { id: string; label: string }
+export interface ModelTiersSnapshot {
+  levels: ModelTierLevel[];
+  assign: Record<string, string>;
+  seeded: boolean;
+  hash: string;
+}
+export interface ModelTierCap {
+  scope: 'user' | 'department';
+  subject: string;
+  level_id: string;
+  set_by: string;
+  set_at: string;
+  affected_agent_count: number;
+}
+
 export type OrgChartScope = 'own' | 'department' | 'company';
 export interface OrgChartSettings {
   member_scope: OrgChartScope;
@@ -9334,6 +9350,13 @@ export const api = {
         total_indexed?: number;
       }>,
   },
+  modelTiers: {
+    get: (locale: string) =>
+      client.call('model_tiers.get', { locale }) as Promise<ModelTiersSnapshot>,
+    save: (snapshot: Pick<ModelTiersSnapshot, 'levels' | 'assign'>, expectedHash: string, locale: string) =>
+      client.call('model_tiers.set', { ...snapshot, expected_hash: expectedHash, locale }) as Promise<ModelTiersSnapshot>,
+    caps: () => client.call('model_tiers.caps.list') as Promise<{ caps: ModelTierCap[] }>,
+  },
   models: {
     list: () =>
       client.call('models.list') as Promise<{
@@ -9349,6 +9372,8 @@ export const api = {
           account_count?: number;
           tier?: { id: string; label: string } | null;
           within_cap?: boolean;
+          /** Registry output price per 1M tokens; null when unknown. */
+          output_price?: { per_million_tokens: number; currency: string } | null;
           /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
           source?: string;
           /** RFC3339 timestamp of the last probe for this provider. */
@@ -9376,6 +9401,7 @@ export const api = {
           account_count?: number;
           tier?: { id: string; label: string } | null;
           within_cap?: boolean;
+          output_price?: { per_million_tokens: number; currency: string } | null;
           source?: string;
           fetched_at?: string;
           file?: string;
