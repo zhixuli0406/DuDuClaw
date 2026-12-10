@@ -30,12 +30,14 @@ fn namespace(home: &Path) -> Result<Arc<Namespace>, Unreadable> {
     Ok(namespace)
 }
 
-/// Readers hold INTENT exclusively only for the instant between taking it and
-/// taking RESOURCE shared, so two concurrent readers (pipelined requests on one
-/// bridge or proxy) can collide; a writer holds INTENT shared for its whole
-/// drain. Retrying for this bounded window lets reader/reader collisions clear
-/// while a waiting writer still denies admission.
+/// Readers hold INTENT exclusively only while taking RESOURCE shared, so two
+/// concurrent readers (pipelined requests on one bridge or proxy) can collide;
+/// a writer holds INTENT shared for its whole drain. Retrying in short steps
+/// for this bounded window lets reader/reader collisions clear while a waiting
+/// writer still denies admission.
 const READER_INTENT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+const READER_INTENT_POLL: std::time::Duration = std::time::Duration::from_micros(200);
+const WRITER_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Near-nonblocking admission: writer contention or unreadable state denies
 /// after at most `READER_INTENT_RETRY`, never waiting on the async executor
@@ -43,11 +45,15 @@ const READER_INTENT_RETRY: std::time::Duration = std::time::Duration::from_milli
 pub fn transport_lease(home: &Path) -> Result<RegistryLease, Unreadable> {
     let namespace = namespace(home)?;
     let intent = namespace.file(INTENT).map_err(unreadable)?;
-    wait_until(std::time::Instant::now() + READER_INTENT_RETRY, || fs2::FileExt::try_lock_exclusive(&intent))?;
-    let _intent = crate::owner_lock::OwnerLock::new(intent);
+    wait_until(std::time::Instant::now() + READER_INTENT_RETRY, READER_INTENT_POLL,
+        || fs2::FileExt::try_lock_exclusive(&intent))?;
+    let intent = crate::owner_lock::OwnerLock::new(intent);
     let file = namespace.file(RESOURCE).map_err(unreadable)?;
     fs2::FileExt::try_lock_shared(&file).map_err(unreadable)?;
     let lease = RegistryLease { _lock: crate::owner_lock::OwnerLock::new(file), _intent: None, _namespace: namespace };
+    // Admitted: a writer now waits for RESOURCE, so INTENT can go before the
+    // readiness read and other readers are not held behind it.
+    drop(intent);
     require_migration_ready(home)?;
     Ok(lease)
 }
@@ -60,23 +66,24 @@ pub(crate) fn write_lease(home: &Path) -> Result<RegistryLease, Unreadable> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(35);
     let until = crate::fs_lock::current_lock_deadline().map_or(until, |old| old.min(until));
     let intent = namespace.file(INTENT).map_err(unreadable)?;
-    wait_until(until, || fs2::FileExt::try_lock_shared(&intent))?;
+    wait_until(until, WRITER_POLL, || fs2::FileExt::try_lock_shared(&intent))?;
     let intent = crate::owner_lock::OwnerLock::new(intent);
     // Shared writer intent allows every waiting writer to close admission.
     // Readers cannot join while even one writer is waiting for old leases.
     let file = namespace.file(RESOURCE).map_err(unreadable)?;
-    wait_until(until, || fs2::FileExt::try_lock_exclusive(&file))?;
+    wait_until(until, WRITER_POLL, || fs2::FileExt::try_lock_exclusive(&file))?;
     Ok(RegistryLease { _lock: crate::owner_lock::OwnerLock::new(file), _intent: Some(intent), _namespace: namespace })
 }
 
-fn wait_until(until: std::time::Instant, mut attempt: impl FnMut() -> std::io::Result<()>) -> Result<(), Unreadable> {
+fn wait_until(until: std::time::Instant, poll: std::time::Duration,
+    mut attempt: impl FnMut() -> std::io::Result<()>) -> Result<(), Unreadable> {
     loop {
         match attempt() {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
                 || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                if std::time::Instant::now() >= until { return Err(unreadable("registry writer wait timed out")); }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                if std::time::Instant::now() >= until { return Err(unreadable("registry lock wait timed out")); }
+                std::thread::sleep(poll);
             }
             Err(e) => return Err(unreadable(e)),
         }

@@ -460,10 +460,12 @@ fn concurrent_readers_without_a_writer_are_all_admitted() {
     let home = home.path();
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..8).map(|_| scope.spawn(move || {
-            (0..200).filter(|_| authority::transport_lease(home).is_err()).count()
+            (0..200).filter_map(|_| authority::transport_lease(home).err().map(|e| e.to_string()))
+                .collect::<Vec<_>>()
         })).collect();
-        let refused: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
-        assert_eq!(refused, 0, "readers refused each other without a writer");
+        let refused: Vec<String> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+        assert!(refused.is_empty(), "readers refused each other without a writer: {} {:?}",
+            refused.len(), refused.iter().collect::<std::collections::BTreeSet<_>>());
     });
 }
 
