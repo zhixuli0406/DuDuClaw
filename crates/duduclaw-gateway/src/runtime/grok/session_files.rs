@@ -83,7 +83,7 @@ fn session_parent(root: &Path, cwd: &str) -> Result<Option<SafeDir>, String> {
 /// Reject every symlink/reparse point, including ancestors and nested entries.
 /// Every traversal/deletion is relative to pinned handles, never a checked path
 /// reopened by remove_dir_all. No files are read, truncated or rewritten.
-fn remove_tree(parent: &SafeDir, name: &str, depth: usize) -> Result<(), String> {
+pub(crate) fn remove_tree(parent: &SafeDir, name: &str, depth: usize) -> Result<(), String> {
     if depth > 64 { return Err("Grok session directory nested too deeply".into()); }
     let Some(dir) = parent.child_dir(name, false).map_err(fs_error)? else { return Ok(()); };
     for entry in dir.list().map_err(fs_error)? {
@@ -124,7 +124,7 @@ fn sweep_locked(store: &NativeSessionStore, root: &Path, running: &HashSet<Strin
             // The operator may have changed GROK_HOME. An absent entry here
             // cannot prove that its original root was cleaned; retain the row.
             Ok(false) => {},
-            Err(error) => tracing::warn!(%error, "Grok session sweep retained a ledger entry"),
+            Err(_) => tracing::warn!(count = 1, "Grok session sweep retained a ledger entry"),
         }
     }
     Ok(removed)

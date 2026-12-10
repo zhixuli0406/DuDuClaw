@@ -161,7 +161,7 @@ impl Drop for Call {
             created_at: now.clone(), last_used_at: now,
         };
         match NativeSessionStore::open(&self.turn.home).and_then(|store|
-            store.save(&self.turn.session_id, &self.turn.generation, row, &self.home)) {
+            store.save_guarded(&self.turn.session_id, &self.turn.generation, row, &self.home, self.turn.cleanup_revision)) {
             Ok(SealOutcome::Sealed) => {},
             Ok(SealOutcome::SkippedSizeCap) => warn!("Codex native session exceeded archive cap; next turn restarts"),
             Err(error) => warn!(%error, "Codex native seal failed; next turn restarts"),

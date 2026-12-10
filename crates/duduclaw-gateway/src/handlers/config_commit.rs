@@ -960,6 +960,7 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
     });
     match outcome {
         Ok(inner) => {
+            if inner.is_ok() { crate::native_sessions::sweep::config_committed(path); }
             if mfa_actor.is_none() && inner.is_ok() && path.file_name().and_then(|n|n.to_str())==Some("config.toml") {
                 if let Some(home)=path.parent() { crate::mfa::reload_policy(home); }
             }

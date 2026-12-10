@@ -52,6 +52,7 @@ pub(crate) async fn prepare(input: ChatTurn<'_>, sessions: &crate::session::Sess
     let mut turn = NativeTurnRef {
         home: input.home.into(), agent_dir: input.agent_dir.into(), agent_id: input.agent_id.into(),
         session_id: input.session.into(), generation: input.generation.unwrap_or_default().into(),
+        cleanup_revision: super::sweep::revision(input.home).unwrap_or(-1),
         session_key: String::new(), runtime: input.runtime, gateway_epoch: vec![], enabled,
         protected: duduclaw_core::execution_gate::isolation_required(), explore: crate::explore_lane::in_explore(),
         team_role: crate::runtime::ROLE_COST_ATTRIBUTION.try_with(|_| ()).is_ok(), sandboxed,

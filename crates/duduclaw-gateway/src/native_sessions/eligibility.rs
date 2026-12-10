@@ -41,6 +41,7 @@ pub struct NativeTurnRef {
     pub(crate) agent_id: String,
     pub(crate) session_id: String,
     pub(crate) generation: String,
+    pub(crate) cleanup_revision: i64,
     pub(crate) session_key: String,
     pub(crate) runtime: RuntimeType,
     pub(crate) gateway_epoch: Vec<u8>,
@@ -145,6 +146,9 @@ impl NativeTurnRef {
 
     fn finalize_inner(&self, context: &RuntimeContext, execution: &NativeExecution)
         -> Result<(Self, Option<OpenedSession>), R> {
+        if super::sweep::revision(&self.home).ok() != Some(self.cleanup_revision) {
+            return Err(R::HistoryDiverged);
+        }
         let mut turn = self.clone();
         turn.finalized = false;
         if self.session_id.is_empty() || self.generation.is_empty() || self.session_key.is_empty() {
