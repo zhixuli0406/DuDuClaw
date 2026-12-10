@@ -1550,3 +1550,22 @@ Admins in both editions can open **Settings → Advanced → AI questions**. The
 Use positive whole minutes with minimum ≤ default ≤ maximum. Invalid timeout actions resolve to pause. Switching from pause to default requires acknowledging that unanswered work will continue with the suggested option. This never replaces an approval: actions requiring approval still wait for approval. An employee may tighten the global timeout action to pause; it cannot loosen a global pause.
 
 Question cards in web chat and the operator console show options, the default marker, a polite countdown and a free-text answer field. Only an authenticated authorized read enables answering, and each answer is checked again by the gateway. The browser waits for the gateway's actual timeout outcome before showing that the default was taken or the work paused.
+
+## Member threads (v1.88)
+
+Admins can edit the following booleans through the audited `system.update_config` path (nested or dotted keys) or the advanced `config.toml` editor. They are administrator-only settings; non-boolean values are rejected when saving. Each operation reads the current file, so no restart is needed.
+
+```toml
+[people]
+member_threads = true
+own_channel_history = true
+```
+
+| Key | Default in a valid readable config | Effect |
+|---|---|---|
+| `people.member_threads` | `true` | Lets members continue their verified private messaging conversations in a shared workbench thread with the same AI employee. Set `false` to disable thread access, context merging, presence tracking and live updates. |
+| `people.own_channel_history` | `true` | Required for member threads as well as personal-channel history and one-time continuation. Setting it to `false` also disables threads. |
+
+A missing, unreadable or non-regular file, a symlink, malformed TOML, a non-table `[people]`, or a non-boolean value for either key disables member threads. Omitting either key in a valid readable configuration uses its default. Stored messages remain; turning off threads alone does not disable the separate one-time **Continue on the web** flow while personal-channel history remains enabled.
+
+Only currently verified Telegram, LINE, Slack and Google Chat one-to-one conversations qualify, from the binding's effective time onward. Group conversations and background tasks are excluded. Admins and managers cannot access another member's thread through this feature, and member API keys cannot use it. Use **Continue in the workbench** in conversation history for ongoing shared context; **Continue on the web** opens an independent conversation with a summary (default) or message-by-message carry. Replies stay where the question was sent. See [channel conversation records](../features/80-channel-conversation-record.md#member-threads-v188).

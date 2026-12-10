@@ -62,7 +62,7 @@ enum ContinueCarry { Summary, Transcript }
 impl ContinueCarry {
     fn parse(params: &Value) -> Result<Self, String> {
         match params.get("carry") {
-            None => Ok(Self::Summary),
+            None => Ok(Self::Transcript),
             Some(Value::String(value)) => match value.as_str() {
                 "summary" => Ok(Self::Summary),
                 "verbatim" | "transcript" => Ok(Self::Transcript),

@@ -28,7 +28,7 @@ Detailed introductions to DuDuClaw's standout features, with metaphors and flow 
 | [AI accounts and model catalogues](features/81-ai-accounts-and-model-tiers.md) · [繁體中文](features/zh-TW/81-ai-accounts-and-model-tiers.md) · [日本語](features/ja-JP/81-ai-accounts-and-model-tiers.md) | Per-account model discovery, refresh, opt-out and account-aware model pickers |
 | [AI 主動詢問](features/owner-ask.md) | 對話問題卡、逾時處理、管理員設定與首頁統計 |
 | [features/README.md](features/README.md) | Feature index + full inventory |
-| [Channel conversation records](features/80-channel-conversation-record.md) · [繁體中文](features/zh-TW/80-channel-conversation-record.md) · [日本語](features/ja-JP/80-channel-conversation-record.md) | v1.87 personal-channel reads, dashboard history controls and continuation |
+| [Channel conversation records](features/80-channel-conversation-record.md) · [繁體中文](features/zh-TW/80-channel-conversation-record.md) · [日本語](features/ja-JP/80-channel-conversation-record.md) | Personal-channel history, v1.88 member threads across verified DMs and the workbench, and summary continuation |
 | [features/feature-inventory.md](features/feature-inventory.md) | Complete feature inventory — one table row per shipped capability, grouped by area (also in `zh-TW/` and `ja-JP/`) |
 | [features/01-prediction-driven-evolution.md](features/01-prediction-driven-evolution.md) | Prediction-driven evolution — 90% zero-cost conversations |
 | [features/03-confidence-router.md](features/03-confidence-router.md) | Confidence router & local inference — smart model selection |
@@ -106,7 +106,7 @@ Detailed introductions to DuDuClaw's standout features, with metaphors and flow 
 | [features/78-action-claim-check.md](features/78-action-claim-check.md) | Action claim check: mail / calendar / sheets / docs / tasks completion claims in chat replies checked against the same conversation's tool records, the two notice texts, who sees them, `[action_claims] mode` (default `notice`) and known limits; [繁體中文](features/zh-TW/78-action-claim-check.md) / [日本語](features/ja-JP/78-action-claim-check.md) |
 | [features/79-admin-ai-settings.md](features/79-admin-ai-settings.md) | Administrator AI settings — bulk everyday settings with proposer-only dashboard confirmation |
 | [features/79-department-managers.md](features/79-department-managers.md) | Enterprise department grants for schedules, automation rules, skills and usage; main AI employee access list, protected-mode requirement and current limits; [繁體中文](features/zh-TW/79-department-managers.md) / [日本語](features/ja-JP/79-department-managers.md) |
-| [features/80-channel-conversation-record.md](features/80-channel-conversation-record.md) | Personal messaging history RPCs — verified DM bindings, message cutoff, mandatory audit, Full-mode channel metadata and new-WebChat continuation; dashboard integration pending; [繁體中文](features/zh-TW/80-channel-conversation-record.md) / [日本語](features/ja-JP/80-channel-conversation-record.md) |
+| [features/80-channel-conversation-record.md](features/80-channel-conversation-record.md) | Personal messaging history and member threads — verified DM bindings, time cutoffs, audit, workbench live updates and new-WebChat summary/transcript continuation; [繁體中文](features/zh-TW/80-channel-conversation-record.md) / [日本語](features/ja-JP/80-channel-conversation-record.md) |
 | [features/erp-support-matrix.md](features/erp-support-matrix.md) | ERP / CRM support matrix — sales-facing coverage table |
 
 ---

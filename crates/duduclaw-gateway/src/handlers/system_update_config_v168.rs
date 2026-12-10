@@ -71,6 +71,7 @@ const PROTECTED_KEYS: &[&str] = &[
     "dashboard.task_webchat_writeback",
     "thinking.persist",
     "people.own_channel_history",
+    "people.member_threads",
 ];
 
 /// Team role slots. The dashboard contract says `synthesizer`; the config
@@ -192,6 +193,7 @@ pub(crate) fn apply_v168_keys(table: &mut toml::Table, params: &Value) -> Result
         ("dashboard", "task_webchat_writeback"),
         ("thinking", "persist"),
         ("people", "own_channel_history"),
+        ("people", "member_threads"),
     ] {
         if let Some(value) = bool_param(params, &format!("{section}.{key}"))? {
             set_bool(table, &[section], key, value, &mut out)?;
@@ -882,7 +884,7 @@ mod tests {
 
     #[test]
     fn dashboard_relaxations_require_booleans_and_record_protected_changes() {
-        for key in ["thinking.persist", "people.own_channel_history", "dashboard.task_webchat_writeback"] {
+        for key in ["thinking.persist", "people.own_channel_history", "people.member_threads", "dashboard.task_webchat_writeback"] {
             let (section, name) = key.split_once('.').unwrap();
             for value in [false, true] {
                 for params in [json!({(key): value}), json!({(section): {(name): value}})] {
@@ -912,27 +914,27 @@ mod tests {
         for (email, role) in [("employee@example.test", UserRole::Employee), ("manager@example.test", UserRole::Manager)] {
             let user = db.create_user(email, "Member", "password-test", role).unwrap();
             let denied = db.live_user_context(&user.id).unwrap().unwrap();
-            for key in ["thinking.persist", "people.own_channel_history", "dashboard.task_webchat_writeback"] {
+            for key in ["thinking.persist", "people.own_channel_history", "people.member_threads", "dashboard.task_webchat_writeback"] {
                 let frame = handler.handle("system.update_config", json!({(key): false}), &denied).await;
                 assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
             }
         }
-        for key in ["thinking.persist", "people.own_channel_history", "dashboard.task_webchat_writeback"] {
+        for key in ["thinking.persist", "people.own_channel_history", "people.member_threads", "dashboard.task_webchat_writeback"] {
             let frame = handler.handle("system.update_config", json!({(key): "false"}), &ctx).await;
             assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         }
         for enabled in [false, true] {
             let frame = handler.handle("system.update_config", json!({
-                "thinking": {"persist": enabled}, "people": {"own_channel_history": enabled},
+                "thinking": {"persist": enabled}, "people": {"own_channel_history": enabled, "member_threads": enabled},
                 "dashboard": {"task_webchat_writeback": enabled},
             }), &ctx).await;
             assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
             let raw = std::fs::read_to_string(&path).unwrap();
             assert!(raw.starts_with(original), "{raw}");
             let table: toml::Table = raw.parse().unwrap();
-            for key in ["thinking.persist", "people.own_channel_history", "dashboard.task_webchat_writeback"] {
+            for key in ["thinking.persist", "people.own_channel_history", "people.member_threads", "dashboard.task_webchat_writeback"] {
                 assert_eq!(toml_at(&table, key).and_then(toml::Value::as_bool), Some(enabled));
                 let audit = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
                 assert!(audit.contains(&format!("{key} = {enabled}")));
@@ -941,6 +943,7 @@ mod tests {
             assert_eq!(crate::thinking::policy::ThinkingConfig::from_home(home.path()).persist, enabled);
             assert_eq!(crate::goal_webchat::enabled(home.path()), enabled);
             assert_eq!(crate::history_privacy::own_channel_configured(home.path()), enabled);
+            assert_eq!(crate::member_thread::configured(home.path()), enabled);
         }
         // A stale editor snapshot must not undo any of these settings.
         let table: toml::Table = original.parse().unwrap();

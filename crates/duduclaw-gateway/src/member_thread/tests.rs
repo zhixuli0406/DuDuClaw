@@ -187,14 +187,30 @@ async fn settings_default_on_and_fail_closed() {
     let f = Fixture::new().await;
     let config = f.home.path().join("config.toml");
     for (raw, enabled) in [("", true), ("[people]", true),
+        ("[people]\nmember_threads=true", true),
         ("[people]\nmember_threads=false", false),
+        ("[people]\nmember_threads=1", false),
+        ("[people]\nmember_threads=[]", false),
+        ("[people]\nmember_threads={}", false),
         ("[people]\nown_channel_history=false", false),
-        ("[people]\nmember_threads='true'", false), ("people=false", false), ("broken=[", false)] {
+        ("[people]\nmember_threads='true'", false),
+        ("[people]\nmember_threads=true\nown_channel_history='true'", false), ("people=false", false), ("broken=[", false)] {
         std::fs::write(&config, raw).unwrap();
         assert_eq!(configured(f.home.path()), enabled, "{raw}");
     }
     std::fs::remove_file(&config).unwrap();
     assert!(!configured(f.home.path()));
+    std::fs::create_dir(&config).unwrap();
+    assert!(!configured(f.home.path()));
+    std::fs::remove_dir(&config).unwrap();
+    #[cfg(unix)]
+    {
+        let target = f.home.path().join("thread-settings.toml");
+        std::fs::write(&target, "[people]\nmember_threads=true\n").unwrap();
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        assert!(!configured(f.home.path()));
+        std::fs::remove_file(&config).unwrap();
+    }
     std::fs::write(&config, "[people]\n").unwrap();
     f.inbound(SID, "123").await;
     std::fs::write(&config, "[people]\nmember_threads=false").unwrap();

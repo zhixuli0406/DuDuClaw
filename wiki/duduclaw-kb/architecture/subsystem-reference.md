@@ -514,3 +514,12 @@ Wave-5 integration unifies 060-P6 task write-back on S-P2's `StoredCardRef` (`{k
 - `tasks.goal_decide` 的 `answer` 必帶 `expected_updated_at`；原子轉移只接受未逾期的 `awaiting_reply`，清除問題並排回 `pending`。回答最多 2000 個 Unicode 字元，先遮罩再逸出，下一輪明示 `<human_answer>` 是資料，沒有授權效果。稽核不存完整回答。
 - `ChatTaskCard.tsx` 顯示問題、選項與自由回答框。Telegram、Discord、Slack、LINE、HTTP Google Chat 提供選項按鈕；自由回答依既有 transport 的可信引用訊息能力。無按鈕通道與 Google Chat Pub/Sub 導回網頁；人工接手期間延後的通知維持純通知，不接受回答。
 - 本包依交辦限制未執行 gateway／CLI 編譯、Rust 單元測試或 vitest；B7 安全審查及通道活體驗收留待審查者執行。
+
+## 成員對話串與摘要接續（v1.88；實作待驗證）
+
+- 資料與權限：`member_thread/{mod,link,store,rpc,context,live}.rs`。`sessions.db` 的 `m188_member_threads_v1` 遷移建立 `member_threads`、`member_thread_links`、`member_presence`；每位成員與員工只有一個工作台 anchor，通道連結沿用已驗證的本人私訊綁定與生效時間。每次讀取／合併／即時通知重驗，改綁、解除或來源變動會使舊連結失效。群組與背景任務不加入，其他網頁對話不自動合併。
+- 設定：共用 `member_thread::configured`；有效可讀的一般 `config.toml` 未填 `[people] member_threads` 時為 true。檔案遺失、讀不到、symlink、非一般檔案、TOML／型別錯誤，或 `own_channel_history=false` 都停用。所有串讀取、前文合併、presence 與通知沿用此閘門。`system_update_config_v168::apply_v168_keys` 支援巢狀／點號布林參數、管理員提交、protected-change 稽核、即時生效；raw editor 的布林驗證、敏感鍵稽核與 org guard 已包含此鍵。
+- API：`chat.threads.list/open/history` 為本人專用，管理員也不能跨成員讀串，成員金鑰不開放。開啟需 WebChat 目標權限；開啟／讀取需持久稽核。socket 推送 owner-addressed `thread.updated`，消費前再重驗。串只合併符合截止的可見完整輪次，沿用 48 KiB 前文預算；回覆只送目前通道。
+- 一次接續：`chat.sessions.continue` 另開獨立網頁對話；`carry=summary` 使用去識別化輸入、工具類模型、30 秒逾時與 4,000 字輸出上限，失敗回錯誤，不自動改逐則。整合分支目前省略 `carry` 採 summary，逐則接受 `transcript`／`verbatim`；與原設計「省略為 transcript」有差異，待審查者確認。只關閉 member_threads 不停用這個獨立流程，own_channel_history 仍是必要條件。
+- 測試：`member_thread/matrix_tests.rs` 以 Admin／Manager／Employee／實際本人金鑰 × 網頁 anchor／已驗證私訊／群組／背景來源 × list／read／continue／live delivery，再覆蓋本人與他人資料（128 格）。list/read 的允許是「該來源可被揭露」，空清單／空歷史不算揭露；continue 指獨立的一次接續。另測關閉與錯誤設定阻擋串與即時送出；既有設定提交測試加入此鍵。依交辦未執行 cargo build/test 或 cargo fmt，由 Claude 驗證。
+- 公開文件：三語 `docs/features/80-channel-conversation-record.md`、`docs/guides/dashboard-settings.md`、`docs/README.md`、CHANGELOG Added。console 手冊不在本工作樹，未更新。
