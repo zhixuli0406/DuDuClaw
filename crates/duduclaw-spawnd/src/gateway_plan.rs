@@ -71,8 +71,10 @@ pub fn claude_arguments(model: &str) -> Result<Vec<String>, BackendError> {
         return Err(BackendError::Denied);
     }
     // RM-098: protected mode stays fixed at 50 until root-signed policy supports a bounded range.
+    // The live stdout relay feeds the gateway's JSONL reader. Root publication
+    // must authorize partial events too; never add this outside the signed argv.
     let mut args: Vec<String> = ["-p", "--input-format", "text", "--output-format", "stream-json",
-        "--verbose", "--system-prompt-file", "/proc/self/fd/5", "--tools", "", "--allowedTools", "mcp__duduclaw__*",
+        "--include-partial-messages", "--verbose", "--system-prompt-file", "/proc/self/fd/5", "--tools", "", "--allowedTools", "mcp__duduclaw__*",
         "--max-turns", "50"].into_iter().map(str::to_owned).collect();
     if !model.is_empty() { args.extend(["--model".into(), model.into()]); }
     args.extend(["--strict-mcp-config".into(), "--mcp-config".into(), "/config/mcp.json".into()]);
@@ -148,6 +150,50 @@ mod tests {
         RootPolicy::from_verified_publication(vec![runtime], vec![EmployeeEntitlement {
             employee, profiles: vec![profile] }]).unwrap()
     }
+    #[test]
+    fn claude_arguments_include_partial_flag() {
+        for model in ["", "model"] {
+            let mut expected = vec!["-p", "--input-format", "text", "--output-format", "stream-json",
+                "--include-partial-messages", "--verbose", "--system-prompt-file", "/proc/self/fd/5",
+                "--tools", "", "--allowedTools", "mcp__duduclaw__*", "--max-turns", "50"];
+            if !model.is_empty() { expected.extend(["--model", model]); }
+            expected.extend(["--strict-mcp-config", "--mcp-config", "/config/mcp.json"]);
+            assert_eq!(claude_arguments(model).unwrap(), expected);
+
+            let (employee, mut runtime) = fixture();
+            runtime.fixed_args = expected.iter().map(|arg| Text::new((*arg).into()).unwrap()).collect();
+            let plan = claude_plan(&policy(employee, runtime), employee, ExecutionClass::EmployeeMain,
+                b"prompt".to_vec(), b"system".to_vec(), model).unwrap();
+            // D supplies the MCP suffix once; all other signed arguments survive.
+            let mut actual: Vec<_> = plan.argv_allowlist.iter().map(|arg| arg.as_str()).collect();
+            actual.extend(["--strict-mcp-config", "--mcp-config", "/config/mcp.json"]);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn mismatched_fixed_args_refused() {
+        let expected = claude_arguments("model").unwrap();
+        let partial = expected.iter().position(|arg| arg == "--include-partial-messages").unwrap();
+        let output = expected.iter().position(|arg| arg == "stream-json").unwrap();
+        let mut old_policy = expected.clone();
+        old_policy.remove(partial);
+        let mut duplicate = expected.clone();
+        duplicate.insert(partial, "--include-partial-messages".into());
+        let mut reordered = expected.clone();
+        reordered.swap(partial, partial + 1);
+        let mut wrong_format = expected.clone();
+        wrong_format[output] = "json".into();
+        let mut extra = expected;
+        extra.push("--resume".into());
+        for args in [old_policy, duplicate, reordered, wrong_format, extra] {
+            let (employee, mut runtime) = fixture();
+            runtime.fixed_args = args.into_iter().map(|arg| Text::new(arg).unwrap()).collect();
+            assert!(matches!(claude_plan(&policy(employee, runtime), employee, ExecutionClass::EmployeeMain,
+                b"prompt".to_vec(), b"system".to_vec(), "model"), Err(BackendError::Denied)));
+        }
+    }
+
     #[test]
     fn claude_plan_uses_root_limits_and_exact_signed_input_protocol() {
         let (employee, runtime) = fixture();
