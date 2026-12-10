@@ -595,6 +595,14 @@ export interface GrokLeftoverScan {
   memory_unverified: boolean;
   links_refused: boolean;
   expires_in_seconds: number;
+  /** False only when this admin has no second factor. Missing means TOTP is still required. */
+  totp_configured?: boolean;
+}
+
+export interface GrokLeftoverStepUp {
+  verified: boolean;
+  step_up_csrf: number[];
+  step_up: 'password';
 }
 
 export interface GrokLeftoverPurge {
@@ -9241,6 +9249,9 @@ export const api = {
     /** Counts of Grok files left under DuDuClaw employee directories. No contents. */
     grokLeftoversScan: () =>
       client.call('system.grok_leftovers.scan', {}) as Promise<GrokLeftoverScan>,
+    /** Password-only step-up. The gateway accepts this only when the admin has no MFA factor. */
+    grokLeftoversStepUp: (password: string) =>
+      client.call('system.grok_leftovers.step_up', { password }) as Promise<GrokLeftoverStepUp>,
     /** Deletes the scan's folders after a fresh admin step-up. */
     grokLeftoversPurge: (scanId: string, stepUpCsrf: number[]) =>
       client.call('system.grok_leftovers.purge', {

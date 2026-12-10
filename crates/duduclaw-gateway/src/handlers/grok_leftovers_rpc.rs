@@ -3,7 +3,7 @@
 use super::*;
 use crate::fs_safe::{EntryKind, SafeDir};
 use duduclaw_auth::acl::ContextOrigin;
-use duduclaw_auth::mfa::MigrationConfirmationSession;
+use duduclaw_auth::mfa::{MigrationConfirmationSession, PasswordOnlyStepUpError};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
@@ -282,6 +282,21 @@ fn audit_session_failure(db: &UserDb, user: &str) {
     let detail = refusal_event_detail("session");
     let _ = db.log_action(Some(user), "grok_leftovers.session_for_failed", None, Some(&detail), None);
 }
+
+fn audit_step_up_kind(db: &UserDb, user: &str, action: &str, kind: &str, reason: Option<&str>) {
+    let detail = match reason {
+        Some(reason) => json!({ "step_up": kind, "reason": reason }).to_string(),
+        None => json!({ "step_up": kind }).to_string(),
+    };
+    let _ = db.log_action(Some(user), action, None, Some(&detail), None);
+}
+
+const PASSWORD_STEP_UP_FAILED: &str = "密碼不正確，沒有刪除任何檔案。";
+const PASSWORD_STEP_UP_TOTP: &str = "這個帳號已設定驗證碼，請改用密碼與驗證碼。沒有刪除任何檔案。";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordStepUpRequest { password: String }
 fn tickets() -> &'static Mutex<HashMap<String, Ticket>> {
     static TICKETS: OnceLock<Mutex<HashMap<String, Ticket>>> = OnceLock::new();
     TICKETS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -413,7 +428,9 @@ fn inventory(dir: &SafeDir, rel: &str, depth: usize, remaining: &mut usize, mani
 fn owned_dir(parent: &SafeDir, name: &str) -> Result<Option<SafeDir>, String> {
     match parent.entry(name).map_err(|_| FAILED)? {
         None => Ok(None),
-        Some(entry) if entry.kind == EntryKind::Dir => parent.child_dir(name, false).map_err(|_| FAILED),
+        Some(entry) if entry.kind == EntryKind::Dir => {
+            parent.child_dir(name, false).map_err(|_| FAILED.to_string())
+        }
         Some(_) => Err(UNSAFE.into()),
     }
 }
@@ -601,7 +618,7 @@ impl MethodHandler {
         let (home, ctx, method) = (self.home_dir.clone(), ctx.clone(), method.to_owned());
         match tokio::task::spawn_blocking(move || serve(&home, &db, &ctx, &session, &method, params)).await {
             Ok(Ok(value)) => WsFrame::ok_response("", value),
-            Ok(Err(e)) => WsFrame::error_response("", e),
+            Ok(Err(e)) => WsFrame::error_response("", &e),
             Err(_) => WsFrame::error_response("", FAILED),
         }
     }
@@ -626,6 +643,33 @@ fn take_ticket(home: &Path, user: &str, session: &str, epoch: u64, scan_id: &str
     cache.remove(scan_id).ok_or(TakeError::Refusal("invalid_ticket"))
 }
 
+fn serve_password_step_up(db: &UserDb, ctx: &UserContext, session: &str, params: Value) -> Result<Value, String> {
+    let input: PasswordStepUpRequest = serde_json::from_value(params).map_err(|_| FAILED)?;
+    let now = Utc::now().timestamp();
+    match db.issue_password_only_step_up(&ctx.user_id, session, ctx.credential_epoch, &input.password, now) {
+        Ok(proof) => {
+            let detail = json!({ "step_up": "password" }).to_string();
+            if db.log_action(Some(&ctx.user_id), "grok_leftovers.step_up", None, Some(&detail), None).is_err() {
+                let _ = db.discard_password_only_proofs(&ctx.user_id);
+                return Err(FAILED.into());
+            }
+            Ok(json!({ "verified": true, "step_up_csrf": proof.csrf, "step_up": "password" }))
+        }
+        Err(PasswordOnlyStepUpError::WrongPassword) => {
+            audit_step_up_kind(db, &ctx.user_id, "grok_leftovers.step_up_failed", "password", Some("wrong_password"));
+            Err(PASSWORD_STEP_UP_FAILED.into())
+        }
+        Err(PasswordOnlyStepUpError::FactorPresent) => {
+            audit_step_up_kind(db, &ctx.user_id, "grok_leftovers.step_up_failed", "password", Some("totp_configured"));
+            Err(PASSWORD_STEP_UP_TOTP.into())
+        }
+        Err(PasswordOnlyStepUpError::Unavailable) => {
+            audit_step_up_kind(db, &ctx.user_id, "grok_leftovers.step_up_failed", "password", Some("unavailable"));
+            Err(FAILED.into())
+        }
+    }
+}
+
 fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &str, params: Value) -> Result<Value, String> {
     // Role and live-admin failures on purge are audited here. `handle` returns
     // before `serve` when the actor check fails, so that path is not audited twice.
@@ -645,10 +689,14 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
         "grok_leftovers.scan" | "system.grok_leftovers.scan" => {
             if !params.as_object().is_some_and(|p| p.is_empty()) { return Err(FAILED.into()); }
             let scan = current_scan(home)?;
+            // True when any second factor exists. Password-only purge is offered
+            // only when this is false, so a TOTP (or other MFA) admin cannot
+            // downgrade by ignoring the code field.
+            let totp_configured = db.mfa_active(&ctx.user_id).map_err(|_| FAILED)?;
             let id = uuid::Uuid::new_v4().to_string();
             let result = json!({ "scan_id": id, "rows": scan.rows, "total": scan.total,
                 "memory_unverified": scan.memory_unverified, "links_refused": scan.links_refused,
-                "expires_in_seconds": 300 });
+                "expires_in_seconds": 300, "totp_configured": totp_configured });
             let mut cache = tickets().lock().map_err(|_| FAILED)?;
             cache.retain(|_, ticket| ticket_live(ticket)
                 && !(ticket.home == home && ticket.user == ctx.user_id && ticket.session == session));
@@ -660,9 +708,19 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
                 scan });
             Ok(result)
         }
+        "grok_leftovers.step_up" | "system.grok_leftovers.step_up" => {
+            serve_password_step_up(db, ctx, session, params)
+        }
         "grok_leftovers.purge" | "system.grok_leftovers.purge" => {
             let input: PurgeRequest = serde_json::from_value(params).map_err(|_| FAILED)?;
-            let authorize = || -> Result<(), String> {
+            let totp_configured = match db.mfa_active(&ctx.user_id) {
+                Ok(active) => active,
+                Err(_) => {
+                    audit_purge_refusal(db, home, &ctx.user_id, "step_up");
+                    return Err(REFUSED.into());
+                }
+            };
+            let authorize_totp = || -> Result<(), String> {
                 if let Err(error) = super::system_update_config::require_live_admin_at_commit(home, ctx) {
                     audit_purge_refusal(db, home, &ctx.user_id, "role");
                     return Err(error);
@@ -681,7 +739,50 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
                 }
                 Ok(())
             };
-            authorize()?;
+            let recheck_admin = || -> Result<(), String> {
+                if let Err(error) = super::system_update_config::require_live_admin_at_commit(home, ctx) {
+                    audit_purge_refusal(db, home, &ctx.user_id, "role");
+                    return Err(error);
+                }
+                dashboard_actor(ctx).map_err(|error| error.to_string())
+            };
+            // A TOTP admin always takes the existing password+TOTP proof.
+            // Password-only proofs are deleted first so they cannot be reused
+            // if MFA is removed later in the same TTL window.
+            let step_up_kind = if totp_configured {
+                if db.discard_password_only_proofs(&ctx.user_id).is_err() {
+                    audit_purge_refusal(db, home, &ctx.user_id, "step_up");
+                    return Err(REFUSED.into());
+                }
+                authorize_totp()?;
+                "password+totp"
+            } else {
+                if let Err(error) = super::system_update_config::require_live_admin_at_commit(home, ctx) {
+                    audit_purge_refusal(db, home, &ctx.user_id, "role");
+                    return Err(error);
+                }
+                let now = Utc::now().timestamp();
+                match db.password_only_confirmation_session(
+                    &ctx.user_id, session, ctx.credential_epoch, &input.step_up_csrf, now,
+                ) {
+                    Ok(proof) => {
+                        if let Err(error) = authorize_purge(ctx, Some(&proof), &input.step_up_csrf, now) {
+                            audit_purge_refusal(db, home, &ctx.user_id, "step_up");
+                            return Err(error.into());
+                        }
+                    }
+                    Err(PasswordOnlyStepUpError::FactorPresent) => {
+                        audit_step_up_kind(db, &ctx.user_id, "grok_leftovers.step_up_failed", "password", Some("totp_configured"));
+                        audit_purge_refusal(db, home, &ctx.user_id, "step_up");
+                        return Err(REFUSED.into());
+                    }
+                    Err(_) => {
+                        audit_purge_refusal(db, home, &ctx.user_id, "step_up");
+                        return Err(REFUSED.into());
+                    }
+                }
+                "password"
+            };
             let ticket = match take_ticket(home, &ctx.user_id, session, ctx.credential_epoch, &input.scan_id) {
                 Ok(ticket) => ticket,
                 Err(TakeError::Refusal(reason)) => {
@@ -690,6 +791,18 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
                 }
                 Err(TakeError::Unavailable) => return Err(FAILED.into()),
             };
+            if step_up_kind == "password" {
+                let now = Utc::now().timestamp();
+                if let Err(error) = db.consume_password_only_step_up(
+                    &ctx.user_id, session, ctx.credential_epoch, &input.step_up_csrf, now,
+                ) {
+                    if matches!(error, PasswordOnlyStepUpError::FactorPresent) {
+                        audit_step_up_kind(db, &ctx.user_id, "grok_leftovers.step_up_failed", "password", Some("totp_configured"));
+                    }
+                    audit_purge_refusal(db, home, &ctx.user_id, "step_up");
+                    return Err(REFUSED.into());
+                }
+            }
             // Preflight every target before deleting any. A changed tree needs
             // another scan and confirmation; the ticket is single-use.
             for target in &ticket.scan.targets {
@@ -698,15 +811,18 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
                     return Err(error);
                 }
             }
+            let mut requested = serde_json::to_value(&ticket.scan.total).map_err(|_| FAILED)?;
+            requested["step_up"] = json!(step_up_kind);
             db.log_action(Some(&ctx.user_id), "grok_leftovers.purge_requested", None,
-                Some(&serde_json::to_string(&ticket.scan.total).map_err(|_| FAILED)?), None).map_err(|_| FAILED)?;
+                Some(&requested.to_string()), None).map_err(|_| FAILED)?;
             let mut deleted = Counts::default();
             let mut failed = false;
             let mut remaining = MAX_ENTRIES;
             for target in &ticket.scan.targets {
                 let identities = identity_map(&target.identities);
                 let mut removed_dirs = Vec::new();
-                if authorize().and_then(|_| check_target(target))
+                let gate = if step_up_kind == "password" { recheck_admin() } else { authorize_totp() };
+                if gate.and_then(|_| check_target(target))
                     .and_then(|_| remove_target(&target.parent, &target.name, "", &identities, 0, &mut deleted, &mut remaining, &mut removed_dirs))
                     .and_then(|_| crate::runtime::grok::session_files::forget_removed_grok_spawns(home, &target.name, &removed_dirs))
                     .is_err() {
@@ -716,7 +832,7 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
             }
             let mut result = json!({ "deleted": deleted, "complete": !failed,
                 "memory_unverified": ticket.scan.memory_unverified, "links_refused": ticket.scan.links_refused,
-                "audit_failed": false });
+                "audit_failed": false, "step_up": step_up_kind });
             let audit_failed = db.log_action(Some(&ctx.user_id), "grok_leftovers.purged", None,
                 Some(&result.to_string()), None).is_err();
             if audit_failed {
@@ -818,6 +934,14 @@ mod tests {
     }
 
     async fn fix() -> Fix {
+        fix_with(true).await
+    }
+
+    async fn password_fix() -> Fix {
+        fix_with(false).await
+    }
+
+    async fn fix_with(totp: bool) -> Fix {
         let root = crate::fs_safe::gateway_test_home();
         let user_home = root.path().to_path_buf();
         let home = user_home.join(".duduclaw");
@@ -826,22 +950,26 @@ mod tests {
         let db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
         let user = db.create_user("admin@test.invalid", "Admin", "test-password-123", UserRole::Admin).unwrap();
         let raw = rusqlite::Connection::open(home.join("users.db")).unwrap();
-        raw.execute(
-            "INSERT INTO mfa_credentials(user_id,secret_enc,last_step) VALUES(?1,'test-only-unusable-secret',0)",
-            [&user.id],
-        ).unwrap();
+        if totp {
+            raw.execute(
+                "INSERT INTO mfa_credentials(user_id,secret_enc,last_step) VALUES(?1,'test-only-unusable-secret',0)",
+                [&user.id],
+            ).unwrap();
+        }
         let mut admin = db.live_user_context(&user.id).unwrap().unwrap();
         admin.origin = ContextOrigin::DashboardSession;
-        raw.execute(
-            "INSERT INTO migration_dashboard_proofs(user_id,session_hash,epoch,verified_at,csrf) VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![
-                admin.user_id,
-                format!("{:x}", sha2::Sha256::digest(SESSION.as_bytes())),
-                admin.credential_epoch,
-                chrono::Utc::now().timestamp(),
-                CSRF.as_slice(),
-            ],
-        ).unwrap();
+        if totp {
+            raw.execute(
+                "INSERT INTO migration_dashboard_proofs(user_id,session_hash,epoch,verified_at,csrf) VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    admin.user_id,
+                    format!("{:x}", sha2::Sha256::digest(SESSION.as_bytes())),
+                    admin.credential_epoch,
+                    chrono::Utc::now().timestamp(),
+                    CSRF.as_slice(),
+                ],
+            ).unwrap();
+        }
         let handler = MethodHandler::new(home.clone()).await;
         handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"grok-leftover-test-secret-1234567890"))).await;
         Fix { _root: root, home, user_home, handler, db, admin }
@@ -1471,5 +1599,118 @@ mod tests {
             let _ = (link, target);
             panic!("this test needs a symlink or junction");
         }
+    }
+
+    const PASSWORD: &str = "test-password-123";
+
+    fn password_proof_count(fix: &Fix) -> i64 {
+        let raw = rusqlite::Connection::open(fix.home.join("users.db")).unwrap();
+        raw.query_row("SELECT COUNT(*) FROM password_only_dashboard_proofs", [], |row| row.get(0)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn password_only_admin_purges_once_and_cannot_replay_the_proof() {
+        let fix = password_fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "gone").unwrap();
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        assert_eq!(scan["totp_configured"], false);
+        let scan_id = scan["scan_id"].as_str().unwrap();
+        let step = payload(call(&fix, &fix.admin, "system.grok_leftovers.step_up", json!({"password": PASSWORD})).await);
+        assert_eq!(step["verified"], true);
+        assert_eq!(step["step_up"], "password");
+        let csrf = step["step_up_csrf"].clone();
+        assert!(fix.db.migration_confirmation_session(
+            &fix.admin.user_id, SESSION, fix.admin.credential_epoch, chrono::Utc::now().timestamp(),
+        ).unwrap().is_none(), "password proof must not satisfy the TOTP step-up reader");
+        let purged = payload(call(
+            &fix, &fix.admin, "system.grok_leftovers.purge",
+            json!({"scan_id": scan_id, "step_up_csrf": csrf}),
+        ).await);
+        assert_eq!(purged["complete"], true);
+        assert_eq!(purged["step_up"], "password");
+        assert!(!note.exists());
+        let detail = fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purged"), 5)
+            .unwrap().first().unwrap().detail.clone().unwrap();
+        assert!(detail.contains("\"step_up\":\"password\""), "{detail}");
+        assert!(!detail.contains("password+totp"), "{detail}");
+        assert!(!detail.contains(PASSWORD), "{detail}");
+        assert_eq!(password_proof_count(&fix), 0);
+
+        let note_again = session_dir(&fix.user_home, &writer).join("again.txt");
+        std::fs::write(&note_again, "keep").unwrap();
+        let scan_again = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        denied(call(
+            &fix, &fix.admin, "system.grok_leftovers.purge",
+            json!({"scan_id": scan_again["scan_id"], "step_up_csrf": csrf}),
+        ).await);
+        assert_eq!(std::fs::read_to_string(&note_again).unwrap(), "keep");
+        let refused = refusal_details(&fix);
+        assert!(refused.iter().any(|row| row.contains("step_up")), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_refused_and_audited() {
+        let fix = password_fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "keep").unwrap();
+        let _scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let wrong = "not-the-admin-password";
+        denied(call(&fix, &fix.admin, "system.grok_leftovers.step_up", json!({"password": wrong})).await);
+        let detail = fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.step_up_failed"), 10)
+            .unwrap().first().unwrap().detail.clone().unwrap();
+        assert!(detail.contains("wrong_password"), "{detail}");
+        assert!(detail.contains("\"step_up\":\"password\""), "{detail}");
+        assert!(!detail.contains(wrong), "{detail}");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
+        assert_eq!(password_proof_count(&fix), 0);
+        assert!(fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purged"), 5).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn totp_admin_still_needs_the_password_and_totp_proof() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "keep").unwrap();
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        assert_eq!(scan["totp_configured"], true);
+        let scan_id = scan["scan_id"].as_str().unwrap();
+        denied(call(&fix, &fix.admin, "system.grok_leftovers.step_up", json!({"password": PASSWORD})).await);
+        denied(call(&fix, &fix.admin, "system.grok_leftovers.step_up", json!({"password": "wrong-password"})).await);
+        let rows = fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.step_up_failed"), 10).unwrap();
+        assert!(rows.len() >= 2, "{rows:?}");
+        for row in &rows {
+            let detail = row.detail.as_deref().unwrap();
+            assert!(detail.contains("totp_configured"), "{detail}");
+            assert!(!detail.contains(PASSWORD) && !detail.contains("wrong-password"), "{detail}");
+        }
+        let forged = [9u8; 32];
+        let raw = rusqlite::Connection::open(fix.home.join("users.db")).unwrap();
+        raw.execute(
+            "INSERT INTO password_only_dashboard_proofs(user_id,session_hash,epoch,verified_at,csrf) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![
+                fix.admin.user_id,
+                format!("{:x}", sha2::Sha256::digest(SESSION.as_bytes())),
+                fix.admin.credential_epoch,
+                chrono::Utc::now().timestamp(),
+                forged.as_slice(),
+            ],
+        ).unwrap();
+        denied(call(
+            &fix, &fix.admin, "system.grok_leftovers.purge",
+            json!({"scan_id": scan_id, "step_up_csrf": forged.to_vec()}),
+        ).await);
+        assert_eq!(password_proof_count(&fix), 0);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
+        let purged = payload(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(scan_id)).await);
+        assert_eq!(purged["complete"], true);
+        assert_eq!(purged["step_up"], "password+totp");
+        assert!(!note.exists());
+        let detail = fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purged"), 5)
+            .unwrap().first().unwrap().detail.clone().unwrap();
+        assert!(detail.contains("password+totp"), "{detail}");
     }
 }
