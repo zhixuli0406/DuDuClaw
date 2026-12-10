@@ -146,6 +146,8 @@ impl NativeTurnRef {
 
     fn finalize_inner(&self, context: &RuntimeContext, execution: &NativeExecution)
         -> Result<(Self, Option<OpenedSession>), R> {
+        // A disabled turn never resumes; report that reason before identity checks.
+        if !self.enabled { return Err(R::Disabled); }
         if super::sweep::revision(&self.home).ok() != Some(self.cleanup_revision) {
             return Err(R::HistoryDiverged);
         }

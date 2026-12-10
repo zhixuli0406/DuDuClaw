@@ -298,7 +298,8 @@ fn migration_report(home: &Path) -> Value {
 fn upgrade_fixture_consumes_legacy_window_once() {
     let home = legacy_home();
     assert!(company_tools::CompanyTools::load(home.path()).is_err());
-    assert!(!home.path().join(".company-tools-authority").join("epoch").exists());
+    // Reading creates the namespace epoch ("0"); the legacy window stays uninitialized.
+    assert!(!company_tools::authority::initialized(home.path()).unwrap());
 
     let first = crate::company_tools_migrate::initialize_on_boot(home.path());
     assert_eq!(first.registry_state, crate::company_tools_migrate::RegistryState::Ok);

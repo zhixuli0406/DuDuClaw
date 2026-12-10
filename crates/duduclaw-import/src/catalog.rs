@@ -199,7 +199,8 @@ pub(crate) const SESSION_V188_FROM_V181_UPGRADED: &str = concat!(include_str!("s
 pub(crate) const USERS_V188: &str = concat!(include_str!("users-v187.sql"),
     include_str!("users-incarnation-v187.sql"),
     "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n",
-    include_str!("users-model-tiers-v188.sql"));
+    include_str!("users-model-tiers-v188.sql"),
+    include_str!("users-password-only-step-up-v188.sql"));
 const MAX_REPORTED: usize = 16;
 
 /// A legacy store with more than one accepted schema version.

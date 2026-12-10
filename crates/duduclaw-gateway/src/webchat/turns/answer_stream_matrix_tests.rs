@@ -300,6 +300,9 @@ struct People {
     admin: String,
     member: String,
     other: String,
+    // The registry holds weak references; keep each subscription and its receiver alive.
+    _subscriptions: Vec<std::sync::Arc<super::subscriptions::Subscription>>,
+    _receivers: Vec<super::outbound::OutboundReceiver>,
     _home: tempfile::TempDir,
 }
 
@@ -321,14 +324,20 @@ async fn people() -> People {
         std::sync::Arc::new(db),
     );
     let fence = crate::channel_reply::ReplyDeliveryFence::test_live();
+    let (mut subscriptions, mut receivers) = (Vec::new(), Vec::new());
     for id in [&admin.id, &member.id, &other.id] {
-        let (tx, _rx) = super::outbound_channel();
+        let (tx, rx) = super::outbound_channel();
         let sub = state.subscriptions.register(id, tx);
         sub.subscribe(SESSION, Some("conv".into()));
+        subscriptions.push(sub);
+        receivers.push(rx);
     }
     assert_eq!(state.subscriptions.sinks(&admin.id, SESSION, "msg", Some(AGENT), None, fence.clone()).len(), 1);
     assert!(state.subscriptions.sinks("nobody", SESSION, "msg", Some(AGENT), None, fence).is_empty());
-    People { state, admin: admin.id, member: member.id, other: other.id, _home: home }
+    People {
+        state, admin: admin.id, member: member.id, other: other.id,
+        _subscriptions: subscriptions, _receivers: receivers, _home: home,
+    }
 }
 
 #[tokio::test]
