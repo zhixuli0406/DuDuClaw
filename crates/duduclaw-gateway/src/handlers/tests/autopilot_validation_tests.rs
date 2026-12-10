@@ -491,3 +491,22 @@ fn wrap_moves_screen_and_preserves_step_approval() {
     assert!(validate_autopilot_action(&wrapped).is_ok());
     assert_eq!(wrap_in_steps_envelope(wrapped.clone()), wrapped);
 }
+
+
+#[test]
+fn drive_file_trigger_and_prefix_conditions() {
+    assert!(validate_autopilot_trigger_event_for_create("drive_file").is_ok());
+    let conditions = json!({"all":[
+        {"field":"watch_id","op":"eq","value":"dw_reports"},
+        {"field":"kind","op":"in","value":["created","modified"]},
+        {"field":"mime_type","op":"starts_with","value":"image/"},
+    ]});
+    assert!(validate_autopilot_conditions(&conditions).is_ok());
+    let mut fields = json!({"watch_id":"dw_reports","kind":"created","mime_type":"image/png"}).as_object().unwrap().clone();
+    assert!(crate::autopilot_engine::evaluate(&conditions, &fields));
+    fields.insert("mime_type".into(), json!("application/image/png"));
+    assert!(!crate::autopilot_engine::evaluate(&conditions, &fields));
+    fields.insert("mime_type".into(), json!("image/png"));
+    fields.insert("watch_id".into(), json!("dw_other"));
+    assert!(!crate::autopilot_engine::evaluate(&conditions, &fields));
+}

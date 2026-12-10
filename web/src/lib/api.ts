@@ -1,4 +1,5 @@
 import type { TeamCreationStep } from './team-creation';
+import type { DriveWatchList, DriveWatchSummary } from '@/lib/autopilot-rules';
 import type { OdooAccess, OdooAccessPatch } from './odoo-access';
 import type { AutopilotRun } from './autopilot-history';
 import type { DeptGrantsMineResult, GrantGroup, MeGrantFields } from './dept-grants-types';
@@ -10199,6 +10200,12 @@ export const api = {
         'canvas.get',
         seq === undefined ? { agent_id: agentId } : { agent_id: agentId, seq },
       ) as Promise<CanvasGetResult>,
+  },
+  driveWatch: {
+    list: () => client.call('drive_watch.list') as Promise<DriveWatchList>,
+    add: (folderId: string) => client.call('drive_watch.add', { folder_id: folderId }) as Promise<{ id: string; watch: DriveWatchSummary }>,
+    remove: (id: string) => client.call('drive_watch.remove', { id }) as Promise<{ id: string; removed: boolean }>,
+    resume: (id: string) => client.call('drive_watch.resume', { id }) as Promise<{ id: string; watch: DriveWatchSummary }>,
   },
   autopilot: {
     notifyDestinations: (department: string) =>

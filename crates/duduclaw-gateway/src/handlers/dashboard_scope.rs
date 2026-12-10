@@ -45,6 +45,10 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if method.split('.').next() == Some("company_tools") {
         return Some(UserRole::Admin);
     }
+    if method.split('.').next() == Some("drive_watch") {
+        // Company watches have no authoritative department ownership.
+        return Some(UserRole::Admin);
+    }
     if matches!(method, "approvals.confirm_policy.get" | "approvals.confirm_policy.set")
         || method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
         return Some(UserRole::Admin);

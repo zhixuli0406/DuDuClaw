@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_WATCHES: usize = 20;
+pub(crate) const LEGACY_RECREATE: &str = "監看格式已更新，請重新建立以確認資料夾成員與共用雲端硬碟";
 pub const MAX_NEW_FILES: usize = 10_000;
 const MAX_STORE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -52,6 +53,8 @@ pub struct DriveWatch {
     pub id: String,
     pub folder_id: String,
     #[serde(default)]
+    pub folder_name: String,
+    #[serde(default)]
     pub drive_id: Option<String>,
     #[serde(default)]
     pub members: BTreeMap<String, Member>,
@@ -91,7 +94,7 @@ impl DriveWatch {
         start_page_token: String, created_at: String) -> Self {
         Self {
             id: format!("dw_{}", uuid::Uuid::new_v4().simple()), folder_id,
-            recursive: false, drive_id: None, members: BTreeMap::new(), baseline_replay_pending: true,
+            recursive: false, folder_name: String::new(), drive_id: None, members: BTreeMap::new(), baseline_replay_pending: true,
             kinds: vec![ChangeKind::Created, ChangeKind::Modified, ChangeKind::Removed],
             mime_prefixes: Vec::new(), created_by, connection_id, created_at,
             cursor: start_page_token.clone(), start_page_token, state: WatchState::Active,
@@ -102,6 +105,7 @@ impl DriveWatch {
 
     pub fn validate(&self) -> Result<(), String> {
         if !valid_id(&self.id) || !valid_id(&self.folder_id) || self.recursive
+            || self.folder_name.chars().count() > 200 || self.folder_name.chars().any(char::is_control)
             || !bounded_text(&self.created_by, 256) || !bounded_text(&self.connection_id, 512)
             || !valid_cursor(&self.start_page_token) || !valid_cursor(&self.cursor)
             || chrono::DateTime::parse_from_rfc3339(&self.created_at).is_err()
@@ -183,7 +187,7 @@ fn connection(home: &Path) -> Result<PrivateConnection, String> {
         // Do not silently claim removal coverage after upgrading this draft.
         for watch in &mut watches {
             watch.state = WatchState::Paused;
-            watch.last_error = Some("監看格式已更新，請重新建立以確認資料夾成員與共用雲端硬碟".into());
+            watch.last_error = Some(LEGACY_RECREATE.into());
         }
         save(&tx, home, &watches)?;
     }
@@ -261,6 +265,22 @@ pub(crate) fn remove(home: &Path, id: &str) -> Result<Option<DriveWatch>, String
             .map_err(|_| "cannot remove pending Drive events")?;
         Ok(watches.iter().position(|w| w.id == id).map(|i| watches.remove(i)))
     })
+}
+
+/// Resume keeps the cursor and membership baseline, serialized against polling.
+pub(crate) fn resume(home: &Path, previous: &DriveWatch) -> Result<DriveWatch, String> {
+    if previous.last_error.as_deref() == Some(LEGACY_RECREATE) {
+        return Err("drive_watch.recreate".into());
+    }
+    let _guard = try_watch_lock(home, &previous.id)?.ok_or("Drive watch is busy")?;
+    let mut next = previous.clone();
+    next.state = WatchState::Active;
+    next.last_error = None;
+    next.failures = 0;
+    next.backoff_secs = 0;
+    next.next_poll_at = 0;
+    replace(home, previous, next.clone())?;
+    Ok(next)
 }
 
 pub(super) fn sweep_orphans(home: &Path) -> Result<(), String> {

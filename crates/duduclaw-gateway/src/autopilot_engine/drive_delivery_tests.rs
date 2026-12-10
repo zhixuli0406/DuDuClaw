@@ -19,18 +19,21 @@ impl Harness {
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::write(agent.join("agent.toml"), "[agent]\nname = 'worker'\nstatus = 'active'\n").unwrap();
         let store = Arc::new(AutopilotStore::open(home.path()).unwrap());
+        let watch = drive::DriveWatch::new("folder".into(), "admin".into(), "company:oauth:fixture".into(),
+            "start".into(), "2026-01-01T00:00:00Z".into());
+        drive::insert(home.path(), watch.clone()).unwrap();
         let rule = AutopilotRuleRow {
             id: "drive-rule".into(), name: "Drive fixture".into(), enabled: true,
-            trigger_event: "drive_file".into(), conditions: "{}".into(),
+            trigger_event: "drive_file".into(), conditions: serde_json::json!({"all":[
+                {"field":"watch_id","op":"eq","value":watch.id},
+                {"field":"kind","op":"in","value":["removed"]}
+            ]}).to_string(),
             action: serde_json::json!({"type":"delegate", "target_agent":"worker", "prompt":"Check {name}"}).to_string(),
             created_at: chrono::Utc::now().to_rfc3339(), last_triggered_at: None, trigger_count: 0,
             sequence: None, metadata: None, active_window: None, run_policy: None,
             owner_department: None, created_by_user_id: None, updated_by_user_id: None, updated_at: None,
         };
         store.insert_rule(&rule).await.unwrap();
-        let watch = drive::DriveWatch::new("folder".into(), "admin".into(), "company:oauth:fixture".into(),
-            "start".into(), "2026-01-01T00:00:00Z".into());
-        drive::insert(home.path(), watch.clone()).unwrap();
         let conn = rusqlite::Connection::open(drive::store_path(home.path())).unwrap();
         for n in 1..=events {
             let id = n as i64;
@@ -60,6 +63,43 @@ impl Harness {
     async fn runs(&self) -> Vec<crate::autopilot_store::AutopilotRunRow> {
         self.store.list_runs_for_rule("drive-rule", 100).await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn drive_outbox_revalidates_persisted_conditions_before_acceptance() {
+    let h = Harness::new(1).await;
+    let original = h.store.get_rule("drive-rule").await.unwrap().unwrap();
+    let row = h.pending().remove(0);
+    let event = drive_row_to_event(h.home.path(), &row).unwrap();
+    let engine = h.engine();
+    for conditions in ["{}", "null", "not JSON", "{\"any\":[]}"] {
+        let mut invalid = original.clone();
+        invalid.conditions = conditions.into();
+        h.store.replace_company_rule_definition("drive-rule", &invalid, None, "test").await.unwrap().unwrap();
+        engine.process_event_delivery(&event, Some(row.id)).await.unwrap();
+        assert!(h.runs().await.is_empty(), "{conditions}");
+        assert!(h.queue.pending_messages(10).await.unwrap().is_empty());
+    }
+    h.store.replace_company_rule_definition("drive-rule", &original, None, "test").await.unwrap().unwrap();
+    engine.process_event(&AutopilotEvent::CepTrigger {
+        rule_id: "drive-rule".into(), then_event: "drive_file".into(),
+        fields: Value::Object(event.to_fields()),
+    }).await.unwrap();
+    assert!(h.runs().await.is_empty(), "Drive rules must not accept CEP delivery");
+    engine.process_event_delivery(&event, Some(row.id)).await.unwrap();
+    assert_eq!(h.runs().await.len(), 1);
+}
+
+#[tokio::test]
+async fn drive_outbox_rejects_persisted_rule_after_watch_removal() {
+    let h = Harness::new(1).await;
+    let row = h.pending().remove(0);
+    let event = drive_row_to_event(h.home.path(), &row).unwrap();
+    let watch_id = event.to_fields()["watch_id"].as_str().unwrap().to_string();
+    drive::remove(h.home.path(), &watch_id).unwrap();
+    h.engine().process_event_delivery(&event, Some(row.id)).await.unwrap();
+    assert!(h.runs().await.is_empty());
+    assert!(h.queue.pending_messages(10).await.unwrap().is_empty());
 }
 
 #[tokio::test]

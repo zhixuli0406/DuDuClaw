@@ -252,6 +252,7 @@ mod approvals_decide;
 pub(crate) mod approval_decider;
 mod growth_rpc;
 mod autopilot_rpc;
+mod drive_watch_rpc;
 mod autopilot_department_rpc;
 mod autopilot_affecting_rpc;
 mod ticks_rpc;
@@ -541,7 +542,13 @@ impl MethodHandler {
                 crate::model_tier::disclosure::scope(&self.home_dir, ctx, agent.as_deref(),
                     self.dispatch(method, params, ctx, conn)).await
             };
-            if pre_auth { frame } else { self.personal_hide_rows(method, ctx, frame).await }
+            let frame = if pre_auth { frame } else { self.personal_hide_rows(method, ctx, frame).await };
+            if method == "drive_watch.list" {
+                if drive_watch_rpc::audit_list_response(&self.home_dir, ctx, &frame).is_err() {
+                    return WsFrame::error_response("", "audit unavailable");
+                }
+            }
+            frame
         }))
         .await
     }
@@ -830,6 +837,11 @@ impl MethodHandler {
 
         if method == "users.create" && params.get("invite").and_then(Value::as_bool) == Some(true) {
             return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
+        }
+
+        // Watches are gateway-owned; extensions cannot replace the role gate.
+        if method.split('.').next() == Some("drive_watch") {
+            return boxed_frame(|| self.handle_drive_watch_rpc(method, params, ctx)).await;
         }
 
         // Website passwords belong only to the gateway. Route before plugin

@@ -229,6 +229,7 @@ pub(crate) const AUTOPILOT_CREATE_TRIGGER_EVENTS: &[&str] = &[
     // 2026-10-08 — `autopilot_engine::AutopilotEvent::McpEvent`, MCP Events
     // webhook deliveries accepted by `crate::mcp_events`.
     "mcp_event",
+    "drive_file",
 ];
 
 /// Trigger events still accepted on stored rules (update / re-validation) but
@@ -517,8 +518,67 @@ pub(crate) fn with_autopilot_field_context<T>(
     use_context(trigger, &ctx)
 }
 
+/// Drive rules must name one existing company watch and a bounded event set.
+/// Also used before matching persisted rows, which may predate save validation.
+pub(crate) fn validate_drive_file_rule(home: &Path, rule: &AutopilotRuleRow) -> Result<(), String> {
+    if rule.trigger_event != "drive_file" { return Ok(()); }
+    if rule.owner_department.is_some() || rule.sequence.is_some() {
+        return Err("drive_file does not support department rules or sequences".into());
+    }
+    let conditions: Value = serde_json::from_str(&rule.conditions)
+        .map_err(|_| "invalid drive_file conditions JSON")?;
+    let root = conditions.as_object().ok_or("drive_file requires a single all group")?;
+    let items = root.get("all").and_then(Value::as_array)
+        .filter(|_| root.len() == 1).ok_or("drive_file requires a single all group")?;
+    let mut watch_id = None;
+    let mut has_kinds = false;
+    let mut has_mime = false;
+    for item in items {
+        let leaf = item.as_object().ok_or("invalid drive_file condition")?;
+        if leaf.len() != 3 || !["field", "op", "value"].iter().all(|key| leaf.contains_key(*key)) {
+            return Err("drive_file conditions require only field, op and value".into());
+        }
+        match (item["field"].as_str(), item["op"].as_str()) {
+            (Some("watch_id"), Some("eq")) if watch_id.is_none() => {
+                watch_id = Some(item["value"].as_str().filter(|id| !id.trim().is_empty())
+                    .ok_or("drive_file requires a non-empty watch_id")?);
+            }
+            (Some("kind"), Some("in")) if !has_kinds => {
+                let kinds = item["value"].as_array().filter(|values| !values.is_empty())
+                    .ok_or("drive_file requires non-empty kinds")?;
+                let mut seen = std::collections::HashSet::new();
+                for kind in kinds {
+                    let kind = kind.as_str().filter(|kind| matches!(*kind, "created" | "modified" | "removed"))
+                        .ok_or("invalid drive_file kind")?;
+                    if !seen.insert(kind) { return Err("duplicate drive_file kind".into()); }
+                }
+                has_kinds = true;
+            }
+            (Some("mime_type"), Some("starts_with")) if !has_mime => {
+                let prefix = item["value"].as_str().ok_or("invalid drive_file MIME prefix")?;
+                // Same anchored grammar as the picker: token / optional-token.
+                // No wildcard, whitespace, parameters, Unicode or extra slash.
+                let token = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric()
+                    || b"!#$&^_.+-".contains(&b));
+                let valid = prefix.split_once('/').is_some_and(|(kind, subtype)|
+                    !kind.is_empty() && token(kind) && token(subtype));
+                if !valid { return Err("invalid drive_file MIME prefix".into()); }
+                has_mime = true;
+            }
+            _ => return Err("unsupported or duplicate drive_file condition".into()),
+        }
+    }
+    let watch_id = watch_id.ok_or("drive_file requires exactly one watch_id eq")?;
+    if !has_kinds { return Err("drive_file requires exactly one kind in".into()); }
+    if crate::drive_watch::store::get(home, watch_id)?.is_none() {
+        return Err("drive_file watch does not exist".into());
+    }
+    Ok(())
+}
+
 /// Validate the merged definition that will actually be persisted.
 pub(crate) fn validate_autopilot_rule_for_save(home: &Path, rule: &AutopilotRuleRow) -> Result<(), String> {
+    validate_drive_file_rule(home, rule)?;
     let action: Value = serde_json::from_str(&rule.action).map_err(|_| "invalid action JSON")?;
     validate_autopilot_action(&action)?;
     if (rule.active_window.is_some() || rule.run_policy.is_some() || rule.owner_department.is_some())
