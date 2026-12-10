@@ -19,6 +19,8 @@ impl crate::runtime::AgentRuntime for Stub {
     async fn execute_prepared(&self, _: &crate::session_notice::PreparedPrompt, ctx: &RuntimeContext) -> Result<RuntimeResponse, String> {
         self.calls.lock().unwrap().push((self.runtime, ctx.model.clone(), ctx.effort));
         if self.resource_failure {
+            // The spawn-resource fixture is Unix-only (process_group.rs).
+            #[cfg(unix)]
             crate::process_group::test_spawn_resource_error(libc::EAGAIN).await?;
         }
         self.result.clone().map(|content| RuntimeResponse {
@@ -162,6 +164,7 @@ async fn background_refusal_stops_chain() {
     assert_eq!(stopped_on_first_hop(error.clone(), false).await.legacy_message(), error);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn spawn_resource_stops_chain() {
     let failure = stopped_on_first_hop("unused".into(), true).await;

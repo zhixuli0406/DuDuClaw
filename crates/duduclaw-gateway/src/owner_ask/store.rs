@@ -268,7 +268,12 @@ impl Store {
         Ok(ask)
     }
 
-    pub fn get(&self, id: &str) -> Result<Option<Ask>> { get(&self.connection()?, id) }
+    pub fn get(&self, id: &str) -> Result<Option<Ask>> {
+        // Bind first: in `&expr?` the expected `rusqlite::Connection` reaches the `?`
+        // value itself, so the Windows wrapper's Deref coercion never applies.
+        let conn = self.connection()?;
+        get(&conn, id)
+    }
 
     pub fn due(&self, now: DateTime<Utc>) -> Result<Vec<Ask>> {
         let conn = self.connection()?;
