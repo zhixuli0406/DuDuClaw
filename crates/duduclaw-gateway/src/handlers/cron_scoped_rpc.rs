@@ -433,7 +433,10 @@ mod tests {
         assert_eq!(row.created_by_user_id.as_deref(), Some(f.mgr_a.user_id.as_str()));
         assert_eq!(row.on_behalf_of.as_deref(), Some(format!("user:{}", f.mgr_a.user_id).as_str()));
 
-        denied(f.h.handle_scoped_cron("cron.add", params, &f.mgr_b).await);
+        assert!(matches!(
+            f.h.handle_scoped_cron("cron.add", params, &f.mgr_b).await,
+            WsFrame::Response { ok: false, error: Some(_), .. }
+        ), "manager without the schedules grant should be refused");
         assert_eq!(store.list_all().await.unwrap().len(), 1, "refused schedule must not be persisted");
     }
 
