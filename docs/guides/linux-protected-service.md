@@ -87,6 +87,33 @@ The installer validates the complete fixed-path component set before preparing a
 
 Run `sudo duduclaw service readiness --protected-linux` (the `ops` alias is equivalent) to inspect binaries, system accounts, directory permissions, unit contents and actual systemd properties. The report separates these checks from composite isolation verification. Until I1 supplies that adapter, `MissingComposite` always refuses readiness; the command cannot certify employee execution. Custom DNS drop-ins are not integrated and currently refuse the unit check. Reinstalling an already managed generation performs these read-only checks instead of rewriting its programs or units.
 
+## Claude answer streaming and signed policy upgrades
+
+For installations using spawnd employee isolation, the v1.88.0 Claude main-run protocol requires `--output-format stream-json` and `--include-partial-messages`. The stdout path supports incremental delivery: spawnd's lifecycle worker pumps a bounded, nonblocking pipe relay while the child is running, and the gateway consumes that stream with a line reader. The relay transfers bytes, not JSON records; it does not wait for child exit. Partial answer events use the gateway's normal answer-stream filtering and viewer/settings checks. Enabling partial events in the root policy does not grant a viewer access to them or request thinking summaries.
+
+The signed Claude runtime's `fixed_args` must match `gateway_plan::claude_arguments(model)` exactly, including order and the empty string after `--tools`:
+
+```json
+[
+  "-p", "--input-format", "text", "--output-format", "stream-json",
+  "--include-partial-messages", "--verbose",
+  "--system-prompt-file", "/proc/self/fd/5",
+  "--tools", "", "--allowedTools", "mcp__duduclaw__*",
+  "--max-turns", "50",
+  "--strict-mcp-config", "--mcp-config", "/config/mcp.json"
+]
+```
+
+For a pinned model, insert `"--model", "<approved-model>"` immediately before `--strict-mcp-config`, replacing the placeholder with the actual model. An old policy without the partial-message flag, reordered or extra arguments, or a different output format is refused before spawning. There is no unsigned argument injection or fallback to the old fixed protocol. A pinned Claude CLI must support the flag; an unsupported version requires a reviewed runtime update.
+
+**Release preparation is manual.** This repository does not generate the production root policy. The release operator must update every applicable Claude runtime record in the reviewed external `runtime-isolation-policy-v1` artifact and obtain fresh real-runtime MCP acceptance evidence for the changed launch policy. `mcp_acceptance.launch_policy_digest` binds the runtime record, including `fixed_args`, and its native profile; old acceptance cannot be reused or replaced by a fabricated success receipt.
+
+Package that artifact with the new gateway/spawnd generation using `scripts/package-linux-release.py`'s `--runtime-artifacts-dir` and the signed release manifest's `runtime_entry` target with `registry_id: "isolation-policy-v1"` and mode `0444` (decimal `292`). The packaging path validates and copies the supplied policy; it does not insert the flag. The manifest must bind the updated artifact's hash and size. Bootstrap staging and the managed updater both install the manifest's artifacts into the new generation, including this policy. Spawnd reads the policy from the committed generation and verifies its hash, size and mode; replacing only the executable cannot update the policy.
+
+**Host operator action:** obtain a complete signed generation containing the updated policy and acceptance evidence. On an already updater-managed isolation installation, request it with `sudo duduclaw service upgrade --protected-linux --version 1.88.0`, then verify activation and composite readiness before allowing employee runs. Do not edit the installed policy or bypass a refusal. If the release lacks the policy or the host lacks the activation integration, the upgrade is incomplete; keep employee execution stopped until the complete signed installation is available. The current single-binary install/upgrade path does not install this policy or spawnd, so rerunning that installer does not enable employee-isolation streaming.
+
+The incremental transport and upgrade paths above were checked in source. End-to-end Linux streaming with the signed release, its pinned Claude CLI and the refreshed policy still requires live acceptance; this change does not establish complete isolation installation readiness.
+
 ## Migrate from v1.79.3
 
 Do not replace the old binary in place or copy its databases into the new home. The old environment shares a UID with employees, so its authority data must be treated as untrusted. The installer now routes the v1.79.3-to-v1.80 boundary, including an unknown installed floor on a host that is not provably new (see the single-binary section above), into G's migration flow using the fixed root-owned plan `/var/lib/duduclaw-migrate/plan.json`. Missing or invalid plans refuse before stopping the old service; there is no legacy in-place fallback.

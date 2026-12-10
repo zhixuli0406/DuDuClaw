@@ -184,7 +184,7 @@ pub(crate) async fn execute_registered_cli(id: &str, prompt: &str, context: &cra
     let deadline = Duration::from_secs(crate::runtime_config::call_timeout_secs(Some(agent_dir)));
     let out = collect_plan(authorization, plan, class, runtime, bytes, deadline).await?;
     let stdout = std::str::from_utf8(&out).map_err(|_| refusal())?;
-    let content = crate::runtime::generic_cli::parse_output(stdout, format).ok_or_else(refusal)?;
+    let content = crate::runtime::generic_cli::parse_output_with_runtime(stdout, format, id).ok_or_else(refusal)?;
     Ok(crate::runtime::RuntimeResponse { partial_timeout_secs: None,
         input_tokens: crate::prompt_compression::estimate_tokens(&crate::runtime::generic_cli::build_prompt(context, prompt, id)),
         output_tokens: crate::prompt_compression::estimate_tokens(&content), content,

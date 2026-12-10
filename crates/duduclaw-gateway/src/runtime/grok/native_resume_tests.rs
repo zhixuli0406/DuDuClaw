@@ -60,8 +60,8 @@ if mode == 'after-output':
 print('answer', flush=True)
 "#;
 
-struct Fixture {
-    home: crate::fs_safe::GatewayTestHome,
+pub(super) struct Fixture {
+    pub(super) home: crate::fs_safe::GatewayTestHome,
     sessions: crate::session::SessionManager,
     context: RuntimeContext,
     runtime: GrokRuntime,
@@ -69,7 +69,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let home = crate::fs_safe::gateway_private_test_home();
         duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
         std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
@@ -112,7 +112,7 @@ impl Fixture {
             }, &self.sessions, &crate::channel_reply::history::ThreadMerge::default()).await);
     }
 
-    async fn run(&self, message: &str) -> Result<RuntimeResponse, String> {
+    pub(super) async fn run(&self, message: &str) -> Result<RuntimeResponse, String> {
         AUTH_HOME.scope(self.home.path().join("auth"), self.runtime.execute(message, &self.context)).await
     }
 
@@ -132,8 +132,15 @@ impl Fixture {
             .load("grok", "worker", SESSION, &self.generation).unwrap().unwrap()
     }
 
-    fn read(&self, call: usize, name: &str) -> String {
+    pub(super) fn read(&self, call: usize, name: &str) -> String {
         std::fs::read_to_string(self.home.path().join(format!("call-{call}/{name}"))).unwrap()
+    }
+
+    // Reuse the production-shaped isolated runtime fixture, retaining its
+    // session/argv recording. No actual Grok binary or prompt is invoked.
+    pub(super) fn output_script(&self, script: &str) {
+        let fake = FAKE.replace("print('answer', flush=True)", script);
+        std::fs::write(&self.runtime.grok_path, fake).unwrap();
     }
 
     fn mode(&self, mode: &str) { std::fs::write(self.home.path().join("mode"), format!("{mode}\n")).unwrap(); }
@@ -141,6 +148,32 @@ impl Fixture {
     fn assert_clean(&self) {
         assert_eq!(std::fs::read_dir(crate::runtime::codex::owned_home::run_parent(self.home.path())).unwrap().count(), 0);
     }
+}
+
+#[tokio::test]
+async fn grok_streaming_preserves_native_resume_session() {
+    use crate::thinking::answer_stream::tests::{home, rig};
+    let mut fixture = Fixture::new().await;
+    fixture.output_script(r#"
+import json
+assert args[args.index('--output-format') + 1] == 'streaming-json'
+print(json.dumps({'type':'text','data':'answer'}), flush=True)
+print(json.dumps({'type':'end','sessionId':id,'stopReason':'end_turn'}), flush=True)
+"#);
+    let dir = home();
+    let (sink, _) = rig(dir.path());
+    crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), fixture.first()).await;
+    fixture.prepare("new turn").await;
+    let (sink, _) = rig(dir.path());
+    let response = crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), fixture.run("new turn"))
+        .await.unwrap();
+    assert_eq!(response.content, "answer");
+    assert_eq!(fixture.context.native.as_ref().unwrap().decision(), ResumeDecision::Resumed);
+    assert!(fixture.read(2, "args").lines().any(|arg| arg == "-r"));
+    assert_eq!(fixture.read(2, "id"), fixture.read(1, "id"));
+    assert_eq!(fixture.opened().row.native_id, fixture.read(2, "id"));
+    assert_eq!(fixture.read(2, "restored"), "private native history\n");
+    fixture.assert_clean();
 }
 
 #[tokio::test]
