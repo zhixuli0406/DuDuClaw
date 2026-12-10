@@ -231,6 +231,28 @@ fn classify(status: std::process::ExitStatus, stderr: &[u8]) -> ExtractError {
     crashed()
 }
 
+/// Test builds can force the fail-closed sandbox refusal without removing
+/// `/usr/bin/sandbox-exec`. Production builds do not compile this switch.
+#[cfg(test)]
+thread_local! {
+    static FORCE_SANDBOX_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Force [`run`] to treat confinement as unavailable. The flag is thread-local;
+/// pair it with a `Drop` guard so a panic cannot leak into the next test.
+/// Only present in test builds. Allowed unused on Windows, where the unix
+/// tests that call it are not compiled.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn force_sandbox_unavailable_for_test(force: bool) {
+    FORCE_SANDBOX_UNAVAILABLE.with(|flag| flag.set(force));
+}
+
+#[cfg(test)]
+fn sandbox_unavailable_forced() -> bool {
+    FORCE_SANDBOX_UNAVAILABLE.with(|flag| flag.get())
+}
+
 /// Extract `input` of `format` in a child process.
 pub async fn run(
     cmd: &ExtractorCmd,
@@ -259,6 +281,10 @@ pub async fn run(
     // on macOS replaces the process image.
     apply_rlimits(&mut std_cmd, limits);
     let sandboxed = confine(&mut std_cmd, &cmd.program, input);
+    // Test-only: pretend the platform could not confine, then take the same
+    // refusal as a real `Confinement::Refused`. Never compiled into release.
+    #[cfg(test)]
+    let sandboxed = sandboxed && !sandbox_unavailable_forced();
     if !sandboxed && !limits.allow_unsandboxed {
         return Err(ExtractError::new(
             "sandbox_unavailable",
@@ -491,5 +517,32 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(e.code, "too_many_chars");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn forced_sandbox_unavailable_does_not_spawn() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                force_sandbox_unavailable_for_test(false);
+            }
+        }
+        force_sandbox_unavailable_for_test(true);
+        let _reset = Reset;
+        let limits = SpawnLimits {
+            timeout: Duration::from_secs(5),
+            memory_mb: 64,
+            max_chars: 100,
+            allow_unsandboxed: false,
+        };
+        let err = run(
+            &sh("echo should-not-run"),
+            Format::Txt,
+            Path::new("/dev/null"),
+            limits,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "sandbox_unavailable");
     }
 }

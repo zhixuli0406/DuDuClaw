@@ -189,4 +189,4 @@ Ordinary consent no longer asks Google to merge previously granted permissions a
 
 ## Reading PDF and Office files from Drive
 
-Native `drive_read` supports PDF and Office text extraction where the Linux isolated document service is available. The same Google identity, Drive permissions and employee consent still apply. See [Drive document limits](mcp-tools.md#drive-document-text). This does not add automatic attachment reads using a Google Chat sender’s connection.
+Native `drive_read` supports PDF and Office text extraction where the Linux isolated document service or the macOS isolated child is available. Windows is not supported. The macOS child does not extract .xls or .ods. The same Google identity, Drive permissions and employee consent still apply. See [Drive document limits](mcp-tools.md#drive-document-text). This does not add automatic attachment reads using a Google Chat sender’s connection.

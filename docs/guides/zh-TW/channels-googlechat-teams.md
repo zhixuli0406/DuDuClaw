@@ -247,4 +247,4 @@ Google 文件／試算表的預覽連結會作為不可信訊息文字交給 AI�
 
 ## 讀取雲端硬碟的 PDF 與 Office 文件
 
-員工已有獲授權的原生 Google 連線，且 Linux 隔離文件服務可用時，可透過 `drive_read` 擷取雲端硬碟 PDF／Office 文件文字，詳見[格式與限制](mcp-tools.md#drive-document-text)。Chat 機器人憑證本身不授予雲端硬碟讀取權限；使用發話者連線讀附件須符合上述私訊開關與本人同意條件。
+員工已有獲授權的原生 Google 連線，且 Linux 隔離文件服務或 macOS 隔離子程式可用時，可透過 `drive_read` 擷取雲端硬碟 PDF／Office 文件文字。Windows 不支援。詳見[格式與限制](mcp-tools.md#drive-document-text)。Chat 機器人憑證本身不授予雲端硬碟讀取權限；使用發話者連線讀附件須符合上述私訊開關與本人同意條件。
