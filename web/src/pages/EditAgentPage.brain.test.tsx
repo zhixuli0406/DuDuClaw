@@ -144,7 +144,7 @@ for (const kind of ['avatar', 'self-created']) {
     const picker = await screen.findByRole('combobox', { name: en['agents.edit.preferredModel'] });
     await waitFor(() => expect(picker).toBeEnabled());
     await userEvent.selectOptions(picker, 'gpt-next');
-    await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { preferred: 'gpt-next' } }), { timeout: 3000 });
+    await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { preferred: 'gpt-next' }), { timeout: 3000 });
   });
 }
 it('keeps company employee models read-only for a member operator', async () => {

@@ -89,10 +89,15 @@ describe('ModelSelect account filter', () => {
     expect(screen.getByRole('option', { name: 'Unavailable' })).toBeInTheDocument();
     read.mockRestore(); write.mockRestore();
   });
-  it('shows the empty account message without clearing the current value', () => {
-    renderWithProviders(<ModelSelect value="gpt-no-account" onChange={vi.fn()} models={[models[1]]} />);
-    expect(screen.getByText(en['model.select.noAccountsMember'])).toBeInTheDocument();
+  it.each(['admin', 'employee'] as const)('shows the empty account message without clearing the current value for %s', async role => {
+    useAuthStore.setState({ user: { id: 'viewer', role } } as never);
+    mockWsClient.call.mockResolvedValue({ levels: [{ id: 'basic', label: 'Basic' }], effective_cap: null });
+    const onChange = vi.fn();
+    renderWithProviders(<ModelSelect value="gpt-no-account" onChange={onChange} models={[models[1]]} />);
+    await waitFor(() => expect(screen.getByRole('combobox')).toBeEnabled());
+    expect(screen.getByText(en[role === 'admin' ? 'model.select.noAccounts' : 'model.select.noAccountsMember'])).toBeInTheDocument();
     expect(screen.getByRole('combobox')).toHaveValue('gpt-no-account');
+    expect(onChange).not.toHaveBeenCalled();
   });
 });
 

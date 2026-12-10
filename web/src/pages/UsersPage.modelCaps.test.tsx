@@ -29,6 +29,7 @@ beforeEach(() => {
     }
     if (method === 'templates.self_create.get') return { settings: { valid: false, enabled: false }, usage: [] };
     if (method === 'users.list') return { users: [member] };
+    if (method === 'mfa.overview') return { enforced: false, policy: { degraded: false }, users: [] };
     if (method === 'departments.list') return { departments: [{ name: 'Sales', agent_count: 0, members: [], wiki_pages: 0, skills: 0 }] };
     return { users: [], departments: [], agents: [], identities: [], conflicts: [], statuses: {} };
   });
@@ -50,9 +51,11 @@ it('DepartmentsPage saves and clears a department cap, and explains why deletion
   await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Save' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   expect(mockWsClient.call).toHaveBeenCalledWith('model_tiers.caps.set', { scope: 'department', subject: 'Sales', level_id: 'basic' });
+  await screen.findByRole('button', { name: 'Adjust model cap for Sales' });
   await userEvent.click(screen.getByRole('button', { name: 'More' }));
-  expect(screen.getByRole('menuitem', { name: /Delete|Remove/ })).toHaveAttribute('aria-disabled', 'true');
-  expect(screen.getByRole('menuitem', { name: /Delete|Remove/ })).toHaveAttribute('title', expect.stringContaining('Unlimited'));
+  const remove = await screen.findByRole('menuitem', { name: 'Remove department' });
+  expect(remove).toHaveAttribute('aria-disabled', 'true');
+  expect(remove).toHaveAttribute('title', expect.stringContaining('Unlimited'));
   await userEvent.keyboard('{Escape}');
   await userEvent.click(screen.getByRole('button', { name: 'Adjust model cap for Sales' }));
   fireEvent.change(screen.getByRole('combobox'), { target: { value: '' } });
