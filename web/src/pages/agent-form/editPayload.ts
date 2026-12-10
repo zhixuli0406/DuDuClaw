@@ -193,7 +193,6 @@ export const ADMIN_ONLY_FORM_PATHS_FALLBACK: ReadonlyArray<string> = [
   'v.public_trigger',
   'odoo.',
   'runtime.provider',
-  'runtime.native_resume',
   'runtime.fallback',
   'runtime.fallbacks',
   'runtime.native_resume',

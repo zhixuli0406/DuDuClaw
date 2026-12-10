@@ -87,6 +87,9 @@ async fn persistent_http_transport_rechecks_registry_before_each_send() {
     }
     authority::complete_migration(home.path()).unwrap();
     authority::require_migration_ready(home.path()).unwrap();
+    // Verify the seed admits transport before installing the HTTP fence.
+    drop(CompanyTools::load(home.path()).unwrap()
+        .lease_for_source("fixture", "alice", &fp).unwrap());
     let headers = vec![("X-Key".into(), "fixture-secret".into()),
         ("Authorization".into(), "Bearer fixture-bearer".into())];
     let client = McpClient::connect_http(&server.url, &headers, Duration::from_secs(5)).await.unwrap();
@@ -104,7 +107,9 @@ async fn persistent_http_transport_rechecks_registry_before_each_send() {
     }
     store::write(home.path(), |writer| writer.unassign("fixture", "alice")).unwrap();
     let before = server.seen.lock().unwrap().len();
-    assert!(registry.call("echo", json!({})).await.unwrap().is_error);
+    // Transport admission returns an error before an upstream ToolOutcome exists.
+    let error = registry.call("echo", json!({})).await.unwrap_err();
+    assert!(error.contains("MCP registration no longer permits transport"));
     let mut slot = registry.clients[0].lock().await;
     let RegistryClient::Persistent(client) = &mut *slot else { panic!("persistent fixture") };
     assert!(client.list_tools().await.is_err());
