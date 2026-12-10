@@ -253,6 +253,27 @@ pub(crate) fn answer_blocks(events: &[crate::channel_reply::ProgressEvent]) -> V
     }).collect()
 }
 
+#[test]
+fn protected_answer_stream_requires_confirmed_signed_partial_flag() {
+    let cases = [
+        (true, false, None, true),
+        (true, false, Some(false), true),
+        (true, false, Some(true), true),
+        (false, false, None, false),
+        (false, true, Some(true), false),
+        (true, true, Some(true), true),
+        (true, true, Some(false), false),
+        (true, true, None, false),
+    ];
+    for (wants, isolation, signed, expected) in cases {
+        assert_eq!(
+            answer_stream_enabled(isolation, signed, wants),
+            expected,
+            "wants={wants} isolation={isolation} signed={signed:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn text_delta_routed_when_answer_stream() {
     let home = tempfile::tempdir().unwrap();

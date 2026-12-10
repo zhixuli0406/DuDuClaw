@@ -1,7 +1,7 @@
 //! Gateway-side main-run plans from the fresh root publication. This is not D's
 //! ExecutionPlanFactory (which authorizes MCP-triggered helper operations).
 use duduclaw_isolation::{bounded::Text, execution::*, ids::{EmployeeId, RunId, Sha256Digest}};
-use crate::policy::RootPolicy;
+use crate::policy::{PublishedRuntime, RootPolicy};
 
 /// Immutable generation pin from composite boot readiness. Every invocation
 /// rereads root policy; a cached entitlement can never authorize a later run.
@@ -30,6 +30,17 @@ impl InstalledMainPlanFactory {
         if publication.generation != self.generation { return Err(BackendError::Denied); }
         let policy = publication.policy().map_err(|_| BackendError::Denied)?;
         other_runtime_plan(&policy, employee, class, runtime, request)
+    }
+
+    /// The active signed Claude argv, reread the same way `claude` authorizes a run.
+    /// `None` (unreadable publication, generation mismatch, no Claude MCP runtime,
+    /// or disagreeing runtimes) must keep answer streaming off.
+    #[cfg(target_os = "linux")]
+    pub fn active_claude_partial_messages(&self) -> Option<bool> {
+        let publication = crate::installed::GatewayPublication::read(self.gateway_gid).ok()?;
+        if publication.generation != self.generation { return None; }
+        let runtimes: Vec<_> = publication.runtimes.iter().map(|record| record.to_runtime()).collect();
+        published_claude_partial_messages(&runtimes)
     }
 }
 
@@ -79,6 +90,33 @@ pub fn claude_arguments(model: &str) -> Result<Vec<String>, BackendError> {
     if !model.is_empty() { args.extend(["--model".into(), model.into()]); }
     args.extend(["--strict-mcp-config".into(), "--mcp-config".into(), "/config/mcp.json".into()]);
     Ok(args)
+}
+
+/// Exact argv token. A longer lookalike such as `--include-partial-messages-extra` does not match.
+pub(crate) fn claude_argv_includes_partial_messages<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+    args.into_iter().any(|arg| arg == "--include-partial-messages")
+}
+
+/// `Some(true)` only when every Claude MCP runtime carries the exact flag.
+/// `Some(false)` when those runtimes exist and none of them carry it.
+/// `None` when there is no Claude MCP runtime, or they disagree.
+pub(crate) fn published_claude_partial_messages(runtimes: &[PublishedRuntime]) -> Option<bool> {
+    let mut present = 0usize;
+    let mut absent = 0usize;
+    for runtime in runtimes {
+        if runtime.runtime != RuntimeKind::Claude || !runtime.mcp { continue; }
+        if claude_argv_includes_partial_messages(runtime.fixed_args.iter().map(|arg| arg.as_str())) {
+            present += 1;
+        } else {
+            absent += 1;
+        }
+    }
+    match (present, absent) {
+        (0, 0) => None,
+        (_, 0) => Some(true),
+        (0, _) => Some(false),
+        _ => None,
+    }
 }
 
 fn claude_plan(policy: &RootPolicy, employee: EmployeeId, class: ExecutionClass,
@@ -150,6 +188,36 @@ mod tests {
         RootPolicy::from_verified_publication(vec![runtime], vec![EmployeeEntitlement {
             employee, profiles: vec![profile] }]).unwrap()
     }
+    #[test]
+    fn published_claude_partial_flag_is_exact_and_unanimous() {
+        let (_employee, runtime) = fixture();
+        assert!(claude_argv_includes_partial_messages(runtime.fixed_args.iter().map(|arg| arg.as_str())));
+        assert!(!claude_argv_includes_partial_messages(["--include-partial-messages-extra"]));
+        assert!(!claude_argv_includes_partial_messages(["--include-partial-messages=true", "prefix--include-partial-messages"]));
+        assert_eq!(published_claude_partial_messages(&[runtime.clone()]), Some(true));
+
+        let mut removed = runtime.clone();
+        let partial = removed.fixed_args.iter().position(|arg| arg.as_str() == "--include-partial-messages").unwrap();
+        removed.fixed_args.remove(partial);
+        removed.fixed_args.push(Text::new("--include-partial-messages-extra".into()).unwrap());
+        assert_eq!(published_claude_partial_messages(&[removed.clone()]), Some(false));
+
+        let mut other = runtime.clone();
+        other.runtime = RuntimeKind::Grok;
+        other.mcp = true;
+        other.fixed_args.clear();
+        assert_eq!(published_claude_partial_messages(&[other, runtime.clone()]), Some(true));
+
+        let mut bare = runtime.clone();
+        bare.mcp = false;
+        bare.fixed_args.clear();
+        assert_eq!(published_claude_partial_messages(&[bare]), None);
+
+        let mut dissent = removed;
+        dissent.profile = ProfileId(Sha256Digest([9; 32]));
+        assert_eq!(published_claude_partial_messages(&[runtime, dissent]), None);
+    }
+
     #[test]
     fn claude_arguments_include_partial_flag() {
         for model in ["", "model"] {

@@ -1115,6 +1115,49 @@ async fn account_budget_clear_is_admin_only_and_uses_config_commit() {
 }
 
 #[tokio::test]
+async fn account_cli_use_changes_are_audited_without_secrets() {
+    let home = tempfile::tempdir().unwrap();
+    let db = UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("cli-use-admin@test.invalid", "Admin", "isolated-test-password", UserRole::Admin).unwrap();
+    let admin = UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other, member_key_id: None, credential_epoch: 0,
+        user_id: user.id.clone(), email: user.email, role: UserRole::Admin,
+        agent_access: Default::default(), must_change_password: false, team_access: Default::default(), acl_generation: 0,
+    };
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let secret = "sk-cli-use-fixture-secret";
+    assert!(matches!(handler.handle("accounts.add", json!({"id":"plain", "provider":"openai", "key":secret, "probe_models":false}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    assert!(db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap().is_empty());
+    assert!(matches!(handler.handle_accounts_add(json!({"id":"unguarded", "provider":"openai", "key":secret, "probe_models":false, "cli_use":true})).await,
+        WsFrame::Response { ok: true, .. }));
+    assert!(db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap().is_empty());
+    assert!(matches!(handler.handle("accounts.add", json!({"id":"cli", "provider":"openai", "key":secret, "probe_models":false, "cli_use":true}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    let rows = db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user_id.as_deref(), Some(admin.user_id.as_str()));
+    assert_eq!(rows[0].target.as_deref(), Some("cli"));
+    let detail: serde_json::Value = serde_json::from_str(rows[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail, json!({"account_id":"cli", "old":false, "new":true}));
+    assert!(!rows[0].detail.as_deref().unwrap_or("").contains(secret));
+    assert!(matches!(handler.handle("accounts.update", json!({"account_id":"cli", "cli_use":true}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    assert_eq!(db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap().len(), 1);
+    assert!(matches!(handler.handle("accounts.update", json!({"account_id":"cli", "cli_use":false}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    let rows = db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    let details: Vec<serde_json::Value> = rows.iter().map(|row| {
+        let detail = row.detail.as_deref().unwrap();
+        assert!(!detail.contains(secret));
+        serde_json::from_str(detail).unwrap()
+    }).collect();
+    assert!(details.contains(&json!({"account_id":"cli", "old":false, "new":true})));
+    assert!(details.contains(&json!({"account_id":"cli", "old":true, "new":false})));
+}
+
+#[tokio::test]
 async fn compat_without_key_is_refused_even_with_private_network_consent() {
     let home = tempfile::tempdir().unwrap();
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
