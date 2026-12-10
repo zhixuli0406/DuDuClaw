@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use duduclaw_gateway::mcp_events::{poll, receiver, service, signature, store as ev_store};
 use duduclaw_gateway::remote_mcp::{connect, store};
 
+#[path = "support/company_remote_fixture.rs"]
+mod company_remote_fixture;
+
 #[derive(Default)]
 struct Fake {
     /// (name, url, secret) of the latest events/subscribe per name.
@@ -135,6 +138,7 @@ async fn subscribe_verify_deliver_rotate_unsubscribe() {
     .await
     .expect("connect");
     assert!(matches!(out, connect::ConnectOutcome::Connected));
+    company_remote_fixture::register_remote_rows(home);
 
     // Subscribe: verification challenge answered while the upstream handles
     // events/subscribe; default mode is explore.
@@ -235,6 +239,7 @@ async fn servers_without_events_are_refused_and_terminated_subscriptions_answer_
     )
     .await
     .unwrap();
+    company_remote_fixture::register_remote_rows(home);
     let err = service::subscribe(home, "a1", "plain", &["x".to_string()], ev_store::EventMode::Normal)
         .await
         .unwrap_err();
@@ -375,6 +380,7 @@ async fn setup2(delivery: Vec<&'static str>) -> (S2, tempfile::TempDir, String, 
     )
     .await
     .expect("connect");
+    company_remote_fixture::register_remote_rows(home);
     (fake, home_dir, mcp_base, gw_base)
 }
 
