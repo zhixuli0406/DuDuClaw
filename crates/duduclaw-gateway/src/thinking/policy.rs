@@ -269,20 +269,26 @@ pub fn channel_policy_for(home: &Path, show: ShowThinking) -> ThinkingPolicy {
     }
 }
 
-/// Missing keys inherit ON; missing files, invalid tables/types and missing
-/// employee identity deny. Re-read per turn; an employee can only narrow ON.
-pub(super) fn answer_stream_settings(home: &Path, agent_dir: Option<&Path>) -> bool {
-    fn enabled(path: &Path, section: &str) -> Option<bool> {
-        let table: toml::Table = std::fs::read_to_string(path).ok()?.parse().ok()?;
-        let Some(value) = table.get(section) else { return Some(true); };
-        let section = value.as_table()?;
-        match section.get("stream_reply") {
-            None => Some(true),
-            Some(value) => value.as_bool(),
-        }
+/// Missing keys inherit ON; unreadable files and invalid tables/types deny.
+fn stream_reply_setting(path: &Path, section: &str) -> Option<bool> {
+    let table: toml::Table = std::fs::read_to_string(path).ok()?.parse().ok()?;
+    let Some(value) = table.get(section) else { return Some(true); };
+    let section = value.as_table()?;
+    match section.get("stream_reply") {
+        None => Some(true),
+        Some(value) => value.as_bool(),
     }
-    enabled(&home.join("config.toml"), "webchat") == Some(true)
-        && agent_dir.is_some_and(|dir| enabled(&dir.join("agent.toml"), "model") == Some(true))
+}
+
+/// Shared by the runtime gate and the settings UI; read failures deny.
+pub(crate) fn company_answer_stream_enabled(home: &Path) -> bool {
+    stream_reply_setting(&home.join("config.toml"), "webchat") == Some(true)
+}
+
+/// Re-read per turn; an employee can only narrow the company setting.
+pub(super) fn answer_stream_settings(home: &Path, agent_dir: Option<&Path>) -> bool {
+    company_answer_stream_enabled(home)
+        && agent_dir.is_some_and(|dir| stream_reply_setting(&dir.join("agent.toml"), "model") == Some(true))
 }
 
 /// The most one employee allows to be shown, failing closed: a missing

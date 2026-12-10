@@ -1,7 +1,7 @@
 // Install the transport mock before importing the page and its API consumers.
 import { mockWsClient } from '@/test/mocks';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -101,15 +101,17 @@ it('blocks native resume for full-access employees even with the legacy sandbox 
 
 it('loads streaming opt-out and saves only the model streaming setting when following company policy', async () => {
   mockWsClient.call.mockResolvedValue({ ...detail, webchat_stream_reply: false,
+    model: { ...detail.model, stream_reply: false },
     settings: { ...detail.settings, model: { ...detail.settings.model, stream_reply: false } },
   });
   mount();
   const control = await screen.findByRole('combobox', { name: 'Stream replies' });
-  expect(control).toHaveTextContent('Off');
+  await waitFor(() => expect(control).toHaveTextContent('Off'));
   expect(screen.getByText('Reply streaming is currently turned off for the company.')).toBeInTheDocument();
   await userEvent.click(control);
-  expect(screen.getAllByRole('option')).toHaveLength(2);
-  await userEvent.click(screen.getByRole('option', { name: 'Follow company setting' }));
+  const options = within(await screen.findByRole('listbox'));
+  expect(options.getAllByRole('option')).toHaveLength(2);
+  await userEvent.click(options.getByRole('option', { name: 'Follow company setting' }));
   await waitFor(() => expect(useAgentsStore.getState().updateAgent).toHaveBeenCalledWith('brain-bot', { model: { stream_reply: true } }), { timeout: 3000 });
 });
 it('lets an employee owner turn streaming off without sending administrator settings', async () => {

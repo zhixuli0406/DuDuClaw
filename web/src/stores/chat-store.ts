@@ -900,6 +900,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
           }
 
           case 'assistant_chunk':
+            // Legacy frames have no msg_id. Once an error ends their turn,
+            // a delayed chunk must not create a new reply after the notice.
+            if (!targetTurnId && !get().isStreaming) break;
             // Streaming chunk — append beside the matching user message.
             // Sample the mouth shape off the chunk cadence (T7.1) and arm the
             // idle timer so a stream pause relaxes the mouth back to REST.
