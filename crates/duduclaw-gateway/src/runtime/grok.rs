@@ -69,8 +69,8 @@ fn sandbox_profile(
 
 /// Custom sandbox profile names written by [`GrokRuntime::ensure_sandbox_profiles`]
 /// into `<agent_dir>/.grok/sandbox.toml` and referenced by the spawn's
-/// `--sandbox` flag. Both extend a built-in profile with the duduclaw home
-/// writable (the built-ins kill the MCP sidecar's SQLite state).
+/// `--sandbox` flag. They preserve the built-in workspace/read-only grants
+/// and deny the encrypted native store, without a whole-home write grant.
 const SANDBOX_PROFILE_WW: &str = "duduclaw-ww";
 const SANDBOX_PROFILE_RO: &str = "duduclaw-ro";
 /// Spawn env turning off Grok's Claude- and Cursor-compat MCP scanning
@@ -370,7 +370,7 @@ impl AgentRuntime for GrokRuntime {
         super::isolation_gate::require_integrated(super::isolation_gate::PendingRuntime::Grok)?;
         #[cfg(target_os = "linux")]
         if duduclaw_core::execution_gate::isolation_required() {
-            // TODO(211-P6): extend the protected grok-v1 adapter protocol with
+            // The protected grok-v1 adapter still needs a separate protocol for
             // a ledgered UUID, memory disable and cleanup before reenabling.
             // It currently receives only model/prompt, so dispatching here
             // would bypass every retention control below. Never retry locally.
@@ -383,11 +383,8 @@ impl AgentRuntime for GrokRuntime {
         }
         // P5: this runtime cannot carry the read-only explore lane.
         crate::explore_lane::refuse_unsupported_runtime("grok")?;
-        // RM-103 S3 (Daybreak #2): Grok's native tools bypass the MCP gate and
-        // its `duduclaw-ro` profile keeps the whole DuDuClaw home (where the
-        // employee workspaces live) writable, so a native write restriction is
-        // enforceable only by the opt-in native OS sandbox; a native shell
-        // restriction never is. Checked before anything is written.
+        // Keep the existing conservative RM-103 gate: native tool narrowing
+        // still requires the independently enforced OS sandbox.
         let sandbox_view = super::coarse_native_caps(
             context.capabilities.as_ref(),
             "grok",
@@ -408,8 +405,10 @@ impl AgentRuntime for GrokRuntime {
             .map(Ok).unwrap_or_else(std::env::current_dir)
             .and_then(std::fs::canonicalize)
             .map_err(|e| format!("cannot resolve Grok working directory: {e}"))?;
-        // Use the same physical cwd for session naming, primary and PTY retry.
-        let work_root = Some(work_root);
+        // Reject a cwd containing the state home/run tree before granting it
+        // workspace writes. Pin its identity through the final spawn check.
+        let checked_root = super::codex::owned_home::check_work_root(&context.home_dir, &work_root)?;
+        let work_root = Some(checked_root.canonical_path().to_path_buf());
 
         // Third-party `.mcp.json` servers (2026-10-20, `third_party`): Grok
         // loads the working directory's `.mcp.json` by itself, so when it
@@ -469,19 +468,10 @@ impl AgentRuntime for GrokRuntime {
                     "無法建立受保護的 Grok MCP 設定，這次不啟動。",
                 ));
             }
-            // Custom sandbox profiles (duduclaw state dir writable) — see the
-            // --sandbox mapping below for why the built-ins are unusable.
-            if let Err(e) = Self::ensure_sandbox_profiles(dir, &context.home_dir).await {
-                warn!(
-                    runtime = "grok",
-                    agent = %context.agent_id,
-                    error = %e,
-                    "failed to write grok sandbox profiles — sandboxed spawns may lose MCP tools"
-                );
-            }
+            // A failed profile write must never leave an old broad grant active.
+            Self::ensure_sandbox_profiles(dir, &context.home_dir).await?;
         }
 
-        let payload = checked_payload(context, prompt)?;
 
         // Build the argument vector ONCE so the tokio spawn and the PTY retry run
         // a byte-identical command.
@@ -491,8 +481,6 @@ impl AgentRuntime for GrokRuntime {
         // flags below keep the config as written.
         let sandbox_caps = sandbox_view.as_ref().or(caps);
         let mut args = egress_args;
-        let session_id = uuid::Uuid::new_v4().to_string();
-        args.extend(session_files::privacy_args(&session_id)?);
 
         // Model — verified `-m, --model <MODEL>`.
         if !context.model.is_empty() {
@@ -540,13 +528,8 @@ impl AgentRuntime for GrokRuntime {
         // codex runtime-parity model: the capability-derived OS sandbox
         // profile is the hard wall, approvals are off for the unattended run.
         //
-        // CRITICAL: the BUILT-IN `workspace`/`read-only` profiles also wrap
-        // the MCP children grok spawns, and they deny writes to `~/.duduclaw`
-        // — live-verified to kill the duduclaw mcp-server at boot ("Failed to
-        // open memory DB") and hang the session. The custom profiles written
-        // by `ensure_sandbox_profiles` extend the built-ins with the duduclaw
-        // state dir writable (its own MCP scope gates + [capabilities] policy
-        // remain the access control there). Live-verified working end-to-end.
+        // Tool profiles grant only their built-in workspace/temp paths. MCP
+        // sidecars receive no blanket write access to the DuDuClaw home.
         if let Some(profile) = sandbox_profile(sandbox_caps) {
             args.push("--sandbox".to_string());
             args.push(profile.to_string());
@@ -554,25 +537,23 @@ impl AgentRuntime for GrokRuntime {
         args.push("--permission-mode".to_string());
         args.push("bypassPermissions".to_string());
 
-        // Prompt LAST as the value of `-p, --single` (verified value-consuming).
-        args.push("-p".to_string());
-        args.push(payload.clone());
-
         // Environment integrity (headless-empty-output root cause): stamp the
-        // user's REAL home so grok finds `~/.grok` credentials even under
-        // launchd/Docker where the parent env's HOME is wrong/unset. Also forward
-        // an absolute `GROK_HOME` when the operator set it. Built once and reused by
-        // the PTY retry so both spawns look at the same credential root.
+        // user's real home for host discovery, then copy credentials into the
+        // fresh private GROK_HOME used by both primary and PTY attempts.
         let user_home = resolve_user_home(&context.home_dir, std::env::var("HOME").ok().as_deref());
+        #[cfg(all(test, unix))]
+        let user_home = native_resume_tests::AUTH_HOME.try_with(Clone::clone).unwrap_or(user_home);
         let grok_home_override = std::env::var("GROK_HOME").ok();
+        #[cfg(all(test, unix))]
+        let grok_home_override = native_resume_tests::AUTH_HOME.try_with(|path| path.to_str().map(str::to_owned))
+            .unwrap_or(grok_home_override);
         third_party::refuse_global_sources(&user_home, grok_home_override.as_deref())?;
         let mut home_env = build_home_env(&user_home, grok_home_override.as_deref());
         let cwd = work_root.as_deref().expect("physical cwd resolved above");
-        let grok_home = session_files::grok_home(&user_home, grok_home_override.as_deref(), cwd);
-        // An explicit absolute root prevents blank/relative ambient overrides
-        // from sending Grok and the ledger cleanup to different directories.
+        let host_grok_home = session_files::grok_home(&user_home, grok_home_override.as_deref(), cwd);
+        // Only the per-call private GROK_HOME will reach the child.
         home_env.retain(|(key, _)| key != "GROK_HOME");
-        home_env.push(("GROK_HOME".into(), grok_home.to_str().ok_or("Grok home is not UTF-8")?.into()));
+
         // Folder-trust gate (2026-07-28, verified `grok inspect`: "Project
         // trusted: no"): the per-agent `.grok/config.toml` this runtime writes
         // only ACTIVATES once the folder is trusted — untrusted, the duduclaw
@@ -647,17 +628,70 @@ impl AgentRuntime for GrokRuntime {
                         "無法建立工作目錄的受保護 Grok MCP 設定，這次不啟動。",
                     ));
                 }
-                if let Err(e) = Self::ensure_sandbox_profiles(root, &context.home_dir).await {
-                    warn!(
-                        runtime = "grok",
-                        agent = %context.agent_id,
-                        error = %e,
-                        "failed to write grok sandbox profiles in the overridden work root"
-                    );
-                }
+                Self::ensure_sandbox_profiles(root, &context.home_dir).await?;
             }
         }
+        let timeout_secs = crate::runtime_config::call_timeout_secs(context.agent_dir.as_deref());
+        #[cfg(all(test, unix))]
+        let timeout_secs = native_resume_tests::TIMEOUT_SECS.try_with(|secs| *secs).unwrap_or(timeout_secs);
+        // Continue ledger-scoped cleanup of pre-private-home P5 calls as well.
+        session_files::sweep(&context.home_dir, &host_grok_home)?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let base_args = args;
+        // One missing-session/restore retry, always with a fresh private home.
+        for attempt in 0..2 {
+        let call_dir = super::codex::owned_home::OwnedCallDir::create(
+            &context.home_dir, super::codex::owned_home::GROK_PREFIX)?;
+        let (grok_home, account) = native_resume::prepare_home(call_dir.path(), &host_grok_home, &api_key)?;
+        // The user-level profile has priority over project profiles. Pin our
+        // exact generated definitions in this private home, never import host ones.
+        let profile = Self::sandbox_profiles(&context.home_dir)?;
+        let private_home = crate::fs_safe::SafeDir::open_nofollow(&grok_home, false).map_err(|e| e.to_string())?;
+        if !private_home.create_file_new("sandbox.toml", profile.as_bytes()).map_err(|e| e.to_string())? {
+            return Err("Grok private sandbox profile already exists".into());
+        }
+        let mut call_env = home_env.clone();
+        call_env.push(("GROK_HOME".into(), grok_home.to_str().ok_or("Grok home is not UTF-8")?.into()));
+        let evidence_cmd = self.prepare_command(&base_args, &call_env, &api_key, context, Some(cwd), third_party_env.as_ref());
+        let finalized = if let Some(native) = &context.native {
+            let execution = native_resume::execution(&evidence_cmd, &self.grok_path, context, cwd,
+                &grok_home, account, sandbox_profile(sandbox_caps), third_party_env.as_ref()).await;
+            let mut native = native.clone();
+            if attempt != 0 { native.retry_after_failure = true; }
+            native.finalize(context, &execution).ok().filter(|(turn, _)|
+                turn.sandboxed && !turn.protected && !turn.explore && !turn.team_role && !turn.failover
+                    && !turn.cli_version.is_empty() && !turn.model.is_empty() && turn.base_digest.len() == 32)
+        } else { None };
+        let session_id = finalized.as_ref().and_then(|(_, archive)| archive.as_ref())
+            .map(|archive| archive.row.native_id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let session = session_files::SessionGuard::begin(&context.home_dir, &grok_home, cwd, &session_id)?;
+        let session_path = session.path();
+        let mut native_call = None;
+        let mut resumed = None;
+        if let Some((turn, archive)) = finalized {
+            if let Some(archive) = archive {
+                session.create_directory()?;
+                if archive.restore(&session_path).is_err() {
+                    turn.set_decision(Err(crate::native_sessions::MismatchReason::SealInvalid));
+                    session.finish();
+                    continue;
+                }
+                resumed = turn.resume_input(context);
+                if resumed.is_none() { return Err("Grok resume input authorization unavailable".into()); }
+            }
+            native_call = Some(native_resume::Call::new(turn, &session_path, session_id.clone())?);
+        }
+        let payload = match &resumed {
+            Some((ctx, current)) => checked_payload(ctx, current)?,
+            None => checked_payload(context, prompt)?,
+        };
+        let mut args = base_args.clone();
+        let mut privacy = session_files::privacy_args(&session_id)?;
+        if resumed.is_some() { privacy[0] = "-r".into(); }
+        args.extend(privacy);
+        args.extend(["-p".to_owned(), payload.clone()]);
+        let home_env = &call_env;
+        let mut missing = false;
         // Every result path finishes cleanup. Cancellation uses the guard's
         // Drop path and keeps a ledger row for a later sweep.
         let result = async {
@@ -676,8 +710,7 @@ impl AgentRuntime for GrokRuntime {
         super::apply_native_sandbox(&mut cmd, sandbox_caps, work_root.as_deref(), "grok")?;
         duduclaw_core::ns_guard::guard_command(&mut cmd);
 
-        let timeout_secs = crate::runtime_config::call_timeout_secs(context.agent_dir.as_deref());
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        checked_root.reverify()?;
         let output = duduclaw_core::execution_gate::with_runtime(
             duduclaw_core::execution_gate::RuntimeKind::Grok,
             crate::process_group::output_for_model_bound(
@@ -688,6 +721,10 @@ impl AgentRuntime for GrokRuntime {
         })?;
 
         drop(_run_identity);
+        if resumed.is_some() && attempt == 0 && native_resume::missing_session(&output, &session_id) {
+            missing = true;
+            return Err("Grok native session missing before output".into());
+        }
         if !output.status.success() {
             let code = output.status.code().unwrap_or(-1);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -737,7 +774,7 @@ impl AgentRuntime for GrokRuntime {
             // required — we can't replicate that confinement wrap on the oneshot
             // path, so retrying unconfined would break the fail-closed contract.
             let retry_disabled =
-                crate::pty_runtime::is_pty_retry_disabled() || native_sandbox_active;
+                crate::pty_runtime::is_pty_retry_disabled() || native_sandbox_active || resumed.is_some();
             if should_pty_retry_empty(true, true, is_auth, retry_disabled) {
                 session.prepare_retry()?;
                 match self
@@ -821,8 +858,16 @@ impl AgentRuntime for GrokRuntime {
             runtime_name: "grok".to_string(),
         })
         }.await;
+        if let Some(call) = &mut native_call {
+            if missing { call.discard(); }
+            else if let Ok(response) = &result { call.complete(response); }
+        }
+        drop(native_call); // Seal before SessionGuard removes plaintext.
         session.finish();
-        result
+        if missing { continue; }
+        return result;
+        }
+        Err("Grok native session could not be restored".into())
         }).await
     }
 
@@ -862,6 +907,10 @@ impl GrokRuntime {
         third_party_env: Option<&(String, String)>,
     ) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.grok_path);
+        // Do not let ambient GROK_CONFIG/auth-provider hooks override the
+        // private home's artifacts or escape the continuation fingerprint.
+        cmd.env_clear();
+        cmd.envs(duduclaw_core::spawn_env::agent_cli_spawn_env_pairs_for(context.capabilities.as_ref()));
         crate::runtime_dispatch::apply_claude_fallback_spawn_env(&mut cmd, context.capabilities.as_ref());
         cmd.args(args);
         // This token belongs to the Claude host session and must not reach Grok.
@@ -1254,18 +1303,41 @@ impl GrokRuntime {
         Some(toml::Value::Table(table))
     }
 
-    /// Ensure `<agent_dir>/.grok/sandbox.toml` defines the two custom sandbox
-    /// profiles the spawn's `--sandbox` mapping references. Both extend a
-    /// built-in profile and additionally grant `read_write` on the duduclaw
-    /// home so the MCP sidecar's SQLite/JSONL state stays writable (the
-    /// built-in profiles kill it — live-verified "Failed to open memory DB").
-    /// Merge-preserving and idempotent, same contract as `write_mcp_config`.
+    /// Exact gateway-owned profiles, also installed in the private GROK_HOME
+    /// so a user-level profile cannot override these restrictions.
+    fn sandbox_profiles(home_dir: &Path) -> Result<String, String> {
+        let home = duduclaw_core::path_compare::canonicalize_allow_missing(home_dir)
+            .map_err(|e| e.to_string())?;
+        let denied = home.join("run/native");
+        let denied = denied.to_str().ok_or("Grok sandbox path is not UTF-8")?;
+        // Grok treats these characters as globs, even in an absolute path.
+        if denied.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+            return Err("Grok sandbox path cannot be represented literally".into());
+        }
+        let mut profiles = toml::map::Map::new();
+        for (name, base) in [(SANDBOX_PROFILE_WW, "workspace"), (SANDBOX_PROFILE_RO, "read-only")] {
+            let mut profile = toml::map::Map::new();
+            profile.insert("extends".into(), toml::Value::String(base.into()));
+            profile.insert("read_write".into(), toml::Value::Array(vec![]));
+            profile.insert("deny".into(), toml::Value::Array(vec![toml::Value::String(denied.into())]));
+            profiles.insert(name.into(), toml::Value::Table(profile));
+        }
+        let mut root = toml::map::Map::new();
+        root.insert("profiles".into(), toml::Value::Table(profiles));
+        toml::to_string_pretty(&toml::Value::Table(root)).map_err(|e| e.to_string())
+    }
+
+    /// Preserve unrelated profiles, replace both managed definitions. Workspace
+    /// writes come only from the workspace base; read-only never grants cwd.
+    /// No home/database grants: the sandbox covers MCP children too, so any
+    /// sidecar requiring additional state access must use a gateway boundary.
     pub async fn ensure_sandbox_profiles(
         agent_dir: &std::path::Path,
         home_dir: &std::path::Path,
     ) -> Result<bool, String> {
-        let path = agent_dir.join(".grok").join("sandbox.toml");
-        let existing = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+        let dir = crate::fs_safe::SafeDir::open_nofollow(agent_dir, false).map_err(|e| e.to_string())?;
+        let dir = dir.child_dir(".grok", true).map_err(|e| e.to_string())?.ok_or("missing Grok config directory")?;
+        let existing = dir.read_file("sandbox.toml").map_err(|e| e.to_string())?.unwrap_or_default();
         let mut root: toml::Value = if existing.trim().is_empty() {
             toml::Value::Table(toml::map::Map::new())
         } else {
@@ -1284,25 +1356,10 @@ impl GrokRuntime {
             .as_table_mut()
             .expect("profiles normalized to table above");
 
-        let home = home_dir.to_string_lossy().to_string();
-        // TODO(211-P6): narrow the whole-home read_write grant with deny rules
-        // for run/native and Grok call parents, after P0 verifies whether Grok
-        // confines only tools or also its own session I/O (RM-211 §3.1.3).
-        let mk = |base: &str| {
-            let mut t = toml::map::Map::new();
-            t.insert("extends".to_string(), toml::Value::String(base.to_string()));
-            t.insert(
-                "read_write".to_string(),
-                toml::Value::Array(vec![toml::Value::String(home.clone())]),
-            );
-            toml::Value::Table(t)
-        };
+        let desired: toml::Value = toml::from_str(&Self::sandbox_profiles(home_dir)?).map_err(|e| e.to_string())?;
         let mut changed = false;
-        for (name, base) in [
-            (SANDBOX_PROFILE_WW, "workspace"),
-            (SANDBOX_PROFILE_RO, "read-only"),
-        ] {
-            let def = mk(base);
+        for name in [SANDBOX_PROFILE_WW, SANDBOX_PROFILE_RO] {
+            let def = desired["profiles"][name].clone();
             if map.get(name) != Some(&def) {
                 map.insert(name.to_string(), def);
                 changed = true;
@@ -1311,15 +1368,8 @@ impl GrokRuntime {
         if !changed {
             return Ok(false);
         }
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
         let rendered = toml::to_string_pretty(&root).map_err(|e| e.to_string())?;
-        tokio::fs::write(&path, rendered)
-            .await
-            .map_err(|e| e.to_string())?;
+        dir.write_file_atomic("sandbox.toml", &rendered).map_err(|e| e.to_string())?;
         Ok(true)
     }
 
@@ -1341,6 +1391,9 @@ impl GrokRuntime {
 
 pub(crate) mod third_party;
 pub(crate) mod session_files;
+mod native_resume;
+#[cfg(all(test, unix))]
+mod native_resume_tests;
 #[cfg(all(test, unix))]
 mod hooks_live_tests;
 
@@ -1483,9 +1536,8 @@ mod tests {
         Ok(sandbox_profile(view.as_ref().or(Some(c))))
     }
 
-    /// Inherited `modify = ask`: the `duduclaw-ro` profile keeps the whole
-    /// home writable, so without the native OS sandbox the spawn is refused;
-    /// with it the profile and the native sandbox are forced read-only.
+    /// Inherited `modify = ask` retains the conservative native-sandbox gate;
+    /// both confinement layers are forced read-only.
     #[test]
     fn inherited_modify_ask_needs_the_native_sandbox_and_forces_read_only() {
         use duduclaw_core::types::CapabilitiesConfig;
@@ -1625,7 +1677,9 @@ mod tests {
             let p = &parsed["profiles"][name];
             assert_eq!(p["extends"].as_str(), Some(base));
             let rw = p["read_write"].as_array().unwrap();
-            assert_eq!(rw[0].as_str().unwrap(), home.to_string_lossy());
+            assert!(rw.is_empty());
+            let denied = duduclaw_core::path_compare::canonicalize_allow_missing(&home).unwrap().join("run/native");
+            assert_eq!(p["deny"][0].as_str(), denied.to_str());
         }
 
         let second = GrokRuntime::ensure_sandbox_profiles(&agent_dir, &home)
