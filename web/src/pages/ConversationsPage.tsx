@@ -16,7 +16,7 @@ import { useAgentsStore } from '@/stores/agents-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { useChatStore } from '@/stores/chat-store';
 import { useConnectionStore } from '@/stores/connection-store';
-import { conversationIdentityKey, useConversationsStore } from '@/stores/conversations-store';
+import { conversationIdentityKey, threadConversationRows, useConversationsStore } from '@/stores/conversations-store';
 import {
   ActorAvatar,
   Badge,
@@ -74,10 +74,14 @@ export function ConversationsPage() {
   const selectableAgents = useSelectableAgents();
   const fetchAgents = useAgentsStore((s) => s.fetchAgents);
   const connectionState = useConnectionStore((s) => s.state);
+  const activeThreadId = useConversationsStore(s => s.activeThreadId);
   const activeSessionId = useChatStore((s) => s.sessionId);
   const selectedAgentId = useChatStore((s) => s.selectedAgentId);
   const resolvedAgentId = useChatStore((s) => s.resolvedAgent?.id);
   const resume = useConversationsStore((s) => s.resume);
+  const threads = useConversationsStore(s => s.threads);
+  const fetchThreads = useConversationsStore(s => s.fetchThreads);
+  const openThread = useConversationsStore(s => s.openThread);
   const startNew = useConversationsStore((s) => s.startNew);
 
   const [listing, setListing] = useState<{
@@ -113,12 +117,15 @@ export function ConversationsPage() {
   const requestEpoch = useRef(0);
   // Scope changes hide old rows during render, before effects can run.
   const current = listing?.key === listKey ? listing : null;
-  const sessions = current?.sessions ?? [];
+  const sessions = useMemo(() => [...(current?.sessions ?? []), ...threadConversationRows(threads)
+    .filter(thread => !scopedAgentId || thread.agent_id === scopedAgentId)
+    .map(thread => ({ ...thread, title: agents.find(a => a.name === thread.agent_id)?.display_name || thread.agent_id }))]
+    .sort((a, b) => Date.parse(b.last_active) - Date.parse(a.last_active)), [current, threads, scopedAgentId, agents]);
   const state = current?.state ?? 'loading';
 
   useEffect(() => {
-    if (connectionState === 'authenticated') fetchAgents();
-  }, [connectionState, fetchAgents]);
+    if (connectionState === 'authenticated') { fetchAgents(); void fetchThreads(); }
+  }, [connectionState, fetchAgents, fetchThreads, subject, reloadNonce]);
 
   useEffect(() => {
     const ticket = ++requestEpoch.current;
@@ -192,11 +199,11 @@ export function ConversationsPage() {
   const visible = filtered.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
 
   const open = async (session: ChatSessionSummary) => {
-    if (!(await resume(session))) {
+    if (!(await (session.thread_id ? openThread(session.agent_id) : resume(session)))) {
       toast.error(intl.formatMessage({ id: 'webchat.history.loadFailed' }));
       return;
     }
-    navigate('/chat');
+    navigate(session.thread_id ? `/chat?thread=${encodeURIComponent(session.thread_id)}` : '/chat');
   };
 
   // `'all'` is the untouched state for everyone: an admin sees every employee,
@@ -351,7 +358,7 @@ export function ConversationsPage() {
                 <ListGridRow
                   className={RESPONSIVE_COLUMNS}
                   key={s.session_id}
-                  selected={s.session_id === activeSessionId}
+                  selected={s.thread_id ? s.thread_id === activeThreadId : s.session_id === activeSessionId}
                   onClick={() => void open(s)}
                 >
                   <ListGridCell>
@@ -371,11 +378,11 @@ export function ConversationsPage() {
                     </span>
                   </ListGridCell>
                   <ListGridCell hideBelow>
-                    {channel && <Badge variant="secondary">{channel.label}</Badge>}
+                    {s.thread_id ? <Badge variant="secondary">{intl.formatMessage({ id: 'memberThread.crossChannel' })}</Badge> : channel && <Badge variant="secondary">{channel.label}</Badge>}
                   </ListGridCell>
                   <ListGridCell className="justify-end">
                     <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                      {s.turns}
+                      {s.thread_id ? '—' : s.turns}
                     </span>
                   </ListGridCell>
                   <ListGridCell className="justify-end">

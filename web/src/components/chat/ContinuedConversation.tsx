@@ -14,7 +14,7 @@ export function ContinuedConversation({ content }: { content: string }) {
   const [loading, setLoading] = useState(false);
   const source = useConversationsStore(s => s.continuedFrom);
   const sessionId = useChatStore(s => s.sessionId);
-  const envelope = /^<continued_context channel="([A-Za-z0-9_-]+)" from="[^"<>]*" to="[^"<>]*">\n/.exec(content);
+  const envelope = /^<continued_context channel="([A-Za-z0-9_-]+)" from="[^"<>]*" to="[^"<>]*"(?: kind="summary")?>\n/.exec(content);
   const channel = source?.channel ?? envelope?.[1];
   const body = envelope ? content.slice(envelope[0].length).replace(/\n<\/continued_context>$/, '')
     .replace(/&(lt|gt|amp|quot|apos);/g, (_, entity: string) => ({ lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" } as Record<string, string>)[entity]!) : content;

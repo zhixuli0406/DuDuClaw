@@ -33,6 +33,7 @@ const AGENTS = [
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  useConversationsStore.setState({ threads: [], threadsAvailable: false });
   vi.spyOn(api.agents, 'callable').mockResolvedValue({ agents: [{ ...AGENTS[1], via: 'binding', selectable: true }], default_agent: null } as never);
   // The page refreshes the roster on mount; without this the display names
   // would be replaced by raw ids and the label assertions would be vacuous.
@@ -338,4 +339,27 @@ it('hides channel cells and uses matching responsive column templates for header
   expect(header.children[2]).toHaveClass('hidden', '@2xl:flex');
   expect(row.children[2]).toHaveClass('hidden', '@2xl:flex');
   for (const token of header.classList) if (token.includes('grid-cols-')) expect(row).toHaveClass(token);
+});
+
+it('lists member threads across channels alongside ordinary conversations', async () => {
+  vi.spyOn(api.chatSessions, 'list').mockResolvedValue({ sessions: fakeSessions(1) });
+  useConversationsStore.setState({ threads: [{ thread_id: 'member-thread', agent_id: 'sales', last_active: '2026-12-09T00:00:00Z', surfaces: [{ channel: 'telegram', history_from: '2026-12-01T00:00:00Z' }, { channel: 'line', history_from: '2026-12-01T00:00:00Z' }] }] });
+  vi.spyOn(useConversationsStore.getState(), 'fetchThreads').mockResolvedValue();
+  renderWithProviders(<ConversationsPage />);
+  await waitFor(() => expect(screen.getByText('Conversation with 業務小美')).toBeInTheDocument());
+  expect(screen.getByText('Across channels')).toBeInTheDocument();
+  expect(screen.getByText('對話 1')).toBeInTheDocument();
+});
+
+it('opens the member thread rather than resuming a channel session', async () => {
+  const user = userEvent.setup();
+  vi.spyOn(api.chatSessions, 'list').mockResolvedValue({ sessions: [] });
+  const open = vi.spyOn(useConversationsStore.getState(), 'openThread').mockResolvedValue(true);
+  const resume = vi.spyOn(useConversationsStore.getState(), 'resume');
+  vi.spyOn(useConversationsStore.getState(), 'fetchThreads').mockResolvedValue();
+  useConversationsStore.setState({ threads: [{ thread_id: 'member-thread', agent_id: 'sales', last_active: '2026-12-09T00:00:00Z', surfaces: [] }] });
+  renderWithProviders(<ConversationsPage />);
+  await user.click(await screen.findByRole('button', { name: 'Conversation with 業務小美' }));
+  expect(open).toHaveBeenCalledWith('sales');
+  expect(resume).not.toHaveBeenCalled();
 });

@@ -1,3 +1,4 @@
+import { ThreadView, ThreadViewState } from '@/components/chat/ThreadView';
 import { ContinuedConversation } from '@/components/chat/ContinuedConversation';
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useVisibleAgents } from '@/lib/data-scope';
@@ -13,7 +14,7 @@ import { useChatStore, chatAccessMessageKey, type PendingAttachment } from '@/st
 import { takeChatAttachments } from '@/lib/chat-handoff';
 import { useAuthStore } from '@/stores/auth-store';
 import { useAgentsStore } from '@/stores/agents-store';
-import { useConversationsStore } from '@/stores/conversations-store';
+import { conversationIdentityKey, useConversationsStore } from '@/stores/conversations-store';
 import { cn } from '@/lib/utils';
 import { isImeComposing } from '@/lib/keyboard';
 import { useUrlStateNullable } from '@/lib/use-url-state';
@@ -62,18 +63,32 @@ import { ManagerReadNotice } from '@/components/chat/ManagerReadNotice';
 
 export function WebChatPage() {
   const viewOnly = useConversationsStore(s => s.viewOnly);
+  const [params] = useSearchParams();
+  const threadId = params.get('thread');
+  const activeThreadId = useConversationsStore(s => s.activeThreadId);
+  const threadStatus = useConversationsStore(s => s.threadStatus);
+  const loadThread = useConversationsStore(s => s.loadThread);
+  const identity = useAuthStore(conversationIdentityKey);
+  useEffect(() => {
+    if (threadId && (useConversationsStore.getState().activeThreadId !== threadId || useConversationsStore.getState().threadStatus === 'idle')) void loadThread(threadId);
+  }, [threadId, identity, loadThread]);
   useEffect(() => {
     const refresh = () => {
       void useConversationsStore.getState().fetch();
+      const active = useConversationsStore.getState().activeThreadId;
+      if (active) void useConversationsStore.getState().loadThread(active);
       if (useConversationsStore.getState().viewOnly) void useConversationsStore.getState().refreshView();
     };
     window.addEventListener('focus', refresh);
     return () => window.removeEventListener('focus', refresh);
   }, []);
+  const viewingThread = threadId ?? activeThreadId;
+  if (viewingThread && ((threadId && threadId !== activeThreadId) || threadStatus !== 'ready')) return <ThreadViewState threadId={viewingThread} />;
   return viewOnly ? <ReadOnlyHistoryView /> : <InteractiveWebChatPage />;
 }
 
 function InteractiveWebChatPage() {
+  const activeThreadId = useConversationsStore(s => s.activeThreadId);
   const intl = useIntl();
   const user = useAuthStore(s => s.user);
   const chatSessionId = useChatStore((s) => s.sessionId);
@@ -293,8 +308,9 @@ function InteractiveWebChatPage() {
       if (id && !canSelectAgent(id, chatSessionId)) return;
       selectAgent(id);
       setAgentParam(id);
+      if (activeThreadId) navigate(id ? `/chat?agent=${encodeURIComponent(id)}` : '/chat');
     },
-    [selectAgent, setAgentParam, chatSessionId],
+    [selectAgent, setAgentParam, chatSessionId, activeThreadId, navigate],
   );
 
   // A restored/preselected selection (e.g. `?agent=<main>`) may point at the main
@@ -382,6 +398,7 @@ function InteractiveWebChatPage() {
   const newConversation = () => {
     startNewConversation();
     setAgentParam(useChatStore.getState().selectedAgentId);
+    if (activeThreadId) navigate('/chat');
   };
 
   // `@` list: exactly the staff this account may call (`agents.callable`),
@@ -663,7 +680,8 @@ function InteractiveWebChatPage() {
         followReplyRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
       }}>
         <div className="mx-auto max-w-3xl space-y-3">
-          {empty ? (
+          {activeThreadId ? <ThreadView messages={messages} renderWeb={rows => <TimelineMessages messages={rows} timeline={timeline} thinking={thinking}
+            isStreaming={isStreaming} activeMessageId={activeMessageId} renderMessage={renderMessage} />} /> : empty ? (
             <div className="flex flex-col items-center justify-center gap-4 py-12 text-center">
               {avatarAgentId ? (
                 <CharacterAvatar agentId={avatarAgentId} name={partnerName} size={88} variant="bust" />
