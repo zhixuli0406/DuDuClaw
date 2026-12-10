@@ -14182,5 +14182,5 @@
   "accounts.probe.source.cli_probe": "CLI 検出",
   "accounts.probe.source.fallback": "内蔵の代替一覧",
   "accounts.group.description": "AI アカウントをサービス別に表示します。従量課金アカウントは予算で管理し、サブスクリプションは使用量のみを記録します。",
-  "accounts.vendorBudget.addUnlimitedPending": "このサーバーでは空欄の場合、まだ50米ドルの予算が設定されます。別の上限にするには金額を入力してください。"
+  "accounts.vendorBudget.addUnlimitedPending": "空欄は無制限です。API キーアカウントの予算を空にすると上限はありません。"
 }

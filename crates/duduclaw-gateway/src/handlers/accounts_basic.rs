@@ -11,6 +11,8 @@ impl MethodHandler {
     ) -> WsFrame {
         let guard = super::accounts_add_rpc::CredentialWriteGuard::new(&self.home_dir, ctx, conn);
         if guard.verify_admin().is_err() { return WsFrame::error_response("", "permission denied"); }
+        let actor = guard.user_id.clone();
+        let users_db = self.home_dir.join("users.db");
         let Some(vendor) = params.get("vendor").and_then(Value::as_str)
             .filter(|id| duduclaw_agent::account_rotator::vendor::valid_vendor(id)) else {
             return WsFrame::error_response("", "Invalid vendor");
@@ -27,7 +29,8 @@ impl MethodHandler {
         let result = async {
             let raw = config_commit::read_text_or_empty(&path).map_err(|_| "Vendor settings unreadable")?;
             let mut table: toml::Table = raw.parse().map_err(|_| "Vendor settings unreadable")?;
-            duduclaw_agent::account_rotator::vendor::configured_caps(&table).map_err(|_| "Vendor settings unreadable")?;
+            let old_cents = duduclaw_agent::account_rotator::vendor::configured_caps(&table)
+                .map_err(|_| "Vendor settings unreadable")?.get(vendor).copied();
             let hash = config_commit::content_hash(&raw);
             if params.get("expected_hash").is_some_and(|v| v.as_str() != Some(hash.as_str())) {
                 return Err("Settings changed; reload and retry".to_owned());
@@ -41,13 +44,21 @@ impl MethodHandler {
                 }
                 None => { vendors.remove(vendor); }
             }
-            config_commit::commit_table_locked_with_guard(&path, hash, &table, move || guard.verify_admin()).await
+            config_commit::commit_table_locked_with_guard(&path, hash, &table, move || guard.verify_admin()).await?;
+            if old_cents != cents {
+                let details = json!({"vendor": vendor, "old_cents": old_cents, "new_cents": cents});
+                duduclaw_auth::UserDb::new(&users_db)
+                    .and_then(|db| db.log_action(Some(&actor), "vendor_budget_changed", Some(vendor), Some(&details.to_string()), None))
+                    .map_err(|_| "廠商預算已儲存，但變更稽核寫入失敗".to_string())?;
+            }
+            Ok(())
         }.await;
         match result {
             Ok(()) => {
                 crate::claude_runner::invalidate_rotator_cache().await;
                 WsFrame::ok_response("", json!({"vendor": vendor, "monthly_cents": cents}))
             }
+            Err(error) if error == "廠商預算已儲存，但變更稽核寫入失敗" => WsFrame::error_response("", &error),
             Err(_) => WsFrame::error_response("", "無法儲存廠商預算，請確認權限與設定後重試。"),
         }
     }
@@ -345,16 +356,35 @@ mod vendor_budget_tests {
         assert!(raw.contains("# keep comment"));
         assert_eq!(table["accounts"], before);
         assert_eq!(table["vendor_budgets"]["openai"]["monthly_cents"].as_integer(), Some(100));
+        assert!(matches!(handler.handle(method, json!({"vendor":"openai", "monthly_cents":100}), &admin).await,
+            WsFrame::Response { ok: true, .. }));
+        let audit = |action_rows: Vec<duduclaw_auth::AuditEntry>| -> Vec<(Option<u64>, Option<u64>)> {
+            action_rows.into_iter().map(|row| {
+                assert_eq!(row.user_id.as_deref(), Some(admin.user_id.as_str()));
+                assert_eq!(row.action, "vendor_budget_changed");
+                assert_eq!(row.target.as_deref(), Some("openai"));
+                let detail: serde_json::Value = serde_json::from_str(row.detail.as_deref().unwrap()).unwrap();
+                assert_eq!(detail["vendor"], "openai");
+                (detail["old_cents"].as_u64(), detail["new_cents"].as_u64())
+            }).collect()
+        };
+        let rows = audit(db.query_audit_log(Some(&admin.user_id), Some("vendor_budget_changed"), 10).unwrap());
+        assert_eq!(rows, vec![(None, Some(100))]);
         assert!(matches!(handler.handle(method, json!({"vendor":"openai", "monthly_cents":-1}), &admin).await,
             WsFrame::Response { ok: false, .. }));
         assert!(matches!(handler.handle(method, json!({"vendor":"openai", "monthly_cents":null}), &admin).await,
             WsFrame::Response { ok: true, .. }));
         let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         assert!(duduclaw_agent::account_rotator::vendor::configured_caps(&table).unwrap().is_empty());
+        let rows = audit(db.query_audit_log(Some(&admin.user_id), Some("vendor_budget_changed"), 10).unwrap());
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&(None, Some(100))));
+        assert!(rows.contains(&(Some(100), None)));
         db.update_user(&admin.user_id, None, Some(UserRole::Manager), None).unwrap();
         let original = std::fs::read_to_string(&path).unwrap();
         assert!(matches!(handler.handle(method, json!({"vendor":"openai", "monthly_cents":1}), &admin).await,
             WsFrame::Response { ok: false, .. }));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(db.query_audit_log(Some(&admin.user_id), Some("vendor_budget_changed"), 10).unwrap().len(), 2);
     }
 }

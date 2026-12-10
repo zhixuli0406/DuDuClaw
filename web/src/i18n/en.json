@@ -14182,5 +14182,5 @@
   "accounts.probe.source.cli_probe": "CLI probe",
   "accounts.probe.source.fallback": "Built-in fallback list",
   "accounts.group.description": "AI accounts grouped by vendor. Budgets apply to metered accounts; subscriptions track usage only.",
-  "accounts.vendorBudget.addUnlimitedPending": "This server still sets a US$50 budget when left blank. Enter an amount to use a different limit."
+  "accounts.vendorBudget.addUnlimitedPending": "Leave blank for unlimited. A blank budget on an API-key account is unlimited."
 }

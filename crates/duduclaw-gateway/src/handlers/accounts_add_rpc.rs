@@ -65,19 +65,29 @@ async fn commit_account_edit(
                 .filter_map(|v| v.as_table().cloned()).collect()
         };
         let old_rows = rows(&old);
+        let cli_flag = |row: &toml::Table| row.get("cli_use").and_then(|v| v.as_bool()).unwrap_or(false);
         for row in rows(table) {
             let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let previous = old_rows.iter().find(|r| r.get("id") == row.get("id"));
-            if previous.and_then(|r| r.get("base_url")) == row.get("base_url")
-                && previous.and_then(|r| r.get("allow_private_network")) == row.get("allow_private_network") { continue; }
-            let host = |value: Option<&toml::Value>| value.and_then(|v| v.as_str())
-                .and_then(|s| reqwest::Url::parse(s).ok()).and_then(|u| u.host_str().map(str::to_owned));
-            let details = json!({"account_id": id,
-                "old_host": host(previous.and_then(|r| r.get("base_url"))), "new_host": host(row.get("base_url")),
-                "allow_private_network": row.get("allow_private_network").and_then(|v| v.as_bool()).unwrap_or(false)});
-            duduclaw_auth::UserDb::new(&guard.home.join("users.db"))
-                .and_then(|db| db.log_action(Some(&guard.user_id), "account_base_url_changed", Some(id), Some(&details.to_string()), None))
-                .map_err(|_| "帳號已儲存，但端點變更稽核寫入失敗".to_string())?;
+            if previous.and_then(|r| r.get("base_url")) != row.get("base_url")
+                || previous.and_then(|r| r.get("allow_private_network")) != row.get("allow_private_network") {
+                let host = |value: Option<&toml::Value>| value.and_then(|v| v.as_str())
+                    .and_then(|s| reqwest::Url::parse(s).ok()).and_then(|u| u.host_str().map(str::to_owned));
+                let details = json!({"account_id": id,
+                    "old_host": host(previous.and_then(|r| r.get("base_url"))), "new_host": host(row.get("base_url")),
+                    "allow_private_network": row.get("allow_private_network").and_then(|v| v.as_bool()).unwrap_or(false)});
+                duduclaw_auth::UserDb::new(&guard.home.join("users.db"))
+                    .and_then(|db| db.log_action(Some(&guard.user_id), "account_base_url_changed", Some(id), Some(&details.to_string()), None))
+                    .map_err(|_| "帳號已儲存，但端點變更稽核寫入失敗".to_string())?;
+            }
+            let old_cli = previous.map(cli_flag).unwrap_or(false);
+            let new_cli = cli_flag(&row);
+            if !id.is_empty() && old_cli != new_cli {
+                let details = json!({"account_id": id, "old": old_cli, "new": new_cli});
+                duduclaw_auth::UserDb::new(&guard.home.join("users.db"))
+                    .and_then(|db| db.log_action(Some(&guard.user_id), "account_cli_use_changed", Some(id), Some(&details.to_string()), None))
+                    .map_err(|_| "帳號已儲存，但 CLI 使用變更稽核寫入失敗".to_string())?;
+            }
         }
         Ok(())
     } else {

@@ -143,6 +143,29 @@ fn headless_args(args: &[String], streaming: bool) -> Vec<String> {
     args
 }
 
+/// Drop only the exact `--output-format streaming-json` pair. A fresh session
+/// that already wrote its directory must resume (`-r`) on the plain retry;
+/// an existing resume flag stays `-r`. A missing directory keeps `-s`.
+fn plain_retry_args(args: &[String], session_exists: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--output-format"
+            && args.get(index + 1).map(String::as_str) == Some("streaming-json")
+        {
+            index += 2;
+            continue;
+        }
+        if session_exists && args[index] == "-s" {
+            out.push("-r".into());
+        } else {
+            out.push(args[index].clone());
+        }
+        index += 1;
+    }
+    out
+}
+
 #[derive(Default, Clone, Copy)]
 struct GrokUsage {
     input: u64,
@@ -183,6 +206,9 @@ struct GrokStream {
     session_id: Option<String>,
     ended: bool,
     error: Option<&'static str>,
+    saw_text: bool,
+    saw_end: bool,
+    viewer_received: bool,
 }
 
 impl GrokStream {
@@ -191,7 +217,14 @@ impl GrokStream {
             answer: Default::default(), thinking: crate::thinking::Recorder::new("grok"),
             content: String::new(), block_text: String::new(), block: 0,
             usage: None, session_id: None, ended: false, error: None,
+            saw_text: false, saw_end: false, viewer_received: false,
         }
+    }
+
+    /// Successful exit, no recognizable text or end, and nothing reached the viewer.
+    /// Malformed JSON and any already-streamed text stay failures.
+    fn format_mismatch(&self) -> bool {
+        self.error.is_none() && !self.saw_text && !self.saw_end && !self.viewer_received
     }
 
     fn fail(&mut self, error: &'static str) {
@@ -220,11 +253,13 @@ impl GrokStream {
         match kind {
             "text" => {
                 let text = value.get("data").and_then(|v| v.as_str()).ok_or("Invalid Grok text event")?;
+                self.saw_text = true;
                 self.content.push_str(text);
                 self.block_text.push_str(text);
                 if current {
                     self.thinking.end(None, None);
                     self.answer.emit(text, self.block, "grok");
+                    self.viewer_received = true;
                 }
             }
             "thought" => {
@@ -253,6 +288,7 @@ impl GrokStream {
                 }
             }
             "end" => {
+                self.saw_end = true;
                 let id = value.get("sessionId").and_then(|v| v.as_str()).filter(|id| !id.is_empty())
                     .ok_or("Missing Grok end sessionId")?;
                 let reason = value.get("stopReason").and_then(|v| v.as_str()).ok_or("Missing Grok stopReason")?;
@@ -848,36 +884,45 @@ impl GrokRuntime {
         // Keep the original args for the plain PTY retry. Only the headless
         // pipe command may use ACP JSONL (PTY redraws/prompt echo are unsafe).
         let pipe_args = headless_args(&args, streaming);
-        let (mut cmd, _run_identity) = self.prepare_run_command(
-            &pipe_args, &home_env, &api_key, context, work_root.as_deref(), third_party_env.as_ref(),
-        )?;
-
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-
         // Native OS sandbox (opt-in). The hard, fail-closed confinement on this
         // runtime; fail-closed if required but unavailable.
         let native_sandbox_active = caps.map(|c| c.native_sandbox).unwrap_or(false);
-        // Scoped to the working root so an overridden cwd is the directory that
-        // gets write access — same rule as `runtime/codex.rs`.
-        super::apply_native_sandbox(&mut cmd, sandbox_caps, work_root.as_deref(), "grok")?;
-        duduclaw_core::ns_guard::guard_command(&mut cmd);
-
-        checked_root.reverify()?;
         let mut stream = GrokStream::new();
-        let mut observe = |line: &str| stream.observe(line);
-        let observer: Option<&mut (dyn FnMut(&str) + Send)> = if streaming { Some(&mut observe) } else { None };
-        let output = duduclaw_core::execution_gate::with_runtime(
-            duduclaw_core::execution_gate::RuntimeKind::Grok,
-            crate::process_group::output_for_model_bound_lines(
-            &mut cmd, None, deadline.saturating_duration_since(tokio::time::Instant::now()), Some(_run_identity.spawn_binding()),
-            observer,
-        )).await.map_err(|e| match e {
-            crate::process_group::OutputError::Timeout => grok_hard_timeout(timeout_secs),
-            crate::process_group::OutputError::Io(e) => crate::process_group::backend_error(e, "Failed to run grok"),
-        })?;
-
-        drop(_run_identity);
+        let mut spawn_args = pipe_args;
+        let mut fell_back = false;
+        // At most one plain rerun when streaming-json does not match this grok.
+        let output = loop {
+            let (mut cmd, run_identity) = self.prepare_run_command(
+                &spawn_args, &home_env, &api_key, context, work_root.as_deref(), third_party_env.as_ref(),
+            )?;
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            // Scoped to the working root so an overridden cwd is the directory that
+            // gets write access — same rule as `runtime/codex.rs`.
+            super::apply_native_sandbox(&mut cmd, sandbox_caps, work_root.as_deref(), "grok")?;
+            duduclaw_core::ns_guard::guard_command(&mut cmd);
+            checked_root.reverify()?;
+            let watch = streaming && !fell_back;
+            let mut observe = |line: &str| stream.observe(line);
+            let observer: Option<&mut (dyn FnMut(&str) + Send)> = if watch { Some(&mut observe) } else { None };
+            let output = duduclaw_core::execution_gate::with_runtime(
+                duduclaw_core::execution_gate::RuntimeKind::Grok,
+                crate::process_group::output_for_model_bound_lines(
+                &mut cmd, None, deadline.saturating_duration_since(tokio::time::Instant::now()), Some(run_identity.spawn_binding()),
+                observer,
+            )).await.map_err(|e| match e {
+                crate::process_group::OutputError::Timeout => grok_hard_timeout(timeout_secs),
+                crate::process_group::OutputError::Io(e) => crate::process_group::backend_error(e, "Failed to run grok"),
+            })?;
+            drop(observe);
+            drop(run_identity);
+            if output.status.success() && watch && stream.format_mismatch() {
+                spawn_args = plain_retry_args(&spawn_args, session_path.exists());
+                fell_back = true;
+                continue;
+            }
+            break output;
+        };
         if resumed.is_some() && attempt == 0 && native_resume::missing_session(&output, &session_id) {
             missing = true;
             return Err("Grok native session missing before output".into());
@@ -907,7 +952,7 @@ impl GrokRuntime {
             ));
         }
 
-        if streaming {
+        if streaming && !fell_back {
             stream.finish(&session_id)?;
             let content = stream.content.trim().to_string();
             if content.is_empty() { return Err("Empty response from Grok streaming JSON".into()); }
@@ -958,7 +1003,7 @@ impl GrokRuntime {
                 session.prepare_retry()?;
                 match self
                     .pty_retry(
-                        &args,
+                        if fell_back { &spawn_args } else { &args },
                         &home_env,
                         &api_key,
                         context,
@@ -1696,6 +1741,60 @@ print(json.dumps({{'type':'end','sessionId':id,'stopReason':'end_turn'}}), flush
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn streaming_json_unknown_schema_reruns_plain_once() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        let fixture = super::native_resume_tests::Fixture::new().await;
+        fixture.output_script(r#"
+import json
+fmt = args[args.index('--output-format') + 1] if '--output-format' in args else ''
+if fmt == 'streaming-json':
+    print(json.dumps({'schema':'vendor-v2','message':'not a text event'}), flush=True)
+    sys.exit(0)
+if fmt:
+    print('unexpected format ' + fmt, flush=True)
+    sys.exit(2)
+print('plain final answer', flush=True)
+"#);
+        let dir = home();
+        let (sink, got) = rig(dir.path());
+        let response = crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), fixture.run("unknown schema"))
+            .await.unwrap();
+        assert_eq!(response.content, "plain final answer");
+        let first = fixture.read(1, "args");
+        assert!(first.lines().any(|arg| arg == "streaming-json"));
+        assert!(first.lines().any(|arg| arg == "-s"));
+        let second = fixture.read(2, "args");
+        assert!(second.lines().all(|arg| arg != "streaming-json" && arg != "--output-format"));
+        assert!(second.lines().any(|arg| arg == "-r"));
+        assert!(!second.lines().any(|arg| arg == "-s"));
+        assert_eq!(fixture.read(1, "id"), fixture.read(2, "id"));
+        let count: usize = std::fs::read_to_string(fixture.home.path().join("count")).unwrap().trim().parse().unwrap();
+        assert_eq!(count, 2);
+        assert!(got.lock().unwrap().iter().all(|event| !matches!(event, ProgressEvent::AnswerDelta(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_json_text_without_end_does_not_fall_back() {
+        let fixture = super::native_resume_tests::Fixture::new().await;
+        fixture.output_script(r#"
+import json
+print(json.dumps({'type':'text','data':'partial answer'}), flush=True)
+sys.exit(0)
+"#);
+        let dir = crate::thinking::answer_stream::tests::home();
+        let (sink, _) = crate::thinking::answer_stream::tests::rig(dir.path());
+        let error = crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), fixture.run("missing end"))
+            .await.unwrap_err();
+        assert_eq!(error, "Grok stream missing end or sessionId mismatch");
+        let count: usize = std::fs::read_to_string(fixture.home.path().join("count")).unwrap().trim().parse().unwrap();
+        assert_eq!(count, 1);
+        assert!(fixture.home.path().join("call-2").is_dir() == false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn streaming_json_usage_parsing() {
         use crate::thinking::answer_stream::tests::{home, rig};
         for terminal_usage in [false, true] {
@@ -1778,6 +1877,32 @@ print(json.dumps(end), flush=True)
             ProgressEvent::AnswerDelta(delta) => Some((delta.epoch, delta.text.as_str())), _ => None,
         }).collect();
         assert_eq!(deltas, [(1, "current answer")]);
+    }
+
+    #[test]
+    fn plain_retry_strips_only_streaming_json_and_flips_a_created_session() {
+        let args = ["--output-format", "streaming-json", "-s", "id", "--output-format", "json"]
+            .map(str::to_owned).to_vec();
+        let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+        assert_eq!(super::plain_retry_args(&args, true), owned(&["-r", "id", "--output-format", "json"]));
+        assert_eq!(super::plain_retry_args(&args, false), owned(&["-s", "id", "--output-format", "json"]));
+        let resumed = owned(&["-r", "id", "--output-format", "streaming-json"]);
+        assert_eq!(super::plain_retry_args(&resumed, true), owned(&["-r", "id"]));
+    }
+
+    #[test]
+    fn unknown_schema_is_a_format_mismatch_until_text_end_or_malformed_json() {
+        let mut stream = super::GrokStream::new();
+        stream.observe(r#"{"schema":"vendor-v2","message":"not a text event"}"#);
+        assert!(stream.format_mismatch());
+        stream.observe(r#"{"type":"text","data":"seen"}"#);
+        assert!(!stream.format_mismatch());
+        let mut broken = super::GrokStream::new();
+        broken.observe("{broken");
+        assert!(!broken.format_mismatch());
+        let mut ended = super::GrokStream::new();
+        ended.observe(r#"{"type":"end","sessionId":"id","stopReason":"end_turn"}"#);
+        assert!(!ended.format_mismatch());
     }
 
     #[test]

@@ -101,6 +101,27 @@ pub(crate) async fn warm_version_cache(policy: &ThinkingPolicy, claude_path: &st
     let _ = tokio::task::spawn_blocking(move || duduclaw_core::claude_cli_version(&path)).await;
 }
 
+/// Protected mode streams answer text only when the active signed plan carries
+/// `--include-partial-messages`. An unreadable or disagreeing plan stays final-answer only.
+/// Outside protected mode the viewer policy decides, and the signed bit is ignored.
+pub(crate) fn answer_stream_enabled(isolation: bool, signed_partial: Option<bool>, wants: bool) -> bool {
+    wants && (!isolation || signed_partial == Some(true))
+}
+
+fn signed_partial_messages() -> Option<bool> {
+    if !duduclaw_core::execution_gate::isolation_required() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return crate::isolation_mcp::signed_claude_partial_messages();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn extra_args_for_version(
     policy: &ThinkingPolicy,
     version: Option<(u64, u64, u64)>,
@@ -228,8 +249,11 @@ impl ClaudeStreamThinking {
             open_has_text: false,
             text_index: None,
             answer_block: 0,
-            answer_stream: !duduclaw_core::execution_gate::isolation_required()
-                && super::policy().wants_answer_stream(),
+            answer_stream: answer_stream_enabled(
+                duduclaw_core::execution_gate::isolation_required(),
+                signed_partial_messages(),
+                super::policy().wants_answer_stream(),
+            ),
             streamed_blocks: 0,
             streamed_messages: std::collections::HashSet::new(),
             current_message: None,

@@ -116,6 +116,8 @@ mod launch;
 #[path = "isolation_mcp/boot.rs"]
 mod boot;
 #[cfg(target_os = "linux")]
+pub(crate) use boot::signed_claude_partial_messages;
+#[cfg(target_os = "linux")]
 #[path = "isolation_mcp/ingress.rs"]
 pub(crate) mod ingress;
 /// H9 issuer selectors (Workspace / PublicOrigins / record Task grants).

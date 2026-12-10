@@ -682,6 +682,13 @@ fn assemble(home: &Path, backend: Arc<duduclaw_execution::SpawndBackend>, mut so
     Ok(owner)
 }
 
+/// Active signed Claude plan includes `--include-partial-messages`.
+/// Missing owner, a read error, a generation mismatch, or mixed argv returns `None`
+/// so protected answer streaming stays off.
+pub(crate) fn signed_claude_partial_messages() -> Option<bool> {
+    OWNER.get()?.main_plans.active_claude_partial_messages()
+}
+
 pub(super) async fn claude_plan(home: PathBuf, agent: String, class: duduclaw_isolation::execution::ExecutionClass,
     prompt: Vec<u8>, system_prompt: Vec<u8>, model: String) -> Result<SpawnPolicy, VerificationError> {
     crate::isolation_readiness::check_execution().map_err(|_| VerificationError::Unavailable)?;

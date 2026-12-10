@@ -14182,5 +14182,5 @@
   "accounts.probe.source.cli_probe": "CLI 探測",
   "accounts.probe.source.fallback": "內建備用清單",
   "accounts.group.description": "依廠商整理所有 AI 帳號。按量計費的帳號照預算控管，訂閱帳號只記用量。",
-  "accounts.vendorBudget.addUnlimitedPending": "目前伺服器在留空時仍會設定 US$50 預算；要使用其他上限，請輸入金額。"
+  "accounts.vendorBudget.addUnlimitedPending": "留空＝不限。API 金鑰帳號留空時不設每月上限。"
 }
