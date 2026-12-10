@@ -87,11 +87,11 @@ pub(crate) async fn with_owner_ask_for_cli(
     #[cfg(target_os = "linux")]
     if duduclaw_core::execution_gate::isolation_required() {
         let eligible = crate::owner_ask::route::eligible_for_guidance(home, agent, &turn);
-        let visible = crate::isolation_mcp::owner_ask_visible(home, agent, eligible).await
+        let visible = Box::pin(crate::isolation_mcp::owner_ask_visible(home, agent, eligible)).await
             && capabilities.is_none_or(|caps| duduclaw_core::tool_catalog::tool_list_verdict(
                 "ask_owner", &caps.disallowed_tools(), &caps.allowed_tools())
                 == duduclaw_core::tool_catalog::ToolListVerdict::Allowed);
-        let language = read_default_language(home).await;
+        let language = Box::pin(read_default_language(home)).await;
         return match listed_owner_ask_instruction(language.as_deref(), visible.then_some("ask_owner")) {
             Some(instruction) => format!("{prompt}\n\n{instruction}"),
             None => prompt.to_string(),
@@ -103,15 +103,15 @@ pub(crate) async fn with_owner_ask_for_cli(
     let Ok(identity) = crate::run_identity::issue(home, agent, "owner-ask-inventory",
         crate::runtime_config::call_timeout_secs(Some(&home.join("agents").join(agent))))
     else { return prompt.to_string(); };
-    let Ok(mut client) = duduclaw_llm::McpClient::connect_with_lease(
+    let Ok(mut client) = Box::pin(duduclaw_llm::McpClient::connect_with_lease(
         &bin.to_string_lossy(), &["mcp-server".to_string()],
         &crate::claude_runner::mcp_client_envs_in(agent, home),
         duduclaw_llm::DEFAULT_MCP_TIMEOUT, Box::new(identity), false,
-    ).await else { return prompt.to_string(); };
-    let Ok(tools) = client.list_tools().await else { return prompt.to_string(); };
+    )).await else { return prompt.to_string(); };
+    let Ok(tools) = Box::pin(client.list_tools()).await else { return prompt.to_string(); };
     let tools = crate::claude_runner::filter_tool_defs(
         tools.iter().map(|tool| tool.to_tool_def()).collect(), capabilities);
-    let language = read_default_language(home).await;
+    let language = Box::pin(read_default_language(home)).await;
     match listed_owner_ask_instruction(language.as_deref(), tools.iter().map(|tool| tool.name.as_str())) {
         Some(instruction) => format!("{prompt}\n\n{instruction}"),
         None => prompt.to_string(),

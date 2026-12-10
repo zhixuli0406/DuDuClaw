@@ -354,7 +354,8 @@ const EMPLOYEE_KEYS: &[&str] = &["agent_id", "agent", "agent_name", "from_agent"
 /// an employee, method by method, each with its reason. Required for every
 /// such arm in a namespace that also has a gated method.
 const EMPLOYEE_ARMS: &[(&str, &str)] = &[
-    ("tools.third_party_rows", "Admin-only read; dispatch and handler require Admin, reject member keys and check the employee Owner access"),
+    ("tools.catalog", "static dashboard RPC name list; parameters are ignored and no employee is named or read"),
+    ("tools.builtin_catalog", "static built-in agent tool catalog for the capability editor; takes no request parameters and names no employee"),
     ("autopilot.affecting_me", "live direct Viewer binding; explicit owner-only Personal rule filter before projection; P1g default deny on agent_id and hidden rows"),
     // The shared broadcast_event helper reads assigned_to only for task events;
     // these system-status events neither select nor expose employee content.
@@ -581,7 +582,8 @@ const NO_EMPLOYEE_NAMESPACES: &[(&str, &str)] = &[
     ("connect", "connection handshake"),
     ("ping", "liveness"),
     ("hello-ok", "connection handshake"),
-    ("tools", "static tool catalogs"),
+    // `tools.*` is listed method by method in EMPLOYEE_ARMS: `tools.third_party_rows`
+    // is gated (Admin, agent-scoped config). The other arms stay ungated.
     ("voice", "local TTS model install / status"),
     ("inference", "inference provider settings and local model serving"),
     ("mcp_oauth_grants", "OAuth grants of MCP clients"),

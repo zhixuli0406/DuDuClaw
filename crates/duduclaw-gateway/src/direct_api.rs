@@ -591,10 +591,15 @@ pub fn moa_member_providers(spec: &duduclaw_llm::MoaSpec) -> Vec<String> {
 pub(crate) async fn resolve_provider_api_key(
     home: &std::path::Path, provider: &str, pool: &[String],
 ) -> Result<Option<String>, String> {
+    // Missing or malformed account config is reported before the vendor cap.
+    // An unreadable budget still refuses a metered account after the config loads.
+    let rotator = crate::claude_runner::get_rotator_cached(home).await;
+    if rotator.is_err() {
+        return Err(crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned());
+    }
     crate::vendor_budget::gate(home, provider, true).await?;
     provider_api_key_with_host_lookup(
-        crate::claude_runner::get_rotator_cached(home).await,
-        provider, pool, || duduclaw_core::provider_env::resolve_env_key(provider),
+        rotator, provider, pool, || duduclaw_core::provider_env::resolve_env_key(provider),
     ).await
 }
 
@@ -694,12 +699,17 @@ pub async fn call_moa_model(
     })?;
 
     // Resolve every member through the same fail-closed credential gate.
+    // Account configuration is checked once, before any vendor cap.
+    let rotator = match crate::claude_runner::get_rotator_cached(home_dir).await {
+        Ok(rotator) => rotator,
+        Err(_) => return Err(crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned()),
+    };
     let mut providers: std::collections::HashMap<String, Arc<dyn duduclaw_llm::ChatProvider>> =
         std::collections::HashMap::new();
     for provider_id in moa_member_providers(spec) {
         crate::vendor_budget::gate(home_dir, &provider_id, true).await?;
         let credential = provider_credential_with_host_lookup(
-            crate::claude_runner::get_rotator_cached(home_dir).await, &provider_id, &[],
+            Ok(rotator.clone()), &provider_id, &[],
             || duduclaw_core::provider_env::resolve_env_key(&provider_id)).await?;
         let Some(credential) = credential else {
             debug!(provider = %provider_id, "MoA member provider has no API key — member will fail closed");

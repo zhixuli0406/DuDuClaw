@@ -4,8 +4,12 @@ use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 pub fn vendor_id(provider: &str) -> &str {
     match provider {
-        "google" => "gemini", "github" => "copilot",
-        _ => duduclaw_core::runtime_catalog::vendor_for_runtime(provider).unwrap_or(provider),
+        "google" => "gemini",
+        "github" => "copilot",
+        // A catalog vendor name stays itself. Runtime aliases (openai → compat)
+        // apply only when the string is not already a vendor.
+        other if duduclaw_core::runtime_catalog::runtimes_for_vendor(other).next().is_some() => other,
+        other => duduclaw_core::runtime_catalog::vendor_for_runtime(other).unwrap_or(other),
     }
 }
 

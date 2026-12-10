@@ -2279,9 +2279,15 @@ impl AgentRuntime for CodexRuntime {
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
-        require_mcp_isolation()?;
-        super::cli_accounts::run(context, "codex", "openai", |account|
-            self.execute_with_account(prompt, context, account)).await
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+            require_mcp_isolation()?;
+            super::cli_accounts::run(context, "codex", "openai", |account|
+                self.execute_with_account(prompt, context, account)).await
+        }).await
     }
 
     async fn is_available(&self) -> bool {
@@ -3107,8 +3113,12 @@ pub(crate) mod tests {
             }).await.unwrap_err();
             assert!(error.contains("system-config.toml"), "{error}");
             assert!(duduclaw_agent::mcp_spawn_gate::is_spawn_gate_error(&error));
-            // The layer file and the fixture's `agents/` directory: nothing prepared.
-            assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 2);
+            // The helper writes config.toml and agents/; the test writes the layer.
+            // Nothing under run/ may be prepared.
+            let mut names: Vec<String> = std::fs::read_dir(home.path()).unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            assert_eq!(names, vec!["agents".to_string(), "config.toml".to_string(), "system-config.toml".to_string()]);
             assert!(!home.path().join("run").exists());
         }
     }

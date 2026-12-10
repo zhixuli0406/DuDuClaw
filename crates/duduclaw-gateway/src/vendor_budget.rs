@@ -84,22 +84,22 @@ pub async fn gate(home: &Path, vendor: &str, metered: bool) -> Result<(), String
 pub(crate) async fn gate_runtime(runtime: RuntimeType, context: &RuntimeContext) -> Result<(), String> {
     if runtime == RuntimeType::OpenAiCompat {
         return match context.preferred_provider.as_deref() {
-            Some(provider) => gate(&context.home_dir, provider, true).await,
+            Some(provider) => Box::pin(gate(&context.home_dir, provider, true)).await,
             None => Ok(()),
         };
     }
     let Some(vendor) = duduclaw_core::runtime_catalog::vendor_for_runtime(runtime.as_str()) else { return Ok(()); };
     if runtime == RuntimeType::Claude {
         if settings(&context.home_dir).and_then(|table| configured_caps(&table)).is_ok_and(|caps| caps.is_empty()) { return Ok(()); }
-        let rotator = crate::claude_runner::get_rotator_cached(&context.home_dir).await.map_err(|_| REFUSAL.to_owned())?;
-        let metered = gate(&context.home_dir, vendor, true).await;
-        let accounts = rotator.status().await;
+        let rotator = Box::pin(crate::claude_runner::get_rotator_cached(&context.home_dir)).await.map_err(|_| REFUSAL.to_owned())?;
+        let metered = Box::pin(gate(&context.home_dir, vendor, true)).await;
+        let accounts = Box::pin(rotator.status()).await;
         if accounts.iter().any(|a| a.provider == vendor && a.auth_method == "oauth" && a.is_available
             && (context.account_pool.is_empty() || context.account_pool.iter().any(|p|
                 p.trim().eq_ignore_ascii_case(&a.id) || p.trim().eq_ignore_ascii_case(&a.label)))) { return Ok(()); }
         return metered;
     }
-    gate(&context.home_dir, vendor, duduclaw_core::provider_env::resolve_env_key(vendor).is_some()).await
+    Box::pin(gate(&context.home_dir, vendor, duduclaw_core::provider_env::resolve_env_key(vendor).is_some())).await
 }
 
 pub(crate) struct AccountBudgetSummary {

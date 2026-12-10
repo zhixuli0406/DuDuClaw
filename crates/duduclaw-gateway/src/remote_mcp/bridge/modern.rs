@@ -476,7 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_bridge_connection_never_exposes_secret_url() {
-        let (bridge, mut receiver, _, home, task) = mock_bridge(protocol::MODERN, false).await;
+        let (mut bridge, mut receiver, _, home, task) = mock_bridge(protocol::MODERN, false).await;
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let url = format!("http://{}/api/SECRET_PATH?key=SECRET_QUERY", socket.local_addr().unwrap());
@@ -488,6 +488,8 @@ mod tests {
         // Endpoint changes require a fresh approval before exercising HTTP failure.
         let config = serde_json::from_slice(&std::fs::read(home.path().join("agents/a1/.mcp.json")).unwrap()).unwrap();
         crate::company_tools_gate::fixtures::register_config(home.path(), "a1", &config, &duduclaw_core::resolve_duduclaw_bin());
+        // The bridge captured the fingerprint before the sealed URL changed.
+        bridge.gate = crate::third_party_tools::ThirdPartyGate::new(home.path(), "a1", "mock", "bridge");
         bridge.forward(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string()).await;
         let reply = receiver.recv().await.unwrap();
         let frame: Value = serde_json::from_str(&reply).unwrap();

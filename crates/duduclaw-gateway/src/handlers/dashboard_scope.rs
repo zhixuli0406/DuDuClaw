@@ -39,7 +39,7 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if method.split('.').next() == Some("model_tiers") || method == "me.model_cap" {
         return Some(super::model_tiers_rpc::minimum_role(method).unwrap_or(UserRole::Admin));
     }
-    if matches!(method, "accounts.refresh_models" | "accounts.vendor_budget.set") { return Some(UserRole::Admin); }
+    if matches!(method, "accounts.refresh_models" | "accounts.update" | "accounts.vendor_budget.set") { return Some(UserRole::Admin); }
     if method.split('.').take(2).eq(["tools", "third_party_rows"]) {
         return Some(UserRole::Admin);
     }

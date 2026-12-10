@@ -139,7 +139,7 @@ async fn production_route_persists_ask_before_success() {
     assert_eq!(ask.turn_id, "durable-turn");
     assert_eq!(ask.owner_user_id.as_deref(), Some("owner"));
     assert_eq!(ask.state, crate::owner_ask::state::State::Waiting);
-    assert_eq!(ask.timeout_action, crate::owner_ask::config::TimeoutAction::Pause);
+    assert_eq!(ask.timeout_action, crate::owner_ask::config::TimeoutAction::Default);
     assert!(crate::turn_context::owner_ask_turn(&f.agent, "durable-turn").unwrap().paused);
 }
 
