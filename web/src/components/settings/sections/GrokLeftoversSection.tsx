@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useIntl } from 'react-intl';
-import { Button, ErrorState } from '@/components/mds';
+import { Button, ErrorState, Input } from '@/components/mds';
 import { ConfirmDialog } from '@/components/settings/controls';
 import { useAdminStepUp } from '@/components/step-up/useAdminStepUp';
 import { api, type GrokLeftoverPurge, type GrokLeftoverScan } from '@/lib/api';
+import { isStepUpToken } from '@/lib/step-up';
 
 export function GrokLeftoversSection() {
   const intl = useIntl();
@@ -13,6 +14,9 @@ export function GrokLeftoversSection() {
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [password, setPassword] = useState('');
+  const passwordId = useId();
+  const passwordOnly = scan?.totp_configured === false;
 
   const counts = (folders: number, files: number, bytes: number) =>
     intl.formatMessage({ id: 'settings.doctor.grokLeftovers.counts' }, { folders, files, bytes });
@@ -31,14 +35,39 @@ export function GrokLeftoversSection() {
     }
   };
 
+  const closeConfirm = () => {
+    setConfirmOpen(false);
+    setPassword('');
+  };
+
   const onPurge = async () => {
     if (!scan) return;
     const current = scan;
-    setConfirmOpen(false);
-    const token = await ensure(intl.formatMessage({ id: 'settings.doctor.grokLeftovers.stepUp' }));
-    if (!token) return;
-    setBusy(true);
-    setError(null);
+    const typed = password;
+    closeConfirm();
+    let token: number[] | null = null;
+    if (current.totp_configured === false) {
+      if (!typed) return;
+      setBusy(true);
+      setError(null);
+      try {
+        const step = await api.system.grokLeftoversStepUp(typed);
+        if (step.verified !== true || step.step_up !== 'password' || !isStepUpToken(step.step_up_csrf)) {
+          throw new Error('Invalid step-up response');
+        }
+        token = step.step_up_csrf;
+      } catch (caught) {
+        setError(caught);
+        setBusy(false);
+        return;
+      }
+    } else {
+      const ensured = await ensure(intl.formatMessage({ id: 'settings.doctor.grokLeftovers.stepUp' }));
+      if (!ensured) return;
+      token = ensured;
+      setBusy(true);
+      setError(null);
+    }
     try {
       setResult(await api.system.grokLeftoversPurge(current.scan_id, token));
       setScan(null);
@@ -57,7 +86,11 @@ export function GrokLeftoversSection() {
         {intl.formatMessage({ id: 'settings.doctor.grokLeftovers.title' })}
       </h3>
       <p className="text-sm text-muted-foreground">
-        {intl.formatMessage({ id: 'settings.doctor.grokLeftovers.description' })}
+        {intl.formatMessage({
+          id: passwordOnly
+            ? 'settings.doctor.grokLeftovers.descriptionPassword'
+            : 'settings.doctor.grokLeftovers.description',
+        })}
       </p>
       <Button variant="secondary" size="sm" onClick={() => void onScan()} disabled={busy}>
         {intl.formatMessage({ id: 'settings.doctor.grokLeftovers.scan' })}
@@ -111,7 +144,7 @@ export function GrokLeftoversSection() {
       )}
       <ConfirmDialog
         open={confirmOpen}
-        onClose={() => setConfirmOpen(false)}
+        onClose={closeConfirm}
         onConfirm={() => { void onPurge(); }}
         title={intl.formatMessage({ id: 'settings.doctor.grokLeftovers.confirmTitle' })}
         message={intl.formatMessage(
@@ -123,8 +156,27 @@ export function GrokLeftoversSection() {
           },
         )}
         confirmLabel={intl.formatMessage({ id: 'settings.doctor.grokLeftovers.confirm' })}
+        confirmDisabled={passwordOnly && password.length === 0}
         busy={busy}
-      />
+      >
+        {passwordOnly && (
+          <div className="grid gap-1.5">
+            <label htmlFor={passwordId}>{intl.formatMessage({ id: 'settings.doctor.grokLeftovers.passwordLabel' })}</label>
+            <Input
+              id={passwordId}
+              type="password"
+              autoComplete="current-password"
+              maxLength={4096}
+              required
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+            <p className="text-xs text-muted-foreground">
+              {intl.formatMessage({ id: 'settings.doctor.grokLeftovers.passwordOnly' })}
+            </p>
+          </div>
+        )}
+      </ConfirmDialog>
       {dialog}
     </section>
   );
