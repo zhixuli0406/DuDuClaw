@@ -25,8 +25,8 @@ beforeEach(() => {
     }
     if (method === 'model_tiers.caps.list') return { caps };
     if (method === 'models.list') return { models: [
-      { id: 'known-model', label: 'Known model', type: 'cloud', provider: 'Vendor A' },
-      { id: 'provider/unknown', label: 'New model', type: 'cloud', provider: 'Vendor B' },
+      { id: 'known-model', label: 'Known model', type: 'cloud', provider: 'Vendor A', output_price: { per_million_tokens: 12.345, currency: 'USD' } },
+      { id: 'provider/unknown', label: 'New model', type: 'cloud', provider: 'Vendor B', output_price: null },
       { id: 'compat:vendor/known-model', label: 'Qualified model', type: 'cloud', provider: 'Vendor A' },
       { id: 'local:llama', label: 'Local model', type: 'local' },
     ] };
@@ -46,6 +46,13 @@ async function openPage() {
 }
 
 describe('ModelTiersPage', () => {
+  it('shows registry output prices, unknown prices and free local models', async () => {
+    await openPage();
+    expect(within(screen.getByRole('row', { name: /Known model/ })).getByText('$12.345')).toBeInTheDocument();
+    expect(within(screen.getByRole('row', { name: /New model/ })).getByText('No price available')).toBeInTheDocument();
+    expect(within(screen.getByRole('row', { name: /Local model/ })).getByText('Free of charge')).toBeInTheDocument();
+  });
+
   it('shows seeded guidance and saves using the loaded hash', async () => {
     const user = await openPage();
     expect(screen.getByText(/suggested tiers based on prices/)).toBeInTheDocument();
@@ -129,7 +136,7 @@ describe('ModelTiersPage', () => {
     const user = await openPage();
     await user.click(screen.getByRole('button', { name: 'Vendor B' }));
     expect(screen.queryByText('Known model')).not.toBeInTheDocument();
-    await user.type(screen.getByRole('textbox', { name: 'Search models' }), 'absent');
+    await user.type(screen.getByRole('searchbox', { name: 'Search models' }), 'absent');
     expect(screen.getByText('No matching models')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Clear search and filters' }));
     expect(screen.getByText('Known model')).toBeInTheDocument();

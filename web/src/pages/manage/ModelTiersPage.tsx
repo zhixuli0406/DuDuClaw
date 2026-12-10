@@ -151,12 +151,12 @@ export function ModelTiersPage() {
 
   const nameEditor = (
     <form className="flex w-full flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); finishEdit(); }}>
-      <label className="min-w-0 flex-1 space-y-1 text-xs text-muted-foreground">
-        {t('tierName')}
-        <Input autoFocus value={editing?.name ?? ''} onChange={event => setEditing(editing ? { ...editing, name: event.target.value } : null)}
+      <div className="min-w-0 flex-1 space-y-1 text-xs text-muted-foreground">
+        <label htmlFor="tier-name">{t('tierName')}</label>
+        <Input id="tier-name" aria-describedby="tier-name-hint" autoFocus value={editing?.name ?? ''} onChange={event => setEditing(editing ? { ...editing, name: event.target.value } : null)}
           onKeyDown={event => { if (event.key === 'Escape') setEditing(null); }} className="h-11 sm:h-8" />
-        <span>{t('nameHint')}</span>
-      </label>
+        <span id="tier-name-hint">{t('nameHint')}</span>
+      </div>
       <Button type="submit" disabled={!validName} className="min-h-11 sm:min-h-8">{t('done')}</Button>
       <Button variant="ghost" onClick={() => setEditing(null)} className="min-h-11 sm:min-h-8">{t('cancel')}</Button>
     </form>
@@ -252,7 +252,9 @@ export function ModelTiersPage() {
                     {base.assign[model.id] !== assign[model.id] && <p className="text-xs font-normal text-amber-700 dark:text-amber-400">{t('unsaved')}</p>}
                   </th>
                   <td className="text-muted-foreground sm:px-4 sm:py-3">{vendor(model)}</td>
-                  <td className="text-muted-foreground sm:px-4 sm:py-3">{t(isLocal(model) ? 'free' : 'noPrice')}</td>
+                  <td className="text-muted-foreground sm:px-4 sm:py-3">{isLocal(model) ? t('free') : model.output_price
+                    ? intl.formatNumber(model.output_price.per_million_tokens, { style: 'currency', currency: model.output_price.currency, maximumFractionDigits: 5 })
+                    : t('noPrice')}</td>
                   <td className="min-w-0 sm:px-4 sm:py-3">{isLocal(model) ? <span className="text-muted-foreground">{t('localFixed')}</span> : <select
                     className={cn(selectClass, 'h-11 w-full sm:h-8 sm:max-w-56', unknown && 'border-amber-600 bg-amber-500/10')}
                     aria-label={t('tierFor', { name: model.label })} disabled={locked} value={key ? assign[key] : ''}

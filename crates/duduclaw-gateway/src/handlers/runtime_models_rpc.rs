@@ -203,6 +203,8 @@ impl MethodHandler {
             }
         }
 
+        add_output_prices(&self.home_dir, &mut models);
+
         // Also read default_model from inference.toml if it exists
         let inf_path = self.home_dir.join("inference.toml");
         let default_model = if let Ok(content) = tokio::fs::read_to_string(&inf_path).await {
@@ -222,6 +224,66 @@ impl MethodHandler {
                 "discovered_at": cache.fetched_at,
             }),
         )
+    }
+}
+
+/// Registry rates are USD millicents per million tokens (100,000 mc = $1).
+/// An unreadable override leaves prices unknown rather than advertising stale rates.
+fn add_output_prices(home: &Path, models: &mut [Value]) {
+    let mut registry = duduclaw_llm::ModelRegistry::vendored();
+    let readable = registry.load_override(&home.join("models.toml")).is_ok();
+    for model in models {
+        let price = model.get("id").and_then(Value::as_str)
+            .filter(|id| readable && !id.starts_with("local:"))
+            .and_then(|id| registry.get(id.strip_prefix("compat:").unwrap_or(id)))
+            .map(|info| json!({
+                "per_million_tokens": info.output_mc as f64 / 100_000.0,
+                "currency": "USD",
+            }))
+            .unwrap_or(Value::Null);
+        model["output_price"] = price;
+    }
+}
+
+#[cfg(test)]
+mod output_price_tests {
+    use super::*;
+
+    #[test]
+    fn model_list_output_prices_use_registry_units_and_null_for_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        let mut models = vec![
+            json!({"id": "claude-sonnet-5"}),
+            json!({"id": "compat:anthropic/claude-sonnet-5"}),
+            json!({"id": "unknown/model"}),
+            json!({"id": "local:claude-sonnet-5"}),
+            json!({"id": "unknown/claude-sonnet-5"}),
+        ];
+        add_output_prices(home.path(), &mut models);
+        let registry = duduclaw_llm::ModelRegistry::vendored();
+        let expected = registry.get("anthropic/claude-sonnet-5").unwrap().output_mc as f64 / 100_000.0;
+        assert_eq!(models[0]["output_price"], json!({"per_million_tokens": expected, "currency": "USD"}));
+        assert_eq!(models[1]["output_price"], models[0]["output_price"]);
+        for model in &models[2..] {
+            assert_eq!(model["output_price"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn model_list_output_prices_honor_overrides_including_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let override_path = home.path().join("models.toml");
+        let mut models = vec![json!({"id": "anthropic/claude-sonnet-5"})];
+        for (output_mc, expected) in [(123456, 1.23456), (0, 0.0)] {
+            std::fs::write(&override_path, format!(
+                "[[models]]\nid = \"claude-sonnet-5\"\nprovider = \"anthropic\"\ncontext_window = 1000\nmax_output_tokens = 100\ninput_mc = 0\noutput_mc = {output_mc}\n"
+            )).unwrap();
+            add_output_prices(home.path(), &mut models);
+            assert_eq!(models[0]["output_price"], json!({"per_million_tokens": expected, "currency": "USD"}));
+        }
+        std::fs::write(&override_path, "broken [").unwrap();
+        add_output_prices(home.path(), &mut models);
+        assert_eq!(models[0]["output_price"], Value::Null);
     }
 }
 

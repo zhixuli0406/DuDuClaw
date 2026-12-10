@@ -204,6 +204,8 @@ describe('ManageShell management rail', () => {
       en['wikiTrust.title'],
       en['manage.users'],
       en['manage.departments'],
+      // Model tier limits belong beside the member/department administration (A4).
+      en['manage.modelTiers'],
       // 維運 — 低頻・低重要; 可靠性 and 模型用量 stay adjacent (§2-14).
       en['manage.logs'],
       en['manage.reliability'],

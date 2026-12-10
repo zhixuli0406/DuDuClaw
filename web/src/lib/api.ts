@@ -9234,6 +9234,8 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
+          /** Registry output price per 1M tokens; null when unknown. */
+          output_price?: { per_million_tokens: number; currency: string } | null;
           /** Discovery source: live_api / cli_probe / help_parse / pty_probe / fallback. */
           source?: string;
           /** RFC3339 timestamp of the last probe for this provider. */
@@ -9253,6 +9255,7 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
+          output_price?: { per_million_tokens: number; currency: string } | null;
           source?: string;
           fetched_at?: string;
           file?: string;
