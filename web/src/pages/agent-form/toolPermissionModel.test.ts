@@ -40,6 +40,13 @@ describe('entryMatches (mirror of tool_entry_matches)', () => {
 });
 
 describe('rowState', () => {
+  it('locks only integrations with missing flags in a partial company state', () => {
+    const partial = lists({ companyState: { google_workspace: true } });
+    expect(rowState(mcp('gmail_search', 'google'), partial)).toMatchObject({ allowed: true, allowLocked: false });
+    expect(rowState(mcp('github_issue', 'github'), partial)).toMatchObject({ allowed: false, allowLocked: true });
+    expect(rowState(READ, partial)).toMatchObject({ allowed: true, allowLocked: false });
+  });
+
   it('everything is allowed with empty lists', () => {
     for (const t of TOOLS) expect(rowState(t, lists())).toMatchObject({ allowed: true, approval: false });
   });

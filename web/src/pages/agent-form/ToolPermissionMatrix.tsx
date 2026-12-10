@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { ChevronRight, Lock, Search } from 'lucide-react';
 import { api, type ActionRule, type BuiltinToolEntry, type ThirdPartyPermissionRows, type ThirdPartyPermissionRow } from '@/lib/api';
-import { rowState as thirdRowState, setPermission, blockServer, type ThirdPartyTool } from './thirdPartyPermissionModel';
+import { rowState as thirdRowState, setPermission, blockServer, parsePermissionRows, type ThirdPartyTool } from './thirdPartyPermissionModel';
 import { cn } from '@/lib/utils';
 import {
   Badge,
@@ -87,8 +87,12 @@ export function ToolPermissionMatrix({
     setThirdError(false);
     setRuleEdits([]);
     if (isAdmin && agentId) {
-      api.tools.thirdPartyRows(agentId).then((data) => { if (alive) setThird(data); })
-        .catch(() => { if (alive) setThirdError(true); });
+      void (async () => {
+        try {
+          const data = parsePermissionRows(await api.tools.thirdPartyRows(agentId));
+          if (alive) setThird(data);
+        } catch { if (alive) setThirdError(true); }
+      })();
     }
     return () => { alive = false; requestEpoch.current++; };
   }, [isAdmin, agentId, reloadKey]);
@@ -127,9 +131,15 @@ export function ToolPermissionMatrix({
     setThirdError(false);
     try {
       await api.tools.refreshThirdPartyTools(agentId, server);
-      const data = await api.tools.thirdPartyRows(agentId);
+      const data = parsePermissionRows(await api.tools.thirdPartyRows(agentId));
       if (epoch === requestEpoch.current) setThird(data);
-    } catch { if (epoch === requestEpoch.current) setThirdError(true); }
+    } catch {
+      if (epoch === requestEpoch.current) {
+        setThird(null);
+        setRuleEdits([]);
+        setThirdError(true);
+      }
+    }
     finally { if (epoch === requestEpoch.current) setRefreshing(null); }
   };
 
@@ -407,6 +417,7 @@ export function ToolPermissionMatrix({
         <p>{t('agents.perm.third.error')}</p>
         <Button type="button" variant="outline" size="sm" onClick={() => setReloadKey((k) => k + 1)}>{t('agents.perm.matrix.retry')}</Button>
       </div>}
+      {isAdmin && third && third.rows.length === 0 && <p role="status" className="text-xs text-muted-foreground">{t('agents.perm.matrix.empty')}</p>}
       {isAdmin && third && Array.from(new Set(third.rows.map((r) => r.server))).map((server) => {
         const entries = third.rows.filter((r) => r.server === server);
         const filtered = entries.filter((r) => `${server} ${r.tool ?? ''} ${r.description}`.toLowerCase().includes(query.trim().toLowerCase()));

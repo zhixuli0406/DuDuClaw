@@ -50,7 +50,7 @@ export interface ToolLists {
   denied: ReadonlyArray<string>;
   approval: ReadonlyArray<string>;
   actionRules?: ReadonlyArray<ActionRule>;
-  companyState?: BuiltinCompanyState;
+  companyState?: Partial<BuiltinCompanyState>;
 }
 
 export interface Desired {
@@ -141,8 +141,9 @@ function exactMatchesTool(entry: string, tool: BuiltinToolEntry): boolean {
 // ── Per-row state ────────────────────────────────────────────────────────────
 
 export function rowState(tool: BuiltinToolEntry, lists: ToolLists): RowState {
-  const companyDisabled = (tool.category === 'google' && lists.companyState?.google_workspace === false)
-    || (tool.category === 'github' && lists.companyState?.github === false);
+  const companyDisabled = lists.companyState != null && (
+    (tool.category === 'google' && lists.companyState.google_workspace !== true)
+    || (tool.category === 'github' && lists.companyState.github !== true));
   const deniedHit = lists.denied.filter((e) => matchesTool(e, tool));
   const allowed =
     deniedHit.length === 0 && (lists.allowed.length === 0 || listMatchesTool(lists.allowed, tool));

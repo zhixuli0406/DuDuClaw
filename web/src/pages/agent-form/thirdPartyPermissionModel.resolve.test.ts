@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ToolEffect } from '@/lib/api';
 import cases from '../../../../crates/duduclaw-core/tests/fixtures/action_rules_resolve_cases.json';
-import { resolve, rowState, setPermission, blockServer, isTableManagedRule, type ThirdPartyTool } from './thirdPartyPermissionModel';
+import { resolve, rowState, setPermission, blockServer, isTableManagedRule, parsePermissionRows, type ThirdPartyTool } from './thirdPartyPermissionModel';
 
 const row: ThirdPartyTool = { tool: 'mcp__crm__put', effect: 'modify', defaultPolicy: 'legacy' };
 
@@ -16,6 +16,20 @@ describe('shared ActionRules resolution fixture', () => {
 });
 
 describe('third-party permission writes', () => {
+  it('requires approval when the default policy is missing', () => {
+    const incomplete = { ...row, defaultPolicy: undefined };
+    expect(rowState(incomplete, [])).toMatchObject({ decision: 'ask', reason: 'default_ask' });
+    expect(setPermission(incomplete, [], 'ask', false)).toEqual({
+      rules: [{ tool: row.tool, verdict: 'allow' }], locked: false,
+    });
+  });
+
+  it('normalizes absent company state without enabling company integrations', () => {
+    expect(parsePermissionRows({ rows: [] })).toEqual({
+      rows: [], builtin_company_state: { google_workspace: false, github: false },
+    });
+  });
+
   it('never_writes_rule_that_loosens_effect_block', () => {
     for (const field of ['use', 'ask'] as const) {
       for (const checked of [true, false]) {
